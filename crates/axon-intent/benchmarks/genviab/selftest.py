@@ -1737,6 +1737,7 @@ exec {real} "$@"
 """
 LEVER_INTENT_BIN = """#!/bin/sh
 echo "$*" >> {log}
+if [ -n "${{GENVIAB_EBNF+x}}" ]; then echo "env GENVIAB_EBNF=$GENVIAB_EBNF" >> {log}; fi
 exec {real} "$@"
 """
 
@@ -1745,7 +1746,7 @@ def lever_bins(root, gv):
     """generation-levers LV-0/LV-2: ONE binary dir for both arms (a lever run
     needs byte-equal binaries). Its `axon` prints a fixed grammar for `axon
     grammar` (lane A has no LV-1) and runs the real one otherwise; its
-    `axon-intent` logs every argv."""
+    `axon-intent` logs every argv, and GENVIAB_EBNF when its env has it."""
     d = os.path.join(root, "bin-lever")
     os.makedirs(d)
     log = os.path.join(root, "lever-argv.log")
@@ -1856,6 +1857,9 @@ def lever_runs():
         expect("lv2: the grammar's sha joins the cache key (same prompt, different key per arm)",
                bool(common) and all(keys["base"][p] != keys["cand"][p] for p in common),
                (len(common),))
+        envl = [l for l in open(argv_log) if l.startswith("env GENVIAB_EBNF=")]
+        expect("lv2: the cand axon-intent (so its driver) gets GENVIAB_EBNF=1 (control for lv-none-http)",
+               bool(envl) and all(l.strip() == "env GENVIAB_EBNF=1" for l in envl), envl[:2])
 
         # LV-0: a card-slice lever run (oracle: no model call) appends a trend row.
         open(argv_log, "w").close()
@@ -1884,11 +1888,34 @@ def lever_runs():
         expect("lv0: the card-slice run's history row carries the lever and validates",
                hr.get("lever") == "card-slice" and not AE.validate_row(hr) and meta.get("lever") == "card-slice",
                (hr.get("lever"), AE.validate_row(hr) if hr else "no row", out[-300:]))
+        open(argv_log, "w").close()
         rc, out, rd, meta, row = run("oracle", "lv-none")
         expect("lv0: a lever-less run records lever null and keeps regrade on equal prompts",
                rc == 0 and meta.get("lever", "absent") is None and row.get("lever", "absent") is None
                and meta.get("paired_mode") == "regrade" and not AE.validate_row(row),
                (meta.get("lever", "absent"), meta.get("paired_mode")))
+        argv = [l.split() for l in open(argv_log) if l.startswith("compile ")]
+        expect("lv0: a lever-less run's compile argv never has --card-sections",
+               argv and not any("--card-sections" in a for a in argv), len(argv))
+        # A lever-less http run, with GENVIAB_EBNF=1 in the operator's shell: no
+        # argv, driver env, request or calls row carries a lever (LV-0 acceptance).
+        # The driver env is the env of the task runs (`--generate`, rounds not 0);
+        # the round-0 capture and grading's lift run no driver.
+        open(argv_log, "w").close()
+        n0 = len(fake.requests)
+        rc, out, rd, meta, row = run("http", "lv-none-http", "--pilot", e=dict(env, GENVIAB_EBNF="1"))
+        log_lines = open(argv_log).read().splitlines() + [""]
+        logged = [(l.split(), log_lines[i + 1].startswith("env GENVIAB_EBNF"))
+                  for i, l in enumerate(log_lines) if l.startswith("compile ")]
+        task_env = [has for a, has in logged if "--generate" in a
+                    and not ("--max-rounds" in a and a[a.index("--max-rounds") + 1] == "0")]
+        calls = [c for b in AE.BINS for c in bin_rows(rd, b, "calls")]
+        expect("lv0: a lever-less http run has no --card-sections, GENVIAB_EBNF, ebnf or grammar sha",
+               rc == 0 and meta.get("lever", "absent") is None and len(task_env) == 4
+               and not any("--card-sections" in a for a, _ in logged) and not any(task_env)
+               and calls and all("grammar_sha256" in c and c["grammar_sha256"] is None for c in calls)
+               and fake.requests[n0:] and not any("ebnf" in b for b in fake.requests[n0:]),
+               (rc, out[-300:], task_env, [c.get("grammar_sha256", "absent") for c in calls][:4]))
 
         # LV-3's offline check before LV-5: `ae.py slice-sets`, counts only.
         rc, out = py(d, "ae.py", "slice-sets", "--set-dir", set_dir, "--bin", lever, env=env)
@@ -1963,6 +1990,14 @@ def lever_runs():
                row_on["cache_key"] != row_off["cache_key"], (row_on["cache_key"], row_off["cache_key"]))
         rc_bad, b_bad, row_bad = direct(GENVIAB_EBNF="1", AXON_BIN="/bin/false")
         expect("lv2: an `axon grammar` that fails is a refusal before any request (exit 4)",
+               rc_bad == 4 and not b_bad and "grammar" in (row_bad.get("error") or ""),
+               (rc_bad, len(b_bad), row_bad.get("error")))
+        empty = os.path.join(root, "axon-empty-grammar")
+        with open(empty, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(empty, 0o755)
+        rc_bad, b_bad, row_bad = direct(GENVIAB_EBNF="1", AXON_BIN=empty)
+        expect("lv2: an `axon grammar` that exits 0 printing nothing is a refusal before any request (exit 4)",
                rc_bad == 4 and not b_bad and "grammar" in (row_bad.get("error") or ""),
                (rc_bad, len(b_bad), row_bad.get("error")))
         rep = "exit 1: driver: finish_reason 'repetition'"

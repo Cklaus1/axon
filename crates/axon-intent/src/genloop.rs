@@ -1355,6 +1355,21 @@ mod tests {
             .contains(&"concurrency, capabilities, supervision and storage".to_string()));
     }
 
+    /// [REVISED: GLA-13] dropped `store`, `storage`, `register`, `goal`,
+    /// `confidence`, `distribution` and `model call`: the rules use the listed
+    /// words only, so none of the seven selects a section.
+    #[test]
+    fn the_dropped_rule_words_select_nothing() {
+        let kept = auto(&PLAIN.replace(
+            "Count the lines",
+            "Store the goal, register a confidence distribution via a model call, storage",
+        ));
+        assert!(
+            kept == always(),
+            "ATTACK: a dropped rule word (GLA-13) selected a section: {kept:?}"
+        );
+    }
+
     #[test]
     fn a_kept_section_is_byte_identical_to_the_full_card_s() {
         let c = card();

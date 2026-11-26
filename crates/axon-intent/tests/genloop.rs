@@ -718,6 +718,40 @@ fn the_safety_net_changes_the_next_round_s_card() {
     assert_eq!(gen.prompts()[0], genloop::round0_prompt(&i, &card));
 }
 
+/// The safety net keeps an added section for every remaining round: round 1
+/// (an unrelated type error) leaves `json`, added after round 0's `json_prase`,
+/// in round 2's card, which is byte-identical to round 1's.
+#[test]
+fn a_section_the_safety_net_added_stays_for_the_remaining_rounds() {
+    let card = axon_core::card::card();
+    let i = with_examples();
+    let mut c = LoopConfig::new(axon_bin(), card.clone());
+    c.card_keep = Some(genloop::auto_sections(
+        &card,
+        &format!("{HEAD}{EXAMPLES}"),
+        &i,
+    ));
+    let typo = GOOD.replacen(
+        "fn main() -> i64 {\n",
+        "fn main() -> i64 {\n    let _j = json_prase(\"1\")\n",
+        1,
+    );
+    let gen = ScriptedGenerator::new([typo, TYPE_ERROR.to_string(), GOOD.to_string()]);
+    let t = genloop::run(&i, &gen, &c).transcript;
+    assert_eq!(t.rounds.len(), 3, "{}", t.to_json());
+    let (r1, r2) = (&t.rounds[1], &t.rounds[2]);
+    assert!(
+        r1.card_sections.iter().any(|s| s == "json"),
+        "{:?}",
+        r1.card_sections
+    );
+    assert!(
+        r2.card_sections.iter().any(|s| s == "json") && r2.card_sha256 == r1.card_sha256,
+        "ATTACK: round 2 dropped the `json` section the safety net added: {:?}",
+        r2.card_sections
+    );
+}
+
 #[test]
 fn a_lifted_program_the_gates_refuse_keeps_the_gates_own_refusal() {
     let (rep, resolved) = genloop::evaluate_lifted(&without_examples(), NET, &cfg());
