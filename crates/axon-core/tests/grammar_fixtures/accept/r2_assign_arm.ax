@@ -1,0 +1,31 @@
+fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+type P = { n: i64 }
+
+fn main() -> i64 {
+    let mut total = 0
+    let mut best = 0
+    let mut xs = [0, 0]
+    let mut sum = 0
+    match Some(1) {
+        Some(v) => total = total + v,
+        None => {}
+    }
+    match parse_int("3") {
+        Err(_) => {}
+        Ok(v) => best = max(best, v)
+    }
+    match parse_int("1") {
+        Ok(i) => xs[i] = xs[i] + 1,
+        Err(_) => {}
+    }
+    match Some(P { n: 2 }) {
+        None => {}
+        Some(p) => sum = sum + p.n
+    }
+    match Some(P { n: 2 }) {
+        None => {}
+        Some(p) => sum = sum + p.n,
+    }
+    total + best + xs[1] + sum
+}

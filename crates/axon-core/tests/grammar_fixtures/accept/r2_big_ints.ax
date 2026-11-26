@@ -1,0 +1,12 @@
+fn f(a: i64, b: i64) -> i64 { a - b }
+
+fn main() -> i64 {
+    let big = 9223372036854775807
+    let neg = -9223372036854775807
+    let x = 1
+    let y = f(9223372036854775807, x)
+    let z = { 9223372036854775807 }
+    let q = 1000000000000000000
+    let h = 0x7FFFFFFFFFFFFFFF
+    if big + neg == 0 && y > z && q > 0 && h > 0 { 0 } else { 1 }
+}
