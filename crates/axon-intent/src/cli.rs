@@ -28,6 +28,7 @@ USAGE:
     axon-intent audit-runs --spent-store D --run-ledger D [--envelopes DIR] [--json]
 
 GEN: [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N<=3] [--transcript PATH]
+     [--card-sections full|auto]
 An intent's fenced ```axon program is lifted and checked (axon check, the gates,
 its examples); otherwise --generator runs the check->repair loop. --generate
 generates even when a fenced program is present. emit --yes never approves a
@@ -47,7 +48,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::from(0)
         }
         ["compile", "--help"] => help(
-            "compile <intent.md> [--out DIR] [--seed N] [--risk LEVEL] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH]  — lift the fenced program or generate one (check→repair loop) → check → least-privilege grant → admissible → examples → score; writes <name>.ax + <name>.axjob",
+            "compile <intent.md> [--out DIR] [--seed N] [--risk LEVEL] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH] [--card-sections full|auto]  — lift the fenced program or generate one (check→repair loop) → check → least-privilege grant → admissible → examples → score; writes <name>.ax + <name>.axjob; --card-sections auto sends only the card's builtin sections the intent needs (default full: the whole card)",
         ),
         ["review", "--help"] => {
             help("review <name.axjob> [--program <name.ax>]  — print the legible approval request; no side effects")
@@ -56,7 +57,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             "approve <name.axjob> --by OP [--accept|--reject] [--approvers N]  — record the decision; on --accept write <name>.approval",
         ),
         ["emit", "--help"] => help(
-            "emit <intent.md> --by OP [--out DIR] [--yes] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH]  — compile → review → approve in one step; --yes refuses a generated program (approve it yourself)",
+            "emit <intent.md> --by OP [--out DIR] [--yes] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH] [--card-sections full|auto]  — compile → review → approve in one step; --yes refuses a generated program (approve it yourself)",
         ),
         ["compile", rest @ ..] => cmd_compile(rest),
         ["review", rest @ ..] => cmd_review(rest),
@@ -83,6 +84,7 @@ struct GenFlags {
     generate: bool,
     max_rounds: Option<u32>,
     transcript: Option<PathBuf>,
+    card_sections: genloop::CardSections,
 }
 
 impl GenFlags {
@@ -109,6 +111,13 @@ impl GenFlags {
                 self.transcript = Some(PathBuf::from(v));
                 Ok(2)
             }
+            ("--card-sections", Some(v)) => match genloop::CardSections::parse(v) {
+                Some(c) => {
+                    self.card_sections = c;
+                    Ok(2)
+                }
+                None => Err("--card-sections must be full|auto".into()),
+            },
             ("--generate", _) => {
                 self.generate = true;
                 Ok(1)
@@ -147,6 +156,7 @@ fn axon_bin() -> PathBuf {
 /// - none of these: exit 2 naming `--generator`.
 fn produce(
     intent: &Intent,
+    intent_text: &str,
     flags: &GenFlags,
     risk_floor: Option<Risk>,
 ) -> Result<Resolved, Produce> {
@@ -205,6 +215,9 @@ fn produce(
         if let Some(n) = flags.max_rounds {
             cfg.max_repair_rounds = n;
         }
+        if flags.card_sections == genloop::CardSections::Auto {
+            cfg.card_keep = Some(genloop::auto_sections(&cfg.card, intent_text, intent));
+        }
         let out = genloop::run(intent, gen.as_ref(), &cfg);
         if let Some(path) = &flags.transcript {
             if let Err(e) = std::fs::write(path, out.transcript.to_json()) {
@@ -247,7 +260,8 @@ fn name_of(path: &Path) -> String {
         .unwrap_or_else(|| "job".to_string())
 }
 
-fn read_intent(path: &Path, seed_override: Option<u64>) -> Result<Intent, String> {
+/// The intent file parsed, and its text (`--card-sections auto` reads it).
+fn read_intent(path: &Path, seed_override: Option<u64>) -> Result<(Intent, String), String> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // `## Examples` fixtures written `from <file>` resolve under the intent
@@ -260,7 +274,7 @@ fn read_intent(path: &Path, seed_override: Option<u64>) -> Result<Intent, String
     if let Some(s) = seed_override {
         i.seed = s;
     }
-    Ok(i)
+    Ok((i, src))
 }
 
 // ── compile ──────────────────────────────────────────────────────────────────
@@ -323,14 +337,14 @@ fn cmd_compile(rest: &[&str]) -> ExitCode {
         return ExitCode::from(2);
     };
     let path = Path::new(file);
-    let intent = match read_intent(path, seed) {
+    let (intent, text) = match read_intent(path, seed) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("axon-intent: {e}");
             return ExitCode::from(2);
         }
     };
-    let resolved = match produce(&intent, &flags, risk_floor) {
+    let resolved = match produce(&intent, &text, &flags, risk_floor) {
         Ok(r) => r,
         Err(p) => return produce_failed("compile", p),
     };
@@ -595,14 +609,14 @@ fn cmd_emit(rest: &[&str]) -> ExitCode {
         return ExitCode::from(2);
     };
     let path = Path::new(file);
-    let intent = match read_intent(path, None) {
+    let (intent, text) = match read_intent(path, None) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("axon-intent: {e}");
             return ExitCode::from(2);
         }
     };
-    let resolved = match produce(&intent, &flags, None) {
+    let resolved = match produce(&intent, &text, &flags, None) {
         Ok(r) => r,
         Err(p) => return produce_failed("emit", p),
     };

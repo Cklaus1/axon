@@ -672,6 +672,52 @@ fn the_default_deadlines_let_a_good_candidate_through() {
     );
 }
 
+// -- the card sliced per task (generation-levers LV-3) --------------------------
+
+/// `json_prase` (E0001, `did you mean json_parse`) under `--card-sections auto`:
+/// round 1's card adds `json`, and its per-round card_sha256 changes; the
+/// transcript's card_sha256 stays the full card's.
+#[test]
+fn the_safety_net_changes_the_next_round_s_card() {
+    let card = axon_core::card::card();
+    let i = with_examples();
+    let mut c = LoopConfig::new(axon_bin(), card.clone());
+    c.card_keep = Some(genloop::auto_sections(
+        &card,
+        &format!("{HEAD}{EXAMPLES}"),
+        &i,
+    ));
+    let typo = GOOD.replacen(
+        "fn main() -> i64 {\n",
+        "fn main() -> i64 {\n    let _j = json_prase(\"1\")\n",
+        1,
+    );
+    let gen = ScriptedGenerator::new([typo, GOOD.to_string()]);
+    let t = genloop::run(&i, &gen, &c).transcript;
+    assert_eq!(t.rounds.len(), 2, "{}", t.to_json());
+    let (r0, r1) = (&t.rounds[0], &t.rounds[1]);
+    assert!(
+        !r0.card_sections.iter().any(|s| s == "json"),
+        "{:?}",
+        r0.card_sections
+    );
+    assert!(
+        r1.card_sections.iter().any(|s| s == "json") && r1.card_sha256 != r0.card_sha256,
+        "ATTACK: the safety net did not add `json` to round 1's card: {:?}",
+        r1.card_sections
+    );
+    let prompts = gen.prompts();
+    assert!(!prompts[0].contains("### json\n") && prompts[1].contains("### json\n"));
+    assert_eq!(t.card_sha256, genloop::sha256_hex(card.as_bytes()));
+
+    // `full` (no keep list): every round sends the card itself.
+    let gen = ScriptedGenerator::new([GOOD]);
+    let full = LoopConfig::new(axon_bin(), card.clone());
+    let t = genloop::run(&i, &gen, &full).transcript;
+    assert_eq!(t.rounds[0].card_sha256, t.card_sha256);
+    assert_eq!(gen.prompts()[0], genloop::round0_prompt(&i, &card));
+}
+
 #[test]
 fn a_lifted_program_the_gates_refuse_keeps_the_gates_own_refusal() {
     let (rep, resolved) = genloop::evaluate_lifted(&without_examples(), NET, &cfg());

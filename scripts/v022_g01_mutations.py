@@ -16324,6 +16324,29 @@ MUTATIONS += [
      'axon-core', '--no-default-features --lib', 'card::tests::the_card_hash_is_pinned_to_its_version'),
 ]
 
+# generation-levers LV-3 (ids M5305-M5308; tasks/generation-levers-spec.md LV-3): the card sliced per task -
+# `auto` drops what no rule selects, the safety net fires, `full` is the card byte for byte, card order kept.
+_GL = 'crates/axon-intent/src/genloop.rs'
+_GLT = 'genloop::tests::'
+MUTATIONS += [
+    ('M5305', 'LV-3: `auto` keeps every card section', _GL,
+     '.filter(|s| slice_rule(s.heading, &text, net).unwrap_or(true))',
+     '.filter(|s| true || slice_rule(s.heading, &text, net).unwrap_or(true))',
+     'axon-intent', '--lib', _GLT + 'auto_on_a_plain_intent_keeps_the_always_set_and_drops_the_seven'),
+    ('M5306', 'LV-3: the safety net never fires', _GL,
+     '.any(|b| called.contains(b) || quoted.iter().any(|q| q == b))',
+     '.any(|b| false && (called.contains(b) || quoted.iter().any(|q| q == b)))',
+     'axon-intent', '--lib', _GLT + 'the_safety_net_adds_json_after_json_prase'),
+    ('M5307', 'LV-3: `full` emits the index line', _GL,
+     'if !omitted.is_empty() {',
+     'if true {',
+     'axon-intent', '--lib', _GLT + 'full_returns_the_card_byte_identically'),
+    ('M5308', 'LV-3: kept sections in reversed card order', _GL,
+     'for s in &sections {',
+     'for s in sections.iter().rev() {',
+     'axon-intent', '--lib', _GLT + 'kept_sections_keep_the_card_s_order'),
+]
+
 
 
 if __name__ == "__main__":

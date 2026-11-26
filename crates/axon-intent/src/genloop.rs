@@ -74,6 +74,10 @@ pub struct LoopConfig {
     pub max_repair_rounds: u32,
     pub check_timeout: Duration,
     pub example_timeout: Duration,
+    /// `--card-sections auto` (generation-levers LV-3): the `### ` headings
+    /// under `## 3.` round 0's card keeps ([`auto_sections`]); the safety net
+    /// ([`net_sections`]) adds to it for later rounds. `None` = the full card.
+    pub card_keep: Option<Vec<String>>,
 }
 
 impl LoopConfig {
@@ -84,8 +88,246 @@ impl LoopConfig {
             max_repair_rounds: MAX_REPAIR_ROUNDS,
             check_timeout: CHECK_TIMEOUT,
             example_timeout: EXAMPLE_TIMEOUT,
+            card_keep: None,
         }
     }
+}
+
+// -- the card sliced per task (generation-levers LV-3) ---------------------------
+
+/// `--card-sections`: the card as `axon card` printed it, or sliced per task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardSections {
+    #[default]
+    Full,
+    Auto,
+}
+
+impl CardSections {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "full" => Some(CardSections::Full),
+            "auto" => Some(CardSections::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// The version of [`slice_rule`]. The rules change only to fix a bug, never
+/// after looking at frozen-set outcomes (generation-levers LV-3).
+pub const SLICE_RULES: u32 = 1;
+
+/// The card's builtins heading: its `### ` sections are what `auto` slices.
+const BUILTINS_HEADING: &str = "## 3. ";
+
+/// The line that replaces the omitted sections, before their names.
+pub const INDEX_LINE: &str = "Other builtin sections (not shown): ";
+
+/// One `### ` section under the card's `## 3.`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardSection<'a> {
+    /// The heading text after `### `.
+    pub heading: &'a str,
+    /// Its bytes, from its `### ` line up to the next heading or the card's end.
+    pub text: &'a str,
+    /// The builtins it lists (its `` - `name(`` lines).
+    pub builtins: Vec<&'a str>,
+}
+
+/// The card split around its `### ` sections under `## 3.`: (everything
+/// before the first one, the sections in card order, any `## ` part after
+/// them). A card without such sections is all head.
+pub fn split_card(card: &str) -> (&str, Vec<CardSection<'_>>, &str) {
+    let mut in_builtins = false;
+    let mut first: Option<usize> = None;
+    let mut tail = card.len();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for line in card.split_inclusive('\n') {
+        if line.starts_with(BUILTINS_HEADING) {
+            in_builtins = true;
+        } else if in_builtins && line.starts_with("### ") {
+            first.get_or_insert(at);
+            starts.push(at);
+        } else if in_builtins && line.starts_with("## ") {
+            if first.is_some() {
+                tail = at;
+                break;
+            }
+            in_builtins = false;
+        }
+        at += line.len();
+    }
+    let Some(first) = first else {
+        return (card, Vec::new(), "");
+    };
+    let mut sections = Vec::new();
+    for (i, &s) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(tail);
+        let text = &card[s..end];
+        let heading = text.lines().next().unwrap_or("")["### ".len()..].trim_end();
+        let builtins = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("- `"))
+            .filter_map(|l| l.split_once('(').map(|(name, _)| name))
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .collect();
+        sections.push(CardSection {
+            heading,
+            text,
+            builtins,
+        });
+    }
+    (&card[..first], sections, &card[tail..])
+}
+
+/// Does `text` (lower-cased ASCII) say `word` starting at a word start? `_`
+/// counts as a word boundary, so `from_json` and `json_get_str` say `json`.
+fn says(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric())
+    })
+}
+
+/// `SLICE_RULES = 1`: does a task whose intent file is `text` (lower-cased)
+/// with `net` hosts allowed need card section `heading`? `None`: the rules
+/// know no such heading (a new card section needs its rule first).
+pub fn slice_rule(heading: &str, text: &str, net: bool) -> Option<bool> {
+    let any = |words: &[&str]| words.iter().any(|w| says(text, w));
+    Some(match heading {
+        "file" | "string" | "collection" | "conversion" | "math" | "console, time and process" => {
+            true
+        }
+        "json" => any(&["json"]),
+        "testing" => text.contains("@[test]") || any(&["unit test"]),
+        "network, database and AI" => {
+            net || any(&["http", "https", "url", "database", "sql", "llm"])
+        }
+        "goals" => {
+            text.contains("@[goal]")
+                || any(&["optimise", "optimize", "maximise", "maximize", "minimise", "minimize"])
+        }
+        "uncertainty, probability and time-validity (`E`, `Var`, `P`: refinement predicates only)" => {
+            any(&["probability", "uncertain"])
+        }
+        "concurrency, capabilities, supervision and storage" => any(&[
+            "concurrent",
+            "parallel",
+            "thread",
+            "spawn",
+            "channel",
+            "supervise",
+        ]),
+        "systems and bare metal" => any(&["mmio", "interrupt", "bare metal"]),
+        _ => return None,
+    })
+}
+
+/// `--card-sections auto`: the card's `### ` headings under `## 3.` that
+/// round 0 keeps for this intent, deterministic from the intent file's text
+/// and its `## Allowed` `net` list only. A heading without a rule is kept.
+pub fn auto_sections(card: &str, intent_text: &str, intent: &Intent) -> Vec<String> {
+    let text = intent_text.to_ascii_lowercase();
+    let net = !intent.cap_ceiling.net.is_empty();
+    split_card(card)
+        .1
+        .iter()
+        .filter(|s| slice_rule(s.heading, &text, net).unwrap_or(true))
+        .map(|s| s.heading.to_string())
+        .collect()
+}
+
+/// The card a round sends and the headings it keeps: `keep: None` keeps every
+/// section (the card byte for byte); otherwise the kept sections in card
+/// order and one [`INDEX_LINE`] naming the omitted ones.
+pub fn round_card(card: &str, keep: Option<&[String]>) -> (String, Vec<String>) {
+    let (head, sections, tail) = split_card(card);
+    let mut out = String::from(head);
+    let mut kept = Vec::new();
+    let mut omitted = Vec::new();
+    for s in &sections {
+        if keep.is_none_or(|k| k.iter().any(|h| h == s.heading)) {
+            out.push_str(s.text);
+            kept.push(s.heading.to_string());
+        } else {
+            omitted.push(s.heading);
+        }
+    }
+    if !omitted.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&format!("{INDEX_LINE}{}.\n", omitted.join("; ")));
+        if !tail.is_empty() {
+            out.push('\n');
+        }
+    }
+    out.push_str(tail);
+    (out, kept)
+}
+
+/// The safety net: the omitted sections (not in `kept`) a rejected round's
+/// check points at - an E0001 whose name or `did you mean` suggestion is one
+/// of their builtins, or an error on a source line that calls one. The
+/// `axon-diag/1` lines carry the code, message, help and line.
+pub fn net_sections(card: &str, kept: &[String], report: &CandidateReport) -> Vec<String> {
+    let lines: Vec<&str> = report.source.lines().collect();
+    let mut called: Vec<&str> = Vec::new();
+    let mut quoted: Vec<String> = Vec::new();
+    for d in &report.diagnostics {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(d) else {
+            continue;
+        };
+        let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        if field("code") == "E0001" {
+            for text in [field("message"), field("help")] {
+                quoted.extend(text.split('`').skip(1).step_by(2).map(str::to_string));
+            }
+        }
+        let line = v.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        if let Some(l) = line.checked_sub(1).and_then(|i| lines.get(i)) {
+            called.extend(called_names(l));
+        }
+    }
+    split_card(card)
+        .1
+        .iter()
+        .filter(|s| !kept.iter().any(|k| k == s.heading))
+        .filter(|s| {
+            s.builtins
+                .iter()
+                .any(|b| called.contains(b) || quoted.iter().any(|q| q == b))
+        })
+        .map(|s| s.heading.to_string())
+        .collect()
+}
+
+/// The identifiers `line` calls: each one followed by `(` (spaces allowed).
+fn called_names(line: &str) -> Vec<&str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in line
+        .char_indices()
+        .chain(std::iter::once((line.len(), ' ')))
+    {
+        if ident(c) {
+            start.get_or_insert(i);
+            continue;
+        }
+        if let Some(s) = start.take() {
+            if line[i..].trim_start().starts_with('(') {
+                out.push(&line[s..i]);
+            }
+        }
+    }
+    out
 }
 
 /// A capability refusal (Q4): fed back once, the second ends the loop.
@@ -181,6 +423,11 @@ pub struct RoundRecord {
     /// 0 = the first candidate (arm b).
     pub round: u32,
     pub prompt_sha256: String,
+    /// The card's `### ` sections under `## 3.` this round's prompt kept
+    /// (every one under `--card-sections full`), in card order.
+    pub card_sections: Vec<String>,
+    /// sha256 of the card text this round actually sent.
+    pub card_sha256: String,
     /// The generator's answer, verbatim.
     pub candidate: Option<String>,
     pub tokens: Option<u64>,
@@ -258,16 +505,20 @@ pub fn run(intent: &Intent, generator: &dyn Generator, cfg: &LoopConfig) -> Loop
     let mut previous: Option<(String, String)> = None; // (source, feedback)
     let mut outcome = LoopOutcome::Exhausted;
     let mut accepted: Option<Resolved> = None;
+    let mut keep = cfg.card_keep.clone();
 
     for round in 0..=repairs {
+        let (card, card_sections) = round_card(&cfg.card, keep.as_deref());
         let prompt = match &previous {
-            None => round0_prompt(intent, &cfg.card),
-            Some((src, fb)) => repair_prompt(intent, &cfg.card, src, fb),
+            None => round0_prompt(intent, &card),
+            Some((src, fb)) => repair_prompt(intent, &card, src, fb),
         };
         let t = Instant::now();
         let mut rec = RoundRecord {
             round,
             prompt_sha256: sha256_hex(prompt.as_bytes()),
+            card_sha256: sha256_hex(card.as_bytes()),
+            card_sections,
             candidate: None,
             tokens: None,
             generator_failure: None,
@@ -298,6 +549,11 @@ pub fn run(intent: &Intent, generator: &dyn Generator, cfg: &LoopConfig) -> Loop
         let stage = report.stage;
         if let Some(c) = report.refusal_class {
             classes.push(c);
+        }
+        if let Some(k) = keep.as_mut() {
+            // The safety net: a section this round's check points at is kept
+            // for every remaining round.
+            k.extend(net_sections(&cfg.card, k, &report));
         }
         let feedback = report.feedback.clone();
         let source = report.source.clone();
@@ -978,5 +1234,236 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An intent with `net: none` and none of the rules' words.
+    const PLAIN: &str =
+        "# Intent\nCount the lines of ./data/in.txt and write the count to ./out/n.txt.\n\n\
+## Inputs\n- ./data/in.txt\n\n## Outputs\n- ./out/n.txt\n\n## Allowed\n- fs_read: ./data/\n\
+- fs_write: ./out/\n- net: none\n- exec: none\n- max_label: internal\n\n## Budget\n- calls: 100\n\
+- tokens: 50000\n- cost_micro: 1000000\n";
+
+    const ALWAYS: [&str; 6] = [
+        "file",
+        "string",
+        "collection",
+        "conversion",
+        "math",
+        "console, time and process",
+    ];
+
+    fn card() -> String {
+        axon_core::card::card()
+    }
+
+    fn auto(text: &str) -> Vec<String> {
+        let i = intent::parse(text).expect("the test intent parses");
+        auto_sections(&card(), text, &i)
+    }
+
+    /// A check-stage report of `source` with these `axon-diag/1` lines.
+    fn rejected(source: &str, diagnostics: &[&str]) -> CandidateReport {
+        CandidateReport {
+            stage: Stage::Check,
+            source: source.into(),
+            fences_stripped: false,
+            check_ok: false,
+            diagnostics: diagnostics.iter().map(|s| s.to_string()).collect(),
+            warnings: 0,
+            gate_refusal: None,
+            gate_error: None,
+            examples: Vec::new(),
+            refusal_class: None,
+            feedback: None,
+            infrastructure: None,
+        }
+    }
+
+    fn always() -> Vec<String> {
+        ALWAYS.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn full_returns_the_card_byte_identically() {
+        let c = card();
+        let (sent, kept) = round_card(&c, None);
+        assert!(
+            sent == c,
+            "ATTACK: --card-sections full changed the card ({} -> {} bytes)",
+            c.len(),
+            sent.len()
+        );
+        assert_eq!(kept.len(), split_card(&c).1.len());
+        let bare = "CARD: a stand-in without builtin sections\n";
+        assert_eq!(round_card(bare, None), (bare.to_string(), Vec::new()));
+        assert_eq!(round_card(bare, Some(&always())).0, bare);
+    }
+
+    #[test]
+    fn auto_on_a_plain_intent_keeps_the_always_set_and_drops_the_seven() {
+        let kept = auto(PLAIN);
+        assert!(
+            kept == always(),
+            "ATTACK: auto kept a section no rule selected: {kept:?}"
+        );
+        let c = card();
+        let (sent, sections) = round_card(&c, Some(&kept));
+        assert_eq!(sections, always());
+        let dropped: Vec<&str> = split_card(&c)
+            .1
+            .iter()
+            .map(|s| s.heading)
+            .filter(|h| !ALWAYS.contains(h))
+            .collect();
+        assert_eq!(dropped.len(), 7, "{dropped:?}");
+        for h in &dropped {
+            assert!(!sent.contains(&format!("### {h}\n")), "{h} was sent");
+        }
+        assert!(
+            sent.ends_with(&format!("{INDEX_LINE}{}.\n", dropped.join("; "))),
+            "the index line names the omitted sections: {}",
+            &sent[sent.len().saturating_sub(400)..]
+        );
+    }
+
+    #[test]
+    fn an_allowed_host_or_a_rule_word_keeps_its_section() {
+        let net = auto(&PLAIN.replace("net: none", "net: api.example.com"));
+        assert!(
+            net.contains(&"network, database and AI".to_string()),
+            "{net:?}"
+        );
+        let words = auto(&PLAIN.replace("Count the lines", "Parse from_json the HTTP lines"));
+        assert!(words.contains(&"json".to_string()), "{words:?}");
+        assert!(
+            words.contains(&"network, database and AI".to_string()),
+            "{words:?}"
+        );
+        // A word start only: `ajson`, `curly` (url) and `postgresql` say nothing.
+        let inner = auto(&PLAIN.replace("Count the lines", "Count ajson curly postgresql lines"));
+        assert_eq!(inner, always());
+        // `_` is a word boundary; matching ignores case.
+        assert!(says("a json_get_str b", "json") && says("x_json", "json"));
+        assert!(slice_rule("testing", "a unit test here", false) == Some(true));
+        assert!(slice_rule("goals", "@[goal] fn", false) == Some(true));
+        assert!(auto(&PLAIN.replace("Count", "Spawn a THREAD to count"))
+            .contains(&"concurrency, capabilities, supervision and storage".to_string()));
+    }
+
+    #[test]
+    fn a_kept_section_is_byte_identical_to_the_full_card_s() {
+        let c = card();
+        let (head, sections, tail) = split_card(&c);
+        assert_eq!(
+            format!(
+                "{head}{}{tail}",
+                sections.iter().map(|s| s.text).collect::<String>()
+            ),
+            c
+        );
+        let (sent, _) = round_card(&c, Some(&always()));
+        let mut want = head.to_string();
+        for s in sections.iter().filter(|s| ALWAYS.contains(&s.heading)) {
+            assert!(
+                sent.contains(s.text),
+                "section {} is not verbatim",
+                s.heading
+            );
+            want.push_str(s.text);
+        }
+        assert!(
+            sent.starts_with(&want),
+            "head + kept sections are not the prefix"
+        );
+    }
+
+    #[test]
+    fn kept_sections_keep_the_card_s_order() {
+        let c = card();
+        let mut keep = always();
+        keep.reverse();
+        keep.push("json".into());
+        let (sent, kept) = round_card(&c, Some(&keep));
+        let order: Vec<&str> = split_card(&c)
+            .1
+            .iter()
+            .map(|s| s.heading)
+            .filter(|h| keep.iter().any(|k| k == h))
+            .collect();
+        let at: Vec<usize> = order
+            .iter()
+            .map(|h| sent.find(&format!("### {h}\n")).expect("kept"))
+            .collect();
+        assert!(
+            kept == order && at.windows(2).all(|w| w[0] < w[1]),
+            "ATTACK: kept sections are not in card order: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn every_builtins_heading_has_a_slice_rule() {
+        let c = card();
+        let sections = split_card(&c).1;
+        assert_eq!(
+            sections.len(),
+            13,
+            "the card's `### ` sections under `## 3.`"
+        );
+        let missing: Vec<&str> = sections
+            .iter()
+            .map(|s| s.heading)
+            .filter(|h| slice_rule(h, "", false).is_none())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "a card section without a SLICE_RULES rule: {missing:?}"
+        );
+        assert!(sections.iter().all(|s| !s.builtins.is_empty()));
+        let json = sections.iter().find(|s| s.heading == "json").unwrap();
+        assert!(json.builtins.contains(&"json_parse"), "{:?}", json.builtins);
+    }
+
+    // `axon check --json` on `let r = json_prase("1")` / `let r: i64 = json_parse("1")`
+    // (card 4's checker, generation-levers §6).
+    const E0001_JSON_PRASE: &str = r#"{"schema":"axon-diag/1","severity":"error","code":"E0001","file":"main.ax","line":2,"col":5,"message":"cannot find name `json_prase` in this scope","help":"a name with a similar spelling exists — did you mean `json_parse`?"}"#;
+    const E0102_JSON_PARSE: &str = r#"{"schema":"axon-diag/1","severity":"error","code":"E0102","file":"main.ax","line":2,"col":5,"message":"type mismatch in let type annotation (expected i64), found Result<str, str>","expected":"i64","found":"Result<str, str>"}"#;
+
+    #[test]
+    fn the_safety_net_adds_json_after_json_prase() {
+        let src = "fn main() -> i64 {\n    let r = json_prase(\"1\")\n    0\n}\n";
+        let added = net_sections(&card(), &always(), &rejected(src, &[E0001_JSON_PRASE]));
+        assert!(
+            added == ["json"],
+            "ATTACK: the safety net did not add `json` after E0001 `json_prase`: {added:?}"
+        );
+        assert!(net_sections(
+            &card(),
+            &added_to(always(), "json"),
+            &rejected(src, &[E0001_JSON_PRASE])
+        )
+        .is_empty());
+    }
+
+    fn added_to(mut v: Vec<String>, h: &str) -> Vec<String> {
+        v.push(h.into());
+        v
+    }
+
+    #[test]
+    fn the_safety_net_adds_json_after_an_error_on_a_line_calling_json_parse() {
+        let src = "fn main() -> i64 {\n    let r: i64 = json_parse(\"1\")\n    0\n}\n";
+        let added = net_sections(&card(), &always(), &rejected(src, &[E0102_JSON_PARSE]));
+        assert!(
+            added == ["json"],
+            "ATTACK: the safety net did not add `json` after an error on a `json_parse` line: {added:?}"
+        );
+        // The same error on a line that calls only kept builtins adds nothing.
+        let other = "fn main() -> i64 {\n    let r: i64 = str_len(\"1\")\n    0\n}\n";
+        assert!(net_sections(&card(), &always(), &rejected(other, &[E0102_JSON_PARSE])).is_empty());
     }
 }

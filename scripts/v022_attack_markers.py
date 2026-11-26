@@ -4530,3 +4530,11 @@ ATTACK_MARKERS.update({
     'M5299': r'ATTACK: the card text changed without a card version bump',
 })
 
+# generation-levers LV-3 (ids M5305-M5308)
+ATTACK_MARKERS.update({
+    'M5305': r'ATTACK: auto kept a section no rule selected',
+    'M5306': r'ATTACK: the safety net did not add `json` after E0001 `json_prase`',
+    'M5307': r'ATTACK: --card-sections full changed the card',
+    'M5308': r'ATTACK: kept sections are not in card order',
+})
+
