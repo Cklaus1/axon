@@ -1188,9 +1188,11 @@ fn seed_of(i: usize) -> u64 {
     base ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// The grammar under test: `GRAMMAR`, or the file named by `AXON_GRAMMAR_FILE` (for trying a
+/// draft or a mutant without rebuilding the crate; the gate never sets it).
 fn real() -> Compiled {
-    match std::env::var("DEVTMP_GRAMMAR") {
-        Ok(p) => Compiled::new(&std::fs::read_to_string(p).unwrap()),
+    match std::env::var("AXON_GRAMMAR_FILE") {
+        Ok(p) => Compiled::new(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}"))),
         Err(_) => Compiled::new(GRAMMAR),
     }
 }
