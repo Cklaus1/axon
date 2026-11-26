@@ -566,9 +566,7 @@ impl Bnf {
                 } else {
                     let a = self.lhs[p as usize];
                     let o = o as usize;
-                    let len = waiting[o].get(&a).map_or(0, Vec::len);
-                    for j in 0..len {
-                        let (wp, wd, wo) = waiting[o][&a][j];
+                    for &(wp, wd, wo) in waiting[o].get(&a).into_iter().flatten() {
                         add(cur, &mut seen_cur, (wp, wd + 1, wo));
                     }
                 }
@@ -1857,8 +1855,8 @@ fn t4_size() {
         check_grammar_size(&over).is_err(),
         "ATTACK: grammar over MAX_GRAMMAR_BYTES: a 16,385-byte grammar was not refused"
     );
-    assert!(
-        MAX_GRAMMAR_BYTES == 16_384,
+    assert_eq!(
+        MAX_GRAMMAR_BYTES, 16_384,
         "ATTACK: grammar over MAX_GRAMMAR_BYTES: the cap moved to {MAX_GRAMMAR_BYTES}"
     );
     assert!(
