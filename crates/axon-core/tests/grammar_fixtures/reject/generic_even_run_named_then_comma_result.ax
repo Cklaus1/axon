@@ -1,0 +1,5 @@
+fn mk() -> Result<Dict<Option<i64>>, str> { Ok(dict_new()) }
+
+fn main() -> i64 {
+    0
+}
