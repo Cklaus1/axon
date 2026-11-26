@@ -31,7 +31,7 @@ import json, os, sys
 from importlib.metadata import version
 import xgrammar
 from xgrammar.testing import _is_grammar_accept_string
-g = open("/g/grammar.gbnf", encoding="utf-8").read()
+g = open("/g/grammar.gbnf", encoding="utf-8", newline="").read()
 try:
     xgrammar.Grammar.from_ebnf(g)
 except Exception as e:
@@ -40,7 +40,7 @@ except Exception as e:
 n = int(open("/g/count").read())
 res = []
 for i in range(n):
-    t = open("/g/in/%05d.txt" % i, encoding="utf-8").read()
+    t = open("/g/in/%05d.txt" % i, encoding="utf-8", newline="").read()
     res.append(bool(_is_grammar_accept_string(g, t)))
 print(json.dumps({"xgrammar": version("xgrammar"), "accepted": res}))
 '''
