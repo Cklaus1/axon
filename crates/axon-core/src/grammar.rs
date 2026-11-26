@@ -9,10 +9,14 @@
 //!
 //! # Whitespace and newlines
 //!
-//! - Same-line space is `[ \t\r]` (`s`, `sp`); a line break is `\n` or a
-//!   `// ...\n` comment (`nl`); `w` is any mix. Block comments are NOT in the
-//!   subset (no example uses one; a `/* ... */` with a newline counts as a line
-//!   break, `lexer.rs:30-36`, and `**/` does not close, `token.rs:634-655`).
+//! - Same-line space is `[ \t\r]` or a single-line block comment (`s`); `sp`
+//!   (after keywords) is blanks only. A line break is `\n`, a `// ...\n`
+//!   comment, or a block comment containing a newline (it counts as a line
+//!   break, `lexer.rs:30-36`) (`nl`); `w` is any mix. Block comments do not nest
+//!   and `*` consumes the next character, so `**/` does not close and `/***/` is
+//!   an error (`token.rs:634-655`): `"/*" ([^*] | "*" [^/])* "*/"`. Interpolation
+//!   slots use their own blank-only space `z` (a comment there would hide braces
+//!   from the slot scanner).
 //! - `paren_depth` (`preceded_by_newline`, :518-525) is raised by `(` (grouping,
 //!   tuple, call args, `Ok(`/`Err(`/`Some(`) and `[` (array literal, index),
 //!   :3160, :3183, :3197, :3504, :3589-3615; the `ai_extract` turbofish (:2839) is
@@ -36,11 +40,15 @@
 //!   once after each statement, :1936, :2063, :2080, :2428; `;;` and a `;` after
 //!   a match arm are errors). A trailing `;` may end the block. A value-less
 //!   `return` (also `return;`, :2566) is the last statement of its block. Match
-//!   arms are separated by `,`, a line break or same-line space; an arm after a
-//!   line break or space does not start with `(` or `-` (inside call parens the
-//!   arm list is at depth > 0).
+//!   arms are separated by `,`, a line break or same-line space. An arm after
+//!   same-line space does not start with `(` or `-` (it would continue the
+//!   previous body). After a line break it may, but only in a `match` that sits
+//!   at depth 0 (`fm0`: statement, `let` value, arm body of an `fm0`,
+//!   :2573-2617); a `match` inside parens, a record-literal field or an operand
+//!   (`fm`) keeps the restriction because its arm list is at depth > 0 there.
 //! - After every binary operator the whitespace is empty or starts with a blank
-//!   or newline, so `/` is never followed by `/` (a comment).
+//!   or newline, so `/` is never followed by `/` or `/*` (a comment); binary `&`
+//!   is always followed by whitespace (`&&` lexes as one token).
 //!
 //! # Lexical rules encoded
 //!
@@ -65,18 +73,24 @@
 //!   `(`, `[` or `,`), never the slot's first token, and holds no `{`, `}`, `\`
 //!   or newline: either nested (`"a"`, `token.rs:430-441`, `opens_operand`) or
 //!   with escaped quotes (`\"a\"`, unescaped into the slot text, :190-196).
-//! - Comparison is non-associative (:3009-3012): one comparison per operand of
-//!   `||`/`&&`.
+//! - Precedence (:2859-3060): `||` < `&&` < `|` < `^` < `&` < comparison < `<<`
+//!   `>>` < `+ -` < `* / %`. All but comparison are left-associative, so the
+//!   grammar flattens them into one chain per level group; comparison is
+//!   non-associative (:3009-3012): one per operand of `|| && | ^ &`.
 //!
 //! # Subset (card-taught) and parser traps encoded
 //!
-//! Items `fn` (no generics, no effect row), `type` record `{ f: T }` (field commas
-//! optional) and sum `A { .. } | B`, `enum` (unit and named-field variants).
+//! Items `fn` (optional generic parameters `<T, U>`, no bounds, :1387; no effect
+//! row), `type` record `{ f: T }` (field commas optional) and sum `A { .. } | B`
+//! (the variants may start on the next line, a `|` may end or start a line; no
+//! leading `|`), `enum` (unit and named-field variants).
 //! Statements `let` (`let mut` accepted, typed, tuple destructure), `ref`,
-//! assignment to `x`, `x.f`, `x[i]`, `return`, `break`, `continue`, `while`,
-//! `for x in a..b` / `a..=b` / collection. Expressions: `|| && == != < > <= >=
-//! + - * / %`, unary `- ! & &mut`, postfix `? .f .0 [i] as T`, calls on a name,
-//! record and enum-variant literals, `Some`/`Ok`/`Err`, tuples, arrays, `if`/`else`,
+//! assignment to `x`, `x.f`, `x.0`, `x[i]` chains, `return` (value or block),
+//! `break`, `continue`, `while`, `for x in a..b` / `a..=b` / collection, `for
+//! (a, b, ..) in` collection (:2106-2140; not over a range, not one name).
+//! Expressions: `|| && | ^ & == != < > <= >= << >> + - * / %`, unary
+//! `- ! & &mut`, postfix `? .f .0 [i] as T`, calls on a name, record and
+//! enum-variant literals, `Some`/`Ok`/`Err`, tuples, arrays, `if`/`else`,
 //! `if let P = e`, `match` (or-patterns, tuple/variant/literal patterns; an arm
 //! body may be an assignment, `break` or `continue`, :2002-2047), closures
 //! `|a: T, b| e` and `|a: T| -> R { .. }` (:3662-3665), blocks, interpolated
@@ -84,11 +98,13 @@
 //! `IDENT {` is always a record literal (:3737-3746), so a record literal needs a
 //! field, and the body after an `if`/`while`/`for` head may be empty (or
 //! comment-only) only when the head's last operand ends in a literal, `)`, `]`,
-//! `?`, `.0` or the `}` of an `if`/`match` (a `match` body always has an arm);
+//! `?`, `.0` or the `}` of an `if`/`match` (a `match` body always has an arm).
 //! `A::B {` followed by an identifier is always a variant literal (:3700-3703),
-//! so a head never ends in a bare `A::B` path and a `{ }` block is never a
-//! statement or a first operand (it is a `let`/arm value, a paren element, or a
-//! right operand). `if`/`match` (and a closure) are whole expressions where
+//! so after a head ending in a bare `A::B` path the body is empty, comment-only,
+//! or starts with a keyword statement (`let`, `return`, `break`, `continue`,
+//! `while`, `for`, `if`, `match`); a `{ }` block is never a statement or a first
+//! operand (it is a `let`/`return`/arm value, a paren element, or a right
+//! operand). `if`/`match` (and a closure) are whole expressions where
 //! `parse_expr` starts (statement, `let` value, arm body, call argument, array
 //! element, paren group: :1985-1986 returns there), and plain operands where
 //! `parse_logical`/`parse_unary` reach `parse_primary_inner` (:3491-3492): every
@@ -99,6 +115,10 @@
 //! touching `=` (`>=` lexes as one token); a closure parameter type never ends in
 //! `>>`, and `>>` never closes two generic lists before `,` (:565-589); `x as T`
 //! is never followed by `<` (:3212-3230).
+//! Interpolation slots additionally hold a whole `if c { v } else { v }` chain
+//! whose branch values are literals (never an identifier, so a head ending in a
+//! name or path cannot become a record literal), and closures `|x: T| e` as call
+//! arguments; nested strings there take any escape but a newline or a brace.
 //!
 //! # Excluded constructs (parser accepts them; the grammar does not)
 //!
@@ -106,27 +126,32 @@
 //! - `mod`, `use`, `pub`: the card says there are no imports (one file).
 //! - `trait`, `impl`, `dyn`, `self`, method calls `x.m()`: never taught; with no
 //!   `impl` a method call is always an error (E0403).
-//! - Generics `<T>` on items and effect rows `| {IO}`: the card shows none.
+//! - Generic bounds `<T: Eq>`, empty `<>`, generic `type`s, turbofish calls and
+//!   effect rows `| {IO}`: the card shows none.
 //! - Refinements `where`, union types `A | B`: not taught.
 //! - Agents/concurrency/meta: `spawn`, `select`, `chan<T>`, `comptime`, `asm`,
 //!   handlers, `goal`, `for!`, `surface`/`substrate` markers, `own` bindings,
 //!   uncertainty literals, `ai_extract::<T>` turbofish, the call `tier:` argument.
 //! - Paren lambdas `(a) => e` and `|| e` closures: the card teaches `|a: T| e`.
+//!   A `||` that starts a line at depth 0 is such a closure, i.e. a NEW statement
+//!   (:2863, :3627): `let ok = a\n    || b` silently drops `|| b`, so the grammar
+//!   keeps `||` at the end of the line instead.
 //! - Match guards `pat if c =>`: not taught, and `if (c) =>` parses as a paren
 //!   lambda (`is_paren_lambda`, :617-640).
-//! - Bitwise `| ^ & ~ << >>`: not taught; they collide with closures and borrows.
-//! - `while let`, `for (a, b) in`, and a closure body after `-> R` that is not a
-//!   block, or a return type split across lines: not taught.
+//! - Unary `~`, and binary `&` without following whitespace.
+//! - `while let`, nested tuple patterns in `for`, and a closure body after
+//!   `-> R` that is not a block, or a return type split across lines: not taught.
 //! - Decimal `1.50d`, octal, binary, float exponents, raw `r"..."` strings: not
 //!   taught.
 //! - Top-level `let`: the card's items are `fn` and `type`.
-//! - Calls on anything but a name (`f(x)(y)`), record literals, blocks, closures
-//!   and `if`/`match` inside interpolation slots, and empty record literals `P {}`.
+//! - Calls on anything but a name (`f(x)(y)`), record literals, blocks, `match`
+//!   inside interpolation slots, `if` there other than as the whole slot with
+//!   literal branches, and empty record literals `P {}`.
 //! - Empty or comment-only `if`/`while`/`for` bodies after a head ending in an
-//!   identifier, a path, a field `.f` or a cast (the X3 trap makes the first two
-//!   unsound), bare `{ }` blocks as statements, `if`/`match` followed by an
-//!   operator where `parse_expr` starts, and string literals at a slot's start.
-//! - Block comments (see above).
+//!   identifier, a field `.f` or a cast (the X3 trap makes the first unsound),
+//!   bare `{ }` blocks as statements, `if`/`match` followed by an operator where
+//!   `parse_expr` starts, string literals at a slot's start, and comments inside
+//!   slots.
 
 /// The served grammar text (`axon grammar` prints it verbatim).
 pub const GRAMMAR: &str = include_str!("../grammar/axon.gbnf");
