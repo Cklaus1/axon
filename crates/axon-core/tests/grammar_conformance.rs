@@ -597,13 +597,17 @@ fn targeted_words() -> Vec<String> {
     w
 }
 
-fn node_height(height: &[u32], n: &Node) -> u32 {
+/// Size (output chars + rule expansions) of the smallest derivation of `n`, given per-rule sizes;
+/// `INF` when `n` derives nothing finite. The sampler's way out when tight: smallest size, not
+/// smallest height (a min-height tree can still be exponentially wide).
+fn node_size(size: &[u32], n: &Node) -> u32 {
     match n {
-        Node::Lit(_) | Node::Class { .. } => 0,
-        Node::Ref(_, r) => height[*r].saturating_add(1).min(INF),
-        Node::Seq(v) => v.iter().map(|x| node_height(height, x)).max().unwrap_or(0),
-        Node::Alt(_, v) => v.iter().map(|x| node_height(height, x)).min().unwrap_or(0),
-        Node::Rep(_, x, min, _) => if *min == 0 { 0 } else { node_height(height, x) },
+        Node::Lit(s) => s.chars().count() as u32,
+        Node::Class { .. } => 1,
+        Node::Ref(_, r) => size[*r].saturating_add(1).min(INF),
+        Node::Seq(v) => v.iter().fold(0u32, |a, x| a.saturating_add(node_size(size, x))).min(INF),
+        Node::Alt(_, v) => v.iter().map(|x| node_size(size, x)).min().unwrap_or(0),
+        Node::Rep(_, x, min, _) => if *min == 0 { 0 } else { node_size(size, x).saturating_mul(*min).min(INF) },
     }
 }
 
@@ -637,7 +641,7 @@ fn short(n: &Node) -> String {
 
 struct Sampler<'g> {
     c: &'g Compiled,
-    height: Vec<u32>,
+    size: Vec<u32>,
     /// Per rule: targeted words the rule accepts (non-empty only for identifier-like rules).
     words: Vec<Vec<String>>,
     /// Per `Alt`/`Rep` id: hits per alternative / bucket.
@@ -645,6 +649,8 @@ struct Sampler<'g> {
     /// Per id: (owning rule, the node) for reports.
     site: Vec<Option<(usize, &'g Node)>>,
     rule_hits: Vec<u64>,
+    /// Per rule: how many expansions of it are on the stack.
+    active: Vec<u32>,
     word_hits: u64,
     rng: u64,
     max_depth: u32,
@@ -655,13 +661,13 @@ struct Sampler<'g> {
 impl<'g> Sampler<'g> {
     fn new(c: &'g Compiled, max_depth: u32, max_len: usize) -> Sampler<'g> {
         let g = &c.g;
-        let mut height = vec![INF; g.names.len()];
+        let mut size = vec![INF; g.names.len()];
         loop {
             let mut changed = false;
             for (r, b) in g.bodies.iter().enumerate() {
-                let h = node_height(&height, b);
-                if h < height[r] {
-                    height[r] = h;
+                let h = node_size(&size, b);
+                if h < size[r] {
+                    size[r] = h;
                     changed = true;
                 }
             }
@@ -669,7 +675,7 @@ impl<'g> Sampler<'g> {
                 break;
             }
         }
-        for (r, h) in height.iter().enumerate() {
+        for (r, h) in size.iter().enumerate() {
             assert!(*h < INF, "rule `{}` derives no finite string", g.names[r]);
         }
         let mut cov = vec![Vec::new(); g.ids];
@@ -707,11 +713,12 @@ impl<'g> Sampler<'g> {
             .collect();
         Sampler {
             c,
-            height,
+            size,
             words,
             cov,
             site,
             rule_hits: vec![0; g.names.len()],
+            active: vec![0; g.names.len()],
             word_hits: 0,
             rng: 1,
             max_depth,
@@ -740,8 +747,16 @@ impl<'g> Sampler<'g> {
         self.out.clone()
     }
 
-    fn tight(&self, depth: u32) -> bool {
-        depth >= self.max_depth || self.out.len() >= self.max_len
+    /// Take the shortest way out: always past the nesting/length bound, and before it with a
+    /// probability growing with (len/max)^2, so branching rules (types, argument lists) do not
+    /// swallow the length budget.
+    fn tight(&mut self, depth: u32) -> bool {
+        if depth >= self.max_depth || self.out.len() >= self.max_len {
+            return true;
+        }
+        let l = self.out.len() * 1000 / self.max_len;
+        let p = l * l / 1000;
+        self.below(1000) < p
     }
 
     /// Half the time the least-covered candidate (ties at random), else a uniform one.
@@ -757,6 +772,8 @@ impl<'g> Sampler<'g> {
         k
     }
 
+    /// `depth` counts recursive re-entries (a rule entered while already active): the nesting
+    /// level of constructs, not the length of the precedence chain.
     fn rule(&mut self, r: usize, depth: u32) {
         self.rule_hits[r] += 1;
         if !self.words[r].is_empty() && self.below(4) == 0 {
@@ -766,8 +783,11 @@ impl<'g> Sampler<'g> {
             self.word_hits += 1;
             return;
         }
+        let depth = depth + u32::from(self.active[r] > 0);
+        self.active[r] += 1;
         let body = &self.c.g.bodies[r];
-        self.gen(body, depth + 1);
+        self.gen(body, depth);
+        self.active[r] -= 1;
     }
 
     fn pick_char(&mut self, neg: bool, ranges: &[(char, char)]) -> char {
@@ -797,8 +817,9 @@ impl<'g> Sampler<'g> {
             Node::Ref(_, r) => self.rule(*r, depth),
             Node::Seq(v) => v.iter().for_each(|x| self.gen(x, depth)),
             Node::Alt(id, v) => {
-                let hs: Vec<u32> = v.iter().map(|x| node_height(&self.height, x)).collect();
-                let cands: Vec<usize> = if self.tight(depth) {
+                let hs: Vec<u32> = v.iter().map(|x| node_size(&self.size, x)).collect();
+                let tight = self.tight(depth);
+                let cands: Vec<usize> = if tight {
                     let lo = *hs.iter().min().unwrap();
                     (0..v.len()).filter(|&k| hs[k] == lo).collect()
                 } else {
@@ -809,8 +830,9 @@ impl<'g> Sampler<'g> {
             }
             Node::Rep(id, x, min, max) => {
                 let nb = self.cov[*id].len();
-                let b = if self.tight(depth) { 0 } else { self.choose(*id, &(0..nb).collect::<Vec<_>>()) };
-                if self.tight(depth) {
+                let tight = self.tight(depth);
+                let b = if tight { 0 } else { self.choose(*id, &(0..nb).collect::<Vec<_>>()) };
+                if tight {
                     self.cov[*id][0] += 1;
                 }
                 let count = match (b, max) {
@@ -869,6 +891,33 @@ fn line_col(s: &str, byte: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
     (line, col)
+}
+
+/// Greedy chunk deletion keeping "grammar accepts, parser rejects": a short counterexample for the
+/// failure report (bounded number of recognizer runs).
+fn minimize(c: &Compiled, text: &str) -> String {
+    let bad = |s: &str| c.accepts(s) && axon_core::parse_source_located(strip_fence(s)).is_err();
+    let mut cur: Vec<char> = text.chars().collect();
+    let mut budget = 4000;
+    let mut chunk = (cur.len() / 2).max(1);
+    loop {
+        let before = cur.len();
+        let mut i = 0;
+        while i < cur.len() && budget > 0 {
+            let end = (i + chunk).min(cur.len());
+            let cand: String = cur[..i].iter().chain(&cur[end..]).collect();
+            budget -= 1;
+            if bad(&cand) {
+                cur = cand.chars().collect();
+            } else {
+                i += chunk;
+            }
+        }
+        if budget == 0 || (chunk == 1 && cur.len() == before) {
+            return cur.into_iter().collect();
+        }
+        chunk = (chunk / 2).max(1);
+    }
 }
 
 // ===================================================================================================
@@ -979,7 +1028,7 @@ fn t1_sampler_toy_grammar_is_accepted_and_covered() {
          expr ::= expr \" + \" atom | atom\natom ::= [0-9]{1,3} | id | \"(\" expr \")\" \"?\"?\n\
          id ::= [a-zA-Z_] [a-zA-Z0-9_]*",
     );
-    let mut s = Sampler::new(&c, 12, 400);
+    let mut s = Sampler::new(&c, 6, 400);
     assert!(!s.words[c.g.rule("id")].is_empty(), "`id` is identifier-like");
     for i in 0..300 {
         let text = s.sample(seed_of(i));
@@ -998,15 +1047,18 @@ use axon_core::grammar::{check_grammar_size, GRAMMAR, MAX_GRAMMAR_BYTES};
 
 const SOUND_SAMPLES: usize = 2000;
 const BASE_SEED: u64 = 0xA70E_1F00_5EED_0001;
-const MAX_DEPTH: u32 = 60;
-const MAX_LEN: usize = 1500;
+const MAX_DEPTH: u32 = 8;
+const MAX_LEN: usize = 900;
 
 fn seed_of(i: usize) -> u64 {
     BASE_SEED ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn real() -> Compiled {
-    Compiled::new(GRAMMAR)
+    match std::env::var("DEVTMP_GRAMMAR") {
+        Ok(p) => Compiled::new(&std::fs::read_to_string(p).unwrap()),
+        Err(_) => Compiled::new(GRAMMAR),
+    }
 }
 
 fn fixtures(kind: &str) -> Vec<(String, String)> {
@@ -1163,9 +1215,12 @@ fn t3_soundness() {
         let body = strip_fence(&text);
         if let Err((msg, off)) = axon_core::parse_source_located(body) {
             let (line, col) = line_col(body, off);
+            let small = minimize(&c, &text);
+            let small_msg = axon_core::parse_source_located(strip_fence(&small)).err().map_or(String::new(), |e| e.0);
             panic!(
                 "ATTACK: grammar accepts text the parser rejects\nsample #{i}, seed {seed:#x}: {msg} at {line}:{col}\n\
-                 ---- sample ----\n{text}\n---- end ----"
+                 ---- minimized ({} chars; parser: {small_msg}) ----\n{small}\n---- sample ----\n{text}\n---- end ----",
+                small.chars().count()
             );
         }
         for (h, hit) in hits.iter_mut().zip(targets_hit(body)) {
@@ -1317,4 +1372,9 @@ fn dump_samples() {
         std::fs::write(format!("{dir}/sample_{i:04}.ax"), &text).unwrap();
     }
     println!("dumped {n} samples to {dir}: recognizer accepts {n}/{n}, parser accepts {parsed}/{n}");
+    if std::env::var_os("AXON_GRAMMAR_SAMPLES_COVERAGE").is_some() {
+        for (r, w, h) in s.coverage() {
+            println!("  {h:>6}  {r}: {w}");
+        }
+    }
 }
