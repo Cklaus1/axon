@@ -1,0 +1,4 @@
+@[test, pure]
+fn t() {}
+
+fn main() -> i64 { 0 }
