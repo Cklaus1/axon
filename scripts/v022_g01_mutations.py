@@ -16324,6 +16324,32 @@ MUTATIONS += [
      'axon-core', '--no-default-features --lib', 'card::tests::the_card_hash_is_pinned_to_its_version'),
 ]
 
+# generation levers LV-1 `axon grammar` (ids M5300-M5304; tasks/generation-levers-spec.md §2 LV-1): the
+# served grammar, its recognizer, its completeness/soundness against the parser, and its size cap.
+_GC = '--no-default-features --test grammar_conformance'
+MUTATIONS += [
+    ('M5300', 'LV-1: `axon grammar` prints nothing', 'crates/axon-core/src/main.rs',
+     '        print!("{g}");',
+     '        let _ = g;',
+     'axon-core', _GC, 'cli_axon_grammar_prints_grammar_and_sha256'),
+    ('M5301', 'LV-1: the conformance recognizer compiles `?` as `*`', 'crates/axon-core/tests/grammar_conformance.rs',
+     'Node::Rep(self.id(), Box::new(n), 0, Some(1))',
+     'Node::Rep(self.id(), Box::new(n), 0, None)',
+     'axon-core', _GC, 't1_recognizer_question_mark_is_zero_or_one'),
+    ('M5302', 'LV-1: the grammar drops the `{{` escape of interpolated strings', 'crates/axon-core/grammar/axon.gbnf',
+     '"{" ("{" | s sx s "}")',
+     '"{" s sx s "}"',
+     'axon-core', _GC, 't2_completeness'),
+    ('M5303', 'LV-1: a binary operator continues an expression after a newline outside parens', 'crates/axon-core/grammar/axon.gbnf',
+     'ax ::= un (s ao wa un)*',
+     'ax ::= un (w ao wa un)*',
+     'axon-core', _GC, 't3_soundness'),
+    ('M5304', 'LV-1: check_grammar_size never refuses (bound usize::MAX)', 'crates/axon-core/src/grammar.rs',
+     'if g.len() > MAX_GRAMMAR_BYTES {',
+     'if g.len() > usize::MAX {',
+     'axon-core', _GC, 't4_size'),
+]
+
 
 
 if __name__ == "__main__":
