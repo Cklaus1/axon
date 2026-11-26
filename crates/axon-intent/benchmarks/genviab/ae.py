@@ -8,6 +8,7 @@ python3 -B ae.py run --set-dir DIR --label L --base-bin DIR --cand-bin DIR
 python3 -B ae.py report RUN_ID [--against RUN_ID] [--runs-dir DIR] [--history FILE]
 python3 -B ae.py classes RUN_ID [RUN_ID ...] [--runs-dir DIR] [--history FILE]
 python3 -B ae.py check-canaries --set-dir DIR
+python3 -B ae.py slice-sets --set-dir DIR --bin DIR [--parallel N]
 
 `run` measures one binary pair on a frozen `ae` set (spec AE-4): for every
 (task, trial seed) it runs genviab's arm a (`run_arm_a`, the http generator on
@@ -42,6 +43,14 @@ CONFIRMED / IMPROVED / NO CHANGE) from the run's row and its confirm row;
 `--against` compares two runs' FT-pass and names every reply whose sha differs
 (D4). `classes` ranks round-0 failure classes over runs of one set version and
 prints draft opportunities stanzas; it never writes opportunities.md (AE-5).
+
+`run --cand-lever ebnf|card-slice` (tasks/generation-levers-spec.md LV-0)
+compares ONE binary pair (base and cand byte-equal) with one generation option
+on the cand arm only: `ebnf` sends `axon grammar` with each request (the
+driver's GENVIAB_EBNF), `card-slice` passes `--card-sections auto`. A lever run
+is always `resample` (no share dir); meta and the trend row record `lever`.
+`slice-sets` lists a set's `--card-sections auto` section sets as counts only
+($0, no model call; LV-3's check before LV-5).
 """
 import argparse
 import concurrent.futures as cf
@@ -80,7 +89,9 @@ TIERS = ("T1", "T2", "T3", "TS")
 DRAFTERS = {"haiku-5-5": "Haiku 5.5", "human": "human"}
 BINS = ("base", "cand")
 PUBLIC_ROOT_ENV = "AE_PUBLIC_ROOT"    # honoured only under GENVIAB_SELFTEST=1
-CAPTURE_DRIVER = "#!/bin/sh\ncat > /dev/null\nexit 1\n"
+CAPTURE_DRIVER = '#!/bin/sh\ncat > "$(dirname "$0")/prompt.txt"\nexit 1\n'
+# genloop's always-kept `### ` sections under `--card-sections auto` (generation-levers LV-3)
+ALWAYS_SECTIONS = ("file", "string", "collection", "conversion", "math", "console, time and process")
 
 
 # ---------------------------------------------------------------- pins
@@ -123,11 +134,11 @@ def bin_pins(bins):
             "axon_intent_sha256": gv.sha256_file(bins[1]), "card_sha256": G.card_sha256(bins)}
 
 
-def round0_prompt_sha(task, bins, card_sections=None):
-    """The binary's round-0 prompt sha256 for `task`, rendered locally: the
-    loop runs once against a driver that reads the prompt and fails (no model
-    call); the transcript records the prompt's sha256. `card_sections`: the
-    arm's `card-slice` lever argv (generation-levers LV-0)."""
+def round0(task, bins, card_sections=None):
+    """The binary's round-0 record for `task` and its prompt's byte count,
+    rendered locally: the loop runs once against a driver that saves the
+    prompt and fails (no model call). `card_sections`: the arm's `card-slice`
+    lever argv (generation-levers LV-0)."""
     ws = tempfile.mkdtemp(prefix="ae-prompt-")
     try:
         cap = os.path.join(ws, "capture.sh")
@@ -144,12 +155,53 @@ def round0_prompt_sha(task, bins, card_sections=None):
                         *lever],
                        cwd=ws, env=gv.intent_env(bins), capture_output=True, text=True, timeout=120)
         rounds = json.load(open(tr)).get("rounds") if os.path.exists(tr) else []
-        sha = rounds[0].get("prompt_sha256") if rounds else None
-        if not sha:
+        prompt = os.path.join(ws, "prompt.txt")
+        if not (rounds and rounds[0].get("prompt_sha256") and os.path.exists(prompt)):
             raise Refused(f"{task['id']}: {bins[1]} rendered no round-0 prompt")
-        return sha
+        return rounds[0], os.path.getsize(prompt)
     finally:
         shutil.rmtree(ws, ignore_errors=True)
+
+
+def round0_prompt_sha(task, bins, card_sections=None):
+    """The binary's round-0 prompt sha256 for `task` (see `round0`)."""
+    return round0(task, bins, card_sections)[0]["prompt_sha256"]
+
+
+def slice_sets(tasks, bins, parallel):
+    """generation-levers LV-3's offline check before LV-5 ($0, no model call):
+    the `--card-sections auto` section sets of `tasks` under the binary's
+    SLICE_RULES, as counts only (never a task id or text): tasks per set, the
+    share with exactly ALWAYS_SECTIONS, and the mean card bytes sent (the full
+    card's bytes minus what slicing removed from each round-0 prompt)."""
+    r = subprocess.run([bins[0], "card"], capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise Refused(f"`{bins[0]} card` failed")
+    full_card = len(r.stdout)
+
+    def one(t):
+        rec, auto = round0(t, bins, "auto")
+        if "card_sections" not in rec:
+            raise Refused(f"{bins[1]} records no card_sections: it predates --card-sections")
+        return tuple(rec["card_sections"]), full_card - (round0(t, bins, "full")[1] - auto)
+
+    with cf.ThreadPoolExecutor(max_workers=parallel) as ex:
+        got = list(ex.map(one, tasks))
+    n = len(got)
+    sets = {}
+    for s, _ in got:
+        sets[s] = sets.get(s, 0) + 1
+    always = sets.get(ALWAYS_SECTIONS, 0)
+    out = [f"ae: slice-sets: {n} task(s), `--card-sections auto` of {bins[1]}; full card {full_card} B"]
+    for s, k in sorted(sets.items(), key=lambda kv: (-kv[1], kv[0])):
+        extra = [x for x in s if x not in ALWAYS_SECTIONS]
+        missing = [x for x in ALWAYS_SECTIONS if x not in s]
+        name = "always-set" + "".join(f" +{x}" for x in extra) + "".join(f" -{x}" for x in missing)
+        out.append(f"- {k:4d}  {name}")
+    out.append(f"- exactly the always-set: {always}/{n} ({always / n:.1%})" if n else "- no task")
+    if n:
+        out.append(f"- mean card bytes sent: {sum(b for _, b in got) / n:.0f} (full {full_card})")
+    return "\n".join(out)
 
 
 def prompt_set_sha256(shas):
@@ -1053,6 +1105,10 @@ def main(argv=None):
             p.add_argument("--against")
     c = sub.add_parser("check-canaries")
     c.add_argument("--set-dir", required=True)
+    s = sub.add_parser("slice-sets")
+    s.add_argument("--set-dir", required=True)
+    s.add_argument("--bin", required=True)
+    s.add_argument("--parallel", type=int, default=4)
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -1066,6 +1122,10 @@ def main(argv=None):
             return 0
         if a.cmd == "classes":
             print(classes(a.run_ids, runs, read_history(a.history)))
+            return 0
+        if a.cmd == "slice-sets":
+            tasks = [gv.load_task(d, require_ax=False) for d in gv.task_dirs(a.set_dir)]
+            print(slice_sets(tasks, bins_of(a.bin), a.parallel))
             return 0
         tasks = [gv.load_task(d, require_ax=False) for d in gv.task_dirs(a.set_dir)]
         leaks = canary_leaks(public_root(), set_canaries(tasks))

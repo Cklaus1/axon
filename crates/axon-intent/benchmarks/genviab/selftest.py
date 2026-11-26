@@ -66,6 +66,7 @@ Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1888,6 +1889,14 @@ def lever_runs():
                rc == 0 and meta.get("lever", "absent") is None and row.get("lever", "absent") is None
                and meta.get("paired_mode") == "regrade" and not AE.validate_row(row),
                (meta.get("lever", "absent"), meta.get("paired_mode")))
+
+        # LV-3's offline check before LV-5: `ae.py slice-sets`, counts only.
+        rc, out = py(d, "ae.py", "slice-sets", "--set-dir", set_dir, "--bin", lever, env=env)
+        ids = [t for t in os.listdir(set_dir) if os.path.isdir(os.path.join(set_dir, t))]
+        expect("lv3: slice-sets lists section-set counts, the always-set share and mean card bytes",
+               rc == 0 and "2 task(s)" in out and "exactly the always-set: " in out
+               and re.search(r"- +\d+  always-set", out) and "mean card bytes sent: " in out
+               and not any(t in out.replace(root, "") for t in ids), out[-500:])
 
         # LV-2: `repetition` is a scored model failure in a lever run (both binary
         # arms); infra without one. Arm c (Python, no lever) keeps today's rule, so
