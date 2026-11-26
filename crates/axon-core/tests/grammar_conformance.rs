@@ -653,6 +653,10 @@ struct Sampler<'g> {
     active: Vec<u32>,
     /// Per rule: can reach a never-hit slot (see [`Sampler::update_hunger`]).
     hungry: Vec<bool>,
+    /// Per `Alt`/`Rep` id: a newline/continuation decision (see [`continuation_ids`]).
+    cont: Vec<bool>,
+    /// Some continuation slot is still unreached: hunger looks only at those.
+    focus: bool,
     word_hits: u64,
     rng: u64,
     max_depth: u32,
@@ -718,6 +722,7 @@ impl<'g> Sampler<'g> {
                 words_all.iter().filter(|w| c.accepts_rule(r, w)).cloned().collect()
             })
             .collect();
+        let cont = continuation_ids(c, &site);
         Sampler {
             c,
             size,
@@ -727,6 +732,8 @@ impl<'g> Sampler<'g> {
             rule_hits: vec![0; g.names.len()],
             active: vec![0; g.names.len()],
             hungry: vec![false; g.names.len()],
+            cont,
+            focus: false,
             word_hits: 0,
             rng: 1,
             max_depth,
@@ -838,7 +845,10 @@ impl<'g> Sampler<'g> {
                 } else {
                     (0..v.len()).filter(|&k| hs[k] < INF).collect()
                 };
-                if !tight && self.below(2) == 0 {
+                let own: Vec<usize> = cands_own(self, *id, (0..v.len()).filter(|&k| hs[k] < INF));
+                if !own.is_empty() && self.follow_hunger() {
+                    cands = own;
+                } else if !tight && self.follow_hunger() {
                     let hungry: Vec<usize> = cands.iter().copied().filter(|&k| self.node_hungry(&v[k])).collect();
                     if !hungry.is_empty() {
                         cands = hungry;
@@ -850,14 +860,17 @@ impl<'g> Sampler<'g> {
             Node::Rep(id, x, min, max) => {
                 let nb = self.cov[*id].len();
                 let tight = self.tight(depth);
-                let b = if tight {
+                let own: Vec<usize> = cands_own(self, *id, 1..nb);
+                let b = if !own.is_empty() && self.follow_hunger() {
+                    self.choose(*id, &own)
+                } else if tight {
                     0
-                } else if nb > 1 && self.cov[*id][0] > 0 && self.node_hungry(x) && self.below(2) == 0 {
+                } else if nb > 1 && self.cov[*id][0] > 0 && self.node_hungry(x) && self.follow_hunger() {
                     self.choose(*id, &(1..nb).collect::<Vec<_>>())
                 } else {
                     self.choose(*id, &(0..nb).collect::<Vec<_>>())
                 };
-                if tight {
+                if tight && b == 0 {
                     self.cov[*id][0] += 1;
                 }
                 let count = match (b, max) {
@@ -875,7 +888,19 @@ impl<'g> Sampler<'g> {
         }
     }
 
-    /// Whether `n` can reach a never-hit slot: one of its own `Alt`/`Rep` slots, or (through
+    /// Whether to restrict this choice to hungry branches: always-ish (7/8) while an asserted
+    /// newline/continuation slot is unreached, else half the time.
+    fn follow_hunger(&mut self) -> bool {
+        if self.focus { self.below(8) != 0 } else { self.below(2) == 0 }
+    }
+
+    /// A never-hit slot of `id` the sampler is steering toward: any one, or while `focus` is set
+    /// only those of newline/continuation `Alt`/`Rep`s (the slots t3 asserts).
+    fn slot_hungry(&self, id: usize) -> bool {
+        self.cov[id].contains(&0) && (!self.focus || self.cont[id])
+    }
+
+    /// Whether `n` can reach a hungry slot: one of its own `Alt`/`Rep` slots, or (through
     /// `hungry`) one in a rule it references. Identifier-like rules are never hungry: their
     /// keyword-avoidance tries have hundreds of slots the targeted words exercise instead.
     fn node_hungry(&self, n: &Node) -> bool {
@@ -883,15 +908,16 @@ impl<'g> Sampler<'g> {
             Node::Lit(_) | Node::Class { .. } => false,
             Node::Ref(_, r) => self.hungry[*r],
             Node::Seq(v) => v.iter().any(|x| self.node_hungry(x)),
-            Node::Alt(id, v) => self.cov[*id].contains(&0) || v.iter().any(|x| self.node_hungry(x)),
-            Node::Rep(id, x, _, _) => self.cov[*id].contains(&0) || self.node_hungry(x),
+            Node::Alt(id, v) => self.slot_hungry(*id) || v.iter().any(|x| self.node_hungry(x)),
+            Node::Rep(id, x, _, _) => self.slot_hungry(*id) || self.node_hungry(x),
         }
     }
 
     /// Recompute per-rule hunger (least fixpoint), once per sample: the sampler steers toward
-    /// unreached slots (half the time at each choice), so rare constructs (a cast before `<`, a
-    /// continuation inside it) get covered without raising the sample count.
+    /// unreached slots, first the asserted newline/continuation ones, so rare constructs (a cast
+    /// before `<`, a continuation inside it) get covered without raising the sample count.
     fn update_hunger(&mut self) {
+        self.focus = (0..self.cov.len()).any(|id| self.cont[id] && self.cov[id].contains(&0));
         self.hungry.iter_mut().for_each(|h| *h = false);
         loop {
             let mut changed = false;
@@ -933,34 +959,49 @@ impl<'g> Sampler<'g> {
         out
     }
 
-    /// Parallel to [`Sampler::coverage`]: whether the slot belongs to a newline/continuation rule.
-    /// Such a rule is whitespace-only and can derive `\n` (`nl`, `w`, `n`, `wa` style); a slot
-    /// counts when it sits in one of those rules, or its `Alt`/`Rep` has a branch that reaches one
-    /// (or a literal `\n`) directly - the places where the grammar decides whether a line break
-    /// may continue a construct.
+    /// Parallel to [`Sampler::coverage`]: whether the slot belongs to a newline/continuation rule
+    /// (see [`continuation_ids`]).
     fn continuation_flags(&self) -> Vec<bool> {
-        let g = &self.c.g;
-        let not_ws = ["a", "1", ",", "(", ")", "{", "}", "\"", "+", ".", "=", "|", ";", ":"];
-        let ws_nl: Vec<bool> = (0..g.names.len())
-            .map(|r| self.c.accepts_rule(r, "\n") && !not_ws.iter().any(|t| self.c.accepts_rule(r, t)))
-            .collect();
-        fn mentions(n: &Node, ws_nl: &[bool]) -> bool {
-            match n {
-                Node::Lit(s) => s.contains('\n'),
-                Node::Class { neg, ranges } => ranges.iter().any(|&(a, b)| a <= '\n' && '\n' <= b) != *neg,
-                Node::Ref(_, r) => ws_nl[*r],
-                Node::Seq(v) | Node::Alt(_, v) => v.iter().any(|x| mentions(x, ws_nl)),
-                Node::Rep(_, x, _, _) => mentions(x, ws_nl),
-            }
-        }
         let mut out = Vec::new();
         for (id, slots) in self.cov.iter().enumerate() {
-            let Some((r, node)) = self.site[id] else { continue };
-            let flag = ws_nl[r] || mentions(node, &ws_nl);
-            out.extend(std::iter::repeat_n(flag, slots.len()));
+            if self.site[id].is_some() {
+                out.extend(std::iter::repeat_n(self.cont[id], slots.len()));
+            }
         }
         out
     }
+}
+
+/// The never-hit slots among `ks` of a newline/continuation `Alt`/`Rep` (the slots t3 asserts).
+/// The sampler takes one of them even past its depth/length bound: a sample grows by at most
+/// one detour per such slot, and the slot stops being a candidate once hit.
+fn cands_own(s: &Sampler, id: usize, ks: impl Iterator<Item = usize>) -> Vec<usize> {
+    if !s.cont[id] {
+        return Vec::new();
+    }
+    ks.filter(|&k| s.cov[id][k] == 0).collect()
+}
+
+/// Per `Alt`/`Rep` id: whether it belongs to a newline/continuation rule. Such a rule is
+/// whitespace-only and can derive `\n` (`nl`, `w`, `n`, `wa` style); an id counts when it sits in
+/// one of those rules, or has a branch that reaches one (or a literal `\n`) directly - the places
+/// where the grammar decides whether a line break may continue a construct.
+fn continuation_ids(c: &Compiled, site: &[Option<(usize, &Node)>]) -> Vec<bool> {
+    let g = &c.g;
+    let not_ws = ["a", "1", ",", "(", ")", "{", "}", "\"", "+", ".", "=", "|", ";", ":"];
+    let ws_nl: Vec<bool> = (0..g.names.len())
+        .map(|r| c.accepts_rule(r, "\n") && !not_ws.iter().any(|t| c.accepts_rule(r, t)))
+        .collect();
+    fn mentions(n: &Node, ws_nl: &[bool]) -> bool {
+        match n {
+            Node::Lit(s) => s.contains('\n'),
+            Node::Class { neg, ranges } => ranges.iter().any(|&(a, b)| a <= '\n' && '\n' <= b) != *neg,
+            Node::Ref(_, r) => ws_nl[*r],
+            Node::Seq(v) | Node::Alt(_, v) => v.iter().any(|x| mentions(x, ws_nl)),
+            Node::Rep(_, x, _, _) => mentions(x, ws_nl),
+        }
+    }
+    site.iter().map(|s| s.is_some_and(|(r, node)| ws_nl[r] || mentions(node, &ws_nl))).collect()
 }
 
 /// The program inside an optional ```` ```axon ```` fence.
