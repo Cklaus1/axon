@@ -651,6 +651,8 @@ struct Sampler<'g> {
     rule_hits: Vec<u64>,
     /// Per rule: how many expansions of it are on the stack.
     active: Vec<u32>,
+    /// Per rule: can reach a never-hit slot (see [`Sampler::update_hunger`]).
+    hungry: Vec<bool>,
     word_hits: u64,
     rng: u64,
     max_depth: u32,
@@ -724,6 +726,7 @@ impl<'g> Sampler<'g> {
             site,
             rule_hits: vec![0; g.names.len()],
             active: vec![0; g.names.len()],
+            hungry: vec![false; g.names.len()],
             word_hits: 0,
             rng: 1,
             max_depth,
@@ -751,6 +754,7 @@ impl<'g> Sampler<'g> {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         self.rng = (z ^ (z >> 31)) | 1;
+        self.update_hunger();
         self.out.clear();
         self.rule(self.c.g.rule("root"), 0);
         self.out.clone()
@@ -828,19 +832,31 @@ impl<'g> Sampler<'g> {
             Node::Alt(id, v) => {
                 let hs: Vec<u32> = v.iter().map(|x| node_size(&self.size, x)).collect();
                 let tight = self.tight(depth);
-                let cands: Vec<usize> = if tight {
+                let mut cands: Vec<usize> = if tight {
                     let lo = *hs.iter().min().unwrap();
                     (0..v.len()).filter(|&k| hs[k] == lo).collect()
                 } else {
                     (0..v.len()).filter(|&k| hs[k] < INF).collect()
                 };
+                if !tight && self.below(2) == 0 {
+                    let hungry: Vec<usize> = cands.iter().copied().filter(|&k| self.node_hungry(&v[k])).collect();
+                    if !hungry.is_empty() {
+                        cands = hungry;
+                    }
+                }
                 let k = self.choose(*id, &cands);
                 self.gen(&v[k], depth);
             }
             Node::Rep(id, x, min, max) => {
                 let nb = self.cov[*id].len();
                 let tight = self.tight(depth);
-                let b = if tight { 0 } else { self.choose(*id, &(0..nb).collect::<Vec<_>>()) };
+                let b = if tight {
+                    0
+                } else if nb > 1 && self.cov[*id][0] > 0 && self.node_hungry(x) && self.below(2) == 0 {
+                    self.choose(*id, &(1..nb).collect::<Vec<_>>())
+                } else {
+                    self.choose(*id, &(0..nb).collect::<Vec<_>>())
+                };
                 if tight {
                     self.cov[*id][0] += 1;
                 }
@@ -855,6 +871,38 @@ impl<'g> Sampler<'g> {
                 for _ in 0..count {
                     self.gen(x, depth);
                 }
+            }
+        }
+    }
+
+    /// Whether `n` can reach a never-hit slot: one of its own `Alt`/`Rep` slots, or (through
+    /// `hungry`) one in a rule it references. Identifier-like rules are never hungry: their
+    /// keyword-avoidance tries have hundreds of slots the targeted words exercise instead.
+    fn node_hungry(&self, n: &Node) -> bool {
+        match n {
+            Node::Lit(_) | Node::Class { .. } => false,
+            Node::Ref(_, r) => self.hungry[*r],
+            Node::Seq(v) => v.iter().any(|x| self.node_hungry(x)),
+            Node::Alt(id, v) => self.cov[*id].contains(&0) || v.iter().any(|x| self.node_hungry(x)),
+            Node::Rep(id, x, _, _) => self.cov[*id].contains(&0) || self.node_hungry(x),
+        }
+    }
+
+    /// Recompute per-rule hunger (least fixpoint), once per sample: the sampler steers toward
+    /// unreached slots (half the time at each choice), so rare constructs (a cast before `<`, a
+    /// continuation inside it) get covered without raising the sample count.
+    fn update_hunger(&mut self) {
+        self.hungry.iter_mut().for_each(|h| *h = false);
+        loop {
+            let mut changed = false;
+            for r in 0..self.hungry.len() {
+                if !self.hungry[r] && self.words[r].is_empty() && self.node_hungry(&self.c.g.bodies[r]) {
+                    self.hungry[r] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
             }
         }
     }
