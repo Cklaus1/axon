@@ -1,0 +1,3 @@
+fn s(a: Dict<str, Option<i64>>, b: i64) -> i64 { b }
+
+fn main() -> i64 { 0 }

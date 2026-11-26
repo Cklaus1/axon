@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let x = 5
+    let f = x % |q: i64| q > 1 > 2
+    0
+}
