@@ -39,11 +39,18 @@ the cache is neither read nor written for the rest of that run.
 GENVIAB_SHARE_DIR (ae.py, `regrade`): replies generated in this run, keyed the
 same way, reused for an identical prompt under the other binary
 (`shared: true`, not a cache hit).
+
+GENVIAB_EBNF=1 (ae.py's `ebnf` lever, generation-levers LV-2): the text of
+`$AXON_BIN grammar`, run once per process, is sent as the request's `ebnf`; its
+sha256 joins the cache key (and so the share dir's) and the row
+(`grammar_sha256`, null when off). An `axon grammar` that fails is a refusal
+before any request (exit 4).
 """
 import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -105,8 +112,29 @@ def read_token(env_file, key):
     return None
 
 
-def cache_key(prompt_sha, series, temperature, seed, max_tokens, drv):
-    return sha256(json.dumps([prompt_sha, series, temperature, seed, max_tokens, drv]).encode())
+def cache_key(prompt_sha, series, temperature, seed, max_tokens, drv, grammar_sha=None):
+    parts = [prompt_sha, series, temperature, seed, max_tokens, drv]
+    if grammar_sha is not None:     # a constrained reply never replays into an unconstrained arm
+        parts.append(grammar_sha)
+    return sha256(json.dumps(parts).encode())
+
+
+def grammar():
+    """(text, None) of `$AXON_BIN grammar` when GENVIAB_EBNF=1, (None, None) when
+    off, (None, reason) when it cannot be read."""
+    if E.get("GENVIAB_EBNF") != "1":
+        return None, None
+    axon = E.get("AXON_BIN") or "axon"
+    try:
+        r = subprocess.run([axon, "grammar"], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"`{axon} grammar` did not run: {type(e).__name__}"[:300]
+    if r.returncode != 0 or not r.stdout.strip():
+        return None, f"`{axon} grammar` failed (exit {r.returncode}) or printed nothing"
+    try:
+        return r.stdout.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, f"`{axon} grammar` printed non-UTF-8 text"
 
 
 def entry_path(root, key):
@@ -199,8 +227,11 @@ def main():
     state = E.get("GENVIAB_RUN_STATE") or None
     prompt_sha = sha256(raw)
     drv = driver_sha256()
-    key = cache_key(prompt_sha, series, temperature, seed, max_tokens, drv)
+    ebnf, gwhy = grammar()
+    grammar_sha = sha256(ebnf.encode()) if ebnf is not None else None
+    key = cache_key(prompt_sha, series, temperature, seed, max_tokens, drv, grammar_sha)
     cfg, why = provider_config(provider)
+    why = why or gwhy
     row = {
         "transport": "http", "provider": provider, "model": [], "requested_model": model,
         "effort": None, "micode_version": None, "task": E.get("GENVIAB_TASK"),
@@ -213,7 +244,7 @@ def main():
         "max_tokens": max_tokens, "series": series, "finish_reason": None, "cached_tokens": 0,
         "reply_sha256": None, "cache_hit": False, "shared": False, "replayed": False,
         "replay_mismatch": None, "truncated": False, "cache_key": key, "server": None,
-        "build_changed": False,
+        "build_changed": False, "grammar_sha256": grammar_sha,
     }
     disabled = bool(state) and os.path.exists(os.path.join(state, "cache-disabled"))
     cache_dir = None if disabled else (E.get("GENVIAB_CACHE_DIR") or None)
@@ -252,6 +283,8 @@ def main():
         if live:
             body = {"model": model, "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens, "temperature": temperature, "seed": seed}
+            if ebnf is not None:
+                body["ebnf"] = ebnf
             began = time.time()
             status, doc, err = call(cfg[0], token, body,
                                     TIMEOUT_S if left is None else min(TIMEOUT_S, left))
