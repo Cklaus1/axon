@@ -1,0 +1,33 @@
+fn main() -> i64 {
+    let xs = [Some(1), None]
+    let mut t = 0
+    for o in xs {
+        match o {
+            Some(v) => t = t + v,
+            None => continue
+        }
+    }
+    for o in xs {
+        match o {
+            Some(v) => { t = t + v }
+            None => break
+        }
+    }
+    for o in xs {
+        match o {
+            Some(1) => { t = t + 1 }
+            _ => continue
+        }
+    }
+    for o in xs {
+        if t > 100 {
+            match o {
+                Some(v) => { t = t + v }
+                None => continue
+            }
+        } else {
+            t = t + 1
+        }
+    }
+    t
+}

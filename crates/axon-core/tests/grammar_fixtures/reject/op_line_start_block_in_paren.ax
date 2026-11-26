@@ -1,0 +1,9 @@
+fn main() -> i64 {
+    let xs = [1, 2]
+    let ys = arr_map(xs, |v: i64| {
+        let w = v
+            + 1
+        w
+    })
+    len(ys)
+}

@@ -4530,6 +4530,15 @@ ATTACK_MARKERS.update({
     'M5299': r'ATTACK: the card text changed without a card version bump',
 })
 
+# generation levers LV-1 `axon grammar` (ids M5300-M5304)
+ATTACK_MARKERS.update({
+    'M5300': r'ATTACK: axon grammar printed nothing',
+    'M5301': r'ATTACK: recognizer treats \? as \*',
+    'M5302': r'ATTACK: grammar dropped an accepted construct',
+    'M5303': r'ATTACK: grammar accepts text the parser rejects',
+    'M5304': r'ATTACK: grammar over MAX_GRAMMAR_BYTES: a 16,385-byte grammar was not refused',
+})
+
 # generation-levers LV-3 (ids M5305-M5308)
 ATTACK_MARKERS.update({
     'M5305': r'ATTACK: auto kept a section no rule selected',

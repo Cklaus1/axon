@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let r = parse_int("1")
+    if let Ok(v) = r {}
+    0
+}

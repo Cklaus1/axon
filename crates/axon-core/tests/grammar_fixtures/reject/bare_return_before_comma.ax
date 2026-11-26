@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    let i = 3
+    match i { 3 => return, _ => 0 }
+}

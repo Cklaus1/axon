@@ -1,0 +1,6 @@
+enum E { A, B }
+
+fn main() -> i64 {
+    let o = E::A
+    match o == E::A { _ => 1 }
+}

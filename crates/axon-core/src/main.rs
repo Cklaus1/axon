@@ -517,6 +517,15 @@ enum Command {
         card_version: bool,
     },
 
+    /// LV-1 - print the xgrammar GBNF grammar of the card-taught subset
+    /// (`crates/axon-core/grammar/axon.gbnf`, verbatim), the constrained-
+    /// decoding grammar CERE serves next to the card.
+    Grammar {
+        /// Print only the lowercase hex sha256 of the grammar text.
+        #[arg(long)]
+        sha256: bool,
+    },
+
     /// R44 — an accumulating typed session: bind a name in one cell, read it in
     /// the next.
     ///
@@ -1432,6 +1441,7 @@ fn dispatch(command: Command) {
             sha256,
             card_version,
         } => cmd_card(sha256, card_version),
+        Command::Grammar { sha256 } => cmd_grammar(sha256),
         Command::Session {
             protocol,
             show_program,
@@ -5620,6 +5630,24 @@ fn cmd_card(sha256: bool, card_version: bool) {
         println!("{hex}");
     } else {
         print!("{card}");
+    }
+}
+
+/// `axon grammar [--sha256]` (LV-1): the grammar on stdout (refused when it is
+/// over `MAX_GRAMMAR_BYTES`), or its sha256.
+fn cmd_grammar(sha256: bool) {
+    let g = axon_core::grammar::GRAMMAR;
+    if let Err(e) = axon_core::grammar::check_grammar_size(g) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    if sha256 {
+        use sha2::Digest;
+        let d = sha2::Sha256::digest(g.as_bytes());
+        let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+        println!("{hex}");
+    } else {
+        print!("{g}");
     }
 }
 

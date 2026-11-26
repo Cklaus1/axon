@@ -1,0 +1,18 @@
+fn bump(xs: &mut [i64]) {
+    for i in 0..len(xs) { xs[i] = xs[i] + 1 }
+}
+
+fn sum(xs: &[i64]) -> i64 {
+    let s = 0
+    for i in 0..len(xs) { s = s + xs[i] }
+    s
+}
+
+fn main() -> i64 {
+    let a = [1, 2, 3]
+    bump(&mut a)
+    let parts = str_split("x,y,z", ",")
+    let joined = str_join(parts, "+")
+    println("{to_str(sum(&a))} {joined}")
+    0
+}

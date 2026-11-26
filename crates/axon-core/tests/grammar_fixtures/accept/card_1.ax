@@ -1,0 +1,31 @@
+// Items (`fn`, `type`) live at the top level; statements live inside a fn body.
+// No semicolons: one statement per line.
+type Point = { x: i64, y: i64 }
+type Shape = Circle { r: f64 } | Square { side: f64 }
+
+// The last expression of a block is its value; `return` is only for an early exit.
+fn add(a: i64, b: i64) -> i64 { a + b }
+
+fn area(s: Shape) -> f64 {
+    // `match` is an expression and must be exhaustive (or end with `_ =>`).
+    match s {
+        Shape::Circle { r } => 3.14159 * r * r
+        Shape::Square { side } => side * side
+    }
+}
+
+fn main() -> i64 {
+    let x = 1                     // variables are mutable by default
+    x = x + 1                     // reassign WITHOUT `let`
+    let label = if x > 1 { "big" } else { "small" }
+    let total = 0
+    for i in 0..3 { total = total + i }        // i = 0, 1, 2
+    while total < 10 { total = total + 1 }
+    let xs: [i64] = []
+    if len(xs) > 0 || !(x > 1) { return 1 }
+    let p = Point { x: 1, y: 2 }
+    // `{expr}` inside a string literal is interpolated; `{{` and `}}` are literal braces.
+    println("{label} {to_str(p.x + p.y)} {to_str(add(total, 1))}")
+    println(to_str_f64(area(Shape::Circle { r: 1.0 })))
+    0
+}
