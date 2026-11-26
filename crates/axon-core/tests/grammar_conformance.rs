@@ -655,8 +655,14 @@ struct Sampler<'g> {
     hungry: Vec<bool>,
     /// Per `Alt`/`Rep` id: a newline/continuation decision (see [`continuation_ids`]).
     cont: Vec<bool>,
-    /// Some continuation slot is still unreached: hunger looks only at those.
-    focus: bool,
+    /// Per rule: steps (rule entries) to the nearest target - an unreached slot of a
+    /// newline/continuation `Alt`/`Rep`, or a never-sampled rule - `INF` if none (see
+    /// [`Sampler::update_hunger`]).
+    dist: Vec<u32>,
+    /// This sample is on a forced path to a target (see [`Sampler::gen`]); `budget` bounds the
+    /// `dist` of the next rule it may enter, so the path strictly shrinks and ends.
+    forcing: bool,
+    budget: u32,
     word_hits: u64,
     rng: u64,
     max_depth: u32,
@@ -733,7 +739,9 @@ impl<'g> Sampler<'g> {
             active: vec![0; g.names.len()],
             hungry: vec![false; g.names.len()],
             cont,
-            focus: false,
+            dist: vec![INF; g.names.len()],
+            forcing: false,
+            budget: 0,
             word_hits: 0,
             rng: 1,
             max_depth,
@@ -762,6 +770,9 @@ impl<'g> Sampler<'g> {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         self.rng = (z ^ (z >> 31)) | 1;
         self.update_hunger();
+        let root = self.c.g.rule("root");
+        self.budget = self.dist[root];
+        self.forcing = self.budget < INF && self.below(2) == 0;
         self.out.clear();
         self.rule(self.c.g.rule("root"), 0);
         self.out.clone()
@@ -795,6 +806,9 @@ impl<'g> Sampler<'g> {
     /// `depth` counts recursive re-entries (a rule entered while already active): the nesting
     /// level of constructs, not the length of the precedence chain.
     fn rule(&mut self, r: usize, depth: u32) {
+        if self.rule_hits[r] == 0 {
+            self.forcing = false;
+        }
         self.rule_hits[r] += 1;
         if !self.words[r].is_empty() && self.below(4) == 0 {
             let k = self.below(self.words[r].len());
@@ -827,6 +841,10 @@ impl<'g> Sampler<'g> {
         pool[self.below(pool.len())]
     }
 
+    /// Generate `n`. On a forced path (`forcing`), every choice takes a branch nearest a target,
+    /// ignoring the depth/length bound, until a target is hit; sequence items off the path are
+    /// generated unforced. Otherwise: past the bound the smallest branch, before it a branch
+    /// toward an unhit slot half the time, else [`Sampler::choose`].
     fn gen(&mut self, n: &'g Node, depth: u32) {
         match n {
             Node::Lit(s) => self.out.push_str(s),
@@ -834,10 +852,45 @@ impl<'g> Sampler<'g> {
                 let c = self.pick_char(*neg, ranges);
                 self.out.push(c);
             }
-            Node::Ref(_, r) => self.rule(*r, depth),
-            Node::Seq(v) => v.iter().for_each(|x| self.gen(x, depth)),
+            Node::Ref(_, r) => {
+                if self.forcing && self.rule_hits[*r] > 0 {
+                    if self.dist[*r] < self.budget {
+                        self.budget = self.dist[*r];
+                    } else {
+                        self.forcing = false;
+                    }
+                }
+                self.rule(*r, depth)
+            }
+            Node::Seq(v) => {
+                let path = if self.forcing { self.forced_pick(v.iter().map(|x| self.node_dist(x)).collect()) } else { None };
+                for (i, x) in v.iter().enumerate() {
+                    if path.is_some_and(|m| m != i) {
+                        let save = self.forcing;
+                        self.forcing = false;
+                        self.gen(x, depth);
+                        self.forcing = save;
+                    } else {
+                        self.gen(x, depth);
+                    }
+                }
+            }
             Node::Alt(id, v) => {
                 let hs: Vec<u32> = v.iter().map(|x| node_size(&self.size, x)).collect();
+                if self.forcing {
+                    let own: Vec<usize> = (0..v.len()).filter(|&k| hs[k] < INF && self.target_slot(*id, k)).collect();
+                    if !own.is_empty() {
+                        self.forcing = false;
+                        let k = self.choose(*id, &own);
+                        return self.gen(&v[k], depth);
+                    }
+                    let ds: Vec<u32> = (0..v.len()).map(|k| if hs[k] < INF { self.node_dist(&v[k]) } else { INF }).collect();
+                    if let Some(m) = self.forced_pick(ds.clone()) {
+                        let cands: Vec<usize> = (0..v.len()).filter(|&k| ds[k] == ds[m]).collect();
+                        let k = self.choose(*id, &cands);
+                        return self.gen(&v[k], depth);
+                    }
+                }
                 let tight = self.tight(depth);
                 let mut cands: Vec<usize> = if tight {
                     let lo = *hs.iter().min().unwrap();
@@ -845,10 +898,7 @@ impl<'g> Sampler<'g> {
                 } else {
                     (0..v.len()).filter(|&k| hs[k] < INF).collect()
                 };
-                let own: Vec<usize> = cands_own(self, *id, (0..v.len()).filter(|&k| hs[k] < INF));
-                if !own.is_empty() && self.follow_hunger() {
-                    cands = own;
-                } else if !tight && self.follow_hunger() {
+                if !tight && self.below(2) == 0 {
                     let hungry: Vec<usize> = cands.iter().copied().filter(|&k| self.node_hungry(&v[k])).collect();
                     if !hungry.is_empty() {
                         cands = hungry;
@@ -859,20 +909,25 @@ impl<'g> Sampler<'g> {
             }
             Node::Rep(id, x, min, max) => {
                 let nb = self.cov[*id].len();
-                let tight = self.tight(depth);
-                let own: Vec<usize> = cands_own(self, *id, 1..nb);
-                let b = if !own.is_empty() && self.follow_hunger() {
+                let mut forced_first = false;
+                let b = if self.forcing && (0..nb).any(|k| self.target_slot(*id, k)) {
+                    self.forcing = false;
+                    let own: Vec<usize> = (0..nb).filter(|&k| self.target_slot(*id, k)).collect();
                     self.choose(*id, &own)
-                } else if tight {
-                    0
-                } else if nb > 1 && self.cov[*id][0] > 0 && self.node_hungry(x) && self.follow_hunger() {
+                } else if self.forcing && nb > 1 && self.forced_pick(vec![self.node_dist(x)]).is_some() {
+                    forced_first = true;
                     self.choose(*id, &(1..nb).collect::<Vec<_>>())
                 } else {
-                    self.choose(*id, &(0..nb).collect::<Vec<_>>())
+                    self.forcing = false;
+                    if self.tight(depth) {
+                        self.cov[*id][0] += 1;
+                        0
+                    } else if nb > 1 && self.cov[*id][0] > 0 && self.node_hungry(x) && self.below(2) == 0 {
+                        self.choose(*id, &(1..nb).collect::<Vec<_>>())
+                    } else {
+                        self.choose(*id, &(0..nb).collect::<Vec<_>>())
+                    }
                 };
-                if tight && b == 0 {
-                    self.cov[*id][0] += 1;
-                }
                 let count = match (b, max) {
                     (0, _) => *min,
                     (1, None) => min + 1 + self.below(3) as u32,
@@ -881,23 +936,66 @@ impl<'g> Sampler<'g> {
                     (_, Some(m)) => *m,
                     (_, None) => unreachable!(),
                 };
-                for _ in 0..count {
-                    self.gen(x, depth);
+                for i in 0..count {
+                    if i > 0 && forced_first {
+                        // the forced path runs through the first copy only
+                        let save = self.forcing;
+                        self.forcing = false;
+                        self.gen(x, depth);
+                        self.forcing = save;
+                    } else {
+                        self.gen(x, depth);
+                    }
                 }
             }
         }
     }
 
-    /// Whether to restrict this choice to hungry branches: always-ish (7/8) while an asserted
-    /// newline/continuation slot is unreached, else half the time.
-    fn follow_hunger(&mut self) -> bool {
-        if self.focus { self.below(8) != 0 } else { self.below(2) == 0 }
+    /// On a forced path: the index of a nearest item of `ds` (live distances), or `None` (and the
+    /// path ends) when none is within `budget` - a target on it was hit meanwhile.
+    fn forced_pick(&mut self, ds: Vec<u32>) -> Option<usize> {
+        let m = (0..ds.len()).min_by_key(|&k| ds[k]);
+        match m {
+            Some(m) if ds[m] <= self.budget => Some(m),
+            _ => {
+                self.forcing = false;
+                None
+            }
+        }
     }
 
-    /// A never-hit slot of `id` the sampler is steering toward: any one, or while `focus` is set
-    /// only those of newline/continuation `Alt`/`Rep`s (the slots t3 asserts).
+    /// Slot `k` of `id` is a target: never hit, in a newline/continuation `Alt`/`Rep`.
+    fn target_slot(&self, id: usize, k: usize) -> bool {
+        self.cont[id] && self.cov[id][k] == 0
+    }
+
+    /// Live distance from `n` to a target, counting rule entries (`dist` for referenced rules).
+    fn node_dist(&self, n: &Node) -> u32 {
+        match n {
+            Node::Lit(_) | Node::Class { .. } => INF,
+            Node::Ref(_, r) if self.rule_hits[*r] == 0 => 1,
+            Node::Ref(_, r) => self.dist[*r].saturating_add(1).min(INF),
+            Node::Seq(v) => v.iter().map(|x| self.node_dist(x)).min().unwrap_or(INF),
+            Node::Alt(id, v) => {
+                if (0..v.len()).any(|k| self.target_slot(*id, k) && node_size(&self.size, &v[k]) < INF) {
+                    0
+                } else {
+                    v.iter().map(|x| self.node_dist(x)).min().unwrap_or(INF)
+                }
+            }
+            Node::Rep(id, x, _, _) => {
+                if (0..self.cov[*id].len()).any(|k| self.target_slot(*id, k)) {
+                    0
+                } else {
+                    self.node_dist(x)
+                }
+            }
+        }
+    }
+
+    /// A never-hit slot of `id` the unforced sampler steers toward half the time.
     fn slot_hungry(&self, id: usize) -> bool {
-        self.cov[id].contains(&0) && (!self.focus || self.cont[id])
+        self.cov[id].contains(&0)
     }
 
     /// Whether `n` can reach a hungry slot: one of its own `Alt`/`Rep` slots, or (through
@@ -906,24 +1004,38 @@ impl<'g> Sampler<'g> {
     fn node_hungry(&self, n: &Node) -> bool {
         match n {
             Node::Lit(_) | Node::Class { .. } => false,
-            Node::Ref(_, r) => self.hungry[*r],
+            Node::Ref(_, r) => self.hungry[*r] || self.rule_hits[*r] == 0,
             Node::Seq(v) => v.iter().any(|x| self.node_hungry(x)),
             Node::Alt(id, v) => self.slot_hungry(*id) || v.iter().any(|x| self.node_hungry(x)),
             Node::Rep(id, x, _, _) => self.slot_hungry(*id) || self.node_hungry(x),
         }
     }
 
-    /// Recompute per-rule hunger (least fixpoint), once per sample: the sampler steers toward
-    /// unreached slots, first the asserted newline/continuation ones, so rare constructs (a cast
-    /// before `<`, a continuation inside it) get covered without raising the sample count.
+    /// Recompute, once per sample, per-rule hunger (least fixpoint: the rule can reach a never-hit
+    /// slot) and `dist` (shortest way to a target, Bellman-Ford over rule bodies). Hunger steers
+    /// the unforced sampler toward rare constructs; `dist` drives the forced path that makes
+    /// every asserted slot and rule reachable within the sample count.
     fn update_hunger(&mut self) {
-        self.focus = (0..self.cov.len()).any(|id| self.cont[id] && self.cov[id].contains(&0));
         self.hungry.iter_mut().for_each(|h| *h = false);
         loop {
             let mut changed = false;
             for r in 0..self.hungry.len() {
                 if !self.hungry[r] && self.words[r].is_empty() && self.node_hungry(&self.c.g.bodies[r]) {
                     self.hungry[r] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.dist.iter_mut().for_each(|d| *d = INF);
+        loop {
+            let mut changed = false;
+            for r in 0..self.dist.len() {
+                let d = self.node_dist(&self.c.g.bodies[r]);
+                if d < self.dist[r] {
+                    self.dist[r] = d;
                     changed = true;
                 }
             }
@@ -970,16 +1082,6 @@ impl<'g> Sampler<'g> {
         }
         out
     }
-}
-
-/// The never-hit slots among `ks` of a newline/continuation `Alt`/`Rep` (the slots t3 asserts).
-/// The sampler takes one of them even past its depth/length bound: a sample grows by at most
-/// one detour per such slot, and the slot stops being a candidate once hit.
-fn cands_own(s: &Sampler, id: usize, ks: impl Iterator<Item = usize>) -> Vec<usize> {
-    if !s.cont[id] {
-        return Vec::new();
-    }
-    ks.filter(|&k| s.cov[id][k] == 0).collect()
 }
 
 /// Per `Alt`/`Rep` id: whether it belongs to a newline/continuation rule. Such a rule is
