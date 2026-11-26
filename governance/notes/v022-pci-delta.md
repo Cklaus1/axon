@@ -16,9 +16,9 @@ script), or if a later commit touches `crates/axon-core/src` (the note is then s
 `python3 tasks/r51-pci-regen.py`).
 
 <!-- BEGIN MECHANICAL (scripts/pci_delta.py) -->
-generated-at: e371d56f54091df4405ae95cda966b9e413aeb28
+generated-at: 2fca47b85b5a3703537b221bc9a127d573706699
 
-`git diff --numstat 31413ca7..e371d56f -- crates/axon-core/src`:
+`git diff --numstat 31413ca7..2fca47b8 -- crates/axon-core/src`:
 
 | file | added | removed |
 |---|---|---|
@@ -111,7 +111,7 @@ generated-at: e371d56f54091df4405ae95cda966b9e413aeb28
 | `crates/axon-core/src/types.rs` | 120 | 2 |
 | total | 74469 | 10142 |
 
-`git log --reverse 31413ca7..e371d56f -- crates/axon-core/src`:
+`git log --reverse 31413ca7..2fca47b8 -- crates/axon-core/src`:
 
 | commit | theme | what it does to pass/fail (from its message) |
 |---|---|---|
@@ -593,7 +593,8 @@ generated-at: e371d56f54091df4405ae95cda966b9e413aeb28
 | 0b98ad8f | LV-1 axon grammar | DOC only (grammar.rs comments): round-4 grammar rules and the keep-excluded traps (line-led ||, comment-only let value, interpolated pattern, method calls). No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
 | 7c28e50a | LV-1 axon grammar | DOC only (grammar.rs comments): round-5 grammar rules (>> touching =, float exponents, slot-if expression branches) and the top-level let exclusion. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
 | e371d56f | LV-1 axon grammar | DOC only (grammar.rs comments): round-6 >-run parity rule for nested generic closings. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
-| 478 commits | | |
+| 2fca47b8 | LV-1 axon grammar | FORMAT only (cargo fmt): lib.rs moves the `pub mod grammar;` declaration after `pub mod error;`. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 479 commits | | |
 <!-- END MECHANICAL -->
 
 
