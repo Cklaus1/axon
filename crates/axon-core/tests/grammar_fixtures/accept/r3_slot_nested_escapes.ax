@@ -1,0 +1,12 @@
+fn f(x: i64) -> i64 { x }
+
+fn main() -> i64 {
+    let xs = ["a", "b"]
+    let t = "a\tb"
+    println("joined {str_join(arr_map(xs, |x: str| str_to_upper(x)), "\n")} done")
+    let s = "n: {len(str_split(t, "\t"))}"
+    println("{f(f(len(str_split(s, "\n"))))}")
+    println("{f(len(str_split(s, "\n")) + 1)}")
+    println("q {str_join(xs, "\"")}")
+    0
+}

@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let ys = ["a"]
+    println("n: {len(arr_filter(ys, |y: str| y == "{"))}")
+    0
+}

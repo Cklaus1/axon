@@ -1,0 +1,14 @@
+type Shape =
+    Circle { r: i64 }
+    | Rect { w: i64, h: i64 }
+
+type T = A |
+    B
+
+fn main() -> i64 {
+    let s = Shape::Rect { w: 1, h: 2 }
+    match s {
+        Shape::Circle { r } => r,
+        Shape::Rect { w, h } => w * h
+    }
+}

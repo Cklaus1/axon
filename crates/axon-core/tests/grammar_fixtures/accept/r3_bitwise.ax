@@ -1,0 +1,18 @@
+fn f(a: i64, b: i64, c: [i64]) -> i64 { a + b + len(c) }
+
+fn main() -> i64 {
+    let mut n = 0
+    let k = 2
+    let x = 12
+    for i in 0..(1 << k) { n = n + i }
+    let m = x / (1 << (k + 1))
+    if (x & (x - 1)) != 0 { n = n + 1 }
+    let y = f(n, 1 << k, [m])
+    let z = x >> 1 | x ^ 3 & 1
+    let w = (x
+        | 1)
+    let v = x as i64 << 2 >> 1
+    let u = (n & 1) == 1 || (n | 2) > 3
+    if u { n = 1 }
+    z + w + v + y
+}

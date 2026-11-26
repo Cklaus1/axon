@@ -1,0 +1,7 @@
+enum C { R, G }
+
+fn main() -> i64 {
+    let c = C::R
+    if c == C::R { println("r") }
+    0
+}
