@@ -746,7 +746,11 @@ impl<'g> Sampler<'g> {
 
     /// One derivation from `root`, reproducible from `seed` given the coverage state.
     fn sample(&mut self, seed: u64) -> String {
-        self.rng = seed | 1;
+        // splitmix64 finalizer: seeds that differ in one bit start far apart (xorshift needs != 0)
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.rng = (z ^ (z >> 31)) | 1;
         self.out.clear();
         self.rule(self.c.g.rule("root"), 0);
         self.out.clone()
@@ -1124,8 +1128,16 @@ const BASE_SEED: u64 = 0xA70E_1F00_5EED_0001;
 const MAX_DEPTH: u32 = 8;
 const MAX_LEN: usize = 900;
 
+/// Seed of sample `i`. `AXON_GRAMMAR_SEED` (hex or decimal) replaces the base seed for extra
+/// exploration sweeps; the default run is fixed.
 fn seed_of(i: usize) -> u64 {
-    BASE_SEED ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let base = std::env::var("AXON_GRAMMAR_SEED").map_or(BASE_SEED, |v| {
+        let v = v.trim();
+        v.strip_prefix("0x")
+            .map_or_else(|| v.parse(), |h| u64::from_str_radix(h, 16))
+            .expect("AXON_GRAMMAR_SEED: a u64")
+    });
+    base ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn real() -> Compiled {
