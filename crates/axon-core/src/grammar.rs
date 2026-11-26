@@ -74,7 +74,16 @@
 //! blocks, interpolated strings. Traps: `&mut` borrows only before an identifier,
 //! `[` or `(` (:537); `IDENT {` is always a record literal (:3737-3746), so a
 //! record literal needs a field and the body after an `if`/`while`/`for`/`match`
-//! head is never empty; `else` is followed only by `if` or a block (:2633).
+//! head is never empty; `A::B {` followed by an identifier is always a variant
+//! literal (:3700-3703), so a head never ends in a bare `A::B` path and a `{ }`
+//! block is never a statement or a first operand (it is a `let`/arm value, a
+//! paren element, or a right operand); `if`/`match` are whole expressions only,
+//! never operands (:1985-1992: a statement-level `if`/`match` ends at its `}`);
+//! `else` is followed only by `if` or a block (:2633); a closure is a whole
+//! expression (its body takes everything after it, :3637-3680); a typed
+//! `let`/`ref` type never ends in `>` touching `=` (`>=` lexes as one token); a
+//! closure parameter type never ends in `>>`, and `>>` never closes two generic
+//! lists before `,` (:565-589); `x as T` is never followed by `<` (:3212-3230).
 //!
 //! # Excluded constructs (parser accepts them; the grammar does not)
 //!
@@ -98,6 +107,9 @@
 //! - Top-level `let`: the card's items are `fn` and `type`.
 //! - Calls on anything but a name (`f(x)(y)`), record literals, blocks, closures
 //!   and `if`/`match` inside interpolation slots, and empty record literals `P {}`.
+//! - Empty `if`/`while`/`for`/`match` bodies `{}` (the X3 trap above makes them
+//!   unsound after an identifier head), bare `{ }` blocks as statements,
+//!   `if`/`match` as operands, and string literals at a slot's start (`{"a"}`).
 //! - Block comments (see above).
 
 /// The served grammar text (`axon grammar` prints it verbatim).
