@@ -6,35 +6,48 @@ nl ::= "//" [^\n]* "\n" | "\n"
 w ::= ([ \t\r] | nl)*
 n ::= s nl w
 wa ::= ([ \t\r\n] w)?
-item ::= "fn" sp id s "(" w (prm (w "," w prm)* (w ",")?)? w ")" (s "->" s ty)? s blk | "type" sp id s "=" s (rec | vr (s "|" s vr)*) | "enum" sp id s "{" w vr (fs vr)* (w ",")? w "}"
+item ::= "fn" sp id s "(" w (prm (w "," w prm)* (w ",")?)? w ")" (s "->" s ty)? s blk | "type" sp id s "=" s (rec | vr (w "|" s vr)*) | "enum" sp id s "{" w vr (fs vr)* (w ",")? w "}"
 prm ::= id s ":" s ty
 rec ::= "{" w (prm (fs prm)* (w ",")?)? w "}"
 fs ::= w "," w | n
 vr ::= id (s rec)?
-ty ::= "&" s ("mut" sp)? tb | tb
-tb ::= "[" s ty s "]" | ("fn" s)? "(" s (ty (s "," s ty)*)? s ")" (s "->" s ty)? | id (s "<" s ty (s "," s ty)* s ">")?
-blk ::= "{" w (st (n st)* w)? "}"
-cb ::= "{" w st (n st)* w "}"
-st ::= "let" sp (("mut" sp)? id (s ":" s ty)? | "(" s id (s "," s id)+ s ")") s "=" wa ex | "ref" sp id (s ":" s ty)? s "=" wa ex | pl s "=" wa ex | "return" (sp ex)? | "break" | "continue" | "while" sp ex s cb | "for" sp id sp "in" sp ex (s ".." "="? s ex)? s cb | ex
+ty ::= "&" s ("mut" sp tc | tb) | tb
+tb ::= "fn" s tf | tc
+tc ::= "[" s ty s "]" | tf | id (s "<" s ty (s "," s ty)* s ">")?
+tf ::= "(" s (ty (s "," s ty)*)? s ")" (s "->" s ty)?
+blk ::= "{" w (bd w)? "}"
+cb ::= "{" w bd w "}"
+bd ::= st (n st | sp sn)* (n "return")? | "return"
+st ::= sk | ex
+sn ::= sk | e1
+sk ::= "let" sp (("mut" sp)? id (s ":" s ty)? | "(" s id (s "," s id)+ s ")") s "=" wa ex | "ref" sp id (s ":" s ty)? s "=" wa ex | pl s "=" wa ex | "return" sp ex | "break" | "continue" | "while" sp ex s cb | "for" sp id sp "in" sp ex (s ".." "="? s ex)? s cb
 pl ::= id ("." id | "[" w pe w "]")*
 ex ::= cx (s lo wa cx)*
 cx ::= ax (s co wa ax)?
 ax ::= un (s ao wa un)*
+e1 ::= c1 (s lo wa cx)*
+c1 ::= a1 (s co wa ax)?
+a1 ::= v1 (s ao wa un)*
+v1 ::= "!" s un | (l1 | (pj | so) pf*) (sp "as" sp id)*
 pe ::= pc (w lo wa pc)*
 pc ::= pa (w co wa pa)?
 pa ::= un (w ao wa un)*
 lo ::= "||" | "&&"
 co ::= [=!<>] "=" | [<>]
 ao ::= [-+*/%]
-un ::= [-!] s un | "&" s ("mut" sp)? u1 | po
+un ::= [-!] s un | "&" s ("mut" sp pi pf* (sp "as" sp id)* | u1) | po
 u1 ::= [-!] s un | po
 po ::= (lt | pb pf*) (sp "as" sp id)*
 pf ::= "?" | w "." (id | [0-9]) | "[" w pe w "]"
-pb ::= id ("(" w (pe (w "," w pe)* (w ",")?)? w ")" | s "{" w fv (w "," w fv)* (w ",")? w "}" | "::" id (s "{" w vf (w "," w vf)* (w ",")? w "}")?)? | ("Some" | "Ok" | "Err") "(" w pe w ")" | "(" w (pe (w "," w pe)*)? w ")" | "[" w (pe (w "," w pe)* (w ",")?)? w "]"
+pb ::= pi | so
+so ::= ("Some" | "Ok" | "Err") "(" w pe w ")"
+pi ::= pj | "(" w (pe (w "," w pe)*)? w ")" | "[" w (pe (w "," w pe)* (w ",")?)? w "]"
+pj ::= id ("(" w (pe (w "," w pe)* (w ",")?)? w ")" | s "{" w fv (w "," w fv)* (w ",")? w "}" | "::" id (s "{" w vf (w "," w vf)* (w ",")? w "}")?)?
 fv ::= id s ":" wa ex
 vf ::= id (s ":" wa ex)?
 ar ::= (s "|" s pt)* s "=>" wa (ex | "return" sp ex)
-lt ::= nm | str | "true" | "false" | "None" | fi | "match" sp ex s "{" w pt ar ((w "," w pt | n pn) ar)* (w ",")? w "}" | "|" s cp (s "," s cp)* s "|" sp ex | cb
+lt ::= l1 | "|" s cp (s "," s cp)* s "|" sp ex | blk
+l1 ::= nm | str | "true" | "false" | "None" | fi | "match" sp ex s "{" w pt ar ((w "," w pt | (n | sp) pn) ar)* (w ",")? w "}"
 fi ::= "if" sp ex s cb (w "else" (sp fi | s blk))?
 cp ::= id (s ":" s ty)?
 pt ::= pn | "-" s it | "(" s (pt (s "," s pt)*)? s ")"
