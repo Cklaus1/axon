@@ -518,8 +518,8 @@ enum Command {
     },
 
     /// LV-1 - print the xgrammar GBNF grammar of the card-taught subset
-    /// (`crates/axon-core/grammar/axon.gbnf`, verbatim), the constrained-
-    /// decoding grammar CERE serves next to the card.
+    /// (`crates/axon-core/grammar/axon.gbnf`, verbatim), the
+    /// constrained-decoding grammar CERE serves next to the card.
     Grammar {
         /// Print only the lowercase hex sha256 of the grammar text.
         #[arg(long)]

@@ -5,11 +5,11 @@
 
 # Axon Reference
 
-The complete surface of this build — 28 CLI verbs, 344 builtins, 24 attributes, 156 diagnostic codes (143 live, 13 reserved), 72 environment variables.
+The complete surface of this build — 29 CLI verbs, 344 builtins, 24 attributes, 156 diagnostic codes (143 live, 13 reserved), 72 environment variables.
 
 Generated from the compiler's own tables (`BUILTINS`, `DEFERRED_ATTRS`, the clap subcommand list), so it cannot describe a language this binary does not implement. `CLAUDE.md` is a curated selection and says so; this is the exhaustive counterpart.
 
-## CLI verbs (28)
+## CLI verbs (29)
 
 | Verb | Purpose |
 |---|---|
@@ -25,6 +25,7 @@ Generated from the compiler's own tables (`BUILTINS`, `DEFERRED_ATTRS`, the clap
 | `axon doc` | Generate Markdown documentation from `///` doc comments |
 | `axon fmt` | Format one or more .ax files to canonical Axon style |
 | `axon goal` | Compile a structured-prose goal file (`*.md`) to AST and run it |
+| `axon grammar` | LV-1 - print the xgrammar GBNF grammar of the card-taught subset (`crates/axon-core/grammar/axon.gbnf`, verbatim), the constrained-decoding grammar CERE serves next to the card |
 | `axon imports` | List the modules a program's `use` declarations load (G1c) |
 | `axon improve` | Self-improving compiler: verify and graduate learned optimization passes (R10) |
 | `axon intent` | Compile a structured-prose intent file (*.md) to a typed .ax skeleton |
