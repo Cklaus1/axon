@@ -20,7 +20,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug)]
 enum Node {
     Lit(String),
-    Class { neg: bool, ranges: Vec<(char, char)> },
+    Class {
+        neg: bool,
+        ranges: Vec<(char, char)>,
+    },
     /// Rule reference: name, index (filled by `resolve`).
     Ref(String, usize),
     Seq(Vec<Node>),
@@ -50,7 +53,11 @@ impl GParser {
     }
 
     fn err<T>(&self, msg: &str) -> Result<T, String> {
-        let line = self.s[..self.i.min(self.s.len())].iter().filter(|&&c| c == '\n').count() + 1;
+        let line = self.s[..self.i.min(self.s.len())]
+            .iter()
+            .filter(|&&c| c == '\n')
+            .count()
+            + 1;
         Err(format!("gbnf line {line}: {msg}"))
     }
 
@@ -81,7 +88,10 @@ impl GParser {
 
     fn ident(&mut self) -> Option<String> {
         let start = self.i;
-        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
             self.i += 1;
         }
         (self.i > start).then(|| self.s[start..self.i].iter().collect())
@@ -114,7 +124,11 @@ impl GParser {
                 break;
             }
         }
-        Ok(if v.len() == 1 { v.pop().unwrap() } else { Node::Alt(self.id(), v) })
+        Ok(if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            Node::Alt(self.id(), v)
+        })
     }
 
     fn seq(&mut self) -> Result<Node, String> {
@@ -127,7 +141,11 @@ impl GParser {
                 _ => v.push(self.postfix()?),
             }
         }
-        Ok(if v.len() == 1 { v.pop().unwrap() } else { Node::Seq(v) })
+        Ok(if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            Node::Seq(v)
+        })
     }
 
     fn number(&mut self) -> Result<u32, String> {
@@ -161,7 +179,11 @@ impl GParser {
                     self.i += 1;
                     let lo = self.number()?;
                     let hi = if self.eat(",") {
-                        if self.peek() == Some('}') { None } else { Some(self.number()?) }
+                        if self.peek() == Some('}') {
+                            None
+                        } else {
+                            Some(self.number()?)
+                        }
                     } else {
                         Some(lo)
                     };
@@ -193,7 +215,9 @@ impl GParser {
 
     /// The character after a `\`.
     fn escape(&mut self) -> Result<char, String> {
-        let Some(c) = self.peek() else { return self.err("dangling `\\`") };
+        let Some(c) = self.peek() else {
+            return self.err("dangling `\\`");
+        };
         self.i += 1;
         Ok(match c {
             'n' => '\n',
@@ -285,7 +309,9 @@ fn resolve(n: &mut Node, index: &HashMap<String, usize>) -> Result<(), String> {
     match n {
         Node::Lit(_) | Node::Class { .. } => Ok(()),
         Node::Ref(name, r) => {
-            *r = *index.get(name.as_str()).ok_or_else(|| format!("undefined rule `{name}`"))?;
+            *r = *index
+                .get(name.as_str())
+                .ok_or_else(|| format!("undefined rule `{name}`"))?;
             Ok(())
         }
         Node::Seq(v) | Node::Alt(_, v) => v.iter_mut().try_for_each(|x| resolve(x, index)),
@@ -295,7 +321,11 @@ fn resolve(n: &mut Node, index: &HashMap<String, usize>) -> Result<(), String> {
 
 impl Grammar {
     fn parse(src: &str) -> Result<Grammar, String> {
-        let mut p = GParser { s: src.chars().collect(), i: 0, ids: 0 };
+        let mut p = GParser {
+            s: src.chars().collect(),
+            i: 0,
+            ids: 0,
+        };
         let mut names = Vec::new();
         let mut bodies = Vec::new();
         loop {
@@ -303,7 +333,9 @@ impl Grammar {
             if p.peek().is_none() {
                 break;
             }
-            let Some(name) = p.ident() else { return p.err("expected a rule name") };
+            let Some(name) = p.ident() else {
+                return p.err("expected a rule name");
+            };
             p.skip();
             if !p.eat("::=") {
                 return p.err(&format!("expected `::=` after `{name}`"));
@@ -325,11 +357,18 @@ impl Grammar {
         if !index.contains_key("root") {
             return Err("no `root` rule".into());
         }
-        Ok(Grammar { names, bodies, ids: p.ids })
+        Ok(Grammar {
+            names,
+            bodies,
+            ids: p.ids,
+        })
     }
 
     fn rule(&self, name: &str) -> usize {
-        self.names.iter().position(|n| n == name).unwrap_or_else(|| panic!("no rule `{name}`"))
+        self.names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("no rule `{name}`"))
     }
 }
 
@@ -380,7 +419,9 @@ impl Bnf {
             for p in 0..b.rhs.len() {
                 let a = b.lhs[p] as usize;
                 if !b.nullable[a]
-                    && b.rhs[p].iter().all(|s| matches!(s, Sym::N(n) if b.nullable[*n as usize]))
+                    && b.rhs[p]
+                        .iter()
+                        .all(|s| matches!(s, Sym::N(n) if b.nullable[*n as usize]))
                 {
                     b.nullable[a] = true;
                     changed = true;
@@ -538,9 +579,15 @@ impl Bnf {
             seen_cur = std::mem::take(&mut seen_next);
         }
         let accepted = sets[n].iter().any(|&(p, d, o)| {
-            o == 0 && self.lhs[p as usize] as usize == start && d as usize == self.rhs[p as usize].len()
+            o == 0
+                && self.lhs[p as usize] as usize == start
+                && d as usize == self.rhs[p as usize].len()
         });
-        if accepted { Ok(()) } else { Err(n) }
+        if accepted {
+            Ok(())
+        } else {
+            Err(n)
+        }
     }
 }
 
@@ -576,11 +623,14 @@ const INF: u32 = u32::MAX / 4;
 /// prefix of a keyword and every keyword with a suffix: substituted into identifier-like rules
 /// whenever the grammar's own rule accepts the word (a keyword accepted there is a soundness bug).
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "own", "ref", "type", "enum", "mod", "use", "match", "spawn", "select", "comptime",
-    "if", "else", "while", "break", "continue", "return", "Ok", "Err", "Some", "None", "true",
-    "false", "pub", "trait", "impl", "dyn", "for", "in", "self", "where", "chan", "as", "asm",
+    "fn", "let", "own", "ref", "type", "enum", "mod", "use", "match", "spawn", "select",
+    "comptime", "if", "else", "while", "break", "continue", "return", "Ok", "Err", "Some", "None",
+    "true", "false", "pub", "trait", "impl", "dyn", "for", "in", "self", "where", "chan", "as",
+    "asm",
 ];
-const NEAR_KEYWORDS: &[&str] = &["mut", "struct", "loop", "const", "static", "Self", "main", "print"];
+const NEAR_KEYWORDS: &[&str] = &[
+    "mut", "struct", "loop", "const", "static", "Self", "main", "print",
+];
 
 fn targeted_words() -> Vec<String> {
     let mut w: Vec<String> = Vec::new();
@@ -605,9 +655,18 @@ fn node_size(size: &[u32], n: &Node) -> u32 {
         Node::Lit(s) => s.chars().count() as u32,
         Node::Class { .. } => 1,
         Node::Ref(_, r) => size[*r].saturating_add(1).min(INF),
-        Node::Seq(v) => v.iter().fold(0u32, |a, x| a.saturating_add(node_size(size, x))).min(INF),
+        Node::Seq(v) => v
+            .iter()
+            .fold(0u32, |a, x| a.saturating_add(node_size(size, x)))
+            .min(INF),
         Node::Alt(_, v) => v.iter().map(|x| node_size(size, x)).min().unwrap_or(0),
-        Node::Rep(_, x, min, _) => if *min == 0 { 0 } else { node_size(size, x).saturating_mul(*min).min(INF) },
+        Node::Rep(_, x, min, _) => {
+            if *min == 0 {
+                0
+            } else {
+                node_size(size, x).saturating_mul(*min).min(INF)
+            }
+        }
     }
 }
 
@@ -627,16 +686,33 @@ fn short(n: &Node) -> String {
         Node::Class { neg, ranges } => {
             let r: String = ranges
                 .iter()
-                .map(|&(a, b)| if a == b { a.escape_default().to_string() } else { format!("{}-{}", a.escape_default(), b.escape_default()) })
+                .map(|&(a, b)| {
+                    if a == b {
+                        a.escape_default().to_string()
+                    } else {
+                        format!("{}-{}", a.escape_default(), b.escape_default())
+                    }
+                })
                 .collect();
             format!("[{}{r}]", if *neg { "^" } else { "" })
         }
         Node::Ref(name, _) => name.clone(),
         Node::Seq(v) => v.iter().map(short).collect::<Vec<_>>().join(" "),
         Node::Alt(_, v) => format!("({})", v.iter().map(short).collect::<Vec<_>>().join(" | ")),
-        Node::Rep(_, x, min, max) => format!("({}){{{min},{}}}", short(x), max.map_or(String::new(), |m| m.to_string())),
+        Node::Rep(_, x, min, max) => format!(
+            "({}){{{min},{}}}",
+            short(x),
+            max.map_or(String::new(), |m| m.to_string())
+        ),
     };
-    if s.len() > 70 { format!("{}…", &s[..s.char_indices().nth(70).map_or(s.len(), |(i, _)| i)]) } else { s }
+    if s.len() > 70 {
+        format!(
+            "{}…",
+            &s[..s.char_indices().nth(70).map_or(s.len(), |(i, _)| i)]
+        )
+    } else {
+        s
+    }
 }
 
 struct Sampler<'g> {
@@ -692,7 +768,12 @@ impl<'g> Sampler<'g> {
         }
         let mut cov = vec![Vec::new(); g.ids];
         let mut site = vec![None; g.ids];
-        fn walk<'a>(n: &'a Node, r: usize, cov: &mut [Vec<u64>], site: &mut [Option<(usize, &'a Node)>]) {
+        fn walk<'a>(
+            n: &'a Node,
+            r: usize,
+            cov: &mut [Vec<u64>],
+            site: &mut [Option<(usize, &'a Node)>],
+        ) {
             match n {
                 Node::Alt(id, v) => {
                     cov[*id] = vec![0; v.len()];
@@ -717,15 +798,22 @@ impl<'g> Sampler<'g> {
         let words = (0..g.names.len())
             .map(|r| {
                 let not_ident = [
-                    "1a", "a b", "(a)", "", "a\n", "1", "a.b", "a()", "a{}", "a {}", "a::b", "a[b]", "a?",
-                    "-a", "!a", "&a", "a+b", "a as b", "a:b", "a<b>", "a|b", "a,b", "a=>b",
+                    "1a", "a b", "(a)", "", "a\n", "1", "a.b", "a()", "a{}", "a {}", "a::b",
+                    "a[b]", "a?", "-a", "!a", "&a", "a+b", "a as b", "a:b", "a<b>", "a|b", "a,b",
+                    "a=>b",
                 ];
-                let ident_like = ["abc", "x_1", "Foo", "_a"].iter().all(|w| c.accepts_rule(r, w))
+                let ident_like = ["abc", "x_1", "Foo", "_a"]
+                    .iter()
+                    .all(|w| c.accepts_rule(r, w))
                     && not_ident.iter().all(|w| !c.accepts_rule(r, w));
                 if !ident_like {
                     return Vec::new();
                 }
-                words_all.iter().filter(|w| c.accepts_rule(r, w)).cloned().collect()
+                words_all
+                    .iter()
+                    .filter(|w| c.accepts_rule(r, w))
+                    .cloned()
+                    .collect()
             })
             .collect();
         let cont = continuation_ids(c, &site);
@@ -794,7 +882,11 @@ impl<'g> Sampler<'g> {
     fn choose(&mut self, id: usize, cands: &[usize]) -> usize {
         let k = if self.below(4) != 0 {
             let least = cands.iter().map(|&k| self.cov[id][k]).min().unwrap();
-            let low: Vec<usize> = cands.iter().copied().filter(|&k| self.cov[id][k] == least).collect();
+            let low: Vec<usize> = cands
+                .iter()
+                .copied()
+                .filter(|&k| self.cov[id][k] == least)
+                .collect();
             low[self.below(low.len())]
         } else {
             cands[self.below(cands.len())]
@@ -836,8 +928,14 @@ impl<'g> Sampler<'g> {
                 }
             }
         }
-        let pool: Vec<char> = (' '..='~').chain(['\n', '\t', 'é', 'λ']).filter(|&c| !inside(c)).collect();
-        assert!(!pool.is_empty(), "negated class excludes the whole sample pool");
+        let pool: Vec<char> = (' '..='~')
+            .chain(['\n', '\t', 'é', 'λ'])
+            .filter(|&c| !inside(c))
+            .collect();
+        assert!(
+            !pool.is_empty(),
+            "negated class excludes the whole sample pool"
+        );
         pool[self.below(pool.len())]
     }
 
@@ -863,7 +961,11 @@ impl<'g> Sampler<'g> {
                 self.rule(*r, depth)
             }
             Node::Seq(v) => {
-                let path = if self.forcing { self.forced_pick(v.iter().map(|x| self.node_dist(x)).collect()) } else { None };
+                let path = if self.forcing {
+                    self.forced_pick(v.iter().map(|x| self.node_dist(x)).collect())
+                } else {
+                    None
+                };
                 for (i, x) in v.iter().enumerate() {
                     if path.is_some_and(|m| m != i) {
                         let save = self.forcing;
@@ -878,13 +980,23 @@ impl<'g> Sampler<'g> {
             Node::Alt(id, v) => {
                 let hs: Vec<u32> = v.iter().map(|x| node_size(&self.size, x)).collect();
                 if self.forcing {
-                    let own: Vec<usize> = (0..v.len()).filter(|&k| hs[k] < INF && self.target_slot(*id, k)).collect();
+                    let own: Vec<usize> = (0..v.len())
+                        .filter(|&k| hs[k] < INF && self.target_slot(*id, k))
+                        .collect();
                     if !own.is_empty() {
                         self.forcing = false;
                         let k = self.choose(*id, &own);
                         return self.gen(&v[k], depth);
                     }
-                    let ds: Vec<u32> = (0..v.len()).map(|k| if hs[k] < INF { self.node_dist(&v[k]) } else { INF }).collect();
+                    let ds: Vec<u32> = (0..v.len())
+                        .map(|k| {
+                            if hs[k] < INF {
+                                self.node_dist(&v[k])
+                            } else {
+                                INF
+                            }
+                        })
+                        .collect();
                     if let Some(m) = self.forced_pick(ds.clone()) {
                         let cands: Vec<usize> = (0..v.len()).filter(|&k| ds[k] == ds[m]).collect();
                         let k = self.choose(*id, &cands);
@@ -899,7 +1011,11 @@ impl<'g> Sampler<'g> {
                     (0..v.len()).filter(|&k| hs[k] < INF).collect()
                 };
                 if !tight && self.below(2) == 0 {
-                    let hungry: Vec<usize> = cands.iter().copied().filter(|&k| self.node_hungry(&v[k])).collect();
+                    let hungry: Vec<usize> = cands
+                        .iter()
+                        .copied()
+                        .filter(|&k| self.node_hungry(&v[k]))
+                        .collect();
                     if !hungry.is_empty() {
                         cands = hungry;
                     }
@@ -914,7 +1030,10 @@ impl<'g> Sampler<'g> {
                     self.forcing = false;
                     let own: Vec<usize> = (0..nb).filter(|&k| self.target_slot(*id, k)).collect();
                     self.choose(*id, &own)
-                } else if self.forcing && nb > 1 && self.forced_pick(vec![self.node_dist(x)]).is_some() {
+                } else if self.forcing
+                    && nb > 1
+                    && self.forced_pick(vec![self.node_dist(x)]).is_some()
+                {
                     forced_first = true;
                     self.choose(*id, &(1..nb).collect::<Vec<_>>())
                 } else {
@@ -922,7 +1041,11 @@ impl<'g> Sampler<'g> {
                     if self.tight(depth) {
                         self.cov[*id][0] += 1;
                         0
-                    } else if nb > 1 && self.cov[*id][0] > 0 && self.node_hungry(x) && self.below(2) == 0 {
+                    } else if nb > 1
+                        && self.cov[*id][0] > 0
+                        && self.node_hungry(x)
+                        && self.below(2) == 0
+                    {
                         self.choose(*id, &(1..nb).collect::<Vec<_>>())
                     } else {
                         self.choose(*id, &(0..nb).collect::<Vec<_>>())
@@ -977,7 +1100,9 @@ impl<'g> Sampler<'g> {
             Node::Ref(_, r) => self.dist[*r].saturating_add(1).min(INF),
             Node::Seq(v) => v.iter().map(|x| self.node_dist(x)).min().unwrap_or(INF),
             Node::Alt(id, v) => {
-                if (0..v.len()).any(|k| self.target_slot(*id, k) && node_size(&self.size, &v[k]) < INF) {
+                if (0..v.len())
+                    .any(|k| self.target_slot(*id, k) && node_size(&self.size, &v[k]) < INF)
+                {
                     0
                 } else {
                     v.iter().map(|x| self.node_dist(x)).min().unwrap_or(INF)
@@ -1020,7 +1145,10 @@ impl<'g> Sampler<'g> {
         loop {
             let mut changed = false;
             for r in 0..self.hungry.len() {
-                if !self.hungry[r] && self.words[r].is_empty() && self.node_hungry(&self.c.g.bodies[r]) {
+                if !self.hungry[r]
+                    && self.words[r].is_empty()
+                    && self.node_hungry(&self.c.g.bodies[r])
+                {
                     self.hungry[r] = true;
                     changed = true;
                 }
@@ -1049,7 +1177,9 @@ impl<'g> Sampler<'g> {
     fn coverage(&self) -> Vec<(String, String, u64)> {
         let mut out = Vec::new();
         for (id, slots) in self.cov.iter().enumerate() {
-            let Some((r, node)) = self.site[id] else { continue };
+            let Some((r, node)) = self.site[id] else {
+                continue;
+            };
             for (k, &hits) in slots.iter().enumerate() {
                 let what = match node {
                     Node::Alt(_, v) => format!("alt {}/{}: {}", k + 1, v.len(), short(&v[k])),
@@ -1090,20 +1220,26 @@ impl<'g> Sampler<'g> {
 /// where the grammar decides whether a line break may continue a construct.
 fn continuation_ids(c: &Compiled, site: &[Option<(usize, &Node)>]) -> Vec<bool> {
     let g = &c.g;
-    let not_ws = ["a", "1", ",", "(", ")", "{", "}", "\"", "+", ".", "=", "|", ";", ":"];
+    let not_ws = [
+        "a", "1", ",", "(", ")", "{", "}", "\"", "+", ".", "=", "|", ";", ":",
+    ];
     let ws_nl: Vec<bool> = (0..g.names.len())
         .map(|r| c.accepts_rule(r, "\n") && !not_ws.iter().any(|t| c.accepts_rule(r, t)))
         .collect();
     fn mentions(n: &Node, ws_nl: &[bool]) -> bool {
         match n {
             Node::Lit(s) => s.contains('\n'),
-            Node::Class { neg, ranges } => ranges.iter().any(|&(a, b)| a <= '\n' && '\n' <= b) != *neg,
+            Node::Class { neg, ranges } => {
+                ranges.iter().any(|&(a, b)| a <= '\n' && '\n' <= b) != *neg
+            }
             Node::Ref(_, r) => ws_nl[*r],
             Node::Seq(v) | Node::Alt(_, v) => v.iter().any(|x| mentions(x, ws_nl)),
             Node::Rep(_, x, _, _) => mentions(x, ws_nl),
         }
     }
-    site.iter().map(|s| s.is_some_and(|(r, node)| ws_nl[r] || mentions(node, &ws_nl))).collect()
+    site.iter()
+        .map(|s| s.is_some_and(|(r, node)| ws_nl[r] || mentions(node, &ws_nl)))
+        .collect()
 }
 
 /// The program inside an optional ```` ```axon ```` fence.
@@ -1169,8 +1305,15 @@ fn minimize(c: &Compiled, text: &str) -> String {
             let lead = if o > 0 && cur[o - 1] == ',' { o - 1 } else { o };
             // the whole list item holding the group: back to the previous separator, through a
             // following `,`
-            let item = (0..o).rev().find(|&p| matches!(cur[p], ',' | '(' | '[' | '{' | '\n')).map_or(0, |p| p + 1);
-            let tail = if cur.get(k + 1) == Some(&',') { k + 2 } else { k + 1 };
+            let item = (0..o)
+                .rev()
+                .find(|&p| matches!(cur[p], ',' | '(' | '[' | '{' | '\n'))
+                .map_or(0, |p| p + 1);
+            let tail = if cur.get(k + 1) == Some(&',') {
+                k + 2
+            } else {
+                k + 1
+            };
             for (from, to) in [(item, tail), (o + 1, k), (lead, k + 1), (o, k + 1)] {
                 if budget == 0 || from >= to {
                     continue;
@@ -1206,14 +1349,24 @@ fn check_toy(src: &str, accept: &[&str], reject: &[&str]) {
 #[test]
 fn t1_recognizer_question_mark_is_zero_or_one() {
     let c = Compiled::new(r#"root ::= "a" "b"? "c""#);
-    assert!(c.accepts("ac") && c.accepts("abc"), "`?` must allow zero or one");
-    assert!(!c.accepts("abbc"), "ATTACK: recognizer treats ? as *: `\"b\"?` accepted \"abbc\"");
+    assert!(
+        c.accepts("ac") && c.accepts("abc"),
+        "`?` must allow zero or one"
+    );
+    assert!(
+        !c.accepts("abbc"),
+        "ATTACK: recognizer treats ? as *: `\"b\"?` accepted \"abbc\""
+    );
     assert!(!c.accepts("ab") && !c.accepts("c"));
 }
 
 #[test]
 fn t1_recognizer_literals_and_sequences() {
-    check_toy(r#"root ::= "ab" "c""#, &["abc"], &["", "ab", "abcd", "abd", "xabc"]);
+    check_toy(
+        r#"root ::= "ab" "c""#,
+        &["abc"],
+        &["", "ab", "abcd", "abd", "xabc"],
+    );
     check_toy(r#"root ::= """#, &[""], &["a"]);
 }
 
@@ -1230,14 +1383,30 @@ fn t1_recognizer_alternation_grouping_nesting() {
         &["1+", "(1", "1)", "+1", "12"],
     );
     // left and right recursion
-    check_toy("root ::= l\nl ::= l \"a\" | \"a\"", &["a", "aaaa"], &["", "ab"]);
-    check_toy("root ::= r\nr ::= \"a\" r | \"a\"", &["a", "aaaa"], &["", "ba"]);
+    check_toy(
+        "root ::= l\nl ::= l \"a\" | \"a\"",
+        &["a", "aaaa"],
+        &["", "ab"],
+    );
+    check_toy(
+        "root ::= r\nr ::= \"a\" r | \"a\"",
+        &["a", "aaaa"],
+        &["", "ba"],
+    );
 }
 
 #[test]
 fn t1_recognizer_star_plus_counts() {
-    check_toy(r#"root ::= "a"* "b"+"#, &["b", "ab", "aaabbb"], &["", "a", "ba", "aab a"]);
-    check_toy(r#"root ::= [0-9]{1,3}"#, &["1", "12", "123"], &["", "1234", "a"]);
+    check_toy(
+        r#"root ::= "a"* "b"+"#,
+        &["b", "ab", "aaabbb"],
+        &["", "a", "ba", "aab a"],
+    );
+    check_toy(
+        r#"root ::= [0-9]{1,3}"#,
+        &["1", "12", "123"],
+        &["", "1234", "a"],
+    );
     check_toy(r#"root ::= "x"{2}"#, &["xx"], &["x", "xxx"]);
     check_toy(r#"root ::= "x"{2,}"#, &["xx", "xxxxx"], &["", "x"]);
     check_toy(r#"root ::= ("ab")? "c""#, &["c", "abc"], &["ac", "ababc"]);
@@ -1245,14 +1414,26 @@ fn t1_recognizer_star_plus_counts() {
 
 #[test]
 fn t1_recognizer_nullable_rules() {
-    check_toy("root ::= a a \"x\"\na ::= \"y\"?", &["x", "yx", "yyx"], &["yyyx", "y"]);
+    check_toy(
+        "root ::= a a \"x\"\na ::= \"y\"?",
+        &["x", "yx", "yyx"],
+        &["yyyx", "y"],
+    );
     check_toy("root ::= a* \"x\"\na ::= \"y\"*", &["x", "yyyx"], &["yy"]);
-    check_toy("root ::= e\ne ::= | \"(\" e \")\" e", &["", "()", "(())()"], &["(", ")("]);
+    check_toy(
+        "root ::= e\ne ::= | \"(\" e \")\" e",
+        &["", "()", "(())()"],
+        &["(", ")("],
+    );
 }
 
 #[test]
 fn t1_recognizer_char_classes() {
-    check_toy(r"root ::= [a-c0-9_]", &["a", "c", "5", "_"], &["d", "A", "-", ""]);
+    check_toy(
+        r"root ::= [a-c0-9_]",
+        &["a", "c", "5", "_"],
+        &["d", "A", "-", ""],
+    );
     check_toy(r"root ::= [^x\n]", &["a", " ", "\t", "é"], &["x", "\n", ""]);
     check_toy(r"root ::= [\]\-\\]", &["]", "-", "\\"], &["a", "["]);
     check_toy(r"root ::= [a-]", &["a", "-"], &["b"]);
@@ -1262,7 +1443,11 @@ fn t1_recognizer_char_classes() {
 
 #[test]
 fn t1_recognizer_string_escapes() {
-    check_toy(r#"root ::= "\n\t\r\"\\" "\x41\u00e9""#, &["\n\t\r\"\\Aé"], &["\\n"]);
+    check_toy(
+        r#"root ::= "\n\t\r\"\\" "\x41\u00e9""#,
+        &["\n\t\r\"\\Aé"],
+        &["\\n"],
+    );
     check_toy(r#"root ::= "{{" | "}}""#, &["{{", "}}"], &["{", "{}"]);
 }
 
@@ -1274,10 +1459,18 @@ fn t1_gbnf_layout_comments_and_errors() {
         &["a", "b!"],
         &["b", "a!"],
     );
-    assert!(Grammar::parse("root ::= missing").unwrap_err().contains("undefined rule"));
-    assert!(Grammar::parse(r#"root ::= "\q""#).unwrap_err().contains("unknown escape"));
-    assert!(Grammar::parse(r#"root ::= "a"#).unwrap_err().contains("unterminated"));
-    assert!(Grammar::parse("a ::= \"a\"").unwrap_err().contains("no `root`"));
+    assert!(Grammar::parse("root ::= missing")
+        .unwrap_err()
+        .contains("undefined rule"));
+    assert!(Grammar::parse(r#"root ::= "\q""#)
+        .unwrap_err()
+        .contains("unknown escape"));
+    assert!(Grammar::parse(r#"root ::= "a"#)
+        .unwrap_err()
+        .contains("unterminated"));
+    assert!(Grammar::parse("a ::= \"a\"")
+        .unwrap_err()
+        .contains("no `root`"));
     assert!(Grammar::parse("root ::= (\"a\"").is_err());
     assert!(Grammar::parse("root ::= \"a\"\nroot ::= \"b\"").is_err());
 }
@@ -1298,10 +1491,16 @@ fn t1_sampler_toy_grammar_is_accepted_and_covered() {
          id ::= [a-zA-Z_] [a-zA-Z0-9_]*",
     );
     let mut s = Sampler::new(&c, 6, 400);
-    assert!(!s.words[c.g.rule("id")].is_empty(), "`id` is identifier-like");
+    assert!(
+        !s.words[c.g.rule("id")].is_empty(),
+        "`id` is identifier-like"
+    );
     for i in 0..300 {
         let text = s.sample(seed_of(i));
-        assert!(c.accepts(&text), "sampler produced text its grammar rejects: {text:?}");
+        assert!(
+            c.accepts(&text),
+            "sampler produced text its grammar rejects: {text:?}"
+        );
     }
     let missed: Vec<_> = s.coverage().into_iter().filter(|x| x.2 == 0).collect();
     assert!(missed.is_empty(), "toy coverage gaps: {missed:?}");
@@ -1341,14 +1540,20 @@ fn real() -> Compiled {
 }
 
 fn fixtures(kind: &str) -> Vec<(String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/grammar_fixtures").join(kind);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/grammar_fixtures")
+        .join(kind);
     let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_file())
         .map(|p| {
-            let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            (format!("{kind}/{}", p.file_name().unwrap().to_string_lossy()), text)
+            let text =
+                std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            (
+                format!("{kind}/{}", p.file_name().unwrap().to_string_lossy()),
+                text,
+            )
         })
         .collect();
     out.sort();
@@ -1371,7 +1576,11 @@ fn card_blocks() -> Vec<(String, String)> {
             _ => {}
         }
     }
-    blocks.into_iter().enumerate().map(|(i, b)| (format!("card block {}", i + 1), b)).collect()
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| (format!("card block {}", i + 1), b))
+        .collect()
 }
 
 /// Where the recognizer died, as `line:col` plus the text around it.
@@ -1380,27 +1589,47 @@ fn where_rejected(c: &Compiled, text: &str) -> Option<String> {
     let byte = text.char_indices().nth(pos).map_or(text.len(), |(b, _)| b);
     let (line, col) = line_col(text, byte);
     let src_line = text.lines().nth(line - 1).unwrap_or("");
-    Some(format!("rejected at {line}:{col} (char {pos}) in line {src_line:?}"))
+    Some(format!(
+        "rejected at {line}:{col} (char {pos}) in line {src_line:?}"
+    ))
 }
 
 #[test]
 fn t2_completeness() {
     let c = real();
     let card = card_blocks();
-    assert!(card.len() >= 4, "the card's examples went missing: {}", card.len());
+    assert!(
+        card.len() >= 4,
+        "the card's examples went missing: {}",
+        card.len()
+    );
     let corpus: Vec<(String, String)> = card.into_iter().chain(fixtures("accept")).collect();
     assert!(
-        corpus.iter().any(|(_, t)| t.contains("{{") && t.contains("}}")),
+        corpus
+            .iter()
+            .any(|(_, t)| t.contains("{{") && t.contains("}}")),
         "the completeness corpus no longer exercises the `{{{{` / `}}}}` string escapes"
     );
-    let dropped: Vec<String> =
-        corpus.iter().filter_map(|(name, t)| where_rejected(&c, t).map(|w| format!("{name}: {w}"))).collect();
+    let dropped: Vec<String> = corpus
+        .iter()
+        .filter_map(|(name, t)| where_rejected(&c, t).map(|w| format!("{name}: {w}")))
+        .collect();
     if !dropped.is_empty() {
-        panic!("ATTACK: grammar dropped an accepted construct\n{}", dropped.join("\n"));
+        panic!(
+            "ATTACK: grammar dropped an accepted construct\n{}",
+            dropped.join("\n")
+        );
     }
     let rejects = fixtures("reject");
-    let leaked: Vec<&String> = rejects.iter().filter(|(_, t)| c.accepts(t)).map(|(n, _)| n).collect();
-    assert!(leaked.is_empty(), "grammar accepts reject fixtures: {leaked:?}");
+    let leaked: Vec<&String> = rejects
+        .iter()
+        .filter(|(_, t)| c.accepts(t))
+        .map(|(n, _)| n)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "grammar accepts reject fixtures: {leaked:?}"
+    );
     println!("completeness: {} texts accepted (card blocks + accept fixtures), {} reject fixtures rejected", corpus.len(), rejects.len());
 }
 
@@ -1419,12 +1648,19 @@ const TARGETS: &[&str] = &[
 ];
 
 fn targets_hit(body: &str) -> [bool; 9] {
-    let lead = |pred: &dyn Fn(&str) -> bool| body.lines().skip(1).any(|l| pred(l.trim_start_matches([' ', '\t'])));
+    let lead = |pred: &dyn Fn(&str) -> bool| {
+        body.lines()
+            .skip(1)
+            .any(|l| pred(l.trim_start_matches([' ', '\t'])))
+    };
     let binop_led = lead(&|l: &str| {
-        ["+", "*", "%", "==", "!=", "<", ">", "&&", "||", "^"].iter().any(|o| l.starts_with(o))
+        ["+", "*", "%", "==", "!=", "<", ">", "&&", "||", "^"]
+            .iter()
+            .any(|o| l.starts_with(o))
             || (l.starts_with('/') && !l.starts_with("//") && !l.starts_with("/*"))
     });
-    let dot_led = lead(&|l: &str| (l.starts_with('.') && !l.starts_with("..")) || l.starts_with('?'));
+    let dot_led =
+        lead(&|l: &str| (l.starts_with('.') && !l.starts_with("..")) || l.starts_with('?'));
     let unary_led = lead(&|l: &str| {
         l.starts_with('-') || l.starts_with('!') || (l.starts_with('&') && !l.starts_with("&&"))
     });
@@ -1448,13 +1684,15 @@ fn targets_hit(body: &str) -> [bool; 9] {
         let mut found = false;
         let mut i = 0;
         while i < b.len() {
-            let start_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
+            let start_ok = i == 0
+                || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
             let (lead_len, digit): (usize, fn(&u8) -> bool) = if hex {
                 (2, |c: &u8| c.is_ascii_hexdigit())
             } else {
                 (0, |c: &u8| c.is_ascii_digit())
             };
-            let lead_ok = !hex || (b[i] == b'0' && b.get(i + 1).is_some_and(|c| *c == b'x' || *c == b'X'));
+            let lead_ok =
+                !hex || (b[i] == b'0' && b.get(i + 1).is_some_and(|c| *c == b'x' || *c == b'X'));
             if start_ok && lead_ok && b.get(i + lead_len).is_some_and(digit) {
                 let mut j = i + lead_len;
                 let mut n = 0;
@@ -1474,9 +1712,21 @@ fn targets_hit(body: &str) -> [bool; 9] {
         let rest = &body[i + 2..];
         rest.find("*/").is_some_and(|e| rest[..e].contains('*'))
     });
-    let comparison = ["==", "!=", "<=", ">=", " < ", " > "].iter().any(|o| body.contains(o));
+    let comparison = ["==", "!=", "<=", ">=", " < ", " > "]
+        .iter()
+        .any(|o| body.contains(o));
     let escape = body.contains("{{");
-    [binop_led, dot_led, unary_led, brace_nl, runs(false), runs(true), star_comment, comparison, escape]
+    [
+        binop_led,
+        dot_led,
+        unary_led,
+        brace_nl,
+        runs(false),
+        runs(true),
+        star_comment,
+        comparison,
+        escape,
+    ]
 }
 
 #[test]
@@ -1489,13 +1739,18 @@ fn t3_soundness() {
         let seed = seed_of(i);
         let text = s.sample(seed);
         if i % 10 == 0 {
-            assert!(c.accepts(&text), "harness bug: sample #{i} (seed {seed:#x}) is not in its own grammar:\n{text}");
+            assert!(
+                c.accepts(&text),
+                "harness bug: sample #{i} (seed {seed:#x}) is not in its own grammar:\n{text}"
+            );
         }
         let body = strip_fence(&text);
         if let Err((msg, off)) = axon_core::parse_source_located(body) {
             let (line, col) = line_col(body, off);
             let small = minimize(&c, &text);
-            let small_msg = axon_core::parse_source_located(strip_fence(&small)).err().map_or(String::new(), |e| e.0);
+            let small_msg = axon_core::parse_source_located(strip_fence(&small))
+                .err()
+                .map_or(String::new(), |e| e.0);
             panic!(
                 "ATTACK: grammar accepts text the parser rejects\nsample #{i}, seed {seed:#x}: {msg} at {line}:{col}\n\
                  ---- minimized ({} chars; parser: {small_msg}) ----\n{small}\n---- sample ----\n{text}\n---- end ----",
@@ -1511,12 +1766,24 @@ fn t3_soundness() {
     // Asserted: every slot of the newline/continuation rules (spec LV-1 test 3). Reported only:
     // the other slots, and the identifier-like rules (keyword-avoidance tries with hundreds of
     // alternatives, each spelling a keyword prefix; the targeted words exercise them).
-    let is_ident = |r: &str| c.g.names.iter().position(|n| n == r).is_some_and(|k| !s.words[k].is_empty());
-    let slots: Vec<((String, String, u64), bool)> = s.coverage().into_iter().zip(s.continuation_flags()).collect();
+    let is_ident = |r: &str| {
+        c.g.names
+            .iter()
+            .position(|n| n == r)
+            .is_some_and(|k| !s.words[k].is_empty())
+    };
+    let slots: Vec<((String, String, u64), bool)> = s
+        .coverage()
+        .into_iter()
+        .zip(s.continuation_flags())
+        .collect();
     let (ident_cov, cov): (Vec<_>, Vec<_>) = slots.into_iter().partition(|x| is_ident(&x.0 .0));
     let low: Vec<&((String, String, u64), bool)> = cov.iter().filter(|x| x.0 .2 < 5).collect();
     let uncovered = |cont: bool| -> Vec<String> {
-        cov.iter().filter(|x| x.0 .2 == 0 && x.1 == cont).map(|((r, w, _), _)| format!("{r}: {w}")).collect()
+        cov.iter()
+            .filter(|x| x.0 .2 == 0 && x.1 == cont)
+            .map(|((r, w, _), _)| format!("{r}: {w}"))
+            .collect()
     };
     let ident_rules: Vec<(&str, usize)> = (0..c.g.names.len())
         .filter(|&r| !s.words[r].is_empty())
@@ -1533,7 +1800,10 @@ fn t3_soundness() {
         cov.iter().filter(|x| x.0 .2 == 0).count()
     );
     for ((r, w, h), cont) in &low {
-        println!("  low coverage: {h:>3} {} {r}: {w}", if *cont { "[nl]" } else { "    " });
+        println!(
+            "  low coverage: {h:>3} {} {r}: {w}",
+            if *cont { "[nl]" } else { "    " }
+        );
     }
     println!(
         "  identifier-like rules (targeted words accepted): {ident_rules:?}; words substituted {}; \
@@ -1545,7 +1815,13 @@ fn t3_soundness() {
     for (t, h) in TARGETS.iter().zip(hits) {
         println!("  target {h:>5} samples: {t}");
     }
-    let unused: Vec<&String> = c.g.names.iter().zip(&s.rule_hits).filter(|(_, h)| **h == 0).map(|(n, _)| n).collect();
+    let unused: Vec<&String> =
+        c.g.names
+            .iter()
+            .zip(&s.rule_hits)
+            .filter(|(_, h)| **h == 0)
+            .map(|(n, _)| n)
+            .collect();
     assert!(unused.is_empty(), "rules never sampled: {unused:?}");
     let missed_cont = uncovered(true);
     assert!(
@@ -1553,7 +1829,10 @@ fn t3_soundness() {
         "sampler never reached these newline/continuation alternatives:\n{}",
         missed_cont.join("\n")
     );
-    assert!(n_cont > 0, "no newline/continuation rule found in the grammar");
+    assert!(
+        n_cont > 0,
+        "no newline/continuation rule found in the grammar"
+    );
     let block_comments = c.accepts("fn main() -> i64 /* x */ { 0 }\n");
     let missed: Vec<&str> = TARGETS
         .iter()
@@ -1561,8 +1840,14 @@ fn t3_soundness() {
         .filter(|(t, h)| *h == 0 && (block_comments || !t.starts_with("block comment")))
         .map(|(t, _)| *t)
         .collect();
-    assert!(missed.is_empty(), "soundness targets never sampled: {missed:?}");
-    assert!(!ident_rules.is_empty(), "no identifier-like rule found for targeted words");
+    assert!(
+        missed.is_empty(),
+        "soundness targets never sampled: {missed:?}"
+    );
+    assert!(
+        !ident_rules.is_empty(),
+        "no identifier-like rule found for targeted words"
+    );
 }
 
 #[test]
@@ -1576,11 +1861,17 @@ fn t4_size() {
         MAX_GRAMMAR_BYTES == 16_384,
         "ATTACK: grammar over MAX_GRAMMAR_BYTES: the cap moved to {MAX_GRAMMAR_BYTES}"
     );
-    assert!(check_grammar_size(&"x".repeat(16_384)).is_ok(), "a grammar of exactly 16,384 bytes must fit");
+    assert!(
+        check_grammar_size(&"x".repeat(16_384)).is_ok(),
+        "a grammar of exactly 16,384 bytes must fit"
+    );
     if let Err(e) = check_grammar_size(GRAMMAR) {
         panic!("ATTACK: grammar over MAX_GRAMMAR_BYTES: GRAMMAR itself: {e}");
     }
-    println!("grammar size: {} of {MAX_GRAMMAR_BYTES} bytes", GRAMMAR.len());
+    println!(
+        "grammar size: {} of {MAX_GRAMMAR_BYTES} bytes",
+        GRAMMAR.len()
+    );
 }
 
 /// Spec LV-1 test 5 (reported, not asserted): accepted corpus lines `let NAME = A OP B` rewritten with
@@ -1589,7 +1880,10 @@ fn t4_size() {
 #[test]
 fn t5_strictness_record() {
     let c = real();
-    let corpus: Vec<(String, String)> = card_blocks().into_iter().chain(fixtures("accept")).collect();
+    let corpus: Vec<(String, String)> = card_blocks()
+        .into_iter()
+        .chain(fixtures("accept"))
+        .collect();
     const OPS: &[&str] = &[" + ", " - ", " * ", " / ", " && ", " || ", " == ", " < "];
     // [form] -> (variants, grammar rejects, parser rejects, disagreements)
     let mut tally = [(0usize, 0usize, 0usize, 0usize); 3];
@@ -1597,12 +1891,23 @@ fn t5_strictness_record() {
         let lines: Vec<&str> = text.lines().collect();
         for (li, line) in lines.iter().enumerate() {
             let t = line.trim_start();
-            let Some(rest) = t.strip_prefix("let ") else { continue };
-            let Some((name, expr)) = rest.split_once(" = ") else { continue };
-            if !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            let Some(rest) = t.strip_prefix("let ") else {
+                continue;
+            };
+            let Some((name, expr)) = rest.split_once(" = ") else {
+                continue;
+            };
+            if !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
                 continue;
             }
-            let Some((op, at)) = OPS.iter().filter_map(|o| expr.find(o).map(|at| (*o, at))).min_by_key(|x| x.1) else {
+            let Some((op, at)) = OPS
+                .iter()
+                .filter_map(|o| expr.find(o).map(|at| (*o, at)))
+                .min_by_key(|x| x.1)
+            else {
                 continue;
             };
             let (a, b) = (&expr[..at], &expr[at + op.len()..]);
@@ -1627,7 +1932,10 @@ fn t5_strictness_record() {
             }
         }
     }
-    for (name, (n, g, p, d)) in ["operator-first", "inside ( )", "inside ({ })"].iter().zip(tally) {
+    for (name, (n, g, p, d)) in ["operator-first", "inside ( )", "inside ({ })"]
+        .iter()
+        .zip(tally)
+    {
         println!("strictness {name:>14}: {n} variants, grammar rejects {g}, parser rejects {p}, disagree {d}");
     }
 }
@@ -1636,7 +1944,10 @@ fn t5_strictness_record() {
 fn cli_axon_grammar_prints_grammar_and_sha256() {
     use sha2::Digest;
     let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_axon")).args(args).output().unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_axon"))
+            .args(args)
+            .output()
+            .unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
         assert!(
             !stdout.is_empty(),
@@ -1645,13 +1956,30 @@ fn cli_axon_grammar_prints_grammar_and_sha256() {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(out.status.success(), "`axon {}` exited {}", args.join(" "), out.status);
+        assert!(
+            out.status.success(),
+            "`axon {}` exited {}",
+            args.join(" "),
+            out.status
+        );
         stdout
     };
     let text = run(&["grammar"]);
-    assert!(text == GRAMMAR, "`axon grammar` printed something other than GRAMMAR ({} vs {} bytes)", text.len(), GRAMMAR.len());
-    let want: String = sha2::Sha256::digest(GRAMMAR.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(run(&["grammar", "--sha256"]).trim_end(), want, "`axon grammar --sha256`");
+    assert!(
+        text == GRAMMAR,
+        "`axon grammar` printed something other than GRAMMAR ({} vs {} bytes)",
+        text.len(),
+        GRAMMAR.len()
+    );
+    let want: String = sha2::Sha256::digest(GRAMMAR.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        run(&["grammar", "--sha256"]).trim_end(),
+        want,
+        "`axon grammar --sha256`"
+    );
 }
 
 /// Writes the first `AXON_GRAMMAR_SAMPLES_N` (default 200) soundness samples (same seeds and order
@@ -1661,18 +1989,24 @@ fn cli_axon_grammar_prints_grammar_and_sha256() {
 #[ignore]
 fn dump_samples() {
     let dir = std::env::var("AXON_GRAMMAR_SAMPLES_DIR").expect("set AXON_GRAMMAR_SAMPLES_DIR");
-    let n: usize = std::env::var("AXON_GRAMMAR_SAMPLES_N").map_or(200, |v| v.parse().expect("AXON_GRAMMAR_SAMPLES_N"));
+    let n: usize = std::env::var("AXON_GRAMMAR_SAMPLES_N")
+        .map_or(200, |v| v.parse().expect("AXON_GRAMMAR_SAMPLES_N"));
     std::fs::create_dir_all(&dir).unwrap();
     let c = real();
     let mut s = Sampler::new(&c, MAX_DEPTH, MAX_LEN);
     let mut parsed = 0;
     for i in 0..n {
         let text = s.sample(seed_of(i));
-        assert!(c.accepts(&text), "harness bug: sample #{i} is not in its own grammar");
+        assert!(
+            c.accepts(&text),
+            "harness bug: sample #{i} is not in its own grammar"
+        );
         parsed += usize::from(axon_core::parse_source_located(strip_fence(&text)).is_ok());
         std::fs::write(format!("{dir}/sample_{i:04}.ax"), &text).unwrap();
     }
-    println!("dumped {n} samples to {dir}: recognizer accepts {n}/{n}, parser accepts {parsed}/{n}");
+    println!(
+        "dumped {n} samples to {dir}: recognizer accepts {n}/{n}, parser accepts {parsed}/{n}"
+    );
     if std::env::var_os("AXON_GRAMMAR_SAMPLES_COVERAGE").is_some() {
         for (r, w, h) in s.coverage() {
             println!("  {h:>6}  {r}: {w}");
