@@ -62,8 +62,10 @@
 //!   `0x` up to `0x7FFFFFFFFFFFFFFF`, so no literal overflows i64
 //!   (`token.rs:766-772`). Under-approximation: 19-digit decimals with `_` and
 //!   hex with `_` are valid Axon but rejected here.
-//!   Floats `[0-9]+ "." [0-9]+` (no `_`, no exponent). Literals take no postfix
-//!   operators (`1_0.5` is a lex error, `token.rs:708-735`), only `as T`.
+//!   Floats `[0-9]+ ("." [0-9]+ exp? | exp)` with `exp = [eE] [+-]? [0-9]+`, no
+//!   `_` (`1e18`, `2.5e-3`, `1E9`; the float scan, `token.rs:714-727`; `1e` and
+//!   `1.e5` lex as an integer followed by a name or field). Literals take no
+//!   postfix operators (`1_0.5` is a lex error, `token.rs:733-752`), only `as T`.
 //! - Strings: `\` takes any next character except a newline, `{` or `}`
 //!   (`escape_len`, `token.rs:565-570`; `\{` would hide a slot from the lexer but
 //!   not from `parse_fmt_str_raw`, which reads the unescaped value). `{{` is a
@@ -121,13 +123,20 @@
 //! `for`/`match` head or a closure body; they take no postfix or `as` here.
 //! `else` is followed only by `if` or a block (:2633); a closure body takes
 //! everything after it (:3637-3680); a typed `let`/`ref` type never ends in `>`
-//! touching `=` (`>=` lexes as one token); a closure parameter type never ends in
-//! `>>`, and `>>` never closes two generic lists before `,` (:565-589); `x as T`
-//! is never followed by `<` (:3212-3230).
-//! Interpolation slots additionally hold a whole `if c { v } else { v }` chain
-//! whose branch values are literals (never an identifier, so a head ending in a
-//! name or path cannot become a record literal), and closures `|x: T| e` as call
-//! arguments; nested strings there take any escape but a newline or a brace.
+//! touching `=` (`>=` lexes as one token) unless it ends in exactly `>>`, which
+//! lexes as `Shr` and is split by `expect_gt` (:555-589), so
+//! `let g: Option<Option<i64>>= mk()` parses but `>>>=` (`>>` then `>=`) does
+//! not; a closure parameter type never ends in `>>`, and `>>` never closes two
+//! generic lists before `,` (:565-589); `x as T` is never followed by `<`
+//! (:3212-3230).
+//! Interpolation slots additionally hold a whole `if c { v } else { v }` chain.
+//! A branch is any slot expression or nested string when the head's last
+//! operand is a name, a call, a postfix chain, a literal or a nested string
+//! (`{ to_str(n) }` is a block: a record literal needs `IDENT :` or `}` after
+//! `{`, :3739-3747); after a head ending in a bare path `K::A` or a cast, the
+//! first branch is a literal (`K::A { n }` is an enum-variant literal,
+//! `reject/slot_if_path_head_ident_branch.ax`). Closures `|x: T| e` are call
+//! arguments there; nested strings take any escape but a newline or a brace.
 //!
 //! # Excluded constructs (parser accepts them; the grammar does not)
 //!
@@ -161,12 +170,14 @@
 //! - Unary `~`, and binary `&` without following whitespace.
 //! - `while let`, nested tuple patterns in `for`, and a closure body after
 //!   `-> R` that is not a block, or a return type split across lines: not taught.
-//! - Decimal `1.50d`, octal, binary, float exponents, raw `r"..."` strings: not
-//!   taught.
-//! - Top-level `let`: the card's items are `fn` and `type`.
+//! - Decimal `1.50d`, octal, binary, raw `r"..."` strings: not taught.
+//! - Top-level `let` (a program without `fn main`, `reject/top_level_let.ax`):
+//!   `axon check` passes but `axon run` fails, and the card's items are `fn` and
+//!   `type`.
 //! - Calls on anything but a name (`f(x)(y)`), record literals, blocks, `match`
-//!   inside interpolation slots, `if` there other than as the whole slot with
-//!   literal branches, and empty record literals `P {}`.
+//!   inside interpolation slots, `if` there other than as the whole slot (a
+//!   head ending in a path or cast takes a literal first branch), and empty
+//!   record literals `P {}`.
 //! - Empty or comment-only `if`/`while`/`for` bodies after a head ending in an
 //!   identifier (the X3 trap makes it unsound: `if n == n {}` is E0000),
 //!   bare `{ }` blocks as statements, `if`/`match` followed by an operator where
