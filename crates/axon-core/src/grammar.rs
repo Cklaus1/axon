@@ -70,9 +70,14 @@
 //!   literal brace, a lone `}` is literal text, `{ expr }` is an interpolation
 //!   slot (`token.rs:303-310`). A slot holds a same-line, brace-free expression;
 //!   a string inside it is only a whole call argument or array element (after
-//!   `(`, `[` or `,`), never the slot's first token, and holds no `{`, `}`, `\`
-//!   or newline: either nested (`"a"`, `token.rs:430-441`, `opens_operand`) or
-//!   with escaped quotes (`\"a\"`, unescaped into the slot text, :190-196).
+//!   `(`, `[` or `,`), never the slot's first token, and holds no `{`, `}` or
+//!   raw newline. Either nested (`"a"`, `token.rs:430-441`, `opens_operand`;
+//!   any escape) or with escaped quotes (`\"a\"`): the outer string is
+//!   unescaped first (`lex_str`) and the slot is re-lexed from that value
+//!   (:190-196), so the body takes `\n`, `\t`, `\r` (raw control characters in
+//!   the inner string) and `\\` followed by a plain character, `\\` or `\"`
+//!   (one inner escape); `\\` before `\n` (an inner `\` + newline) and a lone
+//!   `\\` before the closing `\"` are lex errors.
 //! - Precedence (:2859-3060): `||` < `&&` < `|` < `^` < `&` < comparison < `<<`
 //!   `>>` < `+ -` < `* / %`. All but comparison are left-associative, so the
 //!   grammar flattens them into one chain per level group; comparison is
@@ -98,13 +103,17 @@
 //! `IDENT {` is always a record literal (:3737-3746), so a record literal needs a
 //! field, and the body after an `if`/`while`/`for` head may be empty (or
 //! comment-only) only when the head's last operand ends in a literal, `)`, `]`,
-//! `?`, `.0` or the `}` of an `if`/`match` (a `match` body always has an arm).
+//! `?`, a field `.f` or `.0`, a cast `as T`, or the `}` of an `if`/`match` (a
+//! `match` body always has an arm; after `.f` and `as T` the parser never
+//! looks for a record literal).
 //! `A::B {` followed by an identifier is always a variant literal (:3700-3703),
 //! so after a head ending in a bare `A::B` path the body is empty, comment-only,
 //! or starts with a keyword statement (`let`, `return`, `break`, `continue`,
-//! `while`, `for`, `if`, `match`); a `{ }` block is never a statement or a first
-//! operand (it is a `let`/`return`/arm value, a paren element, or a right
-//! operand). `if`/`match` (and a closure) are whole expressions where
+//! `while`, `for`, `if`, `match`) or an expression whose first token is not an
+//! identifier (literal, `None`, `Some(`/`Ok(`/`Err(`, `(`, `[`, `-`, `!`), as in
+//! `if p.0 == K::A { "a" } else { "b" }`; a `{ }` block is never a statement or
+//! a first operand (it is a `let`/`return`/arm value, a paren element, or a
+//! right operand). `if`/`match` (and a closure) are whole expressions where
 //! `parse_expr` starts (statement, `let` value, arm body, call argument, array
 //! element, paren group: :1985-1986 returns there), and plain operands where
 //! `parse_logical`/`parse_unary` reach `parse_primary_inner` (:3491-3492): every
@@ -125,7 +134,8 @@
 //! - Attributes `@[...]` / `#[...]`: the card forbids capability attributes.
 //! - `mod`, `use`, `pub`: the card says there are no imports (one file).
 //! - `trait`, `impl`, `dyn`, `self`, method calls `x.m()`: never taught; with no
-//!   `impl` a method call is always an error (E0403).
+//!   `impl` a method call is always an error (E0403: `s.len()`, fixture
+//!   `reject/method_call.ax`).
 //! - Generic bounds `<T: Eq>`, empty `<>`, generic `type`s, turbofish calls and
 //!   effect rows `| {IO}`: the card shows none.
 //! - Refinements `where`, union types `A | B`: not taught.
@@ -134,8 +144,18 @@
 //!   uncertainty literals, `ai_extract::<T>` turbofish, the call `tier:` argument.
 //! - Paren lambdas `(a) => e` and `|| e` closures: the card teaches `|a: T| e`.
 //!   A `||` that starts a line at depth 0 is such a closure, i.e. a NEW statement
-//!   (:2863, :3627): `let ok = a\n    || b` silently drops `|| b`, so the grammar
-//!   keeps `||` at the end of the line instead.
+//!   (:2863, :3627): `let ok = a == 0\n    || a == 5` parses, but `ok` is
+//!   `false` for `a = 5` because `|| a == 5` is a discarded closure statement
+//!   (`reject/line_led_or_continuation.ax`), so the grammar keeps `||` at the
+//!   end of the line instead.
+//! - A `let` value that is only a comment: `let p = /* c */` followed on a later
+//!   line by `let q = 2` parses as `let p = let q = 2` (a nested `let`, so
+//!   `p = ()`; `reject/let_value_comment_then_let.ax`). A `let` value is an
+//!   expression or block, never a statement.
+//! - Interpolated strings as match patterns: `Err("bad {to_str(x + 1)}") =>`
+//!   parses but is compared as the literal text, so it never matches `"bad 1"`
+//!   (`reject/interpolated_string_pattern.ax`); pattern strings take no `{`
+//!   except `{{`.
 //! - Match guards `pat if c =>`: not taught, and `if (c) =>` parses as a paren
 //!   lambda (`is_paren_lambda`, :617-640).
 //! - Unary `~`, and binary `&` without following whitespace.
@@ -148,7 +168,7 @@
 //!   inside interpolation slots, `if` there other than as the whole slot with
 //!   literal branches, and empty record literals `P {}`.
 //! - Empty or comment-only `if`/`while`/`for` bodies after a head ending in an
-//!   identifier, a field `.f` or a cast (the X3 trap makes the first unsound),
+//!   identifier (the X3 trap makes it unsound: `if n == n {}` is E0000),
 //!   bare `{ }` blocks as statements, `if`/`match` followed by an operator where
 //!   `parse_expr` starts, string literals at a slot's start, and comments inside
 //!   slots.
