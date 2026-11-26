@@ -1,0 +1,25 @@
+type K = A | B
+type R = { x: i64, k: K }
+
+fn pick(r: R) -> str {
+    return if r.k == K::A { "a" } else { "b" }
+}
+
+fn main() -> i64 {
+    let p = (K::A, 1)
+    let r = R { x: 1, k: K::B }
+    let s = if p.0 == K::A { "a" } else { "b" }
+    let t = if r.k == K::A { 1 + 2 } else if r.k == K::B { -1 } else { 0 }
+    let u = if p.0 == K::B { None } else { Some(1) }
+    let v = if r.k == K::A { Ok(1) } else { Err("b") }
+    let w = if r.k == K::A { (1 < 2) } else { [3, 4][0] as i64 > 2 }
+    if r.k == K::A { 1 } else { 2 }
+    if p.0 == K::B {
+        false
+    } else {
+        !true
+    }
+    println(if r.k == K::A { "a" } else { "b" })
+    println(s + pick(r))
+    0
+}

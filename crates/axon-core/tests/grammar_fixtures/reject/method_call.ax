@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let s = "a"
+    let n = s.len()
+    n
+}
