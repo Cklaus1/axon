@@ -30,12 +30,15 @@
 //!   that may sit at depth 0 (record-literal fields, `if`/`match` heads, closure
 //!   bodies, arm bodies) always use the stricter line rules, which the parser also
 //!   accepts at depth > 0.
-//! - Statements in a block are separated by a line break, or by same-line space
+//! - Statements in a block are separated by a line break, by same-line space
 //!   when the next statement cannot continue the previous one (it does not start
-//!   with `(`, `[`, `-`, `&`, `|` or `{`; N1, :1932-1937). A value-less `return`
-//!   is the last statement of its block. Match arms are separated by `,`, a line
-//!   break or same-line space; an arm after a line break or space does not start
-//!   with `(` or `-` (inside call parens the arm list is at depth > 0).
+//!   with `(`, `[`, `-`, `&`, `|` or `{`; N1, :1932-1937), or by one `;` (eaten
+//!   once after each statement, :1936, :2063, :2080, :2428; `;;` and a `;` after
+//!   a match arm are errors). A trailing `;` may end the block. A value-less
+//!   `return` (also `return;`, :2566) is the last statement of its block. Match
+//!   arms are separated by `,`, a line break or same-line space; an arm after a
+//!   line break or space does not start with `(` or `-` (inside call parens the
+//!   arm list is at depth > 0).
 //! - After every binary operator the whitespace is empty or starts with a blank
 //!   or newline, so `/` is never followed by `/` (a comment).
 //!
@@ -46,18 +49,22 @@
 //!   character either leaves the trie or the identifier continues past a full
 //!   keyword. `mut` is reserved here because `&mut`/`let mut` (:537, :2504) give
 //!   it a contextual role.
-//! - Integer literals: decimal at most 18 digits (single `_` between digits) and
-//!   hex `0x` at most 15 digits, so no literal can overflow i64 (`token.rs:766-772`).
-//!   This under-approximates: 19-digit decimals up to 9223372036854775807 and
-//!   16-digit hex up to `0x7FFF_FFFF_FFFF_FFFF` are valid Axon but rejected here.
+//! - Integer literals: decimal at most 18 digits (single `_` between digits), or
+//!   19 digits without `_` up to 9223372036854775807 (digit-wise bound), and hex
+//!   `0x` up to `0x7FFFFFFFFFFFFFFF`, so no literal overflows i64
+//!   (`token.rs:766-772`). Under-approximation: 19-digit decimals with `_` and
+//!   hex with `_` are valid Axon but rejected here.
 //!   Floats `[0-9]+ "." [0-9]+` (no `_`, no exponent). Literals take no postfix
 //!   operators (`1_0.5` is a lex error, `token.rs:708-735`), only `as T`.
-//! - Strings: escapes `\n \t \r \0 \\ \"` only; `{{` is a literal brace, a lone
-//!   `}` is literal text, `{ expr }` is an interpolation slot (`token.rs:303-310`).
-//!   A slot holds a same-line, brace-free expression; a nested string inside it
-//!   (`token.rs:430-441`, `opens_operand`) is only a whole call argument or array
-//!   element (after `(`, `[` or `,`), never the slot's first token, and holds
-//!   no `{`, `}`, `\` or newline.
+//! - Strings: `\` takes any next character except a newline, `{` or `}`
+//!   (`escape_len`, `token.rs:565-570`; `\{` would hide a slot from the lexer but
+//!   not from `parse_fmt_str_raw`, which reads the unescaped value). `{{` is a
+//!   literal brace, a lone `}` is literal text, `{ expr }` is an interpolation
+//!   slot (`token.rs:303-310`). A slot holds a same-line, brace-free expression;
+//!   a string inside it is only a whole call argument or array element (after
+//!   `(`, `[` or `,`), never the slot's first token, and holds no `{`, `}`, `\`
+//!   or newline: either nested (`"a"`, `token.rs:430-441`, `opens_operand`) or
+//!   with escaped quotes (`\"a\"`, unescaped into the slot text, :190-196).
 //! - Comparison is non-associative (:3009-3012): one comparison per operand of
 //!   `||`/`&&`.
 //!
@@ -70,20 +77,28 @@
 //! `for x in a..b` / `a..=b` / collection. Expressions: `|| && == != < > <= >=
 //! + - * / %`, unary `- ! & &mut`, postfix `? .f .0 [i] as T`, calls on a name,
 //! record and enum-variant literals, `Some`/`Ok`/`Err`, tuples, arrays, `if`/`else`,
-//! `match` (or-patterns, tuple/variant/literal patterns), closures `|a: T, b| e`,
-//! blocks, interpolated strings. Traps: `&mut` borrows only before an identifier,
-//! `[` or `(` (:537); `IDENT {` is always a record literal (:3737-3746), so a
-//! record literal needs a field and the body after an `if`/`while`/`for`/`match`
-//! head is never empty; `A::B {` followed by an identifier is always a variant
-//! literal (:3700-3703), so a head never ends in a bare `A::B` path and a `{ }`
-//! block is never a statement or a first operand (it is a `let`/arm value, a
-//! paren element, or a right operand); `if`/`match` are whole expressions only,
-//! never operands (:1985-1992: a statement-level `if`/`match` ends at its `}`);
-//! `else` is followed only by `if` or a block (:2633); a closure is a whole
-//! expression (its body takes everything after it, :3637-3680); a typed
-//! `let`/`ref` type never ends in `>` touching `=` (`>=` lexes as one token); a
-//! closure parameter type never ends in `>>`, and `>>` never closes two generic
-//! lists before `,` (:565-589); `x as T` is never followed by `<` (:3212-3230).
+//! `if let P = e`, `match` (or-patterns, tuple/variant/literal patterns; an arm
+//! body may be an assignment, `break` or `continue`, :2002-2047), closures
+//! `|a: T, b| e` and `|a: T| -> R { .. }` (:3662-3665), blocks, interpolated
+//! strings. Traps: `&mut` borrows only before an identifier, `[` or `(` (:537);
+//! `IDENT {` is always a record literal (:3737-3746), so a record literal needs a
+//! field, and the body after an `if`/`while`/`for` head may be empty (or
+//! comment-only) only when the head's last operand ends in a literal, `)`, `]`,
+//! `?`, `.0` or the `}` of an `if`/`match` (a `match` body always has an arm);
+//! `A::B {` followed by an identifier is always a variant literal (:3700-3703),
+//! so a head never ends in a bare `A::B` path and a `{ }` block is never a
+//! statement or a first operand (it is a `let`/arm value, a paren element, or a
+//! right operand). `if`/`match` (and a closure) are whole expressions where
+//! `parse_expr` starts (statement, `let` value, arm body, call argument, array
+//! element, paren group: :1985-1986 returns there), and plain operands where
+//! `parse_logical`/`parse_unary` reach `parse_primary_inner` (:3491-3492): every
+//! right operand, `-`/`!`/`&` operands, and every operand of an `if`/`while`/
+//! `for`/`match` head or a closure body; they take no postfix or `as` here.
+//! `else` is followed only by `if` or a block (:2633); a closure body takes
+//! everything after it (:3637-3680); a typed `let`/`ref` type never ends in `>`
+//! touching `=` (`>=` lexes as one token); a closure parameter type never ends in
+//! `>>`, and `>>` never closes two generic lists before `,` (:565-589); `x as T`
+//! is never followed by `<` (:3212-3230).
 //!
 //! # Excluded constructs (parser accepts them; the grammar does not)
 //!
@@ -100,16 +115,17 @@
 //! - Match guards `pat if c =>`: not taught, and `if (c) =>` parses as a paren
 //!   lambda (`is_paren_lambda`, :617-640).
 //! - Bitwise `| ^ & ~ << >>`: not taught; they collide with closures and borrows.
-//! - `if let` / `while let`, `for (a, b) in`: not taught.
-//! - Decimal `1.50d`, octal, binary, float exponents, raw `r"..."` strings,
-//!   escapes other than the six above: not taught.
-//! - `;`: the card says "No semicolons".
+//! - `while let`, `for (a, b) in`, and a closure body after `-> R` that is not a
+//!   block, or a return type split across lines: not taught.
+//! - Decimal `1.50d`, octal, binary, float exponents, raw `r"..."` strings: not
+//!   taught.
 //! - Top-level `let`: the card's items are `fn` and `type`.
 //! - Calls on anything but a name (`f(x)(y)`), record literals, blocks, closures
 //!   and `if`/`match` inside interpolation slots, and empty record literals `P {}`.
-//! - Empty `if`/`while`/`for`/`match` bodies `{}` (the X3 trap above makes them
-//!   unsound after an identifier head), bare `{ }` blocks as statements,
-//!   `if`/`match` as operands, and string literals at a slot's start (`{"a"}`).
+//! - Empty or comment-only `if`/`while`/`for` bodies after a head ending in an
+//!   identifier, a path, a field `.f` or a cast (the X3 trap makes the first two
+//!   unsound), bare `{ }` blocks as statements, `if`/`match` followed by an
+//!   operator where `parse_expr` starts, and string literals at a slot's start.
 //! - Block comments (see above).
 
 /// The served grammar text (`axon grammar` prints it verbatim).
