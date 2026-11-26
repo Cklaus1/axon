@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let r = parse_int("1")
+    let xs = [match r { _ => 1 } + 1]
+    xs[0]
+}

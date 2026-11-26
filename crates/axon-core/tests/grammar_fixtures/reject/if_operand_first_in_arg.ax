@@ -1,0 +1,6 @@
+fn f(a: i64) -> i64 { a }
+
+fn main() -> i64 {
+    let c = true
+    f(if c { 1 } else { 2 } + 1)
+}
