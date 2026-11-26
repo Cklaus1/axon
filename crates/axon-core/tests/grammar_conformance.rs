@@ -927,30 +927,70 @@ fn line_col(s: &str, byte: usize) -> (usize, usize) {
     (line, col)
 }
 
-/// Greedy chunk deletion keeping "grammar accepts, parser rejects": a short counterexample for the
-/// failure report (bounded number of recognizer runs).
+/// Greedy deletion keeping "grammar accepts, parser rejects": a short counterexample for the
+/// failure report (bounded number of recognizer runs). Alternates chunk deletion with deletion of
+/// bracket groups (their contents, or the group with a preceding `,`), which chunking cannot do
+/// without unbalancing the text.
 fn minimize(c: &Compiled, text: &str) -> String {
-    let bad = |s: &str| c.accepts(s) && axon_core::parse_source_located(strip_fence(s)).is_err();
+    let bad = |s: &[char]| {
+        let s: String = s.iter().collect();
+        c.accepts(&s) && axon_core::parse_source_located(strip_fence(&s)).is_err()
+    };
     let mut cur: Vec<char> = text.chars().collect();
-    let mut budget = 4000;
+    let mut budget = 6000;
     let mut chunk = (cur.len() / 2).max(1);
     loop {
         let before = cur.len();
         let mut i = 0;
         while i < cur.len() && budget > 0 {
             let end = (i + chunk).min(cur.len());
-            let cand: String = cur[..i].iter().chain(&cur[end..]).collect();
+            let cand: Vec<char> = cur[..i].iter().chain(&cur[end..]).copied().collect();
             budget -= 1;
             if bad(&cand) {
-                cur = cand.chars().collect();
+                cur = cand;
             } else {
                 i += chunk;
             }
         }
-        if budget == 0 || (chunk == 1 && cur.len() == before) {
+        if chunk > 1 {
+            chunk /= 2;
+            continue;
+        }
+        // bracket groups, innermost first by closing position
+        let mut pairs = Vec::new();
+        let mut stack = Vec::new();
+        for (k, &ch) in cur.iter().enumerate() {
+            match ch {
+                '(' | '[' | '<' | '{' => stack.push(k),
+                ')' | ']' | '>' | '}' => {
+                    if let Some(o) = stack.pop() {
+                        pairs.push((o, k));
+                    }
+                }
+                _ => {}
+            }
+        }
+        'pairs: for &(o, k) in pairs.iter().rev() {
+            let lead = if o > 0 && cur[o - 1] == ',' { o - 1 } else { o };
+            // the whole list item holding the group: back to the previous separator, through a
+            // following `,`
+            let item = (0..o).rev().find(|&p| matches!(cur[p], ',' | '(' | '[' | '{' | '\n')).map_or(0, |p| p + 1);
+            let tail = if cur.get(k + 1) == Some(&',') { k + 2 } else { k + 1 };
+            for (from, to) in [(item, tail), (o + 1, k), (lead, k + 1), (o, k + 1)] {
+                if budget == 0 || from >= to {
+                    continue;
+                }
+                budget -= 1;
+                let cand: Vec<char> = cur[..from].iter().chain(&cur[to..]).copied().collect();
+                if bad(&cand) {
+                    cur = cand;
+                    break 'pairs;
+                }
+            }
+        }
+        if budget == 0 || cur.len() == before {
             return cur.into_iter().collect();
         }
-        chunk = (chunk / 2).max(1);
     }
 }
 
