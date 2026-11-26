@@ -28,7 +28,8 @@ cb ::= "{" w bd w "}"
 bd ::= st (n st | sp sn)* (n "return")? | "return"
 st ::= sk | ex
 sn ::= sk | fm | e1
-sk ::= "let" sp (("mut" sp)? id (s ":" s ty)? | "(" s id (s "," s id)+ s ")") s "=" wa ex | "ref" sp id (s ":" s ty)? s "=" wa ex | pl s "=" wa ex | "return" sp ex | "break" | "continue" | "while" sp hd s cb | "for" sp id sp "in" sp hd (s ".." "="? s hd)? s cb
+sk ::= "let" sp (("mut" sp)? id ta | "(" s id (s "," s id)+ s ")" s) "=" wa ex | "ref" sp id ta "=" wa ex | pl s "=" wa ex | "return" sp ex | "break" | "continue" | "while" sp hd s cb | "for" sp id sp "in" sp hd (s ".." "="? s hd)? s cb
+ta ::= s ":" s (tz s | ty sp) | s
 pl ::= id ("." id | "[" w pe w "]")*
 ex ::= cl | fm | ch (s lo wa cx)*
 ch ::= hu (s ao wa un)* (s cg wa ax)? | (hz | hu s ao wa (un s ao wa)* uz) s "<" wa ax
