@@ -1,0 +1,17 @@
+enum K { A, B }
+
+fn main() -> i64 {
+    let n = 3
+    let c = n > 1
+    let xs = ["a", "b"]
+    let k = K::A
+    let s = "v: {if n == -1 { \"none\" } else { to_str(n) }}\n"
+    print(s)
+    print("v: {if c { to_str(n) } else { \"b\" }}\n")
+    print("v: {if n == -1 { str_join(xs, to_str(n)) } else { to_str(len(xs)) }}\n")
+    print("v: {if -1 < n { n + 1 } else { -n }}\n")
+    print("v: {if xs[0] == \"a\" { xs[1] } else { xs[0] }}\n")
+    print("v: {if n > 0 { n } else if n < 0 { -n } else { 0 }}\n")
+    print("v: {if k == K::A { 1 } else { n }}\n")
+    0
+}
