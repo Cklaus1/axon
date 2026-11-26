@@ -16,9 +16,9 @@ script), or if a later commit touches `crates/axon-core/src` (the note is then s
 `python3 tasks/r51-pci-regen.py`).
 
 <!-- BEGIN MECHANICAL (scripts/pci_delta.py) -->
-generated-at: 2fca47b85b5a3703537b221bc9a127d573706699
+generated-at: 183a4b7c59d458317b81e3b1acfaef596fd61ed2
 
-`git diff --numstat 31413ca7..2fca47b8 -- crates/axon-core/src`:
+`git diff --numstat 31413ca7..183a4b7c -- crates/axon-core/src`:
 
 | file | added | removed |
 |---|---|---|
@@ -111,7 +111,7 @@ generated-at: 2fca47b85b5a3703537b221bc9a127d573706699
 | `crates/axon-core/src/types.rs` | 120 | 2 |
 | total | 74469 | 10142 |
 
-`git log --reverse 31413ca7..2fca47b8 -- crates/axon-core/src`:
+`git log --reverse 31413ca7..183a4b7c -- crates/axon-core/src`:
 
 | commit | theme | what it does to pass/fail (from its message) |
 |---|---|---|
@@ -594,7 +594,8 @@ generated-at: 2fca47b85b5a3703537b221bc9a127d573706699
 | 7c28e50a | LV-1 axon grammar | DOC only (grammar.rs comments): round-5 grammar rules (>> touching =, float exponents, slot-if expression branches) and the top-level let exclusion. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
 | e371d56f | LV-1 axon grammar | DOC only (grammar.rs comments): round-6 >-run parity rule for nested generic closings. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
 | 2fca47b8 | LV-1 axon grammar | FORMAT only (cargo fmt): lib.rs moves the `pub mod grammar;` declaration after `pub mod error;`. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
-| 479 commits | | |
+| 183a4b7c | LV-1 axon grammar | HELP text only (main.rs doc comment of the `axon grammar` verb, rendered by `axon reference` and --help): `constrained-decoding` is no longer split across two doc lines; AXON_REFERENCE.md regenerated with the new verb. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 480 commits | | |
 <!-- END MECHANICAL -->
 
 
