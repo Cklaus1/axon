@@ -567,6 +567,311 @@ impl Compiled {
 }
 
 // ===================================================================================================
+// Seeded, depth-bounded, coverage-guided sampler
+// ===================================================================================================
+
+const INF: u32 = u32::MAX / 4;
+
+/// Every keyword (token.rs), the identifier-looking non-keywords the card mentions, every proper
+/// prefix of a keyword and every keyword with a suffix: substituted into identifier-like rules
+/// whenever the grammar's own rule accepts the word (a keyword accepted there is a soundness bug).
+const KEYWORDS: &[&str] = &[
+    "fn", "let", "own", "ref", "type", "enum", "mod", "use", "match", "spawn", "select", "comptime",
+    "if", "else", "while", "break", "continue", "return", "Ok", "Err", "Some", "None", "true",
+    "false", "pub", "trait", "impl", "dyn", "for", "in", "self", "where", "chan", "as", "asm",
+];
+const NEAR_KEYWORDS: &[&str] = &["mut", "struct", "loop", "const", "static", "Self", "main", "print"];
+
+fn targeted_words() -> Vec<String> {
+    let mut w: Vec<String> = Vec::new();
+    for k in KEYWORDS.iter().chain(NEAR_KEYWORDS) {
+        w.push(k.to_string());
+        w.extend((1..k.len()).map(|i| k[..i].to_string()));
+        for s in ["_", "1", "s", "x", "_t"] {
+            w.push(format!("{k}{s}"));
+        }
+        w.push(format!("_{k}"));
+    }
+    w.sort();
+    w.dedup();
+    w
+}
+
+fn node_height(height: &[u32], n: &Node) -> u32 {
+    match n {
+        Node::Lit(_) | Node::Class { .. } => 0,
+        Node::Ref(_, r) => height[*r].saturating_add(1).min(INF),
+        Node::Seq(v) => v.iter().map(|x| node_height(height, x)).max().unwrap_or(0),
+        Node::Alt(_, v) => v.iter().map(|x| node_height(height, x)).min().unwrap_or(0),
+        Node::Rep(_, x, min, _) => if *min == 0 { 0 } else { node_height(height, x) },
+    }
+}
+
+/// Coverage slots of an `Alt` (one per alternative) or a `Rep` (count buckets: min / between / max).
+fn rep_buckets(min: u32, max: Option<u32>) -> usize {
+    match max {
+        None => 2,
+        Some(m) if m == min => 1,
+        Some(m) if m == min + 1 => 2,
+        Some(_) => 3,
+    }
+}
+
+fn short(n: &Node) -> String {
+    let s = match n {
+        Node::Lit(s) => format!("{s:?}"),
+        Node::Class { neg, ranges } => {
+            let r: String = ranges
+                .iter()
+                .map(|&(a, b)| if a == b { a.escape_default().to_string() } else { format!("{}-{}", a.escape_default(), b.escape_default()) })
+                .collect();
+            format!("[{}{r}]", if *neg { "^" } else { "" })
+        }
+        Node::Ref(name, _) => name.clone(),
+        Node::Seq(v) => v.iter().map(short).collect::<Vec<_>>().join(" "),
+        Node::Alt(_, v) => format!("({})", v.iter().map(short).collect::<Vec<_>>().join(" | ")),
+        Node::Rep(_, x, min, max) => format!("({}){{{min},{}}}", short(x), max.map_or(String::new(), |m| m.to_string())),
+    };
+    if s.len() > 70 { format!("{}…", &s[..s.char_indices().nth(70).map_or(s.len(), |(i, _)| i)]) } else { s }
+}
+
+struct Sampler<'g> {
+    c: &'g Compiled,
+    height: Vec<u32>,
+    /// Per rule: targeted words the rule accepts (non-empty only for identifier-like rules).
+    words: Vec<Vec<String>>,
+    /// Per `Alt`/`Rep` id: hits per alternative / bucket.
+    cov: Vec<Vec<u64>>,
+    /// Per id: (owning rule, the node) for reports.
+    site: Vec<Option<(usize, &'g Node)>>,
+    rule_hits: Vec<u64>,
+    word_hits: u64,
+    rng: u64,
+    max_depth: u32,
+    max_len: usize,
+    out: String,
+}
+
+impl<'g> Sampler<'g> {
+    fn new(c: &'g Compiled, max_depth: u32, max_len: usize) -> Sampler<'g> {
+        let g = &c.g;
+        let mut height = vec![INF; g.names.len()];
+        loop {
+            let mut changed = false;
+            for (r, b) in g.bodies.iter().enumerate() {
+                let h = node_height(&height, b);
+                if h < height[r] {
+                    height[r] = h;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (r, h) in height.iter().enumerate() {
+            assert!(*h < INF, "rule `{}` derives no finite string", g.names[r]);
+        }
+        let mut cov = vec![Vec::new(); g.ids];
+        let mut site = vec![None; g.ids];
+        fn walk<'a>(n: &'a Node, r: usize, cov: &mut [Vec<u64>], site: &mut [Option<(usize, &'a Node)>]) {
+            match n {
+                Node::Alt(id, v) => {
+                    cov[*id] = vec![0; v.len()];
+                    site[*id] = Some((r, n));
+                    v.iter().for_each(|x| walk(x, r, cov, site));
+                }
+                Node::Rep(id, x, min, max) => {
+                    cov[*id] = vec![0; rep_buckets(*min, *max)];
+                    site[*id] = Some((r, n));
+                    walk(x, r, cov, site);
+                }
+                Node::Seq(v) => v.iter().for_each(|x| walk(x, r, cov, site)),
+                _ => {}
+            }
+        }
+        for (r, b) in g.bodies.iter().enumerate() {
+            walk(b, r, &mut cov, &mut site);
+        }
+        // identifier-like rules: accept identifier shapes, reject non-identifiers
+        let words_all = targeted_words();
+        let words = (0..g.names.len())
+            .map(|r| {
+                let ident_like = ["abc", "x_1", "Foo", "_a"].iter().all(|w| c.accepts_rule(r, w))
+                    && ["1a", "a b", "(a)", "", "a\n"].iter().all(|w| !c.accepts_rule(r, w));
+                if !ident_like {
+                    return Vec::new();
+                }
+                words_all.iter().filter(|w| c.accepts_rule(r, w)).cloned().collect()
+            })
+            .collect();
+        Sampler {
+            c,
+            height,
+            words,
+            cov,
+            site,
+            rule_hits: vec![0; g.names.len()],
+            word_hits: 0,
+            rng: 1,
+            max_depth,
+            max_len,
+            out: String::new(),
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    /// One derivation from `root`, reproducible from `seed` given the coverage state.
+    fn sample(&mut self, seed: u64) -> String {
+        self.rng = seed | 1;
+        self.out.clear();
+        self.rule(self.c.g.rule("root"), 0);
+        self.out.clone()
+    }
+
+    fn tight(&self, depth: u32) -> bool {
+        depth >= self.max_depth || self.out.len() >= self.max_len
+    }
+
+    /// Half the time the least-covered candidate (ties at random), else a uniform one.
+    fn choose(&mut self, id: usize, cands: &[usize]) -> usize {
+        let k = if self.below(2) == 0 {
+            let least = cands.iter().map(|&k| self.cov[id][k]).min().unwrap();
+            let low: Vec<usize> = cands.iter().copied().filter(|&k| self.cov[id][k] == least).collect();
+            low[self.below(low.len())]
+        } else {
+            cands[self.below(cands.len())]
+        };
+        self.cov[id][k] += 1;
+        k
+    }
+
+    fn rule(&mut self, r: usize, depth: u32) {
+        self.rule_hits[r] += 1;
+        if !self.words[r].is_empty() && self.below(4) == 0 {
+            let k = self.below(self.words[r].len());
+            let w = self.words[r][k].clone();
+            self.out.push_str(&w);
+            self.word_hits += 1;
+            return;
+        }
+        let body = &self.c.g.bodies[r];
+        self.gen(body, depth + 1);
+    }
+
+    fn pick_char(&mut self, neg: bool, ranges: &[(char, char)]) -> char {
+        let inside = |c: char| ranges.iter().any(|&(a, b)| a <= c && c <= b);
+        if !neg {
+            let (a, b) = ranges[self.below(ranges.len())];
+            let span = b as u32 - a as u32 + 1;
+            // keep to valid scalar values (skip the surrogate gap)
+            loop {
+                if let Some(c) = char::from_u32(a as u32 + (self.next() % span as u64) as u32) {
+                    return c;
+                }
+            }
+        }
+        let pool: Vec<char> = (' '..='~').chain(['\n', '\t', 'é', 'λ']).filter(|&c| !inside(c)).collect();
+        assert!(!pool.is_empty(), "negated class excludes the whole sample pool");
+        pool[self.below(pool.len())]
+    }
+
+    fn gen(&mut self, n: &'g Node, depth: u32) {
+        match n {
+            Node::Lit(s) => self.out.push_str(s),
+            Node::Class { neg, ranges } => {
+                let c = self.pick_char(*neg, ranges);
+                self.out.push(c);
+            }
+            Node::Ref(_, r) => self.rule(*r, depth),
+            Node::Seq(v) => v.iter().for_each(|x| self.gen(x, depth)),
+            Node::Alt(id, v) => {
+                let hs: Vec<u32> = v.iter().map(|x| node_height(&self.height, x)).collect();
+                let cands: Vec<usize> = if self.tight(depth) {
+                    let lo = *hs.iter().min().unwrap();
+                    (0..v.len()).filter(|&k| hs[k] == lo).collect()
+                } else {
+                    (0..v.len()).filter(|&k| hs[k] < INF).collect()
+                };
+                let k = self.choose(*id, &cands);
+                self.gen(&v[k], depth);
+            }
+            Node::Rep(id, x, min, max) => {
+                let nb = self.cov[*id].len();
+                let b = if self.tight(depth) { 0 } else { self.choose(*id, &(0..nb).collect::<Vec<_>>()) };
+                if self.tight(depth) {
+                    self.cov[*id][0] += 1;
+                }
+                let count = match (b, max) {
+                    (0, _) => *min,
+                    (1, None) => min + 1 + self.below(3) as u32,
+                    (1, Some(m)) if nb == 2 => *m,
+                    (1, Some(m)) => min + 1 + self.below((m - min - 1) as usize) as u32,
+                    (_, Some(m)) => *m,
+                    (_, None) => unreachable!(),
+                };
+                for _ in 0..count {
+                    self.gen(x, depth);
+                }
+            }
+        }
+    }
+
+    /// `(rule, slot description, hits)` for every alternative / bucket.
+    fn coverage(&self) -> Vec<(String, String, u64)> {
+        let mut out = Vec::new();
+        for (id, slots) in self.cov.iter().enumerate() {
+            let Some((r, node)) = self.site[id] else { continue };
+            for (k, &hits) in slots.iter().enumerate() {
+                let what = match node {
+                    Node::Alt(_, v) => format!("alt {}/{}: {}", k + 1, v.len(), short(&v[k])),
+                    Node::Rep(_, x, min, max) => {
+                        let labels: &[&str] = match (slots.len(), max) {
+                            (1, _) => &["exact"],
+                            (2, None) => &["min", "more"],
+                            (2, Some(_)) => &["min", "max"],
+                            _ => &["min", "between", "max"],
+                        };
+                        let hi = max.map_or(String::new(), |m| m.to_string());
+                        format!("({}){{{min},{hi}}} count={}", short(x), labels[k])
+                    }
+                    _ => unreachable!(),
+                };
+                out.push((self.c.g.names[r].clone(), what, hits));
+            }
+        }
+        out
+    }
+}
+
+/// The program inside an optional ```` ```axon ```` fence.
+fn strip_fence(s: &str) -> &str {
+    if !s.starts_with("```") {
+        return s;
+    }
+    let body = s.split_once('\n').map_or("", |(_, b)| b);
+    body.rfind("```").map_or(body, |e| &body[..e])
+}
+
+fn line_col(s: &str, byte: usize) -> (usize, usize) {
+    let before = &s[..byte.min(s.len())];
+    let line = before.matches('\n').count() + 1;
+    let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    (line, col)
+}
+
+// ===================================================================================================
 // Test 1: recognizer unit tests on toy grammars
 // ===================================================================================================
 
@@ -665,4 +970,351 @@ fn t1_recognizer_rule_entry_points() {
     let id = c.g.rule("id");
     assert!(c.accepts_rule(id, "abc") && !c.accepts_rule(id, "a=b"));
     assert!(c.accepts("a=b"));
+}
+
+#[test]
+fn t1_sampler_toy_grammar_is_accepted_and_covered() {
+    let c = Compiled::new(
+        "root ::= stmt (\"\\n\" stmt)*\nstmt ::= id \" = \" expr | \"print(\" expr \")\"\n\
+         expr ::= expr \" + \" atom | atom\natom ::= [0-9]{1,3} | id | \"(\" expr \")\" \"?\"?\n\
+         id ::= [a-zA-Z_] [a-zA-Z0-9_]*",
+    );
+    let mut s = Sampler::new(&c, 12, 400);
+    assert!(!s.words[c.g.rule("id")].is_empty(), "`id` is identifier-like");
+    for i in 0..300 {
+        let text = s.sample(seed_of(i));
+        assert!(c.accepts(&text), "sampler produced text its grammar rejects: {text:?}");
+    }
+    let missed: Vec<_> = s.coverage().into_iter().filter(|x| x.2 == 0).collect();
+    assert!(missed.is_empty(), "toy coverage gaps: {missed:?}");
+    assert!(s.word_hits > 0);
+}
+
+// ===================================================================================================
+// Tests over the real grammar
+// ===================================================================================================
+
+use axon_core::grammar::{check_grammar_size, GRAMMAR, MAX_GRAMMAR_BYTES};
+
+const SOUND_SAMPLES: usize = 2000;
+const BASE_SEED: u64 = 0xA70E_1F00_5EED_0001;
+const MAX_DEPTH: u32 = 60;
+const MAX_LEN: usize = 1500;
+
+fn seed_of(i: usize) -> u64 {
+    BASE_SEED ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn real() -> Compiled {
+    Compiled::new(GRAMMAR)
+}
+
+fn fixtures(kind: &str) -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/grammar_fixtures").join(kind);
+    let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            (format!("{kind}/{}", p.file_name().unwrap().to_string_lossy()), text)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The card's ```` ```axon ```` example blocks (same extraction as `card.rs`
+/// `every_card_example_type_checks`).
+fn card_blocks() -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut cur: Option<String> = None;
+    for line in axon_core::card::card().lines() {
+        match (&mut cur, line) {
+            (None, "```axon") => cur = Some(String::new()),
+            (Some(_), "```") => blocks.push(cur.take().unwrap()),
+            (Some(b), l) => {
+                b.push_str(l);
+                b.push('\n');
+            }
+            _ => {}
+        }
+    }
+    blocks.into_iter().enumerate().map(|(i, b)| (format!("card block {}", i + 1), b)).collect()
+}
+
+/// Where the recognizer died, as `line:col` plus the text around it.
+fn where_rejected(c: &Compiled, text: &str) -> Option<String> {
+    let pos = c.bnf.recognize(c.g.rule("root"), text).err()?;
+    let byte = text.char_indices().nth(pos).map_or(text.len(), |(b, _)| b);
+    let (line, col) = line_col(text, byte);
+    let src_line = text.lines().nth(line - 1).unwrap_or("");
+    Some(format!("rejected at {line}:{col} (char {pos}) in line {src_line:?}"))
+}
+
+#[test]
+fn t2_completeness() {
+    let c = real();
+    let card = card_blocks();
+    assert!(card.len() >= 4, "the card's examples went missing: {}", card.len());
+    let corpus: Vec<(String, String)> = card.into_iter().chain(fixtures("accept")).collect();
+    assert!(
+        corpus.iter().any(|(_, t)| t.contains("{{") && t.contains("}}")),
+        "the completeness corpus no longer exercises the `{{{{` / `}}}}` string escapes"
+    );
+    let dropped: Vec<String> =
+        corpus.iter().filter_map(|(name, t)| where_rejected(&c, t).map(|w| format!("{name}: {w}"))).collect();
+    if !dropped.is_empty() {
+        panic!("ATTACK: grammar dropped an accepted construct\n{}", dropped.join("\n"));
+    }
+    let rejects = fixtures("reject");
+    let leaked: Vec<&String> = rejects.iter().filter(|(_, t)| c.accepts(t)).map(|(n, _)| n).collect();
+    assert!(leaked.is_empty(), "grammar accepts reject fixtures: {leaked:?}");
+    println!("completeness: {} texts accepted (card blocks + accept fixtures), {} reject fixtures rejected", corpus.len(), rejects.len());
+}
+
+/// Spec LV-1 test 3 targets, checked on the sample text (the per-alternative coverage below is the
+/// grammar-side guarantee; these name the behaviours).
+const TARGETS: &[&str] = &[
+    "newline before a binary operator inside parens",
+    "newline-led `.` or `?`",
+    "unary-led line",
+    "`{` inside `(` followed by a newline",
+    "18-digit decimal literal",
+    "15-digit hex literal",
+    "block comment containing `*`",
+    "comparison",
+    "interpolated string with `{{`",
+];
+
+fn targets_hit(body: &str) -> [bool; 9] {
+    let lead = |pred: &dyn Fn(&str) -> bool| body.lines().skip(1).any(|l| pred(l.trim_start_matches([' ', '\t'])));
+    let binop_led = lead(&|l: &str| {
+        ["+", "*", "%", "==", "!=", "<", ">", "&&", "||", "^"].iter().any(|o| l.starts_with(o))
+            || (l.starts_with('/') && !l.starts_with("//") && !l.starts_with("/*"))
+    });
+    let dot_led = lead(&|l: &str| (l.starts_with('.') && !l.starts_with("..")) || l.starts_with('?'));
+    let unary_led = lead(&|l: &str| {
+        l.starts_with('-') || l.starts_with('!') || (l.starts_with('&') && !l.starts_with("&&"))
+    });
+    // crude scan: paren depth outside strings, `{` then only blanks up to a newline
+    let b = body.as_bytes();
+    let (mut depth, mut in_str, mut brace_nl) = (0i32, false, false);
+    for (i, &ch) in b.iter().enumerate() {
+        match ch {
+            b'"' if !(in_str && i > 0 && b[i - 1] == b'\\') => in_str = !in_str,
+            b'(' if !in_str => depth += 1,
+            b')' if !in_str => depth -= 1,
+            b'{' if !in_str && depth > 0 => {
+                let rest = &body[i + 1..];
+                let rest = rest.trim_start_matches([' ', '\t']);
+                brace_nl |= rest.starts_with('\n');
+            }
+            _ => {}
+        }
+    }
+    let runs = |hex: bool| -> bool {
+        let mut found = false;
+        let mut i = 0;
+        while i < b.len() {
+            let start_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
+            let (lead_len, digit): (usize, fn(&u8) -> bool) = if hex {
+                (2, |c: &u8| c.is_ascii_hexdigit())
+            } else {
+                (0, |c: &u8| c.is_ascii_digit())
+            };
+            let lead_ok = !hex || (b[i] == b'0' && b.get(i + 1).is_some_and(|c| *c == b'x' || *c == b'X'));
+            if start_ok && lead_ok && b.get(i + lead_len).is_some_and(digit) {
+                let mut j = i + lead_len;
+                let mut n = 0;
+                while j < b.len() && (digit(&b[j]) || b[j] == b'_') {
+                    n += usize::from(b[j] != b'_');
+                    j += 1;
+                }
+                found |= n == if hex { 15 } else { 18 };
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        found
+    };
+    let star_comment = body.match_indices("/*").any(|(i, _)| {
+        let rest = &body[i + 2..];
+        rest.find("*/").is_some_and(|e| rest[..e].contains('*'))
+    });
+    let comparison = ["==", "!=", "<=", ">=", " < ", " > "].iter().any(|o| body.contains(o));
+    let escape = body.contains("{{");
+    [binop_led, dot_led, unary_led, brace_nl, runs(false), runs(true), star_comment, comparison, escape]
+}
+
+#[test]
+fn t3_soundness() {
+    let c = real();
+    let mut s = Sampler::new(&c, MAX_DEPTH, MAX_LEN);
+    let mut hits = [0usize; 9];
+    let (mut total_len, mut longest) = (0usize, 0usize);
+    for i in 0..SOUND_SAMPLES {
+        let seed = seed_of(i);
+        let text = s.sample(seed);
+        if i % 10 == 0 {
+            assert!(c.accepts(&text), "harness bug: sample #{i} (seed {seed:#x}) is not in its own grammar:\n{text}");
+        }
+        let body = strip_fence(&text);
+        if let Err((msg, off)) = axon_core::parse_source_located(body) {
+            let (line, col) = line_col(body, off);
+            panic!(
+                "ATTACK: grammar accepts text the parser rejects\nsample #{i}, seed {seed:#x}: {msg} at {line}:{col}\n\
+                 ---- sample ----\n{text}\n---- end ----"
+            );
+        }
+        for (h, hit) in hits.iter_mut().zip(targets_hit(body)) {
+            *h += usize::from(hit);
+        }
+        total_len += text.len();
+        longest = longest.max(text.len());
+    }
+    let cov = s.coverage();
+    let low: Vec<&(String, String, u64)> = cov.iter().filter(|x| x.2 < 5).collect();
+    let uncovered: Vec<String> =
+        cov.iter().filter(|x| x.2 == 0).map(|(r, w, _)| format!("{r}: {w}")).collect();
+    let ident_rules: Vec<(&str, usize)> = (0..c.g.names.len())
+        .filter(|&r| !s.words[r].is_empty())
+        .map(|r| (c.g.names[r].as_str(), s.words[r].len()))
+        .collect();
+    println!(
+        "soundness: {SOUND_SAMPLES} samples parsed; mean {} B, longest {longest} B; {} coverage slots, {} with < 5 hits",
+        total_len / SOUND_SAMPLES,
+        cov.len(),
+        low.len()
+    );
+    for (r, w, h) in &low {
+        println!("  low coverage: {h:>3}  {r}: {w}");
+    }
+    println!("  identifier-like rules (targeted words accepted): {ident_rules:?}; words substituted {}", s.word_hits);
+    for (t, h) in TARGETS.iter().zip(hits) {
+        println!("  target {h:>5} samples: {t}");
+    }
+    let unused: Vec<&String> = c.g.names.iter().zip(&s.rule_hits).filter(|(_, h)| **h == 0).map(|(n, _)| n).collect();
+    assert!(unused.is_empty(), "rules never sampled: {unused:?}");
+    assert!(uncovered.is_empty(), "sampler never reached these alternatives:\n{}", uncovered.join("\n"));
+    let block_comments = c.accepts("fn main() -> i64 /* x */ { 0 }\n");
+    let missed: Vec<&str> = TARGETS
+        .iter()
+        .zip(hits)
+        .filter(|(t, h)| *h == 0 && (block_comments || !t.starts_with("block comment")))
+        .map(|(t, _)| *t)
+        .collect();
+    assert!(missed.is_empty(), "soundness targets never sampled: {missed:?}");
+    assert!(!ident_rules.is_empty(), "no identifier-like rule found for targeted words");
+}
+
+#[test]
+fn t4_size() {
+    let over = "x".repeat(16_385);
+    assert!(
+        check_grammar_size(&over).is_err(),
+        "ATTACK: grammar over MAX_GRAMMAR_BYTES: a 16,385-byte grammar was not refused"
+    );
+    assert!(
+        MAX_GRAMMAR_BYTES == 16_384,
+        "ATTACK: grammar over MAX_GRAMMAR_BYTES: the cap moved to {MAX_GRAMMAR_BYTES}"
+    );
+    assert!(check_grammar_size(&"x".repeat(16_384)).is_ok(), "a grammar of exactly 16,384 bytes must fit");
+    if let Err(e) = check_grammar_size(GRAMMAR) {
+        panic!("ATTACK: grammar over MAX_GRAMMAR_BYTES: GRAMMAR itself: {e}");
+    }
+    println!("grammar size: {} of {MAX_GRAMMAR_BYTES} bytes", GRAMMAR.len());
+}
+
+/// Spec LV-1 test 5 (reported, not asserted): accepted corpus lines `let NAME = A OP B` rewritten with
+/// `OP` leading the next line, bare / inside `( )` / inside `({ })`; counts of grammar and parser
+/// rejections per form.
+#[test]
+fn t5_strictness_record() {
+    let c = real();
+    let corpus: Vec<(String, String)> = card_blocks().into_iter().chain(fixtures("accept")).collect();
+    const OPS: &[&str] = &[" + ", " - ", " * ", " / ", " && ", " || ", " == ", " < "];
+    // [form] -> (variants, grammar rejects, parser rejects, disagreements)
+    let mut tally = [(0usize, 0usize, 0usize, 0usize); 3];
+    for (_, text) in &corpus {
+        let lines: Vec<&str> = text.lines().collect();
+        for (li, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            let Some(rest) = t.strip_prefix("let ") else { continue };
+            let Some((name, expr)) = rest.split_once(" = ") else { continue };
+            if !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                continue;
+            }
+            let Some((op, at)) = OPS.iter().filter_map(|o| expr.find(o).map(|at| (*o, at))).min_by_key(|x| x.1) else {
+                continue;
+            };
+            let (a, b) = (&expr[..at], &expr[at + op.len()..]);
+            let indent = &line[..line.len() - t.len()];
+            let op = op.trim();
+            let forms = [
+                format!("{indent}let {name} = {a}\n{indent}    {op} {b}"),
+                format!("{indent}let {name} = ({a}\n{indent}    {op} {b})"),
+                format!("{indent}let {name} = ({{ {a}\n{indent}    {op} {b} }})"),
+            ];
+            for (k, f) in forms.iter().enumerate() {
+                let mut v = lines.clone();
+                v[li] = f;
+                let prog = v.join("\n") + "\n";
+                let g_rej = !c.accepts(&prog);
+                let p_rej = axon_core::parse_source_located(&prog).is_err();
+                let e = &mut tally[k];
+                e.0 += 1;
+                e.1 += usize::from(g_rej);
+                e.2 += usize::from(p_rej);
+                e.3 += usize::from(g_rej != p_rej);
+            }
+        }
+    }
+    for (name, (n, g, p, d)) in ["operator-first", "inside ( )", "inside ({ })"].iter().zip(tally) {
+        println!("strictness {name:>14}: {n} variants, grammar rejects {g}, parser rejects {p}, disagree {d}");
+    }
+}
+
+#[test]
+fn cli_axon_grammar_prints_grammar_and_sha256() {
+    use sha2::Digest;
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_axon")).args(args).output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !stdout.is_empty(),
+            "ATTACK: axon grammar printed nothing: `axon {}` ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "`axon {}` exited {}", args.join(" "), out.status);
+        stdout
+    };
+    let text = run(&["grammar"]);
+    assert!(text == GRAMMAR, "`axon grammar` printed something other than GRAMMAR ({} vs {} bytes)", text.len(), GRAMMAR.len());
+    let want: String = sha2::Sha256::digest(GRAMMAR.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(run(&["grammar", "--sha256"]).trim_end(), want, "`axon grammar --sha256`");
+}
+
+/// Writes the first `AXON_GRAMMAR_SAMPLES_N` (default 200) soundness samples (same seeds and order
+/// as `t3_soundness`) as `sample_NNNN.ax` into `AXON_GRAMMAR_SAMPLES_DIR`, verbatim (fence included
+/// when the derivation chose one), for `scripts/grammar_xcheck.py`.
+#[test]
+#[ignore]
+fn dump_samples() {
+    let dir = std::env::var("AXON_GRAMMAR_SAMPLES_DIR").expect("set AXON_GRAMMAR_SAMPLES_DIR");
+    let n: usize = std::env::var("AXON_GRAMMAR_SAMPLES_N").map_or(200, |v| v.parse().expect("AXON_GRAMMAR_SAMPLES_N"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = real();
+    let mut s = Sampler::new(&c, MAX_DEPTH, MAX_LEN);
+    let mut parsed = 0;
+    for i in 0..n {
+        let text = s.sample(seed_of(i));
+        assert!(c.accepts(&text), "harness bug: sample #{i} is not in its own grammar");
+        parsed += usize::from(axon_core::parse_source_located(strip_fence(&text)).is_ok());
+        std::fs::write(format!("{dir}/sample_{i:04}.ax"), &text).unwrap();
+    }
+    println!("dumped {n} samples to {dir}: recognizer accepts {n}/{n}, parser accepts {parsed}/{n}");
 }
