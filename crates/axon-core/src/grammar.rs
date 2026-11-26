@@ -122,13 +122,19 @@
 //! right operand, `-`/`!`/`&` operands, and every operand of an `if`/`while`/
 //! `for`/`match` head or a closure body; they take no postfix or `as` here.
 //! `else` is followed only by `if` or a block (:2633); a closure body takes
-//! everything after it (:3637-3680); a typed `let`/`ref` type never ends in `>`
-//! touching `=` (`>=` lexes as one token) unless it ends in exactly `>>`, which
-//! lexes as `Shr` and is split by `expect_gt` (:555-589), so
-//! `let g: Option<Option<i64>>= mk()` parses but `>>>=` (`>>` then `>=`) does
-//! not; a closure parameter type never ends in `>>`, and `>>` never closes two
-//! generic lists before `,` (:565-589); `x as T` is never followed by `<`
-//! (:3212-3230).
+//! everything after it (:3637-3680); a closure parameter type never ends in
+//! `>>`; `x as T` is never followed by `<` (:3212-3230).
+//! Generic closings: a run of `>` lexes as `>>` pairs from the left (`Shr`,
+//! split by `expect_gt`, :555-589), so a type ending in an odd run (`ox`) ends
+//! in a real `>` and never touches `=` (`>=` is one token), and one ending in
+//! an even run (`ee`) may (`>>` then `=`). A named generic `G<..>` whose
+//! closing `>` is the second half of a `>>` peeks past it for a `,` and eats
+//! it (:1594-1605): such a type never precedes `,` except where a comma is
+//! optional (record and variant fields, a trailing comma after the last fn
+//! parameter). `tS` (before `,`) excludes it; `tA` (let/ref annotation, return
+//! type, last parameter, fields) allows it, e.g.
+//! `let d: Dict<Option<str>>= mk()` and `fn f(d: Dict<Option<i64>>) -> i64`,
+//! but not `Result<Dict<Option<i64>>, str>` or `Dict<Dict<Option<i64>>>=`.
 //! Interpolation slots additionally hold a whole `if c { v } else { v }` chain.
 //! A branch is any slot expression or nested string when the head's last
 //! operand is a name, a call, a postfix chain, a literal or a nested string
