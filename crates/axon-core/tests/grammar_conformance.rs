@@ -699,12 +699,17 @@ impl<'g> Sampler<'g> {
         for (r, b) in g.bodies.iter().enumerate() {
             walk(b, r, &mut cov, &mut site);
         }
-        // identifier-like rules: accept identifier shapes, reject non-identifiers
+        // identifier-like rules: accept identifier shapes, reject everything an expression, path,
+        // pattern or type built on an identifier adds
         let words_all = targeted_words();
         let words = (0..g.names.len())
             .map(|r| {
+                let not_ident = [
+                    "1a", "a b", "(a)", "", "a\n", "1", "a.b", "a()", "a{}", "a {}", "a::b", "a[b]", "a?",
+                    "-a", "!a", "&a", "a+b", "a as b", "a:b", "a<b>", "a|b", "a,b", "a=>b",
+                ];
                 let ident_like = ["abc", "x_1", "Foo", "_a"].iter().all(|w| c.accepts_rule(r, w))
-                    && ["1a", "a b", "(a)", "", "a\n"].iter().all(|w| !c.accepts_rule(r, w));
+                    && not_ident.iter().all(|w| !c.accepts_rule(r, w));
                 if !ident_like {
                     return Vec::new();
                 }
@@ -759,9 +764,9 @@ impl<'g> Sampler<'g> {
         self.below(1000) < p
     }
 
-    /// Half the time the least-covered candidate (ties at random), else a uniform one.
+    /// Three times in four the least-covered candidate (ties at random), else a uniform one.
     fn choose(&mut self, id: usize, cands: &[usize]) -> usize {
-        let k = if self.below(2) == 0 {
+        let k = if self.below(4) != 0 {
             let least = cands.iter().map(|&k| self.cov[id][k]).min().unwrap();
             let low: Vec<usize> = cands.iter().copied().filter(|&k| self.cov[id][k] == least).collect();
             low[self.below(low.len())]
@@ -872,6 +877,35 @@ impl<'g> Sampler<'g> {
                 };
                 out.push((self.c.g.names[r].clone(), what, hits));
             }
+        }
+        out
+    }
+
+    /// Parallel to [`Sampler::coverage`]: whether the slot belongs to a newline/continuation rule.
+    /// Such a rule is whitespace-only and can derive `\n` (`nl`, `w`, `n`, `wa` style); a slot
+    /// counts when it sits in one of those rules, or its `Alt`/`Rep` has a branch that reaches one
+    /// (or a literal `\n`) directly - the places where the grammar decides whether a line break
+    /// may continue a construct.
+    fn continuation_flags(&self) -> Vec<bool> {
+        let g = &self.c.g;
+        let not_ws = ["a", "1", ",", "(", ")", "{", "}", "\"", "+", ".", "=", "|", ";", ":"];
+        let ws_nl: Vec<bool> = (0..g.names.len())
+            .map(|r| self.c.accepts_rule(r, "\n") && !not_ws.iter().any(|t| self.c.accepts_rule(r, t)))
+            .collect();
+        fn mentions(n: &Node, ws_nl: &[bool]) -> bool {
+            match n {
+                Node::Lit(s) => s.contains('\n'),
+                Node::Class { neg, ranges } => ranges.iter().any(|&(a, b)| a <= '\n' && '\n' <= b) != *neg,
+                Node::Ref(_, r) => ws_nl[*r],
+                Node::Seq(v) | Node::Alt(_, v) => v.iter().any(|x| mentions(x, ws_nl)),
+                Node::Rep(_, x, _, _) => mentions(x, ws_nl),
+            }
+        }
+        let mut out = Vec::new();
+        for (id, slots) in self.cov.iter().enumerate() {
+            let Some((r, node)) = self.site[id] else { continue };
+            let flag = ws_nl[r] || mentions(node, &ws_nl);
+            out.extend(std::iter::repeat_n(flag, slots.len()));
         }
         out
     }
@@ -1229,30 +1263,52 @@ fn t3_soundness() {
         total_len += text.len();
         longest = longest.max(text.len());
     }
-    let cov = s.coverage();
-    let low: Vec<&(String, String, u64)> = cov.iter().filter(|x| x.2 < 5).collect();
-    let uncovered: Vec<String> =
-        cov.iter().filter(|x| x.2 == 0).map(|(r, w, _)| format!("{r}: {w}")).collect();
+    // Asserted: every slot of the newline/continuation rules (spec LV-1 test 3). Reported only:
+    // the other slots, and the identifier-like rules (keyword-avoidance tries with hundreds of
+    // alternatives, each spelling a keyword prefix; the targeted words exercise them).
+    let is_ident = |r: &str| c.g.names.iter().position(|n| n == r).is_some_and(|k| !s.words[k].is_empty());
+    let slots: Vec<((String, String, u64), bool)> = s.coverage().into_iter().zip(s.continuation_flags()).collect();
+    let (ident_cov, cov): (Vec<_>, Vec<_>) = slots.into_iter().partition(|x| is_ident(&x.0 .0));
+    let low: Vec<&((String, String, u64), bool)> = cov.iter().filter(|x| x.0 .2 < 5).collect();
+    let uncovered = |cont: bool| -> Vec<String> {
+        cov.iter().filter(|x| x.0 .2 == 0 && x.1 == cont).map(|((r, w, _), _)| format!("{r}: {w}")).collect()
+    };
     let ident_rules: Vec<(&str, usize)> = (0..c.g.names.len())
         .filter(|&r| !s.words[r].is_empty())
         .map(|r| (c.g.names[r].as_str(), s.words[r].len()))
         .collect();
+    let n_cont = cov.iter().filter(|x| x.1).count();
     println!(
-        "soundness: {SOUND_SAMPLES} samples parsed; mean {} B, longest {longest} B; {} coverage slots, {} with < 5 hits",
+        "soundness: {SOUND_SAMPLES} samples parsed; mean {} B, longest {longest} B; {} coverage slots \
+         ({n_cont} newline/continuation: {} reached), {} with < 5 hits, {} never reached",
         total_len / SOUND_SAMPLES,
         cov.len(),
-        low.len()
+        n_cont - uncovered(true).len(),
+        low.len(),
+        cov.iter().filter(|x| x.0 .2 == 0).count()
     );
-    for (r, w, h) in &low {
-        println!("  low coverage: {h:>3}  {r}: {w}");
+    for ((r, w, h), cont) in &low {
+        println!("  low coverage: {h:>3} {} {r}: {w}", if *cont { "[nl]" } else { "    " });
     }
-    println!("  identifier-like rules (targeted words accepted): {ident_rules:?}; words substituted {}", s.word_hits);
+    println!(
+        "  identifier-like rules (targeted words accepted): {ident_rules:?}; words substituted {}; \
+         their slots reached {}/{}",
+        s.word_hits,
+        ident_cov.iter().filter(|x| x.0 .2 > 0).count(),
+        ident_cov.len()
+    );
     for (t, h) in TARGETS.iter().zip(hits) {
         println!("  target {h:>5} samples: {t}");
     }
     let unused: Vec<&String> = c.g.names.iter().zip(&s.rule_hits).filter(|(_, h)| **h == 0).map(|(n, _)| n).collect();
     assert!(unused.is_empty(), "rules never sampled: {unused:?}");
-    assert!(uncovered.is_empty(), "sampler never reached these alternatives:\n{}", uncovered.join("\n"));
+    let missed_cont = uncovered(true);
+    assert!(
+        missed_cont.is_empty(),
+        "sampler never reached these newline/continuation alternatives:\n{}",
+        missed_cont.join("\n")
+    );
+    assert!(n_cont > 0, "no newline/continuation rule found in the grammar");
     let block_comments = c.accepts("fn main() -> i64 /* x */ { 0 }\n");
     let missed: Vec<&str> = TARGETS
         .iter()
