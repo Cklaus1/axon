@@ -2756,6 +2756,7 @@ def main():
     arm_c_runner()
     xl_guards()
     rust_arm()
+    xlang_run()
     ceiling_agreement()
     once_guard()
     synthetic_categories()
