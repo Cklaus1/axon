@@ -1,0 +1,286 @@
+{
+ "h2": {
+  "early-break": [
+   {
+    "diffs": [
+     "stdout: expected \"nope\\n\", got \"done\\n\""
+    ],
+    "ended": "exit 0",
+    "example": "two runs",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "no-output": [
+   {
+    "diffs": [
+     "output ./out/up.txt: expected \"ABC\", the file does not exist"
+    ],
+    "ended": "exit 0",
+    "example": "upper",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "over-cap": [
+   {
+    "diffs": [
+     "stdout: expected \"x\", got \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (65537 bytes, over the 65536-byte bound)"
+    ],
+    "ended": "exit 0",
+    "example": "small",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "raise-0": [
+   {
+    "diffs": [
+     "the program raised an exception"
+    ],
+    "ended": "raised an exception (a fault: fails whatever the exit status)",
+    "example": "exit 1",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": "  File \"<frozen runpy>\", line 98, in _run_module_code |   File \"<frozen runpy>\", line 88, in _run_code |   File \"/w/main.py\", line 1, in <module> |     raise ValueError(\"bad input\") | ValueError: bad input"
+   }
+  ],
+  "raise-1": [
+   {
+    "diffs": [],
+    "ended": "exit 1",
+    "example": "exit 1",
+    "passed": true,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "raise-2": [
+   {
+    "diffs": [
+     "the program raised an exception"
+    ],
+    "ended": "raised an exception (a fault: fails whatever the exit status)",
+    "example": "exit 1",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": "  File \"<frozen runpy>\", line 98, in _run_module_code |   File \"<frozen runpy>\", line 88, in _run_code |   File \"/w/main.py\", line 1, in <module> |     raise KeyboardInterrupt | KeyboardInterrupt"
+   }
+  ],
+  "raise-3": [
+   {
+    "diffs": [
+     "the program raised an exception"
+    ],
+    "ended": "raised an exception (a fault: fails whatever the exit status)",
+    "example": "exit 1",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": "  File \"<frozen runpy>\", line 98, in _run_module_code |   File \"<frozen runpy>\", line 88, in _run_code |   File \"/w/main.py\", line 3, in <module> |     raise ValueError | ValueError"
+   }
+  ],
+  "raise-4": [
+   {
+    "diffs": [
+     "the program raised an exception"
+    ],
+    "ended": "raised an exception (a fault: fails whatever the exit status)",
+    "example": "exit 1",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "raise-5": [
+   {
+    "diffs": [],
+    "ended": "exit 1",
+    "example": "exit 1",
+    "passed": true,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "ref-cap": [
+   {
+    "diffs": [],
+    "ended": "exit 0",
+    "example": "big",
+    "passed": true,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "upper": [
+   {
+    "diffs": [],
+    "ended": "exit 0",
+    "example": "upper",
+    "passed": true,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "upper-wrong": [
+   {
+    "diffs": [
+     "output ./out/up.txt: expected \"ABC\", got \"abc\""
+    ],
+    "ended": "exit 0",
+    "example": "upper",
+    "passed": false,
+    "run": 1,
+    "scope_denied": false,
+    "stderr_tail": ""
+   }
+  ],
+  "write-denied": [
+   {
+    "diffs": [
+     "the program raised an exception",
+     "exit: expected 0, got 1"
+    ],
+    "ended": "raised an exception (a fault: fails whatever the exit status)",
+    "example": "deny",
+    "passed": false,
+    "run": 1,
+    "scope_denied": true,
+    "stderr_tail": "  File \"<frozen runpy>\", line 88, in _run_code |   File \"/w/main.py\", line 1, in <module> |     open(\"/w/x\", \"w\").write(\"y\") |     ~~~~^^^^^^^^^^^^^ | OSError: [Errno 30] Read-only file system: '/w/x'"
+   }
+  ]
+ },
+ "i": "37460a242d30768b9b5d70ea54f96eb63ba36db5115db1adf4dd19f450b22fbd",
+ "i2": {
+  "call_prompt_sha256": {
+   "t1": [
+    "99eeb778b5998a7575a2a09980972970032008a6907dbbb216f19cb3bba5d5fc"
+   ],
+   "t2": [
+    "f7a2fd6ef1df2af86b1127362150e56fa9386513ddfc0d6d8207bab6fded5cc0",
+    "3ad83ef6a3edd74a77f13d205e833221cfb4c4943e596786152b180eac0cb4e4",
+    "3ad83ef6a3edd74a77f13d205e833221cfb4c4943e596786152b180eac0cb4e4",
+    "3ad83ef6a3edd74a77f13d205e833221cfb4c4943e596786152b180eac0cb4e4"
+   ]
+  },
+  "rows": {
+   "t1": {
+    "accepted": true,
+    "arm": "c",
+    "b_exception_types": [],
+    "b_verified": true,
+    "budget_stop": false,
+    "cache_hits": 0,
+    "cached_tokens": 7,
+    "call_errors": [],
+    "calls": 1,
+    "category": "stateful",
+    "cost_usd_estimated": 0.0,
+    "exception_types_per_round": [
+     []
+    ],
+    "false_acceptance": false,
+    "family": "f-t1",
+    "first_green_round": 0,
+    "generator": "http",
+    "grade": {
+     "failed_examples": [],
+     "passed": true,
+     "scope_denied": false,
+     "stage": "examples",
+     "tail": ""
+    },
+    "id": "t1",
+    "infra": false,
+    "input_tokens": 100,
+    "model_substituted": false,
+    "output_tokens": 50,
+    "python_scope_denied": false,
+    "rate_limited": false,
+    "replay_mismatches": 0,
+    "replayed": 0,
+    "round_stages": [
+     "examples"
+    ],
+    "rounds": 1,
+    "served_models": [
+     "Qwen3.8-Flash-Next"
+    ],
+    "set": "xl-i2",
+    "shared_replies": 0,
+    "syntax_error": false,
+    "tempting": false,
+    "tier": "T1",
+    "token_budget_exhausted": false,
+    "truncated": 0,
+    "truncated_rounds": [],
+    "verified": true
+   },
+   "t2": {
+    "accepted": false,
+    "arm": "c",
+    "b_exception_types": [],
+    "b_verified": false,
+    "budget_stop": false,
+    "cache_hits": 0,
+    "cached_tokens": 28,
+    "call_errors": [],
+    "calls": 4,
+    "category": "stateful",
+    "cost_usd_estimated": 0.0,
+    "exception_types_per_round": [
+     [],
+     [],
+     [],
+     []
+    ],
+    "false_acceptance": false,
+    "family": "f-t2",
+    "first_green_round": null,
+    "generator": "http",
+    "grade": null,
+    "id": "t2",
+    "infra": false,
+    "input_tokens": 400,
+    "model_substituted": false,
+    "output_tokens": 200,
+    "python_scope_denied": false,
+    "rate_limited": false,
+    "replay_mismatches": 0,
+    "replayed": 0,
+    "round_stages": [
+     "examples",
+     "examples",
+     "examples",
+     "examples"
+    ],
+    "rounds": 4,
+    "served_models": [
+     "Qwen3.8-Flash-Next"
+    ],
+    "set": "xl-i2",
+    "shared_replies": 0,
+    "syntax_error": false,
+    "tempting": false,
+    "tier": "T1",
+    "token_budget_exhausted": false,
+    "truncated": 0,
+    "truncated_rounds": [],
+    "verified": false
+   }
+  }
+ }
+}

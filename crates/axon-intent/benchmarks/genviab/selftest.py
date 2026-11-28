@@ -457,6 +457,109 @@ def arm_c_runner():
            not r["passed"] and any(f"over the {gv.STDOUT_CAP}-byte bound" in d for d in diffs), diffs)
 
 
+# xlang-route's guards (tasks/xlang-route-spec.md XL-0 (h2), XL-1 (i)/(i2)):
+# values generated from the code BEFORE the XL refactor and committed in
+# XL_PINS, so a refactor that changes the Python path shows as a diff.
+XL_PINS = os.path.join(HERE, "xl-guard-pins.json")
+XL_RAISE_SRCS = (
+    'raise ValueError("bad input")\n', "import sys\nsys.exit(1)\n", "raise KeyboardInterrupt\n",
+    "import builtins\nbuiltins.open = None\nraise ValueError\n",
+    "import sys, traceback\nsys.stderr = None\ntraceback.print_exc = None\nraise ValueError\n",
+    "import os\nos._exit(1)\n")
+
+
+def xl_h2_cases(gv):
+    """(h2): `run_python_example` on the fault fixture (arm_c_runner's task and
+    sources) and on staging, outputs, stdout, the bound, a denied write and the
+    early break: [(case, source, example, cap)]."""
+    ex1 = gv3_ex("exit 1", None, code=1)
+    up = gv3_ex("upper", "abc", "done\n", outputs={"./out/up.txt": "ABC"})
+    two = {"name": "two runs", "runs": [dict(up["runs"][0], stdout="nope\n"), up["runs"][0]]}
+    cases = [(f"raise-{i}", s, ex1, gv.STDOUT_CAP) for i, s in enumerate(XL_RAISE_SRCS)]
+    cases += [("upper", PY_UPPER, up, gv.STDOUT_CAP),
+              ("upper-wrong", PY_UPPER.replace(".upper()", ".lower()"), up, gv.STDOUT_CAP),
+              ("no-output", 'print("done")\n', up, gv.STDOUT_CAP),
+              ("early-break", PY_UPPER, two, gv.STDOUT_CAP),
+              ("over-cap", f'import sys\nsys.stdout.write("x" * {gv.STDOUT_CAP + 1})\n',
+               gv3_ex("small", None, "x"), gv.STDOUT_CAP),
+              ("ref-cap", 'print("x" * 70000)\n', gv3_ex("big", None, "x" * 70000 + "\n"),
+               gv.REFERENCE_STDOUT_CAP),
+              ("write-denied", 'open("/w/x", "w").write("y")\n', gv3_ex("deny", None), gv.STDOUT_CAP)]
+    return cases
+
+
+def xl_prompt_task():
+    """(i): the `gv3_intent` fixture task arm c's round-0 prompt is pinned on."""
+    return {"intent_md": gv3_intent("xl prompt fixture"),
+            "examples": {"visible": [gv3_ex("upper", "abc", "done\n", outputs={"./out/up.txt": "ABC"})],
+                         "hidden": []}}
+
+
+def xl_i2_rows(d, root, fake):
+    """(i2): arm c through the fake CERE (`--generator http`) over a 2-task ae
+    fixture set (t1 passes in round 0, t2's visible example never matches, so it
+    repairs to the round limit): {id: row minus wall_s} and each task's call
+    prompt sha256s, or None when the run failed."""
+    set_dir = os.path.join(root, "xl-i2")
+    ae_task(set_dir, "t1", goal_tag=" (one)")
+    bad = [{"name": "one run", "runs": [dict(AE_VISIBLE[0]["runs"][0], stdout="run 1: A\n")]}]
+    ae_task(set_dir, "t2", goal_tag=" (two)", examples={"visible": bad, "hidden": AE_HIDDEN})
+    envf = os.path.join(root, "cere-i2.env")
+    with open(envf, "w") as fh:
+        fh.write("CERE_TOKEN_AE=selftest-token\n")
+    env = dict(os.environ, GENVIAB_SELFTEST="1", GENVIAB_HTTP_BASE_URL=fake.base,
+               GENVIAB_HTTP_ENV_FILE=envf, GENVIAB_REPLAY_MIN="0", GENVIAB_REPLAY_FRACTION="0")
+    o = os.path.join(root, "o-i2")
+    rc, out = py(d, "genviab.py", "run", "--set-dir", set_dir, "--candidates", "--arm", "c",
+                 "--generator", "http", "--out", o, "--parallel", "1", env=env)
+    rp = os.path.join(o, "rows.jsonl")
+    if rc != 0 or not os.path.exists(rp):
+        print(out[-600:])
+        return None
+    rows = {r["id"]: {k: v for k, v in r.items() if k != "wall_s"} for r in map(json.loads, open(rp))}
+    calls = {tid: [json.loads(l)["prompt_sha256"] for l in open(os.path.join(o, "calls", f"{tid}.jsonl"))]
+             for tid in sorted(rows)}
+    return {"rows": rows, "call_prompt_sha256": calls}
+
+
+def xl_guard_values(gv, g, d, root, fake):
+    """The current values of the three XL guards (also what generated XL_PINS)."""
+    h2 = {name: gv.run_python_example(src, ex, gv.ceiling(gv3_intent("arm c fault fixture")), cap)
+          for name, src, ex, cap in xl_h2_cases(gv)}
+    i = gv.sha256_bytes(g.python_prompt(xl_prompt_task()).encode())
+    return {"h2": h2, "i": i, "i2": xl_i2_rows(d, root, fake)}
+
+
+def xl_guards():
+    """xlang-route XL-0 (h2), XL-1 (i) and (i2): the Python path after the XL
+    refactor equals the values pinned from the code before it."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("xl-guards", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl-selftest-")
+    fake = FakeCere()
+    try:
+        sys.path.insert(0, d)
+        import genviab as g
+        pins = json.load(open(XL_PINS))
+        got = json.loads(json.dumps(xl_guard_values(gv, g, d, root, fake)))
+        bad = sorted(k for k in pins["h2"] if got["h2"].get(k) != pins["h2"][k])
+        expect("xl (h2): run_python_example on the fault fixture equals the pre-refactor pin",
+               not bad and set(got["h2"]) == set(pins["h2"]),
+               [(k, got["h2"].get(k), pins["h2"][k]) for k in bad][:2])
+        expect("xl (i): arm c's round-0 prompt sha equals the pre-refactor pin",
+               got["i"] == pins["i"], (got["i"], pins["i"]))
+        expect("xl (i2): arm c's rows (minus wall_s) and call prompt shas through the fake CERE "
+               "equal the pre-refactor pin", got["i2"] == pins["i2"],
+               json.dumps(got["i2"])[:600] + " vs " + json.dumps(pins["i2"])[:600])
+    finally:
+        fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
 # One probe program per axis: a call whose argument is not a literal, so the
 # grant `axon-intent compile` infers for it is the ceiling's whole axis (or a
 # refusal with exit 8 when the ceiling grants nothing on it).
@@ -2290,6 +2393,7 @@ def main():
     build_args_and_tamper()
     build_mechanical()
     arm_c_runner()
+    xl_guards()
     ceiling_agreement()
     once_guard()
     synthetic_categories()
