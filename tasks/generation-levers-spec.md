@@ -157,10 +157,14 @@ The grammar:
   patterns), `?`, `&`/`&mut`, struct literals, tuples, closures `|a: T| e`, `as`, interpolated strings with `{expr}`,
   `{{`, `}}`. Excluded, each with its reason in `grammar.rs`'s module doc: attributes `@[...]`, modules/`use`, traits/
   `impl`, agents, goals, refinement `where`, uncertainty literals, generics and effect rows (unless kept above).
+  `[REVISED: LVB-5]` The build kept `fn` generics (`fn f<T, U>(...)`, fixture `accept/r3_generic_fn.ax`): no card
+  example needs them, but the private corpus does. Effect rows stay excluded.
 - `[REVISED: GLA-8]` Lexer- and parser-level rejections the grammar must encode: decimal literals ≤ 18 digits, hex
   ≤ 15 digits (no i64 overflow: 5 AG-4 first tries by message prefix, 7 by the auditor's count); comparison is non-associative (`a < b < c` is an error,
   `parser.rs:3009-3012`; 6 first tries); the nested-string-in-slot rule (`token.rs:291-309`, `opens_operand`); keywords
   are not identifiers (`let in = 1` is E0000).
+  `[REVISED: LVB-7]` The grammar takes the full i64 range: 19-digit decimals up to `9223372036854775807` and 16-digit
+  hex up to `0x7FFFFFFFFFFFFFFF`, both of which the parser accepts. Still no overflow; `grammar.rs` documents it.
 - Size ≤ 16,384 bytes (CERE `MAX_GRAMMAR_BYTES`). If the subset does not fit, shrink the subset, never raise the cap
   here (NHL-3).
 
@@ -168,6 +172,9 @@ The grammar:
 checks a draft grammar file against the completeness corpus through the served xgrammar (container below);
 `cargo test ... --test grammar_conformance -- --ignored dump_samples` writes N soundness samples to a scratch dir, which
 the prebuilt `axon parse` checks. Inner loop: draft -> `grammar_xcheck.py`; cargo only before a commit.
+`[REVISED: LVB-4]` The built CLI is `grammar_xcheck.py --grammar <path> [--expect-reject] FILE_OR_DIR...` (positional
+paths, no `--corpus`). The private corpus was staged by the integrator (round sources that passed `axon check`, fences
+stripped, into a root-only scratch dir) and then checked with the same CLI. Only counts were reported.
 
 **Conformance tests** (`crates/axon-core/tests/grammar_conformance.rs`, `--no-default-features`):
 1. A stdlib-only Earley recognizer for the xgrammar subset the file uses (test-only module, ~250 lines). Its own unit
@@ -393,6 +400,12 @@ Reserved M5300-M5319. Used M5300-M5308. Each row names exactly one (crate, targe
   a full rerun gave 3475/3477; cause not found. Lane B gate rc 0 (42:46) at `c9d71b3a`; g01 M5300-M5304 5/5 killed
   (68 s); M5305-M5308 killed on lane A. The parser bug O-LV-04 (`Dict<Option<i64>>, n` swallows the comma) was found
   here; the grammar excludes that form to match the parser.
+- `[REVISED: LVB-3]` xgrammar cross-check (2026-11-28, served image `6af86bea...`, xgrammar 0.2.1, `grammar_xcheck.py`
+  on `f56ecf29`): card blocks 4/4 accepted, accept fixtures 33/33, reject fixtures 89/89 rejected, `examples/**/*.ax`
+  50/182 accepted (the Earley recognizer also accepts 50); 0 disagreements. 200 soundness samples: 200/200 accepted
+  by both xgrammar and the parser (GrammarB2a, round 6). `--test grammar_conformance` (AuditLVB, cold test binary):
+  5.72 s wall, 3.59 s in tests; 15 passed, 1 ignored (`dump_samples`). An extra 300-seed soundness sweep (600,000
+  samples, 1,210 s) found 0 failures.
 
 ## 7. needs-human (excluded from the build)
 
