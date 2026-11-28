@@ -216,6 +216,28 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   are the evidence that matters. A drop in M1 would be a regression in the card.
 - The same run re-measures O-AG-03 (the trailing-newline share of wrong-output rows) on card 4.
 
+## AG-5 result (recorded 2026-11-26): valid; REGRESSION-UNCONFIRMED (advisory)
+
+- Run `20261125-211816-ag-card4`, 21:18-04:08, $0, started under the recorded `--ignore-blackout` override. Series
+  `…:722357d5e54ae8d8` throughout; infra 4 / 4320; 0 `build_changed`, 0 `model_substituted`, 0 canary hits. Reply-cache
+  hits / calls (from `rows.jsonl`): base 661 / 2832, cand 80 / 2887, Python 1620 / 1647; 0 replay mismatches. Advisory
+  row in `history.jsonl`.
+- **Headline:** M1 FT-pass 0.408 (card 3) -> 0.366 (card 4), Δ **-0.041** [95% CI -0.072, -0.009], p (two-sided) 0.011,
+  240 tasks / 166 families -> `REGRESSION-UNCONFIRMED`, plus the per-tier `T1-REGRESSION` mark. Solve@3 Δ -0.027. The
+  prediction (`NO CHANGE`, at most about +3 points) was wrong in sign. Per "Design", the flag stays unconfirmed until a
+  `--confirm` run on seeds 6-11 (cache off).
+- Card 3's arm reproduced its AG-4 number exactly: 587/1437 = 0.408 in both runs.
+- Per tier (descriptive): T1 0.669 -> 0.600, T2 0.371 -> 0.323, T3 0.182 -> 0.147, TS 0.431 -> 0.431.
+- FT-check 874/1437 -> 834/1439. Soundness M2s 0/874 -> 1/833. Python arm c FT-pass 0.848 (drift -0.001).
+- The two classes card 4 aimed at did not fall (round 0, base -> cand, computed from the transcripts): programs using
+  `x is Err/Ok/Some/None` 70 -> 71; first error "`str` cannot be ordered" 17 -> 24. Neighbouring forms rose: first
+  error "`==` does not compare `Option`/`Result`" 25 -> 43; "unexpected token: If, expected Eq" (a `let x: T` with no
+  value, then an `if` that assigns it) 11 -> 23. `Result` `.unwrap()` (E0403) fell 21 -> 3, and programs using the
+  early-exit guard rose 125 -> 151. [INFERENCE] The new rows prime the patterns next to their targets (`==`/ordering on
+  the wrong type, declare-then-assign) more than they remove the targets themselves.
+- O-AG-03 re-measure (planned above): the trailing-newline share of wrong-output rows is 9/30 = 30% on both cards
+  (Fisher p = 1.00); details in `tasks/opportunities.md` O-AG-03.
+
 ## Not in this file
 
 No task text, example, reference, family idea or canary (spec AE-3 contamination rules); those live only in the private store.

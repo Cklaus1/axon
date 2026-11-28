@@ -3733,6 +3733,11 @@ share stays above 25%.
 vs 19/30 = 63% on card 1 (Fisher p = 0.019); stderr misuse 0/30 vs 7/30. Not specced: only 5 of the 9 (17% [5.6, 34.7])
 are "never drops the empty piece after the final newline", which `str_lines` would fix; 3 are a task's "unterminated last
 line is bad" rule and 1 a file holding a single newline, which it would not. Re-measure on card 4 before deciding.]`
+`[MEASURED 2026-11-26 on AG-5 run 20261125-211816-ag-card4, same procedure (`/var/tmp/r51-tmp/wrong-output/ag5/NOTES.md`):
+card 4 9/30 = 30% [14.7, 49.4], card 3 9/30 = 30% (Fisher p = 1.00); sole cause 8/30 vs 6/30 (p = 0.76; AG-4's notes
+counted 5 for the same card-3 rows, the re-read gives 6). Card 4 did not move the share, which stays above the 25% line;
+3 of its 9 use the drop-the-last-empty-piece idiom, which cannot see a missing final newline. Whether a `str_lines` spec
+is worth it is still open: it needs the card-4 subtype split that AG-4 made (fixable by `str_lines` vs a task rule).]`
 
 ### O-AG-05 - [low] A discarded `arr_push(xs, v)` result checks clean and does nothing
 Found by the AG-4 wrong-output audit (one card-1 row): `arr_push(names, "a")` as a statement type-checks with no warning;
