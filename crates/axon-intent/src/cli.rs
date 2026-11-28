@@ -28,11 +28,13 @@ USAGE:
     axon-intent audit-runs --spent-store D --run-ledger D [--envelopes DIR] [--json]
 
 GEN: [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N<=3] [--transcript PATH]
-     [--card-sections full|auto]
+     [--card-sections full|auto] [--reference-program FILE --reference-lang NAME]
 An intent's fenced ```axon program is lifted and checked (axon check, the gates,
 its examples); otherwise --generator runs the check->repair loop. --generate
 generates even when a fenced program is present. emit --yes never approves a
-generated program: a human runs `approve` on it.
+generated program: a human runs `approve` on it. --reference-program shows the
+generator a working program in another language (an experiment: xlang-route
+XL, advisory; at most 32768 bytes of UTF-8).
 
 Every subcommand accepts --help. Exit codes: 0 ok, 1 audit-runs findings,
 2 usage/malformed, 3 rejected, 5 low-confidence refusal,
@@ -48,7 +50,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::from(0)
         }
         ["compile", "--help"] => help(
-            "compile <intent.md> [--out DIR] [--seed N] [--risk LEVEL] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH] [--card-sections full|auto]  — lift the fenced program or generate one (check→repair loop) → check → least-privilege grant → admissible → examples → score; writes <name>.ax + <name>.axjob; --card-sections auto sends only the card's builtin sections the intent needs (default full: the whole card)",
+            "compile <intent.md> [--out DIR] [--seed N] [--risk LEVEL] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH] [--card-sections full|auto] [--reference-program FILE --reference-lang NAME]  — lift the fenced program or generate one (check→repair loop) → check → least-privilege grant → admissible → examples → score; writes <name>.ax + <name>.axjob; --card-sections auto sends only the card's builtin sections the intent needs (default full: the whole card); --reference-program FILE --reference-lang NAME (an experiment: xlang-route XL, advisory) shows the generator a working NAME program (at most 32768 bytes, UTF-8; NAME [a-z0-9+-]{1,16}) in every round's prompt",
         ),
         ["review", "--help"] => {
             help("review <name.axjob> [--program <name.ax>]  — print the legible approval request; no side effects")
@@ -57,7 +59,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             "approve <name.axjob> --by OP [--accept|--reject] [--approvers N]  — record the decision; on --accept write <name>.approval",
         ),
         ["emit", "--help"] => help(
-            "emit <intent.md> --by OP [--out DIR] [--yes] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH] [--card-sections full|auto]  — compile → review → approve in one step; --yes refuses a generated program (approve it yourself)",
+            "emit <intent.md> --by OP [--out DIR] [--yes] [--generator cmd:PATH|ai:MODEL] [--generate] [--max-rounds N] [--transcript PATH] [--card-sections full|auto] [--reference-program FILE --reference-lang NAME]  — compile → review → approve in one step; --yes refuses a generated program (approve it yourself); --reference-program: as compile (an experiment: xlang-route XL, advisory)",
         ),
         ["compile", rest @ ..] => cmd_compile(rest),
         ["review", rest @ ..] => cmd_review(rest),
@@ -85,6 +87,8 @@ struct GenFlags {
     max_rounds: Option<u32>,
     transcript: Option<PathBuf>,
     card_sections: genloop::CardSections,
+    reference_program: Option<PathBuf>,
+    reference_lang: Option<String>,
 }
 
 impl GenFlags {
@@ -118,12 +122,62 @@ impl GenFlags {
                 }
                 None => Err("--card-sections must be full|auto".into()),
             },
+            ("--reference-program", Some(v)) => {
+                self.reference_program = Some(PathBuf::from(v));
+                Ok(2)
+            }
+            ("--reference-lang", Some(v)) => {
+                let ok = (1..=16).contains(&v.len())
+                    && v.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'+' || b == b'-'
+                    });
+                if !ok {
+                    return Err(format!(
+                        "--reference-lang {v:?} must match [a-z0-9+-]{{1,16}}"
+                    ));
+                }
+                self.reference_lang = Some(v.to_string());
+                Ok(2)
+            }
             ("--generate", _) => {
                 self.generate = true;
                 Ok(1)
             }
             _ => Ok(0),
         }
+    }
+
+    /// `--reference-program FILE --reference-lang NAME` (xlang-route XL-3):
+    /// both or neither; FILE at most [`genloop::MAX_REFERENCE_BYTES`] of UTF-8.
+    fn reference(&self) -> Result<Option<genloop::Reference>, String> {
+        let (path, lang) = match (&self.reference_program, &self.reference_lang) {
+            (None, None) => return Ok(None),
+            (Some(p), Some(l)) => (p, l),
+            _ => return Err(
+                "--reference-program FILE and --reference-lang NAME go together (both or neither)"
+                    .into(),
+            ),
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read --reference-program {}: {e}", path.display()))?;
+        if bytes.len() > genloop::MAX_REFERENCE_BYTES {
+            return Err(format!(
+                "--reference-program {} is {} bytes, over the {} byte cap",
+                path.display(),
+                bytes.len(),
+                genloop::MAX_REFERENCE_BYTES
+            ));
+        }
+        let Ok(source) = String::from_utf8(bytes) else {
+            return Err(format!(
+                "--reference-program {} is not UTF-8",
+                path.display()
+            ));
+        };
+        Ok(Some(genloop::Reference {
+            lang: lang.clone(),
+            source,
+        }))
     }
 }
 
@@ -161,6 +215,7 @@ fn produce(
     risk_floor: Option<Risk>,
 ) -> Result<Resolved, Produce> {
     let mock = std::env::var_os("AXON_AI_MOCK").is_some();
+    let reference = flags.reference().map_err(Produce::Usage)?;
     let lift = intent.fenced_axon.is_some() && !flags.generate;
     if mock && flags.generator.is_some() {
         return Err(Produce::Usage(
@@ -218,6 +273,7 @@ fn produce(
         if flags.card_sections == genloop::CardSections::Auto {
             cfg.card_keep = Some(genloop::auto_sections(&cfg.card, intent_text, intent));
         }
+        cfg.reference = reference;
         let out = genloop::run(intent, gen.as_ref(), &cfg);
         if let Some(path) = &flags.transcript {
             if let Err(e) = std::fs::write(path, out.transcript.to_json()) {

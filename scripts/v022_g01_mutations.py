@@ -16383,6 +16383,24 @@ MUTATIONS += [
      'axon-intent', '--lib', _GLT + 'kept_sections_keep_the_card_s_order'),
 ]
 
+# xlang-route XL-3 (ids M5320-M5322; tasks/xlang-route-spec.md XL-3): `compile --reference-program` -
+# the reference section in every round's prompt, the 32,768-byte cap, no section without a reference.
+_XLC = 'crates/axon-intent/src/cli.rs'
+MUTATIONS += [
+    ('M5320', 'XL-3: the reference section dropped from repair_prompt', _GL,
+     'round0_prompt(intent, card, reference)',
+     'round0_prompt(intent, card, None)',
+     'axon-intent', '--lib', _GLT + 'a_repair_prompt_carries_the_reference_section'),
+    ('M5321', 'XL-3: the --reference-program size cap removed', _XLC,
+     'if bytes.len() > genloop::MAX_REFERENCE_BYTES {',
+     'if false && bytes.len() > genloop::MAX_REFERENCE_BYTES {',
+     'axon-intent', '--test genloop', 'a_reference_over_the_cap_or_a_bad_reference_flag_is_refused'),
+    ('M5322', 'XL-3: None renders a reference section', _GL,
+     '        None => String::new(),',
+     '        None => "## A working  program for this task\\n".to_string(),',
+     'axon-intent', '--lib', _GLT + 'without_a_reference_the_prompts_are_byte_identical_to_before_xl3'),
+]
+
 
 
 if __name__ == "__main__":

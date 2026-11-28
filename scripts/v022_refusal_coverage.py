@@ -4900,6 +4900,38 @@ VALUE_EXEMPT += [
      "LoopConfig::new round must send the full card); no row of its own"),
 ]
 
+# xlang-route XL-3: `compile --reference-program FILE --reference-lang NAME` (cli.rs, genloop.rs).
+# The cap check is rowed (M5321); the other refusals are USAGE: exit 2 before any generator
+# call, so nothing is generated, run or written. The reference only adds text to the prompt:
+# every candidate still passes the same check, gates and examples.
+EXEMPT += [
+    (_ICLI, "                if !ok {",
+     "USAGE (checkable): a --reference-lang NAME outside [a-z0-9+-]{1,16} (it becomes a prompt "
+     "fence tag); compile/emit exit 2 before an intent is read. tests/genloop.rs "
+     "a_reference_over_the_cap_or_a_bad_reference_flag_is_refused (`Rust!`, 17 bytes)"),
+    (_ICLI, "            _ => return Err(",
+     "USAGE (checkable): one of --reference-program/--reference-lang without the other; produce "
+     "exits 2 before any generator call. tests/genloop.rs "
+     "a_reference_over_the_cap_or_a_bad_reference_flag_is_refused (each alone)"),
+    (_ICLI, "        let Ok(source) = String::from_utf8(bytes) else {",
+     "USAGE (checkable): a reference file that is not UTF-8 (the prompt is text); produce exits 2 "
+     "before any generator call. tests/genloop.rs "
+     "a_reference_over_the_cap_or_a_bad_reference_flag_is_refused (a Latin-1 byte)"),
+    (_IGL, "pub const MAX_REFERENCE_BYTES: usize = 32_768;",
+     "USAGE BOUND (checkable): the cap the M5321-rowed check in cli.rs reads; tests/genloop.rs "
+     "a_reference_over_the_cap_or_a_bad_reference_flag_is_refused pins both sides (32,768 bytes "
+     "accepted with `bytes: 32768` in the transcript, 32,769 refused naming 32768), so a changed "
+     "value fails it. It bounds prompt text only, never which candidate passes"),
+]
+VALUE_EXEMPT += [
+    (_IGL, 'new', 5, 'None', 'OBSERVED',
+     "OBSERVED-NOT-ROWED (hand survey, xlang-route XL-3): editing this value (None -> Some(Reference "
+     "{ lang: \"x\", source: \"\" })) fails tests/genloop.rs "
+     "every_round_shows_the_reference_and_the_transcript_records_it and "
+     "the_safety_net_changes_the_next_round_s_card (a LoopConfig::new round sends today's prompt); "
+     "no row of its own"),
+]
+
 
 # enable-gaps EG-4 lane I-D2 (O-NHR-04): the audit_runs.rs sites no row covers. Rows M5130-M5137.
 _AUR = "crates/axon-intent/src/audit_runs.rs"
