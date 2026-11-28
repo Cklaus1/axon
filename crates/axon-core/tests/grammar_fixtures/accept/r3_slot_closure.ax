@@ -1,0 +1,10 @@
+type Item = { kind: str, n: i64 }
+
+fn main() -> i64 {
+    let xs = [Item { kind: "a", n: 1 }]
+    println("n: {len(arr_filter(xs, |x: Item| x.kind == \"a\"))}")
+    println("n: {len(arr_filter(xs, |x: Item| x.kind == "a"))}")
+    println("n: {len(arr_filter(xs, |x| x.n > 0 && x.n < 5))}")
+    println("m: {arr_map(xs, |x: Item| x.n * 2)}")
+    0
+}

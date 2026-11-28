@@ -1,0 +1,28 @@
+fn f(p: (i64, i64), n: i64) -> i64 {
+    if p.0 == n {
+        // c
+        return 1
+    }
+    0
+}
+
+fn main() -> i64 {
+    let mut i = 0
+    let n = 3
+    if i > 0 { i = 1 } else {
+        // c
+    }
+    while i < 3 {
+        // c
+        i = i + 1
+    }
+    while i < 0 {
+        // c
+    }
+    match n {
+        _ => {
+            // c
+        }
+    }
+    f((1, 2), n)
+}

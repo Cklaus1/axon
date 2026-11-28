@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    for (a) in [1] { println("x") }
+    0
+}

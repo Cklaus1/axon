@@ -1,0 +1,11 @@
+fn main() -> i64 {
+    let n = 1
+    let p = (1, 2)
+    println("v {if n > 0 { \"pos\" } else { \"neg\" }}")
+    println("v {if n > 0 { "pos" } else { "neg" }}")
+    println("v {if n > 0 { \"pos\" } else if n < 0 { \"neg\" } else { \"zero\" }}")
+    println("{if p.0 >= 1 { "a" } else { "b" }}")
+    println("{if p.0 >= 1 { \"a\" } else { \"b\" }}")
+    println("{if n == 1 { 1 } else { 2 }} and {if true { 1.5 } else { 2.0 }}")
+    0
+}

@@ -1,0 +1,11 @@
+fn f(x: i64) -> i64 { x }
+
+fn main() -> i64 {
+    let a = 1
+    let r = f(match a {
+        0 => a
+        -1 => 2
+        _ => 3
+    })
+    r
+}

@@ -1,0 +1,17 @@
+fn mk() -> Option<Option<i64>> { Some(None) }
+
+fn pair(x: Option<Option<i64>>, y: i64) -> Result<i64, Option<i64>> {
+    if y > 0 { Ok(y) } else { Err(None) }
+}
+
+fn main() -> i64 {
+    let mut g: Option<Option<i64>> = mk()
+    let h: Result<Option<i64>, str> = Ok(None)
+    let a: Option<Option<i64>>= mk()
+    let b: Result<i64, Option<i64>>= pair(a, 1)
+    let c: [Option<i64>]= []
+    ref d: Option<Option<i64>>= None
+    g = None
+    println(to_str(len(c)))
+    0
+}

@@ -1,0 +1,10 @@
+fn f(x: i64) -> i64 { x }
+
+fn main() -> i64 {
+    let a = 1
+    let r = f(match (1, 2) {
+        (0, _) => a
+        (x, y) => x + y
+    })
+    r
+}

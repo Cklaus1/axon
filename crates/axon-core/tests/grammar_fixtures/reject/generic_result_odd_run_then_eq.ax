@@ -1,0 +1,6 @@
+fn mk() -> Result<str, Dict<Option<i64>>> { Ok("") }
+
+fn main() -> i64 {
+    let d: Result<str, Dict<Option<i64>>>= mk()
+    0
+}

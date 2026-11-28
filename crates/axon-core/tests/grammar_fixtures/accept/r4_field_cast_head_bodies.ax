@@ -1,0 +1,24 @@
+type R = { x: i64, y: i64 }
+
+fn main() -> i64 {
+    let p = (1, 2)
+    let r = R { x: 1, y: 2 }
+    let n = 1
+    let xs = [p]
+    let ys = [r]
+    if p.0 == p.1 {
+        // only a comment: it's fine? yes
+    }
+    if 1 < xs[0].0 + xs[0].1 {
+        // c
+        // c2
+    }
+    if r.x == r.y {
+    }
+    if n == ys[0].x {}
+    while n as i64 == r.x as i64 {
+        // c
+    }
+    if n == p.0 as f64 as i64 {}
+    0
+}

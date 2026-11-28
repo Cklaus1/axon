@@ -1,0 +1,6 @@
+fn mk() -> Dict<Dict<Option<i64>>> { dict_new() }
+
+fn main() -> i64 {
+    let d: Dict<Dict<Option<i64>>>= mk()
+    0
+}
