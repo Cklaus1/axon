@@ -16324,8 +16324,10 @@ MUTATIONS += [
      'axon-core', '--no-default-features --lib', 'card::tests::the_card_hash_is_pinned_to_its_version'),
 ]
 
-# generation levers LV-1 `axon grammar` (ids M5300-M5304; tasks/generation-levers-spec.md §2 LV-1): the
-# served grammar, its recognizer, its completeness/soundness against the parser, and its size cap.
+# generation levers LV-1 `axon grammar` (ids M5300-M5304, M5309-M5310; tasks/generation-levers-spec.md
+# §2 LV-1): the served grammar, its recognizer, its completeness/soundness against the parser, and its
+# size cap. M5309/M5310 (audit LVB-1): a newline-led operator at a call site other than M5303's;
+# t3's per-call-site newline coverage must reach it.
 _GC = '--no-default-features --test grammar_conformance'
 MUTATIONS += [
     ('M5300', 'LV-1: `axon grammar` prints nothing', 'crates/axon-core/src/main.rs',
@@ -16348,6 +16350,14 @@ MUTATIONS += [
      'if g.len() > MAX_GRAMMAR_BYTES {',
      'if g.len() > usize::MAX {',
      'axon-core', _GC, 't4_size'),
+    ('M5309', 'LV-1: a newline may lead an arithmetic operator in a comparison operand (a1)', 'crates/axon-core/grammar/axon.gbnf',
+     'a1 ::= v1 (s ao wa un)*',
+     'a1 ::= v1 (w ao wa un)*',
+     'axon-core', _GC, 't3_soundness'),
+    ('M5310', 'LV-1: a newline may lead a logical operator in a field/arm value expression (ef)', 'crates/axon-core/grammar/axon.gbnf',
+     'ef ::= cl | fm | ch (s lo wa cx)*',
+     'ef ::= cl | fm | ch (w lo wa cx)*',
+     'axon-core', _GC, 't3_soundness'),
 ]
 
 # generation-levers LV-3 (ids M5305-M5308; tasks/generation-levers-spec.md LV-3): the card sliced per task -
