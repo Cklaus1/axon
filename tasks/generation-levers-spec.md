@@ -1,6 +1,6 @@
-# generation-levers - DRAFT spec (LV-0..LV-5; `GL-` is the gate-lane spec's)
+# generation-levers - spec (LV-0..LV-5; `GL-` is the gate-lane spec's)
 
-**Status: AUTHORIZED 2026-11-26 (NHL-4, human "go"): build LV-0..LV-3; LV-4/LV-5 run after AG-5's result is recorded.** Two levers on how a model writes Axon, each measured
+**Status: PARTIAL 2026-11-28: LV-0, LV-2, LV-3 built (lane A `348a616f`), LV-1 built (lane B `c9d71b3a`), integrated on `lv/int`; LV-4 and LV-5 (the two $0 CERE runs) open.** Authorized 2026-11-26 (NHL-4, human "go"). Two levers on how a model writes Axon, each measured
 as its own advisory A/B on the frozen authoring set: grammar-constrained decoding (LV-1, LV-2, LV-4) and a card sliced
 per task (LV-3, LV-5). Neither changes the language, the checker or the interpreter.
 
