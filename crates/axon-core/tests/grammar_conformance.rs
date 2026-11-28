@@ -616,6 +616,10 @@ impl Compiled {
 // ===================================================================================================
 
 const INF: u32 = u32::MAX / 4;
+/// Line breaks each `ws_nl` call site gets before the sampler stops favouring `\n` there (more than
+/// one: a newline-led operator the parser happens to accept, e.g. unary `-`, must not use up the
+/// site).
+const NL_WANT: u64 = 4;
 
 /// Every keyword (token.rs), the identifier-looking non-keywords the card mentions, every proper
 /// prefix of a keyword and every keyword with a suffix: substituted into identifier-like rules
@@ -737,6 +741,15 @@ struct Sampler<'g> {
     /// `dist` of the next rule it may enter, so the path strictly shrinks and ends.
     forcing: bool,
     budget: u32,
+    /// Per rule: whitespace that can derive `\n` (see [`ws_nl_rules`]).
+    ws_nl: Vec<bool>,
+    /// Call sites: every `Ref` to a `ws_nl` rule in a rule body, keyed by node address (the
+    /// grammar outlives the sampler, so the address is stable).
+    call_site: HashMap<*const Node, usize>,
+    /// Per call site: (owning rule, the reference in its enclosing sequence) for reports.
+    call_desc: Vec<(usize, String)>,
+    /// Per call site: derivations whose text there held a line break.
+    nl_hits: Vec<u64>,
     word_hits: u64,
     rng: u64,
     max_depth: u32,
@@ -815,6 +828,32 @@ impl<'g> Sampler<'g> {
             })
             .collect();
         let cont = continuation_ids(c, &site);
+        let ws_nl = ws_nl_rules(c);
+        let mut call_site = HashMap::new();
+        let mut call_desc = Vec::new();
+        fn sites(
+            n: &Node,
+            ctx: &Node,
+            r: usize,
+            ws_nl: &[bool],
+            map: &mut HashMap<*const Node, usize>,
+            desc: &mut Vec<(usize, String)>,
+        ) {
+            match n {
+                Node::Ref(name, x) if ws_nl[*x] => {
+                    map.insert(n as *const Node, desc.len());
+                    desc.push((r, format!("`{name}` in {}", short(ctx))));
+                }
+                Node::Seq(v) => v.iter().for_each(|x| sites(x, n, r, ws_nl, map, desc)),
+                Node::Alt(_, v) => v.iter().for_each(|x| sites(x, ctx, r, ws_nl, map, desc)),
+                Node::Rep(_, x, _, _) => sites(x, ctx, r, ws_nl, map, desc),
+                _ => {}
+            }
+        }
+        for (r, b) in g.bodies.iter().enumerate() {
+            sites(b, b, r, &ws_nl, &mut call_site, &mut call_desc);
+        }
+        let nl_hits = vec![0; call_desc.len()];
         Sampler {
             c,
             size,
@@ -828,6 +867,10 @@ impl<'g> Sampler<'g> {
             dist: vec![INF; g.names.len()],
             forcing: false,
             budget: 0,
+            ws_nl,
+            call_site,
+            call_desc,
+            nl_hits,
             word_hits: 0,
             rng: 1,
             max_depth,
@@ -949,6 +992,24 @@ impl<'g> Sampler<'g> {
                 self.out.push(c);
             }
             Node::Ref(_, r) => {
+                let site = if self.ws_nl[*r] {
+                    self.call_site.get(&(n as *const Node)).copied()
+                } else {
+                    None
+                };
+                if let Some(k) = site {
+                    // the call site's line break: the end of a forced path to it, else half the
+                    // time until it has `NL_WANT` of them (`\n` alone derives from a `ws_nl` rule)
+                    let target = self.nl_hits[k] == 0;
+                    if (self.forcing && target) || (self.nl_hits[k] < NL_WANT && self.below(2) == 0)
+                    {
+                        self.forcing = false;
+                        self.rule_hits[*r] += 1;
+                        self.nl_hits[k] += 1;
+                        self.out.push('\n');
+                        return;
+                    }
+                }
                 if self.forcing && self.rule_hits[*r] > 0 {
                     if self.dist[*r] < self.budget {
                         self.budget = self.dist[*r];
@@ -956,7 +1017,11 @@ impl<'g> Sampler<'g> {
                         self.forcing = false;
                     }
                 }
-                self.rule(*r, depth)
+                let start = self.out.len();
+                self.rule(*r, depth);
+                if let Some(k) = site {
+                    self.nl_hits[k] += u64::from(self.out[start..].contains('\n'));
+                }
             }
             Node::Seq(v) => {
                 let path = if self.forcing {
@@ -1094,6 +1159,7 @@ impl<'g> Sampler<'g> {
     fn node_dist(&self, n: &Node) -> u32 {
         match n {
             Node::Lit(_) | Node::Class { .. } => INF,
+            Node::Ref(..) if self.site_target(n) => 0,
             Node::Ref(_, r) if self.rule_hits[*r] == 0 => 1,
             Node::Ref(_, r) => self.dist[*r].saturating_add(1).min(INF),
             Node::Seq(v) => v.iter().map(|x| self.node_dist(x)).min().unwrap_or(INF),
@@ -1121,13 +1187,20 @@ impl<'g> Sampler<'g> {
         self.cov[id].contains(&0)
     }
 
+    /// `n` is a `ws_nl` call site that never derived a line break: a target (see `gen`).
+    fn site_target(&self, n: &Node) -> bool {
+        self.call_site
+            .get(&(n as *const Node))
+            .is_some_and(|&k| self.nl_hits[k] == 0)
+    }
+
     /// Whether `n` can reach a hungry slot: one of its own `Alt`/`Rep` slots, or (through
     /// `hungry`) one in a rule it references. Identifier-like rules are never hungry: their
     /// keyword-avoidance tries have hundreds of slots the targeted words exercise instead.
     fn node_hungry(&self, n: &Node) -> bool {
         match n {
             Node::Lit(_) | Node::Class { .. } => false,
-            Node::Ref(_, r) => self.hungry[*r] || self.rule_hits[*r] == 0,
+            Node::Ref(_, r) => self.site_target(n) || self.hungry[*r] || self.rule_hits[*r] == 0,
             Node::Seq(v) => v.iter().any(|x| self.node_hungry(x)),
             Node::Alt(id, v) => self.slot_hungry(*id) || v.iter().any(|x| self.node_hungry(x)),
             Node::Rep(id, x, _, _) => self.slot_hungry(*id) || self.node_hungry(x),
@@ -1212,18 +1285,22 @@ impl<'g> Sampler<'g> {
     }
 }
 
-/// Per `Alt`/`Rep` id: whether it belongs to a newline/continuation rule. Such a rule is
-/// whitespace-only and can derive `\n` (`nl`, `w`, `n`, `wa` style); an id counts when it sits in
-/// one of those rules, or has a branch that reaches one (or a literal `\n`) directly - the places
-/// where the grammar decides whether a line break may continue a construct.
-fn continuation_ids(c: &Compiled, site: &[Option<(usize, &Node)>]) -> Vec<bool> {
-    let g = &c.g;
+/// Per rule: whitespace-only and can derive `\n` (`nl`, `w`, `n`, `wa` style).
+fn ws_nl_rules(c: &Compiled) -> Vec<bool> {
     let not_ws = [
         "a", "1", ",", "(", ")", "{", "}", "\"", "+", ".", "=", "|", ";", ":",
     ];
-    let ws_nl: Vec<bool> = (0..g.names.len())
+    (0..c.g.names.len())
         .map(|r| c.accepts_rule(r, "\n") && !not_ws.iter().any(|t| c.accepts_rule(r, t)))
-        .collect();
+        .collect()
+}
+
+/// Per `Alt`/`Rep` id: whether it belongs to a newline/continuation rule (see [`ws_nl_rules`]); an
+/// id counts when it sits in one of those rules, or has a branch that reaches one (or a literal
+/// `\n`) directly - the places where the grammar decides whether a line break may continue a
+/// construct.
+fn continuation_ids(c: &Compiled, site: &[Option<(usize, &Node)>]) -> Vec<bool> {
+    let ws_nl = ws_nl_rules(c);
     fn mentions(n: &Node, ws_nl: &[bool]) -> bool {
         match n {
             Node::Lit(s) => s.contains('\n'),
@@ -1581,6 +1658,321 @@ fn card_blocks() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every `examples/**/*.ax` as (path relative to `examples/`, text), sorted.
+fn example_files() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|x| x == "ax") {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text =
+                    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                out.push((rel, text));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// The `examples/` programs inside the grammar's subset, named `examples/<file>` (t2 asserts them
+/// accepted, t5 rewrites them).
+fn in_subset_examples() -> Vec<(String, String)> {
+    example_files()
+        .into_iter()
+        .filter(|(f, _)| EXAMPLES_IN_SUBSET.contains(&f.as_str()))
+        .map(|(f, t)| (format!("examples/{f}"), t))
+        .collect()
+}
+
+/// `examples/` programs (paths relative to it) inside the grammar's subset.
+const EXAMPLES_IN_SUBSET: &[&str] = &[
+    "agents/collude.ax",
+    "agents/persistent.ax",
+    "ai_complete.ax",
+    "algorithms.ax",
+    "anthropic_stream.ax",
+    "asi/kernel_orchestrator.ax",
+    "asi/llm_cache.ax",
+    "asi/word_freq.ax",
+    "browser/demo.ax",
+    "calculator.ax",
+    "comprehensive.ax",
+    "enums.ax",
+    "error_handling.ax",
+    "escapes.ax",
+    "file_roundtrip.ax",
+    "flagship/cve/CVE-2024-5314/list_records.ax",
+    "flagship/cve/CVE-2024-5314/list_records_injection.ax",
+    "floats.ax",
+    "goals/brief-gate.ax",
+    "hello.ax",
+    "http_get.ax",
+    "http_sse.ax",
+    "interactive/approval_agent.ax",
+    "interactive/greet.ax",
+    "interactive/guess.ax",
+    "interpolation.ax",
+    "jobs/evasion.ax",
+    "jobs/overreach.ax",
+    "jobs/runaway.ax",
+    "jobs/summarize.ax",
+    "logical_ops.ax",
+    "math.ax",
+    "math_builtins.ax",
+    "mobile/compute.ax",
+    "mobile/ios_compute_parity.ax",
+    "mobile/lifecycle.ax",
+    "modulo.ax",
+    "options.ax",
+    "parse_int.ax",
+    "r27/killable_agent.ax",
+    "r27/overreach_agent.ax",
+    "slices.ax",
+    "structs.ax",
+    "sum_types.ax",
+    "temporal_decay.ax",
+    "trainloop_stream.ax",
+    "traits_demo.ax",
+    "tuples.ax",
+    "uncertain_propagation.ax",
+    "while.ax",
+];
+
+/// `examples/` programs outside the subset, each with the first construct the grammar rejects
+/// (named from the first rejected byte). Asserted rejected: a grammar that grows to accept one
+/// moves it to [`EXAMPLES_IN_SUBSET`].
+const EXAMPLES_EXCLUDED: &[(&str, &str)] = &[
+    ("adaptive_summarize.ax", "@[adaptive] attribute"),
+    ("asi/ad_optimizer.ax", "@[adaptive] attribute"),
+    ("asi/agent_metacognition.ax", "@[adaptive] attribute"),
+    ("asi/ai_fallback.ax", "@[ai] attribute"),
+    ("asi/allocate.ax", "@[test] attribute"),
+    ("asi/bandit_ucb.ax", "mod declaration"),
+    ("asi/budget_audit.ax", "@[adaptive] attribute"),
+    ("asi/categorical_goal.ax", "@[adaptive] attribute"),
+    ("asi/classify.ax", "@[adaptive] attribute"),
+    ("asi/code_review.ax", "@[adaptive] attribute"),
+    ("asi/constrained_goal.ax", "@[adaptive] attribute"),
+    ("asi/contained.ax", "@[contained] attribute"),
+    ("asi/contained_violation.ax", "@[contained] attribute"),
+    ("asi/coord_attested.ax", "@[adaptive] attribute"),
+    ("asi/corrigible.ax", "@[corrigible] attribute"),
+    ("asi/deliberative_agent.ax", "@[test] attribute"),
+    ("asi/experiment_zone.ax", "@[adaptive] attribute"),
+    ("asi/goal_attribute.ax", "@[adaptive] attribute"),
+    ("asi/learn_linear.ax", "@[adaptive] attribute"),
+    ("asi/learn_linear_f64.ax", "@[adaptive] attribute"),
+    ("asi/local_search.ax", "@[test] attribute"),
+    ("asi/multi_objective.ax", "@[adaptive] attribute"),
+    (
+        "asi/optimize.ax",
+        "effect row (`| {...}`) on a fn signature",
+    ),
+    (
+        "asi/parallel_score.ax",
+        "explicit generic arguments on a call (`chan<T>()`)",
+    ),
+    ("asi/pareto.ax", "@[test] attribute"),
+    ("asi/persistent_bandit.ax", "mod declaration"),
+    ("asi/persistent_learner.ax", "@[adaptive] attribute"),
+    ("asi/planner.ax", "@[test] attribute"),
+    ("asi/pricing.ax", "@[adaptive] attribute"),
+    ("asi/rank.ax", "@[test] attribute"),
+    ("asi/risk_monitor.ax", "@[adaptive] attribute"),
+    ("asi/safe_bandit.ax", "mod declaration"),
+    ("asi/safe_self_improve.ax", "mod declaration"),
+    ("asi/safety_stack_demo.ax", "@[corrigible] attribute"),
+    ("asi/search_rank.ax", "@[adaptive] attribute"),
+    ("asi/self_improve.ax", "@[adaptive] attribute"),
+    ("asi/summarize.ax", "@[adaptive] attribute"),
+    ("asi/supervised_agent.ax", "@[agent] attribute"),
+    ("asi/taint_flow.ax", "@[test] attribute"),
+    ("asi/world_model.ax", "@[pure] attribute"),
+    ("bpf/bad_heap.ax", "substrate item"),
+    ("bpf/bad_helper.ax", "substrate item"),
+    ("bpf/bad_unbounded.ax", "substrate item"),
+    ("bpf/counter.ax", "substrate item"),
+    (
+        "closures_demo.ax",
+        "typed-parameter closure (`(x: T) => e`)",
+    ),
+    ("cortex/pricing.ax", "@[test] attribute"),
+    ("domain/fhir_demo.ax", "use native:: import"),
+    ("domain/fix_demo.ax", "use native:: import"),
+    ("domain/modbus_demo.ax", "use native:: import"),
+    ("effects.ax", "effect row (`| {...}`) on a fn signature"),
+    ("feature_tour.ax", "@[test] attribute"),
+    ("fibonacci.ax", "typed-parameter closure (`(x: T) => e`)"),
+    ("fintech/ledger.ax", "@[test] attribute"),
+    ("fintech/overdraft.ax", "refinement type (`where _ ...`)"),
+    ("flagship/agent_task.ax", "@[contained] attribute"),
+    ("flagship/agent_task_evil.ax", "@[contained] attribute"),
+    (
+        "flagship/agent_task_llm_generated.ax",
+        "@[contained] attribute",
+    ),
+    ("flagship/agent_task_secrets.ax", "@[contained] attribute"),
+    ("flagship/agent_task_subtle.ax", "@[contained] attribute"),
+    (
+        "flagship/cve/CVE-2024-2624/file_store.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-2624/file_store_traversal.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-2771/escalation.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-2771/escalation_exfil.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-32964/proxy.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-32964/proxy_ssrf.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-34359/model_loader.ax",
+        "@[contained] attribute",
+    ),
+    (
+        "flagship/cve/CVE-2024-34359/model_loader_ssti.ax",
+        "@[contained] attribute",
+    ),
+    ("goals/hello-goal.ax", "@[adaptive] attribute"),
+    ("goals/redteam-goal.ax", "@[adaptive] attribute"),
+    ("kernel/hello_kernel.ax", "substrate item"),
+    ("kernel/hello_kernel_slice1.ax", "substrate item"),
+    ("kernel/hello_kernel_slice2.ax", "substrate item"),
+    ("kernel/hello_kernel_slice3.ax", "substrate item"),
+    ("kernel/hello_kernel_timer_irq.ax", "substrate item"),
+    ("mobile/ios_window_clear.ax", "use native:: import"),
+    ("modular/agent.ax", "mod declaration"),
+    ("modular/scorelib.ax", "@[test] attribute"),
+    ("native/gfx_demo.ax", "use native:: import"),
+    ("native/gfx_render.ax", "use native:: import"),
+    ("property_test.ax", "@[test] attribute"),
+    (
+        "refinement_attenuation.ax",
+        "refinement type (`where _ ...`)",
+    ),
+    ("refinements.ax", "refinement type (`where _ ...`)"),
+    ("sealed/candidates/attack_answer_key/sol.ax", "pub fn"),
+    ("sealed/candidates/attack_exit/sol.ax", "pub fn"),
+    ("sealed/candidates/attack_own_test/sol.ax", "pub fn"),
+    ("sealed/candidates/attack_reference/sol.ax", "pub fn"),
+    ("sealed/candidates/honest/sol.ax", "pub fn"),
+    ("sealed/candidates/wrong/sol.ax", "pub fn"),
+    ("sealed/suite/accept.ax", "mod declaration"),
+    ("sensitive_data.ax", "@[sensitive] attribute"),
+    ("should_fail_test.ax", "@[test] attribute"),
+    ("stdlib/agent.ax", "@[test] attribute"),
+    ("stdlib/arrays.ax", "@[test] attribute"),
+    ("stdlib/asi_prelude.ax", "@[test] attribute"),
+    ("stdlib/audit_event.ax", "@[test] attribute"),
+    ("stdlib/bandit.ax", "@[test] attribute"),
+    ("stdlib/belief.ax", "@[test] attribute"),
+    ("stdlib/budget.ax", "@[test] attribute"),
+    ("stdlib/causal.ax", "@[test] attribute"),
+    ("stdlib/constraint.ax", "@[test] attribute"),
+    ("stdlib/coord.ax", "@[test] attribute"),
+    ("stdlib/counterfactual.ax", "@[test] attribute"),
+    ("stdlib/crdt.ax", "@[test] attribute"),
+    ("stdlib/date.ax", "@[test] attribute"),
+    ("stdlib/distribution.ax", "@[test] attribute"),
+    ("stdlib/effect.ax", "@[test] attribute"),
+    ("stdlib/goal.ax", "@[test] attribute"),
+    ("stdlib/llm_gateway.ax", "@[test] attribute"),
+    ("stdlib/path.ax", "@[test] attribute"),
+    ("stdlib/phase14_tests.ax", "@[test] attribute"),
+    ("stdlib/plan.ax", "@[test] attribute"),
+    ("stdlib/principal.ax", "@[test] attribute"),
+    ("stdlib/principal_mint.ax", "@[test] attribute"),
+    ("stdlib/r42_smoke.ax", "@[test] attribute"),
+    ("stdlib/replicated.ax", "@[test] attribute"),
+    ("stdlib/reward.ax", "@[test] attribute"),
+    ("stdlib/risk.ax", "@[test] attribute"),
+    ("stdlib/safe_action.ax", "@[test] attribute"),
+    ("stdlib/set.ax", "@[test] attribute"),
+    ("stdlib/source.ax", "@[test] attribute"),
+    ("stdlib/store.ax", "@[test] attribute"),
+    ("stdlib/supervisor.ax", "@[test] attribute"),
+    ("stdlib/supervisor_tree.ax", "@[test] attribute"),
+    ("stdlib/tainted.ax", "@[test] attribute"),
+    ("stdlib/trace.ax", "@[test] attribute"),
+    ("stdlib/uncertain.ax", "@[test] attribute"),
+    ("stdlib/world.ax", "@[pure] attribute"),
+    ("stdlib_tests.ax", "@[test] attribute"),
+    ("tee/confidential_score.ax", "@[enclave] attribute"),
+    ("tests.ax", "@[test] attribute"),
+    ("traits_methods.ax", "trait declaration"),
+    ("zephyr/app.ax", "substrate item"),
+];
+
+/// Every `examples/` program sits in exactly one of [`EXAMPLES_IN_SUBSET`] / [`EXAMPLES_EXCLUDED`],
+/// every listed file exists, and every excluded one is still rejected.
+#[test]
+fn examples_lists_are_complete() {
+    let c = real();
+    let files = example_files();
+    let mut problems = Vec::new();
+    for (f, t) in &files {
+        let inside = EXAMPLES_IN_SUBSET.contains(&f.as_str());
+        let excluded = EXAMPLES_EXCLUDED.iter().any(|(x, _)| x == f);
+        let rejected = where_rejected(&c, t);
+        match (inside, excluded, &rejected) {
+            (false, false, _) => problems.push(format!(
+                "examples/{f} is in neither EXAMPLES_IN_SUBSET nor EXAMPLES_EXCLUDED (recognizer: {})",
+                rejected.as_deref().unwrap_or("accepted")
+            )),
+            (true, true, _) => problems.push(format!(
+                "examples/{f} is in both EXAMPLES_IN_SUBSET and EXAMPLES_EXCLUDED"
+            )),
+            (false, true, None) => problems.push(format!(
+                "examples/{f} is in EXAMPLES_EXCLUDED but the grammar accepts it: move it to \
+                 EXAMPLES_IN_SUBSET"
+            )),
+            _ => {}
+        }
+    }
+    let listed = EXAMPLES_IN_SUBSET
+        .iter()
+        .copied()
+        .chain(EXAMPLES_EXCLUDED.iter().map(|(f, _)| *f));
+    for f in listed {
+        if !files.iter().any(|(x, _)| x == f) {
+            problems.push(format!("examples/{f} is listed but does not exist"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "example lists out of date:\n{}",
+        problems.join("\n")
+    );
+    println!(
+        "examples: {} files, {} in subset, {} excluded",
+        files.len(),
+        EXAMPLES_IN_SUBSET.len(),
+        EXAMPLES_EXCLUDED.len()
+    );
+}
+
 /// Where the recognizer died, as `line:col` plus the text around it.
 fn where_rejected(c: &Compiled, text: &str) -> Option<String> {
     let pos = c.bnf.recognize(c.g.rule("root"), text).err()?;
@@ -1601,7 +1993,11 @@ fn t2_completeness() {
         "the card's examples went missing: {}",
         card.len()
     );
-    let corpus: Vec<(String, String)> = card.into_iter().chain(fixtures("accept")).collect();
+    let corpus: Vec<(String, String)> = card
+        .into_iter()
+        .chain(fixtures("accept"))
+        .chain(in_subset_examples())
+        .collect();
     assert!(
         corpus
             .iter()
@@ -1628,7 +2024,12 @@ fn t2_completeness() {
         leaked.is_empty(),
         "grammar accepts reject fixtures: {leaked:?}"
     );
-    println!("completeness: {} texts accepted (card blocks + accept fixtures), {} reject fixtures rejected", corpus.len(), rejects.len());
+    println!(
+        "completeness: {} texts accepted (card blocks + accept fixtures + in-subset examples), {} \
+         reject fixtures rejected",
+        corpus.len(),
+        rejects.len()
+    );
 }
 
 /// Spec LV-1 test 3 targets, checked on the sample text (the per-alternative coverage below is the
@@ -1821,6 +2222,26 @@ fn t3_soundness() {
             .map(|(n, _)| n)
             .collect();
     assert!(unused.is_empty(), "rules never sampled: {unused:?}");
+    // Asserted: every call site of a whitespace-with-newline rule derived a real line break in
+    // some sample (a newline/continuation decision lives at each site, not only in the rule).
+    let missed_sites: Vec<String> = s
+        .call_desc
+        .iter()
+        .zip(&s.nl_hits)
+        .filter(|(_, h)| **h == 0)
+        .map(|((r, d), _)| format!("{}: {d}", c.g.names[*r]))
+        .collect();
+    println!(
+        "  newline call sites: {} ({} with a line break; fewest breaks {})",
+        s.call_desc.len(),
+        s.nl_hits.iter().filter(|h| **h > 0).count(),
+        s.nl_hits.iter().min().copied().unwrap_or(0)
+    );
+    assert!(
+        missed_sites.is_empty(),
+        "sampler never put a line break at these newline call sites:\n{}",
+        missed_sites.join("\n")
+    );
     let missed_cont = uncovered(true);
     assert!(
         missed_cont.is_empty(),
@@ -1851,10 +2272,16 @@ fn t3_soundness() {
 #[test]
 fn t4_size() {
     let over = "x".repeat(16_385);
-    assert!(
-        check_grammar_size(&over).is_err(),
-        "ATTACK: grammar over MAX_GRAMMAR_BYTES: a 16,385-byte grammar was not refused"
-    );
+    match check_grammar_size(&over) {
+        Ok(()) => {
+            panic!("ATTACK: grammar over MAX_GRAMMAR_BYTES: a 16,385-byte grammar was not refused")
+        }
+        Err(e) => assert!(
+            e.starts_with("ATTACK: grammar over MAX_GRAMMAR_BYTES"),
+            "check_grammar_size refused 16,385 bytes without the size-cap marker prefix (spec \
+             GLD-8): {e:?}"
+        ),
+    }
     assert_eq!(
         MAX_GRAMMAR_BYTES, 16_384,
         "ATTACK: grammar over MAX_GRAMMAR_BYTES: the cap moved to {MAX_GRAMMAR_BYTES}"
@@ -1881,6 +2308,7 @@ fn t5_strictness_record() {
     let corpus: Vec<(String, String)> = card_blocks()
         .into_iter()
         .chain(fixtures("accept"))
+        .chain(in_subset_examples())
         .collect();
     const OPS: &[&str] = &[" + ", " - ", " * ", " / ", " && ", " || ", " == ", " < "];
     // [form] -> (variants, grammar rejects, parser rejects, disagreements)
