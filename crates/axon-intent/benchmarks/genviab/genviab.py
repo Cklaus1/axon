@@ -422,7 +422,7 @@ def driver_for(a):
 # The http driver's knobs: set from the run's arguments, never inherited.
 HTTP_ENV = ("GENVIAB_PROVIDER", "GENVIAB_TEMPERATURE", "GENVIAB_SEED", "GENVIAB_MAX_TOKENS",
             "GENVIAB_SERIES", "GENVIAB_CACHE_DIR", "GENVIAB_RUN_STATE", "GENVIAB_REPLAY_SEED",
-            "GENVIAB_SHARE_DIR", "GENVIAB_DEADLINE")
+            "GENVIAB_SHARE_DIR", "GENVIAB_DEADLINE", "GENVIAB_EBNF")
 
 
 def driver_env(a, task, arm, calls_log, oracle=None, bins=None):
@@ -444,7 +444,9 @@ def driver_env(a, task, arm, calls_log, oracle=None, bins=None):
                  "GENVIAB_CACHE_DIR": a.cache_dir, "GENVIAB_RUN_STATE": getattr(a, "run_state", None),
                  "GENVIAB_REPLAY_SEED": getattr(a, "replay_seed", None),
                  "GENVIAB_SHARE_DIR": getattr(a, "share_dir", None),
-                 "GENVIAB_DEADLINE": getattr(a, "deadline", None)}
+                 "GENVIAB_DEADLINE": getattr(a, "deadline", None),
+                 # generation-levers LV-2: ae.py's `ebnf` lever, on the cand arm only
+                 "GENVIAB_EBNF": "1" if getattr(a, "ebnf", False) else None}
         env.update({k: str(v) for k, v in knobs.items() if v is not None})
     env["AXON_INTENT_TIMEOUT_MS"] = str(CALL_TIMEOUT_MS if a.generator in MODEL_GENERATORS
                                         else 60_000)
@@ -454,12 +456,17 @@ def driver_env(a, task, arm, calls_log, oracle=None, bins=None):
 # A generator failure is the MODEL's (scored, unverified) when a reply came
 # back but was unusable; anything else (deadline, micode error, rate limit, a
 # driver that would not start, an http reply cut below the declared
-# max_tokens) is infrastructure and leaves the task unscored.
+# max_tokens) is infrastructure and leaves the task unscored. In a lever run
+# (ae.py --cand-lever, both arms) a `repetition` finish is the model's too
+# (generation-levers LV-2: loops the grammar causes are scored, never dropped);
+# a lever-less run keeps the rule above (trend comparability).
 MODEL_FAILURES = ("driver: the reply is empty", "its answer exceeds")
+LEVER_MODEL_FAILURES = ("driver: finish_reason 'repetition'",)
 
 
-def infra_failure(reason):
-    return reason is not None and not any(m in reason for m in MODEL_FAILURES)
+def infra_failure(reason, lever=None):
+    model = MODEL_FAILURES + (LEVER_MODEL_FAILURES if lever else ())
+    return reason is not None and not any(m in reason for m in model)
 
 
 GATES_PASSED = ("examples", "accepted")   # stages past `axon check` and the gates
@@ -527,6 +534,8 @@ def run_arm_a(a, task, out, bins=None):
                "--out", os.path.join(ws, "o"), "--transcript", transcript]
         if a.max_rounds is not None:
             cmd += ["--max-rounds", str(a.max_rounds)]
+        if getattr(a, "card_sections", None):     # ae.py's `card-slice` lever, cand arm only
+            cmd += ["--card-sections", a.card_sections]
         t0 = time.time()
         r = subprocess.run(cmd, cwd=ws, env=driver_env(a, task, "a", calls_log, oracle, bins),
                            capture_output=True, text=True,
@@ -587,7 +596,8 @@ def run_arm_a(a, task, out, bins=None):
         gen_fail = next((x.get("generator_failure") for x in rounds if x.get("generator_failure")),
                         None)
         row["infra"] = (tr is None or row["outcome"] == "infrastructure-failed"
-                        or infra_failure(gen_fail) or (g or {}).get("stage") == "infrastructure")
+                        or infra_failure(gen_fail, getattr(a, "lever", None))
+                        or (g or {}).get("stage") == "infrastructure")
         row["pipeline_tail"] = "" if accepted else (r.stdout + r.stderr)[-800:]
         return row
     finally:

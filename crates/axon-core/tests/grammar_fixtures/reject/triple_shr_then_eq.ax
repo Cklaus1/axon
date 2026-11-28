@@ -1,0 +1,6 @@
+fn mk() -> Option<Option<Option<i64>>> { None }
+
+fn main() -> i64 {
+    let g: Option<Option<Option<i64>>>= mk()
+    0
+}

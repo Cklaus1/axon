@@ -20,6 +20,8 @@ pub mod decimal;
 pub mod diag_schema;
 pub mod env_registry;
 pub mod error;
+/// LV-1: GBNF grammar of the card-taught subset (`axon grammar`).
+pub mod grammar;
 pub mod host;
 /// Self-improving-compiler pass verification harness (R10): G1 oracle + G2 caps.
 pub mod improve;

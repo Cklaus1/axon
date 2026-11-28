@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let m = true
+    let x = if m { 1 } else { 2 } + 1
+    x
+}

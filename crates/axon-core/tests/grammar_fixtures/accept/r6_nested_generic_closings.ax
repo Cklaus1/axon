@@ -1,0 +1,35 @@
+type R = { a: Dict<Option<i64>>, b: i64 }
+type W = { a: Dict<Option<i64>>
+    b: Option<Dict<Option<i64>>> }
+type S = A { x: Dict<Option<i64>>, y: i64 } | B
+enum E { C { x: Dict<Option<[str]>> }, D }
+
+fn mk() -> Dict<Option<str>> { dict_new() }
+fn mk2() -> Dict<Option<[str]>>{ dict_new() }
+fn mk3() -> Dict<Option<Dict<Option<i64>>>> { dict_new() }
+fn mk4() -> Option<Dict<Option<i64>>> { None }
+fn mk5() -> Dict<str, Dict<str, i64>> { dict_new() }
+fn mk6() -> Result<Option<Option<i64>>, str> { Ok(None) }
+fn last(a: i64, d: Dict<Option<str>>) -> i64 { a }
+fn trail(a: i64, d: Dict<Option<str>>,) -> i64 { a }
+fn mid(d: Option<Dict<Option<i64>>>, a: i64) -> i64 { a }
+
+fn main() -> i64 {
+    let d: Dict<Option<str>> = mk()
+    let e: Dict<Option<str>>= mk()
+    let f: Dict<Option<[str]>> = mk2()
+    let g: Dict<Option<[str]>>= mk2()
+    let h: Dict<Option<Dict<Option<i64>>>> = mk3()
+    let i: Dict<Option<Dict<Option<i64>>>>= mk3()
+    let j: Option<Dict<Option<i64>>> = mk4()
+    let k: Dict<str, Dict<str, i64>>= mk5()
+    let l: Result<Option<Option<i64>>, str> = mk6()
+    let m: Dict<Option<str>> = mk()
+    ref r: Dict<Option<str>>= mk()
+    println(to_str(last(1, d) + trail(1, e) + mid(j, 2) + dict_len(f) + dict_len(g)))
+    println(to_str(dict_len(h) + dict_len(i) + dict_len(k) + dict_len(m) + dict_len(r)))
+    match l {
+        Ok(_) => 0
+        Err(_) => 1
+    }
+}

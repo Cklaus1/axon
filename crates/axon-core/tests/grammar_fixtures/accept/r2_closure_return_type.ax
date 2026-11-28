@@ -1,0 +1,23 @@
+fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+type Item = { n: i64, name: str }
+
+fn main() -> i64 {
+    let add = |a: i64, b: i64| -> i64 { a + b }
+    let lt = |p: (i64, str), q: (i64, str)| -> bool { p.0 < q.0 }
+    let lt3 = |p: (i64, str, bool), q: (i64, i64, i64, i64, i64)| -> bool { p.0 < q.4 }
+    let xs = [Item { n: 2, name: "b" }, Item { n: 1, name: "a" }]
+    let ys = arr_sort_by(xs, |a: Item, b: Item| -> i64 {
+        a.n - b.n
+    })
+    let zs = arr_map([1, 2], |a: i64| -> i64 { max(a, 1) })
+    let mut ws = xs
+    ws = arr_sort_by(ws, |a: Item, b: Item| -> i64 {
+        b.n - a.n
+    })
+    let big = |a: i64, b: i64| -> i64 { max(a, b) }
+    if lt((1, "a"), (2, "b")) && lt3((1, "a", true), (1, 2, 3, 4, 5)) {
+        println(to_str(add(1, 2) + big(3, 4) + len(ys) + len(zs) + len(ws)))
+    }
+    0
+}

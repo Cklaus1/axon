@@ -1,0 +1,25 @@
+enum Color { Red, Green, Blue }
+type K = { kind: Color }
+
+fn main() -> i64 {
+    let c = Color::Red
+    let k = K { kind: Color::Blue }
+    let mut n = 0
+    while true {
+        if c == Color::Red { break }
+    }
+    if k.kind == Color::Blue {
+        return 1
+    }
+    if c == Color::Green {}
+    if c == Color::Green {
+        // nothing yet
+    }
+    if c != Color::Blue { let m = 2 n = m } else { n = 3 }
+    for i in 0..3 {
+        if c == Color::Red { continue }
+        n = n + i
+    }
+    if c == Color::Red { if n > 1 { n = 0 } }
+    n
+}

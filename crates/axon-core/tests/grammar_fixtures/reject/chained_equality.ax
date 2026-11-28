@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let ok = 1 == 1 == true
+    if ok { return 1 }
+    0
+}

@@ -1,0 +1,7 @@
+fn main() -> i64 {
+    let a = 5
+    let ok = a == 0
+        || a == 5
+    println(to_str(ok))
+    0
+}

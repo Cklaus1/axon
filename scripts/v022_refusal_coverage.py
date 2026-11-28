@@ -4845,6 +4845,11 @@ EXEMPT += [
      "exit 2 before an intent is read, so nothing is generated, run or written. Admitted, it could not "
      "widen the loop either: genloop::run takes `cfg.max_repair_rounds.min(MAX_REPAIR_ROUNDS)` "
      "(genloop.rs:249)"),
+    (_ICLI, "                None => Err(\"--card-sections must be full|auto\".into()),",
+     "USAGE (checkable): `--card-sections` other than `full` or `auto` (generation-levers LV-3); "
+     "compile/emit exit 2 before an intent is read, so nothing is generated, run or written. The flag "
+     "only picks which card text the generator is shown (genloop::round_card); every candidate still "
+     "passes the same check, gates and examples"),
     (_ICLI, "    if mock && flags.generator.is_some() {",
      "USAGE (checkable): `--generator` together with AXON_AI_MOCK is a contradictory invocation, refused "
      "before any source is produced (exit 2; nothing generated, run or written). Without it the "
@@ -4868,6 +4873,31 @@ EXEMPT += [
      "writes, spawns and signs nothing (load_job reads the .axjob and the program). Each non-zero exit "
      "is a missing or malformed argument or an unreadable/invalid .axjob (USAGE). The decision is "
      "`approve`'s (M5112) and the token check verify_triple's (M5108, M3625)"),
+]
+
+# generation-levers LV-3: the card sliced per task (genloop.rs). Rows M5305-M5308.
+_IGL = "crates/axon-intent/src/genloop.rs"
+EXEMPT += [
+    (_IGL, "    pub fn parse(s: &str) -> Option<Self> {",
+     "USAGE (checkable): CardSections::parse's only production caller is GenFlags::take (cli.rs), whose "
+     "None arm is the `--card-sections must be full|auto` USAGE refusal above (exit 2 before an intent "
+     "is read)"),
+    (_IGL, "fn says(text: &str, word: &str) -> bool {",
+     "PREDICATE OF NAMED ROWS: its only production caller is slice_rule (below), whose only production "
+     "caller is auto_sections' `.filter(..)`; M5305 disables that filter WHOLE (every section kept), a "
+     "superset of weakening this word match. It selects card text the generator is shown, never "
+     "which candidate passes: every candidate still meets the same check, gates and examples"),
+    (_IGL, "pub fn slice_rule(heading: &str, text: &str, net: bool) -> Option<bool> {",
+     "PREDICATE OF NAMED ROWS: its only production caller is auto_sections' `.filter(..)`, which M5305 "
+     "disables WHOLE (every section kept); None (a heading with no rule) keeps the section, and "
+     "genloop::tests::every_builtins_heading_has_a_slice_rule fails on such a heading. It selects card "
+     "text, never which candidate passes"),
+]
+VALUE_EXEMPT += [
+    (_IGL, 'new', 4, 'None', 'OBSERVED',
+     "OBSERVED-NOT-ROWED (hand survey, generation-levers LV-3): editing this value (None -> "
+     "Some(Vec::new())) fails tests/genloop.rs the_safety_net_changes_the_next_round_s_card (a "
+     "LoopConfig::new round must send the full card); no row of its own"),
 ]
 
 

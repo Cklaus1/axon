@@ -66,6 +66,7 @@ Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1261,6 +1262,14 @@ class FakeCere:
                 (fake.probes if probe else fake.requests).append(body)
                 if not probe:
                     fake.auth.append(self.headers.get("Authorization"))
+                if fake.mode == "ebnf-400" and "ebnf" in body:   # LV-2: CERE refuses the grammar
+                    b = b'{"error": {"message": "invalid grammar"}}'
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
                 self.reply(fake.completion(body))
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -1284,6 +1293,8 @@ class FakeCere:
             finish, out_tok = "length", cap
         elif self.mode == "length-below":
             finish, out_tok = "length", cap - 1
+        elif self.mode == "repetition":
+            finish = "repetition"
         model = "other-model" if self.mode == "substitute" else body["model"]
         # "redeploy": the series probe sees `build`, chat replies come from another one
         probe = prompt == "genviab server-build probe: reply ok"
@@ -1718,6 +1729,287 @@ def ae_runner():
         shutil.rmtree(root)
 
 
+LEVER_GRAMMAR = 'root ::= "fn main() -> i64 {\\n    0\\n}\\n"\n'
+LEVER_BIN = """#!/bin/sh
+if [ "$1" = "--version" ]; then echo "axon 0.1.0 (fixture-lever)"; exit 0; fi
+if [ "$1" = "grammar" ]; then printf '%s' '{grammar}'; exit 0; fi
+exec {real} "$@"
+"""
+LEVER_INTENT_BIN = """#!/bin/sh
+echo "$*" >> {log}
+if [ -n "${{GENVIAB_EBNF+x}}" ]; then echo "env GENVIAB_EBNF=$GENVIAB_EBNF" >> {log}; fi
+exec {real} "$@"
+"""
+
+
+def lever_bins(root, gv):
+    """generation-levers LV-0/LV-2: ONE binary dir for both arms (a lever run
+    needs byte-equal binaries). Its `axon` prints a fixed grammar for `axon
+    grammar` (lane A has no LV-1) and runs the real one otherwise; its
+    `axon-intent` logs every argv, and GENVIAB_EBNF when its env has it."""
+    d = os.path.join(root, "bin-lever")
+    os.makedirs(d)
+    log = os.path.join(root, "lever-argv.log")
+    for name, text in (("axon", LEVER_BIN.format(grammar=LEVER_GRAMMAR, real=gv.AXON)),
+                       ("axon-intent", LEVER_INTENT_BIN.format(log=log, real=gv.AXON_INTENT))):
+        p = os.path.join(d, name)
+        with open(p, "w") as fh:
+            fh.write(text)
+        os.chmod(p, 0o755)
+    return d, log
+
+
+def lever_runs():
+    """generation-levers LV-0 (`ae.py run --cand-lever ebnf|card-slice`) and
+    LV-2 (the http driver sends the grammar): the refusals, which arm gets the
+    lever, resample with no share dir, the lever in meta and the trend row, the
+    grammar in the body, row and cache key, `repetition` in a lever run, and a
+    400 on `ebnf` as infra."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("lv0", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="ae-selftest-")
+    fake = FakeCere()
+    try:
+        sys.path.insert(0, d)
+        import ae as AE
+        set_dir = ae_set(root, "lv-fx", 2)
+        py(d, "build.py", "--set-dir", set_dir)
+        man_sha = gv.sha256_file(os.path.join(set_dir, "manifest.json"))
+        lever, argv_log = lever_bins(root, gv)
+        other, _ = fixture_bins(root, "other", gv)
+        prereg = os.path.join(root, "PREREG-ae.md")
+        with open(prereg, "w") as fh:
+            fh.write(f"# PREREG\n\n**Status: FROZEN (selftest)**\n\n- set version: `lv-fx-1.0`\n"
+                     f"- manifest sha256: `{man_sha}`\n")
+        pub = os.path.join(root, "pub")
+        os.makedirs(pub)
+        subprocess.run(["git", "init", "-q", pub], check=True)
+        runs, hist = os.path.join(root, "runs"), os.path.join(root, "history.jsonl")
+        envf = os.path.join(root, "cere.env")
+        with open(envf, "w") as fh:
+            fh.write("CERE_TOKEN_AE=selftest-token\n")
+        env = dict(os.environ, GENVIAB_SELFTEST="1", AE_PUBLIC_ROOT=pub,
+                   GENVIAB_HTTP_BASE_URL=fake.base, GENVIAB_HTTP_ENV_FILE=envf,
+                   GENVIAB_REPLAY_MIN="0", GENVIAB_REPLAY_FRACTION="0")
+
+        def run(gen, label, *extra, base=lever, cand=lever, e=env):
+            before = set(os.listdir(runs)) if os.path.isdir(runs) else set()
+            rc, out = py(d, "ae.py", "run", "--set-dir", set_dir, "--label", label,
+                         "--base-bin", base, "--cand-bin", cand, "--seeds", "0",
+                         "--generator", gen, "--runs-dir", runs, "--history", hist,
+                         "--prereg", prereg, "--parallel", "4",
+                         "--cache-dir", os.path.join(root, "cache-" + label), *extra, env=e)
+            new = sorted(set(os.listdir(runs)) - before) if os.path.isdir(runs) else []
+            rd = os.path.join(runs, new[0]) if new else None
+            load = lambda n: json.load(open(os.path.join(rd, n))) if rd and os.path.exists(
+                os.path.join(rd, n)) else {}
+            return rc, out, rd, load("meta.json"), load("row.json")
+
+        def bin_rows(rd, b, what):
+            if what == "calls":
+                out = []
+                for dp, _, fs in os.walk(os.path.join(rd or "none", b, "s0", "calls")):
+                    out += [json.loads(l) for f in fs for l in open(os.path.join(dp, f)) if l.strip()]
+                return out
+            p = os.path.join(rd or "none", b, "rows.jsonl")
+            return [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+
+        # LV-0 refusals: before any call.
+        n0 = len(fake.requests)
+        rc, out, rd, _, _ = run("http", "lv-diff", "--cand-lever", "ebnf", cand=other)
+        expect("lv0: a lever run with different base and cand binaries is refused",
+               rc == 1 and "byte-equal" in out and len(fake.requests) == n0 and rd is None,
+               out[-300:])
+        rc, out, rd, _, _ = run("http", "lv-ecc", "--cand-lever", "card-slice", "--expect-card-change")
+        expect("lv0: --expect-card-change with a lever is refused",
+               rc == 1 and "--expect-card-change" in out and len(fake.requests) == n0 and rd is None,
+               out[-300:])
+
+        # LV-0 + LV-2: an ebnf lever run through the fake CERE.
+        n0 = len(fake.requests)
+        rc, out, rd, meta, row = run("http", "lv-ebnf", "--cand-lever", "ebnf", "--pilot")
+        bodies = fake.requests[n0:]
+        calls = {b: bin_rows(rd, b, "calls") for b in AE.BINS}
+        gsha = gv.sha256_bytes(LEVER_GRAMMAR.encode())
+        expect("lv0: an ebnf lever run completes on byte-equal binaries",
+               rc == 0 and meta and calls["cand"] and calls["base"], out[-600:])
+        expect("lv2: only the cand driver sends `ebnf` (the fake `axon grammar` text) and records its sha",
+               bool(calls["cand"]) and all(c.get("grammar_sha256") == gsha for c in calls["cand"])
+               and bool(calls["base"]) and all(c.get("grammar_sha256") is None for c in calls["base"])
+               and sum("ebnf" in b for b in bodies) == len(calls["cand"])
+               and all(b["ebnf"] == LEVER_GRAMMAR for b in bodies if "ebnf" in b),
+               ([c.get("grammar_sha256") for c in calls["cand"] + calls["base"]],
+                sum("ebnf" in b for b in bodies), len(bodies)))
+        expect("lv0: an ebnf lever run is resample with no share dir",
+               meta.get("paired_mode") == "resample" and rd
+               and not os.path.exists(os.path.join(rd, "share"))
+               and not any(c.get("shared") for c in calls["cand"] + calls["base"]),
+               (meta.get("paired_mode"), rd and os.listdir(rd)))
+        expect("lv0: meta and the trend row record the lever",
+               meta.get("lever") == "ebnf" and row.get("lever") == "ebnf" and not AE.validate_row(row),
+               (meta.get("lever"), row.get("lever"), AE.validate_row(row)))
+        # The two arms' replies to one prompt never share a cache entry.
+        keys = {b: {c["prompt_sha256"]: c["cache_key"] for c in calls[b]} for b in AE.BINS}
+        common = set(keys["base"]) & set(keys["cand"])
+        expect("lv2: the grammar's sha joins the cache key (same prompt, different key per arm)",
+               bool(common) and all(keys["base"][p] != keys["cand"][p] for p in common),
+               (len(common),))
+        envl = [l for l in open(argv_log) if l.startswith("env GENVIAB_EBNF=")]
+        expect("lv2: the cand axon-intent (so its driver) gets GENVIAB_EBNF=1 (control for lv-none-http)",
+               bool(envl) and all(l.strip() == "env GENVIAB_EBNF=1" for l in envl), envl[:2])
+
+        # LV-0: a card-slice lever run (oracle: no model call) appends a trend row.
+        open(argv_log, "w").close()
+        rc, out, rd, meta, row = run("oracle", "lv-slice", "--cand-lever", "card-slice")
+        argv = [l.split() for l in open(argv_log) if l.startswith("compile ")]
+        sliced = lambda a: "--card-sections" in a and a[a.index("--card-sections") + 1] == "auto"
+        prompt_runs = [a for a in argv if "--max-rounds" in a and a[a.index("--max-rounds") + 1] == "0"]
+        # (grading's own `compile` calls lift a program: no generation, no card)
+        task_runs = [a for a in argv if a not in prompt_runs and "--generate" in a]
+        arm_of = lambda a: next((b for b in AE.BINS if f"/{b}/s0/" in a[a.index("--transcript") + 1]),
+                                None)
+        n_tasks = 2
+        expect("lv0: card-slice adds --card-sections auto to the cand argv only (task runs and round0_prompt_sha)",
+               rc == 0 and len(prompt_runs) == 2 * n_tasks
+               and sum(map(sliced, prompt_runs)) == n_tasks
+               and len(task_runs) == 2 * n_tasks
+               and all(sliced(a) == (arm_of(a) == "cand") for a in task_runs),
+               (rc, out[-400:], [(arm_of(a) if "--transcript" in a else None, sliced(a)) for a in argv]))
+        bp = meta.get("bins") or {}
+        expect("lv0: a card-slice run's cand prompt_set_sha256 differs from base's",
+               bp and bp["cand"]["pins"]["prompt_set_sha256"] != bp["base"]["pins"]["prompt_set_sha256"]
+               and meta.get("paired_mode") == "resample", bp and [bp[b]["pins"]["prompt_set_sha256"]
+                                                                  for b in AE.BINS])
+        h = [json.loads(l) for l in open(hist)] if os.path.exists(hist) else []
+        hr = next((x for x in h if x["label"] == "lv-slice"), {})
+        expect("lv0: the card-slice run's history row carries the lever and validates",
+               hr.get("lever") == "card-slice" and not AE.validate_row(hr) and meta.get("lever") == "card-slice",
+               (hr.get("lever"), AE.validate_row(hr) if hr else "no row", out[-300:]))
+        open(argv_log, "w").close()
+        rc, out, rd, meta, row = run("oracle", "lv-none")
+        expect("lv0: a lever-less run records lever null and keeps regrade on equal prompts",
+               rc == 0 and meta.get("lever", "absent") is None and row.get("lever", "absent") is None
+               and meta.get("paired_mode") == "regrade" and not AE.validate_row(row),
+               (meta.get("lever", "absent"), meta.get("paired_mode")))
+        argv = [l.split() for l in open(argv_log) if l.startswith("compile ")]
+        expect("lv0: a lever-less run's compile argv never has --card-sections",
+               argv and not any("--card-sections" in a for a in argv), len(argv))
+        # A lever-less http run, with GENVIAB_EBNF=1 in the operator's shell: no
+        # argv, driver env, request or calls row carries a lever (LV-0 acceptance).
+        # The driver env is the env of the task runs (`--generate`, rounds not 0);
+        # the round-0 capture and grading's lift run no driver.
+        open(argv_log, "w").close()
+        n0 = len(fake.requests)
+        rc, out, rd, meta, row = run("http", "lv-none-http", "--pilot", e=dict(env, GENVIAB_EBNF="1"))
+        log_lines = open(argv_log).read().splitlines() + [""]
+        logged = [(l.split(), log_lines[i + 1].startswith("env GENVIAB_EBNF"))
+                  for i, l in enumerate(log_lines) if l.startswith("compile ")]
+        task_env = [has for a, has in logged if "--generate" in a
+                    and not ("--max-rounds" in a and a[a.index("--max-rounds") + 1] == "0")]
+        calls = [c for b in AE.BINS for c in bin_rows(rd, b, "calls")]
+        expect("lv0: a lever-less http run has no --card-sections, GENVIAB_EBNF, ebnf or grammar sha",
+               rc == 0 and meta.get("lever", "absent") is None and len(task_env) == 4
+               and not any("--card-sections" in a for a, _ in logged) and not any(task_env)
+               and calls and all("grammar_sha256" in c and c["grammar_sha256"] is None for c in calls)
+               and fake.requests[n0:] and not any("ebnf" in b for b in fake.requests[n0:]),
+               (rc, out[-300:], task_env, [c.get("grammar_sha256", "absent") for c in calls][:4]))
+
+        # LV-3's offline check before LV-5: `ae.py slice-sets`, counts only.
+        rc, out = py(d, "ae.py", "slice-sets", "--set-dir", set_dir, "--bin", lever, env=env)
+        ids = [t for t in os.listdir(set_dir) if os.path.isdir(os.path.join(set_dir, t))]
+        expect("lv3: slice-sets lists section-set counts, the always-set share and mean card bytes",
+               rc == 0 and "2 task(s)" in out and "exactly the always-set: " in out
+               and re.search(r"- +\d+  always-set", out) and "mean card bytes sent: " in out
+               and not any(t in out.replace(root, "") for t in ids), out[-500:])
+
+        # LV-2: `repetition` is a scored model failure in a lever run (both binary
+        # arms); infra without one. Arm c (Python, no lever) keeps today's rule, so
+        # this run is INVALID on infra (rc 1) through arm c's rows alone.
+        fake.mode = "repetition"
+        rc, out, rd, meta, row = run("http", "lv-rep", "--cand-lever", "ebnf", "--pilot")
+        rows = {b: bin_rows(rd, b, "rows") for b in AE.BINS + ("python",)}
+        expect("lv2: in a lever run a `repetition` finish is a model failure in both arms",
+               meta.get("lever") == "ebnf"
+               and all(rows[b] and not any(r["infra"] for r in rows[b])
+                       and not any(r["b_verified"] for r in rows[b]) for b in AE.BINS)
+               and rows["python"] and all(r["infra"] for r in rows["python"]),
+               (out[-400:], {b: [(r["infra"], r.get("b_verified")) for r in rows[b]] for b in rows}))
+        rc, out, rd, meta, row = run("http", "lv-rep-none", "--pilot", base=other, cand=other)
+        rows = {b: bin_rows(rd, b, "rows") for b in AE.BINS}
+        expect("lv2: without a lever a `repetition` finish stays infra (trend comparability)",
+               all(rows[b] and all(r["infra"] for r in rows[b]) for b in AE.BINS),
+               (out[-400:], {b: [r["infra"] for r in rows[b]] for b in AE.BINS}))
+
+        # LV-2 regression: CERE refusing the grammar (HTTP 400) is an infra row.
+        fake.mode = "ebnf-400"
+        rc, out, rd, meta, row = run("http", "lv-400", "--cand-lever", "ebnf", "--pilot")
+        rows = {b: bin_rows(rd, b, "rows") for b in AE.BINS}
+        calls = bin_rows(rd, "cand", "calls")
+        expect("lv2: a 400 on `ebnf` is an infra row (cand), base unaffected",
+               rows["cand"] and all(r["infra"] for r in rows["cand"])
+               and rows["base"] and not any(r["infra"] for r in rows["base"])
+               and calls and all("HTTP 400" in (c.get("error") or "") for c in calls),
+               (out[-400:], [r["infra"] for r in rows["cand"]], [c.get("error") for c in calls][:2]))
+        fake.mode = "ok"
+
+        # LV-2 at the driver: GENVIAB_EBNF is never inherited; on/off changes body, row and key.
+        import argparse
+        dn = argparse.Namespace(generator="http", model="m", effort=None, provider="cere",
+                                temperature=0.7, seed=0, max_tokens=8, cache_dir=None)
+        os.environ["GENVIAB_EBNF"] = "1"
+        try:
+            inherited = AE.G.driver_env(dn, {"id": "t"}, "a", os.devnull)
+            on = AE.G.driver_env(argparse.Namespace(**vars(dn), ebnf=True), {"id": "t"}, "a", os.devnull)
+        finally:
+            os.environ.pop("GENVIAB_EBNF", None)
+        expect("lv2: GENVIAB_EBNF is set from the namespace only, never inherited",
+               "GENVIAB_EBNF" not in inherited and on.get("GENVIAB_EBNF") == "1")
+        drv = os.path.join(d, "drivers", "http-program.py")
+
+        def direct(**kw):
+            log = os.path.join(root, "direct-lv.jsonl")
+            e = dict(env, GENVIAB_MODEL=FakeCere.MODEL, GENVIAB_MODEL_LOG=log,
+                     AXON_BIN=os.path.join(lever, "axon"))
+            e.update(kw)
+            n = len(fake.requests)
+            r = subprocess.run([sys.executable, "-B", drv], input="lv-direct", env=e,
+                               capture_output=True, text=True)
+            return r.returncode, fake.requests[n:], json.loads(open(log).read().splitlines()[-1])
+        rc_on, b_on, row_on = direct(GENVIAB_EBNF="1")
+        rc_off, b_off, row_off = direct()
+        expect("lv2: GENVIAB_EBNF=1 sends `ebnf` and records grammar_sha256; without it neither",
+               rc_on == 0 and len(b_on) == 1 and b_on[0].get("ebnf") == LEVER_GRAMMAR
+               and row_on.get("grammar_sha256") == gsha
+               and rc_off == 0 and len(b_off) == 1 and "ebnf" not in b_off[0]
+               and "grammar_sha256" in row_off and row_off["grammar_sha256"] is None,
+               (rc_on, rc_off, row_on.get("grammar_sha256"), row_off.get("grammar_sha256", "absent")))
+        expect("lv2: the cache key differs with and without the grammar",
+               row_on["cache_key"] != row_off["cache_key"], (row_on["cache_key"], row_off["cache_key"]))
+        rc_bad, b_bad, row_bad = direct(GENVIAB_EBNF="1", AXON_BIN="/bin/false")
+        expect("lv2: an `axon grammar` that fails is a refusal before any request (exit 4)",
+               rc_bad == 4 and not b_bad and "grammar" in (row_bad.get("error") or ""),
+               (rc_bad, len(b_bad), row_bad.get("error")))
+        empty = os.path.join(root, "axon-empty-grammar")
+        with open(empty, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(empty, 0o755)
+        rc_bad, b_bad, row_bad = direct(GENVIAB_EBNF="1", AXON_BIN=empty)
+        expect("lv2: an `axon grammar` that exits 0 printing nothing is a refusal before any request (exit 4)",
+               rc_bad == 4 and not b_bad and "grammar" in (row_bad.get("error") or ""),
+               (rc_bad, len(b_bad), row_bad.get("error")))
+        rep = "exit 1: driver: finish_reason 'repetition'"
+        expect("lv2: genviab's classification: `repetition` is the model's only in a lever run",
+               not AE.G.infra_failure(rep, "ebnf") and AE.G.infra_failure(rep, None)
+               and AE.G.infra_failure("exit 1: driver: finish_reason 'content_filter'", "ebnf"))
+    finally:
+        fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
 FAKE_CARGO = """#!/bin/sh
 s=$(git -c safe.directory='*' rev-parse HEAD | cut -c1-8)
 mkdir -p "$CARGO_TARGET_DIR/debug"
@@ -2008,6 +2300,7 @@ def main():
     ae_loader()
     http_route()
     ae_runner()
+    lever_runs()
     ae_draft_stages()
     habits_selftest()
     slow.join()

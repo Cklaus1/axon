@@ -1,0 +1,30 @@
+fn f(r: Result<i64, str>) -> i64 {
+    match r {
+        Ok(v) => { println("ok"); v }
+        Err(e) => { eprintln("bad: {e}"); return 1 }
+    }
+}
+
+fn g(r: Result<i64, str>) -> i64 {
+    match r {
+        Ok(v) => v,
+        Err(e) => { eprintln("x"); 0 }
+    }
+}
+
+fn main() -> i64 {
+    let mut n = 0 - 3
+    let mut ok = false
+    let mut found = false
+    if n < 0 { n = n + 1; n = 0 } else { n = 0 }
+    let mut a = 0
+    while a < 3 {
+        a = a + 1
+        if found { ok = true; break }
+        if a == 0 { n = n + 1; continue }
+        found = true
+    }
+    let t = 1; let u = 2
+    println(to_str(f(Ok(1)) + g(Err("e")) + n + t + u))
+    if ok { 0 } else { 1 }
+}

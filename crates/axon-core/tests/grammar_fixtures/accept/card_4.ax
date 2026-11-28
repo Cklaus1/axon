@@ -1,0 +1,23 @@
+fn main() -> i64 {
+    match read_file("./data/input.txt") {
+        Ok(text) => {
+            let lines = str_split(text, "\n")
+            if len(lines) > 0 && lines[len(lines) - 1] == "" { lines = arr_take(lines, len(lines) - 1) }
+            let out = ""
+            for i in 0..len(lines) {
+                out = out + str_to_upper(lines[i]) + "\n"
+            }
+            match write_file("./out/result.txt", out) {
+                Ok(_) => 0
+                Err(e) => {
+                    eprintln("cannot write: {e}")
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            eprintln("cannot read: {e}")
+            2
+        }
+    }
+}

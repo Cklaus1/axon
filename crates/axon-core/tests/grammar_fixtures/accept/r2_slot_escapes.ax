@@ -1,0 +1,12 @@
+fn f(a: i64, b: str) -> str { b }
+
+fn main() -> i64 {
+    let xs = ["a", "b"]
+    let a = 1
+    let b = 2
+    println("total: {str_join(xs, \", \")}")
+    let s = "{a}:{f(b, \"x\")}"
+    let t = "line\nnext\ttab \x41"
+    println(s + t)
+    0
+}

@@ -1,0 +1,1 @@
+{"theme": "LV-1 axon grammar", "text": "DOC only (grammar.rs comments): round-6 >-run parity rule for nested generic closings. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes."}

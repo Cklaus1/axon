@@ -1,0 +1,9 @@
+type P = { a: i64 }
+
+fn f() -> P {
+    return {
+        a: 1
+    }
+}
+
+fn main() -> i64 { 0 }

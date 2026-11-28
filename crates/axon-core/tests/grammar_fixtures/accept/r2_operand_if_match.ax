@@ -1,0 +1,22 @@
+fn f(a: i64) -> i64 { a }
+
+fn main() -> i64 {
+    let r = parse_int("x")
+    let c = true
+    let base = 1
+    let a = 3
+    let lo = 1
+    let hi = 9
+    if match r { Ok(_) => false, Err(_) => true } {
+        println("err")
+    }
+    if match r {
+        Ok(_) => false
+        Err(_) => true
+    } {
+        println("err")
+    }
+    let n = base + if c { 1 } else { 0 }
+    let x = if a >= lo && a <= hi { f(a) } else { 0 }
+    n + x
+}

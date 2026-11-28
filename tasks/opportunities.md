@@ -3752,3 +3752,32 @@ CI run 45540617186 (`521f96df`, which changes only `PREREG-ae.md`; its parent `b
 string-matching the probe build's output (`scripts/gdt_layout_ir_test.sh:36-40`, `|| true`), and it sends the real build's
 stderr to `/dev/null` (:48-49), so the log doesn't show why. Fix: skip on the probe's exit status plus the message, and
 keep the build's stderr in the failure text. Not reproduced locally.
+
+## generation-levers build, 2026-11-26 (found by the LV-1 private-corpus check; out of scope of `tasks/generation-levers-spec.md`)
+
+O-LV-01..03 are shapes the parser and checker accept that silently mean something other than they look. Each is in an AG-4
+check-passing program, and the LV-1 grammar deliberately rejects all three (it accepts less than the parser, never
+more). Repros are in `/var/tmp/r51-tmp/probe-let/`, run with the card-4 debug `axon` on 2026-11-26.
+
+### O-LV-01 - [medium] A line-led `||` is a discarded closure statement, not a continuation
+`let ok = a == 0` followed by a line `|| a == 5`, with `a = 5`, prints `false` (`e.ax`; also with match operands, `e2.ax`).
+The second line parses as a zero-argument closure expression statement and is thrown away, with no warning. The card
+already says not to start a line with an operator. Two of 3,798 AG-4 check-passing programs do this. Candidate fix: warn
+on a closure expression statement whose value is discarded (needs-human: it changes checker output).
+
+### O-LV-02 - [low] `let p =` with nothing after it on the line takes a later `let` as its value
+`let p = /* c */`, then comment lines, then `let q = 2`: this parses as a nested `let`, so `p` is `()` and `q` is still
+bound (`a.ax` prints `2`; `b.ax` fails only later, with E0102 on the use of `p`). One AG-4 program does this. Candidate
+fix: refuse `let` as a value expression (E0000) unless something relies on it.
+
+### O-LV-03 - [medium] An interpolated string used as a match pattern never interpolates
+`Err("bad {to_str(x + 1)}") => ..` with `x = 0` does not match `Err("bad 1")`, and the arm falls through (`m.ax`). One
+AG-4 program does this. Candidate fix: refuse a `{..}` slot in a pattern string (E0000 with help), or document that
+pattern strings are literal.
+
+### O-LV-04 - [medium] A named generic closed by the second `>` of `>>` swallows the next comma
+`fn f(d: Dict<Option<i64>>, n: i64) -> i64` is E0000 "unexpected token: Ident("n"), expected RParen" at the comma
+position (`cm.ax`). The same signature written `Dict<Option<i64> >` checks and runs (`cm2.ax`, prints `3`). The same goes for
+`Result<Dict<Option<i64>>, str>`. `Option<..>`/`Result<..>` outers do not hit it; the split-`>>` path for a named
+generic does. The LV-1 grammar excludes the comma form to match the parser. Fix in the type parser's `>>` split, then
+drop that grammar exclusion. Found by the LV-1 build (GrammarB2a round 6).

@@ -1,0 +1,10 @@
+enum C { R, G }
+
+fn main() -> i64 {
+    let c = C::R
+    let mut n = 0
+    if c == C::R {
+        n = n + 1
+    }
+    n
+}

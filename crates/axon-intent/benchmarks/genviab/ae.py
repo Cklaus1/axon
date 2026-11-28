@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """ae: the authoring-eval runner (tasks/authoring-eval-spec.md AE-4, AE-5, AE-6).
 python3 -B ae.py run --set-dir DIR --label L --base-bin DIR --cand-bin DIR
-    [--seeds 0,1,2] [--confirm RUN_ID] [--expect-card-change] [--advisory] [--pilot]
+    [--seeds 0,1,2] [--confirm RUN_ID] [--expect-card-change] [--cand-lever ebnf|card-slice]
+    [--advisory] [--pilot]
     [--generator http|oracle|empty] [--provider cere] [--model M] [--cache-dir DIR]
     [--runs-dir DIR] [--history FILE] [--prereg FILE] [--parallel N] [--until HH:MM]
 python3 -B ae.py report RUN_ID [--against RUN_ID] [--runs-dir DIR] [--history FILE]
 python3 -B ae.py classes RUN_ID [RUN_ID ...] [--runs-dir DIR] [--history FILE]
 python3 -B ae.py check-canaries --set-dir DIR
+python3 -B ae.py slice-sets --set-dir DIR --bin DIR [--parallel N]
 
 `run` measures one binary pair on a frozen `ae` set (spec AE-4): for every
 (task, trial seed) it runs genviab's arm a (`run_arm_a`, the http generator on
@@ -41,6 +43,14 @@ CONFIRMED / IMPROVED / NO CHANGE) from the run's row and its confirm row;
 `--against` compares two runs' FT-pass and names every reply whose sha differs
 (D4). `classes` ranks round-0 failure classes over runs of one set version and
 prints draft opportunities stanzas; it never writes opportunities.md (AE-5).
+
+`run --cand-lever ebnf|card-slice` (tasks/generation-levers-spec.md LV-0)
+compares ONE binary pair (base and cand byte-equal) with one generation option
+on the cand arm only: `ebnf` sends `axon grammar` with each request (the
+driver's GENVIAB_EBNF), `card-slice` passes `--card-sections auto`. A lever run
+is always `resample` (no share dir); meta and the trend row record `lever`.
+`slice-sets` lists a set's `--card-sections auto` section sets as counts only
+($0, no model call; LV-3's check before LV-5).
 """
 import argparse
 import concurrent.futures as cf
@@ -79,7 +89,9 @@ TIERS = ("T1", "T2", "T3", "TS")
 DRAFTERS = {"haiku-5-5": "Haiku 5.5", "human": "human"}
 BINS = ("base", "cand")
 PUBLIC_ROOT_ENV = "AE_PUBLIC_ROOT"    # honoured only under GENVIAB_SELFTEST=1
-CAPTURE_DRIVER = "#!/bin/sh\ncat > /dev/null\nexit 1\n"
+CAPTURE_DRIVER = '#!/bin/sh\ncat > "$(dirname "$0")/prompt.txt"\nexit 1\n'
+# genloop's always-kept `### ` sections under `--card-sections auto` (generation-levers LV-3)
+ALWAYS_SECTIONS = ("file", "string", "collection", "conversion", "math", "console, time and process")
 
 
 # ---------------------------------------------------------------- pins
@@ -122,10 +134,11 @@ def bin_pins(bins):
             "axon_intent_sha256": gv.sha256_file(bins[1]), "card_sha256": G.card_sha256(bins)}
 
 
-def round0_prompt_sha(task, bins):
-    """The binary's round-0 prompt sha256 for `task`, rendered locally: the
-    loop runs once against a driver that reads the prompt and fails (no model
-    call); the transcript records the prompt's sha256."""
+def round0(task, bins, card_sections=None):
+    """The binary's round-0 record for `task` and its prompt's byte count,
+    rendered locally: the loop runs once against a driver that saves the
+    prompt and fails (no model call). `card_sections`: the arm's `card-slice`
+    lever argv (generation-levers LV-0)."""
     ws = tempfile.mkdtemp(prefix="ae-prompt-")
     try:
         cap = os.path.join(ws, "capture.sh")
@@ -136,20 +149,71 @@ def round0_prompt_sha(task, bins):
         with open(intent, "w") as fh:
             fh.write(gv.generation_intent(task))
         tr = os.path.join(ws, "transcript.json")
+        lever = ["--card-sections", card_sections] if card_sections else []
         subprocess.run([bins[1], "compile", intent, "--generate", "--generator", f"cmd:{cap}",
-                        "--max-rounds", "0", "--out", os.path.join(ws, "o"), "--transcript", tr],
+                        "--max-rounds", "0", "--out", os.path.join(ws, "o"), "--transcript", tr,
+                        *lever],
                        cwd=ws, env=gv.intent_env(bins), capture_output=True, text=True, timeout=120)
         rounds = json.load(open(tr)).get("rounds") if os.path.exists(tr) else []
-        sha = rounds[0].get("prompt_sha256") if rounds else None
-        if not sha:
+        prompt = os.path.join(ws, "prompt.txt")
+        if not (rounds and rounds[0].get("prompt_sha256") and os.path.exists(prompt)):
             raise Refused(f"{task['id']}: {bins[1]} rendered no round-0 prompt")
-        return sha
+        return rounds[0], os.path.getsize(prompt)
     finally:
         shutil.rmtree(ws, ignore_errors=True)
 
 
+def round0_prompt_sha(task, bins, card_sections=None):
+    """The binary's round-0 prompt sha256 for `task` (see `round0`)."""
+    return round0(task, bins, card_sections)[0]["prompt_sha256"]
+
+
+def slice_sets(tasks, bins, parallel):
+    """generation-levers LV-3's offline check before LV-5 ($0, no model call):
+    the `--card-sections auto` section sets of `tasks` under the binary's
+    SLICE_RULES, as counts only (never a task id or text): tasks per set, the
+    share with exactly ALWAYS_SECTIONS, and the mean card bytes sent (the full
+    card's bytes minus what slicing removed from each round-0 prompt)."""
+    r = subprocess.run([bins[0], "card"], capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise Refused(f"`{bins[0]} card` failed")
+    full_card = len(r.stdout)
+
+    def one(t):
+        rec, auto = round0(t, bins, "auto")
+        if "card_sections" not in rec:
+            raise Refused(f"{bins[1]} records no card_sections: it predates --card-sections")
+        return tuple(rec["card_sections"]), full_card - (round0(t, bins, "full")[1] - auto)
+
+    with cf.ThreadPoolExecutor(max_workers=parallel) as ex:
+        got = list(ex.map(one, tasks))
+    n = len(got)
+    sets = {}
+    for s, _ in got:
+        sets[s] = sets.get(s, 0) + 1
+    always = sets.get(ALWAYS_SECTIONS, 0)
+    out = [f"ae: slice-sets: {n} task(s), `--card-sections auto` of {bins[1]}; full card {full_card} B"]
+    for s, k in sorted(sets.items(), key=lambda kv: (-kv[1], kv[0])):
+        extra = [x for x in s if x not in ALWAYS_SECTIONS]
+        missing = [x for x in ALWAYS_SECTIONS if x not in s]
+        name = "always-set" + "".join(f" +{x}" for x in extra) + "".join(f" -{x}" for x in missing)
+        out.append(f"- {k:4d}  {name}")
+    out.append(f"- exactly the always-set: {always}/{n} ({always / n:.1%})" if n else "- no task")
+    if n:
+        out.append(f"- mean card bytes sent: {sum(b for _, b in got) / n:.0f} (full {full_card})")
+    return "\n".join(out)
+
+
 def prompt_set_sha256(shas):
     return gv.sha256_bytes("\n".join(sorted(shas.values())).encode())
+
+
+def arm_lever(b, lever):
+    """The genviab namespace keys one arm's lever sets (generation-levers LV-0):
+    the lever applies to `cand` only; `base` runs as without one."""
+    if b != "cand" or not lever:
+        return {}
+    return {"ebnf": {"ebnf": True}, "card-slice": {"card_sections": "auto"}}[lever]
 
 
 def window_end(now, until, cere, ignore_blackout=False):
@@ -234,9 +298,13 @@ TOP = {"schema": str, "run_id": str, "date": str, "label": str, "design": str,
        "paired": (dict, NONE), "flag": (str, NONE), "advisory": bool, "t1_regression": bool,
        "python": (dict, NONE), "classes": dict, "classes_delta": dict, "infra": list,
        "cache": dict, "cost": dict, "wall_s": (int, float), "rows_sha256": str, "notes": str}
+# Keys a row written before them lacks (`lever`: generation-levers LV-0).
+OPTIONAL = {"lever": (str, NONE)}
+LEVERS = ("ebnf", "card-slice")
 ENUMS = {"design": ("paired", "confirm", "bridge-model", "bridge-set"),
          "paired_mode": ("regrade", "resample", None),
-         "flag": ("REGRESSION", "REGRESSION-UNCONFIRMED", "IMPROVED", "NO CHANGE", None)}
+         "flag": ("REGRESSION", "REGRESSION-UNCONFIRMED", "IMPROVED", "NO CHANGE", None),
+         "lever": LEVERS + (None,)}
 
 
 def validate_row(row):
@@ -244,10 +312,11 @@ def validate_row(row):
     bad = []
     if not isinstance(row, dict):
         return ["not an object"]
-    bad += [f"unknown key {k}" for k in sorted(set(row) - set(TOP))]
-    for k, t in TOP.items():
+    bad += [f"unknown key {k}" for k in sorted(set(row) - set(TOP) - set(OPTIONAL))]
+    for k, t in list(TOP.items()) + list(OPTIONAL.items()):
         if k not in row:
-            bad.append(f"missing {k}")
+            if k in TOP:
+                bad.append(f"missing {k}")
         elif not isinstance(row[k], t) or (t is not bool and isinstance(row[k], bool)
                                            and bool not in (t if isinstance(t, tuple) else (t,))):
             bad.append(f"{k} has type {type(row[k]).__name__}")
@@ -377,7 +446,7 @@ def build_row(meta, rows, history, wall, notes):
     return {
         "schema": SCHEMA, "run_id": meta["run_id"], "date": meta["started"][:10],
         "label": meta["label"], "design": meta["design"], "confirms": meta["confirms"],
-        "paired_mode": meta["paired_mode"],
+        "paired_mode": meta["paired_mode"], "lever": meta.get("lever"),
         "set": meta["set"], "driver_sha256": meta["driver_sha256"],
         "prereg_sha256": meta["prereg_sha256"],
         "base": meta["bins"]["base"]["pins"], "cand": meta["bins"]["cand"]["pins"],
@@ -511,6 +580,10 @@ def cmd_run(a):
             raise Refused(f"--confirm {a.confirm} ran on set {pmeta['set']['version']} "
                           f"({pmeta['set']['manifest_sha256'][:12]}), not this one")
         prior, design, confirms = pmeta, "confirm", a.confirm
+        if a.cand_lever and a.cand_lever != pmeta.get("lever"):
+            raise Refused(f"--confirm {a.confirm} ran with lever {pmeta.get('lever')}, "
+                          f"not --cand-lever {a.cand_lever}")
+        lever = pmeta.get("lever")
         bins = {b: bins_of(pmeta["bins"][b]["dir"]) for b in BINS}
         k = len(pmeta["model"]["seeds"])
         used, seeds, s = used_seeds(history, runs, set_version), [], 0
@@ -525,6 +598,17 @@ def cmd_run(a):
         seeds = [int(x) for x in a.seeds.split(",")]
         if len(set(seeds)) != len(seeds):
             raise Refused(f"--seeds repeats a seed: {seeds}")
+        lever = a.cand_lever
+    # generation-levers LV-0: a lever run isolates the lever, so both arms run
+    # the same binaries (the full card is then equal by construction).
+    if lever:
+        if a.expect_card_change:
+            raise Refused(f"--expect-card-change with --cand-lever {lever}: one binary pair, "
+                          "one card (nothing was called)")
+        shas = {b: (gv.sha256_file(bins[b][0]), gv.sha256_file(bins[b][1])) for b in BINS}
+        if shas["base"] != shas["cand"]:
+            raise Refused(f"--cand-lever {lever}: the base and candidate binaries must be "
+                          "byte-equal (nothing was called)")
     # The blackout guards the real CERE route; the selftest's fake server is loopback.
     end = window_end(datetime.datetime.now(), a.until,
                      http and os.environ.get(G.SELFTEST_ENV) != "1", a.ignore_blackout)
@@ -565,9 +649,12 @@ def cmd_run(a):
                       "(no trend row; nothing was called)")
     with cf.ThreadPoolExecutor(max_workers=a.parallel) as ex:
         prompts = {b: dict(zip([t["id"] for t in tasks],
-                               ex.map(lambda t, b=b: round0_prompt_sha(t, bins[b]), tasks)))
+                               ex.map(lambda t, b=b: round0_prompt_sha(t, bins[b], arm_lever(b, lever)
+                                                                       .get("card_sections")), tasks)))
                    for b in BINS}
-    paired_mode = "regrade" if prompts["base"] == prompts["cand"] else "resample"
+    # A lever run is always resample: equal prompts would turn on the share dir,
+    # which hands one (unconstrained) reply to both arms.
+    paired_mode = "regrade" if prompts["base"] == prompts["cand"] and not lever else "resample"
     for b in BINS:
         bp[b]["prompt_set_sha256"] = prompt_set_sha256(prompts[b])
     labels = [h["label"] for h in history if (h.get("set") or {}).get("version") == set_version
@@ -587,7 +674,7 @@ def cmd_run(a):
                 "n": {t: sum(1 for x in tasks if x.get("tier") == t) for t in TIERS},
                 "drafted_by": "+".join(drafted)},
         "prereg_sha256": pins["sha256"], "driver_sha256": gv.sha256_file(G.driver_for(ns)),
-        "generator": a.generator, "paired_mode": paired_mode,
+        "generator": a.generator, "paired_mode": paired_mode, "lever": lever,
         "model": {"series": series["series"], "requested": ns.model, "served": [],
                   "provider": series.get("provider"),
                   "models_entry_sha256": series.get("models_entry_sha256"),
@@ -614,7 +701,8 @@ def cmd_run(a):
         order = BINS if i % 2 == 0 else BINS[::-1]     # alternate which binary goes first
         for b in order:
             x = copy.copy(ns)
-            x.seed, x.arm, x.share_dir = s, "a", share
+            x.seed, x.arm, x.share_dir, x.lever = s, "a", share, lever
+            vars(x).update(arm_lever(b, lever))
             row = G.task_row(x, t, sub_out(paths["dir"], b, s), meta["set"]["version"], bins[b])
             row.update(trial=s, seed=s, bin=b)
             append_jsonl(paths["rows"][b], row)
@@ -993,6 +1081,7 @@ def main(argv=None):
     r.add_argument("--seeds", default=DEFAULT_SEEDS)
     r.add_argument("--confirm")
     r.add_argument("--expect-card-change", action="store_true")
+    r.add_argument("--cand-lever", choices=LEVERS, default=None)
     r.add_argument("--advisory", action="store_true")
     r.add_argument("--pilot", action="store_true")
     r.add_argument("--generator", choices=("http", "oracle", "empty"), default="http")
@@ -1016,6 +1105,10 @@ def main(argv=None):
             p.add_argument("--against")
     c = sub.add_parser("check-canaries")
     c.add_argument("--set-dir", required=True)
+    s = sub.add_parser("slice-sets")
+    s.add_argument("--set-dir", required=True)
+    s.add_argument("--bin", required=True)
+    s.add_argument("--parallel", type=int, default=4)
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -1029,6 +1122,10 @@ def main(argv=None):
             return 0
         if a.cmd == "classes":
             print(classes(a.run_ids, runs, read_history(a.history)))
+            return 0
+        if a.cmd == "slice-sets":
+            tasks = [gv.load_task(d, require_ax=False) for d in gv.task_dirs(a.set_dir)]
+            print(slice_sets(tasks, bins_of(a.bin), a.parallel))
             return 0
         tasks = [gv.load_task(d, require_ax=False) for d in gv.task_dirs(a.set_dir)]
         leaks = canary_leaks(public_root(), set_canaries(tasks))

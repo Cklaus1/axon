@@ -1,0 +1,11 @@
+type P = { d: f64, s: str }
+
+fn main() -> i64 {
+    let p = P { d: 1e18, s: "" }
+    let q = 2.5e-3
+    let r = 1E9
+    let u = 1e+5 + 1.0e5 + 2.5E+10
+    println(to_str(p.d > q && r < u))
+    println("{-1e3} {u}")
+    0
+}

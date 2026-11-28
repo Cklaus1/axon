@@ -1,0 +1,20 @@
+fn p(s: str) -> Result<i64, str> { parse_int(s) }
+
+fn main() -> i64 {
+    let mut n = 0
+    let pairs = [(1, 2)]
+    for (k, v) in pairs { n = k + v }
+    for (a, b, c, d) in [(1, 2, 3, 4)] {
+        n = a + b + c + d
+    }
+    for (k, _) in pairs { n = k }
+    match (p("1"), p("2")) {
+        (Ok(a), Ok(b)) => { n = a + b }
+        (x, y) => { return 1 }
+    }
+    let r = match (1, 2) {
+        (0, _) => 1,
+        (a, b) => a + b
+    }
+    n + r
+}

@@ -1,0 +1,7 @@
+type K = A | B
+
+fn main() -> i64 {
+    let k = K::A
+    let s = if k == K::A { x } else { 1 }
+    0
+}

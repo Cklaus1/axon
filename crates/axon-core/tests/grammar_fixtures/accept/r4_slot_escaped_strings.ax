@@ -1,0 +1,9 @@
+fn main() -> i64 {
+    let xs = ["a", "b"]
+    println("n: {str_join(xs, \"\n\")} end")
+    println("m {len(str_split(str_join(xs, \"\n\"), \"\n\")) + 1}")
+    println("t {str_join(xs, \"\t\")} r {str_join(xs, \"x\r\")}")
+    println("b {str_join(xs, \"\\\\\")} q {str_join(xs, \"\\\"\")}")
+    println("e {str_join(xs, \"\\n\")} {str_join(xs, \"\\\\n\")} {str_join(xs, \"\\\\\\\"\")}")
+    0
+}

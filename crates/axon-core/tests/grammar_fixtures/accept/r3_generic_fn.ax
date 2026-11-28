@@ -1,0 +1,11 @@
+fn first<T>(xs: [T], d: T) -> T {
+    if len(xs) > 0 { xs[0] } else { d }
+}
+
+fn pick<T, U>(m: Dict<str, U>, d: str) -> str {
+    d
+}
+
+fn main() -> i64 {
+    first([1, 2], 0)
+}

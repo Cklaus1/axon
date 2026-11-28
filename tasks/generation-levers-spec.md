@@ -1,6 +1,6 @@
-# generation-levers - DRAFT spec (LV-0..LV-5; `GL-` is the gate-lane spec's)
+# generation-levers - spec (LV-0..LV-5; `GL-` is the gate-lane spec's)
 
-**Status: AUTHORIZED 2026-11-26 (NHL-4, human "go"): build LV-0..LV-3; LV-4/LV-5 run after AG-5's result is recorded.** Two levers on how a model writes Axon, each measured
+**Status: PARTIAL 2026-11-28: LV-0, LV-2, LV-3 built (lane A `348a616f`), LV-1 built (lane B `c9d71b3a`), integrated on `lv/int`; LV-4 and LV-5 (the two $0 CERE runs) open.** Authorized 2026-11-26 (NHL-4, human "go"). Two levers on how a model writes Axon, each measured
 as its own advisory A/B on the frozen authoring set: grammar-constrained decoding (LV-1, LV-2, LV-4) and a card sliced
 per task (LV-3, LV-5). Neither changes the language, the checker or the interpreter.
 
@@ -157,10 +157,14 @@ The grammar:
   patterns), `?`, `&`/`&mut`, struct literals, tuples, closures `|a: T| e`, `as`, interpolated strings with `{expr}`,
   `{{`, `}}`. Excluded, each with its reason in `grammar.rs`'s module doc: attributes `@[...]`, modules/`use`, traits/
   `impl`, agents, goals, refinement `where`, uncertainty literals, generics and effect rows (unless kept above).
+  `[REVISED: LVB-5]` The build kept `fn` generics (`fn f<T, U>(...)`, fixture `accept/r3_generic_fn.ax`): no card
+  example needs them, but the private corpus does. Effect rows stay excluded.
 - `[REVISED: GLA-8]` Lexer- and parser-level rejections the grammar must encode: decimal literals ≤ 18 digits, hex
   ≤ 15 digits (no i64 overflow: 5 AG-4 first tries by message prefix, 7 by the auditor's count); comparison is non-associative (`a < b < c` is an error,
   `parser.rs:3009-3012`; 6 first tries); the nested-string-in-slot rule (`token.rs:291-309`, `opens_operand`); keywords
   are not identifiers (`let in = 1` is E0000).
+  `[REVISED: LVB-7]` The grammar takes the full i64 range: 19-digit decimals up to `9223372036854775807` and 16-digit
+  hex up to `0x7FFFFFFFFFFFFFFF`, both of which the parser accepts. Still no overflow; `grammar.rs` documents it.
 - Size ≤ 16,384 bytes (CERE `MAX_GRAMMAR_BYTES`). If the subset does not fit, shrink the subset, never raise the cap
   here (NHL-3).
 
@@ -168,6 +172,9 @@ The grammar:
 checks a draft grammar file against the completeness corpus through the served xgrammar (container below);
 `cargo test ... --test grammar_conformance -- --ignored dump_samples` writes N soundness samples to a scratch dir, which
 the prebuilt `axon parse` checks. Inner loop: draft -> `grammar_xcheck.py`; cargo only before a commit.
+`[REVISED: LVB-4]` The built CLI is `grammar_xcheck.py --grammar <path> [--expect-reject] FILE_OR_DIR...` (positional
+paths, no `--corpus`). The private corpus was staged by the integrator (round sources that passed `axon check`, fences
+stripped, into a root-only scratch dir) and then checked with the same CLI. Only counts were reported.
 
 **Conformance tests** (`crates/axon-core/tests/grammar_conformance.rs`, `--no-default-features`):
 1. A stdlib-only Earley recognizer for the xgrammar subset the file uses (test-only module, ~250 lines). Its own unit
@@ -198,6 +205,11 @@ recognizer is a bug in one of them; fix before LV-4.
 and AG-5 (both arms), fences stripped, must be accepted. `scripts/grammar_xcheck.py --private <runs...>` prints
 `accepted/total`; target 100%. Every rejection is a completeness bug; fix the grammar, never add the program anywhere
 public.
+`[REVISED: build 2026-11-26]` Two kinds of rejection are kept on purpose, each listed with its probe in `grammar.rs`'s
+exclusion doc. (a) A shape that parses and checks but means something other than it looks: a line-led `||` (a
+discarded closure statement), `let p =` taking a later `let` as its value, an interpolated string as a match pattern.
+These are O-LV-01..03; encoding them would teach the model a silent bug. (b) A construct outside the card-taught
+subset (method calls need `impl`). The target is 100% minus these, reported with the count per kind.
 
 **Fail-first tests:** the conformance test file exists before `axon.gbnf`; with an empty grammar, 2 fails; with a
 16,385-byte fixture, 4's refusal assertion fails until `check_grammar_size` exists; `axon grammar` absent -> the CLI
@@ -381,6 +393,19 @@ Reserved M5300-M5319. Used M5300-M5308. Each row names exactly one (crate, targe
   `struct P {..}` E0000; `let in = 1` E0000; `/* **/` E0000; `json_parse("1")` no error; `json_prase("1")` E0001 with
   "did you mean `json_parse`?".
 - Frozen-set keyword counts (GLA-13 and the revised rules): counts only, from the 240 `intent.md` files.
+- LV-1 build (2026-11-26..28): private corpus (every round-0..3 program that passed `axon check`, both arms, fences
+  stripped; counts only) on the final grammar `f56ecf29`: AG-4 3793/3798, AG-5 3475/3477. Every remaining rejection is a
+  documented exclusion (§2 LV-1 `[REVISED: build 2026-11-26]`). Six grammar rounds took AG-4 from 2743/3798 (72%). One
+  full AG-5 xcheck run reported 24 extra rejections that did not reproduce: those 26 files alone gave 24/26 accepted, and
+  a full rerun gave 3475/3477; cause not found. Lane B gate rc 0 (42:46) at `c9d71b3a`; g01 M5300-M5304 5/5 killed
+  (68 s); M5305-M5308 killed on lane A. The parser bug O-LV-04 (`Dict<Option<i64>>, n` swallows the comma) was found
+  here; the grammar excludes that form to match the parser.
+- `[REVISED: LVB-3]` xgrammar cross-check (2026-11-28, served image `6af86bea...`, xgrammar 0.2.1, `grammar_xcheck.py`
+  on `f56ecf29`): card blocks 4/4 accepted, accept fixtures 33/33, reject fixtures 89/89 rejected, `examples/**/*.ax`
+  50/182 accepted, the same 50 files as the test's `EXAMPLES_IN_SUBSET` (`lv/b` `4bba39b7`); 0 disagreements. 200
+  soundness samples: 200/200 accepted by both xgrammar and the parser (GrammarB2a, round 6). `--test grammar_conformance` (AuditLVB, cold test binary):
+  5.72 s wall, 3.59 s in tests; 15 passed, 1 ignored (`dump_samples`). An extra 300-seed soundness sweep (600,000
+  samples, 1,210 s) found 0 failures.
 
 ## 7. needs-human (excluded from the build)
 

@@ -1,0 +1,29 @@
+fn find(xs: &[i64], target: i64) -> Option<i64> {
+    for i in 0..len(xs) {
+        if xs[i] == target { return Some(i) }
+    }
+    None
+}
+
+fn doubled(s: str) -> Result<i64, str> {
+    let n = parse_int(s)?
+    Ok(n * 2)
+}
+
+fn main() -> i64 {
+    let xs = [3, 5, 7]
+    match find(&xs, 5) {
+        Some(i) => println("found at {to_str(i)}")
+        None => println("absent")
+    }
+    match doubled("21") {
+        Ok(n) => {
+            println(to_str(n))
+            0
+        }
+        Err(e) => {
+            eprintln("bad number: {e}")
+            1
+        }
+    }
+}

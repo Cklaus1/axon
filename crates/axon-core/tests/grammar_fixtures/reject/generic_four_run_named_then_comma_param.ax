@@ -1,0 +1,5 @@
+fn mk(d: Dict<Option<Dict<Option<i64>>>>, a: i64) -> i64 { a }
+
+fn main() -> i64 {
+    0
+}

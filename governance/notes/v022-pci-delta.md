@@ -16,9 +16,9 @@ script), or if a later commit touches `crates/axon-core/src` (the note is then s
 `python3 tasks/r51-pci-regen.py`).
 
 <!-- BEGIN MECHANICAL (scripts/pci_delta.py) -->
-generated-at: 0dfe64a9bb73790411113905c8371344d9d4b558
+generated-at: 183a4b7c59d458317b81e3b1acfaef596fd61ed2
 
-`git diff --numstat 31413ca7..0dfe64a9 -- crates/axon-core/src`:
+`git diff --numstat 31413ca7..183a4b7c -- crates/axon-core/src`:
 
 | file | added | removed |
 |---|---|---|
@@ -58,6 +58,7 @@ generated-at: 0dfe64a9bb73790411113905c8371344d9d4b558
 | `crates/axon-core/src/env_registry.rs` | 28 | 11 |
 | `crates/axon-core/src/error.rs` | 56 | 23 |
 | `crates/axon-core/src/fmt.rs` | 355 | 33 |
+| `crates/axon-core/src/grammar.rs` | 209 | 0 |
 | `crates/axon-core/src/host.rs` | 54 | 0 |
 | `crates/axon-core/src/improve.rs` | 22 | 0 |
 | `crates/axon-core/src/infer.rs` | 2751 | 524 |
@@ -91,10 +92,10 @@ generated-at: 0dfe64a9bb73790411113905c8371344d9d4b558
 | `crates/axon-core/src/interp/vm/tests.rs` | 2827 | 0 |
 | `crates/axon-core/src/kernel.rs` | 96 | 23 |
 | `crates/axon-core/src/lexer.rs` | 204 | 0 |
-| `crates/axon-core/src/lib.rs` | 452 | 102 |
+| `crates/axon-core/src/lib.rs` | 454 | 102 |
 | `crates/axon-core/src/lockfile.rs` | 55 | 0 |
 | `crates/axon-core/src/lsp.rs` | 215 | 60 |
-| `crates/axon-core/src/main.rs` | 2292 | 642 |
+| `crates/axon-core/src/main.rs` | 2315 | 637 |
 | `crates/axon-core/src/mono.rs` | 71 | 17 |
 | `crates/axon-core/src/mut_borrow.rs` | 944 | 0 |
 | `crates/axon-core/src/outcome.rs` | 256 | 0 |
@@ -108,9 +109,9 @@ generated-at: 0dfe64a9bb73790411113905c8371344d9d4b558
 | `crates/axon-core/src/time_passes.rs` | 189 | 0 |
 | `crates/axon-core/src/token.rs` | 560 | 71 |
 | `crates/axon-core/src/types.rs` | 120 | 2 |
-| total | 74235 | 10147 |
+| total | 74469 | 10142 |
 
-`git log --reverse 31413ca7..0dfe64a9 -- crates/axon-core/src`:
+`git log --reverse 31413ca7..183a4b7c -- crates/axon-core/src`:
 
 | commit | theme | what it does to pass/fail (from its message) |
 |---|---|---|
@@ -584,7 +585,17 @@ generated-at: 0dfe64a9bb73790411113905c8371344d9d4b558
 | 20f2453a | AG-2 habit arms narrowed (impl audit) | DIAGNOSTICS only (parse_help.rs): the `type`-in-a-fn help needs `type <Name>` then `=`, `{` or `<` (a field named `type` gets none), the `**` power help reads the line without a trailing `//` comment, and `return fn(..)` gets the lambda help. Diagnostic codes, messages, line/col and exit codes are unchanged; no program's pass/fail moves. |
 | 7a3d3fb2 | AG-1 card 3 (CF-12) | CLI only (card.rs): the language card moves to card 3 (CARD_VERSION 3, card-versions.txt line 3). The convert habit row is dropped from "Habits from other languages" by the CF-12 contamination filter. No behaviour change: programs, the checker, diagnostics and the interpreter are not touched. |
 | 0dfe64a9 | AG-5 card 4 | CLI and DIAGNOSTICS text only (card.rs, checker.rs): the language card moves to card 4 (CARD_VERSION 4, card-versions.txt line 4); the result habit row shows the early-exit guard form and a new order row maps a str range test to str_cmp. E0301's help for an ordered array or tuple loses a run of stray spaces (help text only; same code, same refusal). No pass/fail change: programs, the checker's verdicts and the interpreter are not touched. |
-| 470 commits | | |
+| 70bd1da5 | LV-1 axon grammar | NEW MODULE, no caller yet: grammar.rs holds GRAMMAR (include_str of grammar/axon.gbnf, the served xgrammar GBNF text), MAX_GRAMMAR_BYTES (16,384) and check_grammar_size; lib.rs declares the module. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| ee7884d3 | LV-1 axon grammar | CLI only (main.rs): new `axon grammar [--sha256]` subcommand next to `axon card` prints the grammar verbatim or its sha256, after check_grammar_size refuses an over-cap grammar (exit 2, `ATTACK: grammar over MAX_GRAMMAR_BYTES`); grammar.rs doc (subset, exclusions, newline/paren-depth rules). No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 8156f07d | LV-1 axon grammar | DOC only (grammar.rs comments): head/path/block/operand traps and exclusions of the served grammar. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 51b5a1a8 | LV-1 axon grammar | DOC only (grammar.rs comments): round-2 grammar rules (; separators, empty-body heads, if/match operand positions, i64::MAX literals, escapes). No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 4b900c40 | LV-1 axon grammar | DOC only (grammar.rs comments): round-3 grammar rules (block comments, precedence, bitwise, generic fns, for-tuple, depth-0 arms, path heads, slot if/closures, || closure trap). No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 0b98ad8f | LV-1 axon grammar | DOC only (grammar.rs comments): round-4 grammar rules and the keep-excluded traps (line-led ||, comment-only let value, interpolated pattern, method calls). No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 7c28e50a | LV-1 axon grammar | DOC only (grammar.rs comments): round-5 grammar rules (>> touching =, float exponents, slot-if expression branches) and the top-level let exclusion. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| e371d56f | LV-1 axon grammar | DOC only (grammar.rs comments): round-6 >-run parity rule for nested generic closings. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 2fca47b8 | LV-1 axon grammar | FORMAT only (cargo fmt): lib.rs moves the `pub mod grammar;` declaration after `pub mod error;`. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 183a4b7c | LV-1 axon grammar | HELP text only (main.rs doc comment of the `axon grammar` verb, rendered by `axon reference` and --help): `constrained-decoding` is no longer split across two doc lines; AXON_REFERENCE.md regenerated with the new verb. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
+| 480 commits | | |
 <!-- END MECHANICAL -->
 
 
@@ -743,7 +754,7 @@ exit 0 (the earlier rows below were last run at 34 rows, c9r4c/claims3 at veto 1
 | am121 a live nonce's record survives another request's prune | axon-fabric/observer_service | PASS 1/1 |
 | am102 sweep (only the taint on: exactly the two static-only programs differ) | axon-core/lib (PSV1T_TAINT_ONLY) | PASS |
 
-Mutation rows whose target is `crates/axon-core/src` and which are not retired (`MUTATIONS` minus `RETIRED`, 836 rows at this head, recomputed from the script): M59-M62, M65, M67-M70, M72-M79, M82-M83, M85-M97, M219, M243, M246-M248, M250-M251, M260, M270-M272, M436, M560-M566, M651-M667, M920-M939, M1140-M1157, M1660-M1681, M1730-M1731, M1734, M1764-M1765, M1840-M1845, M1847-M1848, M1936-M1938, M1975, M1990-M1997, M2171-M2178, M2370-M2376, M2461, M2470-M2480, M2600-M2602, M2606, M2608-M2624, M2700-M2767, M2910-M2928, M2930-M2946, M3030-M3037, M3039-M3042, M3230-M3250, M3253-M3259, M3267, M3269-M3270, M3300-M3307, M3309-M3323, M3325-M3349, M3351, M3450-M3453, M3455-M3458, M3460-M3479, M3483-M3498, M3640-M3642, M3660-M3664, M3681, M3720-M3723, M3727-M3731, M3760-M3767, M3800-M3839, M3848-M3850, M3852-M3854, M3856-M3861, M3870-M3880, M3890-M3899, M3901, M3903-M3929, M3940-M3941, M3970-M3990, M4000-M4004, M4012, M4015-M4019, M4027, M4120-M4136, M4152, M4155-M4158, M4506, M4515, M4517, M4570, M4600-M4621, M4624-M4629, M4640-M4656, M4658-M4670, M4672-M4682, M4685-M4689, M4691-M4698, M4700-M4719, M4723-M4727, M4730, M4732, M4740-M4756, M4760-M4763, M4771-M4774, M4779-M4786, M4790-M4805, M4872, M5220-M5231, M5240-M5253, M5260-M5261, M5280-M5299
+Mutation rows whose target is `crates/axon-core/src` and which are not retired (`MUTATIONS` minus `RETIRED`, 838 rows at this head, recomputed from the script): M59-M62, M65, M67-M70, M72-M79, M82-M83, M85-M97, M219, M243, M246-M248, M250-M251, M260, M270-M272, M436, M560-M566, M651-M667, M920-M939, M1140-M1157, M1660-M1681, M1730-M1731, M1734, M1764-M1765, M1840-M1845, M1847-M1848, M1936-M1938, M1975, M1990-M1997, M2171-M2178, M2370-M2376, M2461, M2470-M2480, M2600-M2602, M2606, M2608-M2624, M2700-M2767, M2910-M2928, M2930-M2946, M3030-M3037, M3039-M3042, M3230-M3250, M3253-M3259, M3267, M3269-M3270, M3300-M3307, M3309-M3323, M3325-M3349, M3351, M3450-M3453, M3455-M3458, M3460-M3479, M3483-M3498, M3640-M3642, M3660-M3664, M3681, M3720-M3723, M3727-M3731, M3760-M3767, M3800-M3839, M3848-M3850, M3852-M3854, M3856-M3861, M3870-M3880, M3890-M3899, M3901, M3903-M3929, M3940-M3941, M3970-M3990, M4000-M4004, M4012, M4015-M4019, M4027, M4120-M4136, M4152, M4155-M4158, M4506, M4515, M4517, M4570, M4600-M4621, M4624-M4629, M4640-M4656, M4658-M4670, M4672-M4682, M4685-M4689, M4691-M4698, M4700-M4719, M4723-M4727, M4730, M4732, M4740-M4756, M4760-M4763, M4771-M4774, M4779-M4786, M4790-M4805, M4872, M5220-M5231, M5240-M5253, M5260-M5261, M5280-M5300, M5304
 
 | delta | rows (named in the amendment's own text) |
 |---|---|
