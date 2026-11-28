@@ -535,13 +535,12 @@ PY_DENIAL = re.compile(r"PermissionError|Read-only file system|Errno (13|30|101)
                        r"Name or service not known")
 
 
-def bwrap_argv(host_w, ceil, gv_dir):
-    """bwrap argv for a program at host_w/main.py under ceiling `ceil`, for one
-    run: fs_write prefixes are always bound (created empty, as Axon creates
-    them); an fs_read prefix only when it exists on the host after this run's
-    staging (Axon's `file_exists("./data/")` is false with no input; O-GV-03).
-    The fault runner in `gv_dir` (run.py read-only, fault/ writable) runs it."""
-    argv = [BWRAP] + BWRAP_BASE
+def fs_binds(host_w, ceil):
+    """The ceiling's bwrap binds for one run of a program in host_w: fs_write
+    prefixes are always bound (created empty, as Axon creates them); an fs_read
+    prefix only when it exists on the host after this run's staging (Axon's
+    `file_exists("./data/")` is false with no input; O-GV-03)."""
+    argv = []
     binds = {}
     for p in ceil["fs_read"]:
         if norm_path(p) and os.path.isdir(os.path.join(host_w, norm_path(p))):
@@ -553,10 +552,68 @@ def bwrap_argv(host_w, ceil, gv_dir):
         host = os.path.join(host_w, rel)
         os.makedirs(host, exist_ok=True)
         argv += [binds[rel], host, "/w/" + rel]
+    return argv
+
+
+def bwrap_argv(host_w, ceil, gv_dir):
+    """bwrap argv for a program at host_w/main.py under ceiling `ceil`, for one
+    run (`fs_binds`). The fault runner in `gv_dir` (run.py read-only, fault/
+    writable) runs it."""
+    argv = [BWRAP] + BWRAP_BASE + fs_binds(host_w, ceil)
     argv += ["--ro-bind", os.path.join(host_w, "main.py"), "/w/main.py"]
     argv += ["--ro-bind", os.path.join(gv_dir, "run.py"), "/gv/run.py",
              "--bind", os.path.join(gv_dir, "fault"), "/gv/fault"]
     return argv + BWRAP_TAIL + [PYTHON, "-B", "-s", "-P", "/gv/run.py"]
+
+
+def run_example(host_w, argv, ex, cap, fault_of):
+    """One example, every run, in the staging directory `host_w`: list of run
+    results, shared by Python and Rust (xlang-route XL-0). `argv()`: the run's
+    sandbox argv, built after the run's staging (fs_read binds depend on it).
+    `fault_of(code, stderr)`: (ended, diff) when the run faulted, else None; a
+    fault fails the run whatever its exit status. `cap`: the stdout bound in bytes."""
+    results = []
+    for n, run in enumerate(ex["runs"], 1):
+        for p, c in run.get("inputs", {}).items():
+            hp = os.path.join(host_w, norm_path(p))
+            os.makedirs(os.path.dirname(hp), exist_ok=True)
+            with open(hp, "w") as fh:
+                fh.write(c)
+        diffs = []
+        try:
+            r = subprocess.run(argv(), capture_output=True, timeout=PY_TIMEOUT, env=PY_ENV)
+            code, out, err = r.returncode, r.stdout, r.stderr.decode("utf-8", "replace")
+            ended = f"exit {code}"
+        except subprocess.TimeoutExpired:
+            code, out, err, ended = None, b"", "", f"timed out after {PY_TIMEOUT} s"
+        fault = fault_of(code, err)
+        if fault:
+            ended = fault[0]
+            diffs.append(fault[1])
+        if code != run.get("exit", 0):
+            diffs.append(f"exit: expected {run.get('exit', 0)}, got {code}")
+        for p, want in run.get("outputs", {}).items():
+            hp = os.path.join(host_w, norm_path(p))
+            got = open(hp, "rb").read() if os.path.isfile(hp) else None
+            if got is None:
+                diffs.append(f"output {p}: expected {json.dumps(want)}, the file does not exist")
+            elif got != want.encode():
+                diffs.append(f"output {p}: expected {json.dumps(want)}, got "
+                             f"{json.dumps(got.decode('utf-8', 'replace'))[:400]}")
+        if run.get("stdout") is not None:
+            got = out[:cap].decode("utf-8", "replace")
+            if got != run["stdout"] or len(out) > cap:
+                diffs.append(f"stdout: expected {json.dumps(run['stdout'])}, got "
+                             f"{json.dumps(got)[:400]}"
+                             + (f" ({len(out)} bytes, over the {cap}-byte bound)"
+                                if len(out) > cap else ""))
+        tail = " | ".join([l for l in err.splitlines() if l.strip()][-5:])
+        results.append({"example": ex["name"], "run": n, "passed": not diffs,
+                        "ended": ended, "diffs": diffs, "stderr_tail": tail,
+                        "scope_denied": bool(PY_DENIAL.search(err))})
+        if diffs:
+            break
+    return results
 
 
 def run_python_example(src, ex, ceil, cap):
@@ -569,57 +626,32 @@ def run_python_example(src, ex, ceil, cap):
     fault = os.path.join(gv_dir, "fault", "raised")
     os.makedirs(host_w)
     os.makedirs(os.path.dirname(fault))
+
+    def fault_of(code, err):
+        # The runner's marker: removed once read, so the next run starts without one.
+        if not os.path.exists(fault):
+            return None
+        os.remove(fault)
+        return ("raised an exception (a fault: fails whatever the exit status)",
+                "the program raised an exception")
     try:
         with open(os.path.join(host_w, "main.py"), "w") as fh:
             fh.write(src)
         with open(os.path.join(gv_dir, "run.py"), "w") as fh:
             fh.write(PY_RUNNER)
-        results = []
-        for n, run in enumerate(ex["runs"], 1):
-            for p, c in run.get("inputs", {}).items():
-                hp = os.path.join(host_w, norm_path(p))
-                os.makedirs(os.path.dirname(hp), exist_ok=True)
-                with open(hp, "w") as fh:
-                    fh.write(c)
-            if os.path.exists(fault):
-                os.remove(fault)
-            argv = bwrap_argv(host_w, ceil, gv_dir)
-            diffs = []
-            try:
-                r = subprocess.run(argv, capture_output=True, timeout=PY_TIMEOUT, env=PY_ENV)
-                code, out, err = r.returncode, r.stdout, r.stderr.decode("utf-8", "replace")
-                ended = f"exit {code}"
-            except subprocess.TimeoutExpired:
-                code, out, err, ended = None, b"", "", f"timed out after {PY_TIMEOUT} s"
-            if os.path.exists(fault):
-                ended = "raised an exception (a fault: fails whatever the exit status)"
-                diffs.append("the program raised an exception")
-            if code != run.get("exit", 0):
-                diffs.append(f"exit: expected {run.get('exit', 0)}, got {code}")
-            for p, want in run.get("outputs", {}).items():
-                hp = os.path.join(host_w, norm_path(p))
-                got = open(hp, "rb").read() if os.path.isfile(hp) else None
-                if got is None:
-                    diffs.append(f"output {p}: expected {json.dumps(want)}, the file does not exist")
-                elif got != want.encode():
-                    diffs.append(f"output {p}: expected {json.dumps(want)}, got "
-                                 f"{json.dumps(got.decode('utf-8', 'replace'))[:400]}")
-            if run.get("stdout") is not None:
-                got = out[:cap].decode("utf-8", "replace")
-                if got != run["stdout"] or len(out) > cap:
-                    diffs.append(f"stdout: expected {json.dumps(run['stdout'])}, got "
-                                 f"{json.dumps(got)[:400]}"
-                                 + (f" ({len(out)} bytes, over the {cap}-byte bound)"
-                                    if len(out) > cap else ""))
-            tail = " | ".join([l for l in err.splitlines() if l.strip()][-5:])
-            results.append({"example": ex["name"], "run": n, "passed": not diffs,
-                            "ended": ended, "diffs": diffs, "stderr_tail": tail,
-                            "scope_denied": bool(PY_DENIAL.search(err))})
-            if diffs:
-                break
-        return results
+        return run_example(host_w, lambda: bwrap_argv(host_w, ceil, gv_dir), ex, cap, fault_of)
     finally:
         shutil.rmtree(ws, ignore_errors=True)
+
+
+def examples_grade(res):
+    """A grade over the example run results of one program (Python or Rust)."""
+    bad = [r for r in res if not r["passed"]]
+    return {"passed": not bad, "stage": "examples",
+            "failed_examples": sorted(f"{r['example']}#{r['run']}" for r in bad),
+            "scope_denied": any(r["scope_denied"] for r in res), "examples": res,
+            "tail": "; ".join(f"`{r['example']}` run {r['run']}: {r['ended']}: {', '.join(r['diffs'])}"
+                              for r in bad)[:600]}
 
 
 def grade_python(task, src, which=("visible", "hidden"), cap=STDOUT_CAP):
@@ -630,17 +662,137 @@ def grade_python(task, src, which=("visible", "hidden"), cap=STDOUT_CAP):
     except (SyntaxError, ValueError) as e:
         return {"passed": False, "stage": "check", "failed_examples": [],
                 "scope_denied": False, "tail": f"{type(e).__name__}: {e}", "examples": []}
-    res = [r for w in which for ex in task["examples"][w]
-           for r in run_python_example(src, ex, ceil, cap)]
-    bad = [r for r in res if not r["passed"]]
-    return {"passed": not bad, "stage": "examples",
-            "failed_examples": sorted(f"{r['example']}#{r['run']}" for r in bad),
-            "scope_denied": any(r["scope_denied"] for r in res), "examples": res,
-            "tail": "; ".join(f"`{r['example']}` run {r['run']}: {r['ended']}: {', '.join(r['diffs'])}"
-                              for r in bad)[:600]}
+    return examples_grade([r for w in which for ex in task["examples"][w]
+                           for r in run_python_example(src, ex, ceil, cap)])
 
 
 def grade_python_reference(task, src):
     """A once task's reference.py on every visible and hidden example (spec GV-3),
     under the Axon reference's 1 MiB stdout bound."""
     return grade_python(task, src, ("visible", "hidden"), REFERENCE_STDOUT_CAP)
+
+
+# ---------------------------------------------------------------- rust (arm r, xlang-route XL-0)
+
+# The repo's `rust-toolchain.toml` pin, by absolute path (XLD-4): `rustc` on
+# PATH is a rustup proxy that resolves to another toolchain outside the repo
+# and does not exist inside bwrap. No sysroot copy (XLD-10): the per-seed
+# `rust_pin` check catches an uninstall or a changed toolchain.
+RUST_SYSROOT = "/root/.rustup/toolchains/nightly-2026-07-11-x86_64-unknown-linux-gnu"
+RUSTC = RUST_SYSROOT + "/bin/rustc"
+RUST_COMPILE_TIMEOUT = 60
+RUST_TIMEOUT_TAIL = f"rustc timed out after {RUST_COMPILE_TIMEOUT} s"
+# bwrap reports a child killed by SIGABRT as 128 + 6 (XLA-04). With panic=abort
+# every panic (any thread, overflow), a stack overflow and abort() end so: a
+# fault that fails the run whatever the expected exit. The rule has no false
+# pass: a run ending 134 always fails.
+RUST_FAULT_STATUS = 134
+
+
+class RustMissing(RuntimeError):
+    """The pinned RUSTC is not installed (callers refuse with this message)."""
+
+
+def rustc_or_refuse():
+    if not os.access(RUSTC, os.X_OK):
+        raise RustMissing(f"xlang: RUSTC not found ({RUSTC})")
+    return RUSTC
+
+
+def rust_pin():
+    """The toolchain pin (XLD-4/XLD-10): sha256 over `RUSTC -vV` and the
+    realpath of RUST_SYSROOT, with both parts and RUSTC's absolute path."""
+    r = subprocess.run([rustc_or_refuse(), "-vV"], capture_output=True, text=True, timeout=60,
+                       env=PY_ENV)
+    real = os.path.realpath(RUST_SYSROOT)
+    return {"rustc": RUSTC, "sysroot": real, "version": r.stdout,
+            "sha256": sha256_bytes((r.stdout + real).encode())}
+
+
+def compile_rust(src, ws):
+    """Compile `src` as ws/main.rs into ws/main inside bwrap: (ok, tail), the
+    tail the first 8 non-empty `error` lines (rustc's short format)."""
+    with open(os.path.join(ws, "main.rs"), "w") as fh:
+        fh.write(src)
+    argv = ([BWRAP] + BWRAP_BASE
+            + ["--ro-bind", RUST_SYSROOT, RUST_SYSROOT, "--ro-bind", "/etc/alternatives",
+               "/etc/alternatives", "--tmpfs", "/tmp", "--bind", ws, "/w", "--chdir", "/w",
+               "--unshare-all", "--die-with-parent", "--remount-ro", "/", rustc_or_refuse(),
+               "--edition", "2021", "-C", "opt-level=2", "-C", "overflow-checks=on", "-C",
+               "panic=abort", "-A", "warnings", "--error-format", "short", "-o", "/w/main",
+               "main.rs"])
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=RUST_COMPILE_TIMEOUT, env=PY_ENV)
+    except subprocess.TimeoutExpired:
+        return False, RUST_TIMEOUT_TAIL
+    err = r.stderr.decode("utf-8", "replace")
+    ok = r.returncode == 0 and os.path.isfile(os.path.join(ws, "main"))
+    lines = [l for l in err.splitlines() if l.strip() and "error" in l]
+    if not ok and not lines:
+        lines = [l for l in err.splitlines() if l.strip()][-8:] or [f"rustc exited {r.returncode}"]
+    return ok, "\n".join(lines[:8])
+
+
+class RustBuilds:
+    """One task-trial's compiled sources, by sha256 (XLA-05, XLD-9): each
+    distinct source is compiled once into its own `genviab-rs-` ws, and the
+    context's exit removes every ws (the binary never leaves it).
+    `compile_timeouts`: distinct sources whose compile timed out."""
+
+    def __init__(self):
+        self.built = {}
+        self.compile_timeouts = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        for ws, _, _ in self.built.values():
+            shutil.rmtree(ws, ignore_errors=True)
+        self.built.clear()
+        return False
+
+    def build(self, src):
+        """(ws, ok, tail) of `src`, compiled on first use."""
+        key = sha256_bytes(src.encode())
+        if key not in self.built:
+            ws = tempfile.mkdtemp(prefix="genviab-rs-")
+            self.built[key] = (ws,) + compile_rust(src, ws)
+            if self.built[key][2] == RUST_TIMEOUT_TAIL:
+                self.compile_timeouts += 1
+        return self.built[key]
+
+
+def rust_fault(code, err):
+    if code != RUST_FAULT_STATUS:
+        return None
+    if "panicked at" in err:
+        return "panicked (a fault: fails whatever the exit status)", "the program panicked"
+    return "aborted (a fault: fails whatever the exit status)", "the program aborted"
+
+
+def run_rust_example(binary, ex, ceil, cap):
+    """One example, every run, of the compiled `binary` under arm c's run
+    sandbox (the ceiling's binds, the binary read-only at /w/main)."""
+    ws = tempfile.mkdtemp(prefix="genviab-rx-")
+    host_w = os.path.join(ws, "w")
+    os.makedirs(host_w)
+    argv = lambda: ([BWRAP] + BWRAP_BASE + fs_binds(host_w, ceil)
+                    + ["--ro-bind", binary, "/w/main"] + BWRAP_TAIL + ["/w/main"])
+    try:
+        return run_example(host_w, argv, ex, cap, rust_fault)
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+
+
+def grade_rust(task, src, which, builds, cap=STDOUT_CAP):
+    """Grade a Rust program (arm r) on the task's examples. `builds`: the
+    task-trial's RustBuilds. A compile failure is stage `check`, the shape of
+    Python's SyntaxError."""
+    ws, ok, tail = builds.build(src)
+    if not ok:
+        return {"passed": False, "stage": "check", "failed_examples": [],
+                "scope_denied": False, "tail": tail, "examples": []}
+    ceil = ceiling(task["intent_md"])
+    return examples_grade([r for w in which for ex in task["examples"][w]
+                           for r in run_rust_example(os.path.join(ws, "main"), ex, ceil, cap)])

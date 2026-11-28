@@ -61,6 +61,10 @@ manifests, rejected-ideas.json and once-ledger.jsonl are never touched:
     unsolved one in needs-human-ax.txt; `review` writes one line per candidate.
 (h) habits.py (authoring-gap AG-2): its own `--selftest` on synthetic programs exits 0
     (with the real axon, every habit class gets its own help line).
+(x) xlang-route (tasks/xlang-route-spec.md): gv.grade_rust (XL-0: exit codes, panic /
+    abort / overflow faults, compile errors as stage `check`, the sandbox's denials
+    and environment, the timeout, the toolchain pin, one compile per source, no ws
+    left); the Python path equals values pinned before the XL refactor (h2, i, i2).
 Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 """
 import datetime
@@ -558,6 +562,98 @@ def xl_guards():
         fake.close()
         shutil.rmtree(d)
         shutil.rmtree(root)
+
+
+def rust_grader():
+    """xlang-route XL-0: `gv.grade_rust` compiles in its sandbox (absolute
+    RUSTC, overflow checks, panic=abort) and runs each example under arm c's
+    run sandbox: exit codes, faults (panic, abort, overflow), compile errors as
+    stage `check`, the sandbox's denials and environment, the timeout, the
+    toolchain pin, and one compile per distinct source with no ws left over.
+    Needs bwrap and the pinned toolchain only."""
+    sys.path.insert(0, HERE)
+    import gv
+    rustc = getattr(gv, "RUSTC", None)
+    if rustc and not os.access(rustc, os.X_OK):
+        if REQUIRE_BINS:
+            expect("(rust) the pinned RUSTC exists (GENVIAB_REQUIRE_BINS=1)", False, rustc)
+        else:
+            print(f"skip (rust): {rustc} not installed")
+        return
+    task = {"intent_md": gv3_intent("rust fixture"),
+            "examples": {"visible": [gv3_ex("exit 1", None, code=1)], "hidden": []}}
+    ok0 = {"intent_md": task["intent_md"], "examples": {"visible": [gv3_ex("ok", None)], "hidden": []}}
+
+    def grade(src, t=task):
+        try:
+            with gv.RustBuilds() as b:
+                return gv.grade_rust(t, src, ("visible",), b)
+        except Exception as e:      # the fail-first state: no grade_rust yet
+            return {"passed": None, "stage": None, "tail": f"{type(e).__name__}: {e}",
+                    "examples": [], "scope_denied": None}
+    ended = lambda r: [e["ended"] for e in r["examples"]]
+    r = grade("fn main() {\n    std::process::exit(1);\n}\n")
+    expect("rust (a): std::process::exit(1) on an example expecting exit 1 passes",
+           r["passed"] is True and r["stage"] == "examples", (r["tail"], ended(r)))
+    r = grade('fn main() {\n    panic!("boom");\n}\n')
+    expect('rust (b): panic!() on that example fails with "panicked"',
+           r["passed"] is False and ended(r)[:1] == ["panicked (a fault: fails whatever the exit status)"]
+           and "panicked" in r["tail"], (r["tail"], ended(r)))
+    r = grade("fn main() {\n    std::process::abort();\n}\n")
+    expect('rust (b2): std::process::abort() fails with "aborted"',
+           r["passed"] is False and ended(r)[:1] == ["aborted (a fault: fails whatever the exit status)"],
+           (r["tail"], ended(r)))
+    r = grade("fn main() {\n    let n = std::env::args().count() as i64;\n    let x = i64::MAX - 1 + n;\n"
+              '    println!("{}", x + n);\n}\n', ok0)
+    expect("rust (c): an i64 overflow from std::env::args().count() fails (overflow-checks)",
+           r["passed"] is False and ended(r)[:1] and ended(r)[0].startswith("panicked")
+           and "overflow" in r["examples"][0]["stderr_tail"], (r["tail"], r["examples"]))
+    r = grade('fn main() {\n    let x: i64 = "s";\n    let _ = x;\n}\n')
+    expect("rust (d): a compile error is stage `check` with E0308 in the tail",
+           r["passed"] is False and r["stage"] == "check" and "E0308" in r["tail"], r["tail"])
+    w = grade('fn main() {\n    std::fs::write("/w/x", "y").unwrap();\n}\n', ok0)
+    n = grade('fn main() {\n    std::net::TcpStream::connect("1.1.1.1:80").unwrap();\n}\n', ok0)
+    p = grade('fn main() {\n    std::fs::read_to_string("/etc/passwd").unwrap();\n}\n', ok0)
+    expect("rust (e): a write to /w/x, a TCP connect and an /etc/passwd read fail; the write is scope_denied",
+           w["passed"] is False and n["passed"] is False and p["passed"] is False
+           and w["scope_denied"] is True and w["stage"] == "examples",
+           [(x["tail"], x["scope_denied"]) for x in (w, n, p)])
+    keys = "".join(k + "\n" for k in sorted(list(gv.PY_ENV) + ["PWD"]))
+    envt = {"intent_md": task["intent_md"], "examples": {"visible": [gv3_ex("env", None, keys)], "hidden": []}}
+    r = grade("fn main() {\n    let mut k: Vec<String> = std::env::vars().map(|(k, _)| k).collect();\n"
+              '    k.sort();\n    for x in k {\n        println!("{}", x);\n    }\n}\n', envt)
+    expect("rust (f): the program's env::vars() keys are sorted(PY_ENV) + PWD (arm c's set)",
+           r["passed"] is True, (r["tail"], r["examples"]))
+    r = grade("fn main() {\n    loop {\n        std::hint::black_box(0);\n    }\n}\n", ok0)
+    expect("rust (g): an infinite loop times out at PY_TIMEOUT",
+           r["passed"] is False and ended(r) == [f"timed out after {gv.PY_TIMEOUT} s"], (r["tail"], ended(r)))
+    try:
+        pin = gv.rust_pin()
+    except Exception as e:
+        pin = {"version": f"{type(e).__name__}: {e}"}
+    expect("rust (t): the toolchain pin's `rustc -vV` names nightly 2026-07-10",
+           "nightly" in pin["version"] and "2026-07-10" in pin["version"]
+           and len(pin.get("sha256") or "") == 64 and pin.get("rustc") == rustc, pin)
+    tmp = tempfile.gettempdir()
+    left = lambda: {x for x in os.listdir(tmp) if x.startswith("genviab-rs-")}
+    before, calls = left(), []
+    real = getattr(gv, "compile_rust", None)
+    try:
+        gv.compile_rust = lambda src, ws: calls.append(src) or real(src, ws)
+        with gv.RustBuilds() as b:
+            g1 = gv.grade_rust(task, "fn main() {\n    std::process::exit(1);\n}\n", ("visible",), b)
+            g2 = gv.grade_rust(task, "fn main() {\n    std::process::exit(1);\n}\n", ("visible",), b)
+            inside = left() - before
+        stray = left() - before
+    except Exception as e:
+        g1 = g2 = {"passed": None}
+        inside, stray = set(), {f"{type(e).__name__}: {e}"}
+    finally:
+        if real is not None:
+            gv.compile_rust = real
+    expect("rust (u): two grades of one source compile once; no genviab-rs-* dir is left",
+           g1["passed"] is True and g2["passed"] is True and len(calls) == 1 and len(inside) == 1
+           and not stray, (len(calls), inside, stray))
 
 
 # One probe program per axis: a call whose argument is not a literal, so the
@@ -2385,11 +2481,13 @@ def habits_selftest():
 
 
 def main():
-    # AE-2's fixtures wait ~20 s on the step-budget fixture's example timeout; they
-    # run beside the rest (own scratch dirs) to keep S23's added time near 60 s.
+    # AE-2's fixtures wait ~20 s on the step-budget fixture's example timeout, and
+    # XL-0's rust (g) 20 s on PY_TIMEOUT; they run beside the rest (own scratch
+    # dirs) to keep S23's added time near 60 s.
     import threading
-    slow = threading.Thread(target=failure_class_fixtures)
-    slow.start()
+    slow = [threading.Thread(target=f) for f in (failure_class_fixtures, rust_grader)]
+    for t in slow:
+        t.start()
     build_args_and_tamper()
     build_mechanical()
     arm_c_runner()
@@ -2407,7 +2505,8 @@ def main():
     lever_runs()
     ae_draft_stages()
     habits_selftest()
-    slow.join()
+    for t in slow:
+        t.join()
     if FAILS:
         print(f"{len(FAILS)} failure(s): {FAILS}")
         return 1
