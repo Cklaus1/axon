@@ -64,9 +64,12 @@ manifests, rejected-ideas.json and once-ledger.jsonl are never touched:
 (x) xlang-route (tasks/xlang-route-spec.md): gv.grade_rust (XL-0: exit codes, panic /
     abort / overflow faults, compile errors as stage `check`, the sandbox's denials
     and environment, the timeout, the toolchain pin, one compile per source, no ws
-    left); the Python path equals values pinned before the XL refactor (h2, i, i2).
+    left); the Python path equals values pinned before the XL refactor (h2, i, i2);
+    arm r (XL-1: its prompt differs from arm c's only after `## Answer`, no
+    oracle, a scripted driver repaired from a compile error with a ```rust fence).
 Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 """
+import argparse
 import datetime
 import json
 import os
@@ -654,6 +657,94 @@ def rust_grader():
     expect("rust (u): two grades of one source compile once; no genviab-rs-* dir is left",
            g1["passed"] is True and g2["passed"] is True and len(calls) == 1 and len(inside) == 1
            and not stray, (len(calls), inside, stray))
+
+
+# A scripted driver for arm r (xlang-route XL-1 (l)): round N saves its prompt
+# and GENVIAB_ARM, then answers c<N>.rs. Run under driver_env, so every tool
+# is named absolutely.
+SCRIPTED_DRIVER = """#!/bin/sh
+d={d}
+n=$(/usr/bin/cat $d/n 2>/dev/null || echo 0)
+echo $((n + 1)) > $d/n
+/usr/bin/cat > $d/p$n.txt
+echo "$GENVIAB_ARM" > $d/arm$n.txt
+/usr/bin/cat $d/c$n.rs
+"""
+
+
+def rust_arm():
+    """xlang-route XL-1: arm r. (j) its prompt differs from arm c's only after
+    `## Answer`; (k) `--generator oracle` on arm r refuses; (l) a scripted
+    driver whose round 0 fails to compile and round 1 is correct: accepted in
+    round 1, `round_stages` check then examples, round 1's prompt fences the
+    previous program as ```rust, the transcript is `{id}.r.json`."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("rust-arm", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl-rust-arm-")
+    try:
+        sys.path.insert(0, d)
+        import genviab as g
+        task = {"id": "rs1", "intent_md": gv3_intent("rust arm fixture"),
+                "examples": {"visible": [gv3_ex("ok", None)], "hidden": [gv3_ex("ok2", None)]}}
+        src_prompt = getattr(g, "src_prompt", None)
+        try:
+            py_p, rs_p = src_prompt(task, "python"), src_prompt(task, "rust")
+        except Exception as e:
+            py_p, rs_p = f"{type(e).__name__}: {e}", ""
+        cut = py_p.find("\n## Answer\n")
+        expect("xl (j): the Rust prompt differs from the Python prompt only after `## Answer`",
+               py_p == g.python_prompt(task) and cut > 0 and rs_p[:cut + 11] == py_p[:cut + 11]
+               and rs_p != py_p and "Rust program" in rs_p[cut:] and "edition 2021" in rs_p[cut:],
+               (py_p[:80], rs_p[cut:cut + 200]))
+        out = os.path.join(root, "k")
+        rc, txt = py(d, "genviab.py", "run", "--set", "dev", "--arm", "r", "--generator", "oracle",
+                     "--out", out)
+        expect("xl (k): --generator oracle on arm r refuses", rc == 1 and "arm r has no oracle" in txt
+               and not os.path.exists(out), (rc, txt[-300:]))
+        sd = os.path.join(root, "drv")
+        os.makedirs(sd)
+        with open(os.path.join(sd, "c0.rs"), "w") as fh:
+            fh.write('```rust\nfn main() {\n    let x: i64 = "s";\n}\n```\n')
+        with open(os.path.join(sd, "c1.rs"), "w") as fh:
+            fh.write("fn main() {}\n")
+        drv = os.path.join(sd, "driver.sh")
+        with open(drv, "w") as fh:
+            fh.write(SCRIPTED_DRIVER.format(d=sd))
+        os.chmod(drv, 0o755)
+        out = os.path.join(root, "l")
+        for sub in ("calls", "transcripts"):
+            os.makedirs(os.path.join(out, sub))
+        a = argparse.Namespace(generator="micode", max_rounds=None, model="m", effort=None)
+        real = g.driver_for
+        try:
+            g.driver_for = lambda _a: drv
+            row = g.run_arm_src(a, task, out, "rust")
+        except Exception as e:
+            row = {"error": f"{type(e).__name__}: {e}"}
+        finally:
+            g.driver_for = real
+        text_of = lambda p: open(p).read() if os.path.exists(p) else ""
+        p1 = text_of(os.path.join(sd, "p1.txt"))
+        tpath = os.path.join(out, "transcripts", "rs1.r.json")
+        tr = json.load(open(tpath)) if os.path.exists(tpath) else {}
+        expect("xl (l): arm r (compile error, then a correct program) is accepted in round 1",
+               row.get("accepted") is True and row.get("verified") is True
+               and row.get("first_green_round") == 1 and row.get("round_stages") == ["check", "examples"]
+               and row.get("bin") == "rust" and row.get("compile_timeouts") == 0
+               and row.get("scope_denied") is False and row.get("syntax_error") is True
+               and row.get("exception_types_per_round") == [["E0308"], []], row)
+        expect("xl (l): round 1's prompt fences the previous program as ```rust, not ```python",
+               "```rust\n" in p1 and "```python" not in p1
+               and "Rust rejected the program:\n" in p1 and "E0308" in p1, p1[-600:])
+        expect("xl (l): the transcript is {id}.r.json (genviab-src/1, lang rust); the driver ran as arm r",
+               tr.get("schema") == "genviab-src/1" and tr.get("lang") == "rust"
+               and text_of(os.path.join(sd, "arm0.txt")) == "r\n", (tpath, sorted(tr)))
+    finally:
+        shutil.rmtree(d)
+        shutil.rmtree(root)
 
 
 # One probe program per axis: a call whose argument is not a literal, so the
@@ -2492,6 +2583,7 @@ def main():
     build_mechanical()
     arm_c_runner()
     xl_guards()
+    rust_arm()
     ceiling_agreement()
     once_guard()
     synthetic_categories()
