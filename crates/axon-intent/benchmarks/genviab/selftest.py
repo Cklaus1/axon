@@ -66,7 +66,10 @@ manifests, rejected-ideas.json and once-ledger.jsonl are never touched:
     and environment, the timeout, the toolchain pin, one compile per source, no ws
     left); the Python path equals values pinned before the XL refactor (h2, i, i2);
     arm r (XL-1: its prompt differs from arm c's only after `## Answer`, no
-    oracle, a scripted driver repaired from a compile error with a ```rust fence).
+    oracle, a scripted driver repaired from a compile error with a ```rust fence);
+    `ae.py xlang run` (XL-2: m, n, o, o2) and `ae.py xlang translate` (XL-4: the
+    reference in the accepted unit's prompt, no call for the others, source-infra
+    out of n, --direct-from's proofs, the card-4 check).
 Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 """
 import argparse
@@ -895,6 +898,164 @@ def xlang_run():
                rc == 1 and hits and {h["task"] for h in hits} == {"t1"}
                and {h["canary_of"] for h in hits} == {"t2"} and "CANARY" in (row.get("notes") or "")
                and row.get("void") is True, (rc, out[-400:], hits, row.get("notes")))
+    finally:
+        fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
+def rewrite_jsonl(path, fn):
+    """Apply `fn` to a JSONL file's rows (a list) in place."""
+    rows = [json.loads(l) for l in open(path) if l.strip()]
+    fn(rows)
+    with open(path, "w") as fh:
+        fh.write("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+
+
+def xlang_translate():
+    """xlang-route XL-4: `ae.py xlang translate`. On a 3-task fixture python
+    source run (t1 accepted, t2 not accepted, t3 infra) through the fake CERE:
+    (p) t1's round-0 prompt carries the reference section and the source, the
+    transcript records the reference, t2 and t3 make no translation call;
+    (p2) t3 gets route_failed source-infra and leaves n; (q) --direct-from
+    refuses a regrade mismatch, a truncated last round still `verified`, and a
+    temperature mismatch, naming the unit or field (and reuses with equal
+    pins, no D call); (r) a --bin whose card is not card 4 refuses."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("xl4", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl4-selftest-")
+    fake = FakeCere()
+    try:
+        set_dir = ae_set(root, "xl-fx", 3)
+        py(d, "build.py", "--set-dir", set_dir)
+        env, he = xl_env(root, fake)
+        runs = os.path.join(root, "runs")
+        cand, _ = fixture_bins(root, "cand", gv)
+        base, _ = fixture_bins(root, "base", gv)
+        common = ("--runs-dir", runs, "--prereg", os.path.join(root, "unfrozen.md"), "--pilot",
+                  "--parallel", "4")
+        fake.mode = "ok"
+
+        def run(*args):
+            before = set(os.listdir(runs)) if os.path.isdir(runs) else set()
+            rc, out = py(d, "ae.py", *args, *common, env=he)
+            return rc, out, new_run(runs, before)
+
+        rc, out, src = run("xlang", "run", "--set-dir", set_dir, "--label", "src", "--langs", "rust,python",
+                           "--seeds", "0", "--generator", "http", "--cache-dir", os.path.join(root, "c1"))
+        srows = os.path.join(runs, src or "none", "python", "s0", "rows.jsonl")
+        expect("xl4: the fixture source run ran (3 python rows)", rc == 0 and os.path.exists(srows)
+               and len(open(srows).read().splitlines()) == 3, (rc, out[-400:]))
+        if not os.path.exists(srows):
+            return
+
+        def fixture(rows):
+            for r in rows:
+                if r["id"] == "t2":
+                    r["accepted"] = r["verified"] = False
+                if r["id"] == "t3":
+                    r["infra"] = True
+        rewrite_jsonl(srows, fixture)
+
+        def translate(label, *args, b=cand):
+            return run("xlang", "translate", "--from", src, "--lang", "python", "--bin", b, "--label", label,
+                       "--generator", "http", "--cache-dir", os.path.join(root, "c-" + label), *args)
+
+        n0 = len(fake.requests)
+        rc, out, rid = translate("p")
+        prompts = [r["messages"][0]["content"] for r in fake.requests[n0:]]
+        section = "## A working python program for this task\n"
+        with_ref = [p for p in prompts if section in p]
+        tr = [json.loads(l) for l in open(os.path.join(runs, rid or "none", "translate", "s0", "rows.jsonl"))
+              ] if rid and os.path.exists(os.path.join(runs, rid, "translate", "s0", "rows.jsonl")) else []
+        by = {r["id"]: r for r in tr}
+        tp = os.path.join(runs, rid or "none", "translate", "s0", "transcripts", "t1.a.json")
+        ref = (json.load(open(tp)) if os.path.exists(tp) else {}).get("reference") or {}
+        expect("xl (p): the accepted unit's round-0 prompt carries the reference section and its source; "
+               "the transcript records {lang, sha256, bytes}",
+               len(with_ref) >= 1 and all(" (one)" in p for p in with_ref)
+               and "```python\n" + AE_PY in with_ref[0] and ref.get("lang") == "python"
+               and ref.get("bytes") == len(AE_PY.encode()) and len(ref.get("sha256") or "") == 64,
+               (rc, out[-400:], len(prompts), len(with_ref), ref))
+        expect("xl (p): the unaccepted unit makes no translation call (D runs on it, without a reference)",
+               by.get("t2", {}).get("route_failed") == "source-not-accepted"
+               and not any(" (two)" in p for p in with_ref) and any(" (two)" in p for p in prompts)
+               and not os.path.exists(os.path.join(runs, rid or "none", "translate", "s0", "calls",
+                                                   "t2.jsonl")), [r.get("route_failed") for r in tr])
+        row = json.load(open(os.path.join(runs, rid, "row.json"))) if rid and os.path.exists(
+            os.path.join(runs, rid, "row.json")) else {}
+        expect("xl (p2): a source-infra unit gets route_failed source-infra, no call, and leaves n",
+               by.get("t3", {}).get("route_failed") == "source-infra"
+               and not any(" (three)" in p for p in with_ref)
+               and row.get("n") == 2 and row.get("infra") == [1, 3] and row.get("n_accepted") == 1
+               and row.get("route_failed") == {"source-infra": 1, "source-not-accepted": 1},
+               {k: row.get(k) for k in ("n", "infra", "n_accepted", "route_failed", "notes")})
+
+        # (q) an AG-5-shaped `ae run` on the same set, bins and series: its cand rows are D.
+        rc, out, ag = run("run", "--set-dir", set_dir, "--label", "ag5", "--base-bin", base, "--cand-bin",
+                          cand, "--seeds", "0", "--generator", "http", "--history",
+                          os.path.join(root, "hist.jsonl"), "--cache-dir", os.path.join(root, "c-ag5"))
+        crows = os.path.join(runs, ag or "none", "cand", "rows.jsonl")
+        expect("xl4: the AG-5-shaped fixture run ran (cand rows, one accepted)", os.path.exists(crows)
+               and [json.loads(l)["accepted"] for l in open(crows)].count(True) >= 1, (rc, out[-400:]))
+        if not os.path.exists(crows):
+            return
+        n0 = len(fake.requests)
+        rc, out, rid = translate("q-equal", "--direct-from", ag)
+        row = json.load(open(os.path.join(runs, rid, "row.json"))) if rid and os.path.exists(
+            os.path.join(runs, rid, "row.json")) else {}
+        expect("xl (q): with equal pins --direct-from reuses the cand rows as D (no D call)",
+               rid and (row.get("direct") or {}).get("reused_from") == ag
+               and len(fake.requests) - n0 == 1 and row.get("n") == 2,
+               (rc, out[-400:], len(fake.requests) - n0, row.get("direct")))
+        first_acc = next(json.loads(l)["id"] for l in open(crows) if json.loads(l)["accepted"])
+
+        def regrade(p):
+            with open(os.path.join(p, "cand", "s0", "programs", f"{first_acc}.ax"), "w") as fh:
+                fh.write(gv.EMPTY_PROGRAM)
+
+        def truncated(p):
+            def f(rows):
+                for r in rows:
+                    if r["id"] == first_acc:
+                        r["truncated_rounds"] = [r["rounds"] - 1]
+            rewrite_jsonl(os.path.join(p, "cand", "rows.jsonl"), f)
+
+        def temperature(p):
+            m = json.load(open(os.path.join(p, "meta.json")))
+            m["model"]["temperature"] = 0.1
+            with open(os.path.join(p, "meta.json"), "w") as fh:
+                json.dump(m, fh)
+
+        for name, tamper, named in (("regrade", regrade, f"unit {first_acc} s0"),
+                                    ("truncated", truncated, f"unit {first_acc} s0"),
+                                    ("temperature", temperature, "temperature")):
+            tid = ag + "-" + name
+            shutil.copytree(os.path.join(runs, ag), os.path.join(runs, tid))
+            tamper(os.path.join(runs, tid))
+            n0 = len(fake.requests)
+            rc, out, rid = translate("q-" + name, "--direct-from", tid)
+            expect(f"xl (q): --direct-from refuses a {name} mismatch, naming {named!r}",
+                   rc == 1 and "--direct-from" in out and named in out and rid is None
+                   and len(fake.requests) == n0, (rc, out[-400:], rid))
+
+        # (r) a --bin whose card is not card 4
+        other = os.path.join(root, "bin-other")
+        os.makedirs(other)
+        for name, text in (("axon", '#!/bin/sh\nif [ "$1" = "card" ]; then echo ' + "0" * 64
+                            + '; exit 0; fi\nexec ' + gv.AXON + ' "$@"\n'),
+                           ("axon-intent", f'#!/bin/sh\nexec {gv.AXON_INTENT} "$@"\n')):
+            with open(os.path.join(other, name), "w") as fh:
+                fh.write(text)
+            os.chmod(os.path.join(other, name), 0o755)
+        n0 = len(fake.requests)
+        rc, out, rid = translate("r", b=other)
+        expect("xl (r): a --bin whose card sha256 is not card 4's refuses",
+               rc == 1 and "not card 4" in out and rid is None and len(fake.requests) == n0,
+               (rc, out[-300:], rid))
     finally:
         fake.close()
         shutil.rmtree(d)
@@ -2757,6 +2918,7 @@ def main():
     xl_guards()
     rust_arm()
     xlang_run()
+    xlang_translate()
     ceiling_agreement()
     once_guard()
     synthetic_categories()

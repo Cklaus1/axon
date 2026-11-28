@@ -13,6 +13,10 @@ python3 -B ae.py xlang run --set-dir DIR --label L --langs rust[,python] [--seed
     [--python-from RUN_ID] [--generator http|empty] [--model M] [--temperature T]
     [--max-tokens N] [--cache-dir DIR] [--runs-dir DIR] [--prereg FILE] [--pilot]
     [--parallel N] [--until HH:MM] [--ignore-blackout]
+python3 -B ae.py xlang translate --from RUN_ID --lang rust|python --bin DIR --label L
+    [--direct-from AG5_RUN_ID] [--seeds 0,1,2] [--set-dir DIR] [--generator http|oracle|empty]
+    [--model M] [--temperature T] [--max-tokens N] [--cache-dir DIR] [--runs-dir DIR]
+    [--prereg FILE] [--pilot] [--parallel N] [--until HH:MM] [--ignore-blackout]
 
 `run` measures one binary pair on a frozen `ae` set (spec AE-4): for every
 (task, trial seed) it runs genviab's arm a (`run_arm_a`, the http generator on
@@ -1028,21 +1032,11 @@ def cmd_xlang_run(a):
     rows = {lang: [r for s in seeds for r in read_rows(xl_rows_path(run_dir, lang, s))]
             for lang in all_langs}
     notes = ["pilot: PREREG-ae.md not frozen"] if a.pilot else []
-    if os.path.exists(os.path.join(run_dir, "run-state", "cache-disabled")):
-        notes.append("D4 violated: a cache replay mismatched; the cache was off for the rest of the run")
-    hits, leaks, cnotes = contamination(run_dir, tasks, tuple(all_langs))
-    notes += cnotes
     allr = [r for lang in all_langs for r in rows[lang]]
     k, n = sum(bool(r.get("infra")) for r in allr), len(allr)
-    void = list(stopped)
-    if incomplete.is_set():
-        void.append(f"INCOMPLETE: the window ended at {meta['window_end']}")
-    if n and k / n > INFRA_MAX:
-        void.append(f"INVALID: infra {k}/{n} > 5%")
-    if hits:
-        void.append(f"INVALID: CANARY in {len(hits)} reply transcript(s)")
-    if leaks:
-        void.append(f"CANARY under git ls-files: {leaks[:5]}")
+    more, void = xl_verdict(run_dir, tasks, tuple(all_langs), k, n, incomplete.is_set(),
+                            meta["window_end"], stopped)
+    notes += more
     served = sorted({m for r in allr for m in r.get("served_models") or []})
     row = {"schema": XL_SCHEMA, "run_id": run_id, "label": a.label, "date": meta["started"][:10],
            "langs": all_langs, "set": meta["set"], "model": dict(model, served=served),
@@ -1057,6 +1051,283 @@ def cmd_xlang_run(a):
         json.dump(row, fh, indent=1)
     print(xl_summary(row))
     return 1 if void else 0
+
+
+# ---------------------------------------------------------------- xlang translate (xlang-route XL-4)
+# Every (task, seed) unit of an `xlang run`: an accepted source goes to arm a
+# on --bin with `--reference-program`; the direct baseline D (card 4, no
+# reference) runs fresh in the same run or is reused from an AG-5 run with a
+# proof. No trend row.
+
+XLT_SCHEMA = "axon-xlang-translate/1"
+# Card 4's sha256 (crates/axon-core/card-versions.txt, line 4): the card D was measured on.
+CARD4_SHA256 = "b17f46c270de5568f4b33a5b042f4d32348d477369f44b78685d09d2b79078f2"
+
+
+def source_accepted(row):
+    """The translation's input (spec XL-4): the source passed its visible
+    examples within its own loop and its last round was not truncated."""
+    return bool(row.get("accepted")) and row.get("rounds", 0) - 1 not in (row.get("truncated_rounds") or [])
+
+
+def xl_source(runs, rid, lang, tasks, seeds, man_sha):
+    """`--from RUN_ID`: a finished, unvoided `xlang run` on this set with `lang`
+    rows, one per (task, seed). (meta, seeds, {(id, seed): row})."""
+    d = os.path.join(runs, rid)
+    if "/" in rid or not os.path.exists(os.path.join(d, "meta.json")):
+        raise Refused(f"--from {rid}: no such run under {runs}")
+    m = json.load(open(os.path.join(d, "meta.json")))
+    if m.get("kind") != "xlang-run" or lang not in m.get("langs", []):
+        raise Refused(f"--from {rid}: not an `xlang run` with {lang} rows")
+    if m["set"]["manifest_sha256"] != man_sha:
+        raise Refused(f"--from {rid}: ran on manifest {m['set']['manifest_sha256'][:12]}, not this set's")
+    row = json.load(open(os.path.join(d, "row.json"))) if os.path.exists(os.path.join(d, "row.json")) else None
+    if row is None or row.get("void"):
+        raise Refused(f"--from {rid}: the run did not finish or is VOID")
+    seeds = m["model"]["seeds"] if seeds is None else seeds
+    if not set(seeds) <= set(m["model"]["seeds"]):
+        raise Refused(f"--from {rid}: seeds {seeds} are not all among its seeds {m['model']['seeds']}")
+    units = {}
+    for s in seeds:
+        for r in read_rows(xl_rows_path(d, lang, s)):
+            units.setdefault((r["id"], s), []).append(r)
+    for t in tasks:
+        for s in seeds:
+            if len(units.get((t["id"], s), [])) != 1:
+                raise Refused(f"--from {rid}: unit {t['id']} s{s} has "
+                              f"{len(units.get((t['id'], s), []))} {lang} rows, not 1")
+    return m, seeds, {k: v[0] for k, v in units.items()}
+
+
+def direct_reuse(rid, runs, tasks, seeds, man_sha, model, max_tokens, bins, bp, parallel):
+    """--direct-from AG5_RUN_ID (spec XL-4, XLA-08): that run's `cand` rows are
+    D when (0) manifest, series, seeds, temperature and max_tokens equal this
+    run's and it ran no lever, (1) --bin's card and plain round-0 prompt set are
+    its cand's, and (2) a regrade of every accepted cand program on --bin
+    reproduces `grade.passed` and `verified`. Else refused, naming the first
+    mismatch. (meta, {(id, seed): raw row line})."""
+    d = os.path.join(runs, rid)
+    if "/" in rid or not os.path.exists(os.path.join(d, "meta.json")):
+        raise Refused(f"--direct-from {rid}: no such run under {runs}")
+    m = json.load(open(os.path.join(d, "meta.json")))
+    cand = m["bins"]["cand"]["pins"]
+    pairs = [("manifest_sha256", m["set"]["manifest_sha256"], man_sha)]
+    pairs += [(k, m["model"].get(k), model[k]) for k in
+              ("models_entry_sha256", "server_build_sha256", "seeds", "temperature")]
+    pairs += [("max_tokens", m.get("max_tokens"), max_tokens), ("lever", m.get("lever"), None),
+              ("card_sha256", cand["card_sha256"], bp["card_sha256"]),
+              ("prompt_set_sha256", cand.get("prompt_set_sha256"), bp["prompt_set_sha256"])]
+    for f, was, now in pairs:
+        if was != now:
+            raise Refused(f"--direct-from {rid}: {f} differs (that run {was!r}, this run {now!r}); "
+                          "rerun without --direct-from (D fresh in the same run)")
+    lines = {}
+    p = os.path.join(d, "cand", "rows.jsonl")
+    for l in (open(p) if os.path.exists(p) else []):
+        if l.strip():
+            r = json.loads(l)
+            if r.get("seed") in seeds:
+                lines.setdefault((r["id"], r["seed"]), []).append(l if l.endswith("\n") else l + "\n")
+    units = []
+    for t in tasks:
+        for s in seeds:
+            got = lines.get((t["id"], s), [])
+            if len(got) != 1:
+                raise Refused(f"--direct-from {rid}: unit {t['id']} s{s} has {len(got)} cand rows, not 1")
+            units.append((t, s, json.loads(got[0])))
+
+    def proof(u):
+        t, s, r = u
+        if not r.get("accepted"):
+            return None
+        unit = f"unit {t['id']} s{s}"
+        prog = os.path.join(d, "cand", f"s{s}", "programs", f"{t['id']}.ax")
+        if not os.path.exists(prog):
+            return f"{unit}: its accepted program is missing"
+        passed = gv.grade_axon(t, open(prog).read(), bins=bins)["passed"]
+        if passed != bool((r.get("grade") or {}).get("passed")):
+            return f"{unit}: a regrade on --bin gives passed={passed}, the row's grade says otherwise"
+        want = passed and r.get("rounds", 0) - 1 not in (r.get("truncated_rounds") or [])
+        if bool(r.get("verified")) != want:
+            return (f"{unit}: verified is {r.get('verified')}, the regrade and its truncated "
+                    f"rounds give {want}")
+        return None
+
+    with cf.ThreadPoolExecutor(max_workers=parallel) as ex:
+        bad = next((w for w in ex.map(proof, units) if w), None)
+    if bad:
+        raise Refused(f"--direct-from {rid}: {bad}; rerun without --direct-from")
+    return m, {k: v[0] for k, v in lines.items()}
+
+
+def xl_verdict(run_dir, tasks, sides, k, n, incomplete, window_end_, stopped=()):
+    """The run's notes and VOID reasons, shared by `xlang run` and `xlang
+    translate`: cache D4, contamination (spec AE-3 rules 2-3), the window, and
+    infra k/n over INFRA_MAX."""
+    notes = []
+    if os.path.exists(os.path.join(run_dir, "run-state", "cache-disabled")):
+        notes.append("D4 violated: a cache replay mismatched; the cache was off for the rest of the run")
+    hits, leaks, cnotes = contamination(run_dir, tasks, sides)
+    notes += cnotes
+    void = list(stopped)
+    if incomplete:
+        void.append(f"INCOMPLETE: the window ended at {window_end_}")
+    if n and k / n > INFRA_MAX:
+        void.append(f"INVALID: infra {k}/{n} > 5%")
+    if hits:
+        void.append(f"INVALID: CANARY in {len(hits)} reply transcript(s)")
+    if leaks:
+        void.append(f"CANARY under git ls-files: {leaks[:5]}")
+    return notes, void
+
+
+def xl_set_dir(a):
+    """`xlang translate` without --set-dir: the source run's set."""
+    if a.set_dir:
+        return
+    runs = private_path(a.runs_dir or os.path.join(PRIVATE, "runs"), "--runs-dir")
+    mp = os.path.join(runs, a.from_run, "meta.json")
+    if "/" in a.from_run or not os.path.exists(mp):
+        raise Refused(f"--from {a.from_run}: no such run under {runs}")
+    a.set_dir = json.load(open(mp))["set_dir"]
+
+
+def cmd_xlang_translate(a):
+    t_start = time.time()
+    http = a.generator == "http"
+    xl_set_dir(a)
+    set_dir, runs, man_sha, tasks, pins, set_version = load_ae(a)
+    seeds = [int(x) for x in a.seeds.split(",")] if a.seeds else None
+    if seeds and len(set(seeds)) != len(seeds):
+        raise Refused(f"--seeds repeats a seed: {seeds}")
+    smeta, seeds, src_rows = xl_source(runs, a.from_run, a.lang, tasks, seeds, man_sha)
+    bins = bins_of(a.bin)
+    bp = bin_pins(bins)
+    if bp["card_sha256"] != CARD4_SHA256:
+        raise Refused(f"--bin {a.bin}: its card sha256 {str(bp['card_sha256'])[:16]} is not card 4's "
+                      f"{CARD4_SHA256[:16]}")
+    end = window_end(datetime.datetime.now(), a.until,
+                     http and os.environ.get(G.SELFTEST_ENV) != "1", a.ignore_blackout)
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9._-]+", "-", a.label)
+    run_dir = os.path.join(runs, run_id)
+    os.makedirs(run_dir, exist_ok=False)
+    try:
+        ns, series = model_ns(a, run_dir, end, pins, a.cache_dir)
+        model = model_block(ns, series, seeds)
+        max_tokens = ns.max_tokens if http else None
+        with cf.ThreadPoolExecutor(max_workers=a.parallel) as ex:
+            prompts = dict(zip([t["id"] for t in tasks], ex.map(lambda t: round0_prompt_sha(t, bins), tasks)))
+        bp["prompt_set_sha256"] = prompt_set_sha256(prompts)
+        direct, d_lines = None, None
+        if a.direct_from:
+            dmeta, d_lines = direct_reuse(a.direct_from, runs, tasks, seeds, man_sha, model, max_tokens,
+                                          bins, bp, a.parallel)
+            # Driver shas are recorded, not compared (lv/int changed http-program.py).
+            direct = {"reused_from": a.direct_from, "driver_sha256": dmeta.get("driver_sha256")}
+    except Refused:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    meta = {
+        "run_id": run_id, "kind": "xlang-translate", "label": a.label, "from": a.from_run,
+        "lang": a.lang, "source_model": smeta["model"],
+        "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "window_end": end.isoformat(timespec="minutes") if end else None,
+        "blackout_ignored": bool(a.ignore_blackout), "set_dir": set_dir, "pilot": bool(a.pilot),
+        "set": smeta["set"], "prereg_sha256": pins["sha256"],
+        "driver_sha256": gv.sha256_file(G.driver_for(ns)), "generator": a.generator,
+        "model": model, "max_tokens": max_tokens, "cache": bool(ns.cache_dir),
+        "replay_seed": ns.replay_seed, "bin": {"dir": os.path.dirname(bins[0]), "pins": bp},
+        "round0_prompts": prompts, "direct": direct,
+    }
+    with open(os.path.join(run_dir, "meta.json"), "w") as fh:
+        json.dump(meta, fh, indent=1)
+    if d_lines is not None:
+        for s in seeds:
+            os.makedirs(os.path.join(run_dir, "direct", f"s{s}"), exist_ok=True)
+            with open(xl_rows_path(run_dir, "direct", s), "w") as fh:
+                fh.write("".join(d_lines[(t["id"], s)] for t in tasks))
+    print(f"ae: xlang translate {run_id}: {len(tasks)} task(s) x seeds {seeds}, {a.lang} -> Axon, D "
+          f"{'reused' if direct else 'fresh'}, {a.generator} {series['series']}",
+          file=sys.stderr, flush=True)
+
+    incomplete = threading.Event()
+    arm = XL_ARM[a.lang]
+
+    def unit(u):
+        t, s = u
+        if incomplete.is_set() or (end and datetime.datetime.now() >= end):
+            incomplete.set()
+            return
+        r = src_rows[(t["id"], s)]
+        acc = source_accepted(r)
+        ident = {"id": t["id"], "trial": s, "seed": s, "lang": a.lang, "source_accepted": acc,
+                 "source_verified": bool(r.get("verified")), "source_infra": bool(r.get("infra"))}
+        if r.get("infra") or not acc:
+            # No call: an infra source is excluded, an unaccepted one is the route's failure.
+            row = {**ident, "route_failed": "source-infra" if r.get("infra") else "source-not-accepted",
+                   "accepted": False, "verified": False, "infra": False}
+        else:
+            tp = os.path.join(runs, a.from_run, a.lang, f"s{s}", "transcripts", f"{t['id']}.{arm}.json")
+            source = json.load(open(tp))["rounds"][-1]["source"]
+            x = copy.copy(ns)
+            x.seed, x.arm, x.reference = s, "a", (a.lang, source)
+            row = G.task_row(x, t, sub_out(run_dir, "translate", s), set_version, bins)
+            row.update(ident, route_failed=None)
+        row["bin"] = "translate"
+        append_jsonl(xl_rows_path(run_dir, "translate", s), row)
+        if direct is None:
+            x = copy.copy(ns)
+            x.seed, x.arm = s, "a"
+            drow = G.task_row(x, t, sub_out(run_dir, "direct", s), set_version, bins)
+            drow.update(trial=s, seed=s, bin="direct")
+            append_jsonl(xl_rows_path(run_dir, "direct", s), drow)
+        print(f"  {t['id']} s{s} done", file=sys.stderr, flush=True)
+
+    with cf.ThreadPoolExecutor(max_workers=a.parallel) as ex:
+        list(ex.map(unit, [(t, s) for s in seeds for t in tasks]))
+    if end and datetime.datetime.now() >= end:
+        incomplete.set()
+    tr = {(r["id"], r["seed"]): r for s in seeds for r in read_rows(xl_rows_path(run_dir, "translate", s))}
+    dr = {(r["id"], r["seed"]): r for s in seeds for r in read_rows(xl_rows_path(run_dir, "direct", s))}
+    units = [(t["id"], s) for s in seeds for t in tasks if (t["id"], s) in tr and (t["id"], s) in dr]
+    infra = {u for u in units if unit_infra(src_rows[u], tr[u], dr[u])}
+    k, n = len(infra), len(units)
+    notes = ["pilot: PREREG-ae.md not frozen"] if a.pilot else []
+    more, void = xl_verdict(run_dir, tasks, ("translate", "direct"), k, n, incomplete.is_set(),
+                            meta["window_end"])
+    notes += more
+    scored = [u for u in units if u not in infra]
+    acc = [u for u in scored if tr[u]["source_accepted"]]
+    rate = lambda xs, f: G.rate(sum(bool(f(u)) for u in xs), len(xs))
+    rows_t = [tr[u] for u in units if tr[u]["route_failed"] is None]
+    rows_d = [dr[u] for u in units] if direct is None else []
+    row = {"schema": XLT_SCHEMA, "run_id": run_id, "label": a.label, "date": meta["started"][:10],
+           "from": a.from_run, "lang": a.lang, "set": meta["set"], "model": model, "direct": direct,
+           "n": len(scored), "n_accepted": len(acc), "infra": [k, n],
+           "route_failed": {f: sum(tr[u]["route_failed"] == f for u in units)
+                            for f in ("source-infra", "source-not-accepted")},
+           "t": rate(acc, lambda u: tr[u]["verified"]),
+           "e2e": rate(scored, lambda u: tr[u]["verified"]),
+           "d": rate(scored, lambda u: dr[u].get("verified")),
+           "cost": {"translate": cache_and_cost(rows_t)[1], "direct": cache_and_cost(rows_d)[1]},
+           "cache": cache_and_cost(rows_t + rows_d)[0],
+           "wall_s": round(time.time() - t_start, 1),
+           "rows_sha256": gv.sha256_bytes(b"\0".join(
+               open(p, "rb").read() if os.path.exists(p) else b""
+               for side in ("translate", "direct") for p in (xl_rows_path(run_dir, side, s) for s in seeds))),
+           "void": bool(void), "notes": "; ".join(notes + (["VOID: " + "; ".join(void)] if void else []))}
+    with open(os.path.join(run_dir, "row.json"), "w") as fh:
+        json.dump(row, fh, indent=1)
+    print(f"ae: xlang translate: run {run_id} ({a.lang}), n {row['n']} (infra {k}/{n}), "
+          f"accepted sources {row['n_accepted']}, T {fmt(row['t'])}, E2E {fmt(row['e2e'])}, "
+          f"D {fmt(row['d'])}{', VOID: ' + '; '.join(void) if void else ''}")
+    return 1 if void else 0
+
+
+def unit_infra(src, tr, d):
+    """A unit is infra (spec XL-4, XLA-09) when its source row is, when its
+    source was accepted and the translation row is, or when its D row is."""
+    return bool(src.get("infra") or (source_accepted(src) and tr.get("infra")) or d.get("infra"))
 
 
 # ---------------------------------------------------------------- failure classes (AE-5)
@@ -1412,18 +1683,27 @@ def main(argv=None):
     xr.add_argument("--langs", required=True)
     xr.add_argument("--seeds", default=DEFAULT_SEEDS)
     xr.add_argument("--python-from")
-    xr.add_argument("--generator", choices=("http", "oracle", "empty"), default="http")
-    xr.add_argument("--provider", default=None)
-    xr.add_argument("--model", default=None)
-    xr.add_argument("--temperature", type=float, default=0.7)
-    xr.add_argument("--max-tokens", type=int, default=8192)
-    xr.add_argument("--cache-dir", default=os.path.join(PRIVATE, "cache"))
-    xr.add_argument("--runs-dir")
-    xr.add_argument("--prereg", default=PREREG_AE)
-    xr.add_argument("--pilot", action="store_true")
-    xr.add_argument("--parallel", type=int, default=2)
-    xr.add_argument("--until")
-    xr.add_argument("--ignore-blackout", action="store_true")
+    xt = x.add_parser("translate")
+    xt.add_argument("--from", dest="from_run", required=True)
+    xt.add_argument("--lang", choices=tuple(XL_ARM), required=True)
+    xt.add_argument("--bin", required=True)
+    xt.add_argument("--label", required=True)
+    xt.add_argument("--direct-from")
+    xt.add_argument("--seeds", default=None)
+    xt.add_argument("--set-dir", default=None)
+    for p in (xr, xt):
+        p.add_argument("--generator", choices=("http", "oracle", "empty"), default="http")
+        p.add_argument("--provider", default=None)
+        p.add_argument("--model", default=None)
+        p.add_argument("--temperature", type=float, default=0.7)
+        p.add_argument("--max-tokens", type=int, default=8192)
+        p.add_argument("--cache-dir", default=os.path.join(PRIVATE, "cache"))
+        p.add_argument("--runs-dir")
+        p.add_argument("--prereg", default=PREREG_AE)
+        p.add_argument("--pilot", action="store_true")
+        p.add_argument("--parallel", type=int, default=2)
+        p.add_argument("--until")
+        p.add_argument("--ignore-blackout", action="store_true")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -1432,6 +1712,8 @@ def main(argv=None):
         runs = getattr(a, "runs_dir", None) or os.path.join(PRIVATE, "runs")
         if a.cmd == "xlang" and a.xcmd == "run":
             return cmd_xlang_run(a)
+        if a.cmd == "xlang" and a.xcmd == "translate":
+            return cmd_xlang_translate(a)
         if a.cmd == "run":
             return cmd_run(a)
         if a.cmd == "report":

@@ -541,6 +541,13 @@ def run_arm_a(a, task, out, bins=None):
             cmd += ["--max-rounds", str(a.max_rounds)]
         if getattr(a, "card_sections", None):     # ae.py's `card-slice` lever, cand arm only
             cmd += ["--card-sections", a.card_sections]
+        if getattr(a, "reference", None):     # ae.py xlang translate (xlang-route XL-4)
+            # (lang, source): the file lives in this arm's temp ws, never under gv.ROOT.
+            lang, source = a.reference
+            ref = os.path.join(ws, f"reference.{SRC_EXT[lang]}")
+            with open(ref, "w") as fh:
+                fh.write(source)
+            cmd += ["--reference-program", ref, "--reference-lang", lang]
         t0 = time.time()
         r = subprocess.run(cmd, cwd=ws, env=driver_env(a, task, "a", calls_log, oracle, bins),
                            capture_output=True, text=True,
@@ -654,6 +661,7 @@ RS_ANSWER = ("\n## Answer\nReply with the complete Rust program and nothing else
              "exactly as given. Its exit status is the result: 0 for success "
              "(`std::process::exit` for any other). Integer overflow panics, as in a debug build.\n")
 SRC_LANGS = ("python", "rust")
+SRC_EXT = {"python": "py", "rust": "rs"}
 EMPTY_RS = "fn main() {}\n"
 
 
