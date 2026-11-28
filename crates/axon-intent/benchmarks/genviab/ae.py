@@ -17,6 +17,8 @@ python3 -B ae.py xlang translate --from RUN_ID --lang rust|python --bin DIR --la
     [--direct-from AG5_RUN_ID] [--seeds 0,1,2] [--set-dir DIR] [--generator http|oracle|empty]
     [--model M] [--temperature T] [--max-tokens N] [--cache-dir DIR] [--runs-dir DIR]
     [--prereg FILE] [--pilot] [--parallel N] [--until HH:MM] [--ignore-blackout]
+python3 -B ae.py xlang report SRC_RUN [--translate RUN ...] [--direct-from RUN] [--bin DIR]
+    [--runs-dir DIR]
 
 `run` measures one binary pair on a frozen `ae` set (spec AE-4): for every
 (task, trial seed) it runs genviab's arm a (`run_arm_a`, the http generator on
@@ -1330,6 +1332,223 @@ def unit_infra(src, tr, d):
     return bool(src.get("infra") or (source_accepted(src) and tr.get("infra")) or d.get("infra"))
 
 
+# ---------------------------------------------------------------- xlang report (xlang-route XL-5)
+# The route metrics of one `xlang run` and its `xlang translate` runs. The
+# instances (task ids, per-task diffs, class families) go to the private
+# <runs>/<SRC_RUN>/xlang-report.json; stdout carries aggregates only.
+
+XLR_SCHEMA = "axon-xlang-report/1"
+
+
+def xl_meta(runs, rid, kind, flag):
+    """A run's dir and meta.json, refused unless it is an `xlang <kind>` run."""
+    d = os.path.join(runs, rid)
+    mp = os.path.join(d, "meta.json")
+    if "/" in rid or not os.path.exists(mp):
+        raise Refused(f"{flag} {rid}: no such run under {runs}")
+    m = json.load(open(mp))
+    if m.get("kind") != f"xlang-{kind}":
+        raise Refused(f"{flag} {rid}: not an `xlang {kind}` run")
+    return d, m
+
+
+def xl_unit_rows(run_dir, side, seeds, what):
+    """{(id, seed): row} of one side of a run, refused on a duplicate unit."""
+    out = {}
+    for s in seeds:
+        for r in read_rows(xl_rows_path(run_dir, side, s)):
+            if (r["id"], s) in out:
+                raise Refused(f"{what}: {side} holds two rows for one unit")
+            out[(r["id"], s)] = r
+    return out
+
+
+def kn_rate(units, f):
+    """k/n of `f` over `units`, the rate and its Wilson 95% interval."""
+    k, n = sum(bool(f(u)) for u in units), len(units)
+    ci = [round(x, 6) for x in G.wilson(k, n)] if n else None
+    return {"k": k, "n": n, "rate": G.rate(k, n), "ci95": ci}
+
+
+def unit_signflip(units, f, g, family_of):
+    """mean(f) - mean(g) paired by unit: per-task diffs averaged over seeds,
+    then the family-clustered `signflip`. (result, {task: diff})."""
+    acc = {}
+    for u in units:
+        acc.setdefault(u[0], []).append(int(bool(f(u))) - int(bool(g(u))))
+    diffs = {i: sum(v) / len(v) for i, v in acc.items()}
+    return signflip(diffs, family_of), diffs
+
+
+def row_tokens(r):
+    return (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0)
+
+
+def route_cost(tokens, verified, wall):
+    """Model tokens (cached replies count: each was a call) per verified Axon
+    program; wall only for a fresh route (None when reused)."""
+    per = lambda x: round(x / verified, 1) if verified and x is not None else None
+    return {"tokens": tokens, "verified": verified, "tokens_per_verified": per(tokens),
+            "wall_s": None if wall is None else round(wall, 1), "wall_s_per_verified": per(wall)}
+
+
+def xl_direct(a, runs, dsets, seeds):
+    """D's rows: --direct-from's (an `xlang translate` run of SRC_RUN, whose
+    D ran fresh or passed the reuse proofs there), else the translate runs',
+    which must agree unit by unit. (rid, meta, rows) or None."""
+    if a.direct_from:
+        d, m = xl_meta(runs, a.direct_from, "translate", "--direct-from")
+        if m.get("from") != a.src_run:
+            raise Refused(f"--direct-from {a.direct_from}: translates {m.get('from')}, not {a.src_run}")
+        return a.direct_from, m, xl_unit_rows(d, "direct", seeds, f"--direct-from {a.direct_from}")
+    if not dsets:
+        return None
+    key = lambda rows: {u: (bool(r.get("verified")), bool(r.get("infra"))) for u, r in rows.items()}
+    for rid, _, rows in dsets[1:]:
+        if key(rows) != key(dsets[0][2]):
+            raise Refused(f"D differs between --translate {dsets[0][0]} and {rid}: "
+                          "pass --direct-from to pick one")
+    return dsets[0]
+
+
+def cmd_xlang_report(a):
+    runs = private_path(a.runs_dir or os.path.join(PRIVATE, "runs"), "--runs-dir")
+    sdir, smeta = xl_meta(runs, a.src_run, "run", "SRC_RUN")
+    seeds = smeta["model"]["seeds"]
+    langs = list(smeta["langs"]) + (["python"] if smeta.get("python") else [])
+    src = {lang: xl_unit_rows(sdir, lang, seeds, f"SRC_RUN {a.src_run}") for lang in langs}
+    units = sorted(src[langs[0]], key=lambda u: (u[1], u[0]))
+    if not units or any(set(src[lang]) != set(units) for lang in langs):
+        raise Refused(f"SRC_RUN {a.src_run}: no units, or its languages cover different ones")
+    tr, trun, dsets = {}, {}, []
+    for rid in a.translate:
+        d, m = xl_meta(runs, rid, "translate", "--translate")
+        if m.get("from") != a.src_run:
+            raise Refused(f"--translate {rid}: translates {m.get('from')}, not {a.src_run}")
+        if m["lang"] in tr:
+            raise Refused(f"--translate {rid}: a second {m['lang']} translate run")
+        tr[m["lang"]] = xl_unit_rows(d, "translate", seeds, f"--translate {rid}")
+        trun[m["lang"]] = (rid, d, m)
+        dsets.append((rid, m, xl_unit_rows(d, "direct", seeds, f"--translate {rid}")))
+    direct = xl_direct(a, runs, dsets, seeds)
+    D = direct[2] if direct else None
+    for what, rows in [(f"--translate {trun[x][0]}", tr[x]) for x in tr] + \
+            ([("D", D)] if D is not None else []):
+        if set(rows) != set(units):
+            raise Refused(f"{what}: covers {len(set(rows) & set(units))} of SRC_RUN's {len(units)} units")
+
+    # Infra over the union of units (spec XL-4, XLA-09): any source row, an
+    # accepted source's translation, or D. Tempting tasks sit outside every
+    # denominator, as in genviab (`scored_rows`).
+    first = src[langs[0]]
+    pool = [u for u in units if not first[u].get("tempting")]
+    bad = {u for u in pool if any(src[x][u].get("infra") for x in langs)
+           or any(source_accepted(src[x][u]) and tr[x][u].get("infra") for x in tr)
+           or (D is not None and D[u].get("infra"))}
+    k, n = len(bad), len(pool)
+    scored = [u for u in pool if u not in bad]
+    family_of = {u[0]: first[u].get("family") or u[0] for u in units}
+    d_ok = (lambda u: D[u].get("verified")) if D is not None else None
+    rules = class_rules()
+    per, e2e_of = {}, {}
+    for x in langs:
+        s = src[x]
+        acc = lambda u, s=s: source_accepted(s[u])
+        reused = x == "python" and bool(smeta.get("python"))
+        b = {"S1": kn_rate(scored, lambda u: s[u].get("b_verified")),
+             "S3": kn_rate(scored, lambda u: s[u].get("verified")),
+             "A": kn_rate(scored, acc), "source_reused": reused}
+        if x in tr:
+            t, (rid, tdir, tmeta) = tr[x], trun[x]
+            ok = lambda u, t=t: t[u].get("route_failed") is None and t[u].get("verified")
+            e2e_of[x] = e2e = lambda u, acc=acc, ok=ok: acc(u) and ok(u)
+            accepted = [u for u in scored if acc(u)]
+            failed = [t[u] for u in accepted if not ok(u)]
+            card = card_text(a.bin or tmeta["bin"]["dir"])
+            cls, _, n0, fail0 = tally_run(tdir, "translate", failed, card, rules)
+            final = {}
+            for r in failed:
+                st = (r.get("round_stages") or ["none"])[-1]
+                final[st] = final.get(st, 0) + 1
+            wall = None if reused else sum((s[u].get("wall_s") or 0) for u in scored) + \
+                sum((t[u].get("wall_s") or 0) for u in accepted)
+            b.update({
+                "translate_run": rid,
+                "T": kn_rate(accepted, ok),
+                "T_verified_source": kn_rate([u for u in accepted if s[u].get("verified")], ok),
+                "E2E": kn_rate(scored, e2e),
+                "budget_stop_T": sum(bool(t[u].get("budget_stop")) for u in accepted),
+                "cost": route_cost(sum(row_tokens(s[u]) for u in scored)
+                                   + sum(row_tokens(t[u]) for u in accepted),
+                                   sum(bool(e2e(u)) for u in scored), wall),
+                "classes": {"card": card is not None, "failed": n0, "round0_failing": fail0,
+                            "keys": {key: {"class": e["class"], "area": e["area"], "n": e["n"],
+                                           "families": sorted(e["families"]), "seeds": sorted(e["seeds"])}
+                                     for key, e in sorted(cls.items())},
+                            "final_round_stages": dict(sorted(final.items()))}})
+            if D is not None:
+                b["delta"], b["diffs"] = unit_signflip(scored, e2e, d_ok, family_of)
+        per[x] = b
+    out = {"schema": XLR_SCHEMA, "src_run": a.src_run, "seeds": seeds,
+           "translate": {x: trun[x][0] for x in tr}, "infra": [k, n],
+           "tempting_excluded": len(units) - len(pool), "n": len(scored),
+           "invalid": bool(n and k / n > INFRA_MAX), "per_lang": per, "direct": None,
+           "units": [{"id": u[0], "seed": u[1], "infra": u in bad} for u in pool]}
+    if D is not None:
+        fresh = direct[1].get("direct") is None
+        out["direct"] = {
+            "from": direct[0], "reused_from": None if fresh else direct[1]["direct"].get("reused_from"),
+            "D": kn_rate(scored, d_ok),
+            "budget_stop": sum(bool(D[u].get("budget_stop")) for u in scored),
+            "cost": route_cost(sum(row_tokens(D[u]) for u in scored), sum(bool(d_ok(u)) for u in scored),
+                               sum((D[u].get("wall_s") or 0) for u in scored) if fresh else None)}
+    if "rust" in e2e_of and "python" in e2e_of:
+        out["delta_rp"], out["diffs_rp"] = unit_signflip(scored, e2e_of["rust"], e2e_of["python"], family_of)
+    path = os.path.join(sdir, "xlang-report.json")
+    with open(path, "w") as fh:
+        json.dump(out, fh, indent=1)
+    print(xl_report_text(out, path))
+    return 1 if out["invalid"] else 0
+
+
+def xl_report_text(out, path):
+    """The report's stdout: rates, CIs, counts and class keys, never a task id."""
+    kn = lambda m: f"{G.pct(m['k'], m['n'])} (n {m['n']})"
+    sf = lambda p: "-" if p is None else (f"{p['delta']:+.3f} [{p['ci95'][0]:+.3f}, {p['ci95'][1]:+.3f}] "
+                                          f"p {p['p_two_sided']:.3f}, {p['n_tasks']} tasks, "
+                                          f"{p['n_families']} families")
+    cost = lambda c: (f"tokens/verified {fmt(c['tokens_per_verified'])}, wall "
+                      + ("not reported (reused)" if c["wall_s"] is None else f"{c['wall_s']} s"))
+    k, n = out["infra"]
+    lines = [f"ae xlang report: {out['src_run']}, seeds {out['seeds']}, n {out['n']} "
+             f"(infra {k}/{n}{', INVALID: infra > 5%' if out['invalid'] else ''}"
+             f"{', tempting excluded ' + str(out['tempting_excluded']) if out['tempting_excluded'] else ''})"]
+    for x, b in out["per_lang"].items():
+        lines.append(f"- {x}{' (source reused)' if b['source_reused'] else ''}: S1 {kn(b['S1'])}, "
+                     f"S3 {kn(b['S3'])}, A {kn(b['A'])}")
+        if "T" in b:
+            lines.append(f"  T {kn(b['T'])}, T on verified sources {kn(b['T_verified_source'])} "
+                         f"(descriptive), E2E {kn(b['E2E'])}, budget stops {b['budget_stop_T']}, "
+                         f"{cost(b['cost'])}")
+            if "delta" in b:
+                lines.append(f"  Delta_{x} = E2E - D: {sf(b['delta'])}")
+            c = b["classes"]
+            lines.append(f"  failed translations {c['failed']} (round 0 failing {c['round0_failing']}"
+                         f"{'' if c['card'] else ', no card: --bin gone'}); final-round stages "
+                         + ", ".join(f"{st} {v}" for st, v in c["final_round_stages"].items()))
+            for key, e in sorted(c["keys"].items(), key=lambda kv: -kv[1]["n"]):
+                lines.append(f"    {e['n']:3d} ({len(e['families'])} fam) [{e['class']}] {key}")
+    if out["direct"]:
+        dd = out["direct"]
+        lines.append(f"- D (card 4, no reference; from {dd['from']}"
+                     f"{', reused from ' + dd['reused_from'] if dd['reused_from'] else ''}): {kn(dd['D'])}, "
+                     f"budget stops {dd['budget_stop']}, {cost(dd['cost'])}")
+    if "delta_rp" in out:
+        lines.append(f"- Delta_RP = E2E_rust - E2E_python: {sf(out['delta_rp'])}")
+    lines.append(f"- instances: {path}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- failure classes (AE-5)
 
 QUOTED = re.compile(r"(['`])([^'`\s]{1,60})\1")
@@ -1704,6 +1923,12 @@ def main(argv=None):
         p.add_argument("--parallel", type=int, default=2)
         p.add_argument("--until")
         p.add_argument("--ignore-blackout", action="store_true")
+    xp = x.add_parser("report")
+    xp.add_argument("src_run")
+    xp.add_argument("--translate", nargs="+", default=[])
+    xp.add_argument("--direct-from")
+    xp.add_argument("--bin")
+    xp.add_argument("--runs-dir")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -1714,6 +1939,8 @@ def main(argv=None):
             return cmd_xlang_run(a)
         if a.cmd == "xlang" and a.xcmd == "translate":
             return cmd_xlang_translate(a)
+        if a.cmd == "xlang" and a.xcmd == "report":
+            return cmd_xlang_report(a)
         if a.cmd == "run":
             return cmd_run(a)
         if a.cmd == "report":

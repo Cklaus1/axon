@@ -69,7 +69,8 @@ manifests, rejected-ideas.json and once-ledger.jsonl are never touched:
     oracle, a scripted driver repaired from a compile error with a ```rust fence);
     `ae.py xlang run` (XL-2: m, n, o, o2) and `ae.py xlang translate` (XL-4: the
     reference in the accepted unit's prompt, no call for the others, source-infra
-    out of n, --direct-from's proofs, the card-4 check).
+    out of n, --direct-from's proofs, the card-4 check) and `ae.py xlang report`
+    (XL-5 (s): every metric and n on six hand-set units equals the hand value).
 Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 """
 import argparse
@@ -1058,6 +1059,130 @@ def xlang_translate():
                (rc, out[-300:], rid))
     finally:
         fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
+# xlang-route XL-5 (s): six hand-set units (3 tasks x seeds 0, 1). Per unit:
+# a source's (b_verified, verified, accepted), the translation's verified
+# (None: no call), D's verified. Python's last unit is source-infra, rust's
+# third is unaccepted.
+XR_UNITS = [("taskalpha", 0), ("taskalpha", 1), ("taskbravo", 0), ("taskbravo", 1),
+            ("taskcharlie", 0), ("taskcharlie", 1)]
+XR_FAMILY = {"taskalpha": "fam1", "taskbravo": "fam1", "taskcharlie": "fam2"}
+XR_SRC = {"rust": [(1, 1, 1), (0, 1, 1), (0, 0, 0), (1, 1, 1), (0, 0, 1), (0, 1, 1)],
+          "python": [(1, 1, 1), (1, 1, 1), (0, 1, 1), (0, 0, 1), (1, 1, 1), (1, 1, 1)]}
+XR_TR = {"rust": [1, 0, None, 1, 0, 1], "python": [1, 1, 0, 1, 1, None]}
+XR_D = [1, 0, 1, 0, 1, 1]
+
+
+def xr_fixture(runs):
+    """The hand-set runs: SRC (rust fresh, python reused), TP and TR
+    (translate python / rust, the same fresh D). Tokens: 110 a source row,
+    220 a translation, 330 a D row; wall 2.0 / 3.0 / 4.0 s."""
+    def put(rid, side, rows):
+        for s in (0, 1):
+            p = os.path.join(runs, rid, side, f"s{s}")
+            os.makedirs(p, exist_ok=True)
+            with open(os.path.join(p, "rows.jsonl"), "w") as fh:
+                fh.write("".join(json.dumps(r) + "\n" for r in rows if r["seed"] == s))
+
+    def meta(rid, m):
+        with open(os.path.join(runs, rid, "meta.json"), "w") as fh:
+            json.dump(m, fh)
+    base = lambda i: {"id": XR_UNITS[i][0], "seed": XR_UNITS[i][1], "trial": XR_UNITS[i][1],
+                      "family": XR_FAMILY[XR_UNITS[i][0]]}
+    for lang, vals in XR_SRC.items():
+        put("SRC", lang, [dict(base(i), b_verified=bool(b), verified=bool(v), accepted=bool(a), rounds=1,
+                               truncated_rounds=[], infra=lang == "python" and i == 5,
+                               input_tokens=100, output_tokens=10, wall_s=2.0)
+                          for i, (b, v, a) in enumerate(vals)])
+    meta("SRC", {"kind": "xlang-run", "langs": ["rust"], "python": {"reused_from": "ag5"},
+                 "model": {"seeds": [0, 1]}})
+    d_rows = [dict(base(i), verified=bool(v), infra=False, budget_stop=i == 3, input_tokens=300,
+                   output_tokens=30, wall_s=4.0) for i, v in enumerate(XR_D)]
+    for rid, lang in (("TP", "python"), ("TR", "rust")):
+        rows = []
+        for i, v in enumerate(XR_TR[lang]):
+            if v is None:
+                why = "source-infra" if lang == "python" else "source-not-accepted"
+                rows.append(dict(base(i), route_failed=why, verified=False, accepted=False, infra=False))
+                continue
+            stage = "examples" if v or (lang, i) == ("rust", 1) else "check"
+            rows.append(dict(base(i), route_failed=None, verified=bool(v), accepted=bool(v),
+                             b_verified=bool(v), infra=False, budget_stop=(lang, i) == ("rust", 1),
+                             round_stages=["check", stage], input_tokens=200, output_tokens=20,
+                             wall_s=3.0))
+        put(rid, "translate", rows)
+        put(rid, "direct", d_rows)
+        meta(rid, {"kind": "xlang-translate", "from": "SRC", "lang": lang, "direct": None,
+                   "bin": {"dir": os.path.join(runs, "no-such-bin")}})
+
+
+def wilson95(k, n):
+    """Wilson's 95% interval, by hand (z = 1.96)."""
+    z, p = 1.96, k / n
+    dd = 1 + z * z / n
+    c, h = (p + z * z / (2 * n)) / dd, z * (p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5 / dd
+    return [round(max(0.0, c - h), 6), round(min(1.0, c + h), 6)]
+
+
+def xlang_report():
+    """xlang-route XL-5 (s): `ae.py xlang report` on the hand-set fixture: every
+    metric and n equals the hand-computed value; stdout holds no task id."""
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl5-selftest-")
+    try:
+        runs = os.path.join(root, "runs")
+        xr_fixture(runs)
+        rc, out = py(d, "ae.py", "xlang", "report", "SRC", "--translate", "TP", "TR", "--runs-dir", runs)
+        p = os.path.join(runs, "SRC", "xlang-report.json")
+        rep = json.load(open(p)) if os.path.exists(p) else {}
+        kn = lambda k, n: {"k": k, "n": n, "rate": round(k / n, 6), "ci95": wilson95(k, n)}
+        # Scored units: the five but python's infra (taskcharlie s1); infra over the union.
+        want = {
+            "rust": {"S1": kn(2, 5), "S3": kn(3, 5), "A": kn(4, 5), "T": kn(2, 4),
+                     "T_verified_source": kn(2, 3), "E2E": kn(2, 5), "budget_stop_T": 1,
+                     "cost": {"tokens": 5 * 110 + 4 * 220, "verified": 2, "tokens_per_verified": 715.0,
+                              "wall_s": 22.0, "wall_s_per_verified": 11.0}},
+            "python": {"S1": kn(3, 5), "S3": kn(4, 5), "A": kn(5, 5), "T": kn(4, 5),
+                       "T_verified_source": kn(3, 4), "E2E": kn(4, 5), "budget_stop_T": 0,
+                       "cost": {"tokens": 5 * 110 + 5 * 220, "verified": 4, "tokens_per_verified": 412.5,
+                                "wall_s": None, "wall_s_per_verified": None}}}
+        got = {x: {k: b.get(k) for k in want[x]} for x, b in (rep.get("per_lang") or {}).items()}
+        expect("xl (s): S1, S3, A, T, T on verified sources, E2E (k, n, rate, Wilson CI), budget stops and "
+               "cost per language equal the hand values", got == want, (rc, out[-600:], got))
+        diffs = {"rust": {"taskalpha": 0.0, "taskbravo": 0.0, "taskcharlie": -1.0},
+                 "python": {"taskalpha": 0.5, "taskbravo": 0.0, "taskcharlie": 0.0}}
+        dl = {x: ((rep.get("per_lang") or {}).get(x) or {}).get("delta") or {} for x in diffs}
+        expect("xl (s): Delta_X = E2E_X - D: per-task diffs averaged over seeds, their mean, 3 tasks in "
+               "2 families",
+               all(((rep.get("per_lang") or {}).get(x) or {}).get("diffs") == diffs[x] for x in diffs)
+               and dl["rust"].get("delta") == -0.333333 and dl["python"].get("delta") == 0.166667
+               and all(v.get("n_tasks") == 3 and v.get("n_families") == 2
+                       and v["ci95"][0] <= v["delta"] <= v["ci95"][1] for v in dl.values()),
+               dl if rep else (rc, out[-600:]))
+        rp = rep.get("delta_rp") or {}
+        expect("xl (s): Delta_RP = E2E_rust - E2E_python, paired by unit",
+               rep.get("diffs_rp") == {"taskalpha": -0.5, "taskbravo": 0.0, "taskcharlie": -1.0}
+               and rp.get("delta") == -0.5 and rp.get("n_tasks") == 3, (rep.get("diffs_rp"), rp))
+        dd = rep.get("direct") or {}
+        expect("xl (s): D (k, n, Wilson CI), its budget stops and cost (wall: D ran fresh)",
+               dd.get("D") == kn(3, 5) and dd.get("budget_stop") == 1 and dd.get("cost") ==
+               {"tokens": 5 * 330, "verified": 3, "tokens_per_verified": 550.0, "wall_s": 20.0,
+                "wall_s_per_verified": 6.7}, dd)
+        cls = {x: ((rep.get("per_lang") or {}).get(x) or {}).get("classes") or {} for x in ("rust", "python")}
+        expect("xl (s): infra over the union (1/6, INVALID, exit 1), n 5; failed translations and their "
+               "final-round stages",
+               rc == 1 and rep.get("infra") == [1, 6] and rep.get("n") == 5 and rep.get("invalid") is True
+               and cls["rust"].get("failed") == 2 and cls["rust"].get("round0_failing") == 2
+               and cls["rust"].get("final_round_stages") == {"check": 1, "examples": 1}
+               and cls["python"].get("final_round_stages") == {"check": 1},
+               (rc, rep.get("infra"), rep.get("n"), cls))
+        expect("xl (s): stdout names no task (the ids are only in the private report file)",
+               rep and not any(t in out for t, _ in XR_UNITS) and "taskalpha" in open(p).read()
+               and "n 5" in out, out[-600:])
+    finally:
         shutil.rmtree(d)
         shutil.rmtree(root)
 
@@ -2919,6 +3044,7 @@ def main():
     rust_arm()
     xlang_run()
     xlang_translate()
+    xlang_report()
     ceiling_agreement()
     once_guard()
     synthetic_categories()

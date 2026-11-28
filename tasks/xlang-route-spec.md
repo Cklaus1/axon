@@ -352,6 +352,13 @@ ae.py xlang translate --from RUN_ID --lang rust|python --bin DIR --label L [--di
 - (s) On a 6-unit fixture with hand-set rows (one source-infra, one unaccepted), every metric and n equals the
   hand-computed value.
 
+`[REVISED: build 2026-11-28: cost tokens are each scored row's `input_tokens + output_tokens` (the sums `genviab`
+takes from the call logs), cache hits included: a cached reply stands for the call a fresh route makes, and XLA-16
+reports the reused Python rows' tokens. Wall is summed over the same rows and is `null` for a reused source or a
+reused D. With several `--translate` runs and no `--direct-from`, their D rows must agree unit by unit (else a
+refusal naming `--direct-from`). Infra over 5% prints INVALID and exits 1, as `xlang run` does. Tempting tasks sit
+outside every denominator, as in `genviab`'s `scored_rows`.]`
+
 ## 3. Runs (after XL-0..XL-5 merge; each preceded by a `PREREG-ae.md` section appended before the run)
 
 | Run | What | Calls | CERE time | $ |
