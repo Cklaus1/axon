@@ -1,10 +1,10 @@
-# xlang-route - DRAFT spec (XL-0..XL-5): write it in Rust or Python first, then translate to Axon?
+# xlang-route - spec (XL-0..XL-5): write it in Rust or Python first, then translate to Axon?
 
-**Status: DRAFT (after Step 1 review). Not authorized for build.**
-- The human asked to measure it (2026-11-28, "lets measure") after the question "why Python vs Rust?".
-- The build starts after Step 1 and after `tasks/generation-levers-spec.md` (lane `lv/int`) has merged to `main`,
-  because both touch the same harness files. Anchors below are at `main` `9b815f30`; §7 lists where `lv/int` moves
-  them.
+**Status: AUTHORIZED 2026-11-28 (human "lets measure", answering the offer to add a Rust arm and a translation lever
+and measure them): build XL-0..XL-5 on lane `xl/a`; runs XL-R1..R3 at $0 on CERE, one CERE run at a time.**
+- The question it answers: "why Python vs Rust?" (2026-11-28).
+- The build started after Step 1 and after `lv/int` merged to `main` (`5e367a19`). Anchors below are at `main`
+  `9b815f30`; §7 lists where `lv/int` moved them (now on `main`).
 
 **Step 1 review (2026-11-28):**
 - `AuditXL` (conformance): 18 findings, XLA-01..XLA-18 (0 blockers, 10 major, 8 minor).
