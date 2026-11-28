@@ -402,8 +402,8 @@ Reserved M5300-M5319. Used M5300-M5308. Each row names exactly one (crate, targe
   here; the grammar excludes that form to match the parser.
 - `[REVISED: LVB-3]` xgrammar cross-check (2026-11-28, served image `6af86bea...`, xgrammar 0.2.1, `grammar_xcheck.py`
   on `f56ecf29`): card blocks 4/4 accepted, accept fixtures 33/33, reject fixtures 89/89 rejected, `examples/**/*.ax`
-  50/182 accepted (the Earley recognizer also accepts 50); 0 disagreements. 200 soundness samples: 200/200 accepted
-  by both xgrammar and the parser (GrammarB2a, round 6). `--test grammar_conformance` (AuditLVB, cold test binary):
+  50/182 accepted, the same 50 files as the test's `EXAMPLES_IN_SUBSET` (`lv/b` `4bba39b7`); 0 disagreements. 200
+  soundness samples: 200/200 accepted by both xgrammar and the parser (GrammarB2a, round 6). `--test grammar_conformance` (AuditLVB, cold test binary):
   5.72 s wall, 3.59 s in tests; 15 passed, 1 ignored (`dump_samples`). An extra 300-seed soundness sweep (600,000
   samples, 1,210 s) found 0 failures.
 
