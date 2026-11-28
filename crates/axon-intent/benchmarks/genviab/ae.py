@@ -9,6 +9,10 @@ python3 -B ae.py report RUN_ID [--against RUN_ID] [--runs-dir DIR] [--history FI
 python3 -B ae.py classes RUN_ID [RUN_ID ...] [--runs-dir DIR] [--history FILE]
 python3 -B ae.py check-canaries --set-dir DIR
 python3 -B ae.py slice-sets --set-dir DIR --bin DIR [--parallel N]
+python3 -B ae.py xlang run --set-dir DIR --label L --langs rust[,python] [--seeds 0,1,2]
+    [--python-from RUN_ID] [--generator http|empty] [--model M] [--temperature T]
+    [--max-tokens N] [--cache-dir DIR] [--runs-dir DIR] [--prereg FILE] [--pilot]
+    [--parallel N] [--until HH:MM] [--ignore-blackout]
 
 `run` measures one binary pair on a frozen `ae` set (spec AE-4): for every
 (task, trial seed) it runs genviab's arm a (`run_arm_a`, the http generator on
@@ -492,13 +496,13 @@ def set_canaries(tasks):
     return [json.load(open(os.path.join(t["dir"], "task.json"))).get("canary") for t in tasks]
 
 
-def reply_canary_hits(run_dir, canary_of):
+def reply_canary_hits(run_dir, canary_of, sides=BINS + ("python",)):
     """Spec AE-3 contamination rule 3: every reply of the run (the transcripts
-    under <run>/{base,cand,python}/s<seed>/transcripts/<id>.<arm>.json carry
-    each round's answer verbatim) grepped for every set canary. A hit is a
-    canary of a task other than the transcript's own: [(task, canary's task, file)]."""
+    under <run>/<side>/s<seed>/transcripts/<id>.<arm>.json carry each round's
+    answer verbatim) grepped for every set canary. A hit is a canary of a task
+    other than the transcript's own: [(task, canary's task, file)]."""
     hits = []
-    for b in BINS + ("python",):
+    for b in sides:
         for dp, _, files in os.walk(os.path.join(run_dir, b)):
             if os.path.basename(dp) != "transcripts":
                 continue
@@ -508,6 +512,23 @@ def reply_canary_hits(run_dir, canary_of):
                 hits += [(tid, other, os.path.join(dp, f)) for other, c in sorted(canary_of.items())
                          if c and other != tid and c in text]
     return hits
+
+
+def contamination(run_dir, tasks, sides=BINS + ("python",)):
+    """Both contamination checks of a run (spec AE-3 rules 2-3; shared by `run`
+    and `xlang`): reply canary hits (written to the private canary-hits.json)
+    and set canaries in tracked public files. (hits, leaks, notes)."""
+    canary_of = {t["id"]: c for t, c in zip(tasks, set_canaries(tasks))}
+    hits = reply_canary_hits(run_dir, canary_of, sides)
+    with open(os.path.join(run_dir, "canary-hits.json"), "w") as fh:   # private: names tasks
+        json.dump([{"task": h[0], "canary_of": h[1], "file": h[2]} for h in hits], fh, indent=1)
+    notes = []
+    if hits:
+        notes.append(f"CANARY in replies: {len(hits)} reply transcript(s) hold another task's "
+                     "canary (memorisation signal, spec AE-3 rule 3; canary-hits.json in the run dir)")
+        print(f"ae: CANARY: {len(hits)} reply transcript(s) hold another task's canary",
+              file=sys.stderr)
+    return hits, canary_leaks(public_root(), set_canaries(tasks)), notes
 
 
 # ---------------------------------------------------------------- run
@@ -552,11 +573,12 @@ def drafted_text(drafted_by):
     return " + ".join(DRAFTERS.get(x, x) for x in drafted_by.split("+"))
 
 
-def cmd_run(a):
-    t_start = time.time()
+def load_ae(a):
+    """The frozen-set loader shared by `run` and `xlang run` (spec AE-4;
+    xlang-route XL-2): private set and runs dirs, the manifest, PREREG's
+    manifest pin (else --pilot). (set_dir, runs, man_sha, tasks, pins, set_version)."""
     set_dir = private_path(a.set_dir, "--set-dir")
     runs = private_path(a.runs_dir or os.path.join(PRIVATE, "runs"), "--runs-dir")
-    http = a.generator == "http"
     man, man_sha, tasks = G.load_set(None, set_dir)
     if not tasks:
         raise Refused(f"{set_dir} has no task")
@@ -569,7 +591,46 @@ def cmd_run(a):
                           f"{(pins['manifest_sha256'] or 'none')[:12]} ({a.prereg})")
     elif not a.pilot:
         raise Refused(f"{a.prereg} is not FROZEN: pass --pilot for a pilot/dev run (no trend row)")
-    set_version = pins["set_version"] if pins["frozen"] else "unfrozen"
+    return set_dir, runs, man_sha, tasks, pins, pins["set_version"] if pins["frozen"] else "unfrozen"
+
+
+def model_ns(a, run_dir, end, pins, cache_dir):
+    """The genviab namespace of a run's model generator and its series, checked
+    against PREREG's series pin (shared by `run` and `xlang run`)."""
+    http = a.generator == "http"
+    ns = argparse.Namespace(generator=a.generator, model=a.model, provider=a.provider, effort=None,
+                            max_rounds=None, temperature=a.temperature, seed=None,
+                            max_tokens=a.max_tokens, replay_seed=None, share_dir=None, arm="a",
+                            cache_dir=cache_dir if http else None,
+                            deadline=end.timestamp() if end else None)
+    if http:
+        if ns.cache_dir:
+            ns.cache_dir = private_path(ns.cache_dir, "--cache-dir")
+        G.resolve_model(ns)
+        series = G.prepare_http(ns, run_dir)
+    else:
+        series = {"series": f"local:{a.generator}", "provider": None, "requested": None,
+                  "models_entry_sha256": None}
+        ns.model = None
+    if pins["frozen"] and pins["series"] and series["series"] != pins["series"]:
+        raise Refused(f"the served model series {series['series']} is not PREREG's {pins['series']}: "
+                      "a new series needs a bridge-model run first (spec §3)")
+    return ns, series
+
+
+def model_block(ns, series, seeds):
+    http = ns.generator == "http"
+    return {"series": series["series"], "requested": ns.model, "served": [],
+            "provider": series.get("provider"),
+            "models_entry_sha256": series.get("models_entry_sha256"),
+            "server_build_sha256": series.get("server_build_sha256"),
+            "temperature": ns.temperature if http else None, "seeds": seeds, "k": len(seeds)}
+
+
+def cmd_run(a):
+    t_start = time.time()
+    http = a.generator == "http"
+    set_dir, runs, man_sha, tasks, pins, set_version = load_ae(a)
     hist_path = a.history or (HISTORY if http else None)
     history = read_history(hist_path or HISTORY)
 
@@ -616,23 +677,7 @@ def cmd_run(a):
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9._-]+", "-", a.label)
     paths = run_paths(runs, run_id)
     os.makedirs(paths["dir"], exist_ok=False)
-    ns = argparse.Namespace(generator=a.generator, model=a.model, provider=a.provider, effort=None,
-                            max_rounds=None, temperature=a.temperature, seed=None,
-                            max_tokens=a.max_tokens, replay_seed=None, share_dir=None, arm="a",
-                            cache_dir=None if a.confirm or not http else a.cache_dir,
-                            deadline=end.timestamp() if end else None)
-    if http:
-        if ns.cache_dir:
-            ns.cache_dir = private_path(ns.cache_dir, "--cache-dir")
-        G.resolve_model(ns)
-        series = G.prepare_http(ns, paths["dir"])
-    else:
-        series = {"series": f"local:{a.generator}", "provider": None, "requested": None,
-                  "models_entry_sha256": None}
-        ns.model = None
-    if pins["frozen"] and pins["series"] and series["series"] != pins["series"]:
-        raise Refused(f"the served model series {series['series']} is not PREREG's {pins['series']}: "
-                      "a new series needs a bridge-model run first (spec §3)")
+    ns, series = model_ns(a, paths["dir"], end, pins, None if a.confirm else a.cache_dir)
     if prior and prior["model"]["series"] != series["series"]:
         raise Refused(f"--confirm {a.confirm} ran on series {prior['model']['series']}, "
                       f"not {series['series']}")
@@ -675,11 +720,7 @@ def cmd_run(a):
                 "drafted_by": "+".join(drafted)},
         "prereg_sha256": pins["sha256"], "driver_sha256": gv.sha256_file(G.driver_for(ns)),
         "generator": a.generator, "paired_mode": paired_mode, "lever": lever,
-        "model": {"series": series["series"], "requested": ns.model, "served": [],
-                  "provider": series.get("provider"),
-                  "models_entry_sha256": series.get("models_entry_sha256"),
-                  "server_build_sha256": series.get("server_build_sha256"),
-                  "temperature": ns.temperature if http else None, "seeds": seeds, "k": len(seeds)},
+        "model": model_block(ns, series, seeds),
         "max_tokens": ns.max_tokens if http else None, "cache": bool(ns.cache_dir),
         "replay_seed": ns.replay_seed,
         "bins": {b: {"dir": os.path.dirname(bins[b][0]), "pins": bp[b]} for b in BINS},
@@ -726,15 +767,8 @@ def cmd_run(a):
         notes.append("pilot: PREREG-ae.md not frozen")
     if os.path.exists(os.path.join(paths["dir"], "run-state", "cache-disabled")):
         notes.append("D4 violated: a cache replay mismatched; the cache was off for the rest of the run")
-    canary_of = {t["id"]: c for t, c in zip(tasks, set_canaries(tasks))}
-    hits = reply_canary_hits(paths["dir"], canary_of)
-    with open(os.path.join(paths["dir"], "canary-hits.json"), "w") as fh:   # private: names tasks
-        json.dump([{"task": h[0], "canary_of": h[1], "file": h[2]} for h in hits], fh, indent=1)
-    if hits:
-        notes.append(f"CANARY in replies: {len(hits)} reply transcript(s) hold another task's "
-                     "canary (memorisation signal, spec AE-3 rule 3; canary-hits.json in the run dir)")
-        print(f"ae: CANARY: {len(hits)} reply transcript(s) hold another task's canary",
-              file=sys.stderr)
+    _, leaks, cnotes = contamination(paths["dir"], tasks)
+    notes += cnotes
     row = build_row(meta, rows, history, round(time.time() - t_start, 1), notes)
     row["rows_sha256"] = rows_digest(paths)
     why_not = []
@@ -747,7 +781,6 @@ def cmd_run(a):
         why_not.append("pilot run")
     if not hist_path:
         why_not.append(f"dry run ({a.generator}) without --history")
-    leaks = canary_leaks(public_root(), set_canaries(tasks))
     if leaks:
         why_not.append(f"CANARY under git ls-files: {leaks[:5]}")
     if why_not:
@@ -761,6 +794,269 @@ def cmd_run(a):
         print("ae: no trend row: " + "; ".join(why_not), file=sys.stderr)
         return 1 if leaks or incomplete.is_set() or (n and k / n > INFRA_MAX) else 0
     return 0
+
+
+# ---------------------------------------------------------------- xlang run (xlang-route XL-2)
+# The source-language arms over the frozen set: arm r (Rust) and, fresh or
+# reused from a prior run with a proof, arm c (Python). No trend row: the
+# result lives in the private run dir only.
+
+XL_SCHEMA = "axon-xlang/1"
+XL_ARM = {"rust": "r", "python": "c"}
+
+
+def xl_langs(text):
+    """--langs: `rust` or `rust,python` (spec XL-2)."""
+    langs = text.split(",")
+    if langs not in (["rust"], ["rust", "python"]):
+        raise Refused(f"--langs {text!r}: rust or rust,python")
+    return langs
+
+
+def xl_rows_path(run_dir, lang, seed):
+    return os.path.join(run_dir, lang, f"s{seed}", "rows.jsonl")
+
+
+def source_python_lines(run_dir, seed):
+    """A run's Python rows of one seed, as raw lines: an xlang run's
+    python/s<seed>/rows.jsonl, else an `ae run`'s python/rows.jsonl filtered to the seed."""
+    p = xl_rows_path(run_dir, "python", seed)
+    if os.path.exists(p):
+        return [l for l in open(p) if l.strip()]
+    p = os.path.join(run_dir, "python", "rows.jsonl")
+    if not os.path.exists(p):
+        return []
+    return [l for l in open(p) if l.strip() and json.loads(l).get("seed") == seed]
+
+
+def python_unit_proof(t, s, row, src_dir):
+    """Proofs (1) and (2) of --python-from for one unit (spec XL-2, XLA-07):
+    every call's prompt_sha256 equals this harness's prompt re-rendered from
+    the transcript, and a local regrade reproduces b_verified, accepted and
+    verified. The mismatch named, else None."""
+    unit = f"unit {t['id']} s{s}"
+    d = os.path.join(src_dir, "python", f"s{s}")
+    tp = os.path.join(d, "transcripts", f"{t['id']}.c.json")
+    if not os.path.exists(tp):
+        return f"{unit}: no transcript"
+    rounds = json.load(open(tp))["rounds"]
+    base = G.python_prompt(t)
+    want, prompt = [], base
+    for rd in rounds:
+        want.append(gv.sha256_bytes(prompt.encode()))
+        if "source" in rd and "feedback" in rd:
+            prompt = G.repair_prompt(base, "python", rd["source"], rd["feedback"])
+    got = [c.get("prompt_sha256") for c in G.call_rows(os.path.join(d, "calls", f"{t['id']}.jsonl"))]
+    cands = [rd for rd in rounds if "source" in rd]
+    if not len(cands) <= len(got) <= len(rounds) or got != want[:len(got)]:
+        return (f"{unit}: prompt_sha256 of its calls is not this harness's prompt re-rendered "
+                "from the transcript")
+    r0 = cands[0] if cands and cands[0]["round"] == 0 else None
+    last = cands[-1] if cands else None
+    b_ver = bool(r0) and gv.grade_python(t, r0["source"])["passed"] and not r0.get("truncated")
+    acc = bool(last) and gv.grade_python(t, last["source"], ("visible",))["passed"]
+    ver = acc and gv.grade_python(t, last["source"])["passed"] and not last.get("truncated")
+    for f, v in (("b_verified", b_ver), ("accepted", acc), ("verified", ver)):
+        if bool(row.get(f)) != v:
+            return f"{unit}: {f} is {row.get(f)} in that run, a local regrade gives {v}"
+    return None
+
+
+def python_reuse(rid, runs, tasks, seeds, man_sha, model, max_tokens, parallel):
+    """--python-from RUN_ID (spec XL-2, XLA-07): that run's meta, when (0) its
+    manifest, series shas, seeds, temperature, max_tokens and requested model
+    equal this run's and (1)-(2) hold for every unit; else refused, naming the
+    first mismatch. No model call."""
+    src = os.path.join(runs, rid)
+    mp = os.path.join(src, "meta.json")
+    if "/" in rid or not os.path.exists(mp):
+        raise Refused(f"--python-from {rid}: no such run under {runs}")
+    m = json.load(open(mp))
+    pairs = [("manifest_sha256", m["set"]["manifest_sha256"], man_sha)]
+    pairs += [(k, m["model"].get(k), model[k]) for k in
+              ("models_entry_sha256", "server_build_sha256", "seeds", "temperature", "requested")]
+    pairs.append(("max_tokens", m.get("max_tokens"), max_tokens))
+    for f, was, now in pairs:
+        if was != now:
+            raise Refused(f"--python-from {rid}: {f} differs (that run {was!r}, this run {now!r}); "
+                          "rerun with --langs rust,python")
+    units = []
+    for s in seeds:
+        by_id = {}
+        for l in source_python_lines(src, s):
+            r = json.loads(l)
+            by_id.setdefault(r["id"], []).append(r)
+        for t in tasks:
+            got = by_id.get(t["id"], [])
+            if len(got) != 1:
+                raise Refused(f"--python-from {rid}: unit {t['id']} s{s} has {len(got)} Python rows, not 1")
+            units.append((t, s, got[0]))
+    with cf.ThreadPoolExecutor(max_workers=parallel) as ex:
+        why = list(ex.map(lambda u: python_unit_proof(*u, src), units))
+    bad = next((w for w in why if w), None)
+    if bad:
+        raise Refused(f"--python-from {rid}: {bad}; rerun with --langs rust,python")
+    return m
+
+
+def copy_python(rid, runs, run_dir, seeds):
+    """The reused Python rows (verbatim), transcripts and call logs, per seed."""
+    for s in seeds:
+        src = os.path.join(runs, rid, "python", f"s{s}")
+        dst = sub_out(run_dir, "python", s)
+        for sub in ("calls", "transcripts"):
+            shutil.copytree(os.path.join(src, sub), os.path.join(dst, sub), dirs_exist_ok=True)
+        with open(xl_rows_path(run_dir, "python", s), "w") as fh:
+            fh.write("".join(source_python_lines(os.path.join(runs, rid), s)))
+
+
+def lang_block(rows):
+    """One language's aggregates (spec XL-2): ft_pass = b_verified, solve3 =
+    verified, over scored rows; infra [k, n] over every row."""
+    s = G.scored_rows(rows)
+    rate = lambda key: G.rate(sum(bool(r.get(key)) for r in s), len(s))
+    return {"n": len(s), "ft_pass": rate("b_verified"), "solve3": rate("verified"),
+            "accepted": rate("accepted"), "false_acceptance": rate("false_acceptance"),
+            "compile_timeouts": sum(r.get("compile_timeouts", 0) for r in rows),
+            "infra": [sum(bool(r.get("infra")) for r in rows), len(rows)]}
+
+
+def xl_summary(row):
+    """stdout: aggregates only (no task id)."""
+    out = [f"ae xlang: run {row['run_id']} ({', '.join(row['langs'])}), "
+           f"infra {row['infra'][0]}/{row['infra'][1]}{', VOID' if row['void'] else ''}"]
+    for lang, b in row["per_lang"].items():
+        out.append(f"- {lang}: n {b['n']}, FT-pass {fmt(b['ft_pass'])}, Solve@3 {fmt(b['solve3'])}, "
+                   f"accepted {fmt(b['accepted'])}, false acceptance {fmt(b['false_acceptance'])}, "
+                   f"compile timeouts {b['compile_timeouts']}")
+    if row["python"]:
+        out.append(f"- python reused from {row['python']['reused_from']}")
+    if row["notes"]:
+        out.append(f"- notes: {row['notes']}")
+    return "\n".join(out)
+
+
+def cmd_xlang_run(a):
+    t_start = time.time()
+    langs = xl_langs(a.langs)
+    if a.generator == "oracle":
+        raise Refused("arm r has no oracle: xlang run takes --generator http or empty")
+    if a.python_from and "python" in langs:
+        raise Refused("--python-from with --langs rust,python: Python is reused or fresh, not both")
+    http = a.generator == "http"
+    set_dir, runs, man_sha, tasks, pins, set_version = load_ae(a)
+    seeds = [int(x) for x in a.seeds.split(",")]
+    if len(set(seeds)) != len(seeds):
+        raise Refused(f"--seeds repeats a seed: {seeds}")
+    rust = G.rust_meta()
+    end = window_end(datetime.datetime.now(), a.until,
+                     http and os.environ.get(G.SELFTEST_ENV) != "1", a.ignore_blackout)
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9._-]+", "-", a.label)
+    run_dir = os.path.join(runs, run_id)
+    os.makedirs(run_dir, exist_ok=False)
+    try:
+        ns, series = model_ns(a, run_dir, end, pins, a.cache_dir)
+        model = model_block(ns, series, seeds)
+        max_tokens = ns.max_tokens if http else None
+        reused = None
+        if a.python_from:
+            src = python_reuse(a.python_from, runs, tasks, seeds, man_sha, model, max_tokens, a.parallel)
+            # Driver shas are recorded, not compared (lv/int changed http-program.py).
+            reused = {"reused_from": a.python_from, "driver_sha256": src.get("driver_sha256")}
+    except Refused:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    all_langs = langs + (["python"] if reused else [])
+    prompts = {lang: {t["id"]: gv.sha256_bytes(G.src_prompt(t, lang).encode()) for t in tasks}
+               for lang in all_langs}
+    drafted = sorted({json.load(open(os.path.join(t["dir"], "task.json")))["drafted_by"]
+                      for t in tasks})
+    meta = {
+        "run_id": run_id, "kind": "xlang-run", "label": a.label,
+        "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "window_end": end.isoformat(timespec="minutes") if end else None,
+        "blackout_ignored": bool(a.ignore_blackout), "set_dir": set_dir, "pilot": bool(a.pilot),
+        "set": {"version": set_version, "manifest_sha256": man_sha,
+                "n": {t: sum(1 for x in tasks if x.get("tier") == t) for t in TIERS},
+                "drafted_by": "+".join(drafted)},
+        "prereg_sha256": pins["sha256"], "driver_sha256": gv.sha256_file(G.driver_for(ns)),
+        "generator": a.generator, "langs": all_langs, "model": model, "max_tokens": max_tokens,
+        "cache": bool(ns.cache_dir), "replay_seed": ns.replay_seed,
+        "RUSTC": rust["rustc"], "rust_pin": rust,
+        "prompt_set_sha256": {lang: prompt_set_sha256(prompts[lang]) for lang in all_langs},
+        "round0_prompts": prompts, "python": reused,
+    }
+    with open(os.path.join(run_dir, "meta.json"), "w") as fh:
+        json.dump(meta, fh, indent=1)
+    if reused:
+        copy_python(a.python_from, runs, run_dir, seeds)
+    print(f"ae: xlang run {run_id}: {len(tasks)} task(s) x seeds {seeds}, fresh {langs}, "
+          f"{a.generator} {series['series']}", file=sys.stderr, flush=True)
+
+    incomplete, stopped = threading.Event(), []
+
+    def unit(u):
+        t, s = u
+        if incomplete.is_set() or (end and datetime.datetime.now() >= end):
+            incomplete.set()
+            return
+        for lang in langs:
+            x = copy.copy(ns)
+            x.seed, x.arm = s, XL_ARM[lang]
+            row = G.task_row(x, t, sub_out(run_dir, lang, s), set_version)
+            row.update(trial=s, seed=s, bin=lang)
+            append_jsonl(xl_rows_path(run_dir, lang, s), row)
+        print(f"  {t['id']} s{s} done", file=sys.stderr, flush=True)
+
+    for s in seeds:
+        # XL-0 item 6: the toolchain pin is checked before each seed; a changed
+        # or uninstalled toolchain gives no rows for that seed on.
+        try:
+            same = G.rust_meta()["sha256"] == rust["sha256"]
+        except Refused:
+            same = False
+        if not same:
+            stopped.append(f"INCOMPLETE: rust_pin changed before seed {s}")
+            break
+        with cf.ThreadPoolExecutor(max_workers=a.parallel) as ex:
+            list(ex.map(unit, [(t, s) for t in tasks]))
+        if incomplete.is_set():
+            break
+    if end and datetime.datetime.now() >= end:
+        incomplete.set()
+    files = [xl_rows_path(run_dir, lang, s) for lang in all_langs for s in seeds]
+    rows = {lang: [r for s in seeds for r in read_rows(xl_rows_path(run_dir, lang, s))]
+            for lang in all_langs}
+    notes = ["pilot: PREREG-ae.md not frozen"] if a.pilot else []
+    if os.path.exists(os.path.join(run_dir, "run-state", "cache-disabled")):
+        notes.append("D4 violated: a cache replay mismatched; the cache was off for the rest of the run")
+    hits, leaks, cnotes = contamination(run_dir, tasks, tuple(all_langs))
+    notes += cnotes
+    allr = [r for lang in all_langs for r in rows[lang]]
+    k, n = sum(bool(r.get("infra")) for r in allr), len(allr)
+    void = list(stopped)
+    if incomplete.is_set():
+        void.append(f"INCOMPLETE: the window ended at {meta['window_end']}")
+    if n and k / n > INFRA_MAX:
+        void.append(f"INVALID: infra {k}/{n} > 5%")
+    if hits:
+        void.append(f"INVALID: CANARY in {len(hits)} reply transcript(s)")
+    if leaks:
+        void.append(f"CANARY under git ls-files: {leaks[:5]}")
+    served = sorted({m for r in allr for m in r.get("served_models") or []})
+    row = {"schema": XL_SCHEMA, "run_id": run_id, "label": a.label, "date": meta["started"][:10],
+           "langs": all_langs, "set": meta["set"], "model": dict(model, served=served),
+           "python": reused, "per_lang": {lang: lang_block(rows[lang]) for lang in all_langs},
+           "cost": {lang: cache_and_cost(rows[lang])[1] for lang in all_langs},
+           "cache": cache_and_cost(allr)[0], "infra": [k, n],
+           "wall_s": round(time.time() - t_start, 1),
+           "rows_sha256": gv.sha256_bytes(b"\0".join(
+               open(p, "rb").read() if os.path.exists(p) else b"" for p in files)),
+           "void": bool(void), "notes": "; ".join(notes + (["VOID: " + "; ".join(void)] if void else []))}
+    with open(os.path.join(run_dir, "row.json"), "w") as fh:
+        json.dump(row, fh, indent=1)
+    print(xl_summary(row))
+    return 1 if void else 0
 
 
 # ---------------------------------------------------------------- failure classes (AE-5)
@@ -1109,12 +1405,33 @@ def main(argv=None):
     s.add_argument("--set-dir", required=True)
     s.add_argument("--bin", required=True)
     s.add_argument("--parallel", type=int, default=4)
+    x = sub.add_parser("xlang").add_subparsers(dest="xcmd", required=True)
+    xr = x.add_parser("run")
+    xr.add_argument("--set-dir", required=True)
+    xr.add_argument("--label", required=True)
+    xr.add_argument("--langs", required=True)
+    xr.add_argument("--seeds", default=DEFAULT_SEEDS)
+    xr.add_argument("--python-from")
+    xr.add_argument("--generator", choices=("http", "oracle", "empty"), default="http")
+    xr.add_argument("--provider", default=None)
+    xr.add_argument("--model", default=None)
+    xr.add_argument("--temperature", type=float, default=0.7)
+    xr.add_argument("--max-tokens", type=int, default=8192)
+    xr.add_argument("--cache-dir", default=os.path.join(PRIVATE, "cache"))
+    xr.add_argument("--runs-dir")
+    xr.add_argument("--prereg", default=PREREG_AE)
+    xr.add_argument("--pilot", action="store_true")
+    xr.add_argument("--parallel", type=int, default=2)
+    xr.add_argument("--until")
+    xr.add_argument("--ignore-blackout", action="store_true")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return 0 if e.code == 0 else 2
     try:
         runs = getattr(a, "runs_dir", None) or os.path.join(PRIVATE, "runs")
+        if a.cmd == "xlang" and a.xcmd == "run":
+            return cmd_xlang_run(a)
         if a.cmd == "run":
             return cmd_run(a)
         if a.cmd == "report":
