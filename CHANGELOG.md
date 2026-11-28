@@ -1,5 +1,19 @@
 # Axon Changelog
 
+## Batch 11: generation levers LV-0..LV-3 (tasks/generation-levers-spec.md)
+
+- **`axon grammar` (LV-1):** prints the xgrammar GBNF grammar of the card-taught subset
+  (`crates/axon-core/grammar/axon.gbnf`, 10,412 bytes, sha256 `f56ecf29e79a3131`; `--sha256` prints only the hash), the
+  constraint CERE serves next to the card. It accepts less than the parser, never more: constructs outside the card's
+  subset, and three shapes that parse but mean something other than they look (O-LV-01..03), are excluded and listed in
+  `grammar.rs`'s module doc. `check_grammar_size` refuses a grammar over CERE's 16,384-byte `MAX_GRAMMAR_BYTES`. The
+  `grammar_conformance` tests (a GBNF-subset parser and recognizer) check completeness (card blocks and 33 accept
+  fixtures), soundness (2,000 seeded samples must pass `axon parse`; 89 reject fixtures), coverage of every newline and
+  continuation slot, and the size cap; `scripts/grammar_xcheck.py` repeats the accept/reject sets on the served xgrammar.
+  g01 M5300-M5304.
+- **Card sliced per task (LV-3):** `axon-intent compile --card-sections auto|full` (default `full`, the card byte for byte). `auto` keeps the always-set sections plus those whose rule (`SLICE_RULES` version 1, in `genloop.rs`) matches the intent text, in card order, with an index line naming what was dropped; a repair round whose report names a builtin of a dropped section (E0001 name, or a "did you mean" suggestion) adds that section back for the remaining rounds. Each round records `card_sections` and `card_sha256`. `ae.py slice-sets` reports the section sets of a frozen set (counts only). g01 M5305-M5308.
+- **Benchmark levers (LV-0, LV-2):** `ae.py run --cand-lever ebnf|card-slice` runs the candidate arm with a lever on byte-equal binaries (paired as `resample`, no shared reply cache); the lever is recorded in the run's meta and trend row. Under `GENVIAB_EBNF=1` the http driver sends `axon grammar` as the request's `ebnf` constraint, and the grammar's sha256 joins the reply-cache key and the row. In a lever run a `repetition` stop counts as a model failure, not an infrastructure one. Runs without a lever are unchanged.
+
 ## Batch 10: card 4, authoring-gap AG-5 (tasks/authoring-gap-spec.md)
 
 - **Language card 4 (AG-5):** `axon card --card-version` prints `4` (card 4; `crates/axon-core/card-versions.txt` line `4 b17f46c2...b79078f2`, 33,593 bytes, cap 33,600). Two habit rows aimed at the residual first-error classes of the AG-4 run: the `result` row now shows the early-exit guard `let v = match r { Ok(v) => v, Err(_) => return 1 }` for `if r is Err { return 1 }` (AG-4 card 3: programs using `is Err/Ok/Some/None` rose 44 -> 70 of 1440, first-error `is` 40 -> 63), and a new `order` row maps a one-character range test `c >= "a" && c <= "z"` on `str` to `str_cmp` (programs ordering a `str` 29 -> 46). Both classes also occur on pilot tasks outside the frozen draw (CF-12 rule). `every_habit_row_is_true_of_the_checker` holds the 16 rows. Programs, the checker and the runtime are unchanged, except that E0301's help for an ordered array or tuple no longer carries a run of stray spaces.

@@ -198,6 +198,11 @@ recognizer is a bug in one of them; fix before LV-4.
 and AG-5 (both arms), fences stripped, must be accepted. `scripts/grammar_xcheck.py --private <runs...>` prints
 `accepted/total`; target 100%. Every rejection is a completeness bug; fix the grammar, never add the program anywhere
 public.
+`[REVISED: build 2026-11-26]` Two kinds of rejection are kept on purpose, each listed with its probe in `grammar.rs`'s
+exclusion doc. (a) A shape that parses and checks but means something other than it looks: a line-led `||` (a
+discarded closure statement), `let p =` taking a later `let` as its value, an interpolated string as a match pattern.
+These are O-LV-01..03; encoding them would teach the model a silent bug. (b) A construct outside the card-taught
+subset (method calls need `impl`). The target is 100% minus these, reported with the count per kind.
 
 **Fail-first tests:** the conformance test file exists before `axon.gbnf`; with an empty grammar, 2 fails; with a
 16,385-byte fixture, 4's refusal assertion fails until `check_grammar_size` exists; `axon grammar` absent -> the CLI
@@ -381,6 +386,13 @@ Reserved M5300-M5319. Used M5300-M5308. Each row names exactly one (crate, targe
   `struct P {..}` E0000; `let in = 1` E0000; `/* **/` E0000; `json_parse("1")` no error; `json_prase("1")` E0001 with
   "did you mean `json_parse`?".
 - Frozen-set keyword counts (GLA-13 and the revised rules): counts only, from the 240 `intent.md` files.
+- LV-1 build (2026-11-26..28): private corpus (every round-0..3 program that passed `axon check`, both arms, fences
+  stripped; counts only) on the final grammar `f56ecf29`: AG-4 3793/3798, AG-5 3475/3477. Every remaining rejection is a
+  documented exclusion (§2 LV-1 `[REVISED: build 2026-11-26]`). Six grammar rounds took AG-4 from 2743/3798 (72%). One
+  full AG-5 xcheck run reported 24 extra rejections that did not reproduce: those 26 files alone gave 24/26 accepted, and
+  a full rerun gave 3475/3477; cause not found. Lane B gate rc 0 (42:46) at `c9d71b3a`; g01 M5300-M5304 5/5 killed
+  (68 s); M5305-M5308 killed on lane A. The parser bug O-LV-04 (`Dict<Option<i64>>, n` swallows the comma) was found
+  here; the grammar excludes that form to match the parser.
 
 ## 7. needs-human (excluded from the build)
 
