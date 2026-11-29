@@ -1,0 +1,452 @@
+//! End to end: the Forge verification engine and Guard run with
+//! `FabricRunner`, and the resulting `IntelligenceEvidencePayload` carries the
+//! reference of the receipt Fabric recorded while still requiring an evidence
+//! identity the caller supplies.
+//!
+//! Backend: `process_scoped/local-interpreter`, the one the `axon-fabric`
+//! submit tests exercise without a guest image. The hardware-isolated profile
+//! (`linux-microvm-protected`) needs a qualified guest image and is not run by
+//! any test here; what is tested for it is Fabric's refusal when it is not
+//! configured.
+
+mod common;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axon_forge_fabric::{FabricCheckRunner, FabricRunner};
+use axon_forge_intel::attach::{evidence_payload, Observation};
+use axon_forge_intel::contracts::{
+    Contract, EvidenceClass, EvidenceKind, ExecutionStatus, VerificationStatus,
+};
+use axon_forge_intel::error::ForgeError;
+use axon_forge_intel::guard::{self, Classification, GuardRequirements, GuardStatus, Reproducer};
+use axon_forge_intel::proc::{CancelToken, ProcRequest};
+use axon_forge_intel::verify::{
+    plan, run, Candidate, CheckOption, Obligation, OracleDeclaration, PlannedCheck,
+};
+use common::{Env, BROKEN, EVIDENCE_REF, FIXTURE};
+
+const GOOD: &str = "cand:good";
+const BAD: &str = "cand:bad";
+
+fn obligation(class: EvidenceClass, protected: bool) -> Vec<Obligation> {
+    vec![Obligation {
+        obligation_ref: "ob:tests".into(),
+        mandatory: true,
+        options: vec![CheckOption {
+            method: "pinned_tests".into(),
+            kind: EvidenceKind::Property,
+            evidence_class: class,
+            protected,
+            cost: 1,
+        }],
+    }]
+}
+
+fn candidates(refs: &[&str]) -> Vec<Candidate> {
+    refs.iter()
+        .map(|r| Candidate {
+            candidate_ref: r.to_string(),
+        })
+        .collect()
+}
+
+fn oracle(independent_of: &[&str]) -> Vec<OracleDeclaration> {
+    vec![OracleDeclaration {
+        obligation_ref: "ob:tests".into(),
+        oracle_ref: "oracle:pinned-suite".into(),
+        independent_of: independent_of.iter().map(|s| s.to_string()).collect(),
+    }]
+}
+
+/// Two prepared directories: the good candidate's file and the bad one's.
+struct Sides {
+    good: PathBuf,
+    bad: PathBuf,
+}
+
+fn sides(env: &Env) -> Sides {
+    let good = env.root().join("good");
+    let bad = env.root().join("bad");
+    for (dir, text) in [(&good, FIXTURE), (&bad, BROKEN)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("f.ax"), text).unwrap();
+    }
+    Sides { good, bad }
+}
+
+/// The caller's mapping from a planned check on a candidate to the registered
+/// check request: the registered executable, the candidate's directory and the
+/// test `t_ok`.
+fn request_for<'a>(
+    env: &'a Env,
+    sides: &'a Sides,
+) -> impl Fn(&PlannedCheck, &Candidate) -> Option<ProcRequest> + 'a {
+    move |check, candidate| {
+        let dir = match candidate.candidate_ref.as_str() {
+            GOOD => &sides.good,
+            BAD => &sides.bad,
+            _ => return None,
+        };
+        (check.method == "pinned_tests").then(|| {
+            ProcRequest::new(&env.exe, Duration::from_secs(60))
+                .with_args(["f.ax", "t_ok"])
+                .in_dir(dir)
+        })
+    }
+}
+
+fn observe(
+    env: &Env,
+    prefix: &str,
+    class: EvidenceClass,
+    oracles: &[OracleDeclaration],
+    refs: &[&str],
+) -> Vec<Observation> {
+    let sides = sides(env);
+    let runner = FabricRunner::new(env.config(prefix));
+    let checks = FabricCheckRunner::new(&runner, request_for(env, &sides));
+    let p = plan("contract:c", &obligation(class, false), "strategy:s").unwrap();
+    run(&p, &candidates(refs), oracles, &checks, &CancelToken::new()).unwrap()
+}
+
+fn refused_field(error: ForgeError) -> String {
+    match error {
+        ForgeError::Refused { field, .. } => field,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+// --------------------------------------------------- the verification engine
+
+#[test]
+fn the_verification_engine_over_fabric_yields_a_payload_that_cites_the_receipt() {
+    let env = Env::new();
+    let observations = observe(&env, "wire", EvidenceClass::E2, &[], &[GOOD, BAD]);
+    assert_eq!(observations.len(), 2);
+    assert_eq!(env.spawn_count(), 2);
+
+    // The good candidate: a pass, with the receipt of operation `wire-1`.
+    let good = &observations[0];
+    let (_, good_receipt) = env.recorded_receipt("wire-1");
+    assert_eq!(good.subject_ref, GOOD);
+    assert_eq!(good.execution_status, ExecutionStatus::Success);
+    assert_eq!(good.verification_status, VerificationStatus::Pass);
+    assert_eq!(
+        good.external_execution_ref.as_deref(),
+        Some(good_receipt.as_str())
+    );
+    let check = &good.details["check"];
+    assert_eq!(check["seam"], "axon-fabric");
+    assert_eq!(check["operation_id"], "wire-1");
+    assert_eq!(check["backend"], "process_scoped/local-interpreter");
+    assert_eq!(check["receipt_status"], "completed");
+    assert_eq!(check["receipt_verification"], "passed");
+    assert_eq!(check["fabric_evidence_class"], "development");
+
+    let payload = evidence_payload(good, EVIDENCE_REF).unwrap();
+    assert_eq!(payload.axon_evidence_ref.as_str(), EVIDENCE_REF);
+    assert_eq!(payload.verification_status, VerificationStatus::Pass);
+    assert_eq!(payload.evidence_class, EvidenceClass::E2);
+    assert_eq!(
+        payload.external_execution_ref.as_deref(),
+        Some(good_receipt.as_str())
+    );
+    payload.check().unwrap();
+
+    // The evidence identity is still the caller's: none is derived from the
+    // receipt, and without one there is no payload.
+    assert_eq!(
+        refused_field(evidence_payload(good, "").unwrap_err()),
+        "axon_evidence_ref"
+    );
+    assert_eq!(
+        refused_field(evidence_payload(good, "not-a-ref").unwrap_err()),
+        "axon_evidence_ref"
+    );
+    // The receipt reference is not an evidence identity the payload would
+    // take in its place by itself: the caller has to pass it, and what the
+    // payload then holds is exactly what the caller passed.
+    assert_ne!(payload.axon_evidence_ref.as_str(), good_receipt);
+
+    // The bad candidate: a fail, with its own receipt.
+    let bad = &observations[1];
+    let (_, bad_receipt) = env.recorded_receipt("wire-2");
+    assert_eq!(bad.subject_ref, BAD);
+    assert_eq!(bad.execution_status, ExecutionStatus::Success);
+    assert_eq!(bad.verification_status, VerificationStatus::Fail);
+    assert_eq!(
+        bad.external_execution_ref.as_deref(),
+        Some(bad_receipt.as_str())
+    );
+    assert_ne!(good_receipt, bad_receipt);
+    let payload = evidence_payload(bad, EVIDENCE_REF).unwrap();
+    assert_eq!(payload.verification_status, VerificationStatus::Fail);
+}
+
+/// The class rule is the engine's and is not changed by this crate. This test
+/// records what that unchanged rule does with a Fabric receipt, so that a
+/// change of the rule (in either direction) is seen here.
+#[test]
+fn the_unchanged_class_rule_applied_to_a_fabric_receipt() {
+    let env = Env::new();
+
+    // No oracle: the declared E3 is reported as E2, receipt or not.
+    let alone = &observe(&env, "class-a", EvidenceClass::E3, &[], &[GOOD])[0];
+    assert!(alone.external_execution_ref.is_some());
+    assert_eq!(alone.declared_class, EvidenceClass::E2);
+    assert!(
+        alone
+            .limits
+            .iter()
+            .any(|l| l.starts_with("declared E3, reported as E2: oracle_ref")),
+        "{:?}",
+        alone.limits
+    );
+
+    // An oracle not declared independent of the candidate: still E2.
+    let dependent = &observe(&env, "class-b", EvidenceClass::E3, &oracle(&[]), &[GOOD])[0];
+    assert_eq!(dependent.declared_class, EvidenceClass::E2);
+
+    // An oracle the caller declares independent, plus the Fabric receipt: the
+    // existing rule lets the declared class stand. Both references the rule
+    // asks for are present; the oracle and the evidence identity are the
+    // caller's, the receipt is Fabric's.
+    let standing = &observe(
+        &env,
+        "class-c",
+        EvidenceClass::E3,
+        &oracle(&[GOOD]),
+        &[GOOD],
+    )[0];
+    assert_eq!(standing.declared_class, EvidenceClass::E3);
+    assert!(standing.limits.is_empty(), "{:?}", standing.limits);
+    let payload = evidence_payload(standing, EVIDENCE_REF).unwrap();
+    assert_eq!(payload.evidence_class, EvidenceClass::E3);
+    assert_eq!(
+        payload.external_execution_ref,
+        Some(env.recorded_receipt("class-c-1").1)
+    );
+    // What the receipt behind it says about itself.
+    assert_eq!(
+        standing.details["check"]["fabric_evidence_class"],
+        "development"
+    );
+}
+
+#[test]
+fn a_fabric_refusal_reaches_the_payload_as_not_run_without_a_receipt() {
+    let env = Env::new();
+    // The caller was authorized at epoch 0; the store has moved on.
+    let config = env.config("refused");
+    env.bump_epoch();
+    let sides = sides(&env);
+    let runner = FabricRunner::new(config);
+    let checks = FabricCheckRunner::new(&runner, request_for(&env, &sides));
+    let p = plan(
+        "contract:c",
+        &obligation(EvidenceClass::E3, false),
+        "strategy:s",
+    )
+    .unwrap();
+    let observations = run(
+        &p,
+        &candidates(&[GOOD]),
+        &oracle(&[GOOD]),
+        &checks,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let refused = &observations[0];
+
+    assert_eq!(env.spawn_count(), 0);
+    assert_eq!(refused.execution_status, ExecutionStatus::Unsupported);
+    assert_eq!(refused.verification_status, VerificationStatus::NotRun);
+    assert_eq!(refused.external_execution_ref, None);
+    assert_eq!(refused.details["check"]["end"], "refused");
+    assert_eq!(refused.details["check"]["refusal_kind"], "stale_epoch");
+    // No receipt, so the declared E3 does not stand, oracle or not.
+    assert_eq!(refused.declared_class, EvidenceClass::E2);
+    let payload = evidence_payload(refused, EVIDENCE_REF).unwrap();
+    assert_eq!(payload.verification_status, VerificationStatus::NotRun);
+    assert_eq!(payload.external_execution_ref, None);
+    // Relabelling the refused observation by hand gets no E3 payload.
+    let mut relabelled = refused.clone();
+    relabelled.declared_class = EvidenceClass::E3;
+    assert_eq!(
+        refused_field(evidence_payload(&relabelled, EVIDENCE_REF).unwrap_err()),
+        "external_execution_ref"
+    );
+}
+
+#[test]
+fn a_candidate_the_caller_maps_to_no_request_is_not_run() {
+    let env = Env::new();
+    let observations = observe(&env, "unmapped", EvidenceClass::E2, &[], &["cand:unknown"]);
+    assert_eq!(env.spawn_count(), 0);
+    assert_eq!(
+        observations[0].execution_status,
+        ExecutionStatus::Unsupported
+    );
+    assert_eq!(
+        observations[0].verification_status,
+        VerificationStatus::NotRun
+    );
+    assert_eq!(observations[0].external_execution_ref, None);
+}
+
+#[test]
+fn a_protected_check_is_not_run_on_the_backend_without_hardware_isolation() {
+    let env = Env::new();
+    let sides = sides(&env);
+    let runner = FabricRunner::new(env.config("protected"));
+    let checks = FabricCheckRunner::new(&runner, request_for(&env, &sides));
+    let p = plan(
+        "contract:c",
+        &obligation(EvidenceClass::E2, true),
+        "strategy:s",
+    )
+    .unwrap();
+    let observations = run(&p, &candidates(&[GOOD]), &[], &checks, &CancelToken::new()).unwrap();
+    // The engine does not hand a protected check to a seam that is not
+    // isolating; nothing was submitted.
+    assert_eq!(env.spawn_count(), 0);
+    assert!(!env.journal.exists());
+    assert_eq!(
+        observations[0].execution_status,
+        ExecutionStatus::Unsupported
+    );
+    assert_eq!(
+        observations[0].verification_status,
+        VerificationStatus::NotRun
+    );
+    assert_eq!(observations[0].external_execution_ref, None);
+
+    // Asking Fabric for hardware isolation it is not configured to give is a
+    // refusal, not a run on the local backend.
+    let mut isolated = env.config("protected-iso");
+    isolated.required.hardware_isolation = true;
+    isolated.required.os = axon_loop_contracts::Os::Linux;
+    let runner = FabricRunner::new(isolated);
+    let checks = FabricCheckRunner::new(&runner, request_for(&env, &sides));
+    let observations = run(&p, &candidates(&[GOOD]), &[], &checks, &CancelToken::new()).unwrap();
+    assert_eq!(env.spawn_count(), 0);
+    assert_eq!(env.launch_records(), 0);
+    assert_eq!(
+        observations[0].execution_status,
+        ExecutionStatus::Unsupported
+    );
+    assert_eq!(
+        observations[0].verification_status,
+        VerificationStatus::NotRun
+    );
+    assert_eq!(observations[0].external_execution_ref, None);
+    assert_eq!(
+        observations[0].details["check"]["receipt_status"],
+        "unsupported"
+    );
+}
+
+#[test]
+fn the_engine_cancellation_token_stops_submission() {
+    let env = Env::new();
+    let sides = sides(&env);
+    let runner = FabricRunner::new(env.config("cancelled"));
+    let token = CancelToken::new();
+    let cancel_on_first = {
+        let token = token.clone();
+        let inner = request_for(&env, &sides);
+        move |check: &PlannedCheck, candidate: &Candidate| {
+            // The caller cancels while the first request is being prepared.
+            token.cancel();
+            inner(check, candidate)
+        }
+    };
+    let checks = FabricCheckRunner::new(&runner, cancel_on_first);
+    let p = plan(
+        "contract:c",
+        &obligation(EvidenceClass::E2, false),
+        "strategy:s",
+    )
+    .unwrap();
+    let observations = run(&p, &candidates(&[GOOD, BAD]), &[], &checks, &token).unwrap();
+    assert_eq!(env.spawn_count(), 0);
+    for observation in &observations {
+        assert_eq!(observation.execution_status, ExecutionStatus::Cancelled);
+        assert_eq!(observation.verification_status, VerificationStatus::NotRun);
+        assert_eq!(observation.external_execution_ref, None);
+    }
+}
+
+// --------------------------------------------------------------------- Guard
+
+#[test]
+fn guard_runs_its_reproducers_through_fabric() {
+    let env = Env::new();
+    let sides = sides(&env);
+    let runner = FabricRunner::new(env.config("guard"));
+    let mut requirements = GuardRequirements::new(
+        &sides.good,
+        &sides.bad,
+        vec![Reproducer::new("r-double", &env.exe, ["f.ax", "t_ok"])],
+    );
+    requirements.repeats = 2;
+    let report = guard::check(&runner, "snapshot:s", "rev:base", "diff:d", &requirements).unwrap();
+
+    assert_eq!(
+        env.spawn_count(),
+        4,
+        "two runs per side, each a new operation"
+    );
+    assert_eq!(env.launch_records(), 4);
+    assert_eq!(report.status, GuardStatus::RegressionDemonstrated);
+    assert_eq!(
+        report.results[0].classification,
+        Classification::DemonstratedRegression
+    );
+    assert_eq!(report.demonstrated_regressions, ["r-double"]);
+}
+
+#[test]
+fn guard_over_fabric_never_reads_a_refusal_as_no_regression() {
+    let env = Env::new();
+    let sides = sides(&env);
+    // A reproducer that is not the registered check: under the plain group
+    // runner `true` exits 0 on both sides and reads as "no regression".
+    let requirements = GuardRequirements::new(
+        &sides.good,
+        &sides.bad,
+        vec![Reproducer::new("r-true", "/bin/true", ["f.ax", "t_ok"])],
+    );
+    let runner = FabricRunner::new(env.config("guard-refused"));
+    let report = guard::check(&runner, "snapshot:s", "rev:base", "diff:d", &requirements).unwrap();
+    assert_eq!(env.spawn_count(), 0);
+    assert!(!env.journal.exists());
+    assert_eq!(report.status, GuardStatus::Inconclusive);
+    assert_eq!(
+        report.results[0].classification,
+        Classification::Inconclusive
+    );
+
+    // A Fabric refusal (no grant) on a registered reproducer: inconclusive too.
+    let mut config = env.config("guard-nogrant");
+    config.grant_ref = "grant:absent".into();
+    let requirements = GuardRequirements::new(
+        &sides.good,
+        &sides.good,
+        vec![Reproducer::new("r-double", &env.exe, ["f.ax", "t_ok"])],
+    );
+    // Guard refuses one directory for both sides, so use two with equal bytes.
+    let twin = env.root().join("twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::write(twin.join("f.ax"), FIXTURE).unwrap();
+    let requirements = GuardRequirements {
+        candidate_dir: twin,
+        ..requirements
+    };
+    let runner = FabricRunner::new(config);
+    let report = guard::check(&runner, "snapshot:s", "rev:base", "diff:d", &requirements).unwrap();
+    assert_eq!(env.spawn_count(), 0);
+    assert_eq!(report.status, GuardStatus::Inconclusive);
+}
