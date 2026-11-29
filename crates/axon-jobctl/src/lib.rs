@@ -898,14 +898,12 @@ mod tests {
                 let pid = std::fs::read_to_string(pid_file)
                     .ok()
                     .and_then(|s| s.trim().parse::<i32>().ok());
-                if let Some(pid) = pid {
-                    let t = Tracked {
-                        pid,
-                        cmdline: cmdline.clone(),
-                    };
-                    if t.alive() {
-                        return t;
-                    }
+                // Not a `Tracked` until it is seen alive: dropping one kills
+                // what it names, and a shell that becomes `argv` between the
+                // look here and the look in the drop would be killed by the
+                // wait for it.
+                if let Some(pid) = pid.filter(|&p| runs(p, &cmdline)) {
+                    return Tracked { pid, cmdline };
                 }
                 assert!(
                     Instant::now() < deadline,
@@ -918,7 +916,7 @@ mod tests {
         }
 
         fn alive(&self) -> bool {
-            std::fs::read(format!("/proc/{}/cmdline", self.pid)).is_ok_and(|c| c == self.cmdline)
+            runs(self.pid, &self.cmdline)
         }
 
         fn gone_within(&self, d: Duration) -> bool {
@@ -931,6 +929,11 @@ mod tests {
             }
             true
         }
+    }
+
+    /// Is `pid` a live process whose command line is exactly `cmdline`?
+    fn runs(pid: i32, cmdline: &[u8]) -> bool {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == cmdline)
     }
 
     impl Drop for Tracked {
