@@ -1309,7 +1309,8 @@ def cmd_xlang_translate(a):
     more, void = xl_verdict(run_dir, tasks, ("translate", "direct"), k, n, incomplete.is_set(),
                             meta["window_end"])
     notes += more
-    scored = [u for u in units if u not in infra]
+    # Tempting tasks leave every denominator, as in `xlang report` and genviab's `scored_rows` (XLI-8).
+    scored = [u for u in units if u not in infra and not src_rows[u].get("tempting")]
     acc = [u for u in scored if tr[u]["source_accepted"]]
     rate = lambda xs, f: G.rate(sum(bool(f(u)) for u in xs), len(xs))
     rows_t = [tr[u] for u in units if tr[u]["route_failed"] is None]

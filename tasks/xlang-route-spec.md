@@ -325,6 +325,8 @@ ae.py xlang translate --from RUN_ID --lang rust|python --bin DIR --label L [--di
 - `[REVISED: build 2026-11-28 (XLI-3): with `--lang rust`, the source run's `rust_pin` sha must equal
   `G.rust_meta()`'s at start, else a refusal naming `rust_pin` (conservative: the pin is what makes the source
   run's rows comparable). Translate compiles no Rust, so there is no per-seed check.]`
+- `[REVISED: build 2026-11-28 (XLI-8): the run's own `row.json` leaves tempting units out of n, T, E2E and D, as
+  `xlang report` does; infra and the 5% rule still count every unit. AG-5 has 0 tempting rows, so ae-1 is unaffected.]`
 
 **Acceptance:** (p)-(r) pass.
 

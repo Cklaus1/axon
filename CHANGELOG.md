@@ -1,5 +1,26 @@
 # Axon Changelog
 
+## Batch 12: xlang-route XL-0..XL-5 (tasks/xlang-route-spec.md)
+
+Measures whether a model that writes a program in Rust or Python first, then translates it to Axon, beats writing
+Axon directly. Harness only: the language, checker and interpreter are unchanged.
+
+- **`axon-intent compile|emit --reference-program FILE --reference-lang NAME` (XL-3, experimental):** the round-0 and
+  repair prompts carry a reference-program section. One flag without the other, a NAME outside `[a-z0-9+-]{1,16}`, an
+  unreadable or non-UTF-8 file, or a file over 32,768 bytes is a usage error. Without the flags every prompt and
+  transcript is byte-identical to before (48 prompts checked against the base binary). g01 M5320-M5322.
+- **Rust grader (XL-0):** `gv.grade_rust` compiles with the absolute pinned nightly `rustc` (`RUST_PIN`: sha over
+  `-vV` + realpath, checked before every seed) with `panic=abort`, and runs the binary in a bwrap sandbox with no
+  network and only the task's output prefix writable; the example runner is shared with arm c, whose behaviour
+  `xl_guards` pins.
+- **Arm r (XL-1):** `genviab.py` Rust source arm: Python's prompt with a Rust answer paragraph; refuses
+  `--generator oracle` and `--set once`.
+- **`ae.py xlang run | translate | report` (XL-2, XL-4, XL-5):** source runs (Rust, optionally reusing AG-5's Python
+  rows behind equality proofs on model, card, prompts and grades), translation of accepted sources into Axon through
+  `--reference-program`, and a report of S1/S3/A/T/E2E against direct Axon D with Wilson CIs and a paired,
+  family-clustered sign-flip Δ. A void input run or a `RUST_PIN` mismatch is refused; infra over 5% marks the run
+  INVALID; an over-cap source is a route failure, not infra.
+
 ## Batch 11: generation levers LV-0..LV-3 (tasks/generation-levers-spec.md)
 
 - **`axon grammar` (LV-1):** prints the xgrammar GBNF grammar of the card-taught subset
