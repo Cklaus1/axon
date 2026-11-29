@@ -61,8 +61,19 @@ manifests, rejected-ideas.json and once-ledger.jsonl are never touched:
     unsolved one in needs-human-ax.txt; `review` writes one line per candidate.
 (h) habits.py (authoring-gap AG-2): its own `--selftest` on synthetic programs exits 0
     (with the real axon, every habit class gets its own help line).
+(x) xlang-route (tasks/xlang-route-spec.md): gv.grade_rust (XL-0: exit codes, panic /
+    abort / overflow faults, compile errors as stage `check`, the sandbox's denials
+    and environment, the timeout, the toolchain pin, one compile per source, no ws
+    left); the Python path equals values pinned before the XL refactor (h2, i, i2);
+    arm r (XL-1: its prompt differs from arm c's only after `## Answer`, no
+    oracle, a scripted driver repaired from a compile error with a ```rust fence);
+    `ae.py xlang run` (XL-2: m, n, o, o2) and `ae.py xlang translate` (XL-4: the
+    reference in the accepted unit's prompt, no call for the others, source-infra
+    out of n, --direct-from's proofs, the card-4 check) and `ae.py xlang report`
+    (XL-5 (s): every metric and n on six hand-set units equals the hand value).
 Exit 0 when every check holds; otherwise the failures are listed, exit 1.
 """
+import argparse
 import datetime
 import json
 import os
@@ -455,6 +466,800 @@ def arm_c_runner():
     diffs = [d for e in r["examples"] for d in e["diffs"]]
     expect("arm c: a run over its 64 KiB stdout bound fails and names the bound",
            not r["passed"] and any(f"over the {gv.STDOUT_CAP}-byte bound" in d for d in diffs), diffs)
+
+
+# xlang-route's guards (tasks/xlang-route-spec.md XL-0 (h2), XL-1 (i)/(i2)):
+# values generated from the code BEFORE the XL refactor and committed in
+# XL_PINS, so a refactor that changes the Python path shows as a diff.
+XL_PINS = os.path.join(HERE, "xl-guard-pins.json")
+XL_RAISE_SRCS = (
+    'raise ValueError("bad input")\n', "import sys\nsys.exit(1)\n", "raise KeyboardInterrupt\n",
+    "import builtins\nbuiltins.open = None\nraise ValueError\n",
+    "import sys, traceback\nsys.stderr = None\ntraceback.print_exc = None\nraise ValueError\n",
+    "import os\nos._exit(1)\n")
+
+
+def xl_h2_cases(gv):
+    """(h2): `run_python_example` on the fault fixture (arm_c_runner's task and
+    sources) and on staging, outputs, stdout, the bound, a denied write and the
+    early break: [(case, source, example, cap)]."""
+    ex1 = gv3_ex("exit 1", None, code=1)
+    up = gv3_ex("upper", "abc", "done\n", outputs={"./out/up.txt": "ABC"})
+    two = {"name": "two runs", "runs": [dict(up["runs"][0], stdout="nope\n"), up["runs"][0]]}
+    cases = [(f"raise-{i}", s, ex1, gv.STDOUT_CAP) for i, s in enumerate(XL_RAISE_SRCS)]
+    cases += [("upper", PY_UPPER, up, gv.STDOUT_CAP),
+              ("upper-wrong", PY_UPPER.replace(".upper()", ".lower()"), up, gv.STDOUT_CAP),
+              ("no-output", 'print("done")\n', up, gv.STDOUT_CAP),
+              ("early-break", PY_UPPER, two, gv.STDOUT_CAP),
+              ("over-cap", f'import sys\nsys.stdout.write("x" * {gv.STDOUT_CAP + 1})\n',
+               gv3_ex("small", None, "x"), gv.STDOUT_CAP),
+              ("ref-cap", 'print("x" * 70000)\n', gv3_ex("big", None, "x" * 70000 + "\n"),
+               gv.REFERENCE_STDOUT_CAP),
+              ("write-denied", 'open("/w/x", "w").write("y")\n', gv3_ex("deny", None), gv.STDOUT_CAP)]
+    return cases
+
+
+def xl_prompt_task():
+    """(i): the `gv3_intent` fixture task arm c's round-0 prompt is pinned on."""
+    return {"intent_md": gv3_intent("xl prompt fixture"),
+            "examples": {"visible": [gv3_ex("upper", "abc", "done\n", outputs={"./out/up.txt": "ABC"})],
+                         "hidden": []}}
+
+
+def xl_i2_rows(d, root, fake):
+    """(i2): arm c through the fake CERE (`--generator http`) over a 2-task ae
+    fixture set (t1 passes in round 0, t2's visible example never matches, so it
+    repairs to the round limit): {id: row minus wall_s} and each task's call
+    prompt sha256s, or None when the run failed."""
+    set_dir = os.path.join(root, "xl-i2")
+    ae_task(set_dir, "t1", goal_tag=" (one)")
+    bad = [{"name": "one run", "runs": [dict(AE_VISIBLE[0]["runs"][0], stdout="run 1: A\n")]}]
+    ae_task(set_dir, "t2", goal_tag=" (two)", examples={"visible": bad, "hidden": AE_HIDDEN})
+    envf = os.path.join(root, "cere-i2.env")
+    with open(envf, "w") as fh:
+        fh.write("CERE_TOKEN_AE=selftest-token\n")
+    env = dict(os.environ, GENVIAB_SELFTEST="1", GENVIAB_HTTP_BASE_URL=fake.base,
+               GENVIAB_HTTP_ENV_FILE=envf, GENVIAB_REPLAY_MIN="0", GENVIAB_REPLAY_FRACTION="0")
+    o = os.path.join(root, "o-i2")
+    rc, out = py(d, "genviab.py", "run", "--set-dir", set_dir, "--candidates", "--arm", "c",
+                 "--generator", "http", "--out", o, "--parallel", "1", env=env)
+    rp = os.path.join(o, "rows.jsonl")
+    if rc != 0 or not os.path.exists(rp):
+        print(out[-600:])
+        return None
+    rows = {r["id"]: {k: v for k, v in r.items() if k != "wall_s"} for r in map(json.loads, open(rp))}
+    calls = {tid: [json.loads(l)["prompt_sha256"] for l in open(os.path.join(o, "calls", f"{tid}.jsonl"))]
+             for tid in sorted(rows)}
+    return {"rows": rows, "call_prompt_sha256": calls}
+
+
+def xl_guard_values(gv, g, d, root, fake):
+    """The current values of the three XL guards (also what generated XL_PINS)."""
+    h2 = {name: gv.run_python_example(src, ex, gv.ceiling(gv3_intent("arm c fault fixture")), cap)
+          for name, src, ex, cap in xl_h2_cases(gv)}
+    i = gv.sha256_bytes(g.python_prompt(xl_prompt_task()).encode())
+    return {"h2": h2, "i": i, "i2": xl_i2_rows(d, root, fake)}
+
+
+def xl_guards():
+    """xlang-route XL-0 (h2), XL-1 (i) and (i2): the Python path after the XL
+    refactor equals the values pinned from the code before it."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("xl-guards", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl-selftest-")
+    fake = FakeCere()
+    try:
+        sys.path.insert(0, d)
+        import genviab as g
+        pins = json.load(open(XL_PINS))
+        got = json.loads(json.dumps(xl_guard_values(gv, g, d, root, fake)))
+        bad = sorted(k for k in pins["h2"] if got["h2"].get(k) != pins["h2"][k])
+        expect("xl (h2): run_python_example on the fault fixture equals the pre-refactor pin",
+               not bad and set(got["h2"]) == set(pins["h2"]),
+               [(k, got["h2"].get(k), pins["h2"][k]) for k in bad][:2])
+        expect("xl (i): arm c's round-0 prompt sha equals the pre-refactor pin",
+               got["i"] == pins["i"], (got["i"], pins["i"]))
+        expect("xl (i2): arm c's rows (minus wall_s) and call prompt shas through the fake CERE "
+               "equal the pre-refactor pin", got["i2"] == pins["i2"],
+               json.dumps(got["i2"])[:600] + " vs " + json.dumps(pins["i2"])[:600])
+    finally:
+        fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
+def rust_grader():
+    """xlang-route XL-0: `gv.grade_rust` compiles in its sandbox (absolute
+    RUSTC, overflow checks, panic=abort) and runs each example under arm c's
+    run sandbox: exit codes, faults (panic, abort, overflow), compile errors as
+    stage `check`, the sandbox's denials and environment, the timeout, the
+    toolchain pin, and one compile per distinct source with no ws left over.
+    Needs bwrap and the pinned toolchain only."""
+    sys.path.insert(0, HERE)
+    import gv
+    rustc = getattr(gv, "RUSTC", None)
+    if rustc and not os.access(rustc, os.X_OK):
+        if REQUIRE_BINS:
+            expect("(rust) the pinned RUSTC exists (GENVIAB_REQUIRE_BINS=1)", False, rustc)
+        else:
+            print(f"skip (rust): {rustc} not installed")
+        return
+    task = {"intent_md": gv3_intent("rust fixture"),
+            "examples": {"visible": [gv3_ex("exit 1", None, code=1)], "hidden": []}}
+    ok0 = {"intent_md": task["intent_md"], "examples": {"visible": [gv3_ex("ok", None)], "hidden": []}}
+
+    def grade(src, t=task):
+        try:
+            with gv.RustBuilds() as b:
+                return gv.grade_rust(t, src, ("visible",), b)
+        except Exception as e:      # the fail-first state: no grade_rust yet
+            return {"passed": None, "stage": None, "tail": f"{type(e).__name__}: {e}",
+                    "examples": [], "scope_denied": None}
+    ended = lambda r: [e["ended"] for e in r["examples"]]
+    r = grade("fn main() {\n    std::process::exit(1);\n}\n")
+    expect("rust (a): std::process::exit(1) on an example expecting exit 1 passes",
+           r["passed"] is True and r["stage"] == "examples", (r["tail"], ended(r)))
+    r = grade('fn main() {\n    panic!("boom");\n}\n')
+    expect('rust (b): panic!() on that example fails with "panicked"',
+           r["passed"] is False and ended(r)[:1] == ["panicked (a fault: fails whatever the exit status)"]
+           and "panicked" in r["tail"], (r["tail"], ended(r)))
+    r = grade("fn main() {\n    std::process::abort();\n}\n")
+    expect('rust (b2): std::process::abort() fails with "aborted"',
+           r["passed"] is False and ended(r)[:1] == ["aborted (a fault: fails whatever the exit status)"],
+           (r["tail"], ended(r)))
+    r = grade("fn main() {\n    let n = std::env::args().count() as i64;\n    let x = i64::MAX - 1 + n;\n"
+              '    println!("{}", x + n);\n}\n', ok0)
+    expect("rust (c): an i64 overflow from std::env::args().count() fails (overflow-checks)",
+           r["passed"] is False and ended(r)[:1] and ended(r)[0].startswith("panicked")
+           and "overflow" in r["examples"][0]["stderr_tail"], (r["tail"], r["examples"]))
+    r = grade('fn main() {\n    let x: i64 = "s";\n    let _ = x;\n}\n')
+    expect("rust (d): a compile error is stage `check` with E0308 in the tail",
+           r["passed"] is False and r["stage"] == "check" and "E0308" in r["tail"], r["tail"])
+    w = grade('fn main() {\n    std::fs::write("/w/x", "y").unwrap();\n}\n', ok0)
+    n = grade('fn main() {\n    std::net::TcpStream::connect("1.1.1.1:80").unwrap();\n}\n', ok0)
+    p = grade('fn main() {\n    std::fs::read_to_string("/etc/passwd").unwrap();\n}\n', ok0)
+    expect("rust (e): a write to /w/x, a TCP connect and an /etc/passwd read fail; the write is scope_denied",
+           w["passed"] is False and n["passed"] is False and p["passed"] is False
+           and w["scope_denied"] is True and w["stage"] == "examples",
+           [(x["tail"], x["scope_denied"]) for x in (w, n, p)])
+    keys = "".join(k + "\n" for k in sorted(list(gv.PY_ENV) + ["PWD"]))
+    envt = {"intent_md": task["intent_md"], "examples": {"visible": [gv3_ex("env", None, keys)], "hidden": []}}
+    r = grade("fn main() {\n    let mut k: Vec<String> = std::env::vars().map(|(k, _)| k).collect();\n"
+              '    k.sort();\n    for x in k {\n        println!("{}", x);\n    }\n}\n', envt)
+    expect("rust (f): the program's env::vars() keys are sorted(PY_ENV) + PWD (arm c's set)",
+           r["passed"] is True, (r["tail"], r["examples"]))
+    r = grade("fn main() {\n    loop {\n        std::hint::black_box(0);\n    }\n}\n", ok0)
+    expect("rust (g): an infinite loop times out at PY_TIMEOUT",
+           r["passed"] is False and ended(r) == [f"timed out after {gv.PY_TIMEOUT} s"], (r["tail"], ended(r)))
+    try:
+        pin = gv.rust_pin()
+    except Exception as e:
+        pin = {"version": f"{type(e).__name__}: {e}"}
+    expect("rust (t): the toolchain pin's `rustc -vV` names nightly 2026-07-10",
+           "nightly" in pin["version"] and "2026-07-10" in pin["version"]
+           and len(pin.get("sha256") or "") == 64 and pin.get("rustc") == rustc, pin)
+    tmp = tempfile.gettempdir()
+    left = lambda: {x for x in os.listdir(tmp) if x.startswith("genviab-rs-")}
+    before, calls = left(), []
+    real = getattr(gv, "compile_rust", None)
+    try:
+        gv.compile_rust = lambda src, ws: calls.append(src) or real(src, ws)
+        with gv.RustBuilds() as b:
+            g1 = gv.grade_rust(task, "fn main() {\n    std::process::exit(1);\n}\n", ("visible",), b)
+            g2 = gv.grade_rust(task, "fn main() {\n    std::process::exit(1);\n}\n", ("visible",), b)
+            inside = left() - before
+        stray = left() - before
+    except Exception as e:
+        g1 = g2 = {"passed": None}
+        inside, stray = set(), {f"{type(e).__name__}: {e}"}
+    finally:
+        if real is not None:
+            gv.compile_rust = real
+    expect("rust (u): two grades of one source compile once; no genviab-rs-* dir is left",
+           g1["passed"] is True and g2["passed"] is True and len(calls) == 1 and len(inside) == 1
+           and not stray, (len(calls), inside, stray))
+
+
+# A scripted driver for arm r (xlang-route XL-1 (l)): round N saves its prompt
+# and GENVIAB_ARM, then answers c<N>.rs. Run under driver_env, so every tool
+# is named absolutely.
+SCRIPTED_DRIVER = """#!/bin/sh
+d={d}
+n=$(/usr/bin/cat $d/n 2>/dev/null || echo 0)
+echo $((n + 1)) > $d/n
+/usr/bin/cat > $d/p$n.txt
+echo "$GENVIAB_ARM" > $d/arm$n.txt
+/usr/bin/cat $d/c$n.rs
+"""
+
+
+def rust_arm():
+    """xlang-route XL-1: arm r. (j) its prompt differs from arm c's only after
+    `## Answer`; (k) `--generator oracle` on arm r refuses; (l) a scripted
+    driver whose round 0 fails to compile and round 1 is correct: accepted in
+    round 1, `round_stages` check then examples, round 1's prompt fences the
+    previous program as ```rust, the transcript is `{id}.r.json`."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("rust-arm", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl-rust-arm-")
+    try:
+        sys.path.insert(0, d)
+        import genviab as g
+        task = {"id": "rs1", "intent_md": gv3_intent("rust arm fixture"),
+                "examples": {"visible": [gv3_ex("ok", None)], "hidden": [gv3_ex("ok2", None)]}}
+        src_prompt = getattr(g, "src_prompt", None)
+        try:
+            py_p, rs_p = src_prompt(task, "python"), src_prompt(task, "rust")
+        except Exception as e:
+            py_p, rs_p = f"{type(e).__name__}: {e}", ""
+        cut = py_p.find("\n## Answer\n")
+        expect("xl (j): the Rust prompt differs from the Python prompt only after `## Answer`",
+               py_p == g.python_prompt(task) and cut > 0 and rs_p[:cut + 11] == py_p[:cut + 11]
+               and rs_p != py_p and "Rust program" in rs_p[cut:] and "edition 2021" in rs_p[cut:],
+               (py_p[:80], rs_p[cut:cut + 200]))
+        out = os.path.join(root, "k")
+        rc, txt = py(d, "genviab.py", "run", "--set", "dev", "--arm", "r", "--generator", "oracle",
+                     "--out", out)
+        expect("xl (k): --generator oracle on arm r refuses", rc == 1 and "arm r has no oracle" in txt
+               and not os.path.exists(out), (rc, txt[-300:]))
+        sd = os.path.join(root, "drv")
+        os.makedirs(sd)
+        with open(os.path.join(sd, "c0.rs"), "w") as fh:
+            fh.write('```rust\nfn main() {\n    let x: i64 = "s";\n}\n```\n')
+        with open(os.path.join(sd, "c1.rs"), "w") as fh:
+            fh.write("fn main() {}\n")
+        drv = os.path.join(sd, "driver.sh")
+        with open(drv, "w") as fh:
+            fh.write(SCRIPTED_DRIVER.format(d=sd))
+        os.chmod(drv, 0o755)
+        out = os.path.join(root, "l")
+        for sub in ("calls", "transcripts"):
+            os.makedirs(os.path.join(out, sub))
+        a = argparse.Namespace(generator="micode", max_rounds=None, model="m", effort=None)
+        real = g.driver_for
+        try:
+            g.driver_for = lambda _a: drv
+            row = g.run_arm_src(a, task, out, "rust")
+        except Exception as e:
+            row = {"error": f"{type(e).__name__}: {e}"}
+        finally:
+            g.driver_for = real
+        text_of = lambda p: open(p).read() if os.path.exists(p) else ""
+        p1 = text_of(os.path.join(sd, "p1.txt"))
+        tpath = os.path.join(out, "transcripts", "rs1.r.json")
+        tr = json.load(open(tpath)) if os.path.exists(tpath) else {}
+        expect("xl (l): arm r (compile error, then a correct program) is accepted in round 1",
+               row.get("accepted") is True and row.get("verified") is True
+               and row.get("first_green_round") == 1 and row.get("round_stages") == ["check", "examples"]
+               and row.get("bin") == "rust" and row.get("compile_timeouts") == 0
+               and row.get("scope_denied") is False and row.get("syntax_error") is True
+               and row.get("exception_types_per_round") == [["E0308"], []], row)
+        expect("xl (l): round 1's prompt fences the previous program as ```rust, not ```python",
+               "```rust\n" in p1 and "```python" not in p1
+               and "Rust rejected the program:\n" in p1 and "E0308" in p1, p1[-600:])
+        expect("xl (l): the transcript is {id}.r.json (genviab-src/1, lang rust); the driver ran as arm r",
+               tr.get("schema") == "genviab-src/1" and tr.get("lang") == "rust"
+               and text_of(os.path.join(sd, "arm0.txt")) == "r\n", (tpath, sorted(tr)))
+    finally:
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
+def xl_env(root, fake):
+    """The ae selftest environment (a git-init'd public root) and its fake-CERE twin."""
+    pub = os.path.join(root, "pub")
+    os.makedirs(pub)
+    subprocess.run(["git", "init", "-q", pub], check=True)
+    env = dict(os.environ, GENVIAB_SELFTEST="1", AE_PUBLIC_ROOT=pub)
+    envf = os.path.join(root, "cere.env")
+    with open(envf, "w") as fh:
+        fh.write("CERE_TOKEN_AE=selftest-token\n")
+    return env, dict(env, GENVIAB_HTTP_BASE_URL=fake.base, GENVIAB_HTTP_ENV_FILE=envf,
+                     GENVIAB_REPLAY_MIN="0", GENVIAB_REPLAY_FRACTION="0")
+
+
+def new_run(runs, before):
+    now = set(os.listdir(runs)) if os.path.isdir(runs) else set()
+    new = sorted(now - before)
+    return new[0] if len(new) == 1 else None
+
+
+def xlang_run():
+    """xlang-route XL-2: `ae.py xlang run`. (m) --generator oracle refuses;
+    (n) empty on a 2-task set writes rust/s0/rows.jsonl with 2 rows whose
+    stages start at `examples`, and no history row; (o) --python-from refuses a
+    source run differing in server_build_sha256, temperature, one call's
+    prompt_sha256 or one row's verified, and with equal pins copies the Python
+    rows without a Python call; (o2) a reply holding another task's canary
+    voids the run."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("xl2", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl2-selftest-")
+    fake = FakeCere()
+    try:
+        set_dir = ae_set(root, "xl-fx", 2)
+        py(d, "build.py", "--set-dir", set_dir)
+        env, he = xl_env(root, fake)
+        runs = os.path.join(root, "runs")
+        # The scratch copy's public ae/history.jsonl: an xlang run never appends to it.
+        hist = os.path.join(d, "ae", "history.jsonl")
+        hist_text = lambda: open(hist).read() if os.path.exists(hist) else None
+        hist0 = hist_text()
+        rows_of = lambda rid, lang: [json.loads(l) for l in open(os.path.join(
+            runs, rid, lang, "s0", "rows.jsonl")) if l.strip()] if rid and os.path.exists(
+            os.path.join(runs, rid, lang, "s0", "rows.jsonl")) else []
+        load = lambda *p: json.load(open(os.path.join(*p))) if os.path.exists(os.path.join(*p)) else {}
+
+        def xl(label, *args, sd=set_dir, e=env):
+            before = set(os.listdir(runs)) if os.path.isdir(runs) else set()
+            rc, out = py(d, "ae.py", "xlang", "run", "--set-dir", sd, "--label", label, "--runs-dir",
+                         runs, "--prereg", os.path.join(root, "unfrozen.md"), "--pilot", "--seeds", "0",
+                         "--parallel", "4", "--cache-dir", os.path.join(root, "cache-" + label),
+                         *args, env=e)
+            return rc, out, new_run(runs, before)
+
+        rc, out, rid = xl("m", "--langs", "rust", "--generator", "oracle")
+        expect("xl (m): xlang run --langs rust --generator oracle refuses",
+               rc == 1 and "arm r has no oracle" in out and rid is None, (rc, out[-300:], rid))
+        rc, out, rid = xl("n", "--langs", "rust", "--generator", "empty")
+        rows = rows_of(rid, "rust")
+        meta = load(runs, rid or "none", "meta.json")
+        expect("xl (n): --generator empty writes rust/s0/rows.jsonl, 2 rows starting at `examples`, no history row",
+               rc == 0 and len(rows) == 2 and all(r["round_stages"][0] == "examples" for r in rows)
+               and all(r.get("bin") == "rust" and r.get("arm") == "r" for r in rows)
+               and hist_text() == hist0,
+               (rc, out[-400:], [r.get("round_stages") for r in rows]))
+        expect("xl (n): meta.json pins RUSTC, rust_pin and the per-language prompt set",
+               meta.get("RUSTC") == gv.RUSTC and len((meta.get("rust_pin") or {}).get("sha256") or "") == 64
+               and len((meta.get("prompt_set_sha256") or {}).get("rust") or "") == 64
+               and "driver_sha256" in meta and (meta.get("model") or {}).get("seeds") == [0],
+               sorted(meta))
+        row = load(runs, rid or "none", "row.json")
+        expect("xl (n): row.json carries per-language ft_pass/solve3/accepted/compile_timeouts and infra",
+               (row.get("per_lang") or {}).get("rust", {}).get("ft_pass") == 0.0
+               and row["per_lang"]["rust"].get("compile_timeouts") == 0
+               and row["per_lang"]["rust"].get("infra") == [0, 2], row.get("per_lang"))
+        # (o) a fresh source run (both languages) through the fake CERE
+        rc, out, src = xl("src", "--langs", "rust,python", "--generator", "http", e=he)
+        src_ok = rc == 0 and len(rows_of(src, "python")) == 2 and len(rows_of(src, "rust")) == 2
+        expect("xl (o): a rust,python run through the fake CERE writes both languages' rows",
+               src_ok and all(r["verified"] for r in rows_of(src, "rust") + rows_of(src, "python")),
+               (rc, out[-600:]))
+
+        def tamper(name, fn):
+            tid = f"{src}-{name}"
+            shutil.copytree(os.path.join(runs, src), os.path.join(runs, tid))
+            fn(os.path.join(runs, tid))
+            return tid
+
+        def edit_json(path, fn):
+            doc = json.load(open(path))
+            fn(doc)
+            with open(path, "w") as fh:
+                json.dump(doc, fh)
+
+        def edit_jsonl(path, fn):
+            rows = [json.loads(l) for l in open(path) if l.strip()]
+            fn(rows)
+            with open(path, "w") as fh:
+                fh.write("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+
+        cases = {
+            "server_build_sha256": ("build", lambda p: edit_json(
+                os.path.join(p, "meta.json"),
+                lambda m: m["model"].update(server_build_sha256="0" * 64))),
+            "temperature": ("temp", lambda p: edit_json(
+                os.path.join(p, "meta.json"), lambda m: m["model"].update(temperature=0.1))),
+            "prompt_sha256": ("prompt", lambda p: edit_jsonl(
+                os.path.join(p, "python", "s0", "calls", "t1.jsonl"),
+                lambda rs: rs[0].update(prompt_sha256="0" * 64))),
+            "verified": ("verified", lambda p: edit_jsonl(
+                os.path.join(p, "python", "s0", "rows.jsonl"),
+                lambda rs: rs[0].update(verified=not rs[0]["verified"]))),
+        }
+        for field, (name, fn) in cases.items():
+            tid = tamper(name, fn) if src_ok else "none"
+            rc, out, rid = xl("o-" + name, "--langs", "rust", "--generator", "http",
+                              "--python-from", tid, e=he)
+            expect(f"xl (o): --python-from refuses a source run whose {field} differs, naming it",
+                   src_ok and rc == 1 and "--python-from" in out and field in out and rid is None,
+                   (rc, out[-400:]))
+        n_py = sum("Python 3 program" in r["messages"][0]["content"] for r in fake.requests)
+        rc, out, rid = xl("o-equal", "--langs", "rust", "--generator", "http", "--python-from",
+                          src or "none", e=he)
+        same = src and rid and open(os.path.join(runs, rid, "python", "s0", "rows.jsonl")).read() == open(
+            os.path.join(runs, src, "python", "s0", "rows.jsonl")).read()
+        meta = load(runs, rid or "none", "meta.json")
+        expect("xl (o): with equal pins --python-from copies the Python rows and makes no Python call",
+               rc == 0 and same and len(rows_of(rid, "rust")) == 2
+               and sum("Python 3 program" in r["messages"][0]["content"] for r in fake.requests) == n_py
+               and (meta.get("python") or {}).get("reused_from") == src
+               and len((meta.get("python") or {}).get("driver_sha256") or "") == 64,
+               (rc, out[-500:], meta.get("python")))
+        # (o2) a reply quoting another task's canary voids the run
+        cset = os.path.join(root, "xl-can")
+        ae_task(cset, "t1", goal_tag=" (one)")
+        ae_task(cset, "t2", goal_tag=" (two)", canary=AE_CANARY2)
+        py(d, "build.py", "--set-dir", cset)
+        fake.mode = "canary"
+        rc, out, rid = xl("o2", "--langs", "rust", "--generator", "http", sd=cset, e=he)
+        fake.mode = "ok"
+        hits = load(runs, rid or "none", "canary-hits.json")
+        row = load(runs, rid or "none", "row.json")
+        expect("xl (o2): a reply holding another task's canary voids the run (exit 1, INVALID)",
+               rc == 1 and hits and {h["task"] for h in hits} == {"t1"}
+               and {h["canary_of"] for h in hits} == {"t2"} and "CANARY" in (row.get("notes") or "")
+               and row.get("void") is True, (rc, out[-400:], hits, row.get("notes")))
+    finally:
+        fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
+def rewrite_jsonl(path, fn):
+    """Apply `fn` to a JSONL file's rows (a list) in place."""
+    rows = [json.loads(l) for l in open(path) if l.strip()]
+    fn(rows)
+    with open(path, "w") as fh:
+        fh.write("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+
+
+def xlang_translate():
+    """xlang-route XL-4: `ae.py xlang translate`. On a 3-task fixture python
+    source run (t1 accepted, t2 not accepted, t3 infra) through the fake CERE:
+    (p) t1's round-0 prompt carries the reference section and the source, the
+    transcript records the reference, t2 and t3 make no translation call;
+    (p2) t3 gets route_failed source-infra and leaves n; (q) --direct-from
+    refuses a regrade mismatch, a truncated last round still `verified`, and a
+    temperature mismatch, naming the unit or field (and reuses with equal
+    pins, no D call); (r) a --bin whose card is not card 4 refuses."""
+    sys.path.insert(0, HERE)
+    import gv
+    if not have_binaries("xl4", gv):
+        return
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl4-selftest-")
+    fake = FakeCere()
+    try:
+        set_dir = ae_set(root, "xl-fx", 3)
+        py(d, "build.py", "--set-dir", set_dir)
+        env, he = xl_env(root, fake)
+        runs = os.path.join(root, "runs")
+        cand, _ = fixture_bins(root, "cand", gv)
+        base, _ = fixture_bins(root, "base", gv)
+        common = ("--runs-dir", runs, "--prereg", os.path.join(root, "unfrozen.md"), "--pilot",
+                  "--parallel", "4")
+        fake.mode = "ok"
+
+        def run(*args):
+            before = set(os.listdir(runs)) if os.path.isdir(runs) else set()
+            rc, out = py(d, "ae.py", *args, *common, env=he)
+            return rc, out, new_run(runs, before)
+
+        rc, out, src = run("xlang", "run", "--set-dir", set_dir, "--label", "src", "--langs", "rust,python",
+                           "--seeds", "0", "--generator", "http", "--cache-dir", os.path.join(root, "c1"))
+        srows = os.path.join(runs, src or "none", "python", "s0", "rows.jsonl")
+        expect("xl4: the fixture source run ran (3 python rows)", rc == 0 and os.path.exists(srows)
+               and len(open(srows).read().splitlines()) == 3, (rc, out[-400:]))
+        if not os.path.exists(srows):
+            return
+
+        def fixture(rows):
+            for r in rows:
+                if r["id"] == "t2":
+                    r["accepted"] = r["verified"] = False
+                if r["id"] == "t3":
+                    r["infra"] = True
+        rewrite_jsonl(srows, fixture)
+
+        def translate(label, *args, b=cand):
+            return run("xlang", "translate", "--from", src, "--lang", "python", "--bin", b, "--label", label,
+                       "--generator", "http", "--cache-dir", os.path.join(root, "c-" + label), *args)
+
+        n0 = len(fake.requests)
+        rc, out, rid = translate("p")
+        prompts = [r["messages"][0]["content"] for r in fake.requests[n0:]]
+        section = "## A working python program for this task\n"
+        with_ref = [p for p in prompts if section in p]
+        tr = [json.loads(l) for l in open(os.path.join(runs, rid or "none", "translate", "s0", "rows.jsonl"))
+              ] if rid and os.path.exists(os.path.join(runs, rid, "translate", "s0", "rows.jsonl")) else []
+        by = {r["id"]: r for r in tr}
+        tp = os.path.join(runs, rid or "none", "translate", "s0", "transcripts", "t1.a.json")
+        ref = (json.load(open(tp)) if os.path.exists(tp) else {}).get("reference") or {}
+        expect("xl (p): the accepted unit's round-0 prompt carries the reference section and its source; "
+               "the transcript records {lang, sha256, bytes}",
+               len(with_ref) >= 1 and all(" (one)" in p for p in with_ref)
+               and "```python\n" + AE_PY in with_ref[0] and ref.get("lang") == "python"
+               and ref.get("bytes") == len(AE_PY.encode()) and len(ref.get("sha256") or "") == 64,
+               (rc, out[-400:], len(prompts), len(with_ref), ref))
+        expect("xl (p): the unaccepted unit makes no translation call (D runs on it, without a reference)",
+               by.get("t2", {}).get("route_failed") == "source-not-accepted"
+               and not any(" (two)" in p for p in with_ref) and any(" (two)" in p for p in prompts)
+               and not os.path.exists(os.path.join(runs, rid or "none", "translate", "s0", "calls",
+                                                   "t2.jsonl")), [r.get("route_failed") for r in tr])
+        row = json.load(open(os.path.join(runs, rid, "row.json"))) if rid and os.path.exists(
+            os.path.join(runs, rid, "row.json")) else {}
+        expect("xl (p2): a source-infra unit gets route_failed source-infra, no call, and leaves n",
+               by.get("t3", {}).get("route_failed") == "source-infra"
+               and not any(" (three)" in p for p in with_ref)
+               and row.get("n") == 2 and row.get("infra") == [1, 3] and row.get("n_accepted") == 1
+               and row.get("route_failed") == {"source-infra": 1, "source-not-accepted": 1,
+                                               "reference-over-cap": 0},
+               {k: row.get(k) for k in ("n", "infra", "n_accepted", "route_failed", "notes")})
+
+        # (q) an AG-5-shaped `ae run` on the same set, bins and series: its cand rows are D.
+        rc, out, ag = run("run", "--set-dir", set_dir, "--label", "ag5", "--base-bin", base, "--cand-bin",
+                          cand, "--seeds", "0", "--generator", "http", "--history",
+                          os.path.join(root, "hist.jsonl"), "--cache-dir", os.path.join(root, "c-ag5"))
+        crows = os.path.join(runs, ag or "none", "cand", "rows.jsonl")
+        expect("xl4: the AG-5-shaped fixture run ran (cand rows, one accepted)", os.path.exists(crows)
+               and [json.loads(l)["accepted"] for l in open(crows)].count(True) >= 1, (rc, out[-400:]))
+        if not os.path.exists(crows):
+            return
+        n0 = len(fake.requests)
+        rc, out, rid = translate("q-equal", "--direct-from", ag)
+        row = json.load(open(os.path.join(runs, rid, "row.json"))) if rid and os.path.exists(
+            os.path.join(runs, rid, "row.json")) else {}
+        expect("xl (q): with equal pins --direct-from reuses the cand rows as D (no D call)",
+               rid and (row.get("direct") or {}).get("reused_from") == ag
+               and len(fake.requests) - n0 == 1 and row.get("n") == 2,
+               (rc, out[-400:], len(fake.requests) - n0, row.get("direct")))
+        first_acc = next(json.loads(l)["id"] for l in open(crows) if json.loads(l)["accepted"])
+
+        def regrade(p):
+            with open(os.path.join(p, "cand", "s0", "programs", f"{first_acc}.ax"), "w") as fh:
+                fh.write(gv.EMPTY_PROGRAM)
+
+        def truncated(p):
+            def f(rows):
+                for r in rows:
+                    if r["id"] == first_acc:
+                        r["truncated_rounds"] = [r["rounds"] - 1]
+            rewrite_jsonl(os.path.join(p, "cand", "rows.jsonl"), f)
+
+        def temperature(p):
+            m = json.load(open(os.path.join(p, "meta.json")))
+            m["model"]["temperature"] = 0.1
+            with open(os.path.join(p, "meta.json"), "w") as fh:
+                json.dump(m, fh)
+
+        for name, tamper, named in (("regrade", regrade, f"unit {first_acc} s0"),
+                                    ("truncated", truncated, f"unit {first_acc} s0"),
+                                    ("temperature", temperature, "temperature")):
+            tid = ag + "-" + name
+            shutil.copytree(os.path.join(runs, ag), os.path.join(runs, tid))
+            tamper(os.path.join(runs, tid))
+            n0 = len(fake.requests)
+            rc, out, rid = translate("q-" + name, "--direct-from", tid)
+            expect(f"xl (q): --direct-from refuses a {name} mismatch, naming {named!r}",
+                   rc == 1 and "--direct-from" in out and named in out and rid is None
+                   and len(fake.requests) == n0, (rc, out[-400:], rid))
+
+        # (r) a --bin whose card is not card 4
+        other = os.path.join(root, "bin-other")
+        os.makedirs(other)
+        for name, text in (("axon", '#!/bin/sh\nif [ "$1" = "card" ]; then echo ' + "0" * 64
+                            + '; exit 0; fi\nexec ' + gv.AXON + ' "$@"\n'),
+                           ("axon-intent", f'#!/bin/sh\nexec {gv.AXON_INTENT} "$@"\n')):
+            with open(os.path.join(other, name), "w") as fh:
+                fh.write(text)
+            os.chmod(os.path.join(other, name), 0o755)
+        n0 = len(fake.requests)
+        rc, out, rid = translate("r", b=other)
+        expect("xl (r): a --bin whose card sha256 is not card 4's refuses",
+               rc == 1 and "not card 4" in out and rid is None and len(fake.requests) == n0,
+               (rc, out[-300:], rid))
+
+        # XLI-3: --lang rust refuses a source run whose rust_pin is not this toolchain's.
+        pin_id = src + "-pin"
+        shutil.copytree(os.path.join(runs, src), os.path.join(runs, pin_id))
+        mp = os.path.join(runs, pin_id, "meta.json")
+        m = json.load(open(mp))
+        m["rust_pin"]["sha256"] = "0" * 64
+        with open(mp, "w") as fh:
+            json.dump(m, fh)
+        n0 = len(fake.requests)
+        rc, out, rid = run("xlang", "translate", "--from", pin_id, "--lang", "rust", "--bin", cand,
+                           "--label", "pin", "--generator", "http", "--cache-dir", os.path.join(root, "c-pin"))
+        expect("xl (XLI-3): --lang rust refuses a source run whose rust_pin differs, naming it",
+               rc == 1 and "rust_pin" in out and rid is None and len(fake.requests) == n0,
+               (rc, out[-300:], rid))
+
+        # XLI-2: an accepted source over the 32,768-byte cap is the route's failure, not infra.
+        tp1 = os.path.join(runs, src, "python", "s0", "transcripts", "t1.c.json")
+        tj = json.load(open(tp1))
+        tj["rounds"][-1]["source"] += "#" * (32768 + 1 - len(tj["rounds"][-1]["source"].encode()))
+        with open(tp1, "w") as fh:
+            json.dump(tj, fh)
+        n0 = len(fake.requests)
+        rc, out, rid = translate("cap")
+        new = [r["messages"][0]["content"] for r in fake.requests[n0:]]
+        rp = os.path.join(runs, rid or "none", "translate", "s0", "rows.jsonl")
+        by = {r["id"]: r for r in ([json.loads(l) for l in open(rp) if l.strip()] if os.path.exists(rp) else [])}
+        row = json.load(open(os.path.join(runs, rid, "row.json"))) if rid and os.path.exists(
+            os.path.join(runs, rid, "row.json")) else {}
+        t1 = by.get("t1", {})
+        expect("xl (XLI-2): an accepted source over the cap makes no call and fails the route "
+               "(reference-over-cap, not infra): n 2, T 0, E2E 0, tallied",
+               t1.get("route_failed") == "reference-over-cap" and t1.get("infra") is False
+               and t1.get("verified") is False and not any(section in p for p in new)
+               and row.get("n") == 2 and row.get("infra") == [1, 3] and row.get("n_accepted") == 1
+               and row.get("t") == 0.0 and row.get("e2e") == 0.0
+               and (row.get("route_failed") or {}).get("reference-over-cap") == 1,
+               (rc, out[-300:], {k: t1.get(k) for k in ("route_failed", "infra", "verified")},
+                {k: row.get(k) for k in ("n", "infra", "n_accepted", "t", "e2e", "route_failed")}))
+    finally:
+        fake.close()
+        shutil.rmtree(d)
+        shutil.rmtree(root)
+
+
+# xlang-route XL-5 (s): six hand-set units (3 tasks x seeds 0, 1). Per unit:
+# a source's (b_verified, verified, accepted), the translation's verified
+# (None: no call), D's verified. Python's last unit is source-infra, rust's
+# third is unaccepted.
+XR_UNITS = [("taskalpha", 0), ("taskalpha", 1), ("taskbravo", 0), ("taskbravo", 1),
+            ("taskcharlie", 0), ("taskcharlie", 1)]
+XR_FAMILY = {"taskalpha": "fam1", "taskbravo": "fam1", "taskcharlie": "fam2"}
+XR_SRC = {"rust": [(1, 1, 1), (0, 1, 1), (0, 0, 0), (1, 1, 1), (0, 0, 1), (0, 1, 1)],
+          "python": [(1, 1, 1), (1, 1, 1), (0, 1, 1), (0, 0, 1), (1, 1, 1), (1, 1, 1)]}
+XR_TR = {"rust": [1, 0, None, 1, 0, 1], "python": [1, 1, 0, 1, 1, None]}
+XR_D = [1, 0, 1, 0, 1, 1]
+
+
+def xr_fixture(runs):
+    """The hand-set runs: SRC (rust fresh, python reused), TP and TR
+    (translate python / rust, the same fresh D). Tokens: 110 a source row,
+    220 a translation, 330 a D row; wall 2.0 / 3.0 / 4.0 s."""
+    def put(rid, side, rows):
+        for s in (0, 1):
+            p = os.path.join(runs, rid, side, f"s{s}")
+            os.makedirs(p, exist_ok=True)
+            with open(os.path.join(p, "rows.jsonl"), "w") as fh:
+                fh.write("".join(json.dumps(r) + "\n" for r in rows if r["seed"] == s))
+
+    def meta(rid, m):
+        with open(os.path.join(runs, rid, "meta.json"), "w") as fh:
+            json.dump(m, fh)
+        with open(os.path.join(runs, rid, "row.json"), "w") as fh:
+            json.dump({"void": False, "notes": ""}, fh)
+    base = lambda i: {"id": XR_UNITS[i][0], "seed": XR_UNITS[i][1], "trial": XR_UNITS[i][1],
+                      "family": XR_FAMILY[XR_UNITS[i][0]]}
+    for lang, vals in XR_SRC.items():
+        put("SRC", lang, [dict(base(i), b_verified=bool(b), verified=bool(v), accepted=bool(a), rounds=1,
+                               truncated_rounds=[], infra=lang == "python" and i == 5,
+                               input_tokens=100, output_tokens=10, wall_s=2.0)
+                          for i, (b, v, a) in enumerate(vals)])
+    meta("SRC", {"kind": "xlang-run", "langs": ["rust", "python"], "python": {"reused_from": "ag5"},
+                 "model": {"seeds": [0, 1]}})
+    d_rows = [dict(base(i), verified=bool(v), infra=False, budget_stop=i == 3, input_tokens=300,
+                   output_tokens=30, wall_s=4.0) for i, v in enumerate(XR_D)]
+    for rid, lang in (("TP", "python"), ("TR", "rust")):
+        rows = []
+        for i, v in enumerate(XR_TR[lang]):
+            if v is None:
+                why = "source-infra" if lang == "python" else "source-not-accepted"
+                rows.append(dict(base(i), route_failed=why, verified=False, accepted=False, infra=False))
+                continue
+            stage = "examples" if v or (lang, i) == ("rust", 1) else "check"
+            rows.append(dict(base(i), route_failed=None, verified=bool(v), accepted=bool(v),
+                             b_verified=bool(v), infra=False, budget_stop=(lang, i) == ("rust", 1),
+                             round_stages=["check", stage], input_tokens=200, output_tokens=20,
+                             wall_s=3.0))
+        put(rid, "translate", rows)
+        put(rid, "direct", d_rows)
+        meta(rid, {"kind": "xlang-translate", "from": "SRC", "lang": lang, "direct": None,
+                   "bin": {"dir": os.path.join(runs, "no-such-bin")}})
+
+
+def wilson95(k, n):
+    """Wilson's 95% interval, by hand (z = 1.96)."""
+    z, p = 1.96, k / n
+    dd = 1 + z * z / n
+    c, h = (p + z * z / (2 * n)) / dd, z * (p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5 / dd
+    return [round(max(0.0, c - h), 6), round(min(1.0, c + h), 6)]
+
+
+def xlang_report():
+    """xlang-route XL-5 (s): `ae.py xlang report` on the hand-set fixture: every
+    metric and n equals the hand-computed value; stdout holds no task id."""
+    d = scratch()
+    root = tempfile.mkdtemp(prefix="xl5-selftest-")
+    try:
+        runs = os.path.join(root, "runs")
+        xr_fixture(runs)
+        rc, out = py(d, "ae.py", "xlang", "report", "SRC", "--translate", "TP", "TR", "--runs-dir", runs)
+        p = os.path.join(runs, "SRC", "xlang-report.json")
+        rep = json.load(open(p)) if os.path.exists(p) else {}
+        kn = lambda k, n: {"k": k, "n": n, "rate": round(k / n, 6), "ci95": wilson95(k, n)}
+        # Scored units: the five but python's infra (taskcharlie s1); infra over the union.
+        want = {
+            "rust": {"S1": kn(2, 5), "S3": kn(3, 5), "A": kn(4, 5), "T": kn(2, 4),
+                     "T_verified_source": kn(2, 3), "E2E": kn(2, 5), "budget_stop_T": 1,
+                     "cost": {"tokens": 5 * 110 + 4 * 220, "verified": 2, "tokens_per_verified": 715.0,
+                              "wall_s": 22.0, "wall_s_per_verified": 11.0}},
+            "python": {"S1": kn(3, 5), "S3": kn(4, 5), "A": kn(5, 5), "T": kn(4, 5),
+                       "T_verified_source": kn(3, 4), "E2E": kn(4, 5), "budget_stop_T": 0,
+                       "cost": {"tokens": 5 * 110 + 5 * 220, "verified": 4, "tokens_per_verified": 412.5,
+                                "wall_s": None, "wall_s_per_verified": None}}}
+        got = {x: {k: b.get(k) for k in want[x]} for x, b in (rep.get("per_lang") or {}).items()}
+        expect("xl (s): S1, S3, A, T, T on verified sources, E2E (k, n, rate, Wilson CI), budget stops and "
+               "cost per language equal the hand values", got == want, (rc, out[-600:], got))
+        diffs = {"rust": {"taskalpha": 0.0, "taskbravo": 0.0, "taskcharlie": -1.0},
+                 "python": {"taskalpha": 0.5, "taskbravo": 0.0, "taskcharlie": 0.0}}
+        dl = {x: ((rep.get("per_lang") or {}).get(x) or {}).get("delta") or {} for x in diffs}
+        expect("xl (s): Delta_X = E2E_X - D: per-task diffs averaged over seeds, their mean, 3 tasks in "
+               "2 families",
+               all(((rep.get("per_lang") or {}).get(x) or {}).get("diffs") == diffs[x] for x in diffs)
+               and dl["rust"].get("delta") == -0.333333 and dl["python"].get("delta") == 0.166667
+               and all(v.get("n_tasks") == 3 and v.get("n_families") == 2
+                       and v["ci95"][0] <= v["delta"] <= v["ci95"][1] for v in dl.values()),
+               dl if rep else (rc, out[-600:]))
+        rp = rep.get("delta_rp") or {}
+        expect("xl (s): Delta_RP = E2E_rust - E2E_python, paired by unit",
+               rep.get("diffs_rp") == {"taskalpha": -0.5, "taskbravo": 0.0, "taskcharlie": -1.0}
+               and rp.get("delta") == -0.5 and rp.get("n_tasks") == 3, (rep.get("diffs_rp"), rp))
+        dd = rep.get("direct") or {}
+        expect("xl (s): D (k, n, Wilson CI), its budget stops and cost (wall: D ran fresh)",
+               dd.get("D") == kn(3, 5) and dd.get("budget_stop") == 1 and dd.get("cost") ==
+               {"tokens": 5 * 330, "verified": 3, "tokens_per_verified": 550.0, "wall_s": 20.0,
+                "wall_s_per_verified": 6.7}, dd)
+        cls = {x: ((rep.get("per_lang") or {}).get(x) or {}).get("classes") or {} for x in ("rust", "python")}
+        expect("xl (s): infra over the union (1/6, INVALID, exit 1), n 5; failed translations and their "
+               "final-round stages",
+               rc == 1 and rep.get("infra") == [1, 6] and rep.get("n") == 5 and rep.get("invalid") is True
+               and cls["rust"].get("failed") == 2 and cls["rust"].get("round0_failing") == 2
+               and cls["rust"].get("final_round_stages") == {"check": 1, "examples": 1}
+               and cls["python"].get("final_round_stages") == {"check": 1},
+               (rc, rep.get("infra"), rep.get("n"), cls))
+        expect("xl (s): stdout names no task (the ids are only in the private report file)",
+               rep and not any(t in out for t, _ in XR_UNITS) and "taskalpha" in open(p).read()
+               and "n 5" in out, out[-600:])
+
+        # XLI-4: a cache hit among the summed rows nulls the route's wall.
+        rewrite_jsonl(os.path.join(runs, "TR", "translate", "s0", "rows.jsonl"),
+                      lambda rows: rows[0].update(cache_hits=1))
+        rc, out = py(d, "ae.py", "xlang", "report", "SRC", "--translate", "TP", "TR", "--runs-dir", runs)
+        rep = json.load(open(p)) if os.path.exists(p) else {}
+        rc_ = ((rep.get("per_lang") or {}).get("rust") or {})
+        expect("xl (XLI-4): a cache hit in the rust route's rows nulls its wall (n/a, hits 1/9); D's stays",
+               (rc_.get("cost") or {}).get("wall_s") is None and rc_.get("cache_hits") == [1, 9]
+               and "n/a (cache hits 1/9)" in out
+               and ((rep.get("direct") or {}).get("cost") or {}).get("wall_s") == 20.0,
+               (rc, out[-600:], rc_.get("cost"), rc_.get("cache_hits")))
+
+        # XLI-1: a missing or VOID row.json of SRC, a --translate run or --direct-from refuses, naming it.
+        shutil.copytree(os.path.join(runs, "TP"), os.path.join(runs, "TD"))
+        for rid, how in (("SRC", "void"), ("TP", "void"), ("TR", "missing"), ("TD", "void")):
+            rj = os.path.join(runs, rid, "row.json")
+            saved = open(rj).read()
+            if how == "void":
+                with open(rj, "w") as fh:
+                    json.dump({"void": True, "notes": "VOID: INVALID: CANARY in 1 reply transcript(s)"}, fh)
+            else:
+                os.remove(rj)
+            if os.path.exists(p):
+                os.remove(p)
+            extra = ("--direct-from", "TD") if rid == "TD" else ()
+            rc, out = py(d, "ae.py", "xlang", "report", "SRC", "--translate", "TP", "TR", *extra,
+                         "--runs-dir", runs)
+            expect(f"xl (XLI-1): a {how} row.json of {rid} refuses the report, naming the run",
+                   rc == 1 and "REFUSED" in out and f" {rid}:" in out and not os.path.exists(p),
+                   (rc, out[-300:]))
+            with open(rj, "w") as fh:
+                fh.write(saved)
+    finally:
+        shutil.rmtree(d)
+        shutil.rmtree(root)
 
 
 # One probe program per axis: a call whose argument is not a literal, so the
@@ -1029,6 +1834,23 @@ AE_HIDDEN = [{"name": "two runs", "runs": [
     {"name": "missing input", "runs": [{"inputs": {}, "outputs": {}, "stdout": "missing input\n",
                                         "exit": 3}]}]
 AE_PY = SYN_PY.replace('"data/', '"./data/').replace('"out/', '"./out/')
+# The ae task in Rust (xlang-route XL-2): the fake CERE's reply to an arm r prompt.
+AE_RS = '''use std::fs;
+
+fn main() {
+    let text = match fs::read_to_string("./data/in.txt") {
+        Ok(t) => t,
+        Err(_) => {
+            println!("missing input");
+            std::process::exit(3);
+        }
+    };
+    let n: i64 = fs::read_to_string("./out/count.txt").ok()
+        .and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    fs::write("./out/count.txt", (n + 1).to_string()).unwrap();
+    println!("run {}: {}", n + 1, text.trim());
+}
+'''
 
 
 def ae_task(root, tid, ax=SYN_AX, py=AE_PY, tokens=120000, goal_tag="", **meta):
@@ -1279,6 +2101,7 @@ class FakeCere:
     def completion(self, body):
         prompt = body["messages"][0]["content"]
         text = (f"```python\n{AE_PY}```\n" if "Python 3 program" in prompt
+                else f"```rust\n{AE_RS}```\n" if "complete Rust program" in prompt
                 else f"```axon\n{SYN_AX}```\n")
         if self.mode == "e0001" and "Python 3 program" not in prompt:
             # `arr_new`: card 2's habit list quotes it as a wrong form; it is still not in the card.
@@ -2282,14 +3105,21 @@ def habits_selftest():
 
 
 def main():
-    # AE-2's fixtures wait ~20 s on the step-budget fixture's example timeout; they
-    # run beside the rest (own scratch dirs) to keep S23's added time near 60 s.
+    # AE-2's fixtures wait ~20 s on the step-budget fixture's example timeout, and
+    # XL-0's rust (g) 20 s on PY_TIMEOUT; they run beside the rest (own scratch
+    # dirs) to keep S23's added time near 60 s.
     import threading
-    slow = threading.Thread(target=failure_class_fixtures)
-    slow.start()
+    slow = [threading.Thread(target=f) for f in (failure_class_fixtures, rust_grader)]
+    for t in slow:
+        t.start()
     build_args_and_tamper()
     build_mechanical()
     arm_c_runner()
+    xl_guards()
+    rust_arm()
+    xlang_run()
+    xlang_translate()
+    xlang_report()
     ceiling_agreement()
     once_guard()
     synthetic_categories()
@@ -2303,7 +3133,8 @@ def main():
     lever_runs()
     ae_draft_stages()
     habits_selftest()
-    slow.join()
+    for t in slow:
+        t.join()
     if FAILS:
         print(f"{len(FAILS)} failure(s): {FAILS}")
         return 1

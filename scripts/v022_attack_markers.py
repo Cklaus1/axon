@@ -4549,3 +4549,10 @@ ATTACK_MARKERS.update({
     'M5308': r'ATTACK: kept sections are not in card order',
 })
 
+# xlang-route XL-3 (ids M5320-M5322)
+ATTACK_MARKERS.update({
+    'M5320': r'ATTACK: repair prompt dropped the reference section',
+    'M5321': r'ATTACK: reference program over cap',
+    'M5322': r'ATTACK: None rendered a reference section',
+})
+

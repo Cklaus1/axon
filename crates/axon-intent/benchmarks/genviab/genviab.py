@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """genviab: does the intent -> checked program loop work? (IG7)
 
-    python3 -B genviab.py run (--set dev|once | --set-dir DIR [--candidates]) --arm a|c
+    python3 -B genviab.py run (--set dev|once | --set-dir DIR [--candidates]) --arm a|c|r
                               --generator oracle|empty|micode|http
                               --out DIR [--model M] [--effort E] [--only ID,...]
                               [--parallel N] [--max-rounds N] [--cap-usd X --reserve-usd Y]
@@ -20,6 +20,10 @@ Arms (spec IG7, Step 2):
   c  the Python baseline: the same intent and visible examples, <= 3 repair
      rounds from the traceback / example diffs, every run under the pinned bwrap
      (gv.BWRAP_*); graded on the same examples.
+  r  the Rust baseline (xlang-route XL-1): arm c's loop and task text with a
+     Rust `## Answer`, each distinct source compiled once by the pinned
+     toolchain (gv.RUSTC) inside bwrap, then run under the same sandbox. No
+     oracle; not on the once set.
 
 Generators: `oracle` answers with the task's reference.ax (arm a only),
 `empty` with an empty program, `micode` calls a model through
@@ -56,6 +60,7 @@ spend nothing and are not ledgered.
 """
 import argparse
 import concurrent.futures as cf
+import contextlib
 import datetime
 import fcntl
 import json
@@ -536,6 +541,13 @@ def run_arm_a(a, task, out, bins=None):
             cmd += ["--max-rounds", str(a.max_rounds)]
         if getattr(a, "card_sections", None):     # ae.py's `card-slice` lever, cand arm only
             cmd += ["--card-sections", a.card_sections]
+        if getattr(a, "reference", None):     # ae.py xlang translate (xlang-route XL-4)
+            # (lang, source): the file lives in this arm's temp ws, never under gv.ROOT.
+            lang, source = a.reference
+            ref = os.path.join(ws, f"reference.{SRC_EXT[lang]}")
+            with open(ref, "w") as fh:
+                fh.write(source)
+            cmd += ["--reference-program", ref, "--reference-lang", lang]
         t0 = time.time()
         r = subprocess.run(cmd, cwd=ws, env=driver_env(a, task, "a", calls_log, oracle, bins),
                            capture_output=True, text=True,
@@ -616,6 +628,11 @@ def intent_parts(md):
 
 
 def python_prompt(task):
+    return task_prompt(task) + PY_ANSWER
+
+
+def task_prompt(task):
+    """The task text of arms c and r: everything before `## Answer`."""
     goal, inputs, outputs = intent_parts(task["intent_md"])
     c = gv.ceiling(task["intent_md"])
     li = lambda xs: "".join(f"- {x}\n" for x in xs) or "- (none stated)\n"
@@ -629,10 +646,37 @@ def python_prompt(task):
     if vis:
         s += ("\nThe program runs in its own directory; each example stages the inputs there, "
               "runs it, then compares the files, exit status and stdout.\n\n" + gv.render_examples(vis))
-    return s + ("\n## Answer\nReply with the complete Python 3 program and nothing else (bare source "
-                "or one ```python block). Standard library only. It runs with its own directory as "
-                "the working directory; use the paths exactly as given. Its exit status is the "
-                "result: 0 for success.\n")
+    return s
+
+
+PY_ANSWER = ("\n## Answer\nReply with the complete Python 3 program and nothing else (bare source "
+             "or one ```python block). Standard library only. It runs with its own directory as "
+             "the working directory; use the paths exactly as given. Its exit status is the "
+             "result: 0 for success.\n")
+# xlang-route XL-1: arm r's `## Answer` paragraph, the only part of its prompt
+# that differs from arm c's.
+RS_ANSWER = ("\n## Answer\nReply with the complete Rust program and nothing else (bare source "
+             "or one ```rust block): one `main.rs`, edition 2021, standard library only, no "
+             "crates. It runs with its own directory as the working directory; use the paths "
+             "exactly as given. Its exit status is the result: 0 for success "
+             "(`std::process::exit` for any other). Integer overflow panics, as in a debug build.\n")
+SRC_LANGS = ("python", "rust")
+SRC_EXT = {"python": "py", "rust": "rs"}
+EMPTY_RS = "fn main() {}\n"
+
+
+def src_prompt(task, lang):
+    """Round 0's prompt of a source arm: Python's is `python_prompt`, Rust's
+    replaces only the `## Answer` paragraph (xlang-route XL-1)."""
+    return python_prompt(task) if lang == "python" else task_prompt(task) + RS_ANSWER
+
+
+def repair_prompt(base, lang, src, feedback):
+    """A source arm's repair round: round 0's prompt, the previous program
+    fenced as ```{lang}, and its feedback."""
+    return (f"{base}\n## Your previous program\n```{lang}\n{src}\n```\n\n## What went wrong\n"
+            f"{feedback}\n\nFix the program. Reply with the complete corrected "
+            "program only.\n")
 
 
 def strip_python(text):
@@ -640,9 +684,9 @@ def strip_python(text):
     return blocks[-1] if blocks else text
 
 
-def py_feedback(res):
+def py_feedback(res, lang="python"):
     if res["stage"] == "check":
-        return f"Python rejected the program:\n{res['tail']}"
+        return f"{'Rust' if lang == 'rust' else 'Python'} rejected the program:\n{res['tail']}"
     lines = []
     for r in res["examples"]:
         if r["passed"]:
@@ -671,16 +715,51 @@ def reported_tokens(stderr):
     return int(hits[-1]) if hits else 0
 
 
+def rust_meta():
+    """Arm r's toolchain record (XL-0 item 6): RUSTC's absolute path and the
+    pin; refused when the pinned rustc is not installed."""
+    try:
+        return gv.rust_pin()
+    except gv.RustMissing as e:
+        raise Refused(str(e))
+
 
 def run_arm_c(a, task, out):
+    return run_arm_src(a, task, out, "python")
+
+
+def run_arm_src(a, task, out, lang):
+    """A source arm: arm c (`python`) or arm r (`rust`, xlang-route XL-1). The
+    same loop: round 0 from `src_prompt`, <= MAX_REPAIR_ROUNDS repairs from the
+    grader's feedback, round 0 graded on visible + hidden as arm b."""
+    if lang not in SRC_LANGS:
+        raise Refused(f"unknown source language {lang!r} (one of {SRC_LANGS})")
+    rust = lang == "rust"
+    if rust and a.generator == "oracle":
+        raise Refused("arm r has no oracle")
+    with (gv.RustBuilds() if rust else contextlib.nullcontext()) as builds:
+        if rust:
+            grade = lambda src, which=("visible", "hidden"): gv.grade_rust(task, src, which, builds)
+        else:
+            grade = lambda src, which=("visible", "hidden"): gv.grade_python(task, src, which)
+        row = src_loop(a, task, out, lang, grade)
+        if rust:
+            row.update(bin="rust", compile_timeouts=builds.compile_timeouts,
+                       scope_denied=row.pop("python_scope_denied"))
+    return row
+
+
+def src_loop(a, task, out, lang, grade):
+    arm = "r" if lang == "rust" else "c"
     calls_log = os.path.join(out, "calls", f"{task['id']}.jsonl")
-    env = driver_env(a, task, "c", calls_log)
-    base = python_prompt(task)
+    env = driver_env(a, task, arm, calls_log)
+    base = src_prompt(task, lang)
     prompt, rounds, src, accepted, gen_failed = base, [], None, False, None
     r0, truncated = None, False
     t0 = time.time()
     repairs = MAX_REPAIR_ROUNDS if a.max_rounds is None else a.max_rounds
     budget, used, budget_stop = task_token_budget(task), 0, None
+    types = rust_exception_types if lang == "rust" else exception_types
     for rnd in range(repairs + 1):
         if rnd > 0 and used > budget:
             # genloop's Q4 rule, the same for both arms: no repair round once the
@@ -688,7 +767,7 @@ def run_arm_c(a, task, out):
             budget_stop = {"used": used, "budget": budget}
             break
         if a.generator == "empty":
-            text = EMPTY_PY
+            text = EMPTY_RS if lang == "rust" else EMPTY_PY
         elif a.generator in MODEL_GENERATORS:
             n_before = len(call_rows(calls_log))
             r = subprocess.run([driver_for(a)], input=prompt, env=env, capture_output=True,
@@ -705,31 +784,30 @@ def run_arm_c(a, task, out):
         else:
             raise Refused("arm c's oracle answers reference.py: this task has none")
         src = strip_python(text)
-        res = gv.grade_python(task, src, ("visible",))
+        res = grade(src, ("visible",))
         rec = {"round": rnd, "candidate": text, "source": src, "stage": res["stage"],
                "passed": res["passed"], "scope_denied": res["scope_denied"],
                "examples": res["examples"], "truncated": a.generator in MODEL_GENERATORS
-               and truncated, "exception_types": exception_types(res)}
+               and truncated, "exception_types": types(res)}
         if rnd == 0:
             # M5: arm c's round 0 on visible + hidden, as arm b grades arm a's.
-            r0g = gv.grade_python(task, src)
+            r0g = grade(src)
             r0 = {"b_verified": r0g["passed"] and not rec["truncated"],
                   "syntax_error": res["stage"] == "check",
-                  "b_exception_types": exception_types(r0g)}
+                  "b_exception_types": types(r0g)}
         if res["passed"]:
             rounds.append(rec)
             accepted = True
             break
-        rec["feedback"] = py_feedback(res)
+        rec["feedback"] = py_feedback(res, lang)
         rounds.append(rec)
-        prompt = (f"{base}\n## Your previous program\n```python\n{src}\n```\n\n## What went wrong\n"
-                  f"{rec['feedback']}\n\nFix the program. Reply with the complete corrected "
-                  "program only.\n")
+        prompt = repair_prompt(base, lang, src, rec["feedback"])
     wall = round(time.time() - t0, 1)
-    with open(os.path.join(out, "transcripts", f"{task['id']}.c.json"), "w") as fh:
-        json.dump({"schema": "genviab-python/1", "rounds": rounds,
+    with open(os.path.join(out, "transcripts", f"{task['id']}.{arm}.json"), "w") as fh:
+        head = {"schema": "genviab-src/1", "lang": lang} if lang == "rust" else {"schema": "genviab-python/1"}
+        json.dump({**head, "rounds": rounds,
                    "accepted": accepted, "token_budget_exhausted": budget_stop}, fh, indent=1)
-    g = gv.grade_python(task, src) if accepted else None
+    g = grade(src) if accepted else None
     row = {"accepted": accepted, "wall_s": wall, "rounds": len(rounds),
            "round_stages": [x.get("stage") or "generator-failed" for x in rounds],
            "verified": bool(accepted and g["passed"] and not rounds[-1].get("truncated")),
@@ -745,6 +823,23 @@ def run_arm_c(a, task, out):
     row["false_acceptance"] = bool(accepted and not row["verified"])
     row["first_green_round"] = len(rounds) - 1 if row["verified"] else None
     return row
+
+
+RS_ERROR_CODE = re.compile(r"\bE\d{4}\b")
+
+
+def rust_exception_types(res):
+    """Arm r's analogue of `exception_types` (XL-1): `panic`/`abort` per
+    faulted run, and the first `E\\d{4}` of a compile failure (else
+    `compile-error`)."""
+    out = []
+    for r in res.get("examples") or []:
+        if not r["passed"] and r["ended"].startswith(("panicked", "aborted")):
+            out.append("panic" if r["ended"].startswith("panicked") else "abort")
+    if res.get("stage") == "check":
+        m = RS_ERROR_CODE.search(res.get("tail") or "")
+        out.append(m.group(0) if m else "compile-error")
+    return out
 
 
 PY_EXC = re.compile(r"\b([A-Z]\w*(?:Error|Exception|Interrupt|Exit|Warning))\b")
@@ -850,7 +945,10 @@ def resolve_model(a):
 def task_row(a, t, out, set_name, bins=None):
     """One task-trial's full row: the arm's row plus identity, the call summary
     and the model-substitution rule. Shared by cmd_run and ae.py (AE-4)."""
-    row = run_arm_a(a, t, out, bins) if a.arm == "a" else run_arm_c(a, t, out)
+    if a.arm == "a":
+        row = run_arm_a(a, t, out, bins)
+    else:
+        row = run_arm_src(a, t, out, "rust" if a.arm == "r" else "python")
     calls = summarize_calls(call_rows(os.path.join(out, "calls", f"{t['id']}.jsonl")))
     row = {"id": t["id"], "set": set_name, "arm": a.arm, "generator": a.generator,
            "category": t.get("category", "transform"),
@@ -878,6 +976,11 @@ def cmd_run(a):
             raise Refused(f"--only names tasks not in the manifest: {unknown}")
         tasks = [t for t in tasks if t["id"] in want]
     paid = a.generator == "micode"
+    if a.arm == "r" and a.generator == "oracle":
+        raise Refused("arm r has no oracle")
+    if a.arm == "r" and a.set == "once":
+        raise Refused("arm r is xlang-route's: the once set's PREREG pins arms a and c")
+    rust = rust_meta() if a.arm == "r" else None
     if a.generator == "oracle" and a.arm == "c" and any(not t.get("reference_py") for t in tasks):
         raise Refused("arm c's oracle answers reference.py: only an ae set has one")
     if a.generator == "oracle" and a.arm == "a":
@@ -923,11 +1026,13 @@ def cmd_run(a):
                        else "PRICES_PER_MTOK (ab/run_ab.py): local CERE, $0" if model_gen else None),
         "bwrap": {"version": version([gv.BWRAP, "--version"]), "base": gv.BWRAP_BASE,
                   "tail": gv.BWRAP_TAIL, "python": version([gv.PYTHON, "--version"])}
-                 if a.arm == "c" else None,
+                 if a.arm in ("c", "r") else None,
         "ledger": {"url": ledger_url(), "selftest_override": ledger_override_set()}
                   if a.set == "once" else None,
         "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     }
+    if rust:
+        meta["rust"] = rust
     if a.set == "once" and paid:
         meta["once_ledger_row"] = once_spend(
             {"manifest_sha256": man_sha, "prereg_sha256": prereg_sha, "arm": a.arm,
@@ -1155,8 +1260,9 @@ def metric_lines(rows):
     tr, bs = m["truncated"], m["budget_stop"]
     out.append(f"- truncated: {tr[0]}/{tr[1]}; budget stops: {bs[0]}/{bs[1]}"
                + (" (WARNING: budget stops above 2%)" if bs[1] and bs[0] / bs[1] > 0.02 else ""))
-    if rows[0]["arm"] == "c":
-        out.append(f"- M5 (Python side): FT-pass {pct(m['ft_pass_kn'][0], n)}, Solve@3 "
+    if rows[0]["arm"] in ("c", "r"):
+        side = "Python" if rows[0]["arm"] == "c" else "Rust"
+        out.append(f"- M5 ({side} side): FT-pass {pct(m['ft_pass_kn'][0], n)}, Solve@3 "
                    f"{pct(sum(bool(r['verified']) for r in s), n)}")
     if rows[0]["arm"] == "a":
         cc = class_counts(rows)
@@ -1225,7 +1331,7 @@ def main(argv=None):
     r.add_argument("--set", choices=("dev", "once"))
     r.add_argument("--set-dir")
     r.add_argument("--candidates", action="store_true")
-    r.add_argument("--arm", choices=("a", "c"), required=True)
+    r.add_argument("--arm", choices=("a", "c", "r"), required=True)
     r.add_argument("--generator", choices=GENERATORS, required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--model", default=None)

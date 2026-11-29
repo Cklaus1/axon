@@ -715,7 +715,7 @@ fn the_safety_net_changes_the_next_round_s_card() {
     let full = LoopConfig::new(axon_bin(), card.clone());
     let t = genloop::run(&i, &gen, &full).transcript;
     assert_eq!(t.rounds[0].card_sha256, t.card_sha256);
-    assert_eq!(gen.prompts()[0], genloop::round0_prompt(&i, &card));
+    assert_eq!(gen.prompts()[0], genloop::round0_prompt(&i, &card, None));
 }
 
 /// The safety net keeps an added section for every remaining round: round 1
@@ -986,4 +986,156 @@ fn a_fixture_with_an_absolute_path_is_never_staged() {
             .is_some_and(|i| i.contains("is not relative")),
         "{rep:?}"
     );
+}
+
+// -- the reference program (xlang-route XL-3) --------------------------------
+
+/// Every round's prompt carries the reference section, and the transcript
+/// records the reference's language, sha256 and size (not its source).
+#[test]
+fn every_round_shows_the_reference_and_the_transcript_records_it() {
+    let src = "print(open('./data/in.txt').read(), end='')\n";
+    let mut c = cfg();
+    c.reference = Some(genloop::Reference {
+        lang: "python".into(),
+        source: src.into(),
+    });
+    let gen = ScriptedGenerator::new([TYPE_ERROR, GOOD]);
+    let t = genloop::run(&with_examples(), &gen, &c).transcript;
+    assert_eq!(t.outcome, LoopOutcome::Accepted, "{}", t.to_json());
+    let section = "## A working python program for this task\n";
+    assert!(gen.prompts().len() == 2 && gen.prompts().iter().all(|p| p.contains(section)));
+    let json: serde_json::Value = serde_json::from_str(&t.to_json()).unwrap();
+    assert_eq!(
+        json["reference"],
+        serde_json::json!({"lang": "python", "sha256": genloop::sha256_hex(src.as_bytes()),
+                           "bytes": src.len()})
+    );
+    assert!(!t.to_json().contains("open('./data/in.txt')"));
+    // No reference: no `reference` key at all (the transcript is today's).
+    let gen = ScriptedGenerator::new([GOOD]);
+    let t = genloop::run(&with_examples(), &gen, &cfg()).transcript;
+    assert!(!t.to_json().contains("\"reference\""), "{}", t.to_json());
+}
+
+/// `compile` in `dir` with a `cmd:` generator answering GOOD.
+fn compile_with(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let intent = dir.join("job.intent.md");
+    std::fs::write(&intent, format!("{HEAD}{EXAMPLES}")).unwrap();
+    std::fs::write(dir.join("good.ax"), GOOD).unwrap();
+    let gen = dir.join("gen.sh");
+    common::write_executable(
+        &gen,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncat {}/good.ax\n",
+            dir.display()
+        ),
+        0o755,
+    );
+    let generator = format!("cmd:{}", gen.display());
+    let transcript = dir.join("t.json");
+    let mut args = vec![
+        "compile",
+        intent.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+        "--generator",
+        &generator,
+        "--transcript",
+        transcript.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    std::process::Command::new(env!("CARGO_BIN_EXE_axon-intent"))
+        .args(&args)
+        .env_remove("AXON_AI_MOCK")
+        .env("AXON_BIN", axon_bin())
+        .current_dir(dir)
+        .output()
+        .expect("spawn axon-intent")
+}
+
+fn said(o: &std::process::Output) -> String {
+    format!(
+        "rc={:?}\nstdout:\n{}\nstderr:\n{}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// 32,768 bytes is shown; 32,769 bytes, non-UTF-8, `--reference-lang` or
+/// `--reference-program` alone and a NAME outside `[a-z0-9+-]{1,16}` exit 2.
+#[test]
+fn a_reference_over_the_cap_or_a_bad_reference_flag_is_refused() {
+    let dir = std::env::temp_dir().join(format!("axon-intent-genloop-ref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at_cap = dir.join("at.py");
+    std::fs::write(&at_cap, format!("#{}\n", "x".repeat(32_766))).unwrap();
+    let over = dir.join("over.py");
+    std::fs::write(&over, format!("#{}\n", "x".repeat(32_767))).unwrap();
+    let latin1 = dir.join("latin1.py");
+    std::fs::write(&latin1, b"# caf\xe9\n").unwrap();
+    let (at_s, over_s, latin1_s) = (
+        at_cap.to_str().unwrap(),
+        over.to_str().unwrap(),
+        latin1.to_str().unwrap(),
+    );
+
+    let o = compile_with(
+        &dir,
+        &["--reference-program", over_s, "--reference-lang", "python"],
+    );
+    assert!(
+        o.status.code() == Some(2) && String::from_utf8_lossy(&o.stderr).contains("32768"),
+        "ATTACK: reference program over cap was accepted (32,769 bytes):\n{}",
+        said(&o)
+    );
+    for (case, extra) in [
+        (
+            "not UTF-8",
+            vec![
+                "--reference-program",
+                latin1_s,
+                "--reference-lang",
+                "python",
+            ],
+        ),
+        ("--reference-lang alone", vec!["--reference-lang", "rust"]),
+        (
+            "--reference-program alone",
+            vec!["--reference-program", at_s],
+        ),
+        (
+            "NAME Rust!",
+            vec!["--reference-program", at_s, "--reference-lang", "Rust!"],
+        ),
+        (
+            "NAME of 17 bytes",
+            vec![
+                "--reference-program",
+                at_s,
+                "--reference-lang",
+                "abcdefghijklmnopq",
+            ],
+        ),
+    ] {
+        let o = compile_with(&dir, &extra);
+        assert!(
+            o.status.code() == Some(2)
+                && String::from_utf8_lossy(&o.stderr).contains("--reference-"),
+            "{case} was not refused:\n{}",
+            said(&o)
+        );
+    }
+    let o = compile_with(
+        &dir,
+        &["--reference-program", at_s, "--reference-lang", "c++"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", said(&o));
+    let t: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("t.json")).unwrap()).unwrap();
+    assert_eq!(t["reference"]["lang"], "c++");
+    assert_eq!(t["reference"]["bytes"], 32_768);
+    let _ = std::fs::remove_dir_all(&dir);
 }

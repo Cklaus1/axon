@@ -78,6 +78,39 @@ pub struct LoopConfig {
     /// under `## 3.` round 0's card keeps ([`auto_sections`]); the safety net
     /// ([`net_sections`]) adds to it for later rounds. `None` = the full card.
     pub card_keep: Option<Vec<String>>,
+    /// `--reference-program` (xlang-route XL-3, an experiment): a working
+    /// program in another language, shown in every round's prompt.
+    pub reference: Option<Reference>,
+}
+
+/// `--reference-program`'s cap in bytes (xlang-route XL-3).
+pub const MAX_REFERENCE_BYTES: usize = 32_768;
+
+/// A working program in another language for the task (xlang-route XL-3):
+/// the prompt shows it; the transcript records only its [`ReferenceRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// The fence language, `[a-z0-9+-]{1,16}`.
+    pub lang: String,
+    pub source: String,
+}
+
+/// What the transcript keeps of a [`Reference`]: never the source itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReferenceRecord {
+    pub lang: String,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+impl Reference {
+    pub fn record(&self) -> ReferenceRecord {
+        ReferenceRecord {
+            lang: self.lang.clone(),
+            sha256: sha256_hex(self.source.as_bytes()),
+            bytes: self.source.len(),
+        }
+    }
 }
 
 impl LoopConfig {
@@ -89,6 +122,7 @@ impl LoopConfig {
             check_timeout: CHECK_TIMEOUT,
             example_timeout: EXAMPLE_TIMEOUT,
             card_keep: None,
+            reference: None,
         }
     }
 }
@@ -475,6 +509,10 @@ pub struct Transcript {
     /// The intent's `## Budget` `tokens` (else [`DEFAULT_TOKEN_BUDGET`]): no
     /// repair round starts once `tokens_reported` is past it.
     pub token_budget: u64,
+    /// `--reference-program` (xlang-route XL-3): its language, sha256 and
+    /// size; absent without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ReferenceRecord>,
 }
 
 impl Transcript {
@@ -510,8 +548,8 @@ pub fn run(intent: &Intent, generator: &dyn Generator, cfg: &LoopConfig) -> Loop
     for round in 0..=repairs {
         let (card, card_sections) = round_card(&cfg.card, keep.as_deref());
         let prompt = match &previous {
-            None => round0_prompt(intent, &card),
-            Some((src, fb)) => repair_prompt(intent, &card, src, fb),
+            None => round0_prompt(intent, &card, cfg.reference.as_ref()),
+            Some((src, fb)) => repair_prompt(intent, &card, cfg.reference.as_ref(), src, fb),
         };
         let t = Instant::now();
         let mut rec = RoundRecord {
@@ -599,6 +637,7 @@ pub fn run(intent: &Intent, generator: &dyn Generator, cfg: &LoopConfig) -> Loop
         tokens,
         tokens_reported,
         token_budget,
+        reference: cfg.reference.as_ref().map(Reference::record),
     };
     let resolved = match accepted {
         Some(mut r) if outcome == LoopOutcome::Accepted => {
@@ -1145,17 +1184,41 @@ const ANSWER_RULES: &str = "## Answer\nReply with the complete Axon program and 
 (bare source or one ```axon block). `fn main() -> i64` returns the exit status; never call \
 `exit()`.\n";
 
-/// Round 0: card + task + answer rules.
-pub fn round0_prompt(intent: &Intent, card: &str) -> String {
-    format!("{card}\n\n{}\n{ANSWER_RULES}", task_statement(intent))
+/// The `--reference-program` section (xlang-route XL-3): between the task
+/// statement and the answer rules; nothing at all without a reference.
+fn reference_section(reference: Option<&Reference>) -> String {
+    match reference {
+        Some(r) => format!(
+            "## A working {lang} program for this task\nIt passes the visible examples. Write the \
+             Axon program that does the same.\n```{lang}\n{}\n```\n\n",
+            r.source.trim_end_matches('\n'),
+            lang = r.lang
+        ),
+        None => String::new(),
+    }
+}
+
+/// Round 0: card + task (+ the reference program) + answer rules.
+pub fn round0_prompt(intent: &Intent, card: &str, reference: Option<&Reference>) -> String {
+    format!(
+        "{card}\n\n{}\n{}{ANSWER_RULES}",
+        task_statement(intent),
+        reference_section(reference)
+    )
 }
 
 /// A repair round: round 0's text, the previous candidate and its feedback.
-pub fn repair_prompt(intent: &Intent, card: &str, previous: &str, feedback: &str) -> String {
+pub fn repair_prompt(
+    intent: &Intent,
+    card: &str,
+    reference: Option<&Reference>,
+    previous: &str,
+    feedback: &str,
+) -> String {
     format!(
         "{}\n## Your previous program\n```axon\n{previous}\n```\n\n## What went wrong\n{feedback}\n\n\
          Fix the program. Reply with the complete corrected program only.\n",
-        round0_prompt(intent, card)
+        round0_prompt(intent, card, reference)
     )
 }
 
@@ -1480,5 +1543,82 @@ mod tests {
         // The same error on a line that calls only kept builtins adds nothing.
         let other = "fn main() -> i64 {\n    let r: i64 = str_len(\"1\")\n    0\n}\n";
         assert!(net_sections(&card(), &always(), &rejected(other, &[E0102_JSON_PARSE])).is_empty());
+    }
+
+    // -- the reference program (xlang-route XL-3) --------------------------------
+
+    /// The prompt fixture: PLAIN with one example, and a fixed stand-in card (the
+    /// real card changes with the language; the pins must not).
+    const STAND_IN_CARD: &str = "CARD: the Axon language card (test stand-in)\n";
+    const EXAMPLES: &str = "\n## Examples\n\n### counts two lines\n- input ./data/in.txt:\n\
+```fixture\nalpha\nbeta\n```\n- output ./out/n.txt:\n```fixture\n2\n```\n- exit: 0\n";
+
+    fn exampled() -> Intent {
+        intent::parse(&format!("{PLAIN}{EXAMPLES}")).expect("the test intent parses")
+    }
+
+    /// sha256 of `round0_prompt` / `repair_prompt(.., "fn main", "bad")` on the
+    /// fixture, generated from the code before XL-3 (commit a1057f8c).
+    const ROUND0_PIN: &str = "180e5029164c88523a897ef104f59bf52c52b326cdd5ffb1e2191d6e8510b2dc";
+    const REPAIR_PIN: &str = "0ea7fbd908f980071f6a3a839a1c6f780d991b1bd5b3c06badc8d723e2daa739";
+
+    #[test]
+    fn without_a_reference_the_prompts_are_byte_identical_to_before_xl3() {
+        let i = exampled();
+        let r0 = round0_prompt(&i, STAND_IN_CARD, None);
+        let rp = repair_prompt(&i, STAND_IN_CARD, None, "fn main", "bad");
+        let (g0, gr) = (sha256_hex(r0.as_bytes()), sha256_hex(rp.as_bytes()));
+        assert!(
+            g0 == ROUND0_PIN && gr == REPAIR_PIN,
+            "ATTACK: None rendered a reference section (round 0 {g0}, repair {gr}; pinned \
+         {ROUND0_PIN}, {REPAIR_PIN}):\n{r0}"
+        );
+    }
+
+    const RUST_REF: &str = "fn main() {\n    std::process::exit(0);\n}\n";
+    const RUST_SECTION: &str = "## A working rust program for this task\nIt passes the visible \
+examples. Write the Axon program that does the same.\n```rust\nfn main() {\n    \
+std::process::exit(0);\n}\n```\n";
+
+    fn rust_ref() -> Reference {
+        Reference {
+            lang: "rust".into(),
+            source: RUST_REF.into(),
+        }
+    }
+
+    #[test]
+    fn a_reference_section_goes_after_the_examples_and_before_the_answer() {
+        let i = exampled();
+        let r = rust_ref();
+        let p = round0_prompt(&i, STAND_IN_CARD, Some(&r));
+        let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("{s:?} is not in:\n{p}"));
+        let (example, section, answer) = (
+            at("### counts two lines\n"),
+            at(RUST_SECTION),
+            at("## Answer\n"),
+        );
+        assert!(
+            example < section && section < answer,
+            "the reference section is not between the examples and `## Answer`:\n{p}"
+        );
+        // The section is the only difference from the prompt without one.
+        assert_eq!(
+            p.replacen(RUST_SECTION, "", 1)
+                .replacen("\n\n## Answer", "\n## Answer", 1),
+            round0_prompt(&i, STAND_IN_CARD, None)
+        );
+    }
+
+    #[test]
+    fn a_repair_prompt_carries_the_reference_section() {
+        let i = exampled();
+        let r = rust_ref();
+        let rp = repair_prompt(&i, STAND_IN_CARD, Some(&r), "fn main", "bad");
+        assert!(
+            rp.contains(RUST_SECTION),
+            "ATTACK: repair prompt dropped the reference section:\n{rp}"
+        );
+        assert!(rp.starts_with(&round0_prompt(&i, STAND_IN_CARD, Some(&r))));
     }
 }
