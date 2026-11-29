@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axon-forge/spec/v0.4/intelligence-evidence-payload.schema.json",
+  "title": "IntelligenceEvidencePayload",
+  "description": "Forge Intelligence observation attached to a canonical CX-32 evidence identity. Not an admission and not a VerifiedProperty.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["axon_evidence_ref", "kind", "subject_ref", "evidence_class", "execution_status", "verification_status", "observations", "is_admission"],
+  "properties": {
+    "axon_evidence_ref": {"type": "string", "minLength": 1},
+    "kind": {"enum": ["consensus", "differential", "property", "mutation", "oracle", "certificate", "guard_regression", "exactness_qualification", "binding_qualification", "pathway_equivalence"]},
+    "subject_ref": {"type": "string", "minLength": 1},
+    "evidence_class": {"enum": ["E0", "E1", "E2", "E3", "E4", "E5"]},
+    "execution_status": {"enum": ["SUCCESS", "ERROR", "TIMEOUT", "CANCELLED", "UNSUPPORTED"]},
+    "verification_status": {"enum": ["PASS", "FAIL", "INCONCLUSIVE", "NOT_RUN"]},
+    "proposed_claim_type": {"enum": ["ObservedFact", "DerivedFact", "StatisticalEstimate", "VerifiedProperty", "ProofBackedProperty"]},
+    "oracle_ref": {"type": "string"},
+    "oracle_independent_of_candidate": {"type": "boolean"},
+    "methods": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "coverage": {"type": "string"},
+    "assumptions": {"type": "array", "items": {"type": "string"}},
+    "external_execution_ref": {"type": "string"},
+    "observations": {"type": "object"},
+    "limits": {"type": "array", "items": {"type": "string"}},
+    "is_admission": {"const": false}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"verification_status": {"const": "PASS"}}, "required": ["verification_status"]},
+      "then": {"properties": {"execution_status": {"const": "SUCCESS"}}}
+    },
+    {
+      "if": {"properties": {"evidence_class": {"enum": ["E3", "E4", "E5"]}, "verification_status": {"enum": ["PASS", "FAIL"]}}, "required": ["evidence_class", "verification_status"]},
+      "then": {"required": ["oracle_ref", "oracle_independent_of_candidate", "external_execution_ref"]}
+    }
+  ]
+}

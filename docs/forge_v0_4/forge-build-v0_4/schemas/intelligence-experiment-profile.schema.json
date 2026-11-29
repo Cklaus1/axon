@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axon-forge/spec/v0.4/intelligence-experiment-profile.schema.json",
+  "title": "IntelligenceExperimentProfile",
+  "description": "Forge Intelligence facts attached to a canonical CX-33 experiment. Forge does not own the experiment.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["axon_experiment_ref", "candidate_ref", "incumbent_ref", "mutation_class", "hard_invariants", "baselines"],
+  "properties": {
+    "axon_experiment_ref": {"type": "string", "minLength": 1},
+    "candidate_ref": {"type": "string", "minLength": 1},
+    "incumbent_ref": {"type": "string", "minLength": 1},
+    "mutation_class": {"enum": ["micromachine_implementation", "verification_plan", "pathway_graph", "loop_strategy", "weight_space_core", "weight_space_binding", "neural_program", "performance_variant", "recurrence_profile", "weight_edit"]},
+    "hard_invariants": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "baselines": {"type": "array", "minItems": 1, "items": {"type": "string"}, "contains": {"const": "direct_native"}},
+    "workload_ref": {"type": "string"},
+    "obligation_refs": {"type": "array", "items": {"type": "string"}},
+    "strategy_ref": {"type": "string"}
+  }
+}
