@@ -140,6 +140,7 @@ the lanes' `NOTES.md` files and the integrator's (`/var/tmp/r51-tmp/FI/{a,b,c,d,
 | lanes merged (`79679ed0`) | - | 208 tests |
 | integration cleanup (`e83538ec`) | bench: 15; ws: 19 | 210 tests |
 | FI-11 (`4d0e928b`) | cli: 11, 3.4; smoke: 1, 6.3 (10.7 when run beside cli) | 222 tests, 30.6 s of test time, 31.0 s wall |
+| implementation review fixes R1-R5 (`060f6f44`) | verify: 24; perf_report: 25; proc: 20, 2.1; guard: 13; bench: 16; contracts: 25 | 233 tests, 29.2 s of test time, 31.1 s wall |
 
 At `4d0e928b` the largest files are bench 8.2 s, smoke 6.3 s, attach 3.9 s, cli 3.4 s, ws 2.2 s, proc 2.0 s,
 pathway 1.7 s and guard 1.6 s. The budget is 60 s.
@@ -151,3 +152,6 @@ pathway 1.7 s and guard 1.6 s. The budget is 60 s.
   artifact admission 12.1 s, nested crates under 0.1 s, `v022_refusal_coverage.py` 9.1 s, `test_gate_lane.py` 85.9 s,
   `gate_lane.py check` 0.1 s (477 units). Package validator 0.1 s.
 - Strict gate: baseline 6757 s (Step 0). The final gate's time is not recorded here; it runs after this commit.
+- Implementation review (`/var/tmp/r51-tmp/FI/review/impl-review.md`): five defects reproduced on `d5660c1b`, fixed
+  test-first in `060f6f44`. Before the fix the seven new regression tests failed (verify 3, perf_report 2, proc 2;
+  the two proc tests took 64 s because the escaped processes held the wait); after it the crate has 233 tests.
