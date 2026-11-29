@@ -1064,6 +1064,9 @@ def cmd_xlang_run(a):
 XLT_SCHEMA = "axon-xlang-translate/1"
 # Card 4's sha256 (crates/axon-core/card-versions.txt, line 4): the card D was measured on.
 CARD4_SHA256 = "b17f46c270de5568f4b33a5b042f4d32348d477369f44b78685d09d2b79078f2"
+# `axon-intent compile --reference-program`'s size cap (genloop.rs, XL-3): an
+# accepted source over it is the route's failure, never sent (XLI-2).
+REFERENCE_CAP_BYTES = 32768
 
 
 def source_accepted(row):
@@ -1203,6 +1206,10 @@ def cmd_xlang_translate(a):
     if seeds and len(set(seeds)) != len(seeds):
         raise Refused(f"--seeds repeats a seed: {seeds}")
     smeta, seeds, src_rows = xl_source(runs, a.from_run, a.lang, tasks, seeds, man_sha)
+    if a.lang == "rust" and smeta["rust_pin"]["sha256"] != G.rust_meta()["sha256"]:
+        # The pin is what makes the source run's rust rows comparable (XL-0 item 6, XLI-3).
+        raise Refused(f"--from {a.from_run}: its rust_pin {smeta['rust_pin']['sha256'][:12]} is not "
+                      f"this toolchain's {G.rust_meta()['sha256'][:12]}")
     bins = bins_of(a.bin)
     bp = bin_pins(bins)
     if bp["card_sha256"] != CARD4_SHA256:
@@ -1271,10 +1278,14 @@ def cmd_xlang_translate(a):
         else:
             tp = os.path.join(runs, a.from_run, a.lang, f"s{s}", "transcripts", f"{t['id']}.{arm}.json")
             source = json.load(open(tp))["rounds"][-1]["source"]
-            x = copy.copy(ns)
-            x.seed, x.arm, x.reference = s, "a", (a.lang, source)
-            row = G.task_row(x, t, sub_out(run_dir, "translate", s), set_version, bins)
-            row.update(ident, route_failed=None)
+            if len(source.encode()) > REFERENCE_CAP_BYTES:
+                row = {**ident, "route_failed": "reference-over-cap",
+                       "accepted": False, "verified": False, "infra": False}
+            else:
+                x = copy.copy(ns)
+                x.seed, x.arm, x.reference = s, "a", (a.lang, source)
+                row = G.task_row(x, t, sub_out(run_dir, "translate", s), set_version, bins)
+                row.update(ident, route_failed=None)
         row["bin"] = "translate"
         append_jsonl(xl_rows_path(run_dir, "translate", s), row)
         if direct is None:
@@ -1307,7 +1318,7 @@ def cmd_xlang_translate(a):
            "from": a.from_run, "lang": a.lang, "set": meta["set"], "model": model, "direct": direct,
            "n": len(scored), "n_accepted": len(acc), "infra": [k, n],
            "route_failed": {f: sum(tr[u]["route_failed"] == f for u in units)
-                            for f in ("source-infra", "source-not-accepted")},
+                            for f in ("source-infra", "source-not-accepted", "reference-over-cap")},
            "t": rate(acc, lambda u: tr[u]["verified"]),
            "e2e": rate(scored, lambda u: tr[u]["verified"]),
            "d": rate(scored, lambda u: dr[u].get("verified")),
@@ -1341,7 +1352,8 @@ XLR_SCHEMA = "axon-xlang-report/1"
 
 
 def xl_meta(runs, rid, kind, flag):
-    """A run's dir and meta.json, refused unless it is an `xlang <kind>` run."""
+    """A run's dir and meta.json, refused unless it is a finished, unvoided
+    `xlang <kind>` run (its row.json exists and is not VOID)."""
     d = os.path.join(runs, rid)
     mp = os.path.join(d, "meta.json")
     if "/" in rid or not os.path.exists(mp):
@@ -1349,6 +1361,12 @@ def xl_meta(runs, rid, kind, flag):
     m = json.load(open(mp))
     if m.get("kind") != f"xlang-{kind}":
         raise Refused(f"{flag} {rid}: not an `xlang {kind}` run")
+    rp = os.path.join(d, "row.json")
+    if not os.path.exists(rp):
+        raise Refused(f"{flag} {rid}: no row.json (the run did not finish)")
+    row = json.load(open(rp))
+    if row.get("void"):
+        raise Refused(f"{flag} {rid}: the run is VOID ({row.get('notes') or 'no notes'})")
     return d, m
 
 
@@ -1384,9 +1402,14 @@ def row_tokens(r):
     return (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0)
 
 
+def cache_hit_rows(rows):
+    """[rows holding a cache hit, rows]: a hit's wall is a replay's, not a call's."""
+    return [sum(bool(r.get("cache_hits")) for r in rows), len(rows)]
+
+
 def route_cost(tokens, verified, wall):
     """Model tokens (cached replies count: each was a call) per verified Axon
-    program; wall only for a fresh route (None when reused)."""
+    program; wall only for a fresh route with no cache hit (None otherwise)."""
     per = lambda x: round(x / verified, 1) if verified and x is not None else None
     return {"tokens": tokens, "verified": verified, "tokens_per_verified": per(tokens),
             "wall_s": None if wall is None else round(wall, 1), "wall_s_per_verified": per(wall)}
@@ -1415,7 +1438,7 @@ def cmd_xlang_report(a):
     runs = private_path(a.runs_dir or os.path.join(PRIVATE, "runs"), "--runs-dir")
     sdir, smeta = xl_meta(runs, a.src_run, "run", "SRC_RUN")
     seeds = smeta["model"]["seeds"]
-    langs = list(smeta["langs"]) + (["python"] if smeta.get("python") else [])
+    langs = list(smeta["langs"])  # `xlang run` lists a reused python here too
     src = {lang: xl_unit_rows(sdir, lang, seeds, f"SRC_RUN {a.src_run}") for lang in langs}
     units = sorted(src[langs[0]], key=lambda u: (u[1], u[0]))
     if not units or any(set(src[lang]) != set(units) for lang in langs):
@@ -1470,8 +1493,9 @@ def cmd_xlang_report(a):
             for r in failed:
                 st = (r.get("round_stages") or ["none"])[-1]
                 final[st] = final.get(st, 0) + 1
-            wall = None if reused else sum((s[u].get("wall_s") or 0) for u in scored) + \
-                sum((t[u].get("wall_s") or 0) for u in accepted)
+            summed = [s[u] for u in scored] + [t[u] for u in accepted]
+            b["cache_hits"] = hits = cache_hit_rows(summed)
+            wall = None if reused or hits[0] else sum((r.get("wall_s") or 0) for r in summed)
             b.update({
                 "translate_run": rid,
                 "T": kn_rate(accepted, ok),
@@ -1496,12 +1520,15 @@ def cmd_xlang_report(a):
            "units": [{"id": u[0], "seed": u[1], "infra": u in bad} for u in pool]}
     if D is not None:
         fresh = direct[1].get("direct") is None
+        hits = cache_hit_rows([D[u] for u in scored])
         out["direct"] = {
             "from": direct[0], "reused_from": None if fresh else direct[1]["direct"].get("reused_from"),
             "D": kn_rate(scored, d_ok),
             "budget_stop": sum(bool(D[u].get("budget_stop")) for u in scored),
+            "cache_hits": hits,
             "cost": route_cost(sum(row_tokens(D[u]) for u in scored), sum(bool(d_ok(u)) for u in scored),
-                               sum((D[u].get("wall_s") or 0) for u in scored) if fresh else None)}
+                               sum((D[u].get("wall_s") or 0) for u in scored) if fresh and not hits[0]
+                               else None)}
     if "rust" in e2e_of and "python" in e2e_of:
         out["delta_rp"], out["diffs_rp"] = unit_signflip(scored, e2e_of["rust"], e2e_of["python"], family_of)
     path = os.path.join(sdir, "xlang-report.json")
@@ -1517,8 +1544,10 @@ def xl_report_text(out, path):
     sf = lambda p: "-" if p is None else (f"{p['delta']:+.3f} [{p['ci95'][0]:+.3f}, {p['ci95'][1]:+.3f}] "
                                           f"p {p['p_two_sided']:.3f}, {p['n_tasks']} tasks, "
                                           f"{p['n_families']} families")
-    cost = lambda c: (f"tokens/verified {fmt(c['tokens_per_verified'])}, wall "
-                      + ("not reported (reused)" if c["wall_s"] is None else f"{c['wall_s']} s"))
+    def cost(c, hits, reused):
+        wall = ("not reported (reused)" if reused else
+                f"n/a (cache hits {hits[0]}/{hits[1]})" if hits[0] else f"{c['wall_s']} s")
+        return f"tokens/verified {fmt(c['tokens_per_verified'])}, wall {wall}"
     k, n = out["infra"]
     lines = [f"ae xlang report: {out['src_run']}, seeds {out['seeds']}, n {out['n']} "
              f"(infra {k}/{n}{', INVALID: infra > 5%' if out['invalid'] else ''}"
@@ -1529,7 +1558,7 @@ def xl_report_text(out, path):
         if "T" in b:
             lines.append(f"  T {kn(b['T'])}, T on verified sources {kn(b['T_verified_source'])} "
                          f"(descriptive), E2E {kn(b['E2E'])}, budget stops {b['budget_stop_T']}, "
-                         f"{cost(b['cost'])}")
+                         f"{cost(b['cost'], b['cache_hits'], b['source_reused'])}")
             if "delta" in b:
                 lines.append(f"  Delta_{x} = E2E - D: {sf(b['delta'])}")
             c = b["classes"]
@@ -1542,7 +1571,8 @@ def xl_report_text(out, path):
         dd = out["direct"]
         lines.append(f"- D (card 4, no reference; from {dd['from']}"
                      f"{', reused from ' + dd['reused_from'] if dd['reused_from'] else ''}): {kn(dd['D'])}, "
-                     f"budget stops {dd['budget_stop']}, {cost(dd['cost'])}")
+                     f"budget stops {dd['budget_stop']}, "
+                     f"{cost(dd['cost'], dd['cache_hits'], dd['reused_from'])}")
     if "delta_rp" in out:
         lines.append(f"- Delta_RP = E2E_rust - E2E_python: {sf(out['delta_rp'])}")
     lines.append(f"- instances: {path}")

@@ -992,7 +992,8 @@ def xlang_translate():
                by.get("t3", {}).get("route_failed") == "source-infra"
                and not any(" (three)" in p for p in with_ref)
                and row.get("n") == 2 and row.get("infra") == [1, 3] and row.get("n_accepted") == 1
-               and row.get("route_failed") == {"source-infra": 1, "source-not-accepted": 1},
+               and row.get("route_failed") == {"source-infra": 1, "source-not-accepted": 1,
+                                               "reference-over-cap": 0},
                {k: row.get(k) for k in ("n", "infra", "n_accepted", "route_failed", "notes")})
 
         # (q) an AG-5-shaped `ae run` on the same set, bins and series: its cand rows are D.
@@ -1057,6 +1058,45 @@ def xlang_translate():
         expect("xl (r): a --bin whose card sha256 is not card 4's refuses",
                rc == 1 and "not card 4" in out and rid is None and len(fake.requests) == n0,
                (rc, out[-300:], rid))
+
+        # XLI-3: --lang rust refuses a source run whose rust_pin is not this toolchain's.
+        pin_id = src + "-pin"
+        shutil.copytree(os.path.join(runs, src), os.path.join(runs, pin_id))
+        mp = os.path.join(runs, pin_id, "meta.json")
+        m = json.load(open(mp))
+        m["rust_pin"]["sha256"] = "0" * 64
+        with open(mp, "w") as fh:
+            json.dump(m, fh)
+        n0 = len(fake.requests)
+        rc, out, rid = run("xlang", "translate", "--from", pin_id, "--lang", "rust", "--bin", cand,
+                           "--label", "pin", "--generator", "http", "--cache-dir", os.path.join(root, "c-pin"))
+        expect("xl (XLI-3): --lang rust refuses a source run whose rust_pin differs, naming it",
+               rc == 1 and "rust_pin" in out and rid is None and len(fake.requests) == n0,
+               (rc, out[-300:], rid))
+
+        # XLI-2: an accepted source over the 32,768-byte cap is the route's failure, not infra.
+        tp1 = os.path.join(runs, src, "python", "s0", "transcripts", "t1.c.json")
+        tj = json.load(open(tp1))
+        tj["rounds"][-1]["source"] += "#" * (32768 + 1 - len(tj["rounds"][-1]["source"].encode()))
+        with open(tp1, "w") as fh:
+            json.dump(tj, fh)
+        n0 = len(fake.requests)
+        rc, out, rid = translate("cap")
+        new = [r["messages"][0]["content"] for r in fake.requests[n0:]]
+        rp = os.path.join(runs, rid or "none", "translate", "s0", "rows.jsonl")
+        by = {r["id"]: r for r in ([json.loads(l) for l in open(rp) if l.strip()] if os.path.exists(rp) else [])}
+        row = json.load(open(os.path.join(runs, rid, "row.json"))) if rid and os.path.exists(
+            os.path.join(runs, rid, "row.json")) else {}
+        t1 = by.get("t1", {})
+        expect("xl (XLI-2): an accepted source over the cap makes no call and fails the route "
+               "(reference-over-cap, not infra): n 2, T 0, E2E 0, tallied",
+               t1.get("route_failed") == "reference-over-cap" and t1.get("infra") is False
+               and t1.get("verified") is False and not any(section in p for p in new)
+               and row.get("n") == 2 and row.get("infra") == [1, 3] and row.get("n_accepted") == 1
+               and row.get("t") == 0.0 and row.get("e2e") == 0.0
+               and (row.get("route_failed") or {}).get("reference-over-cap") == 1,
+               (rc, out[-300:], {k: t1.get(k) for k in ("route_failed", "infra", "verified")},
+                {k: row.get(k) for k in ("n", "infra", "n_accepted", "t", "e2e", "route_failed")}))
     finally:
         fake.close()
         shutil.rmtree(d)
@@ -1090,6 +1130,8 @@ def xr_fixture(runs):
     def meta(rid, m):
         with open(os.path.join(runs, rid, "meta.json"), "w") as fh:
             json.dump(m, fh)
+        with open(os.path.join(runs, rid, "row.json"), "w") as fh:
+            json.dump({"void": False, "notes": ""}, fh)
     base = lambda i: {"id": XR_UNITS[i][0], "seed": XR_UNITS[i][1], "trial": XR_UNITS[i][1],
                       "family": XR_FAMILY[XR_UNITS[i][0]]}
     for lang, vals in XR_SRC.items():
@@ -1097,7 +1139,7 @@ def xr_fixture(runs):
                                truncated_rounds=[], infra=lang == "python" and i == 5,
                                input_tokens=100, output_tokens=10, wall_s=2.0)
                           for i, (b, v, a) in enumerate(vals)])
-    meta("SRC", {"kind": "xlang-run", "langs": ["rust"], "python": {"reused_from": "ag5"},
+    meta("SRC", {"kind": "xlang-run", "langs": ["rust", "python"], "python": {"reused_from": "ag5"},
                  "model": {"seeds": [0, 1]}})
     d_rows = [dict(base(i), verified=bool(v), infra=False, budget_stop=i == 3, input_tokens=300,
                    output_tokens=30, wall_s=4.0) for i, v in enumerate(XR_D)]
@@ -1182,6 +1224,39 @@ def xlang_report():
         expect("xl (s): stdout names no task (the ids are only in the private report file)",
                rep and not any(t in out for t, _ in XR_UNITS) and "taskalpha" in open(p).read()
                and "n 5" in out, out[-600:])
+
+        # XLI-4: a cache hit among the summed rows nulls the route's wall.
+        rewrite_jsonl(os.path.join(runs, "TR", "translate", "s0", "rows.jsonl"),
+                      lambda rows: rows[0].update(cache_hits=1))
+        rc, out = py(d, "ae.py", "xlang", "report", "SRC", "--translate", "TP", "TR", "--runs-dir", runs)
+        rep = json.load(open(p)) if os.path.exists(p) else {}
+        rc_ = ((rep.get("per_lang") or {}).get("rust") or {})
+        expect("xl (XLI-4): a cache hit in the rust route's rows nulls its wall (n/a, hits 1/9); D's stays",
+               (rc_.get("cost") or {}).get("wall_s") is None and rc_.get("cache_hits") == [1, 9]
+               and "n/a (cache hits 1/9)" in out
+               and ((rep.get("direct") or {}).get("cost") or {}).get("wall_s") == 20.0,
+               (rc, out[-600:], rc_.get("cost"), rc_.get("cache_hits")))
+
+        # XLI-1: a missing or VOID row.json of SRC, a --translate run or --direct-from refuses, naming it.
+        shutil.copytree(os.path.join(runs, "TP"), os.path.join(runs, "TD"))
+        for rid, how in (("SRC", "void"), ("TP", "void"), ("TR", "missing"), ("TD", "void")):
+            rj = os.path.join(runs, rid, "row.json")
+            saved = open(rj).read()
+            if how == "void":
+                with open(rj, "w") as fh:
+                    json.dump({"void": True, "notes": "VOID: INVALID: CANARY in 1 reply transcript(s)"}, fh)
+            else:
+                os.remove(rj)
+            if os.path.exists(p):
+                os.remove(p)
+            extra = ("--direct-from", "TD") if rid == "TD" else ()
+            rc, out = py(d, "ae.py", "xlang", "report", "SRC", "--translate", "TP", "TR", *extra,
+                         "--runs-dir", runs)
+            expect(f"xl (XLI-1): a {how} row.json of {rid} refuses the report, naming the run",
+                   rc == 1 and "REFUSED" in out and f" {rid}:" in out and not os.path.exists(p),
+                   (rc, out[-300:]))
+            with open(rj, "w") as fh:
+                fh.write(saved)
     finally:
         shutil.rmtree(d)
         shutil.rmtree(root)

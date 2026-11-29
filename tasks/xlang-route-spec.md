@@ -184,6 +184,8 @@ no receipt regress.
   `wall_s` equal a JSON pinned from pre-refactor code (a fixture committed before the refactor).
 - Each guard is shown live by a hand mutation (one character added to `python_prompt` -> (i) and (i2) FAIL),
   recorded in the lane NOTES.
+- `[REVISED: build 2026-11-28 (XLI-5): (i2) also pins each row's call-log `prompt_sha256` list (the prompts the
+  fake CERE received), not only the rows. Arm r refuses `--set once`: the once set's PREREG pins arms a and c.]`
 
 **Acceptance:** (i), (i2), (j)-(l) pass.
 
@@ -313,6 +315,16 @@ ae.py xlang translate --from RUN_ID --lang rust|python --bin DIR --label L [--di
 - (q) `--direct-from` refuses in each case: a regrade mismatch, a truncated-last-round row whose `verified` is
   inconsistent, a `temperature` mismatch. Each refusal names the unit or field.
 - (r) A `--bin` whose card sha is not card 4 refuses.
+- `[REVISED: build 2026-11-28 (XLI-5): (p) captures the prompt text from the selftest `FakeCere`'s request log
+  (the http driver's request body), not from `CAPTURE_DRIVER`'s `prompt.txt`: translate runs arm a through the
+  http generator, and the fake CERE logs each request verbatim.]`
+- `[REVISED: build 2026-11-28 (XLI-2): an accepted source over 32,768 bytes (encoded; XL-3's cap) makes no call and
+  gets `{route_failed: "reference-over-cap", verified: false, infra: false}`: it counts as a T failure and E2E 0,
+  stays in n and in D, and is tallied in `route_failed`. Sending it would exit 2 and make the unit infra, a
+  size-correlated exclusion.]`
+- `[REVISED: build 2026-11-28 (XLI-3): with `--lang rust`, the source run's `rust_pin` sha must equal
+  `G.rust_meta()`'s at start, else a refusal naming `rust_pin` (conservative: the pin is what makes the source
+  run's rows comparable). Translate compiles no Rust, so there is no per-seed check.]`
 
 **Acceptance:** (p)-(r) pass.
 
@@ -358,6 +370,12 @@ reports the reused Python rows' tokens. Wall is summed over the same rows and is
 reused D. With several `--translate` runs and no `--direct-from`, their D rows must agree unit by unit (else a
 refusal naming `--direct-from`). Infra over 5% prints INVALID and exits 1, as `xlang run` does. Tempting tasks sit
 outside every denominator, as in `genviab`'s `scored_rows`.]`
+
+`[REVISED: build 2026-11-28 (XLI-1, XLI-4, XLI-5, XLI-7): the report loads the `row.json` of SRC_RUN, every
+`--translate` run and `--direct-from`, and refuses when one is missing or `void`, naming the run. Wall is also
+`null` (printed "n/a (cache hits k/n)") when any summed row has `cache_hits > 0`: a replay's wall is not a call's.
+`--direct-from` takes an `xlang translate` run of SRC_RUN (its D ran fresh or passed XL-4's reuse proofs there),
+not an AG run. The language list is SRC_RUN's `langs`, which already holds a reused `python`.]`
 
 ## 3. Runs (after XL-0..XL-5 merge; each preceded by a `PREREG-ae.md` section appended before the run)
 
