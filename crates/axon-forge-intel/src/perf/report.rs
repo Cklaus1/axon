@@ -37,16 +37,23 @@
 //!
 //! 1. `HOLD` when any row has a limitation that marks stub data
 //!    ([`is_mock_limitation`]), or any required metric of any arm or any
-//!    lifecycle cost is unknown;
+//!    lifecycle cost is unknown, or a named baseline has no arm
+//!    ([`BASELINE_NOT_MEASURED`]): the candidate was not compared with it;
 //! 2. else `STOP` when the candidate has fewer verified successes than the
 //!    incumbent, or the incumbent dominates it on (verified successes, cost,
 //!    latency);
 //! 3. else `SUBMIT` when there is a break-even, which needs matched
-//!    correctness and a measured positive saving;
+//!    correctness and a measured positive saving, and the candidate shows a
+//!    measured benefit over every baseline ([`BASELINE_NOT_BEATEN`]);
 //! 4. else `HOLD`.
 //!
 //! Correctness is matched when the candidate verifies every task the
-//! incumbent verifies and has no more wrong acceptances.
+//! incumbent verifies and has no more wrong acceptances. Against a baseline
+//! the same holds, and the benefit is a placed Pareto point better than the
+//! baseline's on at least one of the three axes (package
+//! `profiles/intelligence/SPEC.md` section 7: promoted "only if it shows a
+//! measured benefit over the native and text-tool baselines at matched
+//! correctness").
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -76,6 +83,9 @@ pub const BREAK_EVEN: &str = "break_even:";
 /// The limitation for a named baseline that has no arm in the rows starts
 /// with this.
 pub const BASELINE_NOT_MEASURED: &str = "baseline_not_measured:";
+/// The limitation for a measured baseline the candidate shows no benefit
+/// over, at matched correctness, starts with this.
+pub const BASELINE_NOT_BEATEN: &str = "baseline_not_beaten:";
 
 const FRACTION_DIGITS: usize = 18;
 const ONE: i128 = 1_000_000_000_000_000_000;
@@ -206,6 +216,7 @@ impl MeasurementSet {
             .collect::<Result<Vec<_>>>()?;
         r.opt("arms");
         r.opt("generator");
+        r.opt("direct_generator");
         r.finish()?;
         let mut c = Obj::new(COMPARISON, "$", comparison)?;
         let set = MeasurementSet {
@@ -646,6 +657,15 @@ pub fn report(
             format!("the baselines do not contain {DIRECT_NATIVE:?} (I009)"),
         ));
     }
+    if m.baselines.contains(&m.candidate_arm) {
+        return Err(refuse(
+            "candidate_arm",
+            format!(
+                "{:?} is a named baseline; a candidate is not compared with itself",
+                m.candidate_arm
+            ),
+        ));
+    }
     for (name, cost) in [
         ("discovery", &m.lifecycle_costs.discovery),
         ("compilation", &m.lifecycle_costs.compilation),
@@ -658,12 +678,19 @@ pub fn report(
     let arms: Vec<PerformanceArm> = by_arm.iter().map(|(name, runs)| arm(name, runs)).collect();
     let (incumbent, candidate) = (&arms[0], &arms[1]);
 
-    let matched = candidate.wrong_accepted <= incumbent.wrong_accepted
-        && by_arm[0]
-            .1
-            .iter()
-            .zip(&by_arm[1].1)
-            .all(|(theirs, ours)| !passed(theirs) || passed(ours));
+    // Whether the candidate verifies every task arm `i` verifies and accepts
+    // no more wrong results, for every arm `i`.
+    let matched_by_arm: Vec<bool> = (0..arms.len())
+        .map(|i| {
+            candidate.wrong_accepted <= arms[i].wrong_accepted
+                && by_arm[i]
+                    .1
+                    .iter()
+                    .zip(&by_arm[1].1)
+                    .all(|(theirs, ours)| !passed(theirs) || passed(ours))
+        })
+        .collect();
+    let matched = matched_by_arm[0];
     let break_even = if matched {
         // `arm` writes the cost metric of every arm.
         break_even(
@@ -690,9 +717,10 @@ pub fn report(
             limitations.push(entry);
         }
     }
-    if let Err(why) = &break_even {
-        limitations.push(format!("{BREAK_EVEN} {why}"));
-    }
+    let break_even_line = break_even
+        .as_ref()
+        .err()
+        .map(|why| format!("{BREAK_EVEN} {why}"));
 
     let mut payload = PerformanceReportPayload {
         axon_evidence_ref: axon_evidence_ref.to_string(),
@@ -710,16 +738,70 @@ pub fn report(
         measurement_limitations: limitations,
         recommendation: Recommendation::Hold,
     };
-    payload.recommendation = recommend(&payload, mock);
+    let not_beaten = not_beaten(&payload, &m.baselines, &matched_by_arm);
+    let beaten = not_beaten.is_empty();
+    payload.measurement_limitations.extend(not_beaten);
+    payload.measurement_limitations.extend(break_even_line);
+    payload.recommendation = recommend(&payload, mock, beaten);
     // Both contract layers hold before the report leaves.
     PerformanceReportPayload::from_value(&payload.to_value())?;
     payload.check()?;
     Ok(payload)
 }
 
+/// One [`BASELINE_NOT_BEATEN`] line for each measured baseline the candidate
+/// (the report's second arm) shows no benefit over: correctness not matched
+/// (`matched_by_arm` is indexed like the report's arms), either arm not
+/// placed in the Pareto view, or no axis on which the candidate is better.
+fn not_beaten(
+    report: &PerformanceReportPayload,
+    baselines: &[String],
+    matched_by_arm: &[bool],
+) -> Vec<String> {
+    let view = ParetoView::of(report);
+    let candidate = &report.arms[1].arm;
+    let mut lines = Vec::new();
+    for baseline in baselines {
+        let Some(i) = report.arms.iter().position(|a| a.arm == *baseline) else {
+            continue;
+        };
+        let why = if !matched_by_arm[i] {
+            "correctness is not matched".to_string()
+        } else {
+            match (view.point(candidate), view.point(baseline)) {
+                (Some(ours), Some(theirs)) => {
+                    if ours.verified_successes > theirs.verified_successes
+                        || ours.cost < theirs.cost
+                        || ours.latency < theirs.latency
+                    {
+                        continue;
+                    }
+                    "the candidate is better on no axis".to_string()
+                }
+                _ => {
+                    let reasons: Vec<String> = view
+                        .unplaced
+                        .iter()
+                        .filter(|(arm, _)| arm == candidate || arm == baseline)
+                        .map(|(arm, reason)| format!("{arm} is not placed: {reason}"))
+                        .collect();
+                    reasons.join("; ")
+                }
+            }
+        };
+        let line = format!("{BASELINE_NOT_BEATEN} {baseline}: {why}");
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 /// The advice for a report whose first arm is the incumbent and whose second
-/// is the candidate. See the module documentation for the order of the rules.
-fn recommend(report: &PerformanceReportPayload, mock: bool) -> Recommendation {
+/// is the candidate; `beaten` is whether the candidate shows a benefit over
+/// every measured baseline. See the module documentation for the order of
+/// the rules.
+fn recommend(report: &PerformanceReportPayload, mock: bool, beaten: bool) -> Recommendation {
     let costs = &report.lifecycle_costs;
     let unknown = report.arms.iter().any(|arm| {
         REQUIRED_ARM_METRICS
@@ -734,7 +816,11 @@ fn recommend(report: &PerformanceReportPayload, mock: bool) -> Recommendation {
     ]
     .into_iter()
     .any(Metric::is_unknown);
-    if mock || unknown {
+    let unmeasured = report
+        .baselines
+        .iter()
+        .any(|b| !report.arms.iter().any(|a| a.arm == *b));
+    if mock || unknown || unmeasured {
         return Recommendation::Hold;
     }
     let (incumbent, candidate) = (&report.arms[0], &report.arms[1]);
@@ -744,8 +830,8 @@ fn recommend(report: &PerformanceReportPayload, mock: bool) -> Recommendation {
         return Recommendation::Stop;
     }
     match report.break_even_requests {
-        BreakEven::Requests(_) => Recommendation::Submit,
-        BreakEven::Null | BreakEven::Absent => Recommendation::Hold,
+        BreakEven::Requests(_) if beaten => Recommendation::Submit,
+        BreakEven::Requests(_) | BreakEven::Null | BreakEven::Absent => Recommendation::Hold,
     }
 }
 

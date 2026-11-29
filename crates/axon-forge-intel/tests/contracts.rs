@@ -18,7 +18,7 @@ use axon_forge_intel::contracts::{
 };
 use axon_forge_intel::contracts::{ExecutionStatus, ReaderKind};
 use axon_forge_intel::error::ForgeError;
-use axon_forge_intel::perf::{CandidateClaim, Measurement};
+use axon_forge_intel::perf::{CandidateClaim, Measurement, ReportRef};
 use serde_json::{json, Value};
 
 use common::{pkg_dir, read_json, scrambled_text, SplitMix64, SEEDS};
@@ -1814,7 +1814,10 @@ fn row() -> Measurement {
         claim: CandidateClaim {
             accepted: true,
             exit_code: Some(0),
-            report: Some(json!({"schema": "cortex-repair/1", "outcome": "repaired"})),
+            report: Some(ReportRef::of(
+                "fixed_strategy/double.cortex-repair.json",
+                br#"{"schema":"cortex-repair/1","outcome":"repaired"}"#,
+            )),
         },
         proposals_used: Some(1),
         wall_ms: 1234,

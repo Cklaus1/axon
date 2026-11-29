@@ -72,6 +72,17 @@ receipt. The language, checker and interpreter are unchanged.
   exits 2, and `--unattended` refuses all three. `axon-ai` gains `CallOptions` and `complete_with_options`; the
   interpreter's `ai_complete` and its `AXON_BUDGET_TOKENS` reservation are unchanged. `forge-intel bench run`
   already passes the environment through to an `ai:` child.
+- **Direct native baseline arm (I009):** `forge-intel bench run --direct-generator cmd:<path>` adds a third arm,
+  `direct_native`: the program is called once per task with no `cortex` and no strategy, reads the task file with
+  the hidden check cut out on stdin and prints the corrected file; the harness appends the hidden check and runs the
+  same check. A non-zero exit, timeout, or empty, cut, non-UTF-8 or hidden-check-naming answer is never a `PASS`.
+  `perf report` now holds (`HOLD`) when a named baseline has no arm, and `SUBMIT` also needs a measured benefit over
+  every measured baseline at matched correctness (`baseline_not_beaten: <name>: <why>` otherwise); a candidate arm
+  that is itself a named baseline is refused. The run record gains `direct_generator`.
+- **Bench rows reference the `cortex-repair/1` document:** `claim.report` is `{path, digest}` (the
+  `<arm>/<task>.cortex-repair.json` copy in the output directory and its `sha256:`), not the embedded document,
+  so `bench run` over 65+ tasks no longer exceeds the 1 MiB canonical cap. A row naming an absolute or `..` path, a
+  malformed digest or the old embedded form is refused. The `claim.report: non-integer numbers` limitation is gone.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

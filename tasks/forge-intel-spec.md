@@ -196,9 +196,17 @@ to `--candidates`. Any other schema-valid profile is refused with the field name
 `mandatory_obligation_refs` are carried into the run record unchanged; the only termination the harness enforces
 itself is the deadline.
 
-`bench` (a measurement harness, outside the PKG API `[REVISED: A20]`) runs two arms over a task set:
+`bench` (a measurement harness, outside the PKG API `[REVISED: A20]`) runs two arms over a task set, and a third
+when `--direct-generator cmd:PATH` is given:
 - **baseline:** the profile with `max_iterations` 1 and `max_fan_out` 1;
-- **fixed strategy:** the supplied profile.
+- **fixed strategy:** the supplied profile;
+- **direct_native** `[REVISED: direct-native 2026-11-29]`: the package's mandatory baseline (I009). A repair task
+  has no native implementation, so the arm is the generator called directly: the program once per task, no
+  `cortex`, no strategy, the task file with the hidden check cut out on its stdin, the whole corrected file on its
+  stdout, the run deadline. The harness appends the hidden check and runs the same check; a non-zero exit, a
+  timeout, or an empty, cut, non-UTF-8 or hidden-check-naming answer writes nothing and is never a `PASS`. Only
+  `cmd:` (absolute path) is accepted; that it reaches the `cortex` arms' model is the operator's statement,
+  recorded per row.
 
 Rules `[REVISED: A2, A11, A12, D16]`:
 - A task is a directory with one `.ax` file (the function to repair, a visible failing test, a hidden test) and a
@@ -207,8 +215,13 @@ Rules `[REVISED: A2, A11, A12, D16]`:
 - Every child gets `--axon <path> --ranker spectrum --audit off --write-prefix <file> --check <hidden> --json` and
   an environment without `OPENROUTER_API_KEY` and `CORTEX_LABEL_LOG`, unless the generator is `ai:`.
 - The verdict is not `cortex`'s exit code: after the child ends, the harness runs the hidden check itself on the
-  arm's copy with the `axon` binary. The exit code and the `cortex-repair/1` JSON are recorded as the candidate's
-  claim. A table in `bench.rs` maps each exit code (0, 2, 20-29) to an execution status.
+  arm's copy with the `axon` binary. The exit code and a reference to the `cortex-repair/1` JSON are recorded as
+  the candidate's claim. A table in `bench.rs` maps each exit code (0, 2, 20-29) to an execution status.
+- The claim does not embed the `cortex-repair/1` document `[REVISED: report-ref 2026-11-29]`: the document as
+  printed is kept as `<arm>/<task>.cortex-repair.json` in the output directory, and `claim.report` is
+  `{"path": <that relative path>, "digest": "sha256:<hex>"}` (no `.`, `..` or empty component), or `null` when
+  the child printed none that parses. A run record over many tasks stays under `axon-canonical`'s 1 MiB cap.
+  `perf report` does not read the referenced documents.
 - A row is the FI-1 measurement row: task, arm, execution status, verification status, the claim, proposals used,
   wall time, timed out, cancel requested, cancel acknowledged, and `null` with a reason for tokens, device time and
   peak memory. A child that times out or dies is a row.
@@ -229,9 +242,13 @@ matched correctness, else `null` with a reason.
 `[REVISED: A4]` The payload schema is closed, so: a stub generator is recorded as an entry in
 `measurement_limitations` (`mock_generator: <name>`); the Pareto set over (verified successes, cost, latency) is a
 separate crate-local `ParetoView` computed from a report and is never written into the payload. Recommendation:
-- `HOLD` when any arm has a mock limitation, any required metric is unknown, or correctness is not matched;
+- `HOLD` when any arm has a mock limitation, any required metric is unknown, or a named baseline has no arm
+  (`baseline_not_measured: <name>`) `[REVISED: direct-native 2026-11-29]`;
 - `STOP` when the candidate has fewer verified successes than the incumbent or is dominated by it;
-- `SUBMIT` otherwise, which requires a measured positive saving.
+- `SUBMIT` when there is a break-even (matched correctness and a measured positive saving) and the candidate shows
+  a measured benefit over every measured baseline at matched correctness (`baseline_not_beaten: <name>: <why>`
+  otherwise) `[REVISED: direct-native 2026-11-29]`;
+- `HOLD` otherwise.
 
 Acceptance: denominators equal assigned tasks; integer and decimal-string arithmetic at zero saving, negative
 saving and division remainders; dominance including ties; each of the three recommendations reached from synthetic

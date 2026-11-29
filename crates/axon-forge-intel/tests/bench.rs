@@ -10,15 +10,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use axon_forge_intel::bench::{
-    bench, completion_token, execution_status, exit_status, hidden_verdict, load_task, load_tasks,
-    BenchConfig, BenchRun, BenchTask, ARM_BASELINE, ARM_FIXED_STRATEGY, CORTEX_REPORT_SCHEMA,
-    EXIT_STATUS, RAW_REPORT_SUFFIX, REMOVED_ENV,
+    bench, completion_token, direct_prompt, execution_status, exit_status, hidden_verdict,
+    load_task, load_tasks, split_hidden_check, BenchConfig, BenchRun, BenchTask, ARM_BASELINE,
+    ARM_DIRECT_NATIVE, ARM_FIXED_STRATEGY, CORTEX_REPORT_SCHEMA, DIRECT_PROMPT_HEAD,
+    DIRECT_PROMPT_SUFFIX, DIRECT_RESPONSE_SUFFIX, EXIT_STATUS, RAW_REPORT_SUFFIX, REMOVED_ENV,
 };
 use axon_forge_intel::contracts::{
     ExecutionStatus, IntelligenceStrategyProfile, Termination, VerificationStatus,
 };
 use axon_forge_intel::error::ForgeError;
-use axon_forge_intel::perf::Measurement;
+use axon_forge_intel::perf::{Measurement, ReportRef};
 use axon_forge_intel::proc::{
     group_survivors, CancelToken, GroupRunner, ProcEnd, ProcOutcome, ProcRequest, ScriptedRunner,
 };
@@ -31,6 +32,63 @@ const DOUBLING: &str = "literal:\n    n * 2\n";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tasks")
+}
+
+/// The `cortex-repair/1` document a row names, read from the run's output
+/// directory after checking that its bytes have the digest the row records.
+fn kept_report(config: &BenchConfig, row: &Measurement) -> Option<serde_json::Value> {
+    let reference = row.claim.report.as_ref()?;
+    let bytes = std::fs::read(config.out_dir.join(&reference.path)).unwrap();
+    assert_eq!(&ReportRef::of(reference.path.clone(), &bytes), reference);
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A row names its document by a relative path and a digest; anything else
+/// in `claim.report`, the whole document of the old form included, is
+/// refused.
+#[test]
+fn a_row_refuses_a_report_that_is_not_a_relative_path_and_a_digest() {
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let row = |report: serde_json::Value| {
+        let mut value = Measurement::parse(
+            r#"{"task":"t","arm":"baseline","execution_status":"SUCCESS","verification_status":"PASS","claim":{"accepted":true,"exit_code":0,"report":null},"proposals_used":null,"wall_ms":1,"timed_out":false,"cancel_requested":false,"cancel_acknowledged":false,"tokens_generated":{"value":null,"unknown_reason":"x"},"tokens_forced":{"value":null,"unknown_reason":"x"},"device_ms":{"value":null,"unknown_reason":"x"},"peak_memory_bytes":{"value":null,"unknown_reason":"x"},"limitations":[]}"#,
+        )
+        .unwrap()
+        .to_value();
+        value["claim"]["report"] = report;
+        Measurement::from_value(&value)
+    };
+    let good = row(serde_json::json!({"path": "baseline/t.cortex-repair.json", "digest": digest}))
+        .unwrap();
+    assert_eq!(
+        good.claim.report,
+        Some(ReportRef {
+            path: "baseline/t.cortex-repair.json".into(),
+            digest: digest.clone()
+        })
+    );
+    for path in [
+        "/etc/passwd",
+        "../t.json",
+        "a/../../t.json",
+        "a//t.json",
+        "./t.json",
+        "",
+    ] {
+        let refused = row(serde_json::json!({"path": path, "digest": digest}));
+        assert!(
+            matches!(&refused, Err(ForgeError::Schema { path, .. }) if path.ends_with("claim.report.path")),
+            "{path:?}: {refused:?}"
+        );
+    }
+    for bad in ["sha256:AB", "ab".repeat(32).as_str(), ""] {
+        let refused = row(serde_json::json!({"path": "t.json", "digest": bad}));
+        assert!(refused.is_err(), "{bad:?}");
+    }
+    let old = row(serde_json::json!({"schema": CORTEX_REPORT_SCHEMA, "outcome": "verified_done"}));
+    assert!(old.is_err(), "{old:?}");
+    let extra = row(serde_json::json!({"path": "t.json", "digest": digest, "document": {}}));
+    assert!(extra.is_err(), "{extra:?}");
 }
 
 /// Iterations 4, fan-out 3, with two termination conditions and two
@@ -242,7 +300,7 @@ fn the_verdict_is_the_harness_check_and_never_the_exit_code() {
                     _ => None,
                 };
                 assert_eq!(row.claim.exit_code, code, "{why}");
-                assert_eq!(row.claim.report.as_ref().unwrap()["outcome"], "scripted");
+                assert_eq!(kept_report(&config, row).unwrap()["outcome"], "scripted");
                 assert_eq!(row.proposals_used, Some(2), "{why}");
                 assert_eq!(row.wall_ms, 40, "{why}");
                 assert_eq!(row.timed_out, end == ProcEnd::TimedOut, "{why}");
@@ -837,11 +895,12 @@ fn an_offline_run_with_a_literal_stub_covers_every_task_in_both_arms() {
         assert_eq!(row.verification_status, verification, "{why}");
         assert_eq!(row.claim.accepted, code == 0, "{why}");
         assert_eq!(row.proposals_used, Some(proposals), "{why}");
-        let report = row
-            .claim
-            .report
-            .as_ref()
-            .expect("cortex printed its document");
+        let report = kept_report(&config, row).expect("cortex printed its document");
+        assert_eq!(
+            row.claim.report.as_ref().unwrap().path,
+            format!("{arm}/{task}{RAW_REPORT_SUFFIX}"),
+            "{why}"
+        );
         assert_eq!(report["schema"], CORTEX_REPORT_SCHEMA, "{why}");
         assert_eq!(report["exit_code"], code, "{why}");
         assert!(!row.timed_out && !row.cancel_requested && !row.cancel_acknowledged);
@@ -854,44 +913,17 @@ fn an_offline_run_with_a_literal_stub_covers_every_task_in_both_arms() {
             .iter()
             .any(|l| l.starts_with("mock_executor")));
         row.check().unwrap();
-        // The row with the real `cortex-repair/1` document round-trips.
+        // The row round-trips, and names the document instead of carrying
+        // it, so its size does not grow with the document's.
         let bytes = row
             .canonical_bytes()
             .unwrap_or_else(|e| panic!("{why}: {e}"));
         let again = Measurement::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(&again, row, "{why}");
-        // The document as printed is kept beside the copy; the row carries
-        // it with its non-integer numbers as strings, and says so.
-        let raw_path = out
-            .path()
-            .join(arm)
-            .join(format!("{task}{RAW_REPORT_SUFFIX}"));
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&raw_path).unwrap()).unwrap();
-        assert_eq!(raw["episode_digest"], report["episode_digest"], "{why}");
-        // `audit` is present on an accepted repair, and its cost is a float.
-        let cost = &raw["audit"]["cost_usd"];
+        assert!(bytes.len() < 2048, "{why}: {} bytes", bytes.len());
+        // The document as printed, floats included, is the one kept.
+        let cost = &report["audit"]["cost_usd"];
         assert_eq!(cost.is_f64(), row.claim.accepted, "{why}");
-        if cost.is_f64() {
-            assert_eq!(report["audit"]["cost_usd"], cost.to_string(), "{why}");
-        }
-        // Fractions occur elsewhere in the document too (ranking scores).
-        fn has_fraction(v: &serde_json::Value) -> bool {
-            match v {
-                serde_json::Value::Number(n) => n.is_f64(),
-                serde_json::Value::Array(a) => a.iter().any(has_fraction),
-                serde_json::Value::Object(o) => o.values().any(has_fraction),
-                _ => false,
-            }
-        }
-        assert!(!has_fraction(report), "{why}");
-        assert_eq!(
-            row.limitations
-                .iter()
-                .any(|l| l.starts_with("claim.report: non-integer numbers")),
-            has_fraction(&raw),
-            "{why}"
-        );
 
         // The copy holds what the run left; the fixture is as it was.
         let copy = out.path().join(arm).join(task).join("task.ax");
@@ -1087,7 +1119,7 @@ fn an_inline_stub_that_claims_success_does_not_get_a_pass() {
         if n < 2 {
             assert_eq!(run.rows[0].proposals_used, Some(7));
             assert_eq!(
-                run.rows[0].claim.report.as_ref().unwrap()["outcome"],
+                kept_report(&config, &run.rows[0]).unwrap()["outcome"],
                 "verified_done"
             );
         } else {
@@ -1229,4 +1261,298 @@ fn generated_outcomes_never_turn_a_non_success_into_a_pass() {
             }
         }
     }
+}
+
+// ------------------------------------------------- the direct native arm
+
+const DIRECT: &str = "/scripted/direct";
+
+/// A file with a hidden check below the visible test.
+const WITH_HIDDEN: &str = "fn f(n: i64) -> i64 {\n    n + 2\n}\n\n@[test]\nfn visible() {\n    assert_eq(f(0), 0)\n}\n\n// The hidden check.\n@[test]\nfn hidden_completion() {\n    assert_eq(f(\"}\".len()), 2)\n}\n\nfn main() {\n}\n";
+
+#[test]
+fn the_hidden_check_is_cut_with_its_attribute_and_comment() {
+    let (visible, hidden) = split_hidden_check(WITH_HIDDEN, "hidden_completion").unwrap();
+    assert_eq!(
+        hidden,
+        "// The hidden check.\n@[test]\nfn hidden_completion() {\n    assert_eq(f(\"}\".len()), 2)\n}\n"
+    );
+    assert_eq!(
+        visible,
+        "fn f(n: i64) -> i64 {\n    n + 2\n}\n\n@[test]\nfn visible() {\n    assert_eq(f(0), 0)\n}\n\n\nfn main() {\n}\n"
+    );
+    // A name used outside its definition, a second definition, no
+    // definition, or a brace that never closes: the file cannot be shown.
+    let called = format!("{WITH_HIDDEN}fn g() {{ hidden_completion() }}\n");
+    let twice = format!("{WITH_HIDDEN}fn hidden_completion() {{\n}}\n");
+    let open = "@[test]\nfn hidden_completion() {\n    assert(true)\n";
+    for src in [called.as_str(), twice.as_str(), "fn f() {}\n", open] {
+        assert_eq!(split_hidden_check(src, "hidden_completion"), None, "{src}");
+    }
+    // A longer name that starts with the hidden one is another function.
+    let longer = WITH_HIDDEN.replace("fn main", "fn hidden_completion_2");
+    assert_eq!(split_hidden_check(&longer, "hidden_completion"), None);
+    // The fixture tasks all split.
+    for task in load_tasks(&fixtures()).unwrap() {
+        let src = std::fs::read_to_string(task.dir.join(&task.file)).unwrap();
+        let (visible, hidden) = split_hidden_check(&src, &task.hidden_check).unwrap();
+        assert!(!visible.contains(&task.hidden_check), "{}", task.name);
+        assert!(hidden.contains(&format!("fn {}", task.hidden_check)));
+    }
+}
+
+/// A runner whose `cortex` succeeds, whose direct program ends with `end`
+/// and prints `answer`, and whose hidden check passes or fails as told.
+fn scripted_direct(end: ProcEnd, answer: &'static str, check_passes: bool) -> ScriptedRunner {
+    ScriptedRunner::new(move |request, _| {
+        if request.program == Path::new(CORTEX) {
+            ProcOutcome::ended(ProcEnd::Exited(0)).with_stdout(report_json(2))
+        } else if request.program == Path::new(DIRECT) {
+            ProcOutcome::ended(end.clone())
+                .with_stdout(answer)
+                .with_elapsed(Duration::from_millis(30))
+        } else {
+            assert_eq!(request.program, Path::new(AXON));
+            check_outcome(request, check_passes)
+        }
+    })
+}
+
+#[test]
+fn the_direct_program_gets_the_prompt_once_and_the_same_hidden_check() {
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t1");
+    std::fs::write(task.dir.join("task.ax"), WITH_HIDDEN).unwrap();
+    let mut config = scripted_config(root.path());
+    config.direct_generator = Some(format!("cmd:{DIRECT}"));
+    let answer = "fn f(n: i64) -> i64 {\n    n * 2\n}\n";
+    let runner = scripted_direct(ProcEnd::Exited(0), answer, true);
+    let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+    assert_eq!(run.rows.len(), 3);
+    assert_eq!(
+        run.direct_generator.as_deref(),
+        Some("cmd:/scripted/direct")
+    );
+    assert_eq!(run.to_value()["direct_generator"], "cmd:/scripted/direct");
+
+    let requests = runner.requests();
+    let direct: Vec<_> = requests
+        .iter()
+        .filter(|r| r.program == Path::new(DIRECT))
+        .collect();
+    assert_eq!(direct.len(), 1, "once per task");
+    let (visible, hidden) = split_hidden_check(WITH_HIDDEN, "hidden_completion").unwrap();
+    let prompt = direct_prompt(&visible);
+    assert!(prompt.starts_with(DIRECT_PROMPT_HEAD));
+    assert_eq!(direct[0].stdin.as_deref(), Some(prompt.as_bytes()));
+    assert!(!prompt.contains("hidden_completion"));
+    assert!(direct[0].args.is_empty());
+    assert_eq!(direct[0].deadline, config.run_deadline);
+    let removed: Vec<String> = REMOVED_ENV.iter().map(|v| v.to_string()).collect();
+    assert_eq!(direct[0].env_remove, removed);
+    let copy = config.out_dir.join(ARM_DIRECT_NATIVE).join("t1");
+    assert_eq!(direct[0].cwd.as_deref(), Some(copy.as_path()));
+    // The same hidden check as the other arms, on the direct arm's copy.
+    let checks: Vec<_> = requests
+        .iter()
+        .filter(|r| r.program == Path::new(AXON))
+        .collect();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[2].args[0], checks[0].args[0]);
+    assert_eq!(checks[2].args[2..], checks[0].args[2..]);
+    assert_eq!(
+        checks[2].args[1],
+        copy.join("task.ax").to_string_lossy().as_ref()
+    );
+
+    let row = run.row("t1", ARM_DIRECT_NATIVE).unwrap();
+    assert_eq!(row.execution_status, ExecutionStatus::Success);
+    assert_eq!(row.verification_status, VerificationStatus::Pass);
+    assert!(row.claim.accepted);
+    assert_eq!(row.claim.exit_code, Some(0));
+    assert_eq!(row.claim.report, None);
+    assert_eq!(row.proposals_used, Some(1));
+    assert_eq!(row.wall_ms, 30);
+    assert!(row.device_ms.is_unknown());
+    assert!(row
+        .limitations
+        .iter()
+        .any(|l| l == "mock_generator: literal"));
+    assert!(row
+        .limitations
+        .iter()
+        .any(|l| l.starts_with("direct_native: `cmd:/scripted/direct` called once")));
+    // The answer with the hidden check appended; prompt and answer kept.
+    assert_eq!(
+        std::fs::read_to_string(copy.join("task.ax")).unwrap(),
+        format!("{}\n\n{hidden}", answer.trim_end())
+    );
+    let kept = |suffix: &str| {
+        std::fs::read_to_string(
+            config
+                .out_dir
+                .join(ARM_DIRECT_NATIVE)
+                .join(format!("t1{suffix}")),
+        )
+        .unwrap()
+    };
+    assert_eq!(kept(DIRECT_PROMPT_SUFFIX), prompt);
+    assert_eq!(kept(DIRECT_RESPONSE_SUFFIX), answer);
+}
+
+#[test]
+fn a_direct_answer_that_is_not_usable_is_never_a_pass() {
+    // (end, answer): each is refused before anything is written or checked,
+    // even though the scripted check would pass.
+    let cases: [(ProcEnd, &'static str, ExecutionStatus); 6] = [
+        (ProcEnd::Exited(1), "fn f() {}\n", ExecutionStatus::Error),
+        (ProcEnd::TimedOut, "fn f() {}\n", ExecutionStatus::Timeout),
+        (ProcEnd::Signaled(9), "fn f() {}\n", ExecutionStatus::Error),
+        (
+            ProcEnd::SpawnFailed("no such file".into()),
+            "",
+            ExecutionStatus::Error,
+        ),
+        (ProcEnd::Exited(0), "  \n", ExecutionStatus::Success),
+        (
+            ProcEnd::Exited(0),
+            "fn hidden_completion() {}\n",
+            ExecutionStatus::Success,
+        ),
+    ];
+    for (n, (end, answer, status)) in cases.into_iter().enumerate() {
+        let root = tempfile::tempdir().unwrap();
+        let task = scratch_task(root.path(), "t1");
+        std::fs::write(task.dir.join("task.ax"), WITH_HIDDEN).unwrap();
+        let mut config = scripted_config(root.path());
+        config.direct_generator = Some(format!("cmd:{DIRECT}"));
+        let runner = scripted_direct(end.clone(), answer, true);
+        let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+        let why = format!("case {n}: {end:?} {answer:?}");
+        let row = run.row("t1", ARM_DIRECT_NATIVE).unwrap();
+        assert_eq!(row.execution_status, status, "{why}");
+        assert_eq!(row.timed_out, end == ProcEnd::TimedOut, "{why}");
+        assert_eq!(row.verification_status, VerificationStatus::NotRun, "{why}");
+        assert!(!row.claim.accepted, "{why}");
+        assert!(
+            row.limitations
+                .iter()
+                .any(|l| l.ends_with("nothing was written or checked")),
+            "{why}: {:?}",
+            row.limitations
+        );
+        // Two checks: the cortex arms'. None on the direct arm's copy.
+        let checks = runner
+            .requests()
+            .iter()
+            .filter(|r| r.program == Path::new(AXON))
+            .count();
+        assert_eq!(checks, 2, "{why}");
+        let copy = config.out_dir.join(ARM_DIRECT_NATIVE).join("t1/task.ax");
+        assert_eq!(
+            std::fs::read(copy).unwrap(),
+            std::fs::read(task.dir.join("task.ax")).unwrap(),
+            "{why}"
+        );
+        row.check().unwrap();
+    }
+    // A file that cannot be shown without the hidden check: no call at all.
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t1");
+    let mut config = scripted_config(root.path());
+    config.direct_generator = Some(format!("cmd:{DIRECT}"));
+    let runner = scripted_direct(ProcEnd::Exited(0), "fn f() {}\n", true);
+    let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+    let row = run.row("t1", ARM_DIRECT_NATIVE).unwrap();
+    assert_eq!(row.execution_status, ExecutionStatus::Unsupported);
+    assert_eq!(row.verification_status, VerificationStatus::NotRun);
+    assert!(!runner
+        .requests()
+        .iter()
+        .any(|r| r.program == Path::new(DIRECT)));
+}
+
+#[test]
+fn a_failing_hidden_check_fails_the_direct_arm() {
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t1");
+    std::fs::write(task.dir.join("task.ax"), WITH_HIDDEN).unwrap();
+    let mut config = scripted_config(root.path());
+    config.direct_generator = Some(format!("cmd:{DIRECT}"));
+    let runner = scripted_direct(
+        ProcEnd::Exited(0),
+        "fn f(n: i64) -> i64 {\n    n\n}\n",
+        false,
+    );
+    let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+    let row = run.row("t1", ARM_DIRECT_NATIVE).unwrap();
+    assert_eq!(row.execution_status, ExecutionStatus::Success);
+    assert_eq!(row.verification_status, VerificationStatus::Fail);
+    // The claim is that it answered; the check says the answer is wrong.
+    assert!(row.claim.accepted);
+}
+
+#[test]
+fn a_direct_generator_that_is_not_an_absolute_cmd_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t1");
+    for spec in [
+        "literal:\n n * 2\n",
+        "cmd:relative/x",
+        "ai:m",
+        "none",
+        "cmd:",
+    ] {
+        let mut config = scripted_config(root.path());
+        config.direct_generator = Some(spec.to_string());
+        let runner = scripted_direct(ProcEnd::Exited(0), "", true);
+        let field = refused_field(bench(
+            &runner,
+            &profile(),
+            std::slice::from_ref(&task),
+            &config,
+        ));
+        assert_eq!(field, "direct_generator", "{spec}");
+        assert!(runner.requests().is_empty(), "{spec}: nothing ran");
+    }
+}
+
+/// A real `cmd:` program as the direct native arm, with the real `axon`:
+/// it drops the prompt's head and turns `n + 2` into `n * 2`, which repairs
+/// `double` and `second-candidate` and never `triple`.
+#[test]
+fn a_real_direct_program_is_checked_by_the_real_hidden_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = tempfile::tempdir().unwrap();
+    let script = out.path().join("direct.sh");
+    let head_lines = DIRECT_PROMPT_HEAD.lines().count();
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nsed '1,{head_lines}d; s/n + 2/n * 2/'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tasks = load_tasks(&fixtures()).unwrap();
+    let mut config = real_config(&out.path().join("out"), DOUBLING);
+    config.direct_generator = Some(format!("cmd:{}", script.display()));
+    let run = bench(&GroupRunner::new(), &profile(), &tasks, &config).unwrap();
+    assert_eq!(run.rows.len(), tasks.len() * 3);
+    let verdicts: Vec<_> = tasks
+        .iter()
+        .map(|t| {
+            let row = run.row(&t.name, ARM_DIRECT_NATIVE).unwrap();
+            row.check().unwrap();
+            assert_eq!(row.execution_status, ExecutionStatus::Success, "{}", t.name);
+            assert!(row.claim.accepted, "{}", t.name);
+            (t.name.as_str(), row.verification_status)
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            ("double", VerificationStatus::Pass),
+            ("second-candidate", VerificationStatus::Pass),
+            ("triple", VerificationStatus::Fail),
+        ]
+    );
 }

@@ -1,15 +1,30 @@
-//! Measurement harness over `cortex repair` (FI-5): two arms over a task set, one measurement row per run.
+//! Measurement harness over `cortex repair` (FI-5): two arms over a task set,
+//! and the direct native baseline as a third when it is given, one
+//! measurement row per run.
 //!
 //! [`bench()`] runs every task under two arms, the baseline
 //! ([`crate::strategy::baseline_profile`]) and the supplied profile, each on
 //! a fresh copy of the task inside the caller's output directory. The child
 //! is `cortex repair`, reached through the [`ProcRunner`] the caller passes.
 //!
+//! With [`BenchConfig::direct_generator`] (`cmd:PATH`) a third arm,
+//! [`ARM_DIRECT_NATIVE`], measures the package's mandatory baseline (I009):
+//! the generator called directly, once per task, with no `cortex` and no
+//! strategy around it. The program gets [`direct_prompt`] on its stdin (the
+//! task file with the hidden check cut out, [`split_hidden_check`]) and
+//! answers with the whole corrected file on its stdout, under the run
+//! deadline. The harness writes the answer back with the hidden check
+//! appended and runs the same check. An exit other than 0, a timeout, an
+//! empty, non-UTF-8 or truncated answer, or one that names the hidden check
+//! writes nothing, and its row is never a `PASS`. Without a direct generator
+//! there is no such arm, and a report names it as not measured.
+//!
 //! The verdict of a row is never the child's exit code. After the child ends
 //! the harness runs the task's hidden check itself, with the `axon` binary,
-//! on the arm's copy; the exit code and the `cortex-repair/1` document are
-//! recorded as the candidate's claim. A child that times out, dies or cannot
-//! start is still a row.
+//! on the arm's copy; the exit code and a reference to the `cortex-repair/1`
+//! document (its path in the output directory and its SHA-256) are recorded
+//! as the candidate's claim. A child that times out, dies or cannot start is
+//! still a row.
 //!
 //! The harness is a measurement tool outside the PKG API. Its rows are
 //! observations of plain child processes: no CX-13 isolation, no receipt.
@@ -27,9 +42,10 @@ use sha2::{Digest, Sha256};
 use crate::contracts::walk::Obj;
 use crate::contracts::{
     Contract, ExecutionStatus, IntelligenceStrategyProfile, Metric, VerificationStatus,
+    DIRECT_NATIVE,
 };
 use crate::error::{ForgeError, Result};
-use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart};
+use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart, ReportRef};
 use crate::proc::{
     survivors_limitation, CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
 };
@@ -42,6 +58,22 @@ const TASK_K: &str = "bench-task";
 pub const ARM_BASELINE: &str = "baseline";
 /// The supplied profile's arm name in a row.
 pub const ARM_FIXED_STRATEGY: &str = "fixed_strategy";
+/// The direct native baseline's arm name in a row: the baseline every report
+/// names (I009).
+pub const ARM_DIRECT_NATIVE: &str = DIRECT_NATIVE;
+
+/// What the direct native arm's program reads before the task file.
+pub const DIRECT_PROMPT_HEAD: &str = "Repair the defect in the Axon file below so that its \
+     tests pass.\nReply with the complete corrected file and nothing else: the reply replaces \
+     the file as written.\n\n";
+
+/// The prompt the direct program was given is kept in the output directory
+/// as `direct_native/<task>` plus this suffix.
+pub const DIRECT_PROMPT_SUFFIX: &str = ".prompt.txt";
+
+/// What the direct program printed is kept in the output directory as
+/// `direct_native/<task>` plus this suffix.
+pub const DIRECT_RESPONSE_SUFFIX: &str = ".response.txt";
 
 /// The file in a task directory that describes the task.
 pub const TASK_FILE: &str = "task.json";
@@ -50,7 +82,8 @@ pub const TASK_FILE: &str = "task.json";
 pub const CORTEX_REPORT_SCHEMA: &str = "cortex-repair/1";
 
 /// The document as the child printed it is kept in the output directory as
-/// `<arm>/<task>` plus this suffix.
+/// `<arm>/<task>` plus this suffix, and the row names it by that relative
+/// path and the SHA-256 of its bytes ([`ReportRef`]).
 pub const RAW_REPORT_SUFFIX: &str = ".cortex-repair.json";
 
 /// Variables removed from every child's environment unless the generator is
@@ -241,8 +274,13 @@ pub struct BenchConfig {
     /// The `--generator` value: `none`, `literal:BODY`, `cmd:PATH` or
     /// `ai:MODEL`.
     pub generator: String,
-    /// Deadline of one `cortex repair` child. The only termination the
-    /// harness enforces itself.
+    /// The direct native arm's program, `cmd:PATH` with an absolute path, or
+    /// `None` for no such arm. Called once per task with the prompt on its
+    /// stdin, under [`BenchConfig::run_deadline`]; see the module
+    /// documentation for the contract.
+    pub direct_generator: Option<String>,
+    /// Deadline of one `cortex repair` child, and of one direct program
+    /// call. The only termination the harness enforces itself.
     pub run_deadline: Duration,
     /// Deadline of one hidden-check run.
     pub check_deadline: Duration,
@@ -262,8 +300,8 @@ impl BenchConfig {
     pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 << 20;
 
     /// A configuration with a 10-minute run deadline, a 2-minute check
-    /// deadline, the default output cap, no leading arguments and no
-    /// cancellation.
+    /// deadline, the default output cap, no leading arguments, no direct
+    /// generator and no cancellation.
     pub fn new(
         cortex: impl Into<PathBuf>,
         axon: impl Into<PathBuf>,
@@ -275,6 +313,7 @@ impl BenchConfig {
             cortex_leading_args: Vec::new(),
             axon: axon.into(),
             generator: generator.into(),
+            direct_generator: None,
             run_deadline: Duration::from_secs(600),
             check_deadline: Duration::from_secs(120),
             max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
@@ -313,13 +352,16 @@ pub struct ArmRecord {
 /// What [`bench()`] returns: the rows and the record of what ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchRun {
-    /// The two arms, baseline first.
+    /// The two `cortex` arms, baseline first.
     pub arms: [ArmRecord; 2],
-    /// The `--generator` value every child was given.
+    /// The `--generator` value every `cortex` child was given.
     pub generator: String,
+    /// The direct native arm's program, when it ran.
+    pub direct_generator: Option<String>,
     /// The task names, in run order.
     pub tasks: Vec<String>,
-    /// One row per task and arm: task by task, baseline first.
+    /// One row per task and arm: task by task, baseline first, then the
+    /// supplied profile, then the direct native arm when it ran.
     pub rows: Vec<Measurement>,
 }
 
@@ -330,7 +372,8 @@ impl BenchRun {
     }
 
     /// The run record as a JSON value: the arms with their profiles and
-    /// flags, the generator, the tasks and the rows.
+    /// flags, the generator, the direct generator (`null` when none ran), the
+    /// tasks and the rows.
     pub fn to_value(&self) -> Value {
         let arms: Vec<Value> = self
             .arms
@@ -347,6 +390,7 @@ impl BenchRun {
         json!({
             "arms": arms,
             "generator": self.generator,
+            "direct_generator": self.direct_generator,
             "tasks": self.tasks,
             "rows": self.rows.iter().map(Measurement::to_value).collect::<Vec<_>>(),
         })
@@ -514,41 +558,48 @@ struct Arm<'a> {
     limitations: &'a [String],
 }
 
+/// A row for a run not yet started: cancelled before it ran, until the run
+/// says otherwise.
+fn new_row(task: &BenchTask, arm: &str, limitations: &[String]) -> Measurement {
+    let [tokens_generated, tokens_forced, device_ms, peak_memory_bytes] = unknown_metrics();
+    Measurement {
+        task: task.name.clone(),
+        arm: arm.to_string(),
+        execution_status: ExecutionStatus::Cancelled,
+        verification_status: VerificationStatus::NotRun,
+        claim: CandidateClaim {
+            accepted: false,
+            exit_code: None,
+            report: None,
+        },
+        proposals_used: None,
+        wall_ms: 0,
+        timed_out: false,
+        cancel_requested: true,
+        cancel_acknowledged: true,
+        tokens_generated,
+        tokens_forced,
+        device_ms,
+        peak_memory_bytes,
+        limitations: limitations.to_vec(),
+    }
+}
+
+/// The variables removed from a child's environment: [`REMOVED_ENV`] unless
+/// the generator is `ai:`.
+fn env_remove(config: &BenchConfig) -> Vec<String> {
+    if generator_family(&config.generator) == Some("ai") {
+        Vec::new()
+    } else {
+        REMOVED_ENV.iter().map(|v| v.to_string()).collect()
+    }
+}
+
 fn cancelled(config: &BenchConfig) -> bool {
     config
         .cancel
         .as_ref()
         .is_some_and(CancelToken::is_cancelled)
-}
-
-/// The largest integer the canonical profile carries (2^53 - 1).
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
-/// Rewrite every number of `value` that the canonical profile has no form
-/// for (a fraction, an exponent, an integer beyond 2^53 - 1) as the string of
-/// its JSON text, and return how many were rewritten. The profile has no
-/// floats, and a row must have canonical bytes.
-fn strings_for_non_canonical_numbers(value: &mut Value) -> usize {
-    match value {
-        Value::Number(n) => {
-            let canonical = n.as_i64().map(i64::unsigned_abs).or(n.as_u64());
-            if canonical.is_some_and(|magnitude| magnitude <= MAX_SAFE_INTEGER) {
-                0
-            } else {
-                *value = Value::String(n.to_string());
-                1
-            }
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .map(strings_for_non_canonical_numbers)
-            .sum(),
-        Value::Object(map) => map
-            .values_mut()
-            .map(strings_for_non_canonical_numbers)
-            .sum(),
-        Value::Null | Value::Bool(_) | Value::String(_) => 0,
-    }
 }
 
 /// The `cortex-repair/1` document in the child's standard output, if it
@@ -568,28 +619,7 @@ fn run_one(
     arm: &Arm<'_>,
     config: &BenchConfig,
 ) -> Result<Measurement> {
-    let [tokens_generated, tokens_forced, device_ms, peak_memory_bytes] = unknown_metrics();
-    let mut row = Measurement {
-        task: task.name.clone(),
-        arm: arm.record.arm.to_string(),
-        execution_status: ExecutionStatus::Cancelled,
-        verification_status: VerificationStatus::NotRun,
-        claim: CandidateClaim {
-            accepted: false,
-            exit_code: None,
-            report: None,
-        },
-        proposals_used: None,
-        wall_ms: 0,
-        timed_out: false,
-        cancel_requested: true,
-        cancel_acknowledged: true,
-        tokens_generated,
-        tokens_forced,
-        device_ms,
-        peak_memory_bytes,
-        limitations: arm.limitations.to_vec(),
-    };
+    let mut row = new_row(task, arm.record.arm, arm.limitations);
     // Cancelled before the run: a row, and nothing is copied or started.
     if cancelled(config) {
         return Ok(row);
@@ -597,12 +627,7 @@ fn run_one(
     let copy = config.out_dir.join(arm.record.arm).join(&task.name);
     copy_tree(&task.dir, &copy)?;
 
-    let ai = generator_family(&config.generator) == Some("ai");
-    let env_remove: Vec<String> = if ai {
-        Vec::new()
-    } else {
-        REMOVED_ENV.iter().map(|v| v.to_string()).collect()
-    };
+    let env_remove = env_remove(config);
     let mut args = config.cortex_leading_args.clone();
     args.extend(
         [
@@ -648,25 +673,21 @@ fn run_one(
         ProcEnd::Exited(code) => Some(code),
         _ => None,
     };
-    let mut report = cortex_report(&outcome);
+    let report = cortex_report(&outcome);
     row.proposals_used = report
         .as_ref()
         .and_then(|r| r["budget"]["proposals_used"].as_u64());
-    if let Some(report) = &mut report {
-        // The document as printed stays beside the copy; the row carries it
-        // in the canonical number profile.
-        let raw = config
-            .out_dir
-            .join(arm.record.arm)
-            .join(format!("{}{RAW_REPORT_SUFFIX}", task.name));
-        std::fs::write(&raw, &outcome.stdout).map_err(|e| io("write", &raw, e))?;
-        let rewritten = strings_for_non_canonical_numbers(report);
-        if rewritten > 0 {
-            row.limitations.push(format!(
-                "claim.report: non-integer numbers are written as strings (the canonical profile has no floats); the document as printed is `<arm>/<task>{RAW_REPORT_SUFFIX}` in the output directory"
-            ));
+    // The document as printed stays beside the copy; the row names it by
+    // path and digest and does not embed it.
+    let report = match report {
+        None => None,
+        Some(_) => {
+            let relative = format!("{}/{}{RAW_REPORT_SUFFIX}", arm.record.arm, task.name);
+            let raw = config.out_dir.join(&relative);
+            std::fs::write(&raw, &outcome.stdout).map_err(|e| io("write", &raw, e))?;
+            Some(ReportRef::of(relative, &outcome.stdout))
         }
-    }
+    };
     row.claim = CandidateClaim {
         // The claim is the exit code: 0 is the one code by which `cortex
         // repair` says a hidden check confirmed the repair.
@@ -698,7 +719,20 @@ fn run_one(
         return Ok(row);
     }
 
-    // The verdict: the harness's own run of the hidden check on the copy.
+    adjudicate(runner, task, copy, env_remove, config, &mut row)?;
+    Ok(row)
+}
+
+/// The verdict: the harness's own run of the hidden check on the copy, into
+/// `row`. A pass on a run that did not end as a success is not counted.
+fn adjudicate(
+    runner: &dyn ProcRunner,
+    task: &BenchTask,
+    copy: PathBuf,
+    env_remove: Vec<String>,
+    config: &BenchConfig,
+    row: &mut Measurement,
+) -> Result<()> {
     let key = fresh_key();
     let mut stdin = hex(&key).into_bytes();
     stdin.push(b'\n');
@@ -739,22 +773,246 @@ fn run_one(
         }
         (verdict, _) => verdict,
     };
-    row.check()?;
+    row.check()
+}
+
+// ── The direct native arm ───────────────────────────────────────────────────
+
+/// The byte after the `}` that closes the first `{` at or after `from`,
+/// skipping string literals and line comments; `None` when it does not
+/// close.
+fn closing_brace(src: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let (mut depth, mut i) = (0usize, from);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `src` split around the definition of the test `name`: the source with the
+/// definition cut out, and the definition together with the attribute and
+/// comment lines directly above it, through the end of its closing line.
+///
+/// `None` when there is not exactly one `fn name` (or `pub fn name`) line,
+/// its braces do not close, or the name occurs anywhere else in the file: a
+/// file that names the hidden check outside its definition cannot be shown
+/// without it.
+pub fn split_hidden_check(src: &str, name: &str) -> Option<(String, String)> {
+    let mut definitions = Vec::new();
+    let mut offset = 0;
+    for line in src.split_inclusive('\n') {
+        let text = line.trim_start();
+        let text = text.strip_prefix("pub ").map_or(text, str::trim_start);
+        let rest = text
+            .strip_prefix("fn ")
+            .and_then(|r| r.trim_start().strip_prefix(name));
+        if rest.is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) {
+            definitions.push(offset);
+        }
+        offset += line.len();
+    }
+    let [definition] = definitions[..] else {
+        return None;
+    };
+    let mut start = definition;
+    while start > 0 {
+        let above = src[..start - 1].rfind('\n').map_or(0, |i| i + 1);
+        let text = src[above..start].trim();
+        if text.starts_with("@[") || text.starts_with("//") {
+            start = above;
+        } else {
+            break;
+        }
+    }
+    let close = closing_brace(src, definition)?;
+    let end = src[close..].find('\n').map_or(src.len(), |i| close + i + 1);
+    let visible = format!("{}{}", &src[..start], &src[end..]);
+    if visible.contains(name) {
+        return None;
+    }
+    Some((visible, src[start..end].to_string()))
+}
+
+/// What the direct native arm's program reads on its stdin: [`DIRECT_PROMPT_HEAD`]
+/// and the task file with the hidden check cut out.
+pub fn direct_prompt(visible: &str) -> String {
+    format!("{DIRECT_PROMPT_HEAD}{visible}")
+}
+
+/// How a direct program ended: exit 0 is the one success.
+fn direct_status(end: &ProcEnd) -> ExecutionStatus {
+    match end {
+        ProcEnd::Exited(0) => ExecutionStatus::Success,
+        ProcEnd::Exited(_) | ProcEnd::Signaled(_) | ProcEnd::SpawnFailed(_) => {
+            ExecutionStatus::Error
+        }
+        ProcEnd::TimedOut => ExecutionStatus::Timeout,
+        ProcEnd::Cancelled => ExecutionStatus::Cancelled,
+    }
+}
+
+/// Why the program's answer is not written, or `None` for an answer that is:
+/// it exited 0, its stdout was not cut, is UTF-8, is not blank and does not
+/// name the hidden check.
+fn unusable_answer(outcome: &ProcOutcome, hidden_check: &str) -> Option<String> {
+    if outcome.end != ProcEnd::Exited(0) {
+        return Some("the direct generator did not exit 0".to_string());
+    }
+    if outcome.output_truncated {
+        return Some("the direct generator's output was cut at the cap".to_string());
+    }
+    let Ok(text) = std::str::from_utf8(&outcome.stdout) else {
+        return Some("the direct generator's output is not UTF-8".to_string());
+    };
+    if text.trim().is_empty() {
+        return Some("the direct generator's output is empty".to_string());
+    }
+    if text.contains(hidden_check) {
+        return Some(format!(
+            "the direct generator's output names the hidden check `{hidden_check}`"
+        ));
+    }
+    None
+}
+
+/// One task under the direct native arm: `program` once, with
+/// [`direct_prompt`] on its stdin, then the hidden check on the answer.
+fn run_direct(
+    runner: &dyn ProcRunner,
+    task: &BenchTask,
+    program: &Path,
+    limitations: &[String],
+    config: &BenchConfig,
+) -> Result<Measurement> {
+    let mut row = new_row(task, ARM_DIRECT_NATIVE, limitations);
+    if cancelled(config) {
+        return Ok(row);
+    }
+    let dir = config.out_dir.join(ARM_DIRECT_NATIVE);
+    let copy = dir.join(&task.name);
+    copy_tree(&task.dir, &copy)?;
+    let file = copy.join(&task.file);
+    let src = std::fs::read_to_string(&file).map_err(|e| io("read", &file, e))?;
+    let Some((visible, hidden)) = split_hidden_check(&src, &task.hidden_check) else {
+        // Nothing can be shown, so nothing is asked and nothing is checked.
+        row.execution_status = ExecutionStatus::Unsupported;
+        row.cancel_requested = false;
+        row.cancel_acknowledged = false;
+        row.proposals_used = Some(0);
+        row.limitations.push(format!(
+            "direct_native: the file cannot be shown without the hidden check `{}` (not one \
+             definition, or named outside it); the direct generator was not called",
+            task.hidden_check
+        ));
+        row.check()?;
+        return Ok(row);
+    };
+    let prompt = direct_prompt(&visible);
+    let kept = |suffix: &str| dir.join(format!("{}{suffix}", task.name));
+    let prompt_path = kept(DIRECT_PROMPT_SUFFIX);
+    std::fs::write(&prompt_path, &prompt).map_err(|e| io("write", &prompt_path, e))?;
+    let env_remove = env_remove(config);
+    let outcome = runner.run(&ProcRequest {
+        program: program.to_path_buf(),
+        args: Vec::new(),
+        cwd: Some(copy.clone()),
+        env_remove: env_remove.clone(),
+        env_set: Vec::new(),
+        stdin: Some(prompt.into_bytes()),
+        deadline: config.run_deadline,
+        cancel: config.cancel.clone(),
+        max_output_bytes: config.max_output_bytes,
+    });
+    let response_path = kept(DIRECT_RESPONSE_SUFFIX);
+    std::fs::write(&response_path, &outcome.stdout).map_err(|e| io("write", &response_path, e))?;
+
+    row.execution_status = direct_status(&outcome.end);
+    row.timed_out = outcome.end == ProcEnd::TimedOut;
+    row.wall_ms = u64::try_from(outcome.elapsed.as_millis()).unwrap_or(u64::MAX);
+    row.cancel_acknowledged = outcome.end == ProcEnd::Cancelled;
+    row.cancel_requested = row.cancel_acknowledged || cancelled(config);
+    row.proposals_used = Some(match outcome.end {
+        ProcEnd::SpawnFailed(_) => 0,
+        _ => 1,
+    });
+    let exit_code = match outcome.end {
+        ProcEnd::Exited(code) => Some(i64::from(code)),
+        _ => None,
+    };
+    row.limitations.extend(
+        survivors_limitation(&outcome.survivors).map(|l| format!("the direct generator: {l}")),
+    );
+    match &outcome.end {
+        ProcEnd::Signaled(signal) => row
+            .limitations
+            .push(format!("the direct generator was ended by signal {signal}")),
+        ProcEnd::SpawnFailed(why) => row
+            .limitations
+            .push(format!("the direct generator could not start: {why}")),
+        ProcEnd::Exited(_) | ProcEnd::TimedOut | ProcEnd::Cancelled => {}
+    }
+    let unusable = unusable_answer(&outcome, &task.hidden_check);
+    // The claim: the program answered. It never says whether the answer is
+    // right; the hidden check does.
+    row.claim = CandidateClaim {
+        accepted: unusable.is_none(),
+        exit_code,
+        report: None,
+    };
+    if let Some(why) = unusable {
+        // Nothing was written, so there is nothing to check: never a pass.
+        row.limitations
+            .push(format!("{why}; nothing was written or checked"));
+        row.check()?;
+        return Ok(row);
+    }
+    let answer = String::from_utf8_lossy(&outcome.stdout);
+    let mut written = answer.trim_end().to_string();
+    written.push_str("\n\n");
+    written.push_str(&hidden);
+    std::fs::write(&file, written).map_err(|e| io("write", &file, e))?;
+    adjudicate(runner, task, copy, env_remove, config, &mut row)?;
     Ok(row)
 }
 
-/// Run every task under both arms and return one row per task and arm.
+/// Run every task under both `cortex` arms, and under the direct native arm
+/// when [`BenchConfig::direct_generator`] names one, and return one row per
+/// task and arm.
 ///
 /// Refuses, naming the field, before anything runs: a profile outside the
 /// closed mapping ([`repair_flags`]); a `generator` that is not `none`,
-/// `literal:`, `cmd:` or `ai:`; a `cortex`, `axon` or `out_dir` that is not
-/// absolute; a zero deadline; no task; two tasks of one name. A copy
-/// directory that already exists is an error when its run is reached.
+/// `literal:`, `cmd:` or `ai:`; a `direct_generator` that is not `cmd:` and
+/// an absolute path; a `cortex`, `axon` or `out_dir` that is not absolute; a
+/// zero deadline; no task; two tasks of one name. A copy directory that
+/// already exists is an error when its run is reached.
 ///
-/// Each child gets `repair --workspace <copy> --file <file> --check <hidden>
-/// --axon <axon> --ranker spectrum --audit off --write-prefix <file>
-/// --max-proposals N --candidates M --generator <spec> --json`, and an
-/// environment without [`REMOVED_ENV`] unless the generator is `ai:`.
+/// Each `cortex` child gets `repair --workspace <copy> --file <file> --check
+/// <hidden> --axon <axon> --ranker spectrum --audit off --write-prefix <file>
+/// --max-proposals N --candidates M --generator <spec> --json`; the direct
+/// program gets no argument and [`direct_prompt`] on its stdin. Every child
+/// has an environment without [`REMOVED_ENV`] unless the generator is `ai:`.
 pub fn bench(
     runner: &dyn ProcRunner,
     profile: &IntelligenceStrategyProfile,
@@ -803,6 +1061,18 @@ pub fn bench(
             return Err(refuse(field, "zero"));
         }
     }
+    let direct = match &config.direct_generator {
+        None => None,
+        Some(spec) => match spec.strip_prefix("cmd:").map(Path::new) {
+            Some(path) if path.is_absolute() => Some(path),
+            _ => {
+                return Err(refuse(
+                    "direct_generator",
+                    format!("{spec:?} is not `cmd:` and an absolute path"),
+                ))
+            }
+        },
+    };
     if tasks.is_empty() {
         return Err(refuse("tasks", "no task"));
     }
@@ -832,11 +1102,28 @@ pub fn bench(
             ),
         ));
     }
-    for arm in &arms {
-        let dir = config.out_dir.join(arm.arm);
+    let direct_limitations: Vec<String> = config
+        .direct_generator
+        .iter()
+        .map(|spec| {
+            format!(
+                "direct_native: `{spec}` called once per task with the file (hidden check cut \
+                 out) and no cortex; that it reaches the model `{}` names is the operator's \
+                 statement",
+                config.generator
+            )
+        })
+        .collect();
+    let direct_limitations = [limitations.clone(), direct_limitations].concat();
+    let dirs = arms
+        .iter()
+        .map(|a| a.arm)
+        .chain(direct.map(|_| ARM_DIRECT_NATIVE));
+    for arm in dirs {
+        let dir = config.out_dir.join(arm);
         std::fs::create_dir_all(&dir).map_err(|e| io("create", &dir, e))?;
     }
-    let mut rows = Vec::with_capacity(tasks.len() * arms.len());
+    let mut rows = Vec::with_capacity(tasks.len() * (arms.len() + usize::from(direct.is_some())));
     for task in tasks {
         for record in &arms {
             let arm = Arm {
@@ -845,10 +1132,20 @@ pub fn bench(
             };
             rows.push(run_one(runner, task, &arm, config)?);
         }
+        if let Some(program) = direct {
+            rows.push(run_direct(
+                runner,
+                task,
+                program,
+                &direct_limitations,
+                config,
+            )?);
+        }
     }
     Ok(BenchRun {
         arms,
         generator: config.generator.clone(),
+        direct_generator: config.direct_generator.clone(),
         tasks: tasks.iter().map(|t| t.name.clone()).collect(),
         rows,
     })

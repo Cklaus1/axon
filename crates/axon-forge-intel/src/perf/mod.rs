@@ -63,10 +63,54 @@ pub struct CandidateClaim {
     /// The child's exit code; `None` when it did not exit (killed at the
     /// deadline, ended by a signal, never started).
     pub exit_code: Option<i64>,
-    /// The JSON document the candidate printed (for `cortex repair`, the
-    /// `cortex-repair/1` object), unchanged; `None` when it printed none that
-    /// parsed.
-    pub report: Option<Value>,
+    /// Where the JSON document the candidate printed (for `cortex repair`,
+    /// the `cortex-repair/1` object) is kept, and its digest; `None` when it
+    /// printed none that parsed. The row does not embed the document: a run
+    /// record holds one row per (task, arm) and must stay under the canonical
+    /// byte limit however large the documents are.
+    pub report: Option<ReportRef>,
+}
+
+/// A document kept beside a run: its path relative to the run's output
+/// directory and the SHA-256 of its bytes as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRef {
+    /// Relative, `/`-separated, with no empty, `.` or `..` component.
+    pub path: String,
+    /// `sha256:` and 64 lowercase hexadecimal digits.
+    pub digest: String,
+}
+
+impl ReportRef {
+    /// The reference to `bytes` kept at `path`.
+    pub fn of(path: impl Into<String>, bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        ReportRef {
+            path: path.into(),
+            digest: format!("sha256:{hex}"),
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        Out::new()
+            .put("path", self.path.as_str())
+            .put("digest", self.digest.as_str())
+            .done()
+    }
+}
+
+/// Whether `path` is relative, `/`-separated, and has no empty, `.` or `..`
+/// component and no backslash or NUL: it cannot leave the directory it is
+/// read against.
+fn is_relative_path(path: &str) -> bool {
+    !path.contains(['\\', '\0'])
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 /// One (task, arm) run. A child that times out or dies is still a row.
@@ -133,7 +177,17 @@ impl Measurement {
             };
             let report = match c.req("report")? {
                 Value::Null => None,
-                v => Some(v.clone()),
+                _ => {
+                    let mut r = c.object("report")?;
+                    let path = r.pattern("path", is_relative_path, "a relative path")?;
+                    let digest = r.pattern(
+                        "digest",
+                        crate::contracts::walk::is_sha256_digest,
+                        "^sha256:[0-9a-f]{64}$",
+                    )?;
+                    r.finish()?;
+                    Some(ReportRef { path, digest })
+                }
             };
             c.finish()?;
             CandidateClaim {
@@ -231,6 +285,22 @@ impl Measurement {
         if self.task.is_empty() || self.arm.is_empty() {
             return Err(ForgeError::schema(K, "$", "task and arm are non-empty"));
         }
+        if let Some(report) = &self.claim.report {
+            if !is_relative_path(&report.path) {
+                return Err(ForgeError::schema(
+                    K,
+                    "$.claim.report.path",
+                    format!("{:?} is not a relative path", report.path),
+                ));
+            }
+            if !crate::contracts::walk::is_sha256_digest(&report.digest) {
+                return Err(ForgeError::schema(
+                    K,
+                    "$.claim.report.digest",
+                    format!("{:?} is not `sha256:` and 64 hex digits", report.digest),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -243,7 +313,13 @@ impl Measurement {
                 "exit_code",
                 self.claim.exit_code.map_or(Value::Null, Value::from),
             )
-            .put("report", self.claim.report.clone().unwrap_or(Value::Null))
+            .put(
+                "report",
+                self.claim
+                    .report
+                    .as_ref()
+                    .map_or(Value::Null, ReportRef::to_value),
+            )
             .done();
         Out::new()
             .put("task", self.task.as_str())
