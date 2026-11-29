@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::attach::Observation;
+use crate::contracts::walk::{string, ArrayRule, Obj};
 use crate::contracts::{EvidenceKind, ExecutionStatus, VerificationStatus};
 use crate::error::{ForgeError, Result};
 use crate::proc::{CancelToken, ProcEnd, ProcRequest, ProcRunner};
@@ -125,6 +126,120 @@ impl GuardRequirements {
             max_output_bytes: ProcRequest::DEFAULT_MAX_OUTPUT_BYTES,
             cancel: None,
         }
+    }
+}
+
+/// One `guard check` call as a JSON document: the three references the caller
+/// names and the requirements. The JSON input of `forge-intel guard check`.
+#[derive(Debug, Clone)]
+pub struct GuardRequest {
+    /// The repository snapshot the caller prepared the directories from.
+    pub repo_snapshot_ref: String,
+    /// The base revision.
+    pub base_rev: String,
+    /// The change under check.
+    pub diff_ref: String,
+    /// The reproducers and the two prepared directories.
+    pub requirements: GuardRequirements,
+}
+
+impl GuardRequest {
+    /// Reads the JSON form, a closed object: `repo_snapshot_ref`, `base_rev`,
+    /// `diff_ref`, `base_dir`, `candidate_dir` and `reproducers`, and
+    /// optionally `requirement_ids`, `repeats`, `run_deadline_ms` and
+    /// `max_output_bytes`. A reproducer is a closed object: `id` and
+    /// `program`, and optionally `args`, `env_remove`, `env_set` (an object
+    /// of strings), `requirement_ids` and `scope` (`both`, `base_only` or
+    /// `candidate_only`).
+    ///
+    /// Only the shape is read here, as a schema-layer error of kind
+    /// `guard-request`; [`check`] applies the rules and names the field.
+    pub fn from_value(value: &Value) -> Result<GuardRequest> {
+        const K: &str = "guard-request";
+        let mut o = Obj::new(K, "$", value)?;
+        let repo_snapshot_ref = o.string("repo_snapshot_ref", 0)?;
+        let base_rev = o.string("base_rev", 0)?;
+        let diff_ref = o.string("diff_ref", 0)?;
+        let mut requirements = GuardRequirements::new(
+            o.string("base_dir", 1)?,
+            o.string("candidate_dir", 1)?,
+            Vec::new(),
+        );
+        if let Some(ids) = o.strings_opt("requirement_ids", ArrayRule::ANY)? {
+            requirements.requirement_ids = ids;
+        }
+        if let Some(repeats) = o.uint_opt("repeats", 0)? {
+            requirements.repeats = u32::try_from(repeats)
+                .map_err(|_| o.refuse("repeats", format!("{repeats} is past 2^32 - 1")))?;
+        }
+        if let Some(ms) = o.uint_opt("run_deadline_ms", 1)? {
+            requirements.run_deadline = Duration::from_millis(ms);
+        }
+        if let Some(bytes) = o.uint_opt("max_output_bytes", 0)? {
+            requirements.max_output_bytes = usize::try_from(bytes).map_err(|_| {
+                o.refuse(
+                    "max_output_bytes",
+                    format!("{bytes} is past this host's address space"),
+                )
+            })?;
+        }
+        for (path, item) in o.array("reproducers", 0)? {
+            let mut r = Obj::new(K, path, item)?;
+            let mut reproducer = Reproducer::new(
+                r.string("id", 0)?,
+                r.string("program", 1)?,
+                r.strings_opt("args", ArrayRule::ANY)?.unwrap_or_default(),
+            );
+            reproducer.env_remove = r
+                .strings_opt("env_remove", ArrayRule::ANY)?
+                .unwrap_or_default();
+            if r.has("env_set") {
+                let variables = r.object("env_set")?;
+                for (name, v) in variables.map() {
+                    let value = string(K, &variables.at(name), v, 0)?;
+                    reproducer.env_set.push((name.clone(), value));
+                }
+            }
+            reproducer.requirement_ids = r
+                .strings_opt("requirement_ids", ArrayRule::ANY)?
+                .unwrap_or_default();
+            reproducer.scope = match r.string_opt("scope", 0)?.as_deref() {
+                None | Some("both") => ReproducerScope::Both,
+                Some("base_only") => ReproducerScope::BaseOnly,
+                Some("candidate_only") => ReproducerScope::CandidateOnly,
+                Some(other) => {
+                    return Err(r.refuse(
+                        "scope",
+                        format!("{other:?} is not one of both, base_only, candidate_only"),
+                    ))
+                }
+            };
+            r.finish()?;
+            requirements.reproducers.push(reproducer);
+        }
+        o.finish()?;
+        Ok(GuardRequest {
+            repo_snapshot_ref,
+            base_rev,
+            diff_ref,
+            requirements,
+        })
+    }
+
+    /// A request from text: strict parse, then [`GuardRequest::from_value`].
+    pub fn parse(json: &str) -> Result<GuardRequest> {
+        GuardRequest::from_value(&axon_canonical::parse_value(json)?)
+    }
+
+    /// [`check`] over this request.
+    pub fn check(&self, runner: &dyn ProcRunner) -> Result<GuardReport> {
+        check(
+            runner,
+            &self.repo_snapshot_ref,
+            &self.base_rev,
+            &self.diff_ref,
+            &self.requirements,
+        )
     }
 }
 

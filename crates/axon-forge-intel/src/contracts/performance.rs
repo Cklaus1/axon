@@ -73,6 +73,25 @@ pub struct LifecycleCosts {
     pub maintenance: Metric,
 }
 
+impl LifecycleCosts {
+    /// Reads the closed object of the five categories, each a metric.
+    pub(crate) fn read(kind: &'static str, mut o: Obj<'_>) -> Result<LifecycleCosts> {
+        let mut metric = |key: &'static str| -> Result<Metric> {
+            let v = o.req(key)?;
+            Metric::from_value(kind, o.at(key), v)
+        };
+        let out = LifecycleCosts {
+            discovery: metric("discovery")?,
+            compilation: metric("compilation")?,
+            evaluation: metric("evaluation")?,
+            failed_research: metric("failed_research")?,
+            maintenance: metric("maintenance")?,
+        };
+        o.finish()?;
+        Ok(out)
+    }
+}
+
 /// A measured comparison of a candidate against an incumbent. Advice only:
 /// `is_admission` is the constant `false` and is not a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,22 +169,7 @@ impl Contract for PerformanceReportPayload {
                 metrics,
             });
         }
-        let lifecycle_costs = {
-            let mut l = o.object("lifecycle_costs")?;
-            let mut metric = |key: &'static str| -> Result<Metric> {
-                let v = l.req(key)?;
-                Metric::from_value(K, l.at(key), v)
-            };
-            let out = LifecycleCosts {
-                discovery: metric("discovery")?,
-                compilation: metric("compilation")?,
-                evaluation: metric("evaluation")?,
-                failed_research: metric("failed_research")?,
-                maintenance: metric("maintenance")?,
-            };
-            l.finish()?;
-            out
-        };
+        let lifecycle_costs = LifecycleCosts::read(K, o.object("lifecycle_costs")?)?;
         // oneOf [integer >= 1, null]; absent is a third, distinct state.
         let break_even_requests = match o.opt("break_even_requests") {
             None => BreakEven::Absent,

@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use serde_json::{json, Value};
+
 /// The result type of every fallible function in this crate.
 pub type Result<T> = std::result::Result<T, ForgeError>;
 
@@ -119,6 +121,42 @@ impl ForgeError {
             | ForgeError::HostRequired { .. }
             | ForgeError::Process(_)
             | ForgeError::Io(_) => 3,
+        }
+    }
+
+    /// The refusal as a JSON record, what `forge-intel` prints on stderr:
+    /// `error` names the variant, `message` is the display text, and the
+    /// variant's own fields follow.
+    pub fn to_value(&self) -> Value {
+        let message = self.to_string();
+        match self {
+            ForgeError::Json(_) => json!({"error": "json", "message": message}),
+            ForgeError::Schema { kind, path, .. } => {
+                json!({"error": "schema", "message": message, "kind": kind, "path": path})
+            }
+            ForgeError::Semantic { kind, path, .. } => {
+                json!({"error": "semantic", "message": message, "kind": kind, "path": path})
+            }
+            ForgeError::Refused {
+                operation,
+                field,
+                reason,
+            } => json!({
+                "error": "refused",
+                "message": message,
+                "operation": operation,
+                "field": field,
+                "reason": reason,
+            }),
+            ForgeError::HostRequired { operation, reason } => json!({
+                "error": "host_required",
+                "message": message,
+                "operation": operation,
+                "reason": reason,
+            }),
+            ForgeError::Process(_) => json!({"error": "process", "message": message}),
+            ForgeError::Io(_) => json!({"error": "io", "message": message}),
+            ForgeError::Usage(_) => json!({"error": "usage", "message": message}),
         }
     }
 }

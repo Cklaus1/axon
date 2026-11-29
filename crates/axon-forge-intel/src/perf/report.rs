@@ -53,7 +53,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::Measurement;
-use crate::contracts::walk::Out;
+use crate::contracts::walk::{ArrayRule, Obj, Out};
 use crate::contracts::{
     is_decimal_string, BreakEven, Contract, LifecycleCosts, Metric, PerformanceArm,
     PerformanceReportPayload, Recommendation, VerificationStatus, DIRECT_NATIVE,
@@ -180,6 +180,49 @@ pub struct MeasurementSet {
     /// The five lifecycle cost categories (I020). The break-even reads
     /// `discovery` and `maintenance`, in the unit of [`COST_METRIC`].
     pub lifecycle_costs: LifecycleCosts,
+}
+
+impl MeasurementSet {
+    /// Reads a set from two strict-parsed documents, the JSON input of
+    /// `forge-intel perf report`.
+    ///
+    /// `run` holds what was measured: `tasks` and `rows`. The record
+    /// [`crate::bench::BenchRun::to_value`] writes is such a document; its
+    /// `arms` and `generator` say how the rows were made and are not read.
+    /// `comparison` is a closed object that says what the rows are rows of:
+    /// `incumbent_arm`, `candidate_arm`, `incumbent_ref`, `candidate_ref`,
+    /// `workload_ref`, `baselines` and `lifecycle_costs` (the five
+    /// categories, each a metric).
+    ///
+    /// Only the shape is read here; [`report`] applies the rules.
+    pub fn from_values(run: &Value, comparison: &Value) -> Result<MeasurementSet> {
+        const RUN: &str = "measurement-run";
+        const COMPARISON: &str = "measurement-comparison";
+        let mut r = Obj::new(RUN, "$", run)?;
+        let tasks = r.strings("tasks", ArrayRule::ANY)?;
+        let rows = r
+            .array("rows", 0)?
+            .into_iter()
+            .map(|(_, row)| Measurement::from_value(row))
+            .collect::<Result<Vec<_>>>()?;
+        r.opt("arms");
+        r.opt("generator");
+        r.finish()?;
+        let mut c = Obj::new(COMPARISON, "$", comparison)?;
+        let set = MeasurementSet {
+            rows,
+            tasks,
+            incumbent_arm: c.string("incumbent_arm", 0)?,
+            candidate_arm: c.string("candidate_arm", 0)?,
+            incumbent_ref: c.string("incumbent_ref", 0)?,
+            candidate_ref: c.string("candidate_ref", 0)?,
+            workload_ref: c.string("workload_ref", 0)?,
+            baselines: c.strings("baselines", ArrayRule::ANY)?,
+            lifecycle_costs: LifecycleCosts::read(COMPARISON, c.object("lifecycle_costs")?)?,
+        };
+        c.finish()?;
+        Ok(set)
+    }
 }
 
 /// The task names that occur in `rows`, ascending, each once: the assigned

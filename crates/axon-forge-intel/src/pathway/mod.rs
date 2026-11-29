@@ -50,6 +50,9 @@ pub use source::{
     InputPort, NodeDeterminism, PathwaySource, PortRef, SourceEdge, SourceNode, SOURCE_SCHEMA_TAG,
 };
 
+use serde_json::Value;
+
+use crate::contracts::walk::Out;
 use crate::contracts::{Contract, PathwayEdge, PathwayGraph, PathwayNode};
 use crate::error::{ForgeError, Result};
 
@@ -82,6 +85,18 @@ impl CompiledPathway {
     /// The source reference: `cl22` of the source's canonical bytes.
     pub fn source_ref(&self) -> Result<String> {
         self.source.source_ref()
+    }
+
+    /// The JSON form, the output of `forge-intel pathway compile` and
+    /// `pathway rewrite`: the PKG `graph`, the checked `source` it projects,
+    /// the `source_ref` and the `registry_projection_ref` as supplied.
+    pub fn to_value(&self) -> Result<Value> {
+        Ok(Out::new()
+            .put("graph", self.graph.to_value())
+            .put("registry_projection_ref", self.registry_projection_ref())
+            .put("source", self.source.to_value())
+            .put("source_ref", self.source_ref()?)
+            .done())
     }
 }
 
