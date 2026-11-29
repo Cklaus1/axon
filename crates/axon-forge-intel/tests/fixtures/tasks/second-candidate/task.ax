@@ -1,0 +1,32 @@
+// The defect is in `twice`, which adds instead of doubling; `shift` is
+// correct. `visible_small` passes through `twice` alone, so the spectrum
+// ranking puts `shift` first: a walk limited to one candidate tries only the
+// wrong function.
+
+fn twice(n: i64) -> i64 {
+    n + 2
+}
+
+fn shift(n: i64) -> i64 {
+    n + 1
+}
+
+@[test]
+fn visible_repro() {
+    assert_eq(shift(twice(5)), 11)
+}
+
+@[test]
+fn visible_small() {
+    assert_eq(twice(2), 4)
+}
+
+@[test]
+fn hidden_completion() {
+    assert_eq(twice(7), 14)
+    assert_eq(shift(twice(0)), 1)
+}
+
+fn main() {
+    println(to_str(shift(twice(21))))
+}
