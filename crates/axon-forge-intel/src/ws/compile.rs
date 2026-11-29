@@ -17,10 +17,12 @@
 
 use serde_json::Value;
 
+use crate::attach::Observation;
 use crate::contracts::walk::{array, is_artifact_id, is_digit_string, str_enum, Obj, Out};
 use crate::contracts::{
-    is_ref, Backend, Contract, EvidenceClass, Exactness, Lowering, MicroMachineKind,
-    MicroMachineManifest, NumericProfile, VerificationStatus, WeightSpaceCore, WireType,
+    is_ref, Backend, Contract, EvidenceClass, EvidenceKind, Exactness, ExecutionStatus, Lowering,
+    MicroMachineKind, MicroMachineManifest, NumericProfile, VerificationStatus, WeightSpaceCore,
+    WireType,
 };
 use crate::error::{ForgeError, Result};
 
@@ -28,7 +30,7 @@ use super::bounds::{certify, BoundsCertificate};
 use super::circuit::{Circuit, K};
 use super::example::BracketDepthReference;
 use super::native::{self, NativeProgram};
-use super::qualify::{qualify, Domain, Qualification, SamplePlan, Verdict};
+use super::qualify::{qualify, Domain, Method, Qualification, SamplePlan, Verdict};
 use super::sparse::{self, SparseProgram};
 use super::NativeReference;
 
@@ -285,8 +287,11 @@ impl CoreBody {
     }
 }
 
-/// What the three-way qualification of one body found. An observation, not
-/// evidence: it has no evidence identity and no execution receipt.
+/// What the three-way qualification of one body found, in typed form:
+/// [`core_document`] reads the verdict and the body it is about from it. It
+/// is not evidence: it has no evidence identity and no execution receipt.
+/// [`QualificationObservation::observation`] is the same finding as the
+/// crate's shared [`Observation`], the form a payload is built from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualificationObservation {
     /// The circuit that was qualified.
@@ -318,6 +323,40 @@ impl QualificationObservation {
     /// The exactness the run established, if any.
     pub fn exactness(&self) -> Option<Exactness> {
         self.qualification.exactness()
+    }
+
+    /// This finding as the crate's shared observation about `subject_ref`
+    /// (the core candidate): kind `exactness_qualification`, class E2, the
+    /// JSON form as the record. The comparison ran to its end in this
+    /// process, so the execution status is `SUCCESS` whatever the verdict. A
+    /// payload is built from it only by [`crate::attach::evidence_payload`],
+    /// with an evidence reference the caller supplies.
+    pub fn observation(&self, subject_ref: &str) -> Observation {
+        let mut observation = Observation::new(
+            EvidenceKind::ExactnessQualification,
+            subject_ref,
+            ExecutionStatus::Success,
+            self.verification_status(),
+        );
+        observation.declared_class = self.evidence_class();
+        observation.methods = vec![format!(
+            "three_way_qualification:{}",
+            match self.qualification.method {
+                Method::Exhaustive => "exhaustive",
+                Method::Sampled(_) => "sampled",
+            }
+        )];
+        observation.coverage = Some(self.qualification.scope());
+        observation.assumptions = vec![
+            "the native reference is a hand-written function that does not use the circuit IR"
+                .to_string(),
+        ];
+        if let Value::Object(details) = self.to_value() {
+            observation.details = details;
+        }
+        observation.limits =
+            vec!["in-process comparison: no isolation and no execution receipt".to_string()];
+        observation
     }
 
     /// The JSON form.

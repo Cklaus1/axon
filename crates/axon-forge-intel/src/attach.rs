@@ -26,19 +26,23 @@ const EXPERIMENT_OP: &str = "attach.experiment_profile";
 const EXPERIMENT_REF_OP: &str = "attach.experiment_ref";
 
 /// What an engine saw. A crate-local record: it has no evidence identity and
-/// is not a contract document.
+/// is not a contract document. It is the one observation type of the crate:
+/// the verification engine, Guard and the weight-space qualification all
+/// report through it, and [`evidence_payload`] is the only way one becomes a
+/// payload.
 ///
-/// An engine of this crate fills it from its own run. The three oracle fields
-/// are never filled by an engine: they are what a caller adds when the check
-/// ran through a seam that issued an execution receipt.
+/// An engine of this crate fills it from its own run and hands it out through
+/// [`Observation::capped`]. The three oracle fields are what a caller adds
+/// when the check ran through a seam that issued an execution receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     /// The kind of observation.
     pub kind: EvidenceKind,
     /// What was observed: a candidate reference, non-empty.
     pub subject_ref: String,
-    /// The class of the observation. E3, E4 and E5 are accepted by
-    /// [`evidence_payload`] only with the three oracle fields below.
+    /// The class the observation declares. E3, E4 and E5 stand only on the
+    /// three oracle fields below: [`evidence_payload`] refuses them otherwise,
+    /// and [`Observation::capped`] lowers them to E2.
     pub declared_class: EvidenceClass,
     /// How the execution ended.
     pub execution_status: ExecutionStatus,
@@ -103,6 +107,71 @@ impl Observation {
         self.external_execution_ref = Some(external_execution_ref.into());
         self
     }
+
+    /// What the declared class lacks, as the field at fault and the reason,
+    /// or `None` when the class stands. The one statement of the rule of spec
+    /// section 2 (I007): a class of E3, E4 or E5 needs a non-empty
+    /// caller-supplied `oracle_ref` and `external_execution_ref`, and, for a
+    /// `PASS` or a `FAIL`, the oracle declared independent of the candidate.
+    /// Classes are labels; this is a rule about three named classes, not a
+    /// comparison.
+    fn class_gap(&self) -> Option<(&'static str, String)> {
+        let class = self.declared_class;
+        if !class.needs_independent_oracle() {
+            return None;
+        }
+        if self.oracle_ref.as_deref().unwrap_or("").is_empty() {
+            return Some((
+                "oracle_ref",
+                format!("class {class} needs a caller-supplied oracle reference"),
+            ));
+        }
+        if self
+            .external_execution_ref
+            .as_deref()
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Some((
+                "external_execution_ref",
+                format!(
+                    "class {class} needs a caller-supplied execution receipt; a check run by \
+                     this crate's own child process has none and is at most E2"
+                ),
+            ));
+        }
+        let verdict = matches!(
+            self.verification_status,
+            VerificationStatus::Pass | VerificationStatus::Fail
+        );
+        if verdict && self.oracle_independent_of_candidate != Some(true) {
+            return Some((
+                "oracle_independent_of_candidate",
+                format!(
+                    "a {class} {} needs an oracle declared independent of the candidate",
+                    self.verification_status
+                ),
+            ));
+        }
+        None
+    }
+
+    /// The observation an engine hands out for a check it ran itself: a
+    /// declared class of E3, E4 or E5 that does not stand on the caller's
+    /// references is lowered to E2, and the lowering is recorded in `limits`.
+    /// A check run by this crate's own process carries no receipt, so its
+    /// observation is at most E2 (spec section 2). An observation whose class
+    /// stands is returned unchanged.
+    pub fn capped(mut self) -> Self {
+        if let Some((field, reason)) = self.class_gap() {
+            self.limits.push(format!(
+                "declared {}, reported as E2: {field}: {reason}",
+                self.declared_class
+            ));
+            self.declared_class = EvidenceClass::E2;
+        }
+        self
+    }
 }
 
 fn evidence_refusal(field: &str, reason: impl Into<String>) -> ForgeError {
@@ -162,41 +231,8 @@ pub fn evidence_payload(
             ),
         ));
     }
-    let class = observation.declared_class;
-    if class.needs_independent_oracle() {
-        if observation.oracle_ref.as_deref().unwrap_or("").is_empty() {
-            return Err(evidence_refusal(
-                "oracle_ref",
-                format!("class {class} needs a caller-supplied oracle reference"),
-            ));
-        }
-        if observation
-            .external_execution_ref
-            .as_deref()
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err(evidence_refusal(
-                "external_execution_ref",
-                format!(
-                    "class {class} needs a caller-supplied execution receipt; a check run by \
-                     this crate's own child process has none and is at most E2"
-                ),
-            ));
-        }
-        let verdict = matches!(
-            observation.verification_status,
-            VerificationStatus::Pass | VerificationStatus::Fail
-        );
-        if verdict && observation.oracle_independent_of_candidate != Some(true) {
-            return Err(evidence_refusal(
-                "oracle_independent_of_candidate",
-                format!(
-                    "a {class} {} needs an oracle declared independent of the candidate",
-                    observation.verification_status
-                ),
-            ));
-        }
+    if let Some((field, reason)) = observation.class_gap() {
+        return Err(evidence_refusal(field, reason));
     }
     let mut methods: Vec<String> = Vec::with_capacity(observation.methods.len());
     for method in &observation.methods {
@@ -208,7 +244,7 @@ pub fn evidence_payload(
         axon_evidence_ref: axon_evidence_ref.to_string(),
         kind: observation.kind,
         subject_ref: observation.subject_ref.clone(),
-        evidence_class: class,
+        evidence_class: observation.declared_class,
         execution_status: observation.execution_status,
         verification_status: observation.verification_status,
         proposed_claim_type: None,

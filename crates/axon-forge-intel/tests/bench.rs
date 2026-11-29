@@ -877,6 +877,105 @@ fn an_offline_run_with_a_literal_stub_covers_every_task_in_both_arms() {
     assert!(written.contains(&ARM_FIXED_STRATEGY.to_string()));
 }
 
+/// The rows of a real stub run, as the harness returned them, through
+/// `perf::report`: the report is built from measured rows and not only from
+/// rows written by a test.
+#[test]
+fn the_rows_of_a_real_stub_run_build_a_held_performance_report() {
+    use axon_forge_intel::contracts::{
+        validate_and_check, BreakEven, Contract, ContractKind, LifecycleCosts, Metric,
+        Recommendation, DIRECT_NATIVE, REQUIRED_ARM_METRICS,
+    };
+    use axon_forge_intel::perf::report::{report, tasks_in, MeasurementSet, ParetoView};
+
+    let out = tempfile::tempdir().unwrap();
+    let tasks = load_tasks(&fixtures()).unwrap();
+    let run = bench(
+        &GroupRunner::new(),
+        &profile(),
+        &tasks,
+        &real_config(out.path(), DOUBLING),
+    )
+    .unwrap();
+    assert_both_arms(&run, &tasks);
+    assert_eq!(tasks_in(&run.rows), run.tasks);
+
+    let hex = "ab".repeat(32);
+    let unknown = || Metric::unknown("not measured by the bench harness");
+    let set = MeasurementSet {
+        rows: run.rows.clone(),
+        tasks: run.tasks.clone(),
+        incumbent_arm: ARM_BASELINE.to_string(),
+        candidate_arm: ARM_FIXED_STRATEGY.to_string(),
+        incumbent_ref: "strategy:fixed-walk#baseline".to_string(),
+        candidate_ref: "strategy:fixed-walk".to_string(),
+        workload_ref: "workload:fixture-tasks".to_string(),
+        baselines: vec![DIRECT_NATIVE.to_string(), ARM_BASELINE.to_string()],
+        lifecycle_costs: LifecycleCosts {
+            discovery: unknown(),
+            compilation: unknown(),
+            evaluation: unknown(),
+            failed_research: unknown(),
+            maintenance: unknown(),
+        },
+    };
+    let payload = report(
+        &set,
+        &format!("exp.fixture-repair@cl22:{hex}"),
+        &format!("cl22:{hex}"),
+    )
+    .unwrap();
+
+    // The counts are those of the rows: the same denominator in both arms,
+    // the passes the harness's own check gave, the claims as cortex made them.
+    assert_eq!(payload.arms.len(), 2);
+    let count = |arm: &str, keep: &dyn Fn(&Measurement) -> bool| {
+        run.rows.iter().filter(|r| r.arm == arm && keep(r)).count() as u64
+    };
+    for (arm, name, passes) in [
+        (&payload.arms[0], ARM_BASELINE, 1),
+        (&payload.arms[1], ARM_FIXED_STRATEGY, 2),
+    ] {
+        assert_eq!(arm.arm, name);
+        assert_eq!(arm.tasks_total, tasks.len() as u64, "{name}");
+        assert_eq!(arm.verified_successes, passes, "{name}");
+        assert_eq!(
+            arm.verified_successes,
+            count(name, &|r| r.verification_status == VerificationStatus::Pass),
+            "{name}"
+        );
+        assert_eq!(arm.accepted, count(name, &|r| r.claim.accepted), "{name}");
+        assert_eq!(arm.accepted + arm.abstained, arm.tasks_total, "{name}");
+        assert_eq!(arm.wrong_accepted, 0, "{name}");
+        assert_eq!(arm.timed_out, 0, "{name}");
+        assert_eq!(arm.cancel_requested, 0, "{name}");
+        // The harness measures wall time and proposals; tokens, device time
+        // and memory are unknown with a reason, never zero.
+        for key in REQUIRED_ARM_METRICS {
+            assert!(arm.metrics.contains_key(key), "{name}: {key}");
+        }
+        for key in ["tokens_generated", "tokens_forced", "peak_memory_bytes"] {
+            assert!(arm.metrics[key].is_unknown(), "{name}: {key}");
+        }
+    }
+    // A stub generator and unknown costs: advice is to hold, and it says why.
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    assert_eq!(payload.break_even_requests, BreakEven::Null);
+    let limitations = &payload.measurement_limitations;
+    assert!(limitations.iter().any(|l| l == "mock_generator: literal"));
+    assert!(limitations
+        .iter()
+        .any(|l| l == &format!("baseline_not_measured: {DIRECT_NATIVE}")));
+    assert!(limitations.iter().any(|l| l.starts_with("break_even:")));
+    // Both contract layers, from the canonical bytes.
+    let text = String::from_utf8(payload.canonical_bytes().unwrap()).unwrap();
+    validate_and_check(ContractKind::PerformanceReportPayload, &text).unwrap();
+    // With the cost unknown no arm is a point of the Pareto view.
+    let view = ParetoView::of(&payload);
+    assert!(!view.dominates(ARM_FIXED_STRATEGY, ARM_BASELINE));
+    assert!(!view.dominates(ARM_BASELINE, ARM_FIXED_STRATEGY));
+}
+
 #[test]
 fn an_inline_stub_that_claims_success_does_not_get_a_pass() {
     let fixtures = fixtures();

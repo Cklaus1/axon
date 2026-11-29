@@ -12,11 +12,12 @@ use std::fmt::Debug;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use axon_forge_intel::attach::evidence_payload;
 use axon_forge_intel::contracts::{
     document_ref, is_ref, validate_and_check, Contract, ContractKind, Dtype, EvidenceClass,
-    Exactness, Lowering, MicroMachineManifest, NumericProfile, OverflowPolicy, ReaderKind,
-    RuntimeSeamCapabilities, SeamOperations, Support, VerificationStatus, WeightSpaceCore,
-    WireType, WriterKind,
+    EvidenceKind, Exactness, ExecutionStatus, Lowering, MicroMachineManifest, NumericProfile,
+    OverflowPolicy, ReaderKind, RuntimeSeamCapabilities, SeamOperations, Support,
+    VerificationStatus, WeightSpaceCore, WireType, WriterKind,
 };
 use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::ws::example::{
@@ -1065,6 +1066,18 @@ fn a_wrong_circuit_is_caught_although_its_lowerings_agree() {
         "observation.qualification",
     );
     assert!(reason.contains("not exact"), "{reason}");
+    // The failed run is still an observation, and its payload says FAIL.
+    let failed = compilation
+        .observation
+        .observation("ws.bracket_depth.core@1");
+    assert_eq!(failed.execution_status, ExecutionStatus::Success);
+    assert_eq!(failed.verification_status, VerificationStatus::Fail);
+    assert_eq!(
+        evidence_payload(&failed, &evidence_ref())
+            .unwrap()
+            .verification_status,
+        VerificationStatus::Fail
+    );
 
     // A circuit built for another maximum depth is another function.
     let mut request = bracket_depth_request(6, 2, Dtype::Int64);
@@ -1387,6 +1400,57 @@ fn i015_a_core_always_has_a_native_integer_lowering() {
             json!(["native_integer"])
         ));
     }
+}
+
+#[test]
+fn a_qualification_is_the_shared_observation_and_a_payload_only_under_a_supplied_reference() {
+    let compilation = compiled_example();
+    let observation = compilation
+        .observation
+        .observation("ws.bracket_depth.core@1");
+    assert_eq!(observation.kind, EvidenceKind::ExactnessQualification);
+    assert_eq!(observation.subject_ref, "ws.bracket_depth.core@1");
+    // In-process, no receipt: E2 and nothing higher.
+    assert_eq!(observation.declared_class, EvidenceClass::E2);
+    assert_eq!(observation.external_execution_ref, None);
+    assert_eq!(observation.oracle_ref, None);
+    assert_eq!(observation.execution_status, ExecutionStatus::Success);
+    assert_eq!(observation.verification_status, VerificationStatus::Pass);
+    assert_eq!(observation.methods, ["three_way_qualification:exhaustive"]);
+    assert_eq!(
+        observation.coverage.as_deref(),
+        Some(compilation.observation.qualification.scope().as_str())
+    );
+    assert_eq!(
+        Value::Object(observation.details.clone()),
+        compilation.observation.to_value()
+    );
+
+    refusal(
+        evidence_payload(&observation, ""),
+        "attach.evidence_payload",
+        "axon_evidence_ref",
+    );
+    let payload = evidence_payload(&observation, &evidence_ref()).unwrap();
+    assert_eq!(payload.kind, EvidenceKind::ExactnessQualification);
+    assert_eq!(payload.evidence_class, EvidenceClass::E2);
+    assert_eq!(payload.axon_evidence_ref, evidence_ref());
+    assert_eq!(
+        payload.observations["ir_digest"],
+        json!(compilation.body.ir_digest())
+    );
+    let text = String::from_utf8(payload.canonical_bytes().unwrap()).unwrap();
+    validate_and_check(ContractKind::IntelligenceEvidencePayload, &text).unwrap();
+
+    // The same run relabelled as a higher class gets no payload.
+    let mut relabelled = observation.clone();
+    relabelled.declared_class = EvidenceClass::E3;
+    refusal(
+        evidence_payload(&relabelled, &evidence_ref()),
+        "attach.evidence_payload",
+        "oracle_ref",
+    );
+    evidence_payload(&observation, &evidence_ref()).unwrap();
 }
 
 #[test]

@@ -17,7 +17,7 @@
 //! | [`micromachine`] | FI-2 |
 //! | [`verify`] | FI-3 |
 //! | [`attach`] | FI-4 |
-//! | [`strategy`], [`bench`] | FI-5 |
+//! | [`strategy`], [`mod@bench`] | FI-5 |
 //! | [`perf`] (`report` FI-6, `variants` FI-9) | FI-6, FI-9 |
 //! | [`guard`] | FI-7 |
 //! | [`pathway`] | FI-8 |

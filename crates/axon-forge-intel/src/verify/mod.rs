@@ -7,26 +7,26 @@
 //! * [`plan`] orders the checks for a contract's obligations. A plan can be
 //!   narrowed to a cheaper one, never past a mandatory obligation.
 //! * [`run`] executes a plan through a caller-supplied [`CheckRunner`] and
-//!   returns [`Observation`]s, a crate-local type. An observation becomes an
-//!   `IntelligenceEvidencePayload` only through [`Observation::payload`], with
-//!   an evidence reference the caller supplies.
+//!   returns [`Observation`]s, the crate's one observation type. An
+//!   observation becomes an `IntelligenceEvidencePayload` only through
+//!   [`crate::attach::evidence_payload`], with an evidence reference the
+//!   caller supplies.
 //! * [`reduce`] folds one batch of run events into a [`ConsensusState`]. It is
 //!   a function of the batch as a multiset: event order never matters (I024).
 //!
 //! Execution status and verification status stay separate fields throughout.
 //! The only route from one to the other is [`verification_status`].
 
-mod observation;
 mod reduce;
 
 use serde_json::{Map, Value};
 
+use crate::attach::Observation;
 use crate::contracts::walk::Out;
 use crate::contracts::{EvidenceClass, EvidenceKind, ExecutionStatus, VerificationStatus};
 use crate::error::{ForgeError, Result};
 use crate::proc::CancelToken;
 
-pub use observation::Observation;
 pub use reduce::{
     reduce, CandidateTally, ConsensusOutcome, ConsensusState, Event, EventBatch, RunCounts,
     RunOracle, RunResult,
@@ -374,7 +374,8 @@ fn refuse_run(field: impl Into<String>, reason: impl Into<String>) -> ForgeError
 ///   `NOT_RUN` without being executed.
 /// * An observation keeps a declared class of E3-E5 only with an oracle from
 ///   `oracle_refs` that is declared independent of the candidate and a receipt
-///   from the runner; see [`Observation::evidence_class`].
+///   from the runner. Otherwise it is lowered to E2 and says so in its
+///   `limits`; see [`Observation::capped`].
 ///
 /// Refuses an empty or repeated candidate, and an oracle declaration that
 /// names no check of the plan or repeats an obligation.
@@ -462,22 +463,28 @@ pub fn run(
             details.insert("obligation_ref".into(), check.obligation_ref.clone().into());
             details.insert("mandatory".into(), check.mandatory.into());
             details.insert("check".into(), Value::Object(outcome.details));
-            observations.push(Observation {
-                kind: check.kind,
-                subject_ref: candidate.candidate_ref.clone(),
-                declared_class: check.evidence_class,
-                execution_status: outcome.execution_status,
-                verification_status: verification_status(outcome.execution_status, outcome.verdict),
-                oracle_ref: oracle.map(|o| o.oracle_ref.clone()),
-                oracle_independent_of_candidate: oracle
-                    .map(|o| o.independent_of.contains(&candidate.candidate_ref)),
-                external_execution_ref: outcome.execution_receipt_ref.filter(|r| !r.is_empty()),
-                methods: vec![check.method.clone()],
-                coverage: None,
-                assumptions: Vec::new(),
-                details,
-                limits,
-            });
+            observations.push(
+                Observation {
+                    kind: check.kind,
+                    subject_ref: candidate.candidate_ref.clone(),
+                    declared_class: check.evidence_class,
+                    execution_status: outcome.execution_status,
+                    verification_status: verification_status(
+                        outcome.execution_status,
+                        outcome.verdict,
+                    ),
+                    oracle_ref: oracle.map(|o| o.oracle_ref.clone()),
+                    oracle_independent_of_candidate: oracle
+                        .map(|o| o.independent_of.contains(&candidate.candidate_ref)),
+                    external_execution_ref: outcome.execution_receipt_ref.filter(|r| !r.is_empty()),
+                    methods: vec![check.method.clone()],
+                    coverage: None,
+                    assumptions: Vec::new(),
+                    details,
+                    limits,
+                }
+                .capped(),
+            );
         }
     }
     Ok(observations)

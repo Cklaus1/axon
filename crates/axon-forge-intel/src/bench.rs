@@ -1,6 +1,6 @@
 //! Measurement harness over `cortex repair` (FI-5): two arms over a task set, one measurement row per run.
 //!
-//! [`bench`] runs every task under two arms, the baseline
+//! [`bench()`] runs every task under two arms, the baseline
 //! ([`crate::strategy::baseline_profile`]) and the supplied profile, each on
 //! a fresh copy of the task inside the caller's output directory. The child
 //! is `cortex repair`, reached through the [`ProcRunner`] the caller passes.
@@ -308,7 +308,7 @@ pub struct ArmRecord {
     pub flags: RepairFlags,
 }
 
-/// What [`bench`] returns: the rows and the record of what ran.
+/// What [`bench()`] returns: the rows and the record of what ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchRun {
     /// The two arms, baseline first.

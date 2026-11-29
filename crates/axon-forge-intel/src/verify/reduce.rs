@@ -10,8 +10,8 @@ use std::num::NonZeroU32;
 
 use serde_json::{Map, Value};
 
-use super::observation::Observation;
 use super::{verification_status, CheckVerdict};
+use crate::attach::Observation;
 use crate::contracts::walk::{self, Obj, Out};
 use crate::contracts::{EvidenceClass, EvidenceKind, ExecutionStatus, VerificationStatus};
 use crate::error::{ForgeError, Result};

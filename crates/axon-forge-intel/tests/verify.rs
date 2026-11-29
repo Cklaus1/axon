@@ -6,6 +6,7 @@ mod common;
 use std::cell::RefCell;
 use std::num::NonZeroU32;
 
+use axon_forge_intel::attach::{evidence_payload, Observation};
 use axon_forge_intel::contracts::{
     Contract, EvidenceClass, EvidenceKind, ExecutionStatus, VerificationStatus,
 };
@@ -13,7 +14,7 @@ use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::proc::CancelToken;
 use axon_forge_intel::verify::{
     plan, reduce, run, verification_status, Candidate, CheckOption, CheckOutcome, CheckRunner,
-    CheckVerdict, ConsensusOutcome, ConsensusState, Event, EventBatch, Obligation, Observation,
+    CheckVerdict, ConsensusOutcome, ConsensusState, Event, EventBatch, Obligation,
     OracleDeclaration, PlannedCheck, RunOracle, RunResult,
 };
 use common::{SplitMix64, SEEDS};
@@ -896,7 +897,7 @@ fn a_timeout_or_error_in_run_is_never_a_pass_even_with_a_holds_verdict() {
         .unwrap();
         assert_eq!(obs[0].execution_status, status);
         assert_eq!(obs[0].verification_status, VerificationStatus::Inconclusive);
-        let payload = obs[0].payload(EVIDENCE_REF).unwrap();
+        let payload = evidence_payload(&obs[0], EVIDENCE_REF).unwrap();
         assert_eq!(payload.execution_status, status);
         assert_ne!(payload.verification_status, VerificationStatus::Pass);
     }
@@ -966,7 +967,7 @@ fn a_protected_check_without_isolation_is_not_run() {
     );
     assert_eq!(obs[0].execution_status, ExecutionStatus::Unsupported);
     assert_eq!(obs[0].verification_status, VerificationStatus::NotRun);
-    assert_eq!(obs[0].evidence_class(), EvidenceClass::E2);
+    assert_eq!(obs[0].declared_class, EvidenceClass::E2);
     assert!(obs[0]
         .limits
         .iter()
@@ -984,7 +985,7 @@ fn a_protected_check_without_isolation_is_not_run() {
     .unwrap();
     assert_eq!(runner.calls.borrow().len(), 1);
     assert_eq!(obs[0].verification_status, VerificationStatus::Inconclusive);
-    assert_eq!(obs[0].evidence_class(), EvidenceClass::E2);
+    assert_eq!(obs[0].declared_class, EvidenceClass::E2);
 }
 
 #[test]
@@ -1052,10 +1053,24 @@ fn observe(
 fn an_observation_is_capped_at_e2_without_caller_references() {
     const RECEIPT: &str = "receipt:cx13-0001";
     for class in [EvidenceClass::E3, EvidenceClass::E4, EvidenceClass::E5] {
-        // The crate's own process: no receipt, no oracle.
+        // The crate's own process: no receipt, no oracle. The engine hands
+        // the observation out at E2 and records the class the check declared.
         let own = observe(class, false, &[], &Scripted::new(false, None));
-        assert_eq!(own.declared_class, class);
-        assert_eq!(own.evidence_class(), EvidenceClass::E2);
+        assert_eq!(own.declared_class, EvidenceClass::E2);
+        assert!(
+            own.limits
+                .iter()
+                .any(|l| l.starts_with(&format!("declared {class}, reported as E2: oracle_ref"))),
+            "{:?}",
+            own.limits
+        );
+        // Relabelling it by hand does not get a payload of that class.
+        let mut relabelled = own.clone();
+        relabelled.declared_class = class;
+        assert_eq!(
+            refused_field(evidence_payload(&relabelled, EVIDENCE_REF)),
+            "oracle_ref"
+        );
         // Each of the three references alone, and each pair, is not enough.
         let no_oracle = observe(class, false, &[], &Scripted::new(true, Some(RECEIPT)));
         let no_receipt = observe(
@@ -1082,8 +1097,8 @@ fn an_observation_is_capped_at_e2_without_caller_references() {
             ("empty receipt", &empty_receipt),
             ("oracle not independent", &not_independent),
         ] {
-            assert_eq!(o.evidence_class(), EvidenceClass::E2, "{class} {name}");
-            let payload = o.payload(EVIDENCE_REF).unwrap();
+            assert_eq!(o.declared_class, EvidenceClass::E2, "{class} {name}");
+            let payload = evidence_payload(o, EVIDENCE_REF).unwrap();
             assert_eq!(payload.evidence_class, EvidenceClass::E2, "{class} {name}");
             assert!(
                 payload
@@ -1103,8 +1118,8 @@ fn an_observation_is_capped_at_e2_without_caller_references() {
             &oracle(&["cand:good"]),
             &Scripted::new(true, Some(RECEIPT)),
         );
-        assert_eq!(full.evidence_class(), class);
-        let payload = full.payload(EVIDENCE_REF).unwrap();
+        assert_eq!(full.declared_class, class);
+        let payload = evidence_payload(&full, EVIDENCE_REF).unwrap();
         assert_eq!(payload.evidence_class, class);
         assert_eq!(payload.verification_status, VerificationStatus::Pass);
         assert_eq!(payload.oracle_ref.as_deref(), Some("oracle:pinned-suite"));
@@ -1116,7 +1131,11 @@ fn an_observation_is_capped_at_e2_without_caller_references() {
     // Classes that need no oracle are reported as declared.
     for class in [EvidenceClass::E0, EvidenceClass::E1, EvidenceClass::E2] {
         let o = observe(class, false, &[], &Scripted::new(false, None));
-        assert_eq!(o.payload(EVIDENCE_REF).unwrap().evidence_class, class);
+        assert_eq!(o.declared_class, class);
+        assert_eq!(
+            evidence_payload(&o, EVIDENCE_REF).unwrap().evidence_class,
+            class
+        );
     }
 }
 
@@ -1131,12 +1150,12 @@ fn a_payload_is_built_only_with_a_caller_supplied_canonical_evidence_reference()
         "md5:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     ] {
         assert_eq!(
-            refused_field(o.payload(bad)),
+            refused_field(evidence_payload(&o, bad)),
             "axon_evidence_ref",
             "{bad:?}"
         );
     }
-    let payload = o.payload(EVIDENCE_REF).unwrap();
+    let payload = evidence_payload(&o, EVIDENCE_REF).unwrap();
     assert_eq!(payload.axon_evidence_ref, EVIDENCE_REF);
     assert_eq!(payload.subject_ref, "cand:good");
     assert_eq!(payload.methods, Some(vec!["pinned_tests".to_string()]));
@@ -1151,13 +1170,16 @@ fn a_payload_is_built_only_with_a_caller_supplied_canonical_evidence_reference()
     let mut forged = o.clone();
     forged.execution_status = ExecutionStatus::Timeout;
     assert_eq!(
-        refused_field(forged.payload(EVIDENCE_REF)),
+        refused_field(evidence_payload(&forged, EVIDENCE_REF)),
         "verification_status"
     );
     let mut unnamed = o.clone();
     unnamed.subject_ref.clear();
-    assert_eq!(refused_field(unnamed.payload(EVIDENCE_REF)), "subject_ref");
-    assert!(o.payload(EVIDENCE_REF).is_ok());
+    assert_eq!(
+        refused_field(evidence_payload(&unnamed, EVIDENCE_REF)),
+        "subject_ref"
+    );
+    assert!(evidence_payload(&o, EVIDENCE_REF).is_ok());
 }
 
 #[test]
@@ -1174,9 +1196,9 @@ fn a_consensus_state_becomes_an_e2_observation_and_payload() {
     ));
     let o = state.observation("task:t1").unwrap();
     assert_eq!(o.kind, EvidenceKind::Consensus);
-    assert_eq!(o.evidence_class(), EvidenceClass::E2);
+    assert_eq!(o.declared_class, EvidenceClass::E2);
     assert_eq!(o.methods, vec!["m1".to_string(), "m2".to_string()]);
-    let payload = o.payload(EVIDENCE_REF).unwrap();
+    let payload = evidence_payload(&o, EVIDENCE_REF).unwrap();
     assert_eq!(payload.verification_status, VerificationStatus::Pass);
     assert_eq!(payload.observations["outcome"]["candidate"], "42");
     assert_eq!(payload.observations["counts"]["cancel_unconfirmed"], 1);
@@ -1200,10 +1222,7 @@ fn a_consensus_state_becomes_an_e2_observation_and_payload() {
         ConsensusOutcome::Resolved { .. }
     ));
     assert_eq!(
-        resolved
-            .observation("task:t1")
-            .unwrap()
-            .payload(EVIDENCE_REF)
+        evidence_payload(&resolved.observation("task:t1").unwrap(), EVIDENCE_REF)
             .unwrap()
             .evidence_class,
         EvidenceClass::E2

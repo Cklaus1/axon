@@ -20,7 +20,7 @@
     {
       "implementation_id": "native_rust",
       "backend": "native_cpu",
-      "artifact_digest": "sha256:fcafc386a044f58aa582e6b3d5de89ba40d2a847c1fa7c7ce7095e6549d0161e",
+      "artifact_digest": "sha256:1b8c10bf3a9eb3c36a47ac4035e337214c8535f170ee438d19a7ff572a99dbf1",
       "numeric_profile": "exact_integer_counts",
       "learned": false
     }
