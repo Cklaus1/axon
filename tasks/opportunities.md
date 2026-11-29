@@ -3824,3 +3824,11 @@ be found and killed, which belongs in `axon-jobctl` beside O-FI-1 (it needs `prc
 `libc`). Evidence: `tests/proc.rs::a_descendant_that_left_the_group_is_killed_at_the_deadline` covers the single
 `setsid`; no test covers the double fork, which is the gap.
 `[FIXED 2026-11-29: fi/jobctl (f17f1e05): opt-in child-subreaper calls in axon-jobctl (become_child_subreaper, Job::spawn_subreaper, kill_adopted), used by GroupRunner only. The runner's process and every leader are subreapers, so what a run orphans stays with its leader while the leader lives and is killed and reaped by the runner once the leader is reaped: at a deadline, on cancellation and after a leader that exited by itself, without reaching a run still live on another thread. The /proc tree walk and the extern block are gone. Tests: tests/proc.rs a_double_forked_descendant_is_killed_at_the_deadline, a_double_forked_descendant_of_a_leader_that_exited_is_killed, the_end_of_one_run_spares_the_descendants_of_a_run_still_live. Still escapes (IMPLEMENTATION_STATUS.md deviation 13): a process the user may not signal and what is below it, a descendant that joins the runner process's own group, work handed to a non-descendant, and everything outside the group where there is no subreaper or no /proc. The CX-13 seam (FI-97) remains the fix for those.]`
+
+### O-FI-3 - [low] `axon-os` `acc_a5_deterministic_detection` bounds wall-clock latency under host load
+`acc_a5_deterministic_detection` (`crates/axon-os/tests/r29_compliance.rs:205-232`) asserts two detection latencies
+differ by under 500 ms. On `fi/int` head 91f0c0a4 the strict gate (2026-11-29) failed at stage 'R29 acceptance gate'
+on it; reproduction: 1 failure in 25 runs of `cargo test -p axon-os --test r29_compliance` (diff=500.270943ms) at
+host load average ~48. The next strict gate on a753d4ee passed. The bound depends on host scheduling, not on the
+detector. Fix: assert a bound that does not (both runs detect via the same mechanism / poll count), or widen it with
+a stated justification. Not fixed; recorded only.
