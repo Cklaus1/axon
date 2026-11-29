@@ -3796,3 +3796,13 @@ first `lv/int` strict gate (2026-11-28) while I was starting docker containers f
 ok, strict gate rerun rc 0. [INFERENCE] the container mounts changed the host mount table under the test. The test
 should not depend on host-wide mount state (or the gate should state the dependency). Log
 `/var/tmp/r51-tmp/lv-int-gate.log:10340-10372`.
+
+## forge-intel build, 2026-11-29 (out of scope of `tasks/forge-intel-spec.md`)
+
+### O-FI-1 - [low] `axon-jobctl` cannot send SIGTERM to a job's process group
+`axon_jobctl::Job` offers `kill` (SIGKILL to the group) only. `axon-forge-intel`'s runner must ask `cortex` to stop
+first, because `cortex` runs its generator and checks as jobs in their own groups and kills them on SIGTERM; a bare
+SIGKILL of the `cortex` group leaves them running. The crate has no `libc` dependency, so
+`crates/axon-forge-intel/src/proc.rs:189-194` declares `extern "C" { fn killpg(i32, i32) -> i32; }` locally. Fix: add
+SIGTERM-to-group to `axon-jobctl` (for example `Job::terminate()`), call it from `proc.rs` and delete the local
+`extern`. Found by the FI-5 lane (`/var/tmp/r51-tmp/FI/b/NOTES.md`, "proc").

@@ -7,8 +7,10 @@ Spec: `tasks/forge-intel-spec.md` (Step 1 reviewed 2026-11-29, 40 findings accep
 ## Step 0 baseline
 
 - Tree clean at `85178221` (`forge-v0.4` = `main` `7eb25a50` plus the docs-only package commit).
-- Full suite: strict gate launched on `fi/int` `742bcf51` (spec commit only), log `/var/tmp/r51-tmp/FI/gate-0.log`.
-  Result recorded here when it ends. Known-failure list: empty until then.
+- Full suite: strict gate on `fi/int` `742bcf51` (spec commit only) PASSED: rc 0, 8361 passed, 0 failed, 18 ignored,
+  6757 s wall under host load 20-58; log `/var/tmp/r51-tmp/FI/gate-0.log`. Known-failure list: empty.
+- The lanes were merged in the `fi-a` worktree (branch `fi/a`) because the baseline gate occupied `fi-int`;
+  `fi/int` is fast-forwarded to it before the final gate.
 - Package validator: 103 passed, 0 failed, once the gitignored v0.3 zip is copied into the worktree (D3).
 - `<TEST_CMD>`: `/var/tmp/r51-tmp/privtmp.sh nice -n 10 ./scripts/gate.sh --strict`, with
   `PATH=$HOME/.cargo/bin:$PATH TMPDIR=/var/tmp/r51-tmp` and one absolute `CARGO_TARGET_DIR` per checkout under
@@ -120,4 +122,32 @@ Empty.
 
 ## Measured costs
 
-(filled at each merge)
+Test seconds are the sum of the `finished in` times, debug profile, warm target directory, host load 25-58. From
+the lanes' `NOTES.md` files and the integrator's (`/var/tmp/r51-tmp/FI/{a,b,c,d,int}/NOTES.md`).
+
+| item (commit) | test file: tests, seconds | whole `cargo test -p axon-forge-intel` at that head |
+|---|---|---|
+| FI-0, FI-1 (`99725f0f`, `d29b68ba`) | contracts: 24, 0.08; contracts_package: 4, 0.03 | 1.0 s wall |
+| FI-3 (`c97f547a`), FI-2 (`cfe9d87f`) | verify: 22, 0.11; micromachine: 16, 0.14-0.32 | 5-11 s wall |
+| proc (`3b12eb64`) | proc: 17, 2.0 | - |
+| FI-4 (`b6af2d6b`) | attach: 11, 0.4 | - |
+| FI-7 (`feac32e5`) | guard: 12, 1.6 | - |
+| FI-5 (`0e21155e`) | strategy: 11, 0.05; bench: 14, 9 (three real-binary tests of about 7 s each, in parallel) | 93 tests, about 15 s of test time |
+| FI-8 (`51c9b95b`) | pathway: 28, 2.3 (15 s before the sweeps were threaded) | - |
+| FI-6 (`141b94b1`) | perf_report: 22, 0.6 | - |
+| FI-9 (`55a6d439`) | perf_variants: 9, 0.13 | 87 tests, about 2.5 s of test time, 5 s wall |
+| FI-10 (`ea8bfef3`) | ws: 18, 1.9-2.0 | 46 tests, 5.4 s wall |
+| lanes merged (`79679ed0`) | - | 208 tests |
+| integration cleanup (`e83538ec`) | bench: 15; ws: 19 | 210 tests |
+| FI-11 (`4d0e928b`) | cli: 11, 3.4; smoke: 1, 6.3 (10.7 when run beside cli) | 222 tests, 30.6 s of test time, 31.0 s wall |
+
+At `4d0e928b` the largest files are bench 8.2 s, smoke 6.3 s, attach 3.9 s, cli 3.4 s, ws 2.2 s, proc 2.0 s,
+pathway 1.7 s and guard 1.6 s. The budget is 60 s.
+
+- Nested build of `axon`, `cortex` and `axon-loop` (first use per target directory): not timed. Lane L2 recorded
+  "minutes"; every later run found the binaries built.
+- Tripwire, six commands, warm: 41 s at FI-1, 42 s at the closing commit.
+- Scanners at the closing commit: fmt 3.1 s, spec ledger 1.2 s, completeness 0.3 s, release ledger under 0.1 s,
+  artifact admission 12.1 s, nested crates under 0.1 s, `v022_refusal_coverage.py` 9.1 s, `test_gate_lane.py` 85.9 s,
+  `gate_lane.py check` 0.1 s (477 units). Package validator 0.1 s.
+- Strict gate: baseline 6757 s (Step 0). The final gate's time is not recorded here; it runs after this commit.

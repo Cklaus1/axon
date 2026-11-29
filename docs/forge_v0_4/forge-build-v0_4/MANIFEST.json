@@ -10,6 +10,35 @@
   "schema_id_base": "https://axon-forge/spec/v0.4/",
   "checksums": "SHA256SUMS.txt",
   "validator": "tools/validate_package.py",
+  "implementation": {
+    "status": "partial",
+    "crate": "crates/axon-forge-intel",
+    "binary": "forge-intel",
+    "build_spec": "tasks/forge-intel-spec.md",
+    "status_file": "IMPLEMENTATION_STATUS.md",
+    "implemented": [
+      "typed contracts for the nine forge.intel.* schemas",
+      "MicroMachine interface and three native MicroMachines",
+      "verification engine (plan, run, reduce)",
+      "evidence payload and experiment profile builders around caller-supplied references",
+      "loop strategy profile and bench harness over cortex repair",
+      "performance report and variant enumeration",
+      "Guard classification of caller-supplied reproducers",
+      "pathway compiler and six rewrites",
+      "weight-space core compiler"
+    ],
+    "not_implemented": [
+      "CX-34 registry and registration through CX-11",
+      "CX-32 evidence identity and CX-13 execution receipt issuance",
+      "learned candidates through CX-23 and CX-36",
+      "runtime seam in CERE (vectors I028-I030)",
+      "weight-space bindings on a host",
+      "Guard reproducer generation and SemanticDiff",
+      "P0 exit run with a frozen model"
+    ],
+    "vectors_checked_by_tests": 29,
+    "vectors_needing_a_runtime": ["I028", "I029", "I030"]
+  },
   "production_proof": false,
-  "executed": "structural package validation only"
+  "executed": "structural package validation; the implementation's own tests, offline with stub generators. No model, GPU or runtime seam was executed."
 }

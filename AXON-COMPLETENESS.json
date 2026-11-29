@@ -995,10 +995,17 @@
       "docs": "partial",
       "evidence": [
         "crates/axon-forge-intel/src/lib.rs",
+        "crates/axon-forge-intel/src/bin/forge-intel.rs",
+        "crates/axon-forge-intel/tests/contracts.rs",
+        "crates/axon-forge-intel/tests/contracts_package.rs",
+        "crates/axon-forge-intel/tests/cli.rs",
+        "crates/axon-forge-intel/tests/smoke.rs",
         "tasks/forge-intel-spec.md",
+        "docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md",
         "docs/forge_v0_4/forge-build-v0_4/profiles/intelligence/SPEC.md"
       ],
-      "gap": "Forge Intelligence profile, tasks/forge-intel-spec.md FI-0..FI-11. FI-0: scaffold only. production_proof=no: nothing in the product calls it; it has no registry, no promotion path and no model run (FI-90..FI-96 are needs-human)."
+      "tests": "cargo test --locked -p axon-forge-intel @4d0e928b: 222 passed, 0 failed, 0 ignored (attach 11, bench 15, cli 11, contracts 24, contracts_package 4, guard 12, micromachine 16, pathway 28, perf_report 22, perf_variants 9, proc 17, smoke 1, strategy 11, verify 22, ws 19; lib 0, bin 0). PREREQUISITE: the attach, bench, cli and smoke tests run the real axon, cortex and axon-loop binaries, built through tests/script_spawn::workspace_bin. Every bench run in the tests uses an offline stub generator; no model was run.",
+      "gap": "Forge Intelligence profile, tasks/forge-intel-spec.md FI-0..FI-11 built: contracts, three MicroMachines, verification engine, attachment builders, strategy profile and bench harness, performance report and variants, guard, pathway compiler, weight-space core compiler, forge-intel CLI. implementation=partial: the profile's needs-human rows FI-90..FI-98 are open (model run, CX-34 registration, runtime seam in CERE with vectors I028-I030, learned candidates, bindings on a host, Cortex amendments, CX-33 submission, CX-32/CX-13 issuance, guard reproducer generation). production_proof=no: nothing in the product calls it; it mints no evidence identity and no execution receipt, so its own observations stop at class E2. mutation=no: no g01 mutant targets it. Vector map: docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md."
     }
   ],
   "controls": [

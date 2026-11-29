@@ -31,3 +31,9 @@
 ## Draft 5
 
 - `integration/cere-requirements.md` (was `CERE-RECONCILIATION.md`) and `integration/forge-unification.md` moved in from the CERE Forge v0.5 folder.
+
+## Implementation status (2026-11-29)
+
+- `IMPLEMENTATION_STATUS.md` added: what `crates/axon-forge-intel` implements of the Intelligence profile, each vector I001-I032 mapped to its test or its owner, and the deviations from this package.
+- `README.md` and `MANIFEST.json` state what is implemented and what is not. `production_proof` stays `false`.
+- No specification, schema, fixture or vector changed.

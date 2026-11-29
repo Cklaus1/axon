@@ -443,11 +443,18 @@
       "class": "B",
       "why": "The Forge Intelligence candidate compiler (tasks/forge-intel-spec.md). It holds no authority: it registers, promotes, admits and activates nothing. It is class B because it executes caller-supplied programs (guard reproducers; `cortex repair` under the bench harness) as child processes under a deadline, and because its typed contracts decide whether an evidence or performance payload is well-formed. A timeout read as a pass, or a mock arm reported as a result, would be a false claim.",
       "surfaces": [
-        "crate scaffold (FI-0); surfaces are listed as FI-1..FI-11 land"
+        "typed contracts (nine forge.intel.* schemas, strict parse, cl22 reference)",
+        "verification reducer",
+        "guard reproducer execution (child process, deadline)",
+        "bench harness over cortex repair (child process, deadline)",
+        "pathway graph compiler and rewrites",
+        "weight-space core compiler",
+        "forge-intel CLI"
       ],
       "required": [
         "cargo test --locked -p axon-forge-intel"
       ],
+      "prerequisite": "the attach, bench, cli and smoke tests execute the REAL axon interpreter, cortex and axon-loop, built for this tree by tests/script_spawn::workspace_bin (or named in AXON_BIN / CORTEX_BIN / AXON_LOOP_BIN and no older than their sources), and FAIL, never skip, when one cannot be built.",
       "gate_compiles": true,
       "gate_tests": true
     }

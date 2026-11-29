@@ -1,5 +1,39 @@
 # Axon Changelog
 
+## Batch 13: forge-intel FI-0..FI-11 (tasks/forge-intel-spec.md)
+
+New crate `axon-forge-intel` and binary `forge-intel`: the part of the Forge v0.4 Intelligence profile
+(`docs/forge_v0_4/forge-build-v0_4/`, draft) that needs only this repository. It is a candidate compiler with no
+authority. Nothing in the product calls it, no model was run, and it mints no evidence identity and no execution
+receipt. The language, checker and interpreter are unchanged.
+
+- **Contracts (FI-1):** typed forms of the nine `forge.intel.*` schemas. A schema layer accepts what the package
+  schemas accept on all 51 fixture cases; a semantic layer adds canonical reference forms, no dangling ids and counts
+  not above the denominator. `forge-intel validate <kind> <file>` and `forge-intel ref <file>` (the `cl22` document
+  reference; refused for a binding).
+- **MicroMachines (FI-2):** the interface, an `id@revision` table and three native ones with checked-in manifests:
+  answer normalizer, exact equivalence checker, consensus reducer. `forge-intel mm run`.
+- **Verification (FI-3) and attachment (FI-4):** plan, run and an order-invariant reducer (`forge-intel verify
+  reduce`). One observation type; an evidence payload is built only under an `axon_evidence_ref` the caller supplies,
+  classes E3-E5 need the caller's oracle and execution receipt references, and this build's own runs report E2.
+- **Strategy and bench (FI-5):** a strategy profile with a closed mapping to `cortex repair` flags, and
+  `forge-intel bench run --cortex <path> --axon <path>`: two arms over a task directory, one measurement row per run,
+  the verdict from the harness's own hidden check. A stub generator is marked `mock_generator` in every row.
+- **Performance report (FI-6) and variants (FI-9):** `forge-intel perf report`: all-task denominators, exact
+  decimal totals, break-even or null with a reason, a recommendation of `SUBMIT`, `HOLD` or `STOP`. A report built
+  from stub rows is `HOLD`. Variant enumeration lists other implementations and applicable rewrites without a model.
+- **Guard (FI-7):** `forge-intel guard check` runs reproducers the caller supplies on a base and a candidate
+  directory and classifies them; a timeout is never a pass.
+- **Pathways (FI-8):** `forge-intel pathway compile` and `pathway rewrite` (constant folding, common-subexpression
+  elimination, dead-node elimination, memoization, fusion, batching), each with its refusals.
+- **Weight-space core (FI-10):** `forge-intel ws compile-core`: a typed integer circuit, a bounds certificate, a
+  native-integer and a sparse-tensor lowering and a three-way qualification. `fit_binding` exists only as its
+  refusal rule.
+- **CLI (FI-11):** JSON in, JSON out; exit 0 on success, 2 on usage, 3 on refusal with the refusal as one JSON
+  object on stderr.
+- Not built (needs-human, spec section 4): FI-90..FI-98, which include the runtime vectors I028-I030. The map of
+  every vector to its test or owner is `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
+
 ## Batch 12: xlang-route XL-0..XL-5 (tasks/xlang-route-spec.md)
 
 Measures whether a model that writes a program in Rust or Python first, then translates it to Axon, beats writing

@@ -1,8 +1,10 @@
 # forge-intel - spec (FI-0..FI-11): build the Forge Intelligence profile that Axon can build alone
 
-**Status: AUTHORIZED 2026-11-29. Build requested by the owner ("use build-loop to complete everything end to end
-for the axon with this spec").** Base `forge-v0.4` `85178221`. Integration branch `fi/int`. Harness:
-`tasks/build-loop-fi.md`.
+**Status: BUILT 2026-11-29: FI-0..FI-11 built (branch `fi/a`, last code commit `4d0e928b`); the needs-human rows
+FI-90..FI-98 (section 4) stay open.** Authorized 2026-11-29: build requested by the owner ("use build-loop to
+complete everything end to end for the axon with this spec"). Base `forge-v0.4` `85178221`. Integration branch
+`fi/int`. Harness: `tasks/build-loop-fi.md`. Vector map and deviations:
+`docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
 
 Source: the Forge v0.4 draft package, `docs/forge_v0_4/forge-build-v0_4/` (called PKG below). Normative texts:
 `PKG/SPEC.md`, `PKG/profiles/intelligence/SPEC.md` (ISPEC), `PKG/profiles/intelligence/architecture/*.md`,
