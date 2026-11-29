@@ -4,9 +4,10 @@ This file records what the Axon repository implements of this package. It is inf
 this package stay normative and stay DRAFT.
 
 - Implementation: crate `crates/axon-forge-intel` (library and the `forge-intel` binary), built to
-  `tasks/forge-intel-spec.md` items FI-0..FI-11.
+  `tasks/forge-intel-spec.md` items FI-0..FI-11. Two owner rows were built afterwards outside that crate: the
+  attachment verbs of `axon-loop` (FI-96) and the adapter crate `crates/axon-forge-fabric` (FI-97, receipt half).
 - Nothing in the product calls the crate. It holds no authority and mints no CX-32 evidence identity and no CX-13
-  execution receipt. `production_proof` is `false`.
+  execution receipt; the receipt the adapter cites is issued by Compute Fabric. `production_proof` is `false`.
 - No model, GPU or paid service was run. Every measurement the tests make uses offline stub generators, and a report
   built from them is `HOLD` with a `mock_generator` limitation.
 - Test paths below are relative to `crates/axon-forge-intel/`, in the form `file::test name`. Run them with
@@ -19,8 +20,8 @@ this package stay normative and stay DRAFT.
 |---|---|---|
 | Nine `forge.intel.*` schemas | typed contracts with a schema layer equal to the package schemas on the fixtures, a semantic layer, canonical bytes and the `cl22` document reference | binding identity by the `FORGE-WSB` construction (FI-94) |
 | MicroMachine contract (ISPEC 3; P0.1, P0.2) | the interface, the `id@revision` table, three native MicroMachines with checked-in manifests: answer normalizer, exact equivalence checker, consensus reducer | registration through CX-11 into the CX-34 registry (FI-91); learned candidates (FI-93) |
-| Verification engine (ISPEC 4; P0.3) | plan, run, reduce; observations; the payload rule | evidence identity and execution receipt issuance (FI-97): observations of this build's own runs stop at class E2 |
-| Canonical attachment (P0.4) | evidence payload and experiment profile builders around references the caller supplies | submitting results as CX-33 evidence (FI-96) |
+| Verification engine (ISPEC 4; P0.3) | plan, run, reduce; observations; the payload rule. A registered check run through `crates/axon-forge-fabric` cites the content reference of Compute Fabric's `acf-execution-receipt/1` (FI-97, receipt half) | evidence identity issuance (FI-97) is open. A check run by this crate's own child process has no receipt and stops at class E2. A receipt does not lift a class by itself: E3-E5 also need a hardware-isolated execution. Every run the adapter can make is on `process_scoped/local-interpreter`, which isolates nothing and which Fabric labels `evidence-class:development`, so those observations stop at E2 too; the hardware-isolated profile is not reachable through the adapter |
+| Canonical attachment (P0.4) | evidence payload and experiment profile builders around references the caller supplies. `axon-loop forge attach/show` records the built profile and paired results against a registered experiment as a side record (`forge_attachment` ledger event, documents by `cl22:` digest); it carries no authority and is read by no decision (FI-96) | an attachment is not CX-33 evidence and is not an input to evaluation or admission; evidence payloads are stored as given, since their schema carries no experiment reference |
 | Loop strategy profile (P0.5) | the profile builder, a closed mapping to `cortex repair`, a two-arm bench harness | a run with a frozen model (FI-90) |
 | Performance Compiler (ISPEC 8; P0.6, P2.3) | the report with all-task denominators, exact break-even, a Pareto view, three recommendations; variant enumeration without a model | - |
 | Guard (ISPEC 5; P1.1) | classification of reproducers the caller supplies, with repeats and deadlines | reproducer generation, SemanticDiff, the independent relevance check (FI-98) |
@@ -45,7 +46,7 @@ that the vectors exercised are exactly I001-I023.
 | I004 | parity; `tests/attach.rs::i004_a_missing_or_malformed_evidence_ref_is_refused`; `tests/verify.rs::a_payload_is_built_only_with_a_caller_supplied_canonical_evidence_reference`; `tests/perf_report.rs::the_canonical_references_are_required_i004_i008` |
 | I005 | parity; `tests/contracts.rs::a_value_built_in_code_cannot_emit_non_conforming_bytes`; `tests/perf_report.rs::every_reachable_advice_is_one_of_three_on_seeded_rows` |
 | I006 | parity; `tests/attach.rs::i006_a_pass_needs_a_successful_execution`; `tests/verify.rs::execution_to_verification_is_total_and_only_success_can_pass`; `tests/verify.rs::a_timeout_error_cancellation_or_exhausted_budget_is_never_a_pass`; `tests/guard.rs::a_timeout_is_never_a_pass`; `tests/bench.rs::generated_outcomes_never_turn_a_non_success_into_a_pass` |
-| I007 | parity; `tests/attach.rs::i007_classes_e3_to_e5_need_the_callers_oracle_and_receipt`; `tests/verify.rs::an_observation_is_capped_at_e2_without_caller_references`; `tests/contracts.rs::semantic_classified_verdict_needs_a_non_empty_independent_oracle` |
+| I007 | parity; `tests/attach.rs::i007_classes_e3_to_e5_need_the_callers_oracle_and_receipt`; `tests/attach.rs::classes_e3_to_e5_need_an_execution_the_caller_states_was_hardware_isolated`; `tests/verify.rs::an_observation_is_capped_at_e2_without_caller_references`; `tests/verify.rs::a_receipt_from_a_non_isolated_execution_does_not_lift_a_class_above_e2`; `tests/contracts.rs::semantic_classified_verdict_needs_a_non_empty_independent_oracle` |
 | I008 | parity; `tests/attach.rs::i008_a_missing_or_malformed_experiment_ref_is_refused`; `tests/perf_report.rs::the_canonical_references_are_required_i004_i008` |
 | I009 | parity; `tests/attach.rs::i009_baselines_without_the_direct_native_implementation_are_refused`; `tests/perf_report.rs::the_direct_native_baseline_is_named_and_reported_when_not_measured` |
 | I010 | parity; `tests/strategy.rs::i010_the_builder_reproduces_the_package_fixture`; `tests/strategy.rs::i010_a_profile_without_a_strategy_ref_is_refused` |
@@ -81,8 +82,13 @@ Each is a difference between the implementation and a text of this package. None
 
 1. **Evidence is never minted.** `forge.intel.verify.run` returns observations, a crate-local record, not
    `IntelligenceEvidencePayload[]`. A payload is built from an observation only under an `axon_evidence_ref` the
-   caller supplies. Classes E3-E5 also need the caller's `oracle_ref` and `external_execution_ref`; without them the
-   class is reported as E2.
+   caller supplies. Classes E3-E5 also need the caller's `oracle_ref` and `external_execution_ref` and an execution
+   stated to be hardware-isolated; without them the class is reported as E2 and the observation's `limits` name
+   what was missing. The isolation statement is a field of the crate's observation
+   (`execution_hardware_isolated`, default not isolated). The payload schema has no property for it, so it is not
+   written into a payload, and the payload's own check (`forge-intel validate`) still accepts an E3-E5 document
+   that names an oracle and a receipt: the isolation rule binds the builder and the engine, not a document written
+   by hand.
 2. **Overflow policy.** The weight-space core compiler builds `overflow_policy: reject` only. `saturate` and
    `wrap_declared` are refused.
 3. **Unbuilt wire types and lowerings.** Wire types `one_hot_symbol`, `register` and `tensor`, and lowerings
@@ -138,4 +144,10 @@ Each is a difference between the implementation and a text of this package. None
     wrong attribution remains: a child that gives up being a subreaper, or clones a child as its own parent's
     (`CLONE_PARENT`), hands processes to the runner's process while its run still lives, and the end of another
     run on another thread kills them early. An empty survivor list is therefore not a containment proof.
-    Containment that holds is the CX-13 isolation seam (FI-97).
+    Containment that holds is a hardware-isolated Fabric backend behind the CX-13 seam (FI-97). The
+    `axon-forge-fabric` adapter runs registered checks only on the process-scoped backend, so it adds a receipt
+    and no containment.
+14. **Paired results are attached, not submitted as CX-33 evidence (FI-96).** `axon-loop forge attach` records them
+    as a side record of a registered experiment. An `axon-loop` binary built before FI-96 refuses every store verb
+    (exit 2, `unknown variant`) on a store that holds a `forge_attachment` entry, because the ledger's `Event` is a
+    closed enum; a store with no attachment reads as before.

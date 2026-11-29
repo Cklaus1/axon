@@ -1,7 +1,8 @@
 # forge-intel - spec (FI-0..FI-11): build the Forge Intelligence profile that Axon can build alone
 
-**Status: BUILT 2026-11-29: FI-0..FI-11 built (branch `fi/a`, last code commit `060f6f44`); the needs-human rows
-FI-90..FI-98 (section 4) stay open.** Authorized 2026-11-29: build requested by the owner ("use build-loop to
+**Status: BUILT 2026-11-29: FI-0..FI-11 built (branch `fi/a`, last code commit `060f6f44`); of the needs-human rows
+(section 4), FI-96 and the receipt half of FI-97 were built afterwards by owner decision and the others stay
+open.** Authorized 2026-11-29: build requested by the owner ("use build-loop to
 complete everything end to end for the axon with this spec"). Base `forge-v0.4` `85178221`. Integration branch
 `fi/int`. Harness: `tasks/build-loop-fi.md`. Vector map and deviations:
 `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
@@ -59,12 +60,14 @@ One new workspace crate, `crates/axon-forge-intel` (library plus one binary, `fo
   That is not the artifact identity. A MicroMachine is identified by `id` plus `revision`, independent of its
   implementations; pathway nodes cite that form. A binding's identity uses the PKG `FORGE-WSB` construction, which
   this run does not compute (FI-94); `ref` on a binding is refused.
-- **Evidence and receipts are never minted** `[REVISED: A3]`. No code issues a CX-32 evidence identity or a CX-13
-  execution receipt, and Forge must not. Every engine therefore returns an *observation* (a crate-local type). An
-  `IntelligenceEvidencePayload` is built from an observation only when the caller supplies `axon_evidence_ref`.
-  Classes E3-E5 additionally need a caller-supplied `oracle_ref` and `external_execution_ref`; a check run by this
-  crate's own child process carries no receipt, so its observation is at most E2, and a protected check is
-  `NOT_RUN`.
+- **Evidence and receipts are never minted** `[REVISED: A3]`. No code issues a CX-32 evidence identity, and Forge
+  issues no CX-13 execution receipt and must not. Every engine therefore returns an *observation* (a crate-local
+  type). An `IntelligenceEvidencePayload` is built from an observation only when the caller supplies
+  `axon_evidence_ref`. Classes E3-E5 additionally need a caller-supplied `oracle_ref` and `external_execution_ref`
+  and a hardware-isolated execution behind that receipt (stated by the caller; not stated is not isolated). A
+  check run by this crate's own child process carries no receipt, and a receipt from a non-isolated execution does
+  not count, so either observation is at most E2 with the reason in its `limits`; a protected check is `NOT_RUN`.
+  The receipt Forge cites is Compute Fabric's `acf-execution-receipt/1`, for registered checks only (FI-97).
 - **Effects:** the library performs no I/O except through the `proc` trait (used by `guard` and `bench`), whose
   production implementation spawns a process group through `axon-jobctl` with a deadline and kills the whole group.
   Library code never looks for a binary and reads no environment variable: `bench` and the CLI take `--cortex` and
@@ -176,7 +179,8 @@ Builders for `IntelligenceEvidencePayload` (from an observation) and `Intelligen
 missing or malformed reference (I004, I008) and a profile whose baselines omit the direct native implementation for
 a deterministic capability (I009).
 
-Forge does not write into the `axon-loop` store (FI-96). Acceptance: refusal tests; one process test registers a
+Forge does not write into the `axon-loop` store; the store's owner records Forge documents with `axon-loop forge
+attach` (FI-96). Acceptance: refusal tests; one process test registers a
 complete pilot document with the real `axon-loop plan register` in a temp store, builds a profile from the printed
 `experiment_id` and `plan_ref`, and asserts that `axon-loop plan show` for the parsed-back id returns the same
 `plan_ref`, and that a second plan gives a different reference `[REVISED: A10]`.
@@ -332,8 +336,8 @@ Lanes never edit `CHANGELOG.md` or the status line.
 | FI-93 | P2.1 learned candidates through CX-23/CX-36 | no implementation; `tasks/neural-programs-spec.md` has a stop in force | owner lifts the stop first |
 | FI-94 | P3.2, P3.3 one binding on one host; binding identity | needs CERE interventions and a GPU | after FI-92 |
 | FI-95 | Cortex amendment proposals | owner acceptance | review `PKG/integration/cortex-amendment-proposals.md` |
-| FI-96 | P0 exit: submit paired results as CX-33 evidence | `PilotPlan` has no profile slot | owner decision |
-| FI-97 | CX-32 evidence identity issuance and the CX-13 execution seam `[REVISED: A3]` | no code issues either; Forge must not mint them | Cortex owner; until then observations cap at E2 |
+| FI-96 | P0 exit: submit paired results as CX-33 evidence | BUILT (`1d1bac86`, `727d6e12`): by owner decision, Forge results attach to a registered experiment as a side record, not a plan field. `axon-loop forge attach` journals a `forge_attachment` ledger event naming an `IntelligenceExperimentProfile` and optional performance reports and evidence payloads by `cl22:` digest; `axon-loop forge show` reads them back. `PilotPlan`, its schema and every v0.22 file are unchanged, and no plan, freeze, assignment, evaluation, admission or pointer code reads an attachment | an attachment is not CX-33 evidence; submission as CX-33 evidence stays an owner decision |
+| FI-97 | CX-32 evidence identity issuance and the CX-13 execution seam `[REVISED: A3]` | CX-13 execution seam: BUILT for registered checks (`crates/axon-forge-fabric`, `17a76df6`): by owner decision the receipt Forge cites is Compute Fabric's `acf-execution-receipt/1`; `FabricRunner` submits a registered check through `axon_fabric::submit` and the outcome cites the content reference of the receipt Fabric recorded. A receipt does not lift a class: E3-E5 also need a hardware-isolated execution, and the adapter states one only when the request required it and the receipt names an isolated Fabric backend. Every run the adapter can make today is on `process_scoped/local-interpreter`, which isolates nothing, so its observations stay E2. CX-32 evidence identity issuance: open, no code issues one and Forge must not mint it | Cortex owner for CX-32; E3 through the adapter needs an isolated Fabric backend that serves a process request (`linux-microvm-protected` serves only the operator-suite form) |
 | FI-98 | Guard reproducer generation, SemanticDiff, independent relevance check `[REVISED: A16]` | Semantic profile (Forge v0.3) and a model | after the Semantic profile is built |
 
 ## 5. Gates and their cost

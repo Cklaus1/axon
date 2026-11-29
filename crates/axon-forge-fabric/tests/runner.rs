@@ -7,10 +7,10 @@ mod common;
 use std::time::Duration;
 
 use axon_fabric::psv::EvidenceClass as FabricEvidenceClass;
-use axon_forge_fabric::{FabricEnd, FabricRun, FabricRunner};
+use axon_forge_fabric::{hardware_isolated, FabricEnd, FabricRun, FabricRunner};
 use axon_forge_intel::contracts::is_ref;
 use axon_forge_intel::proc::{CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner};
-use axon_loop_contracts::{ReceiptStatus, ReceiptVerification};
+use axon_loop_contracts::{OpaqueRef, ReceiptStatus, ReceiptVerification};
 use common::{write_executable, write_registry, Env};
 use serde_json::{json, Value};
 
@@ -503,4 +503,85 @@ fn a_candidate_file_that_does_not_compile_is_never_a_pass() {
     let run = FabricRunner::new(env.config("forge-syntax")).run_recorded(&env.request("t_ok"));
     assert_ne!(run.end, FabricEnd::Passed);
     assert_ne!(run.outcome.end, ProcEnd::Exited(0));
+}
+
+// ------------------------------------------------------ hardware isolation
+
+/// A run counts as hardware-isolated only when the configuration required it
+/// and the receipt names a Fabric backend that is. The request alone is not
+/// enough, and neither is the receipt alone.
+#[test]
+fn hardware_isolation_needs_the_requirement_and_the_receipt_to_agree() {
+    let env = Env::new();
+    let run = FabricRunner::new(env.config("forge-isolation")).run_recorded(&env.request("t_ok"));
+    assert_eq!(run.end, FabricEnd::Passed);
+    // The one backend these tests reach isolates nothing.
+    assert!(!run.hardware_isolated);
+    let local = run.submission.expect("Fabric answered").receipt;
+    assert_eq!(
+        local.backend_profile_ref.as_str(),
+        axon_fabric::backend::LOCAL_INTERPRETER.id
+    );
+
+    let mut required = env.config("unused").required;
+    assert!(!required.hardware_isolation);
+    assert!(!hardware_isolated(&required, &local));
+    // The requirement alone, with the receipt of the local backend.
+    required.hardware_isolation = true;
+    assert!(!hardware_isolated(&required, &local));
+
+    // The rule's other inputs. No isolated backend ran on this host: these
+    // receipts are the local one with the profile name replaced, used only as
+    // input to the rule.
+    let named = |profile: &str| {
+        let mut receipt = local.clone();
+        receipt.backend_profile_ref = OpaqueRef::new(profile).unwrap();
+        receipt
+    };
+    for profile in axon_fabric::backend::ALL {
+        let receipt = named(profile.id);
+        assert_eq!(
+            hardware_isolated(&required, &receipt),
+            profile.hardware_isolation,
+            "{}",
+            profile.id
+        );
+        // The receipt alone, without the requirement.
+        required.hardware_isolation = false;
+        assert!(!hardware_isolated(&required, &receipt), "{}", profile.id);
+        required.hardware_isolation = true;
+    }
+    assert!(hardware_isolated(
+        &required,
+        &named(axon_fabric::backend::LINUX_MICROVM_PROTECTED.id)
+    ));
+    // A profile Fabric does not list, and the names Fabric writes on a
+    // receipt that had no backend, are not isolated.
+    for unknown in [
+        "none",
+        "journal",
+        "kvm_microvm",
+        "linux-microvm-protected-2",
+    ] {
+        assert!(!hardware_isolated(&required, &named(unknown)), "{unknown}");
+    }
+}
+
+/// A refusal carries no isolation statement, even when isolation was
+/// required.
+#[test]
+fn a_refused_run_is_never_hardware_isolated() {
+    let env = Env::new();
+    let mut config = env.config("forge-iso-refused");
+    config.required.hardware_isolation = true;
+    config.required.os = axon_loop_contracts::Os::Linux;
+    let run = FabricRunner::new(config).run_recorded(&env.request("t_ok"));
+    assert_refused(&run.outcome, "unsupported");
+    assert!(!run.hardware_isolated);
+    assert!(!run.check_outcome().execution_hardware_isolated);
+
+    let not_submitted = FabricRunner::new(env.config("forge-iso-none"))
+        .run_recorded(&ProcRequest::new("/bin/true", Duration::from_secs(5)).with_args(["f.ax"]));
+    assert!(matches!(not_submitted.end, FabricEnd::NotSubmitted { .. }));
+    assert!(!not_submitted.hardware_isolated);
 }

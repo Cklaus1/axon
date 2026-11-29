@@ -204,7 +204,7 @@ fn i007_classes_e3_to_e5_need_the_callers_oracle_and_receipt() {
             "{class}"
         );
 
-        let full = observation().classified(class, "oracle:suite-7", true, "receipt:cx13-1");
+        let full = observation().classified(class, "oracle:suite-7", true, "receipt:cx13-1", true);
         let payload = evidence_payload(&full, &evidence_ref()).unwrap();
         assert_eq!(payload.evidence_class, class);
         assert_eq!(payload.oracle_ref.as_deref(), Some("oracle:suite-7"));
@@ -214,12 +214,12 @@ fn i007_classes_e3_to_e5_need_the_callers_oracle_and_receipt() {
         );
         assert_eq!(payload.oracle_independent_of_candidate, Some(true));
 
-        let no_oracle = observation().classified(class, "", true, "receipt:cx13-1");
+        let no_oracle = observation().classified(class, "", true, "receipt:cx13-1", true);
         assert_eq!(
             refused_field(evidence_payload(&no_oracle, &evidence_ref())),
             "oracle_ref"
         );
-        let no_receipt = observation().classified(class, "oracle:suite-7", true, "");
+        let no_receipt = observation().classified(class, "oracle:suite-7", true, "", true);
         assert_eq!(
             refused_field(evidence_payload(&no_receipt, &evidence_ref())),
             "external_execution_ref"
@@ -231,7 +231,8 @@ fn i007_classes_e3_to_e5_need_the_callers_oracle_and_receipt() {
             "external_execution_ref"
         );
         // A verdict from an oracle that is not independent is refused...
-        let dependent = observation().classified(class, "oracle:suite-7", false, "receipt:cx13-1");
+        let dependent =
+            observation().classified(class, "oracle:suite-7", false, "receipt:cx13-1", true);
         assert_eq!(
             refused_field(evidence_payload(&dependent, &evidence_ref())),
             "oracle_independent_of_candidate"
@@ -257,6 +258,99 @@ fn i007_classes_e3_to_e5_need_the_callers_oracle_and_receipt() {
                 .evidence_class,
             class
         );
+    }
+}
+
+/// A receipt alone does not carry a class above E2: the caller must also
+/// state that the execution behind it was hardware-isolated. Not stated is
+/// not isolated.
+#[test]
+fn classes_e3_to_e5_need_an_execution_the_caller_states_was_hardware_isolated() {
+    const FIELD: &str = "execution_hardware_isolated";
+    // The default is "not isolated".
+    assert!(!observation().execution_hardware_isolated);
+    for class in [EvidenceClass::E3, EvidenceClass::E4, EvidenceClass::E5] {
+        // Oracle, independence and receipt all present; isolation not stated.
+        let unisolated =
+            observation().classified(class, "oracle:suite-7", true, "receipt:cx13-1", false);
+        assert_eq!(
+            refused_field(evidence_payload(&unisolated, &evidence_ref())),
+            FIELD,
+            "{class}"
+        );
+        // The three oracle fields set by hand on a fresh observation: the
+        // same refusal, because nothing stated the isolation.
+        let mut by_hand = observation();
+        by_hand.declared_class = class;
+        by_hand.oracle_ref = Some("oracle:suite-7".into());
+        by_hand.oracle_independent_of_candidate = Some(true);
+        by_hand.external_execution_ref = Some("receipt:cx13-1".into());
+        assert_eq!(by_hand, unisolated);
+        assert_eq!(
+            refused_field(evidence_payload(&by_hand, &evidence_ref())),
+            FIELD
+        );
+        // An inconclusive result needs it too, like the receipt.
+        let mut inconclusive = unisolated.clone();
+        inconclusive.verification_status = VerificationStatus::Inconclusive;
+        assert_eq!(
+            refused_field(evidence_payload(&inconclusive, &evidence_ref())),
+            FIELD
+        );
+
+        // The engine path lowers it to E2 and records why. The receipt is
+        // still cited: the run happened, it was just not isolated.
+        let capped = unisolated.clone().capped();
+        assert_eq!(capped.declared_class, EvidenceClass::E2);
+        let limit = capped.limits.last().expect("the lowering is recorded");
+        assert!(
+            limit.starts_with(&format!("declared {class}, reported as E2: {FIELD}: "))
+                && limit.contains("receipt from a non-isolated execution"),
+            "{limit}"
+        );
+        let payload = evidence_payload(&capped, &evidence_ref()).unwrap();
+        assert_eq!(payload.evidence_class, EvidenceClass::E2);
+        assert_eq!(
+            payload.external_execution_ref.as_deref(),
+            Some("receipt:cx13-1")
+        );
+        assert_eq!(payload.limits.as_deref(), Some(&capped.limits[..]));
+        payload.check().unwrap();
+
+        // Stated isolated: the class stands and nothing is lowered.
+        let isolated =
+            observation().classified(class, "oracle:suite-7", true, "receipt:cx13-1", true);
+        assert_eq!(isolated.clone().capped(), isolated);
+        let payload = evidence_payload(&isolated, &evidence_ref()).unwrap();
+        assert_eq!(payload.evidence_class, class);
+        assert_eq!(payload.limits, None);
+        // The statement is the crate's record, not a payload field: the
+        // package schema has no property for it.
+        let written: Value = serde_json::from_slice(&payload.canonical_bytes().unwrap()).unwrap();
+        assert_eq!(written.get(FIELD), None);
+
+        // Isolation does not replace the receipt or the oracle.
+        let mut no_receipt = isolated.clone();
+        no_receipt.external_execution_ref = None;
+        assert_eq!(
+            refused_field(evidence_payload(&no_receipt, &evidence_ref())),
+            "external_execution_ref"
+        );
+    }
+    // E0-E2 do not depend on it, in either state.
+    for class in [EvidenceClass::E0, EvidenceClass::E1, EvidenceClass::E2] {
+        for stated in [false, true] {
+            let mut obs = observation();
+            obs.declared_class = class;
+            obs.execution_hardware_isolated = stated;
+            assert_eq!(obs.clone().capped(), obs);
+            assert_eq!(
+                evidence_payload(&obs, &evidence_ref())
+                    .unwrap()
+                    .evidence_class,
+                class
+            );
+        }
     }
 }
 

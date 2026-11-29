@@ -32,8 +32,9 @@ const EXPERIMENT_REF_OP: &str = "attach.experiment_ref";
 /// payload.
 ///
 /// An engine of this crate fills it from its own run and hands it out through
-/// [`Observation::capped`]. The three oracle fields are what a caller adds
-/// when the check ran through a seam that issued an execution receipt.
+/// [`Observation::capped`]. The three oracle fields and
+/// `execution_hardware_isolated` are what a caller adds when the check ran
+/// through a seam that issued an execution receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     /// The kind of observation.
@@ -41,8 +42,9 @@ pub struct Observation {
     /// What was observed: a candidate reference, non-empty.
     pub subject_ref: String,
     /// The class the observation declares. E3, E4 and E5 stand only on the
-    /// three oracle fields below: [`evidence_payload`] refuses them otherwise,
-    /// and [`Observation::capped`] lowers them to E2.
+    /// three oracle fields and `execution_hardware_isolated` below:
+    /// [`evidence_payload`] refuses them otherwise, and
+    /// [`Observation::capped`] lowers them to E2.
     pub declared_class: EvidenceClass,
     /// How the execution ended.
     pub execution_status: ExecutionStatus,
@@ -54,6 +56,13 @@ pub struct Observation {
     pub oracle_independent_of_candidate: Option<bool>,
     /// The execution receipt the caller's seam issued, if any.
     pub external_execution_ref: Option<String>,
+    /// Whether the caller states that the execution behind
+    /// `external_execution_ref` was hardware-isolated. `false` when it was
+    /// not, and when nobody said. A receipt from a seam that isolates nothing
+    /// does not carry a class above E2. This is the crate's record only: the
+    /// payload schema has no property for it, so it is not written into a
+    /// payload.
+    pub execution_hardware_isolated: bool,
     /// The method identities behind the observation.
     pub methods: Vec<String>,
     /// What the observation covers.
@@ -68,7 +77,8 @@ pub struct Observation {
 
 impl Observation {
     /// An observation of `kind` about `subject_ref` with the given statuses,
-    /// class E2 (agreement between executions) and nothing else.
+    /// class E2 (agreement between executions), not hardware-isolated, and
+    /// nothing else.
     pub fn new(
         kind: EvidenceKind,
         subject_ref: impl Into<String>,
@@ -84,6 +94,7 @@ impl Observation {
             oracle_ref: None,
             oracle_independent_of_candidate: None,
             external_execution_ref: None,
+            execution_hardware_isolated: false,
             methods: Vec::new(),
             coverage: None,
             assumptions: Vec::new(),
@@ -93,28 +104,32 @@ impl Observation {
     }
 
     /// The same observation as a caller-classified one: class `class` with the
-    /// oracle and the execution receipt the caller holds.
+    /// oracle and the execution receipt the caller holds, and the caller's
+    /// statement of whether that execution was hardware-isolated.
     pub fn classified(
         mut self,
         class: EvidenceClass,
         oracle_ref: impl Into<String>,
         oracle_independent_of_candidate: bool,
         external_execution_ref: impl Into<String>,
+        execution_hardware_isolated: bool,
     ) -> Self {
         self.declared_class = class;
         self.oracle_ref = Some(oracle_ref.into());
         self.oracle_independent_of_candidate = Some(oracle_independent_of_candidate);
         self.external_execution_ref = Some(external_execution_ref.into());
+        self.execution_hardware_isolated = execution_hardware_isolated;
         self
     }
 
     /// What the declared class lacks, as the field at fault and the reason,
     /// or `None` when the class stands. The one statement of the rule of spec
     /// section 2 (I007): a class of E3, E4 or E5 needs a non-empty
-    /// caller-supplied `oracle_ref` and `external_execution_ref`, and, for a
-    /// `PASS` or a `FAIL`, the oracle declared independent of the candidate.
-    /// Classes are labels; this is a rule about three named classes, not a
-    /// comparison.
+    /// caller-supplied `oracle_ref` and `external_execution_ref`, the
+    /// caller's statement that the execution behind that receipt was
+    /// hardware-isolated, and, for a `PASS` or a `FAIL`, the oracle declared
+    /// independent of the candidate. Classes are labels; this is a rule about
+    /// three named classes, not a comparison.
     fn class_gap(&self) -> Option<(&'static str, String)> {
         let class = self.declared_class;
         if !class.needs_independent_oracle() {
@@ -140,6 +155,15 @@ impl Observation {
                 ),
             ));
         }
+        if !self.execution_hardware_isolated {
+            return Some((
+                "execution_hardware_isolated",
+                format!(
+                    "class {class} needs an execution the caller states was hardware-isolated; \
+                     a receipt from a non-isolated execution is at most E2"
+                ),
+            ));
+        }
         let verdict = matches!(
             self.verification_status,
             VerificationStatus::Pass | VerificationStatus::Fail
@@ -159,7 +183,8 @@ impl Observation {
     /// The observation an engine hands out for a check it ran itself: a
     /// declared class of E3, E4 or E5 that does not stand on the caller's
     /// references is lowered to E2, and the lowering is recorded in `limits`.
-    /// A check run by this crate's own process carries no receipt, so its
+    /// A check run by this crate's own process carries no receipt, and a
+    /// receipt from a non-isolated execution does not count, so either
     /// observation is at most E2 (spec section 2). An observation whose class
     /// stands is returned unchanged.
     pub fn capped(mut self) -> Self {

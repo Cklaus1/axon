@@ -470,7 +470,7 @@
         "cargo test --locked -p axon-forge-fabric"
       ],
       "prerequisite": "the runner and wiring tests execute the REAL axon interpreter under axon-fabric's process_scoped/local-interpreter backend, built for this tree by tests/script_spawn::workspace_bin (or named in AXON_BIN and no older than its sources), and FAIL, never skip, when it cannot be built.",
-      "verified_by": "No test runs the linux-microvm-protected backend: the adapter refuses the operator-suite argv (`check:<id>`) that profile serves, so every run in the tests is on the backend without hardware isolation.",
+      "verified_by": "No test runs the linux-microvm-protected backend: the adapter refuses the operator-suite argv (`check:<id>`) that profile serves, so every run in the tests is on the backend without hardware isolation. The rule that states a run hardware-isolated (the request required it and the receipt names an isolated Fabric backend) is tested on receipts of that backend with the profile name replaced, not on an isolated run.",
       "gate_compiles": true,
       "gate_tests": true
     }

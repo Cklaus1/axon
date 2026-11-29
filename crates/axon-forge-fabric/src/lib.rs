@@ -41,6 +41,15 @@
 //! * **A receipt is cited only for a launch this call made.** A replayed
 //!   operation and a refusal Fabric journalled without launching (`denied`,
 //!   `unsupported`) carry no receipt reference.
+//! * **A receipt does not state isolation.** A run is reported as
+//!   hardware-isolated only when the configuration required it *and* the
+//!   receipt names a Fabric backend that is ([`hardware_isolated`]). The
+//!   process-scoped interpreter backend isolates nothing, so an observation
+//!   built on its receipt stays at evidence class E2 under the Forge payload
+//!   rule (`axon_forge_intel::attach::Observation::capped`). The
+//!   hardware-isolated profile serves only the operator-suite form, which a
+//!   process request cannot name, so no run through this crate is reported
+//!   as isolated today.
 //!
 //! # Mapping
 //!
@@ -65,7 +74,9 @@ use axon_fabric::{Submission, SubmitConfig};
 use axon_forge_intel::contracts::ExecutionStatus;
 use axon_forge_intel::proc::{CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner};
 use axon_forge_intel::verify::{Candidate, CheckOutcome, CheckRunner, CheckVerdict, PlannedCheck};
-use axon_loop_contracts::{JobKind, Limits, ReceiptStatus, ReceiptVerification, Required};
+use axon_loop_contracts::{
+    ExecutionReceipt, JobKind, Limits, ReceiptStatus, ReceiptVerification, Required,
+};
 use serde_json::{json, Map, Value};
 
 /// The name of this seam in an observation's details.
@@ -167,6 +178,21 @@ pub struct FabricRun {
     pub operation_id: Option<String>,
     /// Fabric's answer, when it answered with a receipt.
     pub submission: Option<Submission>,
+    /// Whether this call's launch was hardware-isolated: `outcome` cites a
+    /// receipt and [`hardware_isolated`] holds for it. `false` for every end
+    /// without a launch.
+    pub hardware_isolated: bool,
+}
+
+/// Whether a run under `required` that ended with `receipt` was
+/// hardware-isolated: the caller required hardware isolation and the receipt
+/// names a Fabric backend profile that is hardware-isolated. Neither half is
+/// enough alone, and a profile Fabric does not list is not isolated.
+pub fn hardware_isolated(required: &Required, receipt: &ExecutionReceipt) -> bool {
+    required.hardware_isolation
+        && axon_fabric::backend::ALL.iter().any(|profile| {
+            profile.hardware_isolation && profile.id == receipt.backend_profile_ref.as_str()
+        })
 }
 
 /// A process runner that runs a registered check under Compute Fabric.
@@ -211,6 +237,7 @@ impl FabricRunner {
                 outcome: ProcOutcome::ended(ProcEnd::Cancelled),
                 operation_id: None,
                 submission: None,
+                hardware_isolated: false,
             };
         }
         let resolved = match self.resolve(request) {
@@ -223,6 +250,7 @@ impl FabricRunner {
                     end: FabricEnd::NotSubmitted { reason },
                     operation_id: None,
                     submission: None,
+                    hardware_isolated: false,
                 }
             }
         };
@@ -287,6 +315,7 @@ impl FabricRunner {
                     end: FabricEnd::Refused { kind, reason },
                     operation_id: Some(operation_id),
                     submission: None,
+                    hardware_isolated: false,
                 };
             }
         };
@@ -308,12 +337,15 @@ impl FabricRunner {
                 outcome.output_truncated = true;
             }
         }
+        let hardware_isolated =
+            receipt_ref.is_some() && hardware_isolated(&config.required, &submission.receipt);
         outcome.execution_receipt_ref = receipt_ref;
         FabricRun {
             end,
             outcome,
             operation_id: Some(operation_id),
             submission: Some(submission),
+            hardware_isolated,
         }
     }
 
@@ -552,6 +584,7 @@ impl FabricRun {
                 wire_name(serde_json::to_value(receipt.verification)).into(),
             );
             details.insert("replayed".into(), submission.replayed.into());
+            details.insert("hardware_isolated".into(), self.hardware_isolated.into());
             if let Some(backend) = submission.backend {
                 details.insert("backend".into(), backend.into());
             }
@@ -566,6 +599,7 @@ impl FabricRun {
             verdict,
             details,
             execution_receipt_ref: receipt_ref,
+            execution_hardware_isolated: self.hardware_isolated,
         }
     }
 }
@@ -624,6 +658,7 @@ where
                 verdict: None,
                 details,
                 execution_receipt_ref: None,
+                execution_hardware_isolated: false,
             };
         };
         if cancel.is_cancelled() {

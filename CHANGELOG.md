@@ -57,9 +57,14 @@ receipt. The language, checker and interpreter are unchanged.
   implements `axon-forge-intel`'s process trait by submitting a registered check through `axon_fabric::submit`, and
   the outcome cites the content reference of the `acf-execution-receipt/1` Fabric recorded; a refusal or a timeout
   is never a pass and a refusal cites no receipt. It mints no identity: the CX-32 evidence identity stays
-  caller-supplied and open.
-- Not built (needs-human, spec section 4): FI-90..FI-98, which include the runtime vectors I028-I030. The map of
-  every vector to its test or owner is `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
+  caller-supplied and open. A receipt does not lift an evidence class: E3-E5 now also need an execution stated
+  hardware-isolated (`Observation::execution_hardware_isolated`, `CheckOutcome::execution_hardware_isolated`,
+  default not isolated), and the adapter states it only when the request required isolation and the receipt names
+  an isolated Fabric backend. Every run it can make today is on `process_scoped/local-interpreter`, so its
+  observations are E2 with the reason in `limits`.
+- Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
+  runtime vectors I028-I030. The map of every vector to its test or owner is
+  `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
 
 ## Batch 12: xlang-route XL-0..XL-5 (tasks/xlang-route-spec.md)
 

@@ -40,3 +40,8 @@
 - After the implementation review: `IMPLEMENTATION_STATUS.md` deviation 11 now states that integers above 2^53-1
   are refused although the schemas set no `maximum`; deviation 7 states which limitations hold a report; deviation
   13 (process containment and its limit) added; negative quantities are refused (deviation 6).
+- After the owner decisions on FI-96 and FI-97: `IMPLEMENTATION_STATUS.md` states that paired results attach to a
+  registered experiment as a side record through `axon-loop forge attach/show` (deviation 14), that a registered
+  check run through `crates/axon-forge-fabric` cites Compute Fabric's execution receipt, and that classes E3-E5
+  also need a hardware-isolated execution, so a receipt from a non-isolated backend stops at E2 (deviation 1).
+  No specification, schema, fixture or vector changed.

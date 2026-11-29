@@ -919,6 +919,9 @@ fn plan_refuses_malformed_input() {
 /// A scripted runner: the outcome is a function of (method, candidate).
 struct Scripted {
     isolated: bool,
+    /// What each outcome states about its own run. The same as `isolated`
+    /// unless a test sets the two apart.
+    outcome_isolated: bool,
     receipt: Option<&'static str>,
     cancel_after: Option<(usize, CancelToken)>,
     calls: RefCell<Vec<(String, String)>>,
@@ -928,6 +931,7 @@ impl Scripted {
     fn new(isolated: bool, receipt: Option<&'static str>) -> Self {
         Scripted {
             isolated,
+            outcome_isolated: isolated,
             receipt,
             cancel_after: None,
             calls: RefCell::new(Vec::new()),
@@ -968,6 +972,7 @@ impl CheckRunner for Scripted {
             verdict,
             details,
             execution_receipt_ref: self.receipt.map(str::to_string),
+            execution_hardware_isolated: self.outcome_isolated,
         }
     }
 }
@@ -1308,6 +1313,66 @@ fn an_observation_is_capped_at_e2_without_caller_references() {
             evidence_payload(&o, EVIDENCE_REF).unwrap().evidence_class,
             class
         );
+    }
+}
+
+/// A seam that issues receipts but isolates nothing does not lift a class
+/// above E2, and neither the runner's offer nor the outcome's statement is
+/// enough alone.
+#[test]
+fn a_receipt_from_a_non_isolated_execution_does_not_lift_a_class_above_e2() {
+    const RECEIPT: &str = "receipt:cx13-0002";
+    for class in [EvidenceClass::E3, EvidenceClass::E4, EvidenceClass::E5] {
+        let mut offered_only = Scripted::new(true, Some(RECEIPT));
+        offered_only.outcome_isolated = false;
+        let mut stated_only = Scripted::new(false, Some(RECEIPT));
+        stated_only.outcome_isolated = true;
+        for (name, runner) in [
+            ("neither", Scripted::new(false, Some(RECEIPT))),
+            (
+                "the runner offers isolation, the outcome does not state it",
+                offered_only,
+            ),
+            (
+                "the outcome states isolation, the runner does not offer it",
+                stated_only,
+            ),
+        ] {
+            let o = observe(class, false, &oracle(&["cand:good"]), &runner);
+            assert_eq!(o.declared_class, EvidenceClass::E2, "{class} {name}");
+            assert!(!o.execution_hardware_isolated, "{class} {name}");
+            assert!(
+                o.limits.iter().any(|l| l.starts_with(&format!(
+                    "declared {class}, reported as E2: execution_hardware_isolated: "
+                )) && l.contains("receipt from a non-isolated execution")),
+                "{class} {name}: {:?}",
+                o.limits
+            );
+            // The verdict and the receipt are kept; only the class is lowered.
+            let payload = evidence_payload(&o, EVIDENCE_REF).unwrap();
+            assert_eq!(payload.evidence_class, EvidenceClass::E2, "{class} {name}");
+            assert_eq!(payload.verification_status, VerificationStatus::Pass);
+            assert_eq!(payload.external_execution_ref.as_deref(), Some(RECEIPT));
+            payload.check().unwrap();
+            // Relabelling it by hand does not get a payload of that class.
+            let mut relabelled = o.clone();
+            relabelled.declared_class = class;
+            assert_eq!(
+                refused_field(evidence_payload(&relabelled, EVIDENCE_REF)),
+                "execution_hardware_isolated",
+                "{class} {name}"
+            );
+        }
+        // Offered and stated: the class stands.
+        let both = observe(
+            class,
+            false,
+            &oracle(&["cand:good"]),
+            &Scripted::new(true, Some(RECEIPT)),
+        );
+        assert!(both.execution_hardware_isolated);
+        assert_eq!(both.declared_class, class);
+        assert_eq!(both.limits, Vec::<String>::new());
     }
 }
 

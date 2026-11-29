@@ -479,6 +479,7 @@ impl ConsensusState {
             oracle_ref: None,
             oracle_independent_of_candidate: None,
             external_execution_ref: None,
+            execution_hardware_isolated: false,
             methods: methods.into_iter().map(str::to_string).collect(),
             coverage: None,
             assumptions: Vec::new(),

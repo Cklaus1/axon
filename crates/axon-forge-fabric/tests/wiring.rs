@@ -185,11 +185,13 @@ fn the_verification_engine_over_fabric_yields_a_payload_that_cites_the_receipt()
     assert_eq!(payload.verification_status, VerificationStatus::Fail);
 }
 
-/// The class rule is the engine's and is not changed by this crate. This test
-/// records what that unchanged rule does with a Fabric receipt, so that a
-/// change of the rule (in either direction) is seen here.
+/// The class rule is the engine's. This test records what it does with a
+/// Fabric receipt, in both directions: a receipt from a backend that isolates
+/// nothing does not lift a class above E2, and the same observation stands at
+/// its declared class only once the execution is stated hardware-isolated,
+/// which this adapter never states for the backend these tests reach.
 #[test]
-fn the_unchanged_class_rule_applied_to_a_fabric_receipt() {
+fn the_class_rule_applied_to_a_fabric_receipt() {
     let env = Env::new();
 
     // No oracle: the declared E3 is reported as E2, receipt or not.
@@ -209,30 +211,83 @@ fn the_unchanged_class_rule_applied_to_a_fabric_receipt() {
     let dependent = &observe(&env, "class-b", EvidenceClass::E3, &oracle(&[]), &[GOOD])[0];
     assert_eq!(dependent.declared_class, EvidenceClass::E2);
 
-    // An oracle the caller declares independent, plus the Fabric receipt: the
-    // existing rule lets the declared class stand. Both references the rule
-    // asks for are present; the oracle and the evidence identity are the
-    // caller's, the receipt is Fabric's.
-    let standing = &observe(
+    // An oracle the caller declares independent, plus the Fabric receipt:
+    // every reference the rule asks for is present, and the declared E3 is
+    // still reported as E2, because the receipt is from the process-scoped
+    // interpreter backend, which isolates nothing.
+    let local = &observe(
         &env,
         "class-c",
         EvidenceClass::E3,
         &oracle(&[GOOD]),
         &[GOOD],
     )[0];
-    assert_eq!(standing.declared_class, EvidenceClass::E3);
-    assert!(standing.limits.is_empty(), "{:?}", standing.limits);
-    let payload = evidence_payload(standing, EVIDENCE_REF).unwrap();
+    let receipt_ref = env.recorded_receipt("class-c-1").1;
+    assert_eq!(local.verification_status, VerificationStatus::Pass);
+    assert_eq!(local.external_execution_ref.as_ref(), Some(&receipt_ref));
+    assert!(!local.execution_hardware_isolated);
+    assert_eq!(local.declared_class, EvidenceClass::E2);
+    assert_eq!(local.limits.len(), 1, "{:?}", local.limits);
+    assert!(
+        local.limits[0].starts_with("declared E3, reported as E2: execution_hardware_isolated: ")
+            && local.limits[0].contains("receipt from a non-isolated execution"),
+        "{:?}",
+        local.limits
+    );
+    // What Fabric and the adapter say about the run behind the receipt.
+    let check = &local.details["check"];
+    assert_eq!(check["backend"], "process_scoped/local-interpreter");
+    assert_eq!(check["fabric_evidence_class"], "development");
+    assert_eq!(check["hardware_isolated"], false);
+    // The payload is E2, cites the receipt and records the lowering.
+    let payload = evidence_payload(local, EVIDENCE_REF).unwrap();
+    assert_eq!(payload.evidence_class, EvidenceClass::E2);
+    assert_eq!(payload.external_execution_ref, Some(receipt_ref.clone()));
+    assert_eq!(payload.limits.as_ref(), Some(&local.limits));
+    payload.check().unwrap();
+    // Relabelling the observation by hand gets no E3 payload.
+    let mut relabelled = local.clone();
+    relabelled.declared_class = EvidenceClass::E3;
+    assert_eq!(
+        refused_field(evidence_payload(&relabelled, EVIDENCE_REF).unwrap_err()),
+        "execution_hardware_isolated"
+    );
+
+    // The other direction of the rule: isolation is the one thing missing.
+    // With it stated the same observation yields an E3 payload citing the
+    // same receipt. Nothing in this crate states it for this backend; the
+    // statement below is this test's, to pin the rule.
+    relabelled.execution_hardware_isolated = true;
+    let payload = evidence_payload(&relabelled, EVIDENCE_REF).unwrap();
     assert_eq!(payload.evidence_class, EvidenceClass::E3);
-    assert_eq!(
-        payload.external_execution_ref,
-        Some(env.recorded_receipt("class-c-1").1)
-    );
-    // What the receipt behind it says about itself.
-    assert_eq!(
-        standing.details["check"]["fabric_evidence_class"],
-        "development"
-    );
+    assert_eq!(payload.external_execution_ref, Some(receipt_ref));
+
+    // Requiring isolation does not produce it: this configuration offers no
+    // isolated backend, Fabric refuses, and the class is E2 without a receipt.
+    let sides = sides(&env);
+    let mut required = env.config("class-d");
+    required.required.hardware_isolation = true;
+    required.required.os = axon_loop_contracts::Os::Linux;
+    let runner = FabricRunner::new(required);
+    let checks = FabricCheckRunner::new(&runner, request_for(&env, &sides));
+    let p = plan(
+        "contract:c",
+        &obligation(EvidenceClass::E3, false),
+        "strategy:s",
+    )
+    .unwrap();
+    let refused = &run(
+        &p,
+        &candidates(&[GOOD]),
+        &oracle(&[GOOD]),
+        &checks,
+        &CancelToken::new(),
+    )
+    .unwrap()[0];
+    assert_eq!(refused.verification_status, VerificationStatus::NotRun);
+    assert_eq!(refused.external_execution_ref, None);
+    assert!(!refused.execution_hardware_isolated);
+    assert_eq!(refused.declared_class, EvidenceClass::E2);
 }
 
 #[test]

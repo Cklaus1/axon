@@ -342,6 +342,11 @@ pub struct CheckOutcome {
     /// The CX-13 execution receipt of the run, when the runner's seam issued
     /// one. This crate never creates one.
     pub execution_receipt_ref: Option<String>,
+    /// Whether the seam reported that this run was hardware-isolated. `false`
+    /// when it was not, when the seam does not say, and when nothing ran. A
+    /// receipt alone does not say so: a seam may issue receipts and isolate
+    /// nothing.
+    pub execution_hardware_isolated: bool,
 }
 
 /// Executes checks on behalf of [`run`]. Supplied by the caller; the engine
@@ -373,9 +378,11 @@ fn refuse_run(field: impl Into<String>, reason: impl Into<String>) -> ForgeError
 /// * Once `cancel` is set, the remaining pairs are recorded as `CANCELLED` /
 ///   `NOT_RUN` without being executed.
 /// * An observation keeps a declared class of E3-E5 only with an oracle from
-///   `oracle_refs` that is declared independent of the candidate and a receipt
-///   from the runner. Otherwise it is lowered to E2 and says so in its
-///   `limits`; see [`Observation::capped`].
+///   `oracle_refs` that is declared independent of the candidate, a receipt
+///   from the runner, and a hardware-isolated execution: the runner offers
+///   isolation ([`CheckRunner::isolated`]) and the outcome states that this
+///   run had it. Otherwise it is lowered to E2 and says so in its `limits`;
+///   see [`Observation::capped`].
 ///
 /// Refuses an empty or repeated candidate, and an oracle declaration that
 /// names no check of the plan or repeats an obligation.
@@ -477,6 +484,8 @@ pub fn run(
                     oracle_independent_of_candidate: oracle
                         .map(|o| o.independent_of.contains(&candidate.candidate_ref)),
                     external_execution_ref: outcome.execution_receipt_ref.filter(|r| !r.is_empty()),
+                    execution_hardware_isolated: runner.isolated()
+                        && outcome.execution_hardware_isolated,
                     methods: vec![check.method.clone()],
                     coverage: None,
                     assumptions: Vec::new(),
@@ -496,5 +505,6 @@ fn unexecuted(execution_status: ExecutionStatus) -> CheckOutcome {
         verdict: None,
         details: Map::new(),
         execution_receipt_ref: None,
+        execution_hardware_isolated: false,
     }
 }
