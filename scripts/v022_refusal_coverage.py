@@ -3758,11 +3758,13 @@ EXEMPT += [
 # bystander spared, OnSignal::Die), crates/axon-os/tests/supervisor_signals.rs and the
 # G2a/G2c/G2d tests in crates/axon-os/tests/legacy_adapter.rs.
 _JOB = ("NOT ON THE PROTECTED ROUTE (checkable): axon-jobctl is the process-control helper of "
-        "three callers, none on the protected route: axon-os's legacy adapter (run_bounded_capped "
+        "four callers, none on the protected route: axon-os's legacy adapter (run_bounded_capped "
         "under AxonCoreRuntime and cli.rs cmd_run; see the AxonCoreRuntime reason), axon-intent "
-        "(synth.rs run_bounded and main.rs; not a protected crate) and axon-cortex (generate.rs "
-        "CommandGenerator::propose and bin/cortex.rs main; " + _CTX + "). `grep -rn axon_jobctl "
-        "crates/*/src` lists every caller; axon-fabric, axon-loop, axon-psv and axon-vm spawn no Job")
+        "(synth.rs run_bounded and main.rs; not a protected crate), axon-cortex (generate.rs "
+        "CommandGenerator::propose and bin/cortex.rs main; " + _CTX + ") and axon-forge-intel "
+        "(proc.rs GroupRunner; not a protected crate, and no crate depends on it). `grep -rn "
+        "axon_jobctl crates/*/src` lists every caller; axon-fabric, axon-loop, axon-psv and axon-vm "
+        "spawn no Job")
 # The Halted record below is built only when run_bounded_capped saw a forwarded signal
 # (axon_jobctl::termination_signal), which only a process that installed the handler can
 # see: `axon-os run` (cmd_run, OnSignal::Continue) — the record path this verdict is.
@@ -3785,6 +3787,13 @@ EXEMPT += [
      _JOB + "; G2c: the drain of a job pipe"),
     ("crates/axon-jobctl/src/lib.rs", "pub const DRAIN_GRACE: Duration = Duration::from_secs(2);",
      _JOB + "; the time a caller's pipe drains get after the job is reaped"),
+    # O-FI-1/O-FI-2 (Job::terminate, the child-subreaper flag, kill_adopted) have rows
+    # M5340-M5348; this is the one site of that code a Linux build does not hold.
+    ("crates/axon-jobctl/src/lib.rs", "        Err(std::io::ErrorKind::Unsupported.into())",
+     "NON-LINUX: compiled only under cfg(not(target_os = \"linux\")), the arm of "
+     "become_child_subreaper beside the Linux one (rowed: M5341, M5342); the guest and every "
+     "protected host are Linux. Where it exists it refuses, and the one caller "
+     "(axon-forge-intel proc.rs GroupRunner::run) then starts a plain Job"),
     ("crates/axon-os/src/runtime.rs",
      "            Err(e) => {\n                job.kill();\n                break Err(e);", _ACR),
     ("crates/axon-os/src/runtime.rs",

@@ -16401,6 +16401,53 @@ MUTATIONS += [
      'axon-intent', '--lib', _GLT + 'without_a_reference_the_prompts_are_byte_identical_to_before_xl3'),
 ]
 
+# axon-jobctl's request to end and its orphan calls (ids M5340-M5348, block M5340-M5359;
+# tasks/opportunities.md O-FI-1, O-FI-2): Job::terminate's SIGTERM to the job's group and its
+# leader-alone fallback, the child-subreaper flag of a process (become_child_subreaper) and of a
+# job's leader (Job::spawn_subreaper), and kill_adopted's sweep (has it a child, the parent and
+# group of a /proc entry, the SIGKILL, the reap). Every row runs one of the crate's own unit tests.
+_JC = 'crates/axon-jobctl/src/lib.rs'
+_JCT = 'tests::'
+_JCA = _JCT + 'an_orphan_stays_with_a_living_subreaper_leader_and_is_killed_once_adopted'
+MUTATIONS += [
+    ('M5340', "jobctl: a spawn_subreaper leader is made a child subreaper before it execs", _JC,
+     '            cmd.pre_exec(set_child_subreaper);\n',
+     '            let _ = set_child_subreaper;\n',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5341', "jobctl: set_child_subreaper makes the prctl(PR_SET_CHILD_SUBREAPER) call", _JC,
+     '    let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on, unused, unused, unused) };',
+     '    let rc = (on * unused) as libc::c_int;',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5342', "jobctl: a leader whose prctl(PR_SET_CHILD_SUBREAPER) is refused is not started", _JC,
+     '    if rc == 0 {\n        Ok(())',
+     '    if true {\n        let _ = rc;\n        Ok(())',
+     'axon-jobctl', '--lib', _JCT + 'a_leader_that_cannot_be_made_a_subreaper_is_not_started'),
+    ('M5343', "jobctl: Job::terminate sends SIGTERM to the job's group, not to its leader alone", _JC,
+     '                if libc::killpg(pid, libc::SIGTERM) != 0 {',
+     '                if libc::kill(pid, libc::SIGTERM) != 0 {',
+     'axon-jobctl', '--lib', _JCT + 'a_terminated_job_gets_sigterm_as_a_group_and_a_bystander_is_spared'),
+    ('M5344', "jobctl: Job::terminate falls back to the leader alone when the group signal fails", _JC,
+     '                    libc::kill(pid, libc::SIGTERM);\n',
+     '\n',
+     'axon-jobctl', '--lib', _JCT + 'a_leader_outside_its_own_group_is_still_asked_to_end'),
+    ('M5345', "jobctl: kill_adopted sends SIGKILL to what it takes for adopted", _JC,
+     '        if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {',
+     '        if unsafe { libc::kill(pid, 0) } == 0 {',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5346', "jobctl: has_children answers yes while a child is left, so kill_adopted reads /proc", _JC,
+     '    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)',
+     '    let _ = rc;\n    false',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5347', "jobctl: reaped answers yes only once it has reaped what kill_adopted signalled", _JC,
+     '    unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) != 0 }',
+     '    let _ = (pid, &mut status);\n    true',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5348', "jobctl: parent_and_group reads the fields after the LAST `)` of a stat line", _JC,
+     "    let after = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];",
+     "    let after = &stat[stat.iter().position(|b| *b == b')')? + 1..];",
+     'axon-jobctl', '--lib', _JCT + 'the_parent_and_the_group_are_read_past_any_command_name'),
+]
+
 
 
 if __name__ == "__main__":

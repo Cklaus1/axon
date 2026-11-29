@@ -1084,6 +1084,58 @@ mod tests {
     }
 
     #[test]
+    fn a_leader_outside_its_own_group_is_still_asked_to_end() {
+        // The leader moves itself into the TEST's group before it execs, so
+        // the job's own group has no member left and a signal to that group
+        // finds no process. std makes the child a group leader first and
+        // then runs the hooks in the order they were given: this one runs
+        // before the job's own.
+        // SAFETY: takes nothing and returns the caller's process group.
+        let own_group = unsafe { libc::getpgrp() };
+        let mut cmd = Command::new("sleep");
+        cmd.arg("4748")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let leave_the_group = move || {
+            // SAFETY: `setpgid` takes two integers and moves the caller.
+            if unsafe { libc::setpgid(0, own_group) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        };
+        // SAFETY: the hook runs in the forked child before exec and makes one
+        // `setpgid` call, a plain system call (async-signal-safe).
+        unsafe {
+            cmd.pre_exec(leave_the_group);
+        }
+        let mut job = Job::spawn(&mut cmd).expect("spawn job");
+        let pid = job.id() as i32;
+        // SAFETY: signal 0 is sent to nothing; the call only says whether
+        // the group has a member.
+        let (rc, errno) = unsafe { (libc::killpg(pid, 0), std::io::Error::last_os_error()) };
+        assert_eq!(
+            (rc, errno.raw_os_error()),
+            (-1, Some(libc::ESRCH)),
+            "the job's own group still has a member"
+        );
+
+        job.terminate();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !job.has_exited().expect("poll the job") {
+            if Instant::now() >= deadline {
+                job.kill();
+                let _ = job.reap();
+                panic!("ATTACK: a leader outside its own group (pid {pid}) was not asked to end");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = job.reap().expect("reap");
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    }
+
+    #[test]
     fn join_within_detaches_a_thread_that_will_not_stop() {
         let stop = AtomicBool::new(false);
         let quick = std::thread::spawn(|| 1);
@@ -1228,7 +1280,8 @@ mod tests {
         // not UTF-8 must not hide the fields after it.
         assert_eq!(
             parent_and_group(b"4242 (a) R 1 1 (\xff b) Z 23 99 99 0 -1 ..."),
-            Some((23, 99))
+            Some((23, 99)),
+            "ATTACK: a command name stood in for the parent and the group"
         );
         assert_eq!(parent_and_group(b"4242 (sleep) S 17"), None);
         assert_eq!(parent_and_group(b""), None);
@@ -1279,7 +1332,12 @@ mod tests {
 
             // While the leader lives the orphan is the leader's, not this
             // process's: nothing here is adopted, so nothing is killed.
-            assert_eq!(parent_of(daemon.pid), leader.pid);
+            assert_eq!(
+                parent_of(daemon.pid),
+                leader.pid,
+                "ATTACK: the orphan (pid {}) of a job whose leader lives is not the leader's child",
+                daemon.pid
+            );
             assert_eq!(kill_adopted(Duration::from_millis(200)), Vec::<u32>::new());
             assert!(leader.alive() && daemon.alive() && below.alive());
 
@@ -1292,22 +1350,120 @@ mod tests {
             assert_eq!(parent_of(daemon.pid), std::process::id() as i32);
 
             // Killed and reaped, and so is what the daemon had started, which
-            // came to this process when the daemon ended. A zombie would
-            // still have its /proc entry.
-            assert_eq!(kill_adopted(Duration::from_secs(20)), Vec::<u32>::new());
+            // came to this process when the daemon ended. A zombie has no
+            // command line and still has its /proc entry.
+            let left = kill_adopted(Duration::from_secs(20));
             for (who, p) in [("daemon", &daemon), ("process below it", &below)] {
                 assert!(
+                    !p.alive(),
+                    "ATTACK: the {who} (pid {}) was not killed",
+                    p.pid
+                );
+                assert!(
                     !Path::new(&format!("/proc/{}", p.pid)).exists(),
-                    "ATTACK: the {who} (pid {}) was not killed and reaped",
+                    "ATTACK: the {who} (pid {}) was killed and not reaped",
                     p.pid
                 );
             }
+            assert_eq!(left, Vec::<u32>::new());
             return;
         }
         let d = tmp("adopt");
         let mut child = reexec(NAME, "adopt", &d);
         let status = exit_within(&mut child, Duration::from_secs(120));
         assert_eq!(status.code(), Some(0), "{status:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A `pre_exec` hook after which `prctl(PR_SET_CHILD_SUBREAPER)` fails
+    /// with `errno` in the process that ran it: a seccomp filter, which a
+    /// process without privilege may install once it has given up gaining
+    /// any. Every other system call is allowed.
+    #[cfg(target_os = "linux")]
+    fn refuse_child_subreaper(errno: i32) -> impl FnMut() -> std::io::Result<()> + Send + Sync {
+        let stmt = |code: u32, k: u32| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        let jump_unless = |k: u32, skip: u8| libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt: 0,
+            jf: skip,
+            k,
+        };
+        // `struct seccomp_data`: the call's number at 0, its first argument
+        // (64 bits, of which the low word is read) at 16.
+        let first_argument = if cfg!(target_endian = "little") {
+            16
+        } else {
+            20
+        };
+        let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+        let answer = libc::BPF_RET | libc::BPF_K;
+        let mut filter = [
+            stmt(load, 0),
+            jump_unless(libc::SYS_prctl as u32, 3),
+            stmt(load, first_argument),
+            jump_unless(libc::PR_SET_CHILD_SUBREAPER as u32, 1),
+            stmt(answer, libc::SECCOMP_RET_ERRNO | errno as u32),
+            stmt(answer, libc::SECCOMP_RET_ALLOW),
+        ];
+        move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as libc::c_ushort,
+                filter: filter.as_mut_ptr(),
+            };
+            let on: libc::c_ulong = 1;
+            let unused: libc::c_ulong = 0;
+            // SAFETY: two `prctl` calls, plain system calls; the second reads
+            // `program` and the filter it points to, both alive here.
+            let installed = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, unused, unused, unused) == 0
+                    && libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                        &program as *const libc::sock_fprog,
+                    ) == 0
+            };
+            if installed {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_leader_that_cannot_be_made_a_subreaper_is_not_started() {
+        // An errno neither the hook above nor the exec returns, so the error
+        // read below is the refused `prctl`'s.
+        const REFUSAL: i32 = libc::EXDEV;
+        let d = tmp("refused");
+        let started = d.join("started");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!(": > '{}'", started.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: the hook runs in the forked child before exec and makes
+        // two `prctl` calls, plain system calls (async-signal-safe).
+        unsafe {
+            cmd.pre_exec(refuse_child_subreaper(REFUSAL));
+        }
+        match Job::spawn_subreaper(&mut cmd) {
+            Err(e) => assert_eq!(e.raw_os_error(), Some(REFUSAL), "{e}"),
+            Ok(job) => {
+                let status = job.reap();
+                panic!(
+                    "ATTACK: a leader that could not be made a subreaper was started ({status:?})"
+                );
+            }
+        }
+        assert!(!started.exists(), "the refused leader ran its program");
         let _ = std::fs::remove_dir_all(&d);
     }
 
