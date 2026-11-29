@@ -1,0 +1,1089 @@
+//! FI-5: the bench harness. The exit-code table and the verdict rule with a
+//! scripted runner; then real runs: `cortex repair` with a `literal:` stub on
+//! the fixture tasks, inline `sh -c` stubs standing in for `cortex`, and the
+//! hang test.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use axon_forge_intel::bench::{
+    bench, completion_token, execution_status, exit_status, hidden_verdict, load_task, load_tasks,
+    BenchConfig, BenchRun, BenchTask, ARM_BASELINE, ARM_FIXED_STRATEGY, CORTEX_REPORT_SCHEMA,
+    EXIT_STATUS, RAW_REPORT_SUFFIX, REMOVED_ENV,
+};
+use axon_forge_intel::contracts::{
+    ExecutionStatus, IntelligenceStrategyProfile, Termination, VerificationStatus,
+};
+use axon_forge_intel::error::ForgeError;
+use axon_forge_intel::perf::Measurement;
+use axon_forge_intel::proc::{
+    group_survivors, CancelToken, GroupRunner, ProcEnd, ProcOutcome, ProcRequest, ScriptedRunner,
+};
+use axon_forge_intel::strategy::{strategy_profile, StrategyConfiguration};
+use common::{SplitMix64, SEEDS};
+
+const CORTEX: &str = "/scripted/cortex";
+const AXON: &str = "/scripted/axon";
+const DOUBLING: &str = "literal:\n    n * 2\n";
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tasks")
+}
+
+/// Iterations 4, fan-out 3, with two termination conditions and two
+/// obligations to carry.
+fn profile() -> IntelligenceStrategyProfile {
+    let mut configuration = StrategyConfiguration::repair(
+        4,
+        3,
+        vec![
+            "obligation:hidden-check".into(),
+            "obligation:no-regression".into(),
+        ],
+    );
+    configuration.termination = vec![Termination::Deadline, Termination::NoEvidenceGain];
+    strategy_profile("strategy:fixed-walk", &configuration).unwrap()
+}
+
+/// Every file under `dir` with its bytes, and every directory.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.insert(path.clone(), None);
+                walk(&path, out);
+            } else {
+                out.insert(path.clone(), Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, &mut out);
+    out
+}
+
+/// A task directory made for a scripted run: nothing executes it.
+fn scratch_task(root: &Path, name: &str) -> BenchTask {
+    let dir = root.join("tasks").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("task.ax"), "fn f(n: i64) -> i64 {\n    n\n}\n").unwrap();
+    std::fs::write(
+        dir.join("task.json"),
+        r#"{"answer_type":"i64","file":"task.ax","hidden_check":"hidden_completion"}"#,
+    )
+    .unwrap();
+    load_task(&dir).unwrap()
+}
+
+fn scripted_config(root: &Path) -> BenchConfig {
+    BenchConfig::new(CORTEX, AXON, DOUBLING, root.join("out"))
+}
+
+/// What a scripted `axon test` prints for the hidden check: a passing row
+/// carrying the completion token for the key on its stdin, or a failing row.
+fn check_outcome(request: &ProcRequest, pass: bool) -> ProcOutcome {
+    let key_hex = String::from_utf8(request.stdin.clone().expect("the key is on stdin")).unwrap();
+    let key: Vec<u8> = key_hex
+        .trim()
+        .as_bytes()
+        .chunks(2)
+        .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(key.len(), 32, "a 32-byte key, as hex, then a newline");
+    assert!(key_hex.ends_with('\n'));
+    let name = &request.args[4];
+    let row = if pass {
+        format!(
+            r#"{{"name":"{name}","status":"ok","completion":"{}"}}"#,
+            completion_token(&key, name)
+        )
+    } else {
+        format!(r#"{{"name":"{name}","status":"failed","message":"assertion failed"}}"#)
+    };
+    ProcOutcome::ended(ProcEnd::Exited(if pass { 0 } else { 3 }))
+        .with_stdout(format!("{row}\n{{\"type\":\"summary\",\"total\":1}}\n"))
+}
+
+fn report_json(proposals_used: u64) -> String {
+    format!(
+        r#"{{"schema":"{CORTEX_REPORT_SCHEMA}","outcome":"scripted","budget":{{"proposals_used":{proposals_used}}}}}"#
+    )
+}
+
+/// A runner whose `cortex` ends with `end` and whose hidden check passes or
+/// fails as told.
+fn scripted(end: ProcEnd, check_passes: bool) -> ScriptedRunner {
+    ScriptedRunner::new(move |request, _| {
+        if request.program == Path::new(CORTEX) {
+            ProcOutcome::ended(end.clone())
+                .with_stdout(report_json(2))
+                .with_elapsed(Duration::from_millis(40))
+        } else {
+            assert_eq!(request.program, Path::new(AXON));
+            check_outcome(request, check_passes)
+        }
+    })
+}
+
+fn refused_field<T: std::fmt::Debug>(result: Result<T, ForgeError>) -> String {
+    match result {
+        Err(ForgeError::Refused { field, .. }) => field,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn assert_both_arms(run: &BenchRun, tasks: &[BenchTask]) {
+    assert_eq!(run.rows.len(), tasks.len() * 2);
+    for task in tasks {
+        for arm in [ARM_BASELINE, ARM_FIXED_STRATEGY] {
+            let rows: Vec<_> = run
+                .rows
+                .iter()
+                .filter(|r| r.task == task.name && r.arm == arm)
+                .collect();
+            assert_eq!(rows.len(), 1, "task {} under arm {arm}", task.name);
+        }
+    }
+}
+
+// ------------------------------------------------- the table and the verdict
+
+#[test]
+fn the_table_maps_every_documented_exit_code() {
+    let documented: Vec<i32> = std::iter::once(0).chain([2]).chain(20..=29).collect();
+    let in_table: Vec<i32> = EXIT_STATUS.iter().map(|(code, _)| *code).collect();
+    assert_eq!(in_table, documented, "codes 0, 2 and 20-29, each once");
+
+    use ExecutionStatus::{Error, Success, Unsupported};
+    let expected = [
+        (0, Success),      // verified done
+        (2, Error),        // usage error
+        (20, Success),     // budget exhausted
+        (21, Success),     // no progress
+        (22, Error),       // blocked
+        (23, Error),       // refused
+        (24, Error),       // needs input
+        (25, Unsupported), // no target
+        (26, Unsupported), // check cannot witness
+        (27, Success),     // adjudicated, not clean
+        (28, Unsupported), // out of scope suspected
+        (29, Error),       // unauthorized
+    ];
+    for (code, status) in expected {
+        assert_eq!(exit_status(code), status, "exit code {code}");
+        assert_eq!(execution_status(&ProcEnd::Exited(code)), status);
+    }
+    // No code is a timeout or a cancellation, and an undocumented code is an
+    // error, never a success.
+    for code in -3..=300 {
+        let status = exit_status(code);
+        assert!(!matches!(
+            status,
+            ExecutionStatus::Timeout | ExecutionStatus::Cancelled
+        ));
+        if !documented.contains(&code) {
+            assert_eq!(status, Error, "exit code {code}");
+        }
+    }
+    assert_eq!(
+        execution_status(&ProcEnd::TimedOut),
+        ExecutionStatus::Timeout
+    );
+    assert_eq!(
+        execution_status(&ProcEnd::Cancelled),
+        ExecutionStatus::Cancelled
+    );
+    assert_eq!(execution_status(&ProcEnd::Signaled(9)), Error);
+    assert_eq!(execution_status(&ProcEnd::SpawnFailed("x".into())), Error);
+}
+
+#[test]
+fn the_verdict_is_the_harness_check_and_never_the_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let mut n = 0;
+    let mut ends: Vec<ProcEnd> = EXIT_STATUS
+        .iter()
+        .map(|(code, _)| ProcEnd::Exited(*code))
+        .collect();
+    ends.extend([
+        ProcEnd::Exited(1),
+        ProcEnd::Exited(101),
+        ProcEnd::Signaled(11),
+        ProcEnd::TimedOut,
+        ProcEnd::SpawnFailed("no such file".into()),
+    ]);
+    for end in ends {
+        for check_passes in [true, false] {
+            n += 1;
+            let task = scratch_task(root.path(), "t");
+            let mut config = scripted_config(root.path());
+            config.out_dir = root.path().join(format!("out-{n}"));
+            let runner = scripted(end.clone(), check_passes);
+            let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+            assert_both_arms(&run, std::slice::from_ref(&task));
+            for row in &run.rows {
+                let why = format!("{end:?}, hidden check passes: {check_passes}");
+                let status = execution_status(&end);
+                assert_eq!(row.execution_status, status, "{why}");
+                let expected = match (check_passes, status) {
+                    (false, _) => VerificationStatus::Fail,
+                    (true, ExecutionStatus::Success) => VerificationStatus::Pass,
+                    (true, _) => VerificationStatus::Inconclusive,
+                };
+                assert_eq!(row.verification_status, expected, "{why}");
+                // The claim is what the child said, whatever the verdict.
+                assert_eq!(row.claim.accepted, end == ProcEnd::Exited(0), "{why}");
+                let code = match end {
+                    ProcEnd::Exited(code) => Some(i64::from(code)),
+                    _ => None,
+                };
+                assert_eq!(row.claim.exit_code, code, "{why}");
+                assert_eq!(row.claim.report.as_ref().unwrap()["outcome"], "scripted");
+                assert_eq!(row.proposals_used, Some(2), "{why}");
+                assert_eq!(row.wall_ms, 40, "{why}");
+                assert_eq!(row.timed_out, end == ProcEnd::TimedOut, "{why}");
+                assert!(!row.cancel_requested && !row.cancel_acknowledged, "{why}");
+                for metric in [
+                    &row.tokens_generated,
+                    &row.tokens_forced,
+                    &row.device_ms,
+                    &row.peak_memory_bytes,
+                ] {
+                    assert!(metric.is_unknown(), "{why}");
+                }
+                assert!(row
+                    .limitations
+                    .iter()
+                    .any(|l| l == "mock_generator: literal"));
+                // The row is a valid FI-1 row and round-trips.
+                row.check().unwrap();
+                let bytes = row.canonical_bytes().unwrap();
+                let again = Measurement::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+                assert_eq!(&again, row, "{why}");
+            }
+            // A wrong acceptance is visible: exit 0 with a failing check.
+            if end == ProcEnd::Exited(0) && !check_passes {
+                assert!(
+                    run.rows
+                        .iter()
+                        .all(|r| r.claim.accepted
+                            && r.verification_status == VerificationStatus::Fail)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_verdict_passes_only_a_completed_named_row() {
+    let key = [7u8; 32];
+    let token = completion_token(&key, "hidden");
+    let summary = r#"{"type":"summary","total":1}"#;
+    let out = |code: i32, text: String| ProcOutcome::ended(ProcEnd::Exited(code)).with_stdout(text);
+    let verdict = |o: &ProcOutcome| hidden_verdict(o, "hidden", &key).0;
+    use VerificationStatus::{Fail, Inconclusive, NotRun, Pass};
+
+    let ok = format!(r#"{{"name":"hidden","status":"ok","completion":"{token}"}}"#);
+    assert_eq!(verdict(&out(0, format!("{ok}\n{summary}\n"))), Pass);
+    // Prose around the JSON lines is ignored.
+    assert_eq!(
+        verdict(&out(0, format!("running 1 test\n{ok}\nnoise\n{summary}\n"))),
+        Pass
+    );
+    let cases: Vec<(&str, String, VerificationStatus)> = vec![
+        (
+            "ok without the token",
+            format!("{{\"name\":\"hidden\",\"status\":\"ok\"}}\n{summary}\n"),
+            Fail,
+        ),
+        (
+            "ok with another test's token",
+            format!(
+                "{{\"name\":\"hidden\",\"status\":\"ok\",\"completion\":\"{}\"}}\n{summary}\n",
+                completion_token(&key, "other")
+            ),
+            Fail,
+        ),
+        (
+            "ok with a token under another key",
+            format!(
+                "{{\"name\":\"hidden\",\"status\":\"ok\",\"completion\":\"{}\"}}\n{summary}\n",
+                completion_token(&[8u8; 32], "hidden")
+            ),
+            Fail,
+        ),
+        (
+            "failed",
+            format!("{{\"name\":\"hidden\",\"status\":\"failed\"}}\n{summary}\n"),
+            Fail,
+        ),
+        (
+            "an unknown status",
+            format!("{{\"name\":\"hidden\",\"status\":\"skipped\"}}\n{summary}\n"),
+            Fail,
+        ),
+        (
+            "passed and failed rows of one name",
+            format!("{ok}\n{{\"name\":\"hidden\",\"status\":\"failed\"}}\n{summary}\n"),
+            Fail,
+        ),
+        ("no test of that name ran", format!("{summary}\n"), Fail),
+        (
+            "only a sibling passed",
+            format!(
+                "{{\"name\":\"hidden_edge\",\"status\":\"ok\",\"completion\":\"{}\"}}\n{summary}\n",
+                completion_token(&key, "hidden_edge")
+            ),
+            Fail,
+        ),
+        ("no summary", format!("{ok}\n"), Inconclusive),
+        ("no output", String::new(), Inconclusive),
+        (
+            "a parse error",
+            "error: task.ax: parse error\n".to_string(),
+            Inconclusive,
+        ),
+    ];
+    for (name, text, expected) in cases {
+        // The exit code decides nothing either way.
+        for code in [0, 2, 3] {
+            assert_eq!(
+                verdict(&out(code, text.clone())),
+                expected,
+                "{name}, exit {code}"
+            );
+        }
+    }
+    let ended = |end: ProcEnd| ProcOutcome::ended(end).with_stdout(format!("{ok}\n{summary}\n"));
+    assert_eq!(verdict(&ended(ProcEnd::TimedOut)), Inconclusive);
+    assert_eq!(verdict(&ended(ProcEnd::Signaled(9))), Inconclusive);
+    assert_eq!(verdict(&ended(ProcEnd::Cancelled)), NotRun);
+    assert_eq!(verdict(&ended(ProcEnd::SpawnFailed("x".into()))), NotRun);
+    let mut cut = out(0, format!("{ok}\n{summary}\n"));
+    cut.output_truncated = true;
+    assert_eq!(verdict(&cut), Inconclusive);
+    // Every non-verdict says why.
+    assert!(hidden_verdict(&ended(ProcEnd::TimedOut), "hidden", &key)
+        .1
+        .is_some());
+    assert!(
+        hidden_verdict(&out(0, format!("{ok}\n{summary}\n")), "hidden", &key)
+            .1
+            .is_none()
+    );
+}
+
+#[test]
+fn the_completion_token_is_the_interpreters() {
+    // HMAC-SHA256 test vector (RFC 4231, case 2) cannot be used directly: the
+    // message carries a fixed prefix. This value was printed by `axon test
+    // --completion-key-stdin` for the key `ab` x 32 and the test
+    // `hidden_completion`; the real-process tests below check the same
+    // agreement against the interpreter built for this tree.
+    assert_eq!(
+        completion_token(&[0xab; 32], "hidden_completion"),
+        "c0162a15fa8e61f9ca7562975cf9c63b23ed469cbbac827b4fb1d0d1bb00e96e"
+    );
+    assert_ne!(
+        completion_token(&[0xab; 32], "hidden_completion"),
+        completion_token(&[0xab; 33], "hidden_completion")
+    );
+    // A key longer than a block is hashed first, as HMAC requires.
+    assert_eq!(completion_token(&[1; 65], "t").len(), 64);
+}
+
+#[test]
+fn every_child_gets_the_fixed_flags_and_a_scrubbed_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let tasks = [
+        scratch_task(root.path(), "one"),
+        scratch_task(root.path(), "two"),
+    ];
+    let mut config = scripted_config(root.path());
+    config.run_deadline = Duration::from_secs(11);
+    config.check_deadline = Duration::from_secs(5);
+    config.max_output_bytes = 12345;
+    let runner = scripted(ProcEnd::Exited(0), true);
+    let run = bench(&runner, &profile(), &tasks, &config).unwrap();
+    assert_both_arms(&run, &tasks);
+    assert_eq!(run.tasks, ["one", "two"]);
+
+    let requests = runner.requests();
+    assert_eq!(requests.len(), 8, "a child and a check per task and arm");
+    let order = [
+        ("one", ARM_BASELINE, "1", "1"),
+        ("one", ARM_FIXED_STRATEGY, "4", "3"),
+        ("two", ARM_BASELINE, "1", "1"),
+        ("two", ARM_FIXED_STRATEGY, "4", "3"),
+    ];
+    for (pair, (task, arm, proposals, candidates)) in requests.chunks(2).zip(order) {
+        let copy = root.path().join("out").join(arm).join(task);
+        let copy_text = copy.to_str().unwrap();
+        let (child, check) = (&pair[0], &pair[1]);
+        assert_eq!(child.program, Path::new(CORTEX));
+        assert_eq!(
+            child.args,
+            [
+                "repair",
+                "--workspace",
+                copy_text,
+                "--file",
+                "task.ax",
+                "--check",
+                "hidden_completion",
+                "--axon",
+                AXON,
+                "--ranker",
+                "spectrum",
+                "--audit",
+                "off",
+                "--write-prefix",
+                "task.ax",
+                "--max-proposals",
+                proposals,
+                "--candidates",
+                candidates,
+                "--generator",
+                DOUBLING,
+                "--json",
+            ]
+        );
+        assert_eq!(child.cwd.as_deref(), Some(copy.as_path()));
+        assert_eq!(child.env_remove, REMOVED_ENV);
+        assert!(child.env_set.is_empty());
+        assert_eq!(child.stdin, None);
+        assert_eq!(child.deadline, Duration::from_secs(11));
+        assert_eq!(child.max_output_bytes, 12345);
+
+        assert_eq!(check.program, Path::new(AXON));
+        assert_eq!(
+            check.args,
+            [
+                "test",
+                copy.join("task.ax").to_str().unwrap(),
+                "--json",
+                "--filter",
+                "hidden_completion",
+                "--exact",
+                "--completion-key-stdin",
+            ]
+        );
+        assert_eq!(check.cwd.as_deref(), Some(copy.as_path()));
+        assert_eq!(check.env_remove, REMOVED_ENV);
+        assert_eq!(check.deadline, Duration::from_secs(5));
+        // A fresh copy of the task for each arm.
+        assert_eq!(
+            std::fs::read(copy.join("task.ax")).unwrap(),
+            std::fs::read(tasks[0].dir.join("task.ax")).unwrap()
+        );
+        assert!(copy.join("task.json").is_file());
+    }
+    // Every check run has its own key.
+    let mut keys: Vec<_> = requests.iter().filter_map(|r| r.stdin.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 4);
+
+    // The run record: both arms with their flags, and the supplied
+    // termination and obligations unchanged on both.
+    let supplied = profile();
+    assert_eq!(run.arms[0].arm, ARM_BASELINE);
+    assert_eq!(run.arms[1].arm, ARM_FIXED_STRATEGY);
+    assert_eq!(run.arms[1].profile, supplied);
+    assert_eq!(
+        (
+            run.arms[0].flags.max_proposals,
+            run.arms[0].flags.candidates
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            run.arms[1].flags.max_proposals,
+            run.arms[1].flags.candidates
+        ),
+        (4, 3)
+    );
+    for arm in &run.arms {
+        assert_eq!(arm.profile.termination, supplied.termination);
+        assert_eq!(
+            arm.profile.mandatory_obligation_refs,
+            supplied.mandatory_obligation_refs
+        );
+    }
+    let value = run.to_value();
+    assert_eq!(value["generator"], DOUBLING);
+    assert_eq!(value["rows"].as_array().unwrap().len(), 4);
+    for arm in value["arms"].as_array().unwrap() {
+        assert_eq!(
+            arm["profile"]["termination"],
+            serde_json::json!(["deadline", "no_evidence_gain"])
+        );
+        assert_eq!(
+            arm["profile"]["mandatory_obligation_refs"],
+            serde_json::json!(["obligation:hidden-check", "obligation:no-regression"])
+        );
+    }
+    assert_eq!(value["arms"][1]["max_proposals"], 4);
+    assert_eq!(run.row("two", ARM_BASELINE).unwrap().task, "two");
+    assert!(run.row("two", "other").is_none());
+}
+
+#[test]
+fn an_ai_generator_keeps_the_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t");
+    let mut config = scripted_config(root.path());
+    config.generator = "ai:some/model".into();
+    let runner = scripted(ProcEnd::Exited(24), false);
+    let run = bench(&runner, &profile(), &[task], &config).unwrap();
+    for request in runner.requests() {
+        assert!(request.env_remove.is_empty());
+    }
+    for row in &run.rows {
+        assert!(!row
+            .limitations
+            .iter()
+            .any(|l| l.starts_with("mock_generator")));
+    }
+}
+
+#[test]
+fn malformed_runs_are_refused_before_anything_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t");
+    let tasks = std::slice::from_ref(&task);
+    let runner = scripted(ProcEnd::Exited(0), true);
+    let good = scripted_config(root.path());
+
+    // A profile outside the closed mapping, with the mapping's field.
+    let mut deep = profile();
+    deep.bounds.max_depth = 1;
+    assert_eq!(
+        refused_field(bench(&runner, &deep, tasks, &good)),
+        "bounds.max_depth"
+    );
+    let mut search = profile();
+    search.kind = axon_forge_intel::contracts::StrategyKind::Search;
+    assert_eq!(refused_field(bench(&runner, &search, tasks, &good)), "kind");
+
+    for generator in ["", "literal", "shell:x", "LITERAL:x", "none:x", "cmd"] {
+        let mut config = good.clone();
+        config.generator = generator.into();
+        assert_eq!(
+            refused_field(bench(&runner, &profile(), tasks, &config)),
+            "generator",
+            "{generator:?}"
+        );
+    }
+    type Set = fn(&mut BenchConfig);
+    let cases: [(&str, Set); 5] = [
+        ("cortex", |c| c.cortex = "cortex".into()),
+        ("axon", |c| c.axon = "bin/axon".into()),
+        ("out_dir", |c| c.out_dir = "out".into()),
+        ("run_deadline", |c| c.run_deadline = Duration::ZERO),
+        ("check_deadline", |c| c.check_deadline = Duration::ZERO),
+    ];
+    for (field, set) in cases {
+        let mut config = good.clone();
+        set(&mut config);
+        assert_eq!(
+            refused_field(bench(&runner, &profile(), tasks, &config)),
+            field
+        );
+    }
+    assert_eq!(
+        refused_field(bench(&runner, &profile(), &[], &good)),
+        "tasks"
+    );
+    let twice = [task.clone(), task.clone()];
+    assert_eq!(
+        refused_field(bench(&runner, &profile(), &twice, &good)),
+        "tasks[1].name"
+    );
+
+    assert!(runner.requests().is_empty(), "a refused run starts nothing");
+    assert!(!good.out_dir.exists(), "and writes nothing");
+
+    // A copy that already exists is not reused.
+    bench(&runner, &profile(), tasks, &good).unwrap();
+    assert!(matches!(
+        bench(&runner, &profile(), tasks, &good),
+        Err(ForgeError::Io(_))
+    ));
+}
+
+#[test]
+fn cancellation_still_gives_every_task_a_row_in_both_arms() {
+    let root = tempfile::tempdir().unwrap();
+    let tasks = [
+        scratch_task(root.path(), "a"),
+        scratch_task(root.path(), "b"),
+        scratch_task(root.path(), "c"),
+    ];
+    let token = CancelToken::new();
+    let trip = token.clone();
+    // The second child (task a, fixed strategy) is cancelled in flight.
+    let runner = ScriptedRunner::new(move |request, _| {
+        if request.program == Path::new(AXON) {
+            return check_outcome(request, true);
+        }
+        if request.cwd.as_ref().unwrap().ends_with("fixed_strategy/a") {
+            trip.cancel();
+            ProcOutcome::ended(ProcEnd::Cancelled).with_elapsed(Duration::from_millis(9))
+        } else {
+            ProcOutcome::ended(ProcEnd::Exited(0)).with_stdout(report_json(1))
+        }
+    });
+    let mut config = scripted_config(root.path());
+    config.cancel = Some(token);
+    let run = bench(&runner, &profile(), &tasks, &config).unwrap();
+    assert_both_arms(&run, &tasks);
+    assert_eq!(
+        runner.requests().len(),
+        3,
+        "child, check, child; then nothing"
+    );
+
+    let first = run.row("a", ARM_BASELINE).unwrap();
+    assert_eq!(first.verification_status, VerificationStatus::Pass);
+    assert!(!first.cancel_requested);
+    for row in &run.rows[1..] {
+        assert_eq!(row.execution_status, ExecutionStatus::Cancelled);
+        assert_eq!(row.verification_status, VerificationStatus::NotRun);
+        assert!(row.cancel_requested && row.cancel_acknowledged);
+        assert!(!row.claim.accepted);
+        assert_eq!(row.claim.exit_code, None);
+        row.check().unwrap();
+    }
+    assert_eq!(run.rows[1].wall_ms, 9);
+    // Nothing was copied for a run that never started.
+    assert!(!root.path().join("out/baseline/b").exists());
+}
+
+// ------------------------------------------------- task files
+
+#[test]
+fn the_fixture_tasks_load() {
+    let tasks = load_tasks(&fixtures()).unwrap();
+    let names: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["double", "second-candidate", "triple"]);
+    for task in &tasks {
+        assert_eq!(task.file, "task.ax");
+        assert_eq!(task.hidden_check, "hidden_completion");
+        assert_eq!(task.answer_type, "i64");
+        let source = std::fs::read_to_string(task.dir.join(&task.file)).unwrap();
+        assert!(source.contains("fn hidden_completion()"));
+        assert!(source.contains("fn visible_repro()"));
+        assert!(source.contains(&format!("-> {}", task.answer_type)));
+    }
+}
+
+#[test]
+fn malformed_task_directories_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let make = |name: &str, json: &str, files: &[&str]| {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.json"), json).unwrap();
+        for file in files {
+            std::fs::write(dir.join(file), "fn f() {}\n").unwrap();
+        }
+        dir
+    };
+    let good = r#"{"answer_type":"i64","file":"task.ax","hidden_check":"hidden"}"#;
+    load_task(&make("good", good, &["task.ax"])).unwrap();
+
+    let cases: [(&str, &str, &[&str]); 9] = [
+        (
+            "unknown-key",
+            r#"{"answer_type":"i64","file":"task.ax","hidden_check":"h","symbol":"f"}"#,
+            &["task.ax"],
+        ),
+        (
+            "missing-key",
+            r#"{"answer_type":"i64","file":"task.ax"}"#,
+            &["task.ax"],
+        ),
+        (
+            "empty-type",
+            r#"{"answer_type":"","file":"task.ax","hidden_check":"h"}"#,
+            &["task.ax"],
+        ),
+        (
+            "not-a-name",
+            r#"{"answer_type":"i64","file":"task.ax","hidden_check":"h --x"}"#,
+            &["task.ax"],
+        ),
+        ("two-sources", good, &["task.ax", "other.ax"]),
+        ("no-source", good, &[]),
+        (
+            "another-file",
+            r#"{"answer_type":"i64","file":"../good/task.ax","hidden_check":"h"}"#,
+            &["task.ax"],
+        ),
+        (
+            "duplicate-key",
+            r#"{"answer_type":"i64","file":"task.ax","file":"task.ax","hidden_check":"h"}"#,
+            &["task.ax"],
+        ),
+        ("not-an-object", r#"["task.ax","h","i64"]"#, &["task.ax"]),
+    ];
+    for (name, json, files) in cases {
+        assert!(load_task(&make(name, json, files)).is_err(), "{name}");
+    }
+    assert!(load_task(&make("bad name", good, &["task.ax"])).is_err());
+    assert!(load_task(&root.path().join("absent")).is_err());
+    // One bad task refuses the set; an empty directory is refused too.
+    assert!(load_tasks(root.path()).is_err());
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(refused_field(load_tasks(empty.path())), "tasks");
+}
+
+// ------------------------------------------------- real processes
+
+fn real_config(out: &Path, generator: &str) -> BenchConfig {
+    let mut config = BenchConfig::new(common::cortex_bin(), common::axon_bin(), generator, out);
+    // Generous: a loaded host must not turn a real run into a timeout.
+    config.run_deadline = Duration::from_secs(900);
+    config.check_deadline = Duration::from_secs(300);
+    config
+}
+
+/// `/bin/sh -c <program>` standing in for `cortex`. Inside the program `$3`
+/// is the copy directory and `$5` the task file.
+fn stub(config: &mut BenchConfig, program: &str) {
+    config.cortex = "/bin/sh".into();
+    config.cortex_leading_args = vec!["-c".into(), program.into(), "cortex-stub".into()];
+}
+
+#[test]
+fn an_offline_run_with_a_literal_stub_covers_every_task_in_both_arms() {
+    let fixtures = fixtures();
+    let before = snapshot(&fixtures);
+    let out = tempfile::tempdir().unwrap();
+    let tasks = load_tasks(&fixtures).unwrap();
+    let config = real_config(out.path(), DOUBLING);
+    let run = bench(&GroupRunner::new(), &profile(), &tasks, &config).unwrap();
+    assert_both_arms(&run, &tasks);
+
+    use ExecutionStatus::{Success, Unsupported};
+    use VerificationStatus::{Fail, Pass};
+    // (task, arm) -> exit code, execution, verification, proposals used.
+    let expected = [
+        ("double", ARM_BASELINE, 0, Success, Pass, 1),
+        ("double", ARM_FIXED_STRATEGY, 0, Success, Pass, 1),
+        // One candidate: only the wrong function is tried.
+        ("second-candidate", ARM_BASELINE, 20, Success, Fail, 1),
+        // Three candidates: the second one is the defect.
+        ("second-candidate", ARM_FIXED_STRATEGY, 0, Success, Pass, 2),
+        // A doubling body never repairs `triple`.
+        ("triple", ARM_BASELINE, 20, Success, Fail, 1),
+        ("triple", ARM_FIXED_STRATEGY, 28, Unsupported, Fail, 2),
+    ];
+    for (task, arm, code, execution, verification, proposals) in expected {
+        let row = run.row(task, arm).unwrap();
+        let why = format!("{task} / {arm}: {:?}", row.to_value());
+        assert_eq!(row.claim.exit_code, Some(code), "{why}");
+        assert_eq!(row.execution_status, execution, "{why}");
+        assert_eq!(row.verification_status, verification, "{why}");
+        assert_eq!(row.claim.accepted, code == 0, "{why}");
+        assert_eq!(row.proposals_used, Some(proposals), "{why}");
+        let report = row
+            .claim
+            .report
+            .as_ref()
+            .expect("cortex printed its document");
+        assert_eq!(report["schema"], CORTEX_REPORT_SCHEMA, "{why}");
+        assert_eq!(report["exit_code"], code, "{why}");
+        assert!(!row.timed_out && !row.cancel_requested && !row.cancel_acknowledged);
+        assert!(row
+            .limitations
+            .iter()
+            .any(|l| l == "mock_generator: literal"));
+        assert!(!row
+            .limitations
+            .iter()
+            .any(|l| l.starts_with("mock_executor")));
+        row.check().unwrap();
+        // The row with the real `cortex-repair/1` document round-trips.
+        let bytes = row
+            .canonical_bytes()
+            .unwrap_or_else(|e| panic!("{why}: {e}"));
+        let again = Measurement::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(&again, row, "{why}");
+        // The document as printed is kept beside the copy; the row carries
+        // it with its non-integer numbers as strings, and says so.
+        let raw_path = out
+            .path()
+            .join(arm)
+            .join(format!("{task}{RAW_REPORT_SUFFIX}"));
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&raw_path).unwrap()).unwrap();
+        assert_eq!(raw["episode_digest"], report["episode_digest"], "{why}");
+        // `audit` is present on an accepted repair, and its cost is a float.
+        let cost = &raw["audit"]["cost_usd"];
+        assert_eq!(cost.is_f64(), row.claim.accepted, "{why}");
+        if cost.is_f64() {
+            assert_eq!(report["audit"]["cost_usd"], cost.to_string(), "{why}");
+        }
+        // Fractions occur elsewhere in the document too (ranking scores).
+        fn has_fraction(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::Number(n) => n.is_f64(),
+                serde_json::Value::Array(a) => a.iter().any(has_fraction),
+                serde_json::Value::Object(o) => o.values().any(has_fraction),
+                _ => false,
+            }
+        }
+        assert!(!has_fraction(report), "{why}");
+        assert_eq!(
+            row.limitations
+                .iter()
+                .any(|l| l.starts_with("claim.report: non-integer numbers")),
+            has_fraction(&raw),
+            "{why}"
+        );
+
+        // The copy holds what the run left; the fixture is as it was.
+        let copy = out.path().join(arm).join(task).join("task.ax");
+        let original = std::fs::read(fixtures.join(task).join("task.ax")).unwrap();
+        let repaired = std::fs::read(&copy).unwrap() != original;
+        assert_eq!(repaired, verification == Pass, "{why}");
+    }
+    // The stub succeeds on at least one task and fails on at least one, and
+    // no row accepted a result the harness's own check refused.
+    assert!(run.rows.iter().any(|r| r.verification_status == Pass));
+    assert!(run.rows.iter().any(|r| r.verification_status == Fail));
+    assert!(run
+        .rows
+        .iter()
+        .all(|r| !r.claim.accepted || r.verification_status == Pass));
+
+    // The working tree is unchanged: every fixture file byte for byte, and
+    // no file added beside them.
+    assert_eq!(snapshot(&fixtures), before);
+    // Everything written is under the output directory, one copy per run.
+    let written: Vec<_> = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(written.len(), 2);
+    assert!(written.contains(&ARM_BASELINE.to_string()));
+    assert!(written.contains(&ARM_FIXED_STRATEGY.to_string()));
+}
+
+#[test]
+fn an_inline_stub_that_claims_success_does_not_get_a_pass() {
+    let fixtures = fixtures();
+    let before = snapshot(&fixtures);
+    let tasks = vec![load_task(&fixtures.join("double")).unwrap()];
+    let report = format!(
+        r#"{{"schema":"{CORTEX_REPORT_SCHEMA}","outcome":"verified_done","budget":{{"proposals_used":7}}}}"#
+    );
+
+    // (stub program, exit code, execution, verification, accepted)
+    use ExecutionStatus::{Error, Success};
+    use VerificationStatus::{Fail, Inconclusive, Pass};
+    let fix = r#"sed -i 's/n + 2/n * 2/' "$3/$5""#;
+    let cases = [
+        // Claims a verified repair and changed nothing: a wrong acceptance.
+        (format!("echo '{report}'; exit 0"), 0, Success, Fail, true),
+        // Repairs the file and says so.
+        (
+            format!("{fix}; echo '{report}'; exit 0"),
+            0,
+            Success,
+            Pass,
+            true,
+        ),
+        // Repairs the file but reports "adjudicated, not clean": the verdict
+        // is the harness's, the claim stays an abstention.
+        (format!("{fix}; exit 27"), 27, Success, Pass, false),
+        // Repairs the file on a run that ended as an error: not a pass.
+        (format!("{fix}; exit 22"), 22, Error, Inconclusive, false),
+        // Breaks the file: the check cannot complete.
+        (
+            r#"echo 'fn (' > "$3/$5"; exit 0"#.to_string(),
+            0,
+            Success,
+            Inconclusive,
+            true,
+        ),
+        // An undocumented exit code.
+        ("exit 7".to_string(), 7, Error, Fail, false),
+    ];
+    for (n, (program, code, execution, verification, accepted)) in cases.into_iter().enumerate() {
+        let out = tempfile::tempdir().unwrap();
+        let mut config = real_config(out.path(), "none");
+        stub(&mut config, &program);
+        let run = bench(&GroupRunner::new(), &profile(), &tasks, &config).unwrap();
+        assert_both_arms(&run, &tasks);
+        for row in &run.rows {
+            let why = format!("case {n} ({program}): {:?}", row.to_value());
+            assert_eq!(row.claim.exit_code, Some(code), "{why}");
+            assert_eq!(row.execution_status, execution, "{why}");
+            assert_eq!(row.verification_status, verification, "{why}");
+            assert_eq!(row.claim.accepted, accepted, "{why}");
+            assert!(
+                row.limitations.iter().any(|l| l == "mock_generator: none"),
+                "{why}"
+            );
+            assert!(
+                row.limitations
+                    .iter()
+                    .any(|l| l.starts_with("mock_executor")),
+                "{why}"
+            );
+            row.check().unwrap();
+        }
+        if n < 2 {
+            assert_eq!(run.rows[0].proposals_used, Some(7));
+            assert_eq!(
+                run.rows[0].claim.report.as_ref().unwrap()["outcome"],
+                "verified_done"
+            );
+        } else {
+            assert_eq!(run.rows[0].claim.report, None);
+            assert_eq!(run.rows[0].proposals_used, None);
+        }
+    }
+    assert_eq!(snapshot(&fixtures), before);
+}
+
+#[test]
+fn a_hanging_stub_is_a_timeout_row_and_leaves_no_process() {
+    let fixtures = fixtures();
+    let before = snapshot(&fixtures);
+    let tasks = load_tasks(&fixtures).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let mut config = real_config(out.path(), "none");
+    let deadline = Duration::from_millis(1500);
+    config.run_deadline = deadline;
+    // Only `triple` hangs, under both arms: the leader and a background
+    // descendant both sleep. The leader's pid is its process group.
+    stub(
+        &mut config,
+        r#"case "$3" in */triple) echo $$ > "$3/group"; sleep 600 & sleep 600;; esac; exit 21"#,
+    );
+    let run = bench(&GroupRunner::new(), &profile(), &tasks, &config).unwrap();
+    // A child that timed out is a row, and the run went on after it.
+    assert_both_arms(&run, &tasks);
+
+    for arm in [ARM_BASELINE, ARM_FIXED_STRATEGY] {
+        let row = run.row("triple", arm).unwrap();
+        let why = format!("{arm}: {:?}", row.to_value());
+        assert_eq!(row.execution_status, ExecutionStatus::Timeout, "{why}");
+        assert!(row.timed_out, "{why}");
+        assert_ne!(row.verification_status, VerificationStatus::Pass, "{why}");
+        assert_eq!(row.verification_status, VerificationStatus::Fail, "{why}");
+        assert!(!row.claim.accepted, "{why}");
+        assert_eq!(row.claim.exit_code, None, "{why}");
+        // At least the deadline; no upper bound is asserted.
+        assert!(
+            row.wall_ms >= deadline.as_millis() as u64,
+            "{} ms < {deadline:?}",
+            row.wall_ms
+        );
+        row.check().unwrap();
+
+        let group: u32 = std::fs::read_to_string(out.path().join(arm).join("triple/group"))
+            .expect("the stub recorded its group")
+            .trim()
+            .parse()
+            .unwrap();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        loop {
+            let alive = group_survivors(group);
+            if alive.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < give_up,
+                "processes {alive:?} of group {group} survived the timeout"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    for task in ["double", "second-candidate"] {
+        for arm in [ARM_BASELINE, ARM_FIXED_STRATEGY] {
+            let row = run.row(task, arm).unwrap();
+            assert_eq!(row.claim.exit_code, Some(21));
+            assert_eq!(row.execution_status, ExecutionStatus::Success);
+            assert_eq!(row.verification_status, VerificationStatus::Fail);
+            assert!(!row.timed_out);
+        }
+    }
+    assert_eq!(snapshot(&fixtures), before);
+}
+
+#[test]
+fn generated_outcomes_never_turn_a_non_success_into_a_pass() {
+    // Random endings of the child and of the check, through the scripted
+    // runner: the row invariants hold for every one.
+    for seed in SEEDS {
+        let root = tempfile::tempdir().unwrap();
+        let mut rng = SplitMix64::new(seed);
+        let task = scratch_task(root.path(), "t");
+        for n in 0..25 {
+            let end = match rng.below(6) {
+                0 => ProcEnd::TimedOut,
+                1 => ProcEnd::Signaled(1 + rng.below(30) as i32),
+                2 => ProcEnd::SpawnFailed("x".into()),
+                3 => ProcEnd::Exited(rng.below(256) as i32),
+                _ => ProcEnd::Exited(EXIT_STATUS[rng.below(12) as usize].0),
+            };
+            let check_end = match rng.below(8) {
+                0 => ProcEnd::TimedOut,
+                1 => ProcEnd::SpawnFailed("x".into()),
+                _ => ProcEnd::Exited(0),
+            };
+            let check_passes = rng.chance(2);
+            let with_report = rng.chance(2);
+            let (child_end, check_script) = (end.clone(), check_end.clone());
+            let runner = ScriptedRunner::new(move |request, _| {
+                if request.program == Path::new(CORTEX) {
+                    let outcome = ProcOutcome::ended(child_end.clone());
+                    if with_report {
+                        outcome.with_stdout(report_json(3))
+                    } else {
+                        outcome.with_stdout("not json")
+                    }
+                } else if check_script == ProcEnd::Exited(0) {
+                    check_outcome(request, check_passes)
+                } else {
+                    ProcOutcome::ended(check_script.clone())
+                }
+            });
+            let mut config = scripted_config(root.path());
+            config.out_dir = root.path().join(format!("out-{n}"));
+            let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+            for row in &run.rows {
+                let why = format!(
+                    "seed {seed}, run {n}: child {end:?}, check {check_end:?}/{check_passes}"
+                );
+                row.check().unwrap_or_else(|e| panic!("{why}: {e}"));
+                let pass = row.verification_status == VerificationStatus::Pass;
+                assert_eq!(
+                    pass,
+                    execution_status(&end) == ExecutionStatus::Success
+                        && check_end == ProcEnd::Exited(0)
+                        && check_passes,
+                    "{why}"
+                );
+                assert_eq!(row.timed_out, end == ProcEnd::TimedOut, "{why}");
+                assert_eq!(row.proposals_used, with_report.then_some(3), "{why}");
+                assert_eq!(row.claim.report.is_some(), with_report, "{why}");
+                let bytes = row
+                    .canonical_bytes()
+                    .unwrap_or_else(|e| panic!("{why}: {e}"));
+                Measurement::parse(std::str::from_utf8(&bytes).unwrap())
+                    .unwrap_or_else(|e| panic!("{why}: {e}"));
+            }
+        }
+    }
+}
