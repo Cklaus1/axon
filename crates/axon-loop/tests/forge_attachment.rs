@@ -16,7 +16,7 @@ mod common;
 use axon_loop::admission::Decision;
 use axon_loop::error::LoopError;
 use axon_loop::forge::{self, Attached};
-use axon_loop::ledger::{Entry, Event};
+use axon_loop::ledger::{Entry, Event, Head};
 use axon_loop::plan::{self, PilotPlan};
 use axon_loop::{pointer, Store};
 use axon_loop_contracts::*;
@@ -944,6 +944,41 @@ fn the_attachment_records_the_scopes_authority_epoch_at_the_time() {
         .map(|a| a.authority_epoch.get())
         .collect();
     assert_eq!(epochs, [1, 2]);
+}
+
+/// Recovery: a crash between the ledger append and the head update leaves
+/// the head one entry behind. The next open rolls the head forward as for
+/// any entry (an attachment projects nothing), so the attachment is neither
+/// lost nor made a second time.
+#[test]
+fn an_attachment_whose_head_update_was_lost_is_rolled_forward_once() {
+    let head_seq = |root: &Path| -> u64 {
+        let h: Head =
+            serde_json::from_slice(&std::fs::read(root.join("ledger.head")).unwrap()).unwrap();
+        h.seq
+    };
+    let w = world();
+    let plan_ref = register(&w, "exp", 1);
+    let first = attach(&w.s, &honest("exp", &plan_ref)).unwrap();
+    let root = w.s.root().to_path_buf();
+    let full = read_ledger(&root);
+    let last = full.len() as u64;
+    assert_eq!(first.attachment.ledger_seq, last);
+    assert_eq!(head_seq(&root), last);
+
+    forge_head(&root, &full[..full.len() - 1]);
+    assert_eq!(head_seq(&root), last - 1, "setup: the head lags by one");
+    let shown = forge::show(&w.s, "exp").unwrap();
+    assert_eq!(shown.attachments.len(), 1);
+    assert_eq!(shown.attachments[0].ledger_seq, last);
+    assert_eq!(head_seq(&root), last, "the head was rolled forward");
+
+    forge_head(&root, &full[..full.len() - 1]);
+    let again = attach(&w.s, &honest("exp", &plan_ref)).unwrap();
+    assert!(!again.recorded_now);
+    assert_eq!(again.attachment, first.attachment);
+    assert_eq!(read_ledger(&root), full);
+    assert_eq!(head_seq(&root), last);
 }
 
 #[test]
