@@ -62,6 +62,13 @@ receipt. The language, checker and interpreter are unchanged.
   default not isolated), and the adapter states it only when the request required isolation and the receipt names
   an isolated Fabric backend. Every run it can make today is on `process_scoped/local-interpreter`, so its
   observations are E2 with the reason in `limits`.
+- **Direct native baseline arm (I009):** `forge-intel bench run --direct-generator cmd:<path>` adds a third arm,
+  `direct_native`: the program is called once per task with no `cortex` and no strategy, reads the task file with
+  the hidden check cut out on stdin and prints the corrected file; the harness appends the hidden check and runs the
+  same check. A non-zero exit, timeout, or empty, cut, non-UTF-8 or hidden-check-naming answer is never a `PASS`.
+  `perf report` now holds (`HOLD`) when a named baseline has no arm, and `SUBMIT` also needs a measured benefit over
+  every measured baseline at matched correctness (`baseline_not_beaten: <name>: <why>` otherwise); a candidate arm
+  that is itself a named baseline is refused. The run record gains `direct_generator`.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

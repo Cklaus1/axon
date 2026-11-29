@@ -49,8 +49,8 @@ usage: forge-intel <verb> [arguments]
                   --equivalence-evidence-ref <ref>
   ws compile-core <request-file> [--evidence <file>]
   bench run --tasks <dir> --profile <file> --cortex <path> --axon <path>
-            --generator <spec> --out <dir> [--run-deadline-ms <n>]
-            [--check-deadline-ms <n>]
+            --generator <spec> --out <dir> [--direct-generator cmd:<path>]
+            [--run-deadline-ms <n>] [--check-deadline-ms <n>]
   perf report <run-file> <comparison-file> --experiment-ref <ref>
               --evidence-ref <ref>
 
@@ -243,7 +243,7 @@ fn bench_run(rest: &[&str]) -> Result<Value> {
         rest,
         0,
         &["tasks", "profile", "cortex", "axon", "generator", "out"],
-        &["run-deadline-ms", "check-deadline-ms"],
+        &["direct-generator", "run-deadline-ms", "check-deadline-ms"],
     )?;
     let run_deadline = a.milliseconds("run-deadline-ms")?;
     let check_deadline = a.milliseconds("check-deadline-ms")?;
@@ -255,6 +255,7 @@ fn bench_run(rest: &[&str]) -> Result<Value> {
         a.required("generator"),
         a.required("out"),
     );
+    config.direct_generator = a.flag("direct-generator").map(str::to_string);
     if let Some(limit) = run_deadline {
         config.run_deadline = limit;
     }
