@@ -43,6 +43,16 @@ receipt. The language, checker and interpreter are unchanged.
   outlives a run: it is re-parented to the runner's process when the child ends, then killed and reaped, without
   touching a run still live on another thread. `axon-forge-intel` declares no `extern` function and has no
   `unsafe`; what still escapes is in `IMPLEMENTATION_STATUS.md` deviation 13.
+- **Attachment to a registered experiment (FI-96):** `axon-loop forge attach --in request.json` records a Forge
+  `IntelligenceExperimentProfile`, and optionally performance reports and evidence payloads, against a registered
+  experiment as a side record: a new `forge_attachment` ledger event that names the documents by `cl22:` digest (bytes
+  under `forge-experiment-profiles/`, `forge-performance-reports/`, `forge-evidence-payloads/`); `axon-loop forge show
+  --experiment ID` reads them back. The pilot plan document and its schema are unchanged, and no plan, freeze,
+  assignment, evaluation, admission or pointer code reads an attachment. Refused, with nothing written: an
+  unregistered experiment, a `plan_ref` that is not the experiment's current plan, a profile or report whose
+  `axon_experiment_ref` is not `<experiment_id>@<plan_ref>`. Compatibility: the ledger's `Event` is a closed enum, so
+  an `axon-loop` binary built before this change refuses every store verb (exit 2, `unknown variant`) on a store that
+  holds a `forge_attachment` entry; a store that holds none reads as before. g01 M5360-M5367.
 - Not built (needs-human, spec section 4): FI-90..FI-98, which include the runtime vectors I028-I030. The map of
   every vector to its test or owner is `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
 

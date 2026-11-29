@@ -666,3 +666,120 @@ fn a_reference_of_an_unknown_scheme_is_never_recorded() {
     let (code, _, err) = revoke(pr.as_str());
     assert_eq!(code, 0, "control: the policy's own cl22 name: {err}");
 }
+
+/// FI-96 through the binary: `forge attach` records Forge documents against a
+/// registered experiment and `forge show` reads them back; each refusal
+/// leaves stdout empty and the store unchanged.
+#[test]
+fn cli_forge_attach_show() {
+    let w = world();
+    let d = w.dir.path();
+    let plan = complete_plan("exp", &w.inc_ref, &w.cand_ref);
+    let (c, v, e) = run(d, &["plan", "register"], Some(&plan));
+    assert_eq!(c, 0, "{e}");
+    let plan_ref = v["plan_ref"].clone();
+    let named = format!("exp@{}", plan_ref.as_str().unwrap());
+    let profile = json!({
+        "axon_experiment_ref": named,
+        "candidate_ref": "strategy:fixed-1",
+        "incumbent_ref": "strategy:baseline",
+        "mutation_class": "loop_strategy",
+        "hard_invariants": ["mandatory_obligations_preserved"],
+        "baselines": ["direct_native", "incumbent"]
+    });
+    let request = json!({
+        "schema": "axon.loop.forge-attach-request/1",
+        "experiment_id": "exp",
+        "plan_ref": plan_ref,
+        "profile": profile,
+        "performance_reports": [],
+        "evidence_payloads": [{"axon_evidence_ref": r('d'), "kind": "guard_regression"}]
+    });
+
+    // Nothing attached yet: an empty list, not a refusal.
+    let (c, v, e) = run(d, &["forge", "show", "--experiment", "exp"], None);
+    assert_eq!(c, 0, "{e}");
+    assert_eq!(v["schema"], "axon.loop.forge-attachments/1");
+    assert_eq!(v["attachments"], json!([]));
+
+    let (c, v, e) = run(d, &["forge", "attach"], Some(&request));
+    assert_eq!(c, 0, "{e}");
+    assert_eq!(v["schema"], "axon.loop.forge-attach-result/1");
+    assert_eq!(v["recorded_now"], json!(true));
+    assert_eq!(v["attachment"]["experiment_id"], "exp");
+    assert_eq!(v["attachment"]["plan_ref"], plan_ref);
+    assert_eq!(v["attachment"]["ledger_seq"], v["ledger_seq"]);
+    let seq = v["ledger_seq"].clone();
+    let profile_ref = v["attachment"]["profile_ref"].clone();
+    let evidence_refs = v["attachment"]["evidence_payload_refs"].clone();
+    assert_eq!(evidence_refs.as_array().unwrap().len(), 1);
+
+    // The same request again is the entry already made; nothing is written.
+    let before = snapshot(d);
+    let (c, v, e) = run(d, &["forge", "attach"], Some(&request));
+    assert_eq!(c, 0, "{e}");
+    assert_eq!(
+        (&v["recorded_now"], &v["ledger_seq"]),
+        (&json!(false), &seq)
+    );
+    assert_eq!(snapshot(d), before);
+
+    let (c, v, e) = run(d, &["forge", "show", "--experiment", "exp"], None);
+    assert_eq!(c, 0, "{e}");
+    assert_eq!(v["experiment_id"], "exp");
+    assert_eq!(v["scope"], json!(scope()));
+    assert_eq!(v["plan_ref"], plan_ref);
+    let listed = v["attachments"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["ledger_seq"], seq);
+    assert_eq!(listed[0]["plan_ref"], plan_ref);
+    assert_eq!(listed[0]["profile"]["ref"], profile_ref);
+    assert_eq!(listed[0]["profile"]["document"], profile);
+    assert_eq!(listed[0]["performance_reports"], json!([]));
+    assert_eq!(listed[0]["evidence_payloads"][0]["ref"], evidence_refs[0]);
+    assert_eq!(
+        listed[0]["evidence_payloads"][0]["document"],
+        request["evidence_payloads"][0]
+    );
+
+    // Refusals: a profile naming another plan (4), an experiment the store
+    // does not hold (4), a request outside its closed shape (3), a flag the
+    // verb does not take and a missing one (2).
+    let mut other = request.clone();
+    other["profile"]["axon_experiment_ref"] = json!(format!("exp@{}", r('9')));
+    let (c, _, e) = run(d, &["forge", "attach"], Some(&other));
+    assert!(
+        c == 4 && e.contains("profile.axon_experiment_ref"),
+        "ATTACK: a profile naming another plan was attached (exit {c}): {e}"
+    );
+    let mut absent = request.clone();
+    absent["experiment_id"] = json!("exp-none");
+    let (c, _, e) = run(d, &["forge", "attach"], Some(&absent));
+    assert!(
+        c == 4 && e.contains("no registered plan exp-none"),
+        "{c} {e}"
+    );
+    let (c, _, e) = run(d, &["forge", "show", "--experiment", "exp-none"], None);
+    assert!(
+        c == 4 && e.contains("no registered plan exp-none"),
+        "{c} {e}"
+    );
+    let mut extra = request.clone();
+    extra["admission_ref"] = json!(r('a'));
+    assert_eq!(run(d, &["forge", "attach"], Some(&extra)).0, 3);
+    assert_eq!(
+        run(
+            d,
+            &["forge", "attach", "--experiment", "exp"],
+            Some(&request)
+        )
+        .0,
+        2
+    );
+    assert_eq!(run(d, &["forge", "show"], None).0, 2);
+    assert_eq!(
+        run(d, &["forge", "show", "--experiment", "../exp"], None).0,
+        2
+    );
+    assert_eq!(snapshot(d), before);
+}

@@ -4569,3 +4569,14 @@ ATTACK_MARKERS.update({
     'M5348': r'ATTACK: a command name stood in for the parent and the group',
 })
 
+# FI-96: Forge documents attached to a registered experiment (ids M5360-M5367)
+ATTACK_MARKERS.update({
+    'M5360': r'ATTACK: a request under a replaced plan_ref, its profile naming the current plan was attached',
+    'M5361': r'ATTACK: a profile naming another experiment was attached',
+    'M5362': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-experiment-profiles/ remained reissued its history',
+    'M5363': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-performance-reports/ remained reissued its history',
+    'M5364': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-evidence-payloads/ remained reissued its history',
+    'M5365': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-experiment-profiles/ remained reissued its history',
+    'M5366': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-performance-reports/ remained reissued its history',
+    'M5367': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-evidence-payloads/ remained reissued its history',
+})

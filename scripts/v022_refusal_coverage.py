@@ -860,6 +860,14 @@ EXEMPT += [
     (PLN, '        return Err(LoopError::NotReady(format!("plan {id} is not frozen")));',
      "NOTHING TO ADMIT: no frozen plan, so nothing to judge the experiment by"),
 ]
+# FI-96 (forge.rs: Forge documents attached to a registered experiment as a side record). Its two
+# rules with an accepting side have rows M5360, M5361 and its three record kinds M5362-M5364.
+EXEMPT += [
+    ("crates/axon-loop/src/forge.rs", '        _ => Err(refused(format!("no registered plan {id}"))),',
+     "NOTHING TO ATTACH TO: no registered plan, so there is no scope and no plan to record an "
+     "attachment under or to list attachments of (the arm has no Ok value to give). Observed by "
+     "tests/forge_attachment.rs an_attachment_to_an_experiment_the_store_does_not_hold_is_refused"),
+]
 
 # ── C9 round 4b, CORE2 (amendment 60): the interpreter's declared-type cast
 # (conform.rs, every refusal arm, in scope by SCOPE_FILES) and its seal edges

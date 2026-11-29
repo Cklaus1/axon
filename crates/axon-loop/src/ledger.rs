@@ -2,7 +2,9 @@
 //!
 //! `ledger.jsonl` holds every authority-relevant event: plan registration and
 //! freeze, EVO hypotheses, incumbent baselines, evaluations, admissions,
-//! pointer transitions and revocations. Each line carries `seq` (1, 2, …) and `prev`, the `cl22:`
+//! pointer transitions and revocations. It also journals records that carry
+//! no authority (episode intake, safety reports, Forge attachments), so that
+//! they share its order and its tamper evidence. Each line carries `seq` (1, 2, …) and `prev`, the `cl22:`
 //! digest of the previous line's entry (the null sentinel for the first).
 //! `ledger.head` records `{seq, entry_ref}` of the last acknowledged entry.
 //!
@@ -207,6 +209,28 @@ pub enum Event {
     /// A trusted admitter registered an experiment's task manifest (bytes in
     /// `task-manifests/`; see `crate::tasks`).
     TaskManifest { scope: Scope, manifest_ref: Ref },
+    /// FI-96: Forge Intelligence documents attached to a registered
+    /// experiment (`crate::forge`; bytes in `forge-experiment-profiles/`,
+    /// `forge-performance-reports/`, `forge-evidence-payloads/`). A side
+    /// record: the pilot plan document (a vendored v0.22 contract) is not
+    /// changed, and no plan, freeze, assignment, evaluation, admission or
+    /// pointer decision reads this entry. `plan_ref` is the experiment's
+    /// current plan when the entry was made and `authority_epoch` the
+    /// scope's epoch then. Both lists are sorted and hold no reference twice.
+    ///
+    /// A ledger written before this variant existed is unchanged. A binary
+    /// built before it refuses a store that holds one (an unknown `event`
+    /// tag is a corrupt ledger line), so such a store needs this build or a
+    /// later one.
+    ForgeAttachment {
+        experiment_id: String,
+        scope: Scope,
+        plan_ref: Ref,
+        authority_epoch: AuthorityEpoch,
+        profile_ref: Ref,
+        performance_report_refs: Vec<Ref>,
+        evidence_payload_refs: Vec<Ref>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -346,6 +370,9 @@ const DEPENDENT: &[&str] = &[
     "contexts",
     "candidate-sets",
     "task-manifests",
+    "forge-experiment-profiles",
+    "forge-performance-reports",
+    "forge-evidence-payloads",
 ];
 
 impl<'s> Tx<'s> {

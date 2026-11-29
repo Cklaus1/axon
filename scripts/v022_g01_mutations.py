@@ -16448,6 +16448,46 @@ MUTATIONS += [
      'axon-jobctl', '--lib', _JCT + 'the_parent_and_the_group_are_read_past_any_command_name'),
 ]
 
+# FI-96 (ids M5360-M5367, block M5360-M5379; tasks/forge-intel-spec.md FI-96): Forge Intelligence
+# documents attached to a registered experiment as a side record (crates/axon-loop/src/forge.rs, the
+# `forge_attachment` ledger event). The two rules of `attach` that have an accepting side (the
+# request's plan_ref is the experiment's current plan; a document names `<experiment_id>@<plan_ref>`),
+# the three record kinds the documents are stored under, and their three entries in the ledger's
+# list of directories that refuse a deleted history. Every row runs a test of
+# crates/axon-loop/tests/forge_attachment.rs.
+_FGA = 'crates/axon-loop/src/forge.rs'
+_FGT = 'each_attachment_directory_refuses_a_deleted_history_on_its_own'
+MUTATIONS += [
+    ('M5360', "FI-96: an attachment's plan_ref is the experiment's current plan", _FGA,
+     '    if req.plan_ref != current {',
+     '    if false && (req.plan_ref != current) {',
+     'axon-loop', '--test forge_attachment', 'an_attachment_naming_a_plan_that_is_not_the_current_one_is_refused'),
+    ('M5361', 'FI-96: an attached profile or performance report names <experiment_id>@<plan_ref>', _FGA,
+     '    if found != Some(want) {',
+     '    if false && (found != Some(want)) {',
+     'axon-loop', '--test forge_attachment', 'a_profile_that_names_another_experiment_or_plan_is_refused'),
+    ('M5362', 'FI-96 CONST: an attached profile is stored under forge-experiment-profiles/', _FGA,
+     'pub const PROFILES: &str = "forge-experiment-profiles";',
+     'pub const PROFILES: &str = "forge-experiment-profiles-x";',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5363', 'FI-96 CONST: an attached performance report is stored under forge-performance-reports/', _FGA,
+     'pub const PERFORMANCE_REPORTS: &str = "forge-performance-reports";',
+     'pub const PERFORMANCE_REPORTS: &str = "forge-performance-reports-x";',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5364', 'FI-96 CONST: an attached evidence payload is stored under forge-evidence-payloads/', _FGA,
+     'pub const EVIDENCE_PAYLOADS: &str = "forge-evidence-payloads";',
+     'pub const EVIDENCE_PAYLOADS: &str = "forge-evidence-payloads-x";',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5365', 'FI-96 CONST: forge-experiment-profiles/ refuses a deleted history on its own', 'crates/axon-loop/src/ledger.rs',
+     '    "forge-experiment-profiles",\n', '',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5366', 'FI-96 CONST: forge-performance-reports/ refuses a deleted history on its own', 'crates/axon-loop/src/ledger.rs',
+     '    "forge-performance-reports",\n', '',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5367', 'FI-96 CONST: forge-evidence-payloads/ refuses a deleted history on its own', 'crates/axon-loop/src/ledger.rs',
+     '    "forge-evidence-payloads",\n', '',
+     'axon-loop', '--test forge_attachment', _FGT),
+]
 
 
 if __name__ == "__main__":
