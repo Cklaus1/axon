@@ -378,3 +378,23 @@ Registered before the first ticket; nothing below is changed after a result is s
   any second ticket. At most two tickets under this registration.
 - **Not claimed:** n is 3 per arm. No gain, parity or significance statement is made from this run whatever the
   counts are, and the recommendation is not submitted to admission.
+
+### FI-90 result (2026-11-29, ticket 1 of 2; registration above unchanged)
+
+**PATH-OK.** Both arms completed against the served model; no `SpawnFailed`, no transport or authentication
+failure, no `mock` limitation. `bench run` exit 0 in under 40 s of ticket; `perf report` exit 0.
+
+| arm | tasks | verified successes | timed out | proposals used |
+|---|---|---|---|---|
+| baseline | 3 | 2 | 0 | 1, 1, 1 |
+| fixed_strategy | 3 | 3 | 0 | 1, 2, 1 |
+
+- Recommendation as printed: `HOLD` (`baseline_not_measured: direct_native`; break-even unknown).
+- The one baseline miss is `second-candidate`: `needs_input`, "proposal invalid: empty body proposed for `shift`".
+  The strategy arm's second proposal on the same task verified. The cause of the empty body was not diagnosed.
+- Unknown, as registered: generated tokens (`cortex-repair/1` reports none), device time, per-choice usage.
+- Deviations: the library was mounted from the build-cache entry `fd32e7ef…` (sha `667a0e76…`, the one the lane
+  config pins) because `--cache-only` missed; the ticket's stop trap ran from the wrong directory, so the queue's
+  orphan guard stopped the container.
+- Artifacts (host-local, not committed): `/var/tmp/r51-tmp/FI/fi90/` (`run.json`, `report.json`, `out/`).
+- Not claimed: any gain. n = 3 per arm, one run.
