@@ -355,3 +355,26 @@ Lanes never edit `CHANGELOG.md` or the status line.
 | strict gate | baseline, and once on the final head after the closing commit | 55-83 min, host CPU | any change |
 
 No gate in this run is statistical and none uses a GPU or a paid model.
+
+## 6. FI-90 registration (owner go 2026-11-29: Inkling, one GPU0 ticket)
+
+Registered before the first ticket; nothing below is changed after a result is seen.
+
+- **Model and server:** Inkling 2 Mini served by CERE (`ai-cere` main `c6d76d8cc`, lane
+  `configs/runtime/native-g0-inkling-fast.toml`, profile `-v85`), model name `Inkling-2-Mini`, on
+  `127.0.0.1:18309`. One GPU0 queue ticket, class `long`, bound 2400 s; the client runs under `timeout 1800`.
+- **Client:** `forge-intel bench run --tasks crates/axon-forge-intel/tests/fixtures/tasks --generator
+  ai:Inkling-2-Mini` with a `cortex` built `--features ai` from the gated head, `AXON_AI_PROVIDER=openai`,
+  `AXON_AI_BASE_URL=http://127.0.0.1:18309`, `AXON_AI_API_KEY` the server's per-start token. The strategy profile is
+  the smoke test's profile (`tests/smoke.rs`), unchanged. One run; no retry inside the ticket.
+- **Arms:** baseline (direct single attempt) against the fixed strategy, the same three fixture tasks (`double`,
+  `second-candidate`, `triple`), both arms on the same served model in the same ticket.
+- **What is reported:** per arm `tasks_total`, verified successes by the harness's hidden check, inconclusive and
+  timed-out runs, the run's limitations, and the `perf report` recommendation as printed. Runtime metrics CERE does
+  not attribute (device time, per-choice usage: C3) are reported unknown.
+- **Bars:** PATH-OK when both arms complete with no `SpawnFailed` and no run inconclusive for a transport or
+  authentication reason, and no row carries a `mock` limitation. Anything else is PATH-FAIL and is reported as such.
+- **Kill rule:** a ticket refused by the queue is requeued unchanged; a PATH-FAIL is diagnosed off the GPU before
+  any second ticket. At most two tickets under this registration.
+- **Not claimed:** n is 3 per arm. No gain, parity or significance statement is made from this run whatever the
+  counts are, and the recommendation is not submitted to admission.
