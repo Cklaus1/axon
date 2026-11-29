@@ -1,0 +1,11 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.exact_equivalence@1",
+  "statements": [
+    "Both answers are in the canonical form of forge.intel.answer_normalizer@1 for one declared answer type.",
+    "equal: the two canonical texts are the same. not_equal: they differ.",
+    "Two answers of different declared types, and a value that is not in canonical form, are answered unsupported by the guard.",
+    "An answer type this revision does not declare is answered unknown by the guard.",
+    "Exact comparison only: no algebraic equivalence and no tolerance."
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axon-forge/spec/v0.4/intelligence-strategy-profile.schema.json",
+  "title": "IntelligenceStrategyProfile",
+  "description": "Loop or verification policy bound to a canonical Cortex StrategyArtifact. Describes policy only; the workflow owner executes it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["strategy_ref", "kind", "bounds", "waves", "termination", "mandatory_obligation_refs"],
+  "properties": {
+    "strategy_ref": {"type": "string", "minLength": 1, "description": "Canonical Axon StrategyArtifact identity."},
+    "kind": {"enum": ["search", "repair", "routing", "evaluation"]},
+    "bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_depth", "max_concurrent_children", "max_iterations", "max_retries"],
+      "properties": {
+        "max_depth": {"type": "integer", "minimum": 0},
+        "max_concurrent_children": {"type": "integer", "minimum": 1},
+        "max_iterations": {"type": "integer", "minimum": 1},
+        "max_retries": {"type": "integer", "minimum": 0}
+      }
+    },
+    "waves": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["wave", "action"],
+        "properties": {
+          "wave": {"type": "integer", "minimum": 0},
+          "action": {"enum": ["fast_path", "independent_methods", "fresh_context_retry", "repair", "stronger_executor", "return_inconclusive"]},
+          "max_fan_out": {"type": "integer", "minimum": 1},
+          "verification_plan_ref": {"type": "string"}
+        }
+      }
+    },
+    "termination": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["repeated_action", "no_evidence_gain", "cycling_state", "repeated_tool_error", "budget_exhausted", "deadline"]}
+    },
+    "mandatory_obligation_refs": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+  }
+}

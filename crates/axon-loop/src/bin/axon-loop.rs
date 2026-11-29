@@ -25,6 +25,11 @@
 //! axon-loop --store DIR plan    register   --in plan.json
 //! axon-loop --store DIR plan    freeze     --experiment ID
 //! axon-loop --store DIR plan    show       --experiment ID
+//! axon-loop --store DIR forge   attach     --in forge-attach-request.json
+//!                       (FI-96: `{schema, experiment_id, plan_ref, profile,
+//!                       performance_reports, evidence_payloads}`; a side record
+//!                       of Forge documents, read by no decision)
+//! axon-loop --store DIR forge   show       --experiment ID
 //! axon-loop --store DIR evo     propose    --in evo-request.json
 //! axon-loop --store DIR evl     evaluate   --in evl-request.json
 //! axon-loop --store DIR admit              --in admit-request.json
@@ -54,7 +59,7 @@
 use axon_loop::error::LoopError;
 use axon_loop::price::PinnedSchedule;
 use axon_loop::store::{contract_from_value, strict_record, Store};
-use axon_loop::{admission, evl, evo, intake, plan, pointer, tel};
+use axon_loop::{admission, evl, evo, forge, intake, plan, pointer, tel};
 use axon_loop_contracts::{
     parse, LoopEpisode, OpaqueRef, PolicyEnvelope, PolicyTransition, Ref, Refusal, Scope,
     TaskFamily, TenantId,
@@ -260,6 +265,19 @@ fn run(a: &Args) -> Result<Value, LoopError> {
         ["plan", "show"] => {
             a.only(&["experiment"])?;
             val(&plan::show(&a.store()?, a.flag("experiment")?)?)
+        }
+        ["forge", "attach"] => {
+            a.only(&["in"])?;
+            let req = forge::parse_request(&a.input()?)?;
+            let out = forge::attach(&a.store()?, &req)?;
+            Ok(
+                json!({"schema":"axon.loop.forge-attach-result/1","ledger_seq":out.attachment.ledger_seq,
+                      "recorded_now":out.recorded_now,"attachment":out.attachment}),
+            )
+        }
+        ["forge", "show"] => {
+            a.only(&["experiment"])?;
+            val(&forge::show(&a.store()?, a.flag("experiment")?)?)
         }
         ["evo", "propose"] => {
             a.only(&["in"])?;

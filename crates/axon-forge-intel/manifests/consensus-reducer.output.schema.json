@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "consensus reducer output: a consensus state",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "quorum",
+    "outcome",
+    "execution_status",
+    "verification_status",
+    "counts",
+    "tallies",
+    "cancel_requested",
+    "budget_exhausted",
+    "liabilities"
+  ],
+  "properties": {
+    "quorum": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "outcome": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "pending",
+            "agreed",
+            "conflict",
+            "resolved",
+            "undecided"
+          ]
+        }
+      }
+    },
+    "execution_status": {
+      "enum": [
+        "SUCCESS",
+        "ERROR",
+        "TIMEOUT",
+        "CANCELLED",
+        "UNSUPPORTED",
+        null
+      ]
+    },
+    "verification_status": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "INCONCLUSIVE",
+        "NOT_RUN"
+      ]
+    },
+    "counts": {
+      "type": "object"
+    },
+    "tallies": {
+      "type": "array"
+    },
+    "cancel_requested": {
+      "type": "boolean"
+    },
+    "budget_exhausted": {
+      "type": "boolean"
+    },
+    "liabilities": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

@@ -4556,3 +4556,27 @@ ATTACK_MARKERS.update({
     'M5322': r'ATTACK: None rendered a reference section',
 })
 
+# axon-jobctl's request to end and its orphan calls (ids M5340-M5348)
+ATTACK_MARKERS.update({
+    'M5340': r"ATTACK: the orphan \(pid \d+\) of a job whose leader lives is not the leader's child",
+    'M5341': r"ATTACK: the orphan \(pid \d+\) of a job whose leader lives is not the leader's child",
+    'M5342': r'ATTACK: a leader that could not be made a subreaper was started',
+    'M5343': r"ATTACK: the terminated job's grandchild \(pid \d+\) was not asked to end",
+    'M5344': r'ATTACK: a leader outside its own group \(pid \d+\) was not asked to end',
+    'M5345': r'ATTACK: the daemon \(pid \d+\) was not killed',
+    'M5346': r'ATTACK: the daemon \(pid \d+\) was not killed',
+    'M5347': r'ATTACK: the daemon \(pid \d+\) was killed and not reaped',
+    'M5348': r'ATTACK: a command name stood in for the parent and the group',
+})
+
+# FI-96: Forge documents attached to a registered experiment (ids M5360-M5367)
+ATTACK_MARKERS.update({
+    'M5360': r'ATTACK: a request under a replaced plan_ref, its profile naming the current plan was attached',
+    'M5361': r'ATTACK: a profile naming another experiment was attached',
+    'M5362': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-experiment-profiles/ remained reissued its history',
+    'M5363': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-performance-reports/ remained reissued its history',
+    'M5364': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-evidence-payloads/ remained reissued its history',
+    'M5365': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-experiment-profiles/ remained reissued its history',
+    'M5366': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-performance-reports/ remained reissued its history',
+    'M5367': r'ATTACK: a store whose ledger, head and anchor were deleted but whose forge-evidence-payloads/ remained reissued its history',
+})

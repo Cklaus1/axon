@@ -1,0 +1,21 @@
+// `triple` adds instead of multiplying by three. A stub that proposes a
+// doubling body cannot repair it.
+
+fn triple(n: i64) -> i64 {
+    n + 3
+}
+
+@[test]
+fn visible_repro() {
+    assert_eq(triple(5), 15)
+}
+
+@[test]
+fn hidden_completion() {
+    assert_eq(triple(7), 21)
+    assert_eq(triple(0), 0)
+}
+
+fn main() {
+    println(to_str(triple(21)))
+}

@@ -1,0 +1,90 @@
+{
+  "note": "Inputs this draft was written against. Paths are relative to axon/docs. Hashes are written by tools/validate_package.py --write and checked on every run.",
+  "axon_commit_at_drafting": "b00fd9d3",
+  "forge_v0_3": {
+    "version": "0.3.0",
+    "schemas_dir": "axon_cortex_v0_23/axon-cortex-build-v0_23/dependencies/axon-forge-v0_3/schemas"
+  },
+  "external_inputs": [
+    {
+      "name": "CERE-Forge-Spec-v0.5-Performance.zip",
+      "sha256": "13ba40ac17322ef2bc0854d2e5dac5bac9120a52e79df2c4c29004d69f928c18",
+      "checked": false
+    },
+    {
+      "name": "github.com/Cklaus1/cere",
+      "revision": "5def694",
+      "checked": false
+    }
+  ],
+  "inputs": [
+    {
+      "path": "axon_cortex_v0_23/axon-cortex-build-v0_23/dependencies/Axon_Forge_Build_Files_v0_3.zip",
+      "sha256": "e126f400a40829303b0007c2a0a6de4da219de7f7df7bf8c06e21f7c4718baa7"
+    },
+    {
+      "path": "axon_cortex_v0_23/axon-cortex-build-v0_23/dependencies/axon-forge-v0_3/SPEC.md",
+      "sha256": "a5e953a0ca7e8d83bb4344e6bbd15612e202c6237e8ec26c3634cfac7893abe1"
+    },
+    {
+      "path": "axon_cortex_v0_23/axon-cortex-build-v0_23/dependencies/axon-forge-v0_3/OWNERSHIP.md",
+      "sha256": "6bbcac9e6a58238be08c174b55593db634e841baa33b12159e18dc10c348a951"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-11-crystallization-admission.md",
+      "sha256": "247e82c42f683ab224895f9982b1a36b711cc17b6ae4b94b993eed98771b7258"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-18-capability-synthesis-native-promotion.md",
+      "sha256": "92ff851f292a16027927142c52fe58ebe641fc0f3e9fb9b948e3537a9d27b12f"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-22-cognitive-specialization-compiler.md",
+      "sha256": "0acfb4eaaecf7e6e762a0f11756d9a718ae517a057cfd5dd22411cd79956a8b6"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-23-neural-program-runtime-skill-compiler.md",
+      "sha256": "a1e11d0fcbfd62ab7ddf5bbcc2d118abe1c589c72cd0e9b25409217d4c634e6f"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-32-universal-evidence-graph.md",
+      "sha256": "e6dc1c3d00881f2deb0adf2ef00470140a272e2f1ad567c95b18b8db5af8f265"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-33-causal-active-experimentation-plane.md",
+      "sha256": "fc77755c6ea5fbee4d52081f76173233b064067dedb60edc349ed9eef850330c"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-34-cognitive-scheduler-capability-registry.md",
+      "sha256": "90592bb80b4046e23325dcb245d356e70c11c3b8d95cfb26aebd5d6b1bd194e0"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-36-neural-program-artifact-contract.md",
+      "sha256": "3c7591109dbf1e4720ce0dade1f48c43d2f8ba6ba478e01a36d64954cd9e9968"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-03-capabilities-executor.md",
+      "sha256": "99374dd8e302f9ad60f37f8e1759ffb1cb32b3b49990e6d8f79295c383be79c9"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-13-os-runtime.md",
+      "sha256": "d4cd77027acd49d6b6276998f84f9caa4fce707d25d1b2b6504de0aaf5867fd2"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-20-reflex-research-lab.md",
+      "sha256": "d7df8bcccdb3a4412cac0f75a37a00bac391a4b5822757cb0fed85ca21678d97"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-26-decision-composition-runtime.md",
+      "sha256": "151d2f6a7d07a8174011d62659fcb51227cb65dcd8959da85eba599850969a7f"
+    },
+    {
+      "path": "axon_cortex_v0_22/axon-cortex-build-v0_22/specs/CX-29-reflexive-self-application-plane.md",
+      "sha256": "51848f58eafa82789ebb94acb99c6c29e0589764c2d14189fcc7d25400bfe31b"
+    },
+    {
+      "path": "axon_cortex_v0_23/axon-cortex-build-v0_23/schemas/json/strategy-artifact.schema.json",
+      "sha256": "4bcf4ff07a563b67e52461918c2ae0f2b4e7ff4904eb042c2fe03dc831052eb9"
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema": "forge.intel.micromachine/1",
+  "id": "forge.intel.answer_normalizer",
+  "revision": "1",
+  "kind": "deterministic_function",
+  "contract": {
+    "input_schema_ref": "cl22:ec55f23beea7cfd13aaf1ee4c6ec75dceeb6c59ae8730e952da97627412df576",
+    "output_schema_ref": "cl22:67e05a18d42202bf1099f2a524ae53604f5f1e5fd147831cd3b64e998f21c7a7",
+    "semantics_ref": "cl22:d3e63c4db4c51d24c7eab3e55306c6866207cca21d0e64ce089d4be45ae3c137",
+    "preconditions": [
+      "the input is a record with exactly answer_type and raw",
+      "raw is at most 4096 bytes"
+    ],
+    "postconditions": [
+      "the output value is the canonical form of raw for answer_type",
+      "no output is produced for an input the guard does not answer applicable for"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:3b043fd034cb9e8b9498b2e81ddbbffa630e70258bcd6af3a7666a0d1bbe1483",
+      "numeric_profile": "exact_text_and_u128",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.answer_normalizer@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:e98a4fd60002829f099f35ecbb138a949bde2ff2e8edc52daa3e6f1212bb6499",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "no exponent notation and no thousands separator",
+    "a rational whose numerator or denominator exceeds 128 bits is unsupported",
+    "a decimal is not read as a rational and a rational is not read as a decimal",
+    "text is not Unicode-normalized",
+    "units, sets and tuples are not answer types of this revision"
+  ],
+  "provenance_ref": "cl22:4c7e8a10270059e9180124fb5a237d2d195fde21b4c7859d50ce489d2046b4e2"
+}

@@ -8,6 +8,9 @@
 //!   evaluations/<hex>.json              EvaluationRecord, file name = cl22 hex
 //!   plans/<experiment_id>/plan.json     registered closed-loop-pilot/1 plan
 //!   plans/<experiment_id>/frozen.json   freeze record {plan_ref}; present ⇒ immutable
+//!   forge-experiment-profiles/<hex>.json  attached Forge profile, file name = cl22 hex (see `forge`)
+//!   forge-performance-reports/<hex>.json  attached Forge performance report, file name = cl22 hex
+//!   forge-evidence-payloads/<hex>.json    attached Forge evidence payload, file name = cl22 hex
 //!   scopes/<tenant>/<family>/
 //!     pointer.json                      PointerRecord {active_policy_ref, epoch, history}
 //!     transitions.jsonl                 append-only log of applied transitions

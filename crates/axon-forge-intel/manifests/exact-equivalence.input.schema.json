@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "exact equivalence input: two normalized answers",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "left",
+    "right"
+  ],
+  "properties": {
+    "left": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answer_type",
+        "value"
+      ],
+      "properties": {
+        "answer_type": {
+          "enum": [
+            "integer",
+            "decimal",
+            "rational",
+            "boolean",
+            "text"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    },
+    "right": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answer_type",
+        "value"
+      ],
+      "properties": {
+        "answer_type": {
+          "enum": [
+            "integer",
+            "decimal",
+            "rational",
+            "boolean",
+            "text"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    }
+  }
+}

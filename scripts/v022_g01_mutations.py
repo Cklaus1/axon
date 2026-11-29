@@ -16401,6 +16401,93 @@ MUTATIONS += [
      'axon-intent', '--lib', _GLT + 'without_a_reference_the_prompts_are_byte_identical_to_before_xl3'),
 ]
 
+# axon-jobctl's request to end and its orphan calls (ids M5340-M5348, block M5340-M5359;
+# tasks/opportunities.md O-FI-1, O-FI-2): Job::terminate's SIGTERM to the job's group and its
+# leader-alone fallback, the child-subreaper flag of a process (become_child_subreaper) and of a
+# job's leader (Job::spawn_subreaper), and kill_adopted's sweep (has it a child, the parent and
+# group of a /proc entry, the SIGKILL, the reap). Every row runs one of the crate's own unit tests.
+_JC = 'crates/axon-jobctl/src/lib.rs'
+_JCT = 'tests::'
+_JCA = _JCT + 'an_orphan_stays_with_a_living_subreaper_leader_and_is_killed_once_adopted'
+MUTATIONS += [
+    ('M5340', "jobctl: a spawn_subreaper leader is made a child subreaper before it execs", _JC,
+     '            cmd.pre_exec(set_child_subreaper);\n',
+     '            let _ = set_child_subreaper;\n',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5341', "jobctl: set_child_subreaper makes the prctl(PR_SET_CHILD_SUBREAPER) call", _JC,
+     '    let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on, unused, unused, unused) };',
+     '    let rc = (on * unused) as libc::c_int;',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5342', "jobctl: a leader whose prctl(PR_SET_CHILD_SUBREAPER) is refused is not started", _JC,
+     '    if rc == 0 {\n        Ok(())',
+     '    if true {\n        let _ = rc;\n        Ok(())',
+     'axon-jobctl', '--lib', _JCT + 'a_leader_that_cannot_be_made_a_subreaper_is_not_started'),
+    ('M5343', "jobctl: Job::terminate sends SIGTERM to the job's group, not to its leader alone", _JC,
+     '                if libc::killpg(pid, libc::SIGTERM) != 0 {',
+     '                if libc::kill(pid, libc::SIGTERM) != 0 {',
+     'axon-jobctl', '--lib', _JCT + 'a_terminated_job_gets_sigterm_as_a_group_and_a_bystander_is_spared'),
+    ('M5344', "jobctl: Job::terminate falls back to the leader alone when the group signal fails", _JC,
+     '                    libc::kill(pid, libc::SIGTERM);\n',
+     '\n',
+     'axon-jobctl', '--lib', _JCT + 'a_leader_outside_its_own_group_is_still_asked_to_end'),
+    ('M5345', "jobctl: kill_adopted sends SIGKILL to what it takes for adopted", _JC,
+     '        if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {',
+     '        if unsafe { libc::kill(pid, 0) } == 0 {',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5346', "jobctl: has_children answers yes while a child is left, so kill_adopted reads /proc", _JC,
+     '    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)',
+     '    let _ = rc;\n    false',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5347', "jobctl: reaped answers yes only once it has reaped what kill_adopted signalled", _JC,
+     '    unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) != 0 }',
+     '    let _ = (pid, &mut status);\n    true',
+     'axon-jobctl', '--lib', _JCA),
+    ('M5348', "jobctl: parent_and_group reads the fields after the LAST `)` of a stat line", _JC,
+     "    let after = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];",
+     "    let after = &stat[stat.iter().position(|b| *b == b')')? + 1..];",
+     'axon-jobctl', '--lib', _JCT + 'the_parent_and_the_group_are_read_past_any_command_name'),
+]
+
+# FI-96 (ids M5360-M5367, block M5360-M5379; tasks/forge-intel-spec.md FI-96): Forge Intelligence
+# documents attached to a registered experiment as a side record (crates/axon-loop/src/forge.rs, the
+# `forge_attachment` ledger event). The two rules of `attach` that have an accepting side (the
+# request's plan_ref is the experiment's current plan; a document names `<experiment_id>@<plan_ref>`),
+# the three record kinds the documents are stored under, and their three entries in the ledger's
+# list of directories that refuse a deleted history. Every row runs a test of
+# crates/axon-loop/tests/forge_attachment.rs.
+_FGA = 'crates/axon-loop/src/forge.rs'
+_FGT = 'each_attachment_directory_refuses_a_deleted_history_on_its_own'
+MUTATIONS += [
+    ('M5360', "FI-96: an attachment's plan_ref is the experiment's current plan", _FGA,
+     '    if req.plan_ref != current {',
+     '    if false && (req.plan_ref != current) {',
+     'axon-loop', '--test forge_attachment', 'an_attachment_naming_a_plan_that_is_not_the_current_one_is_refused'),
+    ('M5361', 'FI-96: an attached profile or performance report names <experiment_id>@<plan_ref>', _FGA,
+     '    if found != Some(want) {',
+     '    if false && (found != Some(want)) {',
+     'axon-loop', '--test forge_attachment', 'a_profile_that_names_another_experiment_or_plan_is_refused'),
+    ('M5362', 'FI-96 CONST: an attached profile is stored under forge-experiment-profiles/', _FGA,
+     'pub const PROFILES: &str = "forge-experiment-profiles";',
+     'pub const PROFILES: &str = "forge-experiment-profiles-x";',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5363', 'FI-96 CONST: an attached performance report is stored under forge-performance-reports/', _FGA,
+     'pub const PERFORMANCE_REPORTS: &str = "forge-performance-reports";',
+     'pub const PERFORMANCE_REPORTS: &str = "forge-performance-reports-x";',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5364', 'FI-96 CONST: an attached evidence payload is stored under forge-evidence-payloads/', _FGA,
+     'pub const EVIDENCE_PAYLOADS: &str = "forge-evidence-payloads";',
+     'pub const EVIDENCE_PAYLOADS: &str = "forge-evidence-payloads-x";',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5365', 'FI-96 CONST: forge-experiment-profiles/ refuses a deleted history on its own', 'crates/axon-loop/src/ledger.rs',
+     '    "forge-experiment-profiles",\n', '',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5366', 'FI-96 CONST: forge-performance-reports/ refuses a deleted history on its own', 'crates/axon-loop/src/ledger.rs',
+     '    "forge-performance-reports",\n', '',
+     'axon-loop', '--test forge_attachment', _FGT),
+    ('M5367', 'FI-96 CONST: forge-evidence-payloads/ refuses a deleted history on its own', 'crates/axon-loop/src/ledger.rs',
+     '    "forge-evidence-payloads",\n', '',
+     'axon-loop', '--test forge_attachment', _FGT),
+]
 
 
 if __name__ == "__main__":

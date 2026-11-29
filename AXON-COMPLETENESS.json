@@ -985,6 +985,46 @@
         "governance/specs/v022-psv-protocol.md"
       ],
       "gap": "LaunchManifest/completion-key/GuestVerdict + the trusted guest runner. PSV_PROTOCOL_PROVEN as DEV evidence (candidate 7b); protected-readiness legs stay NOT_RUN pending operator certification."
+    },
+    {
+      "area": "cortex",
+      "subsystem": "crate axon-forge-intel",
+      "implementation": "partial",
+      "production_proof": "no",
+      "mutation": "no",
+      "docs": "partial",
+      "evidence": [
+        "crates/axon-forge-intel/src/lib.rs",
+        "crates/axon-forge-intel/src/bin/forge-intel.rs",
+        "crates/axon-forge-intel/tests/contracts.rs",
+        "crates/axon-forge-intel/tests/contracts_package.rs",
+        "crates/axon-forge-intel/tests/cli.rs",
+        "crates/axon-forge-intel/tests/smoke.rs",
+        "tasks/forge-intel-spec.md",
+        "docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md",
+        "docs/forge_v0_4/forge-build-v0_4/profiles/intelligence/SPEC.md"
+      ],
+      "tests": "cargo test --locked -p axon-forge-intel, at the commit that added the hardware-isolation class rule: 240 passed, 0 failed, 0 ignored (attach 13, bench 16, cli 11, contracts 25, contracts_package 4, guard 13, micromachine 16, pathway 28, perf_report 25, perf_variants 9, proc 24, smoke 1, strategy 11, verify 25, ws 19; lib 0, bin 0). PREREQUISITE: the attach, bench, cli and smoke tests run the real axon, cortex and axon-loop binaries, built through tests/script_spawn::workspace_bin. Every bench run in the tests uses an offline stub generator; no model was run.",
+      "gap": "Forge Intelligence profile, tasks/forge-intel-spec.md FI-0..FI-11 built: contracts, three MicroMachines, verification engine, attachment builders, strategy profile and bench harness, performance report and variants, guard, pathway compiler, weight-space core compiler, forge-intel CLI. implementation=partial: of the profile's needs-human rows, FI-96 (attachment as a side record, in axon-loop) and the receipt half of FI-97 (crate axon-forge-fabric) are built and the rest are open (model run, CX-34 registration, runtime seam in CERE with vectors I028-I030, learned candidates, bindings on a host, Cortex amendments, CX-32 issuance, guard reproducer generation). production_proof=no: nothing in the product calls it; it mints no evidence identity and no execution receipt. Its own child-process observations stop at class E2, and so does an observation whose receipt is from a non-isolated execution: E3-E5 need an oracle, a receipt and a hardware-isolated execution. mutation=no: no g01 mutant targets it. Vector map: docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md."
+    },
+    {
+      "area": "cortex",
+      "subsystem": "crate axon-forge-fabric",
+      "implementation": "partial",
+      "production_proof": "no",
+      "mutation": "no",
+      "docs": "partial",
+      "evidence": [
+        "crates/axon-forge-fabric/src/lib.rs",
+        "crates/axon-forge-fabric/tests/runner.rs",
+        "crates/axon-forge-fabric/tests/wiring.rs",
+        "crates/axon-forge-fabric/tests/boundary.rs",
+        "crates/axon-fabric/src/submit.rs",
+        "crates/axon-loop-contracts/src/receipt.rs",
+        "tasks/forge-intel-spec.md"
+      ],
+      "tests": "cargo test --locked -p axon-forge-fabric: 31 passed, 0 failed, 0 ignored (boundary 3, runner 20, wiring 8; lib 0). PREREQUISITE: the runner and wiring tests run the real axon interpreter through axon-fabric's process_scoped/local-interpreter backend, built through tests/script_spawn::workspace_bin. No test runs the linux-microvm-protected backend.",
+      "gap": "tasks/forge-intel-spec.md FI-97, receipt half: FabricRunner runs a registered check through axon_fabric::submit and the Forge outcome cites the content reference of the acf-execution-receipt/1 Fabric recorded. implementation=partial: the evidence-identity half of FI-97 (CX-32 issuance) is open; the adapter carries only a single-file check (`[file]` or `[file, filter]`) and refuses the operator-suite form (`check:<id>`), so it never reaches the hardware-isolated backend, never states a run hardware-isolated, and every observation built on its receipts is at most evidence class E2; a submitted check cannot be cancelled. production_proof=no: nothing in the product calls it and the forge-intel CLI has no flag for it. mutation=no: no g01 mutant targets it. docs=partial: the crate doc and one ARCHITECTURE row."
     }
   ],
   "controls": [

@@ -1,0 +1,43 @@
+{
+  "schema": "forge.intel.micromachine/1",
+  "id": "forge.intel.exact_equivalence",
+  "revision": "1",
+  "kind": "oracle",
+  "contract": {
+    "input_schema_ref": "cl22:972950c943f37a48143557a546a57b473ec4205c000fee637b459c7f16d0416d",
+    "output_schema_ref": "cl22:ee200edec8c68e81ca20ab2c802789084142d0c810617c34473b569668b2bf9a",
+    "semantics_ref": "cl22:a7ad091349631821b4855a7d5e3fe70870032404178a2c454a48d5665b0e4ab1",
+    "preconditions": [
+      "the input is a record with exactly left and right",
+      "each side is a normalized answer of the same declared type",
+      "each value is at most 4096 bytes"
+    ],
+    "postconditions": [
+      "the output is equal exactly when the two canonical texts are the same",
+      "no output is produced for an input the guard does not answer applicable for"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:d8529ae9ddd577eaf8b4900e95b6a99f64f49cb82eb015d3e786d1846b1ebf42",
+      "numeric_profile": "exact_text_and_u128",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.exact_equivalence@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:c3c3ce3fc9376c2f8046dd18eb2f9120ba89cc07ac454d6fd63459c52338f1de",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "no algebraic equivalence under domain assumptions",
+    "no approximate comparison under a tolerance",
+    "an integer and a rational of the same value are different declared types and are unsupported"
+  ],
+  "provenance_ref": "cl22:a95d38ac541535835a1905f187e06925dfd7c00b1e4dcfaf7618b0af09bdbb58"
+}

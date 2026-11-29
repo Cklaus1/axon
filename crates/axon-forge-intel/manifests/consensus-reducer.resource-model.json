@@ -1,0 +1,8 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.consensus_reducer@1",
+  "input_unit": "events in the batch",
+  "max_input_units": 4096,
+  "step_unit": "one per event consumed",
+  "worst_case_steps": 4096
+}

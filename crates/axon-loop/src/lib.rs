@@ -21,6 +21,8 @@
 //!   cost is unknown while no execution schedule exists (D10).
 //! * [`intake`] — a MiCode episode sidecar joined to a stored policy and its
 //!   context receipt, recorded in the ledger (B269 Axon side).
+//! * [`forge`] — Forge Intelligence documents attached to a registered
+//!   experiment as a side record; no decision reads them (FI-96).
 //!
 //! Every contract type comes from `axon-loop-contracts`; this crate adds only
 //! its own STORE records (pointer, admission, evaluation, hypothesis, plan).
@@ -36,6 +38,7 @@ pub mod epoch;
 pub mod error;
 pub mod evl;
 pub mod evo;
+pub mod forge;
 pub mod intake;
 pub mod ledger;
 pub mod plan;

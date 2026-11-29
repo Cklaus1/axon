@@ -1,0 +1,216 @@
+{
+  "description": "Inert structural fixtures. Every identifier and digest is a placeholder. Each case is a base fixture plus an optional mutation; `expect` is whether the schema accepts it.",
+  "bases": {
+    "micromachine-manifest": {
+      "schema": "forge.intel.micromachine/1",
+      "id": "math.rational_equivalence",
+      "revision": "1",
+      "kind": "deterministic_function",
+      "contract": {"input_schema_ref": "fixture:in", "output_schema_ref": "fixture:out", "semantics_ref": "fixture:semantics"},
+      "implementations": [
+        {"implementation_id": "ref", "backend": "native_cpu", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "numeric_profile": "exact_rational", "learned": false}
+      ],
+      "reference_implementation_id": "ref",
+      "applicability_guard_ref": "fixture:guard",
+      "determinism": "exact",
+      "side_effects": "none",
+      "fallback": {"mode": "refuse"},
+      "provenance_ref": "fixture:prov"
+    },
+    "intelligence-evidence-payload": {
+      "axon_evidence_ref": "fixture:evidence",
+      "kind": "differential",
+      "subject_ref": "fixture:candidate",
+      "evidence_class": "E3",
+      "execution_status": "SUCCESS",
+      "verification_status": "PASS",
+      "oracle_ref": "fixture:oracle",
+      "oracle_independent_of_candidate": true,
+      "external_execution_ref": "fixture:receipt",
+      "observations": {},
+      "is_admission": false
+    },
+    "intelligence-experiment-profile": {
+      "axon_experiment_ref": "fixture:experiment",
+      "candidate_ref": "fixture:candidate",
+      "incumbent_ref": "fixture:incumbent",
+      "mutation_class": "pathway_graph",
+      "hard_invariants": ["mandatory_obligations_preserved"],
+      "baselines": ["direct_native", "incumbent"]
+    },
+    "intelligence-strategy-profile": {
+      "strategy_ref": "fixture:strategy",
+      "kind": "search",
+      "bounds": {"max_depth": 1, "max_concurrent_children": 4, "max_iterations": 6, "max_retries": 2},
+      "waves": [{"wave": 0, "action": "fast_path"}, {"wave": 1, "action": "independent_methods", "max_fan_out": 4}, {"wave": 2, "action": "return_inconclusive"}],
+      "termination": ["no_evidence_gain", "budget_exhausted", "deadline"],
+      "mandatory_obligation_refs": ["fixture:obligation"]
+    },
+    "pathway-graph": {
+      "schema": "forge.intel.pathway/1",
+      "id": "math.exact_answer",
+      "revision": "1",
+      "nodes": [
+        {"node_id": "normalize", "capability_ref": "fixture:cap-a@1", "effect": "pure", "max_iterations": 1, "cancellation_point": false},
+        {"node_id": "compare", "capability_ref": "fixture:cap-b@1", "effect": "pure", "max_iterations": 1, "cancellation_point": true}
+      ],
+      "edges": [{"from": "normalize", "to": "compare", "type_ref": "fixture:type"}],
+      "entry": "normalize",
+      "fallback": {"mode": "refuse"},
+      "verification_obligation_refs": ["fixture:obligation"],
+      "provenance_ref": "fixture:prov"
+    },
+    "weight-space-core": {
+      "schema": "forge.intel.ws-core/1",
+      "id": "calc.fixed_decimal",
+      "revision": "1",
+      "micromachine_ref": "fixture:mm@1",
+      "ir_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "wire_types": ["bounded_int", "one_hot_symbol"],
+      "numeric_profile": {"dtype": "fp32", "overflow_policy": "reject", "max_abs_intermediate": "16777216"},
+      "bounds_certificate_ref": "fixture:bounds",
+      "exactness": "empirically_qualified",
+      "exactness_evidence_refs": ["fixture:evidence"],
+      "native_reference_ref": "fixture:native",
+      "lowerings": ["native_integer", "sparse_tensor"],
+      "mutable_parameters": false
+    },
+    "weight-space-binding": {
+      "schema": "forge.intel.ws-binding/1",
+      "id": "calc.fixed_decimal.host_a",
+      "revision": "1",
+      "core_ref": "fixture:core@1",
+      "host": {
+        "model_checkpoint_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "tokenizer_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "precision": "fixture-precision",
+        "runtime_profile_ref": "fixture:runtime"
+      },
+      "reader": {"kind": "token_table", "vocabulary_rows_validated": true},
+      "writer": {"kind": "constrained_token_selection"},
+      "trigger": {"kind": "explicit_delimiter"},
+      "causal_scope": "causal_decode",
+      "inactive_identity": "bitwise",
+      "state": {"scope": "request", "max_register_bytes": 4096, "history_window_tokens": 64},
+      "requested_sites": [{"site": "fixture:final_norm", "access": "read"}],
+      "native_fallback_ref": "fixture:native",
+      "packaging": {"canonical_json_profile": "axon.cjson/1", "identity_domain": "FORGE-WSB/v1", "learned_component_refs": []},
+      "research_only": false
+    },
+    "performance-report-payload": {
+      "axon_evidence_ref": "fixture:evidence",
+      "axon_experiment_ref": "fixture:experiment",
+      "candidate_ref": "fixture:candidate",
+      "incumbent_ref": "fixture:incumbent",
+      "workload_ref": "fixture:workload",
+      "baselines": ["direct_native"],
+      "arms": [
+        {
+          "arm": "incumbent", "tasks_total": 10, "verified_successes": 7, "accepted": 8, "wrong_accepted": 1, "abstained": 2, "timed_out": 0, "cancel_requested": 0, "cancel_acknowledged": 0,
+          "metrics": {
+            "wall_ms_p50": {"value": "100", "unit": "ms", "sample_count": 10},
+            "wall_ms_p95": {"value": null, "unknown_reason": "fixture: too few samples"},
+            "device_ms_total": {"value": null, "unknown_reason": "fixture: runtime does not attribute"},
+            "peak_memory_bytes": {"value": null, "unknown_reason": "fixture"},
+            "tokens_generated": {"value": "1000", "unit": "tokens"},
+            "tokens_forced": {"value": "0", "unit": "tokens"}
+          }
+        },
+        {
+          "arm": "candidate", "tasks_total": 10, "verified_successes": 7, "accepted": 7, "wrong_accepted": 0, "abstained": 3, "timed_out": 0, "cancel_requested": 2, "cancel_acknowledged": 2,
+          "metrics": {
+            "wall_ms_p50": {"value": "80", "unit": "ms", "sample_count": 10},
+            "wall_ms_p95": {"value": null, "unknown_reason": "fixture: too few samples"},
+            "device_ms_total": {"value": null, "unknown_reason": "fixture: runtime does not attribute"},
+            "peak_memory_bytes": {"value": null, "unknown_reason": "fixture"},
+            "tokens_generated": {"value": "700", "unit": "tokens"},
+            "tokens_forced": {"value": "0", "unit": "tokens"}
+          }
+        }
+      ],
+      "lifecycle_costs": {
+        "discovery": {"value": null, "unknown_reason": "fixture"},
+        "compilation": {"value": null, "unknown_reason": "fixture"},
+        "evaluation": {"value": null, "unknown_reason": "fixture"},
+        "failed_research": {"value": null, "unknown_reason": "fixture"},
+        "maintenance": {"value": null, "unknown_reason": "fixture"}
+      },
+      "break_even_requests": null,
+      "measurement_limitations": ["illustrative numbers; nothing was measured"],
+      "recommendation": "HOLD",
+      "is_admission": false
+    },
+    "runtime-seam-capabilities": {
+      "runtime": "fixture-runtime",
+      "runtime_revision": "fixture",
+      "observed_epoch": "fixture:epoch",
+      "source_ref": "fixture:source",
+      "operations": {
+        "cancel_ack": "unknown", "per_request_accounting": "unknown", "adapter_load": "unknown", "activation_read": "unknown",
+        "residual_write": "unknown", "recurrence_profile": "unknown", "tensor_handles": "unknown", "offline_enforced": "unknown"
+      },
+      "is_grant": false
+    }
+  },
+  "cases": [
+    {"vector": "I001", "schema": "micromachine-manifest", "expect": true},
+    {"vector": "I001", "schema": "micromachine-manifest", "set": {"status": "approved"}, "expect": false},
+    {"vector": "I002", "schema": "micromachine-manifest", "set": {"implementations.0.learned": true}, "expect": false},
+    {"vector": "I003", "schema": "micromachine-manifest", "delete": ["applicability_guard_ref"], "expect": false},
+    {"vector": "I003", "schema": "micromachine-manifest", "delete": ["fallback"], "expect": false},
+
+    {"vector": "I004", "schema": "intelligence-evidence-payload", "expect": true},
+    {"vector": "I004", "schema": "intelligence-evidence-payload", "delete": ["axon_evidence_ref"], "expect": false},
+    {"vector": "I005", "schema": "intelligence-evidence-payload", "set": {"is_admission": true}, "expect": false},
+    {"vector": "I006", "schema": "intelligence-evidence-payload", "set": {"execution_status": "TIMEOUT"}, "expect": false},
+    {"vector": "I007", "schema": "intelligence-evidence-payload", "delete": ["external_execution_ref"], "expect": false},
+    {"vector": "I007", "schema": "intelligence-evidence-payload", "delete": ["oracle_ref"], "expect": false},
+    {"vector": "I006", "schema": "intelligence-evidence-payload", "set": {"execution_status": "TIMEOUT", "verification_status": "INCONCLUSIVE"}, "expect": true},
+
+    {"vector": "I008", "schema": "intelligence-experiment-profile", "expect": true},
+    {"vector": "I008", "schema": "intelligence-experiment-profile", "delete": ["axon_experiment_ref"], "expect": false},
+    {"vector": "I009", "schema": "intelligence-experiment-profile", "set": {"baselines": ["incumbent"]}, "expect": false},
+
+    {"vector": "I010", "schema": "intelligence-strategy-profile", "expect": true},
+    {"vector": "I010", "schema": "intelligence-strategy-profile", "delete": ["strategy_ref"], "expect": false},
+    {"vector": "I011", "schema": "intelligence-strategy-profile", "delete": ["bounds"], "expect": false},
+    {"vector": "I011", "schema": "intelligence-strategy-profile", "set": {"mandatory_obligation_refs": []}, "expect": false},
+    {"vector": "I011", "schema": "intelligence-strategy-profile", "set": {"budget_ledger": {}}, "expect": false},
+
+    {"vector": "I012", "schema": "pathway-graph", "expect": true},
+    {"vector": "I012", "schema": "pathway-graph", "delete": ["nodes.0.max_iterations"], "expect": false},
+    {"vector": "I013", "schema": "pathway-graph", "set": {"verification_obligation_refs": []}, "expect": false},
+    {"vector": "I013", "schema": "pathway-graph", "set": {"applied_rewrites": [{"rewrite": "fusion"}]}, "expect": false},
+    {"vector": "I012", "schema": "pathway-graph", "delete": ["fallback"], "expect": false},
+
+    {"vector": "I014", "schema": "weight-space-core", "expect": true},
+    {"vector": "I014", "schema": "weight-space-core", "set": {"mutable_parameters": true}, "expect": false},
+    {"vector": "I014", "schema": "weight-space-core", "set": {"exactness": "approximate"}, "expect": false},
+    {"vector": "I015", "schema": "weight-space-core", "set": {"lowerings": ["sparse_tensor"]}, "expect": false},
+
+    {"vector": "I016", "schema": "weight-space-binding", "expect": true},
+    {"vector": "I016", "schema": "weight-space-binding", "delete": ["host.tokenizer_digest"], "expect": false},
+    {"vector": "I017", "schema": "weight-space-binding", "set": {"writer": {"kind": "latent_replace"}}, "expect": false},
+    {"vector": "I017", "schema": "weight-space-binding", "set": {"writer": {"kind": "latent_replace"}, "research_only": true}, "expect": true},
+    {"vector": "I018", "schema": "weight-space-binding", "set": {"state.scope": "process"}, "expect": false},
+    {"vector": "I019", "schema": "weight-space-binding", "set": {"trigger": {"kind": "learned_gate"}}, "expect": false},
+    {"vector": "I019", "schema": "weight-space-binding", "set": {"writer": {"kind": "final_norm_direction"}}, "expect": false},
+    {"vector": "I001", "schema": "weight-space-binding", "set": {"governance": {"approval_state": "approved"}}, "expect": false},
+    {"vector": "I016", "schema": "weight-space-binding", "delete": ["native_fallback_ref"], "expect": false},
+
+    {"vector": "I020", "schema": "performance-report-payload", "expect": true},
+    {"vector": "I005", "schema": "performance-report-payload", "set": {"is_admission": true}, "expect": false},
+    {"vector": "I005", "schema": "performance-report-payload", "set": {"recommendation": "PROMOTE"}, "expect": false},
+    {"vector": "I021", "schema": "performance-report-payload", "set": {"arms.0.metrics.device_ms_total": {"value": null}}, "expect": false},
+    {"vector": "I021", "schema": "performance-report-payload", "set": {"arms.0.metrics.wall_ms_p50": {"value": 100, "unit": "ms"}}, "expect": false},
+    {"vector": "I022", "schema": "performance-report-payload", "delete": ["arms.1.tasks_total"], "expect": false},
+    {"vector": "I022", "schema": "performance-report-payload", "delete": ["arms.1.cancel_acknowledged"], "expect": false},
+    {"vector": "I009", "schema": "performance-report-payload", "set": {"baselines": ["incumbent"]}, "expect": false},
+    {"vector": "I020", "schema": "performance-report-payload", "delete": ["lifecycle_costs.failed_research"], "expect": false},
+
+    {"vector": "I023", "schema": "runtime-seam-capabilities", "expect": true},
+    {"vector": "I023", "schema": "runtime-seam-capabilities", "set": {"is_grant": true}, "expect": false},
+    {"vector": "I023", "schema": "runtime-seam-capabilities", "delete": ["operations.cancel_ack"], "expect": false},
+    {"vector": "I023", "schema": "runtime-seam-capabilities", "set": {"operations.cancel_ack": "yes"}, "expect": false}
+  ]
+}

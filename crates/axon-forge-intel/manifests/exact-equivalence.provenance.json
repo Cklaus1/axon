@@ -1,0 +1,8 @@
+{
+  "schema": "axon-forge-intel.provenance/1",
+  "capability": "forge.intel.exact_equivalence@1",
+  "origin": "written for the Axon repository under tasks/forge-intel-spec.md item FI-2",
+  "source_path": "crates/axon-forge-intel/src/micromachine/equivalence.rs",
+  "derived_from": [],
+  "learned": false
+}

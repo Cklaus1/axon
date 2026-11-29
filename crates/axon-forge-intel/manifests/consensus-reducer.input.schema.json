@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "consensus reducer input: an event batch",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "quorum",
+    "events"
+  ],
+  "properties": {
+    "quorum": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "started",
+              "completed",
+              "cancel_requested",
+              "budget_exhausted"
+            ]
+          },
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "candidate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "role": {
+            "type": "string"
+          },
+          "execution_status": {
+            "enum": [
+              "SUCCESS",
+              "ERROR",
+              "TIMEOUT",
+              "CANCELLED",
+              "UNSUPPORTED"
+            ]
+          },
+          "mechanical": {
+            "type": "boolean"
+          },
+          "oracle": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "oracle_ref",
+              "independent_of"
+            ],
+            "properties": {
+              "oracle_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "independent_of": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

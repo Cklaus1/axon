@@ -1,0 +1,42 @@
+{
+  "schema": "forge.intel.micromachine/1",
+  "id": "forge.intel.consensus_reducer",
+  "revision": "1",
+  "kind": "reducer",
+  "contract": {
+    "input_schema_ref": "cl22:7d8946d9a15e5532704722f03941f9e7cea7fa286f2c9f2d5b383ef53a2ccb9c",
+    "output_schema_ref": "cl22:a0fff10bbcc4e78b59ab26d6e1a1525ae719fe9d84fe3898d0d03bddccd59caf",
+    "semantics_ref": "cl22:63bcd835a05fd0638d02bb29edb9b7b9d6ff33a70d1a98ff459148c03f45fed6",
+    "preconditions": [
+      "the input is an event batch with a quorum of at least 1",
+      "the batch holds at most 4096 events"
+    ],
+    "postconditions": [
+      "the output is the consensus state of the batch",
+      "the output is the same for every order of the events"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:3c2bf49de0e053e1d9be64880c2513bd4b86878fd523afc560ab534d64cc5052",
+      "numeric_profile": "exact_integer_counts",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.consensus_reducer@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:855168c5408cfe9e97e6496a78aa31de16853ee525db6503f5f05010b2823052",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "one batch at a time: no state is carried between batches",
+    "a result supports a candidate; it cannot reject one",
+    "the worst-case memory is not declared"
+  ],
+  "provenance_ref": "cl22:5757a9a1809379958c89f92f7484246fd66825fae19bd6821f52057b26145d32"
+}

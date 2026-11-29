@@ -1,5 +1,71 @@
 # Axon Changelog
 
+## Batch 13: forge-intel FI-0..FI-11 (tasks/forge-intel-spec.md)
+
+New crate `axon-forge-intel` and binary `forge-intel`: the part of the Forge v0.4 Intelligence profile
+(`docs/forge_v0_4/forge-build-v0_4/`, draft) that needs only this repository. It is a candidate compiler with no
+authority. Nothing in the product calls it, no model was run, and it mints no evidence identity and no execution
+receipt. The language, checker and interpreter are unchanged.
+
+- **Contracts (FI-1):** typed forms of the nine `forge.intel.*` schemas. A schema layer accepts what the package
+  schemas accept on all 51 fixture cases; a semantic layer adds canonical reference forms, no dangling ids and counts
+  not above the denominator. `forge-intel validate <kind> <file>` and `forge-intel ref <file>` (the `cl22` document
+  reference; refused for a binding).
+- **MicroMachines (FI-2):** the interface, an `id@revision` table and three native ones with checked-in manifests:
+  answer normalizer, exact equivalence checker, consensus reducer. `forge-intel mm run`.
+- **Verification (FI-3) and attachment (FI-4):** plan, run and an order-invariant reducer (`forge-intel verify
+  reduce`). One observation type; an evidence payload is built only under an `axon_evidence_ref` the caller supplies,
+  classes E3-E5 need the caller's oracle and execution receipt references, and this build's own runs report E2.
+- **Strategy and bench (FI-5):** a strategy profile with a closed mapping to `cortex repair` flags, and
+  `forge-intel bench run --cortex <path> --axon <path>`: two arms over a task directory, one measurement row per run,
+  the verdict from the harness's own hidden check. A stub generator is marked `mock_generator` in every row.
+- **Performance report (FI-6) and variants (FI-9):** `forge-intel perf report`: all-task denominators, exact
+  decimal totals, break-even or null with a reason, a recommendation of `SUBMIT`, `HOLD` or `STOP`. A report built
+  from stub rows is `HOLD`. Variant enumeration lists other implementations and applicable rewrites without a model.
+- **Guard (FI-7):** `forge-intel guard check` runs reproducers the caller supplies on a base and a candidate
+  directory and classifies them; a timeout is never a pass.
+- **Pathways (FI-8):** `forge-intel pathway compile` and `pathway rewrite` (constant folding, common-subexpression
+  elimination, dead-node elimination, memoization, fusion, batching), each with its refusals.
+- **Weight-space core (FI-10):** `forge-intel ws compile-core`: a typed integer circuit, a bounds certificate, a
+  native-integer and a sparse-tensor lowering and a three-way qualification. `fit_binding` exists only as its
+  refusal rule.
+- **CLI (FI-11):** JSON in, JSON out; exit 0 on success, 2 on usage, 3 on refusal with the refusal as one JSON
+  object on stderr.
+- **Implementation review fixes (FI-3, FI-5, FI-6, FI-7):** a run completed more than once with results that
+  differ is no longer dropped by the reducer: it blocks agreement (`conflict` or `undecided`, never `PASS`). Any
+  row limitation starting with `mock` holds a report, not only the exact prefix `mock_generator:`; the bench
+  writes its markers through one function. A negative quantity in a row or a lifecycle cost is refused. At a
+  deadline or cancellation the runner also kills descendants that left the process group (`setsid`) and reports
+  any it could not confirm ended; a double fork still escapes (`tasks/opportunities.md` O-FI-2).
+- **Process containment (`tasks/opportunities.md` O-FI-1, O-FI-2):** `axon-jobctl` gains `Job::terminate` (SIGTERM
+  to the job's group) and an opt-in child-subreaper facility (`become_child_subreaper`, `Job::spawn_subreaper`,
+  `kill_adopted`) that only `forge-intel`'s runner uses. A descendant that double-forks out of the group no longer
+  outlives a run: it is re-parented to the runner's process when the child ends, then killed and reaped, without
+  touching a run still live on another thread. `axon-forge-intel` declares no `extern` function and has no
+  `unsafe`; what still escapes is in `IMPLEMENTATION_STATUS.md` deviation 13.
+- **Attachment to a registered experiment (FI-96):** `axon-loop forge attach --in request.json` records a Forge
+  `IntelligenceExperimentProfile`, and optionally performance reports and evidence payloads, against a registered
+  experiment as a side record: a new `forge_attachment` ledger event that names the documents by `cl22:` digest (bytes
+  under `forge-experiment-profiles/`, `forge-performance-reports/`, `forge-evidence-payloads/`); `axon-loop forge show
+  --experiment ID` reads them back. The pilot plan document and its schema are unchanged, and no plan, freeze,
+  assignment, evaluation, admission or pointer code reads an attachment. Refused, with nothing written: an
+  unregistered experiment, a `plan_ref` that is not the experiment's current plan, a profile or report whose
+  `axon_experiment_ref` is not `<experiment_id>@<plan_ref>`. Compatibility: the ledger's `Event` is a closed enum, so
+  an `axon-loop` binary built before this change refuses every store verb (exit 2, `unknown variant`) on a store that
+  holds a `forge_attachment` entry; a store that holds none reads as before. g01 M5360-M5367.
+- **Execution receipt over Compute Fabric (FI-97, receipt half):** new crate `axon-forge-fabric`. `FabricRunner`
+  implements `axon-forge-intel`'s process trait by submitting a registered check through `axon_fabric::submit`, and
+  the outcome cites the content reference of the `acf-execution-receipt/1` Fabric recorded; a refusal or a timeout
+  is never a pass and a refusal cites no receipt. It mints no identity: the CX-32 evidence identity stays
+  caller-supplied and open. A receipt does not lift an evidence class: E3-E5 now also need an execution stated
+  hardware-isolated (`Observation::execution_hardware_isolated`, `CheckOutcome::execution_hardware_isolated`,
+  default not isolated), and the adapter states it only when the request required isolation and the receipt names
+  an isolated Fabric backend. Every run it can make today is on `process_scoped/local-interpreter`, so its
+  observations are E2 with the reason in `limits`.
+- Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
+  runtime vectors I028-I030. The map of every vector to its test or owner is
+  `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
+
 ## Batch 12: xlang-route XL-0..XL-5 (tasks/xlang-route-spec.md)
 
 Measures whether a model that writes a program in Rust or Python first, then translates it to Axon, beats writing

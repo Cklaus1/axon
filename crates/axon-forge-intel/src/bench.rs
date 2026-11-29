@@ -1,0 +1,855 @@
+//! Measurement harness over `cortex repair` (FI-5): two arms over a task set, one measurement row per run.
+//!
+//! [`bench()`] runs every task under two arms, the baseline
+//! ([`crate::strategy::baseline_profile`]) and the supplied profile, each on
+//! a fresh copy of the task inside the caller's output directory. The child
+//! is `cortex repair`, reached through the [`ProcRunner`] the caller passes.
+//!
+//! The verdict of a row is never the child's exit code. After the child ends
+//! the harness runs the task's hidden check itself, with the `axon` binary,
+//! on the arm's copy; the exit code and the `cortex-repair/1` document are
+//! recorded as the candidate's claim. A child that times out, dies or cannot
+//! start is still a row.
+//!
+//! The harness is a measurement tool outside the PKG API. Its rows are
+//! observations of plain child processes: no CX-13 isolation, no receipt.
+//! It reads the task directories, and writes only under
+//! [`BenchConfig::out_dir`].
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::contracts::walk::Obj;
+use crate::contracts::{
+    Contract, ExecutionStatus, IntelligenceStrategyProfile, Metric, VerificationStatus,
+};
+use crate::error::{ForgeError, Result};
+use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart};
+use crate::proc::{
+    survivors_limitation, CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
+};
+use crate::strategy::{baseline_profile, repair_flags, RepairFlags};
+
+const OP: &str = "bench";
+const TASK_K: &str = "bench-task";
+
+/// The baseline arm's name in a row.
+pub const ARM_BASELINE: &str = "baseline";
+/// The supplied profile's arm name in a row.
+pub const ARM_FIXED_STRATEGY: &str = "fixed_strategy";
+
+/// The file in a task directory that describes the task.
+pub const TASK_FILE: &str = "task.json";
+
+/// The schema string of the document `cortex repair --json` prints.
+pub const CORTEX_REPORT_SCHEMA: &str = "cortex-repair/1";
+
+/// The document as the child printed it is kept in the output directory as
+/// `<arm>/<task>` plus this suffix.
+pub const RAW_REPORT_SUFFIX: &str = ".cortex-repair.json";
+
+/// Variables removed from every child's environment unless the generator is
+/// `ai:`: a stub run must not reach a provider or append to a label log named
+/// by the developer's shell.
+pub const REMOVED_ENV: [&str; 2] = ["OPENROUTER_API_KEY", "CORTEX_LABEL_LOG"];
+
+/// How `cortex repair` ended, by exit code (its documented codes 0, 2 and
+/// 20-29). A code is how the *run* ended, never the verdict:
+///
+/// * `SUCCESS`: the loop ran to an outcome of its own (verified, budget
+///   exhausted, no progress, adjudicated but not clean);
+/// * `ERROR`: the command line, the environment, the authority or the
+///   generator was wrong, so no repair was attempted to an outcome;
+/// * `UNSUPPORTED`: the task is not one this loop can express (no target, a
+///   check that cannot witness, a defect suspected outside one symbol).
+pub const EXIT_STATUS: [(i32, ExecutionStatus); 12] = [
+    (0, ExecutionStatus::Success),
+    (2, ExecutionStatus::Error),
+    (20, ExecutionStatus::Success),
+    (21, ExecutionStatus::Success),
+    (22, ExecutionStatus::Error),
+    (23, ExecutionStatus::Error),
+    (24, ExecutionStatus::Error),
+    (25, ExecutionStatus::Unsupported),
+    (26, ExecutionStatus::Unsupported),
+    (27, ExecutionStatus::Success),
+    (28, ExecutionStatus::Unsupported),
+    (29, ExecutionStatus::Error),
+];
+
+/// The execution status for an exit code of `cortex repair`. A code outside
+/// [`EXIT_STATUS`] is `ERROR`: an undocumented ending is not a success.
+pub fn exit_status(code: i32) -> ExecutionStatus {
+    EXIT_STATUS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map_or(ExecutionStatus::Error, |(_, status)| *status)
+}
+
+/// The execution status for the way the child ended.
+pub fn execution_status(end: &ProcEnd) -> ExecutionStatus {
+    match end {
+        ProcEnd::Exited(code) => exit_status(*code),
+        ProcEnd::Signaled(_) | ProcEnd::SpawnFailed(_) => ExecutionStatus::Error,
+        ProcEnd::TimedOut => ExecutionStatus::Timeout,
+        ProcEnd::Cancelled => ExecutionStatus::Cancelled,
+    }
+}
+
+fn refuse(field: impl Into<String>, reason: impl Into<String>) -> ForgeError {
+    ForgeError::refused(OP, field, reason)
+}
+
+// ── Tasks ───────────────────────────────────────────────────────────────────
+
+/// One task: a directory holding one `.ax` file and a `task.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchTask {
+    /// The task name: the directory's name.
+    pub name: String,
+    /// The task directory. Never written.
+    pub dir: PathBuf,
+    /// The `.ax` file, relative to the directory: the function to repair, a
+    /// visible failing test and the hidden test.
+    pub file: String,
+    /// The hidden check: the test that adjudicates, never shown to the
+    /// generator.
+    pub hidden_check: String,
+    /// The type of the answer the function returns, as written in the file.
+    pub answer_type: String,
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && !s.as_bytes()[0].is_ascii_digit()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn io(what: &str, path: &Path, e: std::io::Error) -> ForgeError {
+    ForgeError::Io(format!("{what} {}: {e}", path.display()))
+}
+
+/// Read the task in `dir`.
+///
+/// `task.json` is a closed object with three non-empty strings: `file`,
+/// `hidden_check` and `answer_type`. Refused: a directory whose name is not
+/// `[A-Za-z0-9._-]+`, a `file` that is not the name of the one `.ax` file in
+/// the directory, and a `hidden_check` that is not an identifier.
+pub fn load_task(dir: &Path) -> Result<BenchTask> {
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| is_name(n))
+        .ok_or_else(|| {
+            refuse(
+                "task",
+                format!(
+                    "{}: the directory name is the task name, `[A-Za-z0-9._-]+`",
+                    dir.display()
+                ),
+            )
+        })?
+        .to_string();
+    let path = dir.join(TASK_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| io("read", &path, e))?;
+    let value = axon_canonical::parse_value(&text)?;
+    let mut o = Obj::new(TASK_K, "$", &value)?;
+    let file = o.string("file", 1)?;
+    let hidden_check = o.string("hidden_check", 1)?;
+    let answer_type = o.string("answer_type", 1)?;
+    o.finish()?;
+    if !is_identifier(&hidden_check) {
+        return Err(ForgeError::semantic(
+            TASK_K,
+            "$.hidden_check",
+            format!("{hidden_check:?} is not a test name"),
+        ));
+    }
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| io("list", dir, e))? {
+        let entry = entry.map_err(|e| io("list", dir, e))?;
+        if let Some(n) = entry.file_name().to_str() {
+            if n.ends_with(".ax") {
+                sources.push(n.to_string());
+            }
+        }
+    }
+    if sources != [file.clone()] {
+        sources.sort_unstable();
+        return Err(ForgeError::semantic(
+            TASK_K,
+            "$.file",
+            format!("{file:?} is not the one `.ax` file of the task (found {sources:?})"),
+        ));
+    }
+    Ok(BenchTask {
+        name,
+        dir: dir.to_path_buf(),
+        file,
+        hidden_check,
+        answer_type,
+    })
+}
+
+/// Read every task under `dir`: each subdirectory is one task. Sorted by
+/// name. A directory without tasks is refused.
+pub fn load_tasks(dir: &Path) -> Result<Vec<BenchTask>> {
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| io("list", dir, e))? {
+        let path = entry.map_err(|e| io("list", dir, e))?.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort_unstable();
+    if dirs.is_empty() {
+        return Err(refuse(
+            "tasks",
+            format!("{}: no task directory", dir.display()),
+        ));
+    }
+    dirs.iter().map(|d| load_task(d)).collect()
+}
+
+// ── Configuration ───────────────────────────────────────────────────────────
+
+/// What a run needs beside the profile and the tasks. Every path is absolute:
+/// the library looks nothing up.
+#[derive(Debug, Clone)]
+pub struct BenchConfig {
+    /// The `cortex` binary.
+    pub cortex: PathBuf,
+    /// Arguments placed before `repair`. Empty for the real binary; a test
+    /// stub that stands in for `cortex` is `/bin/sh` with `-c <program> <name>`
+    /// here. A run with leading arguments is marked in its rows.
+    pub cortex_leading_args: Vec<String>,
+    /// The `axon` interpreter: handed to `cortex` as `--axon`, and used by the
+    /// harness for the hidden check.
+    pub axon: PathBuf,
+    /// The `--generator` value: `none`, `literal:BODY`, `cmd:PATH` or
+    /// `ai:MODEL`.
+    pub generator: String,
+    /// Deadline of one `cortex repair` child. The only termination the
+    /// harness enforces itself.
+    pub run_deadline: Duration,
+    /// Deadline of one hidden-check run.
+    pub check_deadline: Duration,
+    /// Cap on each captured stream of a child.
+    pub max_output_bytes: usize,
+    /// The directory the copies are made in: `<out_dir>/<arm>/<task>/`. Each
+    /// copy must not exist yet.
+    pub out_dir: PathBuf,
+    /// Cancels the run: the child in flight is killed and no further child
+    /// is started.
+    pub cancel: Option<CancelToken>,
+}
+
+impl BenchConfig {
+    /// The default cap on a captured stream: 8 MiB. The `cortex-repair/1`
+    /// document carries the whole episode and must not be cut.
+    pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 << 20;
+
+    /// A configuration with a 10-minute run deadline, a 2-minute check
+    /// deadline, the default output cap, no leading arguments and no
+    /// cancellation.
+    pub fn new(
+        cortex: impl Into<PathBuf>,
+        axon: impl Into<PathBuf>,
+        generator: impl Into<String>,
+        out_dir: impl Into<PathBuf>,
+    ) -> Self {
+        BenchConfig {
+            cortex: cortex.into(),
+            cortex_leading_args: Vec::new(),
+            axon: axon.into(),
+            generator: generator.into(),
+            run_deadline: Duration::from_secs(600),
+            check_deadline: Duration::from_secs(120),
+            max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
+            out_dir: out_dir.into(),
+            cancel: None,
+        }
+    }
+}
+
+/// The generator family of a `--generator` value, or `None` for a value
+/// `cortex repair` does not define.
+fn generator_family(spec: &str) -> Option<&'static str> {
+    if spec == "none" {
+        return Some("none");
+    }
+    ["literal", "cmd", "ai"].into_iter().find(|family| {
+        spec.strip_prefix(family)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+// ── The run record ──────────────────────────────────────────────────────────
+
+/// One arm as it was run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmRecord {
+    /// The arm name.
+    pub arm: &'static str,
+    /// The profile the arm ran under. Its `termination` and
+    /// `mandatory_obligation_refs` are the supplied profile's, unchanged.
+    pub profile: IntelligenceStrategyProfile,
+    /// The flags the profile mapped to.
+    pub flags: RepairFlags,
+}
+
+/// What [`bench()`] returns: the rows and the record of what ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchRun {
+    /// The two arms, baseline first.
+    pub arms: [ArmRecord; 2],
+    /// The `--generator` value every child was given.
+    pub generator: String,
+    /// The task names, in run order.
+    pub tasks: Vec<String>,
+    /// One row per task and arm: task by task, baseline first.
+    pub rows: Vec<Measurement>,
+}
+
+impl BenchRun {
+    /// The row for one task under one arm.
+    pub fn row(&self, task: &str, arm: &str) -> Option<&Measurement> {
+        self.rows.iter().find(|r| r.task == task && r.arm == arm)
+    }
+
+    /// The run record as a JSON value: the arms with their profiles and
+    /// flags, the generator, the tasks and the rows.
+    pub fn to_value(&self) -> Value {
+        let arms: Vec<Value> = self
+            .arms
+            .iter()
+            .map(|a| {
+                json!({
+                    "arm": a.arm,
+                    "profile": a.profile.to_value(),
+                    "max_proposals": a.flags.max_proposals,
+                    "candidates": a.flags.candidates,
+                })
+            })
+            .collect();
+        json!({
+            "arms": arms,
+            "generator": self.generator,
+            "tasks": self.tasks,
+            "rows": self.rows.iter().map(Measurement::to_value).collect::<Vec<_>>(),
+        })
+    }
+}
+
+// ── The hidden check ────────────────────────────────────────────────────────
+
+/// The token `axon test --completion-key-stdin` prints for a test whose body
+/// ran to its end: HMAC-SHA256 of `"axon-test-completion/1\0" + name` under
+/// `key`, in lowercase hex. A passing row without it is a test that stopped
+/// the process instead of returning, and is not a pass.
+pub fn completion_token(key: &[u8], name: &str) -> String {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let inner = Sha256::new()
+        .chain_update(k.map(|b| b ^ 0x36))
+        .chain_update(b"axon-test-completion/1\0")
+        .chain_update(name.as_bytes())
+        .finalize();
+    let outer = Sha256::new()
+        .chain_update(k.map(|b| b ^ 0x5c))
+        .chain_update(inner)
+        .finalize();
+    hex(&outer)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// A fresh 32-byte key for one hidden-check run. Drawn from the standard
+/// library's randomly seeded hasher state, so the library opens no file and
+/// reads no environment for it.
+fn fresh_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (n, chunk) in key.chunks_mut(8).enumerate() {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_usize(n);
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    key
+}
+
+/// What one hidden-check run established, and why when it is not a verdict.
+///
+/// `PASS` needs all of: the process exited, its `--json` output has a summary
+/// line, the row named `hidden_check` says `ok` and carries the completion
+/// token for `key`, and no row of that name says `failed`. A summary with
+/// anything else for that name is `FAIL`. No summary (the file does not
+/// compile, the interpreter refused its arguments) or a timeout is
+/// `INCONCLUSIVE`; a check that was cancelled or could not start is
+/// `NOT_RUN`.
+pub fn hidden_verdict(
+    outcome: &ProcOutcome,
+    hidden_check: &str,
+    key: &[u8],
+) -> (VerificationStatus, Option<String>) {
+    let code = match &outcome.end {
+        ProcEnd::Exited(code) => *code,
+        ProcEnd::Signaled(signal) => {
+            return (
+                VerificationStatus::Inconclusive,
+                Some(format!("hidden check ended by signal {signal}")),
+            )
+        }
+        ProcEnd::TimedOut => {
+            return (
+                VerificationStatus::Inconclusive,
+                Some("hidden check timed out".to_string()),
+            )
+        }
+        ProcEnd::Cancelled => {
+            return (
+                VerificationStatus::NotRun,
+                Some("hidden check cancelled".to_string()),
+            )
+        }
+        ProcEnd::SpawnFailed(why) => {
+            return (
+                VerificationStatus::NotRun,
+                Some(format!("hidden check could not start: {why}")),
+            )
+        }
+    };
+    if outcome.output_truncated {
+        return (
+            VerificationStatus::Inconclusive,
+            Some("hidden check output was cut at the cap".to_string()),
+        );
+    }
+    let want = completion_token(key, hidden_check);
+    let (mut summary, mut passed, mut failed) = (false, false, false);
+    for line in String::from_utf8_lossy(&outcome.stdout).lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if row["type"] == "summary" {
+            summary = true;
+        } else if row["name"] == hidden_check {
+            match row["status"].as_str() {
+                Some("ok") if row["completion"] == want.as_str() => passed = true,
+                // `ok` without the token, `failed`, or a status this harness
+                // does not know: none of them is a pass.
+                _ => failed = true,
+            }
+        }
+    }
+    if !summary {
+        return (
+            VerificationStatus::Inconclusive,
+            Some(format!(
+                "hidden check did not complete (exit {code}, no summary)"
+            )),
+        );
+    }
+    if passed && !failed {
+        (VerificationStatus::Pass, None)
+    } else {
+        (VerificationStatus::Fail, None)
+    }
+}
+
+// ── One run ─────────────────────────────────────────────────────────────────
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir(to).map_err(|e| io("create", to, e))?;
+    for entry in std::fs::read_dir(from).map_err(|e| io("list", from, e))? {
+        let entry = entry.map_err(|e| io("list", from, e))?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().map_err(|e| io("stat", &source, e))?;
+        if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target).map_err(|e| io("copy", &source, e))?;
+        } else {
+            return Err(refuse(
+                "tasks",
+                format!("{}: not a regular file or directory", source.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn unknown_metrics() -> [Metric; 4] {
+    [
+        Metric::unknown("not attributed: cortex-repair/1 reports no generated-token count"),
+        Metric::unknown("not attributed: cortex-repair/1 reports no forced-token count"),
+        Metric::unknown("not attributed: a child process carries no device-time attribution"),
+        Metric::unknown("not measured: peak memory of the child process group"),
+    ]
+}
+
+struct Arm<'a> {
+    record: &'a ArmRecord,
+    limitations: &'a [String],
+}
+
+fn cancelled(config: &BenchConfig) -> bool {
+    config
+        .cancel
+        .as_ref()
+        .is_some_and(CancelToken::is_cancelled)
+}
+
+/// The largest integer the canonical profile carries (2^53 - 1).
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Rewrite every number of `value` that the canonical profile has no form
+/// for (a fraction, an exponent, an integer beyond 2^53 - 1) as the string of
+/// its JSON text, and return how many were rewritten. The profile has no
+/// floats, and a row must have canonical bytes.
+fn strings_for_non_canonical_numbers(value: &mut Value) -> usize {
+    match value {
+        Value::Number(n) => {
+            let canonical = n.as_i64().map(i64::unsigned_abs).or(n.as_u64());
+            if canonical.is_some_and(|magnitude| magnitude <= MAX_SAFE_INTEGER) {
+                0
+            } else {
+                *value = Value::String(n.to_string());
+                1
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(strings_for_non_canonical_numbers)
+            .sum(),
+        Value::Object(map) => map
+            .values_mut()
+            .map(strings_for_non_canonical_numbers)
+            .sum(),
+        Value::Null | Value::Bool(_) | Value::String(_) => 0,
+    }
+}
+
+/// The `cortex-repair/1` document in the child's standard output, if it
+/// printed one that parses.
+fn cortex_report(outcome: &ProcOutcome) -> Option<Value> {
+    if outcome.output_truncated {
+        return None;
+    }
+    let text = std::str::from_utf8(&outcome.stdout).ok()?;
+    let value: Value = serde_json::from_str(text.trim()).ok()?;
+    (value["schema"] == CORTEX_REPORT_SCHEMA).then_some(value)
+}
+
+fn run_one(
+    runner: &dyn ProcRunner,
+    task: &BenchTask,
+    arm: &Arm<'_>,
+    config: &BenchConfig,
+) -> Result<Measurement> {
+    let [tokens_generated, tokens_forced, device_ms, peak_memory_bytes] = unknown_metrics();
+    let mut row = Measurement {
+        task: task.name.clone(),
+        arm: arm.record.arm.to_string(),
+        execution_status: ExecutionStatus::Cancelled,
+        verification_status: VerificationStatus::NotRun,
+        claim: CandidateClaim {
+            accepted: false,
+            exit_code: None,
+            report: None,
+        },
+        proposals_used: None,
+        wall_ms: 0,
+        timed_out: false,
+        cancel_requested: true,
+        cancel_acknowledged: true,
+        tokens_generated,
+        tokens_forced,
+        device_ms,
+        peak_memory_bytes,
+        limitations: arm.limitations.to_vec(),
+    };
+    // Cancelled before the run: a row, and nothing is copied or started.
+    if cancelled(config) {
+        return Ok(row);
+    }
+    let copy = config.out_dir.join(arm.record.arm).join(&task.name);
+    copy_tree(&task.dir, &copy)?;
+
+    let ai = generator_family(&config.generator) == Some("ai");
+    let env_remove: Vec<String> = if ai {
+        Vec::new()
+    } else {
+        REMOVED_ENV.iter().map(|v| v.to_string()).collect()
+    };
+    let mut args = config.cortex_leading_args.clone();
+    args.extend(
+        [
+            "repair",
+            "--workspace",
+            &copy.to_string_lossy(),
+            "--file",
+            &task.file,
+            "--check",
+            &task.hidden_check,
+            "--axon",
+            &config.axon.to_string_lossy(),
+            "--ranker",
+            "spectrum",
+            "--audit",
+            "off",
+            "--write-prefix",
+            &task.file,
+        ]
+        .map(str::to_string),
+    );
+    args.extend(arm.record.flags.to_args());
+    args.extend(["--generator".to_string(), config.generator.clone()]);
+    args.push("--json".to_string());
+    let outcome = runner.run(&ProcRequest {
+        program: config.cortex.clone(),
+        args,
+        cwd: Some(copy.clone()),
+        env_remove: env_remove.clone(),
+        env_set: Vec::new(),
+        stdin: None,
+        deadline: config.run_deadline,
+        cancel: config.cancel.clone(),
+        max_output_bytes: config.max_output_bytes,
+    });
+
+    row.execution_status = execution_status(&outcome.end);
+    row.timed_out = outcome.end == ProcEnd::TimedOut;
+    row.wall_ms = u64::try_from(outcome.elapsed.as_millis()).unwrap_or(u64::MAX);
+    row.cancel_acknowledged = outcome.end == ProcEnd::Cancelled;
+    row.cancel_requested = row.cancel_acknowledged || cancelled(config);
+    let exit_code = match outcome.end {
+        ProcEnd::Exited(code) => Some(code),
+        _ => None,
+    };
+    let mut report = cortex_report(&outcome);
+    row.proposals_used = report
+        .as_ref()
+        .and_then(|r| r["budget"]["proposals_used"].as_u64());
+    if let Some(report) = &mut report {
+        // The document as printed stays beside the copy; the row carries it
+        // in the canonical number profile.
+        let raw = config
+            .out_dir
+            .join(arm.record.arm)
+            .join(format!("{}{RAW_REPORT_SUFFIX}", task.name));
+        std::fs::write(&raw, &outcome.stdout).map_err(|e| io("write", &raw, e))?;
+        let rewritten = strings_for_non_canonical_numbers(report);
+        if rewritten > 0 {
+            row.limitations.push(format!(
+                "claim.report: non-integer numbers are written as strings (the canonical profile has no floats); the document as printed is `<arm>/<task>{RAW_REPORT_SUFFIX}` in the output directory"
+            ));
+        }
+    }
+    row.claim = CandidateClaim {
+        // The claim is the exit code: 0 is the one code by which `cortex
+        // repair` says a hidden check confirmed the repair.
+        accepted: exit_code == Some(0),
+        exit_code: exit_code.map(i64::from),
+        report,
+    };
+    if outcome.output_truncated {
+        row.limitations
+            .push("the candidate's output was cut at the cap".to_string());
+    }
+    row.limitations
+        .extend(survivors_limitation(&outcome.survivors).map(|l| format!("the candidate: {l}")));
+    match &outcome.end {
+        ProcEnd::Signaled(signal) => row
+            .limitations
+            .push(format!("the candidate was ended by signal {signal}")),
+        ProcEnd::SpawnFailed(why) => row
+            .limitations
+            .push(format!("the candidate could not start: {why}")),
+        ProcEnd::Exited(code) if !EXIT_STATUS.iter().any(|(c, _)| c == code) => {
+            row.limitations.push(format!(
+                "exit code {code} is not one `cortex repair` documents"
+            ))
+        }
+        ProcEnd::Exited(_) | ProcEnd::TimedOut | ProcEnd::Cancelled => {}
+    }
+    if row.cancel_acknowledged {
+        return Ok(row);
+    }
+
+    // The verdict: the harness's own run of the hidden check on the copy.
+    let key = fresh_key();
+    let mut stdin = hex(&key).into_bytes();
+    stdin.push(b'\n');
+    let check = runner.run(&ProcRequest {
+        program: config.axon.clone(),
+        args: [
+            "test",
+            &copy.join(&task.file).to_string_lossy(),
+            "--json",
+            "--filter",
+            &task.hidden_check,
+            "--exact",
+            "--completion-key-stdin",
+        ]
+        .map(str::to_string)
+        .to_vec(),
+        cwd: Some(copy),
+        env_remove,
+        env_set: Vec::new(),
+        stdin: Some(stdin),
+        deadline: config.check_deadline,
+        cancel: config.cancel.clone(),
+        max_output_bytes: config.max_output_bytes,
+    });
+    let (verdict, why) = hidden_verdict(&check, &task.hidden_check, &key);
+    row.limitations.extend(why);
+    row.limitations
+        .extend(survivors_limitation(&check.survivors).map(|l| format!("the hidden check: {l}")));
+    row.cancel_requested = row.cancel_requested || cancelled(config);
+    row.verification_status = match (verdict, row.execution_status) {
+        // A pass is a pass only on a run that ended as a success: a timeout,
+        // an error or an unsupported task is never rounded up.
+        (VerificationStatus::Pass, status) if status != ExecutionStatus::Success => {
+            row.limitations.push(format!(
+                "the hidden check passed on a run that ended {status}; not counted as a pass"
+            ));
+            VerificationStatus::Inconclusive
+        }
+        (verdict, _) => verdict,
+    };
+    row.check()?;
+    Ok(row)
+}
+
+/// Run every task under both arms and return one row per task and arm.
+///
+/// Refuses, naming the field, before anything runs: a profile outside the
+/// closed mapping ([`repair_flags`]); a `generator` that is not `none`,
+/// `literal:`, `cmd:` or `ai:`; a `cortex`, `axon` or `out_dir` that is not
+/// absolute; a zero deadline; no task; two tasks of one name. A copy
+/// directory that already exists is an error when its run is reached.
+///
+/// Each child gets `repair --workspace <copy> --file <file> --check <hidden>
+/// --axon <axon> --ranker spectrum --audit off --write-prefix <file>
+/// --max-proposals N --candidates M --generator <spec> --json`, and an
+/// environment without [`REMOVED_ENV`] unless the generator is `ai:`.
+pub fn bench(
+    runner: &dyn ProcRunner,
+    profile: &IntelligenceStrategyProfile,
+    tasks: &[BenchTask],
+    config: &BenchConfig,
+) -> Result<BenchRun> {
+    let baseline = baseline_profile(profile)?;
+    let arms = [
+        ArmRecord {
+            arm: ARM_BASELINE,
+            flags: repair_flags(&baseline)?,
+            profile: baseline,
+        },
+        ArmRecord {
+            arm: ARM_FIXED_STRATEGY,
+            flags: repair_flags(profile)?,
+            profile: profile.clone(),
+        },
+    ];
+    let family = generator_family(&config.generator).ok_or_else(|| {
+        refuse(
+            "generator",
+            format!(
+                "{:?} is not `none`, `literal:BODY`, `cmd:PATH` or `ai:MODEL`",
+                config.generator
+            ),
+        )
+    })?;
+    for (field, path) in [
+        ("cortex", &config.cortex),
+        ("axon", &config.axon),
+        ("out_dir", &config.out_dir),
+    ] {
+        if !path.is_absolute() {
+            return Err(refuse(
+                field,
+                format!("{}: an absolute path is required", path.display()),
+            ));
+        }
+    }
+    for (field, deadline) in [
+        ("run_deadline", config.run_deadline),
+        ("check_deadline", config.check_deadline),
+    ] {
+        if deadline.is_zero() {
+            return Err(refuse(field, "zero"));
+        }
+    }
+    if tasks.is_empty() {
+        return Err(refuse("tasks", "no task"));
+    }
+    for (n, task) in tasks.iter().enumerate() {
+        if !is_name(&task.name) {
+            return Err(refuse(format!("tasks[{n}].name"), "not `[A-Za-z0-9._-]+`"));
+        }
+        if tasks[..n].iter().any(|earlier| earlier.name == task.name) {
+            return Err(refuse(
+                format!("tasks[{n}].name"),
+                format!("duplicate task name {:?}", task.name),
+            ));
+        }
+    }
+
+    let mut limitations =
+        vec!["plain child processes: no CX-13 isolation and no execution receipt".to_string()];
+    if family != "ai" {
+        limitations.push(mock_limitation(MockPart::Generator, family));
+    }
+    if !config.cortex_leading_args.is_empty() {
+        limitations.push(mock_limitation(
+            MockPart::Executor,
+            &format!(
+                "{} with leading arguments stands in for cortex",
+                config.cortex.display()
+            ),
+        ));
+    }
+    for arm in &arms {
+        let dir = config.out_dir.join(arm.arm);
+        std::fs::create_dir_all(&dir).map_err(|e| io("create", &dir, e))?;
+    }
+    let mut rows = Vec::with_capacity(tasks.len() * arms.len());
+    for task in tasks {
+        for record in &arms {
+            let arm = Arm {
+                record,
+                limitations: &limitations,
+            };
+            rows.push(run_one(runner, task, &arm, config)?);
+        }
+    }
+    Ok(BenchRun {
+        arms,
+        generator: config.generator.clone(),
+        tasks: tasks.iter().map(|t| t.name.clone()).collect(),
+        rows,
+    })
+}

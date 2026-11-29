@@ -1,0 +1,930 @@
+//! The performance report (FI-6): measurement rows in, a
+//! [`PerformanceReportPayload`] out, and the Pareto view computed from one.
+//!
+//! # What a report is built from
+//!
+//! A [`MeasurementSet`]: the rows, the assigned tasks, which arm is the
+//! incumbent and which the candidate, the three references the payload names,
+//! the baselines and the lifecycle costs. Rows do not carry lifecycle costs,
+//! so the caller states each one, as a quantity or as unknown with a reason.
+//!
+//! # Counts (I022)
+//!
+//! Every arm is counted against the assigned tasks. A (task, arm) pair with no
+//! row, with two rows, or a row for a task that was not assigned, is refused:
+//! a run that timed out or died is still a row, so a missing row is a lost
+//! trial and not a zero.
+//!
+//! * `verified_successes`: rows whose verification status is `PASS`;
+//! * `accepted`: rows whose claim is accepted; `wrong_accepted`: those of
+//!   them that are not `PASS`; `abstained`: rows whose claim is not accepted,
+//!   so `accepted + abstained == tasks_total`;
+//! * `timed_out`, `cancel_requested`, `cancel_acknowledged`: rows with the
+//!   flag.
+//!
+//! # Metrics (I021)
+//!
+//! All arithmetic is on integers: a quantity is a [`Decimal`], an exact count
+//! of 10^-18, read from and written to a decimal string. A total is known only
+//! when every run reports it in one unit; otherwise it is `null` with the
+//! reason. A wall-time percentile is the nearest-rank value and is known only
+//! when at least one run lies at or beyond it (`runs * (100 - p) >= 100`):
+//! p50 needs 2 runs, p95 needs 20.
+//!
+//! # Advice
+//!
+//! The recommendation is advice to the proposer and never an admission:
+//!
+//! 1. `HOLD` when any row has a limitation that marks stub data
+//!    ([`is_mock_limitation`]), or any required metric of any arm or any
+//!    lifecycle cost is unknown;
+//! 2. else `STOP` when the candidate has fewer verified successes than the
+//!    incumbent, or the incumbent dominates it on (verified successes, cost,
+//!    latency);
+//! 3. else `SUBMIT` when there is a break-even, which needs matched
+//!    correctness and a measured positive saving;
+//! 4. else `HOLD`.
+//!
+//! Correctness is matched when the candidate verifies every task the
+//! incumbent verifies and has no more wrong acceptances.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde_json::Value;
+
+use super::{is_mock_limitation, Measurement};
+use crate::contracts::walk::{ArrayRule, Obj, Out};
+use crate::contracts::{
+    is_decimal_string, BreakEven, Contract, LifecycleCosts, Metric, PerformanceArm,
+    PerformanceReportPayload, Recommendation, VerificationStatus, DIRECT_NATIVE,
+    REQUIRED_ARM_METRICS,
+};
+use crate::error::{ForgeError, Result};
+
+/// The arm metric the cost axis and the saving are read from.
+pub const COST_METRIC: &str = "device_ms_total";
+/// The arm metric the latency axis is read from.
+pub const LATENCY_METRIC: &str = "wall_ms_p50";
+/// Total wall time of an arm, a metric beyond the six required ones.
+pub const WALL_MS_TOTAL: &str = "wall_ms_total";
+/// Total proposals an arm used, a metric beyond the six required ones.
+pub const PROPOSALS_USED_TOTAL: &str = "proposals_used_total";
+/// The limitation that carries the reason for a `null` break-even starts with
+/// this.
+pub const BREAK_EVEN: &str = "break_even:";
+/// The limitation for a named baseline that has no arm in the rows starts
+/// with this.
+pub const BASELINE_NOT_MEASURED: &str = "baseline_not_measured:";
+
+const FRACTION_DIGITS: usize = 18;
+const ONE: i128 = 1_000_000_000_000_000_000;
+
+/// An exact decimal quantity: an integer count of 10^-18.
+///
+/// It reads the PKG metric pattern `^-?(0|[1-9][0-9]*)(\.[0-9]+)?$` with at
+/// most 20 integer digits and 18 significant fraction digits; anything larger
+/// or finer is out of range and is reported as unknown, never rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Decimal(i128);
+
+impl Decimal {
+    /// Zero.
+    pub const ZERO: Decimal = Decimal(0);
+
+    /// `None` when `s` is not a decimal string or is out of range.
+    pub fn parse(s: &str) -> Option<Decimal> {
+        if !is_decimal_string(s) {
+            return None;
+        }
+        let (negative, body) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+        let fraction = fraction.trim_end_matches('0');
+        if whole.len() > 20 || fraction.len() > FRACTION_DIGITS {
+            return None;
+        }
+        let mut magnitude = whole.parse::<i128>().ok()?.checked_mul(ONE)?;
+        if !fraction.is_empty() {
+            let mut units = fraction.parse::<i128>().ok()?;
+            for _ in fraction.len()..FRACTION_DIGITS {
+                units *= 10;
+            }
+            magnitude += units;
+        }
+        Some(Decimal(if negative { -magnitude } else { magnitude }))
+    }
+
+    /// The sum, `None` on overflow.
+    pub fn checked_add(self, other: Decimal) -> Option<Decimal> {
+        self.0.checked_add(other.0).map(Decimal)
+    }
+
+    /// The difference, `None` on overflow.
+    pub fn checked_sub(self, other: Decimal) -> Option<Decimal> {
+        self.0.checked_sub(other.0).map(Decimal)
+    }
+}
+
+impl From<u64> for Decimal {
+    fn from(n: u64) -> Decimal {
+        // u64::MAX * 10^18 is below i128::MAX.
+        Decimal(i128::from(n) * ONE)
+    }
+}
+
+/// The shortest decimal string of the value: no trailing fraction zeros, no
+/// `-0`.
+impl fmt::Display for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let magnitude = self.0.unsigned_abs();
+        let one = ONE.unsigned_abs();
+        if self.0 < 0 {
+            f.write_str("-")?;
+        }
+        write!(f, "{}", magnitude / one)?;
+        let fraction = magnitude % one;
+        if fraction != 0 {
+            let digits = format!("{fraction:018}");
+            write!(f, ".{}", digits.trim_end_matches('0'))?;
+        }
+        Ok(())
+    }
+}
+
+/// The rows of one comparison, and what they are rows of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasurementSet {
+    /// One row per (task, arm), in any order.
+    pub rows: Vec<Measurement>,
+    /// The assigned tasks: the denominator of every arm. At least one, no
+    /// repeats.
+    pub tasks: Vec<String>,
+    /// The arm that is the incumbent.
+    pub incumbent_arm: String,
+    /// The arm that is the candidate; not the incumbent arm.
+    pub candidate_arm: String,
+    /// The incumbent's immutable reference, carried into the payload.
+    pub incumbent_ref: String,
+    /// The candidate's immutable reference, carried into the payload.
+    pub candidate_ref: String,
+    /// The workload's reference, carried into the payload.
+    pub workload_ref: String,
+    /// The baselines of the experiment; contains `direct_native` (I009). A
+    /// baseline with no arm of that name in the rows is reported as not
+    /// measured.
+    pub baselines: Vec<String>,
+    /// The five lifecycle cost categories (I020). The break-even reads
+    /// `discovery` and `maintenance`, in the unit of [`COST_METRIC`].
+    pub lifecycle_costs: LifecycleCosts,
+}
+
+impl MeasurementSet {
+    /// Reads a set from two strict-parsed documents, the JSON input of
+    /// `forge-intel perf report`.
+    ///
+    /// `run` holds what was measured: `tasks` and `rows`. The record
+    /// [`crate::bench::BenchRun::to_value`] writes is such a document; its
+    /// `arms` and `generator` say how the rows were made and are not read.
+    /// `comparison` is a closed object that says what the rows are rows of:
+    /// `incumbent_arm`, `candidate_arm`, `incumbent_ref`, `candidate_ref`,
+    /// `workload_ref`, `baselines` and `lifecycle_costs` (the five
+    /// categories, each a metric).
+    ///
+    /// Only the shape is read here; [`report`] applies the rules.
+    pub fn from_values(run: &Value, comparison: &Value) -> Result<MeasurementSet> {
+        const RUN: &str = "measurement-run";
+        const COMPARISON: &str = "measurement-comparison";
+        let mut r = Obj::new(RUN, "$", run)?;
+        let tasks = r.strings("tasks", ArrayRule::ANY)?;
+        let rows = r
+            .array("rows", 0)?
+            .into_iter()
+            .map(|(_, row)| Measurement::from_value(row))
+            .collect::<Result<Vec<_>>>()?;
+        r.opt("arms");
+        r.opt("generator");
+        r.finish()?;
+        let mut c = Obj::new(COMPARISON, "$", comparison)?;
+        let set = MeasurementSet {
+            rows,
+            tasks,
+            incumbent_arm: c.string("incumbent_arm", 0)?,
+            candidate_arm: c.string("candidate_arm", 0)?,
+            incumbent_ref: c.string("incumbent_ref", 0)?,
+            candidate_ref: c.string("candidate_ref", 0)?,
+            workload_ref: c.string("workload_ref", 0)?,
+            baselines: c.strings("baselines", ArrayRule::ANY)?,
+            lifecycle_costs: LifecycleCosts::read(COMPARISON, c.object("lifecycle_costs")?)?,
+        };
+        c.finish()?;
+        Ok(set)
+    }
+}
+
+/// The task names that occur in `rows`, ascending, each once: the assigned
+/// tasks for a caller that holds no separate list. A task that no arm has a
+/// row for cannot be seen this way.
+pub fn tasks_in(rows: &[Measurement]) -> Vec<String> {
+    let names: BTreeSet<&str> = rows.iter().map(|r| r.task.as_str()).collect();
+    names.into_iter().map(str::to_string).collect()
+}
+
+fn refuse(field: impl Into<String>, reason: impl Into<String>) -> ForgeError {
+    ForgeError::refused("perf.report", field, reason)
+}
+
+/// Refuses a known quantity below zero: nothing a row or a lifecycle cost
+/// measures (time, tokens, bytes, cost) can be negative, and a negative entry
+/// would otherwise be summed into a total or lower a cost. Zero written with
+/// a sign is zero.
+fn non_negative(field: impl Into<String>, metric: &Metric) -> Result<()> {
+    match metric {
+        Metric::Known { value, .. } if Decimal::parse(value).is_some_and(|d| d < Decimal::ZERO) => {
+            Err(refuse(
+                field,
+                format!("{value} is negative; a measured quantity is at least zero"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Why there is no break-even.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoBreakEven {
+    /// A quantity the arithmetic needs is unknown.
+    Unknown {
+        /// `discovery`, `maintenance`, `incumbent cost` or `candidate cost`.
+        quantity: &'static str,
+        /// The reason the metric gives.
+        reason: String,
+    },
+    /// The four quantities are not in one unit.
+    UnitMismatch {
+        /// The units of discovery, maintenance, incumbent cost and candidate
+        /// cost, in that order.
+        units: [String; 4],
+    },
+    /// A lifecycle cost is negative.
+    NegativeCost(&'static str),
+    /// A quantity is outside what [`Decimal`] holds, or the result does not
+    /// fit 64 bits.
+    OutOfRange,
+    /// No request was measured, so there is no per-request saving.
+    NoRequests,
+    /// The candidate costs exactly what the incumbent costs.
+    ZeroSaving,
+    /// The candidate costs more than the incumbent.
+    NegativeSaving,
+    /// The candidate misses a task the incumbent verifies, or accepts more
+    /// wrong results. A saving bought with correctness is not a saving.
+    CorrectnessNotMatched,
+}
+
+impl fmt::Display for NoBreakEven {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NoBreakEven::Unknown { quantity, reason } => {
+                write!(f, "{quantity} is unknown: {reason}")
+            }
+            NoBreakEven::UnitMismatch { units } => write!(
+                f,
+                "the quantities are in different units: discovery {}, maintenance {}, \
+                 incumbent cost {}, candidate cost {}",
+                units[0], units[1], units[2], units[3]
+            ),
+            NoBreakEven::NegativeCost(quantity) => write!(f, "{quantity} is negative"),
+            NoBreakEven::OutOfRange => {
+                f.write_str("a quantity is outside the supported decimal range")
+            }
+            NoBreakEven::NoRequests => f.write_str("no request was measured"),
+            NoBreakEven::ZeroSaving => f.write_str("the measured saving is zero"),
+            NoBreakEven::NegativeSaving => f.write_str("the measured saving is negative"),
+            NoBreakEven::CorrectnessNotMatched => f.write_str("correctness is not matched"),
+        }
+    }
+}
+
+/// The break-even request count: the least `N >= 1` with `N * s >= D + M`,
+/// where `D` is `discovery`, `M` is `maintenance` and `s`, the per-request
+/// saving, is `(incumbent_cost - candidate_cost) / requests`. That is
+/// `ceil((D + M) / s)`, and 1 when `D + M` is zero.
+///
+/// Exact: the four quantities are scaled integers and the division is one
+/// integer ceiling, `ceil((D + M) * requests / (incumbent_cost -
+/// candidate_cost))`. Whether correctness is matched is the caller's
+/// knowledge; [`report`] asks only when it is.
+pub fn break_even(
+    discovery: &Metric,
+    maintenance: &Metric,
+    incumbent_cost: &Metric,
+    candidate_cost: &Metric,
+    requests: u64,
+) -> std::result::Result<u64, NoBreakEven> {
+    let named = [
+        ("discovery", discovery),
+        ("maintenance", maintenance),
+        ("incumbent cost", incumbent_cost),
+        ("candidate cost", candidate_cost),
+    ];
+    let mut values = [Decimal::ZERO; 4];
+    let mut units = [""; 4];
+    for (slot, (quantity, metric)) in named.into_iter().enumerate() {
+        match metric {
+            Metric::Unknown { unknown_reason } => {
+                return Err(NoBreakEven::Unknown {
+                    quantity,
+                    reason: unknown_reason.clone(),
+                })
+            }
+            Metric::Known { value, unit, .. } => {
+                values[slot] = Decimal::parse(value).ok_or(NoBreakEven::OutOfRange)?;
+                units[slot] = unit.as_str();
+            }
+        }
+    }
+    if units.iter().any(|unit| *unit != units[0]) {
+        return Err(NoBreakEven::UnitMismatch {
+            units: units.map(str::to_string),
+        });
+    }
+    let [discovery, maintenance, incumbent, candidate] = values;
+    for (quantity, value) in [("discovery", discovery), ("maintenance", maintenance)] {
+        if value < Decimal::ZERO {
+            return Err(NoBreakEven::NegativeCost(quantity));
+        }
+    }
+    if requests == 0 {
+        return Err(NoBreakEven::NoRequests);
+    }
+    let saving = incumbent
+        .checked_sub(candidate)
+        .ok_or(NoBreakEven::OutOfRange)?;
+    if saving == Decimal::ZERO {
+        return Err(NoBreakEven::ZeroSaving);
+    }
+    if saving < Decimal::ZERO {
+        return Err(NoBreakEven::NegativeSaving);
+    }
+    let cost = discovery
+        .checked_add(maintenance)
+        .ok_or(NoBreakEven::OutOfRange)?;
+    // Both are counts of 10^-18, so the scale cancels in the quotient.
+    let numerator = cost
+        .0
+        .unsigned_abs()
+        .checked_mul(u128::from(requests))
+        .ok_or(NoBreakEven::OutOfRange)?;
+    let count = numerator.div_ceil(saving.0.unsigned_abs());
+    u64::try_from(count.max(1)).map_err(|_| NoBreakEven::OutOfRange)
+}
+
+fn known(value: Decimal, unit: &str, runs: u64) -> Metric {
+    Metric::Known {
+        value: value.to_string(),
+        unit: unit.to_string(),
+        sample_count: Some(runs),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Fold {
+    Sum,
+    Max,
+}
+
+/// One quantity over the runs of an arm: known only when every run reports it
+/// in one unit.
+fn fold(per_run: &[&Metric], how: Fold) -> Metric {
+    let runs = per_run.len() as u64;
+    let unknown: Vec<&str> = per_run
+        .iter()
+        .filter_map(|metric| match metric {
+            Metric::Unknown { unknown_reason } => Some(unknown_reason.as_str()),
+            Metric::Known { .. } => None,
+        })
+        .collect();
+    if let Some(first) = unknown.first() {
+        return Metric::unknown(format!(
+            "{} of {runs} runs did not report it: {first}",
+            unknown.len()
+        ));
+    }
+    let mut total: Option<(Decimal, &str)> = None;
+    for metric in per_run {
+        let Metric::Known { value, unit, .. } = metric else {
+            continue;
+        };
+        let Some(value) = Decimal::parse(value) else {
+            return Metric::unknown(format!("{value} is outside the supported decimal range"));
+        };
+        total = Some(match total {
+            None => (value, unit.as_str()),
+            Some((_, seen)) if seen != unit => {
+                return Metric::unknown(format!(
+                    "the runs report it in different units: {seen}, {unit}"
+                ))
+            }
+            Some((so_far, seen)) => match how {
+                Fold::Max => (so_far.max(value), seen),
+                Fold::Sum => match so_far.checked_add(value) {
+                    Some(sum) => (sum, seen),
+                    None => {
+                        return Metric::unknown("the total is outside the supported decimal range")
+                    }
+                },
+            },
+        });
+    }
+    match total {
+        Some((value, unit)) => known(value, unit, runs),
+        None => Metric::unknown("no run was measured"),
+    }
+}
+
+/// The nearest-rank percentile of ascending wall times: the smallest value
+/// with at least `p` percent of the runs at or below it.
+fn percentile(ascending: &[u64], p: u64) -> Metric {
+    let runs = ascending.len() as u64;
+    let needed = 100u64.div_ceil(100 - p);
+    if runs < needed {
+        return Metric::unknown(format!(
+            "too few samples: {runs} runs, p{p} needs at least {needed}"
+        ));
+    }
+    let rank = (p * runs).div_ceil(100) as usize;
+    known(Decimal::from(ascending[rank - 1]), "ms", runs)
+}
+
+fn passed(run: &Measurement) -> bool {
+    run.verification_status == VerificationStatus::Pass
+}
+
+/// One arm from its runs, which are one per assigned task.
+fn arm(name: &str, runs: &[&Measurement]) -> PerformanceArm {
+    let count = |holds: fn(&Measurement) -> bool| runs.iter().filter(|r| holds(r)).count() as u64;
+    let tasks_total = runs.len() as u64;
+
+    let mut walls: Vec<u64> = runs.iter().map(|r| r.wall_ms).collect();
+    walls.sort_unstable();
+    let wall_total = match walls.iter().try_fold(0u64, |sum, w| sum.checked_add(*w)) {
+        Some(sum) => known(Decimal::from(sum), "ms", tasks_total),
+        None => Metric::unknown("the total is outside the supported range"),
+    };
+    let proposals: Vec<u64> = runs.iter().filter_map(|r| r.proposals_used).collect();
+    let proposals_total = match proposals
+        .iter()
+        .try_fold(0u64, |sum, p| sum.checked_add(*p))
+    {
+        Some(sum) if proposals.len() == runs.len() => {
+            known(Decimal::from(sum), "proposals", tasks_total)
+        }
+        Some(_) => Metric::unknown(format!(
+            "{} of {tasks_total} runs reported no proposal count",
+            runs.len() - proposals.len()
+        )),
+        None => Metric::unknown("the total is outside the supported range"),
+    };
+    let over = |pick: fn(&Measurement) -> &Metric, how: Fold| {
+        let per_run: Vec<&Metric> = runs.iter().map(|r| pick(r)).collect();
+        fold(&per_run, how)
+    };
+
+    let mut metrics = BTreeMap::new();
+    let mut put = |key: &str, metric: Metric| {
+        metrics.insert(key.to_string(), metric);
+    };
+    put("wall_ms_p50", percentile(&walls, 50));
+    put("wall_ms_p95", percentile(&walls, 95));
+    put("device_ms_total", over(|r| &r.device_ms, Fold::Sum));
+    put(
+        "peak_memory_bytes",
+        over(|r| &r.peak_memory_bytes, Fold::Max),
+    );
+    put("tokens_generated", over(|r| &r.tokens_generated, Fold::Sum));
+    put("tokens_forced", over(|r| &r.tokens_forced, Fold::Sum));
+    put(WALL_MS_TOTAL, wall_total);
+    put(PROPOSALS_USED_TOTAL, proposals_total);
+
+    PerformanceArm {
+        arm: name.to_string(),
+        tasks_total,
+        verified_successes: count(passed),
+        accepted: count(|r| r.claim.accepted),
+        wrong_accepted: count(|r| r.claim.accepted && !passed(r)),
+        abstained: count(|r| !r.claim.accepted),
+        timed_out: count(|r| r.timed_out),
+        cancel_requested: count(|r| r.cancel_requested),
+        cancel_acknowledged: count(|r| r.cancel_acknowledged),
+        metrics,
+    }
+}
+
+/// The runs of every arm in task order: the incumbent arm, the candidate arm,
+/// then every other arm of the rows by name.
+fn runs_by_arm(m: &MeasurementSet) -> Result<Vec<(&str, Vec<&Measurement>)>> {
+    if m.tasks.is_empty() {
+        return Err(refuse("tasks", "no task was assigned"));
+    }
+    let mut position = BTreeMap::new();
+    for (i, task) in m.tasks.iter().enumerate() {
+        if task.is_empty() {
+            return Err(refuse(format!("tasks[{i}]"), "a task name is non-empty"));
+        }
+        if position.insert(task.as_str(), i).is_some() {
+            return Err(refuse(
+                format!("tasks[{i}]"),
+                format!("task {task:?} is assigned twice"),
+            ));
+        }
+    }
+    if m.incumbent_arm.is_empty() {
+        return Err(refuse("incumbent_arm", "an arm name is non-empty"));
+    }
+    if m.candidate_arm.is_empty() {
+        return Err(refuse("candidate_arm", "an arm name is non-empty"));
+    }
+    if m.candidate_arm == m.incumbent_arm {
+        return Err(refuse(
+            "candidate_arm",
+            format!("{:?} is the incumbent arm", m.candidate_arm),
+        ));
+    }
+
+    let mut names = vec![m.incumbent_arm.as_str(), m.candidate_arm.as_str()];
+    let others: BTreeSet<&str> = m
+        .rows
+        .iter()
+        .map(|r| r.arm.as_str())
+        .filter(|arm| !names.contains(arm))
+        .collect();
+    names.extend(others);
+
+    let mut slots: BTreeMap<&str, Vec<Option<&Measurement>>> = names
+        .iter()
+        .map(|name| (*name, vec![None; m.tasks.len()]))
+        .collect();
+    for (i, row) in m.rows.iter().enumerate() {
+        row.check()
+            .map_err(|e| refuse(format!("rows[{i}]"), e.to_string()))?;
+        for (name, metric) in [
+            ("tokens_generated", &row.tokens_generated),
+            ("tokens_forced", &row.tokens_forced),
+            ("device_ms", &row.device_ms),
+            ("peak_memory_bytes", &row.peak_memory_bytes),
+        ] {
+            non_negative(format!("rows[{i}].{name}"), metric)?;
+        }
+        let Some(at) = position.get(row.task.as_str()) else {
+            return Err(refuse(
+                format!("rows[{i}].task"),
+                format!("{:?} is not an assigned task", row.task),
+            ));
+        };
+        let slot = slots
+            .get_mut(row.arm.as_str())
+            .and_then(|arm| arm.get_mut(*at))
+            .ok_or_else(|| refuse(format!("rows[{i}].arm"), "the arm is not listed"))?;
+        if slot.is_some() {
+            return Err(refuse(
+                format!("rows[{i}]"),
+                format!("a second row for task {:?} in arm {:?}", row.task, row.arm),
+            ));
+        }
+        *slot = Some(row);
+    }
+
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let mut runs = Vec::with_capacity(m.tasks.len());
+        for (slot, task) in slots.remove(name).unwrap_or_default().iter().zip(&m.tasks) {
+            match slot {
+                Some(row) => runs.push(*row),
+                None => {
+                    return Err(refuse(
+                        "rows",
+                        format!("arm {name:?} has no row for task {task:?}"),
+                    ))
+                }
+            }
+        }
+        out.push((name, runs));
+    }
+    Ok(out)
+}
+
+/// Builds the report of one comparison.
+///
+/// Refuses, with the field named: an empty or repeated task list; equal or
+/// empty arm names; a row that breaks a row invariant, names an unassigned
+/// task or repeats a (task, arm) pair; an arm without a row for an assigned
+/// task; baselines without `direct_native` (I009); an `axon_experiment_ref`
+/// that is not `<experiment_id>@<plan_ref>` or an `axon_evidence_ref` that is
+/// not a canonical reference (I004, I008); an empty candidate, incumbent or
+/// workload reference; a negative quantity in a row or in a lifecycle cost.
+///
+/// `break_even_requests` is always present: a count, or `null` with a
+/// [`BREAK_EVEN`] entry in `measurement_limitations` that says why. The row
+/// limitations are carried into `measurement_limitations` once each, in
+/// ascending order, so a stub generator appears there as the row wrote it
+/// (`mock_generator: <name>`), and any limitation [`is_mock_limitation`]
+/// recognises holds the recommendation. The result does not depend on the
+/// order of the rows.
+pub fn report(
+    measurements: &MeasurementSet,
+    axon_experiment_ref: &str,
+    axon_evidence_ref: &str,
+) -> Result<PerformanceReportPayload> {
+    let m = measurements;
+    let by_arm = runs_by_arm(m)?;
+    if !m.baselines.iter().any(|b| b == DIRECT_NATIVE) {
+        return Err(refuse(
+            "baselines",
+            format!("the baselines do not contain {DIRECT_NATIVE:?} (I009)"),
+        ));
+    }
+    for (name, cost) in [
+        ("discovery", &m.lifecycle_costs.discovery),
+        ("compilation", &m.lifecycle_costs.compilation),
+        ("evaluation", &m.lifecycle_costs.evaluation),
+        ("failed_research", &m.lifecycle_costs.failed_research),
+        ("maintenance", &m.lifecycle_costs.maintenance),
+    ] {
+        non_negative(format!("lifecycle_costs.{name}"), cost)?;
+    }
+    let arms: Vec<PerformanceArm> = by_arm.iter().map(|(name, runs)| arm(name, runs)).collect();
+    let (incumbent, candidate) = (&arms[0], &arms[1]);
+
+    let matched = candidate.wrong_accepted <= incumbent.wrong_accepted
+        && by_arm[0]
+            .1
+            .iter()
+            .zip(&by_arm[1].1)
+            .all(|(theirs, ours)| !passed(theirs) || passed(ours));
+    let break_even = if matched {
+        // `arm` writes the cost metric of every arm.
+        break_even(
+            &m.lifecycle_costs.discovery,
+            &m.lifecycle_costs.maintenance,
+            &incumbent.metrics[COST_METRIC],
+            &candidate.metrics[COST_METRIC],
+            incumbent.tasks_total,
+        )
+    } else {
+        Err(NoBreakEven::CorrectnessNotMatched)
+    };
+
+    let from_rows: BTreeSet<&str> = m
+        .rows
+        .iter()
+        .flat_map(|r| r.limitations.iter().map(String::as_str))
+        .collect();
+    let mock = from_rows.iter().any(|l| is_mock_limitation(l));
+    let mut limitations: Vec<String> = from_rows.into_iter().map(str::to_string).collect();
+    for baseline in &m.baselines {
+        let entry = format!("{BASELINE_NOT_MEASURED} {baseline}");
+        if !arms.iter().any(|a| a.arm == *baseline) && !limitations.contains(&entry) {
+            limitations.push(entry);
+        }
+    }
+    if let Err(why) = &break_even {
+        limitations.push(format!("{BREAK_EVEN} {why}"));
+    }
+
+    let mut payload = PerformanceReportPayload {
+        axon_evidence_ref: axon_evidence_ref.to_string(),
+        axon_experiment_ref: axon_experiment_ref.to_string(),
+        candidate_ref: m.candidate_ref.clone(),
+        incumbent_ref: m.incumbent_ref.clone(),
+        workload_ref: m.workload_ref.clone(),
+        baselines: m.baselines.clone(),
+        arms,
+        lifecycle_costs: m.lifecycle_costs.clone(),
+        break_even_requests: match break_even {
+            Ok(requests) => BreakEven::Requests(requests),
+            Err(_) => BreakEven::Null,
+        },
+        measurement_limitations: limitations,
+        recommendation: Recommendation::Hold,
+    };
+    payload.recommendation = recommend(&payload, mock);
+    // Both contract layers hold before the report leaves.
+    PerformanceReportPayload::from_value(&payload.to_value())?;
+    payload.check()?;
+    Ok(payload)
+}
+
+/// The advice for a report whose first arm is the incumbent and whose second
+/// is the candidate. See the module documentation for the order of the rules.
+fn recommend(report: &PerformanceReportPayload, mock: bool) -> Recommendation {
+    let costs = &report.lifecycle_costs;
+    let unknown = report.arms.iter().any(|arm| {
+        REQUIRED_ARM_METRICS
+            .iter()
+            .any(|key| arm.metrics.get(*key).is_none_or(Metric::is_unknown))
+    }) || [
+        &costs.discovery,
+        &costs.compilation,
+        &costs.evaluation,
+        &costs.failed_research,
+        &costs.maintenance,
+    ]
+    .into_iter()
+    .any(Metric::is_unknown);
+    if mock || unknown {
+        return Recommendation::Hold;
+    }
+    let (incumbent, candidate) = (&report.arms[0], &report.arms[1]);
+    if candidate.verified_successes < incumbent.verified_successes
+        || ParetoView::of(report).dominates(&incumbent.arm, &candidate.arm)
+    {
+        return Recommendation::Stop;
+    }
+    match report.break_even_requests {
+        BreakEven::Requests(_) => Recommendation::Submit,
+        BreakEven::Null | BreakEven::Absent => Recommendation::Hold,
+    }
+}
+
+/// One arm as a point: more verified successes is better, less cost and less
+/// latency are better. The three are never combined into one number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParetoPoint {
+    /// The arm name.
+    pub arm: String,
+    /// Verified successes against the view's `tasks_total`.
+    pub verified_successes: u64,
+    /// [`COST_METRIC`], in the view's `cost_unit`.
+    pub cost: Decimal,
+    /// [`LATENCY_METRIC`], in the view's `latency_unit`.
+    pub latency: Decimal,
+}
+
+impl ParetoPoint {
+    /// Whether this point is no worse than `other` on all three axes and
+    /// better on at least one. Two equal points do not dominate each other.
+    pub fn dominates(&self, other: &ParetoPoint) -> bool {
+        let no_worse = self.verified_successes >= other.verified_successes
+            && self.cost <= other.cost
+            && self.latency <= other.latency;
+        let better = self.verified_successes > other.verified_successes
+            || self.cost < other.cost
+            || self.latency < other.latency;
+        no_worse && better
+    }
+}
+
+/// The Pareto set of a report over (verified successes, cost, latency). A
+/// crate-local view: it is computed from a report and is never part of the
+/// payload, whose schema is closed.
+///
+/// An arm is placed only if it can be compared: both axis metrics known and
+/// in range, in the units and against the denominator of the first arm that
+/// can be placed. Every other arm is listed in `unplaced` with the reason,
+/// and neither dominates nor is dominated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParetoView {
+    /// The denominator the placed arms share; `None` when no arm is placed.
+    pub tasks_total: Option<u64>,
+    /// The unit of the cost axis; `None` when no arm is placed.
+    pub cost_unit: Option<String>,
+    /// The unit of the latency axis; `None` when no arm is placed.
+    pub latency_unit: Option<String>,
+    /// The placed arms, in report order.
+    pub points: Vec<ParetoPoint>,
+    /// The arms no placed arm dominates, in report order. Equal points are
+    /// all in it.
+    pub frontier: Vec<String>,
+    /// The arms that could not be placed: arm name and reason, in report
+    /// order.
+    pub unplaced: Vec<(String, String)>,
+}
+
+impl ParetoView {
+    /// The view of a report.
+    pub fn of(report: &PerformanceReportPayload) -> ParetoView {
+        fn axis<'a>(
+            arm: &'a PerformanceArm,
+            key: &str,
+        ) -> std::result::Result<(Decimal, &'a str), String> {
+            match arm.metrics.get(key) {
+                None => Err(format!("{key} is absent")),
+                Some(Metric::Unknown { unknown_reason }) => {
+                    Err(format!("{key} is unknown: {unknown_reason}"))
+                }
+                Some(Metric::Known { value, unit, .. }) => Decimal::parse(value)
+                    .map(|v| (v, unit.as_str()))
+                    .ok_or_else(|| format!("{key} {value} is outside the supported decimal range")),
+            }
+        }
+        let mut view = ParetoView {
+            tasks_total: None,
+            cost_unit: None,
+            latency_unit: None,
+            points: Vec::new(),
+            frontier: Vec::new(),
+            unplaced: Vec::new(),
+        };
+        for arm in &report.arms {
+            let placed = axis(arm, COST_METRIC).and_then(|(cost, cost_unit)| {
+                let (latency, latency_unit) = axis(arm, LATENCY_METRIC)?;
+                let tasks_total = *view.tasks_total.get_or_insert(arm.tasks_total);
+                if tasks_total != arm.tasks_total {
+                    return Err(format!(
+                        "tasks_total {} is not the {tasks_total} of the arms it is compared with",
+                        arm.tasks_total
+                    ));
+                }
+                for (key, unit, expected) in [
+                    (COST_METRIC, cost_unit, &mut view.cost_unit),
+                    (LATENCY_METRIC, latency_unit, &mut view.latency_unit),
+                ] {
+                    let expected = expected.get_or_insert_with(|| unit.to_string());
+                    if expected != unit {
+                        return Err(format!("{key} is in {unit}, not {expected}"));
+                    }
+                }
+                Ok(ParetoPoint {
+                    arm: arm.arm.clone(),
+                    verified_successes: arm.verified_successes,
+                    cost,
+                    latency,
+                })
+            });
+            match placed {
+                Ok(point) => view.points.push(point),
+                Err(reason) => view.unplaced.push((arm.arm.clone(), reason)),
+            }
+        }
+        view.frontier = view
+            .points
+            .iter()
+            .filter(|p| !view.points.iter().any(|other| other.dominates(p)))
+            .map(|p| p.arm.clone())
+            .collect();
+        view
+    }
+
+    /// The point of a placed arm.
+    pub fn point(&self, arm: &str) -> Option<&ParetoPoint> {
+        self.points.iter().find(|p| p.arm == arm)
+    }
+
+    /// Whether `arm` dominates `other`. False when either is not placed.
+    pub fn dominates(&self, arm: &str, other: &str) -> bool {
+        match (self.point(arm), self.point(other)) {
+            (Some(a), Some(b)) => a.dominates(b),
+            _ => false,
+        }
+    }
+
+    /// The view as a JSON value, for a caller that prints it beside the
+    /// payload. Unknown units and denominator are `null`.
+    pub fn to_value(&self) -> Value {
+        let text = |s: &Option<String>| s.as_deref().map_or(Value::Null, Value::from);
+        let points: Vec<Value> = self
+            .points
+            .iter()
+            .map(|p| {
+                Out::new()
+                    .put("arm", p.arm.as_str())
+                    .put("verified_successes", p.verified_successes)
+                    .put("cost", p.cost.to_string())
+                    .put("latency", p.latency.to_string())
+                    .done()
+            })
+            .collect();
+        let unplaced: Vec<Value> = self
+            .unplaced
+            .iter()
+            .map(|(arm, reason)| {
+                Out::new()
+                    .put("arm", arm.as_str())
+                    .put("reason", reason.as_str())
+                    .done()
+            })
+            .collect();
+        Out::new()
+            .put("cost_metric", COST_METRIC)
+            .put("latency_metric", LATENCY_METRIC)
+            .put(
+                "tasks_total",
+                self.tasks_total.map_or(Value::Null, Value::from),
+            )
+            .put("cost_unit", text(&self.cost_unit))
+            .put("latency_unit", text(&self.latency_unit))
+            .put("points", points)
+            .put("frontier", self.frontier.clone())
+            .put("unplaced", unplaced)
+            .done()
+    }
+}
+
+impl serde::Serialize for ParetoView {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.to_value().serialize(s)
+    }
+}
