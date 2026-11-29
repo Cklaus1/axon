@@ -1,0 +1,27 @@
+[package]
+name = "axon-forge-fabric"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Forge Intelligence over Compute Fabric: a process runner that submits a registered check through axon-fabric and cites the execution receipt Fabric recorded. An adapter; it holds no authority."
+
+[lib]
+name = "axon_forge_fabric"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+axon-forge-intel = { path = "../axon-forge-intel" }
+axon-fabric = { path = "../axon-fabric" }
+axon-loop-contracts = { path = "../axon-loop-contracts" }
+# The WorkspaceVersion reference of the file a check judges: the one recipe
+# Fabric itself re-derives the reference with.
+axon-workspace-recipe = { path = "../axon-workspace-recipe" }
+
+[dev-dependencies]
+tempfile = "3"
+sha2 = "0.10"
+# The authority store and the check registry of a Fabric test configuration.
+axon-loop = { path = "../axon-loop" }
+axon-cortex = { path = "../axon-cortex" }

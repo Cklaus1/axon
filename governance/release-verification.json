@@ -457,6 +457,22 @@
       "prerequisite": "the attach, bench, cli and smoke tests execute the REAL axon interpreter, cortex and axon-loop, built for this tree by tests/script_spawn::workspace_bin (or named in AXON_BIN / CORTEX_BIN / AXON_LOOP_BIN and no older than their sources), and FAIL, never skip, when one cannot be built.",
       "gate_compiles": true,
       "gate_tests": true
+    },
+    "axon-forge-fabric": {
+      "class": "B",
+      "why": "The adapter between Forge Intelligence and Compute Fabric (tasks/forge-intel-spec.md FI-97, receipt half). It holds no authority: it issues no receipt, mints no evidence identity, grant, epoch or check registration, and changes nothing Fabric accepts. It is class B because it decides how a Fabric answer is read as a Forge process outcome and which receipt reference an evidence payload cites. A refusal, a timeout or a replayed receipt read as a pass, or a receipt reference attached to a run Fabric did not launch, would be a false claim.",
+      "surfaces": [
+        "FabricRunner (ProcRunner over axon_fabric::submit, registered checks only)",
+        "mapping of a Fabric receipt to a process outcome and a check outcome",
+        "FabricCheckRunner (verification engine seam)"
+      ],
+      "required": [
+        "cargo test --locked -p axon-forge-fabric"
+      ],
+      "prerequisite": "the runner and wiring tests execute the REAL axon interpreter under axon-fabric's process_scoped/local-interpreter backend, built for this tree by tests/script_spawn::workspace_bin (or named in AXON_BIN and no older than its sources), and FAIL, never skip, when it cannot be built.",
+      "verified_by": "No test runs the linux-microvm-protected backend: the adapter refuses the operator-suite argv (`check:<id>`) that profile serves, so every run in the tests is on the backend without hardware isolation.",
+      "gate_compiles": true,
+      "gate_tests": true
     }
   },
   "inventory_note": "gate_compiles: the strict gate builds this crate (clippy --all-targets builds its tests too). gate_tests: the strict gate RUNS its required commands. The distinction is the point \u2014 before 2026-09-22 the gate compiled 20 of 22 crates and ran the tests of 5, and nothing recorded the gap."

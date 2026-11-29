@@ -128,7 +128,8 @@ jobs:
             -p axon-gfx-mock -p axon-domain -p axon-vm -p axon-attest \
             -p axon-ledger -p axon-intent -p axon-os -p axon-web \
             -p axon-audit -p axon-certcheck -p axon-signal \
-            -p axon-guest-init -p axon-wasm -p axon-forge-intel --all-targets -- -D warnings
+            -p axon-guest-init -p axon-wasm -p axon-forge-intel -p axon-forge-fabric \
+            --all-targets -- -D warnings
 
   # AUDIT T7. Every job above passes `-p axon-core`, so CI covered 1 of the 19
   # workspace crates. axon-os (the supervisor/gate), axon-attest, axon-vm,

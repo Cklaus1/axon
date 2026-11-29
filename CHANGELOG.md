@@ -43,6 +43,11 @@ receipt. The language, checker and interpreter are unchanged.
   outlives a run: it is re-parented to the runner's process when the child ends, then killed and reaped, without
   touching a run still live on another thread. `axon-forge-intel` declares no `extern` function and has no
   `unsafe`; what still escapes is in `IMPLEMENTATION_STATUS.md` deviation 13.
+- **Execution receipt over Compute Fabric (FI-97, receipt half):** new crate `axon-forge-fabric`. `FabricRunner`
+  implements `axon-forge-intel`'s process trait by submitting a registered check through `axon_fabric::submit`, and
+  the outcome cites the content reference of the `acf-execution-receipt/1` Fabric recorded; a refusal or a timeout
+  is never a pass and a refusal cites no receipt. It mints no identity: the CX-32 evidence identity stays
+  caller-supplied and open.
 - Not built (needs-human, spec section 4): FI-90..FI-98, which include the runtime vectors I028-I030. The map of
   every vector to its test or owner is `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
 
