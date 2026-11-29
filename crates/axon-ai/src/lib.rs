@@ -609,10 +609,67 @@ pub fn decision_model() -> String {
         .unwrap_or_else(|| DECISION_MODEL_DEFAULT.to_string())
 }
 
-/// The reply cap every request this crate sends carries (`max_tokens`). The
-/// interpreter's run token cap (`AXON_BUDGET_TOKENS`, ceilings CE-6) reserves
-/// it before dispatch, so a call cannot take a run past its cap.
+/// The reply cap (`max_tokens`) every request this crate sends carries, except
+/// a [`complete_with_options`] call whose [`CallOptions`] set another (only
+/// Cortex's `ai:` generator; the interpreter never does). The interpreter's
+/// run token cap (`AXON_BUDGET_TOKENS`, ceilings CE-6) reserves it before
+/// dispatch, so a call cannot take a run past its cap.
 pub const MAX_TOKENS: i64 = 1024;
+
+/// The whole-request timeout of a plain completion: `reqwest`'s blocking
+/// client default, which every request this crate sends without
+/// [`CallOptions`] keeps.
+pub const DEFAULT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The `reasoning_effort` values [`CallOptions::reasoning_effort`] admits: the
+/// OpenAI names plus SGLang's `max`.
+pub const REASONING_EFFORTS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The request settings a Rust caller may change for one plain completion
+/// ([`complete_with_options`]). [`CallOptions::default`] sends exactly the
+/// request [`complete_with_model`] sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallOptions {
+    /// The reply cap (`max_tokens`).
+    pub max_tokens: i64,
+    /// OpenAI `reasoning_effort`, one of [`REASONING_EFFORTS`]; `None` sends
+    /// no field. The Anthropic codec has no such field and refuses the call.
+    pub reasoning_effort: Option<String>,
+    /// The whole-request timeout (connect, send, reply).
+    pub timeout: std::time::Duration,
+}
+
+impl Default for CallOptions {
+    fn default() -> Self {
+        CallOptions {
+            max_tokens: MAX_TOKENS,
+            reasoning_effort: None,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+        }
+    }
+}
+
+/// Why [`complete_with_options`] returned no reply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompletionError {
+    /// The provider stopped the reply at the reply cap (`finish_reason`
+    /// `length`, `stop_reason` `max_tokens`): what arrived is a cut answer,
+    /// or none at all when reasoning used the cap. `message` names the cap;
+    /// `tokens` is what the provider billed.
+    Truncated { message: String, tokens: i64 },
+    /// Any other failure, as the plain completion reports it.
+    Failed(AiCallError),
+}
+
+impl std::fmt::Display for CompletionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompletionError::Truncated { message, .. } => f.write_str(message),
+            CompletionError::Failed(e) => f.write_str(&e.message),
+        }
+    }
+}
 
 /// A model call that failed. `tokens` is what the provider billed for it: the
 /// total token count of a reply that arrived but could not be used (no answer
@@ -666,31 +723,67 @@ fn ai_complete_inner_model(prompt: &str, model: &str) -> Result<String, String> 
 /// and identical to the interpreter's pre-dispatch estimate; only a LIVE call
 /// reports the model's actual usage.
 fn ai_complete_inner_model_usage(prompt: &str, model: &str) -> Result<(String, i64), AiCallError> {
-    // Deterministic mock: the interpreter's stub + the same token estimate the
-    // pre-dispatch meter uses, so mock metering is exact and reproducible.
+    match send_completion(prompt, model, &CallOptions::default())? {
+        Answer::Mock(reply, tokens) => Ok((reply, tokens)),
+        Answer::Live { p, json, text } => reply_of(p, &json, &text, prompt),
+    }
+}
+
+/// What a plain completion request got back.
+enum Answer {
+    /// `AXON_AI_MOCK`'s stub and its deterministic token estimate.
+    Mock(String, i64),
+    /// A 2xx reply of provider `p`: its JSON and its raw text.
+    Live {
+        p: Provider,
+        json: serde_json::Value,
+        text: String,
+    },
+}
+
+/// The request body of a plain completion. Both providers carry the same
+/// logical request (model + single user message + token cap); only the schema
+/// differs. `opts.reasoning_effort` adds OpenAI's `reasoning_effort`; the
+/// Anthropic codec has no such field, so it is refused rather than dropped.
+fn completion_body(
+    p: Provider,
+    prompt: &str,
+    model: &str,
+    opts: &CallOptions,
+) -> Result<serde_json::Value, String> {
+    let mut body = serde_json::json!({
+        "model": model,
+        "max_tokens": opts.max_tokens,
+        "messages": [ { "role": "user", "content": prompt } ]
+    });
+    if let Some(effort) = &opts.reasoning_effort {
+        if p == Provider::Anthropic {
+            return Err(format!(
+                "reasoning_effort `{effort}` is an OpenAI request field; the Anthropic \
+                 codec (AXON_AI_PROVIDER unset or `anthropic`) has none"
+            ));
+        }
+        body["reasoning_effort"] = serde_json::Value::from(effort.as_str());
+    }
+    Ok(body)
+}
+
+/// Send one plain completion. Under AXON_AI_MOCK the stub answers with the
+/// same token estimate the interpreter's pre-dispatch meter uses, so mock
+/// metering is exact and reproducible.
+fn send_completion(prompt: &str, model: &str, opts: &CallOptions) -> Result<Answer, AiCallError> {
     if ai_mock_enabled() {
         let est = (prompt.len() as i64) / 4 + 1;
-        return Ok((MOCK_AI_COMPLETE.to_string(), est));
+        return Ok(Answer::Mock(MOCK_AI_COMPLETE.to_string(), est));
     }
     let p = provider();
     let key = api_key(p)?;
+    let body = completion_body(p, prompt, model, opts)?;
 
-    // Build the provider-specific request body. Both carry the same logical
-    // request (model + single user message + token cap); only the schema differs.
-    let body = match p {
-        Provider::Anthropic => serde_json::json!({
-            "model": model,
-            "max_tokens": MAX_TOKENS,
-            "messages": [ { "role": "user", "content": prompt } ]
-        }),
-        Provider::OpenAi => serde_json::json!({
-            "model": model,
-            "max_tokens": MAX_TOKENS,
-            "messages": [ { "role": "user", "content": prompt } ]
-        }),
-    };
-
-    let client = reqwest::blocking::Client::new();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(opts.timeout)
+        .build()
+        .map_err(|e| format!("HTTP client could not be built: {e}"))?;
     let response = auth_headers(p, client.post(checked_endpoint_url(p)?), &key)
         .json(&body)
         .send()
@@ -717,7 +810,16 @@ fn ai_complete_inner_model_usage(prompt: &str, model: &str) -> Result<(String, i
             unparsed_reply_tokens(prompt, &text),
         )
     })?;
+    Ok(Answer::Live { p, json, text })
+}
 
+/// The reply text and billed tokens of a 2xx reply `json` (raw `text`).
+fn reply_of(
+    p: Provider,
+    json: &serde_json::Value,
+    text: &str,
+    prompt: &str,
+) -> Result<(String, i64), AiCallError> {
     // Extract the reply text — different response shapes per provider.
     let reply = match p {
         // Anthropic: content[0].text
@@ -737,14 +839,48 @@ fn ai_complete_inner_model_usage(prompt: &str, model: &str) -> Result<(String, i
     };
     match reply {
         Ok(reply) => {
-            let total = usage_total(p, &json, prompt, reply.len());
+            let total = usage_total(p, json, prompt, reply.len());
             Ok((reply, total))
         }
         Err(msg) => Err(AiCallError::billed(
             msg,
-            usage_total(p, &json, prompt, text.len()),
+            usage_total(p, json, prompt, text.len()),
         )),
     }
+}
+
+/// Why a reply `json` stopped, when that was the reply cap `max_tokens`:
+/// OpenAI `choices[0].finish_reason` `length`, Anthropic `stop_reason`
+/// `max_tokens`. Checked before the reply text is read, because a reasoning
+/// model that spent the cap thinking returns empty or null `content`, which
+/// would otherwise read as an empty answer or a malformed reply.
+fn cut_at_cap(p: Provider, json: &serde_json::Value, max_tokens: i64) -> Option<String> {
+    let (field, value, cap) = match p {
+        Provider::Anthropic => ("stop_reason", &json["stop_reason"], "max_tokens"),
+        Provider::OpenAi => (
+            "finish_reason",
+            &json["choices"][0]["finish_reason"],
+            "length",
+        ),
+    };
+    (value.as_str() == Some(cap))
+        .then(|| format!("reply truncated at max_tokens {max_tokens} ({field} {cap})"))
+}
+
+/// A 2xx reply under [`complete_with_options`]: a reply cut at the cap is
+/// [`CompletionError::Truncated`], whatever text it carries.
+fn reply_within_cap(
+    p: Provider,
+    json: &serde_json::Value,
+    text: &str,
+    prompt: &str,
+    max_tokens: i64,
+) -> Result<(String, i64), CompletionError> {
+    if let Some(message) = cut_at_cap(p, json, max_tokens) {
+        let tokens = usage_total(p, json, prompt, text.len());
+        return Err(CompletionError::Truncated { message, tokens });
+    }
+    reply_of(p, json, text, prompt).map_err(CompletionError::Failed)
 }
 
 /// The billed token count of a 2xx reply whose body is not JSON (so it has no
@@ -798,6 +934,26 @@ pub fn complete_with_model(prompt: &str, model: &str) -> Result<String, String> 
 /// is the same deterministic estimate the pre-dispatch meter uses (reproducible).
 pub fn complete_with_model_usage(prompt: &str, model: &str) -> Result<(String, i64), AiCallError> {
     ai_complete_inner_model_usage(prompt, model)
+}
+
+/// `complete_with_model_usage` with the request settings `opts` (reply cap,
+/// OpenAI `reasoning_effort`, timeout). `CallOptions::default()` sends the same
+/// request. Unlike the plain completion, a reply the provider stopped at the
+/// reply cap is [`CompletionError::Truncated`], never a reply: its text is cut,
+/// and a reasoning model that spent the cap thinking returns none. For Rust
+/// callers that must tell a cut answer from a short one (Cortex's `ai:`
+/// generator).
+pub fn complete_with_options(
+    prompt: &str,
+    model: &str,
+    opts: &CallOptions,
+) -> Result<(String, i64), CompletionError> {
+    match send_completion(prompt, model, opts).map_err(CompletionError::Failed)? {
+        Answer::Mock(reply, tokens) => Ok((reply, tokens)),
+        Answer::Live { p, json, text } => {
+            reply_within_cap(p, &json, &text, prompt, opts.max_tokens)
+        }
+    }
 }
 
 /// One JSON `POST` to an endpoint the CALLER names, with a bearer key the
@@ -2614,5 +2770,261 @@ mod native_ai_audit_refusal_tests {
             Some(v) => std::env::set_var("AXON_AI_MOCK", v),
             None => std::env::remove_var("AXON_AI_MOCK"),
         }
+    }
+}
+
+#[cfg(test)]
+mod call_options_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Unset options send today's request byte for byte: the body
+    /// `complete_with_model` sent before `CallOptions` existed.
+    #[test]
+    fn default_options_send_the_plain_request_unchanged() {
+        for p in [Provider::Anthropic, Provider::OpenAi] {
+            let body = completion_body(p, "fix it", "m-1", &CallOptions::default()).unwrap();
+            let before = json!({
+                "model": "m-1",
+                "max_tokens": MAX_TOKENS,
+                "messages": [ { "role": "user", "content": "fix it" } ]
+            });
+            assert_eq!(body, before);
+            assert_eq!(
+                serde_json::to_string(&body).unwrap(),
+                r#"{"max_tokens":1024,"messages":[{"content":"fix it","role":"user"}],"model":"m-1"}"#
+            );
+        }
+        assert_eq!(
+            CallOptions::default().timeout,
+            std::time::Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn options_set_the_cap_and_the_openai_reasoning_effort() {
+        let opts = CallOptions {
+            max_tokens: 4096,
+            reasoning_effort: Some("low".into()),
+            ..CallOptions::default()
+        };
+        let body = completion_body(Provider::OpenAi, "p", "m", &opts).unwrap();
+        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["reasoning_effort"], "low");
+        let why = completion_body(Provider::Anthropic, "p", "m", &opts).unwrap_err();
+        assert!(
+            why.contains("reasoning_effort `low` is an OpenAI request field"),
+            "{why}"
+        );
+        let no_effort = CallOptions {
+            reasoning_effort: None,
+            ..opts
+        };
+        let body = completion_body(Provider::Anthropic, "p", "m", &no_effort).unwrap();
+        assert_eq!(body["max_tokens"], 4096);
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    /// A reasoning model on an OpenAI-compatible server (CERE, SGLang) that
+    /// spends the cap thinking: `content` null, the thoughts in
+    /// `reasoning_content`, `finish_reason` `length`.
+    const OPENAI_CUT_NULL: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1764400000,"model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"The check wants shift to wrap at 26, so"},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836}}"#;
+    /// The same with `content` an empty string.
+    const OPENAI_CUT_EMPTY: &str = r#"{"id":"chatcmpl-2","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"Let me think"},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836}}"#;
+    const OPENAI_DONE: &str = r#"{"id":"chatcmpl-3","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":"    (c + n) % 26","reasoning_content":"wrap"},"finish_reason":"stop"}],"usage":{"prompt_tokens":812,"completion_tokens":40,"total_tokens":852}}"#;
+    /// Anthropic Messages: a body cut mid-line at the cap.
+    const ANTHROPIC_CUT: &str = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"    let shifted = (c +"}],"stop_reason":"max_tokens","stop_sequence":null,"usage":{"input_tokens":700,"output_tokens":1024}}"#;
+    const ANTHROPIC_DONE: &str = r#"{"id":"msg_02","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"    (c + n) % 26"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":700,"output_tokens":12}}"#;
+
+    fn within_cap(p: Provider, text: &str, cap: i64) -> Result<(String, i64), CompletionError> {
+        let json: serde_json::Value = serde_json::from_str(text).unwrap();
+        reply_within_cap(p, &json, text, "prompt", cap)
+    }
+
+    #[test]
+    fn an_openai_reply_cut_at_the_cap_is_truncated_not_empty() {
+        for body in [OPENAI_CUT_NULL, OPENAI_CUT_EMPTY] {
+            assert_eq!(
+                within_cap(Provider::OpenAi, body, 1024),
+                Err(CompletionError::Truncated {
+                    message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
+                    tokens: 1836,
+                })
+            );
+        }
+        assert_eq!(
+            within_cap(Provider::OpenAi, OPENAI_DONE, 1024),
+            Ok(("    (c + n) % 26".to_string(), 852))
+        );
+    }
+
+    #[test]
+    fn an_anthropic_reply_cut_at_the_cap_is_truncated_not_a_short_body() {
+        assert_eq!(
+            within_cap(Provider::Anthropic, ANTHROPIC_CUT, 4096),
+            Err(CompletionError::Truncated {
+                message: "reply truncated at max_tokens 4096 (stop_reason max_tokens)".into(),
+                tokens: 1724,
+            })
+        );
+        assert_eq!(
+            within_cap(Provider::Anthropic, ANTHROPIC_DONE, 1024),
+            Ok(("    (c + n) % 26".to_string(), 712))
+        );
+    }
+
+    /// The plain completion (the interpreter's `ai_complete`) reads the same
+    /// replies as before: the cut text is still its reply.
+    #[test]
+    fn the_plain_completion_still_reads_a_cut_reply_as_before() {
+        let json: serde_json::Value = serde_json::from_str(ANTHROPIC_CUT).unwrap();
+        assert_eq!(
+            reply_of(Provider::Anthropic, &json, ANTHROPIC_CUT, "prompt"),
+            Ok(("    let shifted = (c +".to_string(), 1724))
+        );
+        let json: serde_json::Value = serde_json::from_str(OPENAI_CUT_EMPTY).unwrap();
+        assert_eq!(
+            reply_of(Provider::OpenAi, &json, OPENAI_CUT_EMPTY, "prompt"),
+            Ok((String::new(), 1836))
+        );
+        let json: serde_json::Value = serde_json::from_str(OPENAI_CUT_NULL).unwrap();
+        let e = reply_of(Provider::OpenAi, &json, OPENAI_CUT_NULL, "prompt").unwrap_err();
+        assert!(
+            e.message.starts_with("Unexpected OpenAI response shape"),
+            "{e}"
+        );
+        assert_eq!(e.tokens, 1836);
+    }
+
+    /// Answer one HTTP request on 127.0.0.1 with `reply` (200, JSON); the
+    /// join handle yields the request body as sent.
+    fn serve_once(reply: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            // Bounded: a request that never comes fails the test, never hangs it.
+            listener.set_nonblocking(true).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((c, _)) => break c,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < until, "no request arrived");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before the request head");
+                got.extend_from_slice(&buf[..n]);
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap();
+            while got.len() < head_end + len {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before the request body");
+                got.extend_from_slice(&buf[..n]);
+            }
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            String::from_utf8(got[head_end..head_end + len].to_vec()).unwrap()
+        });
+        (base, handle)
+    }
+
+    /// End to end over HTTP to a local stub: default options put today's
+    /// request on the wire, set ones add the cap and the effort, and a CERE
+    /// reply that spent the cap reasoning comes back `Truncated` where the
+    /// plain completion calls it a malformed reply.
+    #[test]
+    fn the_wire_carries_the_options_and_a_cut_reply_is_truncated() {
+        let _g = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The proxy variables too: `reqwest` would send the request to a proxy
+        // instead of the stub.
+        let keys = [
+            "AXON_AI_PROVIDER",
+            "AXON_AI_BASE_URL",
+            "AXON_AI_API_KEY",
+            "AXON_AI_MOCK",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("AXON_AI_PROVIDER", "openai");
+        std::env::set_var("AXON_AI_API_KEY", "test-key");
+
+        let (base, sent) = serve_once(OPENAI_CUT_NULL);
+        std::env::set_var("AXON_AI_BASE_URL", &base);
+        let got = complete_with_options("fix it", "Inkling-2-Mini", &CallOptions::default());
+        let body_default = sent.join().unwrap();
+
+        let (base, sent) = serve_once(OPENAI_CUT_NULL);
+        std::env::set_var("AXON_AI_BASE_URL", &base);
+        let plain = complete_with_model_usage("fix it", "Inkling-2-Mini");
+        let body_plain = sent.join().unwrap();
+
+        let (base, sent) = serve_once(OPENAI_DONE);
+        std::env::set_var("AXON_AI_BASE_URL", &base);
+        let opts = CallOptions {
+            max_tokens: 8192,
+            reasoning_effort: Some("low".into()),
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let done = complete_with_options("fix it", "Inkling-2-Mini", &opts);
+        let body_set = sent.join().unwrap();
+
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        let today = r#"{"max_tokens":1024,"messages":[{"content":"fix it","role":"user"}],"model":"Inkling-2-Mini"}"#;
+        assert_eq!(body_default, today);
+        assert_eq!(body_plain, today);
+        assert_eq!(
+            got,
+            Err(CompletionError::Truncated {
+                message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
+                tokens: 1836,
+            })
+        );
+        let e = plain.unwrap_err();
+        assert!(
+            e.message.starts_with("Unexpected OpenAI response shape"),
+            "{e}"
+        );
+        assert_eq!(
+            body_set,
+            r#"{"max_tokens":8192,"messages":[{"content":"fix it","role":"user"}],"model":"Inkling-2-Mini","reasoning_effort":"low"}"#
+        );
+        assert_eq!(done, Ok(("    (c + n) % 26".to_string(), 852)));
     }
 }

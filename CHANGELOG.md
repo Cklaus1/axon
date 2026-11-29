@@ -62,6 +62,16 @@ receipt. The language, checker and interpreter are unchanged.
   default not isolated), and the adapter states it only when the request required isolation and the receipt names
   an isolated Fabric backend. Every run it can make today is on `process_scoped/local-interpreter`, so its
   observations are E2 with the reason in `limits`.
+- **`ai:` generator reply cap (FI-90 follow-up):** a reply the provider stops at the reply cap (`finish_reason`
+  `length`, `stop_reason` `max_tokens`) is now reported as `generator reply truncated at max_tokens N (...)`
+  (`GenerationFailure::Truncated`), not as an empty or invalid proposal. FI-90's `proposal invalid: empty body
+  proposed for `shift`` is what a reasoning model that spends the 1024-token cap thinking produced before (the
+  suspected cause; not re-run against the model). New
+  `AXON_CORTEX_AI_MAX_TOKENS`, `AXON_CORTEX_AI_REASONING_EFFORT` (OpenAI only) and `AXON_CORTEX_AI_TIMEOUT_MS` set
+  the generator's cap, effort and HTTP timeout; unset sends the request byte for byte as before, an invalid value
+  exits 2, and `--unattended` refuses all three. `axon-ai` gains `CallOptions` and `complete_with_options`; the
+  interpreter's `ai_complete` and its `AXON_BUDGET_TOKENS` reservation are unchanged. `forge-intel bench run`
+  already passes the environment through to an `ai:` child.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

@@ -5,7 +5,7 @@
 
 # Axon Reference
 
-The complete surface of this build — 29 CLI verbs, 344 builtins, 24 attributes, 156 diagnostic codes (143 live, 13 reserved), 72 environment variables.
+The complete surface of this build — 29 CLI verbs, 344 builtins, 24 attributes, 156 diagnostic codes (143 live, 13 reserved), 75 environment variables.
 
 Generated from the compiler's own tables (`BUILTINS`, `DEFERRED_ATTRS`, the clap subcommand list), so it cannot describe a language this binary does not implement. `CLAUDE.md` is a curated selection and says so; this is the exhaustive counterpart.
 
@@ -72,7 +72,7 @@ Run `axon <verb> --help` for flags and long-form help.
 - `@[bpf]`
 - `@[enclave]`
 
-## Environment variables (72)
+## Environment variables (75)
 
 Every `AXON_*` variable the SHIPPED code reads — gated in both directions, so a variable that quietly does nothing cannot appear here, and one that changes behaviour cannot be left out.
 
@@ -98,6 +98,9 @@ Every `AXON_*` variable the SHIPPED code reads — gated in both directions, so 
 | `AXON_AI_REPLAY` | path to an LLM-call replay cache; memoizes `ai_complete` and `ai_extract_uncertain_*` by (prompt, model / builtin name) so an AI run reproduces with no live call |
 | `AXON_AI_MOCK` | use deterministic stub AI responses instead of live calls (the real per-token cost is still metered) |
 | `AXON_CORTEX_GENERATOR_TIMEOUT_MS` | how long `cortex repair --generator cmd:PATH` waits for the operator's program to answer (default 120s). Exists so the deadline can be TESTED: a suite cannot wait two minutes, and an untested deadline is the kind of check that turns out never to fire. A malformed or zero value is ignored in favour of the default rather than disabling every generator |
+| `AXON_CORTEX_AI_MAX_TOKENS` | the reply cap (`max_tokens`) of every `cortex repair --generator ai:MODEL` request, a whole number of tokens above 0; unset sends 1024. A reply the provider stops at the cap (`finish_reason` `length`, `stop_reason` `max_tokens`) is reported as `generator reply truncated at max_tokens N (...)`, never as a proposal. Cortex only: the interpreter's `ai_complete` keeps 1024 (the AXON_BUDGET_TOKENS reservation). An invalid value exits 2; refused with `--unattended` |
+| `AXON_CORTEX_AI_REASONING_EFFORT` | the OpenAI `reasoning_effort` field of every `cortex repair --generator ai:MODEL` request: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, and only with AXON_AI_PROVIDER=openai; unset sends no field. An invalid value, or one set with the Anthropic codec, exits 2; refused with `--unattended` |
+| `AXON_CORTEX_AI_TIMEOUT_MS` | the whole-request timeout of every `cortex repair --generator ai:MODEL` call in milliseconds, above 0; unset is 30 s. `--deadline-ms` does not start a call with less than it left. An invalid value exits 2; refused with `--unattended` |
 | `AXON_AI_PROVIDER` | live-AI codec: `anthropic` or `openai` |
 | `AXON_AI_BASE_URL` | gateway URL for live AI calls |
 | `AXON_AI_API_KEY` | API key for live AI calls |

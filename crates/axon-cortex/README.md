@@ -206,7 +206,7 @@ line is not accepted. See [`docs/CORTEX.md`](../../docs/CORTEX.md).
 | spec | use |
 |---|---|
 | `none` (default) | observe and adjudicate only; a needed patch reports exit 24 |
-| `ai:MODEL` | a language model through `axon-ai`; only in a build with `--features ai` (otherwise exit 2). Key from `ANTHROPIC_API_KEY` or `AXON_AI_API_KEY` |
+| `ai:MODEL` | a language model through `axon-ai`; only in a build with `--features ai` (otherwise exit 2). Key from `ANTHROPIC_API_KEY` or `AXON_AI_API_KEY`. Reply cap 1024 tokens (`AXON_CORTEX_AI_MAX_TOKENS`), 30 s per call (`AXON_CORTEX_AI_TIMEOUT_MS`), OpenAI `reasoning_effort` from `AXON_CORTEX_AI_REASONING_EFFORT`; an invalid value exits 2. A reply cut at the cap reports `generator reply truncated at max_tokens N (...)` |
 | `cmd:PATH` | your own program — prompt on its stdin, proposed body on its stdout; 120 s per call (`AXON_CORTEX_GENERATOR_TIMEOUT_MS`), then killed with its process group |
 | `literal:BODY` | a body you already know, pushed through the same grant check and the same hidden check a model's would face |
 

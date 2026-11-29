@@ -619,6 +619,23 @@ stub's text is not a valid repair; that run ended `no_progress`, exit 21).
 `AXON_AI_BASE_URL`; those were not exercised for this guide. No `ai:` episode
 with a real key was run for this guide.
 
+Each request carries `max_tokens` 1024 and no `reasoning_effort`, and waits
+30 s. Three variables change that, and a value that is set but invalid exits
+2 rather than falling back (all three are refused with `--unattended`):
+
+| variable | sets | unset |
+|---|---|---|
+| `AXON_CORTEX_AI_MAX_TOKENS` | the reply cap, a whole number above 0 | 1024 |
+| `AXON_CORTEX_AI_REASONING_EFFORT` | OpenAI `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); only with `AXON_AI_PROVIDER=openai` | no field |
+| `AXON_CORTEX_AI_TIMEOUT_MS` | the whole-request timeout; `--deadline-ms` starts no call with less than it left | 30000 |
+
+A reply the provider stopped at the cap (`finish_reason` `length`, or
+`stop_reason` `max_tokens`) is not a proposal: the run reports `generator
+reply truncated at max_tokens N (finish_reason length)`, not `proposal
+invalid: empty body`. A model that reasons by default can spend the whole
+cap on reasoning and return empty `content`; raise the cap or lower the
+effort.
+
 ## Exit codes
 
 Every one of these was produced on `pricing.ax` (or, for 27, on
