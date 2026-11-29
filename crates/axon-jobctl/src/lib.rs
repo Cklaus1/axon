@@ -372,6 +372,33 @@ impl Job {
         }
     }
 
+    /// SIGTERM the job's whole process GROUP: a request to end, where
+    /// [`Job::kill`] is the end. For a job that forwards termination to jobs
+    /// of its own (`cortex` does: its generator and its checks run in their
+    /// own groups, which a SIGKILL of `cortex` alone would orphan). Nothing is
+    /// waited for and nothing is reaped: the caller gives the job its grace,
+    /// then calls [`Job::kill`] and [`Job::reap`].
+    ///
+    /// `killpg(2)` directly, for the reason given at [`Job::kill`], and with
+    /// its fallback: the leader alone if the group signal fails. A group id
+    /// of 0 would name the caller's own group and 1 is init's, so neither is
+    /// ever signalled.
+    pub fn terminate(&self) {
+        let pid = self.child.id() as i32;
+        if pid > 1 {
+            // SAFETY: both calls take two integers and return one. The child
+            // is a group leader, so `pid` is its pgid, and this job has not
+            // reaped it, so the id cannot have been given to another process.
+            // A failure of both (the group is already gone) is not actionable
+            // here.
+            unsafe {
+                if libc::killpg(pid, libc::SIGTERM) != 0 {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
     /// Has the job's leader exited? Asked WITHOUT reaping it (`WNOWAIT`), so
     /// its registry slot can be freed before the reap ([`Job::reap`]).
     pub fn has_exited(&self) -> std::io::Result<bool> {
@@ -657,6 +684,60 @@ mod tests {
         assert!(leader.gone_within(Duration::from_secs(5)));
         assert!(grandchild.gone_within(Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_terminated_job_gets_sigterm_as_a_group_and_a_bystander_is_spared() {
+        let d = tmp("terminate");
+        // A bystander in the TEST's own group: only the job's group is asked.
+        let mut bystander = Command::new("sleep")
+            .arg("4739")
+            .spawn()
+            .expect("spawn bystander");
+        let job = Job::spawn(&mut shell_job(&d, "4738", "4737")).expect("spawn job");
+        let leader = Tracked::wait_alive(&d.join("leader.pid"), &["sleep", "4738"]);
+        let grandchild = Tracked::wait_alive(&d.join("grandchild.pid"), &["sleep", "4737"]);
+
+        job.terminate();
+        let status = job.reap().expect("reap");
+        let bystander_state = bystander.try_wait().expect("poll bystander");
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        assert!(leader.gone_within(Duration::from_secs(5)));
+        assert!(
+            grandchild.gone_within(Duration::from_secs(5)),
+            "ATTACK: the terminated job's grandchild (pid {}) was not asked to end",
+            grandchild.pid
+        );
+        assert!(
+            bystander_state.is_none(),
+            "ATTACK: the request escaped the job's group ({bystander_state:?})"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_job_that_handles_termination_gets_to_act_on_it() {
+        use std::io::{BufRead, BufReader};
+        // SIGTERM, not SIGKILL: the leader's handler runs and chooses the exit.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("trap 'exit 7' TERM; echo ready; while :; do sleep 0.05; done")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut job = Job::spawn(&mut cmd).expect("spawn job");
+        let mut ready = String::new();
+        BufReader::new(job.child_mut().stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("read the job's first line");
+        assert_eq!(ready, "ready\n", "the handler is installed first");
+
+        job.terminate();
+        let status = job.reap().expect("reap");
+        assert_eq!(status.code(), Some(7), "{status:?}");
     }
 
     #[test]

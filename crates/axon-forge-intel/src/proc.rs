@@ -227,9 +227,7 @@ pub fn survivors_limitation(survivors: &[u32]) -> Option<String> {
 
 // ── The production runner ───────────────────────────────────────────────────
 
-/// SIGTERM, the same number on every Linux architecture and in POSIX.
-const SIGTERM: i32 = 15;
-/// SIGKILL, likewise.
+/// SIGKILL, the same number on every Linux architecture and in POSIX.
 const SIGKILL: i32 = 9;
 
 /// How long the runner waits for the processes it killed one by one to be
@@ -237,31 +235,12 @@ const SIGKILL: i32 = 9;
 const KILL_CONFIRM: Duration = Duration::from_secs(2);
 
 extern "C" {
-    /// `killpg(2)` from the C library std already links. Declared here because
-    /// the crate's dependency list (spec section 2) has no `libc`, and
-    /// `axon_jobctl::Job` offers SIGKILL only. The group id is a typed
-    /// integer; no external `kill` program is involved.
-    fn killpg(pgrp: i32, sig: i32) -> i32;
-    /// `kill(2)`, from the same library and for the same reason: one process
-    /// that left the group is signalled by its pid, a typed integer.
+    /// `kill(2)` from the C library std already links. Declared here because
+    /// the crate's dependency list (spec section 2) has no `libc`: one
+    /// process that left the group is signalled by its pid, a typed integer;
+    /// no external `kill` program is involved. The group itself is signalled
+    /// through `axon_jobctl::Job`.
     fn kill(pid: i32, sig: i32) -> i32;
-}
-
-/// Ask a whole process group to end. A child that forwards termination to
-/// jobs of its own (`cortex` does: its generator and its checks run in their
-/// own groups, which a SIGKILL of `cortex` would orphan) gets the chance to.
-fn terminate_group(pgid: u32) {
-    let Ok(pgid) = i32::try_from(pgid) else {
-        return;
-    };
-    // 0 would name the caller's own group and 1 is init's: never signalled.
-    if pgid > 1 {
-        // SAFETY: `killpg` takes two integers and returns one. `pgid` is the
-        // pid of a group leader this process spawned and has not reaped, so
-        // the id cannot have been reused. A failure (the group is already
-        // gone) needs no action: SIGKILL through the job follows.
-        let _ = unsafe { killpg(pgid, SIGTERM) };
-    }
 }
 
 /// What the runner reads of one `/proc/<pid>/stat` line.
@@ -552,7 +531,11 @@ impl ProcRunner for GroupRunner {
             // Before the signal: once the leader has gone, what it started
             // is re-parented and no longer found below it.
             track_descendants(pgid, &mut tracked);
-            terminate_group(pgid);
+            // A request first: a child that forwards termination to jobs of
+            // its own (`cortex` does: its generator and its checks run in
+            // their own groups, which a SIGKILL of `cortex` would orphan)
+            // gets the chance to.
+            job.terminate();
             let grace_end = Instant::now() + self.term_grace;
             while !job.has_exited().unwrap_or(true) && Instant::now() < grace_end {
                 std::thread::sleep(Duration::from_millis(2));
