@@ -3781,3 +3781,18 @@ position (`cm.ax`). The same signature written `Dict<Option<i64> >` checks and r
 `Result<Dict<Option<i64>>, str>`. `Option<..>`/`Result<..>` outers do not hit it; the split-`>>` path for a named
 generic does. The LV-1 grammar excludes the comma form to match the parser. Fix in the type parser's `>>` split, then
 drop that grammar exclusion. Found by the LV-1 build (GrammarB2a round 6).
+
+## xlang-route build, 2026-11-28 (gate flakes outside the lane's files; out of scope of `tasks/xlang-route-spec.md`)
+
+### O-XL-01 - [low] `axon-os` acceptance writes into the shared `examples/jobs/out/`
+`acc_a6b_verdict_seed_and_run_id_are_sealed_into_the_chain_p6_exit_03` failed once in the `xl/a` lane gate (run 2):
+`examples/jobs/summarize.ax` ended Completed value 1 because its `write_file("./out/summary.txt")` failed. Alone 3/3 ok;
+full `cargo test --locked -p axon-os` rc 0; gate run 3 rc 0. [INFERENCE] a race on the repo-relative `out/` dir under
+gate parallelism. Fix: run the job in a per-test temp copy of `examples/jobs/`. Evidence `/var/tmp/r51-tmp/xl-a/NOTES.md:60`.
+
+### O-XL-02 - [low] `axon-fabric` `operator_examples` fails when the host mount table changes mid-test
+`the_namespace_helper_refuses_when_its_proof_fails` (`crates/axon-fabric/tests/operator_examples.rs:329`) failed in the
+first `lv/int` strict gate (2026-11-28) while I was starting docker containers for the xgrammar cross-check; alone 4/4
+ok, strict gate rerun rc 0. [INFERENCE] the container mounts changed the host mount table under the test. The test
+should not depend on host-wide mount state (or the gate should state the dependency). Log
+`/var/tmp/r51-tmp/lv-int-gate.log:10340-10372`.
