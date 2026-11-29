@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.exact_equivalence@1",
+  "input_unit": "bytes of one canonical value",
+  "max_input_units": 4096,
+  "step_unit": "one per byte of each canonical value",
+  "worst_case_steps": 8192,
+  "worst_case_bytes": 8192
+}

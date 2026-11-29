@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.answer_normalizer@1",
+  "input_unit": "bytes of the raw answer",
+  "max_input_units": 4096,
+  "step_unit": "one per raw byte, plus one per iteration of the rational reduction",
+  "worst_case_steps": 4352,
+  "worst_case_bytes": 8256
+}

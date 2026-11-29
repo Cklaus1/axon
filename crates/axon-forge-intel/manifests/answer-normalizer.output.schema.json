@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "answer normalizer output: a normalized answer",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "answer_type",
+    "value"
+  ],
+  "properties": {
+    "answer_type": {
+      "enum": [
+        "integer",
+        "decimal",
+        "rational",
+        "boolean",
+        "text"
+      ]
+    },
+    "value": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  }
+}

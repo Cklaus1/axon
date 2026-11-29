@@ -1,0 +1,14 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.answer_normalizer@1",
+  "statements": [
+    "Surrounding whitespace of the raw answer is ignored.",
+    "integer: [+-]digits. Canonical: no plus sign, no leading zero, 0 for every zero.",
+    "decimal: [+-]digits[.digits]. Canonical: as integer, with no trailing fractional zero and no fraction when it is zero.",
+    "rational: [+-]digits or [+-]digits/[+-]digits, spaces allowed around the slash. Canonical: p/q in lowest terms with q positive, 0/1 for zero.",
+    "boolean: true or false in any ASCII case. Canonical: true, false.",
+    "text: one line without control characters. Canonical: runs of spaces and tabs become one space.",
+    "The canonical form is unique per value: two raw answers of one type denote the same value exactly when their canonical forms are the same text.",
+    "Normalizing a canonical form returns it unchanged."
+  ]
+}
