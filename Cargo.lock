@@ -244,6 +244,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-forge-intel"
+version = "0.1.0"
+dependencies = [
+ "axon-canonical",
+ "axon-jobctl",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "axon-gfx"
 version = "0.1.0"
 dependencies = [

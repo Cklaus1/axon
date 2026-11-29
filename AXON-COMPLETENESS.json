@@ -985,6 +985,20 @@
         "governance/specs/v022-psv-protocol.md"
       ],
       "gap": "LaunchManifest/completion-key/GuestVerdict + the trusted guest runner. PSV_PROTOCOL_PROVEN as DEV evidence (candidate 7b); protected-readiness legs stay NOT_RUN pending operator certification."
+    },
+    {
+      "area": "cortex",
+      "subsystem": "crate axon-forge-intel",
+      "implementation": "partial",
+      "production_proof": "no",
+      "mutation": "no",
+      "docs": "partial",
+      "evidence": [
+        "crates/axon-forge-intel/src/lib.rs",
+        "tasks/forge-intel-spec.md",
+        "docs/forge_v0_4/forge-build-v0_4/profiles/intelligence/SPEC.md"
+      ],
+      "gap": "Forge Intelligence profile, tasks/forge-intel-spec.md FI-0..FI-11. FI-0: scaffold only. production_proof=no: nothing in the product calls it; it has no registry, no promotion path and no model run (FI-90..FI-96 are needs-human)."
     }
   ],
   "controls": [

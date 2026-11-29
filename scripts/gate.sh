@@ -1065,12 +1065,14 @@ echo "── gate: clippy runtime crates (-D warnings) ────────�
 # wasm32, but living under tests/ cargo ALSO builds it as a host integration test
 # with no test fns, where the static is genuinely unused — so the crate could not
 # be lint-gated at all.
+# axon-forge-intel joined 2026-11-29 (tasks/forge-intel-spec.md FI-0), in the
+# commit that added the crate.
 cargo clippy --locked -p axon-rt -p axon-rt-ai -p axon-ai -p axon-surface -p axon-gfx -p axon-gfx-mock \
   -p axon-domain -p axon-vm -p axon-attest -p axon-ledger -p axon-intent \
   -p axon-os -p axon-web -p axon-audit -p axon-certcheck -p axon-signal \
   -p axon-guest-init -p axon-wasm -p axon-cortex -p cortex-policy-adapter \
   -p axon-reflex -p axon-loop-contracts -p axon-canonical \
-  -p axon-fabric -p axon-loop -p axon-psv -p axon-workspace-recipe -p axon-jobctl \
+  -p axon-fabric -p axon-loop -p axon-psv -p axon-workspace-recipe -p axon-jobctl -p axon-forge-intel \
   --all-targets -- -D warnings \
   || fail "runtime-crate clippy"
 stage_end

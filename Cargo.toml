@@ -30,6 +30,7 @@ members = [
   "crates/axon-attest",
   "crates/axon-fabric",
   "crates/axon-jobctl",
+  "crates/axon-forge-intel",
 ]
 resolver = "2"
 

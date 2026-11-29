@@ -438,6 +438,18 @@
       ],
       "gate_compiles": true,
       "gate_tests": true
+    },
+    "axon-forge-intel": {
+      "class": "B",
+      "why": "The Forge Intelligence candidate compiler (tasks/forge-intel-spec.md). It holds no authority: it registers, promotes, admits and activates nothing. It is class B because it executes caller-supplied programs (guard reproducers; `cortex repair` under the bench harness) as child processes under a deadline, and because its typed contracts decide whether an evidence or performance payload is well-formed. A timeout read as a pass, or a mock arm reported as a result, would be a false claim.",
+      "surfaces": [
+        "crate scaffold (FI-0); surfaces are listed as FI-1..FI-11 land"
+      ],
+      "required": [
+        "cargo test --locked -p axon-forge-intel"
+      ],
+      "gate_compiles": true,
+      "gate_tests": true
     }
   },
   "inventory_note": "gate_compiles: the strict gate builds this crate (clippy --all-targets builds its tests too). gate_tests: the strict gate RUNS its required commands. The distinction is the point \u2014 before 2026-09-22 the gate compiled 20 of 22 crates and ran the tests of 5, and nothing recorded the gap."
