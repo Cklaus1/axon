@@ -3807,6 +3807,7 @@ SIGKILL of the `cortex` group leaves them running. The crate has no `libc` depen
 since the implementation review, `fn kill(i32, i32) -> i32` beside it, see O-FI-2). Fix: add SIGTERM-to-group to
 `axon-jobctl` (for example `Job::terminate()`), call it from `proc.rs` and delete the local `extern`. Found by the
 FI-5 lane (`/var/tmp/r51-tmp/FI/b/NOTES.md`, "proc").
+`[FIXED 2026-11-29: fi/jobctl (7e1e3e7f): Job::terminate() sends SIGTERM to the job's group, the leader alone if the group signal fails, never group 0 or 1; proc.rs calls it and no longer declares killpg.]`
 
 ### O-FI-2 - [medium] a child of `forge-intel` can still leave a process behind: a process group is not containment
 `GroupRunner` (`crates/axon-forge-intel/src/proc.rs`) runs guard reproducers and bench children as a process group.
@@ -3822,3 +3823,4 @@ the supervising process a child subreaper (`PR_SET_CHILD_SUBREAPER`) for the run
 be found and killed, which belongs in `axon-jobctl` beside O-FI-1 (it needs `prctl`, and `axon-forge-intel` has no
 `libc`). Evidence: `tests/proc.rs::a_descendant_that_left_the_group_is_killed_at_the_deadline` covers the single
 `setsid`; no test covers the double fork, which is the gap.
+`[FIXED 2026-11-29: fi/jobctl (f17f1e05): opt-in child-subreaper calls in axon-jobctl (become_child_subreaper, Job::spawn_subreaper, kill_adopted), used by GroupRunner only. The runner's process and every leader are subreapers, so what a run orphans stays with its leader while the leader lives and is killed and reaped by the runner once the leader is reaped: at a deadline, on cancellation and after a leader that exited by itself, without reaching a run still live on another thread. The /proc tree walk and the extern block are gone. Tests: tests/proc.rs a_double_forked_descendant_is_killed_at_the_deadline, a_double_forked_descendant_of_a_leader_that_exited_is_killed, the_end_of_one_run_spares_the_descendants_of_a_run_still_live. Still escapes (IMPLEMENTATION_STATUS.md deviation 13): a process the user may not signal and what is below it, a descendant that joins the runner process's own group, work handed to a non-descendant, and everything outside the group where there is no subreaper or no /proc. The CX-13 seam (FI-97) remains the fix for those.]`

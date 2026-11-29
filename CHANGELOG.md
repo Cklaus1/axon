@@ -37,6 +37,12 @@ receipt. The language, checker and interpreter are unchanged.
   writes its markers through one function. A negative quantity in a row or a lifecycle cost is refused. At a
   deadline or cancellation the runner also kills descendants that left the process group (`setsid`) and reports
   any it could not confirm ended; a double fork still escapes (`tasks/opportunities.md` O-FI-2).
+- **Process containment (`tasks/opportunities.md` O-FI-1, O-FI-2):** `axon-jobctl` gains `Job::terminate` (SIGTERM
+  to the job's group) and an opt-in child-subreaper facility (`become_child_subreaper`, `Job::spawn_subreaper`,
+  `kill_adopted`) that only `forge-intel`'s runner uses. A descendant that double-forks out of the group no longer
+  outlives a run: it is re-parented to the runner's process when the child ends, then killed and reaped, without
+  touching a run still live on another thread. `axon-forge-intel` declares no `extern` function and has no
+  `unsafe`; what still escapes is in `IMPLEMENTATION_STATUS.md` deviation 13.
 - Not built (needs-human, spec section 4): FI-90..FI-98, which include the runtime vectors I028-I030. The map of
   every vector to its test or owner is `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
 

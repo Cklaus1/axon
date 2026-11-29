@@ -121,12 +121,21 @@ Each is a difference between the implementation and a text of this package. None
     asserted on the schema layer.
 12. **Bench rows.** `cortex-repair/1` contains floats and the canonical profile has none, so a row carries those
     numbers as strings and says so in `limitations`.
-13. **Process containment is a process group plus one tree walk, not isolation.** Guard reproducers and bench
-    children run as plain child processes in their own process group. When the runner ends a run (deadline or
-    cancellation) it reads the process tree below the child from `/proc` before SIGTERM and again after the grace,
-    then kills the group and every process it read that is still the same process (same pid and start time); a
-    descendant that left the group with `setsid` is killed this way. Any it could not confirm ended are listed in
-    the run record and named in the guard report's `limits` or the bench row's `limitations`. Not contained: a
-    descendant whose parent exited before the tree was read (a double fork), a process forked outside the group
-    after the second reading, a process the user may not signal, and everything on a host without `/proc`. An empty
-    survivor list is therefore not a containment proof. Containment that holds is the CX-13 isolation seam (FI-97).
+13. **Process containment is a process group plus child-subreaper re-parenting, not isolation.** Guard reproducers
+    and bench children run as plain child processes in their own process group. On Linux the process that runs
+    them becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`) at its first run and starts every child as one too
+    (`axon-jobctl`): a descendant whose parent exits stays with the child while the child lives, and is
+    re-parented to the runner's process once the child has ended. However a run ends (deadline, cancellation, or
+    the child exiting by itself) the runner kills the group, reaps the child, then kills and reaps what was
+    re-parented to it, and again what those had started, until a reading of `/proc` finds none. A descendant that
+    left the group with `setsid` and one that double-forked are killed this way, and the end of one run does not
+    kill the descendants of another run still live in the same process (`tests/proc.rs`). Any it could not confirm
+    ended are listed in the run record and named in the guard report's `limits` or the bench row's `limitations`.
+    Not contained: a process the user may not signal, and whatever is below it; a descendant that moved itself
+    into the process group of the runner's own process (it is taken for a child that process started itself);
+    work handed to a process that is not a descendant (a service already running); and, where the process cannot
+    become a subreaper or there is no `/proc` (not Linux, or `prctl` refused), everything outside the group. One
+    wrong attribution remains: a child that gives up being a subreaper, or clones a child as its own parent's
+    (`CLONE_PARENT`), hands processes to the runner's process while its run still lives, and the end of another
+    run on another thread kills them early. An empty survivor list is therefore not a containment proof.
+    Containment that holds is the CX-13 isolation seam (FI-97).
