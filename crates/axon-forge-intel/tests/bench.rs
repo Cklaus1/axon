@@ -19,7 +19,7 @@ use axon_forge_intel::contracts::{
     ExecutionStatus, IntelligenceStrategyProfile, Termination, VerificationStatus,
 };
 use axon_forge_intel::error::ForgeError;
-use axon_forge_intel::perf::Measurement;
+use axon_forge_intel::perf::{Measurement, ReportRef};
 use axon_forge_intel::proc::{
     group_survivors, CancelToken, GroupRunner, ProcEnd, ProcOutcome, ProcRequest, ScriptedRunner,
 };
@@ -32,6 +32,63 @@ const DOUBLING: &str = "literal:\n    n * 2\n";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tasks")
+}
+
+/// The `cortex-repair/1` document a row names, read from the run's output
+/// directory after checking that its bytes have the digest the row records.
+fn kept_report(config: &BenchConfig, row: &Measurement) -> Option<serde_json::Value> {
+    let reference = row.claim.report.as_ref()?;
+    let bytes = std::fs::read(config.out_dir.join(&reference.path)).unwrap();
+    assert_eq!(&ReportRef::of(reference.path.clone(), &bytes), reference);
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A row names its document by a relative path and a digest; anything else
+/// in `claim.report`, the whole document of the old form included, is
+/// refused.
+#[test]
+fn a_row_refuses_a_report_that_is_not_a_relative_path_and_a_digest() {
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let row = |report: serde_json::Value| {
+        let mut value = Measurement::parse(
+            r#"{"task":"t","arm":"baseline","execution_status":"SUCCESS","verification_status":"PASS","claim":{"accepted":true,"exit_code":0,"report":null},"proposals_used":null,"wall_ms":1,"timed_out":false,"cancel_requested":false,"cancel_acknowledged":false,"tokens_generated":{"value":null,"unknown_reason":"x"},"tokens_forced":{"value":null,"unknown_reason":"x"},"device_ms":{"value":null,"unknown_reason":"x"},"peak_memory_bytes":{"value":null,"unknown_reason":"x"},"limitations":[]}"#,
+        )
+        .unwrap()
+        .to_value();
+        value["claim"]["report"] = report;
+        Measurement::from_value(&value)
+    };
+    let good = row(serde_json::json!({"path": "baseline/t.cortex-repair.json", "digest": digest}))
+        .unwrap();
+    assert_eq!(
+        good.claim.report,
+        Some(ReportRef {
+            path: "baseline/t.cortex-repair.json".into(),
+            digest: digest.clone()
+        })
+    );
+    for path in [
+        "/etc/passwd",
+        "../t.json",
+        "a/../../t.json",
+        "a//t.json",
+        "./t.json",
+        "",
+    ] {
+        let refused = row(serde_json::json!({"path": path, "digest": digest}));
+        assert!(
+            matches!(&refused, Err(ForgeError::Schema { path, .. }) if path.ends_with("claim.report.path")),
+            "{path:?}: {refused:?}"
+        );
+    }
+    for bad in ["sha256:AB", "ab".repeat(32).as_str(), ""] {
+        let refused = row(serde_json::json!({"path": "t.json", "digest": bad}));
+        assert!(refused.is_err(), "{bad:?}");
+    }
+    let old = row(serde_json::json!({"schema": CORTEX_REPORT_SCHEMA, "outcome": "verified_done"}));
+    assert!(old.is_err(), "{old:?}");
+    let extra = row(serde_json::json!({"path": "t.json", "digest": digest, "document": {}}));
+    assert!(extra.is_err(), "{extra:?}");
 }
 
 /// Iterations 4, fan-out 3, with two termination conditions and two
@@ -243,7 +300,7 @@ fn the_verdict_is_the_harness_check_and_never_the_exit_code() {
                     _ => None,
                 };
                 assert_eq!(row.claim.exit_code, code, "{why}");
-                assert_eq!(row.claim.report.as_ref().unwrap()["outcome"], "scripted");
+                assert_eq!(kept_report(&config, row).unwrap()["outcome"], "scripted");
                 assert_eq!(row.proposals_used, Some(2), "{why}");
                 assert_eq!(row.wall_ms, 40, "{why}");
                 assert_eq!(row.timed_out, end == ProcEnd::TimedOut, "{why}");
@@ -838,11 +895,12 @@ fn an_offline_run_with_a_literal_stub_covers_every_task_in_both_arms() {
         assert_eq!(row.verification_status, verification, "{why}");
         assert_eq!(row.claim.accepted, code == 0, "{why}");
         assert_eq!(row.proposals_used, Some(proposals), "{why}");
-        let report = row
-            .claim
-            .report
-            .as_ref()
-            .expect("cortex printed its document");
+        let report = kept_report(&config, row).expect("cortex printed its document");
+        assert_eq!(
+            row.claim.report.as_ref().unwrap().path,
+            format!("{arm}/{task}{RAW_REPORT_SUFFIX}"),
+            "{why}"
+        );
         assert_eq!(report["schema"], CORTEX_REPORT_SCHEMA, "{why}");
         assert_eq!(report["exit_code"], code, "{why}");
         assert!(!row.timed_out && !row.cancel_requested && !row.cancel_acknowledged);
@@ -855,44 +913,17 @@ fn an_offline_run_with_a_literal_stub_covers_every_task_in_both_arms() {
             .iter()
             .any(|l| l.starts_with("mock_executor")));
         row.check().unwrap();
-        // The row with the real `cortex-repair/1` document round-trips.
+        // The row round-trips, and names the document instead of carrying
+        // it, so its size does not grow with the document's.
         let bytes = row
             .canonical_bytes()
             .unwrap_or_else(|e| panic!("{why}: {e}"));
         let again = Measurement::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(&again, row, "{why}");
-        // The document as printed is kept beside the copy; the row carries
-        // it with its non-integer numbers as strings, and says so.
-        let raw_path = out
-            .path()
-            .join(arm)
-            .join(format!("{task}{RAW_REPORT_SUFFIX}"));
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&raw_path).unwrap()).unwrap();
-        assert_eq!(raw["episode_digest"], report["episode_digest"], "{why}");
-        // `audit` is present on an accepted repair, and its cost is a float.
-        let cost = &raw["audit"]["cost_usd"];
+        assert!(bytes.len() < 2048, "{why}: {} bytes", bytes.len());
+        // The document as printed, floats included, is the one kept.
+        let cost = &report["audit"]["cost_usd"];
         assert_eq!(cost.is_f64(), row.claim.accepted, "{why}");
-        if cost.is_f64() {
-            assert_eq!(report["audit"]["cost_usd"], cost.to_string(), "{why}");
-        }
-        // Fractions occur elsewhere in the document too (ranking scores).
-        fn has_fraction(v: &serde_json::Value) -> bool {
-            match v {
-                serde_json::Value::Number(n) => n.is_f64(),
-                serde_json::Value::Array(a) => a.iter().any(has_fraction),
-                serde_json::Value::Object(o) => o.values().any(has_fraction),
-                _ => false,
-            }
-        }
-        assert!(!has_fraction(report), "{why}");
-        assert_eq!(
-            row.limitations
-                .iter()
-                .any(|l| l.starts_with("claim.report: non-integer numbers")),
-            has_fraction(&raw),
-            "{why}"
-        );
 
         // The copy holds what the run left; the fixture is as it was.
         let copy = out.path().join(arm).join(task).join("task.ax");
@@ -1088,7 +1119,7 @@ fn an_inline_stub_that_claims_success_does_not_get_a_pass() {
         if n < 2 {
             assert_eq!(run.rows[0].proposals_used, Some(7));
             assert_eq!(
-                run.rows[0].claim.report.as_ref().unwrap()["outcome"],
+                kept_report(&config, &run.rows[0]).unwrap()["outcome"],
                 "verified_done"
             );
         } else {

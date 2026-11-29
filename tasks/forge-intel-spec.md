@@ -215,8 +215,13 @@ Rules `[REVISED: A2, A11, A12, D16]`:
 - Every child gets `--axon <path> --ranker spectrum --audit off --write-prefix <file> --check <hidden> --json` and
   an environment without `OPENROUTER_API_KEY` and `CORTEX_LABEL_LOG`, unless the generator is `ai:`.
 - The verdict is not `cortex`'s exit code: after the child ends, the harness runs the hidden check itself on the
-  arm's copy with the `axon` binary. The exit code and the `cortex-repair/1` JSON are recorded as the candidate's
-  claim. A table in `bench.rs` maps each exit code (0, 2, 20-29) to an execution status.
+  arm's copy with the `axon` binary. The exit code and a reference to the `cortex-repair/1` JSON are recorded as
+  the candidate's claim. A table in `bench.rs` maps each exit code (0, 2, 20-29) to an execution status.
+- The claim does not embed the `cortex-repair/1` document `[REVISED: report-ref 2026-11-29]`: the document as
+  printed is kept as `<arm>/<task>.cortex-repair.json` in the output directory, and `claim.report` is
+  `{"path": <that relative path>, "digest": "sha256:<hex>"}` (no `.`, `..` or empty component), or `null` when
+  the child printed none that parses. A run record over many tasks stays under `axon-canonical`'s 1 MiB cap.
+  `perf report` does not read the referenced documents.
 - A row is the FI-1 measurement row: task, arm, execution status, verification status, the claim, proposals used,
   wall time, timed out, cancel requested, cancel acknowledged, and `null` with a reason for tokens, device time and
   peak memory. A child that times out or dies is a row.

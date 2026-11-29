@@ -21,9 +21,10 @@
 //!
 //! The verdict of a row is never the child's exit code. After the child ends
 //! the harness runs the task's hidden check itself, with the `axon` binary,
-//! on the arm's copy; the exit code and the `cortex-repair/1` document are
-//! recorded as the candidate's claim. A child that times out, dies or cannot
-//! start is still a row.
+//! on the arm's copy; the exit code and a reference to the `cortex-repair/1`
+//! document (its path in the output directory and its SHA-256) are recorded
+//! as the candidate's claim. A child that times out, dies or cannot start is
+//! still a row.
 //!
 //! The harness is a measurement tool outside the PKG API. Its rows are
 //! observations of plain child processes: no CX-13 isolation, no receipt.
@@ -44,7 +45,7 @@ use crate::contracts::{
     DIRECT_NATIVE,
 };
 use crate::error::{ForgeError, Result};
-use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart};
+use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart, ReportRef};
 use crate::proc::{
     survivors_limitation, CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
 };
@@ -81,7 +82,8 @@ pub const TASK_FILE: &str = "task.json";
 pub const CORTEX_REPORT_SCHEMA: &str = "cortex-repair/1";
 
 /// The document as the child printed it is kept in the output directory as
-/// `<arm>/<task>` plus this suffix.
+/// `<arm>/<task>` plus this suffix, and the row names it by that relative
+/// path and the SHA-256 of its bytes ([`ReportRef`]).
 pub const RAW_REPORT_SUFFIX: &str = ".cortex-repair.json";
 
 /// Variables removed from every child's environment unless the generator is
@@ -600,36 +602,6 @@ fn cancelled(config: &BenchConfig) -> bool {
         .is_some_and(CancelToken::is_cancelled)
 }
 
-/// The largest integer the canonical profile carries (2^53 - 1).
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
-/// Rewrite every number of `value` that the canonical profile has no form
-/// for (a fraction, an exponent, an integer beyond 2^53 - 1) as the string of
-/// its JSON text, and return how many were rewritten. The profile has no
-/// floats, and a row must have canonical bytes.
-fn strings_for_non_canonical_numbers(value: &mut Value) -> usize {
-    match value {
-        Value::Number(n) => {
-            let canonical = n.as_i64().map(i64::unsigned_abs).or(n.as_u64());
-            if canonical.is_some_and(|magnitude| magnitude <= MAX_SAFE_INTEGER) {
-                0
-            } else {
-                *value = Value::String(n.to_string());
-                1
-            }
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .map(strings_for_non_canonical_numbers)
-            .sum(),
-        Value::Object(map) => map
-            .values_mut()
-            .map(strings_for_non_canonical_numbers)
-            .sum(),
-        Value::Null | Value::Bool(_) | Value::String(_) => 0,
-    }
-}
-
 /// The `cortex-repair/1` document in the child's standard output, if it
 /// printed one that parses.
 fn cortex_report(outcome: &ProcOutcome) -> Option<Value> {
@@ -701,25 +673,21 @@ fn run_one(
         ProcEnd::Exited(code) => Some(code),
         _ => None,
     };
-    let mut report = cortex_report(&outcome);
+    let report = cortex_report(&outcome);
     row.proposals_used = report
         .as_ref()
         .and_then(|r| r["budget"]["proposals_used"].as_u64());
-    if let Some(report) = &mut report {
-        // The document as printed stays beside the copy; the row carries it
-        // in the canonical number profile.
-        let raw = config
-            .out_dir
-            .join(arm.record.arm)
-            .join(format!("{}{RAW_REPORT_SUFFIX}", task.name));
-        std::fs::write(&raw, &outcome.stdout).map_err(|e| io("write", &raw, e))?;
-        let rewritten = strings_for_non_canonical_numbers(report);
-        if rewritten > 0 {
-            row.limitations.push(format!(
-                "claim.report: non-integer numbers are written as strings (the canonical profile has no floats); the document as printed is `<arm>/<task>{RAW_REPORT_SUFFIX}` in the output directory"
-            ));
+    // The document as printed stays beside the copy; the row names it by
+    // path and digest and does not embed it.
+    let report = match report {
+        None => None,
+        Some(_) => {
+            let relative = format!("{}/{}{RAW_REPORT_SUFFIX}", arm.record.arm, task.name);
+            let raw = config.out_dir.join(&relative);
+            std::fs::write(&raw, &outcome.stdout).map_err(|e| io("write", &raw, e))?;
+            Some(ReportRef::of(relative, &outcome.stdout))
         }
-    }
+    };
     row.claim = CandidateClaim {
         // The claim is the exit code: 0 is the one code by which `cortex
         // repair` says a hidden check confirmed the repair.

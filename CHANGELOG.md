@@ -69,6 +69,10 @@ receipt. The language, checker and interpreter are unchanged.
   `perf report` now holds (`HOLD`) when a named baseline has no arm, and `SUBMIT` also needs a measured benefit over
   every measured baseline at matched correctness (`baseline_not_beaten: <name>: <why>` otherwise); a candidate arm
   that is itself a named baseline is refused. The run record gains `direct_generator`.
+- **Bench rows reference the `cortex-repair/1` document:** `claim.report` is `{path, digest}` (the
+  `<arm>/<task>.cortex-repair.json` copy in the output directory and its `sha256:`), not the embedded document,
+  so `bench run` over 65+ tasks no longer exceeds the 1 MiB canonical cap. A row naming an absolute or `..` path, a
+  malformed digest or the old embedded form is refused. The `claim.report: non-integer numbers` limitation is gone.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

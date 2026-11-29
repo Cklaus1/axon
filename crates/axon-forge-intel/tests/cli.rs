@@ -893,3 +893,107 @@ fn perf_report_prints_a_valid_payload_and_refuses_a_lost_trial() {
         "--experiment-ref is required",
     );
 }
+
+/// The run record stays under `axon-canonical`'s cap however large the
+/// documents `cortex` prints: a row names the document kept in the output
+/// directory, by path and digest, and does not embed it. 70 tasks of 2 arms,
+/// each printing an 8 KB document, are 1.1 MB of documents.
+#[test]
+fn a_bench_run_over_many_tasks_keeps_its_record_under_the_canonical_cap() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = dir.path().join("tasks");
+    for n in 0..70 {
+        let task = tasks.join(format!("t{n:02}"));
+        std::fs::create_dir_all(&task).unwrap();
+        for name in ["task.ax", "task.json"] {
+            std::fs::copy(fixture_tasks().join("double").join(name), task.join(name)).unwrap();
+        }
+    }
+    let document = json!({
+        "schema": "cortex-repair/1",
+        "outcome": "scripted",
+        "exit_code": 20,
+        "budget": {"proposals_used": 1},
+        "score": 0.5,
+        "pad": "a".repeat(8000),
+    })
+    .to_string();
+    let document_path = text_file(dir.path(), "document.json", &document);
+    let script = |name: &str, body: &str| {
+        let path = text_file(dir.path(), name, &format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // `cortex` prints the document and exits 20; the hidden check fails.
+    let cortex = script("cortex", &format!("cat '{document_path}'\nexit 20"));
+    let axon = script("axon", "exit 1");
+    let profile = file(dir.path(), "profile.json", &profile_value());
+    let out = dir.path().join("out");
+    let args = [
+        "bench",
+        "run",
+        "--tasks",
+        &path_text(&tasks),
+        "--profile",
+        &profile,
+        "--cortex",
+        &cortex,
+        "--axon",
+        &axon,
+        "--generator",
+        DOUBLING,
+        "--out",
+        &path_text(&out),
+    ];
+    let ran = forge(&args);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(
+        ran.stdout.len() < axon_canonical::MAX_BYTES,
+        "{} bytes",
+        ran.stdout.len()
+    );
+    assert!(
+        140 * document.len() > axon_canonical::MAX_BYTES,
+        "the documents alone exceed the cap"
+    );
+    let run: Value = axon_canonical::parse_value(ran.stdout.trim_end()).unwrap();
+    let rows = run["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 140);
+    let digest = format!("sha256:{:x}", Sha256::digest(document.as_bytes()));
+    for row in rows {
+        let reference = &row["claim"]["report"];
+        let path = reference["path"].as_str().unwrap();
+        assert_eq!(
+            path,
+            format!(
+                "{}/{}.cortex-repair.json",
+                row["arm"].as_str().unwrap(),
+                row["task"].as_str().unwrap()
+            )
+        );
+        // The document as printed is where the row says, with its digest.
+        assert_eq!(std::fs::read_to_string(out.join(path)).unwrap(), document);
+        assert_eq!(reference["digest"], digest.as_str(), "{row}");
+        assert_eq!(row["proposals_used"], 1, "{row}");
+        assert_eq!(row["claim"]["exit_code"], 20, "{row}");
+    }
+
+    // `perf report` reads the record it printed.
+    let run_path = text_file(dir.path(), "run.json", ran.stdout.trim_end());
+    let comparison_path = file(dir.path(), "comparison.json", &comparison());
+    let printed = ok(&[
+        "perf",
+        "report",
+        &run_path,
+        &comparison_path,
+        "--experiment-ref",
+        &format!("exp.fixture-repair@cl22:{HEX}"),
+        "--evidence-ref",
+        &cl22(),
+    ]);
+    assert_eq!(printed["arms"][0]["tasks_total"], 70);
+    assert_eq!(printed["recommendation"], "HOLD");
+}

@@ -128,8 +128,9 @@ Each is a difference between the implementation and a text of this package. None
     (`tests/contracts.rs::an_integer_past_2_53_minus_1_is_refused_though_the_schema_accepts_it`). The semantic layer
     refuses the placeholder references (`fixture:*`) that four fixture bases carry; parity with the fixtures is
     asserted on the schema layer.
-12. **Bench rows.** `cortex-repair/1` contains floats and the canonical profile has none, so a row carries those
-    numbers as strings and says so in `limitations`.
+12. **Bench rows.** A row does not embed the `cortex-repair/1` document: `claim.report` names the copy kept in the
+    output directory by relative path and SHA-256, so a run record stays under the 1 MiB canonical cap however
+    many tasks it covers. The kept copy is the document as printed, floats included.
 13. **Process containment is a process group plus child-subreaper re-parenting, not isolation.** Guard reproducers
     and bench children run as plain child processes in their own process group. On Linux the process that runs
     them becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`) at its first run and starts every child as one too
