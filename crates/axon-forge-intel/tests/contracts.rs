@@ -1288,6 +1288,38 @@ fn strict_json_is_required_everywhere() {
     );
 }
 
+/// A documented tightening (IMPLEMENTATION_STATUS.md, deviation 11): the PKG
+/// schemas put no `maximum` on these integers, so JSON Schema accepts any
+/// size, and the strict parser stops at 2^53-1 (`axon-canonical`'s
+/// safe-integer rule).
+#[test]
+fn an_integer_past_2_53_minus_1_is_refused_though_the_schema_accepts_it() {
+    const SAFE: u64 = (1 << 53) - 1;
+    let fields = [
+        (
+            ContractKind::IntelligenceStrategyProfile,
+            "bounds.max_retries",
+        ),
+        (ContractKind::PathwayGraph, "nodes.0.max_iterations"),
+        (ContractKind::WeightSpaceBinding, "state.max_register_bytes"),
+        (ContractKind::PerformanceReportPayload, "arms.0.timed_out"),
+    ];
+    for (kind, path) in fields {
+        // The largest safe integer is read by the schema layer.
+        validate(kind, &text(&with(kind, path, json!(SAFE))))
+            .unwrap_or_else(|e| panic!("{kind:?} {path}: {e}"));
+        for unsafe_integer in [SAFE + 1, SAFE + 2, u64::MAX] {
+            match validate(kind, &text(&with(kind, path, json!(unsafe_integer)))) {
+                Err(ForgeError::Json(why)) => assert!(
+                    why.contains("unsafe") && why.contains(&unsafe_integer.to_string()),
+                    "{why}"
+                ),
+                other => panic!("{kind:?} {path} = {unsafe_integer}: {other:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn a_value_built_in_code_cannot_emit_non_conforming_bytes() {
     let mut ev =

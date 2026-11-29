@@ -16,7 +16,30 @@
 //! * `execution_receipt_ref` is `None` unless the run went through a seam that
 //!   issued a CX-13 execution receipt. A plain child process has none, so a
 //!   result built from it is at most evidence class E2 (spec section 2).
+//!
+//! # What the production runner does not contain
+//!
+//! A process group is not a container: a descendant that leaves the group
+//! (`setsid`) is not reached by a signal to the group. When the runner ends a
+//! run itself (deadline or cancellation) it therefore reads the process tree
+//! below the child from `/proc` before SIGTERM and once more after the grace,
+//! and sends SIGKILL to every process found there that is still the same
+//! process (same pid and same start time). What it found and could not
+//! confirm ended is [`ProcOutcome::survivors`].
+//!
+//! Not covered, and so able to outlive a run:
+//!
+//! * a descendant whose parent had exited before the tree was read (a double
+//!   fork, or anything outside the group that a leader which exits by itself
+//!   leaves behind): it was re-parented and is no longer below the child;
+//! * a process forked outside the group after the second reading;
+//! * a process this user may not signal;
+//! * anything, on a host without `/proc`.
+//!
+//! Containment that holds against these is the CX-13 isolation seam (FI-97),
+//! which this crate does not provide.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
@@ -144,6 +167,12 @@ pub struct ProcOutcome {
     /// A CX-13 execution receipt reference issued by the seam that ran the
     /// child, or `None`. This crate never mints one.
     pub execution_receipt_ref: Option<String>,
+    /// Processes below the child that the runner found when it ended the run
+    /// and could not confirm ended afterwards, ascending. Empty for a run
+    /// that needed none killed and for one whose kills were all confirmed. An
+    /// empty list is not a containment proof: see the module documentation.
+    /// [`survivors_limitation`] is the text a row or a report carries for it.
+    pub survivors: Vec<u32>,
 }
 
 /// Runs one child process to an outcome.
@@ -155,7 +184,7 @@ pub trait ProcRunner {
 
 impl ProcOutcome {
     /// An outcome with the given end and nothing else: no output, zero elapsed
-    /// time, no group and no receipt. For scripted runners.
+    /// time, no group, no survivor and no receipt. For scripted runners.
     pub fn ended(end: ProcEnd) -> Self {
         ProcOutcome {
             end,
@@ -165,6 +194,7 @@ impl ProcOutcome {
             elapsed: Duration::ZERO,
             process_group: None,
             execution_receipt_ref: None,
+            survivors: Vec::new(),
         }
     }
 
@@ -181,10 +211,30 @@ impl ProcOutcome {
     }
 }
 
+/// The limitation a row or a report carries for a run whose
+/// [`ProcOutcome::survivors`] is not empty.
+pub fn survivors_limitation(survivors: &[u32]) -> Option<String> {
+    if survivors.is_empty() {
+        return None;
+    }
+    let pids: Vec<String> = survivors.iter().map(u32::to_string).collect();
+    Some(format!(
+        "{} descendant process(es) could not be confirmed ended: pid {}",
+        pids.len(),
+        pids.join(", ")
+    ))
+}
+
 // ── The production runner ───────────────────────────────────────────────────
 
 /// SIGTERM, the same number on every Linux architecture and in POSIX.
 const SIGTERM: i32 = 15;
+/// SIGKILL, likewise.
+const SIGKILL: i32 = 9;
+
+/// How long the runner waits for the processes it killed one by one to be
+/// gone before it reports them as survivors.
+const KILL_CONFIRM: Duration = Duration::from_secs(2);
 
 extern "C" {
     /// `killpg(2)` from the C library std already links. Declared here because
@@ -192,6 +242,9 @@ extern "C" {
     /// `axon_jobctl::Job` offers SIGKILL only. The group id is a typed
     /// integer; no external `kill` program is involved.
     fn killpg(pgrp: i32, sig: i32) -> i32;
+    /// `kill(2)`, from the same library and for the same reason: one process
+    /// that left the group is signalled by its pid, a typed integer.
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Ask a whole process group to end. A child that forwards termination to
@@ -211,6 +264,120 @@ fn terminate_group(pgid: u32) {
     }
 }
 
+/// What the runner reads of one `/proc/<pid>/stat` line.
+struct Stat {
+    pid: u32,
+    /// Neither a zombie (exited, not yet reaped by its parent) nor dead.
+    live: bool,
+    ppid: u32,
+    pgrp: u32,
+    /// Start time in clock ticks since boot. With the pid it names one
+    /// process: a reused pid has another start time.
+    start: u64,
+}
+
+fn stat_of(pid: u32) -> Option<Stat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid pgrp ...`; comm may hold spaces and `)`.
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    // `starttime` is field 22 of the line; the next one here is field 6.
+    let start = fields.nth(16)?.parse().ok()?;
+    Some(Stat {
+        pid,
+        live: !matches!(state, "Z" | "X"),
+        ppid,
+        pgrp,
+        start,
+    })
+}
+
+/// Every process `/proc` lists. Empty where there is no `/proc`.
+fn processes() -> Vec<Stat> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(stat_of)
+        .collect()
+}
+
+/// Processes seen below a child: pid to start time.
+type Tracked = BTreeMap<u32, u64>;
+
+/// Add to `tracked` every process now below `leader` or below a process that
+/// is tracked already and still the same process. The leader is not added:
+/// the job holds it.
+fn track_descendants(leader: u32, tracked: &mut Tracked) {
+    let all = processes();
+    let mut below: BTreeSet<u32> = all
+        .iter()
+        .filter(|p| tracked.get(&p.pid) == Some(&p.start))
+        .map(|p| p.pid)
+        .collect();
+    below.insert(leader);
+    // `/proc` is not listed parents first: repeat until nothing is added.
+    loop {
+        let before = below.len();
+        for p in &all {
+            if below.contains(&p.ppid) && below.insert(p.pid) {
+                tracked.insert(p.pid, p.start);
+            }
+        }
+        if below.len() == before {
+            return;
+        }
+    }
+}
+
+/// Whether `pid` is still the live process that started at `start`.
+fn still_runs(pid: u32, start: u64) -> bool {
+    stat_of(pid).is_some_and(|s| s.live && s.start == start)
+}
+
+/// SIGKILL every tracked process that still runs, each by its pid: the ones
+/// that left the leader's group are not reached by the group kill.
+fn kill_tracked(tracked: &Tracked) {
+    for (&pid, &start) in tracked {
+        let Ok(raw) = i32::try_from(pid) else {
+            continue;
+        };
+        // 0 would name the caller's own group and 1 is init: never signalled.
+        if raw > 1 && still_runs(pid, start) {
+            // SAFETY: `kill` takes two integers and returns one. `raw` is
+            // positive, so exactly one process is named, and it was read as
+            // the process tracked (same pid, same start time) immediately
+            // before: the pid would have to be released and given out again
+            // between that read and this call to name another process. A
+            // failure (the process is gone, or may not be signalled) needs
+            // no action here: what still runs is reported as a survivor.
+            let _ = unsafe { kill(raw, SIGKILL) };
+        }
+    }
+}
+
+/// The tracked processes still running once [`KILL_CONFIRM`] has passed,
+/// ascending. Returns as soon as none runs: death after SIGKILL is
+/// asynchronous, and usually a matter of milliseconds.
+fn unconfirmed(tracked: &Tracked) -> Vec<u32> {
+    let end = Instant::now() + KILL_CONFIRM;
+    loop {
+        let running: Vec<u32> = tracked
+            .iter()
+            .filter(|(pid, start)| still_runs(**pid, **start))
+            .map(|(pid, _)| *pid)
+            .collect();
+        if running.is_empty() || Instant::now() >= end {
+            return running;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// The production [`ProcRunner`]: one child as the leader of its own process
 /// group (`axon_jobctl::Job`), a deadline, a cancellation poll and an output
 /// cap.
@@ -219,10 +386,15 @@ fn terminate_group(pgid: u32) {
 ///
 /// * the leader exits by itself: whatever is left of its group is killed
 ///   (SIGKILL), the leader is reaped, the outcome is its exit code or signal;
-/// * the deadline passes or cancellation is requested: the group gets SIGTERM,
-///   then at most [`GroupRunner::term_grace`] for the leader to go, then
-///   SIGKILL in every case. The outcome is [`ProcEnd::TimedOut`] or
-///   [`ProcEnd::Cancelled`] whatever the leader's status was.
+/// * the deadline passes or cancellation is requested: the tree below the
+///   leader is read from `/proc`, the group gets SIGTERM, then at most
+///   [`GroupRunner::term_grace`] for the leader to go, the tree is read once
+///   more, then SIGKILL to the group in every case and to every process read
+///   from the tree that still runs (one that left the group included). The
+///   outcome is [`ProcEnd::TimedOut`] or [`ProcEnd::Cancelled`] whatever the
+///   leader's status was, and it lists the processes not confirmed ended.
+///
+/// The module documentation says what this does not contain.
 ///
 /// Output past `max_output_bytes` is read and dropped, so a child that writes
 /// without bound neither blocks on a full pipe nor grows this process.
@@ -375,19 +547,27 @@ impl ProcRunner for GroupRunner {
             }
             poll_sleep(started.elapsed());
         }
+        let mut tracked = Tracked::new();
         if forced.is_some() {
+            // Before the signal: once the leader has gone, what it started
+            // is re-parented and no longer found below it.
+            track_descendants(pgid, &mut tracked);
             terminate_group(pgid);
             let grace_end = Instant::now() + self.term_grace;
             while !job.has_exited().unwrap_or(true) && Instant::now() < grace_end {
                 std::thread::sleep(Duration::from_millis(2));
             }
+            // And what was forked during the grace.
+            track_descendants(pgid, &mut tracked);
         }
         // The whole group, in every case: descendants a normally-exited
         // leader left behind, and anything that ignored SIGTERM. The leader
         // is not reaped yet, so its pid still names this group.
         job.kill();
+        kill_tracked(&tracked);
         let status = job.reap();
         let joined = axon_jobctl::join_within(axon_jobctl::DRAIN_GRACE, handles, &stop);
+        let survivors = unconfirmed(&tracked);
         let elapsed = started.elapsed();
 
         let end = forced.unwrap_or_else(|| match status {
@@ -410,6 +590,7 @@ impl ProcRunner for GroupRunner {
             output_truncated: out_cut || err_cut,
             elapsed,
             process_group: Some(pgid),
+            survivors,
             execution_receipt_ref: None,
         }
     }
@@ -469,32 +650,11 @@ impl ProcRunner for ScriptedRunner {
 /// A descendant re-parented to init dies asynchronously after the group is
 /// killed, so a caller asserting emptiness polls for a moment.
 pub fn group_survivors(pgid: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // `pid (comm) state ppid pgrp ...`; comm may hold spaces and `)`.
-        let Some(after) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-            continue;
-        };
-        let mut fields = after.split_whitespace();
-        let state = fields.next();
-        let pgrp = fields.nth(1).and_then(|f| f.parse::<u32>().ok());
-        if pgrp == Some(pgid) && state != Some("Z") {
-            out.push(pid);
-        }
-    }
+    let mut out: Vec<u32> = processes()
+        .into_iter()
+        .filter(|p| p.pgrp == pgid && p.live)
+        .map(|p| p.pid)
+        .collect();
     out.sort_unstable();
     out
 }

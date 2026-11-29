@@ -6,7 +6,7 @@
   "contract": {
     "input_schema_ref": "cl22:7d8946d9a15e5532704722f03941f9e7cea7fa286f2c9f2d5b383ef53a2ccb9c",
     "output_schema_ref": "cl22:a0fff10bbcc4e78b59ab26d6e1a1525ae719fe9d84fe3898d0d03bddccd59caf",
-    "semantics_ref": "cl22:b8059f9cc9d2acd2126fbc87e545003a0e6123da3df2ada1228cb06dfd97b479",
+    "semantics_ref": "cl22:63bcd835a05fd0638d02bb29edb9b7b9d6ff33a70d1a98ff459148c03f45fed6",
     "preconditions": [
       "the input is an event batch with a quorum of at least 1",
       "the batch holds at most 4096 events"
@@ -20,7 +20,7 @@
     {
       "implementation_id": "native_rust",
       "backend": "native_cpu",
-      "artifact_digest": "sha256:1b8c10bf3a9eb3c36a47ac4035e337214c8535f170ee438d19a7ff572a99dbf1",
+      "artifact_digest": "sha256:abe88495793eec8092569df513e36265a03e62a70e4232b3d66797111008a55d",
       "numeric_profile": "exact_integer_counts",
       "learned": false
     }

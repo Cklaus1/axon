@@ -3803,6 +3803,22 @@ should not depend on host-wide mount state (or the gate should state the depende
 `axon_jobctl::Job` offers `kill` (SIGKILL to the group) only. `axon-forge-intel`'s runner must ask `cortex` to stop
 first, because `cortex` runs its generator and checks as jobs in their own groups and kills them on SIGTERM; a bare
 SIGKILL of the `cortex` group leaves them running. The crate has no `libc` dependency, so
-`crates/axon-forge-intel/src/proc.rs:189-194` declares `extern "C" { fn killpg(i32, i32) -> i32; }` locally. Fix: add
-SIGTERM-to-group to `axon-jobctl` (for example `Job::terminate()`), call it from `proc.rs` and delete the local
-`extern`. Found by the FI-5 lane (`/var/tmp/r51-tmp/FI/b/NOTES.md`, "proc").
+`crates/axon-forge-intel/src/proc.rs:239-248` declares `extern "C" { fn killpg(i32, i32) -> i32; }` locally (and,
+since the implementation review, `fn kill(i32, i32) -> i32` beside it, see O-FI-2). Fix: add SIGTERM-to-group to
+`axon-jobctl` (for example `Job::terminate()`), call it from `proc.rs` and delete the local `extern`. Found by the
+FI-5 lane (`/var/tmp/r51-tmp/FI/b/NOTES.md`, "proc").
+
+### O-FI-2 - [medium] a child of `forge-intel` can still leave a process behind: a process group is not containment
+`GroupRunner` (`crates/axon-forge-intel/src/proc.rs`) runs guard reproducers and bench children as a process group.
+The implementation review (R3, `/var/tmp/r51-tmp/FI/review/impl-review.md`) showed a `setsid` grandchild surviving
+the deadline. The runner now reads the tree below the child from `/proc` before SIGTERM and after the grace, sends
+SIGKILL to each process it read that is still the same process (pid and start time), and reports the ones it could
+not confirm ended (`ProcOutcome::survivors`, carried into guard `limits` and bench row `limitations`). What still
+escapes: a descendant that double-forks so its parent has exited before the first reading (it is re-parented and
+no longer below the child), a process forked outside the group after the second reading, and any host without
+`/proc`. A leader that exits by itself also leaves anything outside its group. Fix, in order of strength: run these
+children through the CX-13 isolation seam (FI-97, a pid namespace or cgroup kills everything); or, without it, make
+the supervising process a child subreaper (`PR_SET_CHILD_SUBREAPER`) for the run so orphans re-parent to it and can
+be found and killed, which belongs in `axon-jobctl` beside O-FI-1 (it needs `prctl`, and `axon-forge-intel` has no
+`libc`). Evidence: `tests/proc.rs::a_descendant_that_left_the_group_is_killed_at_the_deadline` covers the single
+`setsid`; no test covers the double fork, which is the gap.

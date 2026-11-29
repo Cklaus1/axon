@@ -612,6 +612,41 @@ fn cancellation_leaves_the_remaining_reproducers_missing() {
     );
 }
 
+#[test]
+fn a_run_that_left_a_process_is_named_in_the_limits() {
+    // The second run (the base side's second) reports two processes the
+    // runner could not confirm ended.
+    let runner = ScriptedRunner::new(|_, n| {
+        let mut outcome = ProcOutcome::ended(ProcEnd::Exited(0));
+        if n == 1 {
+            outcome.survivors = vec![4242, 4250];
+        }
+        outcome
+    });
+    let report = guard(&runner, &requirements(vec![repro("first")], 2));
+    assert_eq!(runner.requests().len(), 4);
+    let first = report.result("first").unwrap();
+    assert_eq!(first.base.runs[0].survivors, Vec::<u32>::new());
+    assert_eq!(first.base.runs[1].survivors, [4242, 4250]);
+    assert!(first.candidate.runs.iter().all(|r| r.survivors.is_empty()));
+    // The two limits of every report, then the run's.
+    assert_eq!(report.limits.len(), 3, "{:?}", report.limits);
+    assert_eq!(
+        report.limits[2],
+        "reproducer \"first\" on the base side: 2 descendant process(es) could not be \
+         confirmed ended: pid 4242, 4250"
+    );
+    let printed = report.to_value();
+    assert_eq!(printed["limits"][2], report.limits[2].as_str());
+    // It is a limit of the report, not a verdict: the runs still count.
+    assert_eq!(first.base.state, SideState::Pass);
+
+    // No survivor, no extra limit.
+    let clean = ScriptedRunner::new(|_, _| ProcOutcome::ended(ProcEnd::Exited(0)));
+    let report = guard(&clean, &requirements(vec![repro("first")], 2));
+    assert_eq!(report.limits.len(), 2, "{:?}", report.limits);
+}
+
 // ------------------------------------------------- real processes
 
 /// Every file under `dir` with its bytes, and every directory.

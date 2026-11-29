@@ -95,10 +95,14 @@ Each is a difference between the implementation and a text of this package. None
    everything else is "host required".
 6. **`perf.report` input.** It takes a `MeasurementSet` (rows, assigned tasks, the two arm names, three references,
    baselines, lifecycle costs), not bare measurements: rows carry none of the references or costs the payload
-   requires. A missing, repeated or unassigned row is refused.
-7. **Recommendation rule order.** `HOLD` on a mock generator or an unknown required metric or lifecycle cost; else
-   `STOP` on fewer verified successes or when the incumbent dominates; else `SUBMIT` when a break-even exists; else
-   `HOLD`. A literal reading of "hold when correctness is not matched" first would make that `STOP` unreachable.
+   requires. A missing, repeated or unassigned row is refused, and so is a negative quantity in a row or in a
+   lifecycle cost.
+7. **Recommendation rule order.** `HOLD` on a limitation that marks stub data or on an unknown required metric or
+   lifecycle cost; else `STOP` on fewer verified successes or when the incumbent dominates; else `SUBMIT` when a
+   break-even exists; else `HOLD`. A literal reading of "hold when correctness is not matched" first would make
+   that `STOP` unreachable. A limitation marks stub data when its text, after leading white space and in any letter
+   case, starts with `mock` (`mock_generator: <name>`, `mock_executor: <detail>`); the package names only
+   `mock_generator`.
 8. **`perf.variants` input.** No registry exists, so the contract is the manifest itself and the incumbent is an
    implementation id or a compiled pathway, not references to resolve. `partial_evaluation` is never proposed.
 9. **Crate-local documents.** The package has no schema for them: the MicroMachine resource model
@@ -107,8 +111,22 @@ Each is a difference between the implementation and a text of this package. None
    measurement row.
 10. **Pathway rewrites.** `pathway.rewrite` takes a compiled pathway and one targeted site, not a graph reference.
     Constant folding evaluates six built-in pure operations and refuses any other capability.
-11. **Contract layers.** The strict parser refuses a number written `6.0` where JSON Schema reads an integer. The
-    semantic layer refuses the placeholder references (`fixture:*`) that four fixture bases carry; parity with the
-    fixtures is asserted on the schema layer.
+11. **Contract layers.** The strict parser refuses a number written `6.0` where JSON Schema reads an integer. It
+    also refuses an integer above 2^53-1 (9007199254740991), the safe-integer rule of `axon-canonical`, in every
+    document: the package schemas declare `"type": "integer"` with a `minimum` and no `maximum`
+    (`bounds.max_retries`, `max_iterations`, `max_register_bytes`, `timed_out` and the other counts), so JSON Schema
+    accepts such a value and this implementation does not
+    (`tests/contracts.rs::an_integer_past_2_53_minus_1_is_refused_though_the_schema_accepts_it`). The semantic layer
+    refuses the placeholder references (`fixture:*`) that four fixture bases carry; parity with the fixtures is
+    asserted on the schema layer.
 12. **Bench rows.** `cortex-repair/1` contains floats and the canonical profile has none, so a row carries those
     numbers as strings and says so in `limitations`.
+13. **Process containment is a process group plus one tree walk, not isolation.** Guard reproducers and bench
+    children run as plain child processes in their own process group. When the runner ends a run (deadline or
+    cancellation) it reads the process tree below the child from `/proc` before SIGTERM and again after the grace,
+    then kills the group and every process it read that is still the same process (same pid and start time); a
+    descendant that left the group with `setsid` is killed this way. Any it could not confirm ended are listed in
+    the run record and named in the guard report's `limits` or the bench row's `limitations`. Not contained: a
+    descendant whose parent exited before the tree was read (a double fork), a process forked outside the group
+    after the second reading, a process the user may not signal, and everything on a host without `/proc`. An empty
+    survivor list is therefore not a containment proof. Containment that holds is the CX-13 isolation seam (FI-97).

@@ -29,8 +29,10 @@ use crate::contracts::{
     Contract, ExecutionStatus, IntelligenceStrategyProfile, Metric, VerificationStatus,
 };
 use crate::error::{ForgeError, Result};
-use crate::perf::{CandidateClaim, Measurement};
-use crate::proc::{CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner};
+use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart};
+use crate::proc::{
+    survivors_limitation, CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
+};
 use crate::strategy::{baseline_profile, repair_flags, RepairFlags};
 
 const OP: &str = "bench";
@@ -676,6 +678,8 @@ fn run_one(
         row.limitations
             .push("the candidate's output was cut at the cap".to_string());
     }
+    row.limitations
+        .extend(survivors_limitation(&outcome.survivors).map(|l| format!("the candidate: {l}")));
     match &outcome.end {
         ProcEnd::Signaled(signal) => row
             .limitations
@@ -721,6 +725,8 @@ fn run_one(
     });
     let (verdict, why) = hidden_verdict(&check, &task.hidden_check, &key);
     row.limitations.extend(why);
+    row.limitations
+        .extend(survivors_limitation(&check.survivors).map(|l| format!("the hidden check: {l}")));
     row.cancel_requested = row.cancel_requested || cancelled(config);
     row.verification_status = match (verdict, row.execution_status) {
         // A pass is a pass only on a run that ended as a success: a timeout,
@@ -815,12 +821,15 @@ pub fn bench(
     let mut limitations =
         vec!["plain child processes: no CX-13 isolation and no execution receipt".to_string()];
     if family != "ai" {
-        limitations.push(format!("mock_generator: {family}"));
+        limitations.push(mock_limitation(MockPart::Generator, family));
     }
     if !config.cortex_leading_args.is_empty() {
-        limitations.push(format!(
-            "mock_executor: {} with leading arguments stands in for cortex",
-            config.cortex.display()
+        limitations.push(mock_limitation(
+            MockPart::Executor,
+            &format!(
+                "{} with leading arguments stands in for cortex",
+                config.cortex.display()
+            ),
         ));
     }
     for arm in &arms {

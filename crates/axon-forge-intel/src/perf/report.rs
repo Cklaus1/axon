@@ -35,8 +35,9 @@
 //!
 //! The recommendation is advice to the proposer and never an admission:
 //!
-//! 1. `HOLD` when any row has a `mock_generator` limitation, or any required
-//!    metric of any arm or any lifecycle cost is unknown;
+//! 1. `HOLD` when any row has a limitation that marks stub data
+//!    ([`is_mock_limitation`]), or any required metric of any arm or any
+//!    lifecycle cost is unknown;
 //! 2. else `STOP` when the candidate has fewer verified successes than the
 //!    incumbent, or the incumbent dominates it on (verified successes, cost,
 //!    latency);
@@ -52,7 +53,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::Measurement;
+use super::{is_mock_limitation, Measurement};
 use crate::contracts::walk::{ArrayRule, Obj, Out};
 use crate::contracts::{
     is_decimal_string, BreakEven, Contract, LifecycleCosts, Metric, PerformanceArm,
@@ -69,8 +70,6 @@ pub const LATENCY_METRIC: &str = "wall_ms_p50";
 pub const WALL_MS_TOTAL: &str = "wall_ms_total";
 /// Total proposals an arm used, a metric beyond the six required ones.
 pub const PROPOSALS_USED_TOTAL: &str = "proposals_used_total";
-/// A limitation that starts with this names a stub generator.
-pub const MOCK_GENERATOR: &str = "mock_generator:";
 /// The limitation that carries the reason for a `null` break-even starts with
 /// this.
 pub const BREAK_EVEN: &str = "break_even:";
@@ -235,6 +234,22 @@ pub fn tasks_in(rows: &[Measurement]) -> Vec<String> {
 
 fn refuse(field: impl Into<String>, reason: impl Into<String>) -> ForgeError {
     ForgeError::refused("perf.report", field, reason)
+}
+
+/// Refuses a known quantity below zero: nothing a row or a lifecycle cost
+/// measures (time, tokens, bytes, cost) can be negative, and a negative entry
+/// would otherwise be summed into a total or lower a cost. Zero written with
+/// a sign is zero.
+fn non_negative(field: impl Into<String>, metric: &Metric) -> Result<()> {
+    match metric {
+        Metric::Known { value, .. } if Decimal::parse(value).is_some_and(|d| d < Decimal::ZERO) => {
+            Err(refuse(
+                field,
+                format!("{value} is negative; a measured quantity is at least zero"),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Why there is no break-even.
@@ -555,6 +570,14 @@ fn runs_by_arm(m: &MeasurementSet) -> Result<Vec<(&str, Vec<&Measurement>)>> {
     for (i, row) in m.rows.iter().enumerate() {
         row.check()
             .map_err(|e| refuse(format!("rows[{i}]"), e.to_string()))?;
+        for (name, metric) in [
+            ("tokens_generated", &row.tokens_generated),
+            ("tokens_forced", &row.tokens_forced),
+            ("device_ms", &row.device_ms),
+            ("peak_memory_bytes", &row.peak_memory_bytes),
+        ] {
+            non_negative(format!("rows[{i}].{name}"), metric)?;
+        }
         let Some(at) = position.get(row.task.as_str()) else {
             return Err(refuse(
                 format!("rows[{i}].task"),
@@ -601,14 +624,15 @@ fn runs_by_arm(m: &MeasurementSet) -> Result<Vec<(&str, Vec<&Measurement>)>> {
 /// task; baselines without `direct_native` (I009); an `axon_experiment_ref`
 /// that is not `<experiment_id>@<plan_ref>` or an `axon_evidence_ref` that is
 /// not a canonical reference (I004, I008); an empty candidate, incumbent or
-/// workload reference.
+/// workload reference; a negative quantity in a row or in a lifecycle cost.
 ///
 /// `break_even_requests` is always present: a count, or `null` with a
 /// [`BREAK_EVEN`] entry in `measurement_limitations` that says why. The row
 /// limitations are carried into `measurement_limitations` once each, in
 /// ascending order, so a stub generator appears there as the row wrote it
-/// (`mock_generator: <name>`). The result does not depend on the order of
-/// the rows.
+/// (`mock_generator: <name>`), and any limitation [`is_mock_limitation`]
+/// recognises holds the recommendation. The result does not depend on the
+/// order of the rows.
 pub fn report(
     measurements: &MeasurementSet,
     axon_experiment_ref: &str,
@@ -621,6 +645,15 @@ pub fn report(
             "baselines",
             format!("the baselines do not contain {DIRECT_NATIVE:?} (I009)"),
         ));
+    }
+    for (name, cost) in [
+        ("discovery", &m.lifecycle_costs.discovery),
+        ("compilation", &m.lifecycle_costs.compilation),
+        ("evaluation", &m.lifecycle_costs.evaluation),
+        ("failed_research", &m.lifecycle_costs.failed_research),
+        ("maintenance", &m.lifecycle_costs.maintenance),
+    ] {
+        non_negative(format!("lifecycle_costs.{name}"), cost)?;
     }
     let arms: Vec<PerformanceArm> = by_arm.iter().map(|(name, runs)| arm(name, runs)).collect();
     let (incumbent, candidate) = (&arms[0], &arms[1]);
@@ -649,7 +682,7 @@ pub fn report(
         .iter()
         .flat_map(|r| r.limitations.iter().map(String::as_str))
         .collect();
-    let mock = from_rows.iter().any(|l| l.starts_with(MOCK_GENERATOR));
+    let mock = from_rows.iter().any(|l| is_mock_limitation(l));
     let mut limitations: Vec<String> = from_rows.into_iter().map(str::to_string).collect();
     for baseline in &m.baselines {
         let entry = format!("{BASELINE_NOT_MEASURED} {baseline}");

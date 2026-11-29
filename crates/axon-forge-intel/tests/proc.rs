@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axon_forge_intel::proc::{
-    group_survivors, CancelToken, GroupRunner, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
-    ScriptedRunner,
+    group_survivors, survivors_limitation, CancelToken, GroupRunner, ProcEnd, ProcOutcome,
+    ProcRequest, ProcRunner, ScriptedRunner,
 };
 use common::{SplitMix64, SEEDS};
 
@@ -273,6 +273,77 @@ fn descendants_left_by_a_leader_that_exited_are_killed() {
     assert_pid_gone(pid);
 }
 
+/// (pid, process group, session) of a `/proc/<pid>/stat` line.
+fn stat_ids(line: &str) -> (u32, u32, u32) {
+    let pid = line.split_whitespace().next().unwrap().parse().unwrap();
+    // `pid (comm) state ppid pgrp session ...`
+    let after = &line[line.rfind(')').unwrap() + 1..];
+    let mut ids = after
+        .split_whitespace()
+        .skip(2)
+        .map(|f| f.parse::<u32>().unwrap());
+    (pid, ids.next().unwrap(), ids.next().unwrap())
+}
+
+/// Prints the stat line of the shell that runs it, which then becomes
+/// `sleep`: the line names the process the test looks for afterwards.
+const SHOW_SELF: &str = "read -r stat < /proc/self/stat; echo \"$stat\"";
+
+#[test]
+fn a_descendant_that_left_the_group_is_killed_at_the_deadline() {
+    // `setsid` gives the background job a session and a group of its own, so
+    // a signal to the leader's group does not reach it.
+    let program = format!("setsid sh -c '{SHOW_SELF}; exec sleep 59917' & sleep 59918");
+    let o = GroupRunner::new()
+        .with_term_grace(Duration::from_millis(200))
+        .run(&sh(&program, Duration::from_secs(2)));
+    assert_eq!(o.end, ProcEnd::TimedOut);
+    let out = text(&o.stdout);
+    let (pid, pgrp, session) = stat_ids(out.lines().next().expect("the descendant's stat line"));
+    // The case is the one meant: it had really left the group.
+    assert_eq!((pgrp, session), (pid, pid), "{out}");
+    assert_ne!(o.process_group, Some(pgrp));
+    assert_pid_gone(pid);
+    // Killed and confirmed: nothing is left to report.
+    assert_eq!(o.survivors, Vec::<u32>::new());
+    assert_group_gone(&o);
+}
+
+#[test]
+fn a_subtree_outside_the_group_that_ignores_sigterm_is_killed_on_cancellation() {
+    // The session leader ignores SIGTERM and so does the child it starts.
+    let program = format!(
+        "setsid sh -c 'trap \"\" TERM; sleep 59919 & echo $!; {SHOW_SELF}; wait' & sleep 59920"
+    );
+    let token = CancelToken::new();
+    let mut req = sh(&program, GENEROUS);
+    req.cancel = Some(token.clone());
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        token.cancel();
+    });
+    let o = GroupRunner::new()
+        .with_term_grace(Duration::from_millis(200))
+        .run(&req);
+    canceller.join().unwrap();
+    assert_eq!(o.end, ProcEnd::Cancelled);
+    let out = text(&o.stdout);
+    let mut lines = out.lines();
+    let grandchild: u32 = lines
+        .next()
+        .expect("the grandchild's pid")
+        .trim()
+        .parse()
+        .unwrap();
+    let (pid, pgrp, _) = stat_ids(lines.next().expect("the session leader's stat line"));
+    assert_eq!(pgrp, pid, "{out}");
+    assert_ne!(o.process_group, Some(pgrp));
+    assert_pid_gone(pid);
+    assert_pid_gone(grandchild);
+    assert_eq!(o.survivors, Vec::<u32>::new());
+    assert_group_gone(&o);
+}
+
 #[test]
 fn output_past_the_cap_is_dropped_and_flagged_per_stream() {
     for seed in SEEDS {
@@ -375,4 +446,23 @@ fn group_survivors_sees_a_live_group_and_not_a_finished_one() {
     assert!(group_survivors(own_group).contains(&std::process::id()));
     let o = run("exit 0", GENEROUS);
     assert_group_gone(&o);
+}
+
+#[test]
+fn survivors_are_worded_once_and_only_when_there_are_some() {
+    assert_eq!(survivors_limitation(&[]), None);
+    assert_eq!(
+        survivors_limitation(&[7]).as_deref(),
+        Some("1 descendant process(es) could not be confirmed ended: pid 7")
+    );
+    assert_eq!(
+        survivors_limitation(&[7, 19, 23]).as_deref(),
+        Some("3 descendant process(es) could not be confirmed ended: pid 7, 19, 23")
+    );
+    // A run that ended by itself reports none.
+    assert_eq!(run("exit 0", GENEROUS).survivors, Vec::<u32>::new());
+    assert_eq!(
+        ProcOutcome::ended(ProcEnd::TimedOut).survivors,
+        Vec::<u32>::new()
+    );
 }

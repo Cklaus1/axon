@@ -37,3 +37,6 @@
 - `IMPLEMENTATION_STATUS.md` added: what `crates/axon-forge-intel` implements of the Intelligence profile, each vector I001-I032 mapped to its test or its owner, and the deviations from this package.
 - `README.md` and `MANIFEST.json` state what is implemented and what is not. `production_proof` stays `false`.
 - No specification, schema, fixture or vector changed.
+- After the implementation review: `IMPLEMENTATION_STATUS.md` deviation 11 now states that integers above 2^53-1
+  are refused although the schemas set no `maximum`; deviation 7 states which limitations hold a report; deviation
+  13 (process containment and its limit) added; negative quantities are refused (deviation 6).

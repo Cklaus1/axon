@@ -204,6 +204,39 @@ fn every_permutation_of_every_batch_up_to_six_events_gives_one_state() {
             started("r1"),
         ],
     ));
+    // A run completed twice: the dissenting run of a conflict with another
+    // seed, the same run with an error, and one identical repeat.
+    let mut reseeded = ok("r2", "b", "m2");
+    reseeded.seed = 1;
+    batches.push(batch(
+        1,
+        vec![
+            done(ok("r1", "a", "m1")),
+            done(ok("r2", "b", "m2")),
+            done(reseeded),
+            done(ok("r2", "b", "m2")),
+        ],
+    ));
+    batches.push(batch(
+        1,
+        vec![
+            done(ok("r1", "a", "m1")),
+            done(ended("r2", ExecutionStatus::Error)),
+            done(ok("r2", "b", "m2")),
+            started("r2"),
+            Event::CancelRequested,
+        ],
+    ));
+    batches.push(batch(
+        2,
+        vec![
+            done(ok("r1", "a", "m1")),
+            done(ok("r2", "a", "m2")),
+            done(ok("r2", "a", "m2")),
+            done(ok("r1", "a", "m1")),
+            done(ok("r2", "a", "m2")),
+        ],
+    ));
     for seed in SEEDS {
         let mut rng = SplitMix64::new(seed);
         for _ in 0..30 {
@@ -232,13 +265,13 @@ fn every_permutation_of_every_batch_up_to_six_events_gives_one_state() {
             let got = reduce(&batch(b.quorum.get(), events.to_vec()));
             assert_eq!(
                 got, reference,
-                "batch {n} (seeds {SEEDS:?}, 30 batches per seed after 4 fixed ones): \
+                "batch {n} (seeds {SEEDS:?}, 30 batches per seed after 7 fixed ones): \
                  order {events:?}"
             );
         });
     }
     // Vacuity floors: the sweep really ran, and reached every outcome.
-    assert_eq!(batches.len(), 4 + 8 * 30);
+    assert_eq!(batches.len(), 7 + 8 * 30);
     assert!(permutations > 20_000, "only {permutations} permutations");
     assert!(
         outcomes.iter().all(|&n| n >= 3),
@@ -522,14 +555,23 @@ fn the_run_conditions_are_distinguished_and_sum_to_the_runs() {
 }
 
 #[test]
-fn a_run_reporting_two_results_counts_for_neither() {
+fn a_run_reporting_two_results_counts_for_neither_and_blocks_acceptance() {
     let state = reduce(&batch(
         1,
         vec![done(ok("r1", "a", "m1")), done(ok("r1", "b", "m1"))],
     ));
     assert_eq!(state.counts.inconsistent, 1);
-    assert_eq!(state.outcome, ConsensusOutcome::Undecided);
-    assert_ne!(state.verification_status, VerificationStatus::Pass);
+    assert_eq!(state.counts.eligible, 0);
+    assert!(state.tallies.is_empty());
+    // Both candidates it named are in dispute.
+    assert_eq!(
+        state.outcome,
+        ConsensusOutcome::Conflict {
+            candidates: vec!["a".to_string(), "b".to_string()]
+        }
+    );
+    assert_eq!(state.execution_status, Some(ExecutionStatus::Error));
+    assert_eq!(state.verification_status, VerificationStatus::Inconclusive);
     // The identical result twice is one result.
     let state = reduce(&batch(
         1,
@@ -537,6 +579,136 @@ fn a_run_reporting_two_results_counts_for_neither() {
     ));
     assert_eq!(state.outcome, agreed("a"));
     assert_eq!(state.tallies[0].results, 1);
+    assert_eq!(state.counts.inconsistent, 0);
+}
+
+#[test]
+fn completing_the_dissenting_run_twice_does_not_remove_the_conflict() {
+    let conflict = vec![done(ok("r1", "a", "m1")), done(ok("r2", "b", "m2"))];
+    let before = reduce(&batch(1, conflict.clone()));
+    let both = |names: &[&str]| ConsensusOutcome::Conflict {
+        candidates: names.iter().map(|c| c.to_string()).collect(),
+    };
+    assert_eq!(before.outcome, both(&["a", "b"]));
+    assert_eq!(before.verification_status, VerificationStatus::Inconclusive);
+
+    let mut reseeded = ok("r2", "b", "m2");
+    reseeded.seed = 1;
+    let mut other_role = ok("r2", "b", "m2");
+    other_role.role = "sceptic".into();
+    let seconds = [
+        (reseeded, vec!["a", "b"]),
+        (other_role, vec!["a", "b"]),
+        (ended("r2", ExecutionStatus::Error), vec!["a", "b"]),
+        (ended("r2", ExecutionStatus::Timeout), vec!["a", "b"]),
+        (ok("r2", "a", "m2"), vec!["a", "b"]),
+        (ok("r2", "c", "m3"), vec!["a", "b", "c"]),
+    ];
+    for (second, candidates) in seconds {
+        let mut events = conflict.clone();
+        events.push(done(second.clone()));
+        let state = reduce(&batch(1, events));
+        assert_eq!(state.counts.inconsistent, 1, "{second:?}");
+        assert_eq!(state.counts.eligible, 1, "{second:?}");
+        assert_eq!(state.outcome, both(&candidates), "{second:?}");
+        assert_eq!(state.accepted_candidate(), None, "{second:?}");
+        assert_eq!(
+            state.verification_status,
+            VerificationStatus::Inconclusive,
+            "{second:?}"
+        );
+        // The remaining candidate keeps its tally and gains nothing.
+        assert_eq!(state.tallies.len(), 1);
+        assert_eq!(state.tallies[0].candidate, "a");
+    }
+
+    // An independent oracle settles a conflict between consistent runs only.
+    let settled = vec![
+        done(ok("r1", "a", "m1")),
+        done(ok("r2", "b", "m2")),
+        done(with_oracle(ok("r3", "b", "m3"), "oracle:x", &["a", "b"])),
+    ];
+    assert!(matches!(
+        reduce(&batch(1, settled.clone())).outcome,
+        ConsensusOutcome::Resolved { .. }
+    ));
+    let mut events = settled;
+    events.push(done(ended("r1", ExecutionStatus::Error)));
+    let state = reduce(&batch(1, events));
+    assert_eq!(state.outcome, both(&["a", "b"]));
+    assert_eq!(state.verification_status, VerificationStatus::Inconclusive);
+
+    // One candidate only: a quorum beside an inconsistent run is not a pass.
+    let mut twice = ok("r2", "a", "m2");
+    twice.seed = 7;
+    let state = reduce(&batch(
+        1,
+        vec![
+            done(ok("r1", "a", "m1")),
+            done(ok("r2", "a", "m2")),
+            done(twice),
+            started("r3"),
+        ],
+    ));
+    assert_eq!(state.outcome, ConsensusOutcome::Undecided);
+    assert_eq!(state.verification_status, VerificationStatus::Inconclusive);
+    assert_eq!(state.counts.pending, 1);
+}
+
+#[test]
+fn no_batch_with_an_inconsistent_run_passes() {
+    // Batches of the shared pool: five run ids, so a run often completes
+    // more than once. `rest_passes` counts the batches that would pass if
+    // the inconsistent runs were left out, which is what dropping them did.
+    let (mut inconsistent, mut rest_passes) = (0u32, 0u32);
+    for seed in SEEDS {
+        let mut rng = SplitMix64::new(seed);
+        for _ in 0..400 {
+            let events: Vec<Event> = (0..rng.below(10)).map(|_| random_event(&mut rng)).collect();
+            let mut results: std::collections::BTreeMap<&str, Vec<&RunResult>> =
+                std::collections::BTreeMap::new();
+            for event in &events {
+                if let Event::Completed(r) = event {
+                    let seen = results.entry(r.run_id.as_str()).or_default();
+                    if !seen.contains(&r) {
+                        seen.push(r);
+                    }
+                }
+            }
+            let twice: Vec<&str> = results
+                .iter()
+                .filter(|(_, seen)| seen.len() > 1)
+                .map(|(run, _)| *run)
+                .collect();
+            let quorum = 1 + rng.below(2) as u32;
+            let state = reduce(&batch(quorum, events.clone()));
+            assert_eq!(state.counts.inconsistent, twice.len() as u64, "seed {seed}");
+            if twice.is_empty() {
+                continue;
+            }
+            inconsistent += 1;
+            assert_eq!(state.accepted_candidate(), None, "seed {seed}: {events:?}");
+            assert_ne!(
+                state.verification_status,
+                VerificationStatus::Pass,
+                "seed {seed}: {events:?}"
+            );
+            let rest: Vec<Event> = events
+                .iter()
+                .filter(|e| match e {
+                    Event::Started { run_id } => !twice.contains(&run_id.as_str()),
+                    Event::Completed(r) => !twice.contains(&r.run_id.as_str()),
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            if reduce(&batch(quorum, rest)).verification_status == VerificationStatus::Pass {
+                rest_passes += 1;
+            }
+        }
+    }
+    assert!(inconsistent >= 500, "only {inconsistent} batches");
+    assert!(rest_passes >= 50, "only {rest_passes} batches");
 }
 
 #[test]

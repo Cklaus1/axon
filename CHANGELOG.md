@@ -31,6 +31,12 @@ receipt. The language, checker and interpreter are unchanged.
   refusal rule.
 - **CLI (FI-11):** JSON in, JSON out; exit 0 on success, 2 on usage, 3 on refusal with the refusal as one JSON
   object on stderr.
+- **Implementation review fixes (FI-3, FI-5, FI-6, FI-7):** a run completed more than once with results that
+  differ is no longer dropped by the reducer: it blocks agreement (`conflict` or `undecided`, never `PASS`). Any
+  row limitation starting with `mock` holds a report, not only the exact prefix `mock_generator:`; the bench
+  writes its markers through one function. A negative quantity in a row or a lifecycle cost is refused. At a
+  deadline or cancellation the runner also kills descendants that left the process group (`setsid`) and reports
+  any it could not confirm ended; a double fork still escapes (`tasks/opportunities.md` O-FI-2).
 - Not built (needs-human, spec section 4): FI-90..FI-98, which include the runtime vectors I028-I030. The map of
   every vector to its test or owner is `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
 

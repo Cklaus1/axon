@@ -279,6 +279,50 @@ fn the_verdict_is_the_harness_check_and_never_the_exit_code() {
 }
 
 #[test]
+fn a_child_that_left_a_process_marks_its_row() {
+    let root = tempfile::tempdir().unwrap();
+    let task = scratch_task(root.path(), "t");
+    let config = scripted_config(root.path());
+    let runner = ScriptedRunner::new(|request, _| {
+        if request.program == Path::new(CORTEX) {
+            let mut outcome = ProcOutcome::ended(ProcEnd::TimedOut).with_stdout(report_json(2));
+            outcome.survivors = vec![77];
+            outcome
+        } else {
+            let mut outcome = check_outcome(request, true);
+            outcome.survivors = vec![88, 89];
+            outcome
+        }
+    });
+    let run = bench(&runner, &profile(), std::slice::from_ref(&task), &config).unwrap();
+    assert_both_arms(&run, std::slice::from_ref(&task));
+    for row in &run.rows {
+        let has = |text: &str| row.limitations.iter().any(|l| l == text);
+        assert!(
+            has("the candidate: 1 descendant process(es) could not be confirmed ended: pid 77"),
+            "{:?}",
+            row.limitations
+        );
+        assert!(
+            has("the hidden check: 2 descendant process(es) could not be confirmed ended: pid 88, 89"),
+            "{:?}",
+            row.limitations
+        );
+        row.check().unwrap();
+    }
+
+    // A run that left nothing says nothing about it.
+    let clean = scripted(ProcEnd::TimedOut, true);
+    let mut config = scripted_config(root.path());
+    config.out_dir = root.path().join("out-clean");
+    let run = bench(&clean, &profile(), std::slice::from_ref(&task), &config).unwrap();
+    assert!(run
+        .rows
+        .iter()
+        .all(|r| r.limitations.iter().all(|l| !l.contains("descendant"))));
+}
+
+#[test]
 fn hidden_verdict_passes_only_a_completed_named_row() {
     let key = [7u8; 32];
     let token = completion_token(&key, "hidden");

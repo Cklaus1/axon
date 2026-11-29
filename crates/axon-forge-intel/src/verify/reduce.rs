@@ -109,7 +109,8 @@ pub struct RunCounts {
     pub cancel_unconfirmed: u64,
     /// Ended `UNSUPPORTED`.
     pub unsupported: u64,
-    /// Reported two different results. Neither counts.
+    /// Completed more than once with results that are not identical. None of
+    /// them counts, and the batch cannot pass.
     pub inconsistent: u64,
 }
 
@@ -136,9 +137,11 @@ pub enum ConsensusOutcome {
         /// The candidate.
         candidate: String,
     },
-    /// Eligible results disagree and no independent oracle settles it.
+    /// Eligible results disagree and no independent oracle settles it, or a
+    /// run that contradicted itself leaves two or more candidates in dispute.
     Conflict {
-        /// Every candidate with an eligible result, sorted.
+        /// Every candidate with an eligible result and every candidate a
+        /// completion of an inconsistent run named, sorted.
         candidates: Vec<String>,
     },
     /// Eligible results disagree, and every result whose oracle is declared
@@ -150,7 +153,8 @@ pub enum ConsensusOutcome {
         oracle_refs: Vec<String>,
     },
     /// Nothing more is coming (no run pending, or a stop was requested) and
-    /// the quorum was not reached.
+    /// the quorum was not reached; or a run contradicted itself, which no
+    /// later event can repair, and fewer than two candidates are in dispute.
     Undecided,
 }
 
@@ -190,6 +194,14 @@ struct Run<'a> {
 /// Total and order-invariant. Results sharing a method identity count once
 /// toward a candidate, whatever their seed or role. A stop request or a spent
 /// budget never produces a pass and never removes a completed result.
+///
+/// A run counts with one result. Completions of one run that are identical in
+/// every field are one completion; a run with two completions that differ in
+/// any field (candidate, method, seed, role, status, extraction or oracle) is
+/// inconsistent. Its results support nothing, and it is not dropped either:
+/// the batch is then never `Agreed` or `Resolved`. Every candidate it named
+/// is in dispute beside the candidates of the eligible results, so the
+/// outcome is `Conflict` over them, or `Undecided` when fewer than two are.
 pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
     // 1. Drain: group every event by run. Flags are only recorded here.
     let mut runs: BTreeMap<&str, Run<'_>> = BTreeMap::new();
@@ -217,6 +229,8 @@ pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
     let mut liabilities = Vec::new();
     let mut support: BTreeMap<&str, (BTreeSet<&str>, u64)> = BTreeMap::new();
     let mut eligible: Vec<&RunResult> = Vec::new();
+    // The candidates named by runs that contradicted themselves.
+    let mut disputed: BTreeSet<&str> = BTreeSet::new();
     for (run_id, run) in &runs {
         match run.results.as_slice() {
             [] if cancel_requested => {
@@ -240,14 +254,33 @@ pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
                 ExecutionStatus::Cancelled => counts.cancelled += 1,
                 ExecutionStatus::Unsupported => counts.unsupported += 1,
             },
-            _ => counts.inconsistent += 1,
+            results => {
+                counts.inconsistent += 1;
+                disputed.extend(
+                    results
+                        .iter()
+                        .filter_map(|r| r.candidate.as_deref())
+                        .filter(|c| !c.is_empty()),
+                );
+            }
         }
     }
 
     // 3. Decide, from the tallies alone.
     let quorum = event_batch.quorum.get();
     let stopped = cancel_requested || budget_exhausted;
-    let outcome = if support.len() > 1 {
+    let outcome = if counts.inconsistent > 0 {
+        // No agreement and no oracle resolution beside a run that
+        // contradicted itself: which of its results is the run's is unknown.
+        disputed.extend(support.keys().copied());
+        if disputed.len() > 1 {
+            ConsensusOutcome::Conflict {
+                candidates: disputed.iter().map(|c| (*c).to_string()).collect(),
+            }
+        } else {
+            ConsensusOutcome::Undecided
+        }
+    } else if support.len() > 1 {
         let conflicting: Vec<&str> = support.keys().copied().collect();
         let mut backed: BTreeSet<&str> = BTreeSet::new();
         let mut oracle_refs: BTreeSet<&str> = BTreeSet::new();

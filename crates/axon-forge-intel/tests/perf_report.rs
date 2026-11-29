@@ -16,10 +16,12 @@ use axon_forge_intel::contracts::{
 use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::perf::report::{
     break_even, report, tasks_in, Decimal, MeasurementSet, NoBreakEven, ParetoView,
-    BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, LATENCY_METRIC, MOCK_GENERATOR,
-    PROPOSALS_USED_TOTAL, WALL_MS_TOTAL,
+    BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, LATENCY_METRIC, PROPOSALS_USED_TOTAL,
+    WALL_MS_TOTAL,
 };
-use axon_forge_intel::perf::{CandidateClaim, Measurement};
+use axon_forge_intel::perf::{
+    is_mock_limitation, mock_limitation, CandidateClaim, Measurement, MockPart,
+};
 use common::{SplitMix64, SEEDS};
 use serde_json::Value;
 
@@ -1424,7 +1426,7 @@ fn hold_on_a_mock_generator() {
         let payload = built(&s);
         assert_eq!(payload.recommendation, Recommendation::Hold, "{arm}");
         assert_eq!(
-            limitation(&payload, MOCK_GENERATOR),
+            limitation(&payload, "mock_generator:"),
             ["mock_generator: literal"]
         );
     }
@@ -1466,6 +1468,124 @@ fn hold_on_a_mock_generator() {
         .limitations
         .push("cold cache not measured".to_string());
     assert_eq!(advice(&s), Recommendation::Submit);
+}
+
+#[test]
+fn hold_on_every_spelling_of_a_mock_limitation() {
+    for text in [
+        "mock_executor: /bin/sh with leading arguments stands in for cortex",
+        " mock_generator: literal",
+        "mock_generator literal",
+        "\tMock_Generator: literal",
+        "MOCK: stub rows",
+        "mock",
+    ] {
+        for arm in [INCUMBENT, CANDIDATE, "direct_native"] {
+            let mut s = winning();
+            if arm == "direct_native" {
+                for task in task_names(20) {
+                    s.rows.push(run(&task, arm));
+                }
+            }
+            row_mut(&mut s, 3, arm).limitations.push(text.to_string());
+            let payload = built(&s);
+            assert_eq!(
+                payload.recommendation,
+                Recommendation::Hold,
+                "{text:?} in arm {arm}"
+            );
+            // Carried as the row wrote it.
+            assert!(payload.measurement_limitations.iter().any(|l| l == text));
+        }
+    }
+    // The word elsewhere in a limitation is not the marker.
+    for text in ["no mock was used", "smock_generator: x", ""] {
+        let mut s = winning();
+        row_mut(&mut s, 3, CANDIDATE)
+            .limitations
+            .push(text.to_string());
+        assert_eq!(advice(&s), Recommendation::Submit, "{text:?}");
+    }
+}
+
+#[test]
+fn the_harness_markers_are_read_by_the_one_rule() {
+    let generator = mock_limitation(MockPart::Generator, "literal");
+    let executor = mock_limitation(MockPart::Executor, "/bin/sh stands in for cortex");
+    assert_eq!(generator, "mock_generator: literal");
+    assert_eq!(executor, "mock_executor: /bin/sh stands in for cortex");
+    for marker in [&generator, &executor] {
+        assert!(is_mock_limitation(marker), "{marker:?}");
+        // And through the report: either marker alone holds it.
+        let mut s = winning();
+        row_mut(&mut s, 0, INCUMBENT)
+            .limitations
+            .push(marker.clone());
+        assert_eq!(advice(&s), Recommendation::Hold, "{marker:?}");
+    }
+    for text in [" mock", "\t\n MOCKED", "Mock_generator literal", "mock"] {
+        assert!(is_mock_limitation(text), "{text:?}");
+    }
+    for text in [
+        "",
+        "moc",
+        "a mock",
+        "smock",
+        "no mock_generator: x",
+        "mo ck",
+    ] {
+        assert!(!is_mock_limitation(text), "{text:?}");
+    }
+}
+
+#[test]
+fn a_negative_quantity_is_refused_wherever_it_is_written() {
+    type Put = fn(&mut Measurement, Metric);
+    let per_row: [(&str, &str, Put); 4] = [
+        ("tokens_generated", "tokens", |r, m| r.tokens_generated = m),
+        ("tokens_forced", "tokens", |r, m| r.tokens_forced = m),
+        ("device_ms", "ms", |r, m| r.device_ms = m),
+        ("peak_memory_bytes", "bytes", |r, m| r.peak_memory_bytes = m),
+    ];
+    for (name, unit, put) in per_row {
+        // Rows are pushed per task, the incumbent's first.
+        for (arm, at) in [(INCUMBENT, 4), (CANDIDATE, 5)] {
+            for value in ["-5", "-0.001"] {
+                let mut s = winning();
+                put(row_mut(&mut s, 2, arm), Metric::known(value, unit));
+                refused(&s, &format!("rows[{at}].{name}"), "negative");
+            }
+            // Zero written with a sign is zero.
+            let mut s = winning();
+            put(row_mut(&mut s, 2, arm), Metric::known("-0.0", unit));
+            built(&s);
+        }
+    }
+
+    type Cost = fn(&mut LifecycleCosts) -> &mut Metric;
+    let categories: [(&str, Cost); 5] = [
+        ("discovery", |c| &mut c.discovery),
+        ("compilation", |c| &mut c.compilation),
+        ("evaluation", |c| &mut c.evaluation),
+        ("failed_research", |c| &mut c.failed_research),
+        ("maintenance", |c| &mut c.maintenance),
+    ];
+    for (name, cost) in categories {
+        let mut s = winning();
+        *cost(&mut s.lifecycle_costs) = ms("-100");
+        refused(&s, &format!("lifecycle_costs.{name}"), "negative");
+        let mut s = winning();
+        *cost(&mut s.lifecycle_costs) = ms("-0");
+        built(&s);
+    }
+    // A sample count does not change the rule.
+    let mut s = winning();
+    s.lifecycle_costs.evaluation = Metric::Known {
+        value: "-1".to_string(),
+        unit: "ms".to_string(),
+        sample_count: Some(3),
+    };
+    refused(&s, "lifecycle_costs.evaluation", "negative");
 }
 
 #[test]

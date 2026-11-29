@@ -10,6 +10,6 @@
     "Eligible results for two or more candidates are a conflict; a conflict is resolved only when every eligible result whose oracle is declared independent of all conflicting candidates supports the same candidate.",
     "A timeout, error, cancellation or exhausted budget is never a pass.",
     "A run asked to stop without a CANCELLED result is listed as a liability and is not counted as stopped.",
-    "A run that reports two different results counts for neither."
+    "Completions of one run that are identical in every field are one completion. A run with two completions that differ in any field counts for none of them and is not dropped: the state is then never agreed or resolved, it is a conflict over the candidates of the eligible results and of that run when there are two or more, and undecided otherwise."
   ]
 }

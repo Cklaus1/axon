@@ -17,6 +17,40 @@ use crate::error::{ForgeError, Result};
 
 const K: &str = "measurement";
 
+/// What a stand-in replaced in the run that produced a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockPart {
+    /// The generator: a stub wrote the proposals, not a model.
+    Generator,
+    /// The executor: another program stood in for `cortex`.
+    Executor,
+}
+
+/// The limitation that marks a row as stub data: `mock_generator: <detail>`
+/// or `mock_executor: <detail>`. The harness writes these markers through
+/// this function only, and [`is_mock_limitation`] is their one reader.
+pub fn mock_limitation(part: MockPart, detail: &str) -> String {
+    let part = match part {
+        MockPart::Generator => "generator",
+        MockPart::Executor => "executor",
+    };
+    format!("mock_{part}: {detail}")
+}
+
+/// Whether a limitation marks stub data: its text, after leading white space
+/// and in any letter case, starts with `mock`. Wider than what
+/// [`mock_limitation`] writes on purpose: rows also arrive as JSON from other
+/// writers, and a marker that is misspelled (a missing colon, a leading
+/// space, another `mock_` part) must still hold a report back. The word
+/// later in a limitation is not a marker.
+pub fn is_mock_limitation(limitation: &str) -> bool {
+    limitation
+        .trim_start()
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case(b"mock"))
+}
+
 /// What the candidate process said about its own result. A claim, never the
 /// verdict: the verdict is [`Measurement::verification_status`], which the
 /// harness establishes itself.
@@ -71,8 +105,8 @@ pub struct Measurement {
     /// Peak memory in bytes; unknown with a reason when not measured.
     pub peak_memory_bytes: Metric,
     /// Limits on what this row shows, carried into the report's
-    /// `measurement_limitations`. A stub generator is recorded here as
-    /// `mock_generator: <name>`.
+    /// `measurement_limitations`. Stub data is marked here with
+    /// [`mock_limitation`] (`mock_generator: <name>`).
     pub limitations: Vec<String>,
 }
 

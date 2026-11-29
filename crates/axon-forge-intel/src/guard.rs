@@ -24,7 +24,7 @@ use crate::attach::Observation;
 use crate::contracts::walk::{string, ArrayRule, Obj};
 use crate::contracts::{EvidenceKind, ExecutionStatus, VerificationStatus};
 use crate::error::{ForgeError, Result};
-use crate::proc::{CancelToken, ProcEnd, ProcRequest, ProcRunner};
+use crate::proc::{survivors_limitation, CancelToken, ProcEnd, ProcRequest, ProcRunner};
 
 const OP: &str = "guard.check";
 
@@ -344,6 +344,10 @@ pub struct RunRecord {
     pub output_truncated: bool,
     /// Its process group, when it was started.
     pub process_group: Option<u32>,
+    /// Processes it started that the runner could not confirm ended
+    /// ([`crate::proc::ProcOutcome::survivors`]). Each is named in the
+    /// report's `limits`.
+    pub survivors: Vec<u32>,
 }
 
 /// One reproducer on one side.
@@ -428,7 +432,9 @@ pub struct GuardReport {
     pub suspected_risks: Vec<SuspectedRisk>,
     /// The overall status.
     pub status: GuardStatus,
-    /// What this report does not show.
+    /// What this report does not show: the limits of every report of this
+    /// build, then one entry per run that left a process the runner could not
+    /// confirm ended.
     pub limits: Vec<String>,
 }
 
@@ -493,6 +499,7 @@ fn run_side(
             elapsed: outcome.elapsed,
             output_truncated: outcome.output_truncated,
             process_group: outcome.process_group,
+            survivors: outcome.survivors,
         });
         // One total match: every way a run can end is placed here, and only
         // an exit with code 0 counts as a pass.
@@ -608,6 +615,7 @@ pub fn check(
     requirements: &GuardRequirements,
 ) -> Result<GuardReport> {
     validate(repo_snapshot_ref, base_rev, diff_ref, requirements)?;
+    let mut limits: Vec<String> = REPORT_LIMITS.iter().map(|l| l.to_string()).collect();
     let mut results = Vec::with_capacity(requirements.reproducers.len());
     for reproducer in &requirements.reproducers {
         let base = run_side(
@@ -624,6 +632,14 @@ pub fn check(
             reproducer.scope != ReproducerScope::BaseOnly,
             requirements,
         );
+        for (side, result) in [("base", &base), ("candidate", &candidate)] {
+            for run in &result.runs {
+                limits
+                    .extend(survivors_limitation(&run.survivors).map(|l| {
+                        format!("reproducer {:?} on the {side} side: {l}", reproducer.id)
+                    }));
+            }
+        }
         let classification = classify(base.state, candidate.state);
         results.push(ReproducerResult {
             reproducer_id: reproducer.id.clone(),
@@ -663,7 +679,7 @@ pub fn check(
         demonstrated_regressions,
         suspected_risks,
         status,
-        limits: REPORT_LIMITS.iter().map(|l| l.to_string()).collect(),
+        limits,
     })
 }
 
@@ -689,6 +705,7 @@ fn side_value(side: &SideResult) -> Value {
             let mut v = end_value(&run.end);
             v["elapsed_ms"] = json!(millis(run.elapsed));
             v["output_truncated"] = json!(run.output_truncated);
+            v["survivors"] = json!(run.survivors);
             v
         })
         .collect();
