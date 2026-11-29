@@ -415,3 +415,28 @@ failure, no `mock` limitation. `bench run` exit 0 in under 40 s of ticket; `perf
   orphan guard stopped the container.
 - Artifacts (host-local, not committed): `/var/tmp/r51-tmp/FI/fi90/` (`run.json`, `report.json`, `out/`).
 - Not claimed: any gain. n = 3 per arm, one run.
+
+## 7. FI-90 phase 2 registration (owner go 2026-11-29: Inkling only)
+
+Registered before any phase-2 ticket; nothing below changes after a result is seen. Server, lane, port, model name,
+queue class and ticket mechanics as section 6, except the stop trap runs from the CERE checkout.
+
+- **Corpus:** `crates/axon-forge-intel/tests/corpus/` at the gated head of this registration; split digests in its
+  `manifest.json` are quoted in the result. Strategy profile: section 6's, unchanged.
+- **Settings (frozen for both runs):** `AXON_CORTEX_AI_MAX_TOKENS=8192`, `AXON_CORTEX_AI_TIMEOUT_MS=300000`,
+  `AXON_CORTEX_AI_REASONING_EFFORT` unset (server default), `--run-deadline-ms 600000`, `--check-deadline-ms 300000`.
+- **Arms:** `baseline`, `fixed_strategy`; `direct_native` is recorded not run (no `ai:` transport, section 2), so the
+  printed recommendation is `HOLD` by construction and is not an outcome of this experiment.
+- **Run D (dev, 65 tasks):** one ticket, bound 5400 s (client `timeout 4800`). Purpose: path and settings check, and
+  the empty-body diagnosis: count rows whose report says `reply truncated at max_tokens` and rows with
+  `empty body proposed`. PATH-OK bar as section 6. Run D results do not change the settings unless PATH-FAIL; a
+  settings change after a PATH-FAIL is a new registration.
+- **Run H (held out, 35 tasks):** only after run D is PATH-OK, one ticket, bound 3600 s (client `timeout 3000`),
+  run once. Primary measure: paired per-task verified success, `fixed_strategy` against `baseline`. Reported:
+  both success counts, the discordant pairs (b = fixed only, c = baseline only) and the exact two-sided McNemar
+  p-value. Stated as evidence of a strategy effect on this corpus only if p < 0.05 and b > c; otherwise reported as
+  no detected effect. Secondary, descriptive only: proposals used, wall time per arm, timeouts, truncations.
+- **Kill rule:** at most one requeue per run for a queue refusal or a server start failure; a client timeout counts
+  unfinished tasks as failures in both arms and is reported, not rerun.
+- **Not claimed:** anything about models other than Inkling 2 Mini on the fast lane, or tasks outside the corpus;
+  no cost or break-even (device time is unknown); no admission submission.
