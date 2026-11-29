@@ -35,14 +35,40 @@
 //! child's disposition reset are unconditional, so they are correct whether or
 //! not a handler is installed.
 //!
+//! # Orphans (opt-in)
+//!
+//! A process group is not a container: a descendant that leaves the group
+//! (`setsid`) is not reached by `killpg`, and once its parent has exited
+//! nothing below the leader leads to it either. Linux lets a process stand in
+//! for init there: a child subreaper (`PR_SET_CHILD_SUBREAPER`) is given
+//! every descendant whose parent exits. Three calls build on that, and
+//! nothing in this crate makes any of them for a caller:
+//!
+//! * [`become_child_subreaper`]: this process is given the orphans of its
+//!   descendants, for the rest of its life;
+//! * [`Job::spawn_subreaper`]: the job's LEADER is a subreaper as well, so
+//!   while it lives the orphans of its job are its children and not this
+//!   process's;
+//! * [`kill_adopted`]: SIGKILL and reap everything that has been re-parented
+//!   to this process.
+//!
+//! Together they say whose an orphan is without a table: one that has
+//! reached this process was left by a leader that has ended, which is a job
+//! its supervisor is ending, and the orphans of a job still running are not
+//! here to be found. [`kill_adopted`] says what it takes for adopted and what
+//! it spares.
+//!
 //! Current callers (`grep -rn axon_jobctl crates/*/src`): axon-os's legacy
 //! adapter (`run_bounded_capped`, `cmd_run`), axon-intent's synthesizer and
-//! `main`, and axon-cortex's `CommandGenerator` and `cortex` `main`.
+//! `main`, axon-cortex's `CommandGenerator` and `cortex` `main`, and
+//! axon-forge-intel's `GroupRunner`, the one caller that opts in to the
+//! orphan calls.
 
 use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -251,6 +277,41 @@ impl Drop for JobGroupSlot {
     }
 }
 
+/// The leaders spawned here and not yet reaped: what [`kill_adopted`] must
+/// not take for a process re-parented to this one. A pid is listed from its
+/// spawn until its [`Job`]'s wait has returned, and twice if the kernel gives
+/// it to a new leader between that return and the removal.
+static UNREAPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// Held shared from before a spawn's fork until its leader is listed in
+/// [`UNREAPED`], and exclusively while [`kill_adopted`] reads `/proc` and
+/// signals what it finds: a child it finds unlisted is then never a leader on
+/// its way into the list.
+static SPAWNING: RwLock<()> = RwLock::new(());
+
+fn unreaped() -> MutexGuard<'static, Vec<i32>> {
+    // Every critical section leaves the list whole, so one that panicked
+    // (it cannot, short of an allocation failure) poisons nothing of value.
+    UNREAPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A job's entry in [`UNREAPED`]; dropping it removes the entry.
+///
+/// Dropped AFTER the job is reaped (it is a field of [`Job`], which reaps
+/// before its fields go), where [`JobGroupSlot`] is dropped before: until the
+/// wait returns, the leader is a child of this process that only its job may
+/// reap.
+struct UnreapedLeader(i32);
+
+impl Drop for UnreapedLeader {
+    fn drop(&mut self) {
+        let mut listed = unreaped();
+        if let Some(at) = listed.iter().position(|pid| *pid == self.0) {
+            listed.swap_remove(at);
+        }
+    }
+}
+
 /// A child running as the leader of its own process group, registered with
 /// the termination handler until it is reaped.
 ///
@@ -261,6 +322,7 @@ pub struct Job {
     child: Child,
     slot: Option<JobGroupSlot>,
     reaped: bool,
+    _unreaped: UnreapedLeader,
 }
 
 impl Job {
@@ -289,6 +351,10 @@ impl Job {
         // KILL THE JOB, NOT A PID: as a group leader, every descendant the
         // child spawns inherits its group, and one `killpg` reaches them all.
         cmd.process_group(0);
+        // Shared with every other spawn, exclusive of `kill_adopted`: between
+        // the fork and its entry in `UNREAPED` the leader is a child of this
+        // process that no job is yet known to hold.
+        let spawning = SPAWNING.read().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: changes only this thread's mask; restored below on every path.
         let restore = unsafe { swap_thread_mask(libc::SIG_BLOCK, &termination_mask()) };
         let handler = handler_address();
@@ -306,16 +372,46 @@ impl Job {
             });
         }
         let spawned = cmd.spawn().map(|child| {
-            let slot = JobGroupSlot::register(child.id() as i32);
+            let pid = child.id() as i32;
+            unreaped().push(pid);
+            let slot = JobGroupSlot::register(pid);
             Job {
                 child,
                 slot: Some(slot),
                 reaped: false,
+                _unreaped: UnreapedLeader(pid),
             }
         });
+        drop(spawning);
         // SAFETY: as above.
         unsafe { swap_thread_mask(libc::SIG_SETMASK, &restore) };
         spawned
+    }
+
+    /// [`Job::spawn`], with the leader a child subreaper
+    /// (`PR_SET_CHILD_SUBREAPER`, set between the fork and the exec, which
+    /// keeps it): for as long as the leader lives, a descendant of the job
+    /// whose parent exits becomes the LEADER's child, not init's and not this
+    /// process's. When the leader ends, what it leaves goes to the next
+    /// subreaper above it: this process, if it called
+    /// [`become_child_subreaper`], where [`kill_adopted`] finds it.
+    ///
+    /// What the job's program can see of it: children it did not start. One
+    /// that ends stays a zombie until the program reaps it or ends itself, a
+    /// `wait` for any child can return one, and a program that waits until it
+    /// has no child left waits for them too.
+    ///
+    /// A leader that cannot be made a subreaper is not started, and the error
+    /// is `prctl`'s. Where there is no such thing (not Linux) this is
+    /// [`Job::spawn`].
+    pub fn spawn_subreaper(cmd: &mut Command) -> std::io::Result<Job> {
+        #[cfg(target_os = "linux")]
+        // SAFETY: the hook runs in the forked child before exec and makes one
+        // `prctl` call, a plain system call (async-signal-safe).
+        unsafe {
+            cmd.pre_exec(set_child_subreaper);
+        }
+        Job::spawn(cmd)
     }
 
     /// The leader's pid, which is also the job's process-group id.
@@ -440,6 +536,250 @@ impl Drop for Job {
             self.kill();
             self.slot = None;
             let _ = self.child.wait();
+        }
+    }
+}
+
+// ── Orphans (opt-in) ────────────────────────────────────────────────────────
+
+/// Whether [`become_child_subreaper`] has succeeded in this process.
+#[cfg(target_os = "linux")]
+static SUBREAPER: AtomicBool = AtomicBool::new(false);
+
+/// Held by the one [`kill_adopted`] running: what it has signalled is then
+/// reaped by it alone, so a pid it waits for is never one that another call
+/// released and the kernel gave to a new child.
+#[cfg(target_os = "linux")]
+static SWEEPING: Mutex<()> = Mutex::new(());
+
+/// Make the calling process a child subreaper. One `prctl` call, so
+/// async-signal-safe: it is also the `pre_exec` hook of
+/// [`Job::spawn_subreaper`].
+#[cfg(target_os = "linux")]
+fn set_child_subreaper() -> std::io::Result<()> {
+    let on: libc::c_ulong = 1;
+    let unused: libc::c_ulong = 0;
+    // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER)` takes integers only and sets
+    // one flag of the calling process.
+    let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on, unused, unused, unused) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Make this process a child subreaper (`PR_SET_CHILD_SUBREAPER`) for the
+/// rest of its life: a descendant whose parent exits is re-parented to its
+/// nearest living ancestor that is a subreaper, and from now on this process
+/// is one. [`kill_adopted`] then finds what has arrived.
+///
+/// OPT-IN, and a choice for the whole process: nothing in this crate calls
+/// it, and it belongs to a caller that owns every child the process starts.
+/// After it,
+///
+/// * an orphan of ANY child comes here instead of to init (of a plain
+///   [`Job`] and of a `std::process::Command` too), stays a zombie once it
+///   has ended, and is killed and reaped by the next [`kill_adopted`];
+/// * so a process that opts in starts its jobs with
+///   [`Job::spawn_subreaper`]: their orphans stay with the job while its
+///   leader lives.
+///
+/// Idempotent. Fails with `prctl`'s error where the kernel refuses, and with
+/// [`std::io::ErrorKind::Unsupported`] where there is no such thing (not
+/// Linux).
+pub fn become_child_subreaper() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        set_child_subreaper()?;
+        SUBREAPER.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// SIGKILL and reap every process that has been re-parented to this process,
+/// and what is re-parented to it as those end, until a reading of `/proc`
+/// finds none. Returns the pids it could not confirm ended, ascending: one
+/// it may not signal, and one still running `confirm` after the call began.
+/// Empty when all are gone, and in a process that has not called
+/// [`become_child_subreaper`], where the call does nothing: nothing can have
+/// been re-parented to it.
+///
+/// # What is taken for adopted
+///
+/// A child of this process (the parent in its `/proc/<pid>/stat`) that
+///
+/// * is not the leader of a [`Job`] spawned and not yet reaped, running or
+///   ended; and
+/// * is outside this process's own process group.
+///
+/// The second rule spares what this process started itself without a
+/// [`Job`]: a plain `Command` child stays in its parent's group, while a
+/// job's descendants are in the job's group or in one they made. It also
+/// spares a descendant that moved itself into this process's group, and it
+/// does NOT spare a child started in a group of its own by other means than
+/// a [`Job`].
+///
+/// # Whose orphans
+///
+/// No table says which job an orphan came from, and none is needed where
+/// every job was started with [`Job::spawn_subreaper`]: while a leader lives
+/// its job's orphans are its own children, so everything found here was left
+/// by a leader that has ENDED, a job its supervisor is ending. A supervisor
+/// calls this after [`Job::reap`]. The call takes what its job left, and may
+/// take what another job that ended at the same moment left (that job's own
+/// call then finds it gone). It does not take a descendant of a job whose
+/// leader still runs, unless that leader gave up being a subreaper or made a
+/// child its parent's (`CLONE_PARENT`).
+///
+/// # Pids
+///
+/// An adopted process is this process's child: once it ends it stays a
+/// zombie, its pid its own, until this function reaps it. Calls are
+/// serialised, and nothing else in a process that opts in may wait for a
+/// child it did not start.
+pub fn kill_adopted(confirm: Duration) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        if !SUBREAPER.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let _sweeping = SWEEPING.lock().unwrap_or_else(PoisonError::into_inner);
+        let end = Instant::now() + confirm;
+        // Signalled and not yet reaped, and what refused the signal.
+        let mut pending: Vec<i32> = Vec::new();
+        let mut refused: Vec<i32> = Vec::new();
+        loop {
+            pending.retain(|pid| !reaped(*pid));
+            if pending.is_empty() {
+                // All that was signalled has ended, and what those had
+                // started has been re-parented here: read again.
+                if has_children() {
+                    signal_adopted(&mut pending, &mut refused);
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            // Death after SIGKILL is asynchronous, and usually a matter of
+            // less than a millisecond.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pending.append(&mut refused);
+        pending.sort_unstable();
+        pending.into_iter().map(|pid| pid as u32).collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = confirm;
+        Vec::new()
+    }
+}
+
+/// Whether this process has a child at all, running or ended and not reaped.
+/// One system call: the common case of [`kill_adopted`] (no child left, so
+/// nothing adopted) then reads nothing from `/proc`.
+#[cfg(target_os = "linux")]
+fn has_children() -> bool {
+    // SAFETY: a zeroed siginfo_t is valid for waitid to fill, and WNOWAIT
+    // leaves whatever child it reports unreaped.
+    let rc = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)
+}
+
+/// Reap `pid`, a child [`kill_adopted`] has signalled, if it has ended.
+/// False while it still runs.
+#[cfg(target_os = "linux")]
+fn reaped(pid: i32) -> bool {
+    let mut status = 0;
+    // SAFETY: `waitpid` takes a pid, a place for the status and flags. `pid`
+    // was read as a child of this process that no job holds, and only the
+    // one running `kill_adopted` reaps such a child, so the pid still names
+    // it. Any answer but "still running" ends the wait for it: reaped, or
+    // (ECHILD) no longer this process's to reap.
+    unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) != 0 }
+}
+
+/// The parent and the process group in one `/proc/<pid>/stat` line:
+/// `pid (comm) state ppid pgrp ...`. The name is the process's to choose and
+/// may hold spaces, `)` and bytes that are not UTF-8, so the fields are read
+/// from the last `)` on.
+#[cfg(target_os = "linux")]
+fn parent_and_group(stat: &[u8]) -> Option<(i32, i32)> {
+    let after = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];
+    let mut fields = after
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .skip(1)
+        .map(|field| std::str::from_utf8(field).ok()?.parse::<i32>().ok());
+    Some((fields.next()??, fields.next()??))
+}
+
+/// One reading of `/proc`: SIGKILL every process adopted by this process
+/// (see [`kill_adopted`]) that is in neither list yet, and list it: in
+/// `pending` to be reaped, in `refused` if it may not be signalled.
+#[cfg(target_os = "linux")]
+fn signal_adopted(pending: &mut Vec<i32>, refused: &mut Vec<i32>) {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    let me = std::process::id() as i32;
+    // SAFETY: takes nothing and returns the caller's process group.
+    let own_group = unsafe { libc::getpgrp() };
+    let _no_spawn = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+    let leaders = unreaped();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    let mut path = String::new();
+    let mut stat = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // 0 would name the caller's own group and 1 is init: never signalled.
+        if pid <= 1 || leaders.contains(&pid) || pending.contains(&pid) || refused.contains(&pid) {
+            continue;
+        }
+        path.clear();
+        stat.clear();
+        let _ = write!(path, "/proc/{pid}/stat");
+        let read = std::fs::File::open(&path).and_then(|mut file| file.read_to_end(&mut stat));
+        if read.is_err() {
+            continue; // gone since it was listed
+        }
+        match parent_and_group(&stat) {
+            Some((parent, group)) if parent == me && group != own_group => {}
+            _ => continue,
+        }
+        // SAFETY: `kill` takes two integers and returns one. `pid` is
+        // positive, so it names one process: a child of this process, read
+        // as such just above, that no job holds (no spawn is in flight and
+        // every unreaped leader is listed). It stays this process's child,
+        // its pid its own, until `kill_adopted` reaps it.
+        if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+            pending.push(pid);
+        } else {
+            refused.push(pid);
         }
     }
 }
@@ -846,5 +1186,203 @@ mod tests {
             "a different second mode must panic, the same one must not ({status:?})"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_leader_is_listed_as_unreaped_until_its_reap_returns() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("2");
+        let job = Job::spawn(&mut cmd).expect("spawn");
+        let pid = job.id() as i32;
+        assert!(unreaped().contains(&pid), "a spawned leader is listed");
+        let reaper = std::thread::spawn(move || job.reap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!reaper.is_finished(), "the leader is still running");
+        assert!(
+            unreaped().contains(&pid),
+            "the leader must stay listed while the reap still waits"
+        );
+        assert!(reaper.join().unwrap().unwrap().success());
+        assert!(!unreaped().contains(&pid), "a reaped leader is not listed");
+
+        let d = tmp("unreaped");
+        let job = Job::spawn(&mut shell_job(&d, "4746", "4745")).expect("spawn job");
+        let pid = job.id() as i32;
+        assert!(unreaped().contains(&pid));
+        drop(job);
+        assert!(!unreaped().contains(&pid), "a dropped job was reaped");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_parent_and_the_group_are_read_past_any_command_name() {
+        assert_eq!(
+            parent_and_group(b"4242 (sleep) S 17 4240 4240 0 -1 4194304 ..."),
+            Some((17, 4240))
+        );
+        // The name is the process's to choose: spaces, `)` and bytes that are
+        // not UTF-8 must not hide the fields after it.
+        assert_eq!(
+            parent_and_group(b"4242 (a) R 1 1 (\xff b) Z 23 99 99 0 -1 ..."),
+            Some((23, 99))
+        );
+        assert_eq!(parent_and_group(b"4242 (sleep) S 17"), None);
+        assert_eq!(parent_and_group(b""), None);
+    }
+
+    /// The parent of `pid`, read from `/proc`.
+    #[cfg(target_os = "linux")]
+    fn parent_of(pid: i32) -> i32 {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("read the stat line");
+        parent_and_group(&stat).expect("parse the stat line").0
+    }
+
+    /// A shell job whose leader starts, through a subshell that exits at once
+    /// (a double fork), a process in a session of its own; that process
+    /// starts `sleep <below>` and becomes `sleep <daemon>`, and the leader
+    /// becomes `sleep <leader>`. The pids are written into `d`, the daemon's
+    /// only once the subshell that started it has gone. No stdio of the test
+    /// is held.
+    #[cfg(target_os = "linux")]
+    fn daemon_job(d: &Path, leader: &str, daemon: &str, below: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!(
+                "(setsid sh -c 'sleep {below} & echo $! > below.pid; \
+                 until [ -e go ]; do sleep 0.02; done; echo $$ > daemon.pid; \
+                 exec sleep {daemon}' &); : > go; echo $$ > leader.pid; exec sleep {leader}"
+            ))
+            .current_dir(d)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_orphan_stays_with_a_living_subreaper_leader_and_is_killed_once_adopted() {
+        const NAME: &str =
+            "tests::an_orphan_stays_with_a_living_subreaper_leader_and_is_killed_once_adopted";
+        if std::env::var(ROLE).as_deref() == Ok("adopt") {
+            let d = PathBuf::from(std::env::var(DIR).unwrap());
+            become_child_subreaper().expect("become a child subreaper");
+            let mut job =
+                Job::spawn_subreaper(&mut daemon_job(&d, "4742", "4741", "4740")).expect("spawn");
+            let leader = Tracked::wait_alive(&d.join("leader.pid"), &["sleep", "4742"]);
+            let daemon = Tracked::wait_alive(&d.join("daemon.pid"), &["sleep", "4741"]);
+            let below = Tracked::wait_alive(&d.join("below.pid"), &["sleep", "4740"]);
+
+            // While the leader lives the orphan is the leader's, not this
+            // process's: nothing here is adopted, so nothing is killed.
+            assert_eq!(parent_of(daemon.pid), leader.pid);
+            assert_eq!(kill_adopted(Duration::from_millis(200)), Vec::<u32>::new());
+            assert!(leader.alive() && daemon.alive() && below.alive());
+
+            job.kill();
+            let status = job.reap().expect("reap");
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+            // It had left the group, so the group kill did not reach it; the
+            // leader's end gave it to this process.
+            assert!(daemon.alive(), "the daemon was in the job's group");
+            assert_eq!(parent_of(daemon.pid), std::process::id() as i32);
+
+            // Killed and reaped, and so is what the daemon had started, which
+            // came to this process when the daemon ended. A zombie would
+            // still have its /proc entry.
+            assert_eq!(kill_adopted(Duration::from_secs(20)), Vec::<u32>::new());
+            for (who, p) in [("daemon", &daemon), ("process below it", &below)] {
+                assert!(
+                    !Path::new(&format!("/proc/{}", p.pid)).exists(),
+                    "ATTACK: the {who} (pid {}) was not killed and reaped",
+                    p.pid
+                );
+            }
+            return;
+        }
+        let d = tmp("adopt");
+        let mut child = reexec(NAME, "adopt", &d);
+        let status = exit_within(&mut child, Duration::from_secs(120));
+        assert_eq!(status.code(), Some(0), "{status:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_adopted_spares_unreaped_leaders_and_children_in_its_own_group() {
+        const NAME: &str =
+            "tests::kill_adopted_spares_unreaped_leaders_and_children_in_its_own_group";
+        if std::env::var(ROLE).as_deref() == Ok("spare") {
+            become_child_subreaper().expect("become a child subreaper");
+            // Started by this process directly, in its own group, by no Job.
+            let mut bystander = Command::new("sleep")
+                .arg("4743")
+                .spawn()
+                .expect("spawn bystander");
+            // A leader that has ended and is not reaped, and one that runs.
+            let mut ended = Command::new("/bin/sh");
+            ended.args(["-c", "exit 7"]);
+            let ended = Job::spawn(&mut ended).expect("spawn");
+            let mut running = Command::new("sleep");
+            running.arg("4744");
+            let mut running = Job::spawn(&mut running).expect("spawn");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !ended.has_exited().expect("poll the ended job") {
+                assert!(Instant::now() < deadline, "`exit 7` did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            assert_eq!(kill_adopted(Duration::from_millis(200)), Vec::<u32>::new());
+
+            let bystander_state = bystander.try_wait().expect("poll bystander");
+            let _ = bystander.kill();
+            let _ = bystander.wait();
+            assert!(
+                bystander_state.is_none(),
+                "ATTACK: a child this process started itself was taken for an orphan \
+                 ({bystander_state:?})"
+            );
+            // Its status is still the job's to collect.
+            let status = ended
+                .reap()
+                .expect("ATTACK: the ended leader was reaped as an orphan");
+            assert_eq!(status.code(), Some(7), "{status:?}");
+            assert!(
+                !running.has_exited().expect("poll the running job"),
+                "ATTACK: a running leader was taken for an orphan"
+            );
+            running.kill();
+            let status = running.reap().expect("reap");
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+            return;
+        }
+        let d = tmp("spare");
+        let mut child = reexec(NAME, "spare", &d);
+        let status = exit_within(&mut child, Duration::from_secs(120));
+        assert_eq!(status.code(), Some(0), "{status:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kill_adopted_does_nothing_in_a_process_that_did_not_opt_in() {
+        // This process never calls `become_child_subreaper` (the tests that
+        // do run in a re-executed copy), so nothing was re-parented to it. A
+        // child outside its group that no Job holds is the nearest thing to
+        // an adopted process it has.
+        let mut child = Command::new("sleep")
+            .arg("4747")
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let left = kill_adopted(Duration::from_millis(200));
+        let state = child.try_wait().expect("poll the child");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(left, Vec::<u32>::new());
+        assert!(
+            state.is_none(),
+            "ATTACK: kill_adopted acted without the opt-in ({state:?})"
+        );
     }
 }

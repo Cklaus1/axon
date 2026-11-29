@@ -344,6 +344,151 @@ fn a_subtree_outside_the_group_that_ignores_sigterm_is_killed_on_cancellation() 
     assert_group_gone(&o);
 }
 
+/// Starts a background job that has left the leader's group and session
+/// (`setsid`) and whose parent has exited (a double fork): the subshell that
+/// starts it ends at once. The leader waits for that subshell and only then
+/// creates `go`, and the job writes its stat line to `daemon.stat` after it
+/// sees `go`: the line names the parent the job was given when its own went.
+/// The job holds none of the run's pipes and becomes `sleep <seconds>`.
+fn double_fork(seconds: u32) -> String {
+    format!(
+        "(setsid sh -c 'until [ -e go ]; do sleep 0.01; done; {SHOW_SELF} > daemon.stat; \
+         exec sleep {seconds}' </dev/null >/dev/null 2>&1 &); : > go"
+    )
+}
+
+/// Makes a leader wait until the job of [`double_fork`] has written its line.
+const AWAIT_DAEMON: &str = "until [ -s daemon.stat ]; do sleep 0.01; done";
+
+/// The stat line the job of [`double_fork`] wrote in `dir`.
+fn daemon_stat(dir: &Path) -> String {
+    let give_up = Instant::now() + Duration::from_secs(60);
+    loop {
+        let line = std::fs::read_to_string(dir.join("daemon.stat")).unwrap_or_default();
+        if line.ends_with('\n') {
+            return line;
+        }
+        assert!(Instant::now() < give_up, "no stat line of the daemon");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The parent pid of a `/proc/<pid>/stat` line.
+fn stat_parent(line: &str) -> u32 {
+    // `pid (comm) state ppid ...`
+    let after = &line[line.rfind(')').unwrap() + 1..];
+    after.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_double_forked_descendant_is_killed_at_the_deadline() {
+    // Its parent exited at once, so by the deadline no process below the
+    // leader leads to it by its original parent; and it left the group, so
+    // a signal to the group does not reach it.
+    let dir = tempfile::tempdir().unwrap();
+    let program = format!("{}; sleep 59922", double_fork(59921));
+    let o = GroupRunner::new()
+        .with_term_grace(Duration::from_millis(200))
+        .run(&sh(&program, Duration::from_secs(2)).in_dir(dir.path()));
+    assert_eq!(o.end, ProcEnd::TimedOut);
+    let stat = daemon_stat(dir.path());
+    let (pid, pgrp, session) = stat_ids(&stat);
+    // The case is the one meant: it had really left the group.
+    assert_eq!((pgrp, session), (pid, pid), "{stat}");
+    assert_ne!(o.process_group, Some(pgrp));
+    assert_pid_gone(pid);
+    assert_eq!(o.survivors, Vec::<u32>::new());
+    assert_group_gone(&o);
+}
+
+#[test]
+fn a_double_forked_descendant_of_a_leader_that_exited_is_killed() {
+    // No deadline and no cancellation: the leader ends by itself, and what
+    // it left outside its group ends with the run all the same.
+    let dir = tempfile::tempdir().unwrap();
+    let program = format!("{}; {AWAIT_DAEMON}; exit 3", double_fork(59923));
+    let o = GroupRunner::new().run(&sh(&program, GENEROUS).in_dir(dir.path()));
+    assert_eq!(o.end, ProcEnd::Exited(3));
+    let stat = daemon_stat(dir.path());
+    let (pid, pgrp, session) = stat_ids(&stat);
+    assert_eq!((pgrp, session), (pid, pid), "{stat}");
+    assert_ne!(o.process_group, Some(pgrp));
+    assert_pid_gone(pid);
+    assert_eq!(o.survivors, Vec::<u32>::new());
+    assert_group_gone(&o);
+}
+
+/// Cancels a run when the test leaves the scope it is spawned in, however it
+/// leaves: the scope then waits for a run that ends.
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[test]
+fn the_end_of_one_run_spares_the_descendants_of_a_run_still_live() {
+    let long_dir = tempfile::tempdir().unwrap();
+    let short_dir = tempfile::tempdir().unwrap();
+    let token = CancelToken::new();
+    let mut long =
+        sh(&format!("{}; sleep 59925", double_fork(59924)), GENEROUS).in_dir(long_dir.path());
+    long.cancel = Some(token.clone());
+    let runner = GroupRunner::new().with_term_grace(Duration::from_millis(200));
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| runner.run(&long));
+        let _cancel = CancelOnDrop(token.clone());
+        let stat = daemon_stat(long_dir.path());
+        let (pid, pgrp, session) = stat_ids(&stat);
+        assert_eq!((pgrp, session), (pid, pid), "{stat}");
+
+        // Another run ends meanwhile, with a descendant of its own to find
+        // and kill.
+        let short = runner.run(
+            &sh(&format!("{}; {AWAIT_DAEMON}", double_fork(59926)), GENEROUS)
+                .in_dir(short_dir.path()),
+        );
+        assert_eq!(short.end, ProcEnd::Exited(0));
+        assert_pid_gone(stat_ids(&daemon_stat(short_dir.path())).0);
+        // A kill is not instant: a wrong one gets time to show.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            pid_is_live(pid),
+            "the end of another run killed process {pid} of a run still live"
+        );
+
+        token.cancel();
+        let o = live.join().unwrap();
+        assert_eq!(o.end, ProcEnd::Cancelled);
+        // What kept the two apart: while its run's leader lives, a process
+        // whose parent exits is given to that leader, not to this process.
+        assert_eq!(Some(stat_parent(&stat)), o.process_group, "{stat}");
+        assert_pid_gone(pid);
+        assert_eq!(o.survivors, Vec::<u32>::new());
+        assert_group_gone(&o);
+    });
+}
+
+#[test]
+fn concurrent_runs_each_keep_their_own_exit_status() {
+    // Every run leaves a process to kill and reap while the leaders of other
+    // runs start, exit and wait to be reaped: none of those is taken for it.
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            scope.spawn(move || {
+                for round in 0..10 {
+                    let code = thread * 10 + round;
+                    let o = run(&format!("sleep 600 & exit {code}"), GENEROUS);
+                    assert_eq!(o.end, ProcEnd::Exited(code));
+                    assert_eq!(o.survivors, Vec::<u32>::new());
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn output_past_the_cap_is_dropped_and_flagged_per_stream() {
     for seed in SEEDS {
