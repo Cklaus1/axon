@@ -1,7 +1,8 @@
 # xlang-route - spec (XL-0..XL-5): write it in Rust or Python first, then translate to Axon?
 
-**Status: AUTHORIZED 2026-11-28 (human "lets measure", answering the offer to add a Rust arm and a translation lever
-and measure them): build XL-0..XL-5 on lane `xl/a`; runs XL-R1..R3 at $0 on CERE, one CERE run at a time.**
+**Status: PARTIAL 2026-11-28: XL-0..XL-5 built (lane `xl/a` `3335a108`, lane gate rc 0 at `971d565e`, audit
+`AuditXLI` fixes merged in `68687bb0`); runs XL-R1..R3 open ($0 on CERE, one CERE run at a time).** Authorized
+2026-11-28 (human "lets measure", answering the offer to add a Rust arm and a translation lever and measure them).
 - The question it answers: "why Python vs Rust?" (2026-11-28).
 - The build started after Step 1 and after `lv/int` merged to `main` (`5e367a19`). Anchors below are at `main`
   `9b815f30`; §7 lists where `lv/int` moved them (now on `main`).
