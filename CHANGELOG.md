@@ -99,6 +99,18 @@ receipt. The language, checker and interpreter are unchanged.
   reply, unwrapped from one code fence as `cortex` unwraps its own. A failed call or malformed reply exits 1, an
   incomplete environment 2, `finish_reason` `length` 3, each with nothing on stdout. Tested against a stub server
   (`tests/direct_openai.rs`).
+- **Bench runs survive their client (FI-90 phase 2b, after run D):** `forge-intel bench run` appends each finished
+  row, `direct_native` included, to `<out>/rows.jsonl` as one canonical line and fsyncs it, after a header line
+  (`forge-intel-bench-rows/1`) naming the arms, generators, tasks with their SHA-256, binaries, deadlines, cap and
+  job count; `run.json` is assembled from that file and is unchanged for a run of one job. New
+  `forge-intel bench assemble --out <dir>` prints the record of a run that died, with `missing` pairs and
+  `incomplete: N of M rows missing`, which `perf report` refuses. `bench run --resume` runs only the missing pairs
+  and refuses a header that differs (the field is named). `--jobs N` (default 1) runs N (task, arm) units at
+  once with rows in run order; with N above 1 the record and report carry `latency_not_claimed: concurrent jobs
+  N` and no comparison reads latency (verified successes and the cost, or verified successes alone).
+  `--salvage-arm` adds the arm `salvage`, whose `cortex` children alone get `AXON_CORTEX_AI_SALVAGE=1`; every other
+  generating child has it removed. A comparison document with `candidate_arm` `salvage` reports it as a second
+  candidate against the same baselines.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

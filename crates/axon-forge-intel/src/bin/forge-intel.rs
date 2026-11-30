@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use axon_forge_intel::bench::{bench, load_tasks, BenchConfig};
+use axon_forge_intel::bench::{assemble, bench, load_tasks, BenchConfig};
 use axon_forge_intel::contracts::{
     document_ref, validate_and_check, Contract, ContractKind, IntelligenceStrategyProfile,
 };
@@ -50,7 +50,9 @@ usage: forge-intel <verb> [arguments]
   ws compile-core <request-file> [--evidence <file>]
   bench run --tasks <dir> --profile <file> --cortex <path> --axon <path>
             --generator <spec> --out <dir> [--direct-generator cmd:<path>]
-            [--run-deadline-ms <n>] [--check-deadline-ms <n>]
+            [--run-deadline-ms <n>] [--check-deadline-ms <n>] [--jobs <n>]
+            [--resume] [--salvage-arm]
+  bench assemble --out <dir>
   perf report <run-file> <comparison-file> --experiment-ref <ref>
               --evidence-ref <ref>
 
@@ -65,11 +67,13 @@ fn usage(message: impl Into<String>) -> ForgeError {
     ForgeError::Usage(message.into())
 }
 
-/// The arguments after a verb: positional arguments and `--name value` pairs.
+/// The arguments after a verb: positional arguments, `--name value` pairs and
+/// `--name` switches.
 struct Arguments<'a> {
     verb: &'static str,
     positional: Vec<&'a str>,
     flags: Vec<(&'a str, &'a str)>,
+    switches: Vec<&'a str>,
 }
 
 impl<'a> Arguments<'a> {
@@ -83,10 +87,24 @@ impl<'a> Arguments<'a> {
         required: &[&str],
         optional: &[&str],
     ) -> Result<Arguments<'a>> {
+        Self::split_with_switches(verb, rest, positional, required, optional, &[])
+    }
+
+    /// [`Arguments::split`], and `switches` are flags that take no value. A
+    /// switch given twice is a usage error too.
+    fn split_with_switches(
+        verb: &'static str,
+        rest: &[&'a str],
+        positional: usize,
+        required: &[&str],
+        optional: &[&str],
+        switches: &[&str],
+    ) -> Result<Arguments<'a>> {
         let mut out = Arguments {
             verb,
             positional: Vec::new(),
             flags: Vec::new(),
+            switches: Vec::new(),
         };
         let mut words = rest.iter();
         while let Some(word) = words.next() {
@@ -94,6 +112,13 @@ impl<'a> Arguments<'a> {
                 out.positional.push(word);
                 continue;
             };
+            if switches.contains(&name) {
+                if out.switches.contains(&name) {
+                    return Err(usage(format!("{verb}: --{name} given twice")));
+                }
+                out.switches.push(name);
+                continue;
+            }
             if !required.contains(&name) && !optional.contains(&name) {
                 return Err(usage(format!("{verb}: unknown flag --{name}")));
             }
@@ -127,6 +152,11 @@ impl<'a> Arguments<'a> {
     /// A flag [`Arguments::split`] was told is required.
     fn required(&self, name: &str) -> &'a str {
         self.flag(name).unwrap_or_default()
+    }
+
+    /// Whether the switch `name` was given.
+    fn switch(&self, name: &str) -> bool {
+        self.switches.contains(&name)
     }
 
     /// An optional duration in whole milliseconds, at least 1.
@@ -238,15 +268,32 @@ fn ws_compile_core(rest: &[&str]) -> Result<Value> {
 }
 
 fn bench_run(rest: &[&str]) -> Result<Value> {
-    let a = Arguments::split(
+    let a = Arguments::split_with_switches(
         "bench run",
         rest,
         0,
         &["tasks", "profile", "cortex", "axon", "generator", "out"],
-        &["direct-generator", "run-deadline-ms", "check-deadline-ms"],
+        &[
+            "direct-generator",
+            "run-deadline-ms",
+            "check-deadline-ms",
+            "jobs",
+        ],
+        &["resume", "salvage-arm"],
     )?;
     let run_deadline = a.milliseconds("run-deadline-ms")?;
     let check_deadline = a.milliseconds("check-deadline-ms")?;
+    let jobs = match a.flag("jobs") {
+        None => 1,
+        Some(text) => match text.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                return Err(usage(format!(
+                    "bench run: --jobs {text:?} is not a positive count"
+                )))
+            }
+        },
+    };
     let tasks = load_tasks(Path::new(a.required("tasks")))?;
     let profile = IntelligenceStrategyProfile::parse(&read_text(a.required("profile"))?)?;
     let mut config = BenchConfig::new(
@@ -262,7 +309,15 @@ fn bench_run(rest: &[&str]) -> Result<Value> {
     if let Some(limit) = check_deadline {
         config.check_deadline = limit;
     }
+    config.jobs = jobs;
+    config.resume = a.switch("resume");
+    config.salvage_arm = a.switch("salvage-arm");
     Ok(bench(&GroupRunner::new(), &profile, &tasks, &config)?.to_value())
+}
+
+fn bench_assemble(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("bench assemble", rest, 0, &["out"], &[])?;
+    Ok(assemble(Path::new(a.required("out")))?.to_value())
 }
 
 fn perf_report(rest: &[&str]) -> Result<Value> {
@@ -294,6 +349,7 @@ fn run(words: &[&str]) -> Result<Vec<u8>> {
         ["pathway", "rewrite", rest @ ..] => pathway_rewrite(rest),
         ["ws", "compile-core", rest @ ..] => ws_compile_core(rest),
         ["bench", "run", rest @ ..] => bench_run(rest),
+        ["bench", "assemble", rest @ ..] => bench_assemble(rest),
         ["perf", "report", rest @ ..] => perf_report(rest),
         [] => Err(usage("no verb")),
         [group @ ("mm" | "verify" | "guard" | "pathway" | "ws" | "bench" | "perf")] => {

@@ -15,12 +15,15 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use axon_forge_intel::bench::{ARM_BASELINE, ARM_FIXED_STRATEGY};
+use axon_forge_intel::bench::{
+    ARM_BASELINE, ARM_DIRECT_NATIVE, ARM_FIXED_STRATEGY, ARM_SALVAGE, ROWS_FILE, SALVAGE_ENV,
+};
 use axon_forge_intel::contracts::{
     document_ref, validate_and_check, Contract, ContractKind, Dtype, Effect, Fallback,
     NumericProfile, OverflowPolicy, Termination, DIRECT_NATIVE,
@@ -995,5 +998,346 @@ fn a_bench_run_over_many_tasks_keeps_its_record_under_the_canonical_cap() {
         &cl22(),
     ]);
     assert_eq!(printed["arms"][0]["tasks_total"], 70);
+    assert_eq!(printed["recommendation"], "HOLD");
+}
+
+// ------------------------------------- durable rows, resume, the salvage arm
+
+/// Copies of the fixture task `double` under `<dir>/tasks`, one per name.
+fn double_tasks(dir: &Path, names: &[&str]) -> PathBuf {
+    let tasks = dir.join("tasks");
+    for name in names {
+        let task = tasks.join(name);
+        std::fs::create_dir_all(&task).unwrap();
+        for file in ["task.ax", "task.json"] {
+            std::fs::copy(fixture_tasks().join("double").join(file), task.join(file)).unwrap();
+        }
+    }
+    tasks
+}
+
+/// An executable `/bin/sh` script `name` in `dir`, by its path.
+fn script(dir: &Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = text_file(dir, name, &format!("#!/bin/sh\n{body}\n"));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Kills (`SIGKILL`) the processes `pids` names and every process whose
+/// working directory is under `dir`, until none is left: what a killed
+/// `bench run` left running.
+fn kill_left_behind(dir: &Path, pids: &[u32]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let alive = |pid: &u32| std::fs::read_link(format!("/proc/{pid}/cwd"));
+        let mut live: Vec<u32> = pids.iter().copied().filter(|p| alive(p).is_ok()).collect();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if alive(&pid).is_ok_and(|cwd| cwd.starts_with(dir)) {
+                live.push(pid);
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "still running: {live:?}");
+        let list: Vec<String> = live.iter().map(u32::to_string).collect();
+        Command::new("sh")
+            .args(["-c", &format!("kill -9 {} 2>/dev/null", list.join(" "))])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The (task, arm) of every row of a run record, in its order.
+fn pairs(run: &Value) -> Vec<(String, String)> {
+    run["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let text = |key: &str| r[key].as_str().unwrap().to_string();
+            (text("task"), text("arm"))
+        })
+        .collect()
+}
+
+fn pair(task: &str, arm: &str) -> (String, String) {
+    (task.to_string(), arm.to_string())
+}
+
+/// A `bench run` killed with `SIGKILL` while its generator hangs keeps every
+/// row it finished: `bench assemble` builds the record of those and names the
+/// pairs it lacks, `perf report` refuses that record, a resume under another
+/// generator is refused, and a resume under the same one completes the run.
+#[test]
+fn a_killed_bench_run_is_assembled_then_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let tasks = double_tasks(&root, &["a", "b", "c"]);
+    let out = root.join("out");
+    let (gate, pids) = (root.join("gate"), root.join("pids"));
+    std::fs::write(&gate, "").unwrap();
+    // The generator answers `n * 2`; while the gate is there and two rows are
+    // kept, it hangs instead: the run hangs on task `b`.
+    let generator = script(
+        &root,
+        "generator",
+        &r#"cat > /dev/null
+if [ -e '@GATE@' ] && [ "$(wc -l < '@ROWS@')" -ge 3 ]; then
+  echo $$ > '@PIDS@.part' && mv '@PIDS@.part' '@PIDS@'
+  exec sleep 600
+fi
+printf '\n    n * 2\n'"#
+            .replace("@GATE@", &path_text(&gate))
+            .replace("@ROWS@", &path_text(&out.join(ROWS_FILE)))
+            .replace("@PIDS@", &path_text(&pids)),
+    );
+    let profile = file(&root, "profile.json", &profile_value());
+    let run_args = |generator: &str, resume: bool| -> Vec<String> {
+        let mut args: Vec<String> = [
+            "bench",
+            "run",
+            "--tasks",
+            &path_text(&tasks),
+            "--profile",
+            &profile,
+            "--cortex",
+            &path_text(&common::cortex_bin()),
+            "--axon",
+            &path_text(&common::axon_bin()),
+            "--generator",
+            generator,
+            "--out",
+            &path_text(&out),
+            "--run-deadline-ms",
+            "900000",
+            "--check-deadline-ms",
+            "300000",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        if resume {
+            args.push("--resume".to_string());
+        }
+        args
+    };
+    let spec = format!("cmd:{generator}");
+    fn words(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+
+    let stderr = root.join("stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_forge-intel"))
+        .args(run_args(&spec, false))
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while !pids.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "bench run ended first ({status}): {}",
+                std::fs::read_to_string(&stderr).unwrap()
+            );
+        }
+        assert!(Instant::now() < deadline, "the generator never hung");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let hung: u32 = std::fs::read_to_string(&pids)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kill_left_behind(&out, &[hung]);
+
+    // The two finished rows, and the four pairs without one.
+    let partial = ok(&["bench", "assemble", "--out", &path_text(&out)]);
+    assert_eq!(
+        pairs(&partial),
+        [pair("a", ARM_BASELINE), pair("a", ARM_FIXED_STRATEGY)]
+    );
+    assert_eq!(
+        partial["missing"],
+        json!([
+            {"task": "b", "arm": ARM_BASELINE},
+            {"task": "b", "arm": ARM_FIXED_STRATEGY},
+            {"task": "c", "arm": ARM_BASELINE},
+            {"task": "c", "arm": ARM_FIXED_STRATEGY},
+        ])
+    );
+    assert_eq!(
+        partial["limitations"],
+        json!(["incomplete: 4 of 6 rows missing"])
+    );
+    assert_eq!(partial["tasks"], json!(["a", "b", "c"]));
+
+    // A partial run is no run to report on.
+    let run_path = file(&root, "partial.json", &partial);
+    let comparison_path = file(&root, "comparison.json", &comparison());
+    let experiment = format!("exp.fixture-repair@cl22:{HEX}");
+    let evidence = cl22();
+    let record = refused(
+        &[
+            "perf",
+            "report",
+            &run_path,
+            &comparison_path,
+            "--experiment-ref",
+            &experiment,
+            "--evidence-ref",
+            &evidence,
+        ],
+        "schema",
+    );
+    assert_eq!(record["path"], "$.missing");
+
+    // Another generator is another run.
+    let kept = std::fs::read(out.join(ROWS_FILE)).unwrap();
+    let record = refused(&words(&run_args(DOUBLING, true)), "refused");
+    assert_eq!(record["field"], "generator", "{record}");
+    assert_eq!(std::fs::read(out.join(ROWS_FILE)).unwrap(), kept);
+
+    // The same generator, no longer hanging, finishes the four pairs.
+    std::fs::remove_file(&gate).unwrap();
+    let resumed = ok(&words(&run_args(&spec, true)));
+    assert_eq!(
+        pairs(&resumed),
+        ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|t| [pair(t, ARM_BASELINE), pair(t, ARM_FIXED_STRATEGY)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(resumed["rows"][0], partial["rows"][0]);
+    assert_eq!(resumed["rows"][1], partial["rows"][1]);
+    assert!(resumed.get("missing").is_none(), "{resumed}");
+    assert!(resumed.get("limitations").is_none(), "{resumed}");
+    for row in resumed["rows"].as_array().unwrap() {
+        assert_eq!(row["verification_status"], "PASS", "{row}");
+    }
+    assert_eq!(
+        ok(&["bench", "assemble", "--out", &path_text(&out)]),
+        resumed
+    );
+}
+
+/// The salvage arm runs the supplied profile again, and only its `cortex`
+/// children see [`SALVAGE_ENV`]: a generator that writes the variable as it
+/// sees it into its proposal leaves `1` in the salvage arm's repaired file and
+/// `unset` everywhere else, though `forge-intel` itself has it set. One record
+/// gives the salvage report: the comparison names `salvage` as the candidate.
+#[test]
+fn only_the_salvage_arm_sees_the_salvage_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tasks = double_tasks(root, &["double"]);
+    let generator = script(
+        root,
+        "generator",
+        r#"cat > /dev/null
+printf '\n    // salvage=%s\n    n * 2\n' "${AXON_CORTEX_AI_SALVAGE-unset}""#,
+    );
+    let direct = script(
+        root,
+        "direct",
+        r#"cat > /dev/null
+printf '// salvage=%s\nfn double(n: i64) -> i64 {\n    n * 2\n}\n' "${AXON_CORTEX_AI_SALVAGE-unset}""#,
+    );
+    let profile = file(root, "profile.json", &profile_value());
+    let out = root.join("out");
+    let ran = Command::new(env!("CARGO_BIN_EXE_forge-intel"))
+        .args([
+            "bench",
+            "run",
+            "--tasks",
+            &path_text(&tasks),
+            "--profile",
+            &profile,
+            "--cortex",
+            &path_text(&common::cortex_bin()),
+            "--axon",
+            &path_text(&common::axon_bin()),
+            "--generator",
+            &format!("cmd:{generator}"),
+            "--direct-generator",
+            &format!("cmd:{direct}"),
+            "--out",
+            &path_text(&out),
+            "--run-deadline-ms",
+            "900000",
+            "--check-deadline-ms",
+            "300000",
+            "--salvage-arm",
+        ])
+        .env(SALVAGE_ENV, "parent")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.code(), Some(0), "{stderr}");
+    let run: Value =
+        axon_canonical::parse_value(String::from_utf8(ran.stdout).unwrap().trim_end()).unwrap();
+    let arms: Vec<&str> = run["arms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["arm"].as_str().unwrap())
+        .collect();
+    assert_eq!(arms, [ARM_BASELINE, ARM_FIXED_STRATEGY, ARM_SALVAGE]);
+    assert_eq!(run["arms"][2]["profile"], run["arms"][1]["profile"]);
+    assert_eq!(
+        pairs(&run),
+        [
+            pair("double", ARM_BASELINE),
+            pair("double", ARM_FIXED_STRATEGY),
+            pair("double", ARM_SALVAGE),
+            pair("double", ARM_DIRECT_NATIVE),
+        ]
+    );
+    for (arm, seen) in [
+        (ARM_BASELINE, "unset"),
+        (ARM_FIXED_STRATEGY, "unset"),
+        (ARM_SALVAGE, "1"),
+        (ARM_DIRECT_NATIVE, "unset"),
+    ] {
+        let repaired = std::fs::read_to_string(out.join(arm).join("double/task.ax")).unwrap();
+        assert!(
+            repaired.contains(&format!("// salvage={seen}\n")),
+            "{arm}: {repaired}"
+        );
+    }
+
+    // The salvage report: the same record, `salvage` as the candidate.
+    let run_path = file(root, "run.json", &run);
+    let mut salvage = comparison();
+    salvage["candidate_arm"] = json!(ARM_SALVAGE);
+    salvage["candidate_ref"] = json!("strategy:fixed-walk#salvage");
+    let comparison_path = file(root, "salvage.json", &salvage);
+    let printed = ok(&[
+        "perf",
+        "report",
+        &run_path,
+        &comparison_path,
+        "--experiment-ref",
+        &format!("exp.fixture-repair@cl22:{HEX}"),
+        "--evidence-ref",
+        &cl22(),
+    ]);
+    let arms: Vec<&str> = printed["arms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["arm"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        arms,
+        [ARM_BASELINE, ARM_SALVAGE, DIRECT_NATIVE, ARM_FIXED_STRATEGY]
+    );
     assert_eq!(printed["recommendation"], "HOLD");
 }

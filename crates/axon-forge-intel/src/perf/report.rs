@@ -42,14 +42,21 @@
 //! [`BREAK_EVEN`] line, and every comparison below reads verified successes
 //! and latency only.
 //!
+//! The latency is *not claimed* when a row or the run record carries
+//! [`LATENCY_NOT_CLAIMED`] (`bench run --jobs N` with N above 1: the runs
+//! overlapped, so a wall time measures the neighbours too). An unknown wall
+//! time is then no reason to hold, and every comparison below reads verified
+//! successes and the cost, or verified successes alone when the cost is not
+//! claimed either. A run record that says it is [`INCOMPLETE`] is refused.
+//!
 //! 1. `HOLD` when any row has a limitation that marks stub data
 //!    ([`is_mock_limitation`]), or any other required metric of any arm or
 //!    any other lifecycle cost is unknown, or a named baseline has no arm
 //!    ([`BASELINE_NOT_MEASURED`]): the candidate was not compared with it;
 //! 2. else `STOP` when the candidate has fewer verified successes than the
 //!    incumbent, or the incumbent dominates it on (verified successes, cost,
-//!    latency), or on (verified successes, latency) when the cost is not
-//!    claimed;
+//!    latency), or, when one of them is not claimed, on (verified successes,
+//!    the claimed one);
 //! 3. else `SUBMIT` when the candidate shows a measured benefit over every
 //!    baseline ([`BASELINE_NOT_BEATEN`]) and either the cost is claimed and
 //!    there is a break-even, which needs matched correctness and a measured
@@ -66,11 +73,12 @@
 //! Correctness is matched when the candidate verifies every task the
 //! incumbent verifies and has no more wrong acceptances. Against a baseline
 //! the same holds, and the benefit is a placed Pareto point better than the
-//! baseline's on at least one of the three axes, or, when the cost is not
-//! claimed, more verified successes or a lower latency than the baseline's
-//! (package `profiles/intelligence/SPEC.md` section 7: promoted "only if it
-//! shows a measured benefit over the native and text-tool baselines at
-//! matched correctness").
+//! baseline's on at least one of the three axes, or, when one of cost and
+//! latency is not claimed, more verified successes or a lower value of the
+//! claimed one than the baseline's, or more verified successes when neither
+//! is claimed (package `profiles/intelligence/SPEC.md` section 7: promoted
+//! "only if it shows a measured benefit over the native and text-tool
+//! baselines at matched correctness").
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -107,6 +115,14 @@ pub const BASELINE_NOT_BEATEN: &str = "baseline_not_beaten:";
 /// of an arm or a lifecycle cost the break-even reads is unknown, starts
 /// with this.
 pub const COST_NOT_CLAIMED: &str = "cost_not_claimed:";
+/// The limitation for a report that makes no latency claim, because the
+/// runs overlapped (`bench run --jobs N` with N above 1), starts with this.
+/// The run record carries it as `latency_not_claimed: concurrent jobs N`.
+pub const LATENCY_NOT_CLAIMED: &str = "latency_not_claimed:";
+/// The limitation of a run record that lacks a row for some (task, arm)
+/// pair starts with this: `incomplete: N of M rows missing`. A report is
+/// never built from such a record.
+pub const INCOMPLETE: &str = "incomplete:";
 
 const FRACTION_DIGITS: usize = 18;
 const ONE: i128 = 1_000_000_000_000_000_000;
@@ -210,31 +226,53 @@ pub struct MeasurementSet {
     /// The five lifecycle cost categories (I020). The break-even reads
     /// `discovery` and `maintenance`, in the unit of [`COST_METRIC`].
     pub lifecycle_costs: LifecycleCosts,
+    /// What the run record says of all its rows (its `limitations`), carried
+    /// into `measurement_limitations` with the rows' own. A
+    /// [`LATENCY_NOT_CLAIMED`] entry takes the latency axis out of every
+    /// comparison; an [`INCOMPLETE`] entry is refused.
+    pub limitations: Vec<String>,
 }
 
 impl MeasurementSet {
     /// Reads a set from two strict-parsed documents, the JSON input of
     /// `forge-intel perf report`.
     ///
-    /// `run` holds what was measured: `tasks` and `rows`. The record
+    /// `run` holds what was measured: `tasks` and `rows`, and the record's
+    /// `limitations` when it has them. The record
     /// [`crate::bench::BenchRun::to_value`] writes is such a document; its
-    /// `arms` and `generator` say how the rows were made and are not read.
+    /// `arms` and `generator` say how the rows were made and are not read,
+    /// and a record with `missing` pairs (an incomplete run) is refused.
     /// `comparison` is a closed object that says what the rows are rows of:
     /// `incumbent_arm`, `candidate_arm`, `incumbent_ref`, `candidate_ref`,
     /// `workload_ref`, `baselines` and `lifecycle_costs` (the five
-    /// categories, each a metric).
+    /// categories, each a metric). `candidate_arm` picks the candidate among
+    /// the run's arms: a record with the salvage arm gives one report with
+    /// `fixed_strategy` as the candidate and another with `salvage`.
     ///
     /// Only the shape is read here; [`report`] applies the rules.
     pub fn from_values(run: &Value, comparison: &Value) -> Result<MeasurementSet> {
         const RUN: &str = "measurement-run";
         const COMPARISON: &str = "measurement-comparison";
         let mut r = Obj::new(RUN, "$", run)?;
+        if let Some(missing) = r.opt("missing") {
+            let count = missing.as_array().map_or(0, Vec::len);
+            return Err(r.refuse(
+                "missing",
+                format!(
+                    "the run is incomplete: {count} (task, arm) pair(s) have no row; \
+                     finish it with `bench run --resume`"
+                ),
+            ));
+        }
         let tasks = r.strings("tasks", ArrayRule::ANY)?;
         let rows = r
             .array("rows", 0)?
             .into_iter()
             .map(|(_, row)| Measurement::from_value(row))
             .collect::<Result<Vec<_>>>()?;
+        let limitations = r
+            .strings_opt("limitations", ArrayRule::ANY)?
+            .unwrap_or_default();
         r.opt("arms");
         r.opt("generator");
         r.opt("direct_generator");
@@ -250,6 +288,7 @@ impl MeasurementSet {
             workload_ref: c.string("workload_ref", 0)?,
             baselines: c.strings("baselines", ArrayRule::ANY)?,
             lifecycle_costs: LifecycleCosts::read(COMPARISON, c.object("lifecycle_costs")?)?,
+            limitations,
         };
         c.finish()?;
         Ok(set)
@@ -656,21 +695,28 @@ fn runs_by_arm(m: &MeasurementSet) -> Result<Vec<(&str, Vec<&Measurement>)>> {
 /// task; baselines without `direct_native` (I009); an `axon_experiment_ref`
 /// that is not `<experiment_id>@<plan_ref>` or an `axon_evidence_ref` that is
 /// not a canonical reference (I004, I008); an empty candidate, incumbent or
-/// workload reference; a negative quantity in a row or in a lifecycle cost.
+/// workload reference; a negative quantity in a row or in a lifecycle cost;
+/// a run whose limitations say it is [`INCOMPLETE`].
 ///
 /// `break_even_requests` is always present: a count, or `null` with a
 /// [`BREAK_EVEN`] entry in `measurement_limitations` that says why. The row
-/// limitations are carried into `measurement_limitations` once each, in
-/// ascending order, so a stub generator appears there as the row wrote it
-/// (`mock_generator: <name>`), and any limitation [`is_mock_limitation`]
-/// recognises holds the recommendation. The result does not depend on the
-/// order of the rows.
+/// limitations and the run's ([`MeasurementSet::limitations`]) are carried
+/// into `measurement_limitations` once each, in ascending order, so a stub
+/// generator appears there as the row wrote it (`mock_generator: <name>`),
+/// and any limitation [`is_mock_limitation`] recognises holds the
+/// recommendation. The result does not depend on the order of the rows.
 pub fn report(
     measurements: &MeasurementSet,
     axon_experiment_ref: &str,
     axon_evidence_ref: &str,
 ) -> Result<PerformanceReportPayload> {
     let m = measurements;
+    if let Some(line) = m.limitations.iter().find(|l| l.starts_with(INCOMPLETE)) {
+        return Err(refuse(
+            "limitations",
+            format!("{line}: a report is built from a complete run only"),
+        ));
+    }
     let by_arm = runs_by_arm(m)?;
     if !m.baselines.iter().any(|b| b == DIRECT_NATIVE) {
         return Err(refuse(
@@ -728,9 +774,12 @@ pub fn report(
     let from_rows: BTreeSet<&str> = m
         .rows
         .iter()
-        .flat_map(|r| r.limitations.iter().map(String::as_str))
+        .flat_map(|r| r.limitations.iter())
+        .chain(&m.limitations)
+        .map(String::as_str)
         .collect();
     let mock = from_rows.iter().any(|l| is_mock_limitation(l));
+    let latency_claimed = !from_rows.iter().any(|l| l.starts_with(LATENCY_NOT_CLAIMED));
     let mut limitations: Vec<String> = from_rows.into_iter().map(str::to_string).collect();
     for baseline in &m.baselines {
         let entry = format!("{BASELINE_NOT_MEASURED} {baseline}");
@@ -739,7 +788,10 @@ pub fn report(
         }
     }
     let cost_not_claimed = cost_not_claimed(&arms, &m.lifecycle_costs);
-    let cost_claimed = cost_not_claimed.is_none();
+    let claims = Claims {
+        cost: cost_not_claimed.is_none(),
+        latency: latency_claimed,
+    };
     limitations.extend(cost_not_claimed.map(|why| format!("{COST_NOT_CLAIMED} {why}")));
     let break_even_line = break_even
         .as_ref()
@@ -762,11 +814,11 @@ pub fn report(
         measurement_limitations: limitations,
         recommendation: Recommendation::Hold,
     };
-    let not_beaten = not_beaten(&payload, &m.baselines, &matched_by_arm, cost_claimed);
+    let not_beaten = not_beaten(&payload, &m.baselines, &matched_by_arm, claims);
     let beaten = not_beaten.is_empty();
     payload.measurement_limitations.extend(not_beaten);
     payload.measurement_limitations.extend(break_even_line);
-    payload.recommendation = recommend(&payload, mock, beaten, matched, cost_claimed);
+    payload.recommendation = recommend(&payload, mock, beaten, matched, claims);
     // Both contract layers hold before the report leaves.
     PerformanceReportPayload::from_value(&payload.to_value())?;
     payload.check()?;
@@ -798,16 +850,40 @@ fn cost_not_claimed(arms: &[PerformanceArm], costs: &LifecycleCosts) -> Option<S
         })
 }
 
+/// The wall-time metrics: with the latency not claimed, an unknown one holds
+/// nothing.
+const WALL_TIME_METRICS: [&str; 2] = [LATENCY_METRIC, "wall_ms_p95"];
+
+/// Which axes beside verified successes a report compares: the cost unless
+/// [`COST_NOT_CLAIMED`], the latency unless [`LATENCY_NOT_CLAIMED`].
+#[derive(Debug, Clone, Copy)]
+struct Claims {
+    cost: bool,
+    latency: bool,
+}
+
+impl Claims {
+    /// The axis compared beside verified successes when exactly one is
+    /// claimed: its metric and its name.
+    fn single(self) -> Option<(&'static str, &'static str)> {
+        match (self.cost, self.latency) {
+            (true, false) => Some((COST_METRIC, "cost")),
+            (false, true) => Some((LATENCY_METRIC, "latency")),
+            _ => None,
+        }
+    }
+}
+
 /// One [`BASELINE_NOT_BEATEN`] line for each measured baseline the candidate
 /// (the report's second arm) shows no benefit over: correctness not matched
 /// (`matched_by_arm` is indexed like the report's arms), either arm not
 /// placed in the Pareto view, or no axis on which the candidate is better.
-/// Without `cost_claimed` the axes are verified successes and latency only.
+/// The axes are verified successes and the claimed ones of cost and latency.
 fn not_beaten(
     report: &PerformanceReportPayload,
     baselines: &[String],
     matched_by_arm: &[bool],
-    cost_claimed: bool,
+    claims: Claims,
 ) -> Vec<String> {
     let view = ParetoView::of(report);
     let candidate = &report.arms[1].arm;
@@ -816,29 +892,29 @@ fn not_beaten(
         let Some(i) = report.arms.iter().position(|a| a.arm == *baseline) else {
             continue;
         };
+        let (ours, theirs) = (&report.arms[1], &report.arms[i]);
         let why = if !matched_by_arm[i] {
             "correctness is not matched".to_string()
-        } else if !cost_claimed {
-            let (ours, theirs) = (&report.arms[1], &report.arms[i]);
-            match (axis(ours, LATENCY_METRIC), axis(theirs, LATENCY_METRIC)) {
-                (Ok((our_latency, our_unit)), Ok((their_latency, their_unit)))
+        } else if let Some((key, name)) = claims.single() {
+            match (axis(ours, key), axis(theirs, key)) {
+                (Ok((our_value, our_unit)), Ok((their_value, their_unit)))
                     if our_unit == their_unit =>
                 {
                     if ours.verified_successes > theirs.verified_successes
-                        || our_latency < their_latency
+                        || our_value < their_value
                     {
                         continue;
                     }
-                    "the candidate is better on neither verified successes nor latency".to_string()
+                    format!("the candidate is better on neither verified successes nor {name}")
                 }
                 (Ok((_, our_unit)), Ok((_, their_unit))) => {
-                    format!("{LATENCY_METRIC} is in {their_unit}, not {our_unit}")
+                    format!("{key} is in {their_unit}, not {our_unit}")
                 }
-                (ours, theirs) => {
-                    let reasons: Vec<String> = [(candidate, ours), (baseline, theirs)]
+                (our_axis, their_axis) => {
+                    let reasons: Vec<String> = [(candidate, our_axis), (baseline, their_axis)]
                         .into_iter()
-                        .filter_map(|(arm, latency)| {
-                            latency
+                        .filter_map(|(arm, value)| {
+                            value
                                 .err()
                                 .map(|reason| format!("{arm} is not compared: {reason}"))
                         })
@@ -846,6 +922,12 @@ fn not_beaten(
                     reasons.join("; ")
                 }
             }
+        } else if !claims.cost {
+            // Neither cost nor latency: verified successes alone.
+            if ours.verified_successes > theirs.verified_successes {
+                continue;
+            }
+            "the candidate does not have more verified successes".to_string()
         } else {
             match (view.point(candidate), view.point(baseline)) {
                 (Some(ours), Some(theirs)) => {
@@ -876,24 +958,40 @@ fn not_beaten(
     lines
 }
 
+/// Whether `a` dominates `b` on verified successes and the axis metric
+/// `key`, of which less is better: no worse on both and better on one. An
+/// axis that is not a known quantity in one unit for both dominates nothing.
+fn dominates_on(a: &PerformanceArm, b: &PerformanceArm, key: &str) -> bool {
+    match (axis(a, key), axis(b, key)) {
+        (Ok((ours, our_unit)), Ok((theirs, their_unit))) if our_unit == their_unit => {
+            a.verified_successes >= b.verified_successes
+                && ours <= theirs
+                && (a.verified_successes > b.verified_successes || ours < theirs)
+        }
+        _ => false,
+    }
+}
+
 /// The advice for a report whose first arm is the incumbent and whose second
 /// is the candidate; `beaten` is whether the candidate shows a benefit over
 /// every measured baseline, `matched` whether its correctness is matched
-/// against the incumbent, and `cost_claimed` whether the report claims a
-/// cost. See the module documentation for the order of the rules.
+/// against the incumbent, and `claims` which of cost and latency the report
+/// claims. See the module documentation for the order of the rules.
 fn recommend(
     report: &PerformanceReportPayload,
     mock: bool,
     beaten: bool,
     matched: bool,
-    cost_claimed: bool,
+    claims: Claims,
 ) -> Recommendation {
     let costs = &report.lifecycle_costs;
-    // Without a cost claim the unknown cost is reported, and holds nothing.
+    // An axis that is not claimed is reported, and its unknown metrics hold
+    // nothing.
     let unknown = report.arms.iter().any(|arm| {
         REQUIRED_ARM_METRICS
             .iter()
-            .filter(|key| cost_claimed || **key != COST_METRIC)
+            .filter(|key| claims.cost || **key != COST_METRIC)
+            .filter(|key| claims.latency || !WALL_TIME_METRICS.contains(*key))
             .any(|key| arm.metrics.get(*key).is_none_or(Metric::is_unknown))
     }) || [
         &costs.compilation,
@@ -904,7 +1002,7 @@ fn recommend(
     .chain(
         [&costs.discovery, &costs.maintenance]
             .into_iter()
-            .filter(|_| cost_claimed),
+            .filter(|_| claims.cost),
     )
     .any(Metric::is_unknown);
     let unmeasured = report
@@ -915,21 +1013,22 @@ fn recommend(
         return Recommendation::Hold;
     }
     let (incumbent, candidate) = (&report.arms[0], &report.arms[1]);
-    if !cost_claimed {
-        let dominated = match (
-            axis(incumbent, LATENCY_METRIC),
-            axis(candidate, LATENCY_METRIC),
-        ) {
-            (Ok((theirs, their_unit)), Ok((ours, our_unit))) if their_unit == our_unit => {
-                incumbent.verified_successes >= candidate.verified_successes
-                    && theirs <= ours
-                    && (incumbent.verified_successes > candidate.verified_successes
-                        || theirs < ours)
-            }
-            _ => false,
-        };
+    if !(claims.cost && claims.latency) {
+        let dominated = claims
+            .single()
+            .is_some_and(|(key, _)| dominates_on(incumbent, candidate, key));
         if candidate.verified_successes < incumbent.verified_successes || dominated {
             return Recommendation::Stop;
+        }
+        if claims.cost {
+            // Without the latency the break-even, which reads the cost,
+            // decides as it does with all three axes.
+            return match report.break_even_requests {
+                BreakEven::Requests(_) if beaten => Recommendation::Submit,
+                BreakEven::Requests(_) | BreakEven::Null | BreakEven::Absent => {
+                    Recommendation::Hold
+                }
+            };
         }
         // A latency gain alone may be bought with device work the report
         // cannot see: only more verified successes submits.

@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use axon_forge_intel::bench::{
     bench, completion_token, hidden_verdict, load_task, load_tasks, BenchConfig, BenchTask,
+    ROWS_FILE,
 };
 use axon_forge_intel::contracts::{Termination, VerificationStatus};
 use axon_forge_intel::proc::{
@@ -666,9 +667,10 @@ fn bench_never_exposes_a_reference() {
     walk(&config.out_dir, &mut files);
     assert_eq!(
         files.len(),
-        2 * 2 * tasks.len(),
-        "task.ax and task.json per copy"
+        2 * 2 * tasks.len() + 1,
+        "task.ax and task.json per copy, and the rows file"
     );
+    assert!(files.contains(&config.out_dir.join(ROWS_FILE)));
     for file in files {
         let bytes = std::fs::read(&file).unwrap();
         assert!(
