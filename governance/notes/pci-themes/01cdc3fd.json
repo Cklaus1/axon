@@ -1,0 +1,4 @@
+{
+  "theme": "forge-intel FI-90 reply cap",
+  "text": "REGISTRY TEXT ONLY in crates/axon-core/src (env_registry.rs gains the AXON_CORTEX_AI_MAX_TOKENS/REASONING_EFFORT/TIMEOUT_MS rows read by axon-ai/axon-cortex; no interpreter behaviour change)"
+}
