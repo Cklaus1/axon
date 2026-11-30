@@ -3832,3 +3832,15 @@ on it; reproduction: 1 failure in 25 runs of `cargo test -p axon-os --test r29_c
 host load average ~48. The next strict gate on a753d4ee passed. The bound depends on host scheduling, not on the
 detector. Fix: assert a bound that does not (both runs detect via the same mechanism / poll count), or widen it with
 a stated justification. Not fixed; recorded only.
+
+### O-FI-4 - [med] `axon-core` full `--all-features` test suite crashes (SIGSEGV) on `origin/main`
+Reported by the UsageMetrics lane (2026-11-30): `cargo test -p axon-core --all-features` died with SIGSEGV in 4 of 12
+runs, on `origin/main` before the FI wave as well; not reproduced by the integrator. The strict gate runs only
+targeted `axon-core` stages, so it does not see it. `tools/pregate.sh` skips that suite for this reason. Fix: find the
+crashing binary/test (run under `RUST_BACKTRACE=1` and a core dump). Not fixed; recorded only.
+
+### O-FI-5 - [low] gate-lane self-test `stage_end_records_exit_and_duration` fails under host load
+The strict gate on `d89baf76` (2026-11-30, load average ~20) failed `scripts/test_gate_lane.py`
+`stage_end_records_exit_and_duration` (it saw `(stage 'S98 ok': 0.3s, exit 0)` where the assertion expected
+otherwise); run alone, 39 of 39 pass, and the next strict gates passed. Like O-FI-3 the check depends on timing.
+Fix: compare the recorded exit and a duration bound that does not depend on scheduling. Not fixed; recorded only.

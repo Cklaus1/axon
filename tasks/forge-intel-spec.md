@@ -532,3 +532,35 @@ FI-5 and FI-6 above: durable rows with `bench assemble` and `--resume`, `--jobs 
 the `salvage` arm (`--salvage-arm`, `AXON_CORTEX_AI_SALVAGE=1` for that arm only), the rows' model usage with the
 report's descriptive throughput and truncation metrics, and `--stop-before` (exit 4, resumable). Using any of them
 in a ticket is a new registration; the registration above is unchanged.
+
+## 8. FI-90 phase 2b registration (owner go 2026-11-30: settings A, salvage arm)
+
+Registered before any phase-2b ticket, on `fi/x-int` after the strict gate passed on `84fea4f9`; nothing below
+changes after a result is seen. Everything not named here is as in section 7.
+
+- **Settings (frozen for every arm and both runs):** `AXON_CORTEX_AI_MAX_TOKENS=8192`,
+  `AXON_CORTEX_AI_REASONING_EFFORT=low`, `AXON_CORTEX_AI_TIMEOUT_MS=300000`, `--run-deadline-ms 600000`,
+  `--check-deadline-ms 300000`. Basis: the 2026-11-30 probe (effort `low` honoured, 162 vs 323 completion tokens;
+  0 of 15 replies cut at 8192 on the 5 tasks run D cut most). The probe's verdicts are diagnostic only (tasks were
+  chosen for truncation) and are not part of any result.
+- **Arms:** `baseline`, `fixed_strategy`, `direct_native` (`--direct-generator cmd:tools/direct_openai.py`,
+  `FORGE_DIRECT_MODEL=Inkling-2-Mini`), and `salvage` (`--salvage-arm`: the fixed strategy with
+  `AXON_CORTEX_AI_SALVAGE=1`).
+- **Server:** as section 6 (Inkling 2 Mini fast lane, `cered` at `c6d76d8cc`, library `667a0e76...`). The CERE
+  `request_accounting` key (merged after, `f81fff01d`) is not used, so queue and device time stay unknown; keeping
+  the registered server keeps 2b comparable with run D.
+- **Harness:** `--jobs 3` (latency not claimed), durable rows, `--stop-before` 300 s inside the ticket bound, so a
+  run that hits it exits 4 with a resumable `rows.jsonl`; a resumed run is the same run.
+- **Run D2 (dev check):** the first 20 dev tasks in sorted directory order (corpus manifest `629e93d05021cec0`).
+  One GPU0 `long` ticket, bound 2400 s. Bar: PATH-OK when all 80 task-arms have a row, no transport or auth
+  failure, and the cut-off rate (`TRUNCATION_RATE`) of every arm is at most 10%. Anything else is PATH-FAIL,
+  diagnosed before any held-out ticket.
+- **Run H (held out):** only after D2 is PATH-OK; the 35 held-out tasks once, same settings, bound 3600 s.
+  Primary: verified successes, `fixed_strategy` against `baseline`, exact two-sided McNemar on the discordant pairs;
+  a strategy effect is stated only if p < 0.05 and fixed-only > baseline-only. Secondary, descriptive only:
+  `salvage` and `direct_native` against `baseline` with the same test (no multiplicity correction claimed),
+  truncation and salvage rates, tokens per verified success.
+- **Kill rule:** as section 7. A `--stop-before` exit 4 is resumed once in a second ticket; tasks still missing
+  count as failures in every arm and are reported.
+- **Not claimed:** cost (device time unknown), latency (parallel), anything beyond Inkling 2 Mini at effort `low`
+  on this corpus.
