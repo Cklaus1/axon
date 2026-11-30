@@ -338,6 +338,11 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   E2E_X likely lands near or below S1_X (Python 0.856, Rust 0.607) times translation fidelity. With fidelity 0.6-0.8:
   E2E_python about 0.51-0.68 (Δ_python negative or near 0); E2E_rust about 0.36-0.49 (Δ_rust negative). Most likely:
   neither route beats direct.
+- XL-R2 attempt `20261130-092926-xl-r2` (started 09:29, not ~09:40) was stopped at 09:34 and is void, never
+  scored: operator error - a `docker kill` filtered by image ancestor, meant for a leftover offline xgrammar probe,
+  also killed `prod-cere-t4` and `cere-dev-g0` (same image); both were recreated at 09:34:22 on the same build
+  (series probe 09:34:53 unchanged). 22/150 calls had failed (503 not_ready, refused, disconnected). XL-R2 restarts
+  fresh under a new run id with the plan above unchanged.
 
 ## Not in this file
 
