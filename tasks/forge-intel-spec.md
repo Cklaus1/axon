@@ -564,3 +564,46 @@ changes after a result is seen. Everything not named here is as in section 7.
   count as failures in every arm and are reported.
 - **Not claimed:** cost (device time unknown), latency (parallel), anything beyond Inkling 2 Mini at effort `low`
   on this corpus.
+
+### Run D2 result (2026-11-30; registration above unchanged): PATH-OK
+
+- Ticket: one GPU0 `long` ticket, binaries from `84fea4f9`; wait 3370 s, wall 819 s, `BENCH rc=0`, server stopped.
+- Bar: 80 of 80 rows; no transport or auth failure; 0 replies cut at 8192 in every arm.
+- Verified successes of 20: `baseline` 10, `fixed_strategy` 19, `direct_native` 18, `salvage` 18. Paired: 9 tasks
+  pass in all four arms, 8 in every arm but `baseline`; `fixed_strategy` against `direct_native` is 1-1 discordant.
+  One `direct_native` row is `ERROR` (`fx-5445eec6`, no reason recorded).
+- Dev check only: these counts are not a result and claim nothing.
+- Open before any held-out ticket: why a one-attempt `cortex repair` (`baseline`) passes 8 fewer tasks than one raw
+  model call (`direct_native`). `salvage` is the fixed strategy plus `AXON_CORTEX_AI_SALVAGE=1` (above), so its
+  count is compared with `fixed_strategy`, not `baseline`.
+- Artifacts (host-local): `/var/tmp/r51-tmp/FX/rund2/` (`run.json`, `out/`, `ticket.sh`, `ticket.log`).
+
+## 9. FI-90 run H′ registration (owner go 2026-11-30); replaces run H of section 8
+
+Run H of section 8 is withdrawn before any held-out ticket. Reason: `bench.rs` gives `cortex repair` the task's
+hidden check as `--check`, so the strategy arms are judged inside the loop by the same check that grades them,
+which no production caller has; and D2 showed a one-call incumbent (`direct_native`) close to the strategy. The 35
+held-out tasks remain unspent. Everything not named here is as in section 8.
+
+- **Preconditions (all before the ticket, each its own commit and strict gate):** (1) the `baseline` gap of the D2
+  result is diagnosed, and fixed if it is a harness bug (a fix to `cortex` itself is a new D2-style dev check on the
+  same 20 tasks before H′); (2) a bench option makes the in-loop check the task's **visible** failing test, while
+  the harness still grades every arm with the hidden check after the child ends; (3) the server is `cered` from
+  CERE main at or after `f81fff01d` with a copy of the Inkling fast-lane config that sets
+  `request_accounting = true`, named with its hash in the ticket commit; the shipped config is unchanged.
+- **Arms:** `direct_native` (incumbent), `fixed_visible` (the fixed strategy with the visible test in the loop),
+  `baseline`, and `fixed_ceiling` (today's `fixed_strategy`, hidden check in the loop; reported as an upper bound,
+  never as a strategy result). `salvage` is dropped (0 cut-offs in D2).
+- **Settings:** as section 8 (effort `low`, cap 8192, timeouts), `--jobs 3`, `--stop-before`.
+- **Run H′:** the 35 held-out tasks once, one GPU0 `long` ticket, bound 3600 s.
+- **Primary 1:** verified successes, `fixed_visible` against `direct_native`, exact two-sided McNemar; an effect is
+  stated only if p < 0.05 and fixed-only > direct-only. With n = 35 this needs at least 6-0 discordant pairs, so
+  "no detected effect" is the expected outcome for a small effect and is reported as such.
+- **Primary 2:** cost per verified success per arm: summed `usage.cere.queue_ms` and completion tokens over all of
+  an arm's requests (failed and cancelled included) divided by its verified successes. Device time remains
+  unknown (the executor half is unmerged) and is not claimed.
+- **Secondary, descriptive:** `fixed_ceiling` minus `fixed_visible` (the value of a better in-loop check), and
+  `baseline` against `direct_native`.
+- **Kill rule:** as section 7.
+- **Not claimed:** latency (parallel), device-time cost, anything beyond Inkling 2 Mini at effort `low` on this
+  corpus.
