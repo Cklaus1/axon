@@ -406,6 +406,12 @@ Reserved M5300-M5319. Used M5300-M5308. Each row names exactly one (crate, targe
   soundness samples: 200/200 accepted by both xgrammar and the parser (GrammarB2a, round 6). `--test grammar_conformance` (AuditLVB, cold test binary):
   5.72 s wall, 3.59 s in tests; 15 passed, 1 ignored (`dump_samples`). An extra 300-seed soundness sweep (600,000
   samples, 1,210 s) found 0 failures.
+- LV-2 live request (2026-11-29 20:37, after CERE's redeploy, series `…:1896991117722df6`): one `GENVIAB_EBNF=1`
+  call through `drivers/http-program.py` (lv/int debug `axon`, card 4 + a sum-1..10 task): exit 0, `finish_reason`
+  `stop`, 51 output tokens, 41 s, row `grammar_sha256` `f56ecf29e79a3131...`. The reply passes xgrammar 0.2.1 (1/1)
+  and `axon run` prints `55`, rc 0. The first try (2026-11-28 17:48) was refused at the socket while CERE was down.
+- LV-4/LV-5 run on card 4 (human decision 2026-11-29: keep card 4 on `main`) and on the re-pinned series
+  (`PREREG-ae.md` amendment 2026-11-29); both arms run in one run, so the series change does not affect their Δ.
 
 ## 7. needs-human (excluded from the build)
 

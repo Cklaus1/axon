@@ -10,7 +10,13 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
 - set version: `ae-1.0`
 - A/A null SD: `0.0179` (headline FT-pass Δ, as a fraction; the weekly screen's rerun trigger is |Δ| ≥ 2.5 × this)
 - manifest sha256: `5015c9ff1432548808990e55cd13ac2a214a1f93d5f1dd1334ef6437dfb50008` (`<private>/ae-1/frozen/manifest.json`)
-- model series: `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:722357d5e54ae8d8` (genviab `http_series`)
+- model series: `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:1896991117722df6` (genviab `http_series`)
+  `[AMENDED 2026-11-29 20:50, human decision "amend": was `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:722357d5e54ae8d8`
+  (pilot through AG-5). CERE was redeployed 2026-11-29 ~20:34: same `/v1/models` entry, new server build (recipe
+  `qwen38-flash-next-native-rows16-v102`, lock `c72ad5b0104fe386`, config `8fdb451a2e6e07a0`). The spec's bridge-model
+  run (authoring-eval §3) is impossible because the old build is retired, so the trend line breaks at AG-5: no Δ is
+  computed across the break (D11), and AG-5 cannot be `--confirm`ed (`ae.py:687`); a card-4 check is a fresh paired
+  run on this series. Set version, manifest and A/A SD are unchanged; the A/A SD was measured on the old build.]`
 
 ## Design (canon: tasks/authoring-eval-spec.md §2, §3, D1-D12)
 
@@ -237,6 +243,31 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   the wrong type, declare-then-assign) more than they remove the targets themselves.
 - O-AG-03 re-measure (planned above): the trailing-newline share of wrong-output rows is 9/30 = 30% on both cards
   (Fisher p = 1.00); details in `tasks/opportunities.md` O-AG-03.
+
+## XL-R1 planned run (appended 2026-11-29, before the run; `tasks/xlang-route-spec.md` §3)
+
+- Source run: `ae.py xlang run --label xl-r1 --langs rust,python --seeds 0,1,2,3,4,5 --set-dir <private>/ae-1/frozen
+  --parallel 2`, `--generator http`, CERE, temperature 0.7, `max_tokens` 8192, reply cache `<private>/cache`. Python
+  is fresh, not `--python-from` AG-5: AG-5 ran on the old series (amendment above), so no AG-5 row is reused and the
+  reply cache misses on the new series.
+- Window: the normal 01:30 CERE bound, without `--ignore-blackout` (human decision 2026-11-29: XL-R1 tonight, LV-4
+  tomorrow by 15:30). Priced at about 4-5 h [INFERENCE], against about 4.7 h of window. If it ends INCOMPLETE, the
+  rerun on the same seeds after 08:00 replays finished units from the cache; that rerun is the source run, and its
+  wall is reported as n/a (XLI-4).
+- Pins: series `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:1896991117722df6`; `RUSTC`
+  `/root/.rustup/toolchains/nightly-2026-07-11-x86_64-unknown-linux-gnu/bin/rustc` (1.99.0-nightly 375b1431b
+  2026-07-10), `rust_pin` sha256 `6f574c9ed67c58bd`; harness at `main` (xlang-route merged in `68687bb0`; `genviab`
+  unchanged since). XL-R2/R3 binaries: `xl/a` `971d565e` debug build, `axon` `bcb1e7d74dc41bcb`, `axon-intent`
+  `cc531cb3983c12b6`, card 4 (sha256 `b17f46c270de5568`, as AG-5's cand).
+- Metrics as in the spec's XL-5: S1 (round-0 source verified), S3 (verified within 3 repairs), A (accepted), T
+  (translation verified given an accepted source), E2E (route verified per unit), D (direct Axon, fresh in XL-R2 on
+  this series, shared with XL-R3). Primary contrast: Δ_X = E2E_X − D, paired by unit, family-clustered sign-flip,
+  95% CI. Infra and tempting units leave every denominator; infra > 5% marks a run INVALID.
+- Decision rule: a route "beats direct" only if Δ_X's 95% CI excludes 0 on the positive side. Such a route is a
+  candidate for a confirm run on fresh seeds (6-11), never a default change (NHX-1).
+- Prediction, written before the run [INFERENCE]: S1_rust 0.6-0.8; S3_python about 0.9 (AG-5's 0.910 on the old
+  build); T_python 0.5-0.7, so E2E_python about 0.49-0.69 against D near AG-5's 0.678 (most likely no win);
+  T_rust ≥ T_python.
 
 ## Not in this file
 
