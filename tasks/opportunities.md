@@ -3824,3 +3824,21 @@ be found and killed, which belongs in `axon-jobctl` beside O-FI-1 (it needs `prc
 `libc`). Evidence: `tests/proc.rs::a_descendant_that_left_the_group_is_killed_at_the_deadline` covers the single
 `setsid`; no test covers the double fork, which is the gap.
 `[FIXED 2026-11-29: fi/jobctl (f17f1e05): opt-in child-subreaper calls in axon-jobctl (become_child_subreaper, Job::spawn_subreaper, kill_adopted), used by GroupRunner only. The runner's process and every leader are subreapers, so what a run orphans stays with its leader while the leader lives and is killed and reaped by the runner once the leader is reaped: at a deadline, on cancellation and after a leader that exited by itself, without reaching a run still live on another thread. The /proc tree walk and the extern block are gone. Tests: tests/proc.rs a_double_forked_descendant_is_killed_at_the_deadline, a_double_forked_descendant_of_a_leader_that_exited_is_killed, the_end_of_one_run_spares_the_descendants_of_a_run_still_live. Still escapes (IMPLEMENTATION_STATUS.md deviation 13): a process the user may not signal and what is below it, a descendant that joins the runner process's own group, work handed to a non-descendant, and everything outside the group where there is no subreaper or no /proc. The CX-13 seam (FI-97) remains the fix for those.]`
+
+## generation-levers LV-4 run, 2026-11-30 (out of scope of `tasks/generation-levers-spec.md`)
+
+### O-LV-05 - [high] `axon.gbnf` costs about 0.2-0.25 s of xgrammar mask time per token, so LV-4 cannot run
+LV-4 (`20261130-080006-gl-ebnf`) was stopped and is void: all 53 grammar calls hit the driver's 170 s timeout
+(`PREREG-ae.md` "LV-4 attempt"). Measured offline in the served image (xgrammar 0.2.1, the model's tokenizer,
+`--network none`, CPU, host load 11-23; scripts in `/var/tmp/r51-tmp/gbnf-prof/`): `fill_next_token_bitmask` on
+`examples/traits_demo.ax` (912 tokens) costs mean 220 ms, p50 13 ms, p90 753 ms, max 1.5 s, 200 s in total. The cost
+sits at statement and expression starts: after indentation (17% of the total), after `{\n`, `}`, `=>` and `=`.
+A tiny grammar costs about 1 ms per token on the same CERE (228 tokens in 0.94 s live).
+Tried, all language-preserving: chunking single-character loops (`(A | [c])*` -> `(A | [c]+)*`) removes the cost
+inside string literals (toy: 64 ms -> 0.1 ms), but inlining the whitespace rules as well leaves traits_demo
+unchanged (mean 243 ms) and gives a 46 KB grammar (cap `MAX_GRAMMAR_BYTES` = 16,384) that takes 17 s to compile. A
+single flat precedence ladder (`un (s bop wa un)*`) cut the p50 on interpolation.ax from 455 ms to 185 ms, but it
+changes the language: it is only sound if the parser accepts every operator chain it admits, which is unchecked.
+[INFERENCE] The remaining cost is the number of live parses at a statement start: the line-context (`ex`/`cx`/`ax`)
+and paren-context (`pe`/`pc`/`pa`) copies of the expression ladder are all live there. Removing it needs a grammar
+redesign that may accept fewer `examples/` (completeness) or more texts (soundness), or a faster xgrammar in CERE.
