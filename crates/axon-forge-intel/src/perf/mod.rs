@@ -113,6 +113,120 @@ fn is_relative_path(path: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
+/// The finish reasons by which a provider says it cut a reply at the reply
+/// cap: OpenAI's `finish_reason` `length`, Anthropic's `stop_reason`
+/// `max_tokens`.
+pub const CAP_FINISH_REASONS: [&str; 2] = ["length", "max_tokens"];
+
+/// What the generator's model calls cost in one run: the `model_usage` block
+/// `cortex repair --json` prints for an `ai:` generator (`cortex-repair/1`),
+/// its totals as printed and its calls counted. A total the block gives as
+/// `null` is unknown, never 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelUsage {
+    /// Model requests sent, salvage follow-ups included.
+    pub calls: u64,
+    /// Calls whose reply was cut at the reply cap ([`CAP_FINISH_REASONS`]).
+    /// A call that names no finish reason is not counted.
+    pub truncated_calls: u64,
+    /// Salvage follow-ups: the one request `cortex` makes after a reply cut
+    /// at the cap when `AXON_CORTEX_AI_SALVAGE=1`.
+    pub salvage_calls: u64,
+    /// Prompt tokens over the calls.
+    pub prompt_tokens: Option<u64>,
+    /// Completion tokens over the calls, reasoning included.
+    pub completion_tokens: Option<u64>,
+    /// The reasoning part of `completion_tokens`.
+    pub reasoning_tokens: Option<u64>,
+    /// Wall time `cortex` waited for the model: the model part of the row's
+    /// `wall_ms`.
+    pub latency_ms: Option<u64>,
+    /// CERE: time the calls ran on the device.
+    pub device_ms: Option<u64>,
+    /// CERE: time the calls waited for the device.
+    pub queue_ms: Option<u64>,
+    /// The rest of the row's `wall_ms`: what `cortex` spent outside model
+    /// calls (compiling and checking candidates). `None` when `latency_ms`
+    /// is unknown or exceeds `wall_ms`.
+    pub check_ms: Option<u64>,
+}
+
+impl ModelUsage {
+    /// The usage of a run of `wall_ms` from the `model_usage` block of its
+    /// `cortex-repair/1` document; `None` when the block is not an object
+    /// with a `calls` array of objects and a `totals` object. A total that
+    /// is not a non-negative integer is unknown.
+    pub fn from_report(block: &Value, wall_ms: u64) -> Option<ModelUsage> {
+        let calls = block.get("calls")?.as_array()?;
+        let totals = block.get("totals")?.as_object()?;
+        if !calls.iter().all(Value::is_object) {
+            return None;
+        }
+        let count =
+            |holds: &dyn Fn(&Value) -> bool| calls.iter().filter(|c| holds(c)).count() as u64;
+        let total = |key: &str| totals.get(key).and_then(Value::as_u64);
+        let latency_ms = total("latency_ms");
+        Some(ModelUsage {
+            calls: calls.len() as u64,
+            truncated_calls: count(&|c| {
+                c["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| CAP_FINISH_REASONS.contains(&reason))
+            }),
+            salvage_calls: count(&|c| c["salvage"] == true),
+            prompt_tokens: total("prompt_tokens"),
+            completion_tokens: total("completion_tokens"),
+            reasoning_tokens: total("reasoning_tokens"),
+            latency_ms,
+            device_ms: total("device_ms"),
+            queue_ms: total("queue_ms"),
+            check_ms: latency_ms.and_then(|model| wall_ms.checked_sub(model)),
+        })
+    }
+
+    /// The block of a row: closed, every key required, a total an integer or
+    /// `null`.
+    fn from_value(path: &str, value: &Value) -> Result<ModelUsage> {
+        fn total(o: &mut Obj<'_>, key: &'static str) -> Result<Option<u64>> {
+            match o.req(key)? {
+                Value::Null => Ok(None),
+                v => crate::contracts::walk::uint(K, &o.at(key), v, 0).map(Some),
+            }
+        }
+        let mut o = Obj::new(K, path, value)?;
+        let usage = ModelUsage {
+            calls: o.uint("calls", 0)?,
+            truncated_calls: o.uint("truncated_calls", 0)?,
+            salvage_calls: o.uint("salvage_calls", 0)?,
+            prompt_tokens: total(&mut o, "prompt_tokens")?,
+            completion_tokens: total(&mut o, "completion_tokens")?,
+            reasoning_tokens: total(&mut o, "reasoning_tokens")?,
+            latency_ms: total(&mut o, "latency_ms")?,
+            device_ms: total(&mut o, "device_ms")?,
+            queue_ms: total(&mut o, "queue_ms")?,
+            check_ms: total(&mut o, "check_ms")?,
+        };
+        o.finish()?;
+        Ok(usage)
+    }
+
+    fn to_value(&self) -> Value {
+        let total = |n: Option<u64>| n.map_or(Value::Null, Value::from);
+        Out::new()
+            .put("calls", self.calls)
+            .put("truncated_calls", self.truncated_calls)
+            .put("salvage_calls", self.salvage_calls)
+            .put("prompt_tokens", total(self.prompt_tokens))
+            .put("completion_tokens", total(self.completion_tokens))
+            .put("reasoning_tokens", total(self.reasoning_tokens))
+            .put("latency_ms", total(self.latency_ms))
+            .put("device_ms", total(self.device_ms))
+            .put("queue_ms", total(self.queue_ms))
+            .put("check_ms", total(self.check_ms))
+            .done()
+    }
+}
+
 /// One (task, arm) run. A child that times out or dies is still a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measurement {
@@ -148,6 +262,10 @@ pub struct Measurement {
     pub device_ms: Metric,
     /// Peak memory in bytes; unknown with a reason when not measured.
     pub peak_memory_bytes: Metric,
+    /// What the generator's model calls cost, when the run's `cortex-repair/1`
+    /// document carries a `model_usage` block (an `ai:` generator); `None`
+    /// otherwise, and then the row is written without the key.
+    pub model_usage: Option<ModelUsage>,
     /// Limits on what this row shows, carried into the report's
     /// `measurement_limitations`. Stub data is marked here with
     /// [`mock_limitation`] (`mock_generator: <name>`).
@@ -156,7 +274,8 @@ pub struct Measurement {
 
 impl Measurement {
     /// A row from a strict-parsed value. The object is closed, every property
-    /// is required, and the three invariants documented on the fields hold.
+    /// but `model_usage` is required, and the invariants of
+    /// [`Measurement::check`] hold.
     pub fn from_value(value: &Value) -> Result<Self> {
         let mut o = Obj::new(K, "$", value)?;
         let task = o.string("task", 1)?;
@@ -221,6 +340,10 @@ impl Measurement {
         let tokens_forced = metric("tokens_forced")?;
         let device_ms = metric("device_ms")?;
         let peak_memory_bytes = metric("peak_memory_bytes")?;
+        let model_usage = match o.opt("model_usage") {
+            None => None,
+            Some(v) => Some(ModelUsage::from_value(&o.at("model_usage"), v)?),
+        };
         let limitations = o.strings("limitations", ArrayRule::ANY)?;
         o.finish()?;
         let out = Measurement {
@@ -238,6 +361,7 @@ impl Measurement {
             tokens_forced,
             device_ms,
             peak_memory_bytes,
+            model_usage,
             limitations,
         };
         out.check()?;
@@ -251,7 +375,10 @@ impl Measurement {
 
     /// The row invariants: a `PASS` only on an execution `SUCCESS` (a timeout,
     /// error or cancellation is never a pass); `timed_out` exactly when the
-    /// execution status is `TIMEOUT`; no acknowledgement without a request.
+    /// execution status is `TIMEOUT`; no acknowledgement without a request;
+    /// in `model_usage`, no more truncated or salvage calls than calls, and a
+    /// `check_ms` only beside a `latency_ms` that adds up with it to
+    /// `wall_ms`.
     pub fn check(&self) -> Result<()> {
         if self.verification_status == VerificationStatus::Pass
             && self.execution_status != ExecutionStatus::Success
@@ -301,11 +428,36 @@ impl Measurement {
                 ));
             }
         }
+        if let Some(usage) = &self.model_usage {
+            if usage.truncated_calls > usage.calls || usage.salvage_calls > usage.calls {
+                return Err(ForgeError::schema(
+                    K,
+                    "$.model_usage",
+                    format!(
+                        "{} truncated and {} salvage calls of {} calls",
+                        usage.truncated_calls, usage.salvage_calls, usage.calls
+                    ),
+                ));
+            }
+            if let Some(check_ms) = usage.check_ms {
+                if usage.latency_ms.and_then(|l| l.checked_add(check_ms)) != Some(self.wall_ms) {
+                    return Err(ForgeError::schema(
+                        K,
+                        "$.model_usage.check_ms",
+                        format!(
+                            "check_ms {check_ms} and latency_ms {:?} do not add up to wall_ms {}",
+                            usage.latency_ms, self.wall_ms
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
     /// The JSON value of this row. Unknown `exit_code`, `report` and
-    /// `proposals_used` are written as `null`, never omitted.
+    /// `proposals_used` are written as `null`, never omitted; `model_usage`
+    /// is omitted when there is none.
     pub fn to_value(&self) -> Value {
         let claim = Out::new()
             .put("accepted", self.claim.accepted)
@@ -339,6 +491,10 @@ impl Measurement {
             .put("tokens_forced", self.tokens_forced.to_value())
             .put("device_ms", self.device_ms.to_value())
             .put("peak_memory_bytes", self.peak_memory_bytes.to_value())
+            .opt(
+                "model_usage",
+                self.model_usage.as_ref().map(ModelUsage::to_value),
+            )
             .put("limitations", self.limitations.clone())
             .done()
     }

@@ -253,6 +253,16 @@ client timeout because `run.json` was written only at the end):
   children started with `AXON_CORTEX_AI_SALVAGE=1` (one follow-up request for the final code after a reply cut at
   the cap). Every other `cortex` child and the direct program have the variable removed, so the caller's
   environment cannot turn it on for another arm.
+- `[REVISED: model usage 2026-11-30]` When the child's `cortex-repair/1` document carries a `model_usage` block (an
+  `ai:` generator), the row keeps it: `calls`, `truncated_calls` (`finish_reason` `length` or `max_tokens`),
+  `salvage_calls` (follow-ups marked `salvage`), the totals `prompt_tokens`, `completion_tokens`,
+  `reasoning_tokens`, `latency_ms`, `device_ms`, `queue_ms`, and `check_ms` (wall time less model time). A total the
+  block gives as `null` stays `null`, never 0. The row's `tokens_generated` is then the total `completion_tokens`
+  and its `device_ms` the total `device_ms`, where known; else they keep their unknown reason.
+- `--stop-before <unix-seconds>` starts no unit once now plus the mean `wall_ms` of the rows so far (resumed rows
+  included) would pass that time. Running units finish and are kept; the record lists the pairs that did not run
+  as `missing` with `incomplete: N of M rows missing`, `bench run` exits 4, and `--resume` (with another stop time
+  or none: it is not in the header) runs them.
 
 Acceptance: the mapping function over valid and refused profiles; an offline run with `literal:` and inline
 `sh -c` stubs on the fixture tasks, every task present in both arms; a hanging stub gives a `TIMEOUT` row with
@@ -293,6 +303,13 @@ successes and the cost (the break-even decides as with all three axes), or verif
 is not claimed either. A run record with `missing` pairs or an `incomplete:` limitation is refused. The comparison
 document's `candidate_arm` picks the candidate among the record's arms: a record with `salvage` gives a second
 report, `salvage` as the candidate against the same incumbent and baselines, beside the `fixed_strategy` one.
+
+`[REVISED: descriptive metrics 2026-11-30]` Each arm also carries metrics no comparison reads: `wall_ms_total`,
+`proposals_used_total`, the throughput `tasks_per_min` and `verified_per_min` (per minute of `wall_ms_total`,
+`null` when the latency is not claimed), and from the rows' `model_usage` `model_calls_total`,
+`truncated_calls_total`, `salvage_calls_total`, `truncation_rate` and `salvage_rate` (per call), known only when
+every row of the arm has the block. `tokens_generated` and `device_ms_total` read the rows' model usage, so once
+every arm's rows report device time the cost can be claimed (the lifecycle costs it reads still apply).
 
 Acceptance: denominators equal assigned tasks; integer and decimal-string arithmetic at zero saving, negative
 saving and division remainders; dominance including ties; each of the three recommendations reached from synthetic
@@ -375,7 +392,7 @@ past its bound is reported not exact.
 
 `forge-intel` verbs: `validate <kind> <file>`, `ref <file>`, `mm run`, `verify reduce`, `guard check`,
 `pathway compile`, `pathway rewrite`, `ws compile-core`, `bench run`, `bench assemble`, `perf report`. JSON in, JSON
-out, exit 0 on success, 2 on usage, 3 on refusal.
+out, exit 0 on success, 2 on usage, 3 on refusal, 4 when `bench run --stop-before` left an incomplete run.
 
 Smoke (`tests/smoke.rs`, and the run's `<SMOKE_SCENARIO>`), in a temp directory: `forge-intel bench run` over the
 fixture tasks with stub generators, `forge-intel perf report`, then `forge-intel validate
@@ -512,5 +529,6 @@ queue class and ticket mechanics as section 6, except the stop trap runs from th
 ### Harness changes after run D (2026-11-30; no registration changed)
 
 FI-5 and FI-6 above: durable rows with `bench assemble` and `--resume`, `--jobs N` with the latency not claimed,
-and the `salvage` arm (`--salvage-arm`, `AXON_CORTEX_AI_SALVAGE=1` for that arm only). Using any of them in a
-ticket is a new registration; the registration above is unchanged.
+the `salvage` arm (`--salvage-arm`, `AXON_CORTEX_AI_SALVAGE=1` for that arm only), the rows' model usage with the
+report's descriptive throughput and truncation metrics, and `--stop-before` (exit 4, resumable). Using any of them
+in a ticket is a new registration; the registration above is unchanged.

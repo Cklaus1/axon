@@ -65,15 +65,34 @@
 //! on for another arm. A report compares the arm as a second candidate: the
 //! same run record, with a comparison document that names `salvage` as its
 //! `candidate_arm`.
+//!
+//! # Model usage
+//!
+//! When the `cortex-repair/1` document of a `cortex` child carries a
+//! `model_usage` block (an `ai:` generator: one entry per model call and the
+//! totals), the row keeps it as [`ModelUsage`]: the totals, the calls, those
+//! cut at the reply cap and the salvage follow-ups, and the row's wall time
+//! split into model time (the calls' `latency_ms`) and the rest. The row's
+//! `tokens_generated` is then the total `completion_tokens` and its
+//! `device_ms` the total `device_ms`, each where the block knows it; a total
+//! the block gives as `null` leaves the metric unknown, never 0.
+//!
+//! # Stopping before a time
+//!
+//! With [`BenchConfig::stop_before`] no (task, arm) unit starts once now plus
+//! the mean `wall_ms` of the rows so far (resumed rows included; none yet:
+//! 0) would pass that time. The units already running finish and are kept;
+//! the record [`bench()`] returns then lists the pairs that did not run, and
+//! [`BenchConfig::resume`] runs them.
 
 use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -85,7 +104,7 @@ use crate::contracts::{
 };
 use crate::error::{ForgeError, Result};
 use crate::perf::report::{INCOMPLETE, LATENCY_NOT_CLAIMED};
-use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart, ReportRef};
+use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart, ModelUsage, ReportRef};
 use crate::proc::{
     survivors_limitation, CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
 };
@@ -359,6 +378,11 @@ pub struct BenchConfig {
     pub resume: bool,
     /// Run the salvage arm, [`ARM_SALVAGE`], after the supplied profile's.
     pub salvage_arm: bool,
+    /// Start no (task, arm) unit once now plus the mean `wall_ms` of the
+    /// rows so far would pass this time; `None`: no such limit. The pairs
+    /// that did not start are missing from the record and a resumed run
+    /// runs them. Not part of the rows header: a resumed run may set another.
+    pub stop_before: Option<SystemTime>,
 }
 
 impl BenchConfig {
@@ -368,7 +392,8 @@ impl BenchConfig {
 
     /// A configuration with a 10-minute run deadline, a 2-minute check
     /// deadline, the default output cap, no leading arguments, no direct
-    /// generator, no cancellation, one job, no resume and no salvage arm.
+    /// generator, no cancellation, one job, no resume, no salvage arm and no
+    /// stop time.
     pub fn new(
         cortex: impl Into<PathBuf>,
         axon: impl Into<PathBuf>,
@@ -389,6 +414,7 @@ impl BenchConfig {
             jobs: 1,
             resume: false,
             salvage_arm: false,
+            stop_before: None,
         }
     }
 }
@@ -673,6 +699,7 @@ fn new_row(task: &BenchTask, arm: &str, limitations: &[String]) -> Measurement {
         tokens_forced,
         device_ms,
         peak_memory_bytes,
+        model_usage: None,
         limitations: limitations.to_vec(),
     }
 }
@@ -783,6 +810,20 @@ fn run_one(
     row.proposals_used = report
         .as_ref()
         .and_then(|r| r["budget"]["proposals_used"].as_u64());
+    // What the model calls cost, when the document says: the totals it
+    // knows replace the unknown token and device-time metrics.
+    row.model_usage = report
+        .as_ref()
+        .and_then(|r| r.get("model_usage"))
+        .and_then(|block| ModelUsage::from_report(block, row.wall_ms));
+    if let Some(usage) = &row.model_usage {
+        if let Some(tokens) = usage.completion_tokens {
+            row.tokens_generated = Metric::known(tokens.to_string(), "tokens");
+        }
+        if let Some(ms) = usage.device_ms {
+            row.device_ms = Metric::known(ms.to_string(), "ms");
+        }
+    }
     // The document as printed stays beside the copy; the row names it by
     // path and digest and does not embed it.
     let report = match report {
@@ -1413,10 +1454,10 @@ fn create_rows(path: &Path, header: &Value) -> Result<File> {
 }
 
 /// The rows file of a run to resume, locked, with a last line cut mid-write
-/// dropped, and the pairs it already holds a row for. Refuses a missing file
+/// dropped, and the rows it already holds. Refuses a missing file
 /// and one whose header differs from this run's, naming the first header
 /// field that differs.
-fn resume_rows(path: &Path, header: &Value) -> Result<(File, Vec<(String, String)>)> {
+fn resume_rows(path: &Path, header: &Value) -> Result<(File, Vec<Measurement>)> {
     let mut file = match OpenOptions::new().read(true).append(true).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1450,11 +1491,7 @@ fn resume_rows(path: &Path, header: &Value) -> Result<(File, Vec<(String, String
             .and_then(|()| file.sync_all())
             .map_err(|e| io("truncate", path, e))?;
     }
-    let done = record(kept)?
-        .rows
-        .into_iter()
-        .map(|r| (r.task, r.arm))
-        .collect();
+    let done = record(kept)?.rows;
     Ok((file, done))
 }
 
@@ -1508,31 +1545,42 @@ impl Unit<'_> {
 }
 
 /// Runs `units` through `run` and hands each row to `keep`, at most `jobs`
-/// at once, each worker taking the next unit in order. One job runs them one
-/// after another on this thread. The first error, in unit order, among those
-/// that occurred is returned; no unit starts after one.
+/// at once, each worker taking the next unit in order while `go` says so;
+/// once it does not, no further unit starts. One job runs them one after
+/// another on this thread. The first error, in unit order, among those that
+/// occurred is returned; no unit starts after one.
 fn run_units(
     units: &[Unit<'_>],
     jobs: usize,
+    go: &(dyn Fn() -> bool + Sync),
     run: &(dyn Fn(&Unit<'_>) -> Result<Measurement> + Sync),
     keep: &(dyn Fn(&Measurement) -> Result<()> + Sync),
 ) -> Result<()> {
     if jobs <= 1 {
         for unit in units {
+            if !go() {
+                break;
+            }
             keep(&run(unit)?)?;
         }
         return Ok(());
     }
     let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
     let failure: Mutex<Option<(usize, ForgeError)>> = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(units.len()) {
             scope.spawn(|| loop {
-                if failure
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some()
+                if stopped.load(Ordering::SeqCst)
+                    || failure
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some()
                 {
+                    break;
+                }
+                if !go() {
+                    stopped.store(true, Ordering::SeqCst);
                     break;
                 }
                 let i = next.fetch_add(1, Ordering::SeqCst);
@@ -1579,7 +1627,9 @@ fn run_units(
 /// program gets no argument and [`direct_prompt`] on its stdin. Every child
 /// has an environment without [`REMOVED_ENV`] unless the generator is `ai:`.
 /// The salvage arm's `cortex` children have [`SALVAGE_ENV`] set to `1`; every
-/// other `cortex` child and the direct program have it removed.
+/// other `cortex` child and the direct program have it removed. With
+/// [`BenchConfig::stop_before`] the record returned may lack pairs: no unit
+/// started whose projected end passed that time (see the module docs).
 pub fn bench(
     runner: &(dyn ProcRunner + Sync),
     profile: &IntelligenceStrategyProfile,
@@ -1696,7 +1746,7 @@ pub fn bench(
 
     let header = rows_header(&arms, tasks, config)?;
     let rows_path = config.out_dir.join(ROWS_FILE);
-    let (file, done) = if config.resume {
+    let (file, kept) = if config.resume {
         resume_rows(&rows_path, &header)?
     } else {
         std::fs::create_dir_all(&config.out_dir).map_err(|e| io("create", &config.out_dir, e))?;
@@ -1719,9 +1769,9 @@ pub fn bench(
                 .map(move |of| Unit { task, of })
         })
         .filter(|unit| {
-            !done
+            !kept
                 .iter()
-                .any(|(task, arm)| *task == unit.task.name && arm == unit.arm())
+                .any(|row| row.task == unit.task.name && row.arm == unit.arm())
         })
         .collect();
     if config.resume {
@@ -1731,6 +1781,21 @@ pub fn bench(
     }
 
     let file = Mutex::new(file);
+    // The wall time and count of the rows so far, resumed ones included: the
+    // pace `stop_before` projects from.
+    let pace = Mutex::new(kept.iter().fold((0u64, 0u64), |(sum, n), r| {
+        (sum.saturating_add(r.wall_ms), n + 1)
+    }));
+    let go = || {
+        let Some(stop) = config.stop_before else {
+            return true;
+        };
+        let (sum, n) = *pace.lock().unwrap_or_else(PoisonError::into_inner);
+        let mean = Duration::from_millis(sum.checked_div(n).unwrap_or(0));
+        SystemTime::now()
+            .checked_add(mean)
+            .is_some_and(|end| end <= stop)
+    };
     let run = |unit: &Unit<'_>| match unit.of {
         Of::Cortex(record) => {
             let arm = Arm {
@@ -1747,9 +1812,12 @@ pub fn bench(
         let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
         file.write_all(&line)
             .and_then(|()| file.sync_data())
-            .map_err(|e| io("append", &rows_path, e))
+            .map_err(|e| io("append", &rows_path, e))?;
+        let mut pace = pace.lock().unwrap_or_else(PoisonError::into_inner);
+        *pace = (pace.0.saturating_add(row.wall_ms), pace.1 + 1);
+        Ok(())
     };
-    run_units(&units, config.jobs, &run, &keep)?;
+    run_units(&units, config.jobs, &go, &run, &keep)?;
     // The lock goes with the file.
     drop(file);
     assemble(&config.out_dir)

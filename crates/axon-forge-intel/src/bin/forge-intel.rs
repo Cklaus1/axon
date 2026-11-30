@@ -12,6 +12,10 @@
 //!   on stderr.
 //! * exit 3: a refusal. Nothing is on stdout; stderr holds the refusal as one
 //!   JSON object ([`ForgeError::to_value`]).
+//! * exit 4: `bench run --stop-before` stopped starting (task, arm) units
+//!   before the run was done. Stdout holds the incomplete record (`missing`
+//!   pairs, `incomplete: N of M rows missing`); `bench run --resume` over the
+//!   same output directory runs the missing pairs.
 //!
 //! The binary reads no environment variable and looks for no other binary:
 //! `bench run` is given the paths of `cortex` and `axon`. It holds no rule of
@@ -19,7 +23,7 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -51,17 +55,22 @@ usage: forge-intel <verb> [arguments]
   bench run --tasks <dir> --profile <file> --cortex <path> --axon <path>
             --generator <spec> --out <dir> [--direct-generator cmd:<path>]
             [--run-deadline-ms <n>] [--check-deadline-ms <n>] [--jobs <n>]
-            [--resume] [--salvage-arm]
+            [--resume] [--salvage-arm] [--stop-before <unix-seconds>]
   bench assemble --out <dir>
   perf report <run-file> <comparison-file> --experiment-ref <ref>
               --evidence-ref <ref>
 
-JSON in, JSON out. Exit 0 on success, 2 on usage, 3 on refusal.
+JSON in, JSON out. Exit 0 on success, 2 on usage, 3 on refusal, 4 when
+`bench run --stop-before` stopped an incomplete run (resume it with --resume).
 ";
 
 /// How long `mm run` lets a MicroMachine run unless `--deadline-ms` says
 /// otherwise.
 const MM_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The exit code of a `bench run` that `--stop-before` stopped: its record,
+/// printed on stdout, is incomplete.
+const STOPPED: i32 = 4;
 
 fn usage(message: impl Into<String>) -> ForgeError {
     ForgeError::Usage(message.into())
@@ -267,7 +276,9 @@ fn ws_compile_core(rest: &[&str]) -> Result<Value> {
     Ok(out)
 }
 
-fn bench_run(rest: &[&str]) -> Result<Value> {
+/// `bench run`: the record, and [`STOPPED`] as the exit code when it is
+/// incomplete (only `--stop-before` leaves pairs without a row), else 0.
+fn bench_run(rest: &[&str]) -> Result<(Value, i32)> {
     let a = Arguments::split_with_switches(
         "bench run",
         rest,
@@ -278,6 +289,7 @@ fn bench_run(rest: &[&str]) -> Result<Value> {
             "run-deadline-ms",
             "check-deadline-ms",
             "jobs",
+            "stop-before",
         ],
         &["resume", "salvage-arm"],
     )?;
@@ -293,6 +305,21 @@ fn bench_run(rest: &[&str]) -> Result<Value> {
                 )))
             }
         },
+    };
+    let stop_before = match a.flag("stop-before") {
+        None => None,
+        Some(text) => {
+            let time = text
+                .parse::<u64>()
+                .ok()
+                .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+            if time.is_none() {
+                return Err(usage(format!(
+                    "bench run: --stop-before {text:?}: not seconds since the Unix epoch"
+                )));
+            }
+            time
+        }
     };
     let tasks = load_tasks(Path::new(a.required("tasks")))?;
     let profile = IntelligenceStrategyProfile::parse(&read_text(a.required("profile"))?)?;
@@ -312,7 +339,10 @@ fn bench_run(rest: &[&str]) -> Result<Value> {
     config.jobs = jobs;
     config.resume = a.switch("resume");
     config.salvage_arm = a.switch("salvage-arm");
-    Ok(bench(&GroupRunner::new(), &profile, &tasks, &config)?.to_value())
+    config.stop_before = stop_before;
+    let run = bench(&GroupRunner::new(), &profile, &tasks, &config)?;
+    let code = if run.missing.is_empty() { 0 } else { STOPPED };
+    Ok((run.to_value(), code))
 }
 
 fn bench_assemble(rest: &[&str]) -> Result<Value> {
@@ -338,8 +368,20 @@ fn perf_report(rest: &[&str]) -> Result<Value> {
     .to_value())
 }
 
-fn run(words: &[&str]) -> Result<Vec<u8>> {
-    let value = match words {
+/// Runs one verb: the canonical bytes to print and the exit code.
+fn run(words: &[&str]) -> Result<(Vec<u8>, i32)> {
+    let (value, code) = match words {
+        ["bench", "run", rest @ ..] => bench_run(rest)?,
+        _ => (verb(words)?, 0),
+    };
+    let mut bytes = axon_canonical::canonical_bytes(&value)?;
+    bytes.push(b'\n');
+    Ok((bytes, code))
+}
+
+/// Every verb but `bench run`, which has an exit code of its own.
+fn verb(words: &[&str]) -> Result<Value> {
+    match words {
         ["validate", rest @ ..] => validate(rest),
         ["ref", rest @ ..] => reference(rest),
         ["mm", "run", rest @ ..] => mm_run(rest),
@@ -348,7 +390,6 @@ fn run(words: &[&str]) -> Result<Vec<u8>> {
         ["pathway", "compile", rest @ ..] => pathway_compile(rest),
         ["pathway", "rewrite", rest @ ..] => pathway_rewrite(rest),
         ["ws", "compile-core", rest @ ..] => ws_compile_core(rest),
-        ["bench", "run", rest @ ..] => bench_run(rest),
         ["bench", "assemble", rest @ ..] => bench_assemble(rest),
         ["perf", "report", rest @ ..] => perf_report(rest),
         [] => Err(usage("no verb")),
@@ -359,18 +400,15 @@ fn run(words: &[&str]) -> Result<Vec<u8>> {
             Err(usage(format!("unknown verb: {group} {verb}")))
         }
         [verb, ..] => Err(usage(format!("unknown verb: {verb}"))),
-    }?;
-    let mut bytes = axon_canonical::canonical_bytes(&value)?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    }
 }
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let code = match run(&words) {
-        Ok(bytes) => match std::io::stdout().write_all(&bytes) {
-            Ok(()) => 0,
+        Ok((bytes, code)) => match std::io::stdout().write_all(&bytes) {
+            Ok(()) => code,
             Err(e) => {
                 eprintln!(
                     "{}",

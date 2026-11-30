@@ -150,8 +150,12 @@ Each is a difference between the implementation and a text of this package. None
     `bench run --resume` runs only those pairs and refuses a run whose header differs. `--jobs N` runs N
     (task, arm) units at once; rows stay in run order. `--salvage-arm` adds the arm `salvage` (the supplied profile
     and generator, `AXON_CORTEX_AI_SALVAGE=1` for its `cortex` children only); a report compares it as a second
-    candidate through the comparison document's `candidate_arm`. These are harness records, not package
-    documents.
+    candidate through the comparison document's `candidate_arm`. A row keeps the `model_usage` block an `ai:`
+    generator's `cortex-repair/1` document carries (calls, calls cut at the reply cap, salvage follow-ups, token and
+    time totals, `null` when unknown), and takes `tokens_generated` and `device_ms` from its totals; a report adds
+    descriptive arm metrics no comparison reads (throughput per minute, unknown when the latency is not claimed, and
+    the truncation and salvage counts and rates). `--stop-before <unix-seconds>` starts no unit projected to end past
+    that time and exits 4 with an incomplete, resumable record. These are harness records, not package documents.
 13. **Process containment is a process group plus child-subreaper re-parenting, not isolation.** Guard reproducers
     and bench children run as plain child processes in their own process group. On Linux the process that runs
     them becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`) at its first run and starts every child as one too

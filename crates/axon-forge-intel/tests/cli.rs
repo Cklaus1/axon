@@ -1341,3 +1341,78 @@ printf '// salvage=%s\nfn double(n: i64) -> i64 {\n    n * 2\n}\n' "${AXON_CORTE
     );
     assert_eq!(printed["recommendation"], "HOLD");
 }
+
+fn as_words(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// `--stop-before` a time already past starts no unit: exit 4, and on stdout
+/// the record with every pair missing; a malformed time is a usage error;
+/// a resume without the limit completes the run.
+#[test]
+fn a_bench_run_stopped_before_its_time_exits_4_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let tasks = double_tasks(&root, &["a"]);
+    let out = root.join("out");
+    let profile = file(&root, "profile.json", &profile_value());
+    let args = |extra: &[&str]| -> Vec<String> {
+        let mut args: Vec<String> = [
+            "bench",
+            "run",
+            "--tasks",
+            &path_text(&tasks),
+            "--profile",
+            &profile,
+            "--cortex",
+            &path_text(&common::cortex_bin()),
+            "--axon",
+            &path_text(&common::axon_bin()),
+            "--generator",
+            DOUBLING,
+            "--out",
+            &path_text(&out),
+        ]
+        .map(str::to_string)
+        .to_vec();
+        args.extend(extra.iter().map(|a| a.to_string()));
+        args
+    };
+
+    let ran = forge(&as_words(&args(&["--stop-before", "soon"])));
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    assert_eq!(ran.stdout, "");
+    assert!(!out.exists());
+
+    let ran = forge(&as_words(&args(&["--stop-before", "1"])));
+    assert_eq!(ran.code, Some(4), "{}", ran.stderr);
+    assert_eq!(ran.stderr, "");
+    let record: Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(record["rows"], json!([]));
+    assert_eq!(
+        record["missing"],
+        json!([
+            {"task": "a", "arm": ARM_BASELINE},
+            {"task": "a", "arm": ARM_FIXED_STRATEGY},
+        ])
+    );
+    assert_eq!(
+        record["limitations"],
+        json!(["incomplete: 2 of 2 rows missing"])
+    );
+    // Only the header is kept, and `bench assemble` gives the same record.
+    let kept = std::fs::read_to_string(out.join(ROWS_FILE)).unwrap();
+    assert_eq!(kept.lines().count(), 1);
+    assert_eq!(
+        ok(&["bench", "assemble", "--out", &path_text(&out)]),
+        record
+    );
+
+    let printed = ok(&as_words(&args(&["--resume"])));
+    assert_eq!(
+        pairs(&printed),
+        [pair("a", ARM_BASELINE), pair("a", ARM_FIXED_STRATEGY)]
+    );
+    assert!(printed.get("missing").is_none());
+    assert!(printed.get("limitations").is_none());
+}

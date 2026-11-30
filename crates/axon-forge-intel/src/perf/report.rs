@@ -31,6 +31,17 @@
 //! when at least one run lies at or beyond it (`runs * (100 - p) >= 100`):
 //! p50 needs 2 runs, p95 needs 20.
 //!
+//! Beyond the six required metrics an arm carries descriptive ones, which
+//! no comparison reads: [`WALL_MS_TOTAL`] and [`PROPOSALS_USED_TOTAL`]; the
+//! throughput [`TASKS_PER_MIN`] and [`VERIFIED_PER_MIN`], per minute of
+//! `wall_ms_total`, unknown when the run makes no latency claim
+//! ([`LATENCY_NOT_CLAIMED`]: overlapping runs share the minutes); and, from
+//! the rows' `model_usage`, [`MODEL_CALLS_TOTAL`], [`TRUNCATED_CALLS_TOTAL`]
+//! and [`SALVAGE_CALLS_TOTAL`], known only when every row of the arm has the
+//! block, with the rates per call [`TRUNCATION_RATE`] and [`SALVAGE_RATE`].
+//! A throughput or a rate is a quotient rounded down to 10^-18: it describes
+//! and is never compared.
+//!
 //! # Advice
 //!
 //! The recommendation is advice to the proposer and never an admission.
@@ -85,7 +96,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::{is_mock_limitation, Measurement};
+use super::{is_mock_limitation, Measurement, ModelUsage};
 use crate::contracts::walk::{ArrayRule, Obj, Out};
 use crate::contracts::{
     is_decimal_string, BreakEven, Contract, LifecycleCosts, Metric, PerformanceArm,
@@ -102,6 +113,23 @@ pub const LATENCY_METRIC: &str = "wall_ms_p50";
 pub const WALL_MS_TOTAL: &str = "wall_ms_total";
 /// Total proposals an arm used, a metric beyond the six required ones.
 pub const PROPOSALS_USED_TOTAL: &str = "proposals_used_total";
+/// Tasks an arm ran per minute of its `wall_ms_total`, a descriptive metric.
+pub const TASKS_PER_MIN: &str = "tasks_per_min";
+/// Verified successes of an arm per minute of its `wall_ms_total`, a
+/// descriptive metric.
+pub const VERIFIED_PER_MIN: &str = "verified_per_min";
+/// Model calls of an arm's rows, salvage follow-ups included, a descriptive
+/// metric.
+pub const MODEL_CALLS_TOTAL: &str = "model_calls_total";
+/// Model calls of an arm's rows whose reply was cut at the reply cap, a
+/// descriptive metric.
+pub const TRUNCATED_CALLS_TOTAL: &str = "truncated_calls_total";
+/// Salvage follow-ups of an arm's rows, a descriptive metric.
+pub const SALVAGE_CALLS_TOTAL: &str = "salvage_calls_total";
+/// [`TRUNCATED_CALLS_TOTAL`] per model call, a descriptive metric.
+pub const TRUNCATION_RATE: &str = "truncation_rate";
+/// [`SALVAGE_CALLS_TOTAL`] per model call, a descriptive metric.
+pub const SALVAGE_RATE: &str = "salvage_rate";
 /// The limitation that carries the reason for a `null` break-even starts with
 /// this.
 pub const BREAK_EVEN: &str = "break_even:";
@@ -534,17 +562,86 @@ fn passed(run: &Measurement) -> bool {
     run.verification_status == VerificationStatus::Pass
 }
 
-/// One arm from its runs, which are one per assigned task.
-fn arm(name: &str, runs: &[&Measurement]) -> PerformanceArm {
+/// `numerator * scale / denominator` rounded down to 10^-18, as a metric in
+/// `unit` over `runs`; unknown for a zero denominator (`zero` says why) or a
+/// value out of range.
+fn ratio(
+    numerator: u64,
+    scale: u64,
+    denominator: u64,
+    unit: &str,
+    runs: u64,
+    zero: &str,
+) -> Metric {
+    if denominator == 0 {
+        return Metric::unknown(zero);
+    }
+    let value = i128::from(numerator)
+        .checked_mul(i128::from(scale))
+        .and_then(|n| n.checked_mul(ONE))
+        .map(|n| Decimal(n / i128::from(denominator)))
+        .filter(|d| Decimal::parse(&d.to_string()).is_some());
+    match value {
+        Some(value) => known(value, unit, runs),
+        None => Metric::unknown("the value is outside the supported decimal range"),
+    }
+}
+
+/// A count summed over the `model_usage` of every run, or why it is unknown.
+fn usage_total(
+    runs: &[&Measurement],
+    pick: fn(&ModelUsage) -> u64,
+) -> std::result::Result<u64, String> {
+    let without = runs.iter().filter(|r| r.model_usage.is_none()).count();
+    if without > 0 {
+        return Err(format!(
+            "{without} of {} runs carry no model_usage block",
+            runs.len()
+        ));
+    }
+    runs.iter()
+        .filter_map(|r| r.model_usage.as_ref())
+        .try_fold(0u64, |sum, u| sum.checked_add(pick(u)))
+        .ok_or_else(|| "the total is outside the supported range".to_string())
+}
+
+/// One arm from its runs, which are one per assigned task. `latency_line` is
+/// the run's [`LATENCY_NOT_CLAIMED`] limitation, if it has one.
+fn arm(name: &str, runs: &[&Measurement], latency_line: Option<&str>) -> PerformanceArm {
     let count = |holds: fn(&Measurement) -> bool| runs.iter().filter(|r| holds(r)).count() as u64;
     let tasks_total = runs.len() as u64;
+    let verified_successes = count(passed);
 
     let mut walls: Vec<u64> = runs.iter().map(|r| r.wall_ms).collect();
     walls.sort_unstable();
-    let wall_total = match walls.iter().try_fold(0u64, |sum, w| sum.checked_add(*w)) {
+    let wall_sum = walls.iter().try_fold(0u64, |sum, w| sum.checked_add(*w));
+    let wall_total = match wall_sum {
         Some(sum) => known(Decimal::from(sum), "ms", tasks_total),
         None => Metric::unknown("the total is outside the supported range"),
     };
+    let per_min = |n: u64, unit: &str| match (latency_line, wall_sum) {
+        (Some(line), _) => Metric::unknown(format!("not claimed: {line}")),
+        (None, None) => Metric::unknown("the wall time total is outside the supported range"),
+        (None, Some(ms)) => ratio(
+            n,
+            60_000,
+            ms,
+            unit,
+            tasks_total,
+            "no wall time was measured",
+        ),
+    };
+    let calls = usage_total(runs, |u| u.calls);
+    let usage_metric = |total: &std::result::Result<u64, String>| match total {
+        Ok(n) => known(Decimal::from(*n), "calls", tasks_total),
+        Err(why) => Metric::unknown(why.clone()),
+    };
+    let per_call = |part: &std::result::Result<u64, String>, unit: &str| match (part, &calls) {
+        (Ok(n), Ok(calls)) => ratio(*n, 1, *calls, unit, tasks_total, "no model call was made"),
+        (Err(why), _) | (_, Err(why)) => Metric::unknown(why.clone()),
+    };
+    let truncated = usage_total(runs, |u| u.truncated_calls);
+    let salvage = usage_total(runs, |u| u.salvage_calls);
     let proposals: Vec<u64> = runs.iter().filter_map(|r| r.proposals_used).collect();
     let proposals_total = match proposals
         .iter()
@@ -579,11 +676,21 @@ fn arm(name: &str, runs: &[&Measurement]) -> PerformanceArm {
     put("tokens_forced", over(|r| &r.tokens_forced, Fold::Sum));
     put(WALL_MS_TOTAL, wall_total);
     put(PROPOSALS_USED_TOTAL, proposals_total);
+    put(TASKS_PER_MIN, per_min(tasks_total, "tasks/min"));
+    put(
+        VERIFIED_PER_MIN,
+        per_min(verified_successes, "verified/min"),
+    );
+    put(MODEL_CALLS_TOTAL, usage_metric(&calls));
+    put(TRUNCATED_CALLS_TOTAL, usage_metric(&truncated));
+    put(SALVAGE_CALLS_TOTAL, usage_metric(&salvage));
+    put(TRUNCATION_RATE, per_call(&truncated, "truncated/call"));
+    put(SALVAGE_RATE, per_call(&salvage, "salvage/call"));
 
     PerformanceArm {
         arm: name.to_string(),
         tasks_total,
-        verified_successes: count(passed),
+        verified_successes,
         accepted: count(|r| r.claim.accepted),
         wrong_accepted: count(|r| r.claim.accepted && !passed(r)),
         abstained: count(|r| !r.claim.accepted),
@@ -742,7 +849,19 @@ pub fn report(
     ] {
         non_negative(format!("lifecycle_costs.{name}"), cost)?;
     }
-    let arms: Vec<PerformanceArm> = by_arm.iter().map(|(name, runs)| arm(name, runs)).collect();
+    // The run makes no latency claim when its runs overlapped: the first
+    // such limitation, whatever the order of the rows.
+    let latency_line = m
+        .rows
+        .iter()
+        .flat_map(|r| r.limitations.iter())
+        .chain(&m.limitations)
+        .filter(|l| l.starts_with(LATENCY_NOT_CLAIMED))
+        .min();
+    let arms: Vec<PerformanceArm> = by_arm
+        .iter()
+        .map(|(name, runs)| arm(name, runs, latency_line.map(String::as_str)))
+        .collect();
     let (incumbent, candidate) = (&arms[0], &arms[1]);
 
     // Whether the candidate verifies every task arm `i` verifies and accepts
@@ -779,7 +898,7 @@ pub fn report(
         .map(String::as_str)
         .collect();
     let mock = from_rows.iter().any(|l| is_mock_limitation(l));
-    let latency_claimed = !from_rows.iter().any(|l| l.starts_with(LATENCY_NOT_CLAIMED));
+    let latency_claimed = latency_line.is_none();
     let mut limitations: Vec<String> = from_rows.into_iter().map(str::to_string).collect();
     for baseline in &m.baselines {
         let entry = format!("{BASELINE_NOT_MEASURED} {baseline}");

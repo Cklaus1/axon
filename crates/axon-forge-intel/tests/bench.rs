@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axon_forge_intel::bench::{
     assemble, bench, completion_token, direct_prompt, execution_status, exit_status,
@@ -17,10 +17,10 @@ use axon_forge_intel::bench::{
     RAW_REPORT_SUFFIX, REMOVED_ENV, ROWS_FILE, SALVAGE_ENV,
 };
 use axon_forge_intel::contracts::{
-    ExecutionStatus, IntelligenceStrategyProfile, Termination, VerificationStatus,
+    ExecutionStatus, IntelligenceStrategyProfile, Metric, Termination, VerificationStatus,
 };
 use axon_forge_intel::error::ForgeError;
-use axon_forge_intel::perf::{Measurement, ReportRef};
+use axon_forge_intel::perf::{Measurement, ModelUsage, ReportRef};
 use axon_forge_intel::proc::{
     group_survivors, CancelToken, GroupRunner, ProcEnd, ProcOutcome, ProcRequest, ScriptedRunner,
 };
@@ -1960,4 +1960,188 @@ fn only_the_salvage_arms_cortex_children_get_the_salvage_variable() {
     };
     assert_eq!(args_of(ARM_SALVAGE), args_of(ARM_FIXED_STRATEGY));
     assert_eq!(assemble(&config.out_dir).unwrap(), run);
+}
+
+// ------------------------------------------------- model usage, stop-before
+
+/// A `cortex-repair/1` document whose `model_usage` block holds two calls,
+/// the first cut at the reply cap and the second its salvage follow-up, and
+/// `totals` as given.
+fn usage_report_json(totals: &str) -> String {
+    let calls = r#"[{"prompt_tokens":40,"completion_tokens":8192,"reasoning_tokens":8100,"finish_reason":"length","latency_ms":700,"device_ms":650,"queue_ms":5,"salvage":false},{"prompt_tokens":60,"completion_tokens":50,"reasoning_tokens":0,"finish_reason":"stop","latency_ms":300,"device_ms":250,"queue_ms":15,"salvage":true}]"#;
+    format!(
+        r#"{{"schema":"{CORTEX_REPORT_SCHEMA}","outcome":"scripted","budget":{{"proposals_used":1}},"model_usage":{{"calls":{calls},"totals":{totals}}}}}"#
+    )
+}
+
+/// A runner whose `cortex` prints [`usage_report_json`] after 1.5 s and whose
+/// hidden check passes.
+fn usage_runner(totals: &'static str) -> ScriptedRunner {
+    ScriptedRunner::new(move |request, _| {
+        if request.program == Path::new(CORTEX) {
+            ProcOutcome::ended(ProcEnd::Exited(0))
+                .with_stdout(usage_report_json(totals))
+                .with_elapsed(Duration::from_millis(1500))
+        } else {
+            check_outcome(request, true)
+        }
+    })
+}
+
+#[test]
+fn a_model_usage_block_is_kept_on_the_row_and_fills_tokens_and_device_time() {
+    let root = tempfile::tempdir().unwrap();
+    let config = scripted_config(root.path());
+    let task = scratch_task(root.path(), "t");
+    let totals = r#"{"prompt_tokens":100,"completion_tokens":8242,"reasoning_tokens":8100,"latency_ms":1000,"device_ms":900,"queue_ms":20}"#;
+    let run = bench(&usage_runner(totals), &profile(), &[task], &config).unwrap();
+    let expected = ModelUsage {
+        calls: 2,
+        truncated_calls: 1,
+        salvage_calls: 1,
+        prompt_tokens: Some(100),
+        completion_tokens: Some(8242),
+        reasoning_tokens: Some(8100),
+        latency_ms: Some(1000),
+        device_ms: Some(900),
+        queue_ms: Some(20),
+        // The rest of the 1500 ms the child ran.
+        check_ms: Some(500),
+    };
+    assert_eq!(run.rows.len(), 2);
+    for row in &run.rows {
+        assert_eq!(row.wall_ms, 1500);
+        assert_eq!(row.model_usage.as_ref(), Some(&expected), "{}", row.arm);
+        assert_eq!(row.tokens_generated, Metric::known("8242", "tokens"));
+        assert_eq!(row.device_ms, Metric::known("900", "ms"));
+        // The block says nothing of these.
+        assert!(row.tokens_forced.is_unknown());
+        assert!(row.peak_memory_bytes.is_unknown());
+    }
+    // The rows file holds the block, and the row read back is the row.
+    let lines = rows_lines(&config);
+    let line: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(
+        line["model_usage"],
+        serde_json::json!({
+            "calls": 2, "truncated_calls": 1, "salvage_calls": 1,
+            "prompt_tokens": 100, "completion_tokens": 8242, "reasoning_tokens": 8100,
+            "latency_ms": 1000, "device_ms": 900, "queue_ms": 20, "check_ms": 500,
+        })
+    );
+    assert_eq!(
+        Measurement::parse(lines[1].trim_end()).unwrap(),
+        run.rows[0]
+    );
+    assert_eq!(assemble(&config.out_dir).unwrap(), run);
+
+    // A total given as `null` is unknown, never 0: the metric keeps its
+    // reason, and without the model time there is no check time.
+    let root = tempfile::tempdir().unwrap();
+    let config = scripted_config(root.path());
+    let task = scratch_task(root.path(), "t");
+    let totals = r#"{"prompt_tokens":100,"completion_tokens":null,"reasoning_tokens":null,"latency_ms":null,"device_ms":null,"queue_ms":null}"#;
+    let run = bench(&usage_runner(totals), &profile(), &[task], &config).unwrap();
+    let unmetered = bench(
+        &scripted(ProcEnd::Exited(0), true),
+        &profile(),
+        &[scratch_task(root.path(), "u")],
+        &BenchConfig::new(CORTEX, AXON, DOUBLING, root.path().join("plain")),
+    )
+    .unwrap();
+    for row in &run.rows {
+        let usage = row.model_usage.as_ref().unwrap();
+        assert_eq!((usage.calls, usage.truncated_calls), (2, 1));
+        assert_eq!(usage.prompt_tokens, Some(100));
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.check_ms, None);
+        assert_eq!(row.tokens_generated, unmetered.rows[0].tokens_generated);
+        assert_eq!(row.device_ms, unmetered.rows[0].device_ms);
+    }
+    let line: serde_json::Value = serde_json::from_str(&rows_lines(&config)[1]).unwrap();
+    assert_eq!(line["model_usage"]["device_ms"], serde_json::Value::Null);
+    // A document without the block gives a row without the key.
+    assert!(unmetered.rows.iter().all(|r| r.model_usage.is_none()));
+    assert!(unmetered.rows[0].to_value().get("model_usage").is_none());
+}
+
+/// A runner whose `cortex` answers after a minute and whose hidden check
+/// passes.
+fn minute_runner() -> ScriptedRunner {
+    ScriptedRunner::new(|request, _| {
+        if request.program == Path::new(CORTEX) {
+            ProcOutcome::ended(ProcEnd::Exited(0))
+                .with_stdout(report_json(1))
+                .with_elapsed(Duration::from_secs(60))
+        } else {
+            check_outcome(request, true)
+        }
+    })
+}
+
+#[test]
+fn stop_before_starts_no_unit_that_would_end_past_it_and_a_resume_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let tasks: Vec<BenchTask> = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| scratch_task(root.path(), name))
+        .collect();
+    // A time a day away changes nothing.
+    let mut far = BenchConfig::new(CORTEX, AXON, DOUBLING, root.path().join("far"));
+    far.stop_before = Some(SystemTime::now() + Duration::from_secs(86_400));
+    let full = bench(&minute_runner(), &profile(), &tasks, &far).unwrap();
+    assert_eq!(full.rows.len(), 6);
+    assert!(full.missing.is_empty() && full.limitations.is_empty());
+
+    // Thirty seconds away: the first unit starts (no row yet sets a pace);
+    // its row took a minute, so no further unit would end in time.
+    let mut config = scripted_config(root.path());
+    config.stop_before = Some(SystemTime::now() + Duration::from_secs(30));
+    let runner = minute_runner();
+    let stopped = bench(&runner, &profile(), &tasks, &config).unwrap();
+    assert_eq!(stopped.rows, full.rows[..1]);
+    assert_eq!(stopped.missing.len(), 5);
+    assert_eq!(stopped.limitations, ["incomplete: 5 of 6 rows missing"]);
+    let started = |runner: &ScriptedRunner| {
+        runner
+            .requests()
+            .iter()
+            .filter(|r| r.program == Path::new(CORTEX))
+            .count()
+    };
+    assert_eq!(started(&runner), 1);
+    // The header and the one row: the run can be resumed.
+    assert_eq!(rows_lines(&config).len(), 2);
+    assert_eq!(assemble(&config.out_dir).unwrap(), stopped);
+
+    // Resumed under the same time, the kept row sets the pace: nothing starts.
+    config.resume = true;
+    let runner = minute_runner();
+    assert_eq!(
+        bench(&runner, &profile(), &tasks, &config).unwrap(),
+        stopped
+    );
+    assert_eq!(started(&runner), 0);
+    // Without it, the resume finishes the run.
+    config.stop_before = None;
+    let runner = minute_runner();
+    assert_eq!(bench(&runner, &profile(), &tasks, &config).unwrap(), full);
+    assert_eq!(started(&runner), 5);
+
+    // With four jobs, each worker asks before it takes a unit: a time
+    // already past starts none.
+    let mut past = BenchConfig::new(CORTEX, AXON, DOUBLING, root.path().join("past"));
+    past.jobs = 4;
+    past.stop_before = Some(SystemTime::now() - Duration::from_secs(1));
+    let runner = minute_runner();
+    let none = bench(&runner, &profile(), &tasks, &past).unwrap();
+    assert!(none.rows.is_empty());
+    assert_eq!(
+        none.limitations,
+        [
+            "incomplete: 6 of 6 rows missing",
+            "latency_not_claimed: concurrent jobs 4"
+        ]
+    );
+    assert_eq!(started(&runner), 0);
 }

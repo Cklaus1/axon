@@ -17,10 +17,12 @@ use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::perf::report::{
     break_even, report, tasks_in, Decimal, MeasurementSet, NoBreakEven, ParetoView,
     BASELINE_NOT_BEATEN, BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, COST_NOT_CLAIMED,
-    LATENCY_METRIC, LATENCY_NOT_CLAIMED, PROPOSALS_USED_TOTAL, WALL_MS_TOTAL,
+    LATENCY_METRIC, LATENCY_NOT_CLAIMED, MODEL_CALLS_TOTAL, PROPOSALS_USED_TOTAL,
+    SALVAGE_CALLS_TOTAL, SALVAGE_RATE, TASKS_PER_MIN, TRUNCATED_CALLS_TOTAL, TRUNCATION_RATE,
+    VERIFIED_PER_MIN, WALL_MS_TOTAL,
 };
 use axon_forge_intel::perf::{
-    is_mock_limitation, mock_limitation, CandidateClaim, Measurement, MockPart,
+    is_mock_limitation, mock_limitation, CandidateClaim, Measurement, MockPart, ModelUsage,
 };
 use common::{SplitMix64, SEEDS};
 use serde_json::Value;
@@ -62,6 +64,7 @@ fn run(task: &str, arm: &str) -> Measurement {
         tokens_forced: Metric::known("0", "tokens"),
         device_ms: ms("10"),
         peak_memory_bytes: Metric::known("1000", "bytes"),
+        model_usage: None,
         limitations: Vec::new(),
     }
 }
@@ -2422,4 +2425,106 @@ fn a_salvage_arm_is_compared_as_a_second_candidate() {
     assert_eq!(arms, [INCUMBENT, SALVAGE, CANDIDATE, DIRECT_NATIVE]);
     assert_eq!(payload.recommendation, Recommendation::Submit);
     assert_eq!(advice(&without_arm(s, CANDIDATE)), Recommendation::Submit);
+}
+
+// ------------------------------------------- throughput and model-call rates
+
+/// Every row of `arm` with a `model_usage` block of `calls` calls, of which
+/// `truncated` were cut at the reply cap and `salvage` were follow-ups.
+fn metered(s: &mut MeasurementSet, arm: &str, calls: u64, truncated: u64, salvage: u64) {
+    for r in s.rows.iter_mut().filter(|r| r.arm == arm) {
+        r.model_usage = Some(ModelUsage {
+            calls,
+            truncated_calls: truncated,
+            salvage_calls: salvage,
+            ..ModelUsage::default()
+        });
+    }
+}
+
+#[test]
+fn throughput_and_model_call_rates_describe_each_arm_and_decide_nothing() {
+    // Two tasks: the incumbent takes 30 s a task, the candidate a minute.
+    let plain = set(both_pass(2, ("10", 30_000), ("10", 60_000)), 2);
+    let mut s = plain.clone();
+    metered(&mut s, INCUMBENT, 3, 1, 0);
+    metered(&mut s, CANDIDATE, 2, 1, 1);
+    let payload = built(&s);
+    let value = |arm: &str, key: &str| -> (String, String, Option<u64>) {
+        let (v, u, n) = known_value(&arm_of(&payload, arm).metrics[key]);
+        (v.to_string(), u.to_string(), n)
+    };
+    let known = |v: &str, u: &str| (v.to_string(), u.to_string(), Some(2));
+    assert_eq!(value(INCUMBENT, TASKS_PER_MIN), known("2", "tasks/min"));
+    assert_eq!(
+        value(INCUMBENT, VERIFIED_PER_MIN),
+        known("2", "verified/min")
+    );
+    assert_eq!(value(CANDIDATE, TASKS_PER_MIN), known("1", "tasks/min"));
+    // The direct native baseline: two runs of 150 ms, none verified.
+    assert_eq!(
+        value(DIRECT_NATIVE, TASKS_PER_MIN),
+        known("400", "tasks/min")
+    );
+    assert_eq!(
+        value(DIRECT_NATIVE, VERIFIED_PER_MIN),
+        known("0", "verified/min")
+    );
+
+    assert_eq!(value(INCUMBENT, MODEL_CALLS_TOTAL), known("6", "calls"));
+    assert_eq!(value(INCUMBENT, TRUNCATED_CALLS_TOTAL), known("2", "calls"));
+    assert_eq!(value(INCUMBENT, SALVAGE_CALLS_TOTAL), known("0", "calls"));
+    // Rounded down to 10^-18, never up.
+    assert_eq!(
+        value(INCUMBENT, TRUNCATION_RATE),
+        known("0.333333333333333333", "truncated/call")
+    );
+    assert_eq!(value(INCUMBENT, SALVAGE_RATE), known("0", "salvage/call"));
+    assert_eq!(
+        value(CANDIDATE, TRUNCATION_RATE),
+        known("0.5", "truncated/call")
+    );
+    assert_eq!(value(CANDIDATE, SALVAGE_RATE), known("0.5", "salvage/call"));
+    // An arm with a row lacking the block has no call count, and no rate.
+    let native = &arm_of(&payload, DIRECT_NATIVE).metrics;
+    for key in [MODEL_CALLS_TOTAL, TRUNCATION_RATE, SALVAGE_RATE] {
+        assert_eq!(
+            native[key],
+            Metric::unknown("2 of 2 runs carry no model_usage block"),
+            "{key}"
+        );
+    }
+    // No call at all: the rate has no denominator.
+    let mut idle = s.clone();
+    metered(&mut idle, CANDIDATE, 0, 0, 0);
+    assert_eq!(
+        arm_of(&built(&idle), CANDIDATE).metrics[TRUNCATION_RATE],
+        Metric::unknown("no model call was made")
+    );
+
+    // Descriptive only: the advice and everything it rests on are those of
+    // the same rows without the blocks.
+    let without = built(&plain);
+    assert_eq!(payload.recommendation, without.recommendation);
+    assert_eq!(payload.break_even_requests, without.break_even_requests);
+    assert_eq!(
+        payload.measurement_limitations,
+        without.measurement_limitations
+    );
+
+    // Overlapping runs share their minutes: no throughput is claimed, the
+    // call counts and rates stay.
+    let payload = built(&concurrent(s));
+    let candidate = &arm_of(&payload, CANDIDATE).metrics;
+    for key in [TASKS_PER_MIN, VERIFIED_PER_MIN] {
+        assert_eq!(
+            candidate[key],
+            Metric::unknown(format!("not claimed: {JOBS_4}")),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        known_value(&candidate[TRUNCATION_RATE]),
+        ("0.5", "truncated/call", Some(2))
+    );
 }

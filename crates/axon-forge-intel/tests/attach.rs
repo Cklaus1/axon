@@ -706,6 +706,7 @@ fn measured(task: &str, arm: &str, device_ms: &str) -> Value {
         tokens_forced: Metric::known("0", "tokens"),
         device_ms: Metric::known(device_ms, "ms"),
         peak_memory_bytes: Metric::known("1000", "bytes"),
+        model_usage: None,
         limitations: Vec::new(),
     }
     .to_value()

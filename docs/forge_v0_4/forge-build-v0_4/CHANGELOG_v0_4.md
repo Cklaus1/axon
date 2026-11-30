@@ -49,3 +49,5 @@
   `rows.jsonl` as it goes, with `bench assemble`, `--resume`, `--jobs` and the salvage arm; deviation 6 that a
   report refuses an incomplete run record; deviation 7 that the latency is not claimed for a run of concurrent
   jobs. No specification, schema, fixture or vector changed.
+- Later the same day: deviation 12 adds the rows' `model_usage` block, the report's descriptive throughput and
+  truncation metrics, and `bench run --stop-before`. No specification, schema, fixture or vector changed.
