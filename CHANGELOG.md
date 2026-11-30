@@ -140,6 +140,13 @@ receipt. The language, checker and interpreter are unchanged.
   `salvage_calls_total`, `truncation_rate` and `salvage_rate` (known only when every row of the arm has the
   block). `bench run --stop-before <unix-seconds>` starts no unit once now plus the mean row wall time would pass
   that time, prints the incomplete record and exits 4; `--resume` finishes it.
+- **Fault-localization labels, dev split only (FI-90 run D2 follow-up):** `crates/axon-forge-intel/tools/ranker_labels.py`
+  `extract` writes `tests/ranker/labels.jsonl`, one row per (dev task, function `cortex locate --json` ranks): the
+  spectrum score and rank, tie size, call depth and call edges, body length, the label from the reference diff (the
+  ground truth), and what runs D and D2 did with the function as supporting evidence. `eval` compares top-1/top-3
+  by leave-one-task-out over the 65 dev tasks: spectrum 40/59, callee-first tie-break 44/60 (sign p=0.22 on top-1),
+  a pure-Python logistic ranker 42/60 (p=0.69); `tests/ranker/README.md` has the table. The held-out split is not
+  read. The logistic ranker is a candidate MicroMachine, not promoted; `cortex repair`'s order is unchanged.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
