@@ -118,6 +118,28 @@ receipt. The language, checker and interpreter are unchanged.
   reply, unwrapped from one code fence as `cortex` unwraps its own. A failed call or malformed reply exits 1, an
   incomplete environment 2, `finish_reason` `length` 3, each with nothing on stdout. Tested against a stub server
   (`tests/direct_openai.rs`).
+- **Bench runs survive their client (FI-90 phase 2b, after run D):** `forge-intel bench run` appends each finished
+  row, `direct_native` included, to `<out>/rows.jsonl` as one canonical line and fsyncs it, after a header line
+  (`forge-intel-bench-rows/1`) naming the arms, generators, tasks with their SHA-256, binaries, deadlines, cap and
+  job count; `run.json` is assembled from that file and is unchanged for a run of one job. New
+  `forge-intel bench assemble --out <dir>` prints the record of a run that died, with `missing` pairs and
+  `incomplete: N of M rows missing`, which `perf report` refuses. `bench run --resume` runs only the missing pairs
+  and refuses a header that differs (the field is named). `--jobs N` (default 1) runs N (task, arm) units at
+  once with rows in run order; with N above 1 the record and report carry `latency_not_claimed: concurrent jobs
+  N` and no comparison reads latency (verified successes and the cost, or verified successes alone).
+  `--salvage-arm` adds the arm `salvage`, whose `cortex` children alone get `AXON_CORTEX_AI_SALVAGE=1`; every other
+  generating child has it removed. A comparison document with `candidate_arm` `salvage` reports it as a second
+  candidate against the same baselines.
+- **Bench rows carry model usage; runs size themselves (FI-90 phase 2b):** a row keeps the `model_usage` block of
+  its `cortex-repair/1` document (`calls`, `truncated_calls` with `finish_reason` `length` or `max_tokens`,
+  `salvage_calls`, the totals `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `latency_ms`, `device_ms`,
+  `queue_ms`, and `check_ms`, the wall time less model time; `null` is unknown, never 0), and its
+  `tokens_generated` and `device_ms` come from those totals when known. `perf report` adds, beside
+  `wall_ms_total` and `proposals_used_total`, descriptive arm metrics no comparison reads: `tasks_per_min` and
+  `verified_per_min` (unknown when the latency is not claimed), `model_calls_total`, `truncated_calls_total`,
+  `salvage_calls_total`, `truncation_rate` and `salvage_rate` (known only when every row of the arm has the
+  block). `bench run --stop-before <unix-seconds>` starts no unit once now plus the mean row wall time would pass
+  that time, prints the incomplete record and exits 4; `--resume` finishes it.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

@@ -30,22 +30,81 @@
 //! observations of plain child processes: no CX-13 isolation, no receipt.
 //! It reads the task directories, and writes only under
 //! [`BenchConfig::out_dir`].
+//!
+//! # Durable rows
+//!
+//! Each row is kept as soon as it is finished: appended to
+//! `<out_dir>/rows.jsonl` ([`ROWS_FILE`]) as one canonical JSON line and
+//! synced to disk. The file's first line is a header ([`ROWS_SCHEMA`]): the
+//! arms with their profiles and flags, the generators, the tasks, the
+//! binaries, the deadlines, the output cap and the job count. The record
+//! [`bench()`] returns is rebuilt from that file when the run ends
+//! ([`assemble`]), so a run that dies (a crash, `SIGKILL`, a client that
+//! gives up) keeps every row it finished: [`assemble`] builds the record of
+//! what is there and lists the (task, arm) pairs that are not, and
+//! [`BenchConfig::resume`] runs only those, refusing a run whose header
+//! differs. One bench at a time writes into an output directory: the rows
+//! file is held under an exclusive lock while a run lasts.
+//!
+//! # Concurrent jobs
+//!
+//! [`BenchConfig::jobs`] runs up to that many (task, arm) units at once,
+//! taking them in run order. The record does not depend on the order they
+//! finish in: its rows are in run order. Wall times of runs that overlapped
+//! measure the host's load as much as the arm, so a run of more than one job
+//! carries [`LATENCY_NOT_CLAIMED`], and a report built from it compares no
+//! latency.
+//!
+//! # The salvage arm
+//!
+//! With [`BenchConfig::salvage_arm`] a further `cortex` arm, [`ARM_SALVAGE`],
+//! runs the supplied profile and generator with [`SALVAGE_ENV`] set to `1`:
+//! after an `ai:` reply cut at the reply cap, `cortex` then asks once more
+//! for the final code alone. Every other `cortex` child, and the direct
+//! program, has the variable removed, so the operator's shell cannot turn it
+//! on for another arm. A report compares the arm as a second candidate: the
+//! same run record, with a comparison document that names `salvage` as its
+//! `candidate_arm`.
+//!
+//! # Model usage
+//!
+//! When the `cortex-repair/1` document of a `cortex` child carries a
+//! `model_usage` block (an `ai:` generator: one entry per model call and the
+//! totals), the row keeps it as [`ModelUsage`]: the totals, the calls, those
+//! cut at the reply cap and the salvage follow-ups, and the row's wall time
+//! split into model time (the calls' `latency_ms`) and the rest. The row's
+//! `tokens_generated` is then the total `completion_tokens` and its
+//! `device_ms` the total `device_ms`, each where the block knows it; a total
+//! the block gives as `null` leaves the metric unknown, never 0.
+//!
+//! # Stopping before a time
+//!
+//! With [`BenchConfig::stop_before`] no (task, arm) unit starts once now plus
+//! the mean `wall_ms` of the rows so far (resumed rows included; none yet:
+//! 0) would pass that time. The units already running finish and are kept;
+//! the record [`bench()`] returns then lists the pairs that did not run, and
+//! [`BenchConfig::resume`] runs them.
 
 use std::collections::hash_map::RandomState;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::contracts::walk::Obj;
+use crate::contracts::walk::{string, ArrayRule, Obj};
 use crate::contracts::{
     Contract, ExecutionStatus, IntelligenceStrategyProfile, Metric, VerificationStatus,
     DIRECT_NATIVE,
 };
 use crate::error::{ForgeError, Result};
-use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart, ReportRef};
+use crate::perf::report::{INCOMPLETE, LATENCY_NOT_CLAIMED};
+use crate::perf::{mock_limitation, CandidateClaim, Measurement, MockPart, ModelUsage, ReportRef};
 use crate::proc::{
     survivors_limitation, CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner,
 };
@@ -61,6 +120,23 @@ pub const ARM_FIXED_STRATEGY: &str = "fixed_strategy";
 /// The direct native baseline's arm name in a row: the baseline every report
 /// names (I009).
 pub const ARM_DIRECT_NATIVE: &str = DIRECT_NATIVE;
+/// The salvage arm's name in a row: the supplied profile and generator, with
+/// [`SALVAGE_ENV`] set to `1` for its `cortex` children. It runs only when
+/// [`BenchConfig::salvage_arm`] asks for it.
+pub const ARM_SALVAGE: &str = "salvage";
+
+/// The variable by which `cortex` makes one follow-up request for the final
+/// code alone after an `ai:` reply cut at the reply cap. Set to `1` for the
+/// salvage arm's `cortex` children and removed from every other `cortex`
+/// child and from the direct program.
+pub const SALVAGE_ENV: &str = "AXON_CORTEX_AI_SALVAGE";
+
+/// The file in the output directory that keeps the run as it goes: a header
+/// line, then each finished row as one canonical JSON line.
+pub const ROWS_FILE: &str = "rows.jsonl";
+
+/// The `schema` of the header line of [`ROWS_FILE`].
+pub const ROWS_SCHEMA: &str = "forge-intel-bench-rows/1";
 
 /// What the direct native arm's program reads before the task file.
 pub const DIRECT_PROMPT_HEAD: &str = "Repair the defect in the Axon file below so that its \
@@ -292,6 +368,21 @@ pub struct BenchConfig {
     /// Cancels the run: the child in flight is killed and no further child
     /// is started.
     pub cancel: Option<CancelToken>,
+    /// How many (task, arm) units run at once, at least 1. With 1 they run
+    /// one after another in run order; with more the record carries
+    /// [`LATENCY_NOT_CLAIMED`].
+    pub jobs: usize,
+    /// Continue the run kept in `<out_dir>/rows.jsonl`: only the (task, arm)
+    /// pairs without a row there run. Refused when the file is missing, held
+    /// by another bench, or records a run other than this one.
+    pub resume: bool,
+    /// Run the salvage arm, [`ARM_SALVAGE`], after the supplied profile's.
+    pub salvage_arm: bool,
+    /// Start no (task, arm) unit once now plus the mean `wall_ms` of the
+    /// rows so far would pass this time; `None`: no such limit. The pairs
+    /// that did not start are missing from the record and a resumed run
+    /// runs them. Not part of the rows header: a resumed run may set another.
+    pub stop_before: Option<SystemTime>,
 }
 
 impl BenchConfig {
@@ -301,7 +392,8 @@ impl BenchConfig {
 
     /// A configuration with a 10-minute run deadline, a 2-minute check
     /// deadline, the default output cap, no leading arguments, no direct
-    /// generator and no cancellation.
+    /// generator, no cancellation, one job, no resume, no salvage arm and no
+    /// stop time.
     pub fn new(
         cortex: impl Into<PathBuf>,
         axon: impl Into<PathBuf>,
@@ -319,6 +411,10 @@ impl BenchConfig {
             max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
             out_dir: out_dir.into(),
             cancel: None,
+            jobs: 1,
+            resume: false,
+            salvage_arm: false,
+            stop_before: None,
         }
     }
 }
@@ -349,20 +445,39 @@ pub struct ArmRecord {
     pub flags: RepairFlags,
 }
 
-/// What [`bench()`] returns: the rows and the record of what ran.
+/// What [`bench()`] returns and [`assemble`] rebuilds: the rows and the
+/// record of what ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchRun {
-    /// The two `cortex` arms, baseline first.
-    pub arms: [ArmRecord; 2],
+    /// The `cortex` arms in run order: baseline, the supplied profile, then
+    /// the salvage arm when it ran.
+    pub arms: Vec<ArmRecord>,
     /// The `--generator` value every `cortex` child was given.
     pub generator: String,
     /// The direct native arm's program, when it ran.
     pub direct_generator: Option<String>,
     /// The task names, in run order.
     pub tasks: Vec<String>,
-    /// One row per task and arm: task by task, baseline first, then the
-    /// supplied profile, then the direct native arm when it ran.
+    /// One row per task and arm that finished, in run order: task by task,
+    /// the `cortex` arms in order, then the direct native arm when it ran.
     pub rows: Vec<Measurement>,
+    /// The (task, arm) pairs without a row, in run order. Empty for a run
+    /// that ended, and then absent from the record.
+    pub missing: Vec<(String, String)>,
+    /// What the record says of all its rows, ascending: [`INCOMPLETE`] when
+    /// a pair has no row, [`LATENCY_NOT_CLAIMED`] for a run of more than one
+    /// job. Empty for a complete run of one job, and then absent from the
+    /// record.
+    pub limitations: Vec<String>,
+}
+
+fn arm_value(a: &ArmRecord) -> Value {
+    json!({
+        "arm": a.arm,
+        "profile": a.profile.to_value(),
+        "max_proposals": a.flags.max_proposals,
+        "candidates": a.flags.candidates,
+    })
 }
 
 impl BenchRun {
@@ -373,27 +488,30 @@ impl BenchRun {
 
     /// The run record as a JSON value: the arms with their profiles and
     /// flags, the generator, the direct generator (`null` when none ran), the
-    /// tasks and the rows.
+    /// tasks and the rows; then `limitations` and `missing` (each `task` and
+    /// `arm`) when they are not empty.
     pub fn to_value(&self) -> Value {
-        let arms: Vec<Value> = self
-            .arms
-            .iter()
-            .map(|a| {
-                json!({
-                    "arm": a.arm,
-                    "profile": a.profile.to_value(),
-                    "max_proposals": a.flags.max_proposals,
-                    "candidates": a.flags.candidates,
-                })
-            })
-            .collect();
-        json!({
-            "arms": arms,
+        let mut record = json!({
+            "arms": self.arms.iter().map(arm_value).collect::<Vec<_>>(),
             "generator": self.generator,
             "direct_generator": self.direct_generator,
             "tasks": self.tasks,
             "rows": self.rows.iter().map(Measurement::to_value).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(map) = record.as_object_mut() {
+            if !self.limitations.is_empty() {
+                map.insert("limitations".into(), json!(self.limitations));
+            }
+            if !self.missing.is_empty() {
+                let missing: Vec<Value> = self
+                    .missing
+                    .iter()
+                    .map(|(task, arm)| json!({ "task": task, "arm": arm }))
+                    .collect();
+                map.insert("missing".into(), Value::Array(missing));
+            }
+        }
+        record
     }
 }
 
@@ -581,6 +699,7 @@ fn new_row(task: &BenchTask, arm: &str, limitations: &[String]) -> Measurement {
         tokens_forced,
         device_ms,
         peak_memory_bytes,
+        model_usage: None,
         limitations: limitations.to_vec(),
     }
 }
@@ -592,6 +711,19 @@ fn env_remove(config: &BenchConfig) -> Vec<String> {
         Vec::new()
     } else {
         REMOVED_ENV.iter().map(|v| v.to_string()).collect()
+    }
+}
+
+/// The environment of an arm's generating child (a `cortex` child, or the
+/// direct program) beside `env_remove`: the salvage arm's children get
+/// [`SALVAGE_ENV`]` = 1`, every other arm's have it removed.
+fn arm_env(arm: &str, env_remove: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut remove = env_remove.to_vec();
+    if arm == ARM_SALVAGE {
+        (remove, vec![(SALVAGE_ENV.to_string(), "1".to_string())])
+    } else {
+        remove.push(SALVAGE_ENV.to_string());
+        (remove, Vec::new())
     }
 }
 
@@ -652,12 +784,13 @@ fn run_one(
     args.extend(arm.record.flags.to_args());
     args.extend(["--generator".to_string(), config.generator.clone()]);
     args.push("--json".to_string());
+    let (child_remove, child_set) = arm_env(arm.record.arm, &env_remove);
     let outcome = runner.run(&ProcRequest {
         program: config.cortex.clone(),
         args,
         cwd: Some(copy.clone()),
-        env_remove: env_remove.clone(),
-        env_set: Vec::new(),
+        env_remove: child_remove,
+        env_set: child_set,
         stdin: None,
         deadline: config.run_deadline,
         cancel: config.cancel.clone(),
@@ -677,6 +810,20 @@ fn run_one(
     row.proposals_used = report
         .as_ref()
         .and_then(|r| r["budget"]["proposals_used"].as_u64());
+    // What the model calls cost, when the document says: the totals it
+    // knows replace the unknown token and device-time metrics.
+    row.model_usage = report
+        .as_ref()
+        .and_then(|r| r.get("model_usage"))
+        .and_then(|block| ModelUsage::from_report(block, row.wall_ms));
+    if let Some(usage) = &row.model_usage {
+        if let Some(tokens) = usage.completion_tokens {
+            row.tokens_generated = Metric::known(tokens.to_string(), "tokens");
+        }
+        if let Some(ms) = usage.device_ms {
+            row.device_ms = Metric::known(ms.to_string(), "ms");
+        }
+    }
     // The document as printed stays beside the copy; the row names it by
     // path and digest and does not embed it.
     let report = match report {
@@ -934,12 +1081,13 @@ fn run_direct(
     let prompt_path = kept(DIRECT_PROMPT_SUFFIX);
     std::fs::write(&prompt_path, &prompt).map_err(|e| io("write", &prompt_path, e))?;
     let env_remove = env_remove(config);
+    let (child_remove, child_set) = arm_env(ARM_DIRECT_NATIVE, &env_remove);
     let outcome = runner.run(&ProcRequest {
         program: program.to_path_buf(),
         args: Vec::new(),
         cwd: Some(copy.clone()),
-        env_remove: env_remove.clone(),
-        env_set: Vec::new(),
+        env_remove: child_remove,
+        env_set: child_set,
         stdin: Some(prompt.into_bytes()),
         deadline: config.run_deadline,
         cancel: config.cancel.clone(),
@@ -997,30 +1145,500 @@ fn run_direct(
     Ok(row)
 }
 
-/// Run every task under both `cortex` arms, and under the direct native arm
-/// when [`BenchConfig::direct_generator`] names one, and return one row per
-/// task and arm.
+// ── The rows file ───────────────────────────────────────────────────────────
+
+const ROWS_K: &str = "bench-rows";
+
+/// The SHA-256 of a task directory: every file under it by relative path, in
+/// ascending order, each with its length and bytes.
+fn tree_digest(dir: &Path) -> Result<String> {
+    fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+        for entry in std::fs::read_dir(dir).map_err(|e| io("list", dir, e))? {
+            let path = entry.map_err(|e| io("list", dir, e))?.path();
+            if path.is_dir() {
+                walk(root, &path, files)?;
+            } else {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                files.push((relative.to_string_lossy().into_owned(), path));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files)?;
+    files.sort();
+    let mut hash = Sha256::new();
+    for (relative, path) in files {
+        let bytes = std::fs::read(&path).map_err(|e| io("read", &path, e))?;
+        hash.update(relative.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(&bytes);
+    }
+    Ok(format!("sha256:{}", hex(&hash.finalize())))
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The fields of the header line of [`ROWS_FILE`], in the order a resumed
+/// run that differs names the first that does.
+const HEADER_FIELDS: [&str; 13] = [
+    "schema",
+    "arms",
+    "generator",
+    "direct_generator",
+    "tasks",
+    "task_digests",
+    "cortex",
+    "cortex_leading_args",
+    "axon",
+    "run_deadline_ms",
+    "check_deadline_ms",
+    "max_output_bytes",
+    "jobs",
+];
+
+/// The header line of [`ROWS_FILE`]: everything a resumed run must share
+/// with the run it continues.
+fn rows_header(arms: &[ArmRecord], tasks: &[BenchTask], config: &BenchConfig) -> Result<Value> {
+    let digests = tasks
+        .iter()
+        .map(|t| tree_digest(&t.dir))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
+        "schema": ROWS_SCHEMA,
+        "arms": arms.iter().map(arm_value).collect::<Vec<_>>(),
+        "generator": config.generator,
+        "direct_generator": config.direct_generator,
+        "tasks": tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        "task_digests": digests,
+        "cortex": config.cortex.to_string_lossy(),
+        "cortex_leading_args": config.cortex_leading_args,
+        "axon": config.axon.to_string_lossy(),
+        "run_deadline_ms": millis(config.run_deadline),
+        "check_deadline_ms": millis(config.check_deadline),
+        "max_output_bytes": config.max_output_bytes,
+        "jobs": config.jobs,
+    }))
+}
+
+/// What a header records of the run, beside what it holds only to be
+/// compared.
+struct Header {
+    arms: Vec<ArmRecord>,
+    generator: String,
+    direct_generator: Option<String>,
+    tasks: Vec<String>,
+    jobs: u64,
+}
+
+fn read_header(value: &Value) -> Result<Header> {
+    let mut o = Obj::new(ROWS_K, "$", value)?;
+    o.const_str("schema", ROWS_SCHEMA)?;
+    let arms = o
+        .array("arms", 2)?
+        .into_iter()
+        .map(|(path, v)| {
+            let mut a = Obj::new(ROWS_K, path, v)?;
+            let name = a.string("arm", 1)?;
+            let arm = [ARM_BASELINE, ARM_FIXED_STRATEGY, ARM_SALVAGE]
+                .into_iter()
+                .find(|known| *known == name)
+                .ok_or_else(|| a.refuse("arm", format!("{name:?} is not a `cortex` arm")))?;
+            let profile = IntelligenceStrategyProfile::from_value(a.req("profile")?)?;
+            let flags = repair_flags(&profile)?;
+            for (key, value) in [
+                ("max_proposals", flags.max_proposals),
+                ("candidates", flags.candidates),
+            ] {
+                if a.uint(key, 0)? != value {
+                    return Err(a.refuse(key, format!("the profile maps to {value}")));
+                }
+            }
+            a.finish()?;
+            Ok(ArmRecord {
+                arm,
+                profile,
+                flags,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let generator = o.string("generator", 1)?;
+    let direct_generator = match o.req("direct_generator")? {
+        Value::Null => None,
+        v => Some(string(ROWS_K, &o.at("direct_generator"), v, 1)?),
+    };
+    let unique = ArrayRule {
+        min_items: 1,
+        unique: true,
+        contains: None,
+    };
+    let tasks = o.strings("tasks", unique)?;
+    if o.strings("task_digests", ArrayRule::ANY)?.len() != tasks.len() {
+        return Err(o.refuse("task_digests", "one digest per task"));
+    }
+    for key in [
+        "cortex",
+        "cortex_leading_args",
+        "axon",
+        "run_deadline_ms",
+        "check_deadline_ms",
+        "max_output_bytes",
+    ] {
+        o.req(key)?;
+    }
+    let jobs = o.uint("jobs", 1)?;
+    o.finish()?;
+    Ok(Header {
+        arms,
+        generator,
+        direct_generator,
+        tasks,
+        jobs,
+    })
+}
+
+/// A rows file as read: the header as written and as read, and the rows.
+struct Kept {
+    header: Value,
+    read: Header,
+    rows: Vec<Measurement>,
+    /// The bytes through the last newline. A last line without its newline
+    /// was cut by an end mid-write: it is not a row.
+    complete: usize,
+}
+
+fn parse_rows(path: &Path, text: &str) -> Result<Kept> {
+    let line = |n: usize| format!("{ROWS_FILE}:{n}");
+    let complete = text.rfind('\n').map_or(0, |i| i + 1);
+    let mut lines = text[..complete].lines();
+    let first = lines.next().ok_or_else(|| {
+        refuse(
+            line(1),
+            format!("{}: no complete header line", path.display()),
+        )
+    })?;
+    let header = axon_canonical::parse_value(first).map_err(|e| refuse(line(1), e.to_string()))?;
+    let read = read_header(&header).map_err(|e| refuse(line(1), e.to_string()))?;
+    let rows = lines
+        .enumerate()
+        .map(|(i, text)| Measurement::parse(text).map_err(|e| refuse(line(i + 2), e.to_string())))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Kept {
+        header,
+        read,
+        rows,
+        complete,
+    })
+}
+
+/// The record of a rows file: its rows in run order, and the pairs without
+/// one. Refuses a row for a pair the header does not name, and a second row
+/// for a pair.
+fn record(kept: Kept) -> Result<BenchRun> {
+    let Kept { read, rows, .. } = kept;
+    let mut arms: Vec<&'static str> = read.arms.iter().map(|a| a.arm).collect();
+    if read.direct_generator.is_some() {
+        arms.push(ARM_DIRECT_NATIVE);
+    }
+    let mut slots: Vec<Option<Measurement>> = vec![None; read.tasks.len() * arms.len()];
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = format!("{ROWS_FILE}:{}", i + 2);
+        let task = read.tasks.iter().position(|t| *t == row.task);
+        let arm = arms.iter().position(|a| *a == row.arm);
+        let (Some(task), Some(arm)) = (task, arm) else {
+            return Err(refuse(
+                at,
+                format!(
+                    "task {:?} under arm {:?} is not a pair of the run",
+                    row.task, row.arm
+                ),
+            ));
+        };
+        let slot = &mut slots[task * arms.len() + arm];
+        if slot.is_some() {
+            return Err(refuse(
+                at,
+                format!(
+                    "a second row for task {:?} under arm {:?}",
+                    row.task, row.arm
+                ),
+            ));
+        }
+        *slot = Some(row);
+    }
+    let total = slots.len();
+    let (mut found, mut missing) = (Vec::with_capacity(total), Vec::new());
+    for (i, slot) in slots.into_iter().enumerate() {
+        match slot {
+            Some(row) => found.push(row),
+            None => missing.push((
+                read.tasks[i / arms.len()].clone(),
+                arms[i % arms.len()].to_string(),
+            )),
+        }
+    }
+    let mut limitations = Vec::new();
+    if !missing.is_empty() {
+        limitations.push(format!(
+            "{INCOMPLETE} {} of {total} rows missing",
+            missing.len()
+        ));
+    }
+    if read.jobs > 1 {
+        limitations.push(format!(
+            "{LATENCY_NOT_CLAIMED} concurrent jobs {}",
+            read.jobs
+        ));
+    }
+    limitations.sort();
+    Ok(BenchRun {
+        arms: read.arms,
+        generator: read.generator,
+        direct_generator: read.direct_generator,
+        tasks: read.tasks,
+        rows: found,
+        missing,
+        limitations,
+    })
+}
+
+/// The record of the run kept in `<out_dir>/rows.jsonl`, as [`bench()`]
+/// returns it when the run ends: for a run that ended any other way (a crash,
+/// `SIGKILL`, a client that gave up), the rows it finished, the pairs it did
+/// not in [`BenchRun::missing`], and [`INCOMPLETE`] among its limitations.
+/// A last line cut mid-write is not a row. Takes no lock: a run still going
+/// is read as far as it got.
+///
+/// Refuses a file without a complete header line, a line that is not
+/// canonical JSON of its kind, a row for a pair the header does not name and
+/// a second row for a pair, each with the line named (`rows.jsonl:N`).
+pub fn assemble(out_dir: &Path) -> Result<BenchRun> {
+    let path = out_dir.join(ROWS_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| io("read", &path, e))?;
+    record(parse_rows(&path, &text)?)
+}
+
+fn lock(file: &File, path: &Path) -> Result<()> {
+    file.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => refuse(
+            "out_dir",
+            format!("{}: another bench is writing this run", path.display()),
+        ),
+        TryLockError::Error(e) => io("lock", path, e),
+    })
+}
+
+/// The rows file of a new run: created (it must not exist yet), locked, and
+/// its header written and synced with the directory entry.
+fn create_rows(path: &Path, header: &Value) -> Result<File> {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io("create", path, e))?;
+    lock(&file, path)?;
+    let mut line = axon_canonical::canonical_bytes(header)?;
+    line.push(b'\n');
+    file.write_all(&line)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io("write", path, e))?;
+    if let Some(dir) = path.parent() {
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| io("sync", dir, e))?;
+    }
+    Ok(file)
+}
+
+/// The rows file of a run to resume, locked, with a last line cut mid-write
+/// dropped, and the rows it already holds. Refuses a missing file
+/// and one whose header differs from this run's, naming the first header
+/// field that differs.
+fn resume_rows(path: &Path, header: &Value) -> Result<(File, Vec<Measurement>)> {
+    let mut file = match OpenOptions::new().read(true).append(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refuse(
+                "resume",
+                format!("{}: no run to resume", path.display()),
+            ))
+        }
+        Err(e) => return Err(io("open", path, e)),
+    };
+    lock(&file, path)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| io("read", path, e))?;
+    let kept = parse_rows(path, &text)?;
+    if kept.header != *header {
+        let field = HEADER_FIELDS
+            .into_iter()
+            .find(|key| kept.header.get(key) != header.get(key))
+            .unwrap_or("schema");
+        return Err(refuse(
+            field,
+            format!(
+                "{} records another {field}: a resumed run is the run it records",
+                path.display()
+            ),
+        ));
+    }
+    if kept.complete < text.len() {
+        file.set_len(kept.complete as u64)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io("truncate", path, e))?;
+    }
+    let done = record(kept)?.rows;
+    Ok((file, done))
+}
+
+/// `Ok` for a removal that succeeded or found nothing to remove.
+fn removed(result: std::io::Result<()>, path: &Path) -> Result<()> {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io("remove", path, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Removes what a unit that ran without finishing left in the output
+/// directory: its copy, and its kept report, prompt and response.
+fn clear_unit(out_dir: &Path, task: &str, arm: &str) -> Result<()> {
+    let dir = out_dir.join(arm);
+    let copy = dir.join(task);
+    removed(std::fs::remove_dir_all(&copy), &copy)?;
+    for suffix in [
+        RAW_REPORT_SUFFIX,
+        DIRECT_PROMPT_SUFFIX,
+        DIRECT_RESPONSE_SUFFIX,
+    ] {
+        let kept = dir.join(format!("{task}{suffix}"));
+        removed(std::fs::remove_file(&kept), &kept)?;
+    }
+    Ok(())
+}
+
+// ── The run ─────────────────────────────────────────────────────────────────
+
+/// What a unit runs: a `cortex` arm, or the direct native arm's program.
+#[derive(Clone, Copy)]
+enum Of<'a> {
+    Cortex(&'a ArmRecord),
+    Direct(&'a Path),
+}
+
+/// One (task, arm) pair of a run.
+struct Unit<'a> {
+    task: &'a BenchTask,
+    of: Of<'a>,
+}
+
+impl Unit<'_> {
+    fn arm(&self) -> &'static str {
+        match self.of {
+            Of::Cortex(record) => record.arm,
+            Of::Direct(_) => ARM_DIRECT_NATIVE,
+        }
+    }
+}
+
+/// Runs `units` through `run` and hands each row to `keep`, at most `jobs`
+/// at once, each worker taking the next unit in order while `go` says so;
+/// once it does not, no further unit starts. One job runs them one after
+/// another on this thread. The first error, in unit order, among those that
+/// occurred is returned; no unit starts after one.
+fn run_units(
+    units: &[Unit<'_>],
+    jobs: usize,
+    go: &(dyn Fn() -> bool + Sync),
+    run: &(dyn Fn(&Unit<'_>) -> Result<Measurement> + Sync),
+    keep: &(dyn Fn(&Measurement) -> Result<()> + Sync),
+) -> Result<()> {
+    if jobs <= 1 {
+        for unit in units {
+            if !go() {
+                break;
+            }
+            keep(&run(unit)?)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let failure: Mutex<Option<(usize, ForgeError)>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(units.len()) {
+            scope.spawn(|| loop {
+                if stopped.load(Ordering::SeqCst)
+                    || failure
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some()
+                {
+                    break;
+                }
+                if !go() {
+                    stopped.store(true, Ordering::SeqCst);
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(unit) = units.get(i) else {
+                    break;
+                };
+                if let Err(e) = run(unit).and_then(|row| keep(&row)) {
+                    let mut first = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    if first.as_ref().is_none_or(|(at, _)| i < *at) {
+                        *first = Some((i, e));
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Run every task under the `cortex` arms (baseline, the supplied profile,
+/// and the salvage arm when [`BenchConfig::salvage_arm`] asks for it), and
+/// under the direct native arm when [`BenchConfig::direct_generator`] names
+/// one, and return one row per task and arm: the record [`assemble`] builds
+/// from the rows file once every unit has ended.
 ///
 /// Refuses, naming the field, before anything runs: a profile outside the
 /// closed mapping ([`repair_flags`]); a `generator` that is not `none`,
 /// `literal:`, `cmd:` or `ai:`; a `direct_generator` that is not `cmd:` and
 /// an absolute path; a `cortex`, `axon` or `out_dir` that is not absolute; a
-/// zero deadline; no task; two tasks of one name. A copy directory that
-/// already exists is an error when its run is reached.
+/// zero deadline; zero jobs; no task; two tasks of one name. A new run
+/// refuses an output directory that holds a rows file (an `Io` error); a
+/// resumed run refuses one without it, one another bench holds, and one
+/// whose header differs from this run's, naming the first differing header
+/// field (`generator`, `arms`, `tasks`, `task_digests`, `jobs`, ...). A copy
+/// directory that already exists is an error when its run is reached; a
+/// resumed run first removes what its unfinished pairs left.
 ///
 /// Each `cortex` child gets `repair --workspace <copy> --file <file> --check
 /// <hidden> --axon <axon> --ranker spectrum --audit off --write-prefix <file>
 /// --max-proposals N --candidates M --generator <spec> --json`; the direct
 /// program gets no argument and [`direct_prompt`] on its stdin. Every child
 /// has an environment without [`REMOVED_ENV`] unless the generator is `ai:`.
+/// The salvage arm's `cortex` children have [`SALVAGE_ENV`] set to `1`; every
+/// other `cortex` child and the direct program have it removed. With
+/// [`BenchConfig::stop_before`] the record returned may lack pairs: no unit
+/// started whose projected end passed that time (see the module docs).
 pub fn bench(
-    runner: &dyn ProcRunner,
+    runner: &(dyn ProcRunner + Sync),
     profile: &IntelligenceStrategyProfile,
     tasks: &[BenchTask],
     config: &BenchConfig,
 ) -> Result<BenchRun> {
     let baseline = baseline_profile(profile)?;
-    let arms = [
+    let supplied = repair_flags(profile)?;
+    let mut arms = vec![
         ArmRecord {
             arm: ARM_BASELINE,
             flags: repair_flags(&baseline)?,
@@ -1028,10 +1646,17 @@ pub fn bench(
         },
         ArmRecord {
             arm: ARM_FIXED_STRATEGY,
-            flags: repair_flags(profile)?,
+            flags: supplied,
             profile: profile.clone(),
         },
     ];
+    if config.salvage_arm {
+        arms.push(ArmRecord {
+            arm: ARM_SALVAGE,
+            flags: supplied,
+            profile: profile.clone(),
+        });
+    }
     let family = generator_family(&config.generator).ok_or_else(|| {
         refuse(
             "generator",
@@ -1060,6 +1685,9 @@ pub fn bench(
         if deadline.is_zero() {
             return Err(refuse(field, "zero"));
         }
+    }
+    if config.jobs == 0 {
+        return Err(refuse("jobs", "zero"));
     }
     let direct = match &config.direct_generator {
         None => None,
@@ -1115,6 +1743,15 @@ pub fn bench(
         })
         .collect();
     let direct_limitations = [limitations.clone(), direct_limitations].concat();
+
+    let header = rows_header(&arms, tasks, config)?;
+    let rows_path = config.out_dir.join(ROWS_FILE);
+    let (file, kept) = if config.resume {
+        resume_rows(&rows_path, &header)?
+    } else {
+        std::fs::create_dir_all(&config.out_dir).map_err(|e| io("create", &config.out_dir, e))?;
+        (create_rows(&rows_path, &header)?, Vec::new())
+    };
     let dirs = arms
         .iter()
         .map(|a| a.arm)
@@ -1123,30 +1760,65 @@ pub fn bench(
         let dir = config.out_dir.join(arm);
         std::fs::create_dir_all(&dir).map_err(|e| io("create", &dir, e))?;
     }
-    let mut rows = Vec::with_capacity(tasks.len() * (arms.len() + usize::from(direct.is_some())));
-    for task in tasks {
-        for record in &arms {
+    let units: Vec<Unit<'_>> = tasks
+        .iter()
+        .flat_map(|task| {
+            arms.iter()
+                .map(Of::Cortex)
+                .chain(direct.map(Of::Direct))
+                .map(move |of| Unit { task, of })
+        })
+        .filter(|unit| {
+            !kept
+                .iter()
+                .any(|row| row.task == unit.task.name && row.arm == unit.arm())
+        })
+        .collect();
+    if config.resume {
+        for unit in &units {
+            clear_unit(&config.out_dir, &unit.task.name, unit.arm())?;
+        }
+    }
+
+    let file = Mutex::new(file);
+    // The wall time and count of the rows so far, resumed ones included: the
+    // pace `stop_before` projects from.
+    let pace = Mutex::new(kept.iter().fold((0u64, 0u64), |(sum, n), r| {
+        (sum.saturating_add(r.wall_ms), n + 1)
+    }));
+    let go = || {
+        let Some(stop) = config.stop_before else {
+            return true;
+        };
+        let (sum, n) = *pace.lock().unwrap_or_else(PoisonError::into_inner);
+        let mean = Duration::from_millis(sum.checked_div(n).unwrap_or(0));
+        SystemTime::now()
+            .checked_add(mean)
+            .is_some_and(|end| end <= stop)
+    };
+    let run = |unit: &Unit<'_>| match unit.of {
+        Of::Cortex(record) => {
             let arm = Arm {
                 record,
                 limitations: &limitations,
             };
-            rows.push(run_one(runner, task, &arm, config)?);
+            run_one(runner, unit.task, &arm, config)
         }
-        if let Some(program) = direct {
-            rows.push(run_direct(
-                runner,
-                task,
-                program,
-                &direct_limitations,
-                config,
-            )?);
-        }
-    }
-    Ok(BenchRun {
-        arms,
-        generator: config.generator.clone(),
-        direct_generator: config.direct_generator.clone(),
-        tasks: tasks.iter().map(|t| t.name.clone()).collect(),
-        rows,
-    })
+        Of::Direct(program) => run_direct(runner, unit.task, program, &direct_limitations, config),
+    };
+    let keep = |row: &Measurement| -> Result<()> {
+        let mut line = row.canonical_bytes()?;
+        line.push(b'\n');
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        file.write_all(&line)
+            .and_then(|()| file.sync_data())
+            .map_err(|e| io("append", &rows_path, e))?;
+        let mut pace = pace.lock().unwrap_or_else(PoisonError::into_inner);
+        *pace = (pace.0.saturating_add(row.wall_ms), pace.1 + 1);
+        Ok(())
+    };
+    run_units(&units, config.jobs, &go, &run, &keep)?;
+    // The lock goes with the file.
+    drop(file);
+    assemble(&config.out_dir)
 }

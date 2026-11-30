@@ -22,7 +22,7 @@ this package stay normative and stay DRAFT.
 | MicroMachine contract (ISPEC 3; P0.1, P0.2) | the interface, the `id@revision` table, three native MicroMachines with checked-in manifests: answer normalizer, exact equivalence checker, consensus reducer | registration through CX-11 into the CX-34 registry (FI-91); learned candidates (FI-93) |
 | Verification engine (ISPEC 4; P0.3) | plan, run, reduce; observations; the payload rule. A registered check run through `crates/axon-forge-fabric` cites the content reference of Compute Fabric's `acf-execution-receipt/1` (FI-97, receipt half) | evidence identity issuance (FI-97) is open. A check run by this crate's own child process has no receipt and stops at class E2. A receipt does not lift a class by itself: E3-E5 also need a hardware-isolated execution. Every run the adapter can make is on `process_scoped/local-interpreter`, which isolates nothing and which Fabric labels `evidence-class:development`, so those observations stop at E2 too; the hardware-isolated profile is not reachable through the adapter |
 | Canonical attachment (P0.4) | evidence payload and experiment profile builders around references the caller supplies. `axon-loop forge attach/show` records the built profile and paired results against a registered experiment as a side record (`forge_attachment` ledger event, documents by `cl22:` digest); it carries no authority and is read by no decision (FI-96) | an attachment is not CX-33 evidence and is not an input to evaluation or admission; evidence payloads are stored as given, since their schema carries no experiment reference |
-| Loop strategy profile (P0.5) | the profile builder, a closed mapping to `cortex repair`, a two-arm bench harness, and the direct native baseline as a third arm when a `cmd:` program is given | a run with a frozen model (FI-90) |
+| Loop strategy profile (P0.5) | the profile builder, a closed mapping to `cortex repair`, a two-arm bench harness with durable rows, resume and concurrent jobs, the direct native baseline as a third arm when a `cmd:` program is given, and an optional salvage arm | a run with a frozen model (FI-90) |
 | Performance Compiler (ISPEC 8; P0.6, P2.3) | the report with all-task denominators, exact break-even, a Pareto view, three recommendations; variant enumeration without a model | - |
 | Guard (ISPEC 5; P1.1) | classification of reproducers the caller supplies, with repeats and deadlines | reproducer generation, SemanticDiff, the independent relevance check (FI-98) |
 | Pathway graphs (ISPEC 6; P1.2) | a source document, the compiler to `PathwayGraph`, six rewrites with refusals | registry resolution of capabilities (FI-91) |
@@ -100,9 +100,10 @@ Each is a difference between the implementation and a text of this package. None
    references, and never returns a binding: a needed operation that is `unsupported` or `unknown` is a refusal, and
    everything else is "host required".
 6. **`perf.report` input.** It takes a `MeasurementSet` (rows, assigned tasks, the two arm names, three references,
-   baselines, lifecycle costs), not bare measurements: rows carry none of the references or costs the payload
-   requires. A missing, repeated or unassigned row is refused, and so is a negative quantity in a row or in a
-   lifecycle cost.
+   baselines, lifecycle costs, and the run record's own `limitations`), not bare measurements: rows carry none of
+   the references or costs the payload requires. A missing, repeated or unassigned row is refused, and so is a
+   negative quantity in a row or in a lifecycle cost, and a run record that lists `missing` pairs or says it is
+   `incomplete:`.
 7. **Recommendation rule order.** The cost is not claimed when `device_ms_total` of any arm, or the `discovery` or
    `maintenance` lifecycle cost the break-even reads, is unknown (owner decision 2026-11-29): the report writes
    `cost_not_claimed: <reason>`, `break_even_requests` is `null` with its `break_even:` line, and every comparison
@@ -119,7 +120,11 @@ Each is a difference between the implementation and a text of this package. None
    report cannot see. A literal reading of "hold when correctness is not matched" first would make that `STOP`
    unreachable. A limitation marks stub data when its text, after leading white space and in any letter case,
    starts with `mock` (`mock_generator: <name>`, `mock_executor: <detail>`); the package names only
-   `mock_generator`.
+   `mock_generator`. The latency is not claimed either when a row or the run record carries
+   `latency_not_claimed: <reason>` (`bench run --jobs N` with N above 1: overlapping runs' wall times measure
+   their neighbours): unknown wall-time metrics then hold nothing, and the comparisons read verified successes
+   and the cost (the break-even decides as before), or verified successes alone when the cost is not claimed
+   either.
 8. **`perf.variants` input.** No registry exists, so the contract is the manifest itself and the incumbent is an
    implementation id or a compiled pathway, not references to resolve. `partial_evaluation` is never proposed.
 9. **Crate-local documents.** The package has no schema for them: the MicroMachine resource model
@@ -138,7 +143,19 @@ Each is a difference between the implementation and a text of this package. None
     asserted on the schema layer.
 12. **Bench rows.** A row does not embed the `cortex-repair/1` document: `claim.report` names the copy kept in the
     output directory by relative path and SHA-256, so a run record stays under the 1 MiB canonical cap however
-    many tasks it covers. The kept copy is the document as printed, floats included.
+    many tasks it covers. The kept copy is the document as printed, floats included. A run keeps its rows in
+    `<out>/rows.jsonl` as it goes (a header line `forge-intel-bench-rows/1`, then one canonical line per finished
+    row, synced to disk), so a run that dies keeps them: `forge-intel bench assemble --out <dir>` prints its record
+    with the unfinished pairs under `missing` and `incomplete: N of M rows missing`, which a report refuses, and
+    `bench run --resume` runs only those pairs and refuses a run whose header differs. `--jobs N` runs N
+    (task, arm) units at once; rows stay in run order. `--salvage-arm` adds the arm `salvage` (the supplied profile
+    and generator, `AXON_CORTEX_AI_SALVAGE=1` for its `cortex` children only); a report compares it as a second
+    candidate through the comparison document's `candidate_arm`. A row keeps the `model_usage` block an `ai:`
+    generator's `cortex-repair/1` document carries (calls, calls cut at the reply cap, salvage follow-ups, token and
+    time totals, `null` when unknown), and takes `tokens_generated` and `device_ms` from its totals; a report adds
+    descriptive arm metrics no comparison reads (throughput per minute, unknown when the latency is not claimed, and
+    the truncation and salvage counts and rates). `--stop-before <unix-seconds>` starts no unit projected to end past
+    that time and exits 4 with an incomplete, resumable record. These are harness records, not package documents.
 13. **Process containment is a process group plus child-subreaper re-parenting, not isolation.** Guard reproducers
     and bench children run as plain child processes in their own process group. On Linux the process that runs
     them becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`) at its first run and starts every child as one too

@@ -229,6 +229,41 @@ Rules `[REVISED: A2, A11, A12, D16]`:
   wall time, timed out, cancel requested, cancel acknowledged, and `null` with a reason for tokens, device time and
   peak memory. A child that times out or dies is a row.
 
+`[REVISED: durable rows 2026-11-30]` A run outlives its client (run D, section 7, lost 80 minutes of rows to a
+client timeout because `run.json` was written only at the end):
+- `bench run` keeps the run in `<out>/rows.jsonl`: a header line (`schema` `forge-intel-bench-rows/1`; the arms with
+  profiles and flags, the generator, the direct generator, the tasks and the SHA-256 of each task directory, the
+  `cortex` path and leading arguments, the `axon` path, both deadlines, the output cap, the job count), then each
+  finished row as one canonical JSON line, synced to disk as it is written. `direct_native` rows are rows like the
+  others. The file is locked while the run lasts, and a new run into a directory that already has one is refused.
+  The record on stdout is assembled from that file at the end; for a run of one job it is byte for byte the record
+  of before.
+- `forge-intel bench assemble --out <dir>` prints the record of a run that died (crash, `SIGKILL`, client timeout):
+  the rows it finished, `missing` (each unfinished `task` and `arm`, in run order) and the limitation
+  `incomplete: N of M rows missing`. A last line cut mid-write is not a row. `perf report` refuses a record with
+  either.
+- `bench run --resume` runs only the pairs without a row, first removing what an unfinished pair left in the output
+  directory. It refuses a missing rows file and a header other than this run's, naming the first field that
+  differs: another task set or task content, profile, generator, set of arms, binary, deadline, cap or job count is
+  another run.
+- `--jobs N` (default 1: one unit after another, as before) runs up to N (task, arm) units at once, taken in run
+  order. Rows and record are in run order whatever order the units finish in. With N above 1 the record carries
+  `latency_not_claimed: concurrent jobs N`.
+- `--salvage-arm` adds the arm `salvage` after `fixed_strategy`: the supplied profile and generator, its `cortex`
+  children started with `AXON_CORTEX_AI_SALVAGE=1` (one follow-up request for the final code after a reply cut at
+  the cap). Every other `cortex` child and the direct program have the variable removed, so the caller's
+  environment cannot turn it on for another arm.
+- `[REVISED: model usage 2026-11-30]` When the child's `cortex-repair/1` document carries a `model_usage` block (an
+  `ai:` generator), the row keeps it: `calls`, `truncated_calls` (`finish_reason` `length` or `max_tokens`),
+  `salvage_calls` (follow-ups marked `salvage`), the totals `prompt_tokens`, `completion_tokens`,
+  `reasoning_tokens`, `latency_ms`, `device_ms`, `queue_ms`, and `check_ms` (wall time less model time). A total the
+  block gives as `null` stays `null`, never 0. The row's `tokens_generated` is then the total `completion_tokens`
+  and its `device_ms` the total `device_ms`, where known; else they keep their unknown reason.
+- `--stop-before <unix-seconds>` starts no unit once now plus the mean `wall_ms` of the rows so far (resumed rows
+  included) would pass that time. Running units finish and are kept; the record lists the pairs that did not run
+  as `missing` with `incomplete: N of M rows missing`, `bench run` exits 4, and `--resume` (with another stop time
+  or none: it is not in the header) runs them.
+
 Acceptance: the mapping function over valid and refused profiles; an offline run with `literal:` and inline
 `sh -c` stubs on the fixture tasks, every task present in both arms; a hanging stub gives a `TIMEOUT` row with
 elapsed at least the deadline and no surviving process in the child's group, with no tight upper bound
@@ -260,6 +295,21 @@ below reads verified successes and latency only. An unknown cost is no reason to
   and the candidate has strictly more verified successes than the incumbent. Without a cost a latency gain alone
   never submits: a strategy can buy latency with device work the report cannot see;
 - `HOLD` otherwise.
+
+`[REVISED: latency-not-claimed 2026-11-30]` The latency is not claimed when a row or the run record carries
+`latency_not_claimed:` (concurrent jobs: overlapping wall times measure the neighbours too). The line is carried
+into `measurement_limitations`, an unknown wall time holds nothing, and every comparison above reads verified
+successes and the cost (the break-even decides as with all three axes), or verified successes alone when the cost
+is not claimed either. A run record with `missing` pairs or an `incomplete:` limitation is refused. The comparison
+document's `candidate_arm` picks the candidate among the record's arms: a record with `salvage` gives a second
+report, `salvage` as the candidate against the same incumbent and baselines, beside the `fixed_strategy` one.
+
+`[REVISED: descriptive metrics 2026-11-30]` Each arm also carries metrics no comparison reads: `wall_ms_total`,
+`proposals_used_total`, the throughput `tasks_per_min` and `verified_per_min` (per minute of `wall_ms_total`,
+`null` when the latency is not claimed), and from the rows' `model_usage` `model_calls_total`,
+`truncated_calls_total`, `salvage_calls_total`, `truncation_rate` and `salvage_rate` (per call), known only when
+every row of the arm has the block. `tokens_generated` and `device_ms_total` read the rows' model usage, so once
+every arm's rows report device time the cost can be claimed (the lifecycle costs it reads still apply).
 
 Acceptance: denominators equal assigned tasks; integer and decimal-string arithmetic at zero saving, negative
 saving and division remainders; dominance including ties; each of the three recommendations reached from synthetic
@@ -341,8 +391,8 @@ past its bound is reported not exact.
 ### FI-11 CLI, smoke and package status
 
 `forge-intel` verbs: `validate <kind> <file>`, `ref <file>`, `mm run`, `verify reduce`, `guard check`,
-`pathway compile`, `pathway rewrite`, `ws compile-core`, `bench run`, `perf report`. JSON in, JSON out, exit 0 on
-success, 2 on usage, 3 on refusal.
+`pathway compile`, `pathway rewrite`, `ws compile-core`, `bench run`, `bench assemble`, `perf report`. JSON in, JSON
+out, exit 0 on success, 2 on usage, 3 on refusal, 4 when `bench run --stop-before` left an incomplete run.
 
 Smoke (`tests/smoke.rs`, and the run's `<SMOKE_SCENARIO>`), in a temp directory: `forge-intel bench run` over the
 fixture tasks with stub generators, `forge-intel perf report`, then `forge-intel validate
@@ -475,3 +525,10 @@ queue class and ticket mechanics as section 6, except the stop trap runs from th
   replies still are.
 - Not claimed: anything in this section as a strategy effect; it is a partial, unregistered tally.
 - Artifacts (host-local): `/var/tmp/r51-tmp/FX/rund/` (`out/`, `outcomes.txt`, `ticket.sh`, `ticket.log`).
+
+### Harness changes after run D (2026-11-30; no registration changed)
+
+FI-5 and FI-6 above: durable rows with `bench assemble` and `--resume`, `--jobs N` with the latency not claimed,
+the `salvage` arm (`--salvage-arm`, `AXON_CORTEX_AI_SALVAGE=1` for that arm only), the rows' model usage with the
+report's descriptive throughput and truncation metrics, and `--stop-before` (exit 4, resumable). Using any of them
+in a ticket is a new registration; the registration above is unchanged.
