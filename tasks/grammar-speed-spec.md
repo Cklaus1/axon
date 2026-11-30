@@ -1,6 +1,7 @@
 # grammar-speed - spec (GS-0..GS-4): a faster LV-1 grammar so LV-4 can run
 
-**Status: DRAFT (after Step 1 review). Not authorized for build.** Drafted 2026-11-30. Step 1 review 2026-11-30:
+**Status: AUTHORIZED 2026-11-30 for GS-0 and GS-1 only (human, §7 NHG-6); GS-2..GS-4 are NOT authorized.**
+DRAFT after Step 1 review otherwise. Drafted 2026-11-30. Step 1 review 2026-11-30:
 `AuditGS` (conformance, GSA-1..GSA-10) and `DevloopGS` (dev-loop/cost, GSD-1..GSD-10). Every change is marked inline
 as `[REVISED: GSA-n/GSD-n ...]`.
 
@@ -624,3 +625,9 @@ Re-anchored: M5302 (if the string rule changes), M5303, M5309, M5310. Unchanged:
 | NHG-4 | Comment placement; literal spacing | Decided in spec (GS-2 item 3; GS-1 whitespace rule: literal spacing not used, GSA-5) `[REVISED: GSD-10]` |
 | NHG-5 | Gate on p99 < 250 ms | Decided in spec (§0.6, GS-2 acceptance) `[REVISED: GSD-10]` |
 | NHG-6 | Authorize the build (GS-0..GS-4) now that Step 1 is applied? | Yes, in order: GS-0 and GS-1 first, GS-2 only on a kill-rule PASS under GS-0, GS-4 and LV-4 only in CERE gaps |
+
+`[DECIDED by human 2026-11-30: NHG-6 - GS-0 and GS-1 authorized; GS-2..GS-4 are not, and GS-2 starts only on a
+kill-rule PASS under the committed GS-0 harness. NHG-2 - accept a resumed multi-night LV-4 up to ~45 h at k = 6; at
+most one extra GS-2 round on a lower m before cutting seeds. NHG-1 - (b) drop LV-4 and record "not runnable on
+xgrammar 0.2.1" unless a CERE/xgrammar change is already planned. GS-0/GS-1 bench containers run only between locally
+graded runs (the Step 1 re-measurement pushed host load to 70 during XL-R2).]`
