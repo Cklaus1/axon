@@ -170,5 +170,9 @@ Each is a difference between the implementation and a text of this package. None
     it: the program reads the task file with the hidden check cut out and prints the whole corrected file; the
     harness appends the hidden check and runs the same check as the other arms. Only `cmd:` is accepted: the crate
     has no model client, so that the program reaches the model the `cortex` arms use is the operator's statement,
-    recorded in each row's `limitations`. Without the flag the arm is absent and a report is `HOLD` with
-    `baseline_not_measured: direct_native`.
+    recorded in each row's `limitations`. `crates/axon-forge-intel/tools/direct_openai.py` is such a program for
+    an OpenAI-compatible endpoint: one chat-completions call to `$AXON_AI_BASE_URL/v1/chat/completions` with
+    `$AXON_AI_API_KEY`, model `$FORGE_DIRECT_MODEL` and the cap `$AXON_CORTEX_AI_MAX_TOKENS` (default 1024), the
+    reply unwrapped from one code fence as `cortex` unwraps its own; a failed call, an empty reply or
+    `finish_reason` `length` exits non-zero with nothing printed. Without the flag the arm is absent and a report
+    is `HOLD` with `baseline_not_measured: direct_native`.

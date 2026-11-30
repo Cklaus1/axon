@@ -206,7 +206,10 @@ when `--direct-generator cmd:PATH` is given:
   stdout, the run deadline. The harness appends the hidden check and runs the same check; a non-zero exit, a
   timeout, or an empty, cut, non-UTF-8 or hidden-check-naming answer writes nothing and is never a `PASS`. Only
   `cmd:` (absolute path) is accepted; that it reaches the `cortex` arms' model is the operator's statement,
-  recorded per row.
+  recorded per row. `crates/axon-forge-intel/tools/direct_openai.py` (python3 stdlib) is the program for an
+  OpenAI-compatible endpoint: one call to `$AXON_AI_BASE_URL/v1/chat/completions`, key `$AXON_AI_API_KEY`, model
+  `$FORGE_DIRECT_MODEL`, `max_tokens` `$AXON_CORTEX_AI_MAX_TOKENS` (default 1024); non-zero exit on a failed
+  call, an empty reply or `finish_reason` `length` (tests: `tests/direct_openai.rs`, a stub server on 127.0.0.1).
 
 Rules `[REVISED: A2, A11, A12, D16]`:
 - A task is a directory with one `.ax` file (the function to repair, a visible failing test, a hidden test) and a

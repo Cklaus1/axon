@@ -92,6 +92,13 @@ receipt. The language, checker and interpreter are unchanged.
   measured baseline; else `HOLD`. A latency gain alone never submits without a cost, since a strategy can buy
   latency with device work the report cannot see. Other unknown required metrics, the other three lifecycle costs,
   stub data and unmeasured baselines still hold; with the cost known the report is unchanged.
+- **A measured `direct_native` arm on an OpenAI-compatible endpoint:** `crates/axon-forge-intel/tools/direct_openai.py`
+  (python3 stdlib) meets the `--direct-generator cmd:PATH` contract with one chat-completions call to
+  `$AXON_AI_BASE_URL/v1/chat/completions` (key `$AXON_AI_API_KEY`, model `$FORGE_DIRECT_MODEL`, `max_tokens`
+  `$AXON_CORTEX_AI_MAX_TOKENS`, default 1024; `$AXON_CORTEX_AI_REASONING_EFFORT` sent when set) and prints the
+  reply, unwrapped from one code fence as `cortex` unwraps its own. A failed call or malformed reply exits 1, an
+  incomplete environment 2, `finish_reason` `length` 3, each with nothing on stdout. Tested against a stub server
+  (`tests/direct_openai.rs`).
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.
