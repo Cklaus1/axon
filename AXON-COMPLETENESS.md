@@ -132,7 +132,7 @@ Deliberately NOT summarised as a single percentage. One number averages over the
 
 Per-engine support for each runtime/security control. States are a closed set: `enforced` / `explicitly-refused` / `not-applicable` / `unsupported` / `blocked-by-open-defect` / `unknown` / `silently-ignored`. `not-applicable` means the control cannot apply BY DESIGN; a control that is merely unreachable because some other defect is open is `blocked-by-open-defect`, so that fixing that defect cannot quietly convert a settled row into an untested one. The defect state is named on purpose — a control an engine neither honours nor refuses reads as system-wide when it is not, and that shape produced every divergence found so far.
 
-**78 controls tracked; 16 engine states unsettled (unknown / silently-ignored / blocked-by-open-defect).**
+**79 controls tracked; 16 engine states unsettled (unknown / silently-ignored / blocked-by-open-defect).**
 
 | control | category | interp | native | wasm | guest | status |
 |---|---|---|---|---|---|---|
@@ -184,6 +184,7 @@ Per-engine support for each runtime/security control. States are a closed set: `
 | `AXON_CI_NO_KVM` | launcher-side | n/a | n/a | n/a | n/a | resolved |
 | `AXON_CORTEX_AI_MAX_TOKENS` | launcher-side | n/a | n/a | n/a | n/a | resolved |
 | `AXON_CORTEX_AI_REASONING_EFFORT` | launcher-side | n/a | n/a | n/a | n/a | resolved |
+| `AXON_CORTEX_AI_SALVAGE` | launcher-side | n/a | n/a | n/a | n/a | resolved |
 | `AXON_CORTEX_AI_TIMEOUT_MS` | launcher-side | n/a | n/a | n/a | n/a | resolved |
 | `AXON_CORTEX_GENERATOR_TIMEOUT_MS` | launcher-side | n/a | n/a | n/a | n/a | resolved |
 | `AXON_ENGINE` | interpreter-scoped | ✓ | n/a | ✓ | ? | resolved |
@@ -254,6 +255,7 @@ wasm measured directly: a wasm32-wasip1 build of the same @[agent] program links
 - **`AXON_INTENT_TIMEOUT_MS`** —  READER (verified this pass, not inherited from the category note): axon-intent tool only (crates/axon-intent/src/generator.rs); the per-call deadline of a `--generator` (IG3), never read by a program.
 - **`AXON_CORTEX_GENERATOR_TIMEOUT_MS`** —  READER (verified this pass, not inherited from the category note): axon-cortex only (crates/axon-cortex/src/generate.rs); the repair generator's deadline, never read by a program.
 - **`AXON_CORTEX_AI_MAX_TOKENS`** —  READER: axon-cortex only (crates/axon-cortex/src/ai.rs, `call_options`); the reply cap of the repair `ai:` generator's request, never read by a program. The interpreter's `ai_complete` keeps axon_ai::MAX_TOKENS, so the AXON_BUDGET_TOKENS reservation is unchanged.
+- **`AXON_CORTEX_AI_SALVAGE`** —  READER: axon-cortex only (crates/axon-cortex/src/ai.rs); `1` lets the repair `ai:` generator send one follow-up request when a reply is cut at the reply cap, never read by a program. Off by default and refused under --unattended.
 - **`AXON_CORTEX_AI_REASONING_EFFORT`** —  READER: axon-cortex only (crates/axon-cortex/src/ai.rs, `call_options`); the OpenAI reasoning_effort field of the repair `ai:` generator's request, never read by a program.
 - **`AXON_CORTEX_AI_TIMEOUT_MS`** —  READER: axon-cortex only (crates/axon-cortex/src/ai.rs, `call_options`); the repair `ai:` generator's HTTP timeout, never read by a program.
 - **`AXON_ATTEST_KEY`** —  READER (verified this pass, not inherited from the category note): axon-vm `attest` only (crates/axon-vm/src/main.rs); signs reports ABOUT a guest kernel and is not consulted by the run gate.

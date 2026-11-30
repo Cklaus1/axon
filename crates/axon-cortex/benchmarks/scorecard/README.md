@@ -361,6 +361,8 @@ Waivers (a digest declared to change no behaviour, with the reason):
 | 2026-11-09 | `0c7c1f96d9397a2d` | EG-1/EG-2: unattended-only (auth, envelope_preview, cas::hash_plain/WalkBudget, all cfg(feature = "unattended"); axon_ai::endpoint_authority's only caller is auth.rs; cortex.rs is one doc line); the receipt build is --features ai (scorecard.py:481-484) and compiles none of it |
 | 2026-11-09 | `7e4b94bd72fdb846` | EG-1/EG-2 + EGR-1 review fix: unattended-only (auth, envelope_preview, cas::hash_plain/WalkBudget, all cfg(feature = "unattended")); axon_ai::endpoint_authority's only caller is auth; attended repair unchanged |
 | 2026-11-29 | `3e4e30eabdeb562b` | ai: generator only (FI-90 reply cap): help text, AiPatchGenerator::from_env on the ai: branch, GenerationFailure::Truncated produced only by ai.rs, and the three AXON_CORTEX_AI_* env vars refused under --unattended; the receipt config generates through cmd: and a driver, whose proposals, verdicts, exit codes and --json are unchanged |
+| 2026-11-30 | `8393a6328a6a010c` | ai: generator only (FI-90 salvage): AXON_CORTEX_AI_SALVAGE is off by default and refused under --unattended; cortex.rs help text and the REFUSED_ENV row only; the receipt config generates through cmd: and a driver, whose proposals, verdicts, exit codes and --json are unchanged |
+| 2026-11-30 | `71af710e34364e23` | ai: generator only (FI-90 usage metrics + salvage merge): adds the model_usage field to ai: --json records; cmd:/literal: records, proposals, verdicts and exit codes are unchanged, and the receipt config generates through cmd: and a driver |
 
 ## Held-out and once-set use
 
