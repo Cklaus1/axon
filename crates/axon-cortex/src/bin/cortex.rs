@@ -208,8 +208,10 @@ cortex grant --file PATH [--symbol NAME] [--workspace DIR] [--axon PATH]
                          ({path, sha256} of the bytes the hidden check graded,
                          on exits 0/27; null otherwise), `stopped_by` (what
                          ended a walk that reports an earlier adjudication,
-                         as {outcome, exit_code, detail}; else null) and
-                         `grant` (below).
+                         as {outcome, exit_code, detail}; else null), `grant`
+                         (below) and, with ai:, `model_usage` (every model
+                         request: tokens, finish reason, latency, CERE device
+                         and queue time; null = not reported, never 0).
                          A rejected attempt reaches the generator's next prompt
                          as typed JSON (diagnostics, failing tests, refusal).
 
@@ -1837,6 +1839,12 @@ fn main() {
                     .collect::<Vec<_>>(),
             },
         });
+        // FI-90: what the generator's model calls cost, one entry per
+        // request (`axon_cortex::usage`). `ai:` only: `literal:` and `cmd:`
+        // make no request this process sees, and their record is unchanged.
+        if let Some(calls) = generator.as_deref().and_then(|g| g.model_usage()) {
+            record["model_usage"] = axon_cortex::usage::model_usage_json(&calls);
+        }
         // NH-R1 §5.6: unattended runs only.
         if let Some(a) = &authorization {
             record["authorization"] = a.clone();

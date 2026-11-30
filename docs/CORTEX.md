@@ -736,6 +736,17 @@ events:   snapshot, snapshot, observed, action_allowed, claimed, verified, snaps
   `checker_objected`, and `visible_failing`, `null` where no test run was
   made). `outcome` is `out_of_scope_suspected` and `exit_code` 28 only when
   the rule ended the run.
+- `model_usage` appears only with `--generator ai:MODEL` (`literal:` and
+  `cmd:` records are unchanged): `calls`, one entry per model request sent,
+  in order, whatever it answered (a reply, a reply cut at the cap, an error,
+  a timeout), with `prompt_tokens`, `completion_tokens`, `reasoning_tokens`
+  (OpenAI `completion_tokens_details.reasoning_tokens`), `finish_reason`,
+  `latency_ms` (wall time waited in this process), `device_ms` and
+  `queue_ms` (CERE's `usage.cere` block) and `salvage` (a follow-up to a
+  reply cut at the cap); and `totals`, the sum of each numeric key. A count
+  the reply did not carry is `null`, never 0, and a total is `null` when any
+  call lacks its key. A request that never left the process (no key,
+  `AXON_AI_MOCK`) is not a call.
 
 ## Relationship to sealed runs
 

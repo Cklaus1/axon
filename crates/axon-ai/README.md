@@ -74,7 +74,17 @@ overwritten** — the shell wins over the file. Keep `.env` out of version contr
 | Auth header | `x-api-key` + `anthropic-version` | `Authorization: Bearer` |
 | Reply text | `content[0].text` | `choices[0].message.content` |
 | Token usage | `usage.{input,output}_tokens` | `usage.{prompt,completion,total}_tokens` |
+| Per-call usage (`complete_with_options_metered`) | `usage.input_tokens` + `cache_*_input_tokens`, `output_tokens`, `stop_reason`; no reasoning count | `usage.{prompt,completion}_tokens`, `usage.completion_tokens_details.reasoning_tokens`, `choices[0].finish_reason` |
 | Structured output (`ai_extract`) | `tools[].input_schema` + `tool_use` block | `tools[].function.parameters` + `tool_calls[].function.arguments` (JSON string) |
 
 The same Axon program runs unchanged across providers — only the environment
 differs.
+
+`complete_with_options_metered` returns, next to the answer, the `CallUsage` of
+the request it sent: those counts, CERE's `usage.cere.{device_ms, queue_ms}`
+(read for either format), and `latency_ms`, the wall time this process waited
+for the reply. It is returned for a reply, a reply cut at the cap and a
+failure alike (an error status, a reply that does not parse, a timeout), and
+is `None` only when no request left the process (`AXON_AI_MOCK`, no key, a
+refused setting or endpoint). A count the reply did not carry is `None`,
+never 0.

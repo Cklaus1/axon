@@ -268,6 +268,14 @@ pub trait PatchGenerator {
     fn uncancellable_for(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// Every model request this generator has sent, in order, salvage
+    /// follow-ups included: the `model_usage` block of `cortex-repair/1`.
+    /// `None` (no block) for a generator whose requests this process cannot
+    /// see or makes none (`literal:`, `cmd:`).
+    fn model_usage(&self) -> Option<Vec<crate::usage::ModelCall>> {
+        None
+    }
 }
 
 /// Check a proposal against its constraints.

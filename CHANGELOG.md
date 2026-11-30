@@ -79,6 +79,14 @@ receipt. The language, checker and interpreter are unchanged.
   `perf report` now holds (`HOLD`) when a named baseline has no arm, and `SUBMIT` also needs a measured benefit over
   every measured baseline at matched correctness (`baseline_not_beaten: <name>: <why>` otherwise); a candidate arm
   that is itself a named baseline is refused. The run record gains `direct_generator`.
+- **`ai:` generator model usage (FI-90 metrics):** `cortex repair --generator ai:MODEL --json` gains an optional
+  `model_usage` block: `calls`, one entry per model request sent (a reply, a reply cut at the cap, an error status,
+  an unparsable reply or a timeout alike) with `prompt_tokens`, `completion_tokens`, `reasoning_tokens`,
+  `finish_reason`, `latency_ms` (client wall time), CERE's `device_ms` and `queue_ms` (`usage.cere`) and `salvage`;
+  and `totals` per numeric key. A count the reply did not carry is `null`, never 0, and a total is `null` when any
+  call lacks it. The schema stays `cortex-repair/1` (additive); `literal:` and `cmd:` records are unchanged.
+  `axon-ai` gains `CallUsage`, `Metered` and `complete_with_options_metered`; `complete_with_options` and the
+  interpreter's paths return what they did. The generator trait gains `model_usage` (default `None`).
 - **Bench rows reference the `cortex-repair/1` document:** `claim.report` is `{path, digest}` (the
   `<arm>/<task>.cortex-repair.json` copy in the output directory and its `sha256:`), not the embedded document,
   so `bench run` over 65+ tasks no longer exceeds the 1 MiB canonical cap. A row naming an absolute or `..` path, a

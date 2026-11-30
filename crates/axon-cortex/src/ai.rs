@@ -22,6 +22,8 @@ pub struct AiPatchGenerator {
     model: String,
     /// The request settings every call sends ([`call_options`]).
     options: axon_ai::CallOptions,
+    /// Every request sent so far ([`PatchGenerator::model_usage`]).
+    calls: std::sync::Mutex<Vec<crate::usage::ModelCall>>,
 }
 
 impl AiPatchGenerator {
@@ -39,6 +41,7 @@ impl AiPatchGenerator {
         Self {
             model: model.into(),
             options,
+            calls: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -146,6 +149,34 @@ fn unfence(s: &str) -> String {
 pub const HTTP_TIMEOUT: std::time::Duration = axon_ai::DEFAULT_HTTP_TIMEOUT;
 
 impl AiPatchGenerator {
+    /// The answer of the one request `call` sends, which is recorded as a
+    /// model call (`salvage`: a follow-up to a reply cut at the cap) when it
+    /// left this process.
+    fn metered(
+        &self,
+        salvage: bool,
+        call: impl FnOnce() -> axon_ai::Metered,
+    ) -> Result<(String, i64), axon_ai::CompletionError> {
+        let axon_ai::Metered { result, usage } = call();
+        if let Some(u) = usage {
+            let call = crate::usage::ModelCall {
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                reasoning_tokens: u.reasoning_tokens,
+                finish_reason: u.finish_reason,
+                latency_ms: u.latency_ms,
+                device_ms: u.device_ms,
+                queue_ms: u.queue_ms,
+                salvage,
+            };
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(call);
+        }
+        result
+    }
+
     /// The proposal, or the failure, one `axon-ai` answer amounts to.
     fn proposal_of(
         &self,
@@ -194,11 +225,14 @@ impl PatchGenerator for AiPatchGenerator {
         constraints: &PatchConstraints,
     ) -> Result<ProposedPatch, GenerationFailure> {
         let prompt = crate::generate::build_prompt(observation, target, constraints);
-        self.proposal_of(axon_ai::complete_with_options(
-            &prompt,
-            &self.model,
-            &self.options,
-        ))
+        let answer = self.metered(false, || {
+            axon_ai::complete_with_options_metered(&prompt, &self.model, &self.options)
+        });
+        self.proposal_of(answer)
+    }
+
+    fn model_usage(&self) -> Option<Vec<crate::usage::ModelCall>> {
+        Some(self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 }
 
@@ -349,5 +383,73 @@ mod tests {
         // validate and the compiler judge it, and the episode reports a bad
         // proposal instead of a mangled good one.
         assert_eq!(unfence("```axon\n    n * 2"), "```axon\n    n * 2");
+    }
+
+    /// Every request that left is one recorded call, a salvage follow-up
+    /// marked; a request that never left (`usage` `None`) is none. The
+    /// answer passes through untouched.
+    #[test]
+    fn each_sent_request_is_recorded_once_and_an_unsent_one_never() {
+        let generator = AiPatchGenerator::new("Inkling-2-Mini");
+        assert_eq!(generator.model_usage(), Some(vec![]));
+        let cut = axon_ai::CallUsage {
+            prompt_tokens: Some(812),
+            completion_tokens: Some(1024),
+            reasoning_tokens: Some(1000),
+            finish_reason: Some("length".into()),
+            latency_ms: 9000,
+            device_ms: Some(8800),
+            queue_ms: Some(0),
+        };
+        let truncated = Err(axon_ai::CompletionError::Truncated {
+            message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
+            tokens: 1836,
+        });
+        let got = generator.metered(false, || axon_ai::Metered {
+            result: truncated.clone(),
+            usage: Some(cut),
+        });
+        assert_eq!(got, truncated);
+        let answered = axon_ai::CallUsage {
+            finish_reason: Some("stop".into()),
+            latency_ms: 300,
+            ..axon_ai::CallUsage::default()
+        };
+        let got = generator.metered(true, || axon_ai::Metered {
+            result: Ok(("    n * 2".into(), 40)),
+            usage: Some(answered),
+        });
+        assert_eq!(got, Ok(("    n * 2".into(), 40)));
+        let unsent = Err(axon_ai::CompletionError::Failed(
+            "AXON_AI_API_KEY (or ANTHROPIC_API_KEY) is not set"
+                .to_string()
+                .into(),
+        ));
+        let got = generator.metered(false, || axon_ai::Metered {
+            result: unsent.clone(),
+            usage: None,
+        });
+        assert_eq!(got, unsent);
+        assert_eq!(
+            generator.model_usage(),
+            Some(vec![
+                crate::usage::ModelCall {
+                    prompt_tokens: Some(812),
+                    completion_tokens: Some(1024),
+                    reasoning_tokens: Some(1000),
+                    finish_reason: Some("length".into()),
+                    latency_ms: 9000,
+                    device_ms: Some(8800),
+                    queue_ms: Some(0),
+                    salvage: false,
+                },
+                crate::usage::ModelCall {
+                    finish_reason: Some("stop".into()),
+                    latency_ms: 300,
+                    salvage: true,
+                    ..crate::usage::ModelCall::default()
+                },
+            ])
+        );
     }
 }

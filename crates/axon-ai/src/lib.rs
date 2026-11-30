@@ -702,6 +702,93 @@ impl std::fmt::Display for AiCallError {
     }
 }
 
+/// What one model request cost, as its reply reported it: one entry of
+/// Cortex's `model_usage` (`cortex-repair/1`). Every count is `None` when the
+/// reply did not carry it, never 0: a proxy that drops `usage`, a CERE build
+/// without its `cere` block, and a request that timed out are unknown, not
+/// free. Read from `usage` (`prompt_tokens`, `completion_tokens`,
+/// `completion_tokens_details.reasoning_tokens`; Anthropic `input_tokens`
+/// plus its `cache_*_input_tokens`, and `output_tokens`, with no separate
+/// reasoning count), CERE's extension `usage.cere.{device_ms, queue_ms}`,
+/// and OpenAI `choices[0].finish_reason` / Anthropic `stop_reason`. A count
+/// that is not a non-negative integer is unknown too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub finish_reason: Option<String>,
+    /// Wall time this process waited, from sending the request to the end
+    /// of the reply body (or to the transport error).
+    pub latency_ms: u64,
+    /// CERE: time the request ran on the device.
+    pub device_ms: Option<u64>,
+    /// CERE: time the request waited for the device.
+    pub queue_ms: Option<u64>,
+}
+
+impl CallUsage {
+    /// The usage a reply body `json` of provider `p` reports (`None`: no
+    /// reply body, or one that is not JSON), taken `latency_ms` to arrive.
+    fn of_reply(p: Provider, json: Option<&serde_json::Value>, latency_ms: u64) -> Self {
+        let Some(json) = json else {
+            return CallUsage {
+                latency_ms,
+                ..CallUsage::default()
+            };
+        };
+        let usage = &json["usage"];
+        let (prompt_tokens, completion_tokens, reasoning_tokens, finish_reason) = match p {
+            Provider::OpenAi => (
+                usage["prompt_tokens"].as_u64(),
+                usage["completion_tokens"].as_u64(),
+                usage["completion_tokens_details"]["reasoning_tokens"].as_u64(),
+                &json["choices"][0]["finish_reason"],
+            ),
+            Provider::Anthropic => (
+                usage["input_tokens"].as_u64().and_then(|n| {
+                    ["cache_creation_input_tokens", "cache_read_input_tokens"]
+                        .iter()
+                        .try_fold(n, |n, k| match usage.get(*k) {
+                            None | Some(serde_json::Value::Null) => Some(n),
+                            Some(v) => n.checked_add(v.as_u64()?),
+                        })
+                }),
+                usage["output_tokens"].as_u64(),
+                None,
+                &json["stop_reason"],
+            ),
+        };
+        CallUsage {
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            finish_reason: finish_reason.as_str().map(str::to_string),
+            latency_ms,
+            device_ms: usage["cere"]["device_ms"].as_u64(),
+            queue_ms: usage["cere"]["queue_ms"].as_u64(),
+        }
+    }
+}
+
+/// A [`complete_with_options_metered`] answer and the usage of the request it
+/// sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Metered {
+    /// What [`complete_with_options`] returns.
+    pub result: Result<(String, i64), CompletionError>,
+    /// `Some` for every request that left this process, whatever it
+    /// answered (a reply, a reply cut at the cap, an error status, no
+    /// answer): one model call. `None` when none did: `AXON_AI_MOCK`, no
+    /// key, a refused setting or endpoint.
+    pub usage: Option<CallUsage>,
+}
+
+/// Whole milliseconds of `d`, saturating.
+fn whole_ms(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn ai_complete_inner(prompt: &str) -> Result<String, String> {
     ai_complete_inner_model(prompt, DEFAULT_MODEL)
 }
@@ -772,45 +859,74 @@ fn completion_body(
 /// same token estimate the interpreter's pre-dispatch meter uses, so mock
 /// metering is exact and reproducible.
 fn send_completion(prompt: &str, model: &str, opts: &CallOptions) -> Result<Answer, AiCallError> {
+    send_completion_metered(prompt, model, opts).0
+}
+
+/// [`send_completion`] and the [`CallUsage`] of the request it sent (`None`
+/// when it sent none).
+fn send_completion_metered(
+    prompt: &str,
+    model: &str,
+    opts: &CallOptions,
+) -> (Result<Answer, AiCallError>, Option<CallUsage>) {
     if ai_mock_enabled() {
         let est = (prompt.len() as i64) / 4 + 1;
-        return Ok(Answer::Mock(MOCK_AI_COMPLETE.to_string(), est));
+        return (Ok(Answer::Mock(MOCK_AI_COMPLETE.to_string(), est)), None);
     }
     let p = provider();
-    let key = api_key(p)?;
-    let body = completion_body(p, prompt, model, opts)?;
+    let prepared = (|| -> Result<_, AiCallError> {
+        let key = api_key(p)?;
+        let body = completion_body(p, prompt, model, opts)?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(opts.timeout)
+            .build()
+            .map_err(|e| format!("HTTP client could not be built: {e}"))?;
+        let request = auth_headers(p, client.post(checked_endpoint_url(p)?), &key).json(&body);
+        Ok(request)
+    })();
+    let request = match prepared {
+        Ok(request) => request,
+        Err(e) => return (Err(e), None),
+    };
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(opts.timeout)
-        .build()
-        .map_err(|e| format!("HTTP client could not be built: {e}"))?;
-    let response = auth_headers(p, client.post(checked_endpoint_url(p)?), &key)
-        .json(&body)
-        .send()
-        .map_err(|e| format!("HTTP request failed: {}", e))?;
-
+    // From here on the request has left: whatever happens is one model call.
+    let started = std::time::Instant::now();
+    let unanswered = |message: String| {
+        let usage = CallUsage::of_reply(p, None, whole_ms(started.elapsed()));
+        (Err(message.into()), Some(usage))
+    };
+    let response = match request.send() {
+        Ok(response) => response,
+        Err(e) => return unanswered(format!("HTTP request failed: {}", e)),
+    };
     let status = response.status();
-    let text = response
-        .text()
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
+    let text = match response.text() {
+        Ok(text) => text,
+        Err(e) => return unanswered(format!("Failed to read response body: {}", e)),
+    };
+    let latency_ms = whole_ms(started.elapsed());
+    let parsed = serde_json::from_str::<serde_json::Value>(&text);
+    let usage = Some(CallUsage::of_reply(p, parsed.as_ref().ok(), latency_ms));
 
     if !status.is_success() {
         let label = match p {
             Provider::Anthropic => "Anthropic",
             Provider::OpenAi => "OpenAI",
         };
-        return Err(format!("{label} API error {}: {}", status.as_u16(), text).into());
+        let message = format!("{label} API error {}: {}", status.as_u16(), text);
+        return (Err(message.into()), usage);
     }
 
     // From here on a 2xx reply arrived, so the provider billed the call: a
     // reply the code cannot use still carries its token count (O-AF-09).
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-        AiCallError::billed(
-            format!("Failed to parse API response as JSON: {}", e),
-            unparsed_reply_tokens(prompt, &text),
-        )
-    })?;
-    Ok(Answer::Live { p, json, text })
+    match parsed {
+        Ok(json) => (Ok(Answer::Live { p, json, text }), usage),
+        Err(e) => {
+            let tokens = unparsed_reply_tokens(prompt, &text);
+            let message = format!("Failed to parse API response as JSON: {}", e);
+            (Err(AiCallError::billed(message, tokens)), usage)
+        }
+    }
 }
 
 /// The reply text and billed tokens of a 2xx reply `json` (raw `text`).
@@ -948,12 +1064,24 @@ pub fn complete_with_options(
     model: &str,
     opts: &CallOptions,
 ) -> Result<(String, i64), CompletionError> {
-    match send_completion(prompt, model, opts).map_err(CompletionError::Failed)? {
-        Answer::Mock(reply, tokens) => Ok((reply, tokens)),
-        Answer::Live { p, json, text } => {
-            reply_within_cap(p, &json, &text, prompt, opts.max_tokens)
-        }
-    }
+    complete_with_options_metered(prompt, model, opts).result
+}
+
+/// [`complete_with_options`] with the [`CallUsage`] of the request it sent:
+/// for a reply, a reply cut at the cap, and a failure alike, `None` only when
+/// no request left this process. Cortex's `ai:` generator records it as one
+/// `model_usage` call.
+pub fn complete_with_options_metered(prompt: &str, model: &str, opts: &CallOptions) -> Metered {
+    let (answer, usage) = send_completion_metered(prompt, model, opts);
+    let result = answer
+        .map_err(CompletionError::Failed)
+        .and_then(|answer| match answer {
+            Answer::Mock(reply, tokens) => Ok((reply, tokens)),
+            Answer::Live { p, json, text } => {
+                reply_within_cap(p, &json, &text, prompt, opts.max_tokens)
+            }
+        });
+    Metered { result, usage }
 }
 
 /// One JSON `POST` to an endpoint the CALLER names, with a bearer key the
@@ -3026,5 +3154,334 @@ mod call_options_tests {
             r#"{"max_tokens":8192,"messages":[{"content":"fix it","role":"user"}],"model":"Inkling-2-Mini","reasoning_effort":"low"}"#
         );
         assert_eq!(done, Ok(("    (c + n) % 26".to_string(), 852)));
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn usage_of(p: Provider, body: &str) -> CallUsage {
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        CallUsage::of_reply(p, Some(&json), 7)
+    }
+
+    /// CERE on GPU0: OpenAI usage, the reasoning count and the `cere` block.
+    const CERE_DONE: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"    (c + n) % 26","reasoning_content":"wrap"},"finish_reason":"stop"}],"usage":{"prompt_tokens":812,"completion_tokens":40,"total_tokens":852,"completion_tokens_details":{"reasoning_tokens":31},"cere":{"device_ms":412,"queue_ms":3}}}"#;
+    /// A CERE reply cut at the cap: the whole cap spent, most of it reasoning.
+    const CERE_CUT: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"Let me think"},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836,"completion_tokens_details":{"reasoning_tokens":1024},"cere":{"device_ms":9100,"queue_ms":0}}}"#;
+    /// A plain OpenAI-compatible server: usage, no reasoning count, no `cere`.
+    const PLAIN_DONE: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"    n * 2"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":9,"total_tokens":109}}"#;
+    /// A proxy that drops `usage` altogether.
+    const NO_USAGE: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"    n * 2"},"finish_reason":"stop"}]}"#;
+    /// A 2xx reply with no answer in it: billed, and a failure.
+    const BILLED_EMPTY: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":812,"completion_tokens":5,"total_tokens":817}}"#;
+
+    #[test]
+    fn openai_usage_reads_the_counts_the_reasoning_and_the_cere_block() {
+        assert_eq!(
+            usage_of(Provider::OpenAi, CERE_DONE),
+            CallUsage {
+                prompt_tokens: Some(812),
+                completion_tokens: Some(40),
+                reasoning_tokens: Some(31),
+                finish_reason: Some("stop".into()),
+                latency_ms: 7,
+                device_ms: Some(412),
+                queue_ms: Some(3),
+            }
+        );
+        assert_eq!(
+            usage_of(Provider::OpenAi, PLAIN_DONE),
+            CallUsage {
+                prompt_tokens: Some(100),
+                completion_tokens: Some(9),
+                finish_reason: Some("stop".into()),
+                latency_ms: 7,
+                ..CallUsage::default()
+            }
+        );
+    }
+
+    /// Absent is unknown, never 0; so is a value that is not a count.
+    #[test]
+    fn an_absent_or_malformed_count_is_unknown_not_zero() {
+        assert_eq!(
+            usage_of(Provider::OpenAi, NO_USAGE),
+            CallUsage {
+                finish_reason: Some("stop".into()),
+                latency_ms: 7,
+                ..CallUsage::default()
+            }
+        );
+        let odd = r#"{"usage":{"prompt_tokens":-1,"completion_tokens":2.5,"completion_tokens_details":{"reasoning_tokens":"3"},"cere":{"device_ms":null}}}"#;
+        assert_eq!(
+            usage_of(Provider::OpenAi, odd),
+            CallUsage {
+                latency_ms: 7,
+                ..CallUsage::default()
+            }
+        );
+        // A zero that WAS reported stays a zero.
+        let zero = r#"{"usage":{"prompt_tokens":0,"completion_tokens":0,"cere":{"device_ms":0,"queue_ms":0}}}"#;
+        let u = usage_of(Provider::OpenAi, zero);
+        assert_eq!(
+            (
+                u.prompt_tokens,
+                u.completion_tokens,
+                u.device_ms,
+                u.queue_ms
+            ),
+            (Some(0), Some(0), Some(0), Some(0))
+        );
+        assert_eq!(u.reasoning_tokens, None);
+        assert_eq!(
+            CallUsage::of_reply(Provider::OpenAi, None, 9),
+            CallUsage {
+                latency_ms: 9,
+                ..CallUsage::default()
+            }
+        );
+    }
+
+    /// Anthropic: prompt tokens are the uncached and cached input together,
+    /// `stop_reason` is the finish reason, and no reasoning count exists.
+    #[test]
+    fn anthropic_usage_sums_the_input_and_has_no_reasoning_count() {
+        let cut = r#"{"content":[{"type":"text","text":"    let s"}],"stop_reason":"max_tokens","usage":{"input_tokens":700,"cache_creation_input_tokens":20,"cache_read_input_tokens":null,"output_tokens":1024}}"#;
+        assert_eq!(
+            usage_of(Provider::Anthropic, cut),
+            CallUsage {
+                prompt_tokens: Some(720),
+                completion_tokens: Some(1024),
+                finish_reason: Some("max_tokens".into()),
+                latency_ms: 7,
+                ..CallUsage::default()
+            }
+        );
+        let bad_cache =
+            r#"{"usage":{"input_tokens":700,"cache_read_input_tokens":"x","output_tokens":3}}"#;
+        assert_eq!(usage_of(Provider::Anthropic, bad_cache).prompt_tokens, None);
+    }
+
+    /// Answer one HTTP request on 127.0.0.1 with `status` and `reply` after
+    /// `delay`.
+    fn serve_once(
+        status: u16,
+        reply: &'static str,
+        delay: std::time::Duration,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((c, _)) => break c,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < until, "no request arrived");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before the request head");
+                got.extend_from_slice(&buf[..n]);
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap();
+            while got.len() < head_end + len {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before the request body");
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(delay);
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        });
+        (base, handle)
+    }
+
+    /// `f` with the OpenAI codec, a key, no mock and no proxy; the variables
+    /// are put back afterwards.
+    fn with_openai_env<T>(f: impl FnOnce() -> T) -> T {
+        let _g = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "AXON_AI_PROVIDER",
+            "AXON_AI_BASE_URL",
+            "AXON_AI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "AXON_AI_MOCK",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("AXON_AI_PROVIDER", "openai");
+        std::env::set_var("AXON_AI_API_KEY", "test-key");
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// One metered request answered by a stub with `status` and `reply`
+    /// after `delay`.
+    fn metered(status: u16, reply: &'static str, delay: std::time::Duration) -> Metered {
+        let (base, served) = serve_once(status, reply, delay);
+        std::env::set_var("AXON_AI_BASE_URL", &base);
+        let got =
+            complete_with_options_metered("fix it", "Inkling-2-Mini", &CallOptions::default());
+        served.join().unwrap();
+        got
+    }
+
+    /// Over HTTP: a reply, a reply cut at the cap and a billed failure each
+    /// come back with the usage the reply carried and the latency measured
+    /// here; the result is what `complete_with_options` returns.
+    #[test]
+    fn every_request_sent_is_metered_with_its_reply_and_latency() {
+        let delay = std::time::Duration::from_millis(60);
+        let (done, cut, billed, plain) = with_openai_env(|| {
+            (
+                metered(200, CERE_DONE, delay),
+                metered(200, CERE_CUT, std::time::Duration::ZERO),
+                metered(200, BILLED_EMPTY, std::time::Duration::ZERO),
+                metered(200, PLAIN_DONE, std::time::Duration::ZERO),
+            )
+        });
+
+        assert_eq!(done.result, Ok(("    (c + n) % 26".to_string(), 852)));
+        let u = done.usage.unwrap();
+        assert!(
+            u.latency_ms >= 60,
+            "the stub's delay is in the latency: {u:?}"
+        );
+        assert_eq!(
+            u,
+            CallUsage {
+                latency_ms: u.latency_ms,
+                ..usage_of(Provider::OpenAi, CERE_DONE)
+            }
+        );
+
+        assert_eq!(
+            cut.result,
+            Err(CompletionError::Truncated {
+                message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
+                tokens: 1836,
+            })
+        );
+        let u = cut.usage.unwrap();
+        assert_eq!(
+            (
+                u.completion_tokens,
+                u.reasoning_tokens,
+                u.device_ms,
+                u.queue_ms
+            ),
+            (Some(1024), Some(1024), Some(9100), Some(0))
+        );
+        assert_eq!(u.finish_reason.as_deref(), Some("length"));
+
+        let Err(CompletionError::Failed(e)) = billed.result else {
+            panic!("{:?}", billed.result)
+        };
+        assert_eq!(e.tokens, 817);
+        let u = billed.usage.unwrap();
+        assert_eq!((u.prompt_tokens, u.completion_tokens), (Some(812), Some(5)));
+
+        let u = plain.usage.unwrap();
+        assert_eq!(
+            (u.reasoning_tokens, u.device_ms, u.queue_ms),
+            (None, None, None)
+        );
+        assert_eq!(u.completion_tokens, Some(9));
+    }
+
+    /// A request that got an error status or no usable reply is still one
+    /// call, every count unknown; no request at all is no call.
+    #[test]
+    fn a_failed_request_is_metered_and_an_unsent_one_is_not() {
+        let (status, garbled, timed_out, no_key, mock) = with_openai_env(|| {
+            let status = metered(503, r#"{"error":"busy"}"#, std::time::Duration::ZERO);
+            let garbled = metered(200, "not json", std::time::Duration::ZERO);
+            let (base, served) = serve_once(200, CERE_DONE, std::time::Duration::from_millis(1500));
+            std::env::set_var("AXON_AI_BASE_URL", &base);
+            let opts = CallOptions {
+                timeout: std::time::Duration::from_millis(300),
+                ..CallOptions::default()
+            };
+            let timed_out = complete_with_options_metered("fix it", "m", &opts);
+            served.join().unwrap();
+            std::env::remove_var("AXON_AI_API_KEY");
+            let no_key = complete_with_options_metered("fix it", "m", &CallOptions::default());
+            std::env::set_var("AXON_AI_MOCK", "1");
+            let mock = complete_with_options_metered("fix it", "m", &CallOptions::default());
+            (status, garbled, timed_out, no_key, mock)
+        });
+
+        let unknown = |u: &CallUsage| CallUsage {
+            latency_ms: u.latency_ms,
+            ..CallUsage::default()
+        };
+        assert!(
+            matches!(&status.result, Err(CompletionError::Failed(e)) if e.message.starts_with("OpenAI API error 503")),
+            "{:?}",
+            status.result
+        );
+        let u = status.usage.unwrap();
+        assert_eq!(u, unknown(&u));
+        assert!(
+            matches!(&garbled.result, Err(CompletionError::Failed(e)) if e.tokens > 0),
+            "{:?}",
+            garbled.result
+        );
+        let u = garbled.usage.unwrap();
+        assert_eq!(u, unknown(&u));
+        assert!(
+            matches!(&timed_out.result, Err(CompletionError::Failed(e)) if e.message.starts_with("HTTP request failed")),
+            "{:?}",
+            timed_out.result
+        );
+        let u = timed_out.usage.unwrap();
+        assert_eq!(u, unknown(&u));
+        assert!(
+            (300..1400).contains(&u.latency_ms),
+            "latency is the wait to the timeout: {u:?}"
+        );
+        assert!(no_key.result.is_err());
+        assert_eq!(no_key.usage, None);
+        assert!(mock.result.is_ok());
+        assert_eq!(mock.usage, None);
     }
 }
