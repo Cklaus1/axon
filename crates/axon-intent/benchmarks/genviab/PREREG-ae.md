@@ -289,6 +289,23 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   of the program; the length/repetition rate is the early sign. Power at k = 6 is 0.57 at 3 points and 0.81 at 4
   (simulated at base FT-pass 0.21; likely lower at card 4's ~0.37), so the low end may come out NO CHANGE.
 
+## XL-R1 result (recorded 2026-11-30): valid
+
+- Run `20261129-204214-xl-r1`, 20:42-01:17 (16,510 s), $0, inside the normal window. Series
+  `…:1896991117722df6`; infra 0/2880; 0 canary hits; reply cache 43 hits / 3,693 calls, 22 replayed, 0 mismatches.
+
+| Arm | n | FT-pass (S1) | Solve@3 (S3) | accepted (A) | false acceptance |
+|---|---|---|---|---|---|
+| Rust | 1440 | 0.607 | 0.820 | 0.962 | 0.142 |
+| Python | 1440 | 0.856 | 0.910 | 0.982 | 0.072 |
+
+- Prediction check: S1_rust 0.607 is at the low end of the predicted 0.6-0.8; S3_python 0.910 matches "about 0.9".
+  The source rates alone decide nothing: the question is E2E against D, measured by XL-R2/R3 (D fresh on this series).
+- Descriptive only (Δ is never computed across series): AG-5's Python arm on the old build had FT-pass 0.848 and
+  Solve@3 0.910.
+- Correction: the series amendment's "20:50" should read 20:42 (commit `77a0318c`, 20:42:07, before this run's
+  20:42:14 start).
+
 ## Not in this file
 
 No task text, example, reference, family idea or canary (spec AE-3 contamination rules); those live only in the private store.
