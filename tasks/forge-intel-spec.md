@@ -455,3 +455,23 @@ queue class and ticket mechanics as section 6, except the stop trap runs from th
 - **Not claimed:** anything about models other than Inkling 2 Mini on the fast lane, or tasks outside the corpus;
   no cost or break-even (device time is unknown); no admission submission. A printed `SUBMIT` is not a claim
   beyond the McNemar statement above.
+
+### Run D result (2026-11-29; registration above unchanged): PATH-FAIL, client timeout
+
+- Ticket: one GPU0 `long` ticket, binaries from `171f44c1`, `cered` built fresh at `c6d76d8cc` (the registered
+  commit; the earlier copy had been pruned), library from build-cache `fd32e7ef…` as section 6. Two earlier queue
+  attempts refused before the server started (a wrong guard in the ticket script; the pruned `cered`); no GPU work.
+- The client hit `timeout 4800` (`BENCH rc=124`). `bench run` writes `run.json` only at the end, so there is no run
+  record and no `perf report`: PATH-FAIL by the section 6 bar. Run H is not run under this registration.
+- Read from the per-task `cortex-repair/1` reports and direct responses the bench saved (descriptive only, not a
+  run record): about 49-50 of 65 dev tasks reached per arm in 80 minutes.
+  - `baseline` 50 reports: 29 `verified_done`, 17 `needs_input`, 4 `budget_exhausted`.
+  - `fixed_strategy` 49 reports: 43 `verified_done`, 6 `needs_input`.
+  - 49 tasks reached in both: both 27, fixed only 16, baseline only 1, neither 5. Not a registered measure.
+  - Every `needs_input` row is `reply truncated at max_tokens 8192` (17 baseline, 6 fixed). `empty body` appears 0
+    times. `direct_native`: 49 prompts, 17 empty responses (the program prints nothing on a non-zero exit); its
+    verdicts are not saved outside the run record.
+- Diagnosis confirmed: the FI-90 empty body was a reasoning reply cut at the cap; at 8192 a third of baseline
+  replies still are.
+- Not claimed: anything in this section as a strategy effect; it is a partial, unregistered tally.
+- Artifacts (host-local): `/var/tmp/r51-tmp/FX/rund/` (`out/`, `outcomes.txt`, `ticket.sh`, `ticket.log`).
