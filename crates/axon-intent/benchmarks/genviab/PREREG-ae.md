@@ -344,6 +344,21 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   (series probe 09:34:53 unchanged). 22/150 calls had failed (503 not_ready, refused, disconnected). XL-R2 restarts
   fresh under a new run id with the plan above unchanged.
 
+## LV-5 planned run (appended 2026-11-30, before the run; `tasks/generation-levers-spec.md` LV-5)
+
+- Advisory lever A/B: `ae.py run --advisory --label gl-slice --cand-lever card-slice --seeds 0,1,2,3,4,5
+  --set-dir <private>/ae-1/frozen --base-bin B --cand-bin B`, with the same B, card 4 and series as the LV-4 plan above.
+  Lever `card-slice` (`--card-sections auto`) on cand only; base is the same binaries with the full card. It runs
+  before LV-4 because LV-4 waits on `tasks/grammar-speed-spec.md` (human decision 2026-11-30, "redesign").
+- Starts after XL-R3 exits. One CERE run at a time; no `--ignore-blackout`. If it is INCOMPLETE at 01:30, it resumes
+  after 08:00 under the same plan (the reply cache replays finished units).
+- Headline as in "Design": paired M1 FT-pass Δ (cand − base), family-clustered `SignFlip`, two-sided, k = 6.
+- Reported besides the headline: E0001 per arm, safety-net fire count, the programs that call a builtin from an
+  omitted section, mean prompt tokens and `cached_tokens` share per arm, call time per arm, Solve@3.
+- Prediction, written before the run [INFERENCE]: |Δ| < 2 points (NO CHANGE). On this set 236/240 tasks get the same
+  7.7 KB cut, about 2.7k fewer input tokens per call. NO CHANGE shows only that no change of about 4-5 points or more
+  occurred (power as in LV-4). A drop would show that the full card's unused sections carry rules the model uses.
+
 ## Not in this file
 
 No task text, example, reference, family idea or canary (spec AE-3 contamination rules); those live only in the private store.
