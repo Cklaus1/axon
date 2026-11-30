@@ -83,6 +83,15 @@ receipt. The language, checker and interpreter are unchanged.
   `<arm>/<task>.cortex-repair.json` copy in the output directory and its `sha256:`), not the embedded document,
   so `bench run` over 65+ tasks no longer exceeds the 1 MiB canonical cap. A row naming an absolute or `..` path, a
   malformed digest or the old embedded form is refused. The `claim.report: non-integer numbers` limitation is gone.
+- **An unknown cost is not claimed (owner decision 2026-11-29):** `perf report` no longer holds because
+  `device_ms_total` of an arm, or the `discovery` or `maintenance` lifecycle cost, is unknown, which every real run
+  has (the runtime attributes no device time), so `SUBMIT` was unreachable. It writes
+  `cost_not_claimed: <reason>`, keeps `break_even_requests` `null` with its `break_even:` line, and compares on
+  verified successes and latency only: `STOP` on fewer verified successes or when dominated on those two; `SUBMIT`
+  only at matched correctness with strictly more verified successes than the incumbent and a benefit over every
+  measured baseline; else `HOLD`. A latency gain alone never submits without a cost, since a strategy can buy
+  latency with device work the report cannot see. Other unknown required metrics, the other three lifecycle costs,
+  stub data and unmeasured baselines still hold; with the cost known the report is unchanged.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

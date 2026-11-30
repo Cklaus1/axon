@@ -103,15 +103,23 @@ Each is a difference between the implementation and a text of this package. None
    baselines, lifecycle costs), not bare measurements: rows carry none of the references or costs the payload
    requires. A missing, repeated or unassigned row is refused, and so is a negative quantity in a row or in a
    lifecycle cost.
-7. **Recommendation rule order.** `HOLD` on a limitation that marks stub data, on an unknown required metric or
-   lifecycle cost, or on a named baseline with no arm in the rows (`baseline_not_measured: <name>`); else `STOP` on
-   fewer verified successes or when the incumbent dominates; else `SUBMIT` when a break-even exists and the
-   candidate shows a measured benefit over every measured baseline at matched correctness (it verifies every task
-   the baseline verifies, accepts no more wrong results, and its Pareto point is better on at least one of verified
-   successes, cost and latency; otherwise `baseline_not_beaten: <name>: <why>`); else `HOLD`. A literal reading of
-   "hold when correctness is not matched" first would make that `STOP` unreachable. A limitation marks stub data
-   when its text, after leading white space and in any letter case, starts with `mock` (`mock_generator: <name>`,
-   `mock_executor: <detail>`); the package names only `mock_generator`.
+7. **Recommendation rule order.** The cost is not claimed when `device_ms_total` of any arm, or the `discovery` or
+   `maintenance` lifecycle cost the break-even reads, is unknown (owner decision 2026-11-29): the report writes
+   `cost_not_claimed: <reason>`, `break_even_requests` is `null` with its `break_even:` line, and every comparison
+   reads verified successes and latency only; an unknown cost is no reason to hold. `HOLD` on a limitation that
+   marks stub data, on any other unknown required metric or lifecycle cost, or on a named baseline with no arm in
+   the rows (`baseline_not_measured: <name>`); else `STOP` on fewer verified successes or when the incumbent
+   dominates (on verified successes, cost and latency; on verified successes and latency without a cost claim);
+   else `SUBMIT` when the candidate shows a measured benefit over every measured baseline at matched correctness (it
+   verifies every task the baseline verifies, accepts no more wrong results, and is better on at least one of
+   verified successes, cost and latency, or of verified successes and latency without a cost claim; otherwise
+   `baseline_not_beaten: <name>: <why>`) and either a break-even exists or, without a cost claim, correctness is
+   matched against the incumbent and the candidate has strictly more verified successes; else `HOLD`. Without a
+   cost, a latency gain alone over the incumbent never submits: a strategy can buy latency with device work the
+   report cannot see. A literal reading of "hold when correctness is not matched" first would make that `STOP`
+   unreachable. A limitation marks stub data when its text, after leading white space and in any letter case,
+   starts with `mock` (`mock_generator: <name>`, `mock_executor: <detail>`); the package names only
+   `mock_generator`.
 8. **`perf.variants` input.** No registry exists, so the contract is the manifest itself and the incumbent is an
    implementation id or a compiled pathway, not references to resolve. `partial_evaluation` is never proposed.
 9. **Crate-local documents.** The package has no schema for them: the MicroMachine resource model

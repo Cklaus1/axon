@@ -16,8 +16,8 @@ use axon_forge_intel::contracts::{
 use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::perf::report::{
     break_even, report, tasks_in, Decimal, MeasurementSet, NoBreakEven, ParetoView,
-    BASELINE_NOT_BEATEN, BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, LATENCY_METRIC,
-    PROPOSALS_USED_TOTAL, WALL_MS_TOTAL,
+    BASELINE_NOT_BEATEN, BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, COST_NOT_CLAIMED,
+    LATENCY_METRIC, PROPOSALS_USED_TOTAL, WALL_MS_TOTAL,
 };
 use axon_forge_intel::perf::{
     is_mock_limitation, mock_limitation, CandidateClaim, Measurement, MockPart,
@@ -1859,6 +1859,239 @@ fn stop_on_fewer_verified_successes_or_when_dominated() {
         advice(&set(both_pass(20, ("10", 100), ("11", 130)), 20)),
         Recommendation::Stop
     );
+}
+
+/// `s` with the device time of every row unknown, as on a real run: the
+/// runtime attributes none.
+fn device_unknown(mut s: MeasurementSet) -> MeasurementSet {
+    for r in &mut s.rows {
+        r.device_ms = Metric::unknown("the runtime does not attribute device time");
+    }
+    s
+}
+
+/// [`winning`] with the device time unknown and one more verified success
+/// than the incumbent: the incumbent fails t02.
+fn success_gain_without_cost() -> MeasurementSet {
+    let mut s = winning();
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    device_unknown(s)
+}
+
+#[test]
+fn an_unknown_cost_is_not_claimed_and_does_not_hold() {
+    // More verified successes than the incumbent, matched correctness, and a
+    // benefit over the direct native baseline: SUBMIT with no cost claim.
+    let s = success_gain_without_cost();
+    let payload = built(&s);
+    assert_eq!(arm_of(&payload, CANDIDATE).verified_successes, 20);
+    assert_eq!(arm_of(&payload, INCUMBENT).verified_successes, 19);
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    assert_eq!(payload.break_even_requests, BreakEven::Null);
+    assert_eq!(
+        limitation(&payload, BREAK_EVEN),
+        [
+            "break_even: incumbent cost is unknown: 20 of 20 runs did not report it: the \
+          runtime does not attribute device time"
+        ]
+    );
+    assert_eq!(
+        limitation(&payload, COST_NOT_CLAIMED),
+        [
+            "cost_not_claimed: device_ms_total of incumbent is unknown: 20 of 20 runs did not \
+          report it: the runtime does not attribute device time"
+        ]
+    );
+    assert!(limitation(&payload, BASELINE_NOT_BEATEN).is_empty());
+    assert!(ParetoView::of(&payload).points.is_empty());
+
+    // The candidate's cost alone unknown, or a lifecycle cost the break-even
+    // reads: no cost claim either.
+    let mut s = winning();
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    row_mut(&mut s, 7, CANDIDATE).device_ms = Metric::unknown("lost");
+    let payload = built(&s);
+    assert_eq!(
+        limitation(&payload, COST_NOT_CLAIMED),
+        [
+            "cost_not_claimed: device_ms_total of candidate is unknown: 1 of 20 runs did not \
+          report it: lost"
+        ]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    type Category = fn(&mut LifecycleCosts) -> &mut Metric;
+    let read_by_break_even: [(&str, Category); 2] = [
+        ("discovery", |c| &mut c.discovery),
+        ("maintenance", |c| &mut c.maintenance),
+    ];
+    for (name, unset) in read_by_break_even {
+        let mut s = winning();
+        *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+        *unset(&mut s.lifecycle_costs) = Metric::unknown("not recorded");
+        let payload = built(&s);
+        assert_eq!(
+            limitation(&payload, COST_NOT_CLAIMED),
+            [format!("cost_not_claimed: {name} is unknown: not recorded")]
+        );
+        assert_eq!(payload.recommendation, Recommendation::Submit, "{name}");
+    }
+
+    // A latency gain alone is not a claim the report can make without the
+    // cost: HOLD, never SUBMIT.
+    let s = device_unknown(set(both_pass(20, ("10", 100), ("5", 40)), 20));
+    let payload = built(&s);
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    assert_eq!(limitation(&payload, COST_NOT_CLAIMED).len(), 1);
+    assert!(limitation(&payload, BASELINE_NOT_BEATEN).is_empty());
+    // So is a tie.
+    let s = device_unknown(set(both_pass(20, ("10", 100), ("5", 100)), 20));
+    assert_eq!(advice(&s), Recommendation::Hold);
+
+    // Fewer verified successes: STOP, however fast.
+    let mut s = device_unknown(set(both_pass(20, ("10", 100), ("5", 10)), 20));
+    *row_mut(&mut s, 5, CANDIDATE) = failed("t05", CANDIDATE);
+    row_mut(&mut s, 5, CANDIDATE).device_ms = Metric::unknown("x");
+    assert_eq!(advice(&s), Recommendation::Stop);
+    // Dominated on (verified successes, latency): as many successes, slower.
+    let s = device_unknown(set(both_pass(20, ("10", 100), ("5", 101)), 20));
+    assert_eq!(advice(&s), Recommendation::Stop);
+    // A success gain that is slower is not dominated, and submits.
+    let mut s = device_unknown(set(both_pass(20, ("10", 100), ("5", 300)), 20));
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    row_mut(&mut s, 2, INCUMBENT).device_ms = Metric::unknown("x");
+    assert_eq!(advice(&s), Recommendation::Submit);
+
+    // A success gain at unmatched correctness: the candidate loses t03 and
+    // wins t04 and t05.
+    let mut s = device_unknown(winning());
+    for (task, arm) in [(3, CANDIDATE), (4, INCUMBENT), (5, INCUMBENT)] {
+        let name = format!("t{task:02}");
+        *row_mut(&mut s, task, arm) = failed(&name, arm);
+        row_mut(&mut s, task, arm).device_ms = Metric::unknown("x");
+    }
+    let payload = built(&s);
+    assert!(
+        arm_of(&payload, CANDIDATE).verified_successes
+            > arm_of(&payload, INCUMBENT).verified_successes
+    );
+    assert_eq!(
+        limitation(&payload, BREAK_EVEN),
+        ["break_even: correctness is not matched"]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+}
+
+#[test]
+fn without_a_cost_claim_every_baseline_is_compared_on_successes_and_latency() {
+    let pass_native = |s: &mut MeasurementSet, wall_ms: u64| {
+        for r in s.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+            r.verification_status = VerificationStatus::Pass;
+            r.claim.accepted = true;
+            r.claim.exit_code = Some(0);
+            r.wall_ms = wall_ms;
+        }
+    };
+    // The native baseline verifies every task, as the candidate does, and is
+    // faster: no benefit over it.
+    let mut s = success_gain_without_cost();
+    pass_native(&mut s, 50);
+    let payload = built(&s);
+    assert_eq!(
+        limitation(&payload, BASELINE_NOT_BEATEN),
+        [
+            "baseline_not_beaten: direct_native: the candidate is better on neither verified \
+          successes nor latency"
+        ]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    // A tie with it is no benefit either.
+    let mut s = success_gain_without_cost();
+    pass_native(&mut s, 80);
+    assert_eq!(advice(&s), Recommendation::Hold);
+    // Slower than the candidate: a benefit on latency over the baseline.
+    let mut s = success_gain_without_cost();
+    pass_native(&mut s, 300);
+    let payload = built(&s);
+    assert!(limitation(&payload, BASELINE_NOT_BEATEN).is_empty());
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    // Correctness against the baseline is still matched task by task.
+    let mut s = winning();
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    *row_mut(&mut s, 9, CANDIDATE) = failed("t09", CANDIDATE);
+    *row_mut(&mut s, 9, INCUMBENT) = failed("t09", INCUMBENT);
+    *row_mut(&mut s, 9, DIRECT_NATIVE) = run("t09", DIRECT_NATIVE);
+    let s = device_unknown(s);
+    let payload = built(&s);
+    assert_eq!(
+        limitation(&payload, BASELINE_NOT_BEATEN),
+        ["baseline_not_beaten: direct_native: correctness is not matched"]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+}
+
+#[test]
+fn without_a_cost_claim_other_unknowns_mocks_and_unmeasured_baselines_still_hold() {
+    assert_eq!(advice(&success_gain_without_cost()), Recommendation::Submit);
+    type Unset = fn(&mut Measurement);
+    let per_run: [(&str, Unset); 3] = [
+        ("peak_memory_bytes", |r| {
+            r.peak_memory_bytes = Metric::unknown("x")
+        }),
+        ("tokens_generated", |r| {
+            r.tokens_generated = Metric::unknown("x")
+        }),
+        ("tokens_forced", |r| r.tokens_forced = Metric::unknown("x")),
+    ];
+    for arm in [INCUMBENT, CANDIDATE, DIRECT_NATIVE] {
+        for (key, unset) in per_run {
+            let mut s = success_gain_without_cost();
+            unset(row_mut(&mut s, 6, arm));
+            assert_eq!(advice(&s), Recommendation::Hold, "{arm} {key}");
+        }
+    }
+    // Too few runs for a p95.
+    let mut s = success_gain_without_cost();
+    s.tasks.pop();
+    s.rows.retain(|r| r.task != "t19");
+    let payload = built(&s);
+    assert!(arm_of(&payload, CANDIDATE).metrics["wall_ms_p95"].is_unknown());
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    // A lifecycle cost the break-even does not read.
+    type Category = fn(&mut LifecycleCosts) -> &mut Metric;
+    let categories: [Category; 3] = [
+        |c| &mut c.compilation,
+        |c| &mut c.evaluation,
+        |c| &mut c.failed_research,
+    ];
+    for category in categories {
+        let mut s = success_gain_without_cost();
+        *category(&mut s.lifecycle_costs) = Metric::unknown("not recorded");
+        assert_eq!(advice(&s), Recommendation::Hold);
+    }
+    // A stub generator.
+    let mut s = success_gain_without_cost();
+    row_mut(&mut s, 0, CANDIDATE)
+        .limitations
+        .push("mock_generator: literal".to_string());
+    assert_eq!(advice(&s), Recommendation::Hold);
+    // A named baseline with no arm, even when the candidate is worse.
+    let s = without_arm(success_gain_without_cost(), DIRECT_NATIVE);
+    assert_eq!(advice(&s), Recommendation::Hold);
+    let mut s = without_arm(device_unknown(winning()), DIRECT_NATIVE);
+    *row_mut(&mut s, 0, CANDIDATE) = failed("t00", CANDIDATE);
+    assert_eq!(advice(&s), Recommendation::Hold);
+}
+
+#[test]
+fn with_the_cost_known_no_cost_claim_line_is_written() {
+    for s in [
+        winning(),
+        set(both_pass(20, ("10", 100), ("10", 80)), 20),
+        set(both_pass(20, ("10", 100), ("10.5", 100)), 20),
+    ] {
+        let payload = built(&s);
+        assert!(limitation(&payload, COST_NOT_CLAIMED).is_empty());
+    }
 }
 
 #[test]

@@ -241,13 +241,21 @@ matched correctness, else `null` with a reason.
 
 `[REVISED: A4]` The payload schema is closed, so: a stub generator is recorded as an entry in
 `measurement_limitations` (`mock_generator: <name>`); the Pareto set over (verified successes, cost, latency) is a
-separate crate-local `ParetoView` computed from a report and is never written into the payload. Recommendation:
-- `HOLD` when any arm has a mock limitation, any required metric is unknown, or a named baseline has no arm
-  (`baseline_not_measured: <name>`) `[REVISED: direct-native 2026-11-29]`;
-- `STOP` when the candidate has fewer verified successes than the incumbent or is dominated by it;
-- `SUBMIT` when there is a break-even (matched correctness and a measured positive saving) and the candidate shows
-  a measured benefit over every measured baseline at matched correctness (`baseline_not_beaten: <name>: <why>`
-  otherwise) `[REVISED: direct-native 2026-11-29]`;
+separate crate-local `ParetoView` computed from a report and is never written into the payload.
+
+`[REVISED: cost-not-claimed 2026-11-29]` The cost is not claimed when `device_ms_total` of any arm, or the
+`discovery` or `maintenance` lifecycle cost the break-even reads, is unknown: the report writes
+`cost_not_claimed: <reason>`, `break_even_requests` stays `null` with its `break_even:` line, and every comparison
+below reads verified successes and latency only. An unknown cost is no reason to hold. Recommendation:
+- `HOLD` when any arm has a mock limitation, any other required metric or lifecycle cost is unknown, or a named
+  baseline has no arm (`baseline_not_measured: <name>`) `[REVISED: direct-native 2026-11-29]`;
+- `STOP` when the candidate has fewer verified successes than the incumbent or is dominated by it (on verified
+  successes and latency without a cost claim);
+- `SUBMIT` when the candidate shows a measured benefit over every measured baseline at matched correctness
+  (`baseline_not_beaten: <name>: <why>` otherwise) `[REVISED: direct-native 2026-11-29]` and there is a
+  break-even (matched correctness and a measured positive saving) or, without a cost claim, correctness is matched
+  and the candidate has strictly more verified successes than the incumbent. Without a cost a latency gain alone
+  never submits: a strategy can buy latency with device work the report cannot see;
 - `HOLD` otherwise.
 
 Acceptance: denominators equal assigned tasks; integer and decimal-string arithmetic at zero saving, negative

@@ -33,27 +33,44 @@
 //!
 //! # Advice
 //!
-//! The recommendation is advice to the proposer and never an admission:
+//! The recommendation is advice to the proposer and never an admission.
+//!
+//! The cost is *not claimed* when [`COST_METRIC`] of any arm, or a lifecycle
+//! cost the break-even reads (`discovery`, `maintenance`), is unknown. An
+//! unknown cost is then no reason to hold: the report says it makes no cost
+//! claim ([`COST_NOT_CLAIMED`]), `break_even_requests` is `null` with its
+//! [`BREAK_EVEN`] line, and every comparison below reads verified successes
+//! and latency only.
 //!
 //! 1. `HOLD` when any row has a limitation that marks stub data
-//!    ([`is_mock_limitation`]), or any required metric of any arm or any
-//!    lifecycle cost is unknown, or a named baseline has no arm
+//!    ([`is_mock_limitation`]), or any other required metric of any arm or
+//!    any other lifecycle cost is unknown, or a named baseline has no arm
 //!    ([`BASELINE_NOT_MEASURED`]): the candidate was not compared with it;
 //! 2. else `STOP` when the candidate has fewer verified successes than the
 //!    incumbent, or the incumbent dominates it on (verified successes, cost,
-//!    latency);
-//! 3. else `SUBMIT` when there is a break-even, which needs matched
-//!    correctness and a measured positive saving, and the candidate shows a
-//!    measured benefit over every baseline ([`BASELINE_NOT_BEATEN`]);
+//!    latency), or on (verified successes, latency) when the cost is not
+//!    claimed;
+//! 3. else `SUBMIT` when the candidate shows a measured benefit over every
+//!    baseline ([`BASELINE_NOT_BEATEN`]) and either the cost is claimed and
+//!    there is a break-even, which needs matched correctness and a measured
+//!    positive saving, or the cost is not claimed, correctness is matched and
+//!    the candidate has strictly more verified successes than the incumbent;
 //! 4. else `HOLD`.
+//!
+//! Without a cost, a gain in latency alone over the incumbent never submits:
+//! a strategy can buy latency with device work the report cannot see (more
+//! parallel branches, a larger model, a warmer cache), so a faster candidate
+//! may be a dearer one. More verified successes at matched correctness is
+//! the one gain the report can claim without the cost.
 //!
 //! Correctness is matched when the candidate verifies every task the
 //! incumbent verifies and has no more wrong acceptances. Against a baseline
 //! the same holds, and the benefit is a placed Pareto point better than the
-//! baseline's on at least one of the three axes (package
-//! `profiles/intelligence/SPEC.md` section 7: promoted "only if it shows a
-//! measured benefit over the native and text-tool baselines at matched
-//! correctness").
+//! baseline's on at least one of the three axes, or, when the cost is not
+//! claimed, more verified successes or a lower latency than the baseline's
+//! (package `profiles/intelligence/SPEC.md` section 7: promoted "only if it
+//! shows a measured benefit over the native and text-tool baselines at
+//! matched correctness").
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -86,6 +103,10 @@ pub const BASELINE_NOT_MEASURED: &str = "baseline_not_measured:";
 /// The limitation for a measured baseline the candidate shows no benefit
 /// over, at matched correctness, starts with this.
 pub const BASELINE_NOT_BEATEN: &str = "baseline_not_beaten:";
+/// The limitation for a report that makes no cost claim, because the cost
+/// of an arm or a lifecycle cost the break-even reads is unknown, starts
+/// with this.
+pub const COST_NOT_CLAIMED: &str = "cost_not_claimed:";
 
 const FRACTION_DIGITS: usize = 18;
 const ONE: i128 = 1_000_000_000_000_000_000;
@@ -717,6 +738,9 @@ pub fn report(
             limitations.push(entry);
         }
     }
+    let cost_not_claimed = cost_not_claimed(&arms, &m.lifecycle_costs);
+    let cost_claimed = cost_not_claimed.is_none();
+    limitations.extend(cost_not_claimed.map(|why| format!("{COST_NOT_CLAIMED} {why}")));
     let break_even_line = break_even
         .as_ref()
         .err()
@@ -738,25 +762,52 @@ pub fn report(
         measurement_limitations: limitations,
         recommendation: Recommendation::Hold,
     };
-    let not_beaten = not_beaten(&payload, &m.baselines, &matched_by_arm);
+    let not_beaten = not_beaten(&payload, &m.baselines, &matched_by_arm, cost_claimed);
     let beaten = not_beaten.is_empty();
     payload.measurement_limitations.extend(not_beaten);
     payload.measurement_limitations.extend(break_even_line);
-    payload.recommendation = recommend(&payload, mock, beaten);
+    payload.recommendation = recommend(&payload, mock, beaten, matched, cost_claimed);
     // Both contract layers hold before the report leaves.
     PerformanceReportPayload::from_value(&payload.to_value())?;
     payload.check()?;
     Ok(payload)
 }
 
+/// Why the report makes no cost claim: the first unknown [`COST_METRIC`] of
+/// an arm, in report order, else an unknown `discovery` or `maintenance`;
+/// `None` when all of them are known.
+fn cost_not_claimed(arms: &[PerformanceArm], costs: &LifecycleCosts) -> Option<String> {
+    let unknown = |metric: Option<&Metric>| match metric {
+        Some(Metric::Unknown { unknown_reason }) => Some(unknown_reason.clone()),
+        Some(Metric::Known { .. }) | None => None,
+    };
+    arms.iter()
+        .find_map(|arm| {
+            unknown(arm.metrics.get(COST_METRIC))
+                .map(|why| format!("{COST_METRIC} of {} is unknown: {why}", arm.arm))
+        })
+        .or_else(|| {
+            [
+                ("discovery", &costs.discovery),
+                ("maintenance", &costs.maintenance),
+            ]
+            .into_iter()
+            .find_map(|(name, metric)| {
+                unknown(Some(metric)).map(|why| format!("{name} is unknown: {why}"))
+            })
+        })
+}
+
 /// One [`BASELINE_NOT_BEATEN`] line for each measured baseline the candidate
 /// (the report's second arm) shows no benefit over: correctness not matched
 /// (`matched_by_arm` is indexed like the report's arms), either arm not
 /// placed in the Pareto view, or no axis on which the candidate is better.
+/// Without `cost_claimed` the axes are verified successes and latency only.
 fn not_beaten(
     report: &PerformanceReportPayload,
     baselines: &[String],
     matched_by_arm: &[bool],
+    cost_claimed: bool,
 ) -> Vec<String> {
     let view = ParetoView::of(report);
     let candidate = &report.arms[1].arm;
@@ -767,6 +818,34 @@ fn not_beaten(
         };
         let why = if !matched_by_arm[i] {
             "correctness is not matched".to_string()
+        } else if !cost_claimed {
+            let (ours, theirs) = (&report.arms[1], &report.arms[i]);
+            match (axis(ours, LATENCY_METRIC), axis(theirs, LATENCY_METRIC)) {
+                (Ok((our_latency, our_unit)), Ok((their_latency, their_unit)))
+                    if our_unit == their_unit =>
+                {
+                    if ours.verified_successes > theirs.verified_successes
+                        || our_latency < their_latency
+                    {
+                        continue;
+                    }
+                    "the candidate is better on neither verified successes nor latency".to_string()
+                }
+                (Ok((_, our_unit)), Ok((_, their_unit))) => {
+                    format!("{LATENCY_METRIC} is in {their_unit}, not {our_unit}")
+                }
+                (ours, theirs) => {
+                    let reasons: Vec<String> = [(candidate, ours), (baseline, theirs)]
+                        .into_iter()
+                        .filter_map(|(arm, latency)| {
+                            latency
+                                .err()
+                                .map(|reason| format!("{arm} is not compared: {reason}"))
+                        })
+                        .collect();
+                    reasons.join("; ")
+                }
+            }
         } else {
             match (view.point(candidate), view.point(baseline)) {
                 (Some(ours), Some(theirs)) => {
@@ -799,22 +878,34 @@ fn not_beaten(
 
 /// The advice for a report whose first arm is the incumbent and whose second
 /// is the candidate; `beaten` is whether the candidate shows a benefit over
-/// every measured baseline. See the module documentation for the order of
-/// the rules.
-fn recommend(report: &PerformanceReportPayload, mock: bool, beaten: bool) -> Recommendation {
+/// every measured baseline, `matched` whether its correctness is matched
+/// against the incumbent, and `cost_claimed` whether the report claims a
+/// cost. See the module documentation for the order of the rules.
+fn recommend(
+    report: &PerformanceReportPayload,
+    mock: bool,
+    beaten: bool,
+    matched: bool,
+    cost_claimed: bool,
+) -> Recommendation {
     let costs = &report.lifecycle_costs;
+    // Without a cost claim the unknown cost is reported, and holds nothing.
     let unknown = report.arms.iter().any(|arm| {
         REQUIRED_ARM_METRICS
             .iter()
+            .filter(|key| cost_claimed || **key != COST_METRIC)
             .any(|key| arm.metrics.get(*key).is_none_or(Metric::is_unknown))
     }) || [
-        &costs.discovery,
         &costs.compilation,
         &costs.evaluation,
         &costs.failed_research,
-        &costs.maintenance,
     ]
     .into_iter()
+    .chain(
+        [&costs.discovery, &costs.maintenance]
+            .into_iter()
+            .filter(|_| cost_claimed),
+    )
     .any(Metric::is_unknown);
     let unmeasured = report
         .baselines
@@ -824,6 +915,30 @@ fn recommend(report: &PerformanceReportPayload, mock: bool, beaten: bool) -> Rec
         return Recommendation::Hold;
     }
     let (incumbent, candidate) = (&report.arms[0], &report.arms[1]);
+    if !cost_claimed {
+        let dominated = match (
+            axis(incumbent, LATENCY_METRIC),
+            axis(candidate, LATENCY_METRIC),
+        ) {
+            (Ok((theirs, their_unit)), Ok((ours, our_unit))) if their_unit == our_unit => {
+                incumbent.verified_successes >= candidate.verified_successes
+                    && theirs <= ours
+                    && (incumbent.verified_successes > candidate.verified_successes
+                        || theirs < ours)
+            }
+            _ => false,
+        };
+        if candidate.verified_successes < incumbent.verified_successes || dominated {
+            return Recommendation::Stop;
+        }
+        // A latency gain alone may be bought with device work the report
+        // cannot see: only more verified successes submits.
+        return if matched && candidate.verified_successes > incumbent.verified_successes && beaten {
+            Recommendation::Submit
+        } else {
+            Recommendation::Hold
+        };
+    }
     if candidate.verified_successes < incumbent.verified_successes
         || ParetoView::of(report).dominates(&incumbent.arm, &candidate.arm)
     {
@@ -832,6 +947,20 @@ fn recommend(report: &PerformanceReportPayload, mock: bool, beaten: bool) -> Rec
     match report.break_even_requests {
         BreakEven::Requests(_) if beaten => Recommendation::Submit,
         BreakEven::Requests(_) | BreakEven::Null | BreakEven::Absent => Recommendation::Hold,
+    }
+}
+
+/// An axis metric of an arm as a known quantity and its unit, or why it is
+/// not one.
+fn axis<'a>(arm: &'a PerformanceArm, key: &str) -> std::result::Result<(Decimal, &'a str), String> {
+    match arm.metrics.get(key) {
+        None => Err(format!("{key} is absent")),
+        Some(Metric::Unknown { unknown_reason }) => {
+            Err(format!("{key} is unknown: {unknown_reason}"))
+        }
+        Some(Metric::Known { value, unit, .. }) => Decimal::parse(value)
+            .map(|v| (v, unit.as_str()))
+            .ok_or_else(|| format!("{key} {value} is outside the supported decimal range")),
     }
 }
 
@@ -892,20 +1021,6 @@ pub struct ParetoView {
 impl ParetoView {
     /// The view of a report.
     pub fn of(report: &PerformanceReportPayload) -> ParetoView {
-        fn axis<'a>(
-            arm: &'a PerformanceArm,
-            key: &str,
-        ) -> std::result::Result<(Decimal, &'a str), String> {
-            match arm.metrics.get(key) {
-                None => Err(format!("{key} is absent")),
-                Some(Metric::Unknown { unknown_reason }) => {
-                    Err(format!("{key} is unknown: {unknown_reason}"))
-                }
-                Some(Metric::Known { value, unit, .. }) => Decimal::parse(value)
-                    .map(|v| (v, unit.as_str()))
-                    .ok_or_else(|| format!("{key} {value} is outside the supported decimal range")),
-            }
-        }
         let mut view = ParetoView {
             tasks_total: None,
             cost_unit: None,
