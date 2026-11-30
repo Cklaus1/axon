@@ -436,8 +436,11 @@ queue class and ticket mechanics as section 6, except the stop trap runs from th
   `manifest.json` are quoted in the result. Strategy profile: section 6's, unchanged.
 - **Settings (frozen for both runs):** `AXON_CORTEX_AI_MAX_TOKENS=8192`, `AXON_CORTEX_AI_TIMEOUT_MS=300000`,
   `AXON_CORTEX_AI_REASONING_EFFORT` unset (server default), `--run-deadline-ms 600000`, `--check-deadline-ms 300000`.
-- **Arms:** `baseline`, `fixed_strategy`; `direct_native` is recorded not run (no `ai:` transport, section 2), so the
-  printed recommendation is `HOLD` by construction and is not an outcome of this experiment.
+- **Arms (amended 2026-11-29, before any phase-2 ticket):** `baseline`, `fixed_strategy`, and `direct_native`
+  measured through `--direct-generator cmd:crates/axon-forge-intel/tools/direct_openai.py` with
+  `FORGE_DIRECT_MODEL=Inkling-2-Mini` against the same endpoint and settings. Device time is unknown, so the report
+  runs under the cost-not-claimed rule (owner decision 2026-11-29); its printed recommendation is reported as
+  printed and is advice, not an admission. A `direct_native` arm that cannot run is reported, not substituted.
 - **Run D (dev, 65 tasks):** one ticket, bound 5400 s (client `timeout 4800`). Purpose: path and settings check, and
   the empty-body diagnosis: count rows whose report says `reply truncated at max_tokens` and rows with
   `empty body proposed`. PATH-OK bar as section 6. Run D results do not change the settings unless PATH-FAIL; a
@@ -450,4 +453,5 @@ queue class and ticket mechanics as section 6, except the stop trap runs from th
 - **Kill rule:** at most one requeue per run for a queue refusal or a server start failure; a client timeout counts
   unfinished tasks as failures in both arms and is reported, not rerun.
 - **Not claimed:** anything about models other than Inkling 2 Mini on the fast lane, or tasks outside the corpus;
-  no cost or break-even (device time is unknown); no admission submission.
+  no cost or break-even (device time is unknown); no admission submission. A printed `SUBMIT` is not a claim
+  beyond the McNemar statement above.
