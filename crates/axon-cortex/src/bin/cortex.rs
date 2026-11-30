@@ -164,6 +164,10 @@ cortex grant --file PATH [--symbol NAME] [--workspace DIR] [--axon PATH]
                          change that (an invalid value exits 2). A reply cut at
                          the cap is reported as `generator reply truncated at
                          max_tokens N (...)`, never as an empty proposal.
+                         AXON_CORTEX_AI_SALVAGE=1 gives such a reply ONE
+                         follow-up request asking for the body alone, in the
+                         same proposal; a body it returns is proposed as
+                         `ai:MODEL+salvage` (unset or 0: no follow-up).
   --axon PATH            the axon binary to check with (default: axon). It is
                          resolved and its sha256 PINNED at startup; a check is
                          refused, before anything is spawned, if those bytes

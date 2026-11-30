@@ -650,14 +650,64 @@ impl Default for CallOptions {
     }
 }
 
+/// Who speaks one [`Turn`] of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+impl Role {
+    /// The `role` both wire formats name it with.
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+}
+
+/// One message of the conversation [`complete_turns_with_options`] sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turn<'a> {
+    pub role: Role,
+    pub content: &'a str,
+}
+
+impl<'a> Turn<'a> {
+    /// A `user` message.
+    pub fn user(content: &'a str) -> Self {
+        Turn {
+            role: Role::User,
+            content,
+        }
+    }
+
+    /// An `assistant` message: what the model said earlier in the conversation.
+    pub fn assistant(content: &'a str) -> Self {
+        Turn {
+            role: Role::Assistant,
+            content,
+        }
+    }
+}
+
 /// Why [`complete_with_options`] returned no reply.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompletionError {
     /// The provider stopped the reply at the reply cap (`finish_reason`
     /// `length`, `stop_reason` `max_tokens`): what arrived is a cut answer,
     /// or none at all when reasoning used the cap. `message` names the cap;
-    /// `tokens` is what the provider billed.
-    Truncated { message: String, tokens: i64 },
+    /// `tokens` is what the provider billed; `content` is the answer text
+    /// that arrived before the cap (where the reply text is read from: OpenAI
+    /// `choices[0].message.content`, Anthropic `content[0].text`), empty when
+    /// there is none. Never the reasoning a provider returns apart from it
+    /// (`reasoning_content`).
+    Truncated {
+        message: String,
+        tokens: i64,
+        content: String,
+    },
     /// Any other failure, as the plain completion reports it.
     Failed(AiCallError),
 }
@@ -723,7 +773,12 @@ fn ai_complete_inner_model(prompt: &str, model: &str) -> Result<String, String> 
 /// and identical to the interpreter's pre-dispatch estimate; only a LIVE call
 /// reports the model's actual usage.
 fn ai_complete_inner_model_usage(prompt: &str, model: &str) -> Result<(String, i64), AiCallError> {
-    match send_completion(prompt, model, &CallOptions::default())? {
+    match send_completion(
+        &[Turn::user(prompt)],
+        prompt,
+        model,
+        &CallOptions::default(),
+    )? {
         Answer::Mock(reply, tokens) => Ok((reply, tokens)),
         Answer::Live { p, json, text } => reply_of(p, &json, &text, prompt),
     }
@@ -741,20 +796,25 @@ enum Answer {
     },
 }
 
-/// The request body of a plain completion. Both providers carry the same
-/// logical request (model + single user message + token cap); only the schema
-/// differs. `opts.reasoning_effort` adds OpenAI's `reasoning_effort`; the
-/// Anthropic codec has no such field, so it is refused rather than dropped.
+/// The request body of a completion. Both providers carry the same logical
+/// request (model + messages + token cap); only the schema differs. A plain
+/// completion is the single user message `turns = [Turn::user(prompt)]`.
+/// `opts.reasoning_effort` adds OpenAI's `reasoning_effort`; the Anthropic
+/// codec has no such field, so it is refused rather than dropped.
 fn completion_body(
     p: Provider,
-    prompt: &str,
+    turns: &[Turn<'_>],
     model: &str,
     opts: &CallOptions,
 ) -> Result<serde_json::Value, String> {
+    let messages: Vec<serde_json::Value> = turns
+        .iter()
+        .map(|t| serde_json::json!({ "role": t.role.as_str(), "content": t.content }))
+        .collect();
     let mut body = serde_json::json!({
         "model": model,
         "max_tokens": opts.max_tokens,
-        "messages": [ { "role": "user", "content": prompt } ]
+        "messages": messages
     });
     if let Some(effort) = &opts.reasoning_effort {
         if p == Provider::Anthropic {
@@ -768,17 +828,33 @@ fn completion_body(
     Ok(body)
 }
 
-/// Send one plain completion. Under AXON_AI_MOCK the stub answers with the
-/// same token estimate the interpreter's pre-dispatch meter uses, so mock
-/// metering is exact and reproducible.
-fn send_completion(prompt: &str, model: &str, opts: &CallOptions) -> Result<Answer, AiCallError> {
+/// The text the token estimates of `turns` are made from: the one message's
+/// own text for a plain completion (no copy), else every message's in order.
+fn estimate_text<'a>(turns: &[Turn<'a>]) -> std::borrow::Cow<'a, str> {
+    match turns {
+        [one] => std::borrow::Cow::Borrowed(one.content),
+        many => std::borrow::Cow::Owned(many.iter().map(|t| t.content).collect()),
+    }
+}
+
+/// Send one completion of the conversation `turns`; `prompt` is their
+/// [`estimate_text`], the text every token estimate is made from. Under
+/// AXON_AI_MOCK the stub answers with the same token estimate the
+/// interpreter's pre-dispatch meter uses, so mock metering is exact and
+/// reproducible.
+fn send_completion(
+    turns: &[Turn<'_>],
+    prompt: &str,
+    model: &str,
+    opts: &CallOptions,
+) -> Result<Answer, AiCallError> {
     if ai_mock_enabled() {
         let est = (prompt.len() as i64) / 4 + 1;
         return Ok(Answer::Mock(MOCK_AI_COMPLETE.to_string(), est));
     }
     let p = provider();
     let key = api_key(p)?;
-    let body = completion_body(p, prompt, model, opts)?;
+    let body = completion_body(p, turns, model, opts)?;
 
     let client = reqwest::blocking::Client::builder()
         .timeout(opts.timeout)
@@ -813,6 +889,22 @@ fn send_completion(prompt: &str, model: &str, opts: &CallOptions) -> Result<Answ
     Ok(Answer::Live { p, json, text })
 }
 
+/// The reply text of a 2xx reply `json`, where each provider puts it:
+/// Anthropic `content[0].text`, OpenAI `choices[0].message.content`. `None`
+/// when it is not there (OpenAI `content` null included).
+fn reply_text(p: Provider, json: &serde_json::Value) -> Option<&str> {
+    match p {
+        Provider::Anthropic => json["content"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|item| item["text"].as_str()),
+        Provider::OpenAi => json["choices"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|item| item["message"]["content"].as_str()),
+    }
+}
+
 /// The reply text and billed tokens of a 2xx reply `json` (raw `text`).
 fn reply_of(
     p: Provider,
@@ -821,22 +913,13 @@ fn reply_of(
     prompt: &str,
 ) -> Result<(String, i64), AiCallError> {
     // Extract the reply text — different response shapes per provider.
-    let reply = match p {
-        // Anthropic: content[0].text
-        Provider::Anthropic => json["content"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|item| item["text"].as_str())
-            .map(str::to_string)
-            .ok_or_else(|| format!("Unexpected Anthropic response shape: {}", text)),
-        // OpenAI: choices[0].message.content
-        Provider::OpenAi => json["choices"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|item| item["message"]["content"].as_str())
-            .map(str::to_string)
-            .ok_or_else(|| format!("Unexpected OpenAI response shape: {}", text)),
-    };
+    let reply = reply_text(p, json).map(str::to_string).ok_or_else(|| {
+        let label = match p {
+            Provider::Anthropic => "Anthropic",
+            Provider::OpenAi => "OpenAI",
+        };
+        format!("Unexpected {label} response shape: {}", text)
+    });
     match reply {
         Ok(reply) => {
             let total = usage_total(p, json, prompt, reply.len());
@@ -878,7 +961,12 @@ fn reply_within_cap(
 ) -> Result<(String, i64), CompletionError> {
     if let Some(message) = cut_at_cap(p, json, max_tokens) {
         let tokens = usage_total(p, json, prompt, text.len());
-        return Err(CompletionError::Truncated { message, tokens });
+        let content = reply_text(p, json).unwrap_or_default().to_string();
+        return Err(CompletionError::Truncated {
+            message,
+            tokens,
+            content,
+        });
     }
     reply_of(p, json, text, prompt).map_err(CompletionError::Failed)
 }
@@ -948,10 +1036,22 @@ pub fn complete_with_options(
     model: &str,
     opts: &CallOptions,
 ) -> Result<(String, i64), CompletionError> {
-    match send_completion(prompt, model, opts).map_err(CompletionError::Failed)? {
+    complete_turns_with_options(&[Turn::user(prompt)], model, opts)
+}
+
+/// [`complete_with_options`] of the conversation `turns`, sent in order: a
+/// follow-up request that carries what was asked and answered before.
+/// `[Turn::user(prompt)]` is exactly [`complete_with_options`]'s request.
+pub fn complete_turns_with_options(
+    turns: &[Turn<'_>],
+    model: &str,
+    opts: &CallOptions,
+) -> Result<(String, i64), CompletionError> {
+    let prompt = estimate_text(turns);
+    match send_completion(turns, &prompt, model, opts).map_err(CompletionError::Failed)? {
         Answer::Mock(reply, tokens) => Ok((reply, tokens)),
         Answer::Live { p, json, text } => {
-            reply_within_cap(p, &json, &text, prompt, opts.max_tokens)
+            reply_within_cap(p, &json, &text, &prompt, opts.max_tokens)
         }
     }
 }
@@ -2783,7 +2883,8 @@ mod call_options_tests {
     #[test]
     fn default_options_send_the_plain_request_unchanged() {
         for p in [Provider::Anthropic, Provider::OpenAi] {
-            let body = completion_body(p, "fix it", "m-1", &CallOptions::default()).unwrap();
+            let body = completion_body(p, &[Turn::user("fix it")], "m-1", &CallOptions::default())
+                .unwrap();
             let before = json!({
                 "model": "m-1",
                 "max_tokens": MAX_TOKENS,
@@ -2808,10 +2909,10 @@ mod call_options_tests {
             reasoning_effort: Some("low".into()),
             ..CallOptions::default()
         };
-        let body = completion_body(Provider::OpenAi, "p", "m", &opts).unwrap();
+        let body = completion_body(Provider::OpenAi, &[Turn::user("p")], "m", &opts).unwrap();
         assert_eq!(body["max_tokens"], 4096);
         assert_eq!(body["reasoning_effort"], "low");
-        let why = completion_body(Provider::Anthropic, "p", "m", &opts).unwrap_err();
+        let why = completion_body(Provider::Anthropic, &[Turn::user("p")], "m", &opts).unwrap_err();
         assert!(
             why.contains("reasoning_effort `low` is an OpenAI request field"),
             "{why}"
@@ -2820,9 +2921,33 @@ mod call_options_tests {
             reasoning_effort: None,
             ..opts
         };
-        let body = completion_body(Provider::Anthropic, "p", "m", &no_effort).unwrap();
+        let body =
+            completion_body(Provider::Anthropic, &[Turn::user("p")], "m", &no_effort).unwrap();
         assert_eq!(body["max_tokens"], 4096);
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    /// A conversation goes on the wire as its messages, in order, each with
+    /// its role; the rest of the request is the plain one's.
+    #[test]
+    fn a_conversation_sends_its_turns_in_order() {
+        let turns = [
+            Turn::user("fix it"),
+            Turn::assistant("    let s"),
+            Turn::user("only the body"),
+        ];
+        for p in [Provider::Anthropic, Provider::OpenAi] {
+            let body = completion_body(p, &turns, "m-1", &CallOptions::default()).unwrap();
+            assert_eq!(
+                serde_json::to_string(&body).unwrap(),
+                r#"{"max_tokens":1024,"messages":[{"content":"fix it","role":"user"},{"content":"    let s","role":"assistant"},{"content":"only the body","role":"user"}],"model":"m-1"}"#
+            );
+        }
+        assert_eq!(estimate_text(&turns), "fix it    let sonly the body");
+        assert!(matches!(
+            estimate_text(&[Turn::user("p")]),
+            std::borrow::Cow::Borrowed("p")
+        ));
     }
 
     /// A reasoning model on an OpenAI-compatible server (CERE, SGLang) that
@@ -2832,6 +2957,8 @@ mod call_options_tests {
     /// The same with `content` an empty string.
     const OPENAI_CUT_EMPTY: &str = r#"{"id":"chatcmpl-2","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"Let me think"},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836}}"#;
     const OPENAI_DONE: &str = r#"{"id":"chatcmpl-3","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":"    (c + n) % 26","reasoning_content":"wrap"},"finish_reason":"stop"}],"usage":{"prompt_tokens":812,"completion_tokens":40,"total_tokens":852}}"#;
+    /// Cut after the reasoning, partway through the answer.
+    const OPENAI_CUT_PARTIAL: &str = r#"{"id":"chatcmpl-4","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":"    let shifted = (c +","reasoning_content":"wrap at 26"},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836}}"#;
     /// Anthropic Messages: a body cut mid-line at the cap.
     const ANTHROPIC_CUT: &str = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"    let shifted = (c +"}],"stop_reason":"max_tokens","stop_sequence":null,"usage":{"input_tokens":700,"output_tokens":1024}}"#;
     const ANTHROPIC_DONE: &str = r#"{"id":"msg_02","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"    (c + n) % 26"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":700,"output_tokens":12}}"#;
@@ -2849,9 +2976,19 @@ mod call_options_tests {
                 Err(CompletionError::Truncated {
                     message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
                     tokens: 1836,
+                    // The thoughts in `reasoning_content` are not the answer.
+                    content: String::new(),
                 })
             );
         }
+        assert_eq!(
+            within_cap(Provider::OpenAi, OPENAI_CUT_PARTIAL, 1024),
+            Err(CompletionError::Truncated {
+                message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
+                tokens: 1836,
+                content: "    let shifted = (c +".into(),
+            })
+        );
         assert_eq!(
             within_cap(Provider::OpenAi, OPENAI_DONE, 1024),
             Ok(("    (c + n) % 26".to_string(), 852))
@@ -2865,6 +3002,7 @@ mod call_options_tests {
             Err(CompletionError::Truncated {
                 message: "reply truncated at max_tokens 4096 (stop_reason max_tokens)".into(),
                 tokens: 1724,
+                content: "    let shifted = (c +".into(),
             })
         );
         assert_eq!(
@@ -2999,6 +3137,19 @@ mod call_options_tests {
         let done = complete_with_options("fix it", "Inkling-2-Mini", &opts);
         let body_set = sent.join().unwrap();
 
+        let (base, sent) = serve_once(OPENAI_DONE);
+        std::env::set_var("AXON_AI_BASE_URL", &base);
+        let followed = complete_turns_with_options(
+            &[
+                Turn::user("fix it"),
+                Turn::assistant("    let s"),
+                Turn::user("only the body"),
+            ],
+            "Inkling-2-Mini",
+            &opts,
+        );
+        let body_turns = sent.join().unwrap();
+
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(k, v),
@@ -3014,6 +3165,7 @@ mod call_options_tests {
             Err(CompletionError::Truncated {
                 message: "reply truncated at max_tokens 1024 (finish_reason length)".into(),
                 tokens: 1836,
+                content: String::new(),
             })
         );
         let e = plain.unwrap_err();
@@ -3026,5 +3178,10 @@ mod call_options_tests {
             r#"{"max_tokens":8192,"messages":[{"content":"fix it","role":"user"}],"model":"Inkling-2-Mini","reasoning_effort":"low"}"#
         );
         assert_eq!(done, Ok(("    (c + n) % 26".to_string(), 852)));
+        assert_eq!(
+            body_turns,
+            r#"{"max_tokens":8192,"messages":[{"content":"fix it","role":"user"},{"content":"    let s","role":"assistant"},{"content":"only the body","role":"user"}],"model":"Inkling-2-Mini","reasoning_effort":"low"}"#
+        );
+        assert_eq!(followed, Ok(("    (c + n) % 26".to_string(), 852)));
     }
 }

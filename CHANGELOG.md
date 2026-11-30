@@ -72,6 +72,15 @@ receipt. The language, checker and interpreter are unchanged.
   exits 2, and `--unattended` refuses all three. `axon-ai` gains `CallOptions` and `complete_with_options`; the
   interpreter's `ai_complete` and its `AXON_BUDGET_TOKENS` reservation are unchanged. `forge-intel bench run`
   already passes the environment through to an `ai:` child.
+- **`ai:` generator salvage (FI-90 phase 2b):** `AXON_CORTEX_AI_SALVAGE=1` gives a reply cut at the reply cap ONE
+  follow-up request on the same conversation (same model, cap, effort and timeout): the prompt, the answer text that
+  arrived before the cap (never the separately returned reasoning) and a request for the replacement body alone. A
+  body it returns is that attempt's proposal, through the same validation, grant and hidden check, attributed
+  `ai:MODEL+salvage` in the episode's `proposed` event; a follow-up cut again, empty or failed leaves the attempt
+  `generator reply truncated at max_tokens N (...); salvage follow-up ...`. It belongs to the same proposal (one
+  `--max-proposals` unit) and is not started with less than the call timeout left before `--deadline-ms`. Unset or
+  `0` is today's behaviour; any other value exits 2; `--unattended` refuses it. `axon-ai` gains `Turn`, `Role` and
+  `complete_turns_with_options`, and `CompletionError::Truncated` carries the cut answer text (`content`).
 - **Direct native baseline arm (I009):** `forge-intel bench run --direct-generator cmd:<path>` adds a third arm,
   `direct_native`: the program is called once per task with no `cortex` and no strategy, reads the task file with
   the hidden check cut out on stdin and prints the corrected file; the harness appends the hidden check and runs the
