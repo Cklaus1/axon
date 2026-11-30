@@ -269,6 +269,26 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   build); T_python 0.5-0.7, so E2E_python about 0.49-0.69 against D near AG-5's 0.678 (most likely no win);
   T_rust ≥ T_python.
 
+## LV-4 planned run (appended 2026-11-29, before the run; `tasks/generation-levers-spec.md` LV-4)
+
+- Advisory lever A/B: `ae.py run --advisory --label gl-ebnf --cand-lever ebnf --seeds 0,1,2,3,4,5
+  --set-dir <private>/ae-1/frozen --base-bin B --cand-bin B`, B = `<private>/bins/main-77a0318c` (a copy of the
+  `xl/a` `971d565e` debug build; `axon-core` and `axon-intent` are unchanged from it on `main` `77a0318c`): `axon`
+  `bcb1e7d74dc41bcb`, `axon-intent` `cc531cb3983c12b6`, card 4 (sha256 `b17f46c270de5568`), grammar `axon grammar`
+  sha256 `f56ecf29e79a3131` (10,412 bytes). Lever `ebnf` on cand only; base is the same binaries without it.
+- Series `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:1896991117722df6` (amendment above). Card 4 stays on `main`
+  (human decision 2026-11-29). Starts after XL-R1 (and any XL-R1 resume) and by 15:30 so it ends before 01:30; no
+  `--ignore-blackout`.
+- Headline as in "Design": paired M1 FT-pass Δ (cand − base), family-clustered `SignFlip`, two-sided, k = 6.
+- Reported besides the headline: E0000 first tries per arm (expected about 0 on cand), E0001/E0102 per arm,
+  `finish_reason` length/repetition rate per arm, mean output tokens and call time per arm, Solve@3, CCP soundness
+  (M2s) per arm.
+- Prediction, written before the run [INFERENCE]: FT-pass up 3-8 points. E0000 was 16.9% of card-3 first tries, but a
+  program forced to parse can still fail on names, types or output (about 67% of check-passing card-3 programs passed
+  FT, so the ceiling is near 11 points). A drop is possible if forcing a form the model did not want degrades the rest
+  of the program; the length/repetition rate is the early sign. Power at k = 6 is 0.57 at 3 points and 0.81 at 4
+  (simulated at base FT-pass 0.21; likely lower at card 4's ~0.37), so the low end may come out NO CHANGE.
+
 ## Not in this file
 
 No task text, example, reference, family idea or canary (spec AE-3 contamination rules); those live only in the private store.
