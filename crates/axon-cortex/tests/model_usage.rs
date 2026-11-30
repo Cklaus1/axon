@@ -33,8 +33,11 @@ const CERE_FIX: &str = r#"{"id":"c1","object":"chat.completion","model":"Inkling
 /// A reply cut at the cap by a server that reports no reasoning count and no
 /// `cere` block.
 const PLAIN_CUT: &str = r#"{"id":"c2","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836}}"#;
+/// A CERE reply cut at the cap: the whole cap spent reasoning.
+const CERE_CUT: &str = r#"{"id":"c3","object":"chat.completion","model":"Inkling-2-Mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"Let me think"},"finish_reason":"length"}],"usage":{"prompt_tokens":812,"completion_tokens":1024,"total_tokens":1836,"completion_tokens_details":{"reasoning_tokens":1024},"cere":{"device_ms":9100,"queue_ms":0}}}"#;
 
-/// A loopback server answering every request with `reply` until dropped.
+/// A loopback server answering request `i` with `replies[i]` (the last one
+/// once they run out) until dropped.
 struct Stub {
     base: String,
     requests: Arc<AtomicUsize>,
@@ -44,6 +47,10 @@ struct Stub {
 
 impl Stub {
     fn serve(reply: &'static str) -> Stub {
+        Stub::serve_seq(vec![reply])
+    }
+
+    fn serve_seq(replies: Vec<&'static str>) -> Stub {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -85,7 +92,8 @@ impl Stub {
                     }
                 };
                 if complete {
-                    n.fetch_add(1, Ordering::SeqCst);
+                    let i = n.fetch_add(1, Ordering::SeqCst);
+                    let reply = replies[i.min(replies.len() - 1)];
                     let _ = write!(
                         conn,
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -124,6 +132,17 @@ fn workspace(name: &str) -> PathBuf {
 /// `cortex repair ... --json` on `broken.ax` with `generator`, the OpenAI
 /// codec pointed at `base`; the exit code and the parsed record.
 fn repair(name: &str, generator: &str, base: &str, extra: &[&str]) -> (i32, serde_json::Value) {
+    repair_with(name, generator, base, extra, &[])
+}
+
+/// [`repair`] with the extra environment `env`.
+fn repair_with(
+    name: &str,
+    generator: &str,
+    base: &str,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (i32, serde_json::Value) {
     let ws = workspace(name);
     let mut cmd = common::cortex();
     for k in [
@@ -135,6 +154,7 @@ fn repair(name: &str, generator: &str, base: &str, extra: &[&str]) -> (i32, serd
         "AXON_CORTEX_AI_MAX_TOKENS",
         "AXON_CORTEX_AI_REASONING_EFFORT",
         "AXON_CORTEX_AI_TIMEOUT_MS",
+        "AXON_CORTEX_AI_SALVAGE",
         "HTTP_PROXY",
         "http_proxy",
         "HTTPS_PROXY",
@@ -162,6 +182,7 @@ fn repair(name: &str, generator: &str, base: &str, extra: &[&str]) -> (i32, serd
             "--json",
         ])
         .args(extra)
+        .envs(env.iter().copied())
         .output()
         .expect("run cortex");
     let _ = std::fs::remove_dir_all(&ws);
@@ -231,6 +252,44 @@ fn a_cut_reply_records_its_usage_and_unreported_counts_stay_null() {
         assert!(usage["totals"][k].is_null(), "{k}: {usage}");
     }
     assert_eq!(usage["totals"]["completion_tokens"], 1024);
+}
+
+/// A reply cut at the cap and its salvage follow-up are two calls, the
+/// second marked `salvage`, and the totals sum both.
+#[test]
+fn a_salvaged_cut_reply_records_both_calls_and_sums_them() {
+    let stub = Stub::serve_seq(vec![CERE_CUT, CERE_FIX]);
+    let (code, v) = repair_with(
+        "salvage",
+        "ai:Inkling-2-Mini",
+        &stub.base,
+        &["--max-proposals", "1"],
+        &[("AXON_CORTEX_AI_SALVAGE", "1")],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(stub.requests.load(Ordering::SeqCst), 2);
+    let usage = &v["model_usage"];
+    let calls = usage["calls"].as_array().expect("model_usage.calls");
+    assert_eq!(calls.len(), 2, "{usage}");
+    let (cut, follow) = (&calls[0], &calls[1]);
+    assert_eq!(cut["salvage"], false);
+    assert_eq!(cut["finish_reason"], "length");
+    assert_eq!(cut["completion_tokens"], 1024);
+    assert_eq!(cut["reasoning_tokens"], 1024);
+    assert_eq!(cut["device_ms"], 9100);
+    assert_eq!(follow["salvage"], true);
+    assert_eq!(follow["finish_reason"], "stop");
+    assert_eq!(follow["completion_tokens"], 40);
+    let totals = &usage["totals"];
+    assert_eq!(totals["prompt_tokens"], 812 + 812);
+    assert_eq!(totals["completion_tokens"], 1024 + 40);
+    assert_eq!(totals["reasoning_tokens"], 1024 + 31);
+    assert_eq!(totals["device_ms"], 9100 + 412);
+    assert_eq!(totals["queue_ms"], 3);
+    assert_eq!(
+        totals["latency_ms"].as_u64(),
+        Some(cut["latency_ms"].as_u64().unwrap() + follow["latency_ms"].as_u64().unwrap())
+    );
 }
 
 /// `literal:` sends no model request: no `model_usage` block at all.

@@ -72,6 +72,15 @@ receipt. The language, checker and interpreter are unchanged.
   exits 2, and `--unattended` refuses all three. `axon-ai` gains `CallOptions` and `complete_with_options`; the
   interpreter's `ai_complete` and its `AXON_BUDGET_TOKENS` reservation are unchanged. `forge-intel bench run`
   already passes the environment through to an `ai:` child.
+- **`ai:` generator salvage (FI-90 phase 2b):** `AXON_CORTEX_AI_SALVAGE=1` gives a reply cut at the reply cap ONE
+  follow-up request on the same conversation (same model, cap, effort and timeout): the prompt, the answer text that
+  arrived before the cap (never the separately returned reasoning) and a request for the replacement body alone. A
+  body it returns is that attempt's proposal, through the same validation, grant and hidden check, attributed
+  `ai:MODEL+salvage` in the episode's `proposed` event; a follow-up cut again, empty or failed leaves the attempt
+  `generator reply truncated at max_tokens N (...); salvage follow-up ...`. It belongs to the same proposal (one
+  `--max-proposals` unit) and is not started with less than the call timeout left before `--deadline-ms`. Unset or
+  `0` is today's behaviour; any other value exits 2; `--unattended` refuses it. `axon-ai` gains `Turn`, `Role` and
+  `complete_turns_with_options`, and `CompletionError::Truncated` carries the cut answer text (`content`).
 - **Direct native baseline arm (I009):** `forge-intel bench run --direct-generator cmd:<path>` adds a third arm,
   `direct_native`: the program is called once per task with no `cortex` and no strategy, reads the task file with
   the hidden check cut out on stdin and prints the corrected file; the harness appends the hidden check and runs the
@@ -85,8 +94,10 @@ receipt. The language, checker and interpreter are unchanged.
   `finish_reason`, `latency_ms` (client wall time), CERE's `device_ms` and `queue_ms` (`usage.cere`) and `salvage`;
   and `totals` per numeric key. A count the reply did not carry is `null`, never 0, and a total is `null` when any
   call lacks it. The schema stays `cortex-repair/1` (additive); `literal:` and `cmd:` records are unchanged.
-  `axon-ai` gains `CallUsage`, `Metered` and `complete_with_options_metered`; `complete_with_options` and the
-  interpreter's paths return what they did. The generator trait gains `model_usage` (default `None`).
+  `axon-ai` gains `CallUsage`, `Metered`, `complete_turns_with_options_metered` and its one-turn case
+  `complete_with_options_metered`; `complete_with_options`, `complete_turns_with_options` and the interpreter's paths
+  return what they did. The generator trait gains `model_usage` (default `None`). A salvage follow-up
+  (`AXON_CORTEX_AI_SALVAGE=1`) is its own call, `salvage: true`.
 - **Bench rows reference the `cortex-repair/1` document:** `claim.report` is `{path, digest}` (the
   `<arm>/<task>.cortex-repair.json` copy in the output directory and its `sha256:`), not the embedded document,
   so `bench run` over 65+ tasks no longer exceeds the 1 MiB canonical cap. A row naming an absolute or `..` path, a

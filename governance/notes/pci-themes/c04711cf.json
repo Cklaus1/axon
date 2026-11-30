@@ -1,0 +1,4 @@
+{
+  "theme": "forge-intel FI-90 phase 2b ai: salvage",
+  "text": "REGISTRY TEXT ONLY in crates/axon-core/src (env_registry.rs gains the AXON_CORTEX_AI_SALVAGE row read by axon-cortex's ai: generator; no interpreter behaviour change)"
+}
