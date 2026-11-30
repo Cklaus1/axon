@@ -306,6 +306,39 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
 - Correction: the series amendment's "20:50" should read 20:42 (commit `77a0318c`, 20:42:07, before this run's
   20:42:14 start).
 
+## LV-4 attempt (recorded 2026-11-30): stopped, no result
+
+- Run `20261130-080006-gl-ebnf` started 08:00:06 as planned above and was stopped at 09:23 by the operator. Every
+  cand (grammar) call, 53/53, failed with the driver's `TimeoutError` at ~170 s (`TIMEOUT_S`,
+  `drivers/http-program.py:69`), i.e. infra; base calls finished (`stop`, mean 1,706 output tokens). Cand infra was
+  100%, so the run was INVALID by rule (> 5%); no Δ is computed and nothing is written to the trend file.
+- Cause, measured with single calls through the same driver, binaries and series (09:25-09:35): constrained decoding
+  costs about 0.4 s per output token, roughly linear in length. Same long prompt: no grammar 1,318 tokens in 3.6 s;
+  grammar `max_tokens` 100 in 27.7 s, 300 in 110.5 s. The short probe (51 tokens) took 38.5 s and 40.3 s on two
+  identical calls, so a repeat call is not faster. [INFERENCE] At ~1,700 tokens a cand call needs about 10-12 min.
+- LV-4 as specced cannot run on this CERE build; it waits for a decision (grammar or server side), not a rerun.
+
+## XL-R2 / XL-R3 planned runs (appended 2026-11-30, before the runs; `tasks/xlang-route-spec.md` §3)
+
+- XL-R2: `ae.py xlang translate --from 20261129-204214-xl-r1 --lang python --bin <private>/bins/main-77a0318c
+  --label xl-r2 --seeds 0,1,2,3,4,5 --set-dir <private>/ae-1/frozen --parallel 2`, `--generator http`, CERE, series
+  as amended, temperature 0.7, `max_tokens` 8192. D is fresh (no `--direct-from`: AG-5 ran on the old series), one
+  direct-Axon call chain per unit on card 4 with the same binaries.
+- XL-R3: `ae.py xlang translate --from 20261129-204214-xl-r1 --lang rust --bin <same> --label xl-r3
+  --direct-from <XL-R2 run>`, same settings; D is XL-R2's (equality proofs in `direct_reuse`). XL-R3 starts only if
+  XL-R2 exits 0 (not void, not INCOMPLETE).
+- Window: started 2026-11-30 ~09:40, normal 01:30 bound, no override. Priced at about 4.5 h (XL-R2, ~2,850 units at
+  XL-R1's rate) + 2.2 h (XL-R3) [INFERENCE].
+- Headline and decision rule as in the XL-R1 entry: Δ_X = E2E_X - D, paired by unit, family-clustered sign-flip,
+  95% CI; a route beats direct only if the CI excludes 0 on the positive side, and is then a confirm-run candidate on
+  seeds 6-11, never a default change (NHX-1).
+- Prediction, written before the runs [INFERENCE]: D about 0.6-0.7 (AG-5's 0.678 on the old build, card 4).
+  E2E_X = A_X x T_X (A: accepted source share, Python 0.982, Rust 0.962; T: verified share of the translations). A
+  translation is graded on the hidden examples, so a source that fails them rarely yields a passing program, and
+  E2E_X likely lands near or below S1_X (Python 0.856, Rust 0.607) times translation fidelity. With fidelity 0.6-0.8:
+  E2E_python about 0.51-0.68 (Δ_python negative or near 0); E2E_rust about 0.36-0.49 (Δ_rust negative). Most likely:
+  neither route beats direct.
+
 ## Not in this file
 
 No task text, example, reference, family idea or canary (spec AE-3 contamination rules); those live only in the private store.
