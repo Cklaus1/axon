@@ -343,6 +343,12 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   also killed `prod-cere-t4` and `cere-dev-g0` (same image); both were recreated at 09:34:22 on the same build
   (series probe 09:34:53 unchanged). 22/150 calls had failed (503 not_ready, refused, disconnected). XL-R2 restarts
   fresh under a new run id with the plan above unchanged.
+- XL-R2 attempt `20261130-093517-xl-r2` (09:35) was stopped by the operator at ~20:31 with 1,385/1,440 units per
+  side done, never scored (human decision 2026-11-30 "hold"). CERE slowed from 118-274 tok/s (09-16h, 7-17 s per
+  call, 0 timeouts) to 12-19 tok/s (18-20h, 121-159 s per call, 54 timeouts at 170 s); infra stood at 26 translate /
+  30 direct units and would have crossed 5% if the slowdown held. Cause unknown. XL-R2 reruns under a new run id with
+  the plan above unchanged once two CERE probes 15 min apart reach >= 100 tok/s; the reply cache replays the
+  finished calls and only the timed-out ones are re-asked. XL-R3 and LV-5 follow in order.
 
 ## LV-5 planned run (appended 2026-11-30, before the run; `tasks/generation-levers-spec.md` LV-5)
 
