@@ -3844,3 +3844,20 @@ The strict gate on `d89baf76` (2026-11-30, load average ~20) failed `scripts/tes
 `stage_end_records_exit_and_duration` (it saw `(stage 'S98 ok': 0.3s, exit 0)` where the assertion expected
 otherwise); run alone, 39 of 39 pass, and the next strict gates passed. Like O-FI-3 the check depends on timing.
 Fix: compare the recorded exit and a duration bound that does not depend on scheduling. Not fixed; recorded only.
+## generation-levers LV-4 run, 2026-11-30 (out of scope of `tasks/generation-levers-spec.md`)
+
+### O-LV-05 - [high] `axon.gbnf` costs about 0.2-0.25 s of xgrammar mask time per token, so LV-4 cannot run
+LV-4 (`20261130-080006-gl-ebnf`) was stopped and is void: all 53 grammar calls hit the driver's 170 s timeout
+(`PREREG-ae.md` "LV-4 attempt"). Measured offline in the served image (xgrammar 0.2.1, the model's tokenizer,
+`--network none`, CPU, host load 11-23; scripts in `/var/tmp/r51-tmp/gbnf-prof/`): `fill_next_token_bitmask` on
+`examples/traits_demo.ax` (912 tokens) costs mean 220 ms, p50 13 ms, p90 753 ms, max 1.5 s, 200 s in total. The cost
+sits at statement and expression starts: after indentation (17% of the total), after `{\n`, `}`, `=>` and `=`.
+A tiny grammar costs about 1 ms per token on the same CERE (228 tokens in 0.94 s live).
+Tried, all language-preserving: chunking single-character loops (`(A | [c])*` -> `(A | [c]+)*`) removes the cost
+inside string literals (toy: 64 ms -> 0.1 ms), but inlining the whitespace rules as well leaves traits_demo
+unchanged (mean 243 ms) and gives a 46 KB grammar (cap `MAX_GRAMMAR_BYTES` = 16,384) that takes 17 s to compile. A
+single flat precedence ladder (`un (s bop wa un)*`) cut the p50 on interpolation.ax from 455 ms to 185 ms, but it
+changes the language: it is only sound if the parser accepts every operator chain it admits, which is unchecked.
+[INFERENCE] The remaining cost is the number of live parses at a statement start: the line-context (`ex`/`cx`/`ax`)
+and paren-context (`pe`/`pc`/`pa`) copies of the expression ladder are all live there. Removing it needs a grammar
+redesign that may accept fewer `examples/` (completeness) or more texts (soundness), or a faster xgrammar in CERE.

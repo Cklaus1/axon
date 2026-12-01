@@ -10,7 +10,13 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
 - set version: `ae-1.0`
 - A/A null SD: `0.0179` (headline FT-pass Δ, as a fraction; the weekly screen's rerun trigger is |Δ| ≥ 2.5 × this)
 - manifest sha256: `5015c9ff1432548808990e55cd13ac2a214a1f93d5f1dd1334ef6437dfb50008` (`<private>/ae-1/frozen/manifest.json`)
-- model series: `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:722357d5e54ae8d8` (genviab `http_series`)
+- model series: `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:1896991117722df6` (genviab `http_series`)
+  `[AMENDED 2026-11-29 20:50, human decision "amend": was `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:722357d5e54ae8d8`
+  (pilot through AG-5). CERE was redeployed 2026-11-29 ~20:34: same `/v1/models` entry, new server build (recipe
+  `qwen38-flash-next-native-rows16-v102`, lock `c72ad5b0104fe386`, config `8fdb451a2e6e07a0`). The spec's bridge-model
+  run (authoring-eval §3) is impossible because the old build is retired, so the trend line breaks at AG-5: no Δ is
+  computed across the break (D11), and AG-5 cannot be `--confirm`ed (`ae.py:687`); a card-4 check is a fresh paired
+  run on this series. Set version, manifest and A/A SD are unchanged; the A/A SD was measured on the old build.]`
 
 ## Design (canon: tasks/authoring-eval-spec.md §2, §3, D1-D12)
 
@@ -237,6 +243,127 @@ The pins are read verbatim (`- key: \`value\``); a run whose manifest sha or ser
   the wrong type, declare-then-assign) more than they remove the targets themselves.
 - O-AG-03 re-measure (planned above): the trailing-newline share of wrong-output rows is 9/30 = 30% on both cards
   (Fisher p = 1.00); details in `tasks/opportunities.md` O-AG-03.
+
+## XL-R1 planned run (appended 2026-11-29, before the run; `tasks/xlang-route-spec.md` §3)
+
+- Source run: `ae.py xlang run --label xl-r1 --langs rust,python --seeds 0,1,2,3,4,5 --set-dir <private>/ae-1/frozen
+  --parallel 2`, `--generator http`, CERE, temperature 0.7, `max_tokens` 8192, reply cache `<private>/cache`. Python
+  is fresh, not `--python-from` AG-5: AG-5 ran on the old series (amendment above), so no AG-5 row is reused and the
+  reply cache misses on the new series.
+- Window: the normal 01:30 CERE bound, without `--ignore-blackout` (human decision 2026-11-29: XL-R1 tonight, LV-4
+  tomorrow by 15:30). Priced at about 4-5 h [INFERENCE], against about 4.7 h of window. If it ends INCOMPLETE, the
+  rerun on the same seeds after 08:00 replays finished units from the cache; that rerun is the source run, and its
+  wall is reported as n/a (XLI-4).
+- Pins: series `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:1896991117722df6`; `RUSTC`
+  `/root/.rustup/toolchains/nightly-2026-07-11-x86_64-unknown-linux-gnu/bin/rustc` (1.99.0-nightly 375b1431b
+  2026-07-10), `rust_pin` sha256 `6f574c9ed67c58bd`; harness at `main` (xlang-route merged in `68687bb0`; `genviab`
+  unchanged since). XL-R2/R3 binaries: `xl/a` `971d565e` debug build, `axon` `bcb1e7d74dc41bcb`, `axon-intent`
+  `cc531cb3983c12b6`, card 4 (sha256 `b17f46c270de5568`, as AG-5's cand).
+- Metrics as in the spec's XL-5: S1 (round-0 source verified), S3 (verified within 3 repairs), A (accepted), T
+  (translation verified given an accepted source), E2E (route verified per unit), D (direct Axon, fresh in XL-R2 on
+  this series, shared with XL-R3). Primary contrast: Δ_X = E2E_X − D, paired by unit, family-clustered sign-flip,
+  95% CI. Infra and tempting units leave every denominator; infra > 5% marks a run INVALID.
+- Decision rule: a route "beats direct" only if Δ_X's 95% CI excludes 0 on the positive side. Such a route is a
+  candidate for a confirm run on fresh seeds (6-11), never a default change (NHX-1).
+- Prediction, written before the run [INFERENCE]: S1_rust 0.6-0.8; S3_python about 0.9 (AG-5's 0.910 on the old
+  build); T_python 0.5-0.7, so E2E_python about 0.49-0.69 against D near AG-5's 0.678 (most likely no win);
+  T_rust ≥ T_python.
+
+## LV-4 planned run (appended 2026-11-29, before the run; `tasks/generation-levers-spec.md` LV-4)
+
+- Advisory lever A/B: `ae.py run --advisory --label gl-ebnf --cand-lever ebnf --seeds 0,1,2,3,4,5
+  --set-dir <private>/ae-1/frozen --base-bin B --cand-bin B`, B = `<private>/bins/main-77a0318c` (a copy of the
+  `xl/a` `971d565e` debug build; `axon-core` and `axon-intent` are unchanged from it on `main` `77a0318c`): `axon`
+  `bcb1e7d74dc41bcb`, `axon-intent` `cc531cb3983c12b6`, card 4 (sha256 `b17f46c270de5568`), grammar `axon grammar`
+  sha256 `f56ecf29e79a3131` (10,412 bytes). Lever `ebnf` on cand only; base is the same binaries without it.
+- Series `cere:Qwen3.8-Flash-Next:796f2f99a2fe5c02:1896991117722df6` (amendment above). Card 4 stays on `main`
+  (human decision 2026-11-29). Starts after XL-R1 (and any XL-R1 resume) and by 15:30 so it ends before 01:30; no
+  `--ignore-blackout`.
+- Headline as in "Design": paired M1 FT-pass Δ (cand − base), family-clustered `SignFlip`, two-sided, k = 6.
+- Reported besides the headline: E0000 first tries per arm (expected about 0 on cand), E0001/E0102 per arm,
+  `finish_reason` length/repetition rate per arm, mean output tokens and call time per arm, Solve@3, CCP soundness
+  (M2s) per arm.
+- Prediction, written before the run [INFERENCE]: FT-pass up 3-8 points. E0000 was 16.9% of card-3 first tries, but a
+  program forced to parse can still fail on names, types or output (about 67% of check-passing card-3 programs passed
+  FT, so the ceiling is near 11 points). A drop is possible if forcing a form the model did not want degrades the rest
+  of the program; the length/repetition rate is the early sign. Power at k = 6 is 0.57 at 3 points and 0.81 at 4
+  (simulated at base FT-pass 0.21; likely lower at card 4's ~0.37), so the low end may come out NO CHANGE.
+
+## XL-R1 result (recorded 2026-11-30): valid
+
+- Run `20261129-204214-xl-r1`, 20:42-01:17 (16,510 s), $0, inside the normal window. Series
+  `…:1896991117722df6`; infra 0/2880; 0 canary hits; reply cache 43 hits / 3,693 calls, 22 replayed, 0 mismatches.
+
+| Arm | n | FT-pass (S1) | Solve@3 (S3) | accepted (A) | false acceptance |
+|---|---|---|---|---|---|
+| Rust | 1440 | 0.607 | 0.820 | 0.962 | 0.142 |
+| Python | 1440 | 0.856 | 0.910 | 0.982 | 0.072 |
+
+- Prediction check: S1_rust 0.607 is at the low end of the predicted 0.6-0.8; S3_python 0.910 matches "about 0.9".
+  The source rates alone decide nothing: the question is E2E against D, measured by XL-R2/R3 (D fresh on this series).
+- Descriptive only (Δ is never computed across series): AG-5's Python arm on the old build had FT-pass 0.848 and
+  Solve@3 0.910.
+- Correction: the series amendment's "20:50" should read 20:42 (commit `77a0318c`, 20:42:07, before this run's
+  20:42:14 start).
+
+## LV-4 attempt (recorded 2026-11-30): stopped, no result
+
+- Run `20261130-080006-gl-ebnf` started 08:00:06 as planned above and was stopped at 09:23 by the operator. Every
+  cand (grammar) call, 53/53, failed with the driver's `TimeoutError` at ~170 s (`TIMEOUT_S`,
+  `drivers/http-program.py:69`), i.e. infra; base calls finished (`stop`, mean 1,706 output tokens). Cand infra was
+  100%, so the run was INVALID by rule (> 5%); no Δ is computed and nothing is written to the trend file.
+- Cause, measured with single calls through the same driver, binaries and series (09:25-09:35): constrained decoding
+  costs about 0.4 s per output token, roughly linear in length. Same long prompt: no grammar 1,318 tokens in 3.6 s;
+  grammar `max_tokens` 100 in 27.7 s, 300 in 110.5 s. The short probe (51 tokens) took 38.5 s and 40.3 s on two
+  identical calls, so a repeat call is not faster. [INFERENCE] At ~1,700 tokens a cand call needs about 10-12 min.
+- LV-4 as specced cannot run on this CERE build; it waits for a decision (grammar or server side), not a rerun.
+
+## XL-R2 / XL-R3 planned runs (appended 2026-11-30, before the runs; `tasks/xlang-route-spec.md` §3)
+
+- XL-R2: `ae.py xlang translate --from 20261129-204214-xl-r1 --lang python --bin <private>/bins/main-77a0318c
+  --label xl-r2 --seeds 0,1,2,3,4,5 --set-dir <private>/ae-1/frozen --parallel 2`, `--generator http`, CERE, series
+  as amended, temperature 0.7, `max_tokens` 8192. D is fresh (no `--direct-from`: AG-5 ran on the old series), one
+  direct-Axon call chain per unit on card 4 with the same binaries.
+- XL-R3: `ae.py xlang translate --from 20261129-204214-xl-r1 --lang rust --bin <same> --label xl-r3
+  --direct-from <XL-R2 run>`, same settings; D is XL-R2's (equality proofs in `direct_reuse`). XL-R3 starts only if
+  XL-R2 exits 0 (not void, not INCOMPLETE).
+- Window: started 2026-11-30 ~09:40, normal 01:30 bound, no override. Priced at about 4.5 h (XL-R2, ~2,850 units at
+  XL-R1's rate) + 2.2 h (XL-R3) [INFERENCE].
+- Headline and decision rule as in the XL-R1 entry: Δ_X = E2E_X - D, paired by unit, family-clustered sign-flip,
+  95% CI; a route beats direct only if the CI excludes 0 on the positive side, and is then a confirm-run candidate on
+  seeds 6-11, never a default change (NHX-1).
+- Prediction, written before the runs [INFERENCE]: D about 0.6-0.7 (AG-5's 0.678 on the old build, card 4).
+  E2E_X = A_X x T_X (A: accepted source share, Python 0.982, Rust 0.962; T: verified share of the translations). A
+  translation is graded on the hidden examples, so a source that fails them rarely yields a passing program, and
+  E2E_X likely lands near or below S1_X (Python 0.856, Rust 0.607) times translation fidelity. With fidelity 0.6-0.8:
+  E2E_python about 0.51-0.68 (Δ_python negative or near 0); E2E_rust about 0.36-0.49 (Δ_rust negative). Most likely:
+  neither route beats direct.
+- XL-R2 attempt `20261130-092926-xl-r2` (started 09:29, not ~09:40) was stopped at 09:34 and is void, never
+  scored: operator error - a `docker kill` filtered by image ancestor, meant for a leftover offline xgrammar probe,
+  also killed `prod-cere-t4` and `cere-dev-g0` (same image); both were recreated at 09:34:22 on the same build
+  (series probe 09:34:53 unchanged). 22/150 calls had failed (503 not_ready, refused, disconnected). XL-R2 restarts
+  fresh under a new run id with the plan above unchanged.
+- XL-R2 attempt `20261130-093517-xl-r2` (09:35) was stopped by the operator at ~20:31 with 1,385/1,440 units per
+  side done, never scored (human decision 2026-11-30 "hold"). CERE slowed from 118-274 tok/s (09-16h, 7-17 s per
+  call, 0 timeouts) to 12-19 tok/s (18-20h, 121-159 s per call, 54 timeouts at 170 s); infra stood at 26 translate /
+  30 direct units and would have crossed 5% if the slowdown held. Cause unknown. XL-R2 reruns under a new run id with
+  the plan above unchanged once two CERE probes 15 min apart reach >= 100 tok/s; the reply cache replays the
+  finished calls and only the timed-out ones are re-asked. XL-R3 and LV-5 follow in order.
+
+## LV-5 planned run (appended 2026-11-30, before the run; `tasks/generation-levers-spec.md` LV-5)
+
+- Advisory lever A/B: `ae.py run --advisory --label gl-slice --cand-lever card-slice --seeds 0,1,2,3,4,5
+  --set-dir <private>/ae-1/frozen --base-bin B --cand-bin B`, with the same B, card 4 and series as the LV-4 plan above.
+  Lever `card-slice` (`--card-sections auto`) on cand only; base is the same binaries with the full card. It runs
+  before LV-4 because LV-4 waits on `tasks/grammar-speed-spec.md` (human decision 2026-11-30, "redesign").
+- Starts after XL-R3 exits. One CERE run at a time; no `--ignore-blackout`. If it is INCOMPLETE at 01:30, it resumes
+  after 08:00 under the same plan (the reply cache replays finished units).
+- Headline as in "Design": paired M1 FT-pass Δ (cand − base), family-clustered `SignFlip`, two-sided, k = 6.
+- Reported besides the headline: E0001 per arm, safety-net fire count, the programs that call a builtin from an
+  omitted section, mean prompt tokens and `cached_tokens` share per arm, call time per arm, Solve@3.
+- Prediction, written before the run [INFERENCE]: |Δ| < 2 points (NO CHANGE). On this set 236/240 tasks get the same
+  7.7 KB cut, about 2.7k fewer input tokens per call. NO CHANGE shows only that no change of about 4-5 points or more
+  occurred (power as in LV-4). A drop would show that the full card's unused sections carry rules the model uses.
 
 ## Not in this file
 
