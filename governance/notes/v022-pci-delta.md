@@ -16,9 +16,9 @@ script), or if a later commit touches `crates/axon-core/src` (the note is then s
 `python3 tasks/r51-pci-regen.py`).
 
 <!-- BEGIN MECHANICAL (scripts/pci_delta.py) -->
-generated-at: 183a4b7c59d458317b81e3b1acfaef596fd61ed2
+generated-at: c04711cf996d664f59c852551bd587449ea6bd7e
 
-`git diff --numstat 31413ca7..183a4b7c -- crates/axon-core/src`:
+`git diff --numstat 31413ca7..c04711cf -- crates/axon-core/src`:
 
 | file | added | removed |
 |---|---|---|
@@ -55,7 +55,7 @@ generated-at: 183a4b7c59d458317b81e3b1acfaef596fd61ed2
 | `crates/axon-core/src/complexity.rs` | 1 | 0 |
 | `crates/axon-core/src/doc.rs` | 1 | 0 |
 | `crates/axon-core/src/effects.rs` | 757 | 126 |
-| `crates/axon-core/src/env_registry.rs` | 28 | 11 |
+| `crates/axon-core/src/env_registry.rs` | 32 | 11 |
 | `crates/axon-core/src/error.rs` | 56 | 23 |
 | `crates/axon-core/src/fmt.rs` | 355 | 33 |
 | `crates/axon-core/src/grammar.rs` | 209 | 0 |
@@ -109,9 +109,9 @@ generated-at: 183a4b7c59d458317b81e3b1acfaef596fd61ed2
 | `crates/axon-core/src/time_passes.rs` | 189 | 0 |
 | `crates/axon-core/src/token.rs` | 560 | 71 |
 | `crates/axon-core/src/types.rs` | 120 | 2 |
-| total | 74469 | 10142 |
+| total | 74473 | 10142 |
 
-`git log --reverse 31413ca7..183a4b7c -- crates/axon-core/src`:
+`git log --reverse 31413ca7..c04711cf -- crates/axon-core/src`:
 
 | commit | theme | what it does to pass/fail (from its message) |
 |---|---|---|
@@ -595,7 +595,9 @@ generated-at: 183a4b7c59d458317b81e3b1acfaef596fd61ed2
 | e371d56f | LV-1 axon grammar | DOC only (grammar.rs comments): round-6 >-run parity rule for nested generic closings. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
 | 2fca47b8 | LV-1 axon grammar | FORMAT only (cargo fmt): lib.rs moves the `pub mod grammar;` declaration after `pub mod error;`. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
 | 183a4b7c | LV-1 axon grammar | HELP text only (main.rs doc comment of the `axon grammar` verb, rendered by `axon reference` and --help): `constrained-decoding` is no longer split across two doc lines; AXON_REFERENCE.md regenerated with the new verb. No pass/fail change: the lexer, parser, checker and interpreter are not touched; no program's verdict changes. |
-| 480 commits | | |
+| 01cdc3fd | forge-intel FI-90 reply cap | REGISTRY TEXT ONLY in crates/axon-core/src (env_registry.rs gains the AXON_CORTEX_AI_MAX_TOKENS/REASONING_EFFORT/TIMEOUT_MS rows read by axon-ai/axon-cortex; no interpreter behaviour change) |
+| c04711cf | forge-intel FI-90 phase 2b ai: salvage | REGISTRY TEXT ONLY in crates/axon-core/src (env_registry.rs gains the AXON_CORTEX_AI_SALVAGE row read by axon-cortex's ai: generator; no interpreter behaviour change) |
+| 482 commits | | |
 <!-- END MECHANICAL -->
 
 

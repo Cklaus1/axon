@@ -45,3 +45,9 @@
   check run through `crates/axon-forge-fabric` cites Compute Fabric's execution receipt, and that classes E3-E5
   also need a hardware-isolated execution, so a receipt from a non-isolated backend stops at E2 (deviation 1).
   No specification, schema, fixture or vector changed.
+- After FI-90 run D (2026-11-30): `IMPLEMENTATION_STATUS.md` deviation 12 states that `bench run` keeps its rows in
+  `rows.jsonl` as it goes, with `bench assemble`, `--resume`, `--jobs` and the salvage arm; deviation 6 that a
+  report refuses an incomplete run record; deviation 7 that the latency is not claimed for a run of concurrent
+  jobs. No specification, schema, fixture or vector changed.
+- Later the same day: deviation 12 adds the rows' `model_usage` block, the report's descriptive throughput and
+  truncation metrics, and `bench run --stop-before`. No specification, schema, fixture or vector changed.

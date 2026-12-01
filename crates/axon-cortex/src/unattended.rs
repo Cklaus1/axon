@@ -49,6 +49,12 @@ pub const REFUSED_ENV: &[&str] = &[
     crate::label::LABEL_ENV,
     "CORTEX_MODEL",
     "AXON_CORTEX_GENERATOR_TIMEOUT_MS",
+    // The `ai:` request settings (`ai.rs`): a reply cap, a reasoning effort,
+    // a timeout or a salvage follow-up the envelope never signed.
+    "AXON_CORTEX_AI_MAX_TOKENS",
+    "AXON_CORTEX_AI_REASONING_EFFORT",
+    "AXON_CORTEX_AI_TIMEOUT_MS",
+    "AXON_CORTEX_AI_SALVAGE",
     "AXON_AI_MOCK",
     "AXON_AI_REPLAY",
     "HTTP_PROXY",

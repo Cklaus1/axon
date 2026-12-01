@@ -257,3 +257,69 @@ cortex when Rust sources changed since the incumbent's commit. The valid measure
 are the first run (`…-regress-e2f5fb48de52`, cortex `e052ea815762ad13`, WORSE on wall seconds under
 load average ≈ 48) and the next one (`…-regress-ac149215c350`, same cortex, PASS against the main
 replicate: 108/115, 0 false successes; wall seconds 42 worse / 61 better, p = 0.0756, load ≈ 12–20).
+
+## Amendment 4 (2026-11-30): the receipt runs on local CERE inference
+
+Owner decision, 2026-11-30, written before any run under it. Why: the last
+receipt under amendment 3 was judged WORSE on wall seconds alone, with
+identical correctness (all tasks both runs attempted verified, the same 142
+proposals). Most of that wall time was OpenRouter API latency, which Cortex
+does not control. A local CERE server is free and measures our own stack.
+
+Amended, replacing "Configuration", the speed step of "Decision rule", the
+incumbent of amendments 2 and 3 (item 4) and "Spend cap":
+
+1. **Configuration.** From 2026-11-30 the receipt config is LOCAL (no
+   OpenRouter, no micode, no key that bills): model `Inkling-2-Mini` on a CERE
+   server inside a GPU0 ticket, through cortex's own in-process `ai:`
+   generator (`run_ab.py --transport cere-ai --base-url URL --key-env VAR`;
+   `AXON_AI_PROVIDER=openai`). The ranker is `spectrum` (the spectrum order;
+   no model, deterministic), the audit is off, the walk is breadth,
+   `--candidates 6`, budget 8. The request settings are pinned as FI-90
+   section 8 froze them: `AXON_CORTEX_AI_MAX_TOKENS=8192`,
+   `AXON_CORTEX_AI_REASONING_EFFORT=low`, `AXON_CORTEX_AI_TIMEOUT_MS=300000`,
+   salvage off. They are recorded in the run's config (`settings`) and in each
+   row's `meta.ai_settings`, and `scorecard.py` refuses rows whose settings
+   differ. `run_ab.py` refuses, before any task, a cortex whose `--help` does
+   not name these settings and `model_usage` (one built before them would run
+   its defaults and report no proposals). The corpus and set are amendment
+   3's: `receipt-corpus.json`, `--set receipt`, 115 tasks in three legs.
+2. **Repair digest.** The receipt now generates through `ai.rs` and
+   `crates/axon-ai/src`, so both are on the repair path: `ai.rs` is no longer
+   excluded and `crates/axon-ai/src/*.rs` is added, as the driver scripts were
+   for micode. Every repair digest therefore changes once, at this amendment.
+3. **Paired run.** One `scorecard.py regress --base-url URL --key-env VAR`
+   invocation is one SESSION: it measures main (a detached worktree at `git
+   merge-base HEAD origin/main`, built into its own `target/`) and then HEAD,
+   back to back against the one live server, and records both runs with the
+   same `receipt_session`. HEAD's incumbent is main's run of that session.
+   Rows another session left are never resumed.
+4. **Era.** The first local run of main (`regress --main-only`, or main's run
+   in the first paired session) is the new incumbent, judged WITHOUT an
+   incumbent, as amendment 2's first run was: false successes only. Old
+   receipts (amendments 2 and 3, the Haiku config) stay in the history as
+   they were recorded, and their verdicts count for the digests they measured
+   when dated on or before 2026-11-30. No run is ever compared with a run of
+   another era: a run's incumbent must share its set, corpus and every config
+   key (model, transport, ranker, audit, walk, candidates, budget, settings),
+   and `add` refuses one that does not.
+5. **Decision rule.** Correctness is judged as before, on the pooled 115
+   tasks: a false success fails; fewer verified with exact McNemar p < 0.05
+   fails. The effort sign tests on proposals per task and cost per task are
+   unchanged (cost is $0 per row, so it ties out).
+6. **Time rule, the change stated plainly.** Wall seconds per task GATE only
+   when both runs come from the same session (the same ticket and the same
+   server: same `receipt_session`). Then the existing exact sign test applies
+   unchanged. Otherwise, on a shared GPU, wall time is reported descriptively
+   (`descriptive` in the comparison) and is NOT a criterion of the rule. A
+   paired `regress` always produces a same-session pair; a run judged against
+   main's run of another session (for example a `--main-only` run) gets the
+   descriptive wall figure only. Runs of a remote transport (amendments 2 and
+   3) keep the old wall rule.
+7. **Spend cap.** Nothing is billed. `RECEIPT_CAP_USD` ($1.00 per invocation)
+   stays as a guard on whatever a row reports. The GPU ticket's time bound is
+   the operator's limit.
+8. **Until main can run it.** Main's cortex must honour the pinned settings.
+   Until the commit that adds them is on main, a paired run refuses at main's
+   measurement, before the HEAD run; there is no local receipt to be had
+   before then.

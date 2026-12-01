@@ -3825,6 +3825,25 @@ be found and killed, which belongs in `axon-jobctl` beside O-FI-1 (it needs `prc
 `setsid`; no test covers the double fork, which is the gap.
 `[FIXED 2026-11-29: fi/jobctl (f17f1e05): opt-in child-subreaper calls in axon-jobctl (become_child_subreaper, Job::spawn_subreaper, kill_adopted), used by GroupRunner only. The runner's process and every leader are subreapers, so what a run orphans stays with its leader while the leader lives and is killed and reaped by the runner once the leader is reaped: at a deadline, on cancellation and after a leader that exited by itself, without reaching a run still live on another thread. The /proc tree walk and the extern block are gone. Tests: tests/proc.rs a_double_forked_descendant_is_killed_at_the_deadline, a_double_forked_descendant_of_a_leader_that_exited_is_killed, the_end_of_one_run_spares_the_descendants_of_a_run_still_live. Still escapes (IMPLEMENTATION_STATUS.md deviation 13): a process the user may not signal and what is below it, a descendant that joins the runner process's own group, work handed to a non-descendant, and everything outside the group where there is no subreaper or no /proc. The CX-13 seam (FI-97) remains the fix for those.]`
 
+### O-FI-3 - [low] `axon-os` `acc_a5_deterministic_detection` bounds wall-clock latency under host load
+`acc_a5_deterministic_detection` (`crates/axon-os/tests/r29_compliance.rs:205-232`) asserts two detection latencies
+differ by under 500 ms. On `fi/int` head 91f0c0a4 the strict gate (2026-11-29) failed at stage 'R29 acceptance gate'
+on it; reproduction: 1 failure in 25 runs of `cargo test -p axon-os --test r29_compliance` (diff=500.270943ms) at
+host load average ~48. The next strict gate on a753d4ee passed. The bound depends on host scheduling, not on the
+detector. Fix: assert a bound that does not (both runs detect via the same mechanism / poll count), or widen it with
+a stated justification. Not fixed; recorded only.
+
+### O-FI-4 - [med] `axon-core` full `--all-features` test suite crashes (SIGSEGV) on `origin/main`
+Reported by the UsageMetrics lane (2026-11-30): `cargo test -p axon-core --all-features` died with SIGSEGV in 4 of 12
+runs, on `origin/main` before the FI wave as well; not reproduced by the integrator. The strict gate runs only
+targeted `axon-core` stages, so it does not see it. `tools/pregate.sh` skips that suite for this reason. Fix: find the
+crashing binary/test (run under `RUST_BACKTRACE=1` and a core dump). Not fixed; recorded only.
+
+### O-FI-5 - [low] gate-lane self-test `stage_end_records_exit_and_duration` fails under host load
+The strict gate on `d89baf76` (2026-11-30, load average ~20) failed `scripts/test_gate_lane.py`
+`stage_end_records_exit_and_duration` (it saw `(stage 'S98 ok': 0.3s, exit 0)` where the assertion expected
+otherwise); run alone, 39 of 39 pass, and the next strict gates passed. Like O-FI-3 the check depends on timing.
+Fix: compare the recorded exit and a duration bound that does not depend on scheduling. Not fixed; recorded only.
 ## generation-levers LV-4 run, 2026-11-30 (out of scope of `tasks/generation-levers-spec.md`)
 
 ### O-LV-05 - [high] `axon.gbnf` costs about 0.2-0.25 s of xgrammar mask time per token, so LV-4 cannot run

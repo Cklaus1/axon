@@ -210,10 +210,10 @@ pub struct ProposedPatch {
 
 /// Why no proposal was produced.
 ///
-/// Three reasons, not one, because they imply different remedies — the same
+/// Four reasons, not one, because they imply different remedies — the same
 /// discipline `EpisodeOutcome` applies to how an episode ends. "It did not
-/// work" would collapse a missing API key, a model declining, and a malformed
-/// answer into one unactionable fact.
+/// work" would collapse a missing API key, a model declining, a reply cut at
+/// the reply cap and a malformed answer into one unactionable fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationFailure {
     /// No generator could be reached — offline, unconfigured, out of quota.
@@ -221,6 +221,11 @@ pub enum GenerationFailure {
     Unavailable(String),
     /// A generator was reached and declined to propose.
     Declined(String),
+    /// The reply stopped at the reply cap (`max_tokens`): what arrived is cut,
+    /// or empty when a reasoning model spent the cap thinking. Not a
+    /// proposal; the remedy is the cap or the reasoning effort, not the
+    /// prompt. The text names the cap.
+    Truncated(String),
     /// Something was returned and it is not usable — empty, oversized, or
     /// otherwise failing the stated constraints.
     Invalid(String),
@@ -231,6 +236,7 @@ impl std::fmt::Display for GenerationFailure {
         match self {
             GenerationFailure::Unavailable(s) => write!(f, "generator unavailable: {s}"),
             GenerationFailure::Declined(s) => write!(f, "generator declined: {s}"),
+            GenerationFailure::Truncated(s) => write!(f, "generator {s}"),
             GenerationFailure::Invalid(s) => write!(f, "proposal invalid: {s}"),
         }
     }
@@ -260,6 +266,14 @@ pub trait PatchGenerator {
     /// the walk deadline (`None`: it can be, or it returns at once). The walk
     /// does not start a call with less time than this left.
     fn uncancellable_for(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Every model request this generator has sent, in order, salvage
+    /// follow-ups included: the `model_usage` block of `cortex-repair/1`.
+    /// `None` (no block) for a generator whose requests this process cannot
+    /// see or makes none (`literal:`, `cmd:`).
+    fn model_usage(&self) -> Option<Vec<crate::usage::ModelCall>> {
         None
     }
 }

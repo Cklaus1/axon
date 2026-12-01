@@ -2,13 +2,15 @@
 //!
 //! In a temp directory, with the built binary only:
 //!
-//! 1. `forge-intel bench run` over the fixture tasks with a stub generator;
+//! 1. `forge-intel bench run` over the fixture tasks with a stub generator
+//!    and a stub direct native program;
 //! 2. `forge-intel perf report` over the run record it printed;
 //! 3. `forge-intel validate performance-report-payload` on that report.
 //!
-//! Signal: three exit 0, the same denominator in both arms, `recommendation`
-//! `HOLD`, a `mock_generator` limitation, and `git status --short --ignored`
-//! of the repository identical before and after.
+//! Signal: three exit 0, the same denominator in all three arms,
+//! `recommendation` `HOLD`, a `mock_generator` limitation, no
+//! `baseline_not_measured` limitation, and `git status --short --ignored` of
+//! the repository identical before and after.
 
 mod common;
 
@@ -17,7 +19,9 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-use axon_forge_intel::bench::{ARM_BASELINE, ARM_FIXED_STRATEGY};
+use axon_forge_intel::bench::{
+    ARM_BASELINE, ARM_DIRECT_NATIVE, ARM_FIXED_STRATEGY, DIRECT_PROMPT_HEAD,
+};
 use axon_forge_intel::contracts::{Contract, Termination, DIRECT_NATIVE};
 use axon_forge_intel::strategy::{strategy_profile, StrategyConfiguration};
 
@@ -103,6 +107,18 @@ fn smoke_bench_run_perf_report_validate() {
         },
     });
     std::fs::write(at("comparison.json"), comparison.to_string()).unwrap();
+    // The stub direct program: the prompt without its head, `+ 2` made `* 2`.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let head_lines = DIRECT_PROMPT_HEAD.lines().count();
+        std::fs::write(
+            at("direct.sh"),
+            format!("#!/bin/sh\nsed '1,{head_lines}d; s/n + 2/n * 2/'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(at("direct.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let direct = format!("cmd:{}", text(&at("direct.sh")));
 
     // 1. bench run. The deadlines are generous: a loaded host must not turn
     // the run into timeouts.
@@ -123,6 +139,8 @@ fn smoke_bench_run_perf_report_validate() {
             GENERATOR,
             "--out",
             text(&at("out")),
+            "--direct-generator",
+            &direct,
             "--run-deadline-ms",
             "900000",
             "--check-deadline-ms",
@@ -165,32 +183,38 @@ fn smoke_bench_run_perf_report_validate() {
     let run: Value = serde_json::from_slice(&run).unwrap();
     let assigned = run["tasks"].as_array().unwrap().len() as u64;
     assert_eq!(assigned, 3, "the fixture tasks: {}", run["tasks"]);
-    assert_eq!(run["rows"].as_array().unwrap().len() as u64, 2 * assigned);
+    assert_eq!(run["rows"].as_array().unwrap().len() as u64, 3 * assigned);
+    assert_eq!(run["direct_generator"], direct.as_str());
 
     let report: Value = serde_json::from_slice(&report).unwrap();
     let arms = report["arms"].as_array().unwrap();
-    assert_eq!(arms.len(), 2);
+    assert_eq!(arms.len(), 3);
     assert_eq!(arms[0]["arm"], ARM_BASELINE);
     assert_eq!(arms[1]["arm"], ARM_FIXED_STRATEGY);
+    assert_eq!(arms[2]["arm"], ARM_DIRECT_NATIVE);
     // Equal denominators: every arm is counted against the assigned tasks.
-    assert_eq!(arms[0]["tasks_total"], assigned);
-    assert_eq!(arms[1]["tasks_total"], assigned);
+    for arm in arms {
+        assert_eq!(arm["tasks_total"], assigned, "{}", arm["arm"]);
+    }
     assert_eq!(report["recommendation"], "HOLD");
     let limitations = report["measurement_limitations"].as_array().unwrap();
-    assert!(
+    let has = |prefix: &str| {
         limitations
             .iter()
-            .any(|l| l.as_str().is_some_and(|l| l.starts_with("mock_generator:"))),
-        "{limitations:?}"
-    );
+            .any(|l| l.as_str().is_some_and(|l| l.starts_with(prefix)))
+    };
+    assert!(has("mock_generator:"), "{limitations:?}");
+    assert!(!has("baseline_not_measured:"), "{limitations:?}");
 
     println!(
-        "smoke: bench run 0, perf report 0, validate 0; tasks_total {} / {}; \
-         verified_successes {} / {}; recommendation {}; limitations {}",
+        "smoke: bench run 0, perf report 0, validate 0; tasks_total {} / {} / {}; \
+         verified_successes {} / {} / {}; recommendation {}; limitations {}",
         arms[0]["tasks_total"],
         arms[1]["tasks_total"],
+        arms[2]["tasks_total"],
         arms[0]["verified_successes"],
         arms[1]["verified_successes"],
+        arms[2]["verified_successes"],
         report["recommendation"],
         report["measurement_limitations"],
     );

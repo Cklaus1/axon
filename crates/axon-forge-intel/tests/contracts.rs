@@ -18,7 +18,7 @@ use axon_forge_intel::contracts::{
 };
 use axon_forge_intel::contracts::{ExecutionStatus, ReaderKind};
 use axon_forge_intel::error::ForgeError;
-use axon_forge_intel::perf::{CandidateClaim, Measurement};
+use axon_forge_intel::perf::{CandidateClaim, Measurement, ModelUsage, ReportRef};
 use serde_json::{json, Value};
 
 use common::{pkg_dir, read_json, scrambled_text, SplitMix64, SEEDS};
@@ -1814,7 +1814,10 @@ fn row() -> Measurement {
         claim: CandidateClaim {
             accepted: true,
             exit_code: Some(0),
-            report: Some(json!({"schema": "cortex-repair/1", "outcome": "repaired"})),
+            report: Some(ReportRef::of(
+                "fixed_strategy/double.cortex-repair.json",
+                br#"{"schema":"cortex-repair/1","outcome":"repaired"}"#,
+            )),
         },
         proposals_used: Some(1),
         wall_ms: 1234,
@@ -1825,6 +1828,7 @@ fn row() -> Measurement {
         tokens_forced: Metric::unknown("stub generator: no model ran"),
         device_ms: Metric::unknown("the child process does not attribute device time"),
         peak_memory_bytes: Metric::unknown("not measured"),
+        model_usage: None,
         limitations: vec!["mock_generator: literal".into()],
     }
 }
@@ -1966,4 +1970,84 @@ fn splitmix64_matches_its_reference_vectors() {
     sorted.sort_unstable();
     assert_eq!(sorted, (0..32).collect::<Vec<_>>());
     assert_ne!(items, sorted);
+}
+
+#[test]
+fn a_measurement_row_carries_a_closed_model_usage_block() {
+    let mut used = row();
+    assert_eq!(used.wall_ms, 1234);
+    used.model_usage = Some(ModelUsage {
+        calls: 2,
+        truncated_calls: 1,
+        salvage_calls: 1,
+        prompt_tokens: Some(100),
+        completion_tokens: None,
+        reasoning_tokens: None,
+        latency_ms: Some(1000),
+        device_ms: None,
+        queue_ms: None,
+        check_ms: Some(234),
+    });
+    used.check().unwrap();
+    let text = String::from_utf8(used.canonical_bytes().unwrap()).unwrap();
+    assert!(
+        text.contains(
+            r#""model_usage":{"calls":2,"check_ms":234,"completion_tokens":null,"device_ms":null,"latency_ms":1000,"prompt_tokens":100,"queue_ms":null,"reasoning_tokens":null,"salvage_calls":1,"truncated_calls":1}"#
+        ),
+        "{text}"
+    );
+    assert_eq!(Measurement::parse(&text).unwrap(), used);
+
+    // The counts and the wall-time split are checked.
+    let path_of = |m: &Measurement| match m.check() {
+        Err(ForgeError::Schema { path, .. }) => path,
+        other => panic!("expected a schema refusal, got {other:?}"),
+    };
+    let with = |change: fn(&mut ModelUsage)| {
+        let mut m = used.clone();
+        change(m.model_usage.as_mut().unwrap());
+        m
+    };
+    assert_eq!(path_of(&with(|u| u.truncated_calls = 3)), "$.model_usage");
+    assert_eq!(path_of(&with(|u| u.salvage_calls = 3)), "$.model_usage");
+    assert_eq!(
+        path_of(&with(|u| u.check_ms = Some(235))),
+        "$.model_usage.check_ms"
+    );
+    assert_eq!(
+        path_of(&with(|u| u.latency_ms = None)),
+        "$.model_usage.check_ms"
+    );
+    with(|u| {
+        u.latency_ms = None;
+        u.check_ms = None;
+    })
+    .check()
+    .unwrap();
+
+    // The block is closed: every key, nothing else, a total an integer or
+    // `null`.
+    let refused = |edit: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+        let mut value = used.to_value();
+        edit(value["model_usage"].as_object_mut().unwrap());
+        assert!(
+            matches!(
+                Measurement::from_value(&value),
+                Err(ForgeError::Schema { .. })
+            ),
+            "{value}"
+        );
+    };
+    refused(&|o| {
+        o.remove("queue_ms");
+    });
+    refused(&|o| {
+        o.insert("cost".into(), json!(1));
+    });
+    refused(&|o| {
+        o.insert("prompt_tokens".into(), json!(-1));
+    });
+    refused(&|o| {
+        o.insert("calls".into(), Value::Null);
+    });
 }

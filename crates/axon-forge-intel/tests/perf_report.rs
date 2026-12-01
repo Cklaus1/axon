@@ -11,16 +11,18 @@ use std::collections::BTreeMap;
 use axon_forge_intel::contracts::{
     is_decimal_string, validate, validate_and_check, BreakEven, Contract, ContractKind,
     ExecutionStatus, LifecycleCosts, Metric, PerformanceArm, PerformanceReportPayload,
-    Recommendation, VerificationStatus, REQUIRED_ARM_METRICS,
+    Recommendation, VerificationStatus, DIRECT_NATIVE, REQUIRED_ARM_METRICS,
 };
 use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::perf::report::{
     break_even, report, tasks_in, Decimal, MeasurementSet, NoBreakEven, ParetoView,
-    BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, LATENCY_METRIC, PROPOSALS_USED_TOTAL,
-    WALL_MS_TOTAL,
+    BASELINE_NOT_BEATEN, BASELINE_NOT_MEASURED, BREAK_EVEN, COST_METRIC, COST_NOT_CLAIMED,
+    LATENCY_METRIC, LATENCY_NOT_CLAIMED, MODEL_CALLS_TOTAL, PROPOSALS_USED_TOTAL,
+    SALVAGE_CALLS_TOTAL, SALVAGE_RATE, TASKS_PER_MIN, TRUNCATED_CALLS_TOTAL, TRUNCATION_RATE,
+    VERIFIED_PER_MIN, WALL_MS_TOTAL,
 };
 use axon_forge_intel::perf::{
-    is_mock_limitation, mock_limitation, CandidateClaim, Measurement, MockPart,
+    is_mock_limitation, mock_limitation, CandidateClaim, Measurement, MockPart, ModelUsage,
 };
 use common::{SplitMix64, SEEDS};
 use serde_json::Value;
@@ -62,6 +64,7 @@ fn run(task: &str, arm: &str) -> Measurement {
         tokens_forced: Metric::known("0", "tokens"),
         device_ms: ms("10"),
         peak_memory_bytes: Metric::known("1000", "bytes"),
+        model_usage: None,
         limitations: Vec::new(),
     }
 }
@@ -98,11 +101,24 @@ fn set(rows: Vec<Measurement>, count: usize) -> MeasurementSet {
             failed_research: ms("0"),
             maintenance: ms("100"),
         },
+        limitations: Vec::new(),
     }
+}
+
+/// The direct native baseline's run of one task: it abstains and fails the
+/// check, at 20 ms of device time and 150 ms of wall time. Every candidate
+/// the recommendation tests start from verifies at least as much, more
+/// cheaply and faster, so it never decides their advice.
+fn native_abstains(task: &str) -> Measurement {
+    let mut r = failed(task, DIRECT_NATIVE);
+    r.device_ms = ms("20");
+    r.wall_ms = 150;
+    r
 }
 
 /// `count` tasks, both arms pass every one; the candidate takes `candidate`
 /// device and wall milliseconds per task against the incumbent's `incumbent`.
+/// The direct native baseline is measured beside them ([`native_abstains`]).
 fn both_pass(count: usize, incumbent: (&str, u64), candidate: (&str, u64)) -> Vec<Measurement> {
     let mut rows = Vec::new();
     for task in task_names(count) {
@@ -112,15 +128,23 @@ fn both_pass(count: usize, incumbent: (&str, u64), candidate: (&str, u64)) -> Ve
             r.wall_ms = wall;
             rows.push(r);
         }
+        rows.push(native_abstains(&task));
     }
     rows
 }
 
-/// Twenty tasks on which the candidate is as correct, cheaper and faster:
-/// the rows every recommendation test starts from. Saving 5 ms a request
-/// against 1000 ms of discovery and maintenance: break-even at 200.
+/// Twenty tasks on which the candidate is as correct, cheaper and faster than
+/// the incumbent, and dominates the direct native baseline: the rows every
+/// recommendation test starts from. Saving 5 ms a request against 1000 ms of
+/// discovery and maintenance: break-even at 200.
 fn winning() -> MeasurementSet {
     set(both_pass(20, ("10", 100), ("5", 80)), 20)
+}
+
+/// `s` without the rows of `arm`.
+fn without_arm(mut s: MeasurementSet, arm: &str) -> MeasurementSet {
+    s.rows.retain(|r| r.arm != arm);
+    s
 }
 
 fn row_mut<'a>(s: &'a mut MeasurementSet, task: usize, arm: &str) -> &'a mut Measurement {
@@ -424,15 +448,15 @@ fn a_lost_repeated_or_unassigned_row_is_refused() {
 
     let mut twice = good.clone();
     twice.rows.push(run("t03", INCUMBENT));
-    refused(&twice, "rows[40]", "a second row");
+    refused(&twice, "rows[60]", "a second row");
 
     let mut stray = good.clone();
     stray.rows.push(run("t99", INCUMBENT));
-    refused(&stray, "rows[40].task", "not an assigned task");
+    refused(&stray, "rows[60].task", "not an assigned task");
 
     // A third arm is held to the same denominator.
-    let mut partial = good.clone();
-    partial.rows.push(run("t00", "direct_native"));
+    let mut partial = without_arm(good.clone(), DIRECT_NATIVE);
+    partial.rows.push(run("t00", DIRECT_NATIVE));
     refused(
         &partial,
         "rows",
@@ -515,7 +539,12 @@ fn the_direct_native_baseline_is_named_and_reported_when_not_measured() {
     s.baselines.clear();
     refused(&s, "baselines", "direct_native");
 
-    let mut s = winning();
+    let s = winning();
+    let payload = built(&s);
+    assert!(limitation(&payload, BASELINE_NOT_MEASURED).is_empty());
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+
+    let mut s = without_arm(winning(), DIRECT_NATIVE);
     s.baselines = vec!["direct_native".to_string(), "no_forge".to_string()];
     let payload = built(&s);
     assert_eq!(payload.baselines, s.baselines);
@@ -526,8 +555,105 @@ fn the_direct_native_baseline_is_named_and_reported_when_not_measured() {
             "baseline_not_measured: no_forge"
         ]
     );
-    // Reporting it does not change the advice.
+    // A named baseline without an arm holds the advice: the candidate was
+    // not compared with it.
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    for (baselines, measured) in [
+        (vec![DIRECT_NATIVE], true),
+        (vec![DIRECT_NATIVE, "no_forge"], false),
+        (vec![DIRECT_NATIVE, INCUMBENT], true),
+    ] {
+        let mut s = winning();
+        s.baselines = baselines.iter().map(|b| b.to_string()).collect();
+        let expected = if measured {
+            Recommendation::Submit
+        } else {
+            Recommendation::Hold
+        };
+        assert_eq!(advice(&s), expected, "{baselines:?}");
+    }
+    // It outranks STOP as well: unmeasured is unknown, not worse.
+    let mut s = without_arm(winning(), DIRECT_NATIVE);
+    *row_mut(&mut s, 0, CANDIDATE) = failed("t00", CANDIDATE);
+    assert_eq!(advice(&s), Recommendation::Hold);
+
+    // The candidate is never one of the baselines it is compared with.
+    let mut s = winning();
+    s.baselines.push(CANDIDATE.to_string());
+    refused(&s, "candidate_arm", "is a named baseline");
+}
+
+#[test]
+fn a_measured_direct_native_baseline_takes_part_in_the_advice() {
+    // The direct native baseline verifies every task; the candidate is as
+    // correct and dominates it and the incumbent: the advice the rules
+    // allow is SUBMIT.
+    let mut s = winning();
+    for r in s.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+        r.verification_status = VerificationStatus::Pass;
+        r.claim.accepted = true;
+        r.claim.exit_code = Some(0);
+    }
+    let payload = built(&s);
+    assert_eq!(arm_of(&payload, DIRECT_NATIVE).verified_successes, 20);
+    assert_eq!(arm_of(&payload, DIRECT_NATIVE).tasks_total, 20);
+    let view = ParetoView::of(&payload);
+    assert!(view.dominates(CANDIDATE, INCUMBENT));
+    assert!(view.dominates(CANDIDATE, DIRECT_NATIVE));
+    assert!(limitation(&payload, BASELINE_NOT_MEASURED).is_empty());
     assert_eq!(payload.recommendation, Recommendation::Submit);
+
+    // The native baseline dominates the candidate: no measured benefit over
+    // it, so no submit.
+    let mut cheap = s.clone();
+    for r in cheap.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+        r.device_ms = ms("1");
+        r.wall_ms = 50;
+    }
+    assert!(ParetoView::of(&built(&cheap)).dominates(DIRECT_NATIVE, CANDIDATE));
+    assert_eq!(advice(&cheap), Recommendation::Hold);
+    // A tie with it on all three axes is no benefit either.
+    let mut tie = s.clone();
+    for r in tie.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+        r.device_ms = ms("5");
+        r.wall_ms = 80;
+    }
+    assert_eq!(advice(&tie), Recommendation::Hold);
+    // A trade with it (a cheaper native that is slower) is a benefit.
+    let mut trade = s.clone();
+    for r in trade.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+        r.device_ms = ms("1");
+        r.wall_ms = 300;
+    }
+    assert_eq!(advice(&trade), Recommendation::Submit);
+
+    // Correctness is matched against the native baseline too: it verifies a
+    // task the candidate fails, at equal counts.
+    let mut other = s.clone();
+    *row_mut(&mut other, 0, CANDIDATE) = failed("t00", CANDIDATE);
+    *row_mut(&mut other, 0, INCUMBENT) = failed("t00", INCUMBENT);
+    *row_mut(&mut other, 1, DIRECT_NATIVE) = native_abstains("t01");
+    let payload = built(&other);
+    assert_eq!(
+        arm_of(&payload, CANDIDATE).verified_successes,
+        arm_of(&payload, DIRECT_NATIVE).verified_successes
+    );
+    assert!(matches!(
+        payload.break_even_requests,
+        BreakEven::Requests(_)
+    ));
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    // And on wrong acceptances: the candidate accepts one more wrong result
+    // than the native baseline.
+    let mut wrong = s.clone();
+    for arm in [INCUMBENT, CANDIDATE, DIRECT_NATIVE] {
+        *row_mut(&mut wrong, 2, arm) = failed("t02", arm);
+    }
+    row_mut(&mut wrong, 2, CANDIDATE).claim.accepted = true;
+    row_mut(&mut wrong, 2, INCUMBENT).claim.accepted = true;
+    assert_eq!(advice(&wrong), Recommendation::Hold);
+    row_mut(&mut wrong, 2, DIRECT_NATIVE).claim.accepted = true;
+    assert_eq!(advice(&wrong), Recommendation::Submit);
 }
 
 // ----------------------------------------------------------------- metrics
@@ -1326,10 +1452,13 @@ fn pareto_dominance_over_every_pair_and_seeded_sets() {
 fn the_pareto_view_is_computed_from_a_report_and_never_written_into_it() {
     let mut s = winning();
     for task in task_names(20) {
-        let mut native = run(&task, "direct_native");
+        let mut native = run(&task, DIRECT_NATIVE);
         native.device_ms = ms("1");
         native.wall_ms = 300;
-        s.rows.push(native);
+        *s.rows
+            .iter_mut()
+            .find(|r| r.task == task && r.arm == DIRECT_NATIVE)
+            .unwrap() = native;
     }
     let payload = built(&s);
     let view = ParetoView::of(&payload);
@@ -1432,10 +1561,8 @@ fn hold_on_a_mock_generator() {
     }
     // A third arm counts as well: any arm.
     let mut s = winning();
-    for task in task_names(20) {
-        let mut native = run(&task, "direct_native");
-        native.limitations = vec!["mock_generator: sh".to_string()];
-        s.rows.push(native);
+    for r in s.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+        r.limitations = vec!["mock_generator: sh".to_string()];
     }
     assert_eq!(advice(&s), Recommendation::Hold);
 
@@ -1453,6 +1580,16 @@ fn hold_on_a_mock_generator() {
     let payload = built(&s);
     assert_eq!(payload.recommendation, Recommendation::Hold);
     // Carried once each, in ascending order, before the report's own lines.
+    assert_eq!(
+        payload.measurement_limitations,
+        [
+            "cortex-repair numbers kept as strings",
+            "mock_generator: literal",
+            "break_even: correctness is not matched",
+        ]
+    );
+    // An unmeasured baseline is named before the break-even line.
+    let payload = built(&without_arm(s, DIRECT_NATIVE));
     assert_eq!(
         payload.measurement_limitations,
         [
@@ -1480,13 +1617,8 @@ fn hold_on_every_spelling_of_a_mock_limitation() {
         "MOCK: stub rows",
         "mock",
     ] {
-        for arm in [INCUMBENT, CANDIDATE, "direct_native"] {
+        for arm in [INCUMBENT, CANDIDATE, DIRECT_NATIVE] {
             let mut s = winning();
-            if arm == "direct_native" {
-                for task in task_names(20) {
-                    s.rows.push(run(&task, arm));
-                }
-            }
             row_mut(&mut s, 3, arm).limitations.push(text.to_string());
             let payload = built(&s);
             assert_eq!(
@@ -1548,8 +1680,9 @@ fn a_negative_quantity_is_refused_wherever_it_is_written() {
         ("peak_memory_bytes", "bytes", |r, m| r.peak_memory_bytes = m),
     ];
     for (name, unit, put) in per_row {
-        // Rows are pushed per task, the incumbent's first.
-        for (arm, at) in [(INCUMBENT, 4), (CANDIDATE, 5)] {
+        // Rows are pushed per task: the incumbent's, the candidate's, then
+        // the direct native baseline's.
+        for (arm, at) in [(INCUMBENT, 6), (CANDIDATE, 7)] {
             for value in ["-5", "-0.001"] {
                 let mut s = winning();
                 put(row_mut(&mut s, 2, arm), Metric::known(value, unit));
@@ -1674,8 +1807,11 @@ fn hold_when_correctness_is_not_matched_or_no_saving_is_measured() {
     assert_eq!(arm_of(&payload, CANDIDATE).wrong_accepted, 1);
     assert_eq!(arm_of(&payload, INCUMBENT).wrong_accepted, 0);
     assert_eq!(payload.recommendation, Recommendation::Hold);
-    // Matched again when the incumbent is as wrong.
+    // Matched again when the incumbent and the direct native baseline are as
+    // wrong.
     row_mut(&mut s, 8, INCUMBENT).claim.accepted = true;
+    assert_eq!(advice(&s), Recommendation::Hold);
+    row_mut(&mut s, 8, DIRECT_NATIVE).claim.accepted = true;
     assert_eq!(advice(&s), Recommendation::Submit);
 
     // A tie on all three axes: not dominated, and nothing saved.
@@ -1729,6 +1865,239 @@ fn stop_on_fewer_verified_successes_or_when_dominated() {
     );
 }
 
+/// `s` with the device time of every row unknown, as on a real run: the
+/// runtime attributes none.
+fn device_unknown(mut s: MeasurementSet) -> MeasurementSet {
+    for r in &mut s.rows {
+        r.device_ms = Metric::unknown("the runtime does not attribute device time");
+    }
+    s
+}
+
+/// [`winning`] with the device time unknown and one more verified success
+/// than the incumbent: the incumbent fails t02.
+fn success_gain_without_cost() -> MeasurementSet {
+    let mut s = winning();
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    device_unknown(s)
+}
+
+#[test]
+fn an_unknown_cost_is_not_claimed_and_does_not_hold() {
+    // More verified successes than the incumbent, matched correctness, and a
+    // benefit over the direct native baseline: SUBMIT with no cost claim.
+    let s = success_gain_without_cost();
+    let payload = built(&s);
+    assert_eq!(arm_of(&payload, CANDIDATE).verified_successes, 20);
+    assert_eq!(arm_of(&payload, INCUMBENT).verified_successes, 19);
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    assert_eq!(payload.break_even_requests, BreakEven::Null);
+    assert_eq!(
+        limitation(&payload, BREAK_EVEN),
+        [
+            "break_even: incumbent cost is unknown: 20 of 20 runs did not report it: the \
+          runtime does not attribute device time"
+        ]
+    );
+    assert_eq!(
+        limitation(&payload, COST_NOT_CLAIMED),
+        [
+            "cost_not_claimed: device_ms_total of incumbent is unknown: 20 of 20 runs did not \
+          report it: the runtime does not attribute device time"
+        ]
+    );
+    assert!(limitation(&payload, BASELINE_NOT_BEATEN).is_empty());
+    assert!(ParetoView::of(&payload).points.is_empty());
+
+    // The candidate's cost alone unknown, or a lifecycle cost the break-even
+    // reads: no cost claim either.
+    let mut s = winning();
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    row_mut(&mut s, 7, CANDIDATE).device_ms = Metric::unknown("lost");
+    let payload = built(&s);
+    assert_eq!(
+        limitation(&payload, COST_NOT_CLAIMED),
+        [
+            "cost_not_claimed: device_ms_total of candidate is unknown: 1 of 20 runs did not \
+          report it: lost"
+        ]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    type Category = fn(&mut LifecycleCosts) -> &mut Metric;
+    let read_by_break_even: [(&str, Category); 2] = [
+        ("discovery", |c| &mut c.discovery),
+        ("maintenance", |c| &mut c.maintenance),
+    ];
+    for (name, unset) in read_by_break_even {
+        let mut s = winning();
+        *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+        *unset(&mut s.lifecycle_costs) = Metric::unknown("not recorded");
+        let payload = built(&s);
+        assert_eq!(
+            limitation(&payload, COST_NOT_CLAIMED),
+            [format!("cost_not_claimed: {name} is unknown: not recorded")]
+        );
+        assert_eq!(payload.recommendation, Recommendation::Submit, "{name}");
+    }
+
+    // A latency gain alone is not a claim the report can make without the
+    // cost: HOLD, never SUBMIT.
+    let s = device_unknown(set(both_pass(20, ("10", 100), ("5", 40)), 20));
+    let payload = built(&s);
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    assert_eq!(limitation(&payload, COST_NOT_CLAIMED).len(), 1);
+    assert!(limitation(&payload, BASELINE_NOT_BEATEN).is_empty());
+    // So is a tie.
+    let s = device_unknown(set(both_pass(20, ("10", 100), ("5", 100)), 20));
+    assert_eq!(advice(&s), Recommendation::Hold);
+
+    // Fewer verified successes: STOP, however fast.
+    let mut s = device_unknown(set(both_pass(20, ("10", 100), ("5", 10)), 20));
+    *row_mut(&mut s, 5, CANDIDATE) = failed("t05", CANDIDATE);
+    row_mut(&mut s, 5, CANDIDATE).device_ms = Metric::unknown("x");
+    assert_eq!(advice(&s), Recommendation::Stop);
+    // Dominated on (verified successes, latency): as many successes, slower.
+    let s = device_unknown(set(both_pass(20, ("10", 100), ("5", 101)), 20));
+    assert_eq!(advice(&s), Recommendation::Stop);
+    // A success gain that is slower is not dominated, and submits.
+    let mut s = device_unknown(set(both_pass(20, ("10", 100), ("5", 300)), 20));
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    row_mut(&mut s, 2, INCUMBENT).device_ms = Metric::unknown("x");
+    assert_eq!(advice(&s), Recommendation::Submit);
+
+    // A success gain at unmatched correctness: the candidate loses t03 and
+    // wins t04 and t05.
+    let mut s = device_unknown(winning());
+    for (task, arm) in [(3, CANDIDATE), (4, INCUMBENT), (5, INCUMBENT)] {
+        let name = format!("t{task:02}");
+        *row_mut(&mut s, task, arm) = failed(&name, arm);
+        row_mut(&mut s, task, arm).device_ms = Metric::unknown("x");
+    }
+    let payload = built(&s);
+    assert!(
+        arm_of(&payload, CANDIDATE).verified_successes
+            > arm_of(&payload, INCUMBENT).verified_successes
+    );
+    assert_eq!(
+        limitation(&payload, BREAK_EVEN),
+        ["break_even: correctness is not matched"]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+}
+
+#[test]
+fn without_a_cost_claim_every_baseline_is_compared_on_successes_and_latency() {
+    let pass_native = |s: &mut MeasurementSet, wall_ms: u64| {
+        for r in s.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+            r.verification_status = VerificationStatus::Pass;
+            r.claim.accepted = true;
+            r.claim.exit_code = Some(0);
+            r.wall_ms = wall_ms;
+        }
+    };
+    // The native baseline verifies every task, as the candidate does, and is
+    // faster: no benefit over it.
+    let mut s = success_gain_without_cost();
+    pass_native(&mut s, 50);
+    let payload = built(&s);
+    assert_eq!(
+        limitation(&payload, BASELINE_NOT_BEATEN),
+        [
+            "baseline_not_beaten: direct_native: the candidate is better on neither verified \
+          successes nor latency"
+        ]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    // A tie with it is no benefit either.
+    let mut s = success_gain_without_cost();
+    pass_native(&mut s, 80);
+    assert_eq!(advice(&s), Recommendation::Hold);
+    // Slower than the candidate: a benefit on latency over the baseline.
+    let mut s = success_gain_without_cost();
+    pass_native(&mut s, 300);
+    let payload = built(&s);
+    assert!(limitation(&payload, BASELINE_NOT_BEATEN).is_empty());
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    // Correctness against the baseline is still matched task by task.
+    let mut s = winning();
+    *row_mut(&mut s, 2, INCUMBENT) = failed("t02", INCUMBENT);
+    *row_mut(&mut s, 9, CANDIDATE) = failed("t09", CANDIDATE);
+    *row_mut(&mut s, 9, INCUMBENT) = failed("t09", INCUMBENT);
+    *row_mut(&mut s, 9, DIRECT_NATIVE) = run("t09", DIRECT_NATIVE);
+    let s = device_unknown(s);
+    let payload = built(&s);
+    assert_eq!(
+        limitation(&payload, BASELINE_NOT_BEATEN),
+        ["baseline_not_beaten: direct_native: correctness is not matched"]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+}
+
+#[test]
+fn without_a_cost_claim_other_unknowns_mocks_and_unmeasured_baselines_still_hold() {
+    assert_eq!(advice(&success_gain_without_cost()), Recommendation::Submit);
+    type Unset = fn(&mut Measurement);
+    let per_run: [(&str, Unset); 3] = [
+        ("peak_memory_bytes", |r| {
+            r.peak_memory_bytes = Metric::unknown("x")
+        }),
+        ("tokens_generated", |r| {
+            r.tokens_generated = Metric::unknown("x")
+        }),
+        ("tokens_forced", |r| r.tokens_forced = Metric::unknown("x")),
+    ];
+    for arm in [INCUMBENT, CANDIDATE, DIRECT_NATIVE] {
+        for (key, unset) in per_run {
+            let mut s = success_gain_without_cost();
+            unset(row_mut(&mut s, 6, arm));
+            assert_eq!(advice(&s), Recommendation::Hold, "{arm} {key}");
+        }
+    }
+    // Too few runs for a p95.
+    let mut s = success_gain_without_cost();
+    s.tasks.pop();
+    s.rows.retain(|r| r.task != "t19");
+    let payload = built(&s);
+    assert!(arm_of(&payload, CANDIDATE).metrics["wall_ms_p95"].is_unknown());
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    // A lifecycle cost the break-even does not read.
+    type Category = fn(&mut LifecycleCosts) -> &mut Metric;
+    let categories: [Category; 3] = [
+        |c| &mut c.compilation,
+        |c| &mut c.evaluation,
+        |c| &mut c.failed_research,
+    ];
+    for category in categories {
+        let mut s = success_gain_without_cost();
+        *category(&mut s.lifecycle_costs) = Metric::unknown("not recorded");
+        assert_eq!(advice(&s), Recommendation::Hold);
+    }
+    // A stub generator.
+    let mut s = success_gain_without_cost();
+    row_mut(&mut s, 0, CANDIDATE)
+        .limitations
+        .push("mock_generator: literal".to_string());
+    assert_eq!(advice(&s), Recommendation::Hold);
+    // A named baseline with no arm, even when the candidate is worse.
+    let s = without_arm(success_gain_without_cost(), DIRECT_NATIVE);
+    assert_eq!(advice(&s), Recommendation::Hold);
+    let mut s = without_arm(device_unknown(winning()), DIRECT_NATIVE);
+    *row_mut(&mut s, 0, CANDIDATE) = failed("t00", CANDIDATE);
+    assert_eq!(advice(&s), Recommendation::Hold);
+}
+
+#[test]
+fn with_the_cost_known_no_cost_claim_line_is_written() {
+    for s in [
+        winning(),
+        set(both_pass(20, ("10", 100), ("10", 80)), 20),
+        set(both_pass(20, ("10", 100), ("10.5", 100)), 20),
+    ] {
+        let payload = built(&s);
+        assert!(limitation(&payload, COST_NOT_CLAIMED).is_empty());
+    }
+}
+
 #[test]
 fn every_reachable_advice_is_one_of_three_on_seeded_rows() {
     let mut seen = BTreeMap::new();
@@ -1744,6 +2113,10 @@ fn every_reachable_advice_is_one_of_three_on_seeded_rows() {
             let fail_one_in = [0, 12, 40][rng.below(3) as usize];
             let (base, spread) = (5 + rng.below(3), 1 + rng.below(2));
             let saving = rng.below(3);
+            // The direct native baseline: failing every task (always beaten),
+            // passing every task at about the incumbent's cost and latency,
+            // or passing every task cheaper and faster than either arm.
+            let native = rng.below(3);
             for (t, task) in task_names(20).iter().enumerate() {
                 for (a, arm) in [INCUMBENT, CANDIDATE].into_iter().enumerate() {
                     let at = (t * 2 + a) as u64;
@@ -1763,9 +2136,26 @@ fn every_reachable_advice_is_one_of_three_on_seeded_rows() {
                     }
                     s.rows.push(r);
                 }
+                s.rows.push(match native {
+                    0 => native_abstains(task),
+                    1 => {
+                        let mut r = run(task, DIRECT_NATIVE);
+                        r.device_ms = ms(&(base + rng.below(2)).to_string());
+                        r.wall_ms = 50 + rng.below(3) * 10;
+                        r
+                    }
+                    _ => {
+                        let mut r = run(task, DIRECT_NATIVE);
+                        r.device_ms = ms("1");
+                        r.wall_ms = 40;
+                        r
+                    }
+                });
             }
             let payload = built(&s);
-            let (incumbent, candidate) = (&payload.arms[0], &payload.arms[1]);
+            let (incumbent, candidate, native) =
+                (&payload.arms[0], &payload.arms[1], &payload.arms[2]);
+            assert_eq!(native.arm, DIRECT_NATIVE);
             let pass = |arm: &str, task: &str| {
                 s.rows.iter().any(|r| {
                     r.arm == arm
@@ -1794,25 +2184,35 @@ fn every_reachable_advice_is_one_of_three_on_seeded_rows() {
                         cost(candidate),
                         latency(candidate),
                     );
-                let matched = candidate.wrong_accepted <= incumbent.wrong_accepted
-                    && s.tasks
-                        .iter()
-                        .all(|t| !pass(INCUMBENT, t) || pass(CANDIDATE, t));
+                let matched_with = |baseline: &PerformanceArm| {
+                    candidate.wrong_accepted <= baseline.wrong_accepted
+                        && s.tasks
+                            .iter()
+                            .all(|t| !pass(&baseline.arm, t) || pass(CANDIDATE, t))
+                };
+                let beats_native = matched_with(native)
+                    && (candidate.verified_successes > native.verified_successes
+                        || cost(candidate) < cost(native)
+                        || latency(candidate) < latency(native));
                 if candidate.verified_successes < incumbent.verified_successes || dominated {
                     Recommendation::Stop
-                } else if matched && cost(candidate) < cost(incumbent) {
+                } else if matched_with(incumbent)
+                    && cost(candidate) < cost(incumbent)
+                    && beats_native
+                {
                     Recommendation::Submit
                 } else {
                     Recommendation::Hold
                 }
             };
             assert_eq!(payload.recommendation, expected, "{label}");
-            // A submit always carries its break-even.
+            // A submit always carries its break-even and beats every baseline.
             assert_eq!(
                 payload.recommendation == Recommendation::Submit,
                 matches!(payload.break_even_requests, BreakEven::Requests(_))
                     && mock_at.is_none()
-                    && unknown_at.is_none(),
+                    && unknown_at.is_none()
+                    && limitation(&payload, BASELINE_NOT_BEATEN).is_empty(),
                 "{label}"
             );
             *seen
@@ -1828,4 +2228,303 @@ fn every_reachable_advice_is_one_of_three_on_seeded_rows() {
         );
     }
     assert_eq!(seen.len(), 3);
+}
+
+// ------------------------------------- latency not claimed, incomplete runs
+
+/// What `bench run --jobs 4` writes into its run record.
+const JOBS_4: &str = "latency_not_claimed: concurrent jobs 4";
+
+/// `s` as measured by four concurrent jobs: the run record does not claim
+/// the latency.
+fn concurrent(mut s: MeasurementSet) -> MeasurementSet {
+    s.limitations.push(JOBS_4.to_string());
+    s
+}
+
+/// Every row of `arm` verifies and is accepted, at `wall_ms` and `device`.
+fn all_pass(s: &mut MeasurementSet, arm: &str, wall_ms: u64, device: &str) {
+    for r in s.rows.iter_mut().filter(|r| r.arm == arm) {
+        r.verification_status = VerificationStatus::Pass;
+        r.claim.accepted = true;
+        r.claim.exit_code = Some(0);
+        r.wall_ms = wall_ms;
+        r.device_ms = ms(device);
+    }
+}
+
+#[test]
+fn the_run_records_latency_limitation_is_carried_once() {
+    let payload = built(&concurrent(winning()));
+    assert_eq!(limitation(&payload, LATENCY_NOT_CLAIMED), [JOBS_4]);
+    assert!(limitation(&payload, COST_NOT_CLAIMED).is_empty());
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    // On the rows too, and in both places: one line.
+    let mut s = concurrent(winning());
+    for r in &mut s.rows {
+        r.limitations.push(JOBS_4.to_string());
+    }
+    let payload = built(&s);
+    assert_eq!(limitation(&payload, LATENCY_NOT_CLAIMED), [JOBS_4]);
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    // A record of one job claims it, and says nothing.
+    assert!(limitation(&built(&winning()), LATENCY_NOT_CLAIMED).is_empty());
+}
+
+#[test]
+fn with_the_latency_not_claimed_successes_and_the_cost_decide() {
+    // Equal successes and cost, slower: dominated with the latency, and not
+    // without it, where the zero saving holds.
+    let slower = set(both_pass(20, ("10", 100), ("10", 101)), 20);
+    assert_eq!(advice(&slower), Recommendation::Stop);
+    let payload = built(&concurrent(slower));
+    assert!(ParetoView::of(&payload).dominates(INCUMBENT, CANDIDATE));
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    // Dearer at equal successes is still dominated on the cost.
+    let dearer = set(both_pass(20, ("10", 100), ("10.5", 50)), 20);
+    assert_eq!(advice(&concurrent(dearer)), Recommendation::Stop);
+    // Fewer verified successes: STOP, however cheap.
+    let mut s = concurrent(winning());
+    *row_mut(&mut s, 5, CANDIDATE) = failed("t05", CANDIDATE);
+    row_mut(&mut s, 5, CANDIDATE).device_ms = ms("1");
+    assert_eq!(advice(&s), Recommendation::Stop);
+
+    // Too few runs for a p95: an unknown wall time holds only a report that
+    // claims the latency.
+    let mut few = winning();
+    few.tasks.pop();
+    few.rows.retain(|r| r.task != "t19");
+    let payload = built(&few);
+    assert!(arm_of(&payload, CANDIDATE).metrics["wall_ms_p95"].is_unknown());
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    assert_eq!(advice(&concurrent(few)), Recommendation::Submit);
+    // Any other unknown still holds.
+    let mut s = concurrent(winning());
+    row_mut(&mut s, 3, CANDIDATE).tokens_generated = Metric::unknown("x");
+    assert_eq!(advice(&s), Recommendation::Hold);
+
+    // A baseline as correct and cheaper, beaten on latency alone: beaten
+    // with the latency, not beaten without it.
+    let mut s = winning();
+    all_pass(&mut s, DIRECT_NATIVE, 500, "1");
+    assert!(limitation(&built(&s), BASELINE_NOT_BEATEN).is_empty());
+    assert_eq!(advice(&s), Recommendation::Submit);
+    let payload = built(&concurrent(s));
+    assert_eq!(
+        limitation(&payload, BASELINE_NOT_BEATEN),
+        [
+            "baseline_not_beaten: direct_native: the candidate is better on neither verified \
+          successes nor cost"
+        ]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+}
+
+#[test]
+fn with_neither_cost_nor_latency_claimed_verified_successes_alone_decide() {
+    // More verified successes at matched correctness: SUBMIT.
+    let payload = built(&concurrent(success_gain_without_cost()));
+    assert_eq!(limitation(&payload, COST_NOT_CLAIMED).len(), 1);
+    assert_eq!(limitation(&payload, LATENCY_NOT_CLAIMED), [JOBS_4]);
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    // As many successes, slower: STOP with the latency, HOLD without it.
+    let slower = device_unknown(set(both_pass(20, ("10", 100), ("5", 101)), 20));
+    assert_eq!(advice(&slower), Recommendation::Stop);
+    assert_eq!(advice(&concurrent(slower)), Recommendation::Hold);
+    // Fewer verified successes: STOP.
+    let mut s = concurrent(device_unknown(winning()));
+    *row_mut(&mut s, 5, CANDIDATE) = failed("t05", CANDIDATE);
+    row_mut(&mut s, 5, CANDIDATE).device_ms = Metric::unknown("x");
+    assert_eq!(advice(&s), Recommendation::Stop);
+    // A wall time too short for a p95 holds nothing.
+    let mut few = success_gain_without_cost();
+    few.tasks.pop();
+    few.rows.retain(|r| r.task != "t19");
+    assert_eq!(advice(&few), Recommendation::Hold);
+    assert_eq!(advice(&concurrent(few)), Recommendation::Submit);
+
+    // A baseline as correct and slower is beaten on latency with it, and not
+    // beaten without it: the candidate has no more verified successes.
+    let mut s = success_gain_without_cost();
+    all_pass(&mut s, DIRECT_NATIVE, 300, "1");
+    for r in s.rows.iter_mut().filter(|r| r.arm == DIRECT_NATIVE) {
+        r.device_ms = Metric::unknown("x");
+    }
+    assert_eq!(advice(&s), Recommendation::Submit);
+    let payload = built(&concurrent(s));
+    assert_eq!(
+        limitation(&payload, BASELINE_NOT_BEATEN),
+        ["baseline_not_beaten: direct_native: the candidate does not have more verified successes"]
+    );
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+}
+
+#[test]
+fn an_incomplete_run_is_refused() {
+    let mut s = winning();
+    s.limitations
+        .push("incomplete: 1 of 60 rows missing".to_string());
+    refused(&s, "limitations", "complete run only");
+    // Among others, in any place.
+    let mut s = concurrent(winning());
+    s.limitations
+        .insert(0, "incomplete: 3 of 60 rows missing".to_string());
+    refused(&s, "limitations", "incomplete: 3 of 60 rows missing");
+    // The record of an incomplete run, as `bench assemble` writes it, is
+    // refused before its comparison is read.
+    let run = serde_json::json!({
+        "tasks": ["t00"],
+        "rows": [],
+        "limitations": ["incomplete: 2 of 2 rows missing"],
+        "missing": [
+            {"task": "t00", "arm": INCUMBENT},
+            {"task": "t00", "arm": CANDIDATE},
+        ],
+    });
+    match MeasurementSet::from_values(&run, &serde_json::json!({})) {
+        Err(ForgeError::Schema { path, message, .. }) => {
+            assert_eq!(path, "$.missing");
+            assert!(
+                message.contains("2 (task, arm) pair(s) have no row"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a refusal at $.missing, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_salvage_arm_is_compared_as_a_second_candidate() {
+    const SALVAGE: &str = "salvage";
+    // The candidate costs what the incumbent does; the salvage arm, run
+    // beside them, is cheaper and faster.
+    let mut s = set(both_pass(20, ("10", 100), ("10", 100)), 20);
+    let salvage: Vec<Measurement> = s
+        .rows
+        .iter()
+        .filter(|r| r.arm == CANDIDATE)
+        .map(|r| {
+            let mut r = r.clone();
+            r.arm = SALVAGE.to_string();
+            r.device_ms = ms("5");
+            r.wall_ms = 80;
+            r
+        })
+        .collect();
+    s.rows.extend(salvage);
+
+    // One record, two reports: the candidate's, with the salvage arm beside
+    // it, and the salvage arm's, with the candidate beside it.
+    let payload = built(&s);
+    let arms: Vec<&str> = payload.arms.iter().map(|a| a.arm.as_str()).collect();
+    assert_eq!(arms, [INCUMBENT, CANDIDATE, DIRECT_NATIVE, SALVAGE]);
+    assert_eq!(payload.recommendation, Recommendation::Hold);
+    s.candidate_arm = SALVAGE.to_string();
+    let payload = built(&s);
+    let arms: Vec<&str> = payload.arms.iter().map(|a| a.arm.as_str()).collect();
+    assert_eq!(arms, [INCUMBENT, SALVAGE, CANDIDATE, DIRECT_NATIVE]);
+    assert_eq!(payload.recommendation, Recommendation::Submit);
+    assert_eq!(advice(&without_arm(s, CANDIDATE)), Recommendation::Submit);
+}
+
+// ------------------------------------------- throughput and model-call rates
+
+/// Every row of `arm` with a `model_usage` block of `calls` calls, of which
+/// `truncated` were cut at the reply cap and `salvage` were follow-ups.
+fn metered(s: &mut MeasurementSet, arm: &str, calls: u64, truncated: u64, salvage: u64) {
+    for r in s.rows.iter_mut().filter(|r| r.arm == arm) {
+        r.model_usage = Some(ModelUsage {
+            calls,
+            truncated_calls: truncated,
+            salvage_calls: salvage,
+            ..ModelUsage::default()
+        });
+    }
+}
+
+#[test]
+fn throughput_and_model_call_rates_describe_each_arm_and_decide_nothing() {
+    // Two tasks: the incumbent takes 30 s a task, the candidate a minute.
+    let plain = set(both_pass(2, ("10", 30_000), ("10", 60_000)), 2);
+    let mut s = plain.clone();
+    metered(&mut s, INCUMBENT, 3, 1, 0);
+    metered(&mut s, CANDIDATE, 2, 1, 1);
+    let payload = built(&s);
+    let value = |arm: &str, key: &str| -> (String, String, Option<u64>) {
+        let (v, u, n) = known_value(&arm_of(&payload, arm).metrics[key]);
+        (v.to_string(), u.to_string(), n)
+    };
+    let known = |v: &str, u: &str| (v.to_string(), u.to_string(), Some(2));
+    assert_eq!(value(INCUMBENT, TASKS_PER_MIN), known("2", "tasks/min"));
+    assert_eq!(
+        value(INCUMBENT, VERIFIED_PER_MIN),
+        known("2", "verified/min")
+    );
+    assert_eq!(value(CANDIDATE, TASKS_PER_MIN), known("1", "tasks/min"));
+    // The direct native baseline: two runs of 150 ms, none verified.
+    assert_eq!(
+        value(DIRECT_NATIVE, TASKS_PER_MIN),
+        known("400", "tasks/min")
+    );
+    assert_eq!(
+        value(DIRECT_NATIVE, VERIFIED_PER_MIN),
+        known("0", "verified/min")
+    );
+
+    assert_eq!(value(INCUMBENT, MODEL_CALLS_TOTAL), known("6", "calls"));
+    assert_eq!(value(INCUMBENT, TRUNCATED_CALLS_TOTAL), known("2", "calls"));
+    assert_eq!(value(INCUMBENT, SALVAGE_CALLS_TOTAL), known("0", "calls"));
+    // Rounded down to 10^-18, never up.
+    assert_eq!(
+        value(INCUMBENT, TRUNCATION_RATE),
+        known("0.333333333333333333", "truncated/call")
+    );
+    assert_eq!(value(INCUMBENT, SALVAGE_RATE), known("0", "salvage/call"));
+    assert_eq!(
+        value(CANDIDATE, TRUNCATION_RATE),
+        known("0.5", "truncated/call")
+    );
+    assert_eq!(value(CANDIDATE, SALVAGE_RATE), known("0.5", "salvage/call"));
+    // An arm with a row lacking the block has no call count, and no rate.
+    let native = &arm_of(&payload, DIRECT_NATIVE).metrics;
+    for key in [MODEL_CALLS_TOTAL, TRUNCATION_RATE, SALVAGE_RATE] {
+        assert_eq!(
+            native[key],
+            Metric::unknown("2 of 2 runs carry no model_usage block"),
+            "{key}"
+        );
+    }
+    // No call at all: the rate has no denominator.
+    let mut idle = s.clone();
+    metered(&mut idle, CANDIDATE, 0, 0, 0);
+    assert_eq!(
+        arm_of(&built(&idle), CANDIDATE).metrics[TRUNCATION_RATE],
+        Metric::unknown("no model call was made")
+    );
+
+    // Descriptive only: the advice and everything it rests on are those of
+    // the same rows without the blocks.
+    let without = built(&plain);
+    assert_eq!(payload.recommendation, without.recommendation);
+    assert_eq!(payload.break_even_requests, without.break_even_requests);
+    assert_eq!(
+        payload.measurement_limitations,
+        without.measurement_limitations
+    );
+
+    // Overlapping runs share their minutes: no throughput is claimed, the
+    // call counts and rates stay.
+    let payload = built(&concurrent(s));
+    let candidate = &arm_of(&payload, CANDIDATE).metrics;
+    for key in [TASKS_PER_MIN, VERIFIED_PER_MIN] {
+        assert_eq!(
+            candidate[key],
+            Metric::unknown(format!("not claimed: {JOBS_4}")),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        known_value(&candidate[TRUNCATION_RATE]),
+        ("0.5", "truncated/call", Some(2))
+    );
 }

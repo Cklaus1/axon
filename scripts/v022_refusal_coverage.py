@@ -1931,6 +1931,10 @@ EXEMPT += [
     (_SR, 'if self.walk.deadline_passed() {', _WBG + "; a generator call cut at the deadline is the walk's limit, reported as it, not NeedsInput"),
     ('crates/axon-cortex/src/generate.rs', 'fn uncancellable_for(&self) -> Option<std::time::Duration> {',
      _WBG + "; the default (and the ai: override) of how long a call runs uncut, read only by the walk budget"),
+    ('crates/axon-cortex/src/generate.rs', 'fn model_usage(&self) -> Option<Vec<crate::usage::ModelCall>> {',
+     _CTX + "; FI-90 `model_usage`: the default (no block, for literal:/cmd:) and the ai: override of "
+     "the model calls a generator reports, written only into the `cortex-repair/1` record after the "
+     "walk; it decides no call, no verdict, no write and no exit code (tests/model_usage.rs)"),
     (_SR, '                if now == graded {\n                    Ok(())',
      _CHK + "; R5 Runner::still_graded: a file whose bytes changed between the hidden check's "
      "spawn and the last acceptance spawn only WITHHOLDS VerifiedDone/AdjudicatedNotClean (a "

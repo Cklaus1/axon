@@ -86,8 +86,9 @@ cortex grant --file PATH [--symbol NAME] [--workspace DIR] [--axon PATH]
                          start (the ranker counts). Default: none. At it no
                          new generator call starts: a cmd: generator is cut at
                          min(its timeout, the time left), an ai: call is not
-                         started with less than its 30 s HTTP timeout left (an
-                         in-flight one cannot be cancelled), and the audit is
+                         started with less than its HTTP timeout left (30 s,
+                         or AXON_CORTEX_AI_TIMEOUT_MS; an in-flight one cannot
+                         be cancelled), and the audit is
                          not started. A check already running finishes (within
                          --check-timeout-ms) and a pass it produces is
                          accepted. Otherwise the run ends `budget_exhausted`
@@ -157,6 +158,16 @@ cortex grant --file PATH [--symbol NAME] [--workspace DIR] [--axon PATH]
                          same grant check and the same hidden check a model's
                          would face. Knowing the answer is a reason to skip the
                          model, not the adjudication.
+                         ai: requests send max_tokens 1024 and wait 30 s; set
+                         AXON_CORTEX_AI_MAX_TOKENS, AXON_CORTEX_AI_TIMEOUT_MS
+                         and (openai only) AXON_CORTEX_AI_REASONING_EFFORT to
+                         change that (an invalid value exits 2). A reply cut at
+                         the cap is reported as `generator reply truncated at
+                         max_tokens N (...)`, never as an empty proposal.
+                         AXON_CORTEX_AI_SALVAGE=1 gives such a reply ONE
+                         follow-up request asking for the body alone, in the
+                         same proposal; a body it returns is proposed as
+                         `ai:MODEL+salvage` (unset or 0: no follow-up).
   --axon PATH            the axon binary to check with (default: axon). It is
                          resolved and its sha256 PINNED at startup; a check is
                          refused, before anything is spawned, if those bytes
@@ -201,8 +212,10 @@ cortex grant --file PATH [--symbol NAME] [--workspace DIR] [--axon PATH]
                          ({path, sha256} of the bytes the hidden check graded,
                          on exits 0/27; null otherwise), `stopped_by` (what
                          ended a walk that reports an earlier adjudication,
-                         as {outcome, exit_code, detail}; else null) and
-                         `grant` (below).
+                         as {outcome, exit_code, detail}; else null), `grant`
+                         (below) and, with ai:, `model_usage` (every model
+                         request: tokens, finish reason, latency, CERE device
+                         and queue time; null = not reported, never 0).
                          A rejected attempt reaches the generator's next prompt
                          as typed JSON (diagnostics, failing tests, refusal).
 
@@ -881,9 +894,10 @@ fn main() {
             )),
             spec => match spec.strip_prefix("ai:") {
                 #[cfg(feature = "ai")]
-                Some(model) if !model.is_empty() => {
-                    Some(Box::new(axon_cortex::ai::AiPatchGenerator::new(model)))
-                }
+                Some(model) if !model.is_empty() => Some(Box::new(
+                    axon_cortex::ai::AiPatchGenerator::from_env(model)
+                        .unwrap_or_else(|why| usage(&why)),
+                )),
                 #[cfg(not(feature = "ai"))]
                 Some(_) => usage(
                     "this build has no model-backed generator: rebuild with \
@@ -1829,6 +1843,12 @@ fn main() {
                     .collect::<Vec<_>>(),
             },
         });
+        // FI-90: what the generator's model calls cost, one entry per
+        // request (`axon_cortex::usage`). `ai:` only: `literal:` and `cmd:`
+        // make no request this process sees, and their record is unchanged.
+        if let Some(calls) = generator.as_deref().and_then(|g| g.model_usage()) {
+            record["model_usage"] = axon_cortex::usage::model_usage_json(&calls);
+        }
         // NH-R1 §5.6: unattended runs only.
         if let Some(a) = &authorization {
             record["authorization"] = a.clone();

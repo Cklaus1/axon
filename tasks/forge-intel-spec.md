@@ -196,9 +196,20 @@ to `--candidates`. Any other schema-valid profile is refused with the field name
 `mandatory_obligation_refs` are carried into the run record unchanged; the only termination the harness enforces
 itself is the deadline.
 
-`bench` (a measurement harness, outside the PKG API `[REVISED: A20]`) runs two arms over a task set:
+`bench` (a measurement harness, outside the PKG API `[REVISED: A20]`) runs two arms over a task set, and a third
+when `--direct-generator cmd:PATH` is given:
 - **baseline:** the profile with `max_iterations` 1 and `max_fan_out` 1;
-- **fixed strategy:** the supplied profile.
+- **fixed strategy:** the supplied profile;
+- **direct_native** `[REVISED: direct-native 2026-11-29]`: the package's mandatory baseline (I009). A repair task
+  has no native implementation, so the arm is the generator called directly: the program once per task, no
+  `cortex`, no strategy, the task file with the hidden check cut out on its stdin, the whole corrected file on its
+  stdout, the run deadline. The harness appends the hidden check and runs the same check; a non-zero exit, a
+  timeout, or an empty, cut, non-UTF-8 or hidden-check-naming answer writes nothing and is never a `PASS`. Only
+  `cmd:` (absolute path) is accepted; that it reaches the `cortex` arms' model is the operator's statement,
+  recorded per row. `crates/axon-forge-intel/tools/direct_openai.py` (python3 stdlib) is the program for an
+  OpenAI-compatible endpoint: one call to `$AXON_AI_BASE_URL/v1/chat/completions`, key `$AXON_AI_API_KEY`, model
+  `$FORGE_DIRECT_MODEL`, `max_tokens` `$AXON_CORTEX_AI_MAX_TOKENS` (default 1024); non-zero exit on a failed
+  call, an empty reply or `finish_reason` `length` (tests: `tests/direct_openai.rs`, a stub server on 127.0.0.1).
 
 Rules `[REVISED: A2, A11, A12, D16]`:
 - A task is a directory with one `.ax` file (the function to repair, a visible failing test, a hidden test) and a
@@ -207,11 +218,51 @@ Rules `[REVISED: A2, A11, A12, D16]`:
 - Every child gets `--axon <path> --ranker spectrum --audit off --write-prefix <file> --check <hidden> --json` and
   an environment without `OPENROUTER_API_KEY` and `CORTEX_LABEL_LOG`, unless the generator is `ai:`.
 - The verdict is not `cortex`'s exit code: after the child ends, the harness runs the hidden check itself on the
-  arm's copy with the `axon` binary. The exit code and the `cortex-repair/1` JSON are recorded as the candidate's
-  claim. A table in `bench.rs` maps each exit code (0, 2, 20-29) to an execution status.
+  arm's copy with the `axon` binary. The exit code and a reference to the `cortex-repair/1` JSON are recorded as
+  the candidate's claim. A table in `bench.rs` maps each exit code (0, 2, 20-29) to an execution status.
+- The claim does not embed the `cortex-repair/1` document `[REVISED: report-ref 2026-11-29]`: the document as
+  printed is kept as `<arm>/<task>.cortex-repair.json` in the output directory, and `claim.report` is
+  `{"path": <that relative path>, "digest": "sha256:<hex>"}` (no `.`, `..` or empty component), or `null` when
+  the child printed none that parses. A run record over many tasks stays under `axon-canonical`'s 1 MiB cap.
+  `perf report` does not read the referenced documents.
 - A row is the FI-1 measurement row: task, arm, execution status, verification status, the claim, proposals used,
   wall time, timed out, cancel requested, cancel acknowledged, and `null` with a reason for tokens, device time and
   peak memory. A child that times out or dies is a row.
+
+`[REVISED: durable rows 2026-11-30]` A run outlives its client (run D, section 7, lost 80 minutes of rows to a
+client timeout because `run.json` was written only at the end):
+- `bench run` keeps the run in `<out>/rows.jsonl`: a header line (`schema` `forge-intel-bench-rows/1`; the arms with
+  profiles and flags, the generator, the direct generator, the tasks and the SHA-256 of each task directory, the
+  `cortex` path and leading arguments, the `axon` path, both deadlines, the output cap, the job count), then each
+  finished row as one canonical JSON line, synced to disk as it is written. `direct_native` rows are rows like the
+  others. The file is locked while the run lasts, and a new run into a directory that already has one is refused.
+  The record on stdout is assembled from that file at the end; for a run of one job it is byte for byte the record
+  of before.
+- `forge-intel bench assemble --out <dir>` prints the record of a run that died (crash, `SIGKILL`, client timeout):
+  the rows it finished, `missing` (each unfinished `task` and `arm`, in run order) and the limitation
+  `incomplete: N of M rows missing`. A last line cut mid-write is not a row. `perf report` refuses a record with
+  either.
+- `bench run --resume` runs only the pairs without a row, first removing what an unfinished pair left in the output
+  directory. It refuses a missing rows file and a header other than this run's, naming the first field that
+  differs: another task set or task content, profile, generator, set of arms, binary, deadline, cap or job count is
+  another run.
+- `--jobs N` (default 1: one unit after another, as before) runs up to N (task, arm) units at once, taken in run
+  order. Rows and record are in run order whatever order the units finish in. With N above 1 the record carries
+  `latency_not_claimed: concurrent jobs N`.
+- `--salvage-arm` adds the arm `salvage` after `fixed_strategy`: the supplied profile and generator, its `cortex`
+  children started with `AXON_CORTEX_AI_SALVAGE=1` (one follow-up request for the final code after a reply cut at
+  the cap). Every other `cortex` child and the direct program have the variable removed, so the caller's
+  environment cannot turn it on for another arm.
+- `[REVISED: model usage 2026-11-30]` When the child's `cortex-repair/1` document carries a `model_usage` block (an
+  `ai:` generator), the row keeps it: `calls`, `truncated_calls` (`finish_reason` `length` or `max_tokens`),
+  `salvage_calls` (follow-ups marked `salvage`), the totals `prompt_tokens`, `completion_tokens`,
+  `reasoning_tokens`, `latency_ms`, `device_ms`, `queue_ms`, and `check_ms` (wall time less model time). A total the
+  block gives as `null` stays `null`, never 0. The row's `tokens_generated` is then the total `completion_tokens`
+  and its `device_ms` the total `device_ms`, where known; else they keep their unknown reason.
+- `--stop-before <unix-seconds>` starts no unit once now plus the mean `wall_ms` of the rows so far (resumed rows
+  included) would pass that time. Running units finish and are kept; the record lists the pairs that did not run
+  as `missing` with `incomplete: N of M rows missing`, `bench run` exits 4, and `--resume` (with another stop time
+  or none: it is not in the header) runs them.
 
 Acceptance: the mapping function over valid and refused profiles; an offline run with `literal:` and inline
 `sh -c` stubs on the fixture tasks, every task present in both arms; a hanging stub gives a `TIMEOUT` row with
@@ -228,10 +279,37 @@ matched correctness, else `null` with a reason.
 
 `[REVISED: A4]` The payload schema is closed, so: a stub generator is recorded as an entry in
 `measurement_limitations` (`mock_generator: <name>`); the Pareto set over (verified successes, cost, latency) is a
-separate crate-local `ParetoView` computed from a report and is never written into the payload. Recommendation:
-- `HOLD` when any arm has a mock limitation, any required metric is unknown, or correctness is not matched;
-- `STOP` when the candidate has fewer verified successes than the incumbent or is dominated by it;
-- `SUBMIT` otherwise, which requires a measured positive saving.
+separate crate-local `ParetoView` computed from a report and is never written into the payload.
+
+`[REVISED: cost-not-claimed 2026-11-29]` The cost is not claimed when `device_ms_total` of any arm, or the
+`discovery` or `maintenance` lifecycle cost the break-even reads, is unknown: the report writes
+`cost_not_claimed: <reason>`, `break_even_requests` stays `null` with its `break_even:` line, and every comparison
+below reads verified successes and latency only. An unknown cost is no reason to hold. Recommendation:
+- `HOLD` when any arm has a mock limitation, any other required metric or lifecycle cost is unknown, or a named
+  baseline has no arm (`baseline_not_measured: <name>`) `[REVISED: direct-native 2026-11-29]`;
+- `STOP` when the candidate has fewer verified successes than the incumbent or is dominated by it (on verified
+  successes and latency without a cost claim);
+- `SUBMIT` when the candidate shows a measured benefit over every measured baseline at matched correctness
+  (`baseline_not_beaten: <name>: <why>` otherwise) `[REVISED: direct-native 2026-11-29]` and there is a
+  break-even (matched correctness and a measured positive saving) or, without a cost claim, correctness is matched
+  and the candidate has strictly more verified successes than the incumbent. Without a cost a latency gain alone
+  never submits: a strategy can buy latency with device work the report cannot see;
+- `HOLD` otherwise.
+
+`[REVISED: latency-not-claimed 2026-11-30]` The latency is not claimed when a row or the run record carries
+`latency_not_claimed:` (concurrent jobs: overlapping wall times measure the neighbours too). The line is carried
+into `measurement_limitations`, an unknown wall time holds nothing, and every comparison above reads verified
+successes and the cost (the break-even decides as with all three axes), or verified successes alone when the cost
+is not claimed either. A run record with `missing` pairs or an `incomplete:` limitation is refused. The comparison
+document's `candidate_arm` picks the candidate among the record's arms: a record with `salvage` gives a second
+report, `salvage` as the candidate against the same incumbent and baselines, beside the `fixed_strategy` one.
+
+`[REVISED: descriptive metrics 2026-11-30]` Each arm also carries metrics no comparison reads: `wall_ms_total`,
+`proposals_used_total`, the throughput `tasks_per_min` and `verified_per_min` (per minute of `wall_ms_total`,
+`null` when the latency is not claimed), and from the rows' `model_usage` `model_calls_total`,
+`truncated_calls_total`, `salvage_calls_total`, `truncation_rate` and `salvage_rate` (per call), known only when
+every row of the arm has the block. `tokens_generated` and `device_ms_total` read the rows' model usage, so once
+every arm's rows report device time the cost can be claimed (the lifecycle costs it reads still apply).
 
 Acceptance: denominators equal assigned tasks; integer and decimal-string arithmetic at zero saving, negative
 saving and division remainders; dominance including ties; each of the three recommendations reached from synthetic
@@ -313,8 +391,8 @@ past its bound is reported not exact.
 ### FI-11 CLI, smoke and package status
 
 `forge-intel` verbs: `validate <kind> <file>`, `ref <file>`, `mm run`, `verify reduce`, `guard check`,
-`pathway compile`, `pathway rewrite`, `ws compile-core`, `bench run`, `perf report`. JSON in, JSON out, exit 0 on
-success, 2 on usage, 3 on refusal.
+`pathway compile`, `pathway rewrite`, `ws compile-core`, `bench run`, `bench assemble`, `perf report`. JSON in, JSON
+out, exit 0 on success, 2 on usage, 3 on refusal, 4 when `bench run --stop-before` left an incomplete run.
 
 Smoke (`tests/smoke.rs`, and the run's `<SMOKE_SCENARIO>`), in a temp directory: `forge-intel bench run` over the
 fixture tasks with stub generators, `forge-intel perf report`, then `forge-intel validate
@@ -398,3 +476,134 @@ failure, no `mock` limitation. `bench run` exit 0 in under 40 s of ticket; `perf
   orphan guard stopped the container.
 - Artifacts (host-local, not committed): `/var/tmp/r51-tmp/FI/fi90/` (`run.json`, `report.json`, `out/`).
 - Not claimed: any gain. n = 3 per arm, one run.
+
+## 7. FI-90 phase 2 registration (owner go 2026-11-29: Inkling only)
+
+Registered before any phase-2 ticket; nothing below changes after a result is seen. Server, lane, port, model name,
+queue class and ticket mechanics as section 6, except the stop trap runs from the CERE checkout.
+
+- **Corpus:** `crates/axon-forge-intel/tests/corpus/` at the gated head of this registration; split digests in its
+  `manifest.json` are quoted in the result. Strategy profile: section 6's, unchanged.
+- **Settings (frozen for both runs):** `AXON_CORTEX_AI_MAX_TOKENS=8192`, `AXON_CORTEX_AI_TIMEOUT_MS=300000`,
+  `AXON_CORTEX_AI_REASONING_EFFORT` unset (server default), `--run-deadline-ms 600000`, `--check-deadline-ms 300000`.
+- **Arms (amended 2026-11-29, before any phase-2 ticket):** `baseline`, `fixed_strategy`, and `direct_native`
+  measured through `--direct-generator cmd:crates/axon-forge-intel/tools/direct_openai.py` with
+  `FORGE_DIRECT_MODEL=Inkling-2-Mini` against the same endpoint and settings. Device time is unknown, so the report
+  runs under the cost-not-claimed rule (owner decision 2026-11-29); its printed recommendation is reported as
+  printed and is advice, not an admission. A `direct_native` arm that cannot run is reported, not substituted.
+- **Run D (dev, 65 tasks):** one ticket, bound 5400 s (client `timeout 4800`). Purpose: path and settings check, and
+  the empty-body diagnosis: count rows whose report says `reply truncated at max_tokens` and rows with
+  `empty body proposed`. PATH-OK bar as section 6. Run D results do not change the settings unless PATH-FAIL; a
+  settings change after a PATH-FAIL is a new registration.
+- **Run H (held out, 35 tasks):** only after run D is PATH-OK, one ticket, bound 3600 s (client `timeout 3000`),
+  run once. Primary measure: paired per-task verified success, `fixed_strategy` against `baseline`. Reported:
+  both success counts, the discordant pairs (b = fixed only, c = baseline only) and the exact two-sided McNemar
+  p-value. Stated as evidence of a strategy effect on this corpus only if p < 0.05 and b > c; otherwise reported as
+  no detected effect. Secondary, descriptive only: proposals used, wall time per arm, timeouts, truncations.
+- **Kill rule:** at most one requeue per run for a queue refusal or a server start failure; a client timeout counts
+  unfinished tasks as failures in both arms and is reported, not rerun.
+- **Not claimed:** anything about models other than Inkling 2 Mini on the fast lane, or tasks outside the corpus;
+  no cost or break-even (device time is unknown); no admission submission. A printed `SUBMIT` is not a claim
+  beyond the McNemar statement above.
+
+### Run D result (2026-11-29; registration above unchanged): PATH-FAIL, client timeout
+
+- Ticket: one GPU0 `long` ticket, binaries from `171f44c1`, `cered` built fresh at `c6d76d8cc` (the registered
+  commit; the earlier copy had been pruned), library from build-cache `fd32e7ef…` as section 6. Two earlier queue
+  attempts refused before the server started (a wrong guard in the ticket script; the pruned `cered`); no GPU work.
+- The client hit `timeout 4800` (`BENCH rc=124`). `bench run` writes `run.json` only at the end, so there is no run
+  record and no `perf report`: PATH-FAIL by the section 6 bar. Run H is not run under this registration.
+- Read from the per-task `cortex-repair/1` reports and direct responses the bench saved (descriptive only, not a
+  run record): about 49-50 of 65 dev tasks reached per arm in 80 minutes.
+  - `baseline` 50 reports: 29 `verified_done`, 17 `needs_input`, 4 `budget_exhausted`.
+  - `fixed_strategy` 49 reports: 43 `verified_done`, 6 `needs_input`.
+  - 49 tasks reached in both: both 27, fixed only 16, baseline only 1, neither 5. Not a registered measure.
+  - Every `needs_input` row is `reply truncated at max_tokens 8192` (17 baseline, 6 fixed). `empty body` appears 0
+    times. `direct_native`: 49 prompts, 17 empty responses (the program prints nothing on a non-zero exit); its
+    verdicts are not saved outside the run record.
+- Diagnosis confirmed: the FI-90 empty body was a reasoning reply cut at the cap; at 8192 a third of baseline
+  replies still are.
+- Not claimed: anything in this section as a strategy effect; it is a partial, unregistered tally.
+- Artifacts (host-local): `/var/tmp/r51-tmp/FX/rund/` (`out/`, `outcomes.txt`, `ticket.sh`, `ticket.log`).
+
+### Harness changes after run D (2026-11-30; no registration changed)
+
+FI-5 and FI-6 above: durable rows with `bench assemble` and `--resume`, `--jobs N` with the latency not claimed,
+the `salvage` arm (`--salvage-arm`, `AXON_CORTEX_AI_SALVAGE=1` for that arm only), the rows' model usage with the
+report's descriptive throughput and truncation metrics, and `--stop-before` (exit 4, resumable). Using any of them
+in a ticket is a new registration; the registration above is unchanged.
+
+## 8. FI-90 phase 2b registration (owner go 2026-11-30: settings A, salvage arm)
+
+Registered before any phase-2b ticket, on `fi/x-int` after the strict gate passed on `84fea4f9`; nothing below
+changes after a result is seen. Everything not named here is as in section 7.
+
+- **Settings (frozen for every arm and both runs):** `AXON_CORTEX_AI_MAX_TOKENS=8192`,
+  `AXON_CORTEX_AI_REASONING_EFFORT=low`, `AXON_CORTEX_AI_TIMEOUT_MS=300000`, `--run-deadline-ms 600000`,
+  `--check-deadline-ms 300000`. Basis: the 2026-11-30 probe (effort `low` honoured, 162 vs 323 completion tokens;
+  0 of 15 replies cut at 8192 on the 5 tasks run D cut most). The probe's verdicts are diagnostic only (tasks were
+  chosen for truncation) and are not part of any result.
+- **Arms:** `baseline`, `fixed_strategy`, `direct_native` (`--direct-generator cmd:tools/direct_openai.py`,
+  `FORGE_DIRECT_MODEL=Inkling-2-Mini`), and `salvage` (`--salvage-arm`: the fixed strategy with
+  `AXON_CORTEX_AI_SALVAGE=1`).
+- **Server:** as section 6 (Inkling 2 Mini fast lane, `cered` at `c6d76d8cc`, library `667a0e76...`). The CERE
+  `request_accounting` key (merged after, `f81fff01d`) is not used, so queue and device time stay unknown; keeping
+  the registered server keeps 2b comparable with run D.
+- **Harness:** `--jobs 3` (latency not claimed), durable rows, `--stop-before` 300 s inside the ticket bound, so a
+  run that hits it exits 4 with a resumable `rows.jsonl`; a resumed run is the same run.
+- **Run D2 (dev check):** the first 20 dev tasks in sorted directory order (corpus manifest `629e93d05021cec0`).
+  One GPU0 `long` ticket, bound 2400 s. Bar: PATH-OK when all 80 task-arms have a row, no transport or auth
+  failure, and the cut-off rate (`TRUNCATION_RATE`) of every arm is at most 10%. Anything else is PATH-FAIL,
+  diagnosed before any held-out ticket.
+- **Run H (held out):** only after D2 is PATH-OK; the 35 held-out tasks once, same settings, bound 3600 s.
+  Primary: verified successes, `fixed_strategy` against `baseline`, exact two-sided McNemar on the discordant pairs;
+  a strategy effect is stated only if p < 0.05 and fixed-only > baseline-only. Secondary, descriptive only:
+  `salvage` and `direct_native` against `baseline` with the same test (no multiplicity correction claimed),
+  truncation and salvage rates, tokens per verified success.
+- **Kill rule:** as section 7. A `--stop-before` exit 4 is resumed once in a second ticket; tasks still missing
+  count as failures in every arm and are reported.
+- **Not claimed:** cost (device time unknown), latency (parallel), anything beyond Inkling 2 Mini at effort `low`
+  on this corpus.
+
+### Run D2 result (2026-11-30; registration above unchanged): PATH-OK
+
+- Ticket: one GPU0 `long` ticket, binaries from `84fea4f9`; wait 3370 s, wall 819 s, `BENCH rc=0`, server stopped.
+- Bar: 80 of 80 rows; no transport or auth failure; 0 replies cut at 8192 in every arm.
+- Verified successes of 20: `baseline` 10, `fixed_strategy` 19, `direct_native` 18, `salvage` 18. Paired: 9 tasks
+  pass in all four arms, 8 in every arm but `baseline`; `fixed_strategy` against `direct_native` is 1-1 discordant.
+  One `direct_native` row is `ERROR` (`fx-5445eec6`, no reason recorded).
+- Dev check only: these counts are not a result and claim nothing.
+- Open before any held-out ticket: why a one-attempt `cortex repair` (`baseline`) passes 8 fewer tasks than one raw
+  model call (`direct_native`). `salvage` is the fixed strategy plus `AXON_CORTEX_AI_SALVAGE=1` (above), so its
+  count is compared with `fixed_strategy`, not `baseline`.
+- Artifacts (host-local): `/var/tmp/r51-tmp/FX/rund2/` (`run.json`, `out/`, `ticket.sh`, `ticket.log`).
+
+## 9. FI-90 run H′ registration (owner go 2026-11-30); replaces run H of section 8
+
+Run H of section 8 is withdrawn before any held-out ticket. Reason: `bench.rs` gives `cortex repair` the task's
+hidden check as `--check`, so the strategy arms are judged inside the loop by the same check that grades them,
+which no production caller has; and D2 showed a one-call incumbent (`direct_native`) close to the strategy. The 35
+held-out tasks remain unspent. Everything not named here is as in section 8.
+
+- **Preconditions (all before the ticket, each its own commit and strict gate):** (1) the `baseline` gap of the D2
+  result is diagnosed, and fixed if it is a harness bug (a fix to `cortex` itself is a new D2-style dev check on the
+  same 20 tasks before H′); (2) a bench option makes the in-loop check the task's **visible** failing test, while
+  the harness still grades every arm with the hidden check after the child ends; (3) the server is `cered` from
+  CERE main at or after `f81fff01d` with a copy of the Inkling fast-lane config that sets
+  `request_accounting = true`, named with its hash in the ticket commit; the shipped config is unchanged.
+- **Arms:** `direct_native` (incumbent), `fixed_visible` (the fixed strategy with the visible test in the loop),
+  `baseline`, and `fixed_ceiling` (today's `fixed_strategy`, hidden check in the loop; reported as an upper bound,
+  never as a strategy result). `salvage` is dropped (0 cut-offs in D2).
+- **Settings:** as section 8 (effort `low`, cap 8192, timeouts), `--jobs 3`, `--stop-before`.
+- **Run H′:** the 35 held-out tasks once, one GPU0 `long` ticket, bound 3600 s.
+- **Primary 1:** verified successes, `fixed_visible` against `direct_native`, exact two-sided McNemar; an effect is
+  stated only if p < 0.05 and fixed-only > direct-only. With n = 35 this needs at least 6-0 discordant pairs, so
+  "no detected effect" is the expected outcome for a small effect and is reported as such.
+- **Primary 2:** cost per verified success per arm: summed `usage.cere.queue_ms` and completion tokens over all of
+  an arm's requests (failed and cancelled included) divided by its verified successes. Device time remains
+  unknown (the executor half is unmerged) and is not claimed.
+- **Secondary, descriptive:** `fixed_ceiling` minus `fixed_visible` (the value of a better in-loop check), and
+  `baseline` against `direct_native`.
+- **Kill rule:** as section 7.
+- **Not claimed:** latency (parallel), device-time cost, anything beyond Inkling 2 Mini at effort `low` on this
+  corpus.

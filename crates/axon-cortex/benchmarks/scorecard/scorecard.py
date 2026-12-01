@@ -10,7 +10,8 @@
     python3 scorecard.py selftest
     python3 scorecard.py receipt [--check] [--commit COMMIT]
     python3 scorecard.py waive --reason TEXT [--date YYYY-MM-DD]
-    python3 scorecard.py regress [--cap-usd 1.00] [--parallel 3] [--again] [--main-only] [--notes TEXT]
+    python3 scorecard.py regress [--base-url URL --key-env VAR] [--cap-usd 1.00] [--parallel 3] \\
+        [--again] [--main-only] [--notes TEXT]
 
 Every metric is recomputed here from the per-task rows file, never copied from
 prose. Rows written by `../ab/run_ab.py` are judged by `../ab/analyse.py`'s
@@ -27,9 +28,11 @@ writes nothing and exits 1 if either file is out of date.
 the files that decide what `cortex repair` proposes, accepts or reports:
 REPAIR_SOURCES minus REPAIR_EXCLUDED) equals main's (`git merge-base HEAD
 origin/main`), or the history holds a receipt-set run at that digest on the
-receipt config judged not worse than main's run (or, for a run recorded before
-PREREG-regress amendment 3, a dev run judged the same way), or a waiver.
-`regress` produces that run (paid); `waive` the waiver (no behaviour change).
+receipt config of its era judged not worse than main's run of the same era
+(PREREG-regress amendment 4: local CERE inference; an older era's receipt
+counts only when dated inside that era), or a waiver. `regress` produces that
+run, main's and HEAD's back to back against one live server; `waive` the
+waiver (no behaviour change).
 
 Standard library only.
 """
@@ -46,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -69,9 +73,9 @@ AGENTS = ("cortex", "plain", "plain-verify", "plain-honest")
 WALKS = ("depth", "breadth")
 ALPHA = 0.05
 CONFIG_REQUIRED = ("model", "transport", "ranker", "audit", "walk")
-CONFIG_OPTIONAL = ("cortex_commit", "cortex_sha256", "candidates", "budget")
+CONFIG_OPTIONAL = ("cortex_commit", "cortex_sha256", "candidates", "budget", "settings")
 CONFIG_KEYS = ("cortex_commit", "cortex_sha256", "model", "transport", "ranker",
-               "audit", "walk", "candidates", "budget")
+               "audit", "walk", "candidates", "budget", "settings")
 # The normalized per-task row. `run_ab.py` rows are adapted to it; any other
 # producer may write it directly (`cost_estimated` is optional, default false).
 NORMALIZED = ("id", "verified", "false_success", "proposals", "cost_usd", "wall_s",
@@ -86,35 +90,54 @@ ONCE_KEY = ("cortex_sha256", "model", "transport", "ranker", "walk")
 # Directories with a filename pattern, not a list of names, so a new module
 # is on the repair path until someone excludes it here with a reason.
 # Justification of each inclusion: docs/CORTEX.md, "Repair-path receipts".
+# `crates/axon-ai/src` is the transport of the receipt config's `ai:` generator
+# (PREREG-regress amendment 4), as the driver scripts are of micode's.
 REPAIR_SOURCES = (("crates/axon-cortex/src", "*.rs"),
                   ("crates/axon-cortex/src/bin", "*.rs"),
-                  ("crates/axon-cortex/benchmarks/drivers", "*.sh"))
+                  ("crates/axon-cortex/benchmarks/drivers", "*.sh"),
+                  ("crates/axon-ai/src", "*.rs"))
 REPAIR_EXCLUDED = {
-    "crates/axon-cortex/src/ai.rs":
-        "the in-process generator, reached only through `--generator ai:MODEL`; the "
-        "policy and every benchmark generate through `cmd:` and a driver script",
     "crates/axon-cortex/src/label.rs":
         "writes the `--label-log` row (off unless --label-log / CORTEX_LABEL_LOG is set); "
         "it decides no candidate, verdict, exit code or `--json` field",
 }
 WAIVER_SCHEMA = "cortex-scorecard-waiver/1"
 WAIVER_KEYS = ("date", "repair_digest", "reason")
-# The receipt run: the policy in force, audit off (review only: it never
-# changes the verdict, exit code or file; every dev cortex run so far ran it
-# off), `run_ab.py`'s --candidates and cortex's default --budget, on the
-# receipt corpus (amendment 3: dev, the hard-dev in-scope tasks and tempt as
-# one corpus, `build_receipt_corpus.py`). A dev-set receipt recorded before
-# amendment 3 (the dev corpus alone) still counts for the digest it measured
-# when dated on or before `LEGACY_RECEIPT_THROUGH`, the day amendment 3 is
-# committed (another branch may be measuring under amendment 2 that day); no later.
-POLICY = "crates/axon-cortex/benchmarks/promotion/policy/cortex-policy.json"
+# The receipt run (PREREG-regress amendment 4, from 2026-11-30): Inkling-2-Mini
+# on a local CERE server through cortex's own `ai:` generator (`run_ab.py
+# --transport cere-ai`), the spectrum ranker (no model), the audit off, the
+# breadth walk, `run_ab.py`'s --candidates and cortex's default --budget, with
+# the request settings pinned (FI-90 section 8), on the receipt corpus
+# (amendment 3: dev, the hard-dev in-scope tasks and tempt as one corpus,
+# `build_receipt_corpus.py`). Nothing is billed: the cap still applies to
+# whatever a row reports.
 RECEIPT_SET = "receipt"
 RECEIPT_CORPUS = "crates/axon-cortex/benchmarks/scorecard/receipt-corpus.json"
-LEGACY_RECEIPT_CORPUS = "crates/axon-cortex/benchmarks/ab/corpus.json"
-LEGACY_RECEIPT_THROUGH = "2026-10-13"
 RECEIPT_CANDIDATES = 6
 RECEIPT_BUDGET = 8
 RECEIPT_CAP_USD = 1.00
+# Transports that run the model on a local, shared GPU: their wall time gates
+# a receipt only between two runs of one `regress` session (`wall_gates`).
+LOCAL_TRANSPORTS = ("cere-ai",)
+RECEIPT_CONFIG = {"model": "Inkling-2-Mini", "transport": "cere-ai", "ranker": "spectrum",
+                  "audit": "off", "walk": "breadth", "candidates": RECEIPT_CANDIDATES,
+                  "budget": RECEIPT_BUDGET,
+                  "settings": {"max_tokens": 8192, "reasoning_effort": "low",
+                               "timeout_ms": 300000, "salvage": False}}
+# The receipt eras before amendment 4, newest first, each honoured for a run
+# dated on or before its `through` (another branch may be measuring under it
+# that day); no later. Amendments 2 and 3 ran the promotion policy in force
+# (`../promotion/policy/cortex-policy.json`) with the audit off: Haiku 5.5 via
+# micode and the OpenRouter Haiku 5.5 ranker. Amendment 2 scored the dev
+# corpus alone, amendment 3 the receipt corpus. Their runs stay in the history
+# and are never judged against a run of another era.
+HAIKU_RECEIPT_CONFIG = {"model": "claude-haiku-5-5", "transport": "micode",
+                        "ranker": "openrouter:anthropic/claude-haiku-5.5", "audit": "off",
+                        "walk": "breadth", "candidates": RECEIPT_CANDIDATES,
+                        "budget": RECEIPT_BUDGET}
+HAIKU_RECEIPT_THROUGH = "2026-11-30"
+LEGACY_RECEIPT_CORPUS = "crates/axon-cortex/benchmarks/ab/corpus.json"
+LEGACY_RECEIPT_THROUGH = "2026-10-13"
 PREREG_REGRESS = "crates/axon-cortex/benchmarks/scorecard/PREREG-regress.md"
 
 
@@ -262,21 +285,22 @@ def corpus_legs(path):
 
 
 def receipt_spec(root=ROOT):
-    """The configuration and corpus a receipt run is scored on: the policy in
-    force (`../promotion/policy/cortex-policy.json`) with the audit off, as
-    `run_ab.py --ranker` runs it, on the receipt corpus (PREREG-regress
-    amendment 3). `legacy` is the amendment-2 receipt, still honoured for a
-    run dated on or before `LEGACY_RECEIPT_THROUGH`."""
-    with open(os.path.join(root, POLICY)) as fh:
-        pol = json.load(fh)
-    cfg = {"model": pol["model"], "transport": pol["transport"], "ranker": pol["ranker"],
-           "audit": "off", "walk": pol["walk"], "candidates": RECEIPT_CANDIDATES,
-           "budget": RECEIPT_BUDGET}
+    """The receipt era in force (PREREG-regress amendment 4): the configuration
+    and corpus a receipt run is scored on, `RECEIPT_CONFIG` on the receipt
+    corpus. `older`: the earlier eras, newest first (amendment 3, the Haiku
+    receipt on the same corpus; amendment 2, the Haiku dev receipt), each still
+    honoured for a run dated on or before its `through`. A run is judged only
+    within its own era: `receipt_chain` keeps one era's runs, and `add` refuses
+    an incumbent from another."""
     corpus = os.path.join(root, RECEIPT_CORPUS)
-    return {"set": RECEIPT_SET, "config": cfg, "corpus": corpus, "legs": corpus_legs(corpus),
-            "legacy": {"set": "dev", "config": cfg,
+    legs = corpus_legs(corpus)
+    return {"era": "amendment 4", "set": RECEIPT_SET, "config": RECEIPT_CONFIG,
+            "corpus": corpus, "legs": legs,
+            "older": [{"era": "amendment 3", "set": RECEIPT_SET, "config": HAIKU_RECEIPT_CONFIG,
+                       "corpus": corpus, "legs": legs, "through": HAIKU_RECEIPT_THROUGH},
+                      {"era": "amendment 2", "set": "dev", "config": HAIKU_RECEIPT_CONFIG,
                        "corpus": os.path.join(root, LEGACY_RECEIPT_CORPUS), "legs": {},
-                       "through": LEGACY_RECEIPT_THROUGH}}
+                       "through": LEGACY_RECEIPT_THROUGH}]}
 
 
 BASE_REF = "origin/main"
@@ -293,19 +317,19 @@ def main_base(root):
     return base, repair_digest(root, base)
 
 
-def leg_verdicts(norms, a_id, b_id, legs):
+def leg_verdicts(norms, a_id, b_id, legs, wall_gates=True):
     """Run B against incumbent A on each leg of the receipt corpus alone: the
     verified counts, the exact McNemar pairing and `receipt_rule` over that
     leg's tasks. Information beside the verdict (which is the pooled run's):
     it says WHERE a loss is, and what a dev-only receipt (amendment 2) would
-    have said."""
+    have said. `wall_gates`: the pooled judgement's (`judge`)."""
     out = []
     for leg, ids in legs.items():
         ids = set(ids)
         a = [r for r in norms[a_id] if r["id"] in ids]
         b = [r for r in norms[b_id] if r["id"] in ids]
         p = pair(b, a)
-        effort = [sign_test(a, b, k, name) for k, name in EFFORT]
+        effort = effort_tests(a, b, wall_gates)
         fs = sum(1 for r in b if r["false_success"])
         out.append({"leg": leg, "n": len(ids), "verified_a": sum(1 for r in a if r["verified"]),
                     "verified_b": sum(1 for r in b if r["verified"]), "paired": p,
@@ -313,30 +337,49 @@ def leg_verdicts(norms, a_id, b_id, legs):
     return out
 
 
+# What makes two runs one receipt era (with the set and the corpus): every key
+# of a receipt config, the pinned request settings included.
+ERA_KEYS = ("model", "transport", "ranker", "audit", "walk", "candidates", "budget", "settings")
+
+
+def same_era(a, b):
+    """Are runs `a` and `b` of one receipt era: one set, one corpus, one
+    receipt config? A receipt is judged only against an incumbent of its own
+    era (PREREG-regress amendment 4)."""
+    return ((a["set"], a["corpus"]["sha256"]) == (b["set"], b["corpus"]["sha256"])
+            and all(a["config"].get(k) == b["config"].get(k) for k in ERA_KEYS))
+
+
 def receipt_chain(runs, norms, spec):
-    """Every cortex run of `spec["set"]` on the receipt config and corpus (dated
-    on or before `spec["through"]`, when it has one), in date order, each judged
-    (`judge`, PREREG-regress.md's `receipt_rule`) against the incumbent it
-    recorded at `add` (`receipt_incumbent`: main's run). A run with no recorded
-    incumbent (main's own run, or one added before amendment 2) is judged on
-    false successes only. `legs`: the verdict on each leg of the corpus
-    (`leg_verdicts`), when the spec names legs."""
+    """Every cortex run of `spec["set"]` on the era's receipt config and corpus
+    (dated on or before `spec["through"]`, when it has one), in date order, each
+    judged (`judge`, PREREG-regress.md's `receipt_rule`) against the incumbent
+    it recorded at `add` (`receipt_incumbent`: main's run). A run with no
+    recorded incumbent (main's own run, or one added before amendment 2) is
+    judged on false successes only. `legs`: the verdict on each leg of the
+    corpus (`leg_verdicts`), when the spec names legs. An incumbent of another
+    era is refused: runs are never judged across eras."""
     corpus_sha = sha256_file(spec["corpus"])
+    by_id = {r["run_id"]: r for r in runs}
     chain = []
     for r in ordered(runs):
         if (r["set"], r["agent"], r["corpus"]["sha256"]) != (spec["set"], "cortex", corpus_sha):
             continue
         if spec.get("through") and r["date"] > spec["through"]:
             continue
-        if any(r["config"][k] != v for k, v in spec["config"].items()):
+        if any(r["config"].get(k) != v for k, v in spec["config"].items()):
             continue
         inc = r.get("receipt_incumbent")
+        if inc and inc in by_id and not same_era(by_id[inc], r):
+            raise Refused(f"run {r['run_id']}: its incumbent {inc} is a run of another receipt "
+                          "era (set, corpus or receipt config differ): runs are never judged "
+                          "across eras (PREREG-regress amendment 4)")
         c = judge(runs, norms, inc, r["run_id"]) if inc else None
         worse = c["receipt_rule"]["worse"] if c else r["metrics"]["false_success"] > 0
-        legs = leg_verdicts(norms, inc, r["run_id"], spec["legs"]) if inc and spec.get("legs") \
-            else []
+        legs = leg_verdicts(norms, inc, r["run_id"], spec["legs"], c["wall_gates"]) \
+            if inc and spec.get("legs") else []
         chain.append({"run": r, "incumbent": inc, "compare": c, "worse": worse, "legs": legs,
-                      "set": spec["set"]})
+                      "set": spec["set"], "era": spec.get("era")})
     return chain
 
 
@@ -349,16 +392,17 @@ def main_run(chain, base_digest):
 def receipt(runs, waivers, norms, digest, spec, base_digest):
     """Does the history hold a receipt for repair digest `digest`, judged
     against main's code (`base_digest`)? Equal digests: nothing to receipt.
-    Else the latest run of the receipt set at `digest` whose recorded incumbent
-    is at `base_digest` decides; failing that, the same for a pre-amendment-3
-    dev run (`spec["legacy"]`); a waiver counts only when no run at that digest
+    Else the latest run of the era in force at `digest` whose recorded
+    incumbent (a run of the same era) is at `base_digest` decides; failing
+    that, the same in each older era (`spec["older"]`, newest first, each
+    bounded by its `through`); a waiver counts only when no run at that digest
     exists (`waive` refuses one then)."""
     st = {"digest": digest, "base_digest": base_digest, "entry": None, "waiver": None,
           "stale": None, "same_as_main": digest == base_digest}
     if st["same_as_main"]:
         return dict(st, **{"pass": True})
     stale = None
-    for sp in [spec] + ([spec["legacy"]] if spec.get("legacy") else []):
+    for sp in [spec] + list(spec.get("older") or []):
         chain = receipt_chain(runs, norms, sp)
         dig = {e["run"]["run_id"]: e["run"].get("repair_digest") for e in chain}
         at_all = [e for e in chain if e["run"].get("repair_digest") == digest]
@@ -373,6 +417,10 @@ def receipt(runs, waivers, norms, digest, spec, base_digest):
 
 
 SCRIPT = "crates/axon-cortex/benchmarks/scorecard/scorecard.py"
+REGRESS = f"python3 {SCRIPT} regress --base-url URL --key-env VAR"
+REGRESS_HOW = ("a local receipt run: inside a GPU ticket that serves Inkling-2-Mini on a CERE "
+               "server, it measures main and this change back to back against that server; no "
+               "spend (scorecard README, \"Receipt config\")")
 
 
 def leg_lines(legs):
@@ -398,12 +446,11 @@ def receipt_message(st):
         r = st["stale"]["run"]
         return (f"receipt: FAIL. Repair digest {d} was measured by {r['run_id']}, but not "
                 f"against main's code (merge-base digest {st['base_digest'][:16]}): main has "
-                f"moved. Produce a receipt against it with `python3 {SCRIPT} regress --again` "
-                "(a paid receipt run; it measures main first when main has no run).")
+                f"moved. Produce a receipt against it with `{REGRESS}` ({REGRESS_HOW}).")
     if e:
         r = e["run"]
-        kind = "receipt run" if e["set"] == RECEIPT_SET else \
-            "dev run (a pre-amendment-3 receipt, the dev corpus alone)"
+        kind = (f"receipt run ({e['era']})" if e["set"] == RECEIPT_SET else
+                "dev run (a pre-amendment-3 receipt, the dev corpus alone)")
         how = ("first run of the receipt config: no incumbent" if not e["incumbent"] else
                f"against incumbent {e['incumbent']}: {e['compare']['receipt_rule']['reason']}")
         fs = r["metrics"]["false_success"]
@@ -413,17 +460,16 @@ def receipt_message(st):
                     f"successes), {how}." + leg_lines(e["legs"]))
         return (f"receipt: FAIL. The latest {kind} at repair digest {d}, {r['run_id']}, is "
                 f"judged WORSE ({fs} false successes; {how}). Fix or revert the repair-path "
-                f"change and produce a new receipt with `python3 {SCRIPT} regress` (a paid "
-                "receipt run); the worse run stays in the history. A waiver cannot override a "
-                "measured run." + leg_lines(e["legs"]))
+                f"change and produce a new receipt with `{REGRESS}` ({REGRESS_HOW}); the "
+                "worse run stays in the history. A waiver cannot override a measured run."
+                + leg_lines(e["legs"]))
     if w:
         return (f"receipt: PASS. Repair digest {d} is waived ({w['date']}): {w['reason']}")
     return (f"receipt: FAIL. No receipt for repair digest {d}: the history has no receipt run "
             "and no waiver at this digest, so the repair-path files (scorecard README, "
             "\"Repair-path receipts\") differ from every receipted state. Produce one:\n"
-            f"  python3 {SCRIPT} regress\n"
-            "      a paid receipt run (`. /root/.openrouter.env` first; about $0.23 for main's "
-            "run and the same for this change's), scored against the incumbent; or, when the "
+            f"  {REGRESS}\n"
+            f"      {REGRESS_HOW}, scored against main's run of the same session; or, when the "
             "change cannot alter what `cortex repair` "
             "proposes, accepts or reports (comments, docs):\n"
             f"  python3 {SCRIPT} waive --reason \"WHY there is no behaviour change\"\n"
@@ -455,13 +501,17 @@ def waive(history, root, *, reason, digest=None, date=None):
     return rec
 
 
-def _measure(run_root, out_dir, spec, *, cap_usd, parallel, not_sha256=None):
-    """Build axon and cortex in `run_root` (a checkout) and run ITS `run_ab.py`
-    on the receipt corpus (`spec["corpus"]`, read from THIS checkout: the commit
-    measured may predate it) with the receipt config into `out_dir`/b.jsonl, so the
-    rows' meta commit is `run_root`'s HEAD. Returns (rows, cortex sha256); the
-    sha256 is taken here because main's worktree, and the `target/` in it, is
-    removed once this returns.
+def _measure(run_root, out_dir, spec, *, cap_usd, parallel, not_sha256=None, server=()):
+    """Build axon and cortex in `run_root` (a checkout) and run `run_ab.py` on
+    the receipt corpus (`spec["corpus"]`, read from THIS checkout: the commit
+    measured may predate it) with the receipt config into `out_dir`/b.jsonl.
+    Without `server` (a remote transport) the harness is `run_root`'s own, so
+    the rows' meta commit is `run_root`'s HEAD. With `server` (run_ab.py's
+    `--base-url URL --key-env VAR`, a local transport) both checkouts run THIS
+    checkout's harness, told the cortex build commit (`--cortex-commit`): one
+    paired session runs one harness, and main's may predate the transport.
+    Returns (rows, cortex sha256); the sha256 is taken here because main's
+    worktree, and the `target/` in it, is removed once this returns.
 
     A checkout other than this one (main's detached worktree) builds into its
     own `target/`, never into CARGO_TARGET_DIR: cargo copies a binary up to
@@ -473,6 +523,8 @@ def _measure(run_root, out_dir, spec, *, cap_usd, parallel, not_sha256=None):
     is a backstop only: a debug binary embeds its checkout path, so it catches
     an incumbent built at this same path, not a stale artifact from another."""
     cfg = spec["config"]
+    harness = ROOT if server else run_root
+    run_ab_py = os.path.join(harness, os.path.relpath(BENCH, ROOT), "ab", "run_ab.py")
     if os.path.realpath(run_root) == os.path.realpath(ROOT):
         target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(run_root, "target")
     else:
@@ -494,16 +546,16 @@ def _measure(run_root, out_dir, spec, *, cap_usd, parallel, not_sha256=None):
                       f"build of {run_root}. Nothing was run")
     rows, log = os.path.join(out_dir, "b.jsonl"), os.path.join(out_dir, "b.log")
     os.makedirs(out_dir, exist_ok=True)
-    cmd = [sys.executable, "-B", os.path.join(run_root, os.path.relpath(BENCH, ROOT), "ab",
-                                              "run_ab.py"),
-           spec["corpus"],
+    cmd = [sys.executable, "-B", run_ab_py, spec["corpus"],
            "--arm", "B", "--generator", "real", "--transport", cfg["transport"],
            "--model", cfg["model"], "--ranker", cfg["ranker"], "--out", rows,
            "--parallel", str(parallel), "--reserve-usd", "0.10", "--spend-root", out_dir,
-           "--cap-usd", str(cap_usd)]
+           "--cap-usd", str(cap_usd), *server]
+    if server:
+        cmd += ["--cortex-commit", git(run_root, "rev-parse", "HEAD").decode().strip()]
     print("$ " + " ".join(cmd), file=sys.stderr, flush=True)
     with open(log, "a") as lf:
-        p = subprocess.Popen(cmd, cwd=run_root, stderr=subprocess.PIPE, text=True,
+        p = subprocess.Popen(cmd, cwd=harness, stderr=subprocess.PIPE, text=True,
                              env=dict(os.environ, AXON_BIN=axon, CORTEX_BIN=cortex))
         for line in p.stderr:
             sys.stderr.write(line)
@@ -520,30 +572,33 @@ def _measure(run_root, out_dir, spec, *, cap_usd, parallel, not_sha256=None):
     return rows, cortex_sha
 
 
-def _out_dir(runs, name):
+def _out_dir(runs, name, fresh=False):
     """One directory per (date, commit); --again moves on to -2, -3, ... once
-    a directory's rows are in the history. Rows not yet added are resumed."""
+    a directory's rows are in the history. Rows not yet added are resumed,
+    unless `fresh` (a local session: rows another session left are never
+    resumed, since one run's wall times must come from one server)."""
     scored = {r["rows_sha256"] for r in runs}
     base = os.path.join(BENCH, "ab", "results-regress", name)
     k, out = 1, base
-    while os.path.exists(os.path.join(out, "b.jsonl")) and \
-            sha256_file(os.path.join(out, "b.jsonl")) in scored:
+    while os.path.exists(os.path.join(out, "b.jsonl")) and (
+            fresh or sha256_file(os.path.join(out, "b.jsonl")) in scored):
         k += 1
         out = f"{base}-{k}"
     return out, ("" if k == 1 else f"-{k}")
 
 
 def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
-            main_only=False, date=None, notes=""):
-    """The paid run that produces a receipt, end to end. The incumbent is
-    main's run: the latest receipt-set run at the repair digest of `git
-    merge-base HEAD origin/main`; with none, main is measured first in a
-    detached worktree at the merge-base. Then both binaries are built at HEAD,
-    `run_ab.py --arm B` runs on the receipt corpus with the receipt config,
-    `add --set receipt` records the incumbent, `report`, then the verdict.
-    `main_only` measures main alone (no HEAD run, and HEAD may equal main): the
-    way to record main's run on the receipt corpus, or a replicate of it.
-    Returns the receipt status."""
+            main_only=False, date=None, notes="", base_url=None, key_env=None):
+    """The run that produces a receipt, end to end. Under the local receipt
+    config (PREREG-regress amendment 4) it is a PAIRED run: main is measured
+    in a detached worktree at `git merge-base HEAD origin/main`, then HEAD,
+    back to back against the one server at `base_url` (key in env `key_env`),
+    and both records carry the same `receipt_session`, which lets the wall-time
+    sign test gate (`wall_gates`). Under a remote config (none in force) main is
+    measured only when it has no run. Then `add --set receipt` records the
+    incumbent (main's run), `report`, then the verdict. `main_only` measures
+    main alone (no HEAD run, and HEAD may equal main): the way to record main's
+    first run of an era, or a replicate of it. Returns the receipt status."""
     if git(root, "status", "--porcelain", "--untracked-files=no").strip():
         raise Refused("tracked files have uncommitted changes: commit them first (run_ab.py "
                       "records HEAD as the commit the rows were produced at)")
@@ -551,7 +606,7 @@ def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
     try:
         git(root, "cat-file", "-e", f"HEAD:{PREREG_REGRESS}")
     except Refused:
-        raise Refused(f"{PREREG_REGRESS} is not committed at HEAD: a paid run is "
+        raise Refused(f"{PREREG_REGRESS} is not committed at HEAD: a receipt run is "
                       "preregistered before its first row")
     digest = repair_digest(root, head)
     if repair_digest(root) != digest:
@@ -565,6 +620,7 @@ def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
     date = date or datetime.date.today().isoformat()
     spec = receipt_spec(root)
     cfg = spec["config"]
+    local = cfg["transport"] in LOCAL_TRANSPORTS
     runs, _ = load_records(history)
     norms = verify(runs, root)
     chain = receipt_chain(runs, norms, spec)
@@ -583,21 +639,39 @@ def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
     if run_ab.CANDIDATES != str(RECEIPT_CANDIDATES):
         raise Refused(f"run_ab.py passes --candidates {run_ab.CANDIDATES}, the receipt config "
                       f"says {RECEIPT_CANDIDATES}: make them agree")
-    if cfg["ranker"].split(":")[0] in ("openrouter", "decision") and \
-            not os.environ.get("OPENROUTER_API_KEY"):
-        raise Refused(f"ranker {cfg['ranker']} needs OPENROUTER_API_KEY: "
-                      "`. /root/.openrouter.env` first")
-    if not shutil.which(cfg["transport"]):
-        raise Refused(f"transport {cfg['transport']} is not on PATH")
+    server, session = (), None
+    if local:
+        if not base_url or not key_env:
+            raise Refused(f"the receipt config runs {cfg['model']} on a local server "
+                          f"(--transport {cfg['transport']}): pass --base-url URL --key-env VAR "
+                          "from inside the GPU ticket that serves it (PREREG-regress amendment 4)")
+        if not os.environ.get(key_env):
+            raise Refused(f"--key-env {key_env}: that environment variable is unset or empty")
+        if run_ab.CERE_AI_SETTINGS != cfg["settings"]:
+            raise Refused(f"run_ab.py pins {run_ab.CERE_AI_SETTINGS}, the receipt config says "
+                          f"{cfg['settings']}: make them agree")
+        server = ("--base-url", base_url, "--key-env", key_env)
+        # One `regress` invocation is one session: one ticket, one server.
+        session = {"id": uuid.uuid4().hex, "base_url": base_url,
+                   "ticket": os.environ.get("RECEIPT_TICKET") or None}
+    else:
+        if cfg["ranker"].split(":")[0] in ("openrouter", "decision") and \
+                not os.environ.get("OPENROUTER_API_KEY"):
+            raise Refused(f"ranker {cfg['ranker']} needs OPENROUTER_API_KEY: "
+                          "`. /root/.openrouter.env` first")
+        if not shutil.which(cfg["transport"]):
+            raise Refused(f"transport {cfg['transport']} is not on PATH")
+    where = f" against {base_url} (session {session['id'][:12]})" if session else ""
     spent = 0.0
 
-    if inc is None or main_only:
-        out_dir, sfx = _out_dir(runs, f"{date}-main-{base[:12]}")
+    if inc is None or main_only or local:
+        out_dir, sfx = _out_dir(runs, f"{date}-main-{base[:12]}", fresh=local)
         wt = tempfile.mkdtemp(prefix="receipt-main-")
         os.rmdir(wt)
         git(root, "worktree", "add", "--detach", wt, base)
         try:
-            rows, cortex_sha = _measure(wt, out_dir, spec, cap_usd=cap_usd, parallel=parallel)
+            rows, cortex_sha = _measure(wt, out_dir, spec, cap_usd=cap_usd, parallel=parallel,
+                                        server=server)
         finally:
             git(root, "worktree", "remove", "--force", wt)
         spend = run_ab.spent(out_dir)
@@ -607,11 +681,11 @@ def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
                   config=dict(cfg, cortex_commit=base, cortex_sha256=cortex_sha),
                   run_id=default_run_id(RECEIPT_SET, date, "cortex", cfg)
                   + f"-main-{base[:12]}" + sfx,
-                  date=date,
+                  date=date, session=session,
                   notes=(f"`scorecard.py regress` measured main at merge-base {base[:12]} "
-                         f"(repair digest {base_digest[:16]}), --parallel {parallel}, cap "
-                         f"${cap_usd:.2f}, spend {analyse.usd(spend, 4)} (estimated). Main's "
-                         "measured run on the receipt corpus (PREREG-regress amendment 3), "
+                         f"(repair digest {base_digest[:16]}){where}, --parallel {parallel}, "
+                         f"cap ${cap_usd:.2f}, spend {analyse.usd(spend, 4)} (estimated). Main's "
+                         f"measured run on the receipt corpus (PREREG-regress {spec['era']}), "
                          "the receipt incumbent. " + notes).strip())["run_id"]
         runs, _ = load_records(history)
         if main_only:
@@ -623,7 +697,7 @@ def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
                   "README.md and progress.svg")
             return receipt(runs, waivers, verify(runs, root), base_digest, spec, base_digest)
 
-    out_dir, sfx = _out_dir(runs, f"{date}-{head[:12]}")
+    out_dir, sfx = _out_dir(runs, f"{date}-{head[:12]}", fresh=local)
     # The cap is per invocation (PREREG-regress.md): main's run, if made, spent part.
     inc_cfg = next((r["config"] for r in runs if r["run_id"] == inc), {})
     # Byte-identical cortex is expected when only drivers/*.sh changed; it is
@@ -632,20 +706,21 @@ def regress(history, root, *, cap_usd=RECEIPT_CAP_USD, parallel=3, again=False,
         root, "diff", "--name-only", inc_cfg["cortex_commit"], head, "--", ":(glob)**/*.rs",
         ":(glob)**/Cargo.toml", "Cargo.lock").strip()
     rows, cortex_sha = _measure(root, out_dir, spec, cap_usd=round(cap_usd - spent, 6),
-                                parallel=parallel,
+                                parallel=parallel, server=server,
                                 not_sha256=inc_cfg.get("cortex_sha256") if rust_changed else None)
     spend = run_ab.spent(out_dir)
     spent += spend
     rec = add(history, root, set_=RECEIPT_SET, agent="cortex", rows=rows, corpus=spec["corpus"],
               config=dict(cfg, cortex_commit=head, cortex_sha256=cortex_sha),
-              incumbent=inc,
+              incumbent=inc, session=session,
               run_id=default_run_id(RECEIPT_SET, date, "cortex", cfg)
               + f"-regress-{head[:12]}" + sfx,
               date=date,
               notes=(f"`scorecard.py regress` at {head[:12]}: the receipt run for repair digest "
-                     f"{digest[:16]} (policy config, audit off) against main's run {inc} "
-                     f"(merge-base {base[:12]}), --parallel {parallel}, cap ${cap_usd:.2f}, "
-                     f"spend {analyse.usd(spend, 4)} (estimated). " + notes).strip())
+                     f"{digest[:16]} (receipt config of {spec['era']}) against main's run {inc} "
+                     f"(merge-base {base[:12]}){where}, --parallel {parallel}, cap "
+                     f"${cap_usd:.2f}, spend {analyse.usd(spend, 4)} (estimated). "
+                     + notes).strip())
     report(history, root, LOCRANK)
     runs, waivers = load_records(history)
     norms = verify(runs, root)
@@ -767,6 +842,9 @@ def check_rows_against_config(raw_rows, agent, cfg):
     transport = meta.get("transport") or ("claude" if meta.get("claude_version") else None)
     if transport and transport != cfg["transport"]:
         raise Refused(f"config transport {cfg['transport']!r} but the rows ran {transport!r}")
+    if cfg["settings"] is not None and meta.get("ai_settings") != cfg["settings"]:
+        raise Refused(f"config settings {cfg['settings']} but the rows ran "
+                      f"{meta.get('ai_settings')}")
     # The cortex binary's build commit if run_ab.py was told it
     # (`--cortex-commit`), else the harness HEAD the rows were produced at.
     built = meta.get("cortex_commit") or meta.get("commit")
@@ -808,6 +886,11 @@ def check_config(cfg, agent):
     for k in ("candidates", "budget"):
         if out[k] is not None and (not isinstance(out[k], int) or isinstance(out[k], bool)):
             raise Refused(f"config `{k}` must be an integer or null")
+    if out["settings"] is not None and not isinstance(out["settings"], dict):
+        raise Refused("config `settings` must be an object (the pinned request settings) or null")
+    if out["transport"] in LOCAL_TRANSPORTS and out["settings"] is None:
+        raise Refused(f"config transport {out['transport']!r} needs `settings`: a local model's "
+                      "request settings are part of the config")
     sha = out["cortex_sha256"]
     if sha is not None and not re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{64}", sha):
         raise Refused("config `cortex_sha256` must be 64 hex digits (or the 16-digit "
@@ -1000,11 +1083,14 @@ def check_spent(raw, set_, corpus_sha, ledger, rows_rel):
 
 
 def add(history, root, *, set_, agent, rows, corpus, config, notes, baselines=(),
-        run_id=None, date=None, digest_of=None, incumbent=None, ledger=None):
+        run_id=None, date=None, digest_of=None, incumbent=None, ledger=None, session=None):
     """`digest_of(commit)` gives the repair digest at a commit; default
     `repair_digest(root, commit)` (git). `incumbent`: the run this one is
     judged against for a receipt (main's run, PREREG-regress amendment 2),
-    recorded as `receipt_incumbent` so the verdict never moves afterwards."""
+    recorded as `receipt_incumbent` so the verdict never moves afterwards; one
+    of another receipt era is refused (amendment 4). `session`: the `regress`
+    invocation (one ticket, one server) that produced a local run, recorded as
+    `receipt_session` (`wall_gates`)."""
     if set_ not in SETS:
         raise Refused(f"--set must be one of {SETS}")
     if agent not in AGENTS:
@@ -1079,7 +1165,15 @@ def add(history, root, *, set_, agent, rows, corpus, config, notes, baselines=()
     if len(paired) > 1:
         rec["also_paired"] = paired[1:]
     if incumbent is not None:
+        if not same_era(by_id[incumbent], rec):
+            raise Refused(f"incumbent {incumbent} is a run of another receipt era (set, corpus "
+                          "or receipt config differ): runs are never judged across eras "
+                          "(PREREG-regress amendment 4)")
         rec["receipt_incumbent"] = incumbent
+    if session is not None:
+        if not isinstance(session, dict) or not isinstance(session.get("id"), str):
+            raise Refused("a receipt session is an object with a string `id`")
+        rec["receipt_session"] = session
     rec["notes"] = notes.strip()
     with open(history, "a") as fh:
         fh.write(json.dumps(rec) + "\n")
@@ -1100,6 +1194,7 @@ def judge(recs, norms, a_id, b_id):
         if i not in by_id:
             raise Refused(f"run {i} is not in the history")
     A, B = by_id[a_id], by_id[b_id]
+    wg = wall_gates(A, B)
     if A["corpus"]["sha256"] != B["corpus"]["sha256"]:
         raise Refused("the two runs were scored on different corpora")
     p = pair(norms[b_id], norms[a_id])
@@ -1135,17 +1230,37 @@ def judge(recs, norms, a_id, b_id):
         steps.append({"criterion": "truth first", "A": ta, "B": tb, "tested": False,
                       "better": None if ta == tb else ("B" if tb > ta else "A")})
     first = next((s for s in steps if s["better"]), None)
-    effort = [sign_test(norms[a_id], norms[b_id], k, name) for k, name in EFFORT]
+    effort = effort_tests(norms[a_id], norms[b_id], wg)
     return {"A": a_id, "B": b_id, "paired": p, "steps": steps,
             "first_separating": None if first is None else
             {"criterion": first["criterion"], "better": first["better"], "tested": first["tested"]},
-            "effort": effort, "receipt_rule": receipt_rule(mb["false_success"], p, effort)}
+            "effort": effort, "wall_gates": wg,
+            "receipt_rule": receipt_rule(mb["false_success"], p, effort)}
 
 
 # The receipt rule's effort metrics, in the order they are tested
 # (PREREG-regress.md: correctness, then speed, then cost).
 EFFORT = (("proposals", "proposals per task"), ("wall_s", "wall seconds per task"),
           ("cost_usd", "cost per task"))
+
+
+def wall_gates(a, b):
+    """Does the wall-time sign test gate the receipt rule between runs `a` and
+    `b`? PREREG-regress amendment 4: on a remote transport (amendments 2 and
+    3) yes; when either ran on a local, shared GPU, only if both come from one
+    `regress` session (`receipt_session`: one ticket, one server). Otherwise
+    wall time is reported, descriptively."""
+    if not any(r["config"]["transport"] in LOCAL_TRANSPORTS for r in (a, b)):
+        return True
+    sa, sb = a.get("receipt_session"), b.get("receipt_session")
+    return bool(sa and sb and sa["id"] == sb["id"])
+
+
+def effort_tests(a_norm, b_norm, wall_gates=True):
+    """`sign_test` on each EFFORT metric; without `wall_gates` the wall test is
+    marked `descriptive` and `receipt_rule` passes over it."""
+    return [dict(t, descriptive=True) if k == "wall_s" and not wall_gates else t
+            for (k, _), t in ((kn, sign_test(a_norm, b_norm, *kn)) for kn in EFFORT)]
 
 
 def sign_test(a_norm, b_norm, key, name):
@@ -1177,7 +1292,8 @@ def sign_test(a_norm, b_norm, key, name):
 def receipt_rule(fs_b, p, effort):
     """PREREG-regress.md's decision rule for candidate B against incumbent A:
     the first of false success, significant verified loss, significant effort
-    loss (in EFFORT order) fails; otherwise B passes."""
+    loss (in EFFORT order; a `descriptive` test never gates) fails; otherwise B
+    passes."""
     if fs_b > 0:
         return {"worse": True, "reason": f"{fs_b} false success(es)"}
     if p["mcnemar_p"] < ALPHA and p["only_this"] < p["only_baseline"]:
@@ -1185,12 +1301,14 @@ def receipt_rule(fs_b, p, effort):
                                          f"the incumbent {p['only_baseline']}, exact McNemar "
                                          f"p = {p['mcnemar_p']:.3g})"}
     for e in effort:
-        if e["worse"]:
+        if e["worse"] and not e.get("descriptive"):
             return {"worse": True, "reason": f"{e['metric']} worse ({e['b_worse']} tasks worse, "
                                              f"{e['b_better']} better, sign test p = {e['p']:.3g})"}
     return {"worse": False, "reason": "no false success, no significant verified or effort loss ("
             + "; ".join(f"{e['metric']}: {e['b_worse']} worse / {e['b_better']} better, "
-                        f"p = {e['p']:.3g}" for e in effort) + ")"}
+                        f"p = {e['p']:.3g}"
+                        + (" (descriptive: not one session's server)" if e.get("descriptive")
+                           else "") for e in effort) + ")"}
 
 
 def print_compare(c):
@@ -1212,7 +1330,9 @@ def print_compare(c):
     print("\neffort over tasks both verified (exact sign test, B - A per task):")
     for e in c["effort"]:
         print(f"  {e['metric']:<24} B worse {e['b_worse']:>3}, B better {e['b_better']:>3}, "
-              f"ties {e['ties']:>3}, missing {e['missing']:>3}, p = {e['p']:.3g}")
+              f"ties {e['ties']:>3}, missing {e['missing']:>3}, p = {e['p']:.3g}"
+              + ("  (descriptive: the runs are not one session on one server)"
+                 if e.get("descriptive") else ""))
     rr = c["receipt_rule"]
     print(f"receipt rule (PREREG-regress): {'WORSE' if rr['worse'] else 'not worse'}: "
           f"{rr['reason']}")
@@ -1399,7 +1519,9 @@ python3 scorecard.py add --set dev --agent cortex --rows DIR/b.jsonl \\
 ```
 
 Config fields: `model`, `transport`, `ranker`, `audit`, `walk` are required;
-`cortex_commit`, `cortex_sha256`, `candidates`, `budget` default to null.
+`cortex_commit`, `cortex_sha256`, `candidates`, `budget`, `settings` default to
+null (`settings`, the pinned request settings, is required for a local
+transport and must equal the rows' `meta.ai_settings`).
 For the arm-A agents (`plain`, `plain-verify`, `plain-honest`), `walk` is null and `ranker` is `"none"`. `--run-id` defaults
 to `SET-DATE-AGENT-MODEL-TRANSPORT[-WALK-RANKER]`; `--date` to today.
 
@@ -1417,19 +1539,24 @@ commit), read with `git show COMMIT:PATH`; null when no commit is known.
 
 ```sh
 python3 scorecard.py receipt --check     # offline, no key; in scripts/gate.sh
-. /root/.openrouter.env                  # OPENROUTER_API_KEY, for the policy's ranker
-python3 scorecard.py regress             # the paid receipt run: build, run_ab.py --arm B, add, report, compare
+# inside a GPU ticket that serves Inkling-2-Mini on a CERE server (no spend):
+python3 scorecard.py regress --base-url http://127.0.0.1:18309 --key-env AXON_AI_API_KEY
 python3 scorecard.py waive --reason "comments only in generate.rs"   # no behaviour change
 ```
 
 `regress` refuses a dirty tree (the rows record HEAD), a digest already
-measured (unless `--again`), a missing key or transport, and a
-`PREREG-regress.md` not committed at HEAD. Its rows go to
-`../ab/results-regress/DATE-COMMIT/`; it adds the run (set `receipt`) with the
-incumbent recorded, regenerates this page and prints the comparison, each leg's
-own pairing and the receipt verdict. `regress --main-only` measures main's own
-run (with `--again`, a replicate of it) and stops. `waive` refuses an empty
-reason, a digest already waived and a digest a run already measured.
+measured (unless `--again`), a missing `--base-url` / `--key-env` (or an unset
+key), a cortex that predates the pinned `ai:` request settings (`run_ab.py`
+probes `cortex --help` before any task), and a `PREREG-regress.md` not
+committed at HEAD. It measures main (a detached worktree at the merge-base)
+and then HEAD, back to back against the one server, both through this
+checkout's `run_ab.py`, into `../ab/results-regress/DATE-main-COMMIT/` and
+`../ab/results-regress/DATE-COMMIT/`; it adds both runs (set `receipt`, one
+`receipt_session`) with main's recorded as HEAD's incumbent, regenerates this
+page and prints the comparison, each leg's own pairing and the receipt
+verdict. `regress --main-only` measures main's own run (with `--again`, a
+replicate of it) and stops. `waive` refuses an empty reason, a digest already
+waived and a digest a run already measured.
 
 `python3 scorecard.py selftest` checks the statistics, the recomputation, the
 refusals, the report's determinism, the repair digest and the receipt rule on
@@ -1510,15 +1637,15 @@ def receipt_lines(runs, norms, idx, waivers, spec, root):
     cfg = spec["config"]
     out = ["", "## Repair-path receipts", "",
            "`python3 scorecard.py receipt --check` (in `scripts/gate.sh`'s parallel group, "
-           "which `--lane` also runs) passes when the REPAIR DIGEST of the working tree equals main's (the "
-           "digest at `git merge-base HEAD origin/main`), or when this history holds, for "
-           "the working tree's digest, a receipt run (below) judged not worse than main's "
-           "run (the incumbent it recorded), or a waiver. The latest such run at a digest "
-           "decides; a run judged against an older main no longer counts; a waiver counts "
-           "only for a digest no run measured. `python3 scorecard.py regress` produces the "
-           "run (measuring main first when main has no run), "
-           "`python3 scorecard.py waive --reason TEXT` the waiver (see docs/CORTEX.md, "
-           "\"Repair-path receipts\").", "",
+           "which `--lane` also runs) passes when the REPAIR DIGEST of the working tree equals "
+           "main's (the digest at `git merge-base HEAD origin/main`), or when this history holds, "
+           "for the working tree's digest, a receipt run (below) judged not worse than main's "
+           "run of the same receipt era (the incumbent it recorded), or a waiver. The latest "
+           "such run at a digest decides; a run judged against an older main no longer counts; "
+           "a waiver counts only for a digest no run measured. `python3 scorecard.py regress "
+           "--base-url URL --key-env VAR` produces main's run and the change's, back to back "
+           "against one local server; `python3 scorecard.py waive --reason TEXT` the waiver "
+           "(see docs/CORTEX.md, \"Repair-path receipts\").", "",
            "The repair digest is sha256 over (path, content), in path order, of the files "
            "matching:", ""]
     out += [f"- `{sd}/{pat}`" for sd, pat in REPAIR_SOURCES]
@@ -1526,23 +1653,29 @@ def receipt_lines(runs, norms, idx, waivers, spec, root):
     out += [f"- `{p}`: {why}" for p, why in sorted(REPAIR_EXCLUDED.items())]
     corpus_rel = repo_rel(spec["corpus"], root)
     legs = ", ".join(f"{k} {len(v)}" for k, v in spec["legs"].items())
-    out += ["", "Receipt config (the policy in force, audit off): "
-            + ", ".join(f"{k} `{v}`" for k, v in cfg.items())
+    out += ["", f"Receipt config ({spec.get('era', 'in force')}, local CERE inference): "
+            + ", ".join(f"{k} `{json.dumps(v, sort_keys=True) if isinstance(v, dict) else v}`"
+                        for k, v in cfg.items())
             + f"; set `{spec['set']}`, corpus `{corpus_rel}` "
             f"(sha256 {sha256_file(spec['corpus'])[:16]}), one corpus of three legs ({legs} "
             "tasks: the dev corpus, the in-scope hard-dev tasks, the tempt tasks; "
-            "`PREREG-regress.md` amendment 3). A run is judged against its recorded incumbent "
-            "(main's run, amendment 2) by that file's rule, on the POOLED tasks: a false "
-            "success, a verified loss with exact McNemar p < 0.05, or an effort loss "
-            "(proposals, then wall, then cost per task, over the tasks both verified) with an "
-            "exact sign test p < 0.05 makes it worse. Each leg's own pairing is listed beside "
-            "the verdict (it never decides). A run with no incumbent (main's own) is judged "
-            "on false successes only.", ""]
-    legacy = spec.get("legacy")
-    for sp, title in [(spec, None)] + ([(legacy, f"Receipts under amendment 2 (the dev corpus "
-                                         f"alone, dated on or before {legacy['through']}; "
-                                         "recorded verdicts, kept as they were):")]
-                                       if legacy else []):
+            "`PREREG-regress.md` amendment 3). The model runs on a local CERE server inside a "
+            "GPU ticket, through cortex's own `ai:` generator (`run_ab.py --transport cere-ai`); "
+            "the ranker is the spectrum order (no model); nothing is billed. A run is judged "
+            "against its recorded incumbent (main's run of the same era, amendment 2) by that "
+            "file's rule, on the POOLED tasks: a false success, a verified loss with exact "
+            "McNemar p < 0.05, or an effort loss (proposals, then wall, then cost per task, over "
+            "the tasks both verified) with an exact sign test p < 0.05 makes it worse. Wall time "
+            "gates only when both runs come from one `regress` session (one ticket, one server; "
+            "amendment 4); otherwise it is reported, descriptively. Each leg's own pairing is "
+            "listed beside the verdict (it never decides). A run with no incumbent (main's own) "
+            "is judged on false successes only. Runs are never judged across eras.", ""]
+    for sp in [spec] + list(spec.get("older") or []):
+        title = None if sp is spec else (
+            f"Receipts under {sp.get('era', 'an older era')} (dated on or before "
+            f"{sp['through']}; set `{sp['set']}`, config "
+            + ", ".join(f"{k} `{v}`" for k, v in sp["config"].items())
+            + "; recorded verdicts, kept as they were, never compared with another era):")
         chain = receipt_chain(runs, norms, sp)
         if title:
             out += ["", title, ""]
@@ -2238,7 +2371,7 @@ def selftest():
         # main, so it no longer counts, and the message says how to renew it.
         st = receipt_now(D4, base=D3)
         expect(not st["pass"] and st["stale"]["run"]["run_id"] == "G"
-               and "regress --again" in receipt_message(st),
+               and REGRESS in receipt_message(st),
                "a receipt judged against a superseded main still passes")
 
         # The receipt rule's sign test and order (PREREG-regress.md).
@@ -2279,7 +2412,7 @@ def selftest():
         # later (G, 2026-01-07).
         legs_fx = {"x": ["t0", "t1", "t2"], "y": ["t3", "t4", "t5"]}
         spec3 = dict(fx_spec, set="receipt", legs=legs_fx,
-                     legacy=dict(fx_spec, through="2026-01-06"))
+                     older=[dict(fx_spec, through="2026-01-06")])
 
         def receipt3(d, base=D1):
             runs_, wv_ = load_records(hist)
@@ -2338,6 +2471,121 @@ def selftest():
         expect("by leg (A = incumbent)" in leg_lines(lg) and leg_lines([]) == "",
                "leg_lines output")
 
+        # Amendment 4: the local receipt config, the era boundary (no run is
+        # judged across eras; an older era counts only through its date) and
+        # the time rule (wall gates only within one session).
+        import run_ab  # noqa: E402  (../ab/run_ab.py: the pinned request settings)
+        live = receipt_spec(ROOT)
+        cfg4 = live["config"]
+        expect(cfg4 == RECEIPT_CONFIG
+               and (cfg4["model"], cfg4["transport"], cfg4["ranker"], cfg4["audit"],
+                    cfg4["walk"]) == ("Inkling-2-Mini", "cere-ai", "spectrum", "off", "breadth")
+               and cfg4["settings"] == run_ab.CERE_AI_SETTINGS
+               == {"max_tokens": 8192, "reasoning_effort": "low", "timeout_ms": 300000,
+                   "salvage": False}
+               and cfg4["transport"] in LOCAL_TRANSPORTS and run_ab.CERE_AI == cfg4["transport"],
+               f"the local receipt config {cfg4}")
+        expect([(sp["era"], sp["set"], sp["config"]["transport"], sp["through"])
+                for sp in live["older"]]
+               == [("amendment 3", "receipt", "micode", HAIKU_RECEIPT_THROUGH),
+                   ("amendment 2", "dev", "micode", LEGACY_RECEIPT_THROUGH)],
+               f"the older receipt eras {live['older']}")
+        expect(refused(lambda: check_config(dict(cfg4, settings=None), "cortex"),
+                       "needs `settings`"), "a local config without settings not refused")
+        S4 = dict(RECEIPT_CONFIG["settings"])
+        cfg_l = dict(cfg_b, transport="cere-ai", ranker="spectrum", settings=S4)
+
+        def local(rows, commit, wall=None, settings=S4):
+            return [dict(r, cost_usd=0.0, cost_estimated=False, ranker_cost_usd=None,
+                         ranker={"requested": "spectrum", "cost_usd": None},
+                         wall_s=r["wall_s"] if wall is None else wall,
+                         meta=dict(r["meta"], transport="cere-ai", commit=commit,
+                                   ai_settings=settings))
+                    for r in rows]
+        spec4 = {"era": "amendment 4", "set": "receipt", "legs": legs_fx, "corpus": corpus,
+                 "config": {k: check_config(cfg_l, "cortex")[k] for k in ERA_KEYS},
+                 "older": [dict({k: v for k, v in spec3.items() if k != "older"},
+                                era="amendment 3", through="2026-01-10")]}
+
+        def receipt4(d, sp=spec4, base=D1):
+            runs_, wv_ = load_records(hist)
+            return receipt(runs_, wv_, verify(runs_, root), d, sp, base)
+
+        st = receipt4(D4)
+        expect(st["pass"] and st["entry"]["run"]["run_id"] == "RG"
+               and st["entry"]["era"] == "amendment 3",
+               "an older-era receipt inside its date stopped counting")
+        early = dict(spec4, older=[dict(spec4["older"][0], through="2026-01-09")])
+        expect(not receipt4(D4, early)["pass"],
+               "an older-era receipt dated after its era still counts")
+        expect(refused(lambda: add(hist, root, set_="receipt", agent="cortex",
+                                   rows=write_rows("lbad.jsonl", local(b_rows, "c" * 40,
+                                                                       settings={})),
+                                   corpus=corpus, config=cfg_l, notes="x"), "config settings"),
+               "rows run with other request settings not refused")
+        s1 = {"id": "s1", "base_url": "http://127.0.0.1:1", "ticket": None}
+        add(hist, root, set_="receipt", agent="cortex", rows=write_rows("lm.jsonl",
+                                                                        local(b_rows, "c" * 40)),
+            corpus=corpus, config=cfg_l, notes="local main", run_id="LM", date="2026-01-11",
+            session=s1)
+        expect(refused(lambda: add(hist, root, set_="receipt", agent="cortex",
+                                   rows=write_rows("lx.jsonl", local(better, "f" * 40, 30.0)),
+                                   corpus=corpus, config=dict(cfg_l, cortex_commit="f" * 40),
+                                   notes="x", incumbent="RM", session=s1), "another receipt era"),
+               "a local run against a Haiku-era incumbent not refused")
+        expect(refused(lambda: add(hist, root, set_="receipt", agent="cortex",
+                                   rows=write_rows("hx.jsonl", [dict(r, wall_s=31.0)
+                                                                for r in better]),
+                                   corpus=corpus, config=dict(cfg_b, cortex_commit="f" * 40),
+                                   notes="x", incumbent="LM"), "another receipt era"),
+               "a Haiku-era run against a local incumbent not refused")
+        add(hist, root, set_="receipt", agent="cortex",
+            rows=write_rows("lg.jsonl", local(better, "f" * 40, 25.0)), corpus=corpus,
+            config=dict(cfg_l, cortex_commit="f" * 40), notes="local better, same session",
+            run_id="LG", date="2026-01-11", incumbent="LM", session=s1)
+        add(hist, root, set_="receipt", agent="cortex",
+            rows=write_rows("ls.jsonl", local(better, "f" * 40, 26.0)), corpus=corpus,
+            config=dict(cfg_l, cortex_commit="f" * 40), notes="local better, other session",
+            run_id="LS", date="2026-01-12", incumbent="LM", session=dict(s1, id="s2"))
+        runs4, _ = load_records(hist)
+        norms4 = verify(runs4, root)
+        expect([e["run"]["run_id"] for e in receipt_chain(runs4, norms4, spec4)]
+               == ["LM", "LG", "LS"]
+               and not any(e["run"]["run_id"].startswith("L")
+                           for e in receipt_chain(runs4, norms4, spec4["older"][0])),
+               "a receipt chain mixes eras")
+        st = receipt4(D4)
+        expect(st["pass"] and st["entry"]["era"] == "amendment 4"
+               and st["entry"]["incumbent"] == "LM",
+               "the local era does not decide once it has a run at the digest")
+        cg, cs = judge(runs4, norms4, "LM", "LG"), judge(runs4, norms4, "LM", "LS")
+        expect(cg["wall_gates"] and not any(e.get("descriptive") for e in cg["effort"])
+               and not cs["wall_gates"]
+               and [e.get("descriptive", False) for e in cs["effort"]] == [False, True, False]
+               and "descriptive" in cs["receipt_rule"]["reason"],
+               "wall time gates across sessions, or not within one")
+
+        def wrec(transport, session=None):
+            return {"config": {"transport": transport},
+                    **({"receipt_session": {"id": session}} if session else {})}
+        expect(wall_gates(wrec("micode"), wrec("micode"))
+               and wall_gates(wrec("cere-ai", "s1"), wrec("cere-ai", "s1"))
+               and not wall_gates(wrec("cere-ai", "s1"), wrec("cere-ai", "s2"))
+               and not wall_gates(wrec("cere-ai"), wrec("cere-ai"))
+               and not wall_gates(wrec("micode"), wrec("cere-ai", "s1")),
+               "wall_gates: the time-rule condition")
+        slow = [nrow(f"s{k}", wall=2.0 if k < 6 else 1.0) for k in range(9)]
+        gated = receipt_rule(0, p0, effort_tests(base, slow, True))
+        desc = receipt_rule(0, p0, effort_tests(base, slow, False))
+        expect(gated["worse"] and gated["reason"].startswith("wall seconds")
+               and not desc["worse"] and "descriptive" in desc["reason"],
+               f"a significant wall loss: gated {gated}, descriptive {desc}")
+        report(hist, root, None, spec=spec4)
+        text = open(os.path.join(root, "README.md")).read()
+        expect("Receipts under amendment 3 (dated on or before 2026-01-10" in text
+               and "| `LG` |" in text,
+               "the README does not list each era's receipts apart")
+
         # A rows file edited after `add` is caught by report.
         with open(pa, "a") as fh:
             fh.write(json.dumps(ab_row("t0", "A", True)) + "\n")
@@ -2356,15 +2604,18 @@ def selftest():
         src = "crates/axon-cortex/src"
         put(f"{src}/runner.rs", "fn a() {}\n")
         put(f"{src}/ai.rs", "fn ai() {}\n")
+        put(f"{src}/label.rs", "fn label() {}\n")
+        put("crates/axon-ai/src/lib.rs", "fn request() {}\n")
         put(f"{src}/notes.txt", "x\n")
         put(f"{src}/bin/cortex.rs", "fn main() {}\n")
         put("crates/axon-cortex/benchmarks/drivers/micode.sh", "#!/bin/sh\n")
         files = worktree_repair_files(g)
-        expect(sorted(files) == ["crates/axon-cortex/benchmarks/drivers/micode.sh",
-                                 f"{src}/bin/cortex.rs", f"{src}/runner.rs"],
+        expect(sorted(files) == ["crates/axon-ai/src/lib.rs",
+                                 "crates/axon-cortex/benchmarks/drivers/micode.sh",
+                                 f"{src}/ai.rs", f"{src}/bin/cortex.rs", f"{src}/runner.rs"],
                f"repair-path files {sorted(files)}")
         d0 = repair_digest(g)
-        put(f"{src}/ai.rs", "fn ai() { changed }\n")
+        put(f"{src}/label.rs", "fn label() { changed }\n")
         expect(repair_digest(g) == d0, "an excluded file changed the repair digest")
         cfg_git = ["-c", "user.name=selftest", "-c", "user.email=selftest@invalid",
                    "-c", "commit.gpgsign=false"]
@@ -2395,6 +2646,8 @@ def selftest():
           "repair digest (exclusions, one-character change, git = working tree), receipts: "
           "matching run passes, changed digest fails, waiver passes and is reported, worse "
           "run fails, a receipt against a superseded main fails, receipt-set legs and pooled verdict, dev-receipt legacy cutoff, "
+          "local receipt config (amendment 4), no cross-era incumbent, older era through its date, "
+          "wall gates only within one session, "
           "trial sets keyed (id, trial), protected sets: pin and spent-ledger row)")
     return 0
 
@@ -2429,8 +2682,9 @@ def main(argv=None):
                                      "behaviour")
     w.add_argument("--reason", required=True)
     w.add_argument("--date")
-    g = sub.add_parser("regress", help="the paid receipt run that produces a receipt (build, "
-                                       "run_ab.py --arm B, add, report, compare)")
+    g = sub.add_parser("regress", help="the receipt run that produces a receipt (build main's "
+                                       "and HEAD's cortex, run_ab.py --arm B on each against one "
+                                       "local server, add, report, compare)")
     g.add_argument("--cap-usd", type=float, default=RECEIPT_CAP_USD)
     g.add_argument("--parallel", type=int, default=3)
     g.add_argument("--again", action="store_true",
@@ -2439,6 +2693,9 @@ def main(argv=None):
                    help="measure main's own run (or a replicate with --again) and stop")
     g.add_argument("--date")
     g.add_argument("--notes", default="")
+    g.add_argument("--base-url", help="the CERE server serving the receipt model "
+                                      "(OpenAI-compatible), inside the GPU ticket")
+    g.add_argument("--key-env", help="the environment variable holding that server's key")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "add":
@@ -2485,7 +2742,7 @@ def main(argv=None):
         elif args.cmd == "regress":
             st = regress(args.history, ROOT, cap_usd=args.cap_usd, parallel=args.parallel,
                          again=args.again, main_only=args.main_only, date=args.date,
-                         notes=args.notes)
+                         notes=args.notes, base_url=args.base_url, key_env=args.key_env)
             if not st["pass"]:
                 return 1
         else:

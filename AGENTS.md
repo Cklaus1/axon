@@ -39,3 +39,15 @@ how to add a builtin, phase status) and [`ROADMAP.md`](ROADMAP.md) for forward p
 
 `codegen` and `serde-json` combine freely (the old "collision" was the
 internally-tagged AST serde derive, fixed in AX-10; see `BUILD_RESOLVED.md`).
+
+## Bringing a decision to the owner
+
+Every open question or decision you bring to the owner states, in this order:
+
+1. **All the options** you can see, each with its strength and its risk.
+2. **Your recommendation**, with its strength and its main risk.
+3. **Your confidence** in the recommendation (high / medium / low, or a percentage) and what it rests on: what
+   you measured or read versus what you inferred, and what would change your mind.
+4. **At least one unconventional option** worth considering, even if you do not recommend it.
+
+Keep it short: a table per question is enough. Do not stop at "should I?" without this context.

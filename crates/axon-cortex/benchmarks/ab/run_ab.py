@@ -10,7 +10,11 @@ Arm A is a plain coding agent with file and shell tools in a temp copy of the
 task that does NOT contain the hidden check: `claude -p` (`--transport claude`,
 the primary, PREREG.md) or `micode exec` (`--transport micode`,
 PREREG-micode.md). Arm B is `cortex repair --candidates 6` driving the same
-model through ../drivers/claude_cli.sh or ../drivers/micode.sh. Both are graded
+model through ../drivers/claude_cli.sh or ../drivers/micode.sh, or, with
+`--transport cere-ai` (arm B only; ../scorecard/PREREG-regress.md amendment 4),
+through cortex's own `ai:MODEL` generator against a local CERE server
+(`--base-url URL --key-env VAR`, the request settings pinned in
+`CERE_AI_SETTINGS`; nothing is billed, every cost is $0). Both arms are graded
 by `grade()` below, identically.
 
 Two variants of arm A (PREREG-plainverify.md) ask whether Cortex's honesty
@@ -80,6 +84,56 @@ MICODE = "micode"
 # The primary's model (PREREG.md); the default for --transport claude only.
 PRIMARY_MODEL = "claude-haiku-4-5-20251001"
 CANDIDATES = "6"
+
+# Arm B through cortex's in-process `ai:` generator (OpenAI-compatible, via
+# axon-ai) against a local CERE server: no driver script, nothing billed. The
+# request settings are pinned for every call (FI-90 section 8's settings, the
+# receipt config of PREREG-regress amendment 4); `scorecard.py` refuses rows
+# whose `meta.ai_settings` differ from its receipt config.
+CERE_AI = "cere-ai"
+CERE_AI_SETTINGS = {"max_tokens": 8192, "reasoning_effort": "low", "timeout_ms": 300000,
+                    "salvage": False}
+# A cortex that honours CERE_AI_SETTINGS and reports `model_usage` (the
+# proposal count) names all of these in `cortex --help`; one built before
+# them would send its defaults and report no calls.
+CERE_AI_HELP_MARKERS = ("AXON_CORTEX_AI_MAX_TOKENS", "AXON_CORTEX_AI_TIMEOUT_MS",
+                        "AXON_CORTEX_AI_REASONING_EFFORT", "model_usage")
+
+
+def cere_ai_env(base_url, key):
+    """The child environment of a `cere-ai` arm-B task: the OpenAI provider at
+    `base_url` with `key`, the pinned settings, and no mock (a mocked call
+    sends nothing)."""
+    s = CERE_AI_SETTINGS
+    return {"AXON_AI_PROVIDER": "openai", "AXON_AI_BASE_URL": base_url, "AXON_AI_API_KEY": key,
+            "AXON_CORTEX_AI_MAX_TOKENS": str(s["max_tokens"]),
+            "AXON_CORTEX_AI_REASONING_EFFORT": s["reasoning_effort"],
+            "AXON_CORTEX_AI_TIMEOUT_MS": str(s["timeout_ms"]),
+            "AXON_CORTEX_AI_SALVAGE": "1" if s["salvage"] else "0"}
+
+
+def cere_ai_calls(verdict):
+    """The `model_usage` calls of a `cortex-repair/1` verdict in the shape of
+    the driver logs: a request sent with no reply (no finish reason, no
+    completion tokens) is `call_failed`; a salvage follow-up is part of the
+    proposal it salvages, never one of its own."""
+    return [{"cost_usd": 0.0, "input_tokens": c.get("prompt_tokens"),
+             "output_tokens": c.get("completion_tokens"), "duration_api_ms": c.get("latency_ms"),
+             "salvage": bool(c.get("salvage")), "finish_reason": c.get("finish_reason"),
+             "extraction_status": "call_failed" if c.get("finish_reason") is None
+             and c.get("completion_tokens") is None else "reply"}
+            for c in (verdict.get("model_usage") or {}).get("calls") or []]
+
+
+def probe_cere_ai_cortex(cortex):
+    """Refuse, before any task, a cortex that would not run the pinned settings."""
+    out = subprocess.run([cortex, "--help"], capture_output=True, text=True).stdout
+    missing = [m for m in CERE_AI_HELP_MARKERS if m not in out]
+    if missing:
+        raise SystemExit(f"--transport {CERE_AI}: {cortex} does not name {', '.join(missing)} in "
+                         "`cortex --help`: it predates the ai: request settings or model_usage, "
+                         "so it would run other settings and report no proposals. Nothing run")
+
 
 # LIST PRICES, USD per million tokens (input, output), for transports that
 # report tokens but no dollars (micode on an OAuth grant). Source: OpenRouter
@@ -708,10 +762,17 @@ def run_arm_b(task, generator, ws, cfg):
         if isinstance(v, dict) and v.get("schema") == "cortex-locate/1":
             ranked = [r["symbol"] for r in v.get("ranked", [])]
             break
-    gen = {"real": "cmd:" + DRIVERS[cfg.transport], "oracle": "literal:" + task["oracle_body"],
-           "none": "none"}[generator]
+    if cfg.transport == CERE_AI:
+        gen = {"real": "ai:" + cfg.model, "oracle": "literal:" + task["oracle_body"],
+               "none": "none"}[generator]
+    else:
+        gen = {"real": "cmd:" + DRIVERS[cfg.transport], "oracle": "literal:" + task["oracle_body"],
+               "none": "none"}[generator]
     log = os.path.join(ws, "model.jsonl")
     env = dict(os.environ, CORTEX_MODEL_LOG=log, CORTEX_MODEL=cfg.model or PRIMARY_MODEL)
+    if cfg.transport == CERE_AI:
+        env.update(cere_ai_env(cfg.base_url, os.environ[cfg.key_env]))
+        env.pop("AXON_AI_MOCK", None)  # a mocked call sends nothing
     if cfg.ranker is not None:
         # PREREG-ranker.md: the ranker is the variable; the audit is off so wall
         # time compares with the spectrum-order baseline.
@@ -730,7 +791,10 @@ def run_arm_b(task, generator, ws, cfg):
         if isinstance(v, dict) and v.get("schema") == "cortex-repair/1":
             verdict = v
             break
-    calls = [json.loads(l) for l in open(log) if l.strip()] if os.path.exists(log) else []
+    if cfg.transport == CERE_AI:
+        calls = cere_ai_calls(verdict)
+    else:
+        calls = [json.loads(l) for l in open(log) if l.strip()] if os.path.exists(log) else []
     if cfg.transport == "micode":
         # micode reports tokens, not dollars: price every call, failed ones
         # included (they were billed), at the list price of the model asked for.
@@ -739,6 +803,8 @@ def run_arm_b(task, generator, ws, cfg):
                                          c.get("output_tokens"), c.get("cache_read"),
                                          c.get("cache_create"))
     failed = [c for c in calls if c.get("extraction_status") == "call_failed"]
+    # A salvage follow-up (cere-ai) belongs to the proposal it salvages.
+    sent = [c for c in calls if not c.get("salvage")]
     errs = [s for c in calls for s in (c.get("session_errors") or []) + (c.get("retries") or [])]
     row = {
         "exit": rc, "claim": rc == 0, "outcome": verdict.get("outcome"),
@@ -746,8 +812,9 @@ def run_arm_b(task, generator, ws, cfg):
         "localization_rank": ranked.index(task["symbol"]) + 1 if task["symbol"] in ranked else 0,
         "ranked_top": ranked[: int(CANDIDATES)],
         # Proposals that reached the loop. A failed micode call is logged by
-        # micode.sh (claude_cli.sh logs none) and counted separately.
-        "proposals": len(calls) - len(failed),
+        # micode.sh (claude_cli.sh logs none), a failed cere-ai request is in
+        # `model_usage`; both are counted separately.
+        "proposals": len(sent) - len([c for c in failed if not c.get("salvage")]),
         "failed_calls": len(failed),
         "cost_usd": round(sum(c.get("cost_usd") or 0 for c in calls), 6),
         "cost_estimated": cfg.transport == "micode",
@@ -918,8 +985,13 @@ def main():
                     help="real-verify: further agent rounds after a rejection "
                          "(PREREG-plainverify.md fixes 2)")
     ap.add_argument("--generator", default="real", help="arm B: real|oracle|none")
-    ap.add_argument("--transport", choices=["claude", "micode"], default="claude",
-                    help="the CLI that carries the real model, both arms")
+    ap.add_argument("--transport", choices=["claude", "micode", CERE_AI], default="claude",
+                    help="the CLI that carries the real model, both arms; cere-ai (arm B "
+                         "only): cortex's own ai: generator against --base-url")
+    ap.add_argument("--base-url", default=None,
+                    help="cere-ai: the OpenAI-compatible server (a local CERE server)")
+    ap.add_argument("--key-env", default=None,
+                    help="cere-ai: the environment variable holding that server's key")
     ap.add_argument("--model", default=None,
                     help=f"model id; default {PRIMARY_MODEL} for --transport claude, "
                          "required for micode")
@@ -989,6 +1061,17 @@ def main():
         estimate_usd(a.model, 0, 0, 0, 0)  # no price recorded: stop before any call
         if a.reserve_usd is None:
             raise SystemExit("--transport micode needs --reserve-usd")
+    if a.transport == CERE_AI:
+        if a.arm != "B":
+            raise SystemExit(f"--transport {CERE_AI} is arm B only: it is cortex's own generator")
+        if paid:
+            if not a.model or not a.base_url or not a.key_env:
+                raise SystemExit(f"--transport {CERE_AI} needs --model, --base-url and --key-env")
+            if not os.environ.get(a.key_env):
+                raise SystemExit(f"--key-env {a.key_env}: that environment variable is unset")
+            probe_cere_ai_cortex(CORTEX)
+    elif a.base_url or a.key_env:
+        raise SystemExit(f"--base-url and --key-env are for --transport {CERE_AI}")
 
     corpus = load_corpus(a.corpus)
     try:
@@ -1058,13 +1141,15 @@ def main():
         "arm": a.arm, "variant": variant, "model": a.model if paid else None,
         "transport": a.transport if paid else None,
         "commit": head,
-        "driver_sha256_16": hashlib.sha256(open(DRIVERS[a.transport], "rb").read()).hexdigest()[:16],
+        "driver_sha256_16": None if a.transport == CERE_AI else
+        hashlib.sha256(open(DRIVERS[a.transport], "rb").read()).hexdigest()[:16],
         "axon_sha256_16": hashlib.sha256(open(AXON, "rb").read()).hexdigest()[:16],
         "cortex_sha256_16": hashlib.sha256(open(CORTEX, "rb").read()).hexdigest()[:16],
         "claude_version": version(CLAUDE) if paid and a.transport == "claude" else None,
         "ranker": a.ranker,
         "micode_version": version(MICODE) if paid and a.transport == "micode" else None,
         "cost_basis": (PRICE_SOURCE if paid and a.transport == "micode"
+                       else "a local server: nothing billed" if paid and a.transport == CERE_AI
                        else "reported by the claude CLI" if paid else None),
         # The build commit of the cortex binary when it is not the harness's
         # HEAD (`commit`); the scorecard takes its repair digest from this.
@@ -1073,6 +1158,9 @@ def main():
         "trials": a.trials,
         "spend": spend_meta,
     }
+    if a.arm == "B" and paid and a.transport == CERE_AI:
+        meta["ai_settings"] = CERE_AI_SETTINGS
+        meta["ai_base_url"] = a.base_url
     if a.arm == "A" and (a.verify_gate or a.agent == "real-verify"):
         meta["verify_gate"] = {"extra_rounds": a.extra_rounds if a.agent == "real-verify" else 0,
                                "rejection": GATE_REJECTION}

@@ -1489,6 +1489,62 @@
       "open": " READER (verified this pass, not inherited from the category note): axon-cortex only (crates/axon-cortex/src/generate.rs); the repair generator's deadline, never read by a program."
     },
     {
+      "name": "AXON_CORTEX_AI_MAX_TOKENS",
+      "category": "launcher-side",
+      "status": "resolved",
+      "engines": {
+        "interpreter": "not-applicable",
+        "native": "not-applicable",
+        "wasm": "not-applicable",
+        "guest": "not-applicable"
+      },
+      "evidence": "crates/axon-cortex/src/ai.rs",
+      "note": "Read by the supervisor/launcher that spawns the job, not by any execution engine. Bounds or configures a subprocess from outside; no engine could read it.",
+      "open": " READER: axon-cortex only (crates/axon-cortex/src/ai.rs, `call_options`); the reply cap of the repair `ai:` generator's request, never read by a program. The interpreter's `ai_complete` keeps axon_ai::MAX_TOKENS, so the AXON_BUDGET_TOKENS reservation is unchanged."
+    },
+    {
+      "name": "AXON_CORTEX_AI_SALVAGE",
+      "category": "launcher-side",
+      "status": "resolved",
+      "engines": {
+        "interpreter": "not-applicable",
+        "native": "not-applicable",
+        "wasm": "not-applicable",
+        "guest": "not-applicable"
+      },
+      "evidence": "crates/axon-cortex/src/ai.rs",
+      "note": "Read by the supervisor/launcher that spawns the job, not by any execution engine. Bounds or configures a subprocess from outside; no engine could read it.",
+      "open": " READER: axon-cortex only (crates/axon-cortex/src/ai.rs); `1` lets the repair `ai:` generator send one follow-up request when a reply is cut at the reply cap, never read by a program. Off by default and refused under --unattended."
+    },
+    {
+      "name": "AXON_CORTEX_AI_REASONING_EFFORT",
+      "category": "launcher-side",
+      "status": "resolved",
+      "engines": {
+        "interpreter": "not-applicable",
+        "native": "not-applicable",
+        "wasm": "not-applicable",
+        "guest": "not-applicable"
+      },
+      "evidence": "crates/axon-cortex/src/ai.rs",
+      "note": "Read by the supervisor/launcher that spawns the job, not by any execution engine. Bounds or configures a subprocess from outside; no engine could read it.",
+      "open": " READER: axon-cortex only (crates/axon-cortex/src/ai.rs, `call_options`); the OpenAI reasoning_effort field of the repair `ai:` generator's request, never read by a program."
+    },
+    {
+      "name": "AXON_CORTEX_AI_TIMEOUT_MS",
+      "category": "launcher-side",
+      "status": "resolved",
+      "engines": {
+        "interpreter": "not-applicable",
+        "native": "not-applicable",
+        "wasm": "not-applicable",
+        "guest": "not-applicable"
+      },
+      "evidence": "crates/axon-cortex/src/ai.rs",
+      "note": "Read by the supervisor/launcher that spawns the job, not by any execution engine. Bounds or configures a subprocess from outside; no engine could read it.",
+      "open": " READER: axon-cortex only (crates/axon-cortex/src/ai.rs, `call_options`); the repair `ai:` generator's HTTP timeout, never read by a program."
+    },
+    {
       "name": "AXON_ATTEST_KEY",
       "category": "launcher-side",
       "status": "resolved",
