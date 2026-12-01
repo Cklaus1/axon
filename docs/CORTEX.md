@@ -906,31 +906,37 @@ digest at `git merge-base HEAD origin/main`: nothing changed). Otherwise
 these:
 
 - a **receipt run** (set `receipt`) by agent `cortex` at that digest, on the
-  receipt config (the policy in force with the audit off: today Haiku 5.5
-  via micode, the Haiku 5.5 ranker, breadth walk, `--candidates 6`, budget 8)
-  and on `scorecard/receipt-corpus.json`, judged not worse than **main's
-  run**: the latest run at the merge-base digest, which `add --incumbent` records with the run
-  (`receipt_incumbent`), so a verdict never moves afterwards. The rule,
+  receipt config (PREREG-regress amendment 4, from 2026-11-30: local CERE
+  inference, `Inkling-2-Mini` through cortex's own `ai:` generator against a
+  CERE server inside a GPU0 ticket, the spectrum ranker, the audit off,
+  breadth walk, `--candidates 6`, budget 8, the request settings pinned as
+  FI-90 section 8 froze them: max tokens 8192, effort `low`, timeout 300 s,
+  salvage off) and on `scorecard/receipt-corpus.json`, judged not worse than
+  **main's run** of the same era, which `add --incumbent` records with the
+  run (`receipt_incumbent`), so a verdict never moves afterwards. The rule,
   checked in order: any false success fails; fewer verified with exact
   McNemar p < 0.05, over the POOLED receipt corpus (below), fails; then
-  proposals, wall and cost per task over the
-  tasks both verified, each with an exact two-sided sign test, and the first
-  one significantly worse (p < 0.05) fails. Otherwise it passes, and the
-  effort deltas are reported, not gated. When several runs share a digest,
-  the latest one decides. A run judged against an older main no longer
-  counts once main moves: `regress --again` renews it. `scorecard.py
-  regress` makes this run (`. /root/.openrouter.env` first). When main has
-  no run, it first measures main in a detached worktree at the merge-base.
-  Then it builds both binaries at HEAD, runs `run_ab.py --arm B`, adds the
-  run with `add --set receipt` (incumbent: main's run), runs `report`, then
-  prints the comparison, the verdict and each leg's own pairing. A receipt
-  run costs about $0.23 (main's run the same again when main has none). The
-  procedure, rule and cap are preregistered once, in
+  proposals, wall and cost per task over the tasks both verified, each with
+  an exact two-sided sign test, and the first one significantly worse
+  (p < 0.05) fails. Wall time gates only between two runs of one `regress`
+  session (one ticket, one server); otherwise, on a shared GPU, it is
+  reported descriptively. Otherwise it passes, and the effort deltas are
+  reported, not gated. When several runs share a digest, the latest one
+  decides. A run judged against an older main no longer counts once main
+  moves. `scorecard.py regress --base-url URL --key-env VAR`, run inside the
+  GPU ticket that serves the model, makes a PAIRED run: it measures main in
+  a detached worktree at the merge-base, then HEAD, back to back against the
+  one server, adds both (set `receipt`, one `receipt_session`, main's run as
+  HEAD's incumbent), runs `report`, then prints the comparison, the verdict
+  and each leg's own pairing. Nothing is billed. The procedure, rule and cap
+  are preregistered once, in
   [`scorecard/PREREG-regress.md`](../crates/axon-cortex/benchmarks/scorecard/PREREG-regress.md)
-  (amendments 1 to 3 changed the rule, the incumbent and the set; each is
-  dated and says what had been seen when it was written). A dev-set receipt
-  recorded on or before 2026-10-13 (amendment 2) still counts for the digest
-  it measured, with its recorded verdict.
+  (amendments 1 to 4 changed the rule, the incumbent, the set and the
+  config; each is dated and says what had been seen when it was written).
+  Receipts of an older era (the Haiku 5.5 config via micode and OpenRouter,
+  amendments 2 and 3) dated on or before 2026-11-30 still count for the
+  digest they measured, with their recorded verdicts; no run is ever
+  compared with a run of another era.
 - a **waiver** for that digest:
   `scorecard.py waive --reason "comments only in generate.rs"`. It is for a
   change that cannot alter behaviour. The reason is printed in the scorecard
@@ -941,10 +947,11 @@ were produced at with `git show COMMIT:PATH`. `regress` refuses a dirty
 tree, because the rows name HEAD.
 
 The repair digest is sha256 over (path, content), in path order, of
-`crates/axon-cortex/src/*.rs`, `src/bin/*.rs` and `benchmarks/drivers/*.sh`,
-minus two named exclusions. The digest takes directories, not a list of
-names, so a new module counts until someone excludes it in `scorecard.py`
-(`REPAIR_EXCLUDED`) with a reason. What each file decides:
+`crates/axon-cortex/src/*.rs`, `src/bin/*.rs`, `benchmarks/drivers/*.sh` and
+`crates/axon-ai/src/*.rs`, minus one named exclusion. The digest takes
+directories, not a list of names, so a new module counts until someone
+excludes it in `scorecard.py` (`REPAIR_EXCLUDED`) with a reason. What each
+file decides:
 
 | file | why it is on the repair path |
 |---|---|
@@ -957,17 +964,16 @@ names, so a new module counts until someone excludes it in `scorecard.py`
 | `locate.rs` | the suspiciousness ranking that produces the candidates |
 | `select.rs` | the next typed action chosen from an observation |
 | `action.rs`, `episode.rs`, `lib.rs` | the action types, the evidence events and `parse_strict`, which the runner and the ranker act on |
-| `benchmarks/drivers/*.sh` | the `cmd:` programs that carry the prompt to the model (`micode.sh` is the policy transport) |
+| `benchmarks/drivers/*.sh` | the `cmd:` programs that carry the prompt to the model (`micode.sh` was the transport of the amendment-3 receipt) |
+| `ai.rs` | the in-process `ai:MODEL` generator, the receipt config's generator (amendment 4): request settings, reply handling, `model_usage` |
+| `crates/axon-ai/src` | the HTTP transport under `ai.rs` and `openrouter.rs`: provider, endpoint, request body, usage parsing |
 
 Excluded, each for a stated reason:
 
-- `ai.rs` (`--generator ai:MODEL`): neither the policy nor any benchmark
-  reaches it.
 - `label.rs`: it writes the `--label-log` row only. It decides no
   candidate, verdict, exit code or `--json` field.
 - `axon-workspace-recipe`: the tree-digest recipe, an identity
   computation.
-- `axon-ai`: the HTTP transport under `openrouter.rs`.
 - the `axon` interpreter: the oracle that adjudicates both arms, under its
   own gate.
 - `run_ab.py`: the harness that grades the run. Its changes are

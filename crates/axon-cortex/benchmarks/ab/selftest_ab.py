@@ -562,10 +562,47 @@ def case_grade_axon_mut_skew(env):
                    f"an equivalent grading axon was refused: {p.stderr[-400:]}")
 
 
+def case_cere_ai(env):
+    """PREREG-regress amendment 4: the cere-ai child env carries the pinned
+    settings, `model_usage` calls count as proposals (a salvage follow-up and a
+    failed request do not), and a cortex predating the settings is refused."""
+    import run_ab
+    e = run_ab.cere_ai_env("http://127.0.0.1:1", "k")
+    expect(e == {"AXON_AI_PROVIDER": "openai", "AXON_AI_BASE_URL": "http://127.0.0.1:1",
+                 "AXON_AI_API_KEY": "k", "AXON_CORTEX_AI_MAX_TOKENS": "8192",
+                 "AXON_CORTEX_AI_REASONING_EFFORT": "low",
+                 "AXON_CORTEX_AI_TIMEOUT_MS": "300000", "AXON_CORTEX_AI_SALVAGE": "0"},
+           f"cere_ai_env {e}")
+    calls = run_ab.cere_ai_calls({"model_usage": {"calls": [
+        {"prompt_tokens": 10, "completion_tokens": 5, "finish_reason": "stop", "latency_ms": 1},
+        {"prompt_tokens": 10, "completion_tokens": 8192, "finish_reason": "length"},
+        {"prompt_tokens": 12, "completion_tokens": 3, "finish_reason": "stop", "salvage": True},
+        {"prompt_tokens": None, "completion_tokens": None, "finish_reason": None}]}})
+    sent = [c for c in calls if not c["salvage"]]
+    failed = [c for c in calls if c["extraction_status"] == "call_failed"]
+    expect(len(calls) == 4 and len(sent) == 3 and len(failed) == 1
+           and len(sent) - len([c for c in failed if not c["salvage"]]) == 2
+           and all(c["cost_usd"] == 0.0 for c in calls),
+           f"cere_ai_calls proposals/failed {calls}")
+    expect(run_ab.cere_ai_calls({}) == [] and run_ab.cere_ai_calls({"model_usage": None}) == [],
+           "a verdict with no model_usage has calls")
+    old = os.path.join(env.bin, "old-cortex")
+    with open(old, "w") as fh:
+        fh.write("#!/bin/sh\necho 'usage: cortex repair --generator ai:MODEL'\n")
+    os.chmod(old, 0o755)
+    expect(raises(lambda: run_ab.probe_cere_ai_cortex(old), "predates"),
+           "a cortex without the pinned settings in --help not refused")
+    new = os.path.join(env.bin, "new-cortex")
+    with open(new, "w") as fh:
+        fh.write("#!/bin/sh\necho '" + " ".join(run_ab.CERE_AI_HELP_MARKERS) + "'\n")
+    os.chmod(new, 0o755)
+    run_ab.probe_cere_ai_cortex(new)
+
+
 CASES = [case_pins, case_chain, case_duplicate_spend, case_unspent_paid_refused,
          case_oracle_writes_nothing, case_control_makes_no_model_call, case_spend_resume,
          case_trials, case_caps_strict, case_caps_strict_real_axon, case_integrity_abort,
-         case_grade_axon_meta, case_grade_axon_mut_skew]
+         case_grade_axon_meta, case_grade_axon_mut_skew, case_cere_ai]
 
 FAILS = []
 

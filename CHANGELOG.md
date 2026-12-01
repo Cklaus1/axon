@@ -147,6 +147,17 @@ receipt. The language, checker and interpreter are unchanged.
   by leave-one-task-out over the 65 dev tasks: spectrum 40/59, callee-first tie-break 44/60 (sign p=0.22 on top-1),
   a pure-Python logistic ranker 42/60 (p=0.69); `tests/ranker/README.md` has the table. The held-out split is not
   read. The logistic ranker is a candidate MicroMachine, not promoted; `cortex repair`'s order is unchanged.
+- **Cortex repair-path receipt on local CERE inference (PREREG-regress amendment 4, owner decision 2026-11-30):**
+  the receipt config is now `Inkling-2-Mini` through cortex's own `ai:` generator against a CERE server in a GPU0
+  ticket (`run_ab.py --transport cere-ai --base-url URL --key-env VAR`), the spectrum ranker, audit off, breadth,
+  6 candidates, budget 8, settings pinned as FI-90 section 8 (8192 tokens, effort `low`, 300 s, salvage off; in the
+  run config and each row's `meta.ai_settings`). `scorecard.py regress --base-url URL --key-env VAR` measures main
+  (merge-base worktree) and HEAD back to back against the one server as one `receipt_session`. Wall time gates the
+  receipt only between two runs of one session; otherwise it is reported descriptively. The Haiku receipts stay in
+  the history as an older era (counted when dated on or before 2026-11-30), never compared across eras; `add`
+  refuses a cross-era incumbent. `ai.rs` and `crates/axon-ai/src` join the repair digest, so every digest changes
+  once. Nothing is billed. The ticket script is `/var/tmp/r51-tmp/FX/receipt/ticket.sh <axon-worktree>`; it
+  refuses until main's cortex honours the pinned settings.
 - Not built (needs-human, spec section 4): FI-90..FI-95, FI-98 and the CX-32 half of FI-97; they include the
   runtime vectors I028-I030. The map of every vector to its test or owner is
   `docs/forge_v0_4/forge-build-v0_4/IMPLEMENTATION_STATUS.md`.

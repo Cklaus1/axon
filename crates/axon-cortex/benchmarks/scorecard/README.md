@@ -120,7 +120,9 @@ python3 scorecard.py add --set dev --agent cortex --rows DIR/b.jsonl \
 ```
 
 Config fields: `model`, `transport`, `ranker`, `audit`, `walk` are required;
-`cortex_commit`, `cortex_sha256`, `candidates`, `budget` default to null.
+`cortex_commit`, `cortex_sha256`, `candidates`, `budget`, `settings` default to
+null (`settings`, the pinned request settings, is required for a local
+transport and must equal the rows' `meta.ai_settings`).
 For the arm-A agents (`plain`, `plain-verify`, `plain-honest`), `walk` is null and `ranker` is `"none"`. `--run-id` defaults
 to `SET-DATE-AGENT-MODEL-TRANSPORT[-WALK-RANKER]`; `--date` to today.
 
@@ -138,19 +140,24 @@ commit), read with `git show COMMIT:PATH`; null when no commit is known.
 
 ```sh
 python3 scorecard.py receipt --check     # offline, no key; in scripts/gate.sh
-. /root/.openrouter.env                  # OPENROUTER_API_KEY, for the policy's ranker
-python3 scorecard.py regress             # the paid receipt run: build, run_ab.py --arm B, add, report, compare
+# inside a GPU ticket that serves Inkling-2-Mini on a CERE server (no spend):
+python3 scorecard.py regress --base-url http://127.0.0.1:18309 --key-env AXON_AI_API_KEY
 python3 scorecard.py waive --reason "comments only in generate.rs"   # no behaviour change
 ```
 
 `regress` refuses a dirty tree (the rows record HEAD), a digest already
-measured (unless `--again`), a missing key or transport, and a
-`PREREG-regress.md` not committed at HEAD. Its rows go to
-`../ab/results-regress/DATE-COMMIT/`; it adds the run (set `receipt`) with the
-incumbent recorded, regenerates this page and prints the comparison, each leg's
-own pairing and the receipt verdict. `regress --main-only` measures main's own
-run (with `--again`, a replicate of it) and stops. `waive` refuses an empty
-reason, a digest already waived and a digest a run already measured.
+measured (unless `--again`), a missing `--base-url` / `--key-env` (or an unset
+key), a cortex that predates the pinned `ai:` request settings (`run_ab.py`
+probes `cortex --help` before any task), and a `PREREG-regress.md` not
+committed at HEAD. It measures main (a detached worktree at the merge-base)
+and then HEAD, back to back against the one server, both through this
+checkout's `run_ab.py`, into `../ab/results-regress/DATE-main-COMMIT/` and
+`../ab/results-regress/DATE-COMMIT/`; it adds both runs (set `receipt`, one
+`receipt_session`) with main's recorded as HEAD's incumbent, regenerates this
+page and prints the comparison, each leg's own pairing and the receipt
+verdict. `regress --main-only` measures main's own run (with `--again`, a
+replicate of it) and stops. `waive` refuses an empty reason, a digest already
+waived and a digest a run already measured.
 
 `python3 scorecard.py selftest` checks the statistics, the recomputation, the
 refusals, the report's determinism, the repair digest and the receipt rule on
@@ -309,20 +316,26 @@ Per set, the latest cortex run (B) against the earliest cortex run on the same c
 
 ## Repair-path receipts
 
-`python3 scorecard.py receipt --check` (in `scripts/gate.sh`'s parallel group, which `--lane` also runs) passes when the REPAIR DIGEST of the working tree equals main's (the digest at `git merge-base HEAD origin/main`), or when this history holds, for the working tree's digest, a receipt run (below) judged not worse than main's run (the incumbent it recorded), or a waiver. The latest such run at a digest decides; a run judged against an older main no longer counts; a waiver counts only for a digest no run measured. `python3 scorecard.py regress` produces the run (measuring main first when main has no run), `python3 scorecard.py waive --reason TEXT` the waiver (see docs/CORTEX.md, "Repair-path receipts").
+`python3 scorecard.py receipt --check` (in `scripts/gate.sh`'s parallel group, which `--lane` also runs) passes when the REPAIR DIGEST of the working tree equals main's (the digest at `git merge-base HEAD origin/main`), or when this history holds, for the working tree's digest, a receipt run (below) judged not worse than main's run of the same receipt era (the incumbent it recorded), or a waiver. The latest such run at a digest decides; a run judged against an older main no longer counts; a waiver counts only for a digest no run measured. `python3 scorecard.py regress --base-url URL --key-env VAR` produces main's run and the change's, back to back against one local server; `python3 scorecard.py waive --reason TEXT` the waiver (see docs/CORTEX.md, "Repair-path receipts").
 
 The repair digest is sha256 over (path, content), in path order, of the files matching:
 
 - `crates/axon-cortex/src/*.rs`
 - `crates/axon-cortex/src/bin/*.rs`
 - `crates/axon-cortex/benchmarks/drivers/*.sh`
+- `crates/axon-ai/src/*.rs`
 
 except:
 
-- `crates/axon-cortex/src/ai.rs`: the in-process generator, reached only through `--generator ai:MODEL`; the policy and every benchmark generate through `cmd:` and a driver script
 - `crates/axon-cortex/src/label.rs`: writes the `--label-log` row (off unless --label-log / CORTEX_LABEL_LOG is set); it decides no candidate, verdict, exit code or `--json` field
 
-Receipt config (the policy in force, audit off): model `claude-haiku-5-5`, transport `micode`, ranker `openrouter:anthropic/claude-haiku-5.5`, audit `off`, walk `breadth`, candidates `6`, budget `8`; set `receipt`, corpus `crates/axon-cortex/benchmarks/scorecard/receipt-corpus.json` (sha256 7ad2a9f1ce9ff16b), one corpus of three legs (dev 60, hard-dev 25, tempt 30 tasks: the dev corpus, the in-scope hard-dev tasks, the tempt tasks; `PREREG-regress.md` amendment 3). A run is judged against its recorded incumbent (main's run, amendment 2) by that file's rule, on the POOLED tasks: a false success, a verified loss with exact McNemar p < 0.05, or an effort loss (proposals, then wall, then cost per task, over the tasks both verified) with an exact sign test p < 0.05 makes it worse. Each leg's own pairing is listed beside the verdict (it never decides). A run with no incumbent (main's own) is judged on false successes only.
+Receipt config (amendment 4, local CERE inference): model `Inkling-2-Mini`, transport `cere-ai`, ranker `spectrum`, audit `off`, walk `breadth`, candidates `6`, budget `8`, settings `{"max_tokens": 8192, "reasoning_effort": "low", "salvage": false, "timeout_ms": 300000}`; set `receipt`, corpus `crates/axon-cortex/benchmarks/scorecard/receipt-corpus.json` (sha256 7ad2a9f1ce9ff16b), one corpus of three legs (dev 60, hard-dev 25, tempt 30 tasks: the dev corpus, the in-scope hard-dev tasks, the tempt tasks; `PREREG-regress.md` amendment 3). The model runs on a local CERE server inside a GPU ticket, through cortex's own `ai:` generator (`run_ab.py --transport cere-ai`); the ranker is the spectrum order (no model); nothing is billed. A run is judged against its recorded incumbent (main's run of the same era, amendment 2) by that file's rule, on the POOLED tasks: a false success, a verified loss with exact McNemar p < 0.05, or an effort loss (proposals, then wall, then cost per task, over the tasks both verified) with an exact sign test p < 0.05 makes it worse. Wall time gates only when both runs come from one `regress` session (one ticket, one server; amendment 4); otherwise it is reported, descriptively. Each leg's own pairing is listed beside the verdict (it never decides). A run with no incumbent (main's own) is judged on false successes only. Runs are never judged across eras.
+
+| # | run | repair digest | incumbent (A) | verified | false successes | proposals / fix | by leg (A to B verified) | receipt rule | receipt |
+|---|---|---|---|---|---|---|---|---|---|
+| (no cortex run on this receipt config yet) | | | | | | | | | |
+
+Receipts under amendment 3 (dated on or before 2026-11-30; set `receipt`, config model `claude-haiku-5-5`, transport `micode`, ranker `openrouter:anthropic/claude-haiku-5.5`, audit `off`, walk `breadth`, candidates `6`, budget `8`; recorded verdicts, kept as they were, never compared with another era):
 
 | # | run | repair digest | incumbent (A) | verified | false successes | proposals / fix | by leg (A to B verified) | receipt rule | receipt |
 |---|---|---|---|---|---|---|---|---|---|
@@ -341,7 +354,7 @@ Receipt config (the policy in force, audit off): model `claude-haiku-5-5`, trans
 | 43 | `receipt-2026-10-31-cortex-haiku-5.5-micode-breadth-or-haiku-5.5-regress-9b5b10355224` | `7e780362236e3588` | 42. `receipt-2026-10-28-cortex-haiku-5.5-micode-breadth-or-haiku-5.5-regress-1d845fea183d` | 105/115 | 0 | 1.36 | dev 60→58/60; hard-dev 24→24/25; tempt 23→23/30 | no false success, no significant verified or effort loss (proposals per task: 1 worse / 2 better, p = 1; wall seconds per task: 39 worse / 57 better, p = 0.0822; cost per task: 54 worse / 47 better, p = 0.551) | not worse |
 | 44 | `receipt-2026-11-05-cortex-haiku-5.5-micode-breadth-or-haiku-5.5-regress-43dda51dc1b9` | `e7b8b2b8d8bcc908` | 43. `receipt-2026-10-31-cortex-haiku-5.5-micode-breadth-or-haiku-5.5-regress-9b5b10355224` | 104/115 | 0 | 1.34 | dev 58→57/60; hard-dev 24→24/25; tempt 23→23/30 | no false success, no significant verified or effort loss (proposals per task: 1 worse / 1 better, p = 1; wall seconds per task: 46 worse / 50 better, p = 0.76; cost per task: 46 worse / 56 better, p = 0.373) | not worse |
 
-Receipts under amendment 2 (the dev corpus alone, dated on or before 2026-10-13; recorded verdicts, kept as they were):
+Receipts under amendment 2 (dated on or before 2026-10-13; set `dev`, config model `claude-haiku-5-5`, transport `micode`, ranker `openrouter:anthropic/claude-haiku-5.5`, audit `off`, walk `breadth`, candidates `6`, budget `8`; recorded verdicts, kept as they were, never compared with another era):
 
 | # | run | repair digest | incumbent (A) | verified | false successes | proposals / fix | by leg (A to B verified) | receipt rule | receipt |
 |---|---|---|---|---|---|---|---|---|---|

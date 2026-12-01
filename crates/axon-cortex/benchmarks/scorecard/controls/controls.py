@@ -99,7 +99,9 @@ def min_k(n_noise, target):
 
 
 def render(history):
-    spec = S.receipt_spec(S.ROOT)
+    # Amendment 3's era (the Haiku receipt): the degraded builds ran on it, and
+    # runs are never compared across eras (amendment 4).
+    spec = S.receipt_spec(S.ROOT)["older"][0]
     legs = leg_ids(spec)
     truth = S.load_corpus(spec["corpus"])
     runs, _ = S.load_records(history)
@@ -107,7 +109,9 @@ def render(history):
     import json
     corpus_sha = S.sha256_file(spec["corpus"])
     mains = [r for r in S.ordered(runs) if r["set"] == S.RECEIPT_SET and r["agent"] == "cortex"
-             and r["corpus"]["sha256"] == corpus_sha and not r.get("receipt_incumbent")]
+             and r["corpus"]["sha256"] == corpus_sha and not r.get("receipt_incumbent")
+             and r["date"] <= spec["through"]
+             and all(r["config"].get(k) == v for k, v in spec["config"].items())]
     if len(mains) < 2:
         raise S.Refused("controls need two receipt runs of main with no incumbent (main's run and "
                         "its replicate): `scorecard.py regress --main-only`, twice")
