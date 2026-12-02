@@ -69,6 +69,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18496
 DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
 DEFAULT_DECISION_URL = "http://127.0.0.1:18495"
+DEFAULT_AGY_BRIDGE_URL = "http://127.0.0.1:18498"
 DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
 DEFAULT_MEGAPC_URL = "http://127.0.0.1:18355"
 DEFAULT_MEGAPC_MODEL = "qwen3.5:35b"
@@ -1346,6 +1347,7 @@ class FusenRouterEngine:
             self.gpu0_token = gpu0_token or ""
         self.loopgate_url = loopgate_url.rstrip("/")
         self.decision_url = decision_url.rstrip("/")
+        self.agy_bridge_url = os.environ.get("FUSEN_AGY_BRIDGE_URL", DEFAULT_AGY_BRIDGE_URL).rstrip("/")
         self.forge_bin = forge_bin
         self.routing_log = routing_log
         self.routing_log.parent.mkdir(parents=True, exist_ok=True)
@@ -1382,6 +1384,7 @@ class FusenRouterEngine:
             "hedged_wins": 0,
             "decision_gate_hits": 0,
             "post_critic_escalations": 0,
+            "agy_neon_escalations": 0,
             "max_tokens_clamped": 0,
             "tools_pruned_count": 0,
             "tool_tokens_saved": 0,
@@ -2561,6 +2564,46 @@ class FusenRouterEngine:
                 return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": f"tier_0_wasm:{p_cap}", **cost_hdrs}
 
         # Step 4: Intelligent Tier 1 / Tier 2 / Tier 2.5 / Tier 3 Selection
+        # Optional `fusen-max` -> AGY/Neon escalation when local models failed >=2x or caller requests Neon plan
+        try:
+            local_failures = int(incoming_headers.get("x-fusen-local-failures", "0") or 0)
+        except Exception:
+            local_failures = 0
+        if parse_fusen_mode(requested_model) == "max" and (
+            local_failures >= 2 or incoming_headers.get("x-fusen-escalate-agy") == "1"
+        ):
+            esc_code, esc_res = self.handle_escalate_agy(
+                {
+                    "prompt": prompt,
+                    "reason": f"local_failed_{local_failures}x" if local_failures >= 2 else "fusen_max_neon_plan",
+                    "effort": incoming_headers.get("x-fusen-agy-effort") or "high",
+                    "trace_id": trace_id,
+                }
+            )
+            if esc_code == 200 and esc_res.get("ok"):
+                txt = str(esc_res.get("response") or "")
+                u = esc_res.get("usage") or {}
+                in_t = int(u.get("input_tokens") or 0)
+                out_t = int(u.get("output_tokens") or max(1, len(txt) // 4))
+                resp_obj = (
+                    _build_anthropic_response(requested_model, txt, trace_id, "tier_3_agy_neon", in_t, out_t)
+                    if api_shape == "anthropic"
+                    else _build_openai_response(requested_model, txt, trace_id, "tier_3_agy_neon", in_t, out_t)
+                )
+                resp_obj["agy_escalation"] = {
+                    "backend": esc_res.get("backend"),
+                    "conversation_id": esc_res.get("conversation_id"),
+                    "latency_ms": esc_res.get("latency_ms"),
+                }
+                self._record_done(trace_id, requested_model, "tier_3_agy_neon", "gemini-4-neon", t0)
+                raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
+                ctype = "text/event-stream" if is_stream else "application/json"
+                return 200, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": "tier_3_agy_neon",
+                    "X-Fusen-Target-Model": "gemini-4-neon",
+                }
+
         plan = self.select_target(requested_model, clean_body, prompt, incoming_headers=incoming_headers)
         # #80: Apply adaptive max_tokens clamp for `ops_parse_commit` turns
         if plan.get("adaptive_max_tokens") is not None:
@@ -3141,6 +3184,32 @@ class FusenRouterEngine:
             "ranked": scored[:top_k],
         }
 
+    def handle_escalate_agy(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Escalate a hard architectural plan or repeated local failure to Antigravity (Gemini 4 Neon) via `:18498`."""
+        url = f"{self.agy_bridge_url}/v1/agy/escalate"
+        timeout_s = float(body.get("timeout_s") or 120.0) + 15.0
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                res = json.loads(r.read().decode("utf-8"))
+                if int(r.status) == 200 and res.get("ok"):
+                    with self._lock:
+                        self.stats["agy_neon_escalations"] += 1
+                return int(r.status), res
+        except urllib.error.HTTPError as exc:
+            try:
+                err_obj = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                err_obj = {"ok": False, "error": str(exc)}
+            return int(exc.code), err_obj
+        except Exception as exc:
+            return 503, {"ok": False, "error": f"agy-neon-bridge unavailable at {url}: {exc}"}
+
     def handle_triage(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """#57: 1-pass complexity classifier (`trivial | medium | frontier`) returning tier, max_tokens, beam_width."""
         prompt = str(body.get("prompt") or body.get("question") or "").strip()
@@ -3657,6 +3726,17 @@ def make_handler(engine: FusenRouterEngine):
                     with engine._lock:
                         engine.stats["tier0_fusen_decision"] += 4
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
+                return
+
+            if self.path == "/v1/fusen/escalate_agy":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                code, res = engine.handle_escalate_agy(body)
+                self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_3_agy_neon"})
                 return
 
             if self.path in ("/v1/fusen/safety_check", "/v1/fusen/rank_files", "/v1/fusen/triage"):
