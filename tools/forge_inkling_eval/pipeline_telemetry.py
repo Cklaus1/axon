@@ -21,8 +21,10 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -611,6 +613,23 @@ def take_daily_snapshot(
         f"**{trend_row['total_spans']}** | **{cur_drv}** | **{cm['local_share_pct']}%** | **{len(regressions)}** |"
     )
     (out_dir / "DAILY_TREND_DIGEST.md").write_text("\n".join(digest_lines) + "\n", encoding="utf-8")
+
+    # Rotate/archive raw pipeline_spans.jsonl when > 50 MiB or on the 1st of the month so disk stays lean.
+    rotated_to: str | None = None
+    if span_log.is_file():
+        size_bytes = span_log.stat().st_size
+        is_first_of_month = date_str.endswith("-01")
+        if size_bytes > 50 * 1024 * 1024 or (is_first_of_month and size_bytes > 0):
+            arch_dir = out_dir / "archive"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            arch_path = arch_dir / f"pipeline_spans-{date_str}.jsonl.gz"
+            if not arch_path.exists():
+                with span_log.open("rb") as src, gzip.open(arch_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                span_log.write_text("", encoding="utf-8")
+                rotated_to = str(arch_path)
+    snapshot["span_log_rotated_to"] = rotated_to
+    snap_path.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
     return snapshot
 
 
