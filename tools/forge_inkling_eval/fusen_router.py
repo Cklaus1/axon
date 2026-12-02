@@ -521,9 +521,10 @@ class FusenRouterEngine:
             if plan["upstream"] == "gpu0_inkling":
                 up_payload = {**clean_body, "model": "Inkling-2-Mini"}
                 up_hdrs = {**trace_hdrs}
+                if api_shape == "anthropic":
+                    up_hdrs["anthropic-version"] = incoming_headers.get("anthropic-version") or "2023-06-01"
                 if self.gpu0_token:
                     up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
-                    up_hdrs["x-api-key"] = self.gpu0_token
                 code, ctype, raw = self._forward_http(
                     f"{self.gpu0_url}{endpoint_suffix}",
                     up_payload,
