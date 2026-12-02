@@ -30,6 +30,11 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 AXON_ROOT = HERE.parent.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import pipeline_telemetry as ptel  # noqa: E402
+
 DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_AXON_LOOP = AXON_ROOT / "target" / "debug" / "axon-loop"
 DEFAULT_STORE = Path("/var/lib/axon-forge/campaigns/overnight-g10/loop_store")
@@ -41,13 +46,13 @@ def utc_now() -> datetime:
 
 
 def in_evo_judge_blackout(now: datetime) -> bool:
-    """Blackout window: 07:30Z through 09:54Z (cere-evo-up 07:40Z .. cere-evo-down 09:50Z)."""
+    """Blackout window: 07:25Z through 09:54Z (cere-evo-up 07:40Z .. cere-evo-down 09:50Z)."""
     mins = now.hour * 60 + now.minute
-    return (7 * 60 + 30) <= mins < (9 * 60 + 55)
+    return (7 * 60 + 25) <= mins < (9 * 60 + 55)
 
 
-def seconds_until_0730z(now: datetime) -> int:
-    target = now.replace(hour=7, minute=30, second=0, microsecond=0)
+def seconds_until_0725z(now: datetime) -> int:
+    target = now.replace(hour=7, minute=25, second=0, microsecond=0)
     if target <= now:
         target += timedelta(days=1)
     return max(60, int((target - now).total_seconds()))
@@ -134,11 +139,69 @@ spec_path.write_text(json.dumps({
 }), encoding='utf-8')
 spec_verdict = run_json([str(forge_bin), 'loop', 'check-spec', str(spec_path)])
 
+# 4. Improvement #5: Optional Vulkan Qwen3.8-Flash-Next Teacher/Search Island (when endpoint live on evo:18350)
+teacher_verified = []
+teacher_attempted = 0
+teacher_endpoint_live = False
+tasks_file = root / 'scripts' / 'hard_frontier_tasks.json'
+if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
+    import urllib.request
+    import run_eval
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:18350/healthz', timeout=2.0) as r:
+            teacher_endpoint_live = (r.status == 200)
+    except Exception:
+        teacher_endpoint_live = False
+
+    if teacher_endpoint_live:
+        raw_t = json.loads(tasks_file.read_text(encoding='utf-8'))
+        tlist = raw_t if isinstance(raw_t, list) else raw_t.get('tasks', [])
+        dev_tasks = [t for t in tlist if t.get('split', 'dev') != 'heldout'][:4]
+        client = run_eval.CereLiveClient(base_url='http://127.0.0.1:18350', model='Qwen3.8-Flash-Next', token='')
+        for t in dev_tasks:
+            teacher_attempted += 1
+            try:
+                resp = client.complete(
+                    t['prompt'] + "\nReturn ONLY one clean ```python ... ``` implementation.",
+                    max_tokens=2048,
+                    temperature=0.1,
+                )
+                code = run_eval.extract_code(resp.text)
+                if not code:
+                    continue
+                pub_ok, _ = run_eval.run_python_tests(code, t.get('public_tests', ''))
+                hid_ok, _ = run_eval.run_python_tests(code, t.get('hidden_tests', '')) if pub_ok else (False, '')
+                if pub_ok and hid_ok:
+                    teacher_verified.append({
+                        'task_id': t['task_id'],
+                        'split': 'dev',
+                        'bucket': t.get('bucket', 'hard_frontier'),
+                        'model_id': 'evo-vulkan-Qwen3.8-Flash-Next',
+                        'verified': True,
+                        'wrong_accepted': False,
+                        'prompt': t['prompt'],
+                        'failed_code': 'pass\n',
+                        'verified_fix': code,
+                    })
+            except Exception:
+                continue
+        if teacher_verified:
+            (out_bundles / 'evo_teacher_trajectories.jsonl').write_text(
+                '\n'.join(json.dumps(r) for r in teacher_verified) + '\n',
+                encoding='utf-8',
+            )
+
 summary = {
     'origin_node_id': 'evo-peer-2',
     'emitted_bundles': emitted,
     'red_team_oracle': {'winner': red_report.get('winner'), 'rejected': list((red_report.get('rejected') or {}).keys())},
     'spec_verdict': spec_verdict['status'],
+    'vulkan_teacher': {
+        'requested': '--with-vulkan-teacher' in sys.argv,
+        'endpoint_live': teacher_endpoint_live,
+        'attempted': teacher_attempted,
+        'verified_trajectories': len(teacher_verified),
+    },
     'finished_ts': int(time.time()),
 }
 (root / 'evo_run_summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
@@ -215,7 +278,10 @@ def main() -> int:
     ap.add_argument("--forge-intel", type=Path, default=DEFAULT_FORGE_INTEL)
     ap.add_argument("--axon-loop", type=Path, default=DEFAULT_AXON_LOOP)
     ap.add_argument("--dry-run-guard", action="store_true", help="Verify UTC blackout & cutoff logic without SSHing to evo")
+    ap.add_argument("--with-vulkan-teacher", action="store_true", help="Also run hard dev tasks on evo's Vulkan Qwen3.8-Flash-Next endpoint (strictly 09:55Z..07:25Z under /tmp/cere-gpu.lock)")
     args = ap.parse_args()
+    ledger = ptel.PipelineSpanLedger()
+    trace_id = ledger.new_trace_id("evo-fed")
 
     now = utc_now()
     if in_evo_judge_blackout(now):
@@ -224,20 +290,21 @@ def main() -> int:
                 {
                     "status": "deferred_blackout",
                     "utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "reason": "Inside evo judge failover blackout window (07:30Z..09:55Z); refusing to touch evo.",
+                    "reason": "Inside evo judge failover blackout window (07:25Z..09:55Z); refusing to touch evo.",
                 }
             )
         )
         return 0
 
-    budget_s = min(3600, seconds_until_0730z(now))
+    budget_s = min(3600, seconds_until_0725z(now))
     if args.dry_run_guard:
         print(
             json.dumps(
                 {
                     "status": "guard_ok_dry_run",
                     "utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "budget_s_until_0730z": budget_s,
+                    "budget_s_until_0725z": budget_s,
+                    "with_vulkan_teacher": args.with_vulkan_teacher,
                 }
             )
         )
@@ -247,39 +314,48 @@ def main() -> int:
     args.store.mkdir(parents=True, exist_ok=True)
 
     # 1. Stage binary & scripts onto evo:/var/lib/axon-forge-evo/
-    run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, "mkdir -p /var/lib/axon-forge-evo/bin /var/lib/axon-forge-evo/scripts /var/lib/axon-forge-evo/bundles"])
-    run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(args.forge_intel), f"{args.evo_host}:/var/lib/axon-forge-evo/bin/forge-intel"])
-    run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "oracle_synthesizer.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/oracle_synthesizer.py"])
-    run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "run_eval.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/run_eval.py"])
+    with ledger.span(trace_id, "evo", "stage_worker_scripts"):
+        run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, "mkdir -p /var/lib/axon-forge-evo/bin /var/lib/axon-forge-evo/scripts /var/lib/axon-forge-evo/bundles"])
+        run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(args.forge_intel), f"{args.evo_host}:/var/lib/axon-forge-evo/bin/forge-intel"])
+        run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "oracle_synthesizer.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/oracle_synthesizer.py"])
+        run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "run_eval.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/run_eval.py"])
+        hard_tasks = HERE / "hard_frontier_tasks.json"
+        if hard_tasks.is_file():
+            run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(hard_tasks), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/hard_frontier_tasks.json"])
 
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(REMOTE_WORKER_PY)
-        local_worker = tf.name
-    try:
-        run_cmd(["scp", "-q", "-o", "BatchMode=yes", local_worker, f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/worker.py"])
-    finally:
-        os.unlink(local_worker)
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write(REMOTE_WORKER_PY)
+            local_worker = tf.name
+        try:
+            run_cmd(["scp", "-q", "-o", "BatchMode=yes", local_worker, f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/worker.py"])
+        finally:
+            os.unlink(local_worker)
 
-    # 2. Run on evo strictly under `flock -n /tmp/cere-gpu.lock` AND hard `timeout` before 07:30Z!
+    # 2. Run on evo strictly under `flock -n /tmp/cere-gpu.lock` AND hard `timeout` before 07:25Z!
+    teacher_flag = " --with-vulkan-teacher" if args.with_vulkan_teacher else ""
     remote_cmd = (
         f"chmod +x /var/lib/axon-forge-evo/bin/forge-intel && "
         f"timeout {budget_s} flock -n /tmp/cere-gpu.lock "
-        f"python3 /var/lib/axon-forge-evo/scripts/worker.py"
+        f"python3 /var/lib/axon-forge-evo/scripts/worker.py{teacher_flag}"
     )
-    proc = run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, remote_cmd], timeout_s=budget_s + 30)
-    evo_summary = json.loads(proc.stdout)
+    with ledger.span(trace_id, "evo", "remote_island_sweep", meta={"vulkan_teacher": args.with_vulkan_teacher}):
+        proc = run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, remote_cmd], timeout_s=budget_s + 30)
+        evo_summary = json.loads(proc.stdout)
 
-    # 3. Pull emitted FederatedSkillBundle JSONs back to gpumaster inbox
-    run_cmd(["scp", "-q", "-o", "BatchMode=yes", f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/*.json", str(args.inbox) + "/"])
+    # 3. Pull emitted FederatedSkillBundle JSONs (and any verified Vulkan teacher JSONL) back to gpumaster inbox
+    with ledger.span(trace_id, "evo", "pull_and_verify_bundles"):
+        run_cmd(["scp", "-q", "-o", "BatchMode=yes", f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/*.json", str(args.inbox) + "/"])
+        if evo_summary.get("vulkan_teacher", {}).get("verified_trajectories", 0) > 0:
+            run_cmd(["scp", "-q", "-o", "BatchMode=yes", f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/evo_teacher_trajectories.jsonl", str(args.inbox) + "/"])
 
-    # 4. Zero-trust verify & import into gpumaster's axon-loop ledger!
-    imported = verify_and_import_bundles(
-        args.forge_intel,
-        args.axon_loop,
-        args.store,
-        args.campaign_id,
-        args.inbox,
-    )
+        # 4. Zero-trust verify & import into gpumaster's axon-loop ledger!
+        imported = verify_and_import_bundles(
+            args.forge_intel,
+            args.axon_loop,
+            args.store,
+            args.campaign_id,
+            args.inbox,
+        )
     print(
         json.dumps(
             {

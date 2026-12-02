@@ -686,6 +686,98 @@ pub fn restore_snapshot_via_socket(
     )
 }
 
+/// Receipt emitted after restoring a warm Firecracker microVM slot via [`WarmSnapshotPool`].
+#[derive(Debug, Clone)]
+pub struct WarmSnapshotReceipt {
+    pub slot_id: usize,
+    pub task_id: String,
+    pub restore_ms: f64,
+    pub workspace_dir: PathBuf,
+    pub cow_reflink_used: bool,
+}
+
+/// Live Warm Firecracker Snapshot Pool (`axon-vm`): manages pre-warmed snapshot
+/// artifacts (`vm.state` + `vm.mem` + base workspace) and restores isolated CoW
+/// microVM slots over UNIX sockets in milliseconds instead of cold-booting (~450ms).
+#[derive(Debug, Clone)]
+pub struct WarmSnapshotPool {
+    pub vmstate_path: PathBuf,
+    pub mem_file_path: PathBuf,
+    pub base_workspace: Option<PathBuf>,
+    pub work_root: PathBuf,
+    next_slot: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl WarmSnapshotPool {
+    pub fn new(
+        vmstate_path: PathBuf,
+        mem_file_path: PathBuf,
+        base_workspace: Option<PathBuf>,
+        work_root: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if !vmstate_path.is_file() {
+            return Err(format!("warm snapshot vmstate missing: {}", vmstate_path.display()).into());
+        }
+        if !mem_file_path.is_file() {
+            return Err(format!("warm snapshot mem_file missing: {}", mem_file_path.display()).into());
+        }
+        fs::create_dir_all(&work_root)?;
+        Ok(Self {
+            vmstate_path,
+            mem_file_path,
+            base_workspace,
+            work_root,
+            next_slot: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    /// Clone a fresh CoW workspace (`cp --reflink=auto -a`) when `base_workspace`
+    /// is configured, then restore the warm Firecracker snapshot over `socket_path`
+    /// and return a timed [`WarmSnapshotReceipt`].
+    pub fn restore_warm_slot(
+        &self,
+        socket_path: &Path,
+        task_id: &str,
+    ) -> Result<WarmSnapshotReceipt, Box<dyn std::error::Error>> {
+        let slot_id = self
+            .next_slot
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let safe_task: String = task_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let ws_dir = self.work_root.join(format!("slot-{slot_id}-{safe_task}"));
+        let mut cow_used = false;
+        if let Some(ref base) = self.base_workspace {
+            if base.exists() {
+                let status = Command::new("cp")
+                    .args(["--reflink=auto", "-a"])
+                    .arg(base)
+                    .arg(&ws_dir)
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    cow_used = true;
+                }
+            }
+        }
+        if !ws_dir.exists() {
+            fs::create_dir_all(&ws_dir)?;
+        }
+
+        let t0 = Instant::now();
+        restore_snapshot_via_socket(socket_path, &self.vmstate_path, &self.mem_file_path)?;
+        let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(WarmSnapshotReceipt {
+            slot_id,
+            task_id: task_id.to_string(),
+            restore_ms,
+            workspace_dir: ws_dir,
+            cow_reflink_used: cow_used,
+        })
+    }
+}
+
 // ── HostAwaitHandler trait ────────────────────────────────────────────────────
 
 /// Trait for handling `host_await` requests forwarded from guest Axon programs
@@ -921,5 +1013,51 @@ mod tests {
         assert!(reqs[1].starts_with("PUT /snapshot/create HTTP/1.1"));
         assert!(reqs[2].starts_with("PUT /snapshot/load HTTP/1.1"));
         assert!(reqs[2].contains("\"resume_vm\":true"));
+    }
+
+    #[test]
+    fn warm_snapshot_pool_restores_multiple_slots_in_milliseconds() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vmstate = dir.path().join("base.vmstate");
+        let mem = dir.path().join("base.mem");
+        let base_ws = dir.path().join("base_ws");
+        fs::write(&vmstate, b"vmstate").unwrap();
+        fs::write(&mem, b"mem").unwrap();
+        fs::create_dir_all(&base_ws).unwrap();
+        fs::write(base_ws.join("marker.txt"), b"hello-cow").unwrap();
+
+        let sock = dir.path().join("fc-pool.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+
+        let pool = WarmSnapshotPool::new(
+            vmstate,
+            mem,
+            Some(base_ws),
+            dir.path().join("slots"),
+        )
+        .unwrap();
+
+        for i in 0..4 {
+            let r = pool
+                .restore_warm_slot(&sock, &format!("task-{i}"))
+                .unwrap();
+            assert_eq!(r.slot_id, i);
+            assert!(r.cow_reflink_used);
+            assert!(r.workspace_dir.join("marker.txt").is_file());
+            assert!(r.restore_ms < 500.0);
+        }
+        srv.join().unwrap();
     }
 }
