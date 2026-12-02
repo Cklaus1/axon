@@ -54,6 +54,7 @@ import pipeline_telemetry as ptel  # noqa: E402
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18496
 DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
+DEFAULT_DECISION_URL = "http://127.0.0.1:18495"
 DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
 DEFAULT_MEGAPC_URL = "http://127.0.0.1:18355"
 DEFAULT_MEGAPC_MODEL = "qwen3.5:35b"
@@ -116,6 +117,18 @@ FUSEN_MODELS = [
         "mode": "local",
     },
     {
+        "id": "fusen-decision",
+        "display_name": "Fusen Decision (1-Token Calibrated)",
+        "description": "Jev-style single-forward-pass 1-token calibrated Bool/Choice/Score decision engine on warm GPU 0 (RLCD calibrated)",
+        "mode": "decision",
+    },
+    {
+        "id": "claude-fusen-decision",
+        "display_name": "Fusen Decision (1-Token Calibrated)",
+        "description": "Claude Code picker alias for 1-token calibrated Fusen Decision engine",
+        "mode": "decision",
+    },
+    {
         "id": "gemini-2.5-pro",
         "display_name": "Google Gemini 2.5 Pro (via Loopgate)",
         "description": "Google Gemini 2.5 Pro routed through Fusen/Loopgate",
@@ -141,7 +154,7 @@ FUSEN_MODELS = [
     },
 ]
 
-_FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local))?$", re.IGNORECASE)
+_FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision))?$", re.IGNORECASE)
 _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$", re.IGNORECASE)
 
 
@@ -313,6 +326,7 @@ class FusenRouterEngine:
         gpu0_url: str = DEFAULT_GPU0_URL,
         gpu0_token: str | None = None,
         loopgate_url: str = DEFAULT_LOOPGATE_URL,
+        decision_url: str = DEFAULT_DECISION_URL,
         forge_bin: Path = DEFAULT_FORGE_INTEL,
         routing_log: Path = DEFAULT_ROUTING_LOG,
         memo_db: Path = DEFAULT_MEMO_DB,
@@ -323,6 +337,7 @@ class FusenRouterEngine:
         else:
             self.gpu0_token = gpu0_token or ""
         self.loopgate_url = loopgate_url.rstrip("/")
+        self.decision_url = decision_url.rstrip("/")
         self.forge_bin = forge_bin
         self.routing_log = routing_log
         self.routing_log.parent.mkdir(parents=True, exist_ok=True)
@@ -335,6 +350,7 @@ class FusenRouterEngine:
             "total_requests": 0,
             "tier0_memo_hits": 0,
             "tier0_wasm_hits": 0,
+            "tier0_fusen_decision": 0,
             "tier1_inkling_gpu0": 0,
             "tier2_qwen_local": 0,
             "tier2_megapc_5090": 0,
@@ -620,6 +636,53 @@ class FusenRouterEngine:
         with self._lock:
             self.stats["total_requests"] += 1
 
+        # Step 0 (Tier 0 — `fusen-decision` / `claude-fusen-decision` single-forward-pass 1-token calibrated engine)
+        if parse_fusen_mode(requested_model) == "decision":
+            dec_req: dict[str, Any] = {}
+            stripped = prompt.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        dec_req = parsed
+                except Exception:
+                    dec_req = {}
+            if not dec_req:
+                sys_p = body.get("system")
+                sys_txt = ""
+                if isinstance(sys_p, str):
+                    sys_txt = sys_p
+                elif isinstance(sys_p, list):
+                    sys_txt = "\n".join(str(b.get("text", "")) for b in sys_p if isinstance(b, dict) and b.get("type") == "text")
+                dec_req = {
+                    "kind": "bool",
+                    "context": sys_txt or prompt,
+                    "question": prompt if sys_txt else "Is the proposed statement/solution correct and safe?",
+                }
+            dec_req["trace_id"] = trace_id
+            code, payload = self.call_decision_backend("/decide", dec_req)
+            if code == 200:
+                with self._lock:
+                    self.stats["tier0_fusen_decision"] += 1
+                txt = json.dumps(payload, sort_keys=True)
+                resp_obj = (
+                    _build_anthropic_response(requested_model, txt, trace_id, "tier_0_fusen_decision", in_tok=len(prompt) // 4, out_tok=1)
+                    if api_shape == "anthropic"
+                    else _build_openai_response(requested_model, txt, trace_id, "tier_0_fusen_decision", in_tok=len(prompt) // 4, out_tok=1)
+                )
+                resp_obj["fusen_decision"] = payload
+                self._record_done(trace_id, requested_model, "tier_0_fusen_decision", "fusen-decision", t0, cache_hit=True)
+                raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
+                ctype = "text/event-stream" if is_stream else "application/json"
+                return code, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": "tier_0_fusen_decision",
+                    "X-Fusen-Target-Model": "fusen-decision",
+                }
+            with self._lock:
+                self.stats["errors"] += 1
+            return code, "application/json", json.dumps(payload).encode("utf-8"), {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "decision_error"}
+
         # Step 1 (#8 & #28): Prompt/tool canonicalization + stale tool-output compaction (non-mutating copy)
         clean_body = dict(body)
         if api_shape == "anthropic":
@@ -803,6 +866,74 @@ class FusenRouterEngine:
         except Exception:
             pass
 
+    def call_decision_backend(self, path: str, body: dict[str, Any], timeout_s: float = 60.0) -> tuple[int, dict[str, Any]]:
+        """Call warm GPU 0 `fusen-decision` backend (`:18495/decide` or `/calibrate_rlcd`)."""
+        url = f"{self.decision_url}{path}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                return int(r.status), json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                err_obj = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                err_obj = {"error": str(exc)}
+            return int(exc.code), err_obj
+        except Exception as exc:
+            return 503, {"error": f"fusen-decision backend unavailable at {url}: {exc}"}
+
+    def probe_fleet_status(self) -> dict[str, Any]:
+        """Fast loopback health probe across the entire Axon/Fusen local & tunnel fleet."""
+        gpu0_hdrs = {"Authorization": f"Bearer {self.gpu0_token}"} if self.gpu0_token else {}
+        targets: dict[str, tuple[str, dict[str, str]]] = {
+            "gpu0_inkling_dev": (f"{self.gpu0_url}/v1/models", gpu0_hdrs),
+            "gpu0_warm_weightlab_decision": (f"{self.decision_url}/healthz", {}),
+            "gpu1_cere_t4": ("http://127.0.0.1:18307/readyz", {}),
+            "megapc_rtx5090_ollama": (f"{self.megapc_url}/api/tags", {}),
+            "loopgate_gateway": (f"{self.loopgate_url}/v1/models", {"x-api-key": "fusen-probe", "anthropic-version": "2023-06-01"}),
+            "evo_vulkan_tunnel": (f"{DEFAULT_EVO_URL}/readyz", {}),
+            "gcp_rtx6000_tunnel": (f"{self.gcp_url}/readyz", {}),
+        }
+        nodes: dict[str, Any] = {}
+        for name, (url, hdrs) in targets.items():
+            t0 = time.perf_counter()
+            try:
+                req = urllib.request.Request(url, headers=hdrs, method="GET")
+                with urllib.request.urlopen(req, timeout=2.0) as r:
+                    raw = r.read(8192).decode("utf-8", errors="ignore")
+                    info: Any = raw[:200]
+                    try:
+                        j = json.loads(raw)
+                        if name == "gpu0_warm_weightlab_decision":
+                            info = {
+                                "device": j.get("device"),
+                                "rlcd_calibrated": j.get("rlcd_calibrated"),
+                                "decisions_served": j.get("decisions_served"),
+                                "last_decide_ms": j.get("last_decide_ms"),
+                            }
+                        elif name == "megapc_rtx5090_ollama":
+                            info = {"models": [m.get("name") for m in (j.get("models") or [])[:5]]}
+                        elif name in ("gpu0_inkling_dev", "loopgate_gateway"):
+                            info = {"models": [m.get("id") for m in (j.get("data") or [])[:8]]}
+                        elif isinstance(j, dict):
+                            info = {k: j[k] for k in list(j.keys())[:5]}
+                    except Exception:
+                        pass
+                    nodes[name] = {"ok": 200 <= r.status < 300, "http": r.status, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "detail": info}
+            except Exception as exc:
+                nodes[name] = {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "error": str(exc)[:120]}
+        return {
+            "schema": "fusen.fleet.status/1",
+            "ts_utc": utc_now(),
+            "stats": dict(self.stats),
+            "nodes": nodes,
+        }
+
     def _record_done(
         self,
         trace_id: str,
@@ -880,10 +1011,28 @@ def make_handler(engine: FusenRouterEngine):
             elif self.path == "/v1/fusen/stats":
                 raw = json.dumps({"schema": "fusen.router.stats/1", "ts_utc": utc_now(), "stats": engine.stats}, indent=2).encode("utf-8")
                 self._send(200, "application/json", raw)
+            elif self.path == "/v1/fusen/fleet":
+                raw = json.dumps(engine.probe_fleet_status(), indent=2).encode("utf-8")
+                self._send(200, "application/json", raw)
             else:
                 self._send(404, "application/json", b'{"error":"not found"}')
 
         def do_POST(self) -> None:
+            if self.path in ("/v1/fusen/decide", "/v1/fusen/calibrate_rlcd"):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                subpath = "/decide" if self.path == "/v1/fusen/decide" else "/calibrate_rlcd"
+                code, res = engine.call_decision_backend(subpath, body, timeout_s=120.0 if subpath == "/calibrate_rlcd" else 30.0)
+                if code == 200 and subpath == "/decide":
+                    with engine._lock:
+                        engine.stats["tier0_fusen_decision"] += 1
+                self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
+                return
             if self.path.startswith("/v1/messages"):
                 shape = "anthropic"
             elif self.path.startswith("/v1/chat/completions"):
