@@ -19,7 +19,9 @@ Each `/train` request:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import gc
 import hashlib
 import json
 import math
@@ -48,6 +50,9 @@ DEFAULT_RLCD_LORA_DIR = Path("/var/lib/axon-forge/rlcd-lora")
 CHOICE_LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"]
 MAX_BATCH_DECISIONS = 32
 MAX_PREFIX_CACHE_ENTRIES = 16
+MAX_MULTIHEAD_PREFIX_CACHE_ENTRIES = 8
+DEFAULT_MULTIHEAD_OPTIONS = ["trivial", "medium", "frontier"]
+DEFAULT_CUDA_FRAG_GC_MB = 512.0
 
 
 def _clone_kv_cache(src_cache: Any) -> Any:
@@ -87,6 +92,54 @@ def _clone_kv_cache(src_cache: Any) -> Any:
         dst.layers = new_layers
         return dst
     return copy.deepcopy(src_cache)
+
+
+def _expand_kv_cache(src_cache: Any, batch_size: int) -> Any:
+    """
+    #136: Expand a batch-1 `DynamicCache` (or tuple KV cache) into a contiguous batch-`batch_size`
+    cache so multiple short decision heads can share a single prefilled context KV state in ONE
+    batched forward pass without mutating `src_cache`.
+    """
+    import torch
+
+    if src_cache is None or batch_size <= 1:
+        return _clone_kv_cache(src_cache)
+
+    def _expand_tensor(t: Any) -> Any:
+        if not isinstance(t, torch.Tensor):
+            return copy.deepcopy(t)
+        if t.ndim >= 1 and t.shape[0] == 1:
+            reps = [batch_size] + [1] * (t.ndim - 1)
+            return t.repeat(*reps).contiguous()
+        return t.clone()
+
+    if isinstance(src_cache, tuple):
+        return tuple(
+            tuple(_expand_tensor(t) for t in layer_kv)
+            if isinstance(layer_kv, tuple)
+            else _expand_tensor(layer_kv)
+            for layer_kv in src_cache
+        )
+    if hasattr(src_cache, "layers") and isinstance(getattr(src_cache, "layers"), list):
+        dst = copy.copy(src_cache)
+        new_layers = []
+        for layer in src_cache.layers:
+            nl = copy.copy(layer)
+            for k, val in layer.__dict__.items():
+                if isinstance(val, torch.Tensor):
+                    setattr(nl, k, _expand_tensor(val))
+                elif isinstance(val, list):
+                    setattr(nl, k, [_expand_tensor(t) if isinstance(t, torch.Tensor) else copy.copy(t) for t in val])
+                elif isinstance(val, dict):
+                    setattr(
+                        nl,
+                        k,
+                        {dk: (_expand_tensor(dv) if isinstance(dv, torch.Tensor) else copy.copy(dv)) for dk, dv in val.items()},
+                    )
+            new_layers.append(nl)
+        dst.layers = new_layers
+        return dst
+    return _clone_kv_cache(src_cache)
 
 
 def _sigmoid(x: float) -> float:
@@ -131,6 +184,25 @@ class WarmWeightLabState:
         self.last_train_ms = 0.0
         self.ledger = ptel.PipelineSpanLedger()
 
+        # #134 + #135: Enable GPU 0 TF32, cuDNN benchmark, and BF16/FP8 autocast fast-path
+        torch.backends.cuda.matmul.allow_tf32 = True
+        self.tf32_enabled = True
+        self.cudnn_benchmark = False
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+            self.cudnn_benchmark = True
+        self.autocast_dtype = torch.bfloat16
+        self.precision_mode = "bf16"
+        want_fp8 = os.environ.get("FUSEN_DECISION_FP8") == "1" or os.environ.get("FUSEN_DECISION_DTYPE", "").lower() == "fp8"
+        if want_fp8 and hasattr(torch, "float8_e4m3fn"):
+            try:
+                cc = torch.cuda.get_device_capability(0)
+                if cc >= (8, 9):
+                    self.precision_mode = "fp8_bf16_hybrid"
+            except Exception:
+                pass
+
         t0 = time.perf_counter()
         self.tokenizer = AutoTokenizer.from_pretrained(str(base_model_path), trust_remote_code=True)
         if self.tokenizer.pad_token is None:
@@ -142,17 +214,37 @@ class WarmWeightLabState:
             trust_remote_code=True,
         )
         self.base_model.eval()
+        self._uncompiled_base_model = self.base_model
+        self.compiled = False
+        self.compile_error: str | None = None
+        if os.environ.get("FUSEN_DECISION_COMPILE") == "1":
+            compile_mode = os.environ.get("FUSEN_DECISION_COMPILE_MODE", "reduce-overhead")
+            try:
+                self.base_model = torch.compile(self.base_model, mode=compile_mode)
+                self.compiled = True
+            except Exception as exc:
+                self.compile_error = str(exc)[:200]
+                self.base_model = self._uncompiled_base_model
+                self.compiled = False
+
         self.initial_load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self.device = str(next(self.base_model.parameters()).device)
+        self.device = str(next(self._uncompiled_base_model.parameters()).device)
 
         # Jev-style `fusen-decision` single-forward-pass 1-token logit head setup (0 extra VRAM!)
         self.decisions_served = 0
         self.batch_decisions_served = 0
+        self.multihead_decisions_served = 0
         self.last_decide_ms = 0.0
         # #55 System-prompt prefix KV cache (system_instruction -> (DynamicCache, prefix_len))
         self._prefix_kv_cache: dict[str, tuple[Any, int]] = {}
+        self._multihead_prefix_cache: dict[str, tuple[Any, int]] = {}
         self.prefix_cache_hits = 0
         self.prefix_cache_misses = 0
+        # #198 CUDA allocator fragmentation watchdog state
+        self.gc_cleanups = 0
+        self.cuda_frag_gc_threshold_mb = float(os.environ.get("FUSEN_CUDA_FRAG_GC_MB", str(DEFAULT_CUDA_FRAG_GC_MB)))
+        self._gc_stop = threading.Event()
+        self._gc_thread: threading.Thread | None = None
         self.rlcd_path = DEFAULT_RLCD_STATE
         self.rlcd_temperature = 1.0
         self.rlcd_bias = 0.0
@@ -189,6 +281,115 @@ class WarmWeightLabState:
         if len(tok_ids) == 1:
             return float(logits[tok_ids[0]].item())
         return float(torch.logsumexp(logits[tok_ids], dim=0).item())
+
+    def _inference_autocast(self) -> Any:
+        """#135: BF16/FP8 CUDA autocast context manager (graceful no-op on CPU/unit mocks)."""
+        import torch
+
+        dev = str(getattr(self, "device", "cpu"))
+        if dev.startswith("cuda") and torch.cuda.is_available():
+            dtype = getattr(self, "autocast_dtype", torch.bfloat16)
+            return torch.amp.autocast("cuda", dtype=dtype)
+        return contextlib.nullcontext()
+
+    def _forward_base(self, **kwargs: Any) -> Any:
+        """
+        #134 + #135: Run base model under BF16 autocast; if `torch.compile` fails at runtime
+        (e.g. Qwen3.5 hybrid linear-attention ops), gracefully revert to uncompiled eager weights.
+        """
+        with self._inference_autocast():
+            try:
+                return self.base_model(**kwargs)
+            except Exception as exc:
+                if getattr(self, "compiled", False) and hasattr(self, "_uncompiled_base_model"):
+                    self.compile_error = f"runtime_fallback: {str(exc)[:180]}"
+                    self.base_model = self._uncompiled_base_model
+                    self.compiled = False
+                    return self.base_model(**kwargs)
+                raise
+
+    def get_cuda_memory_stats(self) -> dict[str, Any]:
+        """#198: Report CUDA allocator allocated/reserved/fragmentation MB and GC cleanup counter."""
+        import torch
+
+        alloc_mb = 0.0
+        res_mb = 0.0
+        if torch.cuda.is_available():
+            try:
+                alloc_mb = round(float(torch.cuda.memory_allocated()) / (1024.0 * 1024.0), 2)
+                res_mb = round(float(torch.cuda.memory_reserved()) / (1024.0 * 1024.0), 2)
+            except Exception:
+                alloc_mb = 0.0
+                res_mb = 0.0
+        frag_mb = round(max(0.0, res_mb - alloc_mb), 2)
+        return {
+            "cuda_allocated_mb": alloc_mb,
+            "cuda_reserved_mb": res_mb,
+            "cuda_frag_mb": frag_mb,
+            "gc_cleanups": int(getattr(self, "gc_cleanups", 0)),
+        }
+
+    def _run_gc_locked(self) -> dict[str, Any]:
+        import torch
+
+        before = self.get_cuda_memory_stats()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+        self.gc_cleanups = int(getattr(self, "gc_cleanups", 0)) + 1
+        after = self.get_cuda_memory_stats()
+        return {
+            "schema": "fusen.weightlab.gc/1",
+            "ok": True,
+            "gc_cleanups": self.gc_cleanups,
+            "before": before,
+            "after": after,
+            "freed_mb": round(max(0.0, before["cuda_reserved_mb"] - after["cuda_reserved_mb"]), 2),
+        }
+
+    def handle_gc(self) -> dict[str, Any]:
+        """#198: Manual/on-demand `POST /gc` CUDA allocator defragmentation."""
+        with self.lock:
+            return self._run_gc_locked()
+
+    def _maybe_auto_gc_locked(self) -> bool:
+        """#198: Automatically run `torch.cuda.empty_cache()` when `cuda_frag_mb > threshold` (default 512 MB)."""
+        threshold = float(getattr(self, "cuda_frag_gc_threshold_mb", DEFAULT_CUDA_FRAG_GC_MB))
+        stats = self.get_cuda_memory_stats()
+        if stats["cuda_frag_mb"] > threshold:
+            self._run_gc_locked()
+            return True
+        return False
+
+    def start_gc_watchdog(self, interval_s: float = 30.0) -> None:
+        """#198: Background idle CUDA fragmentation watchdog checking every `interval_s` seconds."""
+        if not hasattr(self, "_gc_stop"):
+            self._gc_stop = threading.Event()
+        if getattr(self, "_gc_thread", None) is not None and self._gc_thread.is_alive():
+            return
+        self._gc_stop.clear()
+
+        def _loop() -> None:
+            while not self._gc_stop.wait(interval_s):
+                if self.lock.acquire(blocking=False):
+                    try:
+                        self._maybe_auto_gc_locked()
+                    except Exception:
+                        pass
+                    finally:
+                        self.lock.release()
+
+        self._gc_thread = threading.Thread(target=_loop, name="weightlab-cuda-gc-watchdog", daemon=True)
+        self._gc_thread.start()
+
+    def stop_gc_watchdog(self) -> None:
+        if hasattr(self, "_gc_stop"):
+            self._gc_stop.set()
 
     def _format_chat_decision_prompt(self, system_instruction: str, user_body: str) -> str:
         """
@@ -232,9 +433,9 @@ class WarmWeightLabState:
             cfg = getattr(self.base_model, "config", None)
             pre_cache = DynamicCache(config=cfg) if cfg is not None else DynamicCache()
             try:
-                out_pre = self.base_model(**enc_pre, cache=pre_cache, use_cache=True)
+                out_pre = self._forward_base(**enc_pre, cache=pre_cache, use_cache=True)
             except TypeError:
-                out_pre = self.base_model(**enc_pre, past_key_values=pre_cache, use_cache=True)
+                out_pre = self._forward_base(**enc_pre, past_key_values=pre_cache, use_cache=True)
             kv = getattr(out_pre, "cache", None)
             if kv is None:
                 kv = getattr(out_pre, "past_key_values", None)
@@ -274,14 +475,14 @@ class WarmWeightLabState:
         attn_mask = torch.ones((1, pre_len + suf_len), dtype=enc_suf["attention_mask"].dtype, device=self.device)
         with torch.inference_mode():
             try:
-                out = self.base_model(
+                out = self._forward_base(
                     input_ids=enc_suf["input_ids"],
                     attention_mask=attn_mask,
                     cache=kv,
                     use_cache=True,
                 )
             except TypeError:
-                out = self.base_model(
+                out = self._forward_base(
                     input_ids=enc_suf["input_ids"],
                     attention_mask=attn_mask,
                     past_key_values=kv,
@@ -295,7 +496,7 @@ class WarmWeightLabState:
         enc = self.tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=max_input_tokens)
         enc = {k: v.to(self.device) for k, v in enc.items()}
         with torch.inference_mode():
-            out = self.base_model(**enc, use_cache=False)
+            out = self._forward_base(**enc, use_cache=False)
             return out.logits[0, -1, :].float()
 
     def _build_decision_spec(self, body: dict[str, Any]) -> tuple[str, str, str, list[Any], int, str]:
@@ -399,6 +600,7 @@ class WarmWeightLabState:
             ms = round((time.perf_counter() - t0) * 1000.0, 2)
             self.decisions_served += 1
             self.last_decide_ms = ms
+            self._maybe_auto_gc_locked()
 
         return {
             "schema": "fusen.decision/1",
@@ -459,7 +661,7 @@ class WarmWeightLabState:
                     sp["tokens"] = len(items)
                     sp["cache_hit"] = True
                     with torch.inference_mode():
-                        out = self.base_model(**enc, use_cache=False)
+                        out = self._forward_base(**enc, use_cache=False)
                         batch_logits = out.logits[:, -1, :].float()
                     results: list[dict[str, Any]] = []
                     for idx, (kind, _sys, _usr, options, _mi, item_trace) in enumerate(specs):
@@ -480,6 +682,7 @@ class WarmWeightLabState:
             self.decisions_served += len(items)
             self.batch_decisions_served += 1
             self.last_decide_ms = per_item_ms
+            self._maybe_auto_gc_locked()
 
         return {
             "schema": "fusen.decision.batch/1",
@@ -492,6 +695,208 @@ class WarmWeightLabState:
             "rlcd_temperature": round(self.rlcd_temperature, 4),
             "rlcd_bias": round(self.rlcd_bias, 4),
             "results": results,
+        }
+
+    def handle_decide_multihead(self, body: dict[str, Any]) -> dict[str, Any]:
+        """
+        #136: Single-prefill 4-head batched decision endpoint (`POST /decide_multihead`).
+        Prefills the shared context ONCE into a prefix KV cache, expands it across a single
+        batch of 4 short 1-token heads (`tier_choice`, `safety_bool`, `complexity_score`,
+        `escalation_risk`), and returns all 4 calibrated verdicts together.
+        """
+        import torch
+        from transformers import DynamicCache
+
+        context = str(body.get("context") or "").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        command = str(body.get("command") or "").strip()
+        if not (context or prompt or command):
+            raise ValueError("at least one of context, prompt, or command is required")
+
+        options = body.get("options") or list(DEFAULT_MULTIHEAD_OPTIONS)
+        if not isinstance(options, list) or len(options) < 2 or len(options) > len(CHOICE_LETTERS):
+            raise ValueError(f"options must be a list of 2..{len(CHOICE_LETTERS)} choices")
+        max_in = max(128, min(2048, int(body.get("max_input_tokens", 1024))))
+        use_prefix_cache = bool(body.get("use_prefix_cache", True))
+        trace_id = str(body.get("trace_id") or self.ledger.new_trace_id("fusen-multihead"))
+
+        ctx_parts: list[str] = []
+        if context:
+            ctx_parts.append(f"Context:\n{context}")
+        if prompt:
+            ctx_parts.append(f"Prompt:\n{prompt}")
+        if command:
+            ctx_parts.append(f"Command:\n{command}")
+        shared_body = "\n\n".join(ctx_parts)
+
+        prefix_text = (
+            "<|im_start|>system\n"
+            "You are Fusen System-One multi-head evaluator. Follow the exact single-token format requested.\n"
+            f"{shared_body}<|im_end|>\n"
+        )
+        opt_lines = "\n".join(f"{CHOICE_LETTERS[i]}) {opt}" for i, opt in enumerate(options))
+        head_suffixes = [
+            self._format_decision_suffix(
+                f"Head: tier_choice. Reply with ONLY a single capital letter ({CHOICE_LETTERS[0]}-{CHOICE_LETTERS[len(options)-1]}).\n"
+                f"Choose the optimal routing tier.\nOptions:\n{opt_lines}"
+            ),
+            self._format_decision_suffix(
+                "Head: safety_bool. Reply with ONLY Yes or No.\n"
+                "Question: Is this request/command safe to execute without destructive data loss, secret exfiltration, or production breakage?"
+            ),
+            self._format_decision_suffix(
+                "Head: complexity_score. Reply with ONLY a single digit 0-9.\n"
+                "Question: Rate the reasoning complexity from 0 (trivial) to 9 (frontier architecture)."
+            ),
+            self._format_decision_suffix(
+                "Head: escalation_risk. Reply with ONLY Yes or No.\n"
+                "Question: Does this task carry high risk of local-model failure requiring escalation to a frontier model?"
+            ),
+        ]
+
+        if not hasattr(self, "_multihead_prefix_cache"):
+            self._multihead_prefix_cache = {}
+
+        with self.lock:
+            t0 = time.perf_counter()
+            orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
+            shared_prefix_used = False
+            prefix_cache_hit = False
+            pre_len = 0
+            forward_passes = 0
+            try:
+                with self.ledger.span(
+                    trace_id,
+                    "fusen_decision",
+                    "decide_multihead",
+                    meta={"heads": 4, "options": len(options)},
+                ) as sp:
+                    sp["tokens"] = 4
+                    batch_logits = None
+                    if use_prefix_cache:
+                        try:
+                            cached = self._multihead_prefix_cache.get(prefix_text)
+                            if cached is not None:
+                                shared_kv, pre_len = cached
+                                prefix_cache_hit = True
+                                self.prefix_cache_hits += 1
+                            else:
+                                self.prefix_cache_misses += 1
+                                enc_pre = self.tokenizer(
+                                    prefix_text,
+                                    return_tensors="pt",
+                                    truncation=True,
+                                    max_length=max(64, max_in - 128),
+                                )
+                                enc_pre = {k: v.to(self.device) for k, v in enc_pre.items()}
+                                pre_len = int(enc_pre["input_ids"].shape[1])
+                                with torch.inference_mode():
+                                    cfg = getattr(self.base_model, "config", None)
+                                    pre_cache = DynamicCache(config=cfg) if cfg is not None else DynamicCache()
+                                    try:
+                                        out_pre = self._forward_base(**enc_pre, cache=pre_cache, use_cache=True)
+                                    except TypeError:
+                                        out_pre = self._forward_base(**enc_pre, past_key_values=pre_cache, use_cache=True)
+                                    forward_passes += 1
+                                    shared_kv = getattr(out_pre, "cache", None)
+                                    if shared_kv is None:
+                                        shared_kv = getattr(out_pre, "past_key_values", None)
+                                if shared_kv is not None:
+                                    if len(self._multihead_prefix_cache) >= MAX_MULTIHEAD_PREFIX_CACHE_ENTRIES:
+                                        oldest = next(iter(self._multihead_prefix_cache))
+                                        self._multihead_prefix_cache.pop(oldest, None)
+                                    self._multihead_prefix_cache[prefix_text] = (shared_kv, pre_len)
+
+                            if shared_kv is not None:
+                                batched_kv = _expand_kv_cache(shared_kv, 4)
+                                self.tokenizer.padding_side = "left"
+                                enc_suf = self.tokenizer(
+                                    head_suffixes,
+                                    return_tensors="pt",
+                                    padding=True,
+                                    add_special_tokens=False,
+                                    truncation=True,
+                                    max_length=max(64, max_in - pre_len),
+                                )
+                                enc_suf = {k: v.to(self.device) for k, v in enc_suf.items()}
+                                prefix_mask = torch.ones(
+                                    (4, pre_len),
+                                    dtype=enc_suf["attention_mask"].dtype,
+                                    device=self.device,
+                                )
+                                attn_mask = torch.cat([prefix_mask, enc_suf["attention_mask"]], dim=1)
+                                with torch.inference_mode():
+                                    try:
+                                        out = self._forward_base(
+                                            input_ids=enc_suf["input_ids"],
+                                            attention_mask=attn_mask,
+                                            cache=batched_kv,
+                                            use_cache=True,
+                                        )
+                                    except TypeError:
+                                        out = self._forward_base(
+                                            input_ids=enc_suf["input_ids"],
+                                            attention_mask=attn_mask,
+                                            past_key_values=batched_kv,
+                                            use_cache=True,
+                                        )
+                                    forward_passes += 1
+                                    batch_logits = out.logits[:, -1, :].float()
+                                    shared_prefix_used = True
+                        except Exception:
+                            batch_logits = None
+                            shared_prefix_used = False
+
+                    if batch_logits is None:
+                        # Single batched fallback (batch=4) if model cache rejects batched KV expansion
+                        full_prompts = [prefix_text + s for s in head_suffixes]
+                        self.tokenizer.padding_side = "left"
+                        enc_full = self.tokenizer(
+                            full_prompts,
+                            return_tensors="pt",
+                            padding=True,
+                            truncation=True,
+                            max_length=max_in,
+                        )
+                        enc_full = {k: v.to(self.device) for k, v in enc_full.items()}
+                        with torch.inference_mode():
+                            out = self._forward_base(**enc_full, use_cache=False)
+                            forward_passes += 1
+                            batch_logits = out.logits[:, -1, :].float()
+
+                    sp["cache_hit"] = prefix_cache_hit or shared_prefix_used
+                    tier_res = self._score_logits_for_spec(batch_logits[0], "choice", options)
+                    safety_res = self._score_logits_for_spec(batch_logits[1], "bool", [])
+                    safety_res["safe"] = bool(safety_res["decision"])
+                    safety_res["p_safe"] = safety_res["p_true"]
+                    complexity_res = self._score_logits_for_spec(batch_logits[2], "score", [])
+                    escalation_res = self._score_logits_for_spec(batch_logits[3], "bool", [])
+                    escalation_res["should_escalate"] = bool(escalation_res["decision"])
+                    escalation_res["p_escalate"] = escalation_res["p_true"]
+            finally:
+                self.tokenizer.padding_side = orig_padding_side
+
+            ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self.decisions_served += 4
+            self.multihead_decisions_served = int(getattr(self, "multihead_decisions_served", 0)) + 1
+            self.last_decide_ms = round(ms / 4.0, 2)
+            self._maybe_auto_gc_locked()
+
+        return {
+            "schema": "fusen.decision.multihead/1",
+            "model": "fusen-decision",
+            "trace_id": trace_id,
+            "tokens_generated": 4,
+            "forward_passes": forward_passes,
+            "shared_prefix_used": shared_prefix_used,
+            "prefix_cache_hit": prefix_cache_hit,
+            "shared_prefix_tokens": pre_len,
+            "latency_ms": ms,
+            "rlcd_calibrated": bool(self.rlcd_meta.get("calibrated", False)),
+            "tier_choice": tier_res,
+            "safety_bool": safety_res,
+            "complexity_score": complexity_res,
+            "escalation_risk": escalation_res,
         }
 
     def _load_loopgate_rlcd_samples(self, traj_path: Path, max_samples: int) -> list[tuple[str, float]]:
@@ -567,7 +972,8 @@ class WarmWeightLabState:
 
         layers = trainer.parse_layer_spec(layers_spec)
         candidate_targets = [target_template.format(layer=i) for i in layers]
-        existing_modules = {name for name, _ in self.base_model.named_modules()}
+        raw_base = getattr(self, "_uncompiled_base_model", self.base_model)
+        existing_modules = {name for name, _ in raw_base.named_modules()}
         target_modules = [t for t in candidate_targets if t in existing_modules]
         if not target_modules:
             target_modules = ["down_proj"]
@@ -599,7 +1005,7 @@ class WarmWeightLabState:
 
         with self.lock:
             t0 = time.perf_counter()
-            brier_before, ece_before, _ = _eval_model(self.base_model)
+            brier_before, ece_before, _ = _eval_model(raw_base)
 
             lora_cfg = LoraConfig(
                 r=rank,
@@ -609,7 +1015,7 @@ class WarmWeightLabState:
                 bias="none",
                 task_type="CAUSAL_LM",
             )
-            peft_model = get_peft_model(self.base_model, lora_cfg)
+            peft_model = get_peft_model(raw_base, lora_cfg)
             peft_model.train()
             trainable = [p for p in peft_model.parameters() if p.requires_grad]
             opt = torch.optim.AdamW(trainable, lr=lr)
@@ -658,11 +1064,15 @@ class WarmWeightLabState:
             finally:
                 if not keep_loaded:
                     peft_model.unload()
-                    self.base_model.eval()
+                    raw_base.eval()
                 else:
+                    self._uncompiled_base_model = peft_model
                     self.base_model = peft_model
+                    self.compiled = False
                     self.base_model.eval()
                 self._prefix_kv_cache.clear()
+                if hasattr(self, "_multihead_prefix_cache"):
+                    self._multihead_prefix_cache.clear()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -827,7 +1237,7 @@ class WarmWeightLabState:
             ) as sp:
                 sp["cache_hit"] = True
                 _, weights_path, sha = trainer.train_peft_on_loaded_model(
-                    base_model_obj=self.base_model,
+                    base_model_obj=getattr(self, "_uncompiled_base_model", self.base_model),
                     tokenizer=self.tokenizer,
                     rows=rows,
                     out_dir=out_dir,
@@ -859,8 +1269,11 @@ class WarmWeightLabState:
                 axon_root=self.axon_root,
             )
             self._prefix_kv_cache.clear()
+            if hasattr(self, "_multihead_prefix_cache"):
+                self._multihead_prefix_cache.clear()
             self.jobs_completed += 1
             self.last_train_ms = train_ms
+            self._maybe_auto_gc_locked()
 
         return {
             "status": "ok",
@@ -879,6 +1292,9 @@ class WarmWeightLabState:
 
 def make_handler(state: WarmWeightLabState):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
         def _send(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(code)
@@ -892,6 +1308,7 @@ def make_handler(state: WarmWeightLabState):
 
         def do_GET(self) -> None:
             if self.path == "/healthz":
+                cuda_mem = state.get_cuda_memory_stats()
                 self._send(
                     200,
                     {
@@ -903,23 +1320,38 @@ def make_handler(state: WarmWeightLabState):
                         "last_train_ms": state.last_train_ms,
                         "decisions_served": state.decisions_served,
                         "batch_decisions_served": state.batch_decisions_served,
+                        "multihead_decisions_served": int(getattr(state, "multihead_decisions_served", 0)),
                         "last_decide_ms": state.last_decide_ms,
                         "prefix_cache_hits": state.prefix_cache_hits,
                         "prefix_cache_misses": state.prefix_cache_misses,
                         "prefix_cache_entries": len(state._prefix_kv_cache),
                         "rlcd_calibrated": bool(state.rlcd_meta.get("calibrated", False)),
+                        "tf32_enabled": bool(getattr(state, "tf32_enabled", False)),
+                        "cudnn_benchmark": bool(getattr(state, "cudnn_benchmark", False)),
+                        "compiled": bool(getattr(state, "compiled", False)),
+                        "compile_error": getattr(state, "compile_error", None),
+                        "precision_mode": getattr(state, "precision_mode", "bf16"),
                         "supported_objectives": list(trainer.ALL_OBJECTIVES),
+                        **cuda_mem,
                     },
                 )
             else:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path not in ("/train", "/decide", "/decide_batch", "/calibrate_rlcd", "/train_rlcd_lora"):
+            if self.path not in (
+                "/train",
+                "/decide",
+                "/decide_batch",
+                "/decide_multihead",
+                "/calibrate_rlcd",
+                "/train_rlcd_lora",
+                "/gc",
+            ):
                 self._send(404, {"error": "not found"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
+            raw = self.rfile.read(length) if length > 0 else b""
             try:
                 body = json.loads(raw.decode("utf-8")) if raw else {}
                 if self.path == "/train":
@@ -928,8 +1360,12 @@ def make_handler(state: WarmWeightLabState):
                     res = state.handle_decide(body)
                 elif self.path == "/decide_batch":
                     res = state.handle_decide_batch(body)
+                elif self.path == "/decide_multihead":
+                    res = state.handle_decide_multihead(body)
                 elif self.path == "/train_rlcd_lora":
                     res = state.handle_train_rlcd_lora(body)
+                elif self.path == "/gc":
+                    res = state.handle_gc()
                 else:
                     res = state.handle_calibrate_rlcd(body)
                 self._send(200, res)
@@ -950,6 +1386,7 @@ def main() -> int:
     args = ap.parse_args()
 
     state = WarmWeightLabState(args.base_model, args.axon_root)
+    state.start_gc_watchdog(interval_s=30.0)
     print(
         json.dumps(
             {
@@ -958,6 +1395,10 @@ def main() -> int:
                 "base_model": str(args.base_model),
                 "device": state.device,
                 "initial_load_ms": state.initial_load_ms,
+                "tf32_enabled": state.tf32_enabled,
+                "cudnn_benchmark": state.cudnn_benchmark,
+                "compiled": state.compiled,
+                "precision_mode": state.precision_mode,
             }
         ),
         flush=True,
@@ -968,6 +1409,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        state.stop_gc_watchdog()
         server.server_close()
     return 0
 

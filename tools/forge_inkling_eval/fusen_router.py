@@ -25,20 +25,26 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import concurrent.futures
+import copy
 import email.parser
 import email.policy
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
 import re
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -83,6 +89,14 @@ DEFAULT_MEMO_DB = Path("/var/lib/axon-forge/telemetry/fusen_memo.sqlite")
 DEFAULT_OPS_MAX_TOKENS = 512
 DEFAULT_LONG_CONTEXT_CHARS = 120_000
 DEFAULT_POST_CRITIC_THRESHOLD = 0.72
+DEFAULT_STALL_TIMEOUT_S = 8.0
+DEFAULT_NOISE_STRIP_MIN_CHARS = 1500
+DEFAULT_REREAD_MIN_CHARS = 800
+DEFAULT_SCHEMA_MINIFY_DESC_CHARS = 200
+FRONTIER_INPUT_USD_PER_TOKEN = 3.0 / 1_000_000.0
+FRONTIER_OUTPUT_USD_PER_TOKEN = 15.0 / 1_000_000.0
+GEMINI_FLASH_INPUT_USD_PER_TOKEN = 0.15 / 1_000_000.0
+REREAD_DEDUP_STUB = "[fusen: identical content deduplicated — see latest turn]"
 
 FUSEN_MODELS = [
     {
@@ -348,6 +362,665 @@ def _build_multipart_audio(audio_bytes: bytes, filename: str, fields: dict[str, 
         )
     chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
     return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+class _UpstreamOverloadedError(RuntimeError):
+    """#148: Raised when an upstream returns HTTP 429 or 529 to trigger immediate fast-failover."""
+
+    def __init__(self, status: int, detail: str = "") -> None:
+        super().__init__(f"upstream overloaded HTTP {status}: {detail[:160]}")
+        self.status = int(status)
+        self.detail = detail
+
+
+class _StreamStallError(TimeoutError):
+    """#149: Raised when a streaming upstream stalls beyond the token-velocity stall timeout."""
+
+
+class _KeepAlivePool:
+    """
+    #133: Thread-safe persistent HTTP/HTTPS keep-alive connection pool backed by
+    `http.client.HTTPConnection` / `HTTPSConnection`. Eliminates per-turn TCP handshakes
+    for Loopgate (:3456), GPU 0 (:18485), Decision (:18495), and MegaPC vLLM (:11435),
+    automatically reconnecting on stale sockets / broken pipe / RemoteDisconnected.
+    """
+
+    _RETRYABLE_ERRORS = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        http.client.CannotSendRequest,
+        http.client.ResponseNotReady,
+        BrokenPipeError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+    )
+
+    def __init__(self, max_per_host: int = 8, max_idle_s: float = 60.0) -> None:
+        self.max_per_host = max(1, int(max_per_host))
+        self.max_idle_s = float(max_idle_s)
+        self._lock = threading.Lock()
+        self._pools: dict[tuple[str, str, int], collections.deque[tuple[http.client.HTTPConnection, float]]] = {}
+        self._hits = 0
+        self._misses = 0
+        self._reconnects = 0
+
+    @staticmethod
+    def parse_url(url: str) -> tuple[str, str, int, str]:
+        p = urllib.parse.urlsplit(url)
+        scheme = (p.scheme or "http").lower()
+        host = p.hostname or "127.0.0.1"
+        port = p.port or (443 if scheme == "https" else 80)
+        path = p.path or "/"
+        if p.query:
+            path = f"{path}?{p.query}"
+        return scheme, host, port, path
+
+    def _new_conn(self, scheme: str, host: str, port: int, timeout_s: float) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout_s)
+        return http.client.HTTPConnection(host, port, timeout=timeout_s)
+
+    def acquire(self, scheme: str, host: str, port: int, timeout_s: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            q = self._pools.get(key)
+            while q:
+                conn, ts = q.pop()
+                if (now - ts) > self.max_idle_s or conn.sock is None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                conn.timeout = timeout_s
+                try:
+                    conn.sock.settimeout(timeout_s)
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                self._hits += 1
+                return conn, True
+            self._misses += 1
+        return self._new_conn(scheme, host, port, timeout_s), False
+
+    def release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        if conn is None or conn.sock is None:
+            self.discard(conn)
+            return
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            q = self._pools.setdefault(key, collections.deque())
+            if len(q) >= self.max_per_host:
+                old, _ = q.popleft()
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            q.append((conn, now))
+
+    @staticmethod
+    def discard(conn: http.client.HTTPConnection | None) -> None:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def open_stream(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        headers: dict[str, str],
+        timeout_s: float = 180.0,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, tuple[str, str, int]]:
+        scheme, host, port, path = self.parse_url(url)
+        origin = (scheme, host, port)
+        req_hdrs = dict(headers)
+        if not any(k.lower() == "connection" for k in req_hdrs):
+            req_hdrs["Connection"] = "keep-alive"
+        if body is not None and not any(k.lower() == "content-length" for k in req_hdrs):
+            req_hdrs["Content-Length"] = str(len(body))
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn, reused = self.acquire(scheme, host, port, timeout_s)
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                conn.request(method, path, body=body, headers=req_hdrs)
+                resp = conn.getresponse()
+                return conn, resp, origin
+            except self._RETRYABLE_ERRORS as exc:
+                self.discard(conn)
+                last_exc = exc
+                if attempt == 0 and reused:
+                    with self._lock:
+                        self._reconnects += 1
+                    continue
+                raise
+            except OSError as exc:
+                self.discard(conn)
+                last_exc = exc
+                if attempt == 0 and reused:
+                    with self._lock:
+                        self._reconnects += 1
+                    continue
+                raise
+            except Exception:
+                self.discard(conn)
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def request_bytes(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        headers: dict[str, str],
+        timeout_s: float = 180.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn, resp, origin = self.open_stream(method, url, body, headers, timeout_s=timeout_s)
+        try:
+            raw = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            status = int(resp.status)
+            will_close = bool(resp.will_close)
+        except Exception:
+            self.discard(conn)
+            raise
+        if will_close:
+            self.discard(conn)
+        else:
+            self.release(*origin, conn)
+        return status, resp_hdrs, raw
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            pooled = sum(len(q) for q in self._pools.values())
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "reconnects": self._reconnects,
+                "pooled": pooled,
+            }
+
+    def close_all(self) -> None:
+        with self._lock:
+            for q in self._pools.values():
+                while q:
+                    conn, _ = q.popleft()
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._pools.clear()
+
+
+class _AsyncJsonlFlusher:
+    """
+    #139: Async non-blocking JSONL telemetry & span flusher.
+    Queues JSONL lines in memory so hot requests never block on disk I/O, flushing on a
+    daemon thread every `flush_interval_s` (500ms) or immediately when >= `batch_size` (32)
+    entries are queued. Exposes `flush()` for deterministic tests and graceful shutdown.
+    """
+
+    def __init__(self, path: Path, flush_interval_s: float = 0.5, batch_size: int = 32) -> None:
+        self.path = Path(path)
+        self.flush_interval_s = max(0.02, float(flush_interval_s))
+        self.batch_size = max(1, int(batch_size))
+        self._lock = threading.Lock()
+        self._queue: list[str] = []
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self.flushed_entries = 0
+        self.flush_batches = 0
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"fusen-jsonl-flusher-{self.path.name}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def enqueue(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, sort_keys=True) + "\n"
+        should_wake = False
+        with self._lock:
+            self._queue.append(line)
+            if len(self._queue) >= self.batch_size:
+                should_wake = True
+        if should_wake:
+            self._wake.set()
+
+    def flush(self) -> int:
+        with self._lock:
+            if not self._queue:
+                return 0
+            batch = self._queue
+            self._queue = []
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write("".join(batch))
+            with self._lock:
+                self.flushed_entries += len(batch)
+                self.flush_batches += 1
+            return len(batch)
+        except Exception:
+            return 0
+
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(self.flush_interval_s)
+            self._wake.clear()
+            self.flush()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self.flush()
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_BUILD_PROGRESS_LINE_RE = re.compile(
+    r"^\s*(?:Compiling|Downloading|Checking|Fetching|Updating|Fresh|Building|Locking|Adding)\s+\S+"
+)
+_STACK_FRAME_RE = re.compile(
+    r'^\s*(?:at\s+\S+|File\s+"[^"]+",\s+line\s+\d+|#\d+\s+0x[0-9a-fA-F]+|\d+:\s+0x[0-9a-fA-F]+)'
+)
+
+
+def _strip_noise_from_text(text: str) -> str:
+    """Strip ANSI codes, \\r progress overwrites, repetitive build lines, and duplicate stack frames."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", "\n")
+
+    # Collapse \r progress bar updates per line (keep final terminal state after last \r)
+    raw_lines = cleaned.split("\n")
+    norm_lines: list[str] = []
+    for ln in raw_lines:
+        if "\r" in ln:
+            parts = [p for p in ln.split("\r") if p]
+            norm_lines.append(parts[-1] if parts else "")
+        else:
+            norm_lines.append(ln)
+
+    # Collapse repetitive `Compiling ...` / build lines (runs of >=3)
+    build_collapsed: list[str] = []
+    i = 0
+    n = len(norm_lines)
+    while i < n:
+        if _BUILD_PROGRESS_LINE_RE.match(norm_lines[i]):
+            j = i + 1
+            while j < n and _BUILD_PROGRESS_LINE_RE.match(norm_lines[j]):
+                j += 1
+            run_len = j - i
+            if run_len >= 3:
+                build_collapsed.append(norm_lines[i])
+                build_collapsed.append(f"... [fusen: {run_len - 2} repetitive build lines stripped] ...")
+                build_collapsed.append(norm_lines[j - 1])
+            else:
+                build_collapsed.extend(norm_lines[i:j])
+            i = j
+        else:
+            build_collapsed.append(norm_lines[i])
+            i += 1
+
+    # Deduplicate consecutive repeated stack frames (both 2-line Python frames and 1-line frames/lines)
+    deduped: list[str] = []
+    i = 0
+    m = len(build_collapsed)
+    while i < m:
+        # Check 2-line repeated traceback frame (`File "...", line N` + code line)
+        if (
+            i + 3 < m
+            and _STACK_FRAME_RE.match(build_collapsed[i])
+            and build_collapsed[i] == build_collapsed[i + 2]
+            and build_collapsed[i + 1] == build_collapsed[i + 3]
+        ):
+            pair = (build_collapsed[i], build_collapsed[i + 1])
+            reps = 1
+            j = i + 2
+            while j + 1 < m and (build_collapsed[j], build_collapsed[j + 1]) == pair:
+                reps += 1
+                j += 2
+            deduped.append(pair[0])
+            deduped.append(pair[1])
+            deduped.append(f"  ... [fusen: repeated frame x{reps}] ...")
+            i = j
+            continue
+
+        # Check 1-line consecutive identical stack frames (>=2) or identical generic lines (>=4)
+        j = i + 1
+        while j < m and build_collapsed[j] == build_collapsed[i]:
+            j += 1
+        run_len = j - i
+        is_frame = bool(_STACK_FRAME_RE.match(build_collapsed[i]))
+        if (is_frame and run_len >= 2) or (not is_frame and run_len >= 4 and build_collapsed[i].strip()):
+            deduped.append(build_collapsed[i])
+            deduped.append(f"  ... [fusen: repeated line x{run_len}] ...")
+        else:
+            deduped.extend(build_collapsed[i:j])
+        i = j
+
+    return "\n".join(deduped)
+
+
+def strip_tool_output_noise(
+    messages: list[dict[str, Any]],
+    min_chars: int = DEFAULT_NOISE_STRIP_MIN_CHARS,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    #141: Oversized Tool-Output Noise Stripper.
+    Strips ANSI escape sequences, \\r progress bars, repetitive `Compiling ...` lines, and
+    consecutive duplicate stack frames from `tool_result` blocks (and OpenAI `tool` messages)
+    larger than `min_chars` (default 1,500 chars). Returns `(cleaned_messages, bytes_stripped)`.
+    """
+    if not isinstance(messages, list):
+        return messages, 0
+    bytes_stripped = 0
+    out_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out_msgs.append(msg)
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "tool" and isinstance(content, str) and len(content) > min_chars:
+            cleaned = _strip_noise_from_text(content)
+            diff = max(0, len(content.encode("utf-8")) - len(cleaned.encode("utf-8")))
+            if diff > 0:
+                bytes_stripped += diff
+                new_msg = dict(msg)
+                new_msg["content"] = cleaned
+                out_msgs.append(new_msg)
+                continue
+        if isinstance(content, list):
+            changed = False
+            new_blocks: list[Any] = []
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    tc = blk.get("content")
+                    if isinstance(tc, str) and len(tc) > min_chars:
+                        cleaned = _strip_noise_from_text(tc)
+                        diff = max(0, len(tc.encode("utf-8")) - len(cleaned.encode("utf-8")))
+                        if diff > 0:
+                            bytes_stripped += diff
+                            nb = dict(blk)
+                            nb["content"] = cleaned
+                            new_blocks.append(nb)
+                            changed = True
+                            continue
+                    elif isinstance(tc, list):
+                        sub_changed = False
+                        new_sub: list[Any] = []
+                        for sb in tc:
+                            if isinstance(sb, dict) and sb.get("type") == "text":
+                                st = sb.get("text")
+                                if isinstance(st, str) and len(st) > min_chars:
+                                    cleaned = _strip_noise_from_text(st)
+                                    diff = max(0, len(st.encode("utf-8")) - len(cleaned.encode("utf-8")))
+                                    if diff > 0:
+                                        bytes_stripped += diff
+                                        nsb = dict(sb)
+                                        nsb["text"] = cleaned
+                                        new_sub.append(nsb)
+                                        sub_changed = True
+                                        continue
+                            new_sub.append(sb)
+                        if sub_changed:
+                            nb = dict(blk)
+                            nb["content"] = new_sub
+                            new_blocks.append(nb)
+                            changed = True
+                            continue
+                new_blocks.append(blk)
+            if changed:
+                new_msg = dict(msg)
+                new_msg["content"] = new_blocks
+                out_msgs.append(new_msg)
+                continue
+        out_msgs.append(msg)
+    return out_msgs, bytes_stripped
+
+
+def suppress_duplicate_rereads(
+    messages: list[dict[str, Any]],
+    min_chars: int = DEFAULT_REREAD_MIN_CHARS,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """
+    #142: Delta-Only Re-Read Suppression.
+    Hashes large `tool_result` / file-dump blocks (>800 chars) across conversation turns.
+    Whenever an identical SHA-256 block appeared in an earlier turn, replaces the older duplicate
+    with `[fusen: identical content deduplicated — see latest turn]` while keeping the latest turn intact.
+    Returns `(new_messages, suppressed_count, bytes_saved)`.
+    """
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages, 0, 0
+
+    # Collect all candidate slots in chronological order: (msg_idx, blk_idx, sub_idx, text, digest)
+    slots: list[tuple[int, int | None, int | None, str, str]] = []
+    latest_by_digest: dict[str, int] = {}
+
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if isinstance(content, str) and len(content) > min_chars and role in ("tool", "user"):
+            dig = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            latest_by_digest[dig] = len(slots)
+            slots.append((m_idx, None, None, content, dig))
+        elif isinstance(content, list):
+            for b_idx, blk in enumerate(content):
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_result":
+                    tc = blk.get("content")
+                    if isinstance(tc, str) and len(tc) > min_chars:
+                        dig = hashlib.sha256(tc.encode("utf-8")).hexdigest()
+                        latest_by_digest[dig] = len(slots)
+                        slots.append((m_idx, b_idx, None, tc, dig))
+                    elif isinstance(tc, list):
+                        for s_idx, sb in enumerate(tc):
+                            if isinstance(sb, dict) and sb.get("type") == "text":
+                                st = sb.get("text")
+                                if isinstance(st, str) and len(st) > min_chars:
+                                    dig = hashlib.sha256(st.encode("utf-8")).hexdigest()
+                                    latest_by_digest[dig] = len(slots)
+                                    slots.append((m_idx, b_idx, s_idx, st, dig))
+                elif btype == "text":
+                    txt = blk.get("text")
+                    if isinstance(txt, str) and len(txt) > min_chars:
+                        dig = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                        latest_by_digest[dig] = len(slots)
+                        slots.append((m_idx, b_idx, None, txt, dig))
+
+    to_replace: dict[tuple[int, int | None, int | None], str] = {}
+    bytes_saved = 0
+    stub_bytes = len(REREAD_DEDUP_STUB.encode("utf-8"))
+    for slot_idx, (m_idx, b_idx, s_idx, txt, dig) in enumerate(slots):
+        if latest_by_digest.get(dig) != slot_idx:
+            to_replace[(m_idx, b_idx, s_idx)] = txt
+            bytes_saved += max(0, len(txt.encode("utf-8")) - stub_bytes)
+
+    if not to_replace:
+        return messages, 0, 0
+
+    out_msgs = copy.deepcopy(messages)
+    for (m_idx, b_idx, s_idx) in to_replace:
+        msg = out_msgs[m_idx]
+        if b_idx is None:
+            msg["content"] = REREAD_DEDUP_STUB
+        else:
+            blk = msg["content"][b_idx]
+            if blk.get("type") == "tool_result":
+                if s_idx is None:
+                    blk["content"] = REREAD_DEDUP_STUB
+                else:
+                    blk["content"][s_idx]["text"] = REREAD_DEDUP_STUB
+            elif blk.get("type") == "text":
+                blk["text"] = REREAD_DEDUP_STUB
+    return out_msgs, len(to_replace), bytes_saved
+
+
+def apply_extended_cache_ttl(
+    body: dict[str, Any],
+    incoming_headers: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """
+    #143: Anthropic Extended-TTL 1-Hour Prompt Cache Support.
+    When `FUSEN_CACHE_TTL_1H=1` or header `X-Fusen-Cache-Ttl: 1h` is set, upgrades top-level
+    `system` and `tools` `cache_control` blocks to `{"type": "ephemeral", "ttl": "1h"}`.
+    Returns `(updated_body, upgraded_count)`.
+    """
+    hdrs = incoming_headers or {}
+    hdr_val = (hdrs.get("x-fusen-cache-ttl") or hdrs.get("X-Fusen-Cache-Ttl") or "").strip().lower()
+    enabled = os.environ.get("FUSEN_CACHE_TTL_1H") == "1" or hdr_val == "1h"
+    if not enabled:
+        return body, 0
+
+    out = dict(body)
+    upgraded = 0
+    ttl_cc = {"type": "ephemeral", "ttl": "1h"}
+
+    sys_val = out.get("system")
+    if isinstance(sys_val, str) and sys_val.strip():
+        out["system"] = [{"type": "text", "text": sys_val, "cache_control": dict(ttl_cc)}]
+        upgraded += 1
+    elif isinstance(sys_val, list) and sys_val:
+        new_sys = [dict(b) if isinstance(b, dict) else b for b in sys_val]
+        sys_found = False
+        for b in new_sys:
+            if isinstance(b, dict) and isinstance(b.get("cache_control"), dict):
+                b["cache_control"] = {**b["cache_control"], **ttl_cc}
+                upgraded += 1
+                sys_found = True
+        if not sys_found and isinstance(new_sys[-1], dict):
+            new_sys[-1]["cache_control"] = dict(ttl_cc)
+            upgraded += 1
+        out["system"] = new_sys
+
+    tools_val = out.get("tools")
+    if isinstance(tools_val, list) and tools_val:
+        new_tools = [dict(t) if isinstance(t, dict) else t for t in tools_val]
+        tool_found = False
+        for t in new_tools:
+            if isinstance(t, dict) and isinstance(t.get("cache_control"), dict):
+                t["cache_control"] = {**t["cache_control"], **ttl_cc}
+                upgraded += 1
+                tool_found = True
+        if not tool_found and isinstance(new_tools[-1], dict):
+            new_tools[-1]["cache_control"] = dict(ttl_cc)
+            upgraded += 1
+        out["tools"] = new_tools
+
+    return out, upgraded
+
+
+_FENCED_EXAMPLE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
+_TRAILING_EXAMPLE_RE = re.compile(r"(?:\n|\s)(?:Examples?|Usage\s+example|e\.g\.):[\s\S]*$", re.IGNORECASE)
+_MULTI_WS_RE = re.compile(r"[ \t\r\n]+")
+
+
+def _minify_desc_text(desc: str, threshold: int = DEFAULT_SCHEMA_MINIFY_DESC_CHARS) -> str:
+    if not isinstance(desc, str) or len(desc) <= threshold:
+        return desc
+    s = _FENCED_EXAMPLE_RE.sub("", desc)
+    s = _TRAILING_EXAMPLE_RE.sub("", s)
+    s = _MULTI_WS_RE.sub(" ", s).strip()
+    return s or _MULTI_WS_RE.sub(" ", desc).strip()
+
+
+def _minify_schema_node(node: Any, threshold: int) -> Any:
+    if not isinstance(node, dict):
+        return node
+    out = dict(node)
+    if "description" in out and isinstance(out["description"], str) and len(out["description"]) > threshold:
+        out["description"] = _minify_desc_text(out["description"], threshold)
+    if "examples" in out:
+        out.pop("examples", None)
+    if isinstance(out.get("properties"), dict):
+        out["properties"] = {
+            k: _minify_schema_node(v, threshold) for k, v in out["properties"].items()
+        }
+    if isinstance(out.get("items"), dict):
+        out["items"] = _minify_schema_node(out["items"], threshold)
+    for comb in ("anyOf", "oneOf", "allOf"):
+        if isinstance(out.get(comb), list):
+            out[comb] = [_minify_schema_node(item, threshold) for item in out[comb]]
+    return out
+
+
+def minify_tool_schemas(
+    tools: list[dict[str, Any]],
+    desc_threshold: int = DEFAULT_SCHEMA_MINIFY_DESC_CHARS,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    #147: Tool JSON Schema Minifier.
+    Strips redundant verbose whitespace and examples from tool/property descriptions (>200 chars)
+    while strictly preserving tool names, `required` fields, property names, and JSON Schema types.
+    Returns `(minified_tools, bytes_minified)`.
+    """
+    if not isinstance(tools, list) or not tools:
+        return tools, 0
+    orig_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
+    out_tools: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            out_tools.append(tool)
+            continue
+        nt = copy.deepcopy(tool)
+        if isinstance(nt.get("description"), str) and len(nt["description"]) > desc_threshold:
+            nt["description"] = _minify_desc_text(nt["description"], desc_threshold)
+        if isinstance(nt.get("input_schema"), dict):
+            nt["input_schema"] = _minify_schema_node(nt["input_schema"], desc_threshold)
+        if isinstance(nt.get("function"), dict):
+            fn = nt["function"]
+            if isinstance(fn.get("description"), str) and len(fn["description"]) > desc_threshold:
+                fn["description"] = _minify_desc_text(fn["description"], desc_threshold)
+            if isinstance(fn.get("parameters"), dict):
+                fn["parameters"] = _minify_schema_node(fn["parameters"], desc_threshold)
+        out_tools.append(nt)
+    new_bytes = len(json.dumps(out_tools, ensure_ascii=False).encode("utf-8"))
+    return out_tools, max(0, orig_bytes - new_bytes)
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """#140: Multi-threaded HTTP server over AF_UNIX Unix Domain Socket."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        sock_path = str(self.server_address)
+        Path(sock_path).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+        except OSError:
+            pass
+        super().server_bind()
+        self.server_name = "unix"
+        self.server_port = 0
+
+
+def create_unix_http_server(socket_path: str | Path, engine: FusenRouterEngine) -> ThreadingUnixHTTPServer:
+    """#140: Bind an AF_UNIX HTTP server serving the exact same `make_handler(engine)`."""
+    return ThreadingUnixHTTPServer(str(socket_path), make_handler(engine))
 
 
 class _SingleflightGate:
@@ -684,7 +1357,11 @@ class FusenRouterEngine:
         self.cache_opt = lcs2.CacheControlBreakpointOptimizer()
         self.diff_enforcer = lcs2.SearchReplaceDiffEnforcer()
         self.singleflight = _SingleflightGate()
+        self.http_pool = _KeepAlivePool(max_per_host=8, max_idle_s=60.0)
+        self.route_flusher = _AsyncJsonlFlusher(self.routing_log, flush_interval_s=0.5, batch_size=32)
+        self.span_flusher = _AsyncJsonlFlusher(self.ledger.path, flush_interval_s=0.5, batch_size=32)
         self._lock = threading.Lock()
+        self.total_saved_usd: float = 0.0
         self.stats: dict[str, int] = {
             "total_requests": 0,
             "tier0_memo_hits": 0,
@@ -708,8 +1385,16 @@ class FusenRouterEngine:
             "max_tokens_clamped": 0,
             "tools_pruned_count": 0,
             "tool_tokens_saved": 0,
+            "tool_noise_bytes_stripped": 0,
+            "duplicate_rereads_suppressed": 0,
+            "tool_schema_bytes_minified": 0,
             "cache_breakpoints_applied": 0,
+            "cache_ttl_1h_upgrades": 0,
             "diff_hints_injected": 0,
+            "stream_passthrough_count": 0,
+            "stream_stalls_detected": 0,
+            "fast_failover_429_529": 0,
+            "total_tokens_saved": 0,
             "fallbacks": 0,
             "errors": 0,
         }
@@ -743,9 +1428,16 @@ class FusenRouterEngine:
             self.load_balancer.start_poller()
 
     def _log_route(self, entry: dict[str, Any]) -> None:
-        with self._lock:
-            with self.routing_log.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, sort_keys=True) + "\n")
+        self.route_flusher.enqueue(entry)
+
+    def flush_telemetry(self) -> int:
+        return self.route_flusher.flush() + self.span_flusher.flush()
+
+    def close(self) -> None:
+        self.load_balancer.stop_poller()
+        self.route_flusher.close()
+        self.span_flusher.close()
+        self.http_pool.close_all()
 
     def _try_forge_primitive(self, prompt: str) -> tuple[bool, str, str]:
         """Tier 0: Probe `forge-intel primitive intercept` + exact rational calculator for 0-token deterministic hits."""
@@ -1147,9 +1839,18 @@ class FusenRouterEngine:
         hdrs = {"Content-Type": "application/json", fg.TRACE_HEADER_NAME: trace_id}
         if api_key:
             hdrs["Authorization"] = f"Bearer {api_key}"
-        req = urllib.request.Request(url, data=json.dumps(oai_payload).encode("utf-8"), headers=hdrs, method="POST")
-        with urllib.request.urlopen(req, timeout=180.0) as r:
-            oai_resp = json.loads(r.read().decode("utf-8"))
+        status, _resp_hdrs, raw_resp = self.http_pool.request_bytes(
+            "POST",
+            url,
+            json.dumps(oai_payload).encode("utf-8"),
+            hdrs,
+            timeout_s=180.0,
+        )
+        if status in (429, 529):
+            raise _UpstreamOverloadedError(status, raw_resp.decode("utf-8", errors="ignore")[:160])
+        if status >= 400:
+            raise RuntimeError(f"HTTP Error {status}: {raw_resp.decode('utf-8', errors='ignore')[:200]}")
+        oai_resp = json.loads(raw_resp.decode("utf-8"))
         txt = str(oai_resp.get("choices", [{}])[0].get("message", {}).get("content", ""))
         u = oai_resp.get("usage") or {}
         in_t = int(u.get("prompt_tokens") or 0)
@@ -1162,6 +1863,19 @@ class FusenRouterEngine:
             raw = _openai_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
         return 200, ("text/event-stream" if is_stream else "application/json"), raw
 
+    def _build_forward_headers(
+        self,
+        incoming_headers: dict[str, str],
+        extra_headers: dict[str, str],
+    ) -> dict[str, str]:
+        hdrs = {"Content-Type": "application/json"}
+        for k in ("x-api-key", "anthropic-version", "anthropic-beta", "authorization"):
+            v = incoming_headers.get(k) or incoming_headers.get(k.title())
+            if v:
+                hdrs[k] = v
+        hdrs.update(extra_headers)
+        return hdrs
+
     def _forward_http(
         self,
         url: str,
@@ -1170,21 +1884,192 @@ class FusenRouterEngine:
         extra_headers: dict[str, str],
         timeout_s: float = 180.0,
     ) -> tuple[int, str, bytes]:
-        hdrs = {"Content-Type": "application/json"}
-        for k in ("x-api-key", "anthropic-version", "anthropic-beta", "authorization"):
-            v = incoming_headers.get(k) or incoming_headers.get(k.title())
-            if v:
-                hdrs[k] = v
-        hdrs.update(extra_headers)
-        req = urllib.request.Request(
+        hdrs = self._build_forward_headers(incoming_headers, extra_headers)
+        status, resp_hdrs, raw = self.http_pool.request_bytes(
+            "POST",
             url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=hdrs,
-            method="POST",
+            json.dumps(payload).encode("utf-8"),
+            hdrs,
+            timeout_s=timeout_s,
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as r:
-            ctype = r.headers.get("Content-Type", "application/json")
-            return r.status, ctype, r.read()
+        ctype = resp_hdrs.get("content-type", "application/json")
+        return status, ctype, raw
+
+    @staticmethod
+    def _resolve_stall_timeout(incoming_headers: dict[str, str] | None) -> float:
+        """#149: Resolve first-chunk / inter-chunk token-velocity stall timeout (default 8.0s)."""
+        hdrs = incoming_headers or {}
+        raw = (
+            hdrs.get("x-fusen-stall-timeout")
+            or hdrs.get("X-Fusen-Stall-Timeout")
+            or os.environ.get("FUSEN_STALL_TIMEOUT_S", str(DEFAULT_STALL_TIMEOUT_S))
+        )
+        try:
+            val = float(raw)
+            return max(0.05, min(300.0, val))
+        except Exception:
+            return DEFAULT_STALL_TIMEOUT_S
+
+    def _forward_http_stream(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        incoming_headers: dict[str, str],
+        extra_headers: dict[str, str],
+        stream_writer: Any,
+        response_headers: dict[str, str],
+        timeout_s: float = 180.0,
+        stall_timeout_s: float | None = None,
+    ) -> tuple[int, str, bytes, bool]:
+        """
+        #132 + #148 + #149: True zero-buffering streaming SSE pass-through backed by
+        `_KeepAlivePool` (`http.client.HTTPConnection`). Streams upstream chunks straight
+        to `stream_writer` immediately on arrival with chunked transfer encoding & flush.
+        Detects 429/529 overload (#148) and first-chunk/inter-chunk stalls (#149).
+        Returns `(status, content_type, buffered_bytes_if_not_streamed, already_streamed)`.
+        """
+        stall_s = stall_timeout_s if stall_timeout_s is not None else self._resolve_stall_timeout(incoming_headers)
+        hdrs = self._build_forward_headers(incoming_headers, extra_headers)
+        body_bytes = json.dumps(payload).encode("utf-8")
+        conn, resp, origin = self.http_pool.open_stream(
+            "POST",
+            url,
+            body_bytes,
+            hdrs,
+            timeout_s=min(timeout_s, max(stall_s, 1.0)),
+        )
+        status = int(resp.status)
+        resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        ctype = resp_hdrs.get("content-type", "application/json")
+        is_sse = "text/event-stream" in ctype.lower()
+
+        # #148: Fast-failover on 429/529 before committing headers to client
+        if status in (429, 529):
+            try:
+                err_body = resp.read(2048)
+            except Exception:
+                err_body = b""
+            if resp.will_close:
+                self.http_pool.discard(conn)
+            else:
+                self.http_pool.release(*origin, conn)
+            raise _UpstreamOverloadedError(status, err_body.decode("utf-8", errors="ignore"))
+
+        if status >= 500:
+            try:
+                err_body = resp.read(2048)
+            except Exception:
+                err_body = b""
+            self.http_pool.discard(conn)
+            raise RuntimeError(f"upstream HTTP {status}: {err_body.decode('utf-8', errors='ignore')[:160]}")
+
+        # Buffered fallback if upstream did not return `text/event-stream` (or no stream_writer)
+        if not is_sse or stream_writer is None:
+            try:
+                raw = resp.read()
+                will_close = bool(resp.will_close)
+            except Exception:
+                self.http_pool.discard(conn)
+                raise
+            if will_close:
+                self.http_pool.discard(conn)
+            else:
+                self.http_pool.release(*origin, conn)
+            return status, ctype, raw, False
+
+        # True zero-buffering SSE pass-through with #149 first-chunk & inter-chunk stall guard
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(stall_s)
+            except Exception:
+                pass
+
+        read_fn = getattr(resp, "read1", resp.read)
+        try:
+            first_chunk = read_fn(4096)
+        except (TimeoutError, socket.timeout) as exc:
+            self.http_pool.discard(conn)
+            with self._lock:
+                self.stats["stream_stalls_detected"] += 1
+            raise _StreamStallError(f"first-chunk stall after {stall_s:.2f}s") from exc
+        except Exception:
+            self.http_pool.discard(conn)
+            raise
+
+        # First chunk arrived cleanly — commit SSE headers and flush immediately!
+        stream_writer.send_headers(status, ctype, response_headers, chunked=True)
+        try:
+            if first_chunk:
+                stream_writer.write_chunk(first_chunk)
+            while first_chunk:
+                try:
+                    chunk = read_fn(4096)
+                except (TimeoutError, socket.timeout):
+                    with self._lock:
+                        self.stats["stream_stalls_detected"] += 1
+                    err_ev = (
+                        f"event: error\ndata: {json.dumps({'error': {'type': 'stream_stall', 'message': f'upstream stalled > {stall_s:.2f}s'}})}\n\n"
+                    ).encode("utf-8")
+                    try:
+                        stream_writer.write_chunk(err_ev)
+                    except Exception:
+                        pass
+                    self.http_pool.discard(conn)
+                    stream_writer.finish()
+                    return status, ctype, b"", True
+                if not chunk:
+                    break
+                stream_writer.write_chunk(chunk)
+            stream_writer.finish()
+            if resp.will_close:
+                self.http_pool.discard(conn)
+            else:
+                self.http_pool.release(*origin, conn)
+            with self._lock:
+                self.stats["stream_passthrough_count"] += 1
+            return status, ctype, b"", True
+        except Exception:
+            self.http_pool.discard(conn)
+            try:
+                stream_writer.finish()
+            except Exception:
+                pass
+            return status, ctype, b"", True
+
+    def _compute_cost_overlay(
+        self,
+        tier: str,
+        orig_in_tokens: int,
+        preprocess_tokens_saved: int,
+        est_out_tokens: int = 256,
+    ) -> dict[str, str]:
+        """
+        #150: Compute live cost-savings overlay headers (`X-Fusen-Saved-Usd` & `X-Fusen-Tokens-Saved`)
+        comparing the actual tier & preprocessing reductions against frontier Sonnet/Opus baseline.
+        """
+        in_tok = max(1, int(orig_in_tokens))
+        pre_tok = max(0, int(preprocess_tokens_saved))
+        t_low = (tier or "").lower()
+        if t_low.startswith("tier_0"):
+            tokens_saved = in_tok + est_out_tokens + pre_tok
+            saved_usd = (in_tok + pre_tok) * FRONTIER_INPUT_USD_PER_TOKEN + est_out_tokens * FRONTIER_OUTPUT_USD_PER_TOKEN
+        elif t_low.startswith("tier_1") or t_low.startswith("tier_2_qwen") or t_low.startswith("tier_2_megapc") or t_low.startswith("tier_2_cere"):
+            tokens_saved = in_tok + est_out_tokens + pre_tok
+            saved_usd = in_tok * FRONTIER_INPUT_USD_PER_TOKEN + est_out_tokens * FRONTIER_OUTPUT_USD_PER_TOKEN
+        elif t_low.startswith("tier_2_5"):
+            tokens_saved = pre_tok + int(in_tok * 0.95)
+            saved_usd = in_tok * (FRONTIER_INPUT_USD_PER_TOKEN - GEMINI_FLASH_INPUT_USD_PER_TOKEN) + pre_tok * FRONTIER_INPUT_USD_PER_TOKEN
+        else:
+            tokens_saved = pre_tok
+            saved_usd = pre_tok * FRONTIER_INPUT_USD_PER_TOKEN
+
+        with self._lock:
+            self.stats["total_tokens_saved"] += int(tokens_saved)
+            self.total_saved_usd += float(saved_usd)
+        return {
+            "X-Fusen-Saved-Usd": f"{saved_usd:.6f}",
+            "X-Fusen-Tokens-Saved": str(int(tokens_saved)),
+        }
 
     def _extract_response_text(self, api_shape: str, raw: bytes) -> str:
         try:
@@ -1317,7 +2202,9 @@ class FusenRouterEngine:
         clean_body: dict[str, Any],
         incoming_headers: dict[str, str],
         trace_hdrs: dict[str, str],
-    ) -> tuple[int, str, bytes]:
+        stream_writer: Any = None,
+        response_headers: dict[str, str] | None = None,
+    ) -> tuple[int, str, bytes, bool]:
         up_payload = {**clean_body, "model": "Inkling-2-Mini"}
         up_hdrs = {**trace_hdrs}
         if api_shape == "anthropic":
@@ -1325,13 +2212,24 @@ class FusenRouterEngine:
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
         with self.load_balancer.track_stream("gpu0_inkling"):
-            return self._forward_http(
+            if stream_writer is not None and bool(clean_body.get("stream", False)):
+                return self._forward_http_stream(
+                    f"{self.gpu0_url}{endpoint_suffix}",
+                    up_payload,
+                    incoming_headers,
+                    up_hdrs,
+                    stream_writer=stream_writer,
+                    response_headers=response_headers or {},
+                    timeout_s=180.0,
+                )
+            code, ctype, raw = self._forward_http(
                 f"{self.gpu0_url}{endpoint_suffix}",
                 up_payload,
                 {},
                 up_hdrs,
                 timeout_s=180.0,
             )
+            return code, ctype, raw, False
 
     def _dispatch_megapc_vllm(
         self,
@@ -1392,7 +2290,8 @@ class FusenRouterEngine:
             for fut in concurrent.futures.as_completed(fut_map):
                 winner = fut_map[fut]
                 try:
-                    code, ctype, raw = fut.result()
+                    res = fut.result()
+                    code, ctype, raw = res[0], res[1], res[2]
                     if 200 <= code < 300:
                         return winner, code, ctype, raw
                 except Exception as exc:
@@ -1418,10 +2317,12 @@ class FusenRouterEngine:
         api_shape: str,
         body: dict[str, Any],
         incoming_headers: dict[str, str],
+        stream_writer: Any = None,
     ) -> tuple[int, str, bytes, dict[str, str]]:
         """
         Execute the full Fusen cascade for `/v1/messages` (`anthropic`) or `/v1/chat/completions` (`openai`),
-        with #90 in-flight singleflight deduplication for identical concurrent non-streaming requests.
+        with #90 in-flight singleflight deduplication for identical concurrent non-streaming requests
+        and #132 zero-buffering streaming SSE pass-through when `stream_writer` is provided.
         """
         requested_model = str(body.get("model") or "fusen")
         is_stream = bool(body.get("stream", False))
@@ -1430,20 +2331,21 @@ class FusenRouterEngine:
             sf_key = self._singleflight_key(api_shape, requested_model, body)
             (code, ctype, raw, hdrs), deduped = self.singleflight.execute(
                 sf_key,
-                lambda: self._execute_inference(api_shape, body, incoming_headers),
+                lambda: self._execute_inference(api_shape, body, incoming_headers, stream_writer=None),
             )
             if deduped:
                 with self._lock:
                     self.stats["singleflight_deduped"] += 1
                 hdrs = {**hdrs, "X-Fusen-Singleflight": "deduped"}
             return code, ctype, raw, hdrs
-        return self._execute_inference(api_shape, body, incoming_headers)
+        return self._execute_inference(api_shape, body, incoming_headers, stream_writer=stream_writer)
 
     def _execute_inference(
         self,
         api_shape: str,
         body: dict[str, Any],
         incoming_headers: dict[str, str],
+        stream_writer: Any = None,
     ) -> tuple[int, str, bytes, dict[str, str]]:
         t0 = time.perf_counter()
         requested_model = str(body.get("model") or "fusen")
@@ -1456,6 +2358,8 @@ class FusenRouterEngine:
         prompt = extract_last_user_text(body)
         tools = body.get("tools") or []
         has_images = _has_image_blocks(body)
+        orig_in_tokens = max(1, len(json.dumps(body, default=str)) // 4)
+        preprocess_tokens_saved = 0
 
         with self._lock:
             self.stats["total_requests"] += 1
@@ -1496,25 +2400,62 @@ class FusenRouterEngine:
                 )
                 resp_obj["fusen_decision"] = payload
                 self._record_done(trace_id, requested_model, "tier_0_fusen_decision", "fusen-decision", t0, cache_hit=True)
+                cost_hdrs = self._compute_cost_overlay("tier_0_fusen_decision", orig_in_tokens, 0)
                 raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
                 ctype = "text/event-stream" if is_stream else "application/json"
                 return code, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": "tier_0_fusen_decision",
                     "X-Fusen-Target-Model": "fusen-decision",
+                    **cost_hdrs,
                 }
             with self._lock:
                 self.stats["errors"] += 1
-            return code, "application/json", json.dumps(payload).encode("utf-8"), {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "decision_error"}
+            cost_hdrs = self._compute_cost_overlay("tier_3_error", orig_in_tokens, 0)
+            return code, "application/json", json.dumps(payload).encode("utf-8"), {
+                fg.TRACE_HEADER_NAME: trace_id,
+                "X-Fusen-Tier": "decision_error",
+                **cost_hdrs,
+            }
 
-        # Step 1 (#8, #28, #81, #84, #85): Prompt/tool canonicalization + stale compaction + Cost Shield v2
+        # Step 1 (#8, #28, #81, #84, #85, #141, #142, #143, #147): Preprocessing, noise/dedup/minify + Cost Shield v2
         clean_body = dict(body)
         cost_shield_v2_on = os.environ.get("FUSEN_COST_SHIELD_V2", "1").strip().lower() not in ("0", "false", "no", "off")
+
+        # #141 Oversized tool-output noise stripper (ANSI, \r progress bars, Compiling... spam, duplicate frames)
+        if isinstance(clean_body.get("messages"), list):
+            cleaned_msgs, noise_bytes = strip_tool_output_noise(clean_body["messages"])
+            if noise_bytes > 0:
+                clean_body["messages"] = cleaned_msgs
+                preprocess_tokens_saved += noise_bytes // 4
+                with self._lock:
+                    self.stats["tool_noise_bytes_stripped"] += noise_bytes
+
+            # #142 Delta-only re-read suppression (SHA-256 deduplicate older identical >800-char blocks)
+            dedup_msgs, dup_count, dup_bytes = suppress_duplicate_rereads(clean_body["messages"])
+            if dup_count > 0:
+                clean_body["messages"] = dedup_msgs
+                preprocess_tokens_saved += dup_bytes // 4
+                with self._lock:
+                    self.stats["duplicate_rereads_suppressed"] += dup_count
+
+        # #147 Tool JSON Schema minifier (strip verbose whitespace/examples from >200-char descriptions)
+        if isinstance(clean_body.get("tools"), list) and clean_body["tools"]:
+            min_tools, schema_bytes = minify_tool_schemas(clean_body["tools"])
+            if schema_bytes > 0:
+                clean_body["tools"] = min_tools
+                preprocess_tokens_saved += schema_bytes // 4
+                with self._lock:
+                    self.stats["tool_schema_bytes_minified"] += schema_bytes
+
         if api_shape == "anthropic":
             clean_body = lgo.canonicalize_anthropic_request(clean_body)["canonical_request"]
             if isinstance(clean_body.get("messages"), list) and len(clean_body["messages"]) > 6:
+                before_comp = len(json.dumps(clean_body["messages"], default=str))
                 comp_msgs, _ = self.compactor.compact_messages(clean_body["messages"])
                 clean_body["messages"] = comp_msgs
+                after_comp = len(json.dumps(comp_msgs, default=str))
+                preprocess_tokens_saved += max(0, (before_comp - after_comp) // 4)
             if cost_shield_v2_on:
                 # #84 ToolRAG dynamic tool-subset pruning (activates only when >12 tools, preserving used/sticky tools)
                 c_tools = clean_body.get("tools")
@@ -1529,6 +2470,7 @@ class FusenRouterEngine:
                         pr = self.tool_pruner.prune(c_tools, prompt, top_k=8, sticky_tools=sticky)
                         if pr.selected_tools and len(pr.selected_tools) < len(c_tools):
                             clean_body["tools"] = pr.selected_tools
+                            preprocess_tokens_saved += int(pr.tokens_saved)
                             with self._lock:
                                 self.stats["tools_pruned_count"] += len(pr.dropped_names)
                                 self.stats["tool_tokens_saved"] += int(pr.tokens_saved)
@@ -1558,6 +2500,11 @@ class FusenRouterEngine:
                             self.stats["cache_breakpoints_applied"] += int(bp_rep.breakpoints_placed)
                 except Exception:
                     pass
+            # #143 Anthropic Extended-TTL 1-Hour Prompt Cache Support
+            clean_body, ttl_upgraded = apply_extended_cache_ttl(clean_body, incoming_headers)
+            if ttl_upgraded > 0:
+                with self._lock:
+                    self.stats["cache_ttl_1h_upgrades"] += ttl_upgraded
 
         # Step 2 (Tier 0a — #26 Semantic Memo Cache + #59 Near-miss 0.85..0.94 verification via fusen-decision)
         if not tools and not has_images and prompt and len(clean_body.get("messages") or []) <= 2:
@@ -1571,9 +2518,10 @@ class FusenRouterEngine:
                     else _build_openai_response(requested_model, hit.response, trace_id, "tier_0_memo_cache")
                 )
                 self._record_done(trace_id, requested_model, "tier_0_memo_cache", "memo_cache", t0, cache_hit=True)
+                cost_hdrs = self._compute_cost_overlay("tier_0_memo_cache", orig_in_tokens, preprocess_tokens_saved)
                 raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
                 ctype = "text/event-stream" if is_stream else "application/json"
-                return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "tier_0_memo_cache"}
+                return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "tier_0_memo_cache", **cost_hdrs}
             nm_ok, nm_resp, nm_sim = self._try_memo_near_miss_verify(prompt)
             if nm_ok and nm_resp:
                 with self._lock:
@@ -1585,12 +2533,14 @@ class FusenRouterEngine:
                     else _build_openai_response(requested_model, nm_resp, trace_id, "tier_0_memo_verified")
                 )
                 self._record_done(trace_id, requested_model, "tier_0_memo_verified", "memo_cache_verified", t0, cache_hit=True)
+                cost_hdrs = self._compute_cost_overlay("tier_0_memo_verified", orig_in_tokens, preprocess_tokens_saved)
                 raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
                 ctype = "text/event-stream" if is_stream else "application/json"
                 return 200, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": "tier_0_memo_verified",
                     "X-Fusen-Memo-Similarity": str(nm_sim),
+                    **cost_hdrs,
                 }
 
         # Step 3 (Tier 0b — #6/#33 0-token `.wasm` Forge Primitive Intercept when no tools/images required)
@@ -1605,9 +2555,10 @@ class FusenRouterEngine:
                     else _build_openai_response(requested_model, p_ans, trace_id, f"tier_0_wasm:{p_cap}")
                 )
                 self._record_done(trace_id, requested_model, f"tier_0_wasm:{p_cap}", p_cap, t0, cache_hit=True)
+                cost_hdrs = self._compute_cost_overlay(f"tier_0_wasm:{p_cap}", orig_in_tokens, preprocess_tokens_saved)
                 raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
                 ctype = "text/event-stream" if is_stream else "application/json"
-                return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": f"tier_0_wasm:{p_cap}"}
+                return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": f"tier_0_wasm:{p_cap}", **cost_hdrs}
 
         # Step 4: Intelligent Tier 1 / Tier 2 / Tier 2.5 / Tier 3 Selection
         plan = self.select_target(requested_model, clean_body, prompt, incoming_headers=incoming_headers)
@@ -1632,7 +2583,8 @@ class FusenRouterEngine:
                             }
                         }
                     ).encode("utf-8")
-                    return 401, "application/json", err, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "gemini_unconfigured"}
+                    cost_hdrs = self._compute_cost_overlay("tier_3_error", orig_in_tokens, preprocess_tokens_saved)
+                    return 401, "application/json", err, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "gemini_unconfigured", **cost_hdrs}
                 code, ctype, raw = self._call_openai_compatible_and_adapt(
                     url=DEFAULT_GEMINI_API_URL,
                     model=plan["upstream_model"],
@@ -1650,7 +2602,13 @@ class FusenRouterEngine:
                     else:
                         self.stats["tier3_gemini"] += 1
                 self._record_done(trace_id, requested_model, plan["tier"], plan["upstream_model"], t0)
-                return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"], "X-Fusen-Target-Model": plan["upstream_model"]}
+                cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
+                return code, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": plan["tier"],
+                    "X-Fusen-Target-Model": plan["upstream_model"],
+                    **cost_hdrs,
+                }
 
             if plan["upstream"] == "megapc_5090_vision":
                 v_model = plan["upstream_model"]
@@ -1682,10 +2640,12 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["tier2_megapc_5090_vision"] += 1
                 self._record_done(trace_id, requested_model, plan["tier"], f"megapc-5090/{v_model}", t0)
+                cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
                 return code, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": plan["tier"],
                     "X-Fusen-Target-Model": f"megapc-5090/{v_model}",
+                    **cost_hdrs,
                 }
 
             if plan["upstream"] == "cere_vision" and self.cere_vision_url:
@@ -1701,7 +2661,13 @@ class FusenRouterEngine:
                     is_stream=is_stream,
                 )
                 self._record_done(trace_id, requested_model, plan["tier"], plan["upstream_model"], t0)
-                return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"], "X-Fusen-Target-Model": plan["upstream_model"]}
+                cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
+                return code, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": plan["tier"],
+                    "X-Fusen-Target-Model": plan["upstream_model"],
+                    **cost_hdrs,
+                }
 
             if plan["upstream"] == "megapc_5090_vllm":
                 code, ctype, raw = self._dispatch_megapc_vllm(
@@ -1715,10 +2681,12 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["tier2_megapc_5090_vllm"] += 1
                 self._record_done(trace_id, requested_model, plan["tier"], f"megapc-5090-vllm/{self.megapc_vllm_model}", t0)
+                cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
                 return code, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": plan["tier"],
                     "X-Fusen-Target-Model": f"megapc-5090-vllm/{self.megapc_vllm_model}",
+                    **cost_hdrs,
                 }
 
             if plan["upstream"] == "gpu0_inkling":
@@ -1730,6 +2698,7 @@ class FusenRouterEngine:
                 extra_out: dict[str, str] = {}
                 target_label = "Inkling-2-Mini"
                 selected_tier = plan["tier"]
+                already_streamed = False
                 if hedge_enabled and not is_stream and self.load_balancer.should_hedge("gpu0_inkling", "megapc_5090_vllm"):
                     winner, code, ctype, raw = self._hedged_local_dispatch(
                         api_shape, endpoint_suffix, clean_body, requested_model, trace_id, incoming_headers, trace_hdrs
@@ -1744,11 +2713,29 @@ class FusenRouterEngine:
                         else:
                             self.stats["tier1_inkling_gpu0"] += 1
                 else:
-                    code, ctype, raw = self._dispatch_gpu0_inkling(
-                        api_shape, endpoint_suffix, clean_body, incoming_headers, trace_hdrs
+                    pre_cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved) if (is_stream and stream_writer is not None) else {}
+                    stream_resp_hdrs = {
+                        fg.TRACE_HEADER_NAME: trace_id,
+                        "X-Fusen-Tier": selected_tier,
+                        "X-Fusen-Target-Model": target_label,
+                        **pre_cost_hdrs,
+                    }
+                    code, ctype, raw, already_streamed = self._dispatch_gpu0_inkling(
+                        api_shape,
+                        endpoint_suffix,
+                        clean_body,
+                        incoming_headers,
+                        trace_hdrs,
+                        stream_writer=stream_writer if is_stream else None,
+                        response_headers=stream_resp_hdrs,
                     )
+                    if not already_streamed and code in (429, 529):
+                        raise _UpstreamOverloadedError(code, raw.decode("utf-8", errors="ignore")[:160])
                     with self._lock:
                         self.stats["tier1_inkling_gpu0"] += 1
+                    if already_streamed:
+                        self._record_done(trace_id, requested_model, selected_tier, target_label, t0)
+                        return code, ctype, b"", {**stream_resp_hdrs, "X-Fusen-Streamed": "1"}
 
                 # #52: Optional post-turn escalation critic (never for fusen-local!)
                 escalated, code, ctype, raw = self._maybe_post_critic_escalate(
@@ -1761,10 +2748,12 @@ class FusenRouterEngine:
                 else:
                     self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
                 self._record_done(trace_id, requested_model, selected_tier, target_label, t0)
+                cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
                 return code, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": selected_tier,
                     "X-Fusen-Target-Model": target_label,
+                    **cost_hdrs,
                     **extra_out,
                 }
 
@@ -1773,15 +2762,46 @@ class FusenRouterEngine:
                 raise RuntimeError("fusen-local refused cloud dispatch")
             up_model = plan["upstream_model"]
             up_payload = {**clean_body, "model": up_model}
-            code, ctype, raw = self._forward_http(
-                f"{self.loopgate_url}{endpoint_suffix}",
-                up_payload,
-                incoming_headers,
-                trace_hdrs,
-                timeout_s=240.0,
-            )
             selected_tier = plan["tier"]
             extra_out = {}
+
+            if is_stream and stream_writer is not None:
+                pre_cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
+                stream_resp_hdrs = {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": selected_tier,
+                    "X-Fusen-Target-Model": up_model,
+                    **pre_cost_hdrs,
+                }
+                code, ctype, raw, already_streamed = self._forward_http_stream(
+                    f"{self.loopgate_url}{endpoint_suffix}",
+                    up_payload,
+                    incoming_headers,
+                    trace_hdrs,
+                    stream_writer=stream_writer,
+                    response_headers=stream_resp_hdrs,
+                    timeout_s=240.0,
+                )
+                if already_streamed:
+                    with self._lock:
+                        if up_model == "claude-qwen":
+                            self.stats["tier2_qwen_local"] += 1
+                        else:
+                            self.stats["tier3_frontier"] += 1
+                    self._record_done(trace_id, requested_model, selected_tier, up_model, t0)
+                    return code, ctype, b"", {**stream_resp_hdrs, "X-Fusen-Streamed": "1"}
+            else:
+                code, ctype, raw = self._forward_http(
+                    f"{self.loopgate_url}{endpoint_suffix}",
+                    up_payload,
+                    incoming_headers,
+                    trace_hdrs,
+                    timeout_s=240.0,
+                )
+
+            if code in (429, 529):
+                raise _UpstreamOverloadedError(code, raw.decode("utf-8", errors="ignore")[:160])
+
             if up_model == "claude-qwen":
                 with self._lock:
                     self.stats["tier2_qwen_local"] += 1
@@ -1796,10 +2816,12 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["tier3_frontier"] += 1
             self._record_done(trace_id, requested_model, selected_tier, up_model, t0)
+            cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
             return code, ctype, raw, {
                 fg.TRACE_HEADER_NAME: trace_id,
                 "X-Fusen-Tier": selected_tier,
                 "X-Fusen-Target-Model": up_model,
+                **cost_hdrs,
                 **extra_out,
             }
 
@@ -1821,10 +2843,12 @@ class FusenRouterEngine:
                             self.stats["tier2_megapc_5090_vllm"] += 1
                             self.stats["fallbacks"] += 1
                         self._record_done(trace_id, requested_model, "tier_2_megapc_5090_vllm", f"megapc-5090-vllm/{self.megapc_vllm_model}", t0)
+                        cost_hdrs = self._compute_cost_overlay("tier_2_megapc_5090_vllm", orig_in_tokens, preprocess_tokens_saved)
                         return code, ctype, raw, {
                             fg.TRACE_HEADER_NAME: trace_id,
                             "X-Fusen-Tier": "tier_2_megapc_5090_vllm",
                             "X-Fusen-Target-Model": f"megapc-5090-vllm/{self.megapc_vllm_model}",
+                            **cost_hdrs,
                         }
                     except Exception as exc:
                         vllm_exc = exc
@@ -1845,7 +2869,13 @@ class FusenRouterEngine:
                         self.stats["tier2_megapc_5090"] += 1
                         self.stats["fallbacks"] += 1
                     self._record_done(trace_id, requested_model, "tier_2_megapc_5090", f"megapc-5090/{fb_ollama_model}", t0)
-                    return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "tier_2_megapc_5090", "X-Fusen-Target-Model": f"megapc-5090/{fb_ollama_model}"}
+                    cost_hdrs = self._compute_cost_overlay("tier_2_megapc_5090", orig_in_tokens, preprocess_tokens_saved)
+                    return code, ctype, raw, {
+                        fg.TRACE_HEADER_NAME: trace_id,
+                        "X-Fusen-Tier": "tier_2_megapc_5090",
+                        "X-Fusen-Target-Model": f"megapc-5090/{fb_ollama_model}",
+                        **cost_hdrs,
+                    }
                 except Exception as loc_exc:
                     with self._lock:
                         self.stats["errors"] += 1
@@ -1857,28 +2887,131 @@ class FusenRouterEngine:
                             }
                         }
                     ).encode("utf-8")
-                    return 503, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "local_error"}
+                    cost_hdrs = self._compute_cost_overlay("tier_3_error", orig_in_tokens, preprocess_tokens_saved)
+                    return 503, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "local_error", **cost_hdrs}
 
-            # Seamless automatic fallback to Loopgate concrete model (Sonnet/Qwen) if Tier 1 GPU 0 was busy/preempted
+            # #148 + #149: Fast-Failover Racing on 429/529 or pre-first-chunk stream stall
+            is_overload = isinstance(primary_exc, _UpstreamOverloadedError)
+            is_stall = isinstance(primary_exc, _StreamStallError)
+            failover_hdr = (
+                "429_529_fast_failover" if is_overload else ("stall_failover" if is_stall else "fallback")
+            )
+            with self._lock:
+                self.stats["fallbacks"] += 1
+                if is_overload:
+                    self.stats["fast_failover_429_529"] += 1
+
+            # Build distinct failover candidates (Gemini + Qwen + Sonnet, avoiding exact failing upstream)
+            candidates: list[tuple[str, str]] = []
+            g_key = _load_gemini_api_key()
+            if (is_overload or is_stall) and g_key and plan.get("upstream") != "google_gemini":
+                candidates.append(("google_gemini", "gemini-2.5-flash"))
+            if (is_overload or is_stall) and plan.get("upstream_model") != "claude-qwen":
+                candidates.append(("loopgate", "claude-qwen"))
             fb_model = plan.get("fallback_model") or "claude-sonnet-5-5"
-            try:
-                with self._lock:
-                    self.stats["fallbacks"] += 1
-                fb_payload = {**clean_body, "model": fb_model}
-                code, ctype, raw = self._forward_http(
+            if fb_model != plan.get("upstream_model") and ("loopgate", fb_model) not in candidates:
+                candidates.append(("loopgate", fb_model))
+            if not candidates:
+                candidates.append(("loopgate", "claude-qwen" if plan.get("upstream_model") != "claude-qwen" else "claude-sonnet-5-5"))
+
+            def _run_candidate(cand: tuple[str, str], allow_stream_pass: bool = False) -> tuple[str, int, str, bytes, bool, dict[str, str]]:
+                kind, mdl = cand
+                if kind == "google_gemini":
+                    c_code, c_ctype, c_raw = self._call_openai_compatible_and_adapt(
+                        url=DEFAULT_GEMINI_API_URL,
+                        model=mdl,
+                        api_key=g_key,
+                        api_shape=api_shape,
+                        clean_body=clean_body,
+                        requested_model=requested_model,
+                        trace_id=trace_id,
+                        tier=f"failover_{mdl}",
+                        is_stream=is_stream,
+                    )
+                    return mdl, c_code, c_ctype, c_raw, False, {}
+                fb_payload = {**clean_body, "model": mdl}
+                fb_hdrs = {**trace_hdrs, "X-Fusen-Fallback-Reason": str(primary_exc)[:80]}
+                if allow_stream_pass and is_stream and stream_writer is not None and not stream_writer.headers_sent:
+                    pre_cost = self._compute_cost_overlay(f"fallback_{mdl}", orig_in_tokens, preprocess_tokens_saved)
+                    s_hdrs = {
+                        fg.TRACE_HEADER_NAME: trace_id,
+                        "X-Fusen-Tier": "fallback",
+                        "X-Fusen-Target-Model": mdl,
+                        "X-Fusen-Failover": failover_hdr,
+                        **pre_cost,
+                    }
+                    c_code, c_ctype, c_raw, c_streamed = self._forward_http_stream(
+                        f"{self.loopgate_url}{endpoint_suffix}",
+                        fb_payload,
+                        incoming_headers,
+                        fb_hdrs,
+                        stream_writer=stream_writer,
+                        response_headers=s_hdrs,
+                        timeout_s=240.0,
+                    )
+                    return mdl, c_code, c_ctype, c_raw, c_streamed, s_hdrs
+                c_code, c_ctype, c_raw = self._forward_http(
                     f"{self.loopgate_url}{endpoint_suffix}",
                     fb_payload,
                     incoming_headers,
-                    {**trace_hdrs, "X-Fusen-Fallback-Reason": str(primary_exc)[:80]},
+                    fb_hdrs,
                     timeout_s=240.0,
                 )
-                self._record_done(trace_id, requested_model, "fallback_" + fb_model, fb_model, t0)
-                return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "fallback", "X-Fusen-Target-Model": fb_model}
+                if c_code in (429, 529):
+                    raise _UpstreamOverloadedError(c_code, c_raw.decode("utf-8", errors="ignore")[:120])
+                return mdl, c_code, c_ctype, c_raw, False, {}
+
+            last_fb_exc: Exception | None = None
+            try:
+                # Race top-2 failover targets concurrently on 429/529 when non-streaming!
+                if is_overload and len(candidates) >= 2 and not (is_stream and stream_writer is not None):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        futs = [pool.submit(_run_candidate, cand, False) for cand in candidates[:2]]
+                        for fut in concurrent.futures.as_completed(futs):
+                            try:
+                                win_mdl, code, ctype, raw, _streamed, _sh = fut.result()
+                                if 200 <= code < 300:
+                                    self._record_done(trace_id, requested_model, "fallback_" + win_mdl, win_mdl, t0)
+                                    cost_hdrs = self._compute_cost_overlay("tier_2_qwen_local" if win_mdl == "claude-qwen" else "tier_2_5_gemini_flash_longctx", orig_in_tokens, preprocess_tokens_saved)
+                                    return code, ctype, raw, {
+                                        fg.TRACE_HEADER_NAME: trace_id,
+                                        "X-Fusen-Tier": "fallback",
+                                        "X-Fusen-Target-Model": win_mdl,
+                                        "X-Fusen-Failover": failover_hdr,
+                                        **cost_hdrs,
+                                    }
+                            except Exception as exc:
+                                last_fb_exc = exc
+                    rem_candidates = candidates[2:]
+                else:
+                    rem_candidates = candidates
+
+                for cand in rem_candidates:
+                    try:
+                        win_mdl, code, ctype, raw, streamed, s_hdrs = _run_candidate(cand, allow_stream_pass=True)
+                        if streamed:
+                            self._record_done(trace_id, requested_model, "fallback_" + win_mdl, win_mdl, t0)
+                            return code, ctype, b"", {**s_hdrs, "X-Fusen-Streamed": "1"}
+                        if 200 <= code < 300:
+                            self._record_done(trace_id, requested_model, "fallback_" + win_mdl, win_mdl, t0)
+                            cost_hdrs = self._compute_cost_overlay("tier_2_qwen_local" if win_mdl == "claude-qwen" else "fallback", orig_in_tokens, preprocess_tokens_saved)
+                            return code, ctype, raw, {
+                                fg.TRACE_HEADER_NAME: trace_id,
+                                "X-Fusen-Tier": "fallback",
+                                "X-Fusen-Target-Model": win_mdl,
+                                "X-Fusen-Failover": failover_hdr,
+                                **cost_hdrs,
+                            }
+                        last_fb_exc = RuntimeError(f"failover candidate {win_mdl} returned HTTP {code}")
+                    except Exception as exc:
+                        last_fb_exc = exc
+                raise last_fb_exc or RuntimeError("all failover candidates failed")
             except Exception as fb_exc:
                 with self._lock:
                     self.stats["errors"] += 1
                 err_body = json.dumps({"error": {"type": "fusen_upstream_error", "message": str(fb_exc)}}).encode("utf-8")
-                return 502, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "error"}
+                cost_hdrs = self._compute_cost_overlay("tier_3_error", orig_in_tokens, preprocess_tokens_saved)
+                return 502, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "error", **cost_hdrs}
 
     def _maybe_memo_store(self, api_shape: str, prompt: str, tools: list[Any], is_stream: bool, code: int, raw: bytes) -> None:
         if tools or is_stream or code != 200 or not prompt or len(prompt) > 1500:
@@ -1895,23 +3028,21 @@ class FusenRouterEngine:
             pass
 
     def call_decision_backend(self, path: str, body: dict[str, Any], timeout_s: float = 60.0) -> tuple[int, dict[str, Any]]:
-        """Call warm GPU 0 `fusen-decision` backend (`:18495/decide`, `/decide_batch`, `/calibrate_rlcd`, `/train_rlcd_lora`)."""
+        """Call warm GPU 0 `fusen-decision` backend (`:18495/decide`, `/decide_batch`, `/decide_multihead`, `/calibrate_rlcd`, `/train_rlcd_lora`) via #133 keep-alive pool."""
         url = f"{self.decision_url}{path}"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as r:
-                return int(r.status), json.loads(r.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
+            status, _hdrs, raw = self.http_pool.request_bytes(
+                "POST",
+                url,
+                json.dumps(body).encode("utf-8"),
+                {"Content-Type": "application/json"},
+                timeout_s=timeout_s,
+            )
             try:
-                err_obj = json.loads(exc.read().decode("utf-8"))
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
             except Exception:
-                err_obj = {"error": str(exc)}
-            return int(exc.code), err_obj
+                parsed = {"error": raw.decode("utf-8", errors="ignore")[:200]}
+            return int(status), parsed
         except Exception as exc:
             return 503, {"error": f"fusen-decision backend unavailable at {url}: {exc}"}
 
@@ -2312,13 +3443,19 @@ class FusenRouterEngine:
         cache_hit: bool = False,
     ) -> None:
         dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self.ledger.record(
-            trace_id=trace_id,
-            component="fusen_router",
-            stage=tier,
-            duration_ms=dur_ms,
-            cache_hit=cache_hit,
-            meta={"requested_model": requested_model, "target_model": target_model},
+        self.span_flusher.enqueue(
+            {
+                "schema": "axon.pipeline.span/1",
+                "ts_utc": utc_now(),
+                "trace_id": trace_id,
+                "component": "fusen_router",
+                "stage": tier,
+                "duration_ms": round(float(dur_ms), 3),
+                "tokens": 0,
+                "cache_hit": bool(cache_hit),
+                "status": "ok",
+                "meta": {"requested_model": requested_model, "target_model": target_model},
+            }
         )
         self._log_route(
             {
@@ -2333,8 +3470,78 @@ class FusenRouterEngine:
         )
 
 
+class _HandlerStreamWriter:
+    """#132: Zero-buffering chunked SSE writer bound to a `BaseHTTPRequestHandler`."""
+
+    def __init__(self, handler: BaseHTTPRequestHandler) -> None:
+        self._handler = handler
+        self.headers_sent = False
+        self._chunked = False
+        self._finished = False
+
+    def send_headers(
+        self,
+        code: int,
+        ctype: str,
+        extra_headers: dict[str, str] | None = None,
+        chunked: bool = True,
+    ) -> None:
+        if self.headers_sent:
+            return
+        self.headers_sent = True
+        use_chunked = bool(chunked and getattr(self._handler, "request_version", "HTTP/1.1") >= "HTTP/1.1")
+        self._chunked = use_chunked
+        self._handler.send_response(code)
+        self._handler.send_header("Content-Type", ctype)
+        self._handler.send_header("Cache-Control", "no-cache")
+        self._handler.send_header("X-Accel-Buffering", "no")
+        if use_chunked:
+            self._handler.send_header("Transfer-Encoding", "chunked")
+        else:
+            self._handler.send_header("Connection", "close")
+            self._handler.close_connection = True
+        for k, v in (extra_headers or {}).items():
+            if k.lower() not in ("content-length", "transfer-encoding"):
+                self._handler.send_header(k, v)
+        self._handler.end_headers()
+        self._handler.wfile.flush()
+
+    def write_chunk(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self._chunked:
+            self._handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+        else:
+            self._handler.wfile.write(chunk)
+        self._handler.wfile.flush()
+
+    def finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if self.headers_sent and self._chunked:
+            self._handler.wfile.write(b"0\r\n\r\n")
+            self._handler.wfile.flush()
+
+
 def make_handler(engine: FusenRouterEngine):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = False
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        def address_string(self) -> str:
+            if isinstance(self.client_address, tuple) and self.client_address:
+                return str(self.client_address[0])
+            return str(self.client_address or "unix")
+
         def _send(self, code: int, ctype: str, payload: bytes, extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -2355,6 +3562,8 @@ def make_handler(engine: FusenRouterEngine):
                         "service": "fusen-meta-model-router",
                         "models": [m["id"] for m in FUSEN_MODELS],
                         "stats": engine.stats,
+                        "total_saved_usd": round(engine.total_saved_usd, 6),
+                        "http_pool": engine.http_pool.stats(),
                     }
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
@@ -2377,7 +3586,16 @@ def make_handler(engine: FusenRouterEngine):
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
             elif self.path == "/v1/fusen/stats":
-                raw = json.dumps({"schema": "fusen.router.stats/1", "ts_utc": utc_now(), "stats": engine.stats}, indent=2).encode("utf-8")
+                raw = json.dumps(
+                    {
+                        "schema": "fusen.router.stats/1",
+                        "ts_utc": utc_now(),
+                        "stats": engine.stats,
+                        "total_saved_usd": round(engine.total_saved_usd, 6),
+                        "http_pool": engine.http_pool.stats(),
+                    },
+                    indent=2,
+                ).encode("utf-8")
                 self._send(200, "application/json", raw)
             elif self.path == "/v1/fusen/fleet":
                 raw = json.dumps(engine.probe_fleet_status(), indent=2).encode("utf-8")
@@ -2410,6 +3628,7 @@ def make_handler(engine: FusenRouterEngine):
             if self.path in (
                 "/v1/fusen/decide",
                 "/v1/fusen/decide_batch",
+                "/v1/fusen/decide_multihead",
                 "/v1/fusen/calibrate_rlcd",
                 "/v1/fusen/train_rlcd_lora",
             ):
@@ -2422,6 +3641,7 @@ def make_handler(engine: FusenRouterEngine):
                 path_map = {
                     "/v1/fusen/decide": ("/decide", 30.0),
                     "/v1/fusen/decide_batch": ("/decide_batch", 45.0),
+                    "/v1/fusen/decide_multihead": ("/decide_multihead", 30.0),
                     "/v1/fusen/calibrate_rlcd": ("/calibrate_rlcd", 120.0),
                     "/v1/fusen/train_rlcd_lora": ("/train_rlcd_lora", 300.0),
                 }
@@ -2433,6 +3653,9 @@ def make_handler(engine: FusenRouterEngine):
                 elif code == 200 and subpath == "/decide_batch":
                     with engine._lock:
                         engine.stats["tier0_fusen_decision"] += int(res.get("count", 1))
+                elif code == 200 and subpath == "/decide_multihead":
+                    with engine._lock:
+                        engine.stats["tier0_fusen_decision"] += 4
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
                 return
 
@@ -2465,7 +3688,11 @@ def make_handler(engine: FusenRouterEngine):
             except Exception as exc:
                 self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
                 return
-            code, ctype, raw_out, extra = engine.handle_inference(shape, body, in_hdrs)
+            sw = _HandlerStreamWriter(self) if bool(body.get("stream", False)) else None
+            code, ctype, raw_out, extra = engine.handle_inference(shape, body, in_hdrs, stream_writer=sw)
+            if sw is not None and sw.headers_sent:
+                sw.finish()
+                return
             self._send(code, ctype, raw_out, extra)
 
     return Handler
@@ -2477,26 +3704,44 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--gpu0-url", default=DEFAULT_GPU0_URL)
     ap.add_argument("--loopgate-url", default=DEFAULT_LOOPGATE_URL)
+    ap.add_argument(
+        "--unix-socket",
+        default=os.environ.get("FUSEN_UNIX_SOCKET", ""),
+        help="Optional AF_UNIX Unix Domain Socket path (e.g. /run/axon/fusen.sock); disabled by default.",
+    )
     args = ap.parse_args()
 
     engine = FusenRouterEngine(gpu0_url=args.gpu0_url, loopgate_url=args.loopgate_url, start_poller=True)
-    print(
-        json.dumps(
-            {
-                "event": "fusen_router_ready",
-                "listen": f"http://{args.host}:{args.port}",
-                "models": [m["id"] for m in FUSEN_MODELS],
-            }
-        ),
-        flush=True,
-    )
+    unix_server: ThreadingUnixHTTPServer | None = None
+    unix_thread: threading.Thread | None = None
+    if args.unix_socket:
+        unix_server = create_unix_http_server(args.unix_socket, engine)
+        unix_thread = threading.Thread(target=unix_server.serve_forever, name="fusen-unix-listener", daemon=True)
+        unix_thread.start()
+
+    ready_evt: dict[str, Any] = {
+        "event": "fusen_router_ready",
+        "listen": f"http://{args.host}:{args.port}",
+        "models": [m["id"] for m in FUSEN_MODELS],
+    }
+    if args.unix_socket:
+        ready_evt["unix_socket"] = args.unix_socket
+    print(json.dumps(ready_evt), flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        engine.load_balancer.stop_poller()
+        if unix_server is not None:
+            unix_server.shutdown()
+            unix_server.server_close()
+            try:
+                if os.path.exists(args.unix_socket):
+                    os.unlink(args.unix_socket)
+            except OSError:
+                pass
+        engine.close()
         server.server_close()
     return 0
 

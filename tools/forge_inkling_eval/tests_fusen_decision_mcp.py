@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -832,6 +834,678 @@ class TestWarmWeightLabDecisionHelpers(unittest.TestCase):
         self.assertTrue(batch_res["results"][0]["decision"])
         self.assertFalse(batch_res["results"][1]["decision"])
         self.assertTrue(batch_res["results"][2]["decision"])
+
+
+class TestFusenHotPathAndMultiheadUpgrades(unittest.TestCase):
+    """
+    Unit + integration tests for live hot-path upgrades:
+      #132 Streaming SSE pass-through, #133 Keep-Alive pool, #136 Multihead decision,
+      #139 Async JSONL flusher, #140 Unix socket listener, #141 Noise stripper,
+      #142 Duplicate re-read suppression, #143 1h prompt cache TTL, #147 Tool schema minifier,
+      #148 429/529 fast-failover racing, #149 Token-velocity stall guard,
+      #150 Saved-USD headers, #198 CUDA fragmentation watchdog.
+    """
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.mock_servers: list[Any] = []
+        self.engines: list[fr.FusenRouterEngine] = []
+
+    def tearDown(self) -> None:
+        for srv in self.mock_servers:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        for eng in self.engines:
+            try:
+                eng.close()
+            except Exception:
+                pass
+        self._tmpdir.cleanup()
+
+    def _make_engine(self, **kwargs: Any) -> fr.FusenRouterEngine:
+        eng = fr.FusenRouterEngine(
+            routing_log=self.tmp / "routing.jsonl",
+            memo_db=self.tmp / "memo.sqlite",
+            **kwargs,
+        )
+        self.engines.append(eng)
+        return eng
+
+    def test_132_streaming_sse_zero_buffering_passthrough(self) -> None:
+        """#132: First SSE chunk reaches client BEFORE upstream finishes sending later chunks."""
+        chunk_delay = 0.14
+        upstream_done_ts: list[float] = []
+
+        class SlowSSEUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for idx in range(3):
+                    ev = f"event: content_block_delta\ndata: {json.dumps({'delta': {'text': f'tok{idx}'}})}\n\n".encode("utf-8")
+                    self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n")
+                    self.wfile.flush()
+                    if idx < 2:
+                        time.sleep(chunk_delay)
+                upstream_done_ts.append(time.perf_counter())
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        up_srv, up_url, _ = _start_ephemeral_server(SlowSSEUpstream)
+        self.mock_servers.append(up_srv)
+
+        eng = self._make_engine(gpu0_url=up_url, gpu0_token="tok")
+        router_srv, router_url, _ = _start_ephemeral_server(fr.make_handler(eng))
+        self.mock_servers.append(router_srv)
+
+        parsed = router_url.replace("http://", "").split(":")
+        conn = http.client.HTTPConnection(parsed[0], int(parsed[1]), timeout=5.0)
+        try:
+            body = json.dumps(
+                {
+                    "model": "fusen-local",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "Stream three tokens immediately."}],
+                }
+            ).encode("utf-8")
+            conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type", ""))
+            # #150 live cost headers attached on streaming SSE responses too!
+            self.assertIsNotNone(resp.getheader("X-Fusen-Saved-Usd"))
+            self.assertIsNotNone(resp.getheader("X-Fusen-Tokens-Saved"))
+
+            first_chunk_ts: float | None = None
+            chunks: list[bytes] = []
+            while True:
+                c = resp.read1(4096)
+                if not c:
+                    break
+                if first_chunk_ts is None:
+                    first_chunk_ts = time.perf_counter()
+                chunks.append(c)
+        finally:
+            conn.close()
+
+        self.assertIsNotNone(first_chunk_ts)
+        self.assertTrue(upstream_done_ts)
+        # First chunk MUST arrive strictly before upstream finished (zero buffering!)
+        self.assertLess(first_chunk_ts, upstream_done_ts[0] - 0.05)
+        full = b"".join(chunks).decode("utf-8")
+        self.assertIn("tok0", full)
+        self.assertIn("tok1", full)
+        self.assertIn("tok2", full)
+        self.assertGreaterEqual(eng.stats["stream_passthrough_count"], 1)
+
+    def test_133_keep_alive_pool_reuse_and_reconnect(self) -> None:
+        """#133: Persistent Keep-Alive pool reuses one TCP socket & auto-reconnects if peer drops."""
+        accepted_conns = 0
+        req_count = 0
+        lock = threading.Lock()
+        drop_next = {"flag": False}
+
+        class KeepAliveCountingServer(ThreadingHTTPServer):
+            def get_request(self):
+                nonlocal accepted_conns
+                req, addr = super().get_request()
+                with lock:
+                    accepted_conns += 1
+                return req, addr
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                nonlocal req_count
+                n = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(n)
+                with lock:
+                    req_count += 1
+                    cur = req_count
+                    should_drop = drop_next["flag"]
+                    if should_drop:
+                        drop_next["flag"] = False
+                if should_drop:
+                    # Abruptly close socket to simulate stale peer disconnect
+                    self.close_connection = True
+                    self.connection.close()
+                    return
+                out = json.dumps({"ok": True, "seq": cur}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = KeepAliveCountingServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.mock_servers.append(srv)
+
+        pool = fr._KeepAlivePool(max_per_host=4, max_idle_s=30.0)
+        url = f"http://127.0.0.1:{port}/decide"
+        for i in range(5):
+            st, _h, raw = pool.request_bytes("POST", url, b'{"k":1}', {"Content-Type": "application/json"}, timeout_s=5.0)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["seq"], i + 1)
+
+        stats = pool.stats()
+        self.assertEqual(stats["misses"], 1)
+        self.assertEqual(stats["hits"], 4)
+        self.assertEqual(accepted_conns, 1)
+
+        # Force abrupt close on reused connection -> pool must transparently reconnect and succeed!
+        drop_next["flag"] = True
+        st2, _h2, raw2 = pool.request_bytes("POST", url, b'{"k":2}', {"Content-Type": "application/json"}, timeout_s=5.0)
+        self.assertEqual(st2, 200)
+        self.assertTrue(json.loads(raw2)["ok"])
+        self.assertGreaterEqual(pool.stats()["reconnects"], 1)
+        pool.close_all()
+
+    def test_136_multihead_single_pass_and_router_forwarding(self) -> None:
+        """#136: Shared-prefix 4-head batched decision in WarmWeightLabState + `/v1/fusen/decide_multihead`."""
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+
+        class FakeLayer:
+            def __init__(self, t: Any) -> None:
+                self.keys = t.clone()
+                self.values = t.clone()
+                self.conv_states = [t.clone()]
+
+        class FakeCache:
+            def __init__(self, t: Any) -> None:
+                self.layers = [FakeLayer(t)]
+
+        st = wwd.WarmWeightLabState.__new__(wwd.WarmWeightLabState)
+        st.lock = threading.Lock()
+        st.device = "cpu"
+        st.base_model_path = Path("/mock")
+        st.initial_load_ms = 1.0
+        st.jobs_completed = 0
+        st.last_train_ms = 0.0
+        st.decisions_served = 0
+        st.batch_decisions_served = 0
+        st.multihead_decisions_served = 0
+        st.last_decide_ms = 0.0
+        st._prefix_kv_cache = {}
+        st._multihead_prefix_cache = {}
+        st.prefix_cache_hits = 0
+        st.prefix_cache_misses = 0
+        st.gc_cleanups = 0
+        st.cuda_frag_gc_threshold_mb = 512.0
+        st.rlcd_temperature = 1.0
+        st.rlcd_bias = 0.0
+        st.rlcd_meta = {"calibrated": True}
+        st.yes_tok_ids = [1]
+        st.no_tok_ids = [2]
+        st.choice_tok_ids = {ch: [3 + i] for i, ch in enumerate(wwd.CHOICE_LETTERS)}
+        st.score_tok_ids = {i: [12 + i] for i in range(10)}
+        st.ledger = wwd.ptel.PipelineSpanLedger(path=self.tmp / "mh_spans.jsonl")
+
+        class MultiheadFakeTokenizer:
+            padding_side = "right"
+            pad_token_id = 0
+
+            def __call__(self, texts: Any, return_tensors: str = "pt", padding: bool = False, truncation: bool = True, max_length: int = 1024, add_special_tokens: bool = True):
+                if isinstance(texts, str):
+                    texts = [texts]
+                seqs = []
+                for t in texts:
+                    if "tier_choice" in t:
+                        seqs.append([10, 20, 101])
+                    elif "safety_bool" in t:
+                        seqs.append([10, 20, 30, 102])
+                    elif "complexity_score" in t:
+                        seqs.append([10, 103])
+                    elif "escalation_risk" in t:
+                        seqs.append([10, 20, 104])
+                    else:
+                        seqs.append([7, 8, 9, 10])
+                max_l = max(len(s) for s in seqs)
+                padded, masks = [], []
+                for s in seqs:
+                    pad = [0] * (max_l - len(s))
+                    if self.padding_side == "left":
+                        padded.append(pad + s)
+                        masks.append([0] * len(pad) + [1] * len(s))
+                    else:
+                        padded.append(s + pad)
+                        masks.append([1] * len(s) + [0] * len(pad))
+                return {"input_ids": torch.tensor(padded, dtype=torch.long), "attention_mask": torch.tensor(masks, dtype=torch.long)}
+
+        class MultiheadFakeModel:
+            config = None
+            forward_batches: list[int] = []
+
+            def __call__(self, input_ids: Any, attention_mask: Any = None, cache: Any = None, past_key_values: Any = None, use_cache: bool = False):
+                bsz, seqlen = input_ids.shape
+                self.forward_batches.append(bsz)
+                if cache is not None and getattr(cache, "layers", None):
+                    # Ensure KV cache was properly expanded to match batch_size=4!
+                    assert cache.layers[0].keys.shape[0] == bsz
+                logits = torch.zeros((bsz, seqlen, 32), dtype=torch.float32)
+                for b in range(bsz):
+                    marker = int(input_ids[b, -1].item())
+                    if marker == 101:  # tier_choice -> B ("medium")
+                        logits[b, -1, 4] = 4.0
+                    elif marker == 102:  # safety_bool -> safe=True
+                        logits[b, -1, 1] = 3.5
+                        logits[b, -1, 2] = -1.5
+                    elif marker == 103:  # complexity_score -> digit 6
+                        logits[b, -1, 12 + 6] = 5.0
+                    elif marker == 104:  # escalation_risk -> False
+                        logits[b, -1, 1] = -2.0
+                        logits[b, -1, 2] = 3.0
+                c_out = FakeCache(torch.ones((bsz, 1, seqlen, 2))) if use_cache else None
+                return SimpleNamespace(logits=logits, cache=c_out, past_key_values=c_out)
+
+        st.tokenizer = MultiheadFakeTokenizer()
+        st.base_model = MultiheadFakeModel()
+
+        # First call: 1 prefix prefill (bsz=1) + 1 batched 4-head pass (bsz=4)
+        res1 = st.handle_decide_multihead(
+            {
+                "context": "Refactor parser module",
+                "prompt": "Update tokenize()",
+                "command": "pytest tests/test_parser.py",
+                "options": ["trivial", "medium", "frontier"],
+            }
+        )
+        self.assertEqual(res1["schema"], "fusen.decision.multihead/1")
+        self.assertTrue(res1["shared_prefix_used"])
+        self.assertFalse(res1["prefix_cache_hit"])
+        self.assertEqual(st.base_model.forward_batches, [1, 4])
+        self.assertEqual(res1["tier_choice"]["selected"], "medium")
+        self.assertTrue(res1["safety_bool"]["safe"])
+        self.assertGreater(res1["complexity_score"]["expected_score"], 5.0)
+        self.assertFalse(res1["escalation_risk"]["should_escalate"])
+
+        # Second call with identical context: prefix cache HIT -> ONLY 1 batched pass (bsz=4)!
+        res2 = st.handle_decide_multihead(
+            {
+                "context": "Refactor parser module",
+                "prompt": "Update tokenize()",
+                "command": "pytest tests/test_parser.py",
+                "options": ["trivial", "medium", "frontier"],
+            }
+        )
+        self.assertTrue(res2["prefix_cache_hit"])
+        self.assertEqual(res2["forward_passes"], 1)
+        self.assertEqual(st.base_model.forward_batches, [1, 4, 4])
+
+        # End-to-end HTTP test via WarmWeightLab handler + FusenRouter `/v1/fusen/decide_multihead`
+        wl_srv, wl_url, _ = _start_ephemeral_server(wwd.make_handler(st))
+        self.mock_servers.append(wl_srv)
+        eng = self._make_engine(decision_url=wl_url)
+        r_srv, r_url, _ = _start_ephemeral_server(fr.make_handler(eng))
+        self.mock_servers.append(r_srv)
+
+        code, mh_http = _http_post_json(
+            f"{r_url}/v1/fusen/decide_multihead",
+            {"context": "Check git status", "command": "git status", "options": ["trivial", "medium", "frontier"]},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(mh_http["schema"], "fusen.decision.multihead/1")
+        self.assertIn("tier_choice", mh_http)
+        self.assertIn("safety_bool", mh_http)
+        self.assertIn("complexity_score", mh_http)
+        self.assertIn("escalation_risk", mh_http)
+        self.assertEqual(eng.stats["tier0_fusen_decision"], 4)
+
+    def test_139_async_jsonl_flusher_batching_and_flush(self) -> None:
+        """#139: `_AsyncJsonlFlusher` batches >=32 entries without blocking hot path + explicit flush()."""
+        log_path = self.tmp / "async_routes.jsonl"
+        flusher = fr._AsyncJsonlFlusher(log_path, flush_interval_s=5.0, batch_size=32)
+        try:
+            t0 = time.perf_counter()
+            for i in range(40):
+                flusher.enqueue({"seq": i, "tier": "tier_1_inkling_gpu0"})
+            enqueue_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(enqueue_ms, 50.0)
+            # Wait briefly for >=32 batch wake, then flush remainder deterministically
+            time.sleep(0.05)
+            flusher.flush()
+            lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 40)
+            self.assertEqual([x["seq"] for x in lines], list(range(40)))
+            self.assertGreaterEqual(flusher.flush_batches, 1)
+        finally:
+            flusher.close()
+
+    def test_140_unix_domain_socket_listener(self) -> None:
+        """#140: Optional AF_UNIX listener serves identical `make_handler(engine)` over Unix socket."""
+        sock_path = self.tmp / "fusen.sock"
+        eng = self._make_engine()
+        unix_srv = fr.create_unix_http_server(sock_path, eng)
+        threading.Thread(target=unix_srv.serve_forever, daemon=True).start()
+        self.mock_servers.append(unix_srv)
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3.0)
+            s.connect(str(sock_path))
+            s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            chunks = []
+            while True:
+                data = s.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        raw = b"".join(chunks).decode("utf-8")
+        self.assertIn("200 OK", raw)
+        body = json.loads(raw.split("\r\n\r\n", 1)[1])
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["service"], "fusen-meta-model-router")
+
+    def test_141_142_143_147_preprocessing_optimizers_and_150_cost_headers(self) -> None:
+        """#141 noise strip, #142 re-read dedup, #143 1h cache TTL, #147 schema minify, #150 cost headers."""
+        # #141 Noise stripping (>1,500 chars with ANSI, \r progress, Compiling spam, duplicate stack frames)
+        noisy_lines = (
+            ["\x1b[32mStarting build...\x1b[0m"]
+            + ["[=>      ] 10%\r[===>    ] 50%\r[========] 100% done"]
+            + [f"   Compiling crate_{i} v0.1.{i} (/workspace/crate_{i})" for i in range(40)]
+            + ['  File "/app/router.py", line 42, in dispatch', "    return handle(req)"] * 8
+            + ["ERROR: assertion failed on line 99"]
+        )
+        noisy_blob = "\n".join(noisy_lines)
+        self.assertGreater(len(noisy_blob), 1500)
+        msgs_noise = [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": noisy_blob}]}
+        ]
+        cleaned_msgs, stripped_bytes = fr.strip_tool_output_noise(msgs_noise)
+        cleaned_txt = cleaned_msgs[0]["content"][0]["content"]
+        self.assertGreater(stripped_bytes, 1000)
+        self.assertNotIn("\x1b[", cleaned_txt)
+        self.assertNotIn("10%", cleaned_txt)
+        self.assertIn("[========] 100% done", cleaned_txt)
+        self.assertIn("repetitive build lines stripped", cleaned_txt)
+        self.assertIn("repeated frame x8", cleaned_txt)
+        self.assertIn("ERROR: assertion failed on line 99", cleaned_txt)
+
+        # #142 Duplicate re-read suppression (>800 chars identical SHA-256 across turns)
+        file_dump = "\n".join(f"def helper_{i}(x: int) -> int:\n    return x + {i}" for i in range(40))
+        self.assertGreater(len(file_dump), 800)
+        msgs_dup = [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": file_dump}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Analyzing file..."}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r2", "content": file_dump}]},
+        ]
+        dedup_msgs, sup_cnt, dup_bytes = fr.suppress_duplicate_rereads(msgs_dup)
+        self.assertEqual(sup_cnt, 1)
+        self.assertGreater(dup_bytes, 700)
+        self.assertEqual(dedup_msgs[0]["content"][0]["content"], fr.REREAD_DEDUP_STUB)
+        self.assertEqual(dedup_msgs[2]["content"][0]["content"], file_dump)
+
+        # #143 Extended 1-hour prompt cache TTL via header AND env var
+        req_cache = {
+            "system": [{"type": "text", "text": "You are a systems architect.", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "read_file", "description": "Read a file", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+        }
+        up_hdr, cnt_hdr = fr.apply_extended_cache_ttl(req_cache, {"x-fusen-cache-ttl": "1h"})
+        self.assertEqual(cnt_hdr, 2)
+        self.assertEqual(up_hdr["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        self.assertEqual(up_hdr["tools"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+
+        with mock.patch.dict(os.environ, {"FUSEN_CACHE_TTL_1H": "1"}):
+            up_env, cnt_env = fr.apply_extended_cache_ttl({"system": "Base system prompt", "tools": [{"name": "bash", "input_schema": {"type": "object"}}]})
+        self.assertEqual(cnt_env, 2)
+        self.assertEqual(up_env["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        self.assertEqual(up_env["tools"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+
+        # #147 Tool JSON Schema minification (>200-char verbose description + examples)
+        verbose_tools = [
+            {
+                "name": "search_repo",
+                "description": (
+                    "Search files across the repository using ripgrep.   \n\n   "
+                    "Supports glob filters, case-insensitive matching, and context lines.\n\n"
+                    "Example:\n```json\n{\"pattern\": \"def main\", \"glob\": \"*.py\", \"max_results\": 50}\n```\n"
+                    "Additional verbose explanation that repeats the example usage across multiple lines "
+                    "and wastes tokens on every single turn of an agentic session."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "Regex pattern to search for." + ("   extra whitespace   " * 15) + "\nExamples: foo.*bar, class Foo",
+                            "examples": ["def main", "class Router"],
+                        },
+                        "limit": {"type": "integer"},
+                    },
+                },
+            }
+        ]
+        min_tools, min_bytes = fr.minify_tool_schemas(verbose_tools)
+        self.assertGreater(min_bytes, 150)
+        self.assertEqual(min_tools[0]["name"], "search_repo")
+        self.assertEqual(min_tools[0]["input_schema"]["required"], ["pattern"])
+        self.assertEqual(min_tools[0]["input_schema"]["properties"]["pattern"]["type"], "string")
+        self.assertEqual(min_tools[0]["input_schema"]["properties"]["limit"]["type"], "integer")
+        self.assertNotIn("```json", min_tools[0]["description"])
+        self.assertNotIn("examples", min_tools[0]["input_schema"]["properties"]["pattern"])
+
+        # End-to-end integration through FusenRouterEngine verifying all stats + #150 cost headers!
+        captured_payload: dict[str, Any] = {}
+
+        def fake_fwd(_url: str, payload: dict, _in_h: dict, _ex_h: dict, timeout_s: float = 180.0):
+            captured_payload.update(payload)
+            resp = fr._build_anthropic_response("claude-opus-5-5", "ok", "t-opt", "tier_3_frontier_opus")
+            return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+        eng = self._make_engine()
+        full_body = {
+            "model": "fusen-max",
+            "system": "System instructions for coding.",
+            "tools": verbose_tools,
+            "messages": [
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a1", "content": file_dump}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Checking..."}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a2", "content": noisy_blob}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Reading again..."}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a3", "content": file_dump}, {"type": "text", "text": "Fix the bug."}]},
+            ],
+        }
+        with mock.patch.object(eng, "_forward_http", side_effect=fake_fwd):
+            code, _ct, _raw, out_hdrs = eng.handle_inference("anthropic", full_body, {"x-fusen-cache-ttl": "1h"})
+
+        self.assertEqual(code, 200)
+        self.assertGreater(eng.stats["tool_noise_bytes_stripped"], 0)
+        self.assertEqual(eng.stats["duplicate_rereads_suppressed"], 1)
+        self.assertGreater(eng.stats["tool_schema_bytes_minified"], 0)
+        self.assertGreater(eng.stats["cache_ttl_1h_upgrades"], 0)
+        # Verify #150 live cost overlay headers
+        self.assertIn("X-Fusen-Saved-Usd", out_hdrs)
+        self.assertIn("X-Fusen-Tokens-Saved", out_hdrs)
+        self.assertGreater(float(out_hdrs["X-Fusen-Saved-Usd"]), 0.0)
+        self.assertGreater(int(out_hdrs["X-Fusen-Tokens-Saved"]), 0)
+        self.assertEqual(captured_payload["system"][-1]["cache_control"].get("ttl"), "1h")
+
+    def test_148_429_529_fast_failover_and_149_stall_detector(self) -> None:
+        """#148 fast-failover on HTTP 429/529 + #149 first-chunk token-velocity stall detector."""
+        seen_models: list[str] = []
+
+        class FlakyAndStallingUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                mdl = body.get("model", "")
+                seen_models.append(mdl)
+
+                if mdl in ("claude-opus-5-5", "claude-sonnet-5-5") and not body.get("stream"):
+                    # Simulate HTTP 529 Anthropic overloaded across cloud frontier models!
+                    raw = json.dumps({"error": {"type": "overloaded_error"}}).encode("utf-8")
+                    self.send_response(529)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if mdl == "claude-opus-5-5" and body.get("stream"):
+                    # Simulate streaming stall before first chunk!
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    time.sleep(0.5)
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                    return
+
+                # Healthy failover (`claude-qwen`)
+                if body.get("stream"):
+                    ev = b'event: content_block_delta\ndata: {"delta":{"text":"failover-stream-ok"}}\n\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+
+                out = json.dumps(fr._build_anthropic_response(mdl, f"rescued-by:{mdl}", "t-fb", "fallback")).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        up_srv, up_url, _ = _start_ephemeral_server(FlakyAndStallingUpstream)
+        self.mock_servers.append(up_srv)
+
+        eng = self._make_engine(loopgate_url=up_url)
+        r_srv, r_url, _ = _start_ephemeral_server(fr.make_handler(eng))
+        self.mock_servers.append(r_srv)
+
+        # 1. #148: HTTP 529 on claude-opus-5-5 -> immediate failover to claude-qwen
+        with mock.patch.object(fr, "_load_gemini_api_key", return_value=""):
+            c1, _ct1, raw1, h1 = _http_post_raw(
+                f"{r_url}/v1/messages",
+                json.dumps({"model": "fusen-max", "messages": [{"role": "user", "content": "Architecture review"}]}).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+        self.assertEqual(c1, 200)
+        self.assertIn(b"rescued-by:claude-qwen", raw1)
+        self.assertEqual(h1.get("x-fusen-failover"), "429_529_fast_failover")
+        self.assertEqual(eng.stats["fast_failover_429_529"], 1)
+
+        # 2. #149: First-chunk stall (>0.12s) on streaming opus -> stall detected & fails over to streaming qwen!
+        with mock.patch.object(fr, "_load_gemini_api_key", return_value=""):
+            c2, ct2, raw2, h2 = _http_post_raw(
+                f"{r_url}/v1/messages",
+                json.dumps({"model": "fusen-max", "stream": True, "messages": [{"role": "user", "content": "Stream design"}]}).encode("utf-8"),
+                {"Content-Type": "application/json", "X-Fusen-Stall-Timeout": "0.12"},
+            )
+        self.assertEqual(c2, 200)
+        self.assertIn("text/event-stream", ct2)
+        self.assertIn(b"failover-stream-ok", raw2)
+        self.assertEqual(h2.get("x-fusen-failover"), "stall_failover")
+        self.assertGreaterEqual(eng.stats["stream_stalls_detected"], 1)
+
+    def test_198_cuda_fragmentation_watchdog_and_gc_endpoint(self) -> None:
+        """#198: Expose CUDA frag stats in `/healthz`, `POST /gc`, and auto-empty_cache when frag > 512 MB."""
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+
+        st = wwd.WarmWeightLabState.__new__(wwd.WarmWeightLabState)
+        st.lock = threading.Lock()
+        st.device = "cuda:0"
+        st.base_model_path = Path("/mock")
+        st.initial_load_ms = 12.3
+        st.jobs_completed = 0
+        st.last_train_ms = 0.0
+        st.decisions_served = 0
+        st.batch_decisions_served = 0
+        st.multihead_decisions_served = 0
+        st.last_decide_ms = 0.0
+        st._prefix_kv_cache = {}
+        st._multihead_prefix_cache = {}
+        st.prefix_cache_hits = 0
+        st.prefix_cache_misses = 0
+        st.gc_cleanups = 0
+        st.cuda_frag_gc_threshold_mb = 512.0
+        st.tf32_enabled = True
+        st.cudnn_benchmark = True
+        st.compiled = False
+        st.compile_error = None
+        st.precision_mode = "bf16"
+        st.rlcd_meta = {"calibrated": True}
+
+        mem_state = {"alloc": 2000 * 1024 * 1024, "res": 2700 * 1024 * 1024, "empty_calls": 0}
+
+        def fake_empty_cache() -> None:
+            mem_state["empty_calls"] += 1
+            mem_state["res"] = 2050 * 1024 * 1024
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "memory_allocated", side_effect=lambda: mem_state["alloc"]),
+            mock.patch.object(torch.cuda, "memory_reserved", side_effect=lambda: mem_state["res"]),
+            mock.patch.object(torch.cuda, "empty_cache", side_effect=fake_empty_cache),
+        ):
+            wl_srv, wl_url, _ = _start_ephemeral_server(wwd.make_handler(st))
+            self.mock_servers.append(wl_srv)
+
+            # 1. GET /healthz exposes cuda_allocated_mb, cuda_reserved_mb, cuda_frag_mb, gc_cleanups
+            hc, hbody = _http_get_json(f"{wl_url}/healthz")
+            self.assertEqual(hc, 200)
+            self.assertEqual(hbody["cuda_allocated_mb"], 2000.0)
+            self.assertEqual(hbody["cuda_reserved_mb"], 2700.0)
+            self.assertEqual(hbody["cuda_frag_mb"], 700.0)
+            self.assertEqual(hbody["gc_cleanups"], 0)
+            self.assertTrue(hbody["tf32_enabled"])
+            self.assertTrue(hbody["cudnn_benchmark"])
+
+            # 2. Automatic fragmentation watchdog triggers empty_cache when frag > 512 MB!
+            with st.lock:
+                triggered = st._maybe_auto_gc_locked()
+            self.assertTrue(triggered)
+            self.assertEqual(mem_state["empty_calls"], 1)
+            self.assertEqual(st.gc_cleanups, 1)
+
+            # Now frag is 50 MB (<= 512 MB) -> should NOT trigger again
+            with st.lock:
+                triggered2 = st._maybe_auto_gc_locked()
+            self.assertFalse(triggered2)
+            self.assertEqual(mem_state["empty_calls"], 1)
+
+            # 3. Manual POST /gc endpoint defragments on demand
+            mem_state["res"] = 2600 * 1024 * 1024
+            gc_code, gc_res = _http_post_json(f"{wl_url}/gc", {})
+            self.assertEqual(gc_code, 200)
+            self.assertEqual(gc_res["schema"], "fusen.weightlab.gc/1")
+            self.assertEqual(gc_res["gc_cleanups"], 2)
+            self.assertEqual(gc_res["freed_mb"], 550.0)
 
 
 if __name__ == "__main__":

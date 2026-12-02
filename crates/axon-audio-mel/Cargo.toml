@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "axon-audio-mel"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Native Rust SIMD-friendly Mel-Spectrogram & FP64 Windowed-Sinc Audio Sidecar (#189)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
