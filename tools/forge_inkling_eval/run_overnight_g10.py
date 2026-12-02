@@ -36,8 +36,10 @@ if str(HERE) not in sys.path:
 import cortex_loop_v4 as cl4  # noqa: E402
 import cortex_wave_v4 as cw4  # noqa: E402
 import cortex_wave_v5 as cw5  # noqa: E402
+import megabrain_harvest as mbh  # noqa: E402
 import oracle_synthesizer as osyn  # noqa: E402
 import run_eval  # noqa: E402
+import trainloop_bridge as tlb  # noqa: E402
 
 DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_AXON_LOOP = AXON_ROOT / "target" / "debug" / "axon-loop"
@@ -310,8 +312,10 @@ def main() -> int:
     ap.add_argument("--forge-intel", type=Path, default=DEFAULT_FORGE_INTEL)
     ap.add_argument("--axon-loop", type=Path, default=DEFAULT_AXON_LOOP)
     ap.add_argument("--weightlab-base-model", default="/root/models/Qwen3.5-4B@851bf6e8")
+    ap.add_argument("--weightlab-objective", choices=["sft", "dpo", "grpo"], default="sft")
     ap.add_argument("--corpus", choices=["default", "hard", "all"], default="default")
     ap.add_argument("--weightlab-gens", default="5,10", help="Comma-separated generation numbers to trigger offline WeightLab consolidation")
+    ap.add_argument("--trainloop-intake", action="store_true", help="Ingest scrubbed verified Loopgate (trainloop) trajectories + drift/security canary governor")
     ap.add_argument("--skip-live-train", action="store_true", help="Use dry-run WeightLab instead of live GPU 0 PyTorch train")
     args = ap.parse_args()
     weightlab_gens = {int(x.strip()) for x in args.weightlab_gens.split(",") if x.strip()}
@@ -341,6 +345,20 @@ def main() -> int:
 
     all_tasks = load_all_tasks(args.corpus)
     verified_dev_trajectories: list[dict[str, Any]] = []
+    if args.trainloop_intake:
+        tl_res = tlb.harvest_trainloop_to_cortex(out_dir=out_dir / "trainloop_intake", forge_bin=args.forge_intel)
+        tl_traj_path = Path(tl_res["exported_trajectories_path"])
+        if tl_traj_path.is_file():
+            for line in tl_traj_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    verified_dev_trajectories.append(json.loads(line))
+        print(
+            f"[{utc_now()}] Loopgate (trainloop) intake loaded: "
+            f"{len(verified_dev_trajectories)} scrubbed verified trajectories, "
+            f"{tl_res['mined_primitives_count']} mined primitives, "
+            f"{tl_res['secrets_redacted']} secrets redacted",
+            flush=True,
+        )
     history: list[dict[str, Any]] = []
 
     # Check existing archive so campaign is safely resumable!
@@ -525,8 +543,12 @@ def main() -> int:
         offload_bps = int(round((prim_offloads * 10_000) / n_tasks))
         wall_ms = int(round((time.perf_counter() - t0) * 1000.0))
 
-        # Monotonic accuracy ratchet + hard WrongAcc == 0!
-        promote = (wrong_acc == 0) and (pass_bps >= best_promoted_bps)
+        # 5b. MegaBrain Drift & Security Canary Governor check (zero secret leaks allowed!)
+        canary_gov = mbh.evaluate_live_drift_and_security(
+            candidate_responses=[t["verified_fix"] for t in verified_dev_trajectories[-8:]],
+        )
+        # Monotonic accuracy ratchet + hard WrongAcc == 0 + zero security/secret violations!
+        promote = (wrong_acc == 0) and (pass_bps >= best_promoted_bps) and (canary_gov["decision"] != "ROLLBACK")
         arch_now = loop_call(args.axon_loop, store_dir, ["cortex-loop", "archive", "--campaign", args.campaign_id])
         cur_epoch = int(arch_now["campaign_epoch"])
         parent_gen = arch_now.get("active_generation")
@@ -599,8 +621,8 @@ def main() -> int:
                             "--target-template", "model.layers.{layer}.mlp.down_proj",
                             "--layers", "0..3",
                             "--rank", "4", "--alpha", "8", "--epochs", "2", "--max-seq-len", "256",
-                            "--objective", "sft",
-                            "--edit-name", f"overnight-g{gen}-sft",
+                            "--objective", args.weightlab_objective,
+                            "--edit-name", f"overnight-g{gen}-{args.weightlab_objective}",
                             "--out-dir", str(wl_dir / "adapter_out"),
                         ],
                         capture_output=True,
