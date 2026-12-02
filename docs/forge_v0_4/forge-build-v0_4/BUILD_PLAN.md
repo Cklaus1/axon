@@ -6,8 +6,8 @@ The v0.3 build plan governs the Semantic profile and is unchanged. This plan cov
 
 No model runtime change needed.
 
-1. `MicroMachineManifest` and the logical interface, with typed values.
-2. Three native MicroMachines: answer normalizer, exact equivalence checker, consensus reducer.
+1. `ForgePrimitiveManifest` and the logical interface, with typed values.
+2. Three native Forge Primitives: answer normalizer, exact equivalence checker, consensus reducer.
 3. Verification engine: all-completion drain, order invariance, conflict blocking, status separation.
 4. `IntelligenceEvidencePayload` and `IntelligenceExperimentProfile` attached to canonical identities.
 5. A fixed loop strategy profile executed by the existing coding loop, with the direct single-attempt baseline.
@@ -19,7 +19,7 @@ Exit: one frozen model, baseline against fixed strategy, independent oracle, pai
 
 1. Guard with base/candidate classification and flake control.
 2. `PathwayGraph` contract, compiler and the pure rewrites.
-3. Registration of admitted MicroMachines through CX-11 into the CX-34 registry.
+3. Registration of admitted Forge Primitives through CX-11 into the CX-34 registry.
 4. Runtime seam step 1-2 in CERE: capability projection, cancellation acknowledgement, per-request accounting.
 
 ## P2 — learned candidates

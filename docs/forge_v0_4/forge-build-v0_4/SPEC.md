@@ -15,7 +15,7 @@ A conforming implementation declares which profiles it implements.
 | Profile | Compiles | Normative text |
 |---|---|---|
 | Forge Semantic | programs: SIR, transforms, migrations, build programs, backends | Axon Forge v0.3 `SPEC.md`, pinned in `integration/INPUT_LOCK.json` |
-| Forge Intelligence | cognition: MicroMachines, verification plans, pathway graphs, weight-space cores and bindings, performance variants | `profiles/intelligence/SPEC.md` |
+| Forge Intelligence | cognition: Forge Primitives, verification plans, pathway graphs, weight-space cores and bindings, performance variants | `profiles/intelligence/SPEC.md` |
 
 The profiles are independent. Forge Intelligence MAY use Forge Semantic (Guard uses SemanticDiff where a frontend exists) and MUST NOT redefine any v0.3 contract.
 
@@ -23,7 +23,7 @@ The profiles are independent. Forge Intelligence MAY use Forge Semantic (Guard u
 
 ### Forge MUST own
 
-v0.3 section 2 list, unchanged, plus: `MicroMachineManifest`, the verification engine and its evidence payload, Guard, `PathwayGraph`, `WeightSpaceCore`, `WeightSpaceBinding`, the Performance Compiler and its report payload, and Forge conformance for both profiles.
+v0.3 section 2 list, unchanged, plus: `ForgePrimitiveManifest`, the verification engine and its evidence payload, Guard, `PathwayGraph`, `WeightSpaceCore`, `WeightSpaceBinding`, the Performance Compiler and its report payload, and Forge conformance for both profiles.
 
 ### Forge MUST NOT own
 
@@ -41,7 +41,7 @@ Forge uses typed references and projections into those owners.
 
 ## 4. Semantic classes
 
-Unchanged from v0.3 section 3: `semantic_invariant`, `implementation_strategy`, `optimization_parameter`. In the Intelligence profile, a capability contract and its mandatory verification obligations are semantic invariants; a MicroMachine implementation, a pathway graph and a weight-space binding are implementation strategies; fan-out, budgets and thresholds are optimization parameters.
+Unchanged from v0.3 section 3: `semantic_invariant`, `implementation_strategy`, `optimization_parameter`. In the Intelligence profile, a capability contract and its mandatory verification obligations are semantic invariants; a ForgePrimitive implementation, a pathway graph and a weight-space binding are implementation strategies; fan-out, budgets and thresholds are optimization parameters.
 
 ## 5. Candidate rule
 
@@ -57,7 +57,7 @@ Every Forge output is a candidate.
 Forge does not define a second format for learned functions.
 
 - A learned function with typed input and output (adapter, small model, classifier head, probe) is a Neural Program. It uses the CX-36 source, package, identity and release contracts under the CX-23 lifecycle.
-- A non-neural capability is a MicroMachine and uses `schemas/micromachine-manifest.schema.json`.
+- A non-neural capability is a ForgePrimitive and uses `schemas/forge-primitive-manifest.schema.json`.
 - A weight-space binding is neither. It does not expose `invoke(input) -> output`; it reads and writes inside a host model's forward pass. It uses `schemas/weight-space-binding.schema.json`, adopts CX-36's canonical JSON profile, identity construction and detached-release rule by reference, and is not a `.np`. Any separable learned component of a binding SHOULD be a `.np` referenced from the binding.
 
 ## 7. Evidence, experiments, strategies

@@ -1,0 +1,42 @@
+{
+  "schema": "forge.intel.primitive/1",
+  "id": "forge.intel.exact_calculator",
+  "revision": "1",
+  "kind": "deterministic_function",
+  "contract": {
+    "input_schema_ref": "cl22:0e5d98968a42bae416d5c4d84536f5324c4c4381621ce5916005b5ae063d2f16",
+    "output_schema_ref": "cl22:27add41473213fd69b6a002b6bd59f46189ecfeadfad7d04b94deb99b3438082",
+    "semantics_ref": "cl22:0aa13a1207e8b17ec7281a8b8b9d08ddff1aa7deabb6daccb519448c11637b36",
+    "preconditions": [
+      "the input is a record with exactly expression",
+      "expression is non-empty and at most 2048 bytes of supported arithmetic tokens"
+    ],
+    "postconditions": [
+      "rational is the exact reduced fraction in i128 arithmetic",
+      "decimal is exact terminating decimal text or null when non-terminating"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:0b48def5f7762ab033d7599238cadf79f0d4c902d337dda205f49dedd3b4ee04",
+      "numeric_profile": "exact_i128_rational",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.exact_calculator@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:8c639203118bea1e73656f4a6c017c38259f73bcb669be32f372fd2ce164f8d3",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "division by zero and i128 overflow return ERROR rather than approximate values",
+    "exponents are bounded to integer values in [-64, 64]",
+    "expression nesting depth is bounded to 32"
+  ],
+  "provenance_ref": "cl22:d6bef8b553efc17fdabc40bf7cd2499adc290f02e2e96fa6a91f319fa83e3cd1"
+}

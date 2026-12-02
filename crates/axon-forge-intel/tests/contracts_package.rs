@@ -397,7 +397,7 @@ fn sha256sums_matches_the_package() {
     for required in [
         "conformance/fixtures.json",
         "conformance/vectors/core.json",
-        "schemas/micromachine-manifest.schema.json",
+        "schemas/forge-primitive-manifest.schema.json",
         "integration/INPUT_LOCK.json",
         "CHANGELOG_v0_4.md",
     ] {

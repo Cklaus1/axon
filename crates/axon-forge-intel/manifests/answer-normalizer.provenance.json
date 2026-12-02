@@ -2,7 +2,7 @@
   "schema": "axon-forge-intel.provenance/1",
   "capability": "forge.intel.answer_normalizer@1",
   "origin": "written for the Axon repository under tasks/forge-intel-spec.md item FI-2",
-  "source_path": "crates/axon-forge-intel/src/micromachine/normalizer.rs",
+  "source_path": "crates/axon-forge-intel/src/primitive/normalizer.rs",
   "derived_from": [],
   "learned": false
 }

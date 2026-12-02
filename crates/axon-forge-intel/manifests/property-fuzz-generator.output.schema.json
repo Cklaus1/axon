@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "property fuzz generator output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seed",
+    "corner_case_count",
+    "cases"
+  ],
+  "properties": {
+    "seed": {
+      "type": "integer"
+    },
+    "corner_case_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cases": {
+      "type": "array"
+    }
+  }
+}

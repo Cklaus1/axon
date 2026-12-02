@@ -1,4 +1,4 @@
-//! The typed values a MicroMachine takes and returns.
+//! The typed values a ForgePrimitive takes and returns.
 
 use std::collections::BTreeMap;
 
@@ -46,6 +46,14 @@ impl TypedValue {
         }
     }
 
+    /// The integer, if this is an integer.
+    pub fn as_integer(&self) -> Option<i64> {
+        match self {
+            TypedValue::Integer(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     /// The fields, if this is a record.
     pub fn as_record(&self) -> Option<&BTreeMap<String, TypedValue>> {
         match self {
@@ -78,7 +86,7 @@ impl TypedValue {
             Value::Bool(b) => TypedValue::Boolean(*b),
             Value::Number(n) => TypedValue::Integer(n.as_i64().ok_or_else(|| {
                 ForgeError::refused(
-                    "micromachine.value",
+                    "primitive.value",
                     "input",
                     format!("{n} is not an exact integer in the signed 64-bit range"),
                 )

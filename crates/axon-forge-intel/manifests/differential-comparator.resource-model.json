@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.differential_comparator@1",
+  "input_unit": "candidate snapshots",
+  "max_input_units": 64,
+  "step_unit": "one per candidate test result, fingerprint entry, and ranking pass",
+  "worst_case_steps": 65536,
+  "worst_case_bytes": 262144
+}

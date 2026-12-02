@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.static_invariant_checker@1",
+  "statements": [
+    "Strips string literals and comments before scanning source lines.",
+    "Checks selected rules from no_banned_apis, no_input_mutation, no_bare_except, no_unbounded_loop, require_return, no_float_equality.",
+    "Returns passed=true iff violation_count == 0."
+  ]
+}

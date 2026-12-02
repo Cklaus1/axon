@@ -1,0 +1,8 @@
+{
+  "schema": "axon-forge-intel.provenance/1",
+  "capability": "forge.intel.differential_comparator@1",
+  "origin": "written for the Axon repository under Forge Wave C.1",
+  "source_path": "crates/axon-forge-intel/src/primitive/diff_compare.rs",
+  "derived_from": [],
+  "learned": false
+}

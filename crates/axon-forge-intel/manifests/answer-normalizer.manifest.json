@@ -1,5 +1,5 @@
 {
-  "schema": "forge.intel.micromachine/1",
+  "schema": "forge.intel.primitive/1",
   "id": "forge.intel.answer_normalizer",
   "revision": "1",
   "kind": "deterministic_function",
@@ -20,7 +20,7 @@
     {
       "implementation_id": "native_rust",
       "backend": "native_cpu",
-      "artifact_digest": "sha256:3b043fd034cb9e8b9498b2e81ddbbffa630e70258bcd6af3a7666a0d1bbe1483",
+      "artifact_digest": "sha256:8d7620cb7d7404528d9e258362f15afaea60229c9d73e0a94b6a61fe4efe9990",
       "numeric_profile": "exact_text_and_u128",
       "learned": false
     }
@@ -40,5 +40,5 @@
     "text is not Unicode-normalized",
     "units, sets and tuples are not answer types of this revision"
   ],
-  "provenance_ref": "cl22:4c7e8a10270059e9180124fb5a237d2d195fde21b4c7859d50ce489d2046b4e2"
+  "provenance_ref": "cl22:7edfb370ae88b9ebe5cdc5812bed6b5f8ceaa1df7e2e09493004e1320c98131a"
 }

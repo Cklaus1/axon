@@ -14,7 +14,7 @@ CERE Forge v0.5 is a separate specification written without access to Axon. Its 
 
 | CERE Forge v0.5 | v0.4 |
 |---|---|
-| MicroMachine ABI (section 4) | `micromachine-abi.md`, narrowed to non-neural capabilities; `verify` moved out of the capability |
+| ForgePrimitive ABI (section 4) | `forge-primitive-abi.md`, narrowed to non-neural capabilities; `verify` moved out of the capability |
 | Verification engine, evidence classes, consensus (sections 5, 6) | `verification-engine.md` |
 | Guard (section 7) | `guard.md` |
 | Rapid pathways, graph compilation (section 8) | `pathway-graph.md` |
@@ -34,7 +34,7 @@ CERE Forge v0.5 is a separate specification written without access to Axon. Its 
 | Looper state machine, checkpoints, compute ledger (section 6, CP3) | workflow owner and Compute Fabric; Forge keeps a strategy profile |
 | Experiment registry, preregistration, statistics (CP6) | CX-33 |
 | MetaLoopers (section 13) | CX-29 |
-| Neural MicroMachines (section 9) | CX-23 lifecycle, CX-36 format |
+| Neural Forge Primitives (section 9) | CX-23 lifecycle, CX-36 format |
 | `tenant_id` on every contract | CX-03 principal and project; runtime scope binding in `runtime-seam.md` |
 
 ### Moved to the runtime

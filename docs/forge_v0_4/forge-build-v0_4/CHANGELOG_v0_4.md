@@ -1,7 +1,7 @@
 # Changelog v0.4 (DRAFT)
 
 - Forge becomes one candidate compiler with two profiles. v0.3 is the Semantic profile, unchanged and referenced by hash.
-- New Intelligence profile: MicroMachine contract, verification engine, Guard, pathway graphs, weight-space core and binding, Performance Compiler, loop strategy profile, runtime seam.
+- New Intelligence profile: ForgePrimitive contract, verification engine, Guard, pathway graphs, weight-space core and binding, Performance Compiler, loop strategy profile, runtime seam.
 - Ownership matrix extended with CX-22, CX-23, CX-36, CX-34 registry, CX-20, CX-21 and CERE Inference rows.
 - Nine new schemas under `https://axon-forge/spec/v0.4/`. No v0.3 schema is changed or reused.
 - Conformance vectors I001-I032. I001-I023 have structural fixtures.

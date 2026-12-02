@@ -20,10 +20,10 @@
 //! text. A type this revision does not declare is answered `unknown`.
 
 use super::{
-    AnswerType, Applicability, Context, ExecutionResult, MicroMachine, Native, ResourceEstimate,
+    AnswerType, Applicability, Context, ExecutionResult, ForgePrimitive, Native, ResourceEstimate,
     TypedValue,
 };
-use crate::contracts::MicroMachineManifest;
+use crate::contracts::ForgePrimitiveManifest;
 use crate::error::Result;
 use crate::proc::CancelToken;
 
@@ -42,7 +42,7 @@ enum Parsed {
 }
 
 impl AnswerNormalizer {
-    /// `<id>@<revision>` of this MicroMachine.
+    /// `<id>@<revision>` of this ForgePrimitive.
     pub const CAPABILITY: &'static str = "forge.intel.answer_normalizer@1";
     /// The checked-in manifest.
     pub const MANIFEST_JSON: &'static str =
@@ -85,8 +85,8 @@ impl AnswerNormalizer {
     }
 }
 
-impl MicroMachine for AnswerNormalizer {
-    fn manifest(&self) -> &MicroMachineManifest {
+impl ForgePrimitive for AnswerNormalizer {
+    fn manifest(&self) -> &ForgePrimitiveManifest {
         &self.0.manifest
     }
 

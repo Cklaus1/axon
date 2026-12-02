@@ -2505,3 +2505,26 @@ fn sites_are_listed_in_a_fixed_order() {
         .iter()
         .all(|site| site.request("test.r@1") == memo("n0")));
 }
+
+#[test]
+fn compile_refuses_memoized_non_head_node_on_a_cycle() {
+    let mut s = looped(true);
+    // Find a non-loop-head node that participates in the loop cycle and mark it memoized.
+    let body_id = s
+        .nodes
+        .iter()
+        .find(|n| !n.loop_head && n.node_id != s.entry)
+        .expect("loop body node")
+        .node_id
+        .clone();
+    for node in &mut s.nodes {
+        if node.node_id == body_id {
+            node.memoized = true;
+        }
+    }
+    let err = compile(&s, REGISTRY).unwrap_err();
+    assert!(
+        err.to_string().contains("cycle") && err.to_string().contains("I027"),
+        "{err}"
+    );
+}

@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.perf_bench_oracle@1",
+  "input_unit": "candidate benchmark series",
+  "max_input_units": 64,
+  "step_unit": "one per timing sample sort, percentile computation, and candidate ranking pass",
+  "worst_case_steps": 65536,
+  "worst_case_bytes": 524288
+}

@@ -10,7 +10,7 @@
     "axon_experiment_ref": {"type": "string", "minLength": 1},
     "candidate_ref": {"type": "string", "minLength": 1},
     "incumbent_ref": {"type": "string", "minLength": 1},
-    "mutation_class": {"enum": ["micromachine_implementation", "verification_plan", "pathway_graph", "loop_strategy", "weight_space_core", "weight_space_binding", "neural_program", "performance_variant", "recurrence_profile", "weight_edit"]},
+    "mutation_class": {"enum": ["forge_primitive_implementation", "verification_plan", "pathway_graph", "loop_strategy", "weight_space_core", "weight_space_binding", "neural_program", "performance_variant", "recurrence_profile", "weight_edit"]},
     "hard_invariants": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "baselines": {"type": "array", "minItems": 1, "items": {"type": "string"}, "contains": {"const": "direct_native"}},
     "workload_ref": {"type": "string"},

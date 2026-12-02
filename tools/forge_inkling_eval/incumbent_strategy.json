@@ -1,0 +1,38 @@
+{
+  "strategy_ref": "strategy:inkling-cortex-wave-incumbent-v2",
+  "kind": "repair",
+  "bounds": {
+    "max_depth": 2,
+    "max_concurrent_children": 2,
+    "max_iterations": 8,
+    "max_retries": 1
+  },
+  "waves": [
+    {
+      "wave": 0,
+      "action": "fast_path",
+      "max_fan_out": 1,
+      "verification_plan_ref": "plan:visible-plus-static"
+    },
+    {
+      "wave": 1,
+      "action": "independent_methods",
+      "max_fan_out": 2,
+      "verification_plan_ref": "plan:diff-fingerprint-quorum"
+    },
+    {
+      "wave": 2,
+      "action": "return_inconclusive"
+    }
+  ],
+  "termination": [
+    "repeated_action",
+    "budget_exhausted",
+    "deadline"
+  ],
+  "mandatory_obligation_refs": [
+    "ob:pinned-visible-tests",
+    "ob:static-invariants",
+    "ob:forge-guard-regression"
+  ]
+}

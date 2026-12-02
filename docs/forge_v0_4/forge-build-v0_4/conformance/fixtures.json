@@ -1,8 +1,8 @@
 {
   "description": "Inert structural fixtures. Every identifier and digest is a placeholder. Each case is a base fixture plus an optional mutation; `expect` is whether the schema accepts it.",
   "bases": {
-    "micromachine-manifest": {
-      "schema": "forge.intel.micromachine/1",
+    "forge-primitive-manifest": {
+      "schema": "forge.intel.primitive/1",
       "id": "math.rational_equivalence",
       "revision": "1",
       "kind": "deterministic_function",
@@ -64,7 +64,7 @@
       "schema": "forge.intel.ws-core/1",
       "id": "calc.fixed_decimal",
       "revision": "1",
-      "micromachine_ref": "fixture:mm@1",
+      "primitive_ref": "fixture:mm@1",
       "ir_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "wire_types": ["bounded_int", "one_hot_symbol"],
       "numeric_profile": {"dtype": "fp32", "overflow_policy": "reject", "max_abs_intermediate": "16777216"},
@@ -153,11 +153,11 @@
     }
   },
   "cases": [
-    {"vector": "I001", "schema": "micromachine-manifest", "expect": true},
-    {"vector": "I001", "schema": "micromachine-manifest", "set": {"status": "approved"}, "expect": false},
-    {"vector": "I002", "schema": "micromachine-manifest", "set": {"implementations.0.learned": true}, "expect": false},
-    {"vector": "I003", "schema": "micromachine-manifest", "delete": ["applicability_guard_ref"], "expect": false},
-    {"vector": "I003", "schema": "micromachine-manifest", "delete": ["fallback"], "expect": false},
+    {"vector": "I001", "schema": "forge-primitive-manifest", "expect": true},
+    {"vector": "I001", "schema": "forge-primitive-manifest", "set": {"status": "approved"}, "expect": false},
+    {"vector": "I002", "schema": "forge-primitive-manifest", "set": {"implementations.0.learned": true}, "expect": false},
+    {"vector": "I003", "schema": "forge-primitive-manifest", "delete": ["applicability_guard_ref"], "expect": false},
+    {"vector": "I003", "schema": "forge-primitive-manifest", "delete": ["fallback"], "expect": false},
 
     {"vector": "I004", "schema": "intelligence-evidence-payload", "expect": true},
     {"vector": "I004", "schema": "intelligence-evidence-payload", "delete": ["axon_evidence_ref"], "expect": false},

@@ -1,11 +1,11 @@
-# MicroMachine contract
+# ForgePrimitive contract
 
-A MicroMachine is a non-neural capability: deterministic function, algorithm, symbolic or SMT solver, solver configuration, oracle, certificate checker, reducer, diagnostic or recovery procedure, dataset, performance model, or weight-space core.
+A ForgePrimitive is a non-neural capability: deterministic function, algorithm, symbolic or SMT solver, solver configuration, oracle, certificate checker, reducer, diagnostic or recovery procedure, dataset, performance model, or weight-space core.
 
 ## Logical interface
 
 ```text
-manifest() -> MicroMachineManifest
+manifest() -> ForgePrimitiveManifest
 supports(input, context) -> Applicable | Unsupported | Unknown
 estimate(input, context) -> ResourceEstimate
 execute(input, context, cancellation) -> ExecutionResult
@@ -33,7 +33,7 @@ Inputs and outputs are typed: exact integer or rational scalars, strings, struct
 
 ## Registration
 
-A MicroMachine enters the CX-34 registry as a `CapabilityArtifact` only through CX-11 admission (G34-admission-only). The manifest fields map onto the CX-34 record: contract, types, applicability, effect ceiling, fallback. Forge does not keep a registry; it may keep a revision-bound projection.
+A ForgePrimitive enters the CX-34 registry as a `CapabilityArtifact` only through CX-11 admission (G34-admission-only). The manifest fields map onto the CX-34 record: contract, types, applicability, effect ceiling, fallback. Forge does not keep a registry; it may keep a revision-bound projection.
 
 ## Initial set
 

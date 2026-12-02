@@ -41,10 +41,20 @@
 //! result is compiled again.
 
 mod check;
+pub mod exec;
 pub mod ops;
 mod rewrite;
 mod source;
+pub mod ws_lower;
 
+pub use exec::{
+    execute_pathway, execute_pathway_arena, ArenaSlot, CapabilityDispatcher, CompositionState,
+    DispatchError, MemoCache, PathwayRunContext, PathwayRunResult, TableDispatcher, TypedArena,
+};
+pub use ws_lower::{
+    eval_weight_space_batch, lower_pathway_to_weight_space, lower_piecewise_to_weight_space,
+    PiecewiseReflex,
+};
 pub use rewrite::{rewrite, sites, RewriteRequest, RewriteSite};
 pub use source::{
     InputPort, NodeDeterminism, PathwaySource, PortRef, SourceEdge, SourceNode, SOURCE_SCHEMA_TAG,

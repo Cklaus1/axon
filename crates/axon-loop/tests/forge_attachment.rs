@@ -1158,7 +1158,7 @@ fn a_store_holding_an_event_this_binary_does_not_know_is_refused() {
 /// document stored anywhere else is in a directory this check does not guard.
 #[test]
 fn each_attachment_directory_refuses_a_deleted_history_on_its_own() {
-    const ALL: [&str; 12] = [
+    const ALL: [&str; 14] = [
         "plans",
         "admissions",
         "evaluations",
@@ -1168,6 +1168,8 @@ fn each_attachment_directory_refuses_a_deleted_history_on_its_own() {
         "contexts",
         "candidate-sets",
         "task-manifests",
+        "forge-primitives",
+        "cortex-loop-receipts",
         PROFILES,
         REPORTS,
         EVIDENCE,
@@ -1195,4 +1197,260 @@ fn each_attachment_directory_refuses_a_deleted_history_on_its_own() {
             }
         }
     }
+}
+
+// ── CX-33 paired evaluation intake (`forge evaluate`) ────────────────────────
+
+fn forge_eval_request(
+    id: &str,
+    plan_ref: &Ref,
+    recommendation: &str,
+    cand_accepted: u64,
+    cand_wrong: u64,
+    limitations: Vec<&str>,
+    evidence_class: &str,
+    verification_status: &str,
+    with_receipt: bool,
+) -> forge::AttachRequest {
+    let exp_ref = format!("{id}@{plan_ref}");
+    let tasks_total = 20u64;
+    let base_accepted = 15u64;
+    let mut ev = json!({
+        "axon_evidence_ref": r('e'),
+        "kind": "oracle",
+        "subject_ref": "cand:v2",
+        "evidence_class": evidence_class,
+        "execution_status": "SUCCESS",
+        "verification_status": verification_status,
+        "oracle_ref": "oracle:pinned-suite",
+        "oracle_independent_of_candidate": true,
+        "observations": {},
+    });
+    if with_receipt {
+        ev["external_execution_ref"] = json!(r('f'));
+    }
+    forge::AttachRequest {
+        schema: forge::AttachRequestSchema,
+        experiment_id: id.into(),
+        plan_ref: plan_ref.clone(),
+        profile: json!({
+            "axon_experiment_ref": exp_ref,
+            "candidate_ref": "cand:v2",
+            "incumbent_ref": "inc:v1",
+            "mutation_class": "loop_strategy",
+            "hard_invariants": ["inv:no-wrong-accept"],
+            "baselines": ["direct_native"],
+        }),
+        performance_reports: vec![json!({
+            "axon_evidence_ref": r('d'),
+            "axon_experiment_ref": exp_ref,
+            "candidate_ref": "cand:v2",
+            "incumbent_ref": "inc:v1",
+            "workload_ref": "wl:repair-20",
+            "baselines": ["direct_native"],
+            "arms": [
+                {
+                    "arm": "direct_native",
+                    "tasks_total": tasks_total,
+                    "verified_successes": base_accepted,
+                    "accepted": base_accepted,
+                    "wrong_accepted": 0,
+                    "abstained": tasks_total - base_accepted,
+                    "timed_out": 0,
+                    "cancel_requested": 0,
+                    "cancel_acknowledged": 0,
+                    "metrics": {}
+                },
+                {
+                    "arm": "cand:v2",
+                    "tasks_total": tasks_total,
+                    "verified_successes": cand_accepted,
+                    "accepted": cand_accepted,
+                    "wrong_accepted": cand_wrong,
+                    "abstained": tasks_total - cand_accepted,
+                    "timed_out": 0,
+                    "cancel_requested": 0,
+                    "cancel_acknowledged": 0,
+                    "metrics": {}
+                }
+            ],
+            "recommendation": recommendation,
+            "is_admission": false,
+            "measurement_limitations": limitations,
+        })],
+        evidence_payloads: vec![ev],
+    }
+}
+
+#[test]
+fn forge_evaluate_holds_research_tier_and_e2_and_submits_protected_verified_win() {
+    use axon_loop::forge::{evaluate, ForgeEvaluationDecision, PreregisteredBars};
+
+    // 1. E2-only or limitation-bearing attachment stays HOLD.
+    let w_hold = world();
+    let p_hold = register(&w_hold, "exp-hold", 1);
+    forge::attach(
+        &w_hold.s,
+        &forge_eval_request("exp-hold", &p_hold, "SUBMIT", 18, 0, vec![], "E2", "PASS", false),
+    )
+    .unwrap();
+    let res_hold = evaluate(&w_hold.s, "exp-hold", &PreregisteredBars::default()).unwrap();
+    assert_eq!(res_hold.decision, ForgeEvaluationDecision::Hold);
+    assert!(
+        res_hold.reasons.iter().any(|r| r.contains("E3/E4/E5")),
+        "{:?}",
+        res_hold.reasons
+    );
+
+    // 2. Measurement limitations (e.g. mock/synthetic run) stay HOLD even with E3.
+    let w_lim = world();
+    let p_lim = register(&w_lim, "exp-lim", 1);
+    forge::attach(
+        &w_lim.s,
+        &forge_eval_request(
+            "exp-lim",
+            &p_lim,
+            "SUBMIT",
+            18,
+            0,
+            vec!["device_ms unknown"],
+            "E3",
+            "PASS",
+            true,
+        ),
+    )
+    .unwrap();
+    let res_lim = evaluate(&w_lim.s, "exp-lim", &PreregisteredBars::default()).unwrap();
+    assert_eq!(res_lim.decision, ForgeEvaluationDecision::Hold);
+    assert!(res_lim
+        .reasons
+        .iter()
+        .any(|r| r.contains("measurement_limitations")));
+
+    // 3. Wrong accepted > 0 or FAIL evidence yields REJECT.
+    let w_rej = world();
+    let p_rej = register(&w_rej, "exp-rej", 1);
+    forge::attach(
+        &w_rej.s,
+        &forge_eval_request("exp-rej", &p_rej, "SUBMIT", 18, 1, vec![], "E3", "PASS", true),
+    )
+    .unwrap();
+    let res_rej = evaluate(&w_rej.s, "exp-rej", &PreregisteredBars::default()).unwrap();
+    assert_eq!(res_rej.decision, ForgeEvaluationDecision::Reject);
+    assert!(res_rej.reasons.iter().any(|r| r.contains("wrong_accepted")));
+
+    // 4. Protected E3 PASS with independent oracle + execution receipt + SUBMIT win -> SUBMIT_READY!
+    let w_ok = world();
+    let p_ok = register(&w_ok, "exp-ok", 1);
+    forge::attach(
+        &w_ok.s,
+        &forge_eval_request("exp-ok", &p_ok, "SUBMIT", 18, 0, vec![], "E3", "PASS", true),
+    )
+    .unwrap();
+    let bars = PreregisteredBars {
+        min_tasks: 20,
+        min_accepted_delta: 2,
+        ..PreregisteredBars::default()
+    };
+    let res_ok = evaluate(&w_ok.s, "exp-ok", &bars).unwrap();
+    assert_eq!(res_ok.decision, ForgeEvaluationDecision::SubmitReady);
+    assert!(res_ok.reasons.is_empty(), "{:?}", res_ok.reasons);
+    assert_eq!(res_ok.protected_pass_payloads, 1);
+    assert_eq!(res_ok.baseline_accepted, Some(15));
+    assert_eq!(res_ok.candidate_accepted, Some(18));
+    assert!(res_ok.intake_ref.as_str().starts_with("cl22:"));
+}
+
+#[test]
+fn cx34_live_primitive_registry_gates_on_submit_ready_and_i002() {
+    use axon_loop::forge::{evaluate, PreregisteredBars};
+    use axon_loop::primitives::{admit, list, show, AdmitPrimitiveSchema, PrimitiveAdmitRequest};
+
+    let sample_manifest = |learned: bool| {
+        json!({
+            "schema": "forge.intel.primitive/1",
+            "id": "forge.intel.compiled_clamp",
+            "revision": "1",
+            "kind": "deterministic_function",
+            "implementations": [{
+                "implementation_id": "compiled_wasm",
+                "backend": "wasm",
+                "artifact_digest": format!("sha256:{}", "a".repeat(64)),
+                "numeric_profile": "exact_i64_wasm_mvp",
+                "learned": learned
+            }],
+            "reference_implementation_id": "compiled_wasm"
+        })
+    };
+
+    // 1. HOLD experiment (E2 only) MUST be refused CX-11 admission!
+    let w_hold = world();
+    let p_hold = register(&w_hold, "exp-p-hold", 1);
+    forge::attach(
+        &w_hold.s,
+        &forge_eval_request("exp-p-hold", &p_hold, "SUBMIT", 18, 0, vec![], "E2", "PASS", false),
+    )
+    .unwrap();
+    let ev_hold = evaluate(&w_hold.s, "exp-p-hold", &PreregisteredBars::default()).unwrap();
+    let err_hold = admit(
+        &w_hold.s,
+        &PrimitiveAdmitRequest {
+            schema: AdmitPrimitiveSchema,
+            experiment_id: "exp-p-hold".into(),
+            intake_ref: ev_hold.intake_ref,
+            issuer_ref: OpaqueRef::new("op:admitter").unwrap(),
+            manifest: sample_manifest(false),
+            artifact_uri: Some("file:///tmp/module.wasm".into()),
+        },
+    )
+    .unwrap_err();
+    assert!(err_hold.to_string().contains("not SUBMIT_READY"), "{err_hold}");
+
+    // 2. Protected E3 SUBMIT_READY experiment refuses `learned: true` (I002), then admits `learned: false`!
+    let w_ok = world();
+    let p_ok = register(&w_ok, "exp-p-ok", 1);
+    forge::attach(
+        &w_ok.s,
+        &forge_eval_request("exp-p-ok", &p_ok, "SUBMIT", 18, 0, vec![], "E3", "PASS", true),
+    )
+    .unwrap();
+    let ev_ok = evaluate(&w_ok.s, "exp-p-ok", &PreregisteredBars::default()).unwrap();
+
+    let err_learned = admit(
+        &w_ok.s,
+        &PrimitiveAdmitRequest {
+            schema: AdmitPrimitiveSchema,
+            experiment_id: "exp-p-ok".into(),
+            intake_ref: ev_ok.intake_ref.clone(),
+            issuer_ref: OpaqueRef::new("op:admitter").unwrap(),
+            manifest: sample_manifest(true),
+            artifact_uri: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err_learned.to_string().contains("learned == false"), "{err_learned}");
+
+    let req = PrimitiveAdmitRequest {
+        schema: AdmitPrimitiveSchema,
+        experiment_id: "exp-p-ok".into(),
+        intake_ref: ev_ok.intake_ref.clone(),
+        issuer_ref: OpaqueRef::new("op:admitter").unwrap(),
+        manifest: sample_manifest(false),
+        artifact_uri: Some("file:///tmp/compiled_clamp.wasm".into()),
+    };
+    let (entry, recorded_now) = admit(&w_ok.s, &req).unwrap();
+    assert!(recorded_now);
+    assert_eq!(entry.capability, "forge.intel.compiled_clamp@1");
+
+    // Idempotent repeat returns recorded_now == false with same ledger_seq.
+    let (entry2, recorded2) = admit(&w_ok.s, &req).unwrap();
+    assert!(!recorded2);
+    assert_eq!(entry2.ledger_seq, entry.ledger_seq);
+
+    // Live CX-34 list & show verify manifest bytes from ledger.
+    let reg = list(&w_ok.s).unwrap();
+    assert_eq!(reg.count, 1);
+    let shown = show(&w_ok.s, "forge.intel.compiled_clamp@1").unwrap();
+    assert_eq!(shown.entry.manifest_ref, entry.manifest_ref);
+    assert_eq!(shown.manifest["id"], json!("forge.intel.compiled_clamp"));
 }

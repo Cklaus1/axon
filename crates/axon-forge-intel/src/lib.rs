@@ -14,7 +14,7 @@
 //! | module | item |
 //! |---|---|
 //! | [`error`], [`proc`], [`contracts`] | FI-1 |
-//! | [`micromachine`] | FI-2 |
+//! | [`primitive`] | FI-2 |
 //! | [`verify`] | FI-3 |
 //! | [`attach`] | FI-4 |
 //! | [`strategy`], [`mod@bench`] | FI-5 |
@@ -26,12 +26,18 @@
 pub mod attach;
 pub mod bench;
 pub mod contracts;
+pub mod cortex_loop;
+pub mod cortex_loop_v3;
+pub mod cortex_loop_v5;
 pub mod error;
 pub mod guard;
-pub mod micromachine;
+pub mod primitive;
+pub mod orchestrate;
 pub mod pathway;
 pub mod perf;
 pub mod proc;
+pub mod registry;
+pub mod rsi;
 pub mod strategy;
 pub mod verify;
 pub mod ws;

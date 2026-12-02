@@ -15,8 +15,8 @@ Still known by title or cross-reference only: CX-04, 05, 06, 10, 16, 21, 37, Com
 ## 1. Findings
 1. **Axon Forge v0.3 is a compiler substrate with no authority.** It owns SemanticIR, SemanticDiff, Transform, Migration, MetaExecution, BuildProgram/BuildGraph, backend adapters, diagnostics, bootstrap packs and truth resolution. It must not own experiments, evidence lineage, admission, grants, isolation, activation or resource inventory (SPEC section 2).
 2. **CX-22 is the CERE Forge mission statement, already written.** "Compile recurring cognition into cheaper guarded representations", per function family, with applicability guards, fallback, drift handling and an economic objective. This covers CERE Forge's Discover, Compile, Neural, Pathways routing and most of the performance economics.
-3. **CX-23 is the CERE Forge neural MicroMachine, already written.** A typed learned function artifact with a manifest, pinned base model, applicability guard, fallback, no-silent-base-fallback and output-is-data rules. Its "shared-base registry" runtime (section 6) is what CERE Inference would host.
-4. **CERE Forge is broader than CX-22 and CX-23 in four places:** the verification engine (execution consensus, oracles, Guard), deterministic and symbolic MicroMachines with an execute/verify ABI, weight-space work (WSM circuit compiler, R1 recurrence, FP-Solve), and the Performance Compiler.
+3. **CX-23 is the CERE Forge neural ForgePrimitive, already written.** A typed learned function artifact with a manifest, pinned base model, applicability guard, fallback, no-silent-base-fallback and output-is-data rules. Its "shared-base registry" runtime (section 6) is what CERE Inference would host.
+4. **CERE Forge is broader than CX-22 and CX-23 in four places:** the verification engine (execution consensus, oracles, Guard), deterministic and symbolic Forge Primitives with an execute/verify ABI, weight-space work (WSM circuit compiler, R1 recurrence, FP-Solve), and the Performance Compiler.
 5. **CERE Forge duplicates Axon in the control plane.** CP1-CP8, the evidence envelope, gate decision, release bundle, library promotion pointer and maturity ladder restate concerns that Axon Forge v0.3 already delegates to CX-03/11/13/18/32/33/34.
 6. **All three are compilers that emit candidates.** Axon Forge compiles programs, CX-22/23 compile cognition, CERE Forge compiles both plus weights. None may promote its own output. That shared shape is the basis for unifying them.
 
@@ -73,7 +73,7 @@ Authority column follows Axon Forge v0.3 `OWNERSHIP.md` where a row exists there
 | Applicability guard, fallback, de-specialization | CX-22 | none | implements | enforces at dispatch | none |
 | Neural program lifecycle and skill compiler | CX-23 | none | implements | none | none |
 | Neural program source, package and manifest format | CX-36 | none | consumer; no second manifest | loads by immutable ID | none |
-| MicroMachine ABI for deterministic and symbolic assets (`supports`/`estimate`/`execute`/`verify`) | Forge | none | owner | none | caller |
+| ForgePrimitive ABI for deterministic and symbolic assets (`supports`/`estimate`/`execute`/`verify`) | Forge | none | owner | none | caller |
 | Verification engine: execution consensus, oracles, differential and property checks | Forge | none | owner of the machinery; verdicts are evidence payloads | none | caller |
 | Guard: reproducer-backed change validation | Forge | uses semantic diff | owner | none | consumer; owns the merge |
 | Pathway graph IR and graph compilation | Forge | none | owner | none | none |
@@ -137,8 +137,8 @@ Resolved in the v0.4 draft:
 1. **A or B.** B. Axon Forge v0.3 is the Forge Semantic profile, referenced by hash and unchanged.
 2. **Package or notes.** Package. Nine schemas, 32 conformance vectors, a structural validator.
 3. **External Looper.** Forge defines no loop runtime. A task loop is a strategy profile bound to a Cortex `StrategyArtifact`; the workflow owner executes it and Compute Fabric holds the budget. The Looper named by CERE Forge v0.5 was still not found as code.
-4. **MicroMachine.** The Forge Intelligence contract for non-neural capabilities. `verify` is removed from the capability and belongs to the verification engine. Learned functions are CX-36 Neural Programs.
-5. **WSM implant versus `.np`.** Neither becomes a profile of the other. CX-36 v1 models a typed `invoke` and prohibits serialized live model state; a binding intervenes inside the host's forward pass. The core is a MicroMachine, the binding is a separate Forge candidate artifact that adopts CX-36 canonicalization, identity construction and detached release, and separable learned parts (gates, probes) are `.np` components.
+4. **ForgePrimitive.** The Forge Intelligence contract for non-neural capabilities. `verify` is removed from the capability and belongs to the verification engine. Learned functions are CX-36 Neural Programs.
+5. **WSM implant versus `.np`.** Neither becomes a profile of the other. CX-36 v1 models a typed `invoke` and prohibits serialized live model state; a binding intervenes inside the host's forward pass. The core is a ForgePrimitive, the binding is a separate Forge candidate artifact that adopts CX-36 canonicalization, identity construction and detached release, and separable learned parts (gates, probes) are `.np` components.
 
 Still open, listed in `profiles/intelligence/SPEC.md` section 12 of the package:
 1. Whether Cortex owners accept decision 5 or prefer a CX-36 revision with an in-forward execution kind.

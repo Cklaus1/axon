@@ -313,6 +313,16 @@ pub fn executable_digest(id: &str, e: &RegisteredExecutable) -> Acf1Ref {
         .expect("acf1 + sha256 hex")
 }
 
+/// `acf1:` identity of the qualified Linux guest rootfs interpreter (`LINUX_GUEST_AXON_ID`),
+/// matching the check performed by [`submit`] on `linux-microvm-protected`.
+pub fn linux_guest_executable_digest(guest_axon_sha256: &str) -> Acf1Ref {
+    Acf1Ref::new(axon_cortex::runner::fabric_executable_digest(
+        backend::LINUX_GUEST_AXON_ID,
+        guest_axon_sha256,
+    ))
+    .expect("acf1 + sha256 hex")
+}
+
 /// `acf1:` identity of a single-file workspace version (same canonicaliser).
 pub fn workspace_digest(rel_path: &str, bytes: &[u8]) -> Acf1Ref {
     Acf1Ref::new(axon_cortex::runner::fabric_workspace_digest(

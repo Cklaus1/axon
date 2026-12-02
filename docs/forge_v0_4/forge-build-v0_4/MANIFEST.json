@@ -18,7 +18,7 @@
     "status_file": "IMPLEMENTATION_STATUS.md",
     "implemented": [
       "typed contracts for the nine forge.intel.* schemas",
-      "MicroMachine interface and three native MicroMachines",
+      "ForgePrimitive interface and three native Forge Primitives",
       "verification engine (plan, run, reduce)",
       "evidence payload and experiment profile builders around caller-supplied references",
       "loop strategy profile and bench harness over cortex repair",

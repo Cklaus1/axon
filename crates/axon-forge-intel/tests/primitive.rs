@@ -1,5 +1,5 @@
-//! FI-2: the MicroMachine interface, the `id@revision` table and the three
-//! native MicroMachines with their checked-in manifests.
+//! FI-2: the ForgePrimitive interface, the `id@revision` table and the three
+//! native Forge Primitives with their checked-in manifests.
 
 mod common;
 
@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 
 use axon_forge_intel::contracts::{
     validate_and_check, Backend, Contract, ContractKind, Determinism, ExecutionStatus, Fallback,
-    Implementation, MicroMachineKind, MicroMachineManifest, SideEffects,
+    Implementation, ForgePrimitiveKind, ForgePrimitiveManifest, SideEffects,
 };
 use axon_forge_intel::error::ForgeError;
-use axon_forge_intel::micromachine::{
+use axon_forge_intel::primitive::{
     declared_estimate, source_digest, AnswerNormalizer, AnswerType, Applicability, Bound,
-    ConsensusReducer, Context, ExactEquivalenceChecker, ExecutionResult, MicroMachine,
-    ResourceModel, Table, TypedValue,
+    ConsensusReducer, ConstraintSolver, Context, DifferentialComparator, ExactCalculator,
+    ExactEquivalenceChecker, ExecutionResult, ForgePrimitive, PerfBenchOracle,
+    PropertyFuzzGenerator, ResourceModel, StaticInvariantChecker, Table, TypedValue,
 };
 use axon_forge_intel::proc::CancelToken;
 use axon_forge_intel::verify::{reduce, EventBatch};
@@ -24,6 +25,12 @@ use serde_json::{json, Value};
 const NORMALIZER: &str = "forge.intel.answer_normalizer@1";
 const EQUIVALENCE: &str = "forge.intel.exact_equivalence@1";
 const REDUCER: &str = "forge.intel.consensus_reducer@1";
+const CALCULATOR: &str = "forge.intel.exact_calculator@1";
+const COMPARATOR: &str = "forge.intel.differential_comparator@1";
+const STATIC_CHECKER: &str = "forge.intel.static_invariant_checker@1";
+const FUZZ_GEN: &str = "forge.intel.property_fuzz_generator@1";
+const SMT_SOLVER: &str = "forge.intel.constraint_solver@1";
+const PERF_ORACLE: &str = "forge.intel.perf_bench_oracle@1";
 
 // ---------------------------------------------------------------- helpers
 
@@ -53,7 +60,7 @@ fn pair(left: Value, right: Value) -> TypedValue {
 
 /// The canonical form the normalizer gives, or `None` when it does not
 /// succeed. Asserts the no-partial-answer rule on the way.
-fn normalize(mm: &dyn MicroMachine, answer_type: &str, raw: &str) -> Option<String> {
+fn normalize(mm: &dyn ForgePrimitive, answer_type: &str, raw: &str) -> Option<String> {
     let input = raw_answer(answer_type, raw);
     let result = mm.execute(&input, &ctx(), &live());
     assert_whole(&result);
@@ -105,36 +112,78 @@ fn doc_ref_of(name: &str) -> String {
 fn the_three() -> [(
     &'static str,
     &'static str,
-    MicroMachineKind,
+    ForgePrimitiveKind,
     &'static str,
     &'static [u8],
-); 3] {
+); 9] {
     [
         (
             "answer-normalizer",
             NORMALIZER,
-            MicroMachineKind::DeterministicFunction,
+            ForgePrimitiveKind::DeterministicFunction,
             AnswerNormalizer::MANIFEST_JSON,
             AnswerNormalizer::SOURCE,
         ),
         (
             "exact-equivalence",
             EQUIVALENCE,
-            MicroMachineKind::Oracle,
+            ForgePrimitiveKind::Oracle,
             ExactEquivalenceChecker::MANIFEST_JSON,
             ExactEquivalenceChecker::SOURCE,
         ),
         (
             "consensus-reducer",
             REDUCER,
-            MicroMachineKind::Reducer,
+            ForgePrimitiveKind::Reducer,
             ConsensusReducer::MANIFEST_JSON,
             ConsensusReducer::SOURCE,
+        ),
+        (
+            "exact-calculator",
+            CALCULATOR,
+            ForgePrimitiveKind::DeterministicFunction,
+            ExactCalculator::MANIFEST_JSON,
+            ExactCalculator::SOURCE,
+        ),
+        (
+            "differential-comparator",
+            COMPARATOR,
+            ForgePrimitiveKind::Reducer,
+            DifferentialComparator::MANIFEST_JSON,
+            DifferentialComparator::SOURCE,
+        ),
+        (
+            "static-invariant-checker",
+            STATIC_CHECKER,
+            ForgePrimitiveKind::Diagnostic,
+            StaticInvariantChecker::MANIFEST_JSON,
+            StaticInvariantChecker::SOURCE,
+        ),
+        (
+            "property-fuzz-generator",
+            FUZZ_GEN,
+            ForgePrimitiveKind::DeterministicFunction,
+            PropertyFuzzGenerator::MANIFEST_JSON,
+            PropertyFuzzGenerator::SOURCE,
+        ),
+        (
+            "constraint-solver",
+            SMT_SOLVER,
+            ForgePrimitiveKind::SmtSolver,
+            ConstraintSolver::MANIFEST_JSON,
+            ConstraintSolver::SOURCE,
+        ),
+        (
+            "perf-bench-oracle",
+            PERF_ORACLE,
+            ForgePrimitiveKind::Oracle,
+            PerfBenchOracle::MANIFEST_JSON,
+            PerfBenchOracle::SOURCE,
         ),
     ]
 }
 
-/// A valid input for each MicroMachine, by capability.
+/// A valid input for each ForgePrimitive, by capability.
 fn valid_input(capability: &str) -> TypedValue {
     match capability {
         NORMALIZER => raw_answer("rational", " 6 / -4 "),
@@ -147,11 +196,42 @@ fn valid_input(capability: &str) -> TypedValue {
              "role": "", "execution_status": "SUCCESS", "mechanical": true},
             {"type": "started", "run_id": "r3"}
         ]})),
+        CALCULATOR => tv(json!({"expression": "0.1 + 0.2"})),
+        COMPARATOR => tv(json!({"candidates": [{
+            "candidate_ref": "cand:a",
+            "patch_lines": 4,
+            "trusted_results": {"t1": true},
+            "generated_results": {"g1": true},
+            "fingerprints": {"i1": "42"}
+        }]})),
+        STATIC_CHECKER => tv(json!({
+            "language": "python",
+            "source": "def f(x):\n    return x + 1\n",
+            "rules": ["no_banned_apis", "no_input_mutation"]
+        })),
+        FUZZ_GEN => tv(json!({
+            "seed": 42,
+            "count": 6,
+            "parameters": [{"name": "xs", "param_type": "int_list", "min": -5, "max": 5}]
+        })),
+        SMT_SOLVER => tv(json!({
+            "mode": "sat",
+            "num_vars": 2,
+            "clauses": [[1, 2], [-1, 2]]
+        })),
+        PERF_ORACLE => tv(json!({
+            "baseline_samples_us": [1000, 1020, 1010, 990, 1005],
+            "candidates": [{
+                "candidate_ref": "cand:fast",
+                "equivalent": true,
+                "samples_us": [100, 105, 98, 102, 101]
+            }]
+        })),
         other => panic!("no input for {other}"),
     }
 }
 
-/// Inputs no MicroMachine of the table accepts, plus per-capability ones.
+/// Inputs no ForgePrimitive of the table accepts, plus per-capability ones.
 fn bad_inputs(capability: &str) -> Vec<(TypedValue, Applicability)> {
     use Applicability::{Unknown, Unsupported};
     let mut out: Vec<(TypedValue, Applicability)> = [
@@ -350,13 +430,43 @@ fn bad_inputs(capability: &str) -> Vec<(TypedValue, Applicability)> {
                 Unsupported,
             ),
         ],
+        CALCULATOR => vec![
+            (json!({"expression": ""}), Unsupported),
+            (json!({"expression": "sin(1)"}), Unsupported),
+            (json!({"expression": "1 + 2", "extra": true}), Unsupported),
+        ],
+        COMPARATOR => vec![
+            (json!({"candidates": []}), Unsupported),
+            (json!({"candidates": [], "extra": 1}), Unsupported),
+            (json!({"candidates": [{"candidate_ref": ""}]}), Unsupported),
+        ],
+        STATIC_CHECKER => vec![
+            (json!({"language": "ruby", "source": "x", "rules": ["no_banned_apis"]}), Unsupported),
+            (json!({"language": "python", "source": "x", "rules": []}), Unsupported),
+            (json!({"language": "python", "source": "x", "rules": ["unknown_rule"]}), Unsupported),
+        ],
+        FUZZ_GEN => vec![
+            (json!({"seed": 1, "count": 0, "parameters": [{"name": "a", "param_type": "int"}]}), Unsupported),
+            (json!({"seed": 1, "count": 65, "parameters": [{"name": "a", "param_type": "int"}]}), Unsupported),
+            (json!({"seed": 1, "count": 3, "parameters": [{"name": "a", "param_type": "bogus"}]}), Unsupported),
+        ],
+        SMT_SOLVER => vec![
+            (json!({"mode": "unknown"}), Unsupported),
+            (json!({"mode": "sat", "num_vars": 0, "clauses": []}), Unsupported),
+            (json!({"mode": "interval_set", "intervals_a": [[5, 2]], "intervals_b": []}), Unsupported),
+        ],
+        PERF_ORACLE => vec![
+            (json!({"baseline_samples_us": [], "candidates": []}), Unsupported),
+            (json!({"baseline_samples_us": [0, 1, 2], "candidates": [{"candidate_ref": "a", "equivalent": true, "samples_us": [1, 1, 1]}]}), Unsupported),
+            (json!({"baseline_samples_us": [100, 100, 100], "candidates": [{"candidate_ref": "a", "equivalent": true, "samples_us": [50, 50, 50]}], "min_speedup_ppm": 500000}), Unsupported),
+        ],
         other => panic!("no inputs for {other}"),
     };
     out.extend(specific.into_iter().map(|(v, a)| (tv(v), a)));
     out
 }
 
-/// A random typed value: garbage for every MicroMachine with overwhelming
+/// A random typed value: garbage for every ForgePrimitive with overwhelming
 /// probability, and shaped like their inputs often enough to reach the
 /// deeper guards.
 fn random_value(rng: &mut SplitMix64, depth: u32) -> Value {
@@ -396,7 +506,7 @@ fn random_value(rng: &mut SplitMix64, depth: u32) -> Value {
     }
 }
 
-/// A value in the shape of one MicroMachine's input, with fields drawn at
+/// A value in the shape of one ForgePrimitive's input, with fields drawn at
 /// random: valid about as often as not, so both answers of the guard occur.
 fn shaped_value(rng: &mut SplitMix64) -> Value {
     const TYPES: [&str; 7] = [
@@ -436,10 +546,23 @@ fn shaped_value(rng: &mut SplitMix64) -> Value {
 // ------------------------------------------------------------ the table
 
 #[test]
-fn the_table_maps_id_at_revision_to_the_three_micromachines() {
+fn the_table_maps_id_at_revision_to_the_three_primitives() {
     let table = Table::builtin().unwrap();
     let held: Vec<String> = table.capabilities().iter().map(|c| c.to_string()).collect();
-    assert_eq!(held, [NORMALIZER, EQUIVALENCE, REDUCER]);
+    assert_eq!(
+        held,
+        [
+            NORMALIZER,
+            EQUIVALENCE,
+            REDUCER,
+            CALCULATOR,
+            COMPARATOR,
+            STATIC_CHECKER,
+            FUZZ_GEN,
+            SMT_SOLVER,
+            PERF_ORACLE,
+        ]
+    );
     for (_, capability, kind, _, _) in the_three() {
         let mm = table.lookup(capability).unwrap();
         assert_eq!(mm.manifest().capability_revision().to_string(), capability);
@@ -457,7 +580,7 @@ fn the_table_maps_id_at_revision_to_the_three_micromachines() {
     ] {
         match table.lookup(absent) {
             Err(ForgeError::Refused {
-                operation: "micromachine.lookup",
+                operation: "primitive.lookup",
                 field,
                 ..
             }) => {
@@ -477,9 +600,9 @@ fn each_checked_in_manifest_passes_both_contract_layers_and_is_the_embedded_one(
     for (stem, capability, kind, embedded, _) in the_three() {
         let text = checked_in(&format!("{stem}.manifest.json"));
         assert_eq!(text, embedded, "{stem}: the build embeds another manifest");
-        validate_and_check(ContractKind::MicroMachineManifest, &text)
+        validate_and_check(ContractKind::ForgePrimitiveManifest, &text)
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
-        let m = MicroMachineManifest::parse(&text).unwrap();
+        let m = ForgePrimitiveManifest::parse(&text).unwrap();
         m.check().unwrap();
         assert_eq!(m.capability_revision().to_string(), capability);
         assert_eq!(m.kind, kind);
@@ -491,7 +614,7 @@ fn each_checked_in_manifest_passes_both_contract_layers_and_is_the_embedded_one(
         // The canonical bytes parse back to the same manifest.
         let bytes = m.canonical_bytes().unwrap();
         assert_eq!(
-            MicroMachineManifest::parse(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+            ForgePrimitiveManifest::parse(std::str::from_utf8(&bytes).unwrap()).unwrap(),
             m
         );
     }
@@ -501,7 +624,7 @@ fn each_checked_in_manifest_passes_both_contract_layers_and_is_the_embedded_one(
 fn manifest_digests_and_references_are_those_of_the_checked_in_files() {
     let mut wrong = Vec::new();
     for (stem, capability, _, _, source) in the_three() {
-        let m = MicroMachineManifest::parse(&checked_in(&format!("{stem}.manifest.json"))).unwrap();
+        let m = ForgePrimitiveManifest::parse(&checked_in(&format!("{stem}.manifest.json"))).unwrap();
         let reference = m.reference_implementation().unwrap();
         let expected = [
             (
@@ -566,19 +689,19 @@ fn manifest_digests_and_references_are_those_of_the_checked_in_files() {
         "the checked-in manifests are stale; set:\n{}",
         wrong.join("\n")
     );
-    // 18 files, no stray one that no manifest names.
+    // 54 files (6 per builtin ForgePrimitive), no stray one that no manifest names.
     let mut files: Vec<String> = std::fs::read_dir(manifests_dir())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files.len(), 18, "{files:?}");
+    assert_eq!(files.len(), 54, "{files:?}");
 }
 
 #[test]
 fn a_second_implementation_changes_the_document_reference_and_not_the_identity() {
     for (stem, capability, _, embedded, _) in the_three() {
-        let one = MicroMachineManifest::parse(embedded).unwrap();
+        let one = ForgePrimitiveManifest::parse(embedded).unwrap();
         let mut two = one.clone();
         two.implementations.push(Implementation {
             implementation_id: "wasm_port".into(),
@@ -589,7 +712,7 @@ fn a_second_implementation_changes_the_document_reference_and_not_the_identity()
         });
         two.check().unwrap();
         validate_and_check(
-            ContractKind::MicroMachineManifest,
+            ContractKind::ForgePrimitiveManifest,
             std::str::from_utf8(&two.canonical_bytes().unwrap()).unwrap(),
         )
         .unwrap();
@@ -664,7 +787,7 @@ fn unsupported_and_unknown_input_never_yields_a_partial_answer() {
     assert!(by_answer[0] >= 70 && by_answer[1] >= 6, "{by_answer:?}");
 
     // Generated values: an output exists exactly when the guard said
-    // applicable, for every MicroMachine.
+    // applicable, for every ForgePrimitive.
     let mut applicable = 0u32;
     let mut total = 0u32;
     for seed in SEEDS {
@@ -694,7 +817,7 @@ fn unsupported_and_unknown_input_never_yields_a_partial_answer() {
             }
         }
     }
-    assert_eq!(total, 8 * 400 * 3);
+    assert_eq!(total, 8 * 400 * the_three().len() as u32);
     assert!(
         applicable > 0 && applicable < total / 2,
         "applicable {applicable} of {total}"
@@ -815,7 +938,7 @@ fn estimate_reports_the_declared_worst_case_or_null_with_a_reason() {
 
     // A manifest that names no resource model declares nothing.
     let model = ResourceModel::parse(AnswerNormalizer::RESOURCE_MODEL_JSON).unwrap();
-    let mut manifest = MicroMachineManifest::parse(AnswerNormalizer::MANIFEST_JSON).unwrap();
+    let mut manifest = ForgePrimitiveManifest::parse(AnswerNormalizer::MANIFEST_JSON).unwrap();
     assert!(
         declared_estimate(&manifest, Some(&model), Applicability::Applicable)
             .worst_case_steps
@@ -1192,10 +1315,10 @@ fn mixed_and_undeclared_types_are_answered_by_the_guard_never_by_execute() {
 // ----------------------------------------------------- consensus reducer
 
 #[test]
-fn the_consensus_reducer_micromachine_is_the_engine_reducer() {
+fn the_consensus_reducer_primitive_is_the_engine_reducer() {
     let table = Table::builtin().unwrap();
     let mm = table.lookup(REDUCER).unwrap();
-    assert_eq!(mm.manifest().kind, MicroMachineKind::Reducer);
+    assert_eq!(mm.manifest().kind, ForgePrimitiveKind::Reducer);
     let input = valid_input(REDUCER);
     let result = mm.execute(&input, &ctx(), &live());
     assert_eq!(result.status, ExecutionStatus::Success);
@@ -1212,7 +1335,7 @@ fn the_consensus_reducer_micromachine_is_the_engine_reducer() {
     assert_eq!(output["verification_status"], "PASS");
     assert_eq!(output["liabilities"], json!(["r3"]));
 
-    // Invariant to event order through the MicroMachine interface too.
+    // Invariant to event order through the ForgePrimitive interface too.
     let events = input.to_json()["events"].as_array().unwrap().clone();
     for seed in SEEDS {
         let mut rng = SplitMix64::new(seed);
@@ -1266,7 +1389,7 @@ fn typed_values_are_exact_and_round_trip_through_json() {
     for bad in [json!(1.5), json!({"a": [0.1]}), json!([u64::MAX])] {
         match TypedValue::from_json(&bad) {
             Err(ForgeError::Refused {
-                operation: "micromachine.value",
+                operation: "primitive.value",
                 ..
             }) => {}
             other => panic!("{bad}: {other:?}"),

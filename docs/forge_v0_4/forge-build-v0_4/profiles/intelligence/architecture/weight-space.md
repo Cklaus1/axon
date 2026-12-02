@@ -2,7 +2,7 @@
 
 Weight-space compilation expresses an algorithm as a fixed circuit that runs inside a host model's forward pass, with fitted interfaces that read tokens or activations and write into the residual stream or logits. It is one optional backend. Native code remains the reference and the fallback.
 
-Technique source: Weight-Space MicroMachines, `github.com/anadim/weight-space-micromachines` at `ce65d7f5`, as audited in the CERE Forge v0.5 package. No result was reproduced.
+Technique source: Weight-Space Forge Primitives, `github.com/anadim/weight-space-primitives` at `ce65d7f5`, as audited in the CERE Forge v0.5 package. No result was reproduced.
 
 ## Three separate things
 
@@ -20,7 +20,7 @@ The same core does not imply the same binding. A hosted API without activation a
 - Bounds are proved for every intermediate. FP32 integers are exact only within certified bounds.
 - The compiler validates, folds, eliminates dead units, orders by depth and emits a canonical serialization with a reproducible digest. It lowers separately to a native integer reference, a sparse tensor reference and a fused kernel.
 - Exactness qualification: exhaustive small domain, seeded boundary and random differential tests against a separate oracle, malformed and overflow cases, interval or SMT validation where possible, and parity between full, fused and streaming forms. `empirically_qualified` covers the tested scope only.
-- A core is a MicroMachine of kind `weight_space_core`. It contains no learned weights.
+- A core is a ForgePrimitive of kind `weight_space_core`. It contains no learned weights.
 - A bound proved for the core alone does not carry into a host. The binding qualifies it again at the host's residual precision, attention clips and normalisation. WeightLab's hand-written bracket-depth block is exact in FP32 and loses depth past 17 with a BF16 residual (`integration/weightlab.md`).
 
 ## Binding

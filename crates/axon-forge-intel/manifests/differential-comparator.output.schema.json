@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "differential comparator output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ranked",
+    "clusters",
+    "quarantined_tests",
+    "best_candidate_ref"
+  ],
+  "properties": {
+    "ranked": {
+      "type": "array"
+    },
+    "clusters": {
+      "type": "array"
+    },
+    "quarantined_tests": {
+      "type": "array"
+    },
+    "best_candidate_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

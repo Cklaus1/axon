@@ -1,5 +1,5 @@
 {
-  "schema": "forge.intel.micromachine/1",
+  "schema": "forge.intel.primitive/1",
   "id": "forge.intel.exact_equivalence",
   "revision": "1",
   "kind": "oracle",
@@ -21,7 +21,7 @@
     {
       "implementation_id": "native_rust",
       "backend": "native_cpu",
-      "artifact_digest": "sha256:d8529ae9ddd577eaf8b4900e95b6a99f64f49cb82eb015d3e786d1846b1ebf42",
+      "artifact_digest": "sha256:b3480345e804b00f4de4fd6db64c0badee14f00de8028c646d81010ccb1a11e5",
       "numeric_profile": "exact_text_and_u128",
       "learned": false
     }
@@ -39,5 +39,5 @@
     "no approximate comparison under a tolerance",
     "an integer and a rational of the same value are different declared types and are unsupported"
   ],
-  "provenance_ref": "cl22:a95d38ac541535835a1905f187e06925dfd7c00b1e4dcfaf7618b0af09bdbb58"
+  "provenance_ref": "cl22:8f219dfc19f86b35ecabd5adb2d4a573332d5d6e89cce6172675fa5a8cb74125"
 }

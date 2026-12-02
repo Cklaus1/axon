@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://axon-forge/spec/v0.4/micromachine-manifest.schema.json",
-  "title": "MicroMachineManifest",
+  "$id": "https://axon-forge/spec/v0.4/forge-primitive-manifest.schema.json",
+  "title": "ForgePrimitiveManifest",
   "description": "Non-neural capability contract with interchangeable implementations. Carries no lifecycle state and no learned weights.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "id", "revision", "kind", "contract", "implementations", "reference_implementation_id", "applicability_guard_ref", "determinism", "side_effects", "fallback", "provenance_ref"],
   "properties": {
-    "schema": {"const": "forge.intel.micromachine/1"},
+    "schema": {"const": "forge.intel.primitive/1"},
     "id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,127}$"},
     "revision": {"type": "string", "minLength": 1},
     "kind": {"enum": ["deterministic_function", "algorithm", "symbolic_solver", "smt_solver", "solver_configuration", "oracle", "certificate_checker", "reducer", "diagnostic", "recovery_procedure", "dataset", "performance_model", "weight_space_core"]},

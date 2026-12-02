@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "static invariant checker input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "language",
+    "source",
+    "rules"
+  ],
+  "properties": {
+    "language": {
+      "enum": [
+        "python",
+        "axon"
+      ]
+    },
+    "source": {
+      "type": "string",
+      "maxLength": 32768
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

@@ -23,7 +23,7 @@ Rows 1-12 are the v0.3 matrix, unchanged. "Semantic" and "Intelligence" are the 
 | Controlled training, data partitions, locked evaluation | CX-20 (data eligibility: CX-10) | none | submits jobs; never reads the locked test |
 | Protected held-out sets for Forge Weight Lab results | CX-20 locked-evaluation owner (interim: a named separate holder) | none | none; the lab receives verdicts only |
 | Whole-system and frontier comparison | CX-21 | consumer | consumer |
-| MicroMachine contract (non-neural capabilities) | Forge | none | owner |
+| ForgePrimitive contract (non-neural capabilities) | Forge | none | owner |
 | Verification engine: consensus, differential, property, mutation, oracle handling | Forge | none | owner of machinery; results are payloads |
 | Guard: reproducer-backed change validation | Forge | supplies SemanticDiff | owner; MiCode owns the merge |
 | Composition semantics, result states and composition verifier | CX-26 | none | consumer |
@@ -44,7 +44,7 @@ Unchanged from v0.3: a conforming Forge MUST NOT silently create a second global
 
 ## Authority limits specific to v0.4
 
-- A MicroMachine `verify` step, a consensus result or a Guard verdict is an evidence payload. Only the owning protected verifier produces a `VerifiedProperty` (CX-32 section 3).
+- A ForgePrimitive `verify` step, a consensus result or a Guard verdict is an evidence payload. Only the owning protected verifier produces a `VerifiedProperty` (CX-32 section 3).
 - A weight-space binding declares the sites it wants to read and write. The declaration is a request. CERE Inference enforces the allowed sites; CX-03 grants the authority; CX-11 admits the release.
 - A learned gate, probe or router may recommend. It cannot lower a verification obligation, widen authority or approve its own use (CX-22 section 7, CX-34 G34-hard-before-soft).
 - CERE Inference never activates an artifact without a current CX-11 release admission, and never substitutes a bare base model for a missing learned artifact (CX-22 G22-fallback, CX-23 G23-no-fallback).

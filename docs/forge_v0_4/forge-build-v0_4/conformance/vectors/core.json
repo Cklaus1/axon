@@ -1,7 +1,7 @@
 [
   {"id": "I001", "requirement": "A Forge-owned artifact carries no lifecycle or approval state", "checked_by": "schema"},
-  {"id": "I002", "requirement": "A MicroMachine implementation is never learned; learned functions are CX-36 Neural Programs", "checked_by": "schema"},
-  {"id": "I003", "requirement": "A MicroMachine declares an executable applicability guard and a fallback or refusal", "checked_by": "schema"},
+  {"id": "I002", "requirement": "A ForgePrimitive implementation is never learned; learned functions are CX-36 Neural Programs", "checked_by": "schema"},
+  {"id": "I003", "requirement": "A ForgePrimitive declares an executable applicability guard and a fallback or refusal", "checked_by": "schema"},
   {"id": "I004", "requirement": "An evidence payload without a canonical CX-32 evidence reference is invalid", "checked_by": "schema"},
   {"id": "I005", "requirement": "No Forge payload or report is an admission or recommends promotion", "checked_by": "schema"},
   {"id": "I006", "requirement": "A timeout, error or cancellation is never reported as a verification pass", "checked_by": "schema"},

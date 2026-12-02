@@ -580,15 +580,16 @@ fn wait_for_socket(path: &Path, timeout: Duration) -> Result<FcApi, Box<dyn std:
     .into())
 }
 
-/// PUT a JSON body to a Firecracker API endpoint.
-fn fc_put(
+/// Send an HTTP/1.1 JSON request (`PUT` or `PATCH`) to a Firecracker API socket.
+fn fc_request(
     api: &FcApi,
+    method: &str,
     path: &str,
     body: &serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let body_str = serde_json::to_string(body)?;
     let request = format!(
-        "PUT {path} HTTP/1.1\r\n\
+        "{method} {path} HTTP/1.1\r\n\
          Host: localhost\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
@@ -600,13 +601,9 @@ fn fc_put(
 
     let dbg = env::var("AXON_VM_DEBUG").map(|v| v == "1").unwrap_or(false);
     if dbg {
-        eprintln!("[axon-vm] → PUT {path}");
+        eprintln!("[axon-vm] → {method} {path}");
     }
     let mut stream = UnixStream::connect(&api.socket_path)?;
-    // Firecracker's API server keeps the connection open (it ignores our
-    // `Connection: close`), so reading until EOF (`read_to_end`) HANGS FOREVER on the
-    // very first request. Read only up to the end of the HTTP headers, then the
-    // Content-Length body if any. A read timeout is a backstop against a wedged socket.
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.write_all(request.as_bytes())?;
     stream.flush()?;
@@ -618,7 +615,6 @@ fn fc_put(
     let resp_str = String::from_utf8_lossy(&resp);
 
     let status_line = resp_str.lines().next().unwrap_or("");
-    // e.g. "HTTP/1.1 204 No Content"
     let status_code: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -627,11 +623,67 @@ fn fc_put(
 
     if !(200..300).contains(&status_code) {
         return Err(
-            format!("Firecracker API PUT {path} returned {status_line}\n{resp_str}").into(),
+            format!("Firecracker API {method} {path} returned {status_line}\n{resp_str}").into(),
         );
     }
 
     Ok(())
+}
+
+/// PUT a JSON body to a Firecracker API endpoint.
+fn fc_put(
+    api: &FcApi,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fc_request(api, "PUT", path, body)
+}
+
+/// Pause a running Firecracker VM (`PATCH /vm`) and write a full memory + device
+/// snapshot (`PUT /snapshot/create`) over its UNIX API socket.
+pub fn create_snapshot_via_socket(
+    socket_path: &Path,
+    vmstate_path: &Path,
+    mem_file_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let api = FcApi {
+        socket_path: socket_path.to_owned(),
+    };
+    fc_request(&api, "PATCH", "/vm", &serde_json::json!({"state": "Paused"}))?;
+    fc_put(
+        &api,
+        "/snapshot/create",
+        &serde_json::json!({
+            "snapshot_type": "Full",
+            "snapshot_path": vmstate_path.display().to_string(),
+            "mem_file_path": mem_file_path.display().to_string(),
+        }),
+    )
+}
+
+/// Restore and resume a pre-warmed Firecracker memory snapshot (`PUT /snapshot/load`
+/// with diff-snapshots enabled) over its UNIX API socket for millisecond CoW forks.
+pub fn restore_snapshot_via_socket(
+    socket_path: &Path,
+    vmstate_path: &Path,
+    mem_file_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let api = FcApi {
+        socket_path: socket_path.to_owned(),
+    };
+    fc_put(
+        &api,
+        "/snapshot/load",
+        &serde_json::json!({
+            "snapshot_path": vmstate_path.display().to_string(),
+            "mem_backend": {
+                "backend_type": "File",
+                "backend_path": mem_file_path.display().to_string(),
+            },
+            "enable_diff_snapshots": true,
+            "resume_vm": true,
+        }),
+    )
 }
 
 // ── HostAwaitHandler trait ────────────────────────────────────────────────────
@@ -832,5 +884,42 @@ mod tests {
         if let Ok(fc) = FirecrackerBin::resolve() {
             assert!(fc.path().is_absolute());
         }
+    }
+
+    #[test]
+    fn snapshot_create_and_restore_talk_http_over_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen_srv.lock().unwrap().push(req);
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+
+        let vmstate = dir.path().join("vm.state");
+        let mem = dir.path().join("vm.mem");
+        create_snapshot_via_socket(&sock, &vmstate, &mem).unwrap();
+        restore_snapshot_via_socket(&sock, &vmstate, &mem).unwrap();
+        srv.join().unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].starts_with("PATCH /vm HTTP/1.1"));
+        assert!(reqs[1].starts_with("PUT /snapshot/create HTTP/1.1"));
+        assert!(reqs[2].starts_with("PUT /snapshot/load HTTP/1.1"));
+        assert!(reqs[2].contains("\"resume_vm\":true"));
     }
 }

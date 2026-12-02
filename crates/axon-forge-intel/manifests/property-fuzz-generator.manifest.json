@@ -1,0 +1,38 @@
+{
+  "schema": "forge.intel.primitive/1",
+  "id": "forge.intel.property_fuzz_generator",
+  "revision": "1",
+  "kind": "deterministic_function",
+  "contract": {
+    "input_schema_ref": "cl22:53593e018ccdd279764a868f94469ebc0a5d3cc9996889b8630d94e52785d4c9",
+    "output_schema_ref": "cl22:e6199cfbc9dabae8e3fcc574875ab3b118f7764bc1e5c7744ee3529c22d371ab",
+    "semantics_ref": "cl22:695252326c43c641163cf127648c14491355263d1dc2f09fba7f584b2e5d3595",
+    "preconditions": [
+      "input has seed, count in 1..=64, and 1..=8 typed parameter specs"
+    ],
+    "postconditions": [
+      "output cases length equals count and is deterministic in seed"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:b3fbb01845349af3b6c4a333a71bc4c5159584cc46ffd2d00c9ced701194db3c",
+      "numeric_profile": "exact_splitmix64_i64",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.property_fuzz_generator@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:0375fa68e4ba4457b172ec1b3c54cb76fd7396dc0b685239e87f0505b2a5d412",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "at most 64 cases and 8 parameters per invocation"
+  ],
+  "provenance_ref": "cl22:beb240793598e052b8c9addfc7f8f2ea214077570d132dc390fdc0ff1b050135"
+}

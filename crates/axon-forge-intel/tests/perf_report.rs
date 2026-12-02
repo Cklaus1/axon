@@ -1193,16 +1193,16 @@ fn break_even_agrees_with_integer_arithmetic_on_seeded_quantities() {
 
 #[test]
 fn the_report_carries_a_break_even_or_null_with_a_reason() {
-    // Saving (200 - 100) / 20 = 5 a request against 900 + 100.
+    // Saving (200 - 100) / 20 = 5 a request against discovery(900) + compilation(0) + evaluation(40) + maintenance(100) = 1040.
     let payload = built(&winning());
-    assert_eq!(payload.break_even_requests, BreakEven::Requests(200));
+    assert_eq!(payload.break_even_requests, BreakEven::Requests(208));
     assert!(limitation(&payload, BREAK_EVEN).is_empty());
-    assert_eq!(payload.to_value()["break_even_requests"], 200);
+    assert_eq!(payload.to_value()["break_even_requests"], 208);
 
-    // A remainder: 1000 / (100 / 20 - 0.3 / 20) = 200.6..., so 201.
+    // A remainder: 1040 / (100 / 20 - 0.3 / 20) = 208.625..., so 209.
     let mut s = winning();
     row_mut(&mut s, 0, CANDIDATE).device_ms = ms("5.3");
-    assert_eq!(built(&s).break_even_requests, BreakEven::Requests(201));
+    assert_eq!(built(&s).break_even_requests, BreakEven::Requests(209));
 
     let null_with = |s: &MeasurementSet, reason: &str| {
         let payload = built(s);
@@ -1243,8 +1243,7 @@ fn the_report_carries_a_break_even_or_null_with_a_reason() {
     s.lifecycle_costs.maintenance = Metric::known("3", "usd");
     let payload = null_with(
         &s,
-        "the quantities are in different units: discovery ms, maintenance usd, incumbent \
-         cost ms, candidate cost ms",
+        "the quantities are in different units: ms, ms, ms, usd, ms, ms",
     );
     assert_eq!(payload.recommendation, Recommendation::Hold);
     let mut s = winning();
@@ -2527,4 +2526,23 @@ fn throughput_and_model_call_rates_describe_each_arm_and_decide_nothing() {
         known_value(&candidate[TRUNCATION_RATE]),
         ("0.5", "truncated/call", Some(2))
     );
+}
+
+#[test]
+fn pareto_view_accounts_for_wrong_accepted_and_p95_tail_latency() {
+    // For n = 20, nearest-rank p95 is index 18 (19th sorted value).
+    // Candidate beats incumbent on p50 (70 vs 100) and cost (5 vs 10), but has
+    // worse p95 tail latency (500 vs 100) -> candidate must NOT dominate incumbent.
+    let mut s = winning();
+    for i in 0..18 {
+        row_mut(&mut s, i, CANDIDATE).wall_ms = 70;
+    }
+    row_mut(&mut s, 18, CANDIDATE).wall_ms = 500;
+    row_mut(&mut s, 19, CANDIDATE).wall_ms = 500;
+    let payload = built(&s);
+    let view = ParetoView::of(&payload);
+    assert!(!view.dominates(CANDIDATE, INCUMBENT));
+    assert!(!view.dominates(INCUMBENT, CANDIDATE));
+    assert!(view.frontier.contains(&CANDIDATE.to_string()));
+    assert!(view.frontier.contains(&INCUMBENT.to_string()));
 }

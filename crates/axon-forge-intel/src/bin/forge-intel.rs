@@ -5,7 +5,7 @@
 //! prints the result as one canonical JSON document and a newline.
 //!
 //! * exit 0: the library call returned. What it returned is data: a
-//!   MicroMachine run that ended `UNSUPPORTED`, a guard report with a
+//!   ForgePrimitive run that ended `UNSUPPORTED`, a guard report with a
 //!   demonstrated regression and a core whose qualification is `FAIL` are
 //!   all results, printed on stdout.
 //! * exit 2: the command line is malformed. The reason and the usage text are
@@ -29,14 +29,35 @@ use serde_json::{json, Value};
 
 use axon_forge_intel::bench::{assemble, bench, load_tasks, BenchConfig};
 use axon_forge_intel::contracts::{
-    document_ref, validate_and_check, Contract, ContractKind, IntelligenceStrategyProfile,
+    document_ref, validate_and_check, Contract, ContractKind, ForgePrimitiveManifest,
+    IntelligenceStrategyProfile,
+};
+use axon_forge_intel::cortex_loop::{
+    check_governor, evaluate_pareto, generate_frontier, plan_generation, FrontierRequest,
+    GenerationPlanRequest, GovernorRequest, ParetoCandidate,
+};
+use axon_forge_intel::cortex_loop_v3::{
+    evaluate_ablations, evaluate_islands, evaluate_red_blue_round, plan_weight_consolidation,
+    ConsolidationRequest, IslandsRequest, PruneRequest, RedBlueRequest,
+};
+use axon_forge_intel::cortex_loop_v5::{
+    check_spec_consistency, evaluate_arch_proxies, plan_milestone_dag, route_memory_tier,
+    ArchProxyCandidate, DiscoveryArtifact, MilestoneSpec,
 };
 use axon_forge_intel::error::{ForgeError, Result};
 use axon_forge_intel::guard::GuardRequest;
-use axon_forge_intel::micromachine::{Context, Table, TypedValue};
+use axon_forge_intel::primitive::{
+    compile_python_v4, emit_simd_and_cuda_batch_kernel, mine_primitive_candidates,
+    prove_symbolic_equivalence, superoptimize_skill_graph, synthesize_imperative_wasm_primitive,
+    synthesize_wasm_primitive, verify_federated_bundle, AlgebraicNode, Context,
+    FederatedSkillBundle, ImperativeSynthesisSpec, ImperativeTestCase, PrimitiveRouter,
+    SynthesisSpec, Table, TraceObservation, TypedValue, DEFAULT_WASM_MAX_MEMORY_BYTES,
+    DEFAULT_WASM_MAX_STEPS,
+};
 use axon_forge_intel::pathway::{self, PathwaySource, RewriteRequest};
 use axon_forge_intel::perf::report::{report, MeasurementSet};
 use axon_forge_intel::proc::{CancelToken, GroupRunner};
+use axon_forge_intel::rsi::{mine_failures, tune_strategy, RsiTraceSet, TuningBounds};
 use axon_forge_intel::verify::{reduce, EventBatch};
 use axon_forge_intel::ws::{CoreEvidence, CoreRequest};
 
@@ -45,7 +66,16 @@ usage: forge-intel <verb> [arguments]
 
   validate <kind> <file>
   ref <file>
-  mm run <id@revision> <input-file> [--implementation <id>] [--deadline-ms <n>]
+  primitive run <id@revision> <input-file> [--implementation <id>] [--deadline-ms <n>] [--wasm-manifest <m> --wasm-module <w>] [--wasm-plugins <m:w,...>]
+  primitive compile <spec-file> <out-dir>
+  primitive compile-v3 <spec-file> <out-dir>
+  primitive compile-py <spec-file> <out-dir>
+  primitive prove-symbolic <spec-file>
+  primitive superopt <spec-file> <out-dir>
+  primitive simd-cuda <spec-file> <out-dir>
+  primitive bundle-verify <bundle-file>
+  primitive mine <observations-file> <out-dir>
+  primitive intercept <prompt-or-input-file> [--deadline-ms <n>] [--wasm-manifest <m> --wasm-module <w>] [--wasm-plugins <m:w,...>]
   verify reduce <event-batch-file>
   guard check <request-file>
   pathway compile <source-file> --registry-projection-ref <ref>
@@ -59,12 +89,26 @@ usage: forge-intel <verb> [arguments]
   bench assemble --out <dir>
   perf report <run-file> <comparison-file> --experiment-ref <ref>
               --evidence-ref <ref>
+  rsi mine <trace-file>
+  rsi tune <strategy-profile-file> <trace-file>
+  loop plan <plan-request-file>
+  loop frontier <frontier-request-file>
+  loop pareto <candidates-file>
+  loop governor <governor-request-file>
+  loop consolidate <consolidation-request-file>
+  loop red-blue <red-blue-request-file>
+  loop islands <islands-request-file>
+  loop prune <prune-request-file>
+  loop memory-tier <artifacts-file>
+  loop check-spec <spec-file>
+  loop milestones <milestones-file>
+  loop arch-evolve <arch-request-file>
 
 JSON in, JSON out. Exit 0 on success, 2 on usage, 3 on refusal, 4 when
 `bench run --stop-before` stopped an incomplete run (resume it with --resume).
 ";
 
-/// How long `mm run` lets a MicroMachine run unless `--deadline-ms` says
+/// How long `primitive run` lets a ForgePrimitive run unless `--deadline-ms` says
 /// otherwise.
 const MM_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -210,17 +254,172 @@ fn reference(rest: &[&str]) -> Result<Value> {
     Ok(json!({"ref": document_ref(&read_text(a.positional[0])?)?}))
 }
 
+fn load_table_with_optional_wasm(a: &Arguments<'_>) -> Result<Table> {
+    let mut table = Table::builtin()?;
+    if let (Some(mpath), Some(wpath)) = (a.flag("wasm-manifest"), a.flag("wasm-module")) {
+        let manifest = ForgePrimitiveManifest::parse(&read_text(mpath)?)?;
+        let wasm_bytes = std::fs::read(wpath)
+            .map_err(|e| ForgeError::Io(format!("read {wpath}: {e}")))?;
+        table = table.with_wasm_plugin(
+            manifest,
+            &wasm_bytes,
+            DEFAULT_WASM_MAX_STEPS,
+            DEFAULT_WASM_MAX_MEMORY_BYTES,
+        )?;
+    } else if a.flag("wasm-manifest").is_some() || a.flag("wasm-module").is_some() {
+        return Err(usage("both --wasm-manifest and --wasm-module must be given together"));
+    }
+    if let Some(list) = a.flag("wasm-plugins") {
+        for pair in list.split(',').filter(|s| !s.trim().is_empty()) {
+            let Some((mpath, wpath)) = pair.split_once(':') else {
+                return Err(usage(format!(
+                    "--wasm-plugins entry {pair:?} must be MANIFEST:MODULE"
+                )));
+            };
+            let manifest = ForgePrimitiveManifest::parse(&read_text(mpath)?)?;
+            let wasm_bytes = std::fs::read(wpath)
+                .map_err(|e| ForgeError::Io(format!("read {wpath}: {e}")))?;
+            table = table.with_wasm_plugin(
+                manifest,
+                &wasm_bytes,
+                DEFAULT_WASM_MAX_STEPS,
+                DEFAULT_WASM_MAX_MEMORY_BYTES,
+            )?;
+        }
+    }
+    Ok(table)
+}
+
 fn mm_run(rest: &[&str]) -> Result<Value> {
-    let a = Arguments::split("mm run", rest, 2, &[], &["implementation", "deadline-ms"])?;
+    let a = Arguments::split(
+        "primitive run",
+        rest,
+        2,
+        &[],
+        &[
+            "implementation",
+            "deadline-ms",
+            "wasm-manifest",
+            "wasm-module",
+            "wasm-plugins",
+        ],
+    )?;
     let limit = a.milliseconds("deadline-ms")?.unwrap_or(MM_DEADLINE);
-    let table = Table::builtin()?;
-    let machine = table.lookup(a.positional[0])?;
+    let table = load_table_with_optional_wasm(&a)?;
     let input = TypedValue::from_json(&read_value(a.positional[1])?)?;
     let mut context = Context::within(limit);
     context.implementation_id = a.flag("implementation").map(str::to_string);
-    Ok(machine
-        .execute(&input, &context, &CancelToken::new())
+    Ok(table
+        .execute_with_witness(a.positional[0], &input, &context, &CancelToken::new())?
         .to_value())
+}
+
+fn primitive_compile(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive compile", rest, 2, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.compile", "spec", "expected JSON object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.compile", "id", "missing string id"))?
+        .to_string();
+    let revision = obj
+        .get("revision")
+        .and_then(Value::as_str)
+        .unwrap_or("1")
+        .to_string();
+    let params: Vec<String> = obj
+        .get("params")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.compile", "params", "missing params array"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let expression = obj
+        .get("expression")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ForgeError::refused("primitive.compile", "expression", "missing expression string")
+        })?
+        .to_string();
+    let mut test_cases = Vec::new();
+    if let Some(arr) = obj.get("test_cases").and_then(Value::as_array) {
+        for tc in arr {
+            let args: Vec<i64> = tc
+                .get("args")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ForgeError::refused("primitive.compile", "test_cases", "missing args"))?
+                .iter()
+                .filter_map(Value::as_i64)
+                .collect();
+            let exp = tc
+                .get("expected")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    ForgeError::refused("primitive.compile", "test_cases", "missing expected")
+                })?;
+            test_cases.push((args, exp));
+        }
+    }
+    let fuzz_count = obj.get("fuzz_count").and_then(Value::as_u64).unwrap_or(16) as usize;
+    let fuzz_seed = obj.get("fuzz_seed").and_then(Value::as_u64).unwrap_or(1337);
+
+    let synth = synthesize_wasm_primitive(&SynthesisSpec {
+        id,
+        revision,
+        params,
+        expression,
+        test_cases,
+        fuzz_count,
+        fuzz_seed,
+    })?;
+
+    let out_dir = Path::new(a.positional[1]);
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| ForgeError::Io(format!("create {}: {e}", out_dir.display())))?;
+    let manifest_bytes = synth.manifest.canonical_bytes()?;
+    std::fs::write(out_dir.join("manifest.json"), &manifest_bytes)
+        .map_err(|e| ForgeError::Io(format!("write manifest.json: {e}")))?;
+    std::fs::write(out_dir.join("module.wasm"), &synth.wasm_bytes)
+        .map_err(|e| ForgeError::Io(format!("write module.wasm: {e}")))?;
+    let summary = synth.summary_value();
+    std::fs::write(
+        out_dir.join("summary.json"),
+        serde_json::to_string_pretty(&summary).unwrap_or_default(),
+    )
+    .map_err(|e| ForgeError::Io(format!("write summary.json: {e}")))?;
+    Ok(summary)
+}
+
+fn primitive_intercept(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split(
+        "primitive intercept",
+        rest,
+        1,
+        &[],
+        &["deadline-ms", "wasm-manifest", "wasm-module", "wasm-plugins"],
+    )?;
+    let limit = a.milliseconds("deadline-ms")?.unwrap_or(MM_DEADLINE);
+    let table = load_table_with_optional_wasm(&a)?;
+    let router = PrimitiveRouter::new(&table);
+    let raw = read_value(a.positional[0])?;
+    let ctx = Context::within(limit);
+    let cancel = CancelToken::new();
+
+    let hit = if let Some(prompt) = raw.get("prompt").and_then(Value::as_str) {
+        router.intercept_prompt(prompt, &ctx, &cancel)
+    } else if let Ok(tv) = TypedValue::from_json(&raw) {
+        router.intercept_structured(&tv, &ctx, &cancel)
+    } else {
+        None
+    };
+
+    match hit {
+        Some(h) => Ok(h.to_value()),
+        None => Ok(json!({"intercepted": false})),
+    }
 }
 
 fn verify_reduce(rest: &[&str]) -> Result<Value> {
@@ -379,12 +578,611 @@ fn run(words: &[&str]) -> Result<(Vec<u8>, i32)> {
     Ok((bytes, code))
 }
 
+fn rsi_mine(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("rsi mine", rest, 1, &[], &[])?;
+    let text = read_text(a.positional[0])?;
+    let set = RsiTraceSet::parse(&text)?;
+    Ok(mine_failures(&set)?.to_value())
+}
+
+fn rsi_tune(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("rsi tune", rest, 2, &[], &[])?;
+    let profile_text = read_text(a.positional[0])?;
+    let trace_text = read_text(a.positional[1])?;
+    let incumbent = IntelligenceStrategyProfile::parse(&profile_text)?;
+    let set = RsiTraceSet::parse(&trace_text)?;
+    let report = mine_failures(&set)?;
+    let candidates = tune_strategy(&incumbent, &report, &TuningBounds::default())?;
+    let list: Vec<Value> = candidates.iter().map(|c| c.to_value()).collect();
+    Ok(json!({
+        "schema": "axon.forge-intel.rsi-tune/1",
+        "is_admission": false,
+        "incumbent_ref": incumbent.doc_ref()?,
+        "rsi_report": report.to_value(),
+        "candidates": list,
+    }))
+}
+
+fn loop_plan(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop plan", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = GenerationPlanRequest::from_value(&val)?;
+    Ok(plan_generation(&req)?.to_value())
+}
+
+fn loop_frontier(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop frontier", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = FrontierRequest::from_value(&val)?;
+    Ok(generate_frontier(&req)?.to_value())
+}
+
+fn loop_pareto(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop pareto", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let arr = val
+        .get("candidates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::Refused {
+            operation: "cortex-loop.pareto",
+            field: "candidates".into(),
+            reason: "required array of candidate objects".into(),
+        })?;
+    let mut cands = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        cands.push(ParetoCandidate::from_value(item, i)?);
+    }
+    Ok(evaluate_pareto(&cands)?.to_value())
+}
+
+fn loop_governor(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop governor", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = GovernorRequest::from_value(&val)?;
+    Ok(check_governor(&req).to_value())
+}
+
+fn loop_consolidate(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop consolidate", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = ConsolidationRequest::from_value(&val)?;
+    Ok(plan_weight_consolidation(&req)?.to_value())
+}
+
+fn loop_red_blue(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop red-blue", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = RedBlueRequest::from_value(&val)?;
+    Ok(evaluate_red_blue_round(&req).to_value())
+}
+
+fn loop_islands(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop islands", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = IslandsRequest::from_value(&val)?;
+    Ok(evaluate_islands(&req).to_value())
+}
+
+fn loop_prune(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop prune", rest, 1, &[], &[])?;
+    let val = read_value(a.positional[0])?;
+    let req = PruneRequest::from_value(&val)?;
+    Ok(evaluate_ablations(&req).to_value())
+}
+
+fn parse_imp_tcs(val: Option<&Value>) -> Result<Vec<ImperativeTestCase>> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.and_then(Value::as_array) {
+        for tc in arr {
+            let args: Vec<i64> = tc
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            let array: Option<Vec<i64>> = tc
+                .get("array")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_i64).collect());
+            let expected = tc.get("expected").and_then(Value::as_i64).ok_or_else(|| {
+                ForgeError::refused("primitive.compile_v3", "test_cases", "missing expected i64")
+            })?;
+            out.push(ImperativeTestCase {
+                args,
+                array,
+                expected,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn primitive_compile_v3(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive compile-v3", rest, 2, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.compile_v3", "spec", "expected object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.compile_v3", "id", "missing id"))?
+        .to_string();
+    let revision = obj
+        .get("revision")
+        .and_then(Value::as_str)
+        .unwrap_or("1")
+        .to_string();
+    let params: Vec<String> = obj
+        .get("params")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.compile_v3", "params", "missing params"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let program = obj
+        .get("program")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.compile_v3", "program", "missing program"))?
+        .to_string();
+    let test_cases = parse_imp_tcs(obj.get("test_cases"))?;
+    let proof_domain = obj.get("proof_domain").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|d| {
+                let p = d.as_array()?;
+                Some((p.first()?.as_i64()?, p.get(1)?.as_i64()?))
+            })
+            .collect::<Vec<_>>()
+    });
+    let max_steps = obj.get("max_steps").and_then(Value::as_u64);
+
+    let synth = synthesize_imperative_wasm_primitive(&ImperativeSynthesisSpec {
+        id,
+        revision,
+        params,
+        program,
+        test_cases,
+        proof_domain,
+        max_steps,
+    })?;
+
+    let out_dir = Path::new(a.positional[1]);
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| ForgeError::Io(format!("create {}: {e}", out_dir.display())))?;
+    std::fs::write(out_dir.join("module.wasm"), &synth.bundle.wasm_bytes)
+        .map_err(|e| ForgeError::Io(format!("write module.wasm: {e}")))?;
+    let manifest_bytes = axon_canonical::canonical_bytes(&synth.bundle.manifest.to_value())?;
+    std::fs::write(out_dir.join("manifest.json"), &manifest_bytes)
+        .map_err(|e| ForgeError::Io(format!("write manifest.json: {e}")))?;
+    let summary = synth.to_value();
+    std::fs::write(
+        out_dir.join("summary.json"),
+        axon_canonical::canonical_bytes(&summary)?,
+    )
+    .map_err(|e| ForgeError::Io(format!("write summary.json: {e}")))?;
+    Ok(summary)
+}
+
+fn primitive_mine(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive mine", rest, 2, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.mine", "request", "expected object"))?;
+    let min_occurrences = obj.get("min_occurrences").and_then(Value::as_u64).unwrap_or(2) as usize;
+    let min_total_tokens = obj.get("min_total_tokens").and_then(Value::as_u64).unwrap_or(500);
+    let arr = obj
+        .get("observations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.mine", "observations", "required array"))?;
+    let mut obs = Vec::with_capacity(arr.len());
+    for item in arr {
+        let m = item
+            .as_object()
+            .ok_or_else(|| ForgeError::refused("primitive.mine", "observations", "expected object"))?;
+        obs.push(TraceObservation {
+            pattern_key: m
+                .get("pattern_key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ForgeError::refused("primitive.mine", "pattern_key", "missing"))?
+                .to_string(),
+            params: m
+                .get("params")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            body: m
+                .get("body")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ForgeError::refused("primitive.mine", "body", "missing"))?
+                .to_string(),
+            tokens_burned: m.get("tokens_burned").and_then(Value::as_u64).unwrap_or(0),
+            sample_inputs: parse_imp_tcs(m.get("sample_inputs"))?,
+        });
+    }
+    let mined = mine_primitive_candidates(&obs, min_occurrences, min_total_tokens)?;
+    let out_dir = Path::new(a.positional[1]);
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| ForgeError::Io(format!("create {}: {e}", out_dir.display())))?;
+    let mut entries = Vec::new();
+    for m in &mined {
+        let sub_dir = out_dir.join(m.pattern_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+        std::fs::create_dir_all(&sub_dir)
+            .map_err(|e| ForgeError::Io(format!("create {}: {e}", sub_dir.display())))?;
+        let m_path = sub_dir.join("manifest.json");
+        let w_path = sub_dir.join("module.wasm");
+        std::fs::write(&w_path, &m.wasm_bytes)
+            .map_err(|e| ForgeError::Io(format!("write wasm: {e}")))?;
+        std::fs::write(&m_path, axon_canonical::canonical_bytes(&m.manifest.to_value())?)
+            .map_err(|e| ForgeError::Io(format!("write manifest: {e}")))?;
+        let mut v = m.to_value();
+        if let Value::Object(ref mut map) = v {
+            map.insert("manifest_path".into(), json!(m_path.display().to_string()));
+            map.insert("wasm_path".into(), json!(w_path.display().to_string()));
+        }
+        entries.push(v);
+    }
+    Ok(json!({
+        "schema": "forge.intel.mined-primitives/3",
+        "is_admission": false,
+        "count": entries.len(),
+        "candidates": entries,
+    }))
+}
+
+fn primitive_compile_py(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive compile-py", rest, 2, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.compile_py_v4", "spec", "expected object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.compile_py_v4", "id", "missing id"))?;
+    let revision = obj.get("revision").and_then(Value::as_str).unwrap_or("1");
+    let python = obj
+        .get("python")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.compile_py_v4", "python", "missing python"))?;
+    let tcs = parse_imp_tcs(obj.get("test_cases"))?;
+    let dual = compile_python_v4(id, revision, python, tcs, Path::new(a.positional[1]))?;
+    Ok(dual.to_value())
+}
+
+fn primitive_prove_symbolic(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive prove-symbolic", rest, 1, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.prove_symbolic_v4", "spec", "expected object"))?;
+    let cap = obj
+        .get("capability")
+        .and_then(Value::as_str)
+        .unwrap_or("forge.intel.symbolic@1");
+    let expr_a = obj
+        .get("expr_a")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.prove_symbolic_v4", "expr_a", "missing"))?;
+    let expr_b = obj
+        .get("expr_b")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.prove_symbolic_v4", "expr_b", "missing"))?;
+    let w = prove_symbolic_equivalence(cap, expr_a, expr_b)?;
+    Ok(w.to_value())
+}
+
+fn primitive_superopt(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive superopt", rest, 2, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "spec", "expected object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "id", "missing id"))?;
+    let revision = obj.get("revision").and_then(Value::as_str).unwrap_or("1");
+    let params: Vec<String> = obj
+        .get("params")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "params", "missing params"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let nodes: Vec<AlgebraicNode> = obj
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "nodes", "missing nodes"))?
+        .iter()
+        .map(|n| {
+            let m = n.as_object().ok_or_else(|| {
+                ForgeError::refused("primitive.superopt_v5", "nodes", "node must be object")
+            })?;
+            Ok(AlgebraicNode {
+                node_id: m
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "node_id", "missing"))?
+                    .to_string(),
+                expr: m
+                    .get("expr")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "expr", "missing"))?
+                    .to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let output_node_id = obj
+        .get("output_node_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "output_node_id", "missing"))?;
+    let mut test_cases = Vec::new();
+    if let Some(arr) = obj.get("test_cases").and_then(Value::as_array) {
+        for tc in arr {
+            let args: Vec<i64> = tc
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|v| v.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            let exp = tc.get("expected").and_then(Value::as_i64).ok_or_else(|| {
+                ForgeError::refused("primitive.superopt_v5", "test_cases", "missing expected")
+            })?;
+            test_cases.push((args, exp));
+        }
+    }
+
+    let opt = superoptimize_skill_graph(id, revision, params, &nodes, output_node_id, test_cases)?;
+    let out_dir = Path::new(a.positional[1]);
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| ForgeError::Io(format!("create {}: {e}", out_dir.display())))?;
+    std::fs::write(out_dir.join("module.wasm"), &opt.compiled_wasm.wasm_bytes)
+        .map_err(|e| ForgeError::Io(format!("write module.wasm: {e}")))?;
+    std::fs::write(
+        out_dir.join("manifest.json"),
+        opt.compiled_wasm.manifest.canonical_bytes()?,
+    )
+    .map_err(|e| ForgeError::Io(format!("write manifest.json: {e}")))?;
+
+    let origin = obj
+        .get("origin_node_id")
+        .and_then(Value::as_str)
+        .unwrap_or("node-local");
+    let perf_ppm = obj.get("perf_speedup_ppm").and_then(Value::as_u64);
+    let bundle = FederatedSkillBundle::build(
+        origin,
+        opt.compiled_wasm.manifest.clone(),
+        opt.compiled_wasm.wasm_bytes.clone(),
+        opt.symbolic_proof.clone(),
+        perf_ppm,
+    )?;
+    let bundle_path = out_dir.join("federated_bundle.json");
+    std::fs::write(&bundle_path, axon_canonical::canonical_bytes(&bundle.to_value())?)
+        .map_err(|e| ForgeError::Io(format!("write federated_bundle.json: {e}")))?;
+
+    let mut out = opt.to_value();
+    if let Value::Object(ref mut m) = out {
+        m.insert("bundle_path".into(), json!(bundle_path.display().to_string()));
+        m.insert("bundle_digest".into(), json!(bundle.bundle_digest));
+    }
+    Ok(out)
+}
+
+fn primitive_simd_cuda(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive simd-cuda", rest, 2, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.simd_cuda_v5", "spec", "expected object"))?;
+    let name = obj
+        .get("kernel_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.simd_cuda_v5", "kernel_name", "missing"))?;
+    let slope = obj
+        .get("slope")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ForgeError::refused("primitive.simd_cuda_v5", "slope", "missing"))?;
+    let bias = obj.get("bias").and_then(Value::as_i64).unwrap_or(0);
+    let lo = obj
+        .get("lo")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ForgeError::refused("primitive.simd_cuda_v5", "lo", "missing"))?;
+    let hi = obj
+        .get("hi")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ForgeError::refused("primitive.simd_cuda_v5", "hi", "missing"))?;
+    let verify_batch: Vec<i64> = obj
+        .get("verify_batch")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_else(|| vec![-10, 0, 5, 25]);
+    let art = emit_simd_and_cuda_batch_kernel(
+        name,
+        slope,
+        bias,
+        lo,
+        hi,
+        &verify_batch,
+        Path::new(a.positional[1]),
+    )?;
+    Ok(art.to_value())
+}
+
+fn primitive_bundle_verify(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("primitive bundle-verify", rest, 1, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let bundle = FederatedSkillBundle::from_value(&raw)?;
+    verify_federated_bundle(&bundle)
+}
+
+fn loop_memory_tier(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop memory-tier", rest, 1, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let arr = raw
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("cortex-loop.memory-tier", "artifacts", "required array"))?;
+    let mut items = Vec::with_capacity(arr.len());
+    for it in arr {
+        let m = it.as_object().ok_or_else(|| {
+            ForgeError::refused("cortex-loop.memory-tier", "artifacts", "expected object")
+        })?;
+        items.push(DiscoveryArtifact {
+            artifact_id: m
+                .get("artifact_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ForgeError::refused("cortex-loop.memory-tier", "artifact_id", "missing"))?
+                .to_string(),
+            deterministic: m.get("deterministic").and_then(Value::as_bool).unwrap_or(false),
+            pure_computation: m.get("pure_computation").and_then(Value::as_bool).unwrap_or(false),
+            call_frequency_per_day: m
+                .get("call_frequency_per_day")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            distinct_inputs_ratio_bps: m
+                .get("distinct_inputs_ratio_bps")
+                .and_then(Value::as_u64)
+                .unwrap_or(10_000),
+            avg_tokens_burned: m.get("avg_tokens_burned").and_then(Value::as_u64).unwrap_or(0),
+            cross_repo_reusable: m
+                .get("cross_repo_reusable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    route_memory_tier(&items)
+}
+
+fn loop_check_spec(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop check-spec", rest, 1, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("cortex-loop.check-spec", "spec", "expected object"))?;
+    let spec_id = obj
+        .get("spec_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("cortex-loop.check-spec", "spec_id", "missing"))?;
+    let payload = obj
+        .get("constraints")
+        .ok_or_else(|| ForgeError::refused("cortex-loop.check-spec", "constraints", "missing"))?;
+    check_spec_consistency(spec_id, payload)
+}
+
+fn loop_milestones(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop milestones", rest, 1, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("cortex-loop.milestones", "request", "expected object"))?;
+    let campaign_id = obj
+        .get("campaign_id")
+        .and_then(Value::as_str)
+        .unwrap_or("campaign-v5");
+    let total_gpu_hours_x10 = obj
+        .get("total_gpu_hours_x10")
+        .and_then(Value::as_u64)
+        .unwrap_or(100);
+    let completed: std::collections::BTreeSet<String> = obj
+        .get("completed_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let arr = obj
+        .get("milestones")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("cortex-loop.milestones", "milestones", "required array"))?;
+    let mut specs = Vec::with_capacity(arr.len());
+    for it in arr {
+        let m = it.as_object().ok_or_else(|| {
+            ForgeError::refused("cortex-loop.milestones", "milestones", "expected object")
+        })?;
+        specs.push(MilestoneSpec {
+            milestone_id: m
+                .get("milestone_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ForgeError::refused("cortex-loop.milestones", "milestone_id", "missing"))?
+                .to_string(),
+            deps: m
+                .get("deps")
+                .and_then(Value::as_array)
+                .map(|d| d.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            estimated_gpu_hours_x10: m
+                .get("estimated_gpu_hours_x10")
+                .and_then(Value::as_u64)
+                .unwrap_or(10),
+            risk_bps: m.get("risk_bps").and_then(Value::as_u64).unwrap_or(1000),
+            expected_value_score: m
+                .get("expected_value_score")
+                .and_then(Value::as_u64)
+                .unwrap_or(100),
+        });
+    }
+    plan_milestone_dag(campaign_id, total_gpu_hours_x10, &specs, &completed)
+}
+
+fn loop_arch_evolve(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split("loop arch-evolve", rest, 1, &[], &[])?;
+    let raw = read_value(a.positional[0])?;
+    let arr = raw
+        .get("candidates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("cortex-loop.arch-evolve", "candidates", "required array"))?;
+    let mut cands = Vec::with_capacity(arr.len());
+    for it in arr {
+        let m = it.as_object().ok_or_else(|| {
+            ForgeError::refused("cortex-loop.arch-evolve", "candidates", "expected object")
+        })?;
+        cands.push(ArchProxyCandidate {
+            arch_id: m
+                .get("arch_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ForgeError::refused("cortex-loop.arch-evolve", "arch_id", "missing"))?
+                .to_string(),
+            family: m
+                .get("family")
+                .and_then(Value::as_str)
+                .unwrap_or("hybrid")
+                .to_string(),
+            proxy_params_m: m.get("proxy_params_m").and_then(Value::as_u64).unwrap_or(100),
+            target_params_m: m.get("target_params_m").and_then(Value::as_u64).unwrap_or(7000),
+            proxy_loss_milli: m
+                .get("proxy_loss_milli")
+                .and_then(Value::as_u64)
+                .unwrap_or(2000),
+            scaling_alpha_milli: m
+                .get("scaling_alpha_milli")
+                .and_then(Value::as_u64)
+                .unwrap_or(75),
+            proxy_tok_per_sec: m
+                .get("proxy_tok_per_sec")
+                .and_then(Value::as_u64)
+                .unwrap_or(1000),
+            wrong_accepted: m.get("wrong_accepted").and_then(Value::as_u64).unwrap_or(0),
+        });
+    }
+    evaluate_arch_proxies(&cands)
+}
+
 /// Every verb but `bench run`, which has an exit code of its own.
 fn verb(words: &[&str]) -> Result<Value> {
     match words {
         ["validate", rest @ ..] => validate(rest),
         ["ref", rest @ ..] => reference(rest),
-        ["mm", "run", rest @ ..] => mm_run(rest),
+        ["primitive", "run", rest @ ..] => mm_run(rest),
+        ["primitive", "compile", rest @ ..] => primitive_compile(rest),
+        ["primitive", "compile-v3", rest @ ..] => primitive_compile_v3(rest),
+        ["primitive", "compile-py", rest @ ..] => primitive_compile_py(rest),
+        ["primitive", "prove-symbolic", rest @ ..] => primitive_prove_symbolic(rest),
+        ["primitive", "superopt", rest @ ..] => primitive_superopt(rest),
+        ["primitive", "simd-cuda", rest @ ..] => primitive_simd_cuda(rest),
+        ["primitive", "bundle-verify", rest @ ..] => primitive_bundle_verify(rest),
+        ["primitive", "mine", rest @ ..] => primitive_mine(rest),
+        ["primitive", "intercept", rest @ ..] => primitive_intercept(rest),
         ["verify", "reduce", rest @ ..] => verify_reduce(rest),
         ["guard", "check", rest @ ..] => guard_check(rest),
         ["pathway", "compile", rest @ ..] => pathway_compile(rest),
@@ -392,11 +1190,25 @@ fn verb(words: &[&str]) -> Result<Value> {
         ["ws", "compile-core", rest @ ..] => ws_compile_core(rest),
         ["bench", "assemble", rest @ ..] => bench_assemble(rest),
         ["perf", "report", rest @ ..] => perf_report(rest),
+        ["rsi", "mine", rest @ ..] => rsi_mine(rest),
+        ["rsi", "tune", rest @ ..] => rsi_tune(rest),
+        ["loop", "plan", rest @ ..] => loop_plan(rest),
+        ["loop", "frontier", rest @ ..] => loop_frontier(rest),
+        ["loop", "pareto", rest @ ..] => loop_pareto(rest),
+        ["loop", "governor", rest @ ..] => loop_governor(rest),
+        ["loop", "consolidate", rest @ ..] => loop_consolidate(rest),
+        ["loop", "red-blue", rest @ ..] => loop_red_blue(rest),
+        ["loop", "islands", rest @ ..] => loop_islands(rest),
+        ["loop", "prune", rest @ ..] => loop_prune(rest),
+        ["loop", "memory-tier", rest @ ..] => loop_memory_tier(rest),
+        ["loop", "check-spec", rest @ ..] => loop_check_spec(rest),
+        ["loop", "milestones", rest @ ..] => loop_milestones(rest),
+        ["loop", "arch-evolve", rest @ ..] => loop_arch_evolve(rest),
         [] => Err(usage("no verb")),
-        [group @ ("mm" | "verify" | "guard" | "pathway" | "ws" | "bench" | "perf")] => {
+        [group @ ("primitive" | "verify" | "guard" | "pathway" | "ws" | "bench" | "perf" | "rsi" | "loop")] => {
             Err(usage(format!("{group}: no verb")))
         }
-        [group @ ("mm" | "verify" | "guard" | "pathway" | "ws" | "bench" | "perf"), verb, ..] => {
+        [group @ ("primitive" | "verify" | "guard" | "pathway" | "ws" | "bench" | "perf" | "rsi" | "loop"), verb, ..] => {
             Err(usage(format!("unknown verb: {group} {verb}")))
         }
         [verb, ..] => Err(usage(format!("unknown verb: {verb}"))),

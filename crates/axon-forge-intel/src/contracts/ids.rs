@@ -11,7 +11,7 @@
 //! * [`ExperimentRef`]: `<experiment_id>@<plan_ref>`, the encoding spec item
 //!   FI-4 fixes for `axon_experiment_ref`. `plan_ref` is the `cl22:` digest
 //!   `axon_loop::plan` prints.
-//! * [`CapabilityRevision`]: `<id>@<revision>`, the identity of a MicroMachine
+//! * [`CapabilityRevision`]: `<id>@<revision>`, the identity of a ForgePrimitive
 //!   independent of its implementations.
 
 use std::fmt;

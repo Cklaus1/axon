@@ -14,5 +14,5 @@ The Semantic profile is Axon Forge v0.3, byte for byte.
 ## Use by the Intelligence profile
 
 - Guard SHOULD compare changes with `SemanticDiff` where a frontend lowers to SIR, and fall back to text and test evidence otherwise.
-- A MicroMachine whose implementation is source code MAY be built through a `BuildProgram` and carry the resulting `BuildGraph` identity.
+- A ForgePrimitive whose implementation is source code MAY be built through a `BuildProgram` and carry the resulting `BuildGraph` identity.
 - `CapabilityRequest` and `ResourceProjection` are reused unchanged.

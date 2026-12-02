@@ -4,7 +4,7 @@
 
 Status: draft specification package. All interfaces are proposed and the specifications are unchanged by any implementation.
 
-Implemented in the Axon repository (crate `crates/axon-forge-intel`, binary `forge-intel`): the nine `forge.intel.*` contracts, three native MicroMachines, the verification engine, the attachment builders, the strategy profile with a bench harness over `cortex repair`, the performance report, Guard classification, the pathway compiler with six rewrites, and the weight-space core compiler. Conformance vectors I001-I027, I031 and I032 are checked by its tests; the binding vectors I016-I019 are checked on the schema only, because no binding is built.
+Implemented in the Axon repository (crate `crates/axon-forge-intel`, binary `forge-intel`): the nine `forge.intel.*` contracts, three native Forge Primitives, the verification engine, the attachment builders, the strategy profile with a bench harness over `cortex repair`, the performance report, Guard classification, the pathway compiler with six rewrites, and the weight-space core compiler. Conformance vectors I001-I027, I031 and I032 are checked by its tests; the binding vectors I016-I019 are checked on the schema only, because no binding is built.
 
 Not implemented: the capability registry and registration (CX-34, CX-11), evidence identity and execution receipt issuance (CX-32, CX-13), learned candidates (CX-23, CX-36), the runtime seam in CERE and its vectors I028-I030, weight-space bindings on a host, Guard reproducer generation, and the P0 exit run. No model or GPU was used: every measurement so far comes from offline stub generators and supports no performance claim. Nothing in the product calls the crate. `IMPLEMENTATION_STATUS.md` maps each vector to its test or its owner and lists the deviations from this package.
 
@@ -20,7 +20,7 @@ Not implemented: the capability registry and registration (CX-34, CX-11), eviden
 
 Everything v0.3 owned, plus for the Intelligence profile:
 
-- the MicroMachine contract for non-neural capabilities (functions, solvers, oracles, reducers);
+- the ForgePrimitive contract for non-neural capabilities (functions, solvers, oracles, reducers);
 - the verification engine: execution consensus, differential, property and mutation checks, oracle handling;
 - Guard: reproducer-backed change validation;
 - pathway graphs and their compilation;

@@ -49,6 +49,7 @@ fn with_oracle(mut r: RunResult, oracle_ref: &str, independent_of: &[&str]) -> R
     r.oracle = Some(RunOracle {
         oracle_ref: oracle_ref.into(),
         independent_of: independent_of.iter().map(|s| s.to_string()).collect(),
+        independent_of_methods: Vec::new(),
     });
     r
 }
@@ -1469,4 +1470,59 @@ fn a_consensus_state_becomes_an_e2_observation_and_payload() {
     let nothing = reduce(&batch(1, vec![started("r1")]));
     assert_eq!(nothing.outcome, ConsensusOutcome::Pending);
     assert_eq!(refused_field(nothing.observation("task:t1")), "event_batch");
+}
+
+#[test]
+fn per_run_cancel_leaves_other_runs_pending_and_is_order_invariant() {
+    let evs = vec![
+        started("r1"),
+        started("r2"),
+        Event::CancelRun {
+            run_id: "r1".into(),
+        },
+    ];
+    let s1 = reduce(&batch(2, evs.clone()));
+    let s2 = reduce(&batch(2, evs.into_iter().rev().collect()));
+    assert_eq!(s1, s2);
+    assert_eq!(s1.counts.cancel_unconfirmed, 1);
+    assert_eq!(s1.counts.pending, 1);
+    assert_eq!(s1.liabilities, vec!["r1"]);
+    assert_eq!(s1.outcome, ConsensusOutcome::Pending);
+    assert!(!s1.cancel_requested);
+}
+
+#[test]
+fn oracle_independence_checks_conflicting_methods_when_declared() {
+    let mut r_oracle = ok("r3", "a", "oracle_m");
+    r_oracle.oracle = Some(RunOracle {
+        oracle_ref: "oracle:1".into(),
+        independent_of: vec!["a".into(), "b".into()],
+        // Independent of m1 only, NOT m2 -> must NOT resolve conflict!
+        independent_of_methods: vec!["m1".into()],
+    });
+    let conflict = reduce(&batch(
+        1,
+        vec![
+            done(ok("r1", "a", "m1")),
+            done(ok("r2", "b", "m2")),
+            done(r_oracle.clone()),
+        ],
+    ));
+    assert!(matches!(conflict.outcome, ConsensusOutcome::Conflict { .. }));
+
+    // Declare independence from both m1 and m2 -> resolves!
+    r_oracle.oracle.as_mut().unwrap().independent_of_methods =
+        vec!["m1".into(), "m2".into()];
+    let resolved = reduce(&batch(
+        1,
+        vec![
+            done(ok("r1", "a", "m1")),
+            done(ok("r2", "b", "m2")),
+            done(r_oracle),
+        ],
+    ));
+    assert!(matches!(
+        resolved.outcome,
+        ConsensusOutcome::Resolved { .. }
+    ));
 }

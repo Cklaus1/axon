@@ -8,7 +8,7 @@
     "OPEN": "No owner identified in this draft"
   },
   "entries": [
-    {"requirement": "MicroMachine ABI", "source": "FORGE-SPEC section 4", "disposition": "KEEP", "target": "profiles/intelligence/architecture/micromachine-abi.md", "owners": ["Forge"], "note": "Non-neural only; verify moved to the engine"},
+    {"requirement": "ForgePrimitive ABI", "source": "FORGE-SPEC section 4", "disposition": "KEEP", "target": "profiles/intelligence/architecture/forge-primitive-abi.md", "owners": ["Forge"], "note": "Non-neural only; verify moved to the engine"},
     {"requirement": "Shared library, registry, dependency resolution", "source": "FORGE-SPEC section 3; F007", "disposition": "DELEGATE", "target": "CX-34", "owners": ["CX-34", "CX-11"]},
     {"requirement": "Asset maturity and approval state", "source": "asset.schema.json", "disposition": "DELEGATE", "target": "CX-11 lifecycle", "owners": ["CX-11", "CX-18"]},
     {"requirement": "Evidence classes and verification engine", "source": "FORGE-SPEC section 5", "disposition": "KEEP", "target": "profiles/intelligence/architecture/verification-engine.md", "owners": ["Forge"], "note": "Results are CX-32 payloads"},
@@ -17,7 +17,7 @@
     {"requirement": "Recursive Looper state machine, checkpoints, ledger", "source": "FORGE-SPEC section 6; CP3; looper-state.schema.json", "disposition": "DELEGATE", "target": "schemas/intelligence-strategy-profile.schema.json", "owners": ["MiCode CX-16", "Compute Fabric"], "note": "Forge keeps the policy only"},
     {"requirement": "Guard", "source": "FORGE-SPEC section 7", "disposition": "KEEP", "target": "profiles/intelligence/architecture/guard.md", "owners": ["Forge", "MiCode CX-16"]},
     {"requirement": "Rapid pathways and graph compilation", "source": "FORGE-SPEC section 8; IPO graph optimization", "disposition": "KEEP", "target": "profiles/intelligence/architecture/pathway-graph.md", "owners": ["Forge"], "note": "Routing is CX-34"},
-    {"requirement": "Neural MicroMachines", "source": "FORGE-SPEC section 9", "disposition": "DELEGATE", "target": "CX-23 / CX-36", "owners": ["CX-23", "CX-36", "CX-20"]},
+    {"requirement": "Neural Forge Primitives", "source": "FORGE-SPEC section 9", "disposition": "DELEGATE", "target": "CX-23 / CX-36", "owners": ["CX-23", "CX-36", "CX-20"]},
     {"requirement": "R1 neural recurrence execution", "source": "FORGE-SPEC section 10", "disposition": "RUNTIME", "target": "profiles/intelligence/architecture/neural-recurrence.md", "owners": ["CERE Inference"], "note": "Research track"},
     {"requirement": "Closed-form weight edits", "source": "FORGE-SPEC section 10; SOURCE-AUDIT", "disposition": "OPEN", "target": "profiles/intelligence/architecture/neural-recurrence.md", "owners": [], "note": "No schema in v0.4"},
     {"requirement": "Sandbox and containment", "source": "FORGE-SPEC section 12; F002", "disposition": "DELEGATE", "target": "CX-13", "owners": ["CX-13"]},
