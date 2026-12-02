@@ -125,9 +125,13 @@ class LiveKvTreeClient:
         )
 
 
-def wait_for_gpu0_ready(base_url: str, token: str, timeout_s: int = 120) -> bool:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
+def wait_for_gpu0_ready(base_url: str, token: str, timeout_s: int = 0) -> bool:
+    """Wait until preemptible GPU 0 Inkling dev service returns HTTP 200 on /v1/models.
+    `timeout_s <= 0` waits patiently across dev GPU 0 preemptions with 60s heartbeats.
+    """
+    start = time.time()
+    last_log = 0.0
+    while True:
         try:
             req = urllib.request.Request(
                 f"{base_url.rstrip('/')}/v1/models",
@@ -138,8 +142,16 @@ def wait_for_gpu0_ready(base_url: str, token: str, timeout_s: int = 120) -> bool
                     return True
         except Exception:
             pass
-        time.sleep(2)
-    return False
+        now = time.time()
+        if now - last_log >= 60.0:
+            print(
+                f"[{utc_now()}] Waiting for preemptible GPU 0 Inkling ({base_url}/v1/models)...",
+                flush=True,
+            )
+            last_log = now
+        if timeout_s > 0 and (now - start) >= timeout_s:
+            return False
+        time.sleep(5)
 
 
 def import_federated_inbox(
@@ -300,7 +312,7 @@ def main() -> int:
     args.federated_inbox.mkdir(parents=True, exist_ok=True)
 
     token = args.token_file.read_text(encoding="utf-8").strip()
-    assert wait_for_gpu0_ready(args.base_url, token, timeout_s=120), "GPU 0 Inkling dev endpoint not ready"
+    wait_for_gpu0_ready(args.base_url, token, timeout_s=0)
 
     live_client = run_eval.CereLiveClient(base_url=args.base_url, model="Inkling-2-Mini", token=token)
     kv_client = LiveKvTreeClient(base_url=args.base_url, token=token)
@@ -418,7 +430,7 @@ def main() -> int:
                     break
                 except Exception as exc:
                     print(f"  [G{gen}] retry {attempt+1} on {tid}: {exc}", flush=True)
-                    wait_for_gpu0_ready(args.base_url, token, timeout_s=90)
+                    wait_for_gpu0_ready(args.base_url, token, timeout_s=0)
             if out is None:
                 continue
 
