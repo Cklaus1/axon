@@ -1228,11 +1228,24 @@ class DynamicToolSubsetPruner:
     DEFAULT_CORE_TOOLS: tuple[str, ...] = (
         "Read",
         "Edit",
+        "Write",
         "Bash",
         "Grep",
         "Glob",
+        "MultiEdit",
+        "Task",
+        "Agent",
+        "read",
+        "edit",
+        "write",
+        "bash",
+        "grep",
+        "glob",
+        "find",
+        "ls",
         "read_file",
         "edit_file",
+        "write_file",
         "run_command",
     )
 
@@ -1300,6 +1313,7 @@ class DynamicToolSubsetPruner:
         dynamic tools in fixed canonical order).
         """
         core_set = set(core_tools if core_tools is not None else self.core_tools)
+        core_set_lower = {c.lower() for c in core_set}
         sticky_set = set(sticky_tools or [])
 
         # Establish canonical ordering map
@@ -1317,10 +1331,11 @@ class DynamicToolSubsetPruner:
 
         prompt_tokens = self._tokenize(prompt)
         core_selected = sorted(
-            [n for n in by_name if n in core_set],
+            [n for n in by_name if n in core_set or n.lower() in core_set_lower],
             key=lambda n: (order_rank.get(n, 10**9), n),
         )
-        candidates = [n for n in by_name if n not in core_set]
+        core_selected_set = set(core_selected)
+        candidates = [n for n in by_name if n not in core_selected_set]
 
         scored: list[tuple[float, str]] = []
         for name in candidates:
@@ -1337,7 +1352,7 @@ class DynamicToolSubsetPruner:
 
         # Rank by relevance to pick top-K (+ sticky), then SORT canonically to protect prefix cache!
         scored.sort(key=lambda item: (-item[0], order_rank.get(item[1], 10**9), item[1]))
-        chosen_dynamic_set = {name for name in sticky_set if name in by_name and name not in core_set}
+        chosen_dynamic_set = {name for name in sticky_set if name in by_name and name not in core_selected_set}
         for _, name in scored:
             if len(chosen_dynamic_set) >= max(len(chosen_dynamic_set), top_k + len(sticky_set & set(candidates))):
                 break
