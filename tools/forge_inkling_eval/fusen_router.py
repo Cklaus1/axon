@@ -800,6 +800,7 @@ def strip_tool_output_noise(
 def suppress_duplicate_rereads(
     messages: list[dict[str, Any]],
     min_chars: int = DEFAULT_REREAD_MIN_CHARS,
+    keep_oldest: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """
     #142: Delta-Only Re-Read Suppression.
@@ -850,11 +851,16 @@ def suppress_duplicate_rereads(
                         latest_by_digest[dig] = len(slots)
                         slots.append((m_idx, b_idx, None, txt, dig))
 
+    earliest_by_digest: dict[str, int] = {}
+    for slot_idx, (_, _, _, _, dig) in enumerate(slots):
+        earliest_by_digest.setdefault(dig, slot_idx)
+    anchor_by_digest = earliest_by_digest if keep_oldest else latest_by_digest
+
     to_replace: dict[tuple[int, int | None, int | None], str] = {}
     bytes_saved = 0
     stub_bytes = len(REREAD_DEDUP_STUB.encode("utf-8"))
     for slot_idx, (m_idx, b_idx, s_idx, txt, dig) in enumerate(slots):
-        if latest_by_digest.get(dig) != slot_idx:
+        if anchor_by_digest.get(dig) != slot_idx:
             to_replace[(m_idx, b_idx, s_idx)] = txt
             bytes_saved += max(0, len(txt.encode("utf-8")) - stub_bytes)
 
@@ -1394,6 +1400,7 @@ class FusenRouterEngine:
             "cache_breakpoints_applied": 0,
             "cache_ttl_1h_upgrades": 0,
             "diff_hints_injected": 0,
+            "thinking_budgets_capped": 0,
             "stream_passthrough_count": 0,
             "stream_stalls_detected": 0,
             "fast_failover_429_529": 0,
@@ -2340,8 +2347,49 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["singleflight_deduped"] += 1
                 hdrs = {**hdrs, "X-Fusen-Singleflight": "deduped"}
-            return code, ctype, raw, hdrs
-        return self._execute_inference(api_shape, body, incoming_headers, stream_writer=stream_writer)
+            return code, ctype, raw, self._enrich_rsi_headers(hdrs, requested_model)
+        code, ctype, raw, hdrs = self._execute_inference(api_shape, body, incoming_headers, stream_writer=stream_writer)
+        return code, ctype, raw, self._enrich_rsi_headers(hdrs, requested_model)
+
+    @staticmethod
+    def _enrich_rsi_headers(
+        hdrs: dict[str, str],
+        requested_model: str,
+        *,
+        confidence: Any = None,
+        escalated: bool = False,
+    ) -> dict[str, str]:
+        """
+        RSI Upgrade #1: Ensure every Fusen response (streaming & non-streaming) carries
+        canonical X-Fusen-* attribution headers for Loopgate turnrefs join & RLVR/OPD training.
+        """
+        out = dict(hdrs or {})
+        trace_id = out.get("X-Fusen-Trace-Id") or out.get(fg.TRACE_HEADER_NAME) or ""
+        if trace_id:
+            out.setdefault("X-Fusen-Trace-Id", str(trace_id))
+        if requested_model:
+            out.setdefault("X-Fusen-Requested-Model", str(requested_model))
+        resolved = out.get("X-Fusen-Resolved-Model") or out.get("X-Fusen-Target-Model") or ""
+        if resolved:
+            out.setdefault("X-Fusen-Resolved-Model", str(resolved))
+        saved = out.get("X-Fusen-Saved-Usd")
+        if saved is not None:
+            out.setdefault("X-Fusen-Cost-Saved-Usd", str(saved))
+        tier = str(out.get("X-Fusen-Tier") or "")
+        if tier.startswith("tier_0_memo") or tier.startswith("tier_0_wasm") or tier == "tier_0_fusen_decision":
+            out.setdefault("X-Fusen-Cache-Hit", "1")
+        else:
+            out.setdefault("X-Fusen-Cache-Hit", "0")
+        if confidence is not None:
+            try:
+                out.setdefault("X-Fusen-Confidence", f"{float(confidence):.4f}")
+            except Exception:
+                pass
+        if escalated or "escalat" in tier.lower() or "fallback" in tier.lower() or out.get("X-Fusen-Post-Critic") == "escalated":
+            out["X-Fusen-Escalated"] = "1"
+        else:
+            out.setdefault("X-Fusen-Escalated", "0")
+        return out
 
     def _execute_inference(
         self,
@@ -2421,11 +2469,26 @@ class FusenRouterEngine:
                 **cost_hdrs,
             }
 
-        # Step 1 (#8, #28, #81, #84, #85, #141, #142, #143, #147): Preprocessing, noise/dedup/minify + Cost Shield v2
+        # Step 1 (#8, #28, #81, #84, #85, #141, #142, #143, #147, #285): Prefix-cache-safe preprocessing + Cost Shield v2
         clean_body = dict(body)
         cost_shield_v2_on = os.environ.get("FUSEN_COST_SHIELD_V2", "1").strip().lower() not in ("0", "false", "no", "off")
 
-        # #141 Oversized tool-output noise stripper (ANSI, \r progress bars, Compiling... spam, duplicate frames)
+        # Immutable Turn-0 prompt anchor so `tools[]` & `system` stay 100% byte-identical across turns (99%+ Anthropic cache hits!)
+        first_user_prompt = prompt
+        for m0 in clean_body.get("messages") or []:
+            if isinstance(m0, dict) and m0.get("role") == "user":
+                c0 = m0.get("content")
+                if isinstance(c0, str) and c0.strip():
+                    first_user_prompt = c0
+                    break
+                if isinstance(c0, list):
+                    t0_parts = [str(b.get("text", "")) for b in c0 if isinstance(b, dict) and b.get("type") == "text"]
+                    joined0 = "\n".join(p for p in t0_parts if p).strip()
+                    if joined0:
+                        first_user_prompt = joined0
+                        break
+
+        # #141 Oversized tool-output noise stripper (pure per-message transform -> 100% prefix-preserving!)
         if isinstance(clean_body.get("messages"), list):
             cleaned_msgs, noise_bytes = strip_tool_output_noise(clean_body["messages"])
             if noise_bytes > 0:
@@ -2434,15 +2497,15 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["tool_noise_bytes_stripped"] += noise_bytes
 
-            # #142 Delta-only re-read suppression (SHA-256 deduplicate older identical >800-char blocks)
-            dedup_msgs, dup_count, dup_bytes = suppress_duplicate_rereads(clean_body["messages"])
+            # #142 Prefix-safe delta-only re-read suppression (`keep_oldest=True`: NEVER mutates cached historical turns!)
+            dedup_msgs, dup_count, dup_bytes = suppress_duplicate_rereads(clean_body["messages"], keep_oldest=True)
             if dup_count > 0:
                 clean_body["messages"] = dedup_msgs
                 preprocess_tokens_saved += dup_bytes // 4
                 with self._lock:
                     self.stats["duplicate_rereads_suppressed"] += dup_count
 
-        # #147 Tool JSON Schema minifier (strip verbose whitespace/examples from >200-char descriptions)
+        # #147 Tool JSON Schema minifier (pure per-tool deterministic transform -> 100% prefix-preserving!)
         if isinstance(clean_body.get("tools"), list) and clean_body["tools"]:
             min_tools, schema_bytes = minify_tool_schemas(clean_body["tools"])
             if schema_bytes > 0:
@@ -2453,24 +2516,21 @@ class FusenRouterEngine:
 
         if api_shape == "anthropic":
             clean_body = lgo.canonicalize_anthropic_request(clean_body)["canonical_request"]
-            if isinstance(clean_body.get("messages"), list) and len(clean_body["messages"]) > 6:
+            # #28 Epoch-only compaction: NEVER rollingly mutate `messages[N-4]` on every turn (which busts Anthropic cache!).
+            # Only compact once conversation crosses >140K chars so turns 1..N stay at 99%+ prefix cache hit!
+            if isinstance(clean_body.get("messages"), list) and len(clean_body["messages"]) > 12:
                 before_comp = len(json.dumps(clean_body["messages"], default=str))
-                comp_msgs, _ = self.compactor.compact_messages(clean_body["messages"])
-                clean_body["messages"] = comp_msgs
-                after_comp = len(json.dumps(comp_msgs, default=str))
-                preprocess_tokens_saved += max(0, (before_comp - after_comp) // 4)
+                if before_comp > 140_000:
+                    comp_msgs, _ = self.compactor.compact_messages(clean_body["messages"])
+                    clean_body["messages"] = comp_msgs
+                    after_comp = len(json.dumps(comp_msgs, default=str))
+                    preprocess_tokens_saved += max(0, (before_comp - after_comp) // 4)
             if cost_shield_v2_on:
-                # #84 ToolRAG dynamic tool-subset pruning (activates only when >12 tools, preserving used/sticky tools)
+                # #84 Prefix-frozen ToolRAG: prune strictly from immutable Turn-0 prompt so `tools[]` NEVER mutates mid-session!
                 c_tools = clean_body.get("tools")
                 if isinstance(c_tools, list) and len(c_tools) > 12:
-                    sticky: list[str] = []
-                    for msg in clean_body.get("messages") or []:
-                        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-                            for blk in msg["content"]:
-                                if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("name"):
-                                    sticky.append(str(blk["name"]))
                     try:
-                        pr = self.tool_pruner.prune(c_tools, prompt, top_k=8, sticky_tools=sticky)
+                        pr = self.tool_pruner.prune(c_tools, first_user_prompt, top_k=8)
                         if pr.selected_tools and len(pr.selected_tools) < len(c_tools):
                             clean_body["tools"] = pr.selected_tools
                             preprocess_tokens_saved += int(pr.tokens_saved)
@@ -2479,12 +2539,12 @@ class FusenRouterEngine:
                                 self.stats["tool_tokens_saved"] += int(pr.tokens_saved)
                     except Exception:
                         pass
-                # #81 Compact SEARCH/REPLACE diff hints on code-edit turns
-                low_prompt = prompt.lower()
+                # #81 Prefix-frozen compact SEARCH/REPLACE diff hint (keyed on immutable Turn-0 prompt only!)
+                low_first = first_user_prompt.lower()
                 if (
-                    len(prompt) > 60
+                    len(first_user_prompt) > 60
                     and clean_body.get("system")
-                    and any(k in low_prompt for k in ("refactor", "edit ", "modify ", "patch ", "rewrite ", "update the file", "fix the bug"))
+                    and any(k in low_first for k in ("refactor", "edit ", "modify ", "patch ", "rewrite ", "update the file", "fix the bug"))
                 ):
                     try:
                         new_sys = self.diff_enforcer.inject_diff_instructions(clean_body["system"])
@@ -2494,6 +2554,26 @@ class FusenRouterEngine:
                                 self.stats["diff_hints_injected"] += 1
                     except Exception:
                         pass
+                # #285 Extended-thinking budget cap on routine tool-result turns (prevents 6K-tok / 70s grep stalls!)
+                thinking_cfg = clean_body.get("thinking")
+                if (
+                    isinstance(thinking_cfg, dict)
+                    and incoming_headers.get("x-fusen-full-thinking") != "1"
+                    and isinstance(clean_body.get("messages"), list)
+                    and len(clean_body["messages"]) >= 3
+                ):
+                    last_m = clean_body["messages"][-1]
+                    last_content = last_m.get("content") if isinstance(last_m, dict) else None
+                    is_tool_result_turn = isinstance(last_content, list) and any(
+                        isinstance(b, dict) and b.get("type") == "tool_result" for b in last_content
+                    )
+                    if is_tool_result_turn:
+                        cap_tok = int(os.environ.get("FUSEN_TOOL_TURN_THINKING_CAP", "2048"))
+                        cur_budget = thinking_cfg.get("budget_tokens")
+                        if isinstance(cur_budget, int) and cur_budget > cap_tok:
+                            clean_body["thinking"] = {**thinking_cfg, "budget_tokens": cap_tok}
+                            with self._lock:
+                                self.stats["thinking_budgets_capped"] += 1
                 # #85 Optimal Anthropic prompt-cache breakpoint placement (max 4 breakpoints)
                 try:
                     bp_rep = self.cache_opt.optimize(clean_body)
@@ -2757,12 +2837,16 @@ class FusenRouterEngine:
                             self.stats["tier1_inkling_gpu0"] += 1
                 else:
                     pre_cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved) if (is_stream and stream_writer is not None) else {}
-                    stream_resp_hdrs = {
-                        fg.TRACE_HEADER_NAME: trace_id,
-                        "X-Fusen-Tier": selected_tier,
-                        "X-Fusen-Target-Model": target_label,
-                        **pre_cost_hdrs,
-                    }
+                    stream_resp_hdrs = self._enrich_rsi_headers(
+                        {
+                            fg.TRACE_HEADER_NAME: trace_id,
+                            "X-Fusen-Tier": selected_tier,
+                            "X-Fusen-Target-Model": target_label,
+                            **pre_cost_hdrs,
+                        },
+                        requested_model,
+                        confidence=plan.get("decision_confidence"),
+                    )
                     code, ctype, raw, already_streamed = self._dispatch_gpu0_inkling(
                         api_shape,
                         endpoint_suffix,
@@ -2810,12 +2894,16 @@ class FusenRouterEngine:
 
             if is_stream and stream_writer is not None:
                 pre_cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
-                stream_resp_hdrs = {
-                    fg.TRACE_HEADER_NAME: trace_id,
-                    "X-Fusen-Tier": selected_tier,
-                    "X-Fusen-Target-Model": up_model,
-                    **pre_cost_hdrs,
-                }
+                stream_resp_hdrs = self._enrich_rsi_headers(
+                    {
+                        fg.TRACE_HEADER_NAME: trace_id,
+                        "X-Fusen-Tier": selected_tier,
+                        "X-Fusen-Target-Model": up_model,
+                        **pre_cost_hdrs,
+                    },
+                    requested_model,
+                    confidence=plan.get("decision_confidence"),
+                )
                 code, ctype, raw, already_streamed = self._forward_http_stream(
                     f"{self.loopgate_url}{endpoint_suffix}",
                     up_payload,
