@@ -44,6 +44,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import megabrain_harvest as mbh  # noqa: E402
+import fleet_governor as fg  # noqa: E402
 
 DEFAULT_SPAN_LOG = Path("/var/lib/axon-forge/telemetry/pipeline_spans.jsonl")
 DEFAULT_HEALTH_OUT = Path("/var/lib/axon-forge/telemetry")
@@ -340,8 +341,14 @@ def collect_ecosystem_health(
                     "wrong_acc_zero": d.get("ratchet_summary", {}).get("monotonic_wrong_acc_zero"),
                 }
 
-    # 9. Loopgate daily local-vs-frontier traffic & cost mix
+    # 9. Loopgate daily local-vs-frontier traffic & cost mix + #48 North-Star Economics ($/Solve & Pass@1/kWh)
     cost_mix = _estimate_loopgate_daily_cost_mix()
+    north_star = fg.compute_north_star_economics(span_log=span_log, health_json=out_dir / "pipeline_health.json")
+    gpu0_vram_plan = (
+        fg.plan_gpu0_vram_allocation(gpus[0]["mem_used_mib"], gpus[0]["mem_total_mib"])
+        if gpus
+        else {}
+    )
 
     bottlenecks = analyze_bottlenecks(span_log)
     report = {
@@ -349,6 +356,8 @@ def collect_ecosystem_health(
         "ts_utc": utc_now(),
         "date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "gpus": gpus,
+        "gpu0_vram_plan": gpu0_vram_plan,
+        "north_star_economics": north_star,
         "components": {
             "cere_gpu0_inkling": cere_g0,
             "cere_gpu1_prod": cere_g1,
@@ -608,6 +617,8 @@ def take_daily_snapshot(
         f"- **Components Healthy:** `{trend_row['healthy_count']}/{trend_row['total_components']}` (`all_healthy={snapshot['all_components_healthy']}`)",
         f"- **Historical Baseline Days:** `{len(prior_snaps)}`",
         f"- **Loopgate Local vs. Frontier Share:** `{cm['local_share_pct']}%` local / `{cm['frontier_share_pct']}%` frontier",
+        f"- **North-Star Economics (#48):** local `${rep['north_star_economics']['local_usd_per_verified_solve']:.5f}/solve` vs frontier `${rep['north_star_economics']['frontier_usd_per_turn']:.2f}/turn` (`{rep['north_star_economics']['local_vs_frontier_cost_ratio_x']}x` cheaper) | `{rep['north_star_economics']['pass_pct_per_kwh']}` Pass%/kWh",
+        f"- **GPU 0 VRAM Pressure (#46):** `{rep.get('gpu0_vram_plan', {}).get('pressure_level', 'unknown')}` (`{rep.get('gpu0_vram_plan', {}).get('usable_weightlab_mib', 0)} MiB` usable for WeightLab)",
         "",
         "## Regressions & Health Alerts",
     ]

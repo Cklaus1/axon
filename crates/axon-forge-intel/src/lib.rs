@@ -38,6 +38,7 @@ pub mod perf;
 pub mod proc;
 pub mod registry;
 pub mod rsi;
+pub mod static_linter;
 pub mod strategy;
 pub mod verify;
 pub mod ws;

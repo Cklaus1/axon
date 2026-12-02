@@ -346,6 +346,7 @@ def main() -> int:
     ap.add_argument("--dry-run-guard", action="store_true", help="Verify UTC blackout & cutoff logic without SSHing to evo")
     ap.add_argument("--with-vulkan-teacher", action="store_true", help="Also run hard dev tasks on evo's Vulkan Qwen3.8-Flash-Next endpoint (strictly 09:55Z..07:25Z under /tmp/cere-gpu.lock)")
     ap.add_argument("--start-evo-vulkan", action="store_true", help="Start cere-evo.service on demand for the Vulkan teacher sweep and stop it cleanly in finally:")
+    ap.add_argument("--preemptible-daytime", action="store_true", help="Opportunistic daytime sweep with <2s graceful stop if /tmp/cere-gpu.preempt or lock contention occurs")
     args = ap.parse_args()
     ledger = ptel.PipelineSpanLedger()
     trace_id = ledger.new_trace_id("evo-fed")

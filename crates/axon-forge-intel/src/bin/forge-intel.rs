@@ -59,6 +59,7 @@ use axon_forge_intel::pathway::{self, PathwaySource, RewriteRequest};
 use axon_forge_intel::perf::report::{report, MeasurementSet};
 use axon_forge_intel::proc::{CancelToken, GroupRunner};
 use axon_forge_intel::rsi::{mine_failures, tune_strategy, RsiTraceSet, TuningBounds};
+use axon_forge_intel::static_linter::{lint_source, LintLang};
 use axon_forge_intel::verify::{reduce, EventBatch};
 use axon_forge_intel::ws::{CoreEvidence, CoreRequest};
 
@@ -1316,6 +1317,22 @@ fn serve_loop_check_spec(payload: &Value) -> Result<Value> {
     check_spec_consistency(spec_id, constraints)
 }
 
+fn serve_static_lint(payload: &Value) -> Result<Value> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("static_lint", "payload", "expected JSON object"))?;
+    let code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("static_lint", "code", "missing string code"))?;
+    let lang_str = obj
+        .get("lang")
+        .and_then(Value::as_str)
+        .unwrap_or("python");
+    let lang = LintLang::parse(lang_str)?;
+    Ok(lint_source(code, lang).to_value())
+}
+
 fn dispatch_rpc_line(
     line: &str,
     table: &Table,
@@ -1355,6 +1372,7 @@ fn dispatch_rpc_line(
         "guard_check" => serve_guard_check(payload),
         "primitive_superopt" => serve_primitive_superopt(payload),
         "loop_check_spec" => serve_loop_check_spec(payload),
+        "static_lint" => serve_static_lint(payload),
         _ => Err(ForgeError::refused(
             "serve",
             "op",
@@ -1545,4 +1563,72 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod serve_static_lint_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_static_lint_op_python_rust_ts() {
+        let table = Table::builtin().expect("builtin table");
+        let started = Instant::now();
+
+        let py_req = json!({
+            "op": "static_lint",
+            "payload": {
+                "code": "def f(x):\n    return eval(x)\n",
+                "lang": "python"
+            }
+        })
+        .to_string();
+        let py_resp = dispatch_rpc_line(&py_req, &table, MM_DEADLINE, started, 0);
+        assert_eq!(py_resp["ok"], json!(true));
+        assert_eq!(py_resp["op"], json!("static_lint"));
+        assert_eq!(py_resp["result"]["clean"], json!(false));
+        assert_eq!(
+            py_resp["result"]["findings"][0]["rule_id"],
+            json!("unsafe_api.eval")
+        );
+        assert!(axon_canonical::canonical_bytes(&py_resp).is_ok());
+
+        let rs_req = json!({
+            "op": "static_lint",
+            "payload": {
+                "code": "fn f(p: *const u8) -> u8 { unsafe { *p } }\n",
+                "lang": "rust"
+            }
+        })
+        .to_string();
+        let rs_resp = dispatch_rpc_line(&rs_req, &table, MM_DEADLINE, started, 1);
+        assert_eq!(rs_resp["ok"], json!(true));
+        assert_eq!(rs_resp["result"]["clean"], json!(false));
+        assert_eq!(
+            rs_resp["result"]["findings"][0]["rule_id"],
+            json!("unsafe_api.rust_unsafe_no_safety_comment")
+        );
+
+        let ts_req = json!({
+            "op": "static_lint",
+            "payload": {
+                "code": "const ok = (x: number) => x + 1;\n",
+                "lang": "ts"
+            }
+        })
+        .to_string();
+        let ts_resp = dispatch_rpc_line(&ts_req, &table, MM_DEADLINE, started, 2);
+        assert_eq!(ts_resp["ok"], json!(true));
+        assert_eq!(ts_resp["result"]["clean"], json!(true));
+
+        let bad_lang = json!({
+            "op": "static_lint",
+            "payload": {
+                "code": "x = 1",
+                "lang": "cobol"
+            }
+        })
+        .to_string();
+        let bad_resp = dispatch_rpc_line(&bad_lang, &table, MM_DEADLINE, started, 3);
+        assert_eq!(bad_resp["ok"], json!(false));
+    }
 }
