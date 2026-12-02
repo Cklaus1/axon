@@ -205,20 +205,30 @@ def import_federated_inbox(
     return results
 
 
-def load_all_tasks() -> list[dict[str, Any]]:
-    coding = json.loads((HERE / "tasks.json").read_text(encoding="utf-8"))
-    if isinstance(coding, dict):
-        coding = coding.get("tasks", [])
-    self_h = json.loads((HERE / "self_hosting_tasks.json").read_text(encoding="utf-8")).get("tasks", [])
+def load_all_tasks(corpus: str = "default") -> list[dict[str, Any]]:
     combined: list[dict[str, Any]] = []
-    for t in coding:
-        row = dict(t)
-        row.setdefault("suite", "coding")
-        combined.append(row)
-    for t in self_h:
-        row = dict(t)
-        row.setdefault("suite", "self_hosting")
-        combined.append(row)
+    if corpus in ("default", "all"):
+        coding = json.loads((HERE / "tasks.json").read_text(encoding="utf-8"))
+        if isinstance(coding, dict):
+            coding = coding.get("tasks", [])
+        self_h = json.loads((HERE / "self_hosting_tasks.json").read_text(encoding="utf-8")).get("tasks", [])
+        for t in coding:
+            row = dict(t)
+            row.setdefault("suite", "coding")
+            combined.append(row)
+        for t in self_h:
+            row = dict(t)
+            row.setdefault("suite", "self_hosting")
+            combined.append(row)
+    if corpus in ("hard", "all"):
+        hard_path = HERE / "hard_frontier_tasks.json"
+        if hard_path.is_file():
+            hard_data = json.loads(hard_path.read_text(encoding="utf-8"))
+            hard_list = hard_data if isinstance(hard_data, list) else hard_data.get("tasks", [])
+            for t in hard_list:
+                row = dict(t)
+                row.setdefault("suite", "hard_frontier")
+                combined.append(row)
     return combined
 
 
@@ -300,8 +310,11 @@ def main() -> int:
     ap.add_argument("--forge-intel", type=Path, default=DEFAULT_FORGE_INTEL)
     ap.add_argument("--axon-loop", type=Path, default=DEFAULT_AXON_LOOP)
     ap.add_argument("--weightlab-base-model", default="/root/models/Qwen3.5-4B@851bf6e8")
+    ap.add_argument("--corpus", choices=["default", "hard", "all"], default="default")
+    ap.add_argument("--weightlab-gens", default="5,10", help="Comma-separated generation numbers to trigger offline WeightLab consolidation")
     ap.add_argument("--skip-live-train", action="store_true", help="Use dry-run WeightLab instead of live GPU 0 PyTorch train")
     args = ap.parse_args()
+    weightlab_gens = {int(x.strip()) for x in args.weightlab_gens.split(",") if x.strip()}
 
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +339,7 @@ def main() -> int:
     wm = cl4.ExecutionWorldModel.load(wm_path)
     ctrl = cw5.LearnedSearchController.load(ctrl_path)
 
-    all_tasks = load_all_tasks()
+    all_tasks = load_all_tasks(args.corpus)
     verified_dev_trajectories: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
 
@@ -434,7 +447,8 @@ def main() -> int:
             if out is None:
                 continue
 
-            code_text = getattr(out, "code", "") or ""
+            code_text = getattr(out, "verified_fix", None) or getattr(out, "accepted_code", None) or ""
+            failed_text = getattr(out, "failed_code", None) or "pass\n"
             mask_verdict = masker.check_program(code_text) if code_text else {"allowed": False}
             ok = bool(out.passed_hidden)
             wa = bool(out.wrong_accepted)
@@ -472,7 +486,8 @@ def main() -> int:
                         "bucket": task.get("bucket", "coding"),
                         "model_id": "Inkling-2-Mini",
                         "prompt": task["prompt"],
-                        "failed_code": "pass\n",
+                        "failed_code": failed_text,
+                        "failure_dossier": getattr(out, "failure_dossier", []) or [],
                         "verified_fix": code_text,
                     }
                 )
@@ -558,8 +573,8 @@ def main() -> int:
         if promote:
             best_promoted_bps = max(best_promoted_bps, pass_bps)
 
-        # 7. Offline WeightLab Consolidation on milestone generations G_5 and G_10 (strictly GPU 0, dev-only!)
-        if gen in (5, 10) and verified_dev_trajectories and wrong_acc == 0:
+        # 7. Offline WeightLab Consolidation on milestone generations (strictly GPU 0, dev-only!)
+        if gen in weightlab_gens and verified_dev_trajectories and wrong_acc == 0:
             wl_dir = out_dir / f"weightlab_g{gen}"
             wl_mode = "dry-run" if args.skip_live_train else "auto"
             print(f"[{utc_now()}] [G{gen}] Running offline WeightLab consolidation ({wl_mode}, {len(verified_dev_trajectories)} dev trajectories)...", flush=True)

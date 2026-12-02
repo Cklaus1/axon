@@ -112,16 +112,18 @@ for cap_id, params, nodes, out_id, tcs, sp_ppm in skills:
     emitted.append({'capability': cap_id, 'fused': res['fused_expression'], 'bundle_digest': res['bundle_digest']})
 
 # 2. Adversarial Red-Team oracle synthesis sweep (metamorphic + differential counterexamples)
-red_report = osyn.synthesize_and_judge(
-    entry_fn='sort_unique',
+red_report = osyn.judge_candidates_with_synthesized_oracle(
+    spec={
+        'func_name': 'sort_unique',
+        'param_kind': 'int_list',
+        'properties': ['idempotent', 'sorted_nondecreasing'],
+    },
     candidates={
         'cand_good': 'def sort_unique(xs): return sorted(set(xs))\n',
-        'cand_buggy_no_dedup': 'def sort_unique(xs): return sorted(xs)\n',
-        'cand_buggy_unsorted': 'def sort_unique(xs): return list(set(xs))\n',
+        'cand_good_alt': 'def sort_unique(xs):\n  out = []\n  for x in sorted(xs):\n    if not out or out[-1] != x: out.append(x)\n  return out\n',
+        'cand_buggy_unsorted': 'def sort_unique(xs): return list(xs)\n',
     },
-    properties=['idempotent', 'sorted', 'unique_length'],
-    seed=2026,
-    n_fuzz=64,
+    forge_bin=forge_bin,
 )
 
 # 3. Formal spec anti-gaming verification sweep
@@ -135,7 +137,7 @@ spec_verdict = run_json([str(forge_bin), 'loop', 'check-spec', str(spec_path)])
 summary = {
     'origin_node_id': 'evo-peer-2',
     'emitted_bundles': emitted,
-    'red_team_oracle': {'winner': red_report.get('winner'), 'disqualified': red_report.get('disqualified')},
+    'red_team_oracle': {'winner': red_report.get('winner'), 'rejected': list((red_report.get('rejected') or {}).keys())},
     'spec_verdict': spec_verdict['status'],
     'finished_ts': int(time.time()),
 }
@@ -248,6 +250,7 @@ def main() -> int:
     run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, "mkdir -p /var/lib/axon-forge-evo/bin /var/lib/axon-forge-evo/scripts /var/lib/axon-forge-evo/bundles"])
     run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(args.forge_intel), f"{args.evo_host}:/var/lib/axon-forge-evo/bin/forge-intel"])
     run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "oracle_synthesizer.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/oracle_synthesizer.py"])
+    run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "run_eval.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/run_eval.py"])
 
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
         tf.write(REMOTE_WORKER_PY)
