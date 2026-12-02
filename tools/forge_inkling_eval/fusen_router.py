@@ -55,6 +55,12 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18496
 DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
 DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
+DEFAULT_MEGAPC_URL = "http://127.0.0.1:18355"
+DEFAULT_MEGAPC_MODEL = "qwen3.5:35b"
+DEFAULT_EVO_URL = "http://127.0.0.1:18351"
+DEFAULT_GCP_URL = "http://127.0.0.1:18360"
+DEFAULT_GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_GEMINI_ENV_FILE = Path("/etc/axon-fusen/gemini.env")
 DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456"
 DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_ROUTING_LOG = Path("/var/lib/axon-forge/telemetry/fusen_routing.jsonl")
@@ -64,25 +70,25 @@ FUSEN_MODELS = [
     {
         "id": "fusen",
         "display_name": "Fusen (Auto-Cascade)",
-        "description": "Fusen World unified intelligence: WASM primitives -> Inkling-2-Mini -> Qwen3.8 -> Frontier auto-cascade",
+        "description": "Fusen World unified intelligence: WASM -> GPU0 Inkling -> GPU1/5090/evo Qwen -> Frontier auto-cascade",
         "mode": "auto",
     },
     {
         "id": "fusen-fast",
         "display_name": "Fusen Fast (Local-First)",
-        "description": "Aggressive local-first speed lane (WASM + GPU 0 Inkling-2-Mini + Qwen3.8; frontier fallback on error)",
+        "description": "Aggressive local-first speed lane (WASM + GPU0 Inkling + GPU1 Qwen3.8 + 5090; frontier only on failure)",
         "mode": "fast",
     },
     {
         "id": "fusen-max",
         "display_name": "Fusen Max (Deep Architecture)",
-        "description": "Frontier-first deep reasoning with prompt canonicalization, stale-tool compaction, and loop circuit-breaker",
+        "description": "Frontier-first deep reasoning with prompt canonicalization, stale-tool compaction, and circuit-breaker",
         "mode": "max",
     },
     {
         "id": "fusen-local",
-        "display_name": "Fusen Local ($0 Private)",
-        "description": "100% local private inference ($0 cloud): WASM primitives + GPU 0 Inkling-2-Mini only",
+        "display_name": "Fusen Local ($0 Private Fleet)",
+        "description": "100% private $0 cloud spend: WASM -> GPU0 Inkling -> GPU1 Qwen3.8 -> megapc RTX 5090 -> evo",
         "mode": "local",
     },
     {
@@ -105,13 +111,38 @@ FUSEN_MODELS = [
     },
     {
         "id": "claude-fusen-local",
-        "display_name": "Fusen Local ($0 Private)",
-        "description": "Claude Code picker alias for Fusen Local ($0 private lane)",
+        "display_name": "Fusen Local ($0 Private Fleet)",
+        "description": "Claude Code picker alias for Fusen Local ($0 private fleet)",
         "mode": "local",
+    },
+    {
+        "id": "gemini-2.5-pro",
+        "display_name": "Google Gemini 2.5 Pro (via Loopgate)",
+        "description": "Google Gemini 2.5 Pro routed through Fusen/Loopgate",
+        "mode": "gemini-pro",
+    },
+    {
+        "id": "gemini-2.5-flash",
+        "display_name": "Google Gemini 2.5 Flash (via Loopgate)",
+        "description": "Google Gemini 2.5 Flash routed through Fusen/Loopgate",
+        "mode": "gemini-flash",
+    },
+    {
+        "id": "claude-gemini-pro",
+        "display_name": "Google Gemini 2.5 Pro (Claude Picker)",
+        "description": "Claude Code picker alias for Google Gemini 2.5 Pro",
+        "mode": "gemini-pro",
+    },
+    {
+        "id": "claude-gemini-flash",
+        "display_name": "Google Gemini 2.5 Flash (Claude Picker)",
+        "description": "Claude Code picker alias for Google Gemini 2.5 Flash",
+        "mode": "gemini-flash",
     },
 ]
 
 _FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local))?$", re.IGNORECASE)
+_GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$", re.IGNORECASE)
 
 
 def utc_now() -> str:
@@ -119,11 +150,58 @@ def utc_now() -> str:
 
 
 def parse_fusen_mode(model_id: str) -> str:
-    """Map `(claude-)?fusen(-fast|-max|-local)?` -> `auto | fast | max | local`."""
+    """Map `(claude-)?fusen(-fast|-max|-local)?` or `(claude-)?gemini-*` -> routing mode."""
+    mg = _GEMINI_MODEL_RE.match((model_id or "").strip())
+    if mg:
+        tier = (mg.group(1) or "pro").lower()
+        return f"gemini-{tier}"
     m = _FUSEN_MODE_RE.match((model_id or "").strip())
     if not m:
         return "auto"
     return (m.group(1) or "auto").lower()
+
+
+def _load_gemini_api_key() -> str:
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    if DEFAULT_GEMINI_ENV_FILE.is_file():
+        for ln in DEFAULT_GEMINI_ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" in ln and not ln.strip().startswith("#"):
+                k, v = ln.split("=", 1)
+                if k.strip() in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and v.strip():
+                    return v.strip().strip('"').strip("'")
+    return ""
+
+
+def _anthropic_to_openai_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert Anthropic `/v1/messages` payload (`system` + `messages[]`) into OpenAI `messages[]`."""
+    out: list[dict[str, Any]] = []
+    sys_p = body.get("system")
+    if isinstance(sys_p, str) and sys_p.strip():
+        out.append({"role": "system", "content": sys_p})
+    elif isinstance(sys_p, list):
+        txt = "\n".join(str(b.get("text", "")) for b in sys_p if isinstance(b, dict) and b.get("type") == "text")
+        if txt.strip():
+            out.append({"role": "system", "content": txt})
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role", "user"))
+        c = m.get("content")
+        if isinstance(c, str):
+            out.append({"role": role, "content": c})
+        elif isinstance(c, list):
+            parts = []
+            for b in c:
+                if isinstance(b, dict):
+                    if b.get("type") == "text":
+                        parts.append(str(b.get("text", "")))
+                    elif b.get("type") == "tool_result":
+                        parts.append(str(b.get("content", "")))
+            out.append({"role": role, "content": "\n".join(parts)})
+    return out
 
 
 def extract_last_user_text(body: dict[str, Any]) -> str:
@@ -259,10 +337,15 @@ class FusenRouterEngine:
             "tier0_wasm_hits": 0,
             "tier1_inkling_gpu0": 0,
             "tier2_qwen_local": 0,
+            "tier2_megapc_5090": 0,
+            "tier3_gemini": 0,
             "tier3_frontier": 0,
             "fallbacks": 0,
             "errors": 0,
         }
+        self.megapc_url = os.environ.get("FUSEN_MEGAPC_URL", DEFAULT_MEGAPC_URL).rstrip("/")
+        self.megapc_model = os.environ.get("FUSEN_MEGAPC_MODEL", DEFAULT_MEGAPC_MODEL)
+        self.gcp_url = os.environ.get("FUSEN_GCP_URL", DEFAULT_GCP_URL).rstrip("/")
 
     def _log_route(self, entry: dict[str, Any]) -> None:
         with self._lock:
@@ -355,7 +438,34 @@ class FusenRouterEngine:
             phase = "ops_parse_commit"
         cascade = mbh.route_cortex_wave_cascade(prompt=prompt)
 
+        if mode in ("gemini-pro", "gemini-flash"):
+            g_model = "gemini-2.5-pro" if mode == "gemini-pro" else "gemini-2.5-flash"
+            return {
+                "mode": mode,
+                "tier": f"tier_3_{mode}",
+                "phase": phase,
+                "domain": cascade["domain"],
+                "allow_cloud": True,
+                "upstream": "google_gemini",
+                "upstream_model": g_model,
+                "fallback_model": "claude-sonnet-5-5",
+            }
         if mode == "local":
+            # 100% private $0 cloud fleet:
+            #   ops_parse_commit / short -> GPU 0 Inkling-2-Mini (:18485)
+            #   edit_refactor / large -> GPU 1 Qwen3.8-Flash-Next (claude-qwen) with megapc RTX 5090 fallback!
+            est_chars = len(json.dumps(body.get("messages") or []))
+            if phase == "ops_parse_commit" and est_chars < 16_000:
+                return {
+                    "mode": "local",
+                    "tier": "tier_1_inkling_gpu0",
+                    "phase": phase,
+                    "domain": cascade["domain"],
+                    "allow_cloud": False,
+                    "upstream": "gpu0_inkling",
+                    "upstream_model": "Inkling-2-Mini",
+                    "local_fallback": "megapc_5090",
+                }
             return {
                 "mode": "local",
                 "tier": "tier_1_inkling_gpu0",
@@ -364,6 +474,7 @@ class FusenRouterEngine:
                 "allow_cloud": False,
                 "upstream": "gpu0_inkling",
                 "upstream_model": "Inkling-2-Mini",
+                "local_fallback": "megapc_5090",
             }
         if mode == "max":
             return {
@@ -423,6 +534,44 @@ class FusenRouterEngine:
             "upstream": "loopgate_frontier",
             "upstream_model": "claude-opus-5-5" if phase == "plan_arch" else "claude-sonnet-5-5",
         }
+
+    def _call_openai_compatible_and_adapt(
+        self,
+        url: str,
+        model: str,
+        api_key: str,
+        api_shape: str,
+        clean_body: dict[str, Any],
+        requested_model: str,
+        trace_id: str,
+        tier: str,
+        is_stream: bool,
+    ) -> tuple[int, str, bytes]:
+        oai_msgs = _anthropic_to_openai_messages(clean_body) if api_shape == "anthropic" else (clean_body.get("messages") or [])
+        oai_payload = {
+            "model": model,
+            "messages": oai_msgs,
+            "max_tokens": int(clean_body.get("max_tokens") or 2048),
+            "temperature": float(clean_body.get("temperature", 0.2)),
+            "stream": False,
+        }
+        hdrs = {"Content-Type": "application/json", fg.TRACE_HEADER_NAME: trace_id}
+        if api_key:
+            hdrs["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(url, data=json.dumps(oai_payload).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=180.0) as r:
+            oai_resp = json.loads(r.read().decode("utf-8"))
+        txt = str(oai_resp.get("choices", [{}])[0].get("message", {}).get("content", ""))
+        u = oai_resp.get("usage") or {}
+        in_t = int(u.get("prompt_tokens") or 0)
+        out_t = int(u.get("completion_tokens") or 0)
+        if api_shape == "anthropic":
+            out_obj = _build_anthropic_response(requested_model, txt, trace_id, tier, in_t, out_t)
+            raw = _anthropic_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
+        else:
+            out_obj = _build_openai_response(requested_model, txt, trace_id, tier, in_t, out_t)
+            raw = _openai_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
+        return 200, ("text/event-stream" if is_stream else "application/json"), raw
 
     def _forward_http(
         self,
@@ -518,6 +667,34 @@ class FusenRouterEngine:
 
         # Try primary target
         try:
+            if plan["upstream"] == "google_gemini":
+                g_key = _load_gemini_api_key()
+                if not g_key:
+                    err = json.dumps(
+                        {
+                            "error": {
+                                "type": "gemini_api_key_missing",
+                                "message": "Set GEMINI_API_KEY in /etc/axon-fusen/gemini.env (chmod 600) to enable Google Gemini models in Loopgate.",
+                            }
+                        }
+                    ).encode("utf-8")
+                    return 401, "application/json", err, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "gemini_unconfigured"}
+                code, ctype, raw = self._call_openai_compatible_and_adapt(
+                    url=DEFAULT_GEMINI_API_URL,
+                    model=plan["upstream_model"],
+                    api_key=g_key,
+                    api_shape=api_shape,
+                    clean_body=clean_body,
+                    requested_model=requested_model,
+                    trace_id=trace_id,
+                    tier=plan["tier"],
+                    is_stream=is_stream,
+                )
+                with self._lock:
+                    self.stats["tier3_gemini"] += 1
+                self._record_done(trace_id, requested_model, plan["tier"], plan["upstream_model"], t0)
+                return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"], "X-Fusen-Target-Model": plan["upstream_model"]}
+
             if plan["upstream"] == "gpu0_inkling":
                 up_payload = {**clean_body, "model": "Inkling-2-Mini"}
                 up_hdrs = {**trace_hdrs}
@@ -559,19 +736,37 @@ class FusenRouterEngine:
             return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"], "X-Fusen-Target-Model": up_model}
 
         except Exception as primary_exc:
-            # Fail-closed for `fusen-local`: NEVER leak to cloud!
+            # For `fusen-local`: try private local fleet fallback (megapc RTX 5090 :18355 -> NEVER cloud!)
             if not plan["allow_cloud"]:
-                with self._lock:
-                    self.stats["errors"] += 1
-                err_body = json.dumps(
-                    {
-                        "error": {
-                            "type": "fusen_local_unavailable",
-                            "message": f"fusen-local backend unavailable (cloud fallback disabled): {primary_exc}",
+                try:
+                    code, ctype, raw = self._call_openai_compatible_and_adapt(
+                        url=f"{self.megapc_url}/v1/chat/completions",
+                        model=self.megapc_model,
+                        api_key="ollama",
+                        api_shape=api_shape,
+                        clean_body=clean_body,
+                        requested_model=requested_model,
+                        trace_id=trace_id,
+                        tier="tier_2_megapc_5090",
+                        is_stream=is_stream,
+                    )
+                    with self._lock:
+                        self.stats["tier2_megapc_5090"] += 1
+                        self.stats["fallbacks"] += 1
+                    self._record_done(trace_id, requested_model, "tier_2_megapc_5090", f"megapc-5090/{self.megapc_model}", t0)
+                    return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "tier_2_megapc_5090", "X-Fusen-Target-Model": f"megapc-5090/{self.megapc_model}"}
+                except Exception as loc_exc:
+                    with self._lock:
+                        self.stats["errors"] += 1
+                    err_body = json.dumps(
+                        {
+                            "error": {
+                                "type": "fusen_local_unavailable",
+                                "message": f"fusen-local backends unavailable (cloud fallback disabled): primary={primary_exc}; megapc5090={loc_exc}",
+                            }
                         }
-                    }
-                ).encode("utf-8")
-                return 503, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "local_error"}
+                    ).encode("utf-8")
+                    return 503, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "local_error"}
 
             # Seamless automatic fallback to Loopgate concrete model (Sonnet/Qwen) if Tier 1 GPU 0 was busy/preempted
             fb_model = plan.get("fallback_model") or "claude-sonnet-5-5"

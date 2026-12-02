@@ -262,6 +262,8 @@ def collect_ecosystem_health(
         cere_g1 = _probe_http("http://127.0.0.1:18307/healthz")
         s["status"] = "ok" if cere_g1["ok"] else "degraded"
     evo_tcp, evo_ms = _probe_tcp("127.0.0.1", 18351)
+    megapc_tcp, megapc_ms = _probe_tcp("127.0.0.1", 18355)
+    fusen_health = _probe_http("http://127.0.0.1:18496/healthz", timeout_s=1.5)
 
     # 3. Loopgate (trainloop :3456 + live drift governor)
     lg_tcp, lg_ms = _probe_tcp("127.0.0.1", 3456)
@@ -362,6 +364,8 @@ def collect_ecosystem_health(
             "cere_gpu0_inkling": cere_g0,
             "cere_gpu1_prod": cere_g1,
             "evo_tunnel_18351": {"tcp_listening": evo_tcp, "latency_ms": evo_ms},
+            "megapc_5090_18355": {"tcp_listening": megapc_tcp, "latency_ms": megapc_ms},
+            "fusen_router_18496": fusen_health,
             "loopgate_3456": {"tcp_listening": lg_tcp, "latency_ms": lg_ms, "drift": lg_drift, "daily_cost_mix": cost_mix},
             "forge_compiler": {"ok": forge_ok, "microbench_ms": forge_ms},
             "micode": micode_health,
@@ -481,6 +485,8 @@ def _component_ok_map(rep: dict[str, Any]) -> dict[str, bool]:
         "cere_gpu0_inkling": bool(c.get("cere_gpu0_inkling", {}).get("ok")),
         "cere_gpu1_prod": bool(c.get("cere_gpu1_prod", {}).get("ok")),
         "evo_tunnel_18351": bool(c.get("evo_tunnel_18351", {}).get("tcp_listening")),
+        "megapc_5090_18355": bool(c.get("megapc_5090_18355", {}).get("tcp_listening")),
+        "fusen_router_18496": bool(c.get("fusen_router_18496", {}).get("ok")),
         "loopgate_3456": bool(c.get("loopgate_3456", {}).get("tcp_listening")),
         "forge_compiler": bool(c.get("forge_compiler", {}).get("ok")),
         "micode_bridge": bool(c.get("micode", {}).get("code_mode_bridge_present")),
