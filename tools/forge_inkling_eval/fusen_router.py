@@ -186,12 +186,74 @@ FUSEN_MODELS = [
     },
 ]
 
-_FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision))?$", re.IGNORECASE)
+_FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision|plan))?$", re.IGNORECASE)
 _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$", re.IGNORECASE)
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+try:  # Pillar 1 #201-#210 opt-in hooks (clean stdlib module; never fatal)
+    import hotpath_cutover_p201_210 as _p1
+except Exception:  # pragma: no cover
+    _p1 = None
+
+_P1_SLICER: Any = None
+_P1_TTL: Any = None
+_P1_PRECOMPACT: Any = None
+_P1_MULTIHEAD: Any = None
+
+
+def _p1_singleton(name: str, factory: Any) -> Any:
+    g = globals()
+    if g.get(name) is None and _p1 is not None:
+        g[name] = factory()
+    return g.get(name)
+
+
+def p1_plan_turn(body: dict[str, Any]) -> int:
+    """#205: 1-based turn index of a fusen-plan session (assistant messages + 1)."""
+    return 1 + sum(1 for m in (body.get("messages") or []) if isinstance(m, dict) and m.get("role") == "assistant")
+
+
+def p1_preprocess_body(body: dict[str, Any], incoming_headers: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, int]]:
+    """#204 AST slicer + #209 local pre-compactor + #208 auto-1h TTL (each env opt-in; no-op when off)."""
+    info = {"tokens_saved": 0, "compacted": 0, "ttl_upgraded": 0}
+    if _p1 is None or not isinstance(body, dict):
+        return body, info
+    try:
+        slicer = _p1_singleton("_P1_SLICER", _p1.AstSurgicalSlicerMiddleware)
+        if slicer is not None and slicer.enabled:
+            res = slicer.process(body.get("messages") or [])
+            if res["sliced"]:
+                body = {**body, "messages": res["messages"]}
+                info["tokens_saved"] = int(res["tokens_saved"])
+        comp = _p1_singleton("_P1_PRECOMPACT", _p1.LocalPreCompactorMiddleware)
+        if comp is not None and comp.enabled:
+            rep_ = comp.maybe_compact(body)
+            if rep_["compacted"]:
+                body = rep_["body"]
+                info["compacted"] = 1
+        up = _p1_singleton("_P1_TTL", _p1.DynamicCacheTtlUpgrader)
+        if up is not None and up.enabled:
+            turns = p1_plan_turn(body)
+            elapsed = float((incoming_headers or {}).get("x-fusen-session-elapsed-s") or 0.0)
+            new_body = up.upgrade_body(body, turns, elapsed)
+            if new_body is not body:
+                body = new_body
+                info["ttl_upgraded"] = 1
+    except Exception:
+        pass
+    return body, info
+
+
+def p1_multihead_decide(prompt: str, context: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """#210: single decide_multihead RPC (opt-in via FUSEN_P210_ENABLED); None when disabled."""
+    cli = _p1_singleton("_P1_MULTIHEAD", _p1.MultiheadDecisionClient) if _p1 is not None else None
+    if cli is None or not cli.enabled:
+        return None
+    return cli.decide(prompt, context)
 
 
 def parse_fusen_mode(model_id: str) -> str:
@@ -1735,6 +1797,40 @@ class FusenRouterEngine:
                     "local_fallback": "megapc_5090_vllm",
                 }
             )
+        if mode == "plan":
+            # #205 fusen-plan (OpusPlanLocalExecute): turn 1 frontier plan; turns 2..N locked on local GPU.
+            p_turn = p1_plan_turn(body)
+            if p_turn <= 1 or str(hdrs.get("x-fusen-plan-escalate", "")).strip() == "1":
+                return _finalize(
+                    {
+                        "mode": "plan",
+                        "tier": "tier_3_frontier_opus",
+                        "phase": phase,
+                        "domain": cascade["domain"],
+                        "allow_cloud": True,
+                        "upstream": "loopgate_frontier",
+                        "upstream_model": "claude-opus-5-5",
+                        "plan_turn": p_turn,
+                        "plan_target": "frontier",
+                    }
+                )
+            return _finalize(
+                {
+                    "mode": "plan",
+                    "tier": "tier_1_inkling_gpu0",
+                    "phase": phase,
+                    "domain": cascade["domain"],
+                    "allow_cloud": False,
+                    "upstream": "gpu0_inkling",
+                    "upstream_model": "Inkling-2-Mini",
+                    "fallback_model": "claude-qwen",
+                    "local_fallback": "megapc_5090_vllm",
+                    "plan_turn": p_turn,
+                    "plan_target": "local",
+                    "plan_verify": "fusen-decision",
+                    "plan_escalate_header": "x-fusen-plan-escalate",
+                }
+            )
         if mode == "max":
             return _finalize(
                 {
@@ -2583,6 +2679,9 @@ class FusenRouterEngine:
                             self.stats["cache_breakpoints_applied"] += int(bp_rep.breakpoints_placed)
                 except Exception:
                     pass
+            # #204/#208/#209 Pillar 1 opt-in preprocessors (env-gated; no-op by default)
+            clean_body, _p1_info = p1_preprocess_body(clean_body, incoming_headers)
+            preprocess_tokens_saved += _p1_info["tokens_saved"]
             # #143 Anthropic Extended-TTL 1-Hour Prompt Cache Support
             clean_body, ttl_upgraded = apply_extended_cache_ttl(clean_body, incoming_headers)
             if ttl_upgraded > 0:
