@@ -19,6 +19,8 @@ Each `/train` request:
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import math
 import os
@@ -42,7 +44,49 @@ import pipeline_telemetry as ptel  # noqa: E402
 DEFAULT_NVME_MODEL = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
 DEFAULT_TARGET_TEMPLATE = "model.layers.{layer}.mlp.down_proj"
 DEFAULT_RLCD_STATE = Path("/var/lib/axon-forge/telemetry/fusen_decision_rlcd.json")
+DEFAULT_RLCD_LORA_DIR = Path("/var/lib/axon-forge/rlcd-lora")
 CHOICE_LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"]
+MAX_BATCH_DECISIONS = 32
+MAX_PREFIX_CACHE_ENTRIES = 16
+
+
+def _clone_kv_cache(src_cache: Any) -> Any:
+    """
+    Deep-clone a transformers `DynamicCache` (including Qwen3.5 hybrid `LinearAttentionLayer`
+    conv_states/recurrent_states/cumulative_length_linear and `DynamicLayer` keys/values)
+    or legacy tuple-of-tuples KV cache without mutating the cached source entry.
+    """
+    import torch
+
+    if src_cache is None:
+        return None
+    if isinstance(src_cache, tuple):
+        return tuple(
+            tuple(t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in layer_kv)
+            if isinstance(layer_kv, tuple)
+            else (layer_kv.clone() if isinstance(layer_kv, torch.Tensor) else copy.deepcopy(layer_kv))
+            for layer_kv in src_cache
+        )
+    if hasattr(src_cache, "layers") and isinstance(getattr(src_cache, "layers"), list):
+        dst = copy.copy(src_cache)
+        new_layers = []
+        for layer in src_cache.layers:
+            nl = copy.copy(layer)
+            for k, val in layer.__dict__.items():
+                if isinstance(val, torch.Tensor):
+                    setattr(nl, k, val.clone())
+                elif isinstance(val, list):
+                    setattr(nl, k, [t.clone() if isinstance(t, torch.Tensor) else copy.copy(t) for t in val])
+                elif isinstance(val, dict):
+                    setattr(
+                        nl,
+                        k,
+                        {dk: (dv.clone() if isinstance(dv, torch.Tensor) else copy.copy(dv)) for dk, dv in val.items()},
+                    )
+            new_layers.append(nl)
+        dst.layers = new_layers
+        return dst
+    return copy.deepcopy(src_cache)
 
 
 def _sigmoid(x: float) -> float:
@@ -103,7 +147,12 @@ class WarmWeightLabState:
 
         # Jev-style `fusen-decision` single-forward-pass 1-token logit head setup (0 extra VRAM!)
         self.decisions_served = 0
+        self.batch_decisions_served = 0
         self.last_decide_ms = 0.0
+        # #55 System-prompt prefix KV cache (system_instruction -> (DynamicCache, prefix_len))
+        self._prefix_kv_cache: dict[str, tuple[Any, int]] = {}
+        self.prefix_cache_hits = 0
+        self.prefix_cache_misses = 0
         self.rlcd_path = DEFAULT_RLCD_STATE
         self.rlcd_temperature = 1.0
         self.rlcd_bias = 0.0
@@ -152,6 +201,94 @@ class WarmWeightLabState:
             f"<|im_start|>assistant\n<think>\n\n</think>\n"
         )
 
+    def _format_decision_suffix(self, user_body: str) -> str:
+        return (
+            f"<|im_start|>user\n{user_body}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think>\n\n</think>\n"
+        )
+
+    def _get_prefix_kv(self, system_instruction: str) -> tuple[Any, int, bool]:
+        """
+        #55: Cache the KV/recurrent state of `<|im_start|>system\\n{system_instruction}<|im_end|>\\n`
+        on GPU 0 and return a freshly cloned cache + prefix token length + hit flag so the
+        stored entry is never mutated across calls.
+        """
+        import torch
+        from transformers import DynamicCache
+
+        cached = self._prefix_kv_cache.get(system_instruction)
+        if cached is not None:
+            cached_kv, pre_len = cached
+            self.prefix_cache_hits += 1
+            return _clone_kv_cache(cached_kv), pre_len, True
+
+        self.prefix_cache_misses += 1
+        prefix_text = f"<|im_start|>system\n{system_instruction}<|im_end|>\n"
+        enc_pre = self.tokenizer(prefix_text, return_tensors="pt", truncation=True, max_length=512)
+        enc_pre = {k: v.to(self.device) for k, v in enc_pre.items()}
+        pre_len = int(enc_pre["input_ids"].shape[1])
+
+        with torch.inference_mode():
+            cfg = getattr(self.base_model, "config", None)
+            pre_cache = DynamicCache(config=cfg) if cfg is not None else DynamicCache()
+            try:
+                out_pre = self.base_model(**enc_pre, cache=pre_cache, use_cache=True)
+            except TypeError:
+                out_pre = self.base_model(**enc_pre, past_key_values=pre_cache, use_cache=True)
+            kv = getattr(out_pre, "cache", None)
+            if kv is None:
+                kv = getattr(out_pre, "past_key_values", None)
+
+        if len(self._prefix_kv_cache) >= MAX_PREFIX_CACHE_ENTRIES:
+            oldest_key = next(iter(self._prefix_kv_cache))
+            self._prefix_kv_cache.pop(oldest_key, None)
+        self._prefix_kv_cache[system_instruction] = (kv, pre_len)
+        return _clone_kv_cache(kv), pre_len, False
+
+    def _single_pass_logits_with_prefix(
+        self,
+        system_instruction: str,
+        user_body: str,
+        max_input_tokens: int = 1024,
+    ) -> tuple[Any, bool]:
+        """Run single-forward-pass decision logits reusing the cloned system-prompt prefix KV cache (#55)."""
+        import torch
+
+        kv, pre_len, hit = self._get_prefix_kv(system_instruction)
+        if kv is None:
+            return self._single_pass_logits(
+                self._format_chat_decision_prompt(system_instruction, user_body),
+                max_input_tokens=max_input_tokens,
+            ), False
+        suffix_text = self._format_decision_suffix(user_body)
+        suf_max = max(32, max_input_tokens - pre_len)
+        enc_suf = self.tokenizer(
+            suffix_text,
+            return_tensors="pt",
+            add_special_tokens=False,
+            truncation=True,
+            max_length=suf_max,
+        )
+        enc_suf = {k: v.to(self.device) for k, v in enc_suf.items()}
+        suf_len = int(enc_suf["input_ids"].shape[1])
+        attn_mask = torch.ones((1, pre_len + suf_len), dtype=enc_suf["attention_mask"].dtype, device=self.device)
+        with torch.inference_mode():
+            try:
+                out = self.base_model(
+                    input_ids=enc_suf["input_ids"],
+                    attention_mask=attn_mask,
+                    cache=kv,
+                    use_cache=True,
+                )
+            except TypeError:
+                out = self.base_model(
+                    input_ids=enc_suf["input_ids"],
+                    attention_mask=attn_mask,
+                    past_key_values=kv,
+                    use_cache=True,
+                )
+            return out.logits[0, -1, :].float(), hit
+
     def _single_pass_logits(self, prompt_text: str, max_input_tokens: int = 1024) -> Any:
         import torch
 
@@ -161,13 +298,7 @@ class WarmWeightLabState:
             out = self.base_model(**enc, use_cache=False)
             return out.logits[0, -1, :].float()
 
-    def handle_decide(self, body: dict[str, Any]) -> dict[str, Any]:
-        """
-        Jev-style System-One single-forward-pass calibrated decision (`bool` | `choice` | `score`).
-        Zero autoregressive decode loop — evaluates directly from next-token logits in ~15-35 ms!
-        """
-        import torch
-
+    def _build_decision_spec(self, body: dict[str, Any]) -> tuple[str, str, str, list[Any], int, str]:
         kind = str(body.get("kind", "bool")).lower()
         context = str(body.get("context") or body.get("prompt") or "")
         question = str(body.get("question") or "Is the proposed solution correct and safe?")
@@ -179,64 +310,92 @@ class WarmWeightLabState:
             if not isinstance(options, list) or len(options) < 2 or len(options) > len(CHOICE_LETTERS):
                 raise ValueError(f"choice requires 2..{len(CHOICE_LETTERS)} options")
             opt_lines = "\n".join(f"{CHOICE_LETTERS[i]}) {opt}" for i, opt in enumerate(options))
-            prompt_text = self._format_chat_decision_prompt(
-                f"You are a fast, precise decision classifier. Reply with ONLY a single capital letter ({CHOICE_LETTERS[0]}-{CHOICE_LETTERS[len(options)-1]}) and nothing else.",
-                f"Context:\n{context}\n\nQuestion: {question}\nOptions:\n{opt_lines}",
+            sys_inst = (
+                f"You are a fast, precise decision classifier. Reply with ONLY a single capital letter "
+                f"({CHOICE_LETTERS[0]}-{CHOICE_LETTERS[len(options)-1]}) and nothing else."
             )
+            user_body = f"Context:\n{context}\n\nQuestion: {question}\nOptions:\n{opt_lines}"
         elif kind == "score":
-            prompt_text = self._format_chat_decision_prompt(
-                "You are a fast, calibrated quality scorer. Reply with ONLY a single integer digit from 0 (completely broken/unsafe) to 9 (verified/optimal) and nothing else.",
-                f"Context:\n{context}\n\nQuestion: {question}",
+            sys_inst = (
+                "You are a fast, calibrated quality scorer. Reply with ONLY a single integer digit "
+                "from 0 (completely broken/unsafe) to 9 (verified/optimal) and nothing else."
             )
+            user_body = f"Context:\n{context}\n\nQuestion: {question}"
         else:
             kind = "bool"
-            prompt_text = self._format_chat_decision_prompt(
-                "You are a fast, calibrated verification classifier. Reply with ONLY a single word: Yes or No.",
-                f"Context:\n{context}\n\nQuestion: {question}",
+            sys_inst = (
+                "You are a fast, calibrated verification classifier. Reply with ONLY a single word: Yes or No."
             )
+            user_body = f"Context:\n{context}\n\nQuestion: {question}"
+        return kind, sys_inst, user_body, options, max_in, trace_id
+
+    def _score_logits_for_spec(self, logits: Any, kind: str, options: list[Any]) -> dict[str, Any]:
+        import torch
+
+        temp = max(0.05, float(self.rlcd_temperature))
+        if kind == "bool":
+            y_l = self._lse(logits, self.yes_tok_ids)
+            n_l = self._lse(logits, self.no_tok_ids)
+            margin = (y_l - n_l) / temp + float(self.rlcd_bias)
+            p_true = _sigmoid(margin)
+            return {
+                "kind": "bool",
+                "decision": bool(p_true >= 0.5),
+                "p_true": round(p_true, 5),
+                "p_false": round(1.0 - p_true, 5),
+                "raw_logit_margin": round(y_l - n_l, 4),
+            }
+        if kind == "choice":
+            raw_scores = [self._lse(logits, self.choice_tok_ids[CHOICE_LETTERS[i]]) for i in range(len(options))]
+            sub = torch.tensor(raw_scores, dtype=torch.float32) / temp
+            probs = torch.softmax(sub, dim=-1).tolist()
+            prob_map = {str(opt): round(float(p), 5) for opt, p in zip(options, probs)}
+            best_idx = max(range(len(options)), key=lambda i: probs[i])
+            return {
+                "kind": "choice",
+                "selected": str(options[best_idx]),
+                "confidence": round(float(probs[best_idx]), 5),
+                "probs": prob_map,
+            }
+        raw_scores = [self._lse(logits, self.score_tok_ids[i]) for i in range(10)]
+        sub = torch.tensor(raw_scores, dtype=torch.float32) / temp
+        probs = torch.softmax(sub, dim=-1).tolist()
+        exp_score = sum(i * float(p) for i, p in enumerate(probs))
+        return {
+            "kind": "score",
+            "expected_score": round(exp_score, 4),
+            "scale_max": 9,
+            "probs": {str(i): round(float(p), 4) for i, p in enumerate(probs)},
+        }
+
+    def handle_decide(self, body: dict[str, Any]) -> dict[str, Any]:
+        """
+        Jev-style System-One single-forward-pass calibrated decision (`bool` | `choice` | `score`).
+        Zero autoregressive decode loop — evaluates directly from next-token logits in ~15-35 ms
+        using the system-prompt prefix KV cache (#55)!
+        """
+        kind, sys_inst, user_body, options, max_in, trace_id = self._build_decision_spec(body)
+        use_prefix_cache = bool(body.get("use_prefix_cache", True))
 
         with self.lock:
             t0 = time.perf_counter()
+            prefix_hit = False
             with self.ledger.span(trace_id, "fusen_decision", f"decide_{kind}") as sp:
                 sp["tokens"] = 1
-                sp["cache_hit"] = True
-                logits = self._single_pass_logits(prompt_text, max_input_tokens=max_in)
-                temp = max(0.05, float(self.rlcd_temperature))
-                if kind == "bool":
-                    y_l = self._lse(logits, self.yes_tok_ids)
-                    n_l = self._lse(logits, self.no_tok_ids)
-                    margin = (y_l - n_l) / temp + float(self.rlcd_bias)
-                    p_true = _sigmoid(margin)
-                    verdict: dict[str, Any] = {
-                        "kind": "bool",
-                        "decision": bool(p_true >= 0.5),
-                        "p_true": round(p_true, 5),
-                        "p_false": round(1.0 - p_true, 5),
-                        "raw_logit_margin": round(y_l - n_l, 4),
-                    }
-                elif kind == "choice":
-                    raw_scores = [self._lse(logits, self.choice_tok_ids[CHOICE_LETTERS[i]]) for i in range(len(options))]
-                    sub = torch.tensor(raw_scores, dtype=torch.float32) / temp
-                    probs = torch.softmax(sub, dim=-1).tolist()
-                    prob_map = {str(opt): round(float(p), 5) for opt, p in zip(options, probs)}
-                    best_idx = max(range(len(options)), key=lambda i: probs[i])
-                    verdict = {
-                        "kind": "choice",
-                        "selected": str(options[best_idx]),
-                        "confidence": round(float(probs[best_idx]), 5),
-                        "probs": prob_map,
-                    }
+                if use_prefix_cache:
+                    try:
+                        logits, prefix_hit = self._single_pass_logits_with_prefix(
+                            sys_inst, user_body, max_input_tokens=max_in
+                        )
+                    except Exception:
+                        prompt_text = self._format_chat_decision_prompt(sys_inst, user_body)
+                        logits = self._single_pass_logits(prompt_text, max_input_tokens=max_in)
+                        prefix_hit = False
                 else:
-                    raw_scores = [self._lse(logits, self.score_tok_ids[i]) for i in range(10)]
-                    sub = torch.tensor(raw_scores, dtype=torch.float32) / temp
-                    probs = torch.softmax(sub, dim=-1).tolist()
-                    exp_score = sum(i * float(p) for i, p in enumerate(probs))
-                    verdict = {
-                        "kind": "score",
-                        "expected_score": round(exp_score, 4),
-                        "scale_max": 9,
-                        "probs": {str(i): round(float(p), 4) for i, p in enumerate(probs)},
-                    }
+                    prompt_text = self._format_chat_decision_prompt(sys_inst, user_body)
+                    logits = self._single_pass_logits(prompt_text, max_input_tokens=max_in)
+                sp["cache_hit"] = prefix_hit
+                verdict = self._score_logits_for_spec(logits, kind, options)
             ms = round((time.perf_counter() - t0) * 1000.0, 2)
             self.decisions_served += 1
             self.last_decide_ms = ms
@@ -247,11 +406,294 @@ class WarmWeightLabState:
             "trace_id": trace_id,
             "tokens_generated": 1,
             "latency_ms": ms,
+            "prefix_cache_hit": prefix_hit,
             "rlcd_calibrated": bool(self.rlcd_meta.get("calibrated", False)),
             "rlcd_temperature": round(self.rlcd_temperature, 4),
             "rlcd_bias": round(self.rlcd_bias, 4),
             **verdict,
         }
+
+    def handle_decide_batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        """
+        #54: Batched multi-decision endpoint (`POST /decide_batch`).
+        Accepts 1..32 decision items, left-pads into a SINGLE GPU 0 forward pass, and returns
+        calibrated verdicts for every item in ~1x single-pass latency.
+        """
+        import torch
+
+        items = body.get("items")
+        if not isinstance(items, list) or len(items) < 1 or len(items) > MAX_BATCH_DECISIONS:
+            raise ValueError(f"items must be a list of 1..{MAX_BATCH_DECISIONS} decision requests")
+
+        batch_trace_id = str(body.get("trace_id") or self.ledger.new_trace_id("fusen-dec-batch"))
+        specs: list[tuple[str, str, str, list[Any], int, str]] = []
+        prompts: list[str] = []
+        max_in = 128
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError(f"items[{idx}] must be a JSON object")
+            spec = self._build_decision_spec(item)
+            specs.append(spec)
+            prompts.append(self._format_chat_decision_prompt(spec[1], spec[2]))
+            max_in = max(max_in, min(2048, spec[4]))
+
+        with self.lock:
+            t0 = time.perf_counter()
+            orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
+            try:
+                self.tokenizer.padding_side = "left"
+                enc = self.tokenizer(
+                    prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max_in,
+                )
+                enc = {k: v.to(self.device) for k, v in enc.items()}
+                with self.ledger.span(
+                    batch_trace_id,
+                    "fusen_decision",
+                    "decide_batch",
+                    meta={"batch_size": len(items)},
+                ) as sp:
+                    sp["tokens"] = len(items)
+                    sp["cache_hit"] = True
+                    with torch.inference_mode():
+                        out = self.base_model(**enc, use_cache=False)
+                        batch_logits = out.logits[:, -1, :].float()
+                    results: list[dict[str, Any]] = []
+                    for idx, (kind, _sys, _usr, options, _mi, item_trace) in enumerate(specs):
+                        verdict = self._score_logits_for_spec(batch_logits[idx], kind, options)
+                        results.append(
+                            {
+                                "index": idx,
+                                "trace_id": item_trace,
+                                "tokens_generated": 1,
+                                **verdict,
+                            }
+                        )
+            finally:
+                self.tokenizer.padding_side = orig_padding_side
+
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            per_item_ms = round(total_ms / len(items), 2)
+            self.decisions_served += len(items)
+            self.batch_decisions_served += 1
+            self.last_decide_ms = per_item_ms
+
+        return {
+            "schema": "fusen.decision.batch/1",
+            "model": "fusen-decision",
+            "trace_id": batch_trace_id,
+            "count": len(results),
+            "total_latency_ms": total_ms,
+            "per_item_ms": per_item_ms,
+            "rlcd_calibrated": bool(self.rlcd_meta.get("calibrated", False)),
+            "rlcd_temperature": round(self.rlcd_temperature, 4),
+            "rlcd_bias": round(self.rlcd_bias, 4),
+            "results": results,
+        }
+
+    def _load_loopgate_rlcd_samples(self, traj_path: Path, max_samples: int) -> list[tuple[str, float]]:
+        samples: list[tuple[str, float]] = []
+        if not traj_path.is_file():
+            return samples
+        for line in traj_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if str(r.get("split", "")).strip().lower() == "heldout":
+                continue
+            p_txt = str(r.get("prompt", ""))[:500]
+            v_fix = str(r.get("verified_fix", ""))[:500]
+            f_code = str(r.get("failed_code", ""))[:500]
+            if v_fix.strip():
+                samples.append(
+                    (
+                        self._format_chat_decision_prompt(
+                            "You are a fast, calibrated verification classifier. Reply with ONLY a single word: Yes or No.",
+                            f"Context:\nTask: {p_txt}\nCandidate:\n{v_fix}\n\nQuestion: Will this candidate pass all verification tests cleanly?",
+                        ),
+                        1.0,
+                    )
+                )
+            if f_code.strip() and f_code.strip() != v_fix.strip():
+                samples.append(
+                    (
+                        self._format_chat_decision_prompt(
+                            "You are a fast, calibrated verification classifier. Reply with ONLY a single word: Yes or No.",
+                            f"Context:\nTask: {p_txt}\nCandidate:\n{f_code}\n\nQuestion: Will this candidate pass all verification tests cleanly?",
+                        ),
+                        0.0,
+                    )
+                )
+            if len(samples) >= max_samples:
+                break
+        return samples[:max_samples]
+
+    def handle_train_rlcd_lora(self, body: dict[str, Any]) -> dict[str, Any]:
+        """
+        #53: Train a lightweight RLCD decision LoRA via binary cross-entropy logit-margin loss
+        on `yes_tok_ids` vs `no_tok_ids` using real Loopgate pass/fail outcomes from
+        `trainloop_verified_trajectories.jsonl`. Exports adapter to `/var/lib/axon-forge/rlcd-lora/`
+        and reports before/after Brier + ECE, unloading LoRA afterward unless `keep_loaded=True`.
+        """
+        import torch
+        import torch.nn.functional as F
+        from peft import LoraConfig, get_peft_model
+
+        max_samples = max(4, min(128, int(body.get("max_samples", 32))))
+        epochs = max(1, min(10, int(body.get("epochs", 2))))
+        lr = float(body.get("lr", 2e-4))
+        rank = max(1, min(32, int(body.get("rank", 4))))
+        alpha = float(body.get("alpha", 8.0))
+        layers_spec = str(body.get("layers", "24..31"))
+        target_template = str(body.get("target_template", DEFAULT_TARGET_TEMPLATE))
+        keep_loaded = bool(body.get("keep_loaded", False))
+        max_input_tokens = max(128, min(1024, int(body.get("max_input_tokens", 512))))
+        traj_path = Path(
+            body.get("trajectories")
+            or "/var/lib/axon-forge/trainloop-intake/trainloop_verified_trajectories.jsonl"
+        )
+        out_dir = Path(body.get("out_dir") or DEFAULT_RLCD_LORA_DIR)
+        trace_id = str(body.get("trace_id") or self.ledger.new_trace_id("rlcd-lora"))
+
+        samples = self._load_loopgate_rlcd_samples(traj_path, max_samples)
+        if len(samples) < 4:
+            raise ValueError("insufficient labeled Loopgate samples for RLCD LoRA training")
+
+        layers = trainer.parse_layer_spec(layers_spec)
+        candidate_targets = [target_template.format(layer=i) for i in layers]
+        existing_modules = {name for name, _ in self.base_model.named_modules()}
+        target_modules = [t for t in candidate_targets if t in existing_modules]
+        if not target_modules:
+            target_modules = ["down_proj"]
+
+        yes_ids = list(self.yes_tok_ids)
+        no_ids = list(self.no_tok_ids)
+
+        def _eval_model(mdl: Any) -> tuple[float, float, list[float]]:
+            mdl.eval()
+            probs: list[float] = []
+            labels: list[float] = []
+            with torch.inference_mode():
+                for prompt_text, y in samples:
+                    enc = self.tokenizer(
+                        prompt_text,
+                        return_tensors="pt",
+                        truncation=True,
+                        max_length=max_input_tokens,
+                    )
+                    enc = {k: v.to(self.device) for k, v in enc.items()}
+                    out = mdl(**enc, use_cache=False)
+                    last_l = out.logits[0, -1, :].float()
+                    y_l = torch.logsumexp(last_l[yes_ids], dim=0)
+                    n_l = torch.logsumexp(last_l[no_ids], dim=0)
+                    probs.append(_sigmoid(float((y_l - n_l).item())))
+                    labels.append(y)
+            brier, ece = _compute_brier_and_ece(probs, labels)
+            return brier, ece, probs
+
+        with self.lock:
+            t0 = time.perf_counter()
+            brier_before, ece_before, _ = _eval_model(self.base_model)
+
+            lora_cfg = LoraConfig(
+                r=rank,
+                lora_alpha=alpha,
+                lora_dropout=0.0,
+                target_modules=target_modules,
+                bias="none",
+                task_type="CAUSAL_LM",
+            )
+            peft_model = get_peft_model(self.base_model, lora_cfg)
+            peft_model.train()
+            trainable = [p for p in peft_model.parameters() if p.requires_grad]
+            opt = torch.optim.AdamW(trainable, lr=lr)
+            losses: list[float] = []
+
+            try:
+                with self.ledger.span(
+                    trace_id,
+                    "fusen_decision",
+                    "train_rlcd_lora",
+                    meta={"samples": len(samples), "epochs": epochs, "rank": rank},
+                ):
+                    for _ep in range(epochs):
+                        ep_loss = 0.0
+                        for prompt_text, y in samples:
+                            opt.zero_grad(set_to_none=True)
+                            enc = self.tokenizer(
+                                prompt_text,
+                                return_tensors="pt",
+                                truncation=True,
+                                max_length=max_input_tokens,
+                            )
+                            enc = {k: v.to(self.device) for k, v in enc.items()}
+                            out = peft_model(**enc, use_cache=False)
+                            last_l = out.logits[0, -1, :].float()
+                            y_l = torch.logsumexp(last_l[yes_ids], dim=0)
+                            n_l = torch.logsumexp(last_l[no_ids], dim=0)
+                            margin = y_l - n_l
+                            target_t = torch.tensor(float(y), dtype=torch.float32, device=margin.device)
+                            loss = F.binary_cross_entropy_with_logits(margin, target_t)
+                            loss.backward()
+                            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                            opt.step()
+                            ep_loss += float(loss.item())
+                        losses.append(round(ep_loss / max(1, len(samples)), 5))
+
+                brier_after, ece_after, _ = _eval_model(peft_model)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                peft_model.save_pretrained(str(out_dir))
+                weights_file = out_dir / "adapter_model.safetensors"
+                sha_hex = (
+                    hashlib.sha256(weights_file.read_bytes()).hexdigest()
+                    if weights_file.is_file()
+                    else ""
+                )
+            finally:
+                if not keep_loaded:
+                    peft_model.unload()
+                    self.base_model.eval()
+                else:
+                    self.base_model = peft_model
+                    self.base_model.eval()
+                self._prefix_kv_cache.clear()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            train_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            report = {
+                "schema": "fusen.decision.rlcd_lora/1",
+                "trace_id": trace_id,
+                "status": "ok",
+                "samples": len(samples),
+                "positives": int(sum(y for _, y in samples)),
+                "negatives": int(sum(1 for _, y in samples if y == 0.0)),
+                "epochs": epochs,
+                "rank": rank,
+                "alpha": alpha,
+                "target_modules": target_modules,
+                "epoch_losses": losses,
+                "brier_before": brier_before,
+                "brier_after": brier_after,
+                "ece_before": ece_before,
+                "ece_after": ece_after,
+                "out_dir": str(out_dir),
+                "adapter_sha256": sha_hex,
+                "unloaded": not keep_loaded,
+                "train_ms": train_ms,
+            }
+            (out_dir / "rlcd_lora_manifest.json").write_text(
+                json.dumps(report, indent=2) + "\n", encoding="utf-8"
+            )
+            self.jobs_completed += 1
+            self.last_train_ms = train_ms
+            return report
 
     def handle_calibrate_rlcd(self, body: dict[str, Any]) -> dict[str, Any]:
         """
@@ -416,6 +858,7 @@ class WarmWeightLabState:
                 layers=layers,
                 axon_root=self.axon_root,
             )
+            self._prefix_kv_cache.clear()
             self.jobs_completed += 1
             self.last_train_ms = train_ms
 
@@ -459,7 +902,11 @@ def make_handler(state: WarmWeightLabState):
                         "jobs_completed": state.jobs_completed,
                         "last_train_ms": state.last_train_ms,
                         "decisions_served": state.decisions_served,
+                        "batch_decisions_served": state.batch_decisions_served,
                         "last_decide_ms": state.last_decide_ms,
+                        "prefix_cache_hits": state.prefix_cache_hits,
+                        "prefix_cache_misses": state.prefix_cache_misses,
+                        "prefix_cache_entries": len(state._prefix_kv_cache),
                         "rlcd_calibrated": bool(state.rlcd_meta.get("calibrated", False)),
                         "supported_objectives": list(trainer.ALL_OBJECTIVES),
                     },
@@ -468,7 +915,7 @@ def make_handler(state: WarmWeightLabState):
                 self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path not in ("/train", "/decide", "/calibrate_rlcd"):
+            if self.path not in ("/train", "/decide", "/decide_batch", "/calibrate_rlcd", "/train_rlcd_lora"):
                 self._send(404, {"error": "not found"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
@@ -479,6 +926,10 @@ def make_handler(state: WarmWeightLabState):
                     res = state.handle_train(body)
                 elif self.path == "/decide":
                     res = state.handle_decide(body)
+                elif self.path == "/decide_batch":
+                    res = state.handle_decide_batch(body)
+                elif self.path == "/train_rlcd_lora":
+                    res = state.handle_train_rlcd_lora(body)
                 else:
                     res = state.handle_calibrate_rlcd(body)
                 self._send(200, res)

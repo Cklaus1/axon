@@ -10,6 +10,8 @@ telemetry directly as native MCP tools inside AGY.
 Tools:
   - fusen_complete        : Run inference through fusen / fusen-fast / fusen-max / fusen-local / gemini-2.5-*
   - fusen_decide          : 1-token (~20 ms) RLCD-calibrated bool / choice / score decision on warm GPU 0
+  - fusen_decide_batch    : Single GPU forward-pass batched decisions for 1..32 items
+  - fusen_rank_files      : Batched 1-pass file relevance pre-filter returning top-K files for a query
   - fusen_fleet_status    : Live health & latency across GPU0, GPU1, megapc RTX 5090, Loopgate, evo, GCP
   - fusen_trace_waterfall : End-to-end X-Axon-Trace-Id waterfall spans from Axon's PipelineSpanLedger
 """
@@ -81,6 +83,63 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["context", "question"],
+        },
+    },
+    {
+        "name": "fusen_decide_batch",
+        "description": (
+            "Run 1..32 calibrated System-One decisions (`bool`, `choice`, or `score`) in a SINGLE "
+            "left-padded GPU 0 forward pass via `/v1/fusen/decide_batch`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "1..32 decision objects, each with kind ('bool'|'choice'|'score'), context, question, and optional options.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["bool", "choice", "score"], "default": "bool"},
+                            "context": {"type": "string"},
+                            "question": {"type": "string"},
+                            "options": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["context", "question"],
+                    },
+                    "minItems": 1,
+                    "maxItems": 32,
+                },
+            },
+            "required": ["items"],
+        },
+    },
+    {
+        "name": "fusen_rank_files",
+        "description": (
+            "Batched 1-pass file relevance pre-filter via `/v1/fusen/rank_files`. Scores candidate "
+            "`{path, snippet}` files against a query in a single GPU forward pass and returns top-K ranked files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Task or search query to rank files against."},
+                "items": {
+                    "type": "array",
+                    "description": "Candidate files with path and snippet.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "snippet": {"type": "string"},
+                        },
+                        "required": ["path", "snippet"],
+                    },
+                    "minItems": 1,
+                },
+                "top_k": {"type": "integer", "description": "Number of top-ranked files to return (default 5).", "default": 5},
+            },
+            "required": ["query", "items"],
         },
     },
     {
@@ -178,6 +237,32 @@ def _tool_fusen_decide(args: dict[str, Any]) -> dict[str, Any]:
     return obj
 
 
+def _tool_fusen_decide_batch(args: dict[str, Any]) -> dict[str, Any]:
+    items = args.get("items")
+    if not isinstance(items, list) or not items:
+        return {"ok": False, "error": "items must be a non-empty list of 1..32 decision objects"}
+    code, obj, _ = _http_json("POST", "/v1/fusen/decide_batch", {"items": items}, timeout_s=45.0)
+    if code != 200:
+        return {"ok": False, "http": code, "error": obj}
+    return obj
+
+
+def _tool_fusen_rank_files(args: dict[str, Any]) -> dict[str, Any]:
+    query = str(args.get("query") or "").strip()
+    items = args.get("items")
+    if not query:
+        return {"ok": False, "error": "query is required"}
+    if not isinstance(items, list) or not items:
+        return {"ok": False, "error": "items must be a non-empty list of {path, snippet}"}
+    payload: dict[str, Any] = {"query": query, "items": items}
+    if args.get("top_k") is not None:
+        payload["top_k"] = int(args["top_k"])
+    code, obj, _ = _http_json("POST", "/v1/fusen/rank_files", payload, timeout_s=45.0)
+    if code != 200:
+        return {"ok": False, "http": code, "error": obj}
+    return obj
+
+
 def _tool_fusen_fleet_status(_args: dict[str, Any]) -> dict[str, Any]:
     code, obj, _ = _http_json("GET", "/v1/fusen/fleet", None, timeout_s=15.0)
     if code != 200:
@@ -220,6 +305,10 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return _tool_fusen_complete(arguments)
     if name == "fusen_decide":
         return _tool_fusen_decide(arguments)
+    if name == "fusen_decide_batch":
+        return _tool_fusen_decide_batch(arguments)
+    if name == "fusen_rank_files":
+        return _tool_fusen_rank_files(arguments)
     if name == "fusen_fleet_status":
         return _tool_fusen_fleet_status(arguments)
     if name == "fusen_trace_waterfall":
