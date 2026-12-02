@@ -2216,7 +2216,7 @@ class FusenRouterEngine:
                 return self._forward_http_stream(
                     f"{self.gpu0_url}{endpoint_suffix}",
                     up_payload,
-                    incoming_headers,
+                    {},
                     up_hdrs,
                     stream_writer=stream_writer,
                     response_headers=response_headers or {},
