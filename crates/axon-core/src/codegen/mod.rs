@@ -245,6 +245,10 @@ pub struct Codegen<'ctx> {
     /// being emitted whose operand ranges keep the result in i64
     /// (`ranges::no_overflow_ops`); they lower to a plain `nsw` op.
     no_overflow_ops: std::collections::HashSet<*const ast::Expr>,
+    /// AX-212: the `arr[i]` nodes (by address) of the fn body being emitted
+    /// proven in bounds (`ranges::bounds_safe_indices`); they skip the bounds
+    /// guard.
+    bounds_safe_indices: std::collections::HashSet<*const ast::Expr>,
     /// AX-78: lower a recursion through a checked `+` as a loop with an
     /// accumulator (`accum`). Off unless `set_accumulate` (`O1`..`O3`).
     accumulate: bool,
@@ -547,6 +551,7 @@ impl<'ctx> Codegen<'ctx> {
             arith_mode: expr::ArithMode::Checked,
             bounded_bumps: std::collections::HashSet::new(),
             no_overflow_ops: std::collections::HashSet::new(),
+            bounds_safe_indices: std::collections::HashSet::new(),
             accumulate: false,
             accum_role: None,
             enum_variants: HashMap::new(),
@@ -1912,6 +1917,9 @@ impl<'ctx> Codegen<'ctx> {
                 self.comptime_env.contains_key(n) || self.fndefs.contains_key(n)
             });
         let outer_proven = std::mem::replace(&mut self.no_overflow_ops, proven);
+        let safe_idx =
+            ranges::bounds_safe_indices_with_params(f.params.iter().map(|p| p.name.as_str()), &f.body);
+        let outer_safe_idx = std::mem::replace(&mut self.bounds_safe_indices, safe_idx);
         // AX-78: an accumulator body ends every block it leaves in a `ret`.
         let body_val = if let Some(role) = self.accum_role.take() {
             self.emit_accum_body(role, f, llvm_fn);
@@ -1921,6 +1929,7 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_expr(&f.body, llvm_fn)
         };
         self.no_overflow_ops = outer_proven;
+        self.bounds_safe_indices = outer_safe_idx;
         // AX-08: a value that IS a `&mut` param shares the caller's buffer;
         // returned as-is, the caller would get a second name for its array.
         let body_val = match body_val {

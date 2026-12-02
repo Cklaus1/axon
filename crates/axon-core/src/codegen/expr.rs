@@ -838,7 +838,9 @@ impl<'ctx> super::Codegen<'ctx> {
             }
 
             // ── Index: receiver[index] ────────────────────────────────────────
-            ast::Expr::Index { receiver, index } => self.emit_index(receiver, index, fn_val),
+            ast::Expr::Index { receiver, index } => {
+                self.emit_index(expr, receiver, index, fn_val)
+            }
 
             // ── Spawn: compile lambda then call __axon_spawn(fn_ptr, env_ptr) ──
             ast::Expr::Spawn(inner) => self.emit_spawn(inner, fn_val),
@@ -1690,23 +1692,16 @@ impl<'ctx> super::Codegen<'ctx> {
             Some(f) => f,
             None => return,
         };
-        // idx < 0  (signed)  OR  idx >= len  (signed) → out of bounds.
-        let zero = self.ir.context.i64_type().const_zero();
-        let neg = build_wrappers::w_int_compare(
+        // One unsigned compare: a negative idx wraps to a huge u64 (and `len`
+        // is never negative), so `idx as u64 >= len as u64` is exactly
+        // `idx < 0 || idx >= len`.
+        let oob = build_wrappers::w_int_compare(
             &self.ir.builder,
-            IntPredicate::SLT,
-            idx,
-            zero,
-            "idx_neg",
-        );
-        let over = build_wrappers::w_int_compare(
-            &self.ir.builder,
-            IntPredicate::SGE,
+            IntPredicate::UGE,
             idx,
             len,
-            "idx_over",
+            "oob",
         );
-        let oob = self.ir.builder.build_or(neg, over, "oob").unwrap();
 
         let panic_bb = self.ir.context.append_basic_block(llvm_fn, "bounds_panic");
         let ok_bb = self.ir.context.append_basic_block(llvm_fn, "bounds_ok");
@@ -5048,6 +5043,7 @@ impl<'ctx> super::Codegen<'ctx> {
     /// Auto-extracted from `emit_expr` (Phase 3 decomposition).
     pub(super) fn emit_index(
         &mut self,
+        index_node: &ast::Expr,
         receiver: &ast::Expr,
         index: &ast::Expr,
         fn_val: FunctionValue<'ctx>,
@@ -5103,7 +5099,9 @@ impl<'ctx> super::Codegen<'ctx> {
             .build_load(i64_ty, len_field_ptr, "lenval")
             .unwrap()
             .into_int_value();
-        self.emit_bounds_guard(idx_int, len_val);
+        if !self.bounds_safe_indices.contains(&(index_node as *const ast::Expr)) {
+            self.emit_bounds_guard(idx_int, len_val);
+        }
         let data_field_ptr = self
             .ir
             .builder
@@ -5118,7 +5116,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let elem_ptr = unsafe {
             self.ir
                 .builder
-                .build_gep(elem_ty, data_ptr, &[idx_int], "elemptr")
+                .build_in_bounds_gep(elem_ty, data_ptr, &[idx_int], "elemptr")
                 .unwrap()
         };
         let elem = build_wrappers::w_load(&self.ir.builder, elem_ty, elem_ptr, "elemval");
@@ -5339,7 +5337,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(elem_ty, dst, &[iv], "cl_sp")
+                .build_in_bounds_gep(elem_ty, dst, &[iv], "cl_sp")
                 .unwrap()
         };
         let elem = build_wrappers::w_load(&self.ir.builder, elem_ty, sp, "cl_elem");
@@ -5541,7 +5539,9 @@ impl<'ctx> super::Codegen<'ctx> {
                 let len = build_wrappers::w_load(&self.ir.builder, i64_ty.into(), len_ptr, "wlen")
                     .into_int_value();
                 // Same trap as the read path (interp: "index {i} out of bounds").
-                self.emit_bounds_guard(idx_int, len);
+                if !self.bounds_safe_indices.contains(&(place as *const ast::Expr)) {
+                    self.emit_bounds_guard(idx_int, len);
+                }
                 let data_field_ptr = self
                     .ir
                     .builder
@@ -5557,7 +5557,7 @@ impl<'ctx> super::Codegen<'ctx> {
                 let elem_ptr = unsafe {
                     self.ir
                         .builder
-                        .build_gep(elem_ty, data_ptr, &[idx_int], "welemptr")
+                        .build_in_bounds_gep(elem_ty, data_ptr, &[idx_int], "welemptr")
                         .unwrap()
                 };
                 Ok((elem_ptr, elem_ty, Some(*inner)))
@@ -5718,7 +5718,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let elem_ptr = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, i64_data, &[i_cur], "arr_ep")
+                .build_in_bounds_gep(i64_ty, i64_data, &[i_cur], "arr_ep")
                 .unwrap()
         };
         let elem = build_wrappers::w_load(&self.ir.builder, i64_ty.into(), elem_ptr, "arr_e")
@@ -6024,14 +6024,14 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[src_idx], "rev_sp")
+                .build_in_bounds_gep(i64_ty, src_i64, &[src_idx], "rev_sp")
                 .unwrap()
         };
         let v = build_wrappers::w_load(&self.ir.builder, i64_ty.into(), sp, "rev_v");
         let dp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, dst_i64, &[i_cur], "rev_dp")
+                .build_in_bounds_gep(i64_ty, dst_i64, &[i_cur], "rev_dp")
                 .unwrap()
         };
         build_wrappers::w_store(&self.ir.builder, dp, v);
@@ -6192,14 +6192,14 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[s_idx], "td_sp")
+                .build_in_bounds_gep(i64_ty, src_i64, &[s_idx], "td_sp")
                 .unwrap()
         };
         let v = build_wrappers::w_load(&self.ir.builder, i64_ty.into(), sp, "td_v");
         let dp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, dst_i64, &[i_cur], "td_dp")
+                .build_in_bounds_gep(i64_ty, dst_i64, &[i_cur], "td_dp")
                 .unwrap()
         };
         build_wrappers::w_store(&self.ir.builder, dp, v);
@@ -6317,14 +6317,14 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[i_cur], "ps_sp")
+                .build_in_bounds_gep(i64_ty, src_i64, &[i_cur], "ps_sp")
                 .unwrap()
         };
         let v = build_wrappers::w_load(&self.ir.builder, i64_ty.into(), sp, "ps_v");
         let dp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, dst_i64, &[i_cur], "ps_dp")
+                .build_in_bounds_gep(i64_ty, dst_i64, &[i_cur], "ps_dp")
                 .unwrap()
         };
         build_wrappers::w_store(&self.ir.builder, dp, v);
@@ -6620,7 +6620,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let e0p = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[i64_ty.const_zero()], "mb_e0p")
+                .build_in_bounds_gep(i64_ty, src_i64, &[i64_ty.const_zero()], "mb_e0p")
                 .unwrap()
         };
         let e0 =
@@ -6670,7 +6670,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let ep = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[i_cur], "mb_ep")
+                .build_in_bounds_gep(i64_ty, src_i64, &[i_cur], "mb_ep")
                 .unwrap()
         };
         let elem =
@@ -6839,7 +6839,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[i_cur], "cl_sp")
+                .build_in_bounds_gep(i64_ty, src_i64, &[i_cur], "cl_sp")
                 .unwrap()
         };
         let elem =
@@ -6865,7 +6865,7 @@ impl<'ctx> super::Codegen<'ctx> {
             let dp = unsafe {
                 self.ir
                     .builder
-                    .build_gep(i64_ty, dst_i64, &[i_cur], "cl_dp")
+                    .build_in_bounds_gep(i64_ty, dst_i64, &[i_cur], "cl_dp")
                     .unwrap()
             };
             build_wrappers::w_store(&self.ir.builder, dp, r.into());
@@ -6928,7 +6928,7 @@ impl<'ctx> super::Codegen<'ctx> {
             let dp = unsafe {
                 self.ir
                     .builder
-                    .build_gep(i64_ty, dst_i64, &[w_cur], "cl_dpf")
+                    .build_in_bounds_gep(i64_ty, dst_i64, &[w_cur], "cl_dpf")
                     .unwrap()
             };
             build_wrappers::w_store(&self.ir.builder, dp, elem.into());
@@ -7061,7 +7061,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src_i64, &[i_cur], "fd_sp")
+                .build_in_bounds_gep(i64_ty, src_i64, &[i_cur], "fd_sp")
                 .unwrap()
         };
         let elem =
@@ -7203,7 +7203,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let ap = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, a_data, &[i_cur], "zw_ap")
+                .build_in_bounds_gep(i64_ty, a_data, &[i_cur], "zw_ap")
                 .unwrap()
         };
         let av =
@@ -7211,7 +7211,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let bp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, b_data, &[i_cur], "zw_bp")
+                .build_in_bounds_gep(i64_ty, b_data, &[i_cur], "zw_bp")
                 .unwrap()
         };
         let bv =
@@ -7232,7 +7232,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let dp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, dst_i64, &[i_cur], "zw_dpst")
+                .build_in_bounds_gep(i64_ty, dst_i64, &[i_cur], "zw_dpst")
                 .unwrap()
         };
         build_wrappers::w_store(&self.ir.builder, dp, r.into());
@@ -7367,7 +7367,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let ep = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src, &[i_cur], "pt_ep")
+                .build_in_bounds_gep(i64_ty, src, &[i_cur], "pt_ep")
                 .unwrap()
         };
         let elem =
@@ -7402,7 +7402,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let yp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, yes, &[yw], "pt_yp")
+                .build_in_bounds_gep(i64_ty, yes, &[yw], "pt_yp")
                 .unwrap()
         };
         build_wrappers::w_store(&self.ir.builder, yp, elem.into());
@@ -7418,7 +7418,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let np = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, no, &[nw], "pt_np")
+                .build_in_bounds_gep(i64_ty, no, &[nw], "pt_np")
                 .unwrap()
         };
         build_wrappers::w_store(&self.ir.builder, np, elem.into());
@@ -7577,7 +7577,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let sp = unsafe {
             self.ir
                 .builder
-                .build_gep(i64_ty, src, &[i_cur], "en_sp")
+                .build_in_bounds_gep(i64_ty, src, &[i_cur], "en_sp")
                 .unwrap()
         };
         let v =
@@ -7586,7 +7586,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let tp = unsafe {
             self.ir
                 .builder
-                .build_gep(tup_ty, dst, &[i_cur], "en_tp")
+                .build_in_bounds_gep(tup_ty, dst, &[i_cur], "en_tp")
                 .unwrap()
         };
         let f0 = self
@@ -9916,14 +9916,14 @@ impl<'ctx> super::Codegen<'ctx> {
             let from_p = unsafe {
                 self.ir
                     .builder
-                    .build_gep(i64_ty, a_i64, &[idx], &format!("so_f{tag}"))
+                    .build_in_bounds_gep(i64_ty, a_i64, &[idx], &format!("so_f{tag}"))
                     .unwrap()
             };
             let v = build_wrappers::w_load(&self.ir.builder, i64_ty.into(), from_p, "so_tv");
             let to_p = unsafe {
                 self.ir
                     .builder
-                    .build_gep(i64_ty, b_i64, &[k], &format!("so_t{tag}"))
+                    .build_in_bounds_gep(i64_ty, b_i64, &[k], &format!("so_t{tag}"))
                     .unwrap()
             };
             build_wrappers::w_store(&self.ir.builder, to_p, v);

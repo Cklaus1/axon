@@ -150,6 +150,104 @@ impl OptLevel {
     }
 }
 
+/// AX-214: opt-in build tuning read from the environment. Every field is off
+/// (`None`) unless its variable is set, so the default build is unchanged.
+///
+/// * `AXON_LTO=thin`        — use the `thinlto<..>` pipeline instead of `default<..>`
+/// * `AXON_PGO_GEN=<dir>`   — instrument for profile generation into `<dir>`
+/// * `AXON_PGO_USE=<file>`  — optimise with the indexed `.profdata` at `<file>`
+/// * `AXON_TARGET_CPU=<cpu>`— target CPU (`native` resolves to the host CPU)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BuildTuning {
+    pub thin_lto: bool,
+    pub pgo_gen: Option<String>,
+    pub pgo_use: Option<String>,
+    pub target_cpu: Option<String>,
+}
+
+impl BuildTuning {
+    pub(crate) fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let nonempty = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Self {
+            thin_lto: nonempty("AXON_LTO").is_some_and(|v| v.eq_ignore_ascii_case("thin")),
+            pgo_gen: nonempty("AXON_PGO_GEN"),
+            pgo_use: nonempty("AXON_PGO_USE"),
+            target_cpu: nonempty("AXON_TARGET_CPU"),
+        }
+    }
+
+    /// The IR pipeline: `opt`'s own, or its ThinLTO pre-link/post-link form
+    /// when `AXON_LTO=thin` at O1+ (a single-module build runs the same
+    /// pipeline with the ThinLTO-aware inliner and summaries).
+    pub(crate) fn pipeline(&self, opt: OptLevel) -> String {
+        let base = opt.pipeline();
+        let main = match (self.thin_lto, base) {
+            (true, "default<O1>") => "thinlto<O1>",
+            (true, "default<O2>") => "thinlto<O2>",
+            (true, "default<O3>") => "thinlto<O3>",
+            _ => base,
+        };
+        // Instrumentation is only meaningful on an optimised pipeline.
+        match (&self.pgo_gen, &self.pgo_use) {
+            (Some(_), _) if opt.is_optimized() => format!("pgo-instr-gen,instrprof,{main}"),
+            (None, Some(file)) if opt.is_optimized() => {
+                format!("pgo-instr-use<profile-file={file}>,{main}")
+            }
+            _ => main.to_string(),
+        }
+    }
+
+    /// The CPU name passed to the target machine.
+    pub(crate) fn cpu(&self) -> String {
+        match self.target_cpu.as_deref() {
+            Some("native") => TargetMachine::get_host_cpu_name()
+                .to_str()
+                .unwrap_or("generic")
+                .to_string(),
+            Some(c) => c.to_string(),
+            None => "generic".into(),
+        }
+    }
+
+    /// The feature string matching [`Self::cpu`]: the host's features for
+    /// `native`, none otherwise.
+    pub(crate) fn features(&self) -> String {
+        match self.target_cpu.as_deref() {
+            Some("native") => TargetMachine::get_host_cpu_features()
+                .to_str()
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// AX-214: the pass-builder options of `opt`. The vectorisers and the
+/// unroller/interleaver run at O2/O3 (and the size levels, which share
+/// `default<O2>`, keep them off so `-Os`/`-Oz` stay small).
+fn pass_builder_options(opt: OptLevel, tuning: &BuildTuning) -> PassBuilderOptions {
+    let o = PassBuilderOptions::create();
+    let (vec, unroll) = pass_flags(opt);
+    o.set_loop_vectorization(vec);
+    o.set_loop_slp_vectorization(vec);
+    o.set_loop_unrolling(unroll);
+    o.set_loop_interleaving(vec);
+    let _ = tuning;
+    o
+}
+
+
+
+/// `(vectorise, unroll)` for `opt`: on at O2 and O3 only.
+fn pass_flags(opt: OptLevel) -> (bool, bool) {
+    let on = matches!(opt, OptLevel::O2 | OptLevel::O3);
+    (on, on)
+}
+
 /// AX-21: run the IR pass pipeline for `opt` on `module`, verifying the module
 /// before and after. The pipeline is target-aware, so the caller sets the
 /// module triple first; the data layout is taken from `machine` here (codegen
@@ -175,7 +273,9 @@ fn optimize_module(
     machine: &TargetMachine,
     opt: OptLevel,
 ) -> Result<(), String> {
-    let pipeline = opt.pipeline();
+    let tuning = BuildTuning::from_env();
+    let pipeline = tuning.pipeline(opt);
+    let pipeline = pipeline.as_str();
     time_passes::time("ir_opt", || {
         let context = module.get_context();
         mark_definitions(
@@ -199,7 +299,7 @@ fn optimize_module(
             })?;
         }
         module
-            .run_passes(pipeline, machine, PassBuilderOptions::create())
+            .run_passes(pipeline, machine, pass_builder_options(opt, &tuning))
             .map_err(|e| format!("LLVM pass pipeline `{pipeline}` failed: {}", e.to_string()))?;
         if verify {
             module.verify().map_err(|e| {
@@ -539,6 +639,7 @@ fn pic_target_machine(
     triple_str: &str,
     opt: OptLevel,
 ) -> Result<(TargetTriple, TargetMachine), String> {
+    let tuning = BuildTuning::from_env();
     time_passes::time("target_init", || {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetTriple::create(triple_str);
@@ -548,8 +649,8 @@ fn pic_target_machine(
         let machine = target
             .create_target_machine(
                 &triple,
-                "generic",
-                "",
+                &tuning.cpu(),
+                &tuning.features(),
                 opt.backend(),
                 RelocMode::PIC,
                 CodeModel::Default,
@@ -568,6 +669,7 @@ fn hosted_target_machine(
     if let Some(triple_str) = target_triple {
         return pic_target_machine(triple_str, opt);
     }
+    let tuning = BuildTuning::from_env();
     time_passes::time("target_init", || {
         Target::initialize_native(&InitializationConfig::default())
             .map_err(|e| format!("LLVM native target init: {e}"))?;
@@ -576,8 +678,8 @@ fn hosted_target_machine(
         let machine = target
             .create_target_machine(
                 &triple,
-                "generic",
-                "",
+                &tuning.cpu(),
+                &tuning.features(),
                 opt.backend(),
                 RelocMode::Default,
                 CodeModel::Default,
@@ -2234,6 +2336,93 @@ mod single_call_inline_tests {
         assert!(marked("v"), "the thunk's only callee is not always-inlined");
         for name in ["twice", "rec", "main"] {
             assert!(!marked(name), "fn {name} must not be always-inlined");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    fn tuning(vars: &[(&str, &str)]) -> BuildTuning {
+        BuildTuning::from_lookup(|k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn default_build_is_unchanged() {
+        let t = tuning(&[]);
+        assert_eq!(t, BuildTuning::default());
+        for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            assert_eq!(t.pipeline(opt), opt.pipeline());
+        }
+        assert_eq!(t.cpu(), "generic");
+        assert_eq!(t.features(), "");
+        // Empty values count as unset.
+        assert_eq!(tuning(&[("AXON_LTO", ""), ("AXON_PGO_GEN", " ")]), t);
+    }
+
+    #[test]
+    fn vectorisation_is_on_at_o2_and_o3_only() {
+        assert_eq!(pass_flags(OptLevel::O3), (true, true));
+        assert_eq!(pass_flags(OptLevel::O2), (true, true));
+        for opt in [OptLevel::O0, OptLevel::O1, OptLevel::Os, OptLevel::Oz] {
+            assert_eq!(pass_flags(opt), (false, false), "{opt:?}");
+        }
+    }
+
+    #[test]
+    fn env_vars_select_options() {
+        let t = tuning(&[
+            ("AXON_LTO", "thin"),
+            ("AXON_PGO_USE", "/tmp/x.profdata"),
+            ("AXON_TARGET_CPU", "znver4"),
+        ]);
+        assert!(t.thin_lto);
+        assert_eq!(t.cpu(), "znver4");
+        assert_eq!(
+            t.pipeline(OptLevel::O2),
+            "pgo-instr-use<profile-file=/tmp/x.profdata>,thinlto<O2>"
+        );
+        // O0 stays `globaldce` whatever is requested.
+        assert_eq!(t.pipeline(OptLevel::O0), "globaldce");
+        let g = tuning(&[("AXON_PGO_GEN", "/tmp/prof"), ("AXON_LTO", "full")]);
+        assert!(!g.thin_lto);
+        assert_eq!(g.pgo_gen.as_deref(), Some("/tmp/prof"));
+        assert_eq!(g.pipeline(OptLevel::O3), "pgo-instr-gen,instrprof,default<O3>");
+    }
+
+    #[test]
+    fn selected_pipelines_parse_and_run() {
+        Target::initialize_native(&InitializationConfig::default()).unwrap();
+        let triple = TargetMachine::get_default_triple();
+        let target = Target::from_triple(&triple).unwrap();
+        for vars in [
+            vec![],
+            vec![("AXON_LTO", "thin")],
+            vec![("AXON_PGO_GEN", "/tmp/p")],
+        ] {
+            let t = tuning(&vars);
+            let machine = target
+                .create_target_machine(
+                    &triple,
+                    &t.cpu(),
+                    &t.features(),
+                    OptLevel::O2.backend(),
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let ctx = inkwell::context::Context::create();
+            let module = ctx.create_module("m");
+            module.set_triple(&triple);
+            let pipeline = t.pipeline(OptLevel::O2);
+            module
+                .run_passes(&pipeline, &machine, pass_builder_options(OptLevel::O2, &t))
+                .unwrap_or_else(|e| panic!("{pipeline}: {}", e.to_string()));
         }
     }
 }
