@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""
+Fusen Meta-Model Router (`fusen`, `fusen-fast`, `fusen-max`, `fusen-local` + `claude-fusen*`).
+
+Single selectable virtual model endpoint fronted by Loopgate (`:3456`) for
+MiCode, OMP, Claude Code, and Codex. Automatically orchestrates the full Axon
+Cortex Cascade behind one model ID so clients never have to switch models:
+
+  Tier 0 (<1 ms, $0):   SemanticMemoCache (#26) + 0-token `.wasm` Forge Primitives (#6, #14, #33)
+  Tier 1 (~50 ms TTFT): Local GPU 0 `Inkling-2-Mini` (:18485, native /v1/messages & /v1/chat/completions)
+  Tier 2 (4.8 s P95):   Local `Qwen3.8-Flash-Next` via Loopgate `claude-qwen` (NEVER modifies GPU 1!)
+  Tier 3 (Frontier):    `claude-sonnet-5-5` / `claude-opus-5-5` via Loopgate (:3456) with automatic
+                        prompt/tool canonicalization (#8), stale tool-output compaction (#28),
+                        session USD circuit-breaker (#30), and `X-Axon-Trace-Id` waterfall spans (#50).
+
+Hard Safety Invariants:
+  - `fusen-local` / `claude-fusen-local` NEVER sends traffic to paid cloud APIs ($0 cloud guarantee).
+  - Outbound calls to Loopgate (:3456) ALWAYS rewrite `model` to a concrete upstream model
+    (`claude-qwen` / `claude-sonnet-5-5` / `claude-opus-5-5`) + set `X-Fusen-Upstream: 1`
+    so proxy routing loops are impossible.
+  - GPU 1 `prod-cere-t4` config/service is never touched or modified.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+AXON_ROOT = HERE.parent.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import fleet_governor as fg  # noqa: E402
+import loopgate_cost_shield as lcs  # noqa: E402
+import loopgate_optimizer as lgo  # noqa: E402
+import megabrain_harvest as mbh  # noqa: E402
+import pipeline_telemetry as ptel  # noqa: E402
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 18496
+DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
+DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
+DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456"
+DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
+DEFAULT_ROUTING_LOG = Path("/var/lib/axon-forge/telemetry/fusen_routing.jsonl")
+DEFAULT_MEMO_DB = Path("/var/lib/axon-forge/telemetry/fusen_memo.sqlite")
+
+FUSEN_MODELS = [
+    {
+        "id": "fusen",
+        "display_name": "Fusen (Auto-Cascade)",
+        "description": "Fusen World unified intelligence: WASM primitives -> Inkling-2-Mini -> Qwen3.8 -> Frontier auto-cascade",
+        "mode": "auto",
+    },
+    {
+        "id": "fusen-fast",
+        "display_name": "Fusen Fast (Local-First)",
+        "description": "Aggressive local-first speed lane (WASM + GPU 0 Inkling-2-Mini + Qwen3.8; frontier fallback on error)",
+        "mode": "fast",
+    },
+    {
+        "id": "fusen-max",
+        "display_name": "Fusen Max (Deep Architecture)",
+        "description": "Frontier-first deep reasoning with prompt canonicalization, stale-tool compaction, and loop circuit-breaker",
+        "mode": "max",
+    },
+    {
+        "id": "fusen-local",
+        "display_name": "Fusen Local ($0 Private)",
+        "description": "100% local private inference ($0 cloud): WASM primitives + GPU 0 Inkling-2-Mini only",
+        "mode": "local",
+    },
+    {
+        "id": "claude-fusen",
+        "display_name": "Fusen (Auto-Cascade)",
+        "description": "Claude Code picker alias for Fusen auto-cascade meta-model",
+        "mode": "auto",
+    },
+    {
+        "id": "claude-fusen-fast",
+        "display_name": "Fusen Fast (Local-First)",
+        "description": "Claude Code picker alias for Fusen Fast local-first lane",
+        "mode": "fast",
+    },
+    {
+        "id": "claude-fusen-max",
+        "display_name": "Fusen Max (Deep Architecture)",
+        "description": "Claude Code picker alias for Fusen Max frontier-first lane",
+        "mode": "max",
+    },
+    {
+        "id": "claude-fusen-local",
+        "display_name": "Fusen Local ($0 Private)",
+        "description": "Claude Code picker alias for Fusen Local ($0 private lane)",
+        "mode": "local",
+    },
+]
+
+_FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local))?$", re.IGNORECASE)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_fusen_mode(model_id: str) -> str:
+    """Map `(claude-)?fusen(-fast|-max|-local)?` -> `auto | fast | max | local`."""
+    m = _FUSEN_MODE_RE.match((model_id or "").strip())
+    if not m:
+        return "auto"
+    return (m.group(1) or "auto").lower()
+
+
+def extract_last_user_text(body: dict[str, Any]) -> str:
+    msgs = body.get("messages") or []
+    for m in reversed(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                parts = [
+                    str(b.get("text", ""))
+                    for b in c
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _build_anthropic_response(model: str, text: str, trace_id: str, tier: str, in_tok: int = 0, out_tok: int = 0) -> dict[str, Any]:
+    return {
+        "id": f"msg_fusen_{uuid.uuid4().hex[:16]}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+        },
+        "fusen_meta": {
+            "trace_id": trace_id,
+            "selected_tier": tier,
+        },
+    }
+
+
+def _build_openai_response(model: str, text: str, trace_id: str, tier: str, in_tok: int = 0, out_tok: int = 0) -> dict[str, Any]:
+    return {
+        "id": f"chatcmpl_fusen_{uuid.uuid4().hex[:16]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": in_tok,
+            "completion_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+        },
+        "fusen_meta": {
+            "trace_id": trace_id,
+            "selected_tier": tier,
+        },
+    }
+
+
+def _anthropic_to_sse(resp_obj: dict[str, Any]) -> bytes:
+    """Wrap a synthetic Tier-0 (WASM/Memo) Anthropic response into valid Anthropic SSE events."""
+    text = ""
+    for b in resp_obj.get("content", []):
+        if isinstance(b, dict) and b.get("type") == "text":
+            text += str(b.get("text", ""))
+    events = [
+        ("message_start", {"type": "message_start", "message": {**resp_obj, "content": []}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": resp_obj.get("usage", {})}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    out = []
+    for ev, data in events:
+        out.append(f"event: {ev}\ndata: {json.dumps(data)}\n\n")
+    return "".join(out).encode("utf-8")
+
+
+def _openai_to_sse(resp_obj: dict[str, Any]) -> bytes:
+    """Wrap a synthetic Tier-0 (WASM/Memo) OpenAI response into valid OpenAI SSE chunks."""
+    text = resp_obj["choices"][0]["message"]["content"]
+    chunk1 = {
+        "id": resp_obj["id"],
+        "object": "chat.completion.chunk",
+        "created": resp_obj["created"],
+        "model": resp_obj["model"],
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+    }
+    chunk2 = {
+        "id": resp_obj["id"],
+        "object": "chat.completion.chunk",
+        "created": resp_obj["created"],
+        "model": resp_obj["model"],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": resp_obj.get("usage", {}),
+    }
+    return f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+
+class FusenRouterEngine:
+    def __init__(
+        self,
+        gpu0_url: str = DEFAULT_GPU0_URL,
+        gpu0_token: str | None = None,
+        loopgate_url: str = DEFAULT_LOOPGATE_URL,
+        forge_bin: Path = DEFAULT_FORGE_INTEL,
+        routing_log: Path = DEFAULT_ROUTING_LOG,
+        memo_db: Path = DEFAULT_MEMO_DB,
+    ) -> None:
+        self.gpu0_url = gpu0_url.rstrip("/")
+        if gpu0_token is None and DEFAULT_GPU0_TOKEN_FILE.is_file():
+            self.gpu0_token = DEFAULT_GPU0_TOKEN_FILE.read_text(encoding="utf-8").strip()
+        else:
+            self.gpu0_token = gpu0_token or ""
+        self.loopgate_url = loopgate_url.rstrip("/")
+        self.forge_bin = forge_bin
+        self.routing_log = routing_log
+        self.routing_log.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger = ptel.PipelineSpanLedger()
+        self.memo = lcs.SemanticMemoCache(db_path=memo_db)
+        self.downshifter = lcs.TurnPhaseDownshifter()
+        self.compactor = lcs.StaleToolOutputCompactor(keep_recent_turns=3)
+        self._lock = threading.Lock()
+        self.stats: dict[str, int] = {
+            "total_requests": 0,
+            "tier0_memo_hits": 0,
+            "tier0_wasm_hits": 0,
+            "tier1_inkling_gpu0": 0,
+            "tier2_qwen_local": 0,
+            "tier3_frontier": 0,
+            "fallbacks": 0,
+            "errors": 0,
+        }
+
+    def _log_route(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            with self.routing_log.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, sort_keys=True) + "\n")
+
+    def _try_forge_primitive(self, prompt: str) -> tuple[bool, str, str]:
+        """Tier 0: Probe `forge-intel primitive intercept` + exact rational calculator for 0-token deterministic hits."""
+        if not prompt or len(prompt) > 2000 or not self.forge_bin.is_file():
+            return False, "", ""
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"prompt": prompt}, tf)
+            p = tf.name
+        try:
+            proc = subprocess.run(
+                [str(self.forge_bin), "primitive", "intercept", p],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                hit = json.loads(proc.stdout)
+                if hit.get("intercepted") and hit.get("witness_verified") and isinstance(hit.get("output"), dict):
+                    cap = str(hit.get("capability", "forge.primitive"))
+                    out = hit["output"]
+                    ans = f"{out.get('decimal')} (exact: {out.get('rational')})" if "rational" in out else json.dumps(out)
+                    return True, ans, cap
+        except Exception:
+            pass
+        finally:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+        # Fast-path deterministic exact rational arithmetic via `forge.intel.exact_calculator@1`
+        low = prompt.lower()
+        if any(k in low for k in ("exact", "rational", "calculate", "compute", "evaluate")):
+            m = re.search(r"([\(\d][\d\s\+\-\*/\(\)]{4,120}[\d\)])", prompt)
+            if m and any(op in m.group(1) for op in ("+", "-", "*", "/")):
+                expr = m.group(1).strip()
+                with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as ef:
+                    json.dump({"expression": expr}, ef)
+                    ep = ef.name
+                try:
+                    pr2 = subprocess.run(
+                        [str(self.forge_bin), "primitive", "run", "forge.intel.exact_calculator@1", ep],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    if pr2.returncode == 0 and pr2.stdout.strip():
+                        res2 = json.loads(pr2.stdout)
+                        if res2.get("status") == "SUCCESS" and isinstance(res2.get("output"), dict):
+                            o2 = res2["output"]
+                            dec = o2.get("decimal") or o2.get("decimal_approx")
+                            rat = o2.get("rational")
+                            ans = f"{dec} (exact: {rat})" if dec else str(rat)
+                            return True, ans, "forge.intel.exact_calculator@1"
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        os.unlink(ep)
+                    except OSError:
+                        pass
+        return False, "", ""
+
+    def select_target(self, model_id: str, body: dict[str, Any], prompt: str) -> dict[str, Any]:
+        """
+        Decide exact routing tier & upstream target for `(claude-)?fusen(-fast|-max|-local)?`.
+        """
+        mode = parse_fusen_mode(model_id)
+        tools = body.get("tools") or []
+        has_tools = bool(tools)
+        # Classify turn phase (#27) + cascade domain (#5)
+        phase_dec = self.downshifter.classify_turn(
+            {
+                "input": {"messages": body.get("messages") or [], "tools": tools},
+            },
+            prompt_text=prompt,
+        )
+        phase = str(getattr(phase_dec, "phase", phase_dec))
+        low_p = prompt.lower()
+        if phase == "edit_refactor" and not has_tools and any(
+            k in low_p for k in ("commit message", "summarize", "summary", "parse log", "test logs", "format ", "explain briefly", "grep")
+        ):
+            phase = "ops_parse_commit"
+        cascade = mbh.route_cortex_wave_cascade(prompt=prompt)
+
+        if mode == "local":
+            return {
+                "mode": "local",
+                "tier": "tier_1_inkling_gpu0",
+                "phase": phase,
+                "domain": cascade["domain"],
+                "allow_cloud": False,
+                "upstream": "gpu0_inkling",
+                "upstream_model": "Inkling-2-Mini",
+            }
+        if mode == "max":
+            return {
+                "mode": "max",
+                "tier": "tier_3_frontier_opus",
+                "phase": phase,
+                "domain": cascade["domain"],
+                "allow_cloud": True,
+                "upstream": "loopgate_frontier",
+                "upstream_model": "claude-opus-5-5",
+            }
+        if mode == "fast":
+            return {
+                "mode": "fast",
+                "tier": "tier_1_inkling_gpu0",
+                "phase": phase,
+                "domain": cascade["domain"],
+                "allow_cloud": True,
+                "upstream": "gpu0_inkling",
+                "upstream_model": "Inkling-2-Mini",
+                "fallback_model": "claude-qwen",
+            }
+
+        # Default `fusen` auto-cascade:
+        #   - ops_parse_commit (no complex tools or small context) -> Tier 1 GPU 0 Inkling-2-Mini ($0.0026/solve!)
+        #   - edit_refactor -> Tier 2 local Qwen3.8 (`claude-qwen` via Loopgate) with Sonnet fallback
+        #   - plan_arch -> Tier 3 Frontier (`claude-opus-5-5` / `claude-sonnet-5-5`)
+        est_chars = len(json.dumps(body.get("messages") or []))
+        if phase == "ops_parse_commit" and est_chars < 24_000:
+            return {
+                "mode": "auto",
+                "tier": "tier_1_inkling_gpu0",
+                "phase": phase,
+                "domain": cascade["domain"],
+                "allow_cloud": True,
+                "upstream": "gpu0_inkling",
+                "upstream_model": "Inkling-2-Mini",
+                "fallback_model": "claude-sonnet-5-5",
+            }
+        if phase == "edit_refactor" and est_chars < 64_000:
+            return {
+                "mode": "auto",
+                "tier": "tier_2_qwen_local",
+                "phase": phase,
+                "domain": cascade["domain"],
+                "allow_cloud": True,
+                "upstream": "loopgate_qwen",
+                "upstream_model": "claude-qwen",
+                "fallback_model": "claude-sonnet-5-5",
+            }
+        return {
+            "mode": "auto",
+            "tier": "tier_3_frontier_opus",
+            "phase": phase,
+            "domain": cascade["domain"],
+            "allow_cloud": True,
+            "upstream": "loopgate_frontier",
+            "upstream_model": "claude-opus-5-5" if phase == "plan_arch" else "claude-sonnet-5-5",
+        }
+
+    def _forward_http(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        incoming_headers: dict[str, str],
+        extra_headers: dict[str, str],
+        timeout_s: float = 180.0,
+    ) -> tuple[int, str, bytes]:
+        hdrs = {"Content-Type": "application/json"}
+        for k in ("x-api-key", "anthropic-version", "anthropic-beta", "authorization"):
+            v = incoming_headers.get(k) or incoming_headers.get(k.title())
+            if v:
+                hdrs[k] = v
+        hdrs.update(extra_headers)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=hdrs,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as r:
+            ctype = r.headers.get("Content-Type", "application/json")
+            return r.status, ctype, r.read()
+
+    def handle_inference(
+        self,
+        api_shape: str,
+        body: dict[str, Any],
+        incoming_headers: dict[str, str],
+    ) -> tuple[int, str, bytes, dict[str, str]]:
+        """
+        Execute the full Fusen cascade for `/v1/messages` (`anthropic`) or `/v1/chat/completions` (`openai`).
+        """
+        t0 = time.perf_counter()
+        requested_model = str(body.get("model") or "fusen")
+        trace_id = (
+            incoming_headers.get(fg.TRACE_HEADER_NAME)
+            or incoming_headers.get(fg.TRACE_HEADER_NAME.lower())
+            or f"fusen-{uuid.uuid4().hex[:12]}"
+        )
+        is_stream = bool(body.get("stream", False))
+        prompt = extract_last_user_text(body)
+        tools = body.get("tools") or []
+
+        with self._lock:
+            self.stats["total_requests"] += 1
+
+        # Step 1 (#8 & #28): Prompt/tool canonicalization + stale tool-output compaction (non-mutating copy)
+        clean_body = dict(body)
+        if api_shape == "anthropic":
+            clean_body = lgo.canonicalize_anthropic_request(clean_body)["canonical_request"]
+            if isinstance(clean_body.get("messages"), list) and len(clean_body["messages"]) > 6:
+                comp_msgs, _ = self.compactor.compact_messages(clean_body["messages"])
+                clean_body["messages"] = comp_msgs
+
+        # Step 2 (Tier 0a — #26 Semantic Memo Cache for pure read-only no-tool Q&A)
+        if not tools and prompt and len(clean_body.get("messages") or []) <= 2:
+            hit = self.memo.get(prompt, enforce_readonly=True)
+            if hit.hit and hit.response:
+                with self._lock:
+                    self.stats["tier0_memo_hits"] += 1
+                resp_obj = (
+                    _build_anthropic_response(requested_model, hit.response, trace_id, "tier_0_memo_cache")
+                    if api_shape == "anthropic"
+                    else _build_openai_response(requested_model, hit.response, trace_id, "tier_0_memo_cache")
+                )
+                self._record_done(trace_id, requested_model, "tier_0_memo_cache", "memo_cache", t0, cache_hit=True)
+                raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
+                ctype = "text/event-stream" if is_stream else "application/json"
+                return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "tier_0_memo_cache"}
+
+        # Step 3 (Tier 0b — #6/#33 0-token `.wasm` Forge Primitive Intercept when no tools required)
+        if not tools and prompt:
+            p_ok, p_ans, p_cap = self._try_forge_primitive(prompt)
+            if p_ok:
+                with self._lock:
+                    self.stats["tier0_wasm_hits"] += 1
+                resp_obj = (
+                    _build_anthropic_response(requested_model, p_ans, trace_id, f"tier_0_wasm:{p_cap}")
+                    if api_shape == "anthropic"
+                    else _build_openai_response(requested_model, p_ans, trace_id, f"tier_0_wasm:{p_cap}")
+                )
+                self._record_done(trace_id, requested_model, f"tier_0_wasm:{p_cap}", p_cap, t0, cache_hit=True)
+                raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
+                ctype = "text/event-stream" if is_stream else "application/json"
+                return 200, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": f"tier_0_wasm:{p_cap}"}
+
+        # Step 4: Intelligent Tier 1 / Tier 2 / Tier 3 Selection
+        plan = self.select_target(requested_model, clean_body, prompt)
+        endpoint_suffix = "/v1/messages" if api_shape == "anthropic" else "/v1/chat/completions"
+        trace_hdrs = {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Upstream": "1", "X-Fusen-Requested-Model": requested_model}
+
+        # Try primary target
+        try:
+            if plan["upstream"] == "gpu0_inkling":
+                up_payload = {**clean_body, "model": "Inkling-2-Mini"}
+                up_hdrs = {**trace_hdrs}
+                if self.gpu0_token:
+                    up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+                    up_hdrs["x-api-key"] = self.gpu0_token
+                code, ctype, raw = self._forward_http(
+                    f"{self.gpu0_url}{endpoint_suffix}",
+                    up_payload,
+                    {},
+                    up_hdrs,
+                    timeout_s=180.0,
+                )
+                with self._lock:
+                    self.stats["tier1_inkling_gpu0"] += 1
+                self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
+                self._record_done(trace_id, requested_model, plan["tier"], "Inkling-2-Mini", t0)
+                return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"], "X-Fusen-Target-Model": "Inkling-2-Mini"}
+
+            # Loopgate local Qwen or Frontier dispatch (always rewrites `model` to concrete target to prevent loops!)
+            if not plan["allow_cloud"]:
+                raise RuntimeError("fusen-local refused cloud dispatch")
+            up_model = plan["upstream_model"]
+            up_payload = {**clean_body, "model": up_model}
+            code, ctype, raw = self._forward_http(
+                f"{self.loopgate_url}{endpoint_suffix}",
+                up_payload,
+                incoming_headers,
+                trace_hdrs,
+                timeout_s=240.0,
+            )
+            with self._lock:
+                if up_model == "claude-qwen":
+                    self.stats["tier2_qwen_local"] += 1
+                else:
+                    self.stats["tier3_frontier"] += 1
+            self._record_done(trace_id, requested_model, plan["tier"], up_model, t0)
+            return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"], "X-Fusen-Target-Model": up_model}
+
+        except Exception as primary_exc:
+            # Fail-closed for `fusen-local`: NEVER leak to cloud!
+            if not plan["allow_cloud"]:
+                with self._lock:
+                    self.stats["errors"] += 1
+                err_body = json.dumps(
+                    {
+                        "error": {
+                            "type": "fusen_local_unavailable",
+                            "message": f"fusen-local backend unavailable (cloud fallback disabled): {primary_exc}",
+                        }
+                    }
+                ).encode("utf-8")
+                return 503, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "local_error"}
+
+            # Seamless automatic fallback to Loopgate concrete model (Sonnet/Qwen) if Tier 1 GPU 0 was busy/preempted
+            fb_model = plan.get("fallback_model") or "claude-sonnet-5-5"
+            try:
+                with self._lock:
+                    self.stats["fallbacks"] += 1
+                fb_payload = {**clean_body, "model": fb_model}
+                code, ctype, raw = self._forward_http(
+                    f"{self.loopgate_url}{endpoint_suffix}",
+                    fb_payload,
+                    incoming_headers,
+                    {**trace_hdrs, "X-Fusen-Fallback-Reason": str(primary_exc)[:80]},
+                    timeout_s=240.0,
+                )
+                self._record_done(trace_id, requested_model, "fallback_" + fb_model, fb_model, t0)
+                return code, ctype, raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "fallback", "X-Fusen-Target-Model": fb_model}
+            except Exception as fb_exc:
+                with self._lock:
+                    self.stats["errors"] += 1
+                err_body = json.dumps({"error": {"type": "fusen_upstream_error", "message": str(fb_exc)}}).encode("utf-8")
+                return 502, "application/json", err_body, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "error"}
+
+    def _maybe_memo_store(self, api_shape: str, prompt: str, tools: list[Any], is_stream: bool, code: int, raw: bytes) -> None:
+        if tools or is_stream or code != 200 or not prompt or len(prompt) > 1500:
+            return
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            if api_shape == "anthropic":
+                txt = "".join(b.get("text", "") for b in obj.get("content", []) if isinstance(b, dict) and b.get("type") == "text")
+            else:
+                txt = obj.get("choices", [{}])[0].get("message", {}).get("content", "")
+            if txt and len(txt) < 4000:
+                self.memo.put(prompt, txt, enforce_readonly=True, metadata={"model": "Inkling-2-Mini"})
+        except Exception:
+            pass
+
+    def _record_done(
+        self,
+        trace_id: str,
+        requested_model: str,
+        tier: str,
+        target_model: str,
+        t0: float,
+        cache_hit: bool = False,
+    ) -> None:
+        dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.ledger.record(
+            trace_id=trace_id,
+            component="fusen_router",
+            stage=tier,
+            duration_ms=dur_ms,
+            cache_hit=cache_hit,
+            meta={"requested_model": requested_model, "target_model": target_model},
+        )
+        self._log_route(
+            {
+                "ts_utc": utc_now(),
+                "trace_id": trace_id,
+                "requested_model": requested_model,
+                "tier": tier,
+                "target_model": target_model,
+                "duration_ms": dur_ms,
+                "cache_hit": cache_hit,
+            }
+        )
+
+
+def make_handler(engine: FusenRouterEngine):
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, ctype: str, payload: bytes, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[fusen-router] {self.address_string()} - {fmt % args}\n")
+
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                raw = json.dumps(
+                    {
+                        "ok": True,
+                        "service": "fusen-meta-model-router",
+                        "models": [m["id"] for m in FUSEN_MODELS],
+                        "stats": engine.stats,
+                    }
+                ).encode("utf-8")
+                self._send(200, "application/json", raw)
+            elif self.path.startswith("/v1/models"):
+                raw = json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": m["id"],
+                                "object": "model",
+                                "created": 1764633600,
+                                "owned_by": "fusen-world",
+                                "display_name": m["display_name"],
+                                "description": m["description"],
+                            }
+                            for m in FUSEN_MODELS
+                        ],
+                    }
+                ).encode("utf-8")
+                self._send(200, "application/json", raw)
+            elif self.path == "/v1/fusen/stats":
+                raw = json.dumps({"schema": "fusen.router.stats/1", "ts_utc": utc_now(), "stats": engine.stats}, indent=2).encode("utf-8")
+                self._send(200, "application/json", raw)
+            else:
+                self._send(404, "application/json", b'{"error":"not found"}')
+
+        def do_POST(self) -> None:
+            if self.path.startswith("/v1/messages"):
+                shape = "anthropic"
+            elif self.path.startswith("/v1/chat/completions"):
+                shape = "openai"
+            else:
+                self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_in = self.rfile.read(length)
+            try:
+                body = json.loads(raw_in.decode("utf-8"))
+            except Exception as exc:
+                self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                return
+            in_hdrs = {k.lower(): v for k, v in self.headers.items()}
+            code, ctype, raw_out, extra = engine.handle_inference(shape, body, in_hdrs)
+            self._send(code, ctype, raw_out, extra)
+
+    return Handler
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Fusen Virtual Meta-Model Router (:18496)")
+    ap.add_argument("--host", default=DEFAULT_HOST)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--gpu0-url", default=DEFAULT_GPU0_URL)
+    ap.add_argument("--loopgate-url", default=DEFAULT_LOOPGATE_URL)
+    args = ap.parse_args()
+
+    engine = FusenRouterEngine(gpu0_url=args.gpu0_url, loopgate_url=args.loopgate_url)
+    print(
+        json.dumps(
+            {
+                "event": "fusen_router_ready",
+                "listen": f"http://{args.host}:{args.port}",
+                "models": [m["id"] for m in FUSEN_MODELS],
+            }
+        ),
+        flush=True,
+    )
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
