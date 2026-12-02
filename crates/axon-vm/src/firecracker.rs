@@ -687,13 +687,28 @@ pub fn restore_snapshot_via_socket(
 }
 
 /// Receipt emitted after restoring a warm Firecracker microVM slot via [`WarmSnapshotPool`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarmSnapshotReceipt {
     pub slot_id: usize,
     pub task_id: String,
     pub restore_ms: f64,
     pub workspace_dir: PathBuf,
     pub cow_reflink_used: bool,
+}
+
+/// Summary report emitted by [`probe_warm_snapshot_pool`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmPoolProbeReport {
+    pub schema: String,
+    pub ok: bool,
+    pub mode: String,
+    pub slots: usize,
+    pub cow_reflink_all: bool,
+    pub avg_restore_ms: f64,
+    pub min_restore_ms: f64,
+    pub max_restore_ms: f64,
+    pub total_wall_ms: f64,
+    pub receipts: Vec<WarmSnapshotReceipt>,
 }
 
 /// Live Warm Firecracker Snapshot Pool (`axon-vm`): manages pre-warmed snapshot
@@ -776,6 +791,162 @@ impl WarmSnapshotPool {
             cow_reflink_used: cow_used,
         })
     }
+}
+
+/// Probe [`WarmSnapshotPool`] end-to-end over a UNIX domain socket and return
+/// measured CoW workspace + Firecracker snapshot-load latencies.
+///
+/// When `socket_path`, `vmstate_path`, and `mem_file_path` are all supplied,
+/// restores run against that live Firecracker API socket (`mode = "live_socket"`).
+/// Otherwise, sets up a self-contained UNIX socket server speaking Firecracker's
+/// `PUT /snapshot/load` HTTP/1.1 endpoint and a real base workspace cloned via
+/// `cp --reflink=auto -a` inside `work_root` (`mode = "self_contained_uds"`).
+pub fn probe_warm_snapshot_pool(
+    slots: usize,
+    work_root: &Path,
+    socket_path: Option<&Path>,
+    vmstate_path: Option<&Path>,
+    mem_file_path: Option<&Path>,
+    base_workspace: Option<&Path>,
+) -> Result<WarmPoolProbeReport, Box<dyn std::error::Error>> {
+    if slots == 0 {
+        return Err("warm-pool-probe requires --slots >= 1".into());
+    }
+    fs::create_dir_all(work_root)?;
+    let t_total = Instant::now();
+
+    let (mode, sock, pool, server_handle): (
+        String,
+        PathBuf,
+        WarmSnapshotPool,
+        Option<std::thread::JoinHandle<Result<(), String>>>,
+    ) = match (socket_path, vmstate_path, mem_file_path) {
+        (Some(sock), Some(vmstate), Some(mem)) => {
+            let pool = WarmSnapshotPool::new(
+                vmstate.to_path_buf(),
+                mem.to_path_buf(),
+                base_workspace.map(Path::to_path_buf),
+                work_root.join("slots"),
+            )?;
+            ("live_socket".to_string(), sock.to_path_buf(), pool, None)
+        }
+        (None, None, None) => {
+            use std::os::unix::net::UnixListener;
+
+            let vmstate = work_root.join("probe.vmstate");
+            let mem = work_root.join("probe.mem");
+            let base_ws = match base_workspace {
+                Some(p) => p.to_path_buf(),
+                None => {
+                    let p = work_root.join("base_workspace");
+                    fs::create_dir_all(&p)?;
+                    fs::write(p.join("warm_probe_marker.txt"), b"axon-warm-pool-cow-v1\n")?;
+                    p
+                }
+            };
+            fs::write(&vmstate, b"AXON_WARM_VMSTATE_PROBE")?;
+            fs::write(&mem, vec![0u8; 4096])?;
+
+            let sock = work_root.join("fc-warm-probe.sock");
+            let _ = fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock)?;
+            let handle = std::thread::spawn(move || -> Result<(), String> {
+                for _ in 0..slots {
+                    let (mut stream, _) = listener
+                        .accept()
+                        .map_err(|e| format!("accept failed: {e}"))?;
+                    let mut buf = [0u8; 4096];
+                    let n = stream
+                        .read(&mut buf)
+                        .map_err(|e| format!("read failed: {e}"))?;
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if !req.starts_with("PUT /snapshot/load HTTP/1.1")
+                        || !req.contains("\"enable_diff_snapshots\":true")
+                        || !req.contains("\"resume_vm\":true")
+                    {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+                        );
+                        return Err(format!("unexpected snapshot request: {req}"));
+                    }
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .map_err(|e| format!("write failed: {e}"))?;
+                }
+                Ok(())
+            });
+
+            let pool = WarmSnapshotPool::new(
+                vmstate,
+                mem,
+                Some(base_ws),
+                work_root.join("slots"),
+            )?;
+            (
+                "self_contained_uds".to_string(),
+                sock,
+                pool,
+                Some(handle),
+            )
+        }
+        _ => {
+            return Err(
+                "warm-pool-probe requires either all three of --socket/--vmstate/--mem-file or none"
+                    .into(),
+            );
+        }
+    };
+
+    let mut receipts = Vec::with_capacity(slots);
+    for i in 0..slots {
+        let receipt = pool.restore_warm_slot(&sock, &format!("probe-{i}"))?;
+        if mode == "self_contained_uds"
+            && base_workspace.is_none()
+            && !receipt.workspace_dir.join("warm_probe_marker.txt").is_file()
+        {
+            return Err(format!(
+                "warm slot {} missing CoW marker file in {}",
+                receipt.slot_id,
+                receipt.workspace_dir.display()
+            )
+            .into());
+        }
+        receipts.push(receipt);
+    }
+
+    if let Some(handle) = server_handle {
+        let _ = fs::remove_file(&sock);
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err("warm-pool-probe UDS server thread panicked".into()),
+        }
+    }
+
+    let total_wall_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let sum_ms: f64 = receipts.iter().map(|r| r.restore_ms).sum();
+    let min_restore_ms = receipts
+        .iter()
+        .map(|r| r.restore_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_restore_ms = receipts
+        .iter()
+        .map(|r| r.restore_ms)
+        .fold(0.0_f64, f64::max);
+    let cow_reflink_all = receipts.iter().all(|r| r.cow_reflink_used);
+
+    Ok(WarmPoolProbeReport {
+        schema: "axon-vm-warm-pool-probe/1".to_string(),
+        ok: true,
+        mode,
+        slots,
+        cow_reflink_all,
+        avg_restore_ms: sum_ms / (slots as f64),
+        min_restore_ms,
+        max_restore_ms,
+        total_wall_ms,
+        receipts,
+    })
 }
 
 // ── HostAwaitHandler trait ────────────────────────────────────────────────────

@@ -21,9 +21,10 @@
 //! `bench run` is given the paths of `cortex` and `axon`. It holds no rule of
 //! its own, and every reference a document needs is supplied by the caller.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -103,10 +104,14 @@ usage: forge-intel <verb> [arguments]
   loop check-spec <spec-file>
   loop milestones <milestones-file>
   loop arch-evolve <arch-request-file>
+  serve [--socket <path>] [--deadline-ms <n>] [--max-requests <n>] [--wasm-manifest <m> --wasm-module <w>] [--wasm-plugins <m:w,...>]
 
 JSON in, JSON out. Exit 0 on success, 2 on usage, 3 on refusal, 4 when
 `bench run --stop-before` stopped an incomplete run (resume it with --resume).
 ";
+
+/// Default UNIX domain socket path for `forge-intel serve`.
+const DEFAULT_SERVE_SOCKET: &str = "/tmp/axon-forge-intel.sock";
 
 /// How long `primitive run` lets a ForgePrimitive run unless `--deadline-ms` says
 /// otherwise.
@@ -1168,6 +1173,306 @@ fn loop_arch_evolve(rest: &[&str]) -> Result<Value> {
     evaluate_arch_proxies(&cands)
 }
 
+fn serve_primitive_intercept(
+    table: &Table,
+    payload: &Value,
+    default_deadline: Duration,
+) -> Result<Value> {
+    let limit = payload
+        .get("deadline_ms")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(default_deadline);
+    let router = PrimitiveRouter::new(table);
+    let ctx = Context::within(limit);
+    let cancel = CancelToken::new();
+
+    let hit = if let Some(prompt) = payload.get("prompt").and_then(Value::as_str) {
+        router.intercept_prompt(prompt, &ctx, &cancel)
+    } else if let Ok(tv) = TypedValue::from_json(payload) {
+        router.intercept_structured(&tv, &ctx, &cancel)
+    } else {
+        None
+    };
+
+    match hit {
+        Some(h) => Ok(h.to_value()),
+        None => Ok(json!({"intercepted": false})),
+    }
+}
+
+fn serve_guard_check(payload: &Value) -> Result<Value> {
+    let request = GuardRequest::from_value(payload)?;
+    Ok(request.check(&GroupRunner::new())?.to_value())
+}
+
+fn serve_primitive_superopt(payload: &Value) -> Result<Value> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "spec", "expected object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "id", "missing id"))?;
+    let revision = obj.get("revision").and_then(Value::as_str).unwrap_or("1");
+    let params: Vec<String> = obj
+        .get("params")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "params", "missing params"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let nodes: Vec<AlgebraicNode> = obj
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "nodes", "missing nodes"))?
+        .iter()
+        .map(|n| {
+            let m = n.as_object().ok_or_else(|| {
+                ForgeError::refused("primitive.superopt_v5", "nodes", "node must be object")
+            })?;
+            Ok(AlgebraicNode {
+                node_id: m
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "node_id", "missing"))?
+                    .to_string(),
+                expr: m
+                    .get("expr")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "expr", "missing"))?
+                    .to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let output_node_id = obj
+        .get("output_node_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("primitive.superopt_v5", "output_node_id", "missing"))?;
+    let mut test_cases = Vec::new();
+    if let Some(arr) = obj.get("test_cases").and_then(Value::as_array) {
+        for tc in arr {
+            let args: Vec<i64> = tc
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|v| v.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            let exp = tc.get("expected").and_then(Value::as_i64).ok_or_else(|| {
+                ForgeError::refused("primitive.superopt_v5", "test_cases", "missing expected")
+            })?;
+            test_cases.push((args, exp));
+        }
+    }
+
+    let opt = superoptimize_skill_graph(id, revision, params, &nodes, output_node_id, test_cases)?;
+    let mut out = opt.to_value();
+
+    if let Some(out_dir_str) = obj.get("out_dir").and_then(Value::as_str) {
+        let out_dir = Path::new(out_dir_str);
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| ForgeError::Io(format!("create {}: {e}", out_dir.display())))?;
+        std::fs::write(out_dir.join("module.wasm"), &opt.compiled_wasm.wasm_bytes)
+            .map_err(|e| ForgeError::Io(format!("write module.wasm: {e}")))?;
+        std::fs::write(
+            out_dir.join("manifest.json"),
+            opt.compiled_wasm.manifest.canonical_bytes()?,
+        )
+        .map_err(|e| ForgeError::Io(format!("write manifest.json: {e}")))?;
+        let origin = obj
+            .get("origin_node_id")
+            .and_then(Value::as_str)
+            .unwrap_or("node-local");
+        let perf_ppm = obj.get("perf_speedup_ppm").and_then(Value::as_u64);
+        let bundle = FederatedSkillBundle::build(
+            origin,
+            opt.compiled_wasm.manifest.clone(),
+            opt.compiled_wasm.wasm_bytes.clone(),
+            opt.symbolic_proof.clone(),
+            perf_ppm,
+        )?;
+        let bundle_path = out_dir.join("federated_bundle.json");
+        std::fs::write(&bundle_path, axon_canonical::canonical_bytes(&bundle.to_value())?)
+            .map_err(|e| ForgeError::Io(format!("write federated_bundle.json: {e}")))?;
+        if let Value::Object(ref mut m) = out {
+            m.insert("bundle_path".into(), json!(bundle_path.display().to_string()));
+            m.insert("bundle_digest".into(), json!(bundle.bundle_digest));
+        }
+    }
+    Ok(out)
+}
+
+fn serve_loop_check_spec(payload: &Value) -> Result<Value> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ForgeError::refused("cortex-loop.check-spec", "spec", "expected object"))?;
+    let spec_id = obj
+        .get("spec_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::refused("cortex-loop.check-spec", "spec_id", "missing"))?;
+    let constraints = obj
+        .get("constraints")
+        .ok_or_else(|| ForgeError::refused("cortex-loop.check-spec", "constraints", "missing"))?;
+    check_spec_consistency(spec_id, constraints)
+}
+
+fn dispatch_rpc_line(
+    line: &str,
+    table: &Table,
+    default_deadline: Duration,
+    started: Instant,
+    served: u64,
+) -> Value {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "op": "",
+                "error": ForgeError::refused("serve", "request", format!("invalid json: {e}")).to_value(),
+            });
+        }
+    };
+    let Some(op) = req.get("op").and_then(Value::as_str) else {
+        return json!({
+            "ok": false,
+            "op": "",
+            "error": ForgeError::refused("serve", "op", "missing string op").to_value(),
+        });
+    };
+    let empty_payload = json!({});
+    let payload = req.get("payload").unwrap_or(&empty_payload);
+
+    let outcome: Result<Value> = match op {
+        "healthz" => Ok(json!({
+            "status": "ok",
+            "service": "axon-forge-intel",
+            "is_admission": false,
+            "uptime_ms": started.elapsed().as_millis() as u64,
+            "requests_served": served,
+        })),
+        "primitive_intercept" => serve_primitive_intercept(table, payload, default_deadline),
+        "guard_check" => serve_guard_check(payload),
+        "primitive_superopt" => serve_primitive_superopt(payload),
+        "loop_check_spec" => serve_loop_check_spec(payload),
+        _ => Err(ForgeError::refused(
+            "serve",
+            "op",
+            format!("unknown op {op:?}"),
+        )),
+    };
+
+    match outcome {
+        Ok(result) => json!({
+            "ok": true,
+            "op": op,
+            "result": result,
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "op": op,
+            "error": err.to_value(),
+        }),
+    }
+}
+
+fn serve_daemon(rest: &[&str]) -> Result<Value> {
+    let a = Arguments::split(
+        "serve",
+        rest,
+        0,
+        &[],
+        &[
+            "socket",
+            "deadline-ms",
+            "max-requests",
+            "wasm-manifest",
+            "wasm-module",
+            "wasm-plugins",
+        ],
+    )?;
+    let socket_path_str = a.flag("socket").unwrap_or(DEFAULT_SERVE_SOCKET);
+    let socket_path = Path::new(socket_path_str);
+    let default_deadline = a.milliseconds("deadline-ms")?.unwrap_or(MM_DEADLINE);
+    let max_requests: Option<u64> = match a.flag("max-requests") {
+        None => None,
+        Some(text) => match text.parse::<u64>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                return Err(usage(format!(
+                    "serve: --max-requests {text:?} is not a positive integer"
+                )));
+            }
+        },
+    };
+
+    let table = load_table_with_optional_wasm(&a)?;
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ForgeError::Io(format!("create {}: {e}", parent.display())))?;
+        }
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|e| ForgeError::Io(format!("bind {}: {e}", socket_path.display())))?;
+
+    let started = Instant::now();
+    let mut served: u64 = 0;
+
+    'accept: for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let mut writer = match stream.try_clone() {
+            Ok(w) => w,
+            Err(_) => continue,
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let reply = dispatch_rpc_line(trimmed, &table, default_deadline, started, served);
+            served += 1;
+            let mut bytes = match axon_canonical::canonical_bytes(&reply) {
+                Ok(b) => b,
+                Err(_) => serde_json::to_vec(&reply).unwrap_or_else(|_| b"{}".to_vec()),
+            };
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                break;
+            }
+            if let Some(cap) = max_requests {
+                if served >= cap {
+                    break 'accept;
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(socket_path);
+    Ok(json!({
+        "status": "stopped",
+        "socket": socket_path_str,
+        "requests_served": served,
+        "is_admission": false,
+    }))
+}
+
 /// Every verb but `bench run`, which has an exit code of its own.
 fn verb(words: &[&str]) -> Result<Value> {
     match words {
@@ -1204,6 +1509,7 @@ fn verb(words: &[&str]) -> Result<Value> {
         ["loop", "check-spec", rest @ ..] => loop_check_spec(rest),
         ["loop", "milestones", rest @ ..] => loop_milestones(rest),
         ["loop", "arch-evolve", rest @ ..] => loop_arch_evolve(rest),
+        ["serve", rest @ ..] => serve_daemon(rest),
         [] => Err(usage("no verb")),
         [group @ ("primitive" | "verify" | "guard" | "pathway" | "ws" | "bench" | "perf" | "rsi" | "loop")] => {
             Err(usage(format!("{group}: no verb")))

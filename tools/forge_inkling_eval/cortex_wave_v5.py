@@ -380,6 +380,52 @@ class LearnedSearchController:
         self.updates += 1
         return round(reward, 4)
 
+    def predict_reasoning_budget(
+        self,
+        prompt: str,
+        bucket: str = "coding",
+        is_hard_suite: bool = False,
+        base_cap: int = 6500,
+    ) -> dict[str, int]:
+        """
+        Improvement #3: Adaptive Per-Task Reasoning Budget Predictor.
+        Scores prompt structural entropy + hard-algorithm keywords + learned bandit weights
+        to allocate ~800-1400 tokens on routine tasks and up to `base_cap` (6500+) on
+        high-entropy frontier tasks (eliminating over-budgeting on easy tasks and premature
+        cutoffs on hard tasks).
+        """
+        low = prompt.lower()
+        hard_markers = (
+            "raft", "mvcc", "ssi", "cdcl", "sat", "myers", "pratt", "lock-free", "lockfree",
+            "interval", "semver", "dst", "cron", "concurrent", "transaction", "backtrack",
+            "dynamic programming", "state machine", "proof", "invariant",
+        )
+        hits = sum(1 for m in hard_markers if m in low)
+        len_score = min(1.0, len(prompt) / 2400.0)
+        complexity = min(1.0, (0.35 if is_hard_suite else 0.0) + 0.45 * len_score + 0.15 * min(3, hits))
+
+        # Modulate by learned bandit preference for wave0 vs mcts/escalate
+        x = self.featurize(bucket in ("math", "exact_math", "symbolic"), complexity, False)
+        w0_u = sum(w * xi for w, xi in zip(self.weights["wave0"], x))
+        mcts_u = sum(w * xi for w, xi in zip(self.weights["mcts"], x))
+        need_more = 0.15 if mcts_u > w0_u else 0.0
+        eff = min(1.0, complexity + need_more)
+
+        if eff < 0.30 and not is_hard_suite:
+            w0 = 900
+        elif eff < 0.55 and not is_hard_suite:
+            w0 = 1800
+        elif eff < 0.75:
+            w0 = min(base_cap, 3600)
+        else:
+            w0 = max(4500, min(base_cap, 6500))
+        return {
+            "wave0": int(w0),
+            "wave1": int(min(base_cap + 1000, round(w0 * 1.25))),
+            "wave2": int(min(base_cap + 1500, round(w0 * 1.40))),
+            "complexity_pct": int(round(eff * 100)),
+        }
+
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(

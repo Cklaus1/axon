@@ -15,6 +15,7 @@ pub mod firecracker;
 
 pub use admit::{admit, AdmitError, AdmitRequest, AdmittedLaunch, ExtendedTcb, KernelPin};
 pub use firecracker::{
+    create_snapshot_via_socket, probe_warm_snapshot_pool, restore_snapshot_via_socket,
     run_in_firecracker, BackendProfile, FirecrackerBin, GuestOutcome, LaunchSpec, MmdsPayload,
-    RunResult, BACKEND_PROFILE,
+    RunResult, WarmPoolProbeReport, WarmSnapshotPool, WarmSnapshotReceipt, BACKEND_PROFILE,
 };

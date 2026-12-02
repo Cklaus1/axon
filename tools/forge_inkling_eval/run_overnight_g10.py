@@ -47,6 +47,28 @@ DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_AXON_LOOP = AXON_ROOT / "target" / "debug" / "axon-loop"
 DEFAULT_OUT = Path("/var/lib/axon-forge/campaigns/overnight-g10")
 DEFAULT_INBOX = Path("/var/lib/axon-forge/federated-inbox")
+DEFAULT_EVO_QUEUE = Path("/var/lib/axon-forge/queues/evo_teacher_queue.jsonl")
+
+
+def enqueue_evo_teacher_task(queue_path: Path, task: dict[str, Any], failure_dossier: list[Any], campaign_id: str) -> None:
+    """Improvement #18: Async cross-node teacher queue — enqueue GPU 0 failures for overnight evo draining."""
+    if task.get("split", "dev") == "heldout":
+        return  # Strict anti-leakage: NEVER enqueue heldout tasks for teacher distillation!
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "schema": "axon.evo.teacher-queue-item/1",
+        "queued_utc": utc_now(),
+        "campaign_id": campaign_id,
+        "task_id": task["task_id"],
+        "bucket": task.get("bucket", "hard_frontier"),
+        "split": "dev",
+        "prompt": task["prompt"],
+        "visible_tests": task.get("visible_tests") or task.get("public_tests", ""),
+        "hidden_tests": task.get("hidden_tests", ""),
+        "failure_dossier": failure_dossier[:3],
+    }
+    with queue_path.open("a", encoding="utf-8") as qf:
+        qf.write(json.dumps(rec) + "\n")
 
 
 def utc_now() -> str:
@@ -642,9 +664,16 @@ def main() -> int:
                     )
                 sp_kv["cache_hit"] = bool(branch_id)
 
-            # Live GPU 0 Inkling-2-Mini wave execution (4-way concurrent across GPU 0 slots!)
+            # Improvement #3: Adaptive per-task reasoning budget predictor
+            t_budgets = ctrl.predict_reasoning_budget(
+                prompt=task["prompt"],
+                bucket=str(task.get("bucket", "coding")),
+                is_hard_suite=(args.corpus == "hard" or task.get("suite") == "hard_frontier"),
+                base_cap=max(args.prm_early_abort_budget, w0_budget),
+            )
+            # Live GPU 0 Inkling-2-Mini wave execution (4-way concurrent + KV-prefix sharing + mid-stream PRM abort + C2 cancel!)
             out = None
-            with ledger.span(t_trace, "cere", "wave_infer_gpu0", meta={"task_id": tid, "tier": route["selected_tier"]}) as sp_inf:
+            with ledger.span(t_trace, "cere", "wave_infer_gpu0", meta={"task_id": tid, "tier": route["selected_tier"], "w0_budget": t_budgets["wave0"]}) as sp_inf:
                 for attempt in range(3):
                     try:
                         out = run_eval.run_cortex_wave_arm(
@@ -655,10 +684,13 @@ def main() -> int:
                             use_primitives=use_primitives,
                             use_guard=use_guard,
                             fan_out=fan_out,
-                            wave0_reasoning_budget=w0_budget,
-                            wave1_reasoning_budget=w1_budget,
-                            wave2_reasoning_budget=w2_budget,
+                            wave0_reasoning_budget=t_budgets["wave0"],
+                            wave1_reasoning_budget=t_budgets["wave1"],
+                            wave2_reasoning_budget=t_budgets["wave2"],
                             abort_on_wave0_zero_progress=not args.no_wave0_early_abort,
+                            kv_branch_id=branch_id,
+                            prm_scorer=prm.predict_prob if prm.trained_samples >= 4 else None,
+                            fast_first_pass_cancel=True,
                         )
                         break
                     except Exception as exc:
@@ -721,6 +753,7 @@ def main() -> int:
                 "ctrl_action": ctrl_choice["action"],
                 "rescued_by_tier2": rescued_by_tier2,
                 "tier_route": route["selected_tier"],
+                "partial_pass_fraction": float(getattr(out, "partial_pass_fraction", 0.0)),
             }
 
         workers = max(1, min(args.concurrency, len(tasks)))
@@ -768,7 +801,7 @@ def main() -> int:
                 tokens_spent=int(res["tokens"]),
                 wrong_accepted=int(wa),
             )
-            # Anti-leakage: ONLY verified dev trajectories enter WeightLab!
+            # Anti-leakage: ONLY verified dev trajectories (or PRIME partial-credit dev rows) enter WeightLab!
             if ok and not wa and split != "heldout" and code_text.strip():
                 verified_dev_trajectories.append(
                     {
@@ -780,10 +813,31 @@ def main() -> int:
                         "failed_code": failed_text,
                         "failure_dossier": res["failure_dossier"],
                         "verified_fix": code_text,
+                        "partial_pass_fraction": 1.0,
                     }
                 )
             elif not ok:
                 guard_refs.append(f"guard:g{gen}:{tid}")
+                # Improvement #18: Enqueue unsolved dev hard task into async evo Vulkan teacher queue!
+                enqueue_evo_teacher_task(DEFAULT_EVO_QUEUE, task, res["failure_dossier"], args.campaign_id)
+                # Improvement #12: When training with PRIME, emit partial-credit dev trajectories (WrongAcc == 0!)
+                p_frac = float(res.get("partial_pass_fraction", 0.0))
+                if args.weightlab_objective == "prime" and not wa and split != "heldout" and p_frac >= 0.25 and failed_text.strip():
+                    verified_dev_trajectories.append(
+                        {
+                            "task_id": tid,
+                            "split": "dev",
+                            "bucket": task.get("bucket", "coding"),
+                            "model_id": "Inkling-2-Mini",
+                            "verified": False,
+                            "wrong_accepted": False,
+                            "partial_pass_fraction": p_frac,
+                            "prompt": task["prompt"],
+                            "failed_code": failed_text,
+                            "verified_fix": failed_text,
+                            "step_rewards": [{"text": failed_text, "reward": p_frac}],
+                        }
+                    )
 
             print(
                 f"  [G{gen}] {tid:<28} split={split:<7} pass={ok} WA={wa} tok={res['tokens']:<5} "

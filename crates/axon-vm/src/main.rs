@@ -34,7 +34,8 @@ use axon_vm::firecracker::{
     embed_policy_in_cmdline, parse_guest_sentinel, EchoHandler, HostAwaitHandler,
 };
 use axon_vm::firecracker::{
-    run_in_firecracker, FirecrackerBin, GuestOutcome, LaunchSpec, DEFAULT_SOCKET_TIMEOUT,
+    probe_warm_snapshot_pool, run_in_firecracker, FirecrackerBin, GuestOutcome, LaunchSpec,
+    DEFAULT_SOCKET_TIMEOUT,
 };
 
 use axon_attest::{
@@ -292,6 +293,39 @@ enum Cmd {
         /// Allow --pin-baseline to overwrite an existing baseline with a different digest.
         #[arg(long)]
         repin: bool,
+    },
+
+    /// Probe WarmSnapshotPool CoW slot restore latency over a UNIX domain socket.
+    /// Hidden from top-level `--help` to preserve B262 CLI parity goldens.
+    #[command(hide = true)]
+    WarmPoolProbe {
+        /// Number of warm CoW slots to restore (default: 4)
+        #[arg(long, default_value = "4")]
+        slots: usize,
+
+        /// Working directory for probe slots (auto-created & cleaned if omitted)
+        #[arg(long)]
+        work_root: Option<PathBuf>,
+
+        /// Optional live Firecracker API UNIX socket path (requires --vmstate and --mem-file)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Optional pre-warmed vmstate snapshot file
+        #[arg(long)]
+        vmstate: Option<PathBuf>,
+
+        /// Optional pre-warmed memory snapshot file
+        #[arg(long)]
+        mem_file: Option<PathBuf>,
+
+        /// Optional base workspace directory to clone via CoW reflink
+        #[arg(long)]
+        base_workspace: Option<PathBuf>,
+
+        /// Emit JSON output (axon-vm-warm-pool-probe/1)
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -806,6 +840,84 @@ fn main() {
                 expect_count,
             } => cmd_chain_verify_export(file, expect_head, expect_count),
         },
+        Cmd::WarmPoolProbe {
+            slots,
+            work_root,
+            socket,
+            vmstate,
+            mem_file,
+            base_workspace,
+            json,
+        } => cmd_warm_pool_probe(slots, work_root, socket, vmstate, mem_file, base_workspace, json),
+    }
+}
+
+fn cmd_warm_pool_probe(
+    slots: usize,
+    work_root: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    vmstate: Option<PathBuf>,
+    mem_file: Option<PathBuf>,
+    base_workspace: Option<PathBuf>,
+    json_out: bool,
+) {
+    let owned_tmp = work_root.is_none();
+    let root = work_root.unwrap_or_else(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        env::temp_dir().join(format!(
+            "axon-vm-warm-probe-{}-{nanos}",
+            process::id()
+        ))
+    });
+    let res = probe_warm_snapshot_pool(
+        slots,
+        &root,
+        socket.as_deref(),
+        vmstate.as_deref(),
+        mem_file.as_deref(),
+        base_workspace.as_deref(),
+    );
+    if owned_tmp {
+        let _ = fs::remove_dir_all(&root);
+    }
+    match res {
+        Ok(report) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "warm-pool-probe OK ({}): {} slots restored, avg={:.3}ms min={:.3}ms max={:.3}ms wall={:.3}ms cow_reflink_all={}",
+                    report.mode,
+                    report.slots,
+                    report.avg_restore_ms,
+                    report.min_restore_ms,
+                    report.max_restore_ms,
+                    report.total_wall_ms,
+                    report.cow_reflink_all
+                );
+            }
+        }
+        Err(e) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": "axon-vm-warm-pool-probe/1",
+                        "ok": false,
+                        "error": e.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("axon-vm warm-pool-probe failed: {e}");
+            }
+            process::exit(1);
+        }
     }
 }
 

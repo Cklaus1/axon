@@ -321,6 +321,96 @@ def classify_error_str(err: str) -> str:
     return err.split(":")[0].strip() if ":" in err else "logic_error"
 
 
+def _detect_reasoning_loop(text: str, window: int = 64, min_repeats: int = 4) -> bool:
+    """Detect degenerate runaway reasoning repetition loops mid-stream (Improvement #1)."""
+    if len(text) < window * min_repeats:
+        return False
+    tail = text[-window:]
+    if not tail.strip():
+        return False
+    return text.count(tail) >= min_repeats
+
+
+def run_python_tests_partial(code: str, tests: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    """
+    Improvement #12: PRIME Partial-Credit Test Harness.
+    Checks syntax first, then executes each top-level statement/assertion in `tests`
+    so hard frontier tasks stalled at 0% Pass@1 still yield dense partial credit
+    (`partial_pass_fraction` in [0.0, 1.0]) + step milestones for `--objective prime`.
+    """
+    import ast
+
+    if not code or not code.strip():
+        return {"syntax_ok": False, "passed": 0, "total": 1, "partial_pass_fraction": 0.0, "error": "empty_output"}
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        return {"syntax_ok": False, "passed": 0, "total": 1, "partial_pass_fraction": 0.0, "error": f"SyntaxError: {exc}"}
+
+    try:
+        test_tree = ast.parse(tests or "")
+    except SyntaxError:
+        ok, err = run_python_tests(code, tests, timeout_s=timeout_s)
+        return {"syntax_ok": True, "passed": int(ok), "total": 1, "partial_pass_fraction": 1.0 if ok else 0.15, "error": err}
+
+    # Separate setup statements (defs/imports/assignments) from individual assert statements
+    assert_stmts = [n for n in test_tree.body if isinstance(n, ast.Assert)]
+    if not assert_stmts:
+        ok, err = run_python_tests(code, tests, timeout_s=timeout_s)
+        return {"syntax_ok": True, "passed": int(ok), "total": 1, "partial_pass_fraction": 1.0 if ok else 0.15, "error": err}
+
+    # Build a single isolated Python runner that executes setup + each top-level statement inside try/except
+    driver_lines = [
+        "import json, sys",
+        code,
+        "_passed = 0",
+        "_total = 0",
+        "_errors = []",
+    ]
+    for node in test_tree.body:
+        stmt_src = ast.unparse(node)
+        if isinstance(node, ast.Assert):
+            driver_lines.append("_total += 1")
+            driver_lines.append("try:")
+            for ln in stmt_src.splitlines():
+                driver_lines.append("    " + ln)
+            driver_lines.append("    _passed += 1")
+            driver_lines.append("except Exception as _e:")
+            driver_lines.append("    _errors.append(type(_e).__name__ + ': ' + str(_e)[:80])")
+        else:
+            driver_lines.append("try:")
+            for ln in stmt_src.splitlines():
+                driver_lines.append("    " + ln)
+            driver_lines.append("except Exception as _e:")
+            driver_lines.append("    _errors.append('setup:' + type(_e).__name__ + ': ' + str(_e)[:80])")
+    driver_lines.append('print(json.dumps({"passed": _passed, "total": _total, "errors": _errors[:3]}))')
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", "\n".join(driver_lines)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            p_cnt = int(data.get("passed", 0))
+            t_cnt = max(1, int(data.get("total", 1)))
+            # Syntax-valid code gets 0.10 base milestone; remaining 0.90 scales linearly with assertion pass rate
+            frac = 1.0 if p_cnt == t_cnt else round(0.10 + 0.90 * (p_cnt / float(t_cnt)), 4)
+            errs = data.get("errors") or []
+            return {
+                "syntax_ok": True,
+                "passed": p_cnt,
+                "total": t_cnt,
+                "partial_pass_fraction": frac,
+                "error": errs[0] if errs else "",
+            }
+        return {"syntax_ok": True, "passed": 0, "total": len(assert_stmts), "partial_pass_fraction": 0.10, "error": proc.stderr.strip()[:160]}
+    except subprocess.TimeoutExpired:
+        return {"syntax_ok": True, "passed": 0, "total": len(assert_stmts), "partial_pass_fraction": 0.05, "error": "timeout"}
+
+
 @dataclass
 class CereCallResult:
     text: str
@@ -434,6 +524,19 @@ class CereLiveClient:
         for rid in tracker.snapshot():
             self.cancel_request(rid)
 
+    def _post_kv_prm_prune(self, kv_branch_id: str, prm_score_bps: int, prune_threshold_bps: int = 2000) -> None:
+        try:
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/cere/kv/branches/{kv_branch_id}/prm",
+                data=json.dumps({"prm_score_bps": prm_score_bps, "prune_threshold_bps": prune_threshold_bps}).encode("utf-8"),
+                headers=self._headers(operator=False),
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0):
+                pass
+        except Exception:
+            pass
+
     def chat(
         self,
         system_prompt: str,
@@ -444,6 +547,10 @@ class CereLiveClient:
         reasoning_budget: int | None = None,
         tracker: ActiveRequestTracker | None = None,
         max_tokens: int | None = None,
+        kv_branch_id: str | None = None,
+        prm_scorer: Any | None = None,
+        prm_check_interval: int = 400,
+        prm_prune_threshold: float = 0.20,
     ) -> CereCallResult:
         if cancel_event is not None and cancel_event.is_set():
             return CereCallResult(text="", cancelled=True)
@@ -459,14 +566,19 @@ class CereLiveClient:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        headers = self._headers(operator=False)
+        # Improvement #2: Real KV-Prefix Sharing via `X-Cere-Kv-Branch` across parallel Wave 1 siblings!
+        if kv_branch_id:
+            headers["X-Cere-Kv-Branch"] = kv_branch_id
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
             data=json.dumps(body).encode("utf-8"),
-            headers=self._headers(operator=False),
+            headers=headers,
             method="POST",
         )
         rid: str | None = None
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         reasoning_chunks = 0
         prompt_tokens = 0
         completion_tokens = 0
@@ -476,6 +588,7 @@ class CereLiveClient:
         edit_stack_digest: str | None = None
         finish_reason: str | None = None
         aborted_reasoning = False
+        prm_midstream_aborted = False
         cancelled_mid = False
 
         try:
@@ -510,6 +623,7 @@ class CereLiveClient:
                             delta = c0.get("delta") or {}
                             if delta.get("reasoning_content"):
                                 reasoning_chunks += 1
+                                reasoning_parts.append(str(delta["reasoning_content"]))
                             if delta.get("content"):
                                 content_parts.append(delta["content"])
                             if c0.get("finish_reason"):
@@ -529,6 +643,36 @@ class CereLiveClient:
                                 queue_ms = cere.get("queue_ms")
                             if cere.get("edit_stack_digest"):
                                 edit_stack_digest = cere.get("edit_stack_digest")
+
+                        # Improvement #1: True Mid-Stream Token-Level PRM & Loop Abort (~600-1200+ tokens)
+                        if (
+                            not content_parts
+                            and reasoning_chunks >= max(600, prm_check_interval)
+                            and (reasoning_chunks % max(100, prm_check_interval) == 0)
+                        ):
+                            so_far = "".join(reasoning_parts)
+                            looping = _detect_reasoning_loop(so_far)
+                            low_prm = False
+                            score_bps = 1500
+                            if prm_scorer is not None:
+                                try:
+                                    p_val = float(prm_scorer(so_far))
+                                    score_bps = int(round(p_val * 10000))
+                                    low_prm = p_val < prm_prune_threshold
+                                except Exception:
+                                    pass
+                            if looping or low_prm:
+                                aborted_reasoning = True
+                                prm_midstream_aborted = True
+                                if kv_branch_id:
+                                    self._post_kv_prm_prune(
+                                        kv_branch_id,
+                                        prm_score_bps=500 if looping else score_bps,
+                                        prune_threshold_bps=int(round(prm_prune_threshold * 10000)),
+                                    )
+                                if rid:
+                                    self.cancel_request(rid)
+                                break
 
                         # Reasoning-budget governor: abort overthinking branches before wasting 4K tokens!
                         if (
@@ -571,7 +715,9 @@ class CereLiveClient:
             edit_stack_digest=edit_stack_digest,
             cancelled=cancelled_mid,
             reasoning_aborted=aborted_reasoning,
-            finish_reason="reasoning_budget" if aborted_reasoning else finish_reason,
+            finish_reason=(
+                "prm_midstream_abort" if prm_midstream_aborted else ("reasoning_budget" if aborted_reasoning else finish_reason)
+            ),
         )
 
 
@@ -602,6 +748,10 @@ class MockInklingClient:
         reasoning_budget: int | None = None,
         tracker: ActiveRequestTracker | None = None,
         max_tokens: int | None = None,
+        kv_branch_id: str | None = None,
+        prm_scorer: Any | None = None,
+        prm_check_interval: int = 400,
+        prm_prune_threshold: float = 0.20,
     ) -> CereCallResult:
         if cancel_event is not None and cancel_event.is_set():
             return CereCallResult(text="", cancelled=True)
@@ -718,6 +868,7 @@ class ArmOutcome:
     failed_code: str | None = None
     failure_dossier: list[dict[str, Any]] = field(default_factory=list)
     verified_fix: str | None = None
+    partial_pass_fraction: float = 0.0
     notes: list[str] = field(default_factory=list)
 
 
@@ -833,6 +984,9 @@ def run_cortex_wave_arm(
     wave2_reasoning_budget: int | None = 3200,
     wasm_plugins: list[tuple[Path, Path]] | None = None,
     abort_on_wave0_zero_progress: bool = False,
+    kv_branch_id: str | None = None,
+    prm_scorer: Any | None = None,
+    fast_first_pass_cancel: bool = True,
 ) -> ArmOutcome:
     """
     Cortex Wave v2 Multi-Wave Orchestration over Live CERE BranchExecutor:
@@ -896,20 +1050,34 @@ def run_cortex_wave_arm(
                         notes=[f"auto_intercepted:{cap}", w_note],
                     )
 
-    # Synthesize deterministic corner-case fuzz probes once for this task (PropertyFuzzGenerator).
-    fuzz_cases: list[str] = []
+    # Improvement #16: CPU-overlapped PropertyFuzzGenerator — start on idle CPU thread BEFORE GPU Wave 0 decode!
+    fuzz_pool: concurrent.futures.ThreadPoolExecutor | None = None
+    fuzz_fut: concurrent.futures.Future[list[str]] | None = None
     if use_primitives and "fuzz_spec" in task:
-        fuzz_cases = run_property_fuzz_generator(forge_bin, task["fuzz_spec"])
-    all_probe_cases = list(task.get("fingerprint_cases", [])) + fuzz_cases
+        fuzz_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fuzz_fut = fuzz_pool.submit(run_property_fuzz_generator, forge_bin, task["fuzz_spec"])
 
-    # Wave 0: FastPath with reasoning-budget governor
+    # Wave 0: FastPath with mid-stream PRM/loop abort + KV-branch sharing + reasoning-budget governor
     w0 = client.chat(
         SHARED_SYSTEM_PROMPT,
         build_user_prompt(task, method_suffix=DIVERSE_METHODS[0][1], mock_mode=mock_mode),
         seed=1,
         temperature=0.0,
         reasoning_budget=wave0_reasoning_budget,
+        kv_branch_id=kv_branch_id,
+        prm_scorer=prm_scorer,
     )
+    fuzz_cases: list[str] = []
+    if fuzz_fut is not None:
+        try:
+            fuzz_cases = fuzz_fut.result(timeout=15.0)
+        except Exception:
+            fuzz_cases = []
+        finally:
+            if fuzz_pool is not None:
+                fuzz_pool.shutdown(wait=False)
+    all_probe_cases = list(task.get("fingerprint_cases", [])) + fuzz_cases
+    best_partial_frac = 0.0
     total_tokens += w0.prompt_tokens + w0.completion_tokens
     total_reasoning += w0.reasoning_tokens
     total_cached += w0.cached_tokens
@@ -962,11 +1130,15 @@ def run_cortex_wave_arm(
         first_failed_hash = h0
         first_failed_code = code0
         last_error_class = classify_error_str(err0)
+        # Improvement #12: Compute PRIME partial-credit score on Wave 0 candidate
+        p0 = run_python_tests_partial(code0, task.get("visible_tests", ""))
+        best_partial_frac = max(best_partial_frac, float(p0.get("partial_pass_fraction", 0.0)))
         graveyard.append(
             {
                 "artifact_hash": h0,
                 "error_class": last_error_class,
                 "verified_facts": [err0] if err0 else [],
+                "partial_pass_fraction": best_partial_frac,
                 "rejected_hypotheses": ["wave0_direct_attempt"],
             }
         )
@@ -1000,6 +1172,7 @@ def run_cortex_wave_arm(
                 failed_code=first_failed_code,
                 verified_fix=None,
                 failure_dossier=graveyard,
+                partial_pass_fraction=best_partial_frac,
                 notes=[f"early_abort:wave0_zero_progress:{last_error_class or 'empty'}"],
             )
 
@@ -1027,6 +1200,8 @@ def run_cortex_wave_arm(
             reasoning_budget=wave1_reasoning_budget,
             tracker=tracker,
             max_tokens=w1_max,
+            kv_branch_id=kv_branch_id,
+            prm_scorer=prm_scorer,
         )
         return b, m_name, res
 
@@ -1131,14 +1306,22 @@ def run_cortex_wave_arm(
                         "mechanical": True,
                     }
                 )
-                red = run_verify_reduce(forge_bin, quorum=2, events=events)
-                if red.get("outcome", {}).get("kind") == "agreed":
+                # Improvement #4: Overlap Wave 1 decode & verification with instant C2 sibling cancel on first verified pass!
+                if fast_first_pass_cancel:
+                    chosen_code = code
                     cancel_ev.set()
                     client.cancel_all(tracker)
+                else:
+                    red = run_verify_reduce(forge_bin, quorum=2, events=events)
+                    if red.get("outcome", {}).get("kind") == "agreed":
+                        cancel_ev.set()
+                        client.cancel_all(tracker)
             else:
                 if first_failed_hash is None:
                     first_failed_hash = h
                     first_failed_code = code
+                p_w1 = run_python_tests_partial(code, task.get("visible_tests", ""))
+                best_partial_frac = max(best_partial_frac, float(p_w1.get("partial_pass_fraction", 0.0)))
                 last_error_class = classify_error_str(err_str)
                 graveyard.append(
                     {
@@ -1264,6 +1447,8 @@ def run_cortex_wave_arm(
                 notes=["accepted_wave:2_fresh_context_retry"],
             )
         last_error_class = classify_error_str(err2)
+        p2 = run_python_tests_partial(code2, task.get("visible_tests", ""))
+        best_partial_frac = max(best_partial_frac, float(p2.get("partial_pass_fraction", 0.0)))
 
     # Honest abstention: return inconclusive, wrong_accepted = False
     return ArmOutcome(
@@ -1285,6 +1470,7 @@ def run_cortex_wave_arm(
         failed_code=first_failed_code,
         failure_dossier=list(graveyard),
         verified_fix=None,
+        partial_pass_fraction=best_partial_frac,
         notes=["abstained_inconclusive"],
     )
 

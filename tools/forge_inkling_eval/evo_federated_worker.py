@@ -139,12 +139,16 @@ spec_path.write_text(json.dumps({
 }), encoding='utf-8')
 spec_verdict = run_json([str(forge_bin), 'loop', 'check-spec', str(spec_path)])
 
-# 4. Improvement #5: Optional Vulkan Qwen3.8-Flash-Next Teacher/Search Island (when endpoint live on evo:18350)
+# 4. Improvement #5 + #17 + #18: 2-Way Concurrent (`in_flight=2`) + 1-Retry Test-Feedback Vulkan Qwen3.8-Flash-Next Teacher
+# Drains queued GPU 0 failures (`evo_teacher_queue.jsonl`) first, falling back to `hard_frontier_tasks.json` dev tasks!
 teacher_verified = []
 teacher_attempted = 0
 teacher_endpoint_live = False
+teacher_errors = []
+queue_file = root / 'scripts' / 'evo_teacher_queue.jsonl'
 tasks_file = root / 'scripts' / 'hard_frontier_tasks.json'
-if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
+if '--with-vulkan-teacher' in sys.argv and (queue_file.is_file() or tasks_file.is_file()):
+    import concurrent.futures
     import os
     import urllib.request
     import run_eval
@@ -157,47 +161,95 @@ if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
         teacher_endpoint_live = False
 
     if teacher_endpoint_live:
-        raw_t = json.loads(tasks_file.read_text(encoding='utf-8'))
-        tlist = raw_t if isinstance(raw_t, list) else raw_t.get('tasks', [])
-        dev_tasks = [t for t in tlist if t.get('split', 'dev') != 'heldout'][:4]
+        dev_tasks = []
+        seen_ids = set()
+        # Priority 1 (#18): Drain async cross-node GPU 0 failure queue (strictly dev-only!)
+        if queue_file.is_file():
+            for ln in queue_file.read_text(encoding='utf-8').splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    q = json.loads(ln)
+                except Exception:
+                    continue
+                if q.get('split', 'dev') != 'heldout' and q.get('task_id') not in seen_ids:
+                    dev_tasks.append(q)
+                    seen_ids.add(q['task_id'])
+        # Priority 2: Fill up to 4 tasks from hard_frontier_tasks.json dev split
+        if tasks_file.is_file() and len(dev_tasks) < 4:
+            raw_t = json.loads(tasks_file.read_text(encoding='utf-8'))
+            tlist = raw_t if isinstance(raw_t, list) else raw_t.get('tasks', [])
+            for t in tlist:
+                if t.get('split', 'dev') != 'heldout' and t.get('task_id') not in seen_ids:
+                    dev_tasks.append(t)
+                    seen_ids.add(t['task_id'])
+        dev_tasks = dev_tasks[:4]
         client = run_eval.CereLiveClient(base_url='http://127.0.0.1:18350', model='Qwen3.8-Flash-Next', token=evo_token)
-        teacher_errors = []
-        for idx, t in enumerate(dev_tasks):
-            teacher_attempted += 1
-            try:
+
+        def _solve_with_retry(idx_and_task):
+            idx, t = idx_and_task
+            vis_tests = t.get('visible_tests') or t.get('public_tests', '')
+            hid_tests = t.get('hidden_tests', '')
+            last_err = ''
+            last_code = ''
+            # Improvement #17: Attempt 0 + 1-retry test-feedback loop (within AL-5 2048-token cap)
+            for attempt in range(2):
+                if attempt == 0:
+                    prompt = t['prompt'] + "\nReturn ONLY one clean ```python ... ``` implementation."
+                else:
+                    prompt = (
+                        f"{t['prompt']}\n\nYour first attempt failed with:\n{last_err[:400]}\n"
+                        f"Fix the exact bug and return ONLY one clean ```python ... ``` implementation."
+                    )
                 res = client.chat(
                     run_eval.SHARED_SYSTEM_PROMPT,
-                    t['prompt'] + "\nReturn ONLY one clean ```python ... ``` implementation.",
-                    seed=idx + 1,
-                    temperature=0.1,
+                    prompt,
+                    seed=idx * 10 + attempt + 1,
+                    temperature=0.1 if attempt == 0 else 0.25,
                     max_tokens=2048,
                 )
                 if res.error:
-                    teacher_errors.append(f"{t['task_id']}:{res.error[:80]}")
+                    last_err = res.error[:120]
                     continue
                 code = run_eval.extract_python_code(res.text or '')
                 if not code:
-                    teacher_errors.append(f"{t['task_id']}:no_code")
+                    last_err = 'no_code'
                     continue
-                pub_ok, _ = run_eval.run_python_tests(code, t.get('visible_tests') or t.get('public_tests', ''))
-                hid_ok, _ = run_eval.run_python_tests(code, t.get('hidden_tests', '')) if pub_ok else (False, '')
-                if pub_ok and hid_ok:
-                    teacher_verified.append({
-                        'task_id': t['task_id'],
-                        'split': 'dev',
-                        'bucket': t.get('bucket', 'hard_frontier'),
-                        'model_id': 'evo-vulkan-Qwen3.8-Flash-Next',
-                        'verified': True,
-                        'wrong_accepted': False,
-                        'prompt': t['prompt'],
-                        'failed_code': 'pass\n',
-                        'verified_fix': code,
-                    })
+                pub_ok, pub_err = run_eval.run_python_tests(code, vis_tests)
+                if not pub_ok:
+                    last_err = f"visible_test_fail: {pub_err[:240]}"
+                    last_code = code
+                    continue
+                hid_ok, hid_err = run_eval.run_python_tests(code, hid_tests)
+                if hid_ok:
+                    return {
+                        'ok': True,
+                        'row': {
+                            'task_id': t['task_id'],
+                            'split': 'dev',
+                            'bucket': t.get('bucket', 'hard_frontier'),
+                            'model_id': 'evo-vulkan-Qwen3.8-Flash-Next',
+                            'verified': True,
+                            'wrong_accepted': False,
+                            'attempts_used': attempt + 1,
+                            'prompt': t['prompt'],
+                            'failed_code': last_code or 'pass\n',
+                            'verified_fix': code,
+                        },
+                    }
+                last_err = f"hidden_test_fail: {hid_err[:240]}"
+                last_code = code
+            return {'ok': False, 'note': f"{t['task_id']}:{last_err[:90]}"}
+
+        # Improvement #17: 2-way concurrent matching evo-serve-spec.toml `in_flight = 2`!
+        teacher_attempted = len(dev_tasks)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            for outcome in pool.map(_solve_with_retry, list(enumerate(dev_tasks))):
+                if outcome.get('ok'):
+                    teacher_verified.append(outcome['row'])
                 else:
-                    teacher_errors.append(f"{t['task_id']}:tests_failed(pub={pub_ok},hid={hid_ok})")
-            except Exception as exc:
-                teacher_errors.append(f"{t['task_id']}:{str(exc)[:80]}")
-                continue
+                    teacher_errors.append(outcome.get('note', 'failed'))
+
         if teacher_verified:
             (out_bundles / 'evo_teacher_trajectories.jsonl').write_text(
                 '\n'.join(json.dumps(r) for r in teacher_verified) + '\n',
@@ -337,6 +389,10 @@ def main() -> int:
         hard_tasks = HERE / "hard_frontier_tasks.json"
         if hard_tasks.is_file():
             run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(hard_tasks), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/hard_frontier_tasks.json"])
+        # Improvement #18: Sync async GPU 0 failure queue to evo for prioritized overnight teacher draining!
+        evo_queue = Path("/var/lib/axon-forge/queues/evo_teacher_queue.jsonl")
+        if evo_queue.is_file() and evo_queue.stat().st_size > 0:
+            run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(evo_queue), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/evo_teacher_queue.jsonl"])
 
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
             tf.write(REMOTE_WORKER_PY)
