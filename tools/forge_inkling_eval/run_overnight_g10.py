@@ -129,6 +129,38 @@ class LiveKvTreeClient:
         )
 
 
+class LiveEditSwapClient:
+    """Client for GPU 0 `cered` C4-pinned EditSwap hot activation & rollback (`/v1/cere/edits/{name}/on|off`)."""
+
+    def __init__(self, base_url: str, token: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def _post(self, path: str) -> tuple[bool, int, str]:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=b"{}",
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return (200 <= r.status < 300), r.status, r.read().decode("utf-8", errors="replace")[:200]
+        except urllib.error.HTTPError as exc:
+            return False, exc.code, exc.read().decode("utf-8", errors="replace")[:200]
+        except Exception as exc:
+            return False, 0, str(exc)[:200]
+
+    def activate(self, edit_name: str, expected_sha256: str) -> dict[str, Any]:
+        clean_sha = expected_sha256.removeprefix("sha256:")
+        ok, status, body = self._post(f"/v1/cere/edits/{edit_name}/on?expected_sha256={clean_sha}")
+        return {"action": "on", "edit_name": edit_name, "ok": ok, "http": status, "detail": body}
+
+    def deactivate(self, edit_name: str) -> dict[str, Any]:
+        ok, status, body = self._post(f"/v1/cere/edits/{edit_name}/off")
+        return {"action": "off", "edit_name": edit_name, "ok": ok, "http": status, "detail": body}
+
+
 def wait_for_gpu0_ready(base_url: str, token: str, timeout_s: int = 0) -> bool:
     """Wait until preemptible GPU 0 Inkling dev service returns HTTP 200 on /v1/models.
     `timeout_s <= 0` waits patiently across dev GPU 0 preemptions with 60s heartbeats.
@@ -409,13 +441,20 @@ def _try_tier2_escalation(
             f"A smaller student model failed with:\n{dossier_txt}\n"
             f"Return ONLY a single ```python ... ``` block implementing the exact required function cleanly."
         )
-        resp = t2_client.complete(prompt, max_tokens=2048, temperature=0.1)
-        code = run_eval.extract_code(resp.text)
+        resp = t2_client.chat(
+            run_eval.SHARED_SYSTEM_PROMPT,
+            prompt,
+            seed=7,
+            temperature=0.1,
+            max_tokens=4096,
+        )
+        toks = int(resp.prompt_tokens + resp.completion_tokens)
+        code = run_eval.extract_python_code(resp.text or "")
         if not code:
-            return False, "", int(resp.tokens)
-        pub_ok, _ = run_eval.run_python_tests(code, task.get("public_tests", ""))
+            return False, "", toks
+        pub_ok, _ = run_eval.run_python_tests(code, task.get("visible_tests") or task.get("public_tests", ""))
         hid_ok, _ = run_eval.run_python_tests(code, task.get("hidden_tests", "")) if pub_ok else (False, "")
-        return bool(pub_ok and hid_ok), code if (pub_ok and hid_ok) else "", int(resp.tokens)
+        return bool(pub_ok and hid_ok), code if (pub_ok and hid_ok) else "", toks
     except Exception:
         return False, "", 0
 
@@ -444,6 +483,9 @@ def main() -> int:
     ap.add_argument("--tier2-model", default="Qwen3.8-Flash-Next")
     ap.add_argument("--tier2-token-file", type=Path, default=None)
     ap.add_argument("--prm-early-abort-budget", type=int, default=3200, help="Cap runaway Tier-1 Wave reasoning tokens when PRM predicts low solve probability")
+    ap.add_argument("--no-wave0-early-abort", action="store_true", help="Disable Wave-0 zero-progress early abort (burn Wave 1/2 even on reasoning-aborted Wave 0)")
+    ap.add_argument("--editswap-hot-activate", action="store_true", help="Attempt live C4-pinned POST /v1/cere/edits/{name}/on hot-swap after WeightLab consolidation (auto-rollback on regression)")
+    ap.add_argument("--editswap-slot-name", default="forge-rsi-active", help="Registered [[deployments.native.edits]] slot name on GPU 0 cered")
     ap.add_argument("--span-log", type=Path, default=ptel.DEFAULT_SPAN_LOG, help="Unified PipelineSpanLedger JSONL path")
     ap.add_argument("--corpus", choices=["default", "hard", "all"], default="default")
     ap.add_argument("--weightlab-gens", default="5,10", help="Comma-separated generation numbers to trigger offline WeightLab consolidation")
@@ -471,6 +513,8 @@ def main() -> int:
 
     live_client = run_eval.CereLiveClient(base_url=args.base_url, model="Inkling-2-Mini", token=token)
     kv_client = LiveKvTreeClient(base_url=args.base_url, token=token)
+    editswap_client = LiveEditSwapClient(base_url=args.base_url, token=token)
+    active_editswap_name: str | None = None
     masker = cw5.ConstrainedMaskEngine()
 
     # Load or initialize persistent neural/contextual models
@@ -483,6 +527,18 @@ def main() -> int:
 
     all_tasks = load_all_tasks(args.corpus)
     verified_dev_trajectories: list[dict[str, Any]] = []
+    # Auto-ingest any mechanically verified evo Vulkan teacher trajectories from federated inbox!
+    evo_teacher_jsonl = args.federated_inbox / "evo_teacher_trajectories.jsonl"
+    if evo_teacher_jsonl.is_file():
+        evo_loaded = 0
+        for line in evo_teacher_jsonl.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if row.get("verified") is True and row.get("split", "dev") != "heldout" and row.get("wrong_accepted") is not True:
+                    verified_dev_trajectories.append(row)
+                    evo_loaded += 1
+        if evo_loaded:
+            print(f"[{utc_now()}] Evo Vulkan teacher intake loaded: {evo_loaded} verified trajectories", flush=True)
     if args.trainloop_intake:
         tl_res = tlb.harvest_trainloop_to_cortex(out_dir=out_dir / "trainloop_intake", forge_bin=args.forge_intel)
         tl_traj_path = Path(tl_res["exported_trajectories_path"])
@@ -536,7 +592,9 @@ def main() -> int:
         use_primitives = gen >= 1
         use_guard = gen >= 2
         fan_out = 1 if gen == 0 else (2 if gen <= 2 else 3)
-        w0_budget = min(args.prm_early_abort_budget, 2400 + min(gen, 5) * 300)
+        # Hard-frontier tasks need a ~6500-token Wave 0 floor so solvable problems emit complete code before early-abort fires
+        hard_floor = 6500 if args.corpus == "hard" else 2400
+        w0_budget = max(hard_floor, min(args.prm_early_abort_budget, 2400 + min(gen, 5) * 300))
         w1_budget = min(int(args.prm_early_abort_budget * 1.4), 4000 + min(gen, 5) * 350)
         w2_budget = min(int(args.prm_early_abort_budget * 1.8), 5500 + min(gen, 5) * 350)
 
@@ -600,6 +658,7 @@ def main() -> int:
                             wave0_reasoning_budget=w0_budget,
                             wave1_reasoning_budget=w1_budget,
                             wave2_reasoning_budget=w2_budget,
+                            abort_on_wave0_zero_progress=not args.no_wave0_early_abort,
                         )
                         break
                     except Exception as exc:
@@ -812,6 +871,11 @@ def main() -> int:
             loop_call(args.axon_loop, store_dir, ["cortex-loop", "record"], rec_payload)
         if promote:
             best_promoted_bps = max(best_promoted_bps, pass_bps)
+        elif active_editswap_name and args.editswap_hot_activate:
+            # Fail-closed automatic EditSwap rollback if active adapter regressed pass rate or WrongAcc > 0!
+            rb = editswap_client.deactivate(active_editswap_name)
+            print(f"[{utc_now()}] [G{gen}] Auto-rolled back EditSwap `{active_editswap_name}`: {rb}", flush=True)
+            active_editswap_name = None
 
         # 7. Offline WeightLab Consolidation on milestone generations (strictly GPU 0, dev-only!)
         if gen in weightlab_gens and verified_dev_trajectories and wrong_acc == 0:
@@ -912,6 +976,23 @@ def main() -> int:
                 },
             )
             print(f"[{utc_now()}] [G{gen}] Graduated WeightLab adapter ({wl_res['mode']}): {wl_res['adapter_sha256'][:22]}", flush=True)
+
+            # Stage Inkling-native `wo_ud` EditSwap stanza in /var/lib/axon-forge/editswap/active/ + optional live hot-swap!
+            active_es_dir = Path("/var/lib/axon-forge/editswap/active")
+            active_es_dir.mkdir(parents=True, exist_ok=True)
+            inkling_es = cl4.run_real_weightlab_closure(
+                verified_dev_trajectories[:12],
+                edit_name=args.editswap_slot_name,
+                out_dir=active_es_dir,
+                mode="dry-run",
+            )
+            if args.editswap_hot_activate:
+                with ledger.span(gen_trace, "cere", "editswap_hot_activate") as sp_es:
+                    act = editswap_client.activate(args.editswap_slot_name, inkling_es["adapter_sha256"])
+                    sp_es["status"] = "ok" if act["ok"] else "unregistered_slot"
+                    if act["ok"]:
+                        active_editswap_name = args.editswap_slot_name
+                    print(f"[{utc_now()}] [G{gen}] EditSwap hot-activate `{args.editswap_slot_name}`: {act}", flush=True)
 
         arch_after = loop_call(args.axon_loop, store_dir, ["cortex-loop", "archive", "--campaign", args.campaign_id])
         history.append(

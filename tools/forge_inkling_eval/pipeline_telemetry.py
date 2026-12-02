@@ -395,15 +395,23 @@ def collect_ecosystem_health(
     return report
 
 
-def _estimate_loopgate_daily_cost_mix(max_lines: int = 2000) -> dict[str, Any]:
-    """Read latest Loopgate JSONL capture to measure local vs. paid frontier offload share."""
-    root = Path.home() / ".claude-code-router" / "training-data"
+def _estimate_loopgate_daily_cost_mix(max_lines: int = 5000) -> dict[str, Any]:
+    """Read latest Loopgate `turnrefs-*.jsonl` capture to measure local vs. paid frontier share, cache hit %, and USD."""
+    candidates = [
+        Path("/root/.claude-code-router/training-data"),
+        Path.home() / ".claude-code-router" / "training-data",
+    ]
+    root = next((p for p in candidates if p.is_dir()), None)
     local_turns = 0
     frontier_turns = 0
     est_usd = 0.0
-    if root.is_dir():
-        files = sorted(root.glob("train-*.jsonl"), reverse=True)
+    total_cache_read = 0
+    total_prompt_tok = 0
+    source_file = ""
+    if root is not None:
+        files = sorted(root.glob("turnrefs-*.jsonl"), reverse=True) or sorted(root.glob("train-*.jsonl"), reverse=True)
         for fp in files[:1]:
+            source_file = fp.name
             with fp.open("r", encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f):
                     if idx >= max_lines:
@@ -412,22 +420,49 @@ def _estimate_loopgate_daily_cost_mix(max_lines: int = 2000) -> dict[str, Any]:
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    model = str(rec.get("model") or rec.get("target_model") or "").lower()
-                    in_tok = int(rec.get("input_tokens") or rec.get("prompt_tokens") or 0)
-                    out_tok = int(rec.get("output_tokens") or rec.get("completion_tokens") or 0)
-                    if any(k in model for k in ("inkling", "local", "qwen", "cere", "ollama", "llama")):
+                    route = str(rec.get("route") or "").lower()
+                    out_obj = rec.get("output") if isinstance(rec.get("output"), dict) else {}
+                    in_obj = rec.get("input") if isinstance(rec.get("input"), dict) else {}
+                    model = str(
+                        rec.get("upstream_model")
+                        or out_obj.get("model")
+                        or in_obj.get("model")
+                        or rec.get("model")
+                        or ""
+                    ).lower()
+                    usage = out_obj.get("usage") if isinstance(out_obj.get("usage"), dict) else {}
+                    in_tok = int(usage.get("input_tokens") or rec.get("input_tokens") or 0)
+                    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+                    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                    out_tok = int(usage.get("output_tokens") or rec.get("output_tokens") or 0)
+                    total_cache_read += cache_read
+                    total_prompt_tok += in_tok + cache_create + cache_read
+
+                    is_local = (
+                        route == "model-substitute"
+                        or any(k in model for k in ("inkling", "local", "qwen", "cere", "ollama", "llama"))
+                    )
+                    if is_local:
                         local_turns += 1
                     else:
                         frontier_turns += 1
-                        est_usd += (in_tok * 3.0 + out_tok * 15.0) / 1_000_000.0
+                        # Anthropic pricing approximation (Opus vs Sonnet/Haiku)
+                        if "opus" in model:
+                            est_usd += (in_tok * 15.0 + cache_create * 18.75 + cache_read * 1.50 + out_tok * 75.0) / 1_000_000.0
+                        elif "haiku" in model:
+                            est_usd += (in_tok * 0.80 + cache_create * 1.00 + cache_read * 0.08 + out_tok * 4.0) / 1_000_000.0
+                        else:
+                            est_usd += (in_tok * 3.0 + cache_create * 3.75 + cache_read * 0.30 + out_tok * 15.0) / 1_000_000.0
     total = local_turns + frontier_turns
     return {
+        "source_file": source_file,
         "sampled_turns": total,
         "local_turns": local_turns,
         "frontier_turns": frontier_turns,
         "local_share_pct": round((local_turns / total) * 100.0, 1) if total else 0.0,
         "frontier_share_pct": round((frontier_turns / total) * 100.0, 1) if total else 0.0,
-        "est_daily_frontier_usd": round(est_usd, 4),
+        "prompt_cache_hit_pct": round((total_cache_read / total_prompt_tok) * 100.0, 1) if total_prompt_tok else 0.0,
+        "est_daily_frontier_usd": round(est_usd, 2),
     }
 
 

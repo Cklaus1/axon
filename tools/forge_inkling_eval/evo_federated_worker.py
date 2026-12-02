@@ -145,10 +145,13 @@ teacher_attempted = 0
 teacher_endpoint_live = False
 tasks_file = root / 'scripts' / 'hard_frontier_tasks.json'
 if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
+    import os
     import urllib.request
     import run_eval
+    evo_token = os.environ.get('CERE_TOKEN_TRAINLOOP', '').strip()
     try:
-        with urllib.request.urlopen('http://127.0.0.1:18350/healthz', timeout=2.0) as r:
+        req_h = urllib.request.Request('http://127.0.0.1:18350/healthz')
+        with urllib.request.urlopen(req_h, timeout=3.0) as r:
             teacher_endpoint_live = (r.status == 200)
     except Exception:
         teacher_endpoint_live = False
@@ -157,19 +160,26 @@ if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
         raw_t = json.loads(tasks_file.read_text(encoding='utf-8'))
         tlist = raw_t if isinstance(raw_t, list) else raw_t.get('tasks', [])
         dev_tasks = [t for t in tlist if t.get('split', 'dev') != 'heldout'][:4]
-        client = run_eval.CereLiveClient(base_url='http://127.0.0.1:18350', model='Qwen3.8-Flash-Next', token='')
-        for t in dev_tasks:
+        client = run_eval.CereLiveClient(base_url='http://127.0.0.1:18350', model='Qwen3.8-Flash-Next', token=evo_token)
+        teacher_errors = []
+        for idx, t in enumerate(dev_tasks):
             teacher_attempted += 1
             try:
-                resp = client.complete(
+                res = client.chat(
+                    run_eval.SHARED_SYSTEM_PROMPT,
                     t['prompt'] + "\nReturn ONLY one clean ```python ... ``` implementation.",
-                    max_tokens=2048,
+                    seed=idx + 1,
                     temperature=0.1,
+                    max_tokens=4096,
                 )
-                code = run_eval.extract_code(resp.text)
-                if not code:
+                if res.error:
+                    teacher_errors.append(f"{t['task_id']}:{res.error[:80]}")
                     continue
-                pub_ok, _ = run_eval.run_python_tests(code, t.get('public_tests', ''))
+                code = run_eval.extract_python_code(res.text or '')
+                if not code:
+                    teacher_errors.append(f"{t['task_id']}:no_code")
+                    continue
+                pub_ok, _ = run_eval.run_python_tests(code, t.get('visible_tests') or t.get('public_tests', ''))
                 hid_ok, _ = run_eval.run_python_tests(code, t.get('hidden_tests', '')) if pub_ok else (False, '')
                 if pub_ok and hid_ok:
                     teacher_verified.append({
@@ -183,7 +193,10 @@ if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
                         'failed_code': 'pass\n',
                         'verified_fix': code,
                     })
-            except Exception:
+                else:
+                    teacher_errors.append(f"{t['task_id']}:tests_failed(pub={pub_ok},hid={hid_ok})")
+            except Exception as exc:
+                teacher_errors.append(f"{t['task_id']}:{str(exc)[:80]}")
                 continue
         if teacher_verified:
             (out_bundles / 'evo_teacher_trajectories.jsonl').write_text(
@@ -201,6 +214,7 @@ summary = {
         'endpoint_live': teacher_endpoint_live,
         'attempted': teacher_attempted,
         'verified_trajectories': len(teacher_verified),
+        'notes': teacher_errors if 'teacher_errors' in dir() else [],
     },
     'finished_ts': int(time.time()),
 }
@@ -279,6 +293,7 @@ def main() -> int:
     ap.add_argument("--axon-loop", type=Path, default=DEFAULT_AXON_LOOP)
     ap.add_argument("--dry-run-guard", action="store_true", help="Verify UTC blackout & cutoff logic without SSHing to evo")
     ap.add_argument("--with-vulkan-teacher", action="store_true", help="Also run hard dev tasks on evo's Vulkan Qwen3.8-Flash-Next endpoint (strictly 09:55Z..07:25Z under /tmp/cere-gpu.lock)")
+    ap.add_argument("--start-evo-vulkan", action="store_true", help="Start cere-evo.service on demand for the Vulkan teacher sweep and stop it cleanly in finally:")
     args = ap.parse_args()
     ledger = ptel.PipelineSpanLedger()
     trace_id = ledger.new_trace_id("evo-fed")
@@ -331,16 +346,50 @@ def main() -> int:
         finally:
             os.unlink(local_worker)
 
-    # 2. Run on evo strictly under `flock -n /tmp/cere-gpu.lock` AND hard `timeout` before 07:25Z!
-    teacher_flag = " --with-vulkan-teacher" if args.with_vulkan_teacher else ""
-    remote_cmd = (
-        f"chmod +x /var/lib/axon-forge-evo/bin/forge-intel && "
-        f"timeout {budget_s} flock -n /tmp/cere-gpu.lock "
-        f"python3 /var/lib/axon-forge-evo/scripts/worker.py{teacher_flag}"
-    )
-    with ledger.span(trace_id, "evo", "remote_island_sweep", meta={"vulkan_teacher": args.with_vulkan_teacher}):
-        proc = run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, remote_cmd], timeout_s=budget_s + 30)
-        evo_summary = json.loads(proc.stdout)
+    # 2. Run on evo strictly under `flock -n /tmp/cere-gpu.lock` (or `cere-evo.service`'s own lock) AND hard cutoff before 07:25Z!
+    started_vulkan = False
+    try:
+        if args.with_vulkan_teacher and args.start_evo_vulkan:
+            # Check if cere-evo.service is already active; if not, start it (acquires /tmp/cere-gpu.lock + waits /readyz)
+            st = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", args.evo_host, "systemctl is-active cere-evo.service"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if st.stdout.strip() != "active":
+                with ledger.span(trace_id, "evo", "start_vulkan_service"):
+                    run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, "sudo -n systemctl start cere-evo.service"], timeout_s=300)
+                started_vulkan = True
+
+        teacher_flag = " --with-vulkan-teacher" if args.with_vulkan_teacher else ""
+        if args.with_vulkan_teacher and started_vulkan:
+            # cere-evo.service itself holds /tmp/cere-gpu.lock while serving; load CERE_TOKEN_TRAINLOOP from /etc/cere/cere-evo.env securely on evo
+            remote_cmd = (
+                f"chmod +x /var/lib/axon-forge-evo/bin/forge-intel && "
+                f"sudo -n bash -c 'set -a; source /etc/cere/cere-evo.env; set +a; "
+                f"timeout {budget_s} python3 /var/lib/axon-forge-evo/scripts/worker.py{teacher_flag}'"
+            )
+        else:
+            remote_cmd = (
+                f"chmod +x /var/lib/axon-forge-evo/bin/forge-intel && "
+                f"timeout {budget_s} flock -n /tmp/cere-gpu.lock "
+                f"python3 /var/lib/axon-forge-evo/scripts/worker.py{teacher_flag}"
+            )
+        with ledger.span(trace_id, "evo", "remote_island_sweep", meta={"vulkan_teacher": args.with_vulkan_teacher, "started_vulkan": started_vulkan}):
+            proc = run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, remote_cmd], timeout_s=budget_s + 30)
+            evo_summary = json.loads(proc.stdout)
+    finally:
+        if started_vulkan:
+            # Always stop cere-evo.service cleanly so evo's Radeon 8060S & /tmp/cere-gpu.lock are 100% free!
+            with ledger.span(trace_id, "evo", "stop_vulkan_service"):
+                subprocess.run(
+                    ["ssh", "-o", "BatchMode=yes", args.evo_host, "sudo -n systemctl stop cere-evo.service"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
 
     # 3. Pull emitted FederatedSkillBundle JSONs (and any verified Vulkan teacher JSONL) back to gpumaster inbox
     with ledger.span(trace_id, "evo", "pull_and_verify_bundles"):

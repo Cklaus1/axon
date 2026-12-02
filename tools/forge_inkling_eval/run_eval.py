@@ -832,6 +832,7 @@ def run_cortex_wave_arm(
     wave1_reasoning_budget: int | None = 2600,
     wave2_reasoning_budget: int | None = 3200,
     wasm_plugins: list[tuple[Path, Path]] | None = None,
+    abort_on_wave0_zero_progress: bool = False,
 ) -> ArmOutcome:
     """
     Cortex Wave v2 Multi-Wave Orchestration over Live CERE BranchExecutor:
@@ -969,6 +970,38 @@ def run_cortex_wave_arm(
                 "rejected_hypotheses": ["wave0_direct_attempt"],
             }
         )
+
+    # Wave-0 zero-progress early abort: if Wave 0 produced zero code (reasoning budget exhausted / empty)
+    # or unparseable syntax, skip Wave 1/Wave 2 retries (~100s+ & ~10K tokens saved) so the caller can
+    # escalate directly to Tier-2 instead of burning GPU 0 on hopeless retries.
+    if abort_on_wave0_zero_progress:
+        zero_progress = (
+            w0.reasoning_aborted
+            or bool(w0.error)
+            or not (first_failed_code or "").strip()
+            or last_error_class in ("SyntaxError", "IndentationError", "reasoning_budget_exceeded", "empty_output")
+        )
+        if zero_progress:
+            return ArmOutcome(
+                task_id=task["task_id"],
+                bucket=task["bucket"],
+                passed_hidden=False,
+                passed_visible=False,
+                wrong_accepted=False,
+                accepted_code=None,
+                tokens=total_tokens,
+                reasoning_tokens=total_reasoning,
+                cached_tokens=total_cached,
+                reasoning_aborts=reasoning_aborts,
+                error_class=last_error_class or "wave0_zero_progress",
+                failed_hash=first_failed_hash,
+                verified_hash=None,
+                edit_stack_digest=edit_digest,
+                failed_code=first_failed_code,
+                verified_fix=None,
+                failure_dossier=graveyard,
+                notes=[f"early_abort:wave0_zero_progress:{last_error_class or 'empty'}"],
+            )
 
     # Wave 1: Parallel prefix-shared IndependentMethods with mid-stream C2 cancel + verify reduce + DifferentialComparator
     cancel_ev = threading.Event()
