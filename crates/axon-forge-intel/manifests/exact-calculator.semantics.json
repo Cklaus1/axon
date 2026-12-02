@@ -1,0 +1,10 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.exact_calculator@1",
+  "statements": [
+    "Evaluates arithmetic expressions over exact i128 reduced rationals without floating-point arithmetic.",
+    "Supports +, -, *, /, right-associative integer exponentiation ^ in [-64, 64], parentheses, and abs/gcd/lcm/mod.",
+    "Emits rational in lowest terms and exact terminating decimal when denominator factors only into 2 and 5, else null.",
+    "Refuses division by zero, overflow, and depth > 32 as ERROR with no partial output."
+  ]
+}

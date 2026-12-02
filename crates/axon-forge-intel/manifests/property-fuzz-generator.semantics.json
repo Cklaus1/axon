@@ -1,0 +1,8 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.property_fuzz_generator@1",
+  "statements": [
+    "Emits adversarial corner cases first for each parameter type (int, bool, int_list, interval_list, string, csv_line, cidr).",
+    "Fills remaining cases up to count deterministically via SplitMix64 seeded with seed."
+  ]
+}

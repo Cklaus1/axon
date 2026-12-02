@@ -3,10 +3,10 @@
 The v0.3 `forge.*` API is unchanged and belongs to the Semantic profile. The Intelligence profile adds the `forge.intel.*` namespace. Transport-neutral logical interface; not a binary ABI.
 
 ```text
-forge.intel.micromachine.manifest(ref) -> MicroMachineManifest
-forge.intel.micromachine.supports(ref, input, context) -> Applicable | Unsupported | Unknown
-forge.intel.micromachine.estimate(ref, input, context) -> ResourceEstimate
-forge.intel.micromachine.execute(ref, input, context, cancellation) -> ExecutionResult
+forge.intel.primitive.manifest(ref) -> ForgePrimitiveManifest
+forge.intel.primitive.supports(ref, input, context) -> Applicable | Unsupported | Unknown
+forge.intel.primitive.estimate(ref, input, context) -> ResourceEstimate
+forge.intel.primitive.execute(ref, input, context, cancellation) -> ExecutionResult
 
 forge.intel.verify.plan(contract_ref, obligations, strategy_ref) -> VerificationPlan
 forge.intel.verify.run(plan, candidates, oracle_refs) -> IntelligenceEvidencePayload[]

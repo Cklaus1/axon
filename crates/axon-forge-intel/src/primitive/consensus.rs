@@ -1,5 +1,5 @@
-//! The consensus reducer as a MicroMachine: the verification engine's
-//! [`reduce`] behind the MicroMachine interface.
+//! The consensus reducer as a ForgePrimitive: the verification engine's
+//! [`reduce`] behind the ForgePrimitive interface.
 //!
 //! Input: an event batch in the JSON form [`EventBatch::from_value`] reads.
 //! Output: the consensus state record of
@@ -9,9 +9,9 @@
 //! is the artifact the manifest digests.
 
 use super::{
-    Applicability, Context, ExecutionResult, MicroMachine, Native, ResourceEstimate, TypedValue,
+    Applicability, Context, ExecutionResult, ForgePrimitive, Native, ResourceEstimate, TypedValue,
 };
-use crate::contracts::MicroMachineManifest;
+use crate::contracts::ForgePrimitiveManifest;
 use crate::error::Result;
 use crate::proc::CancelToken;
 use crate::verify::{reduce, EventBatch};
@@ -21,7 +21,7 @@ use crate::verify::{reduce, EventBatch};
 pub struct ConsensusReducer(Native);
 
 impl ConsensusReducer {
-    /// `<id>@<revision>` of this MicroMachine.
+    /// `<id>@<revision>` of this ForgePrimitive.
     pub const CAPABILITY: &'static str = "forge.intel.consensus_reducer@1";
     /// The checked-in manifest.
     pub const MANIFEST_JSON: &'static str =
@@ -51,8 +51,8 @@ impl ConsensusReducer {
     }
 }
 
-impl MicroMachine for ConsensusReducer {
-    fn manifest(&self) -> &MicroMachineManifest {
+impl ForgePrimitive for ConsensusReducer {
+    fn manifest(&self) -> &ForgePrimitiveManifest {
         &self.0.manifest
     }
 

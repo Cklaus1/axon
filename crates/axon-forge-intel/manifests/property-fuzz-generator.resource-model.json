@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.property_fuzz_generator@1",
+  "input_unit": "generated test cases",
+  "max_input_units": 64,
+  "step_unit": "one per generated parameter value",
+  "worst_case_steps": 512,
+  "worst_case_bytes": 65536
+}

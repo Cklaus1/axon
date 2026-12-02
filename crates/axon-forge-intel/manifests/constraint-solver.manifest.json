@@ -1,0 +1,38 @@
+{
+  "schema": "forge.intel.primitive/1",
+  "id": "forge.intel.constraint_solver",
+  "revision": "1",
+  "kind": "smt_solver",
+  "contract": {
+    "input_schema_ref": "cl22:f54e645946d25e0299cb2e61c71d87e97b58e3f389b36672d33ee7ae025788d5",
+    "output_schema_ref": "cl22:295a78ca2bcde69207554bb57e20bfd272fc1bceecdba45760f421cfea1f8b06",
+    "semantics_ref": "cl22:f7ed1d9cb3f1ce79e82c8aed133f6e38b2677d162a2adbb3aa13fda034947f5d",
+    "preconditions": [
+      "mode is sat, interval_set, or linear_int within declared bounds"
+    ],
+    "postconditions": [
+      "returns exact satisfiability/model or interval set witness with zero floats"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:b2949c4c5fb87b7f2e7cd2acf57a9acaa4ef13b9bf2f88411127dc308029335f",
+      "numeric_profile": "exact_dpll_and_i128",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.constraint_solver@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:29377ca1c7b5988c9f4b51374004e157b0d0e37d98cedc502904c515bd4c580c",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "SAT bounded to 32 vars / 256 clauses / 100000 steps; linear_int bounded to 50000 states"
+  ],
+  "provenance_ref": "cl22:a8d9d2ebf035aaba4243033a6fed25e477becacb5dcbcc746d8a2373d944e054"
+}

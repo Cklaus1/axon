@@ -5,7 +5,7 @@ for design, features, training or tuning: `tools/ranker_labels.py` filters the m
 any task file, reference or run report, and builds every path from dev task names. Nothing here is a held-out
 number.
 
-**Candidate only.** The logistic ranker below is a candidate MicroMachine. It is not promoted, not registered and
+**Candidate only.** The logistic ranker below is a candidate ForgePrimitive. It is not promoted, not registered and
 not called by `cortex repair`, whose order is still the spectrum order of `crates/axon-cortex/src/locate.rs`.
 
 ## Why

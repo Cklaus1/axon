@@ -23,7 +23,7 @@ pub enum ForgeError {
     Json(String),
     /// Schema layer: the document is not what the PKG schema accepts.
     Schema {
-        /// The contract kind, for example `micromachine-manifest`.
+        /// The contract kind, for example `forge-primitive-manifest`.
         kind: &'static str,
         /// Where, as `$`, `$.a.b` or `$.a[0].b`.
         path: String,

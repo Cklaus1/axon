@@ -77,7 +77,7 @@ pub struct WeightSpaceCore {
     /// `^[a-z][a-z0-9_.-]{0,127}$`
     pub id: String,
     pub revision: String,
-    pub micromachine_ref: String,
+    pub primitive_ref: String,
     /// `^sha256:[0-9a-f]{64}$`
     pub ir_digest: String,
     /// At least one; unique.
@@ -101,7 +101,7 @@ impl Contract for WeightSpaceCore {
         o.const_str("schema", SCHEMA_TAG)?;
         let id = o.pattern("id", is_artifact_id, "^[a-z][a-z0-9_.-]{0,127}$")?;
         let revision = o.string("revision", 1)?;
-        let micromachine_ref = o.string("micromachine_ref", 1)?;
+        let primitive_ref = o.string("primitive_ref", 1)?;
         let ir_digest = o.pattern("ir_digest", is_sha256_digest, "^sha256:[0-9a-f]{64}$")?;
         let wire_types = o.enumerations(
             "wire_types",
@@ -127,7 +127,7 @@ impl Contract for WeightSpaceCore {
         let out = WeightSpaceCore {
             id,
             revision,
-            micromachine_ref,
+            primitive_ref,
             ir_digest,
             wire_types,
             numeric_profile,
@@ -163,7 +163,7 @@ impl Contract for WeightSpaceCore {
             .put("schema", SCHEMA_TAG)
             .put("id", self.id.as_str())
             .put("revision", self.revision.as_str())
-            .put("micromachine_ref", self.micromachine_ref.as_str())
+            .put("primitive_ref", self.primitive_ref.as_str())
             .put("ir_digest", self.ir_digest.as_str())
             .put("wire_types", wire_list(&self.wire_types))
             .put("numeric_profile", profile)

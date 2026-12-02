@@ -28,7 +28,7 @@ use axon_forge_intel::contracts::{
     document_ref, validate_and_check, Contract, ContractKind, Dtype, Effect, Fallback,
     NumericProfile, OverflowPolicy, Termination, DIRECT_NATIVE,
 };
-use axon_forge_intel::micromachine::{Context, Table, TypedValue};
+use axon_forge_intel::primitive::{Context, Table, TypedValue};
 use axon_forge_intel::pathway::{
     InputPort, NodeDeterminism, PathwaySource, PortRef, RewriteRequest, SourceEdge, SourceNode,
 };
@@ -149,7 +149,7 @@ fn cl22() -> String {
 fn a_malformed_command_line_exits_2_with_the_usage_text() {
     usage(&[], "no verb");
     usage(&["frobnicate"], "unknown verb: frobnicate");
-    for group in ["mm", "verify", "guard", "pathway", "ws", "bench", "perf"] {
+    for group in ["primitive", "verify", "guard", "pathway", "ws", "bench", "perf"] {
         usage(&[group], &format!("{group}: no verb"));
         usage(
             &[group, "nothing"],
@@ -161,7 +161,7 @@ fn a_malformed_command_line_exits_2_with_the_usage_text() {
         "unknown flag --verbose",
     );
     usage(
-        &["mm", "run", "x@1", "in.json", "--implementation"],
+        &["primitive", "run", "x@1", "in.json", "--implementation"],
         "--implementation needs a value",
     );
     usage(
@@ -256,7 +256,7 @@ fn validate_accepts_every_fixture_base_and_refuses_a_broken_one() {
 #[test]
 fn ref_prints_the_document_reference_and_refuses_text_that_is_not_strict_json() {
     let dir = tempfile::tempdir().unwrap();
-    let base = &fixture_bases()["micromachine-manifest"];
+    let base = &fixture_bases()["forge-primitive-manifest"];
     let compact = serde_json::to_string(base).unwrap();
     let expected = document_ref(&compact).unwrap();
     assert!(expected.starts_with("cl22:"), "{expected}");
@@ -281,7 +281,7 @@ fn mm_run_executes_a_table_entry_and_refuses_one_the_table_does_not_hold() {
     let dir = tempfile::tempdir().unwrap();
     let input = json!({"answer_type": "rational", "raw": " 6 / -4 "});
     let path = file(dir.path(), "in.json", &input);
-    let printed = ok(&["mm", "run", NORMALIZER, &path]);
+    let printed = ok(&["primitive", "run", NORMALIZER, &path]);
     assert_eq!(printed["status"], "SUCCESS");
     assert_eq!(printed["capability"], NORMALIZER);
     let table = Table::builtin().unwrap();
@@ -304,19 +304,19 @@ fn mm_run_executes_a_table_entry_and_refuses_one_the_table_does_not_hold() {
         "outside.json",
         &json!({"answer_type": "integer", "raw": "1.5"}),
     );
-    let printed = ok(&["mm", "run", NORMALIZER, &outside]);
+    let printed = ok(&["primitive", "run", NORMALIZER, &outside]);
     assert_eq!(printed["status"], "UNSUPPORTED");
     assert!(printed["output"].is_null());
 
     // The revision is part of the key.
     let record = refused(
-        &["mm", "run", "forge.intel.answer_normalizer@2", &path],
+        &["primitive", "run", "forge.intel.answer_normalizer@2", &path],
         "refused",
     );
-    assert_eq!(record["operation"], "micromachine.lookup");
+    assert_eq!(record["operation"], "primitive.lookup");
     assert_eq!(record["field"], "capability");
     usage(
-        &["mm", "run", NORMALIZER, &path, "--deadline-ms", "0"],
+        &["primitive", "run", NORMALIZER, &path, "--deadline-ms", "0"],
         "not a positive count of milliseconds",
     );
 }
@@ -624,7 +624,7 @@ fn ws_compile_core_prints_a_qualified_body_and_refuses_a_wire_that_can_overflow(
     // Without the caller's references there is a body and no core document.
     assert!(printed.get("document").is_none());
 
-    let mut manifest = fixture_bases()["micromachine-manifest"].clone();
+    let mut manifest = fixture_bases()["forge-primitive-manifest"].clone();
     manifest["id"] = json!("ws.bracket_depth");
     manifest["kind"] = json!("weight_space_core");
     let evidence = |refs: Value| {

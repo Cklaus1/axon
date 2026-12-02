@@ -59,7 +59,7 @@
 use axon_loop::error::LoopError;
 use axon_loop::price::PinnedSchedule;
 use axon_loop::store::{contract_from_value, strict_record, Store};
-use axon_loop::{admission, evl, evo, forge, intake, plan, pointer, tel};
+use axon_loop::{admission, cortex_loop, evl, evo, forge, intake, plan, pointer, primitives, tel};
 use axon_loop_contracts::{
     parse, LoopEpisode, OpaqueRef, PolicyEnvelope, PolicyTransition, Ref, Refusal, Scope,
     TaskFamily, TenantId,
@@ -278,6 +278,82 @@ fn run(a: &Args) -> Result<Value, LoopError> {
         ["forge", "show"] => {
             a.only(&["experiment"])?;
             val(&forge::show(&a.store()?, a.flag("experiment")?)?)
+        }
+        ["forge", "evaluate"] => {
+            a.only(&["experiment", "in"])?;
+            let bars = if a.flags.contains_key("in") {
+                forge::parse_bars(&a.input()?)?
+            } else {
+                forge::PreregisteredBars::default()
+            };
+            val(&forge::evaluate(&a.store()?, a.flag("experiment")?, &bars)?)
+        }
+        ["primitive", "admit"] => {
+            a.only(&["in"])?;
+            let req = primitives::parse_admit_request(&a.input()?)?;
+            let (entry, recorded_now) = primitives::admit(&a.store()?, &req)?;
+            Ok(json!({
+                "schema": "axon.loop.primitive-admit-result/1",
+                "recorded_now": recorded_now,
+                "entry": entry
+            }))
+        }
+        ["primitive", "list"] => {
+            a.only(&[])?;
+            val(&primitives::list(&a.store()?)?)
+        }
+        ["primitive", "show"] => {
+            a.only(&["capability"])?;
+            val(&primitives::show(&a.store()?, a.flag("capability")?)?)
+        }
+        ["cortex-loop", "record"] => {
+            a.only(&["in"])?;
+            let req = cortex_loop::parse_record_request(&a.input()?)?;
+            let entry = cortex_loop::record_generation(&a.store()?, &req)?;
+            Ok(json!({
+                "schema": "axon.loop.cortex-loop-record-result/2",
+                "entry": entry
+            }))
+        }
+        ["cortex-loop", "archive"] => {
+            a.only(&["campaign"])?;
+            val(&cortex_loop::archive(&a.store()?, a.flag("campaign")?)?)
+        }
+        ["cortex-loop", "rollback"] => {
+            a.only(&["in"])?;
+            let req = cortex_loop::parse_rollback_request(&a.input()?)?;
+            let entry = cortex_loop::rollback(&a.store()?, &req)?;
+            Ok(json!({
+                "schema": "axon.loop.cortex-loop-rollback-result/2",
+                "entry": entry
+            }))
+        }
+        ["cortex-loop", "consolidate"] => {
+            a.only(&["in"])?;
+            let req = cortex_loop::parse_consolidate_request(&a.input()?)?;
+            let entry = cortex_loop::record_consolidation(&a.store()?, &req)?;
+            Ok(json!({
+                "schema": "axon.loop.cortex-loop-consolidate-result/3",
+                "entry": entry
+            }))
+        }
+        ["cortex-loop", "prune"] => {
+            a.only(&["in"])?;
+            let req = cortex_loop::parse_prune_request(&a.input()?)?;
+            let entry = cortex_loop::record_pruning(&a.store()?, &req)?;
+            Ok(json!({
+                "schema": "axon.loop.cortex-loop-prune-result/3",
+                "entry": entry
+            }))
+        }
+        ["cortex-loop", "import-bundle"] => {
+            a.only(&["in"])?;
+            let req = cortex_loop::parse_federated_import_request(&a.input()?)?;
+            let entry = cortex_loop::record_federated_import(&a.store()?, &req)?;
+            Ok(json!({
+                "schema": "axon.loop.cortex-loop-federated-import-result/5",
+                "entry": entry
+            }))
         }
         ["evo", "propose"] => {
             a.only(&["in"])?;

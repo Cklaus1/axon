@@ -21,10 +21,10 @@
 //! a tolerance are different checks and are not offered here.
 
 use super::{
-    AnswerType, Applicability, Context, ExecutionResult, MicroMachine, Native, ResourceEstimate,
+    AnswerType, Applicability, Context, ExecutionResult, ForgePrimitive, Native, ResourceEstimate,
     TypedValue,
 };
-use crate::contracts::MicroMachineManifest;
+use crate::contracts::ForgePrimitiveManifest;
 use crate::error::Result;
 use crate::proc::CancelToken;
 
@@ -38,7 +38,7 @@ pub const EQUAL: &str = "equal";
 pub const NOT_EQUAL: &str = "not_equal";
 
 impl ExactEquivalenceChecker {
-    /// `<id>@<revision>` of this MicroMachine.
+    /// `<id>@<revision>` of this ForgePrimitive.
     pub const CAPABILITY: &'static str = "forge.intel.exact_equivalence@1";
     /// The checked-in manifest.
     pub const MANIFEST_JSON: &'static str =
@@ -91,8 +91,8 @@ impl ExactEquivalenceChecker {
     }
 }
 
-impl MicroMachine for ExactEquivalenceChecker {
-    fn manifest(&self) -> &MicroMachineManifest {
+impl ForgePrimitive for ExactEquivalenceChecker {
+    fn manifest(&self) -> &ForgePrimitiveManifest {
         &self.0.manifest
     }
 

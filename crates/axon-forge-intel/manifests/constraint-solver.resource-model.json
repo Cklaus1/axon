@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.constraint_solver@1",
+  "input_unit": "search states",
+  "max_input_units": 50000,
+  "step_unit": "one DPLL or finite-domain state step",
+  "worst_case_steps": 100000,
+  "worst_case_bytes": 65536
+}

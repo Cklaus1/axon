@@ -795,3 +795,74 @@ fn a_hanging_reproducer_is_a_timeout_and_leaves_no_process() {
     .unwrap();
     assert_eq!(again.status, GuardStatus::NoRegressionReproduced);
 }
+
+#[test]
+fn guard_pipeline_synthesizes_filters_irrelevant_and_attaches_semantic_diff() {
+    use axon_forge_intel::guard::{
+        check_pipeline, RelevanceDecision, RelevanceVerifier, ReproducerSynthesizer,
+        SemanticDiffSummary,
+    };
+
+    struct Synth;
+    impl ReproducerSynthesizer for Synth {
+        fn synthesize(
+            &self,
+            _base_rev: &str,
+            _diff_ref: &str,
+            _requirement_ids: &[String],
+            semantic_diff: Option<&SemanticDiffSummary>,
+        ) -> Vec<Reproducer> {
+            assert!(semantic_diff.is_some());
+            vec![
+                sh("synth-relevant", "grep -qx ok value.txt"),
+                sh("synth-irrelevant", "exit 1"),
+            ]
+        }
+    }
+
+    struct Filter;
+    impl RelevanceVerifier for Filter {
+        fn check_relevance(
+            &self,
+            reproducer: &Reproducer,
+            _requirement_ids: &[String],
+            _semantic_diff: Option<&SemanticDiffSummary>,
+        ) -> RelevanceDecision {
+            if reproducer.id == "synth-irrelevant" {
+                RelevanceDecision::Irrelevant {
+                    reason: "unrelated subsystem".into(),
+                }
+            } else {
+                RelevanceDecision::Relevant
+            }
+        }
+    }
+
+    let (_root, base, candidate) = prepared("ok\n", "broken\n");
+    let mut reqs = GuardRequirements::new(&base, &candidate, vec![sh("pinned-ok", "exit 0")]);
+    reqs.repeats = 2;
+    let sem = SemanticDiffSummary {
+        diff_ref: "sem:v1".into(),
+        changed_symbols: vec!["value.txt".into()],
+        invariant_deltas: vec!["inv:value_ok".into()],
+        risk_tier: "high".into(),
+    };
+
+    let pipe = check_pipeline(
+        &GroupRunner::new(),
+        "snapshot:s1",
+        "rev:base",
+        "diff:d1",
+        &reqs,
+        Some(sem.clone()),
+        Some(&Synth),
+        Some(&Filter),
+    )
+    .unwrap();
+    assert_eq!(pipe.semantic_diff, Some(sem));
+    assert_eq!(pipe.synthesized_ids, vec!["synth-relevant"]);
+    assert_eq!(pipe.filtered_reproducers.len(), 1);
+    assert_eq!(pipe.filtered_reproducers[0].reproducer_id, "synth-irrelevant");
+    assert_eq!(pipe.report.status, GuardStatus::RegressionDemonstrated);
+    assert_eq!(pipe.report.demonstrated_regressions, vec!["synth-relevant"]);
+}

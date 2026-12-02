@@ -1,0 +1,5 @@
+{
+  "schema": "forge.intel.primitive-semantics/1",
+  "capability": "forge.intel.perf_bench_oracle@1",
+  "summary": "Exact integer nearest-rank statistical benchmark adjudicator with equivalence-first gate, disjoint-IQR noise filter, memory ceiling, and speedup ranking in parts-per-million."
+}

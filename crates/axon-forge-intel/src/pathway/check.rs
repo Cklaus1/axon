@@ -324,6 +324,16 @@ pub(crate) fn check_source(s: &PathwaySource) -> Result<()> {
         ));
     }
 
+    // No node on any cycle (even a non-loop-head node inside a loop) may be memoized (I027).
+    for (i, node) in s.nodes.iter().enumerate() {
+        if node.memoized && on_cycle(s, &node.node_id) {
+            return Err(refuse(
+                format!("$.nodes[{i}].memoized"),
+                "a node on a cycle may not be memoized (I027)",
+            ));
+        }
+    }
+
     // Every rewrite cites equivalence evidence (I013).
     for (r, applied) in s.applied_rewrites.iter().enumerate() {
         if !is_ref(&applied.equivalence_evidence_ref) {

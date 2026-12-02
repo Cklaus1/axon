@@ -1,0 +1,38 @@
+{
+  "schema": "forge.intel.primitive/1",
+  "id": "forge.intel.static_invariant_checker",
+  "revision": "1",
+  "kind": "diagnostic",
+  "contract": {
+    "input_schema_ref": "cl22:fbfa29fa469c03df0105477d4f2880627f3b0aa5b726f9e5520c6dec12edc8ec",
+    "output_schema_ref": "cl22:50613d662c5c1986cd43a9266321e87baadc53ca522794b718628c17721eab83",
+    "semantics_ref": "cl22:7a98422bea170fbaf1850422f3447e3c556aeb9e89b01a971f5ccbbf94c1c89a",
+    "preconditions": [
+      "input is a closed record with language, source <= 32768 bytes, and non-empty valid rules"
+    ],
+    "postconditions": [
+      "passed is true iff violations is empty"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:810824e73f6f629fc2f65b543c563b96603194a5be7d18724f494e550a15cc24",
+      "numeric_profile": "exact_integer_and_text",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.static_invariant_checker@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:07c99c9df218d5c85802de10a97b9fa5db666b8cb1aedfcf04ce58a059adf1a9",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "lexical/token scan without whole-program type inference"
+  ],
+  "provenance_ref": "cl22:8352f5e8d2efb225980bd99f88e310d38360df4f8cb2487409829d525187fd88"
+}

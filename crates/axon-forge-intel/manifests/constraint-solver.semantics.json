@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.constraint_solver@1",
+  "statements": [
+    "sat mode runs exact bounded DPLL over DIMACS CNF up to 32 variables and 256 clauses.",
+    "interval_set mode computes exact normalized union, intersection, subset relations, and first counterexample witness.",
+    "linear_int mode runs exact finite-domain linear integer search up to 50000 states."
+  ]
+}

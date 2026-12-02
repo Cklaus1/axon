@@ -21,7 +21,7 @@ use crate::attach::Observation;
 use crate::contracts::walk::{array, is_artifact_id, is_digit_string, str_enum, Obj, Out};
 use crate::contracts::{
     is_ref, Backend, Contract, EvidenceClass, EvidenceKind, Exactness, ExecutionStatus, Lowering,
-    MicroMachineKind, MicroMachineManifest, NumericProfile, VerificationStatus, WeightSpaceCore,
+    ForgePrimitiveKind, ForgePrimitiveManifest, NumericProfile, VerificationStatus, WeightSpaceCore,
     WireType,
 };
 use crate::error::{ForgeError, Result};
@@ -457,9 +457,9 @@ pub struct CoreEvidence {
     pub id: String,
     /// The `revision` of the core document.
     pub revision: String,
-    /// The manifest of the MicroMachine the core is: kind `weight_space_core`.
+    /// The manifest of the ForgePrimitive the core is: kind `weight_space_core`.
     /// Its reference implementation is the native reference.
-    pub manifest: MicroMachineManifest,
+    pub manifest: ForgePrimitiveManifest,
     /// The evidence for the exactness claim: at least one canonical reference
     /// issued by the evidence owner.
     pub exactness_evidence_refs: Vec<String>,
@@ -467,7 +467,7 @@ pub struct CoreEvidence {
 
 impl CoreEvidence {
     /// Reads the JSON form: `id`, `revision`, `manifest` (a
-    /// `MicroMachineManifest` document) and `exactness_evidence_refs`. A shape
+    /// `ForgePrimitiveManifest` document) and `exactness_evidence_refs`. A shape
     /// refusal outside the manifest is a schema-layer error of kind
     /// `ws-core-source`.
     pub fn from_value(value: &Value) -> Result<CoreEvidence> {
@@ -475,7 +475,7 @@ impl CoreEvidence {
         let evidence = CoreEvidence {
             id: o.string("id", 1)?,
             revision: o.string("revision", 1)?,
-            manifest: MicroMachineManifest::from_value(o.req("manifest")?)?,
+            manifest: ForgePrimitiveManifest::from_value(o.req("manifest")?)?,
             exactness_evidence_refs: o.strings("exactness_evidence_refs", Default::default())?,
         };
         o.finish()?;
@@ -485,7 +485,7 @@ impl CoreEvidence {
 
 /// Builds the `WeightSpaceCore` document for a compiled body.
 ///
-/// * `micromachine_ref` is `<id>@<revision>` of the supplied manifest;
+/// * `primitive_ref` is `<id>@<revision>` of the supplied manifest;
 /// * `native_reference_ref` is that manifest's reference implementation,
 ///   `<id>@<revision>#<implementation_id>`;
 /// * `bounds_certificate_ref` is the document reference of the certificate in
@@ -547,12 +547,12 @@ pub fn core_document(
     }
     let manifest = &evidence.manifest;
     manifest.check()?;
-    if manifest.kind != MicroMachineKind::WeightSpaceCore {
+    if manifest.kind != ForgePrimitiveKind::WeightSpaceCore {
         return Err(refuse(
             "evidence.manifest.kind",
             format!(
-                "a core is a MicroMachine of kind {}; the manifest is of kind {}",
-                MicroMachineKind::WeightSpaceCore,
+                "a core is a ForgePrimitive of kind {}; the manifest is of kind {}",
+                ForgePrimitiveKind::WeightSpaceCore,
                 manifest.kind
             ),
         ));
@@ -591,12 +591,12 @@ pub fn core_document(
             ));
         }
     }
-    let micromachine_ref = manifest.capability_revision().to_string();
+    let primitive_ref = manifest.capability_revision().to_string();
     let document = WeightSpaceCore {
         id: evidence.id.clone(),
         revision: evidence.revision.clone(),
-        native_reference_ref: format!("{micromachine_ref}#{}", reference.implementation_id),
-        micromachine_ref,
+        native_reference_ref: format!("{primitive_ref}#{}", reference.implementation_id),
+        primitive_ref,
         ir_digest: body.ir_digest().to_string(),
         wire_types: body.wire_types.clone(),
         numeric_profile: body.certificate.numeric_profile(),

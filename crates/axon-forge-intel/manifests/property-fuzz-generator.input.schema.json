@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "property fuzz generator input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seed",
+    "count",
+    "parameters"
+  ],
+  "properties": {
+    "seed": {
+      "type": "integer"
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64
+    },
+    "parameters": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8
+    }
+  }
+}

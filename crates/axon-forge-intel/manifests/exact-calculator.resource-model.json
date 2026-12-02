@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.exact_calculator@1",
+  "input_unit": "bytes of the expression",
+  "max_input_units": 2048,
+  "step_unit": "one per token consumed during parsing and evaluation",
+  "worst_case_steps": 2048,
+  "worst_case_bytes": 4096
+}

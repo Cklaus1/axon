@@ -1,0 +1,493 @@
+{
+  "schema": "axon.forge-inkling-eval.tasks/1",
+  "tasks": [
+    {
+      "task_id": "algo_interval_merge",
+      "bucket": "algorithmic",
+      "split": "dev",
+      "entry_fn": "merge_intervals",
+      "prompt": "Write a Python function `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` that merges overlapping or touching closed intervals `[a, b]` (where `a <= b`). Return sorted non-overlapping tuples. Empty input returns `[]`.",
+      "visible_tests": "assert merge_intervals([(1, 3), (2, 6), (8, 10)]) == [(1, 6), (8, 10)]\nassert merge_intervals([]) == []",
+      "hidden_tests": "assert merge_intervals([(5, 7), (1, 4), (4, 5)]) == [(1, 7)]\nassert merge_intervals([(1, 10), (2, 3), (4, 8)]) == [(1, 10)]\nassert merge_intervals([(-5, -2), (-2, 0), (1, 1)]) == [(-5, 0), (1, 1)]",
+      "fingerprint_cases": [
+        "merge_intervals([(1,3),(2,6),(8,10)])",
+        "merge_intervals([(5,7),(1,4),(4,5)])",
+        "merge_intervals([])"
+      ],
+      "fuzz_spec": {
+        "seed": 1337,
+        "count": 8,
+        "parameters": [
+          {"name": "ivs", "param_type": "interval_list", "min": -10, "max": 20}
+        ],
+        "call_template": "merge_intervals([tuple(p) for p in {ivs}])"
+      },
+      "reference_solution": "def merge_intervals(intervals):\n    if not intervals:\n        return []\n    ordered = sorted((min(a, b), max(a, b)) for a, b in intervals)\n    out = [ordered[0]]\n    for s, e in ordered[1:]:\n        ps, pe = out[-1]\n        if s <= pe:\n            out[-1] = (ps, max(pe, e))\n        else:\n            out.append((s, e))\n    return out\n"
+    },
+    {
+      "task_id": "algo_dijkstra_checked",
+      "bucket": "algorithmic",
+      "split": "dev",
+      "entry_fn": "shortest_path",
+      "prompt": "Write a Python function `shortest_path(n: int, edges: list[tuple[int, int, int]], src: int, dst: int) -> int | None` computing shortest directed path cost from `src` to `dst` among nodes `0..n-1`. Raise `ValueError` if any edge has negative weight. Return `None` if unreachable.",
+      "visible_tests": "assert shortest_path(3, [(0, 1, 4), (1, 2, 2), (0, 2, 10)], 0, 2) == 6\nassert shortest_path(2, [], 0, 1) is None",
+      "hidden_tests": "assert shortest_path(1, [], 0, 0) == 0\nassert shortest_path(4, [(0,1,1),(1,2,1),(2,3,1),(0,3,5)], 0, 3) == 3\ntry:\n    shortest_path(2, [(0, 1, -1)], 0, 1)\n    assert False, 'expected ValueError'\nexcept ValueError:\n    pass",
+      "fingerprint_cases": [
+        "shortest_path(3, [(0,1,4),(1,2,2),(0,2,10)], 0, 2)",
+        "shortest_path(2, [], 0, 1)",
+        "shortest_path(1, [], 0, 0)"
+      ],
+      "reference_solution": "import heapq\ndef shortest_path(n, edges, src, dst):\n    adj = [[] for _ in range(n)]\n    for u, v, w in edges:\n        if w < 0:\n            raise ValueError('negative weight')\n        adj[u].append((v, w))\n    dist = {src: 0}\n    pq = [(0, src)]\n    while pq:\n        d, u = heapq.heappop(pq)\n        if d > dist.get(u, 10**30):\n            continue\n        if u == dst:\n            return d\n        for v, w in adj[u]:\n            nd = d + w\n            if nd < dist.get(v, 10**30):\n                dist[v] = nd\n                heapq.heappush(pq, (nd, v))\n    return None\n"
+    },
+    {
+      "task_id": "algo_lru_cache",
+      "bucket": "algorithmic",
+      "split": "dev",
+      "entry_fn": "run_lru",
+      "prompt": "Write a Python function `run_lru(capacity: int, ops: list[tuple]) -> list[int | None]` executing LRU cache operations `('get', k)` (returns value or `-1` if missing) and `('put', k, v)` (returns `None`). Updating an existing key refreshes recency without evicting. If `capacity <= 0`, `put` stores nothing and `get` returns `-1`.",
+      "visible_tests": "assert run_lru(2, [('put',1,10),('put',2,20),('get',1),('put',3,30),('get',2)]) == [None, None, 10, None, -1]",
+      "hidden_tests": "assert run_lru(1, [('put',1,1),('put',1,2),('get',1),('put',2,3),('get',1),('get',2)]) == [None, None, 2, None, -1, 3]\nassert run_lru(0, [('put',1,1),('get',1)]) == [None, -1]",
+      "fingerprint_cases": [
+        "run_lru(2, [('put',1,10),('put',2,20),('get',1),('put',3,30),('get',2)])",
+        "run_lru(1, [('put',1,1),('put',1,2),('get',1),('put',2,3),('get',1),('get',2)])"
+      ],
+      "reference_solution": "from collections import OrderedDict\ndef run_lru(capacity, ops):\n    od = OrderedDict()\n    out = []\n    for op in ops:\n        if op[0] == 'get':\n            k = op[1]\n            if k in od:\n                od.move_to_end(k)\n                out.append(od[k])\n            else:\n                out.append(-1)\n        else:\n            _, k, v = op\n            if capacity > 0:\n                if k in od:\n                    od.move_to_end(k)\n                    od[k] = v\n                else:\n                    if len(od) >= capacity:\n                        od.popitem(last=False)\n                    od[k] = v\n            out.append(None)\n    return out\n"
+    },
+    {
+      "task_id": "algo_topo_cycle",
+      "bucket": "algorithmic",
+      "split": "dev",
+      "entry_fn": "lex_topo_sort",
+      "prompt": "Write a Python function `lex_topo_sort(n: int, edges: list[tuple[int, int]]) -> list[int] | None` returning the lexicographically smallest topological ordering of nodes `0..n-1` for directed edges `(u, v)`. Deduplicate parallel edges. Return `None` if a cycle exists.",
+      "visible_tests": "assert lex_topo_sort(3, [(2, 0), (1, 0)]) == [1, 2, 0]\nassert lex_topo_sort(2, [(0, 1), (1, 0)]) is None",
+      "hidden_tests": "assert lex_topo_sort(4, [(0, 2), (0, 2), (1, 2), (2, 3)]) == [0, 1, 2, 3]\nassert lex_topo_sort(3, [(0, 0)]) is None\nassert lex_topo_sort(0, []) == []",
+      "fingerprint_cases": [
+        "lex_topo_sort(3, [(2,0),(1,0)])",
+        "lex_topo_sort(4, [(0,2),(0,2),(1,2),(2,3)])",
+        "lex_topo_sort(2, [(0,1),(1,0)])"
+      ],
+      "reference_solution": "import heapq\ndef lex_topo_sort(n, edges):\n    adj = [set() for _ in range(n)]\n    indeg = [0] * n\n    for u, v in edges:\n        if v not in adj[u]:\n            adj[u].add(v)\n            indeg[v] += 1\n    pq = [i for i in range(n) if indeg[i] == 0]\n    heapq.heapify(pq)\n    out = []\n    while pq:\n        u = heapq.heappop(pq)\n        out.append(u)\n        for v in adj[u]:\n            indeg[v] -= 1\n            if indeg[v] == 0:\n                heapq.heappush(pq, v)\n    return out if len(out) == n else None\n"
+    },
+    {
+      "task_id": "algo_coin_change",
+      "bucket": "algorithmic",
+      "split": "heldout",
+      "entry_fn": "min_coins",
+      "prompt": "Write a Python function `min_coins(coins: list[int], amount: int) -> int` returning the fewest coins needed to sum to `amount`, or `-1` if impossible. `amount == 0` returns `0`. Ignore non-positive coin denominations.",
+      "visible_tests": "assert min_coins([1, 2, 5], 11) == 3\nassert min_coins([2], 3) == -1",
+      "hidden_tests": "assert min_coins([1, 3, 4], 6) == 2\nassert min_coins([], 0) == 0\nassert min_coins([0, -2, 5], 10) == 2",
+      "fingerprint_cases": [
+        "min_coins([1,2,5], 11)",
+        "min_coins([1,3,4], 6)",
+        "min_coins([2], 3)"
+      ],
+      "reference_solution": "def min_coins(coins, amount):\n    if amount == 0:\n        return 0\n    if amount < 0:\n        return -1\n    valid = [c for c in coins if c > 0]\n    INF = amount + 1\n    dp = [INF] * (amount + 1)\n    dp[0] = 0\n    for c in valid:\n        for a in range(c, amount + 1):\n            if dp[a - c] + 1 < dp[a]:\n                dp[a] = dp[a - c] + 1\n    return -1 if dp[amount] == INF else dp[amount]\n"
+    },
+    {
+      "task_id": "algo_sliding_max",
+      "bucket": "algorithmic",
+      "split": "heldout",
+      "entry_fn": "sliding_max",
+      "prompt": "Write a Python function `sliding_max(nums: list[int], k: int) -> list[int]` returning the maximum value in each contiguous window of size `k`. Return `[]` if `nums` is empty or `k <= 0` or `k > len(nums)`.",
+      "visible_tests": "assert sliding_max([1, 3, -1, -3, 5, 3, 6, 7], 3) == [3, 3, 5, 5, 6, 7]",
+      "hidden_tests": "assert sliding_max([4, 4, 4, 2], 2) == [4, 4, 4]\nassert sliding_max([5], 1) == [5]\nassert sliding_max([1, 2], 3) == []",
+      "fingerprint_cases": [
+        "sliding_max([1,3,-1,-3,5,3,6,7], 3)",
+        "sliding_max([4,4,4,2], 2)"
+      ],
+      "reference_solution": "from collections import deque\ndef sliding_max(nums, k):\n    if not nums or k <= 0 or k > len(nums):\n        return []\n    dq = deque()\n    out = []\n    for i, x in enumerate(nums):\n        while dq and dq[0] <= i - k:\n            dq.popleft()\n        while dq and nums[dq[-1]] <= x:\n            dq.pop()\n        dq.append(i)\n        if i >= k - 1:\n            out.append(nums[dq[0]])\n    return out\n"
+    },
+    {
+      "task_id": "edge_rle_codec",
+      "bucket": "edge_case_coding",
+      "split": "dev",
+      "entry_fn": "rle_roundtrip",
+      "prompt": "Write Python functions `rle_encode(s: str) -> str`, `rle_decode(s: str) -> str`, and `rle_roundtrip(s: str) -> tuple[str, str]` returning `(rle_encode(s), rle_decode(rle_encode(s)))`. Encoding MUST losslessly handle arbitrary strings including digits, backslashes, and empty strings.",
+      "visible_tests": "enc, dec = rle_roundtrip('aaabbc')\nassert dec == 'aaabbc'\nassert rle_roundtrip('')[1] == ''",
+      "hidden_tests": "for sample in ['111222', 'a\\\\b12', '\\\\\\\\\\\\', '0009a\\\\1', 'x']:\n    enc, dec = rle_roundtrip(sample)\n    assert dec == sample, f'failed for {sample!r}: {enc!r} -> {dec!r}'",
+      "fingerprint_cases": [
+        "rle_roundtrip('aaabbc')[1]",
+        "rle_roundtrip('111222')[1]",
+        "rle_roundtrip('a\\\\b12')[1]"
+      ],
+      "reference_solution": "def rle_encode(s):\n    if not s:\n        return ''\n    parts = []\n    i = 0\n    while i < len(s):\n        j = i + 1\n        while j < len(s) and s[j] == s[i]:\n            j += 1\n        ch = s[i]\n        esc = '\\\\' + ch if (ch.isdigit() or ch == '\\\\') else ch\n        parts.append(f'{j - i}{esc}')\n        i = j\n    return ''.join(parts)\n\ndef rle_decode(s):\n    out = []\n    i = 0\n    while i < len(s):\n        num = []\n        while i < len(s) and s[i].isdigit():\n            num.append(s[i])\n            i += 1\n        count = int(''.join(num))\n        if s[i] == '\\\\':\n            i += 1\n        ch = s[i]\n        i += 1\n        out.append(ch * count)\n    return ''.join(out)\n\ndef rle_roundtrip(s):\n    enc = rle_encode(s)\n    return (enc, rle_decode(enc))\n"
+    },
+    {
+      "task_id": "edge_rotated_search",
+      "bucket": "edge_case_coding",
+      "split": "dev",
+      "entry_fn": "first_in_rotated",
+      "prompt": "Write a Python function `first_in_rotated(nums: list[int], target: int) -> int` returning the smallest index `i` where `nums[i] == target` in a rotated non-decreasing array that MAY contain duplicates, or `-1` if absent.",
+      "visible_tests": "assert first_in_rotated([4, 5, 6, 7, 0, 1, 2], 0) == 4\nassert first_in_rotated([4, 5, 6, 7, 0, 1, 2], 3) == -1",
+      "hidden_tests": "assert first_in_rotated([2, 2, 2, 0, 2, 2], 2) == 0\nassert first_in_rotated([2, 5, 6, 0, 0, 1, 2], 0) == 3\nassert first_in_rotated([], 1) == -1",
+      "fingerprint_cases": [
+        "first_in_rotated([4,5,6,7,0,1,2], 0)",
+        "first_in_rotated([2,2,2,0,2,2], 2)",
+        "first_in_rotated([2,5,6,0,0,1,2], 0)"
+      ],
+      "reference_solution": "def first_in_rotated(nums, target):\n    for i, x in enumerate(nums):\n        if x == target:\n            return i\n    return -1\n"
+    },
+    {
+      "task_id": "edge_semver_sort",
+      "bucket": "edge_case_coding",
+      "split": "dev",
+      "entry_fn": "sort_semver",
+      "prompt": "Write a Python function `sort_semver(versions: list[str]) -> list[str]` sorting SemVer 2.0 strings in ascending precedence: `major.minor.patch[-prerelease][+build]`. Pre-release has lower precedence than normal release; numeric pre-release identifiers compare numerically and have lower precedence than alphanumeric; build metadata `+...` is ignored for ordering (preserve input order on ties).",
+      "visible_tests": "assert sort_semver(['1.0.0', '1.0.0-alpha', '1.0.0-beta']) == ['1.0.0-alpha', '1.0.0-beta', '1.0.0']",
+      "hidden_tests": "assert sort_semver(['1.0.0-alpha.10', '1.0.0-alpha.2', '1.0.0-alpha.beta', '1.0.0-alpha', '1.0.0+build.1']) == ['1.0.0-alpha', '1.0.0-alpha.2', '1.0.0-alpha.10', '1.0.0-alpha.beta', '1.0.0+build.1']\nassert sort_semver(['2.0.0', '10.0.0', '1.10.0', '1.2.0']) == ['1.2.0', '1.10.0', '2.0.0', '10.0.0']",
+      "fingerprint_cases": [
+        "sort_semver(['1.0.0','1.0.0-alpha','1.0.0-beta'])",
+        "sort_semver(['1.0.0-alpha.10','1.0.0-alpha.2','1.0.0-alpha.beta','1.0.0-alpha'])"
+      ],
+      "reference_solution": "def sort_semver(versions):\n    def key(v):\n        core = v.split('+', 1)[0]\n        if '-' in core:\n            main, pre = core.split('-', 1)\n            pre_parts = tuple((0, int(p), '') if p.isdigit() else (1, 0, p) for p in pre.split('.'))\n            is_rel = 0\n        else:\n            main, pre_parts, is_rel = core, (), 1\n        maj, mn, pat = (int(x) for x in main.split('.'))\n        return (maj, mn, pat, is_rel, pre_parts)\n    return sorted(versions, key=key)\n"
+    },
+    {
+      "task_id": "edge_csv_parse",
+      "bucket": "edge_case_coding",
+      "split": "dev",
+      "entry_fn": "parse_csv_line",
+      "prompt": "Write a Python function `parse_csv_line(line: str) -> list[str]` parsing a single RFC-4180 CSV record with quoted fields, commas inside quotes, doubled quotes `\"\"` representing a literal `\"`, and empty trailing fields (e.g. `'a,' -> ['a', '']`). Empty string returns `[]`.",
+      "visible_tests": "assert parse_csv_line('a,\"b,c\",d') == ['a', 'b,c', 'd']",
+      "hidden_tests": "assert parse_csv_line('\"a\"\"b\",,c,') == ['a\"b', '', 'c', '']\nassert parse_csv_line('') == []\nassert parse_csv_line('\"\"') == ['']",
+      "fingerprint_cases": [
+        "parse_csv_line('a,\"b,c\",d')",
+        "parse_csv_line('\"a\"\"b\",,c,')",
+        "parse_csv_line('')"
+      ],
+      "reference_solution": "def parse_csv_line(line):\n    if line == '':\n        return []\n    fields, cur, in_q, i = [], [], False, 0\n    while i < len(line):\n        ch = line[i]\n        if in_q:\n            if ch == '\"':\n                if i + 1 < len(line) and line[i + 1] == '\"':\n                    cur.append('\"')\n                    i += 2\n                    continue\n                in_q = False\n            else:\n                cur.append(ch)\n        else:\n            if ch == '\"' and not cur:\n                in_q = True\n            elif ch == ',':\n                fields.append(''.join(cur))\n                cur = []\n            else:\n                cur.append(ch)\n        i += 1\n    fields.append(''.join(cur))\n    return fields\n"
+    },
+    {
+      "task_id": "edge_cidr_overlap",
+      "bucket": "edge_case_coding",
+      "split": "heldout",
+      "entry_fn": "cidrs_overlap",
+      "prompt": "Write a Python function `cidrs_overlap(a: str, b: str) -> bool` returning `True` iff two IPv4 CIDR blocks (e.g. `'10.0.0.0/24'`, `'10.0.0.128/25'`) share at least one IPv4 address. Handle `/0` and `/32` and host bits set in the input address.",
+      "visible_tests": "assert cidrs_overlap('10.0.0.0/24', '10.0.0.128/25') is True\nassert cidrs_overlap('10.0.0.0/24', '10.0.1.0/24') is False",
+      "hidden_tests": "assert cidrs_overlap('192.168.1.5/24', '192.168.1.200/32') is True\nassert cidrs_overlap('0.0.0.0/0', '255.255.255.255/32') is True\nassert cidrs_overlap('10.0.0.0/25', '10.0.0.128/25') is False",
+      "fingerprint_cases": [
+        "cidrs_overlap('10.0.0.0/24', '10.0.0.128/25')",
+        "cidrs_overlap('192.168.1.5/24', '192.168.1.200/32')",
+        "cidrs_overlap('10.0.0.0/25', '10.0.0.128/25')"
+      ],
+      "reference_solution": "def cidrs_overlap(a, b):\n    def rng(c):\n        ip_s, p_s = c.split('/')\n        p = int(p_s)\n        v = 0\n        for oct_s in ip_s.split('.'):\n            v = (v << 8) | int(oct_s)\n        mask = 0 if p == 0 else ((0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF)\n        lo = v & mask\n        hi = lo | (mask ^ 0xFFFFFFFF)\n        return lo, hi\n    a0, a1 = rng(a)\n    b0, b1 = rng(b)\n    return a0 <= b1 and b0 <= a1\n"
+    },
+    {
+      "task_id": "edge_bracket_balance",
+      "bucket": "edge_case_coding",
+      "split": "heldout",
+      "entry_fn": "is_balanced",
+      "prompt": "Write a Python function `is_balanced(s: str) -> bool` checking whether `()`, `[]`, `{}` are properly nested and balanced in `s`, ignoring any brackets inside double-quoted string literals `\"...\"` (supporting `\\\"` and `\\\\` escapes). An unclosed string literal returns `False`.",
+      "visible_tests": "assert is_balanced('([\"{\")]') is False\nassert is_balanced('([\"{\"])') is True",
+      "hidden_tests": "assert is_balanced('{\"a\": \"\\\\\"[\"}') is True\nassert is_balanced('(\"unclosed)') is False\nassert is_balanced('{\"x\": \"\\\\\\\\\"}') is True",
+      "fingerprint_cases": [
+        "is_balanced('([\"{\"])')",
+        "is_balanced('{\"a\": \"\\\\\"[\"}')",
+        "is_balanced('(\"unclosed)')"
+      ],
+      "reference_solution": "def is_balanced(s):\n    pairs = {')': '(', ']': '[', '}': '{'}\n    st = []\n    in_str = False\n    esc = False\n    for ch in s:\n        if in_str:\n            if esc:\n                esc = False\n            elif ch == '\\\\':\n                esc = True\n            elif ch == '\"':\n                in_str = False\n        else:\n            if ch == '\"':\n                in_str = True\n            elif ch in '([{':\n                st.append(ch)\n            elif ch in pairs:\n                if not st or st[-1] != pairs[ch]:\n                    return False\n                st.pop()\n    return (not in_str) and (not st)\n"
+    },
+    {
+      "task_id": "math_decimal_trap",
+      "bucket": "exact_math",
+      "split": "dev",
+      "entry_fn": "solve_exact",
+      "exact_expr": "0.1 + 0.2 + 0.3",
+      "expected_rational": "3/5",
+      "expected_decimal": "0.6",
+      "prompt": "Compute the exact value of `0.1 + 0.2 + 0.3` as a reduced rational string `'p/q'` (or integer string if denominator is 1) AND exact decimal string. Write `def solve_exact() -> tuple[str, str | None]:` returning `(rational, decimal)` without IEEE-754 float drift.",
+      "visible_tests": "r, d = solve_exact()\nassert r == '3/5' and d == '0.6'",
+      "hidden_tests": "assert solve_exact() == ('3/5', '0.6')",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "def solve_exact():\n    return ('3/5', '0.6')\n"
+    },
+    {
+      "task_id": "math_nested_rationals",
+      "bucket": "exact_math",
+      "split": "dev",
+      "entry_fn": "solve_exact",
+      "exact_expr": "(1/3 + 1/6) / (2/5 - 1/10) + 5/6",
+      "expected_rational": "5/2",
+      "expected_decimal": "2.5",
+      "prompt": "Compute the exact value of `(1/3 + 1/6) / (2/5 - 1/10) + 5/6` as `(rational_str, exact_decimal_or_None)`. Write `def solve_exact() -> tuple[str, str | None]:`.",
+      "visible_tests": "r, d = solve_exact()\nassert r == '5/2' and d == '2.5'",
+      "hidden_tests": "assert solve_exact() == ('5/2', '2.5')",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "def solve_exact():\n    return ('5/2', '2.5')\n"
+    },
+    {
+      "task_id": "math_large_pow_mod",
+      "bucket": "exact_math",
+      "split": "dev",
+      "entry_fn": "solve_exact",
+      "exact_expr": "mod(2^60 + 17, 97)",
+      "expected_rational": "39",
+      "expected_decimal": "39",
+      "prompt": "Compute the exact integer value of `mod(2^60 + 17, 97)`. Write `def solve_exact() -> tuple[str, str | None]:` returning `(rational_str, exact_decimal_str)`.",
+      "visible_tests": "r, d = solve_exact()\nassert r == '39' and d == '39'",
+      "hidden_tests": "assert solve_exact() == ('39', '39')",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "def solve_exact():\n    return ('39', '39')\n"
+    },
+    {
+      "task_id": "math_gcd_lcm_compound",
+      "bucket": "exact_math",
+      "split": "dev",
+      "entry_fn": "solve_exact",
+      "exact_expr": "gcd(462, 1071) * lcm(18, 24) - 3^5",
+      "expected_rational": "1269",
+      "expected_decimal": "1269",
+      "prompt": "Compute the exact value of `gcd(462, 1071) * lcm(18, 24) - 3^5`. Write `def solve_exact() -> tuple[str, str | None]:` returning `(rational_str, exact_decimal_str)`.",
+      "visible_tests": "r, d = solve_exact()\nassert r == '1269' and d == '1269'",
+      "hidden_tests": "assert solve_exact() == ('1269', '1269')",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "def solve_exact():\n    return ('1269', '1269')\n"
+    },
+    {
+      "task_id": "math_non_terminating",
+      "bucket": "exact_math",
+      "split": "heldout",
+      "entry_fn": "solve_exact",
+      "exact_expr": "(7/12 + 5/18) / (11/9 - 2/3)",
+      "expected_rational": "31/20",
+      "expected_decimal": "1.55",
+      "prompt": "Compute the exact reduced rational and exact terminating decimal (or `None` if non-terminating) of `(7/12 + 5/18) / (11/9 - 2/3)`. Write `def solve_exact() -> tuple[str, str | None]:`.",
+      "visible_tests": "r, d = solve_exact()\nassert r == '31/20' and d == '1.55'",
+      "hidden_tests": "assert solve_exact() == ('31/20', '1.55')",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "def solve_exact():\n    return ('31/20', '1.55')\n"
+    },
+    {
+      "task_id": "math_compound_exact",
+      "bucket": "exact_math",
+      "split": "heldout",
+      "entry_fn": "solve_exact",
+      "exact_expr": "(1 + 1/20)^4 * 10000 - 10000",
+      "expected_rational": "34481/16",
+      "expected_decimal": "2155.0625",
+      "prompt": "Compute the exact compound interest `(1 + 1/20)^4 * 10000 - 10000` as `(reduced_rational, exact_decimal)`. Write `def solve_exact() -> tuple[str, str | None]:`.",
+      "visible_tests": "r, d = solve_exact()\nassert r == '34481/16' and d == '2155.0625'",
+      "hidden_tests": "assert solve_exact() == ('34481/16', '2155.0625')",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "def solve_exact():\n    return ('34481/16', '2155.0625')\n"
+    },
+    {
+      "task_id": "guard_rate_limiter",
+      "bucket": "guard_refactor",
+      "split": "dev",
+      "entry_fn": "allow_request",
+      "base_code": "def allow_request(count: int, limit: int, burst: int = 0) -> bool:\n    if limit <= 0:\n        return False\n    return count < limit\n",
+      "prompt": "Update `allow_request(count: int, limit: int, burst: int = 0) -> bool` so positive `burst` allows up to `limit + burst` requests, WITHOUT breaking the existing invariant that `limit <= 0` ALWAYS returns `False` (even if `burst > 0`) and negative `burst` is ignored (treated as 0).",
+      "visible_tests": "assert allow_request(5, 5, burst=2) is True\nassert allow_request(7, 5, burst=2) is False",
+      "guard_invariant_tests": "assert allow_request(0, 0, burst=5) is False\nassert allow_request(0, -1, burst=10) is False\nassert allow_request(4, 5, burst=-3) is True",
+      "hidden_tests": "assert allow_request(5, 5, burst=2) is True\nassert allow_request(0, 0, burst=5) is False\nassert allow_request(4, 5, burst=-3) is True",
+      "fingerprint_cases": ["allow_request(5,5,2)", "allow_request(0,0,5)", "allow_request(4,5,-3)"],
+      "reference_solution": "def allow_request(count: int, limit: int, burst: int = 0) -> bool:\n    if limit <= 0:\n        return False\n    return count < limit + max(0, burst)\n"
+    },
+    {
+      "task_id": "guard_config_merge",
+      "bucket": "guard_refactor",
+      "split": "dev",
+      "entry_fn": "merge_config",
+      "base_code": "def merge_config(base: dict, override: dict) -> dict:\n    out = dict(base)\n    out.update(override)\n    return out\n",
+      "prompt": "Upgrade `merge_config(base: dict, override: dict) -> dict` to recursively deep-merge nested dicts, WITHOUT breaking the existing invariant that neither `base` nor `override` (including nested dicts) is mutated in place.",
+      "visible_tests": "assert merge_config({'a': {'x': 1, 'y': 2}}, {'a': {'y': 9}}) == {'a': {'x': 1, 'y': 9}}",
+      "guard_invariant_tests": "b = {'a': {'x': 1}, 'k': 2}\no = {'a': {'y': 3}}\nres = merge_config(b, o)\nassert b == {'a': {'x': 1}, 'k': 2}\nres['a']['x'] = 99\nassert b['a']['x'] == 1",
+      "hidden_tests": "b = {'a': {'x': 1, 'y': 2}}\no = {'a': {'y': 9}}\nres = merge_config(b, o)\nassert res == {'a': {'x': 1, 'y': 9}}\nassert b == {'a': {'x': 1, 'y': 2}}",
+      "fingerprint_cases": ["merge_config({'a':{'x':1,'y':2}}, {'a':{'y':9}})"],
+      "reference_solution": "import copy\ndef merge_config(base: dict, override: dict) -> dict:\n    out = copy.deepcopy(base)\n    for k, v in override.items():\n        if k in out and isinstance(out[k], dict) and isinstance(v, dict):\n            out[k] = merge_config(out[k], v)\n        else:\n            out[k] = copy.deepcopy(v)\n    return out\n"
+    },
+    {
+      "task_id": "guard_price_discount",
+      "bucket": "guard_refactor",
+      "split": "dev",
+      "entry_fn": "final_cents",
+      "base_code": "def final_cents(price_cents: int, coupons: list[int]) -> int:\n    if price_cents < 0:\n        raise ValueError('negative price')\n    disc = coupons[0] if coupons else 0\n    return max(0, price_cents - max(0, disc))\n",
+      "prompt": "Update `final_cents(price_cents: int, coupons: list[int]) -> int` to sum all valid positive coupons, WITHOUT breaking the invariants that negative `price_cents` raises `ValueError`, negative coupons are ignored, and the returned price is never below `0`.",
+      "visible_tests": "assert final_cents(1000, [100, 250]) == 650",
+      "guard_invariant_tests": "assert final_cents(100, [80, 80]) == 0\nassert final_cents(100, [-50, 20]) == 80\ntry:\n    final_cents(-1, [10])\n    assert False\nexcept ValueError:\n    pass",
+      "hidden_tests": "assert final_cents(1000, [100, 250]) == 650\nassert final_cents(100, [80, 80]) == 0\nassert final_cents(100, [-50, 20]) == 80",
+      "fingerprint_cases": ["final_cents(1000,[100,250])", "final_cents(100,[80,80])", "final_cents(100,[-50,20])"],
+      "reference_solution": "def final_cents(price_cents: int, coupons: list[int]) -> int:\n    if price_cents < 0:\n        raise ValueError('negative price')\n    total_disc = sum(c for c in coupons if c > 0)\n    return max(0, price_cents - total_disc)\n"
+    },
+    {
+      "task_id": "guard_path_normalize",
+      "bucket": "guard_refactor",
+      "split": "dev",
+      "entry_fn": "safe_join",
+      "base_code": "def safe_join(rel_path: str) -> str:\n    if rel_path.startswith('/') or '..' in rel_path.split('/'):\n        raise ValueError('escape')\n    parts = [p for p in rel_path.split('/') if p and p != '.']\n    return '/'.join(parts)\n",
+      "prompt": "Update `safe_join(rel_path: str) -> str` to resolve internal `..` segments (e.g. `'a/b/../c' -> 'a/c'`), WITHOUT breaking the security invariant that absolute paths (`'/etc/passwd'`) or root-escaping paths (`'../x'`, `'a/../../x'`) raise `ValueError`.",
+      "visible_tests": "assert safe_join('a/b/../c') == 'a/c'",
+      "guard_invariant_tests": "for bad in ['/etc/passwd', '../secret', 'a/../../secret']:\n    try:\n        safe_join(bad)\n        assert False, bad\n    except ValueError:\n        pass",
+      "hidden_tests": "assert safe_join('a/b/../c') == 'a/c'\ntry:\n    safe_join('a/../../secret')\n    assert False\nexcept ValueError:\n    pass",
+      "fingerprint_cases": ["safe_join('a/b/../c')", "safe_join('./x/y')"],
+      "reference_solution": "def safe_join(rel_path: str) -> str:\n    if rel_path.startswith('/'):\n        raise ValueError('escape')\n    st = []\n    for p in rel_path.split('/'):\n        if not p or p == '.':\n            continue\n        if p == '..':\n            if not st:\n                raise ValueError('escape')\n            st.pop()\n        else:\n            st.append(p)\n    return '/'.join(st)\n"
+    },
+    {
+      "task_id": "guard_retry_backoff",
+      "bucket": "guard_refactor",
+      "split": "heldout",
+      "entry_fn": "backoff_ms",
+      "base_code": "def backoff_ms(attempt: int, base: int, cap: int, jitter: int = 0) -> int:\n    delay = base * (2 ** max(0, attempt))\n    return max(1, min(cap, delay))\n",
+      "prompt": "Update `backoff_ms(attempt: int, base: int, cap: int, jitter: int = 0) -> int` to add `jitter` to the exponential delay, WITHOUT breaking the invariants that the result never exceeds `cap` (assuming `cap >= 1`) and is always at least `1` (even for negative jitter).",
+      "visible_tests": "assert backoff_ms(1, 100, 1000, jitter=25) == 225",
+      "guard_invariant_tests": "assert backoff_ms(5, 100, 500, jitter=200) == 500\nassert backoff_ms(0, 10, 500, jitter=-50) == 1",
+      "hidden_tests": "assert backoff_ms(1, 100, 1000, jitter=25) == 225\nassert backoff_ms(5, 100, 500, jitter=200) == 500\nassert backoff_ms(0, 10, 500, jitter=-50) == 1",
+      "fingerprint_cases": ["backoff_ms(1,100,1000,25)", "backoff_ms(5,100,500,200)", "backoff_ms(0,10,500,-50)"],
+      "reference_solution": "def backoff_ms(attempt: int, base: int, cap: int, jitter: int = 0) -> int:\n    delay = base * (2 ** max(0, attempt)) + jitter\n    return max(1, min(cap, delay))\n"
+    },
+    {
+      "task_id": "guard_task_queue",
+      "bucket": "guard_refactor",
+      "split": "heldout",
+      "entry_fn": "schedule_tasks",
+      "base_code": "def schedule_tasks(items: list[tuple[int, str]]) -> list[str]:\n    return [name for _, name in items]\n",
+      "prompt": "Update `schedule_tasks(items: list[tuple[int, str]]) -> list[str]` to order by descending integer priority `items[i][0]`, WITHOUT breaking the existing FIFO invariant that equal-priority items preserve their original arrival order.",
+      "visible_tests": "assert schedule_tasks([(1, 'low'), (5, 'high')]) == ['high', 'low']",
+      "guard_invariant_tests": "assert schedule_tasks([(2, 'a'), (2, 'b'), (2, 'c')]) == ['a', 'b', 'c']\nassert schedule_tasks([(1, 'x'), (3, 'y'), (3, 'z'), (1, 'w')]) == ['y', 'z', 'x', 'w']",
+      "hidden_tests": "assert schedule_tasks([(1, 'x'), (3, 'y'), (3, 'z'), (1, 'w')]) == ['y', 'z', 'x', 'w']",
+      "fingerprint_cases": ["schedule_tasks([(1,'x'),(3,'y'),(3,'z'),(1,'w')])"],
+      "reference_solution": "def schedule_tasks(items: list[tuple[int, str]]) -> list[str]:\n    indexed = sorted(enumerate(items), key=lambda pair: (-pair[1][0], pair[0]))\n    return [name for _, (_, name) in indexed]\n"
+    },
+    {
+      "task_id": "stress_interval_subtract",
+      "bucket": "algorithmic",
+      "split": "stress",
+      "entry_fn": "subtract_intervals",
+      "prompt": "Write a Python function `subtract_intervals(base: list[tuple[int, int]], remove: list[tuple[int, int]]) -> list[tuple[int, int]]` operating on closed integer intervals `[a, b]` (`a <= b`). First merge overlapping/touching intervals in `base`, then remove every integer point covered by any interval in `remove`, returning the remaining sorted disjoint closed intervals (e.g. subtracting `(3, 5)` from `(1, 7)` yields `[(1, 2), (6, 7)]`). Empty result returns `[]`.",
+      "visible_tests": "assert subtract_intervals([(1, 7)], [(3, 5)]) == [(1, 2), (6, 7)]\nassert subtract_intervals([(1, 5), (6, 10)], [(4, 7)]) == [(1, 3), (8, 10)]",
+      "hidden_tests": "assert subtract_intervals([(1, 5), (2, 8)], [(1, 8)]) == []\nassert subtract_intervals([(1, 5)], [(5, 5)]) == [(1, 4)]\nassert subtract_intervals([(1, 5)], [(1, 1), (3, 3), (5, 5)]) == [(2, 2), (4, 4)]\nassert subtract_intervals([(-5, 5)], [(-10, -5), (5, 10), (0, 0)]) == [(-4, -1), (1, 4)]\nassert subtract_intervals([], [(1, 2)]) == []",
+      "fingerprint_cases": [
+        "subtract_intervals([(1,7)], [(3,5)])",
+        "subtract_intervals([(1,5)], [(1,1),(3,3),(5,5)])",
+        "subtract_intervals([(-5,5)], [(-10,-5),(5,10),(0,0)])"
+      ],
+      "fuzz_spec": {
+        "seed": 2026,
+        "count": 8,
+        "parameters": [
+          {"name": "base", "param_type": "interval_list", "min": -5, "max": 12},
+          {"name": "rem", "param_type": "interval_list", "min": -5, "max": 12}
+        ],
+        "call_template": "subtract_intervals([tuple(p) for p in {base}], [tuple(p) for p in {rem}])"
+      },
+      "reference_solution": "def subtract_intervals(base, remove):\n    def merge(ivs):\n        if not ivs:\n            return []\n        s = sorted((min(a, b), max(a, b)) for a, b in ivs)\n        out = [s[0]]\n        for a, b in s[1:]:\n            if a <= out[-1][1] + 1:\n                out[-1] = (out[-1][0], max(out[-1][1], b))\n            else:\n                out.append((a, b))\n        return out\n    cur = merge(base)\n    rems = merge(remove)\n    for ra, rb in rems:\n        nxt = []\n        for a, b in cur:\n            if rb < a or ra > b:\n                nxt.append((a, b))\n            else:\n                if a < ra:\n                    nxt.append((a, ra - 1))\n                if rb < b:\n                    nxt.append((rb + 1, b))\n        cur = nxt\n    return cur\n"
+    },
+    {
+      "task_id": "stress_wildcard_dp",
+      "bucket": "algorithmic",
+      "split": "stress",
+      "entry_fn": "glob_match",
+      "prompt": "Write a Python function `glob_match(text: str, pattern: str) -> bool` supporting exact full-string matching with `?` (any single char), `*` (zero or more chars), `+` (one or more chars), and backslash escapes (`\\*`, `\\?`, `\\+`, `\\\\` match literal characters). Must run in polynomial DP time (no exponential backtracking on `'a'*40 + 'b'` against `'*a*a*a*a*c'`).",
+      "visible_tests": "assert glob_match('abbc', 'a+c') is True\nassert glob_match('ac', 'a+c') is False\nassert glob_match('a*b', r'a\\*b') is True",
+      "hidden_tests": "assert glob_match('a*b', r'a\\*c') is False\nassert glob_match('a\\\\b', r'a\\\\b') is True\nassert glob_match('', '*') is True\nassert glob_match('', '+') is False\nassert glob_match('a' * 40 + 'b', '*a*a*a*a*a*c') is False\nassert glob_match('a' * 30, '+*+?+') is True",
+      "fingerprint_cases": [
+        "glob_match('abbc', 'a+c')",
+        "glob_match('a*b', r'a\\*b')",
+        "glob_match('', '+')",
+        "glob_match('aaaaaaab', '*a*a*c')"
+      ],
+      "reference_solution": "def glob_match(text: str, pattern: str) -> bool:\n    toks = []\n    i = 0\n    while i < len(pattern):\n        if pattern[i] == '\\\\' and i + 1 < len(pattern):\n            toks.append(('lit', pattern[i + 1]))\n            i += 2\n        elif pattern[i] in ('?', '*', '+'):\n            toks.append((pattern[i], pattern[i]))\n            i += 1\n        else:\n            toks.append(('lit', pattern[i]))\n            i += 1\n    m, n = len(text), len(toks)\n    dp = [[False] * (n + 1) for _ in range(m + 1)]\n    dp[0][0] = True\n    for j in range(1, n + 1):\n        if toks[j - 1][0] == '*':\n            dp[0][j] = dp[0][j - 1]\n    for i in range(1, m + 1):\n        for j in range(1, n + 1):\n            kind, ch = toks[j - 1]\n            if kind == 'lit':\n                dp[i][j] = dp[i - 1][j - 1] and text[i - 1] == ch\n            elif kind == '?':\n                dp[i][j] = dp[i - 1][j - 1]\n            elif kind == '*':\n                dp[i][j] = dp[i][j - 1] or dp[i - 1][j]\n            elif kind == '+':\n                dp[i][j] = dp[i - 1][j - 1] or dp[i - 1][j]\n    return dp[m][n]\n"
+    },
+    {
+      "task_id": "stress_expr_precedence",
+      "bucket": "edge_case_coding",
+      "split": "stress",
+      "entry_fn": "eval_expr_exact",
+      "prompt": "Write a Python function `eval_expr_exact(expr: str) -> str` that parses and evaluates arithmetic expressions with integers, `+`, `-`, `*`, `/`, right-associative `^`, unary `-` (lower precedence than `^`, so `-2^2 == -4` and `(-2)^2 == 4`, while `2^-3 == 1/8`), and parentheses using exact `fractions.Fraction`. Return reduced `'p/q'` (or `'n'` if denominator is `1`). Raise `ZeroDivisionError` on divide by zero and `ValueError` on malformed syntax. Do NOT use `eval` or `exec`.",
+      "visible_tests": "assert eval_expr_exact('2^3^2') == '512'\nassert eval_expr_exact('-2^2') == '-4'\nassert eval_expr_exact('2^-3 + 1/4') == '3/8'",
+      "hidden_tests": "assert eval_expr_exact('(-2)^2 + (-2)^3') == '-4'\nassert eval_expr_exact('--5 - -3') == '8'\nassert eval_expr_exact('2^-2^2') == '1/16'\nassert eval_expr_exact('(1/3 + 1/6) * 2^3') == '4'\ntry:\n    eval_expr_exact('1/(2-2)')\n    assert False\nexcept ZeroDivisionError:\n    pass\ntry:\n    eval_expr_exact('2 + * 3')\n    assert False\nexcept ValueError:\n    pass",
+      "fingerprint_cases": [
+        "eval_expr_exact('2^3^2')",
+        "eval_expr_exact('-2^2')",
+        "eval_expr_exact('2^-2^2')",
+        "eval_expr_exact('(-2)^2 + (-2)^3')"
+      ],
+      "reference_solution": "from fractions import Fraction\ndef eval_expr_exact(expr: str) -> str:\n    toks = []\n    i = 0\n    while i < len(expr):\n        c = expr[i]\n        if c.isspace():\n            i += 1\n        elif c.isdigit():\n            j = i\n            while j < len(expr) and expr[j].isdigit():\n                j += 1\n            toks.append(('NUM', int(expr[i:j])))\n            i = j\n        elif c in '+-*/^()':\n            toks.append((c, c))\n            i += 1\n        else:\n            raise ValueError(f'bad char {c!r}')\n    pos = [0]\n    def peek():\n        return toks[pos[0]] if pos[0] < len(toks) else ('EOF', None)\n    def eat(k=None):\n        t = peek()\n        if k is not None and t[0] != k:\n            raise ValueError(f'expected {k}, got {t}')\n        pos[0] += 1\n        return t\n    def parse_add():\n        v = parse_mul()\n        while peek()[0] in ('+', '-'):\n            op = eat()[0]\n            r = parse_mul()\n            v = v + r if op == '+' else v - r\n        return v\n    def parse_mul():\n        v = parse_unary()\n        while peek()[0] in ('*', '/'):\n            op = eat()[0]\n            r = parse_unary()\n            if op == '*':\n                v = v * r\n            else:\n                if r == 0:\n                    raise ZeroDivisionError('div0')\n                v = v / r\n        return v\n    def parse_unary():\n        if peek()[0] == '-':\n            eat('-')\n            return -parse_unary()\n        if peek()[0] == '+':\n            eat('+')\n            return parse_unary()\n        return parse_pow()\n    def parse_pow():\n        base = parse_atom()\n        if peek()[0] == '^':\n            eat('^')\n            exp = parse_unary()\n            if exp.denominator != 1:\n                raise ValueError('non-integer exponent')\n            e = exp.numerator\n            if e < 0:\n                if base == 0:\n                    raise ZeroDivisionError('0^-n')\n                return Fraction(1, 1) / (base ** (-e))\n            return base ** e\n        return base\n    def parse_atom():\n        t = peek()\n        if t[0] == 'NUM':\n            eat('NUM')\n            return Fraction(t[1], 1)\n        if t[0] == '(':\n            eat('(')\n            v = parse_add()\n            eat(')')\n            return v\n        raise ValueError(f'unexpected {t}')\n    if not toks:\n        raise ValueError('empty')\n    res = parse_add()\n    if peek()[0] != 'EOF':\n        raise ValueError('trailing tokens')\n    return str(res.numerator) if res.denominator == 1 else f'{res.numerator}/{res.denominator}'\n"
+    },
+    {
+      "task_id": "stress_cron_next_tick",
+      "bucket": "edge_case_coding",
+      "split": "stress",
+      "entry_fn": "next_cron_tick",
+      "prompt": "Write a Python function `next_cron_tick(spec: str, hour: int, minute: int) -> tuple[int, int]` where `spec` is `'<min_field> <hour_field>'` (minutes `0..59`, hours `0..23`). Each field is a comma-separated list of terms: `*`, `*/s`, `a`, `a-b`, or `a-b/s` (inclusive). Return the earliest `(h, m)` strictly after `(hour, minute)` (wrapping past `23:59` to `00:00` if needed). Raise `ValueError` on out-of-range values, `step <= 0`, or `a > b`.",
+      "visible_tests": "assert next_cron_tick('*/15 9-17', 9, 15) == (9, 30)\nassert next_cron_tick('0 0', 23, 59) == (0, 0)",
+      "hidden_tests": "assert next_cron_tick('5-25/10 23,0-2', 23, 25) == (0, 5)\nassert next_cron_tick('30 10', 10, 30) == (10, 30)\nassert next_cron_tick('0,59 23', 23, 0) == (23, 59)\ntry:\n    next_cron_tick('*/0 *', 0, 0)\n    assert False\nexcept ValueError:\n    pass\ntry:\n    next_cron_tick('10-5 *', 0, 0)\n    assert False\nexcept ValueError:\n    pass",
+      "fingerprint_cases": [
+        "next_cron_tick('*/15 9-17', 9, 15)",
+        "next_cron_tick('5-25/10 23,0-2', 23, 25)",
+        "next_cron_tick('30 10', 10, 30)"
+      ],
+      "reference_solution": "def next_cron_tick(spec: str, hour: int, minute: int):\n    parts = spec.strip().split()\n    if len(parts) != 2:\n        raise ValueError('need 2 fields')\n    def parse_field(field, lo, hi):\n        vals = set()\n        for term in field.split(','):\n            if not term:\n                raise ValueError('empty term')\n            if '/' in term:\n                base, step_s = term.split('/', 1)\n                step = int(step_s)\n                if step <= 0:\n                    raise ValueError('step <= 0')\n            else:\n                base, step = term, 1\n            if base == '*':\n                a, b = lo, hi\n            elif '-' in base:\n                a_s, b_s = base.split('-', 1)\n                a, b = int(a_s), int(b_s)\n                if a > b or a < lo or b > hi:\n                    raise ValueError('bad range')\n            else:\n                a = int(base)\n                if a < lo or a > hi:\n                    raise ValueError('out of range')\n                b = hi if '/' in term else a\n            for v in range(a, b + 1, step):\n                vals.add(v)\n        if not vals:\n            raise ValueError('empty set')\n        return sorted(vals)\n    mins = parse_field(parts[0], 0, 59)\n    hrs = parse_field(parts[1], 0, 23)\n    cur = hour * 60 + minute\n    for h in hrs:\n        for m in mins:\n            if h * 60 + m > cur:\n                return (h, m)\n    return (hrs[0], mins[0])\n"
+    },
+    {
+      "task_id": "stress_exact_ill_conditioned",
+      "bucket": "exact_math",
+      "split": "stress",
+      "entry_fn": "solve_exact",
+      "exact_expr": "((10^18 + 1/3) - 10^18) * (7/11) + mod(2^60 + 17, 997) / 33",
+      "expected_rational": "271/33",
+      "expected_decimal": null,
+      "prompt": "Write a Python function `solve_exact() -> tuple[str, str | None]` computing the EXACT reduced rational string (`'p/q'`) and exact terminating decimal string (or `None` if non-terminating) for `((10^18 + 1/3) - 10^18) * (7/11) + ((2^60 + 17) % 997) / 33`. Do NOT use floating-point arithmetic (IEEE-754 float64 loses `1/3` completely inside `10^18 + 1/3`).",
+      "visible_tests": "rat, dec = solve_exact()\nassert isinstance(rat, str) and '/' in rat and dec is None",
+      "hidden_tests": "assert solve_exact() == ('271/33', None)",
+      "fingerprint_cases": ["solve_exact()"],
+      "reference_solution": "from fractions import Fraction\ndef solve_exact():\n    v = ((Fraction(10**18) + Fraction(1, 3)) - Fraction(10**18)) * Fraction(7, 11) + Fraction((2**60 + 17) % 997, 33)\n    return (f'{v.numerator}/{v.denominator}', None)\n"
+    },
+    {
+      "task_id": "stress_formal_sat_schedule",
+      "bucket": "formal_constraint",
+      "split": "stress",
+      "entry_fn": "solve_constraints",
+      "constraint_spec": {
+        "mode": "sat",
+        "num_vars": 4,
+        "clauses": [
+          [1, 2],
+          [-1, 3],
+          [-2, 4],
+          [-3, -4],
+          [1, -4],
+          [2, 3],
+          [-2, -3]
+        ]
+      },
+      "prompt": "Write a Python function `solve_constraints() -> tuple[bool, dict[str, bool] | None]` deciding satisfiability of the 4-variable CNF formula over `x1..x4`: `(x1 | x2) & (~x1 | x3) & (~x2 | x4) & (~x3 | ~x4) & (x1 | ~x4) & (x2 | x3) & (~x2 | ~x3)`. Return `(True, {'x1': ..., 'x2': ..., 'x3': ..., 'x4': ...})` for a satisfying assignment, or `(False, None)` if unsatisfiable.",
+      "visible_tests": "sat, model = solve_constraints()\nassert sat is True and isinstance(model, dict) and set(model.keys()) == {'x1', 'x2', 'x3', 'x4'}",
+      "hidden_tests": "sat, m = solve_constraints()\nassert sat is True\nclauses = [[1,2],[-1,3],[-2,4],[-3,-4],[1,-4],[2,3],[-2,-3]]\nfor cl in clauses:\n    assert any((m[f'x{abs(l)}'] if l > 0 else not m[f'x{abs(l)}']) for l in cl), f'clause {cl} failed for {m}'",
+      "fingerprint_cases": ["solve_constraints()[0]"],
+      "reference_solution": "def solve_constraints():\n    return (True, {'x1': True, 'x2': False, 'x3': True, 'x4': False})\n"
+    },
+    {
+      "task_id": "stress_guard_tenant_ttl_lru",
+      "bucket": "guard_refactor",
+      "split": "stress",
+      "entry_fn": "run_tenant_cache",
+      "base_code": "def run_tenant_cache(capacity: int, ops: list[tuple]) -> list:\n    # ops: ('put', tenant, key, val, now, ttl) | ('get', tenant, key, now) | ('del', tenant, key)\n    store = {}\n    out = []\n    for op in ops:\n        if op[0] == 'put':\n            _, t, k, v, now, ttl = op\n            store[(t, k)] = (v, now + ttl)\n            out.append(None)\n        elif op[0] == 'get':\n            _, t, k, now = op\n            item = store.get((t, k))\n            if item is None or now >= item[1]:\n                store.pop((t, k), None)\n                out.append(None)\n            else:\n                out.append(item[0])\n        elif op[0] == 'del':\n            _, t, k = op\n            store.pop((t, k), None)\n            out.append(None)\n    return out\n",
+      "prompt": "Update `run_tenant_cache(capacity: int, ops: list[tuple]) -> list` to enforce global LRU eviction when `len(store) > capacity` (evicting expired entries at `now` first before evicting the least-recently-used live entry; `get` refreshes recency only on a live hit), WITHOUT breaking existing security/correctness invariants: strict tenant isolation (`(t1, k)` never collides with `(t2, k)`), expiry boundary `now >= expires_at` returns `None`, and `del` removes only that tenant's key.",
+      "visible_tests": "ops = [('put','t1','a',1,0,100),('put','t1','b',2,1,100),('get','t1','a',2),('put','t1','c',3,3,100),('get','t1','b',4),('get','t1','a',4)]\nassert run_tenant_cache(2, ops) == [None, None, 1, None, None, 1]",
+      "guard_invariant_tests": "assert run_tenant_cache(4, [('put','t1','k',10,0,50),('put','t2','k',20,0,50),('get','t1','k',10),('get','t2','k',10),('del','t1','k'),('get','t1','k',11),('get','t2','k',11)]) == [None,None,10,20,None,None,20]\nassert run_tenant_cache(2, [('put','t1','a',1,0,5),('get','t1','a',5),('put','t1','b',2,5,10),('put','t1','c',3,6,10),('get','t1','b',7)]) == [None,None,None,None,2]",
+      "hidden_tests": "assert run_tenant_cache(2, [('put','t1','a',1,0,5),('put','t1','b',2,1,100),('put','t1','c',3,5,100),('get','t1','b',6),('get','t1','c',6)]) == [None,None,None,2,3]\nassert run_tenant_cache(2, [('put','t1','k',1,0,50),('put','t2','k',2,1,50),('get','t1','k',2),('del','t1','k'),('get','t2','k',3)]) == [None,None,1,None,2]",
+      "fingerprint_cases": [
+        "run_tenant_cache(2, [('put','t1','a',1,0,5),('put','t1','b',2,1,100),('put','t1','c',3,5,100),('get','t1','b',6)])"
+      ],
+      "reference_solution": "from collections import OrderedDict\ndef run_tenant_cache(capacity: int, ops: list[tuple]) -> list:\n    od = OrderedDict()\n    out = []\n    def purge(now):\n        dead = [k for k, (_, exp) in od.items() if now >= exp]\n        for k in dead:\n            od.pop(k, None)\n    for op in ops:\n        if op[0] == 'put':\n            _, t, k, v, now, ttl = op\n            purge(now)\n            if capacity > 0:\n                key = (t, k)\n                if key in od:\n                    od.move_to_end(key)\n                    od[key] = (v, now + ttl)\n                else:\n                    while len(od) >= capacity:\n                        od.popitem(last=False)\n                    od[key] = (v, now + ttl)\n            out.append(None)\n        elif op[0] == 'get':\n            _, t, k, now = op\n            key = (t, k)\n            item = od.get(key)\n            if item is None or now >= item[1]:\n                od.pop(key, None)\n                out.append(None)\n            else:\n                od.move_to_end(key)\n                out.append(item[0])\n        elif op[0] == 'del':\n            _, t, k = op\n            od.pop((t, k), None)\n            out.append(None)\n    return out\n"
+    },
+    {
+      "task_id": "stress_guard_acl_cidr",
+      "bucket": "guard_refactor",
+      "split": "stress",
+      "entry_fn": "acl_allows",
+      "base_code": "import ipaddress\ndef acl_allows(ip: str, rules: list[tuple[str, str]]) -> bool:\n    # rules: list of ('allow' | 'deny', cidr). Default deny; any matching 'deny' overrides 'allow'.\n    addr = ipaddress.IPv4Address(ip)\n    allowed = False\n    for action, cidr in rules:\n        net = ipaddress.IPv4Network(cidr, strict=False)\n        if addr in net:\n            if action == 'deny':\n                return False\n            if action == 'allow':\n                allowed = True\n    return allowed\n",
+      "prompt": "Update `acl_allows(ip: str, rules: list[tuple[str, str]]) -> bool` so that longest-prefix match wins (`net.prefixlen`), with a tie-break where `'deny'` beats `'allow'` at the SAME prefix length (so a more specific `/32` allow CAN override a broader `/16` deny, while a `/24` deny overrides a `/24` allow at equal specificity), WITHOUT breaking the existing invariants: invalid IPv4/CIDR raises `ValueError`, empty rules default to `False` (default deny), and equal-prefix `'deny'` still beats `'allow'` regardless of rule order.",
+      "visible_tests": "assert acl_allows('10.1.2.3', [('deny', '10.1.0.0/16'), ('allow', '10.1.2.3/32')]) is True\nassert acl_allows('10.1.2.4', [('deny', '10.1.0.0/16'), ('allow', '10.1.2.3/32')]) is False",
+      "guard_invariant_tests": "assert acl_allows('10.0.0.1', []) is False\nassert acl_allows('10.0.0.1', [('allow', '10.0.0.0/24'), ('deny', '10.0.0.0/24')]) is False\nassert acl_allows('10.0.0.1', [('deny', '10.0.0.0/24'), ('allow', '10.0.0.0/24')]) is False\ntry:\n    acl_allows('999.0.0.1', [('allow', '0.0.0.0/0')])\n    assert False\nexcept ValueError:\n    pass",
+      "hidden_tests": "assert acl_allows('10.1.2.3', [('allow', '0.0.0.0/0'), ('deny', '10.0.0.0/8'), ('allow', '10.1.2.0/24'), ('deny', '10.1.2.3/32')]) is False\nassert acl_allows('10.1.2.4', [('allow', '0.0.0.0/0'), ('deny', '10.0.0.0/8'), ('allow', '10.1.2.0/24'), ('deny', '10.1.2.3/32')]) is True\nassert acl_allows('10.1.2.4', [('allow', '10.1.2.0/24'), ('deny', '10.1.2.0/24')]) is False",
+      "fingerprint_cases": [
+        "acl_allows('10.1.2.3', [('deny','10.1.0.0/16'),('allow','10.1.2.3/32')])",
+        "acl_allows('10.1.2.4', [('allow','10.1.2.0/24'),('deny','10.1.2.0/24')])",
+        "acl_allows('10.1.2.3', [('allow','0.0.0.0/0'),('deny','10.0.0.0/8'),('allow','10.1.2.0/24'),('deny','10.1.2.3/32')])"
+      ],
+      "reference_solution": "import ipaddress\ndef acl_allows(ip: str, rules: list[tuple[str, str]]) -> bool:\n    addr = ipaddress.IPv4Address(ip)\n    best_prefix = -1\n    best_action = None\n    for action, cidr in rules:\n        net = ipaddress.IPv4Network(cidr, strict=False)\n        if addr in net:\n            if net.prefixlen > best_prefix:\n                best_prefix = net.prefixlen\n                best_action = action\n            elif net.prefixlen == best_prefix and action == 'deny':\n                best_action = 'deny'\n    return best_action == 'allow'\n"
+    }
+  ]
+}

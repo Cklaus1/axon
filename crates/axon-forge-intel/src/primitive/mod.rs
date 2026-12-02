@@ -1,9 +1,9 @@
-//! MicroMachine interface and the native MicroMachines (FI-2).
+//! ForgePrimitive interface and the native Forge Primitives (FI-2).
 //!
-//! A MicroMachine is a non-neural capability behind the logical interface of
-//! PKG `architecture/micromachine-abi.md`: [`MicroMachine::manifest`],
-//! [`MicroMachine::supports`], [`MicroMachine::estimate`] and
-//! [`MicroMachine::execute`]. There is no `verify` method: a capability never
+//! A ForgePrimitive is a non-neural capability behind the logical interface of
+//! PKG `architecture/forge-primitive-abi.md`: [`ForgePrimitive::manifest`],
+//! [`ForgePrimitive::supports`], [`ForgePrimitive::estimate`] and
+//! [`ForgePrimitive::execute`]. There is no `verify` method: a capability never
 //! certifies itself, and `SUCCESS` means only that the implementation
 //! returned.
 //!
@@ -12,16 +12,29 @@
 //! registry: nothing can be added to it at run time and being in it grants
 //! nothing.
 //!
-//! Each MicroMachine's manifest is a checked-in JSON file under the crate's
+//! Each ForgePrimitive's manifest is a checked-in JSON file under the crate's
 //! `manifests/` directory. Its `artifact_digest` is the `sha256:` of the
 //! implementation's source file, which is embedded in the build; a manifest
 //! that does not match the code it is built with is refused when the table is
 //! built.
 
+mod calculator;
+pub mod compile;
+pub mod compile_v3;
+pub mod v4;
+pub mod v5;
 mod consensus;
+mod diff_compare;
 mod equivalence;
+mod fuzz_gen;
 mod normalizer;
+mod perf_bench;
+pub mod router;
+mod smt_solver;
+mod static_check;
 mod value;
+pub mod wasm;
+pub mod witness;
 
 use std::time::{Duration, Instant};
 
@@ -29,14 +42,41 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::contracts::walk::{str_enum, Obj, Out};
-use crate::contracts::{CapabilityRevision, Contract, ExecutionStatus, MicroMachineManifest};
+use crate::contracts::{CapabilityRevision, Contract, ExecutionStatus, ForgePrimitiveManifest};
 use crate::error::{ForgeError, Result};
 use crate::proc::CancelToken;
 
+pub use calculator::{ExactCalculator, ExactRational};
+pub use compile::{compile_expr_to_wasm, synthesize_wasm_primitive, SynthesisSpec, SynthesizedPrimitive};
+pub use compile_v3::{
+    compile_program_to_wasm, mine_primitive_candidates, prove_domain_equivalence,
+    synthesize_imperative_wasm_primitive, ImperativeSynthesisSpec, ImperativeSynthesizedPrimitive,
+    ImperativeTestCase, MinedPrimitiveCandidate, TraceObservation,
+};
+pub use v4::{
+    compile_python_v4, execute_skill_graph, prove_symbolic_equivalence, transpile_python_to_axon_ir,
+    DualCompiledPrimitiveV4, SkillGraph, SkillGraphNode, SkillGraphResult, TranspiledPython,
+};
+pub use v5::{
+    emit_simd_and_cuda_batch_kernel, superoptimize_skill_graph, verify_federated_bundle,
+    AlgebraicNode, CalibratedSurrogate, FederatedSkillBundle, HardwareKernelArtifact,
+    SuperoptimizedGraph, SurrogateOutcome,
+};
 pub use consensus::ConsensusReducer;
+pub use diff_compare::{CandidateSnapshot, DifferentialComparator};
 pub use equivalence::ExactEquivalenceChecker;
+pub use fuzz_gen::PropertyFuzzGenerator;
 pub use normalizer::AnswerNormalizer;
+pub use perf_bench::PerfBenchOracle;
+pub use router::{InterceptionHit, PrimitiveRouter};
+pub use smt_solver::ConstraintSolver;
+pub use static_check::StaticInvariantChecker;
 pub use value::TypedValue;
+pub use wasm::{
+    MicroVmPluginSpec, WasmModule, WasmPluginPrimitive, WasmTrap, DEFAULT_WASM_MAX_MEMORY_BYTES,
+    DEFAULT_WASM_MAX_STEPS,
+};
+pub use witness::{build_builtin_witness, verify_witness, ProofWitness};
 
 str_enum! {
     /// The answer types the normalizer and the equivalence checker declare.
@@ -96,7 +136,7 @@ impl Bound {
     }
 }
 
-/// What a MicroMachine declares it may use on an input. A declaration read
+/// What a ForgePrimitive declares it may use on an input. A declaration read
 /// from the resource model the manifest names; nothing is measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEstimate {
@@ -185,7 +225,7 @@ impl ResourceModel {
 /// resource model, when none was supplied, or when the input is outside the
 /// declared domain.
 pub fn declared_estimate(
-    manifest: &MicroMachineManifest,
+    manifest: &ForgePrimitiveManifest,
     model: Option<&ResourceModel>,
     applicability: Applicability,
 ) -> ResourceEstimate {
@@ -246,12 +286,14 @@ pub struct ExecutionResult {
     pub implementation_id: String,
     /// Steps used, in the unit of the resource model. Zero unless `SUCCESS`.
     pub steps_used: u64,
-    /// The seed, for a stochastic capability. The native MicroMachines are
+    /// The seed, for a stochastic capability. The native Forge Primitives are
     /// exact and have none.
     pub seed: Option<u64>,
     /// The execution receipt, when the run was isolated. An in-process call
     /// is not, and this crate never creates one.
     pub execution_receipt_ref: Option<String>,
+    /// Optional proof-carrying witness independently checkable via [`verify_witness`].
+    pub witness: Option<ProofWitness>,
     /// Why the status is not `SUCCESS`.
     pub reason: Option<String>,
 }
@@ -259,7 +301,7 @@ pub struct ExecutionResult {
 impl ExecutionResult {
     /// The result as a JSON record.
     pub fn to_value(&self) -> Value {
-        Out::new()
+        let mut out = Out::new()
             .put("status", self.status)
             .put(
                 "output",
@@ -280,15 +322,18 @@ impl ExecutionResult {
             .put(
                 "reason",
                 self.reason.as_deref().map_or(Value::Null, Value::from),
-            )
-            .done()
+            );
+        if let Some(w) = &self.witness {
+            out = out.put("witness", w.to_value());
+        }
+        out.done()
     }
 }
 
-/// The logical interface of a MicroMachine.
-pub trait MicroMachine {
+/// The logical interface of a ForgePrimitive.
+pub trait ForgePrimitive {
     /// The manifest this implementation was built against.
-    fn manifest(&self) -> &MicroMachineManifest;
+    fn manifest(&self) -> &ForgePrimitiveManifest;
 
     /// The applicability guard. `Unsupported`: the input is outside what the
     /// capability handles. `Unknown`: the capability cannot tell, for example
@@ -315,11 +360,11 @@ pub fn source_digest(source: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(source))
 }
 
-/// The parts every native MicroMachine holds: its manifest, its resource
+/// The parts every native ForgePrimitive holds: its manifest, its resource
 /// model, and the shared `execute` protocol.
 #[derive(Debug, Clone)]
 struct Native {
-    manifest: MicroMachineManifest,
+    manifest: ForgePrimitiveManifest,
     model: ResourceModel,
     capability: CapabilityRevision,
 }
@@ -335,8 +380,8 @@ impl Native {
         model_json: &str,
         source: &[u8],
     ) -> Result<Native> {
-        const OP: &str = "micromachine.table";
-        let manifest = MicroMachineManifest::parse(manifest_json)?;
+        const OP: &str = "primitive.table";
+        let manifest = ForgePrimitiveManifest::parse(manifest_json)?;
         manifest.check()?;
         let capability = manifest.capability_revision();
         if capability.to_string() != expected {
@@ -383,7 +428,7 @@ impl Native {
         declared_estimate(&self.manifest, Some(&self.model), applicability)
     }
 
-    /// The `execute` protocol shared by the native MicroMachines. `work` runs
+    /// The `execute` protocol shared by the native Forge Primitives. `work` runs
     /// only for an applicable input on a live token before the deadline, and
     /// returns the output with the steps it used.
     fn execute(
@@ -403,6 +448,7 @@ impl Native {
             steps_used: 0,
             seed: None,
             execution_receipt_ref: None,
+            witness: None,
             reason: Some(reason.to_string()),
         };
         if cancellation.is_cancelled() {
@@ -458,6 +504,7 @@ impl Native {
             steps_used,
             seed: None,
             execution_receipt_ref: None,
+            witness: None,
             reason: None,
         }
     }
@@ -466,12 +513,13 @@ impl Native {
 /// The build-time table from `id@revision` to the implementations compiled
 /// into this crate. Not a capability registry.
 pub struct Table {
-    machines: Vec<Box<dyn MicroMachine>>,
+    machines: Vec<Box<dyn ForgePrimitive>>,
 }
 
 impl Table {
     /// The table of this build: the answer normalizer, the exact equivalence
-    /// checker and the consensus reducer.
+    /// checker, the consensus reducer, the exact calculator and the
+    /// differential comparator.
     ///
     /// Refuses when an embedded manifest does not describe the code built
     /// here.
@@ -481,8 +529,66 @@ impl Table {
                 Box::new(AnswerNormalizer::new()?),
                 Box::new(ExactEquivalenceChecker::new()?),
                 Box::new(ConsensusReducer::new()?),
+                Box::new(ExactCalculator::new()?),
+                Box::new(DifferentialComparator::new()?),
+                Box::new(StaticInvariantChecker::new()?),
+                Box::new(PropertyFuzzGenerator::new()?),
+                Box::new(ConstraintSolver::new()?),
+                Box::new(PerfBenchOracle::new()?),
             ],
         })
+    }
+
+    /// Return a new table including an additional ForgePrimitive implementation
+    /// (for example a sandboxed solver or domain kernel). Refuses duplicate
+    /// `<id>@<revision>` entries. Being in a `Table` grants no authority.
+    pub fn with_machine(mut self, machine: Box<dyn ForgePrimitive>) -> Result<Table> {
+        let cap = machine.manifest().capability_revision();
+        if self
+            .machines
+            .iter()
+            .any(|m| m.manifest().capability_revision() == cap)
+        {
+            return Err(ForgeError::refused(
+                "primitive.table",
+                "id",
+                format!("{cap} is already present in this table"),
+            ));
+        }
+        self.machines.push(machine);
+        Ok(self)
+    }
+
+    /// Dynamically mount a sandboxed WebAssembly Forge Primitive plugin verified
+    /// against its manifest `artifact_digest`. Grants no authority.
+    pub fn with_wasm_plugin(
+        self,
+        manifest: ForgePrimitiveManifest,
+        wasm_bytes: &[u8],
+        max_steps: u64,
+        max_memory_bytes: u64,
+    ) -> Result<Table> {
+        let plugin = WasmPluginPrimitive::load(manifest, wasm_bytes, max_steps, max_memory_bytes)?;
+        self.with_machine(Box::new(plugin))
+    }
+
+    /// Execute a capability by name and attach an independently verifiable
+    /// [`ProofWitness`] when supported.
+    pub fn execute_with_witness(
+        &self,
+        capability: &str,
+        input: &TypedValue,
+        context: &Context,
+        cancellation: &CancelToken,
+    ) -> Result<ExecutionResult> {
+        let prim = self.lookup(capability)?;
+        let mut res = prim.execute(input, context, cancellation);
+        if res.status == ExecutionStatus::Success && res.witness.is_none() {
+            if let Some(out) = &res.output {
+                res.witness = build_builtin_witness(capability, &input.to_json(), &out.to_json());
+            }
+        }
+        Ok(res)
     }
 
     /// Every `id@revision` in the table, in table order.
@@ -493,12 +599,12 @@ impl Table {
             .collect()
     }
 
-    /// The MicroMachine for `capability` (`<id>@<revision>`).
+    /// The ForgePrimitive for `capability` (`<id>@<revision>`).
     ///
     /// Refuses a malformed reference and one the table does not hold. The
     /// revision is part of the key: another revision of a held id is absent.
-    pub fn lookup(&self, capability: &str) -> Result<&dyn MicroMachine> {
-        const OP: &str = "micromachine.lookup";
+    pub fn lookup(&self, capability: &str) -> Result<&dyn ForgePrimitive> {
+        const OP: &str = "primitive.lookup";
         let wanted = CapabilityRevision::parse(capability).ok_or_else(|| {
             ForgeError::refused(
                 OP,

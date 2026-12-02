@@ -1,0 +1,10 @@
+{
+  "schema": "axon-forge-intel.semantics/1",
+  "capability": "forge.intel.differential_comparator@1",
+  "statements": [
+    "Groups candidates into behavioral equivalence clusters by canonical sha256 fingerprint digest.",
+    "Quarantines generated tests that fail 100% of candidates only when at least 2 candidates exist and at least 1 passes every trusted test.",
+    "Never quarantines pinned trusted tests.",
+    "Ranks candidates hard-gate-first: trusted_all_passed, trusted_passed, active_generated_passed, smallest patch_lines, canonical candidate_ref."
+  ]
+}

@@ -305,6 +305,16 @@ impl Contract for PerformanceReportPayload {
                     ));
                 }
             }
+            if a.accepted.saturating_add(a.abstained) != a.tasks_total {
+                return Err(ForgeError::semantic(
+                    K,
+                    format!("$.arms[{n}].abstained"),
+                    format!(
+                        "accepted ({}) + abstained ({}) must equal tasks_total ({})",
+                        a.accepted, a.abstained, a.tasks_total
+                    ),
+                ));
+            }
         }
         Ok(())
     }

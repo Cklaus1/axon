@@ -155,8 +155,8 @@ fn i031_the_adapter_declares_no_authority_operation() {
     assert!(names_authority("register_check") && names_authority("Admit"));
     assert!(!names_authority("registered") && !names_authority("run_recorded"));
 
-    let names = function_names(&read("src/lib.rs"));
-    // Measured: 12 `fn` declarations in `src/lib.rs`, the crate's one source file.
+    let mut names = function_names(&read("src/lib.rs"));
+    names.extend(function_names(&read("src/snapshot.rs")));
     assert!(
         names.len() >= 12,
         "only {} functions read: {names:?}",
@@ -167,9 +167,10 @@ fn i031_the_adapter_declares_no_authority_operation() {
         hits.is_empty(),
         "I031: authority operations exposed: {hits:?}"
     );
-    let sources: Vec<_> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+    let mut sources: Vec<_> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
         .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(sources, ["lib.rs"], "a new source file is not scanned");
+    sources.sort();
+    assert_eq!(sources, ["lib.rs", "snapshot.rs"], "a new source file is not scanned");
 }

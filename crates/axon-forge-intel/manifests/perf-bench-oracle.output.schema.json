@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "perf bench oracle output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "baseline_p25_us",
+    "baseline_p50_us",
+    "baseline_p75_us",
+    "baseline_p95_us",
+    "best_candidate_ref",
+    "best_speedup_ppm",
+    "best_speedup_str",
+    "ranked",
+    "rejected_non_equivalent"
+  ],
+  "properties": {
+    "baseline_p25_us": {
+      "type": "integer"
+    },
+    "baseline_p50_us": {
+      "type": "integer"
+    },
+    "baseline_p75_us": {
+      "type": "integer"
+    },
+    "baseline_p95_us": {
+      "type": "integer"
+    },
+    "best_candidate_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "best_speedup_ppm": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "best_speedup_str": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ranked": {
+      "type": "array"
+    },
+    "rejected_non_equivalent": {
+      "type": "array"
+    }
+  }
+}

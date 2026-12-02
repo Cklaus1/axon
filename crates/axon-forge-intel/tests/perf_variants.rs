@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use axon_forge_intel::contracts::{
-    Backend, Contract, Effect, Fallback, MicroMachineManifest, Rewrite, DIRECT_NATIVE,
+    Backend, Contract, Effect, Fallback, ForgePrimitiveManifest, Rewrite, DIRECT_NATIVE,
 };
 use axon_forge_intel::error::ForgeError;
 use axon_forge_intel::pathway::{
@@ -36,7 +36,7 @@ fn digest(n: u64) -> String {
 
 /// A manifest whose implementations are `(id, backend, digest number)`; the
 /// first one listed is the reference implementation.
-fn manifest(implementations: &[(&str, Backend, u64)]) -> MicroMachineManifest {
+fn manifest(implementations: &[(&str, Backend, u64)]) -> ForgePrimitiveManifest {
     let entries: Vec<Value> = implementations
         .iter()
         .map(|(id, backend, n)| {
@@ -50,7 +50,7 @@ fn manifest(implementations: &[(&str, Backend, u64)]) -> MicroMachineManifest {
         })
         .collect();
     let value = json!({
-        "schema": "forge.intel.micromachine/1",
+        "schema": "forge.intel.primitive/1",
         "id": "math.rational_equivalence",
         "revision": "3",
         "kind": "deterministic_function",
@@ -67,12 +67,12 @@ fn manifest(implementations: &[(&str, Backend, u64)]) -> MicroMachineManifest {
         "fallback": {"mode": "refuse"},
         "provenance_ref": "test:prov"
     });
-    let m = MicroMachineManifest::from_value(&value).unwrap_or_else(|e| panic!("{e:?}\n{value}"));
+    let m = ForgePrimitiveManifest::from_value(&value).unwrap_or_else(|e| panic!("{e:?}\n{value}"));
     m.check().unwrap_or_else(|e| panic!("{e:?}\n{value}"));
     m
 }
 
-fn four() -> MicroMachineManifest {
+fn four() -> ForgePrimitiveManifest {
     manifest(&[
         ("ref", Backend::NativeCpu, 1),
         ("wasm-a", Backend::Wasm, 2),
@@ -200,7 +200,7 @@ fn proposal(pathway: &CompiledPathway, rewrite: Rewrite) -> CandidateRef {
 }
 
 fn listed(
-    contract: &MicroMachineManifest,
+    contract: &ForgePrimitiveManifest,
     incumbent: Incumbent<'_>,
     workload: &str,
 ) -> Vec<CandidateRef> {

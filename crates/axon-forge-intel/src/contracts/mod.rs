@@ -30,7 +30,7 @@
 //! # Identity
 //!
 //! [`Contract::doc_ref`] is the document reference: `cl22` of the canonical
-//! bytes. It is a content address, not the artifact identity. A MicroMachine is
+//! bytes. It is a content address, not the artifact identity. A ForgePrimitive is
 //! identified by [`ids::CapabilityRevision`]. A binding's identity is the PKG
 //! `FORGE-WSB` construction, which this build does not compute, so `doc_ref` on
 //! a [`WeightSpaceBinding`] is refused (spec row FI-94).
@@ -41,7 +41,7 @@ pub mod common;
 pub mod evidence;
 pub mod experiment;
 pub mod ids;
-pub mod micromachine;
+pub mod primitive;
 pub mod pathway;
 pub mod performance;
 pub mod seam;
@@ -51,15 +51,15 @@ pub mod ws_core;
 
 use serde_json::Value;
 
-use crate::error::{ForgeError, Result};
+use crate::error::Result;
 
 pub use common::{EvidenceClass, ExecutionStatus, Fallback, Metric, VerificationStatus};
 pub use evidence::{ClaimType, EvidenceKind, IntelligenceEvidencePayload};
 pub use experiment::{IntelligenceExperimentProfile, MutationClass, DIRECT_NATIVE};
 pub use ids::{is_ref, is_task_id, CapabilityRevision, ExperimentRef, Ref};
-pub use micromachine::{
-    Backend, Determinism, Implementation, MicroMachineContract, MicroMachineKind,
-    MicroMachineManifest, SideEffects,
+pub use primitive::{
+    Backend, Determinism, Implementation, ForgePrimitiveContract, ForgePrimitiveKind,
+    ForgePrimitiveManifest, SideEffects,
 };
 pub use pathway::{AppliedRewrite, Effect, PathwayEdge, PathwayGraph, PathwayNode, Rewrite};
 pub use performance::{
@@ -118,7 +118,7 @@ pub trait Contract: Sized {
 walk::str_enum! {
     /// The nine contract kinds, named as their PKG schema files.
     ContractKind {
-        MicroMachineManifest => "micromachine-manifest",
+        ForgePrimitiveManifest => "forge-primitive-manifest",
         IntelligenceEvidencePayload => "intelligence-evidence-payload",
         IntelligenceExperimentProfile => "intelligence-experiment-profile",
         IntelligenceStrategyProfile => "intelligence-strategy-profile",
@@ -140,7 +140,7 @@ fn each_layer<C: Contract>(value: &Value, semantic: bool) -> Result<()> {
 
 fn dispatch(kind: ContractKind, value: &Value, semantic: bool) -> Result<()> {
     match kind {
-        ContractKind::MicroMachineManifest => each_layer::<MicroMachineManifest>(value, semantic),
+        ContractKind::ForgePrimitiveManifest => each_layer::<ForgePrimitiveManifest>(value, semantic),
         ContractKind::IntelligenceEvidencePayload => {
             each_layer::<IntelligenceEvidencePayload>(value, semantic)
         }
@@ -173,8 +173,8 @@ pub fn validate_and_check(kind: ContractKind, json: &str) -> Result<()> {
 }
 
 /// The document reference of any strict JSON document: `cl22` of its canonical
-/// bytes. Refuses a weight-space binding, whose identity is the `FORGE-WSB`
-/// construction (spec row FI-94).
+/// bytes, or for a `WeightSpaceBinding` (`forge.intel.ws-binding/1`), its
+/// normative `FORGE-WSB/v1` identity (`sha256:...`).
 pub fn document_ref(json: &str) -> Result<String> {
     document_ref_of_value(&axon_canonical::parse_value(json)?)
 }
@@ -182,18 +182,9 @@ pub fn document_ref(json: &str) -> Result<String> {
 /// [`document_ref`] over a value that is already parsed.
 pub fn document_ref_of_value(value: &Value) -> Result<String> {
     if value.get("schema").and_then(Value::as_str) == Some(ws_binding::SCHEMA_TAG) {
-        return Err(binding_ref_refusal());
+        return WeightSpaceBinding::from_value(value)?.binding_id();
     }
     Ok(axon_canonical::digest_value(value)?)
-}
-
-pub(crate) fn binding_ref_refusal() -> ForgeError {
-    ForgeError::host_required(
-        "ref",
-        "a weight-space binding is identified by the FORGE-WSB construction over axon.cjson/1, \
-         which this build does not compute (FI-94); a cl22 document reference would be read as \
-         that identity",
-    )
 }
 
 /// Implements `serde::Serialize` for a contract through its `to_value`.
@@ -207,7 +198,7 @@ macro_rules! serialize_through_value {
     };
 }
 serialize_through_value!(
-    MicroMachineManifest,
+    ForgePrimitiveManifest,
     IntelligenceEvidencePayload,
     IntelligenceExperimentProfile,
     IntelligenceStrategyProfile,

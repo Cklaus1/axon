@@ -25,6 +25,10 @@ pub struct RunOracle {
     pub oracle_ref: String,
     /// The candidates the oracle is declared independent of.
     pub independent_of: Vec<String>,
+    /// The generator/method identities the oracle is declared independent of.
+    /// When non-empty, conflict resolution requires independence from every
+    /// method that produced a conflicting candidate, not only from answer text.
+    pub independent_of_methods: Vec<String>,
 }
 
 /// One run's completed result.
@@ -72,7 +76,13 @@ pub enum Event {
     },
     /// A run ended with this result.
     Completed(RunResult),
-    /// Cancellation of the remaining runs was requested.
+    /// Cancellation of a single named run was requested (e.g. a losing branch),
+    /// without cancelling other in-flight runs such as mandatory checks.
+    CancelRun {
+        /// The run asked to stop.
+        run_id: String,
+    },
+    /// Cancellation of all remaining runs was requested.
     CancelRequested,
     /// The budget for further runs is spent.
     BudgetExhausted,
@@ -205,6 +215,7 @@ struct Run<'a> {
 pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
     // 1. Drain: group every event by run. Flags are only recorded here.
     let mut runs: BTreeMap<&str, Run<'_>> = BTreeMap::new();
+    let mut cancelled_runs: BTreeSet<&str> = BTreeSet::new();
     let mut cancel_requested = false;
     let mut budget_exhausted = false;
     for event in &event_batch.events {
@@ -218,6 +229,10 @@ pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
                 if !run.results.contains(&result) {
                     run.results.push(result);
                 }
+            }
+            Event::CancelRun { run_id } => {
+                runs.entry(run_id).or_default();
+                cancelled_runs.insert(run_id);
             }
             Event::CancelRequested => cancel_requested = true,
             Event::BudgetExhausted => budget_exhausted = true,
@@ -233,7 +248,7 @@ pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
     let mut disputed: BTreeSet<&str> = BTreeSet::new();
     for (run_id, run) in &runs {
         match run.results.as_slice() {
-            [] if cancel_requested => {
+            [] if cancel_requested || cancelled_runs.contains(run_id) => {
                 counts.cancel_unconfirmed += 1;
                 liabilities.push((*run_id).to_string());
             }
@@ -282,16 +297,30 @@ pub fn reduce(event_batch: &EventBatch) -> ConsensusState {
         }
     } else if support.len() > 1 {
         let conflicting: Vec<&str> = support.keys().copied().collect();
+        let conflicting_methods: BTreeSet<&str> = support
+            .values()
+            .flat_map(|(methods, _)| methods.iter().copied())
+            .collect();
         let mut backed: BTreeSet<&str> = BTreeSet::new();
         let mut oracle_refs: BTreeSet<&str> = BTreeSet::new();
         for result in &eligible {
             let Some(oracle) = &result.oracle else {
                 continue;
             };
-            let independent = !oracle.oracle_ref.is_empty()
-                && conflicting
+            let candidates_ok = conflicting
+                .iter()
+                .all(|c| oracle.independent_of.iter().any(|i| i == c));
+            let methods_ok = if oracle.independent_of_methods.is_empty() {
+                true
+            } else {
+                // Every non-oracle method that produced a conflicting candidate must be
+                // declared independent of this oracle.
+                conflicting_methods
                     .iter()
-                    .all(|c| oracle.independent_of.iter().any(|i| i == c));
+                    .filter(|m| **m != result.method.as_str())
+                    .all(|m| oracle.independent_of_methods.iter().any(|im| im == m))
+            };
+            let independent = !oracle.oracle_ref.is_empty() && candidates_ok && methods_ok;
             if independent {
                 backed.insert(result.candidate.as_deref().unwrap_or(""));
                 oracle_refs.insert(&oracle.oracle_ref);
@@ -530,6 +559,9 @@ impl EventBatch {
                                 oracle_ref: r.string("oracle_ref", 1)?,
                                 independent_of: r
                                     .strings("independent_of", walk::ArrayRule::ANY)?,
+                                independent_of_methods: r
+                                    .strings_opt("independent_of_methods", walk::ArrayRule::ANY)?
+                                    .unwrap_or_default(),
                             };
                             r.finish()?;
                             Some(out)
@@ -546,14 +578,17 @@ impl EventBatch {
                         oracle,
                     })
                 }
+                "cancel_run" => Event::CancelRun {
+                    run_id: e.string("run_id", 1)?,
+                },
                 "cancel_requested" => Event::CancelRequested,
                 "budget_exhausted" => Event::BudgetExhausted,
                 other => {
                     return Err(e.refuse(
                         "type",
                         format!(
-                            "{other:?} is not one of started, completed, cancel_requested, \
-                             budget_exhausted"
+                            "{other:?} is not one of started, completed, cancel_run, \
+                             cancel_requested, budget_exhausted"
                         ),
                     ))
                 }

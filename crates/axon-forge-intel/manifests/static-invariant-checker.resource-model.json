@@ -1,0 +1,9 @@
+{
+  "schema": "axon-forge-intel.resource-model/1",
+  "capability": "forge.intel.static_invariant_checker@1",
+  "input_unit": "bytes of source code",
+  "max_input_units": 32768,
+  "step_unit": "one per source line scanned",
+  "worst_case_steps": 65536,
+  "worst_case_bytes": 131072
+}

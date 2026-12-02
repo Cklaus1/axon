@@ -1,4 +1,4 @@
-//! `MicroMachineManifest` (`micromachine-manifest.schema.json`).
+//! `ForgePrimitiveManifest` (`forge-primitive-manifest.schema.json`).
 
 use serde_json::Value;
 
@@ -8,13 +8,13 @@ use super::walk::{is_artifact_id, is_sha256_digest, str_enum, ArrayRule, Obj, Ou
 use super::{Contract, ContractKind};
 use crate::error::{ForgeError, Result};
 
-const K: &str = "micromachine-manifest";
+const K: &str = "forge-primitive-manifest";
 /// The `schema` constant of a manifest.
-pub const SCHEMA_TAG: &str = "forge.intel.micromachine/1";
+pub const SCHEMA_TAG: &str = "forge.intel.primitive/1";
 
 str_enum! {
-    /// What kind of non-neural capability a MicroMachine is.
-    MicroMachineKind {
+    /// What kind of non-neural capability a ForgePrimitive is.
+    ForgePrimitiveKind {
         DeterministicFunction => "deterministic_function",
         Algorithm => "algorithm",
         SymbolicSolver => "symbolic_solver",
@@ -44,7 +44,7 @@ str_enum! {
 }
 
 str_enum! {
-    /// The determinism a MicroMachine declares.
+    /// The determinism a ForgePrimitive declares.
     Determinism {
         Exact => "exact",
         DeterministicWithinProfile => "deterministic_within_profile",
@@ -53,7 +53,7 @@ str_enum! {
 }
 
 str_enum! {
-    /// The side effects a MicroMachine declares.
+    /// The side effects a ForgePrimitive declares.
     SideEffects {
         None => "none",
         ReadOnly => "read_only",
@@ -63,7 +63,7 @@ str_enum! {
 
 /// The `contract` object: what the capability takes, returns and means.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MicroMachineContract {
+pub struct ForgePrimitiveContract {
     pub input_schema_ref: String,
     pub output_schema_ref: String,
     pub semantics_ref: String,
@@ -85,12 +85,12 @@ pub struct Implementation {
 
 /// A non-neural capability contract with interchangeable implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MicroMachineManifest {
+pub struct ForgePrimitiveManifest {
     /// `^[a-z][a-z0-9_.-]{0,127}$`
     pub id: String,
     pub revision: String,
-    pub kind: MicroMachineKind,
-    pub contract: MicroMachineContract,
+    pub kind: ForgePrimitiveKind,
+    pub contract: ForgePrimitiveContract,
     /// At least one.
     pub implementations: Vec<Implementation>,
     pub reference_implementation_id: String,
@@ -104,7 +104,7 @@ pub struct MicroMachineManifest {
     pub provenance_ref: String,
 }
 
-impl MicroMachineManifest {
+impl ForgePrimitiveManifest {
     /// The capability revision identity, `<id>@<revision>`. Adding an
     /// implementation changes [`Contract::doc_ref`] and leaves this unchanged.
     pub fn capability_revision(&self) -> CapabilityRevision {
@@ -122,8 +122,8 @@ impl MicroMachineManifest {
     }
 }
 
-impl Contract for MicroMachineManifest {
-    const KIND: ContractKind = ContractKind::MicroMachineManifest;
+impl Contract for ForgePrimitiveManifest {
+    const KIND: ContractKind = ContractKind::ForgePrimitiveManifest;
 
     fn from_value(value: &Value) -> Result<Self> {
         let mut o = Obj::new(K, "$", value)?;
@@ -133,7 +133,7 @@ impl Contract for MicroMachineManifest {
         let kind = o.enumeration("kind")?;
         let contract = {
             let mut c = o.object("contract")?;
-            let out = MicroMachineContract {
+            let out = ForgePrimitiveContract {
                 input_schema_ref: c.string("input_schema_ref", 1)?,
                 output_schema_ref: c.string("output_schema_ref", 1)?,
                 semantics_ref: c.string("semantics_ref", 1)?,
@@ -161,7 +161,7 @@ impl Contract for MicroMachineManifest {
             i.finish()?;
             implementations.push(out);
         }
-        let out = MicroMachineManifest {
+        let out = ForgePrimitiveManifest {
             id,
             revision,
             kind,

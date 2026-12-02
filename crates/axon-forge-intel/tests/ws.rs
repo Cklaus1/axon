@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use axon_forge_intel::attach::evidence_payload;
 use axon_forge_intel::contracts::{
     document_ref, is_ref, validate_and_check, Contract, ContractKind, Dtype, EvidenceClass,
-    EvidenceKind, Exactness, ExecutionStatus, Lowering, MicroMachineManifest, NumericProfile,
+    EvidenceKind, Exactness, ExecutionStatus, Lowering, ForgePrimitiveManifest, NumericProfile,
     OverflowPolicy, ReaderKind, RuntimeSeamCapabilities, SeamOperations, Support,
     VerificationStatus, WeightSpaceCore, WireType, WriterKind,
 };
@@ -96,11 +96,11 @@ fn fixture_base(kind: &str) -> Value {
 }
 
 /// A `weight_space_core` manifest with a native reference implementation.
-fn manifest() -> MicroMachineManifest {
-    let mut doc = fixture_base("micromachine-manifest");
+fn manifest() -> ForgePrimitiveManifest {
+    let mut doc = fixture_base("forge-primitive-manifest");
     doc["id"] = json!("ws.bracket_depth");
     doc["kind"] = json!("weight_space_core");
-    let manifest = MicroMachineManifest::from_value(&doc).unwrap();
+    let manifest = ForgePrimitiveManifest::from_value(&doc).unwrap();
     manifest.check().unwrap();
     manifest
 }
@@ -1334,7 +1334,7 @@ fn i014_a_core_is_immutable_and_proved_or_empirically_qualified() {
 
     // The references: the manifest, its native reference entry, the
     // certificate's document reference, and the caller's evidence.
-    assert_eq!(document.micromachine_ref, "ws.bracket_depth@1");
+    assert_eq!(document.primitive_ref, "ws.bracket_depth@1");
     assert_eq!(document.native_reference_ref, "ws.bracket_depth@1#ref");
     let certificate = &compilation.body.certificate;
     let certificate_text = String::from_utf8(certificate.canonical_bytes().unwrap()).unwrap();
@@ -1469,7 +1469,7 @@ fn a_document_needs_the_callers_evidence_references() {
             } else {
                 doc[key] = value.clone();
             }
-            evidence.manifest = MicroMachineManifest::from_value(&doc).unwrap();
+            evidence.manifest = ForgePrimitiveManifest::from_value(&doc).unwrap();
         }
     };
     with(&|_| {}).unwrap();
@@ -1516,7 +1516,7 @@ fn a_document_needs_the_callers_evidence_references() {
     )) {
         Err(ForgeError::Semantic { kind, path, .. }) => assert_eq!(
             (kind, path.as_str()),
-            ("micromachine-manifest", "$.reference_implementation_id")
+            ("forge-primitive-manifest", "$.reference_implementation_id")
         ),
         other => panic!("{other:?}"),
     }
@@ -1764,4 +1764,45 @@ fn fit_binding_is_its_refusal_rule_and_nothing_else() {
     // support the read and 1/9 the read and the write.
     assert_eq!(refusals + host_required, 78_732);
     assert_eq!(host_required, 6561 / 3 * 3 + 6561 / 9 * 9);
+}
+
+#[test]
+fn host_precision_bf16_and_fp16_bounds_and_rounding() {
+    use axon_forge_intel::ws::{certify_for_host_precision, HostPrecision};
+
+    // Circuit computing x + y on [0, 300] + [0, 0] -> peak intermediate 300.
+    let circuit = Circuit {
+        wires: vec![
+            Wire::input("x", WireSpec::BoundedInt { min: 0, max: 300 }),
+            Wire::affine(
+                "y",
+                WireSpec::BoundedInt { min: 0, max: 300 },
+                Decimal::int(0),
+                &[("x", Decimal::int(1))],
+            ),
+        ],
+        outputs: vec!["y".to_string()],
+    }
+    .check()
+    .unwrap();
+    let profile = NumericProfile {
+        dtype: Dtype::Fp32,
+        overflow_policy: OverflowPolicy::Reject,
+        max_abs_intermediate: None,
+    };
+    // Exact in FP32 and FP16 (limit 2048), but exceeds BF16 exact integer limit (256).
+    certify_for_host_precision(&circuit, &profile, HostPrecision::Fp16).unwrap();
+    let err = certify_for_host_precision(&circuit, &profile, HostPrecision::Bf16).unwrap_err();
+    assert!(err.to_string().contains("256"), "{err}");
+
+    let sparse = axon_forge_intel::ws::sparse::lower(&circuit, Dtype::Fp32);
+    // 257 rounds to 256 in BF16 (round-to-nearest-even), but is exact in FP16.
+    assert_eq!(
+        sparse.run_at_precision(&[257], HostPrecision::Bf16).unwrap(),
+        vec![256]
+    );
+    assert_eq!(
+        sparse.run_at_precision(&[257], HostPrecision::Fp16).unwrap(),
+        vec![257]
+    );
 }

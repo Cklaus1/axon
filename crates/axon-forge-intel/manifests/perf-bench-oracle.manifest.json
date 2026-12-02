@@ -1,0 +1,42 @@
+{
+  "schema": "forge.intel.primitive/1",
+  "id": "forge.intel.perf_bench_oracle",
+  "revision": "1",
+  "kind": "oracle",
+  "contract": {
+    "input_schema_ref": "cl22:394abd4e6d93fe287fa9dd7b343fc34737dff1505b9229450374e19fff6021c4",
+    "output_schema_ref": "cl22:9f905f97e4b9dfa08a6cf28bbf8cd8bba65aa2af17e4a20f48cd4dbc62f6f616",
+    "semantics_ref": "cl22:286536c0831043a436b452d16876aab8e2bbd99047315b42850908fde3c42bea",
+    "preconditions": [
+      "baseline_samples_us contains positive integer microsecond timings with at least min_samples entries",
+      "candidates contains 1 to 64 uniquely identified candidate timing records with explicit equivalence booleans"
+    ],
+    "postconditions": [
+      "candidates with equivalent == false are always rejected and listed in rejected_non_equivalent",
+      "percentiles and speedup_ppm are computed using exact integer nearest-rank arithmetic with zero floating-point drift",
+      "best_candidate_ref is null unless an equivalent candidate satisfies sample floor, memory ceiling, speedup floor, and statistical dominance"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:a7b23e2b0a76440bf170bc6f497fc49295dae6394b54782f3de8d180296a3ed3",
+      "numeric_profile": "exact_integer_u128_ppm",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.perf_bench_oracle@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:42dab49ed59568613c0d373bdb6215c3edce5e5829ff3c5bb1500a86c110a4b7",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "accepts at most 64 candidates and 512 samples per series",
+    "does not execute benchmarks itself; judges caller-supplied isolated timing and equivalence measurements"
+  ],
+  "provenance_ref": "cl22:f5c51d13a01e20b1dda3a4c35a1ff82c184c2c46d2c74decdcf4216f5474d902"
+}

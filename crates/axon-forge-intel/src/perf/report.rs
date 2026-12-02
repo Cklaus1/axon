@@ -364,8 +364,8 @@ pub enum NoBreakEven {
     /// The four quantities are not in one unit.
     UnitMismatch {
         /// The units of discovery, maintenance, incumbent cost and candidate
-        /// cost, in that order.
-        units: [String; 4],
+        /// cost (or all lifecycle costs and arm costs), in order.
+        units: Vec<String>,
     },
     /// A lifecycle cost is negative.
     NegativeCost(&'static str),
@@ -391,9 +391,8 @@ impl fmt::Display for NoBreakEven {
             }
             NoBreakEven::UnitMismatch { units } => write!(
                 f,
-                "the quantities are in different units: discovery {}, maintenance {}, \
-                 incumbent cost {}, candidate cost {}",
-                units[0], units[1], units[2], units[3]
+                "the quantities are in different units: {}",
+                units.join(", ")
             ),
             NoBreakEven::NegativeCost(quantity) => write!(f, "{quantity} is negative"),
             NoBreakEven::OutOfRange => {
@@ -447,7 +446,7 @@ pub fn break_even(
     }
     if units.iter().any(|unit| *unit != units[0]) {
         return Err(NoBreakEven::UnitMismatch {
-            units: units.map(str::to_string),
+            units: units.iter().map(|u| (*u).to_string()).collect(),
         });
     }
     let [discovery, maintenance, incumbent, candidate] = values;
@@ -473,6 +472,81 @@ pub fn break_even(
         .ok_or(NoBreakEven::OutOfRange)?;
     // Both are counts of 10^-18, so the scale cancels in the quotient.
     let numerator = cost
+        .0
+        .unsigned_abs()
+        .checked_mul(u128::from(requests))
+        .ok_or(NoBreakEven::OutOfRange)?;
+    let count = numerator.div_ceil(saving.0.unsigned_abs());
+    u64::try_from(count.max(1)).map_err(|_| NoBreakEven::OutOfRange)
+}
+
+/// Full lifecycle break-even: `ceil((D + M) / s)` where
+/// `D = discovery + compilation + evaluation` and `M = maintenance`, all in the
+/// unit of `incumbent_cost` and `candidate_cost` (CP6 / PERFORMANCE-SPEC §6).
+pub fn break_even_lifecycle(
+    costs: &LifecycleCosts,
+    incumbent_cost: &Metric,
+    candidate_cost: &Metric,
+    requests: u64,
+) -> std::result::Result<u64, NoBreakEven> {
+    let named = [
+        ("discovery", &costs.discovery),
+        ("compilation", &costs.compilation),
+        ("evaluation", &costs.evaluation),
+        ("maintenance", &costs.maintenance),
+        ("incumbent cost", incumbent_cost),
+        ("candidate cost", candidate_cost),
+    ];
+    let mut values = [Decimal::ZERO; 6];
+    let mut units = [""; 6];
+    for (slot, (quantity, metric)) in named.into_iter().enumerate() {
+        match metric {
+            Metric::Unknown { unknown_reason } => {
+                return Err(NoBreakEven::Unknown {
+                    quantity,
+                    reason: unknown_reason.clone(),
+                })
+            }
+            Metric::Known { value, unit, .. } => {
+                values[slot] = Decimal::parse(value).ok_or(NoBreakEven::OutOfRange)?;
+                units[slot] = unit.as_str();
+            }
+        }
+    }
+    if units.iter().any(|unit| *unit != units[0]) {
+        return Err(NoBreakEven::UnitMismatch {
+            units: units.iter().map(|u| (*u).to_string()).collect(),
+        });
+    }
+    let [discovery, compilation, evaluation, maintenance, incumbent, candidate] = values;
+    for (quantity, value) in [
+        ("discovery", discovery),
+        ("compilation", compilation),
+        ("evaluation", evaluation),
+        ("maintenance", maintenance),
+    ] {
+        if value < Decimal::ZERO {
+            return Err(NoBreakEven::NegativeCost(quantity));
+        }
+    }
+    if requests == 0 {
+        return Err(NoBreakEven::NoRequests);
+    }
+    let saving = incumbent
+        .checked_sub(candidate)
+        .ok_or(NoBreakEven::OutOfRange)?;
+    if saving == Decimal::ZERO {
+        return Err(NoBreakEven::ZeroSaving);
+    }
+    if saving < Decimal::ZERO {
+        return Err(NoBreakEven::NegativeSaving);
+    }
+    let total_cost = discovery
+        .checked_add(compilation)
+        .and_then(|s| s.checked_add(evaluation))
+        .and_then(|s| s.checked_add(maintenance))
+        .ok_or(NoBreakEven::OutOfRange)?;
+    let numerator = total_cost
         .0
         .unsigned_abs()
         .checked_mul(u128::from(requests))
@@ -879,9 +953,8 @@ pub fn report(
     let matched = matched_by_arm[0];
     let break_even = if matched {
         // `arm` writes the cost metric of every arm.
-        break_even(
-            &m.lifecycle_costs.discovery,
-            &m.lifecycle_costs.maintenance,
+        break_even_lifecycle(
+            &m.lifecycle_costs,
             &incumbent.metrics[COST_METRIC],
             &candidate.metrics[COST_METRIC],
             incumbent.tasks_total,
@@ -945,7 +1018,8 @@ pub fn report(
 }
 
 /// Why the report makes no cost claim: the first unknown [`COST_METRIC`] of
-/// an arm, in report order, else an unknown `discovery` or `maintenance`;
+/// an arm, in report order, else an unknown lifecycle cost needed for
+/// break-even (`discovery`, `compilation`, `evaluation`, `maintenance`);
 /// `None` when all of them are known.
 fn cost_not_claimed(arms: &[PerformanceArm], costs: &LifecycleCosts) -> Option<String> {
     let unknown = |metric: Option<&Metric>| match metric {
@@ -960,6 +1034,8 @@ fn cost_not_claimed(arms: &[PerformanceArm], costs: &LifecycleCosts) -> Option<S
         .or_else(|| {
             [
                 ("discovery", &costs.discovery),
+                ("compilation", &costs.compilation),
+                ("evaluation", &costs.evaluation),
                 ("maintenance", &costs.maintenance),
             ]
             .into_iter()
@@ -1182,30 +1258,49 @@ fn axis<'a>(arm: &'a PerformanceArm, key: &str) -> std::result::Result<(Decimal,
     }
 }
 
-/// One arm as a point: more verified successes is better, less cost and less
-/// latency are better. The three are never combined into one number.
+/// One arm as a point: more verified successes is better; fewer wrong
+/// acceptances, less cost, less p50 latency and less p95 tail latency are
+/// better. The axes are never combined into one number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParetoPoint {
     /// The arm name.
     pub arm: String,
     /// Verified successes against the view's `tasks_total`.
     pub verified_successes: u64,
+    /// Wrongly accepted tasks (selective risk); fewer is better.
+    pub wrong_accepted: u64,
     /// [`COST_METRIC`], in the view's `cost_unit`.
     pub cost: Decimal,
-    /// [`LATENCY_METRIC`], in the view's `latency_unit`.
+    /// [`LATENCY_METRIC`] (`wall_ms_p50`), in the view's `latency_unit`.
     pub latency: Decimal,
+    /// Tail latency (`wall_ms_p95`), when known in `latency_unit`.
+    pub latency_p95: Option<Decimal>,
 }
 
 impl ParetoPoint {
-    /// Whether this point is no worse than `other` on all three axes and
-    /// better on at least one. Two equal points do not dominate each other.
+    /// Whether this point is no worse than `other` on every comparable axis
+    /// (verified successes, wrong acceptances, cost, p50 latency, and p95
+    /// latency when both arms report it) and better on at least one. Two equal
+    /// points do not dominate each other.
     pub fn dominates(&self, other: &ParetoPoint) -> bool {
+        let p95_no_worse = match (self.latency_p95, other.latency_p95) {
+            (Some(a), Some(b)) => a <= b,
+            _ => true,
+        };
+        let p95_better = match (self.latency_p95, other.latency_p95) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        };
         let no_worse = self.verified_successes >= other.verified_successes
+            && self.wrong_accepted <= other.wrong_accepted
             && self.cost <= other.cost
-            && self.latency <= other.latency;
+            && self.latency <= other.latency
+            && p95_no_worse;
         let better = self.verified_successes > other.verified_successes
+            || self.wrong_accepted < other.wrong_accepted
             || self.cost < other.cost
-            || self.latency < other.latency;
+            || self.latency < other.latency
+            || p95_better;
         no_worse && better
     }
 }
@@ -1266,11 +1361,17 @@ impl ParetoView {
                         return Err(format!("{key} is in {unit}, not {expected}"));
                     }
                 }
+                let latency_p95 = match axis(arm, "wall_ms_p95") {
+                    Ok((p95, p95_unit)) if p95_unit == latency_unit => Some(p95),
+                    _ => None,
+                };
                 Ok(ParetoPoint {
                     arm: arm.arm.clone(),
                     verified_successes: arm.verified_successes,
+                    wrong_accepted: arm.wrong_accepted,
                     cost,
                     latency,
+                    latency_p95,
                 })
             });
             match placed {
@@ -1311,8 +1412,14 @@ impl ParetoView {
                 Out::new()
                     .put("arm", p.arm.as_str())
                     .put("verified_successes", p.verified_successes)
+                    .put("wrong_accepted", p.wrong_accepted)
                     .put("cost", p.cost.to_string())
                     .put("latency", p.latency.to_string())
+                    .put(
+                        "latency_p95",
+                        p.latency_p95
+                            .map_or(Value::Null, |v| Value::String(v.to_string())),
+                    )
                     .done()
             })
             .collect();

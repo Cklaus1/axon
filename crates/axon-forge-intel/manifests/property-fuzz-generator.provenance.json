@@ -1,0 +1,8 @@
+{
+  "schema": "axon-forge-intel.provenance/1",
+  "capability": "forge.intel.property_fuzz_generator@1",
+  "origin": "written for the Axon repository under Forge RSI Wave",
+  "source_path": "crates/axon-forge-intel/src/primitive/fuzz_gen.rs",
+  "derived_from": [],
+  "learned": false
+}

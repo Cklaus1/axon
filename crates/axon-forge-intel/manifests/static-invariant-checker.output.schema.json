@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "static invariant checker output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "passed",
+    "violation_count",
+    "violations"
+  ],
+  "properties": {
+    "passed": {
+      "type": "boolean"
+    },
+    "violation_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "violations": {
+      "type": "array"
+    }
+  }
+}

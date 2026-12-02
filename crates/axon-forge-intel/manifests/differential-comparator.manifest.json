@@ -1,0 +1,41 @@
+{
+  "schema": "forge.intel.primitive/1",
+  "id": "forge.intel.differential_comparator",
+  "revision": "1",
+  "kind": "reducer",
+  "contract": {
+    "input_schema_ref": "cl22:18f3e3b0a8380a7c2a5353a8ae4b74ef9e7e5fb92c0369c90b0290682bf9d684",
+    "output_schema_ref": "cl22:cf8a09855ea2024466c0fb5e454cebf5fc57075c7fded3ae1d76ce75d90dcf1b",
+    "semantics_ref": "cl22:01f092df3609768b5d7e1252fb0f723ccaa0790b6d4b676f10ed534ac287ec64",
+    "preconditions": [
+      "the input is a record with candidates list of 1 to 64 unique candidate snapshots"
+    ],
+    "postconditions": [
+      "trusted tests are never quarantined",
+      "best_candidate_ref is null unless a candidate passes every trusted test",
+      "clusters group candidates by canonical sha256 fingerprint digest"
+    ]
+  },
+  "implementations": [
+    {
+      "implementation_id": "native_rust",
+      "backend": "native_cpu",
+      "artifact_digest": "sha256:1a155e16ab7553dd95eceab173c63c0e8adbbeac99ce24493e04a8282fd5540e",
+      "numeric_profile": "exact_integer_and_sha256",
+      "learned": false
+    }
+  ],
+  "reference_implementation_id": "native_rust",
+  "applicability_guard_ref": "forge.intel.differential_comparator@1#supports",
+  "determinism": "exact",
+  "side_effects": "none",
+  "resource_model_ref": "cl22:9c68d9575abaa7fb949cf34c500e21b3eb8ffad81c476584886b4e45a3914195",
+  "fallback": {
+    "mode": "refuse"
+  },
+  "known_limits": [
+    "accepts at most 64 candidates per invocation",
+    "quarantines generated tests only when >=2 candidates exist and >=1 passes all trusted tests"
+  ],
+  "provenance_ref": "cl22:c908a5aa3c2f07700a4db87e3bc46da198dade7576ab2d108da4d3d4f9abe21f"
+}

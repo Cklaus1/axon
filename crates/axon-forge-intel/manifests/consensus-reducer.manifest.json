@@ -1,5 +1,5 @@
 {
-  "schema": "forge.intel.micromachine/1",
+  "schema": "forge.intel.primitive/1",
   "id": "forge.intel.consensus_reducer",
   "revision": "1",
   "kind": "reducer",
@@ -20,7 +20,7 @@
     {
       "implementation_id": "native_rust",
       "backend": "native_cpu",
-      "artifact_digest": "sha256:3c2bf49de0e053e1d9be64880c2513bd4b86878fd523afc560ab534d64cc5052",
+      "artifact_digest": "sha256:1c9bcd3632201c99848d81017f8a51fb09bc1f568484133aa4f95963824ccd32",
       "numeric_profile": "exact_integer_counts",
       "learned": false
     }

@@ -1,0 +1,8 @@
+{
+  "schema": "axon-forge-intel.provenance/1",
+  "capability": "forge.intel.static_invariant_checker@1",
+  "origin": "written for the Axon repository under Forge RSI Wave",
+  "source_path": "crates/axon-forge-intel/src/primitive/static_check.rs",
+  "derived_from": [],
+  "learned": false
+}

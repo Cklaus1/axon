@@ -3,9 +3,10 @@
 //! Parsed and validated here; never produced by this build (spec row FI-94).
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::walk::{is_artifact_id, is_sha256_digest, str_enum, ArrayRule, Obj, Out};
-use super::{binding_ref_refusal, Contract, ContractKind};
+use super::{Contract, ContractKind};
 use crate::error::Result;
 
 const K: &str = "weight-space-binding";
@@ -367,17 +368,28 @@ impl Contract for WeightSpaceBinding {
     }
 
     /// The prose adds no rule this build can check without a host: the
-    /// identity, the site grant and the qualification are FI-94.
+    /// site grant and the qualification are FI-94.
     fn check(&self) -> Result<()> {
         Ok(())
     }
 
-    /// Refused. A binding is identified by the `FORGE-WSB` construction, which
-    /// this build does not compute; a `cl22` reference would be read as that
-    /// identity. Still validates the value first, so a malformed binding is
-    /// reported as malformed.
+    /// The `FORGE-WSB/v1` binding identity over canonical `axon.cjson/1` bytes:
+    /// `sha256:SHA256("FORGE-WSB" || 0x00 || "v1" || 0x00 || canonical_manifest)`.
     fn doc_ref(&self) -> Result<String> {
-        self.canonical_bytes()?;
-        Err(binding_ref_refusal())
+        self.binding_id()
+    }
+}
+
+impl WeightSpaceBinding {
+    /// Computes the normative `FORGE-WSB/v1` identity of this binding manifest
+    /// (`architecture/weight-space.md`):
+    /// `sha256:SHA256("FORGE-WSB" || 0x00 || "v1" || 0x00 || canonical_manifest)`.
+    pub fn binding_id(&self) -> Result<String> {
+        let bytes = self.canonical_bytes()?;
+        let digest = Sha256::new()
+            .chain_update(b"FORGE-WSB\0v1\0")
+            .chain_update(&bytes)
+            .finalize();
+        Ok(format!("sha256:{digest:x}"))
     }
 }

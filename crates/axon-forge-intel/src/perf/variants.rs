@@ -2,7 +2,7 @@
 //!
 //! [`variants`] lists what could be measured against an incumbent. It reads
 //! two things and nothing else: the implementations a
-//! [`MicroMachineManifest`] already names, and, when the incumbent is a
+//! [`ForgePrimitiveManifest`] already names, and, when the incumbent is a
 //! compiled pathway, the FI-8 rewrites that apply to its source. No model is
 //! asked, nothing is generated, built, run, applied or measured.
 //!
@@ -30,7 +30,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::contracts::walk::Out;
-use crate::contracts::{Contract, MicroMachineManifest, Rewrite};
+use crate::contracts::{Contract, ForgePrimitiveManifest, Rewrite};
 use crate::error::{ForgeError, Result};
 use crate::pathway::{sites, CompiledPathway};
 
@@ -130,7 +130,7 @@ impl serde::Serialize for CandidateRef {
 /// Refuses a manifest that fails its semantic layer, an incumbent
 /// implementation the manifest does not name, and an empty `workload_ref`.
 pub fn variants(
-    contract: &MicroMachineManifest,
+    contract: &ForgePrimitiveManifest,
     incumbent: Incumbent<'_>,
     workload_ref: &str,
 ) -> Result<Vec<CandidateRef>> {

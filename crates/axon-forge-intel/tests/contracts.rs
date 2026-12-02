@@ -12,7 +12,7 @@ use std::fmt::Debug;
 use axon_forge_intel::contracts::{
     document_ref, document_ref_of_value, validate, validate_and_check, BreakEven,
     CapabilityRevision, Contract, ContractKind, ExperimentRef, IntelligenceEvidencePayload,
-    IntelligenceExperimentProfile, IntelligenceStrategyProfile, Metric, MicroMachineManifest,
+    IntelligenceExperimentProfile, IntelligenceStrategyProfile, Metric, ForgePrimitiveManifest,
     PathwayGraph, PerformanceReportPayload, Ref, RuntimeSeamCapabilities, VerificationStatus,
     WeightSpaceBinding, WeightSpaceCore,
 };
@@ -202,7 +202,7 @@ fn fixture_parity_on_the_schema_layer() {
 fn patterns_are_enforced() {
     use ContractKind::*;
     for kind in [
-        MicroMachineManifest,
+        ForgePrimitiveManifest,
         PathwayGraph,
         WeightSpaceCore,
         WeightSpaceBinding,
@@ -219,9 +219,9 @@ fn patterns_are_enforced() {
     let scheme = format!("cl22:{HEX}");
     for bad in [upper.as_str(), short.as_str(), scheme.as_str(), HEX] {
         schema_refuses(
-            MicroMachineManifest,
+            ForgePrimitiveManifest,
             &with(
-                MicroMachineManifest,
+                ForgePrimitiveManifest,
                 "implementations.0.artifact_digest",
                 json!(bad),
             ),
@@ -307,14 +307,14 @@ fn patterns_are_enforced() {
 fn min_length_is_enforced() {
     use ContractKind::*;
     let cases: &[(ContractKind, &str, &str)] = &[
-        (MicroMachineManifest, "revision", "$.revision"),
+        (ForgePrimitiveManifest, "revision", "$.revision"),
         (
-            MicroMachineManifest,
+            ForgePrimitiveManifest,
             "contract.semantics_ref",
             "$.contract.semantics_ref",
         ),
         (
-            MicroMachineManifest,
+            ForgePrimitiveManifest,
             "applicability_guard_ref",
             "$.applicability_guard_ref",
         ),
@@ -565,8 +565,8 @@ fn unique_items_min_items_and_contains_are_enforced() {
         ),
     );
     schema_refuses(
-        MicroMachineManifest,
-        &with(MicroMachineManifest, "implementations", json!([])),
+        ForgePrimitiveManifest,
+        &with(ForgePrimitiveManifest, "implementations", json!([])),
         "$.implementations",
     );
     schema_refuses(
@@ -747,18 +747,18 @@ fn positional_arrays_variant_nulls_and_one_of_siblings_are_refused() {
         schema_refuses(*kind, &json!("x"), "$");
     }
     schema_refuses(
-        MicroMachineManifest,
+        ForgePrimitiveManifest,
         &with(
-            MicroMachineManifest,
+            ForgePrimitiveManifest,
             "contract",
             json!(["fixture:in", "fixture:out", "fixture:s"]),
         ),
         "$.contract",
     );
     schema_refuses(
-        MicroMachineManifest,
+        ForgePrimitiveManifest,
         &with(
-            MicroMachineManifest,
+            ForgePrimitiveManifest,
             "implementations.0",
             json!([
                 "ref",
@@ -823,7 +823,7 @@ fn positional_arrays_variant_nulls_and_one_of_siblings_are_refused() {
         json!(null),
         json!({"capability": {"capability_ref": "a@1"}}),
     ] {
-        for kind in [MicroMachineManifest, PathwayGraph] {
+        for kind in [ForgePrimitiveManifest, PathwayGraph] {
             assert!(
                 matches!(
                     validate(kind, &text(&with(kind, "fallback", bad.clone()))),
@@ -853,9 +853,9 @@ fn positional_arrays_variant_nulls_and_one_of_siblings_are_refused() {
         );
     }
     schema_refuses(
-        MicroMachineManifest,
+        ForgePrimitiveManifest,
         &with(
-            MicroMachineManifest,
+            ForgePrimitiveManifest,
             "kind",
             json!({"deterministic_function": null}),
         ),
@@ -890,7 +890,7 @@ fn positional_arrays_variant_nulls_and_one_of_siblings_are_refused() {
     );
 
     // A sibling beside a `oneOf` branch.
-    for kind in [MicroMachineManifest, PathwayGraph] {
+    for kind in [ForgePrimitiveManifest, PathwayGraph] {
         schema_refuses(
             kind,
             &with(
@@ -1083,7 +1083,7 @@ fn critical_path<C: Contract + PartialEq + Debug>() -> Vec<u8> {
 #[test]
 fn critical_path_for_every_type() {
     let all = [
-        critical_path::<MicroMachineManifest>(),
+        critical_path::<ForgePrimitiveManifest>(),
         critical_path::<IntelligenceEvidencePayload>(),
         critical_path::<IntelligenceExperimentProfile>(),
         critical_path::<IntelligenceStrategyProfile>(),
@@ -1101,7 +1101,7 @@ fn critical_path_for_every_type() {
 #[test]
 fn optional_fields_round_trip_when_present() {
     // Every optional property of every schema, present at once.
-    let mut mm = base(ContractKind::MicroMachineManifest);
+    let mut mm = base(ContractKind::ForgePrimitiveManifest);
     set(&mut mm, "contract.preconditions", json!(["p"]));
     set(&mut mm, "contract.postconditions", json!([]));
     set(&mut mm, "implementations.0.build_graph_ref", json!("bg"));
@@ -1113,7 +1113,7 @@ fn optional_fields_round_trip_when_present() {
         "fallback",
         json!({"mode": "capability", "capability_ref": "a.b@2"}),
     );
-    let typed = MicroMachineManifest::parse(&text(&mm)).unwrap();
+    let typed = ForgePrimitiveManifest::parse(&text(&mm)).unwrap();
     assert_eq!(typed.to_value(), mm);
     typed.check().unwrap();
     assert_eq!(
@@ -1384,27 +1384,19 @@ fn a_value_built_in_code_cannot_emit_non_conforming_bytes() {
 }
 
 #[test]
-fn a_binding_has_no_document_reference() {
+fn a_binding_uses_the_forge_wsb_v1_identity() {
     let doc = base(ContractKind::WeightSpaceBinding);
     let typed = WeightSpaceBinding::parse(&text(&doc)).unwrap();
-    assert!(matches!(
-        typed.doc_ref(),
-        Err(ForgeError::HostRequired { .. })
-    ));
-    assert!(matches!(
-        document_ref(&text(&doc)),
-        Err(ForgeError::HostRequired { .. })
-    ));
-    assert!(matches!(
-        document_ref_of_value(&doc),
-        Err(ForgeError::HostRequired { .. })
-    ));
-    let e = typed.doc_ref().unwrap_err();
-    assert_eq!(e.exit_code(), 3);
-    assert!(e.to_string().contains("FI-94"), "{e}");
-    // Its canonical bytes exist; only the identity is withheld.
-    typed.canonical_bytes().unwrap();
-    // Any other strict JSON document has one.
+    let id = typed.binding_id().unwrap();
+    assert!(id.starts_with("sha256:"), "{id}");
+    assert_eq!(id.len(), "sha256:".len() + 64);
+    assert_eq!(typed.doc_ref().unwrap(), id);
+    assert_eq!(document_ref(&text(&doc)).unwrap(), id);
+    assert_eq!(document_ref_of_value(&doc).unwrap(), id);
+    // Distinct from cl22 over raw canonical bytes (domain-separated by FORGE-WSB\0v1\0).
+    let canonical = typed.canonical_bytes().unwrap();
+    assert_ne!(id, axon_canonical::cl22(&canonical));
+    // Any other strict JSON document uses cl22.
     let r = document_ref("{\"b\":1,\"a\":[]}").unwrap();
     assert_eq!(r, document_ref(" { \"a\" : [ ] , \"b\" : 1 } ").unwrap());
     assert_eq!(r, axon_canonical::cl22(b"{\"a\":[],\"b\":1}"));
@@ -1611,9 +1603,9 @@ fn semantic_canonical_reference_forms() {
 
 #[test]
 fn semantic_no_dangling_reference_implementation() {
-    let kind = ContractKind::MicroMachineManifest;
+    let kind = ContractKind::ForgePrimitiveManifest;
     validate_and_check(kind, &text(&base(kind))).unwrap();
-    semantic_refuses::<MicroMachineManifest>(
+    semantic_refuses::<ForgePrimitiveManifest>(
         &with(kind, "reference_implementation_id", json!("fast")),
         "$.reference_implementation_id",
     );
@@ -1624,13 +1616,13 @@ fn semantic_no_dangling_reference_implementation() {
         .as_array_mut()
         .unwrap()
         .push(second.clone());
-    semantic_refuses::<MicroMachineManifest>(&two, "$.implementations[1].implementation_id");
+    semantic_refuses::<ForgePrimitiveManifest>(&two, "$.implementations[1].implementation_id");
     set(
         &mut two,
         "implementations.1.implementation_id",
         json!("fast"),
     );
-    let typed = MicroMachineManifest::parse(&text(&two)).unwrap();
+    let typed = ForgePrimitiveManifest::parse(&text(&two)).unwrap();
     typed.check().unwrap();
     assert_eq!(
         typed.reference_implementation().unwrap().implementation_id,
@@ -1638,7 +1630,7 @@ fn semantic_no_dangling_reference_implementation() {
     );
     // The capability identity ignores implementations; the document reference
     // does not.
-    let one = MicroMachineManifest::parse(&text(&base(kind))).unwrap();
+    let one = ForgePrimitiveManifest::parse(&text(&base(kind))).unwrap();
     assert_eq!(one.capability_revision(), typed.capability_revision());
     assert_ne!(one.doc_ref().unwrap(), typed.doc_ref().unwrap());
 }
@@ -1721,12 +1713,17 @@ fn semantic_counts_not_above_the_denominator() {
         set(&mut doc, path, json!(value));
         semantic_refuses::<PerformanceReportPayload>(&doc, refused_at);
     }
-    // At the denominator is allowed.
+    // At the denominator is allowed (with accepted + abstained == tasks_total).
     let mut at = canonical_report();
     set(&mut at, "arms.0.verified_successes", json!(10));
     set(&mut at, "arms.0.accepted", json!(10));
+    set(&mut at, "arms.0.abstained", json!(0));
     set(&mut at, "arms.0.wrong_accepted", json!(10));
     validate_and_check(ContractKind::PerformanceReportPayload, &text(&at)).unwrap();
+    // accepted + abstained != tasks_total is refused.
+    let mut mismatch = canonical_report();
+    set(&mut mismatch, "arms.0.abstained", json!(1));
+    semantic_refuses::<PerformanceReportPayload>(&mismatch, "$.arms[0].abstained");
     let mut twice = canonical_report();
     set(&mut twice, "arms.1.arm", json!("incumbent"));
     semantic_refuses::<PerformanceReportPayload>(&twice, "$.arms[1].arm");

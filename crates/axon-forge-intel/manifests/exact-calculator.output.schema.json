@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "exact calculator output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "rational",
+    "integer",
+    "decimal"
+  ],
+  "properties": {
+    "rational": {
+      "type": "string"
+    },
+    "integer": {
+      "type": "boolean"
+    },
+    "decimal": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

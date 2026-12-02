@@ -52,7 +52,10 @@ pub mod sparse;
 use std::fmt;
 
 pub use binding::{fit_binding, needed_operations, NeededOperation};
-pub use bounds::{certify, exact_integer_limit, BoundsCertificate, WireBound};
+pub use bounds::{
+    certify, certify_for_host_precision, exact_integer_limit, BoundsCertificate, HostPrecision,
+    WireBound,
+};
 pub use circuit::{Circuit, Decimal, Gate, Op, Term, TypedCircuit, TypedWire, Wire, WireSpec};
 pub use compile::{
     compile_core, core_document, CoreBody, CoreCompilation, CoreEvidence, CoreRequest, CoreSource,

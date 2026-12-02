@@ -14,13 +14,13 @@ Forge v0.4 cannot change Cortex. These are proposals for a future Cortex overlay
 
 ## CX-23 / CX-36 — no second learned format
 
-**G23-rNN-forge-no-format:** Forge emits learned functions only as CX-36 sources and packages. A MicroMachine manifest containing learned weights is rejected.
+**G23-rNN-forge-no-format:** Forge emits learned functions only as CX-36 sources and packages. A ForgePrimitive manifest containing learned weights is rejected.
 
 **G36-rNN-binding-boundary:** A weight-space binding is not a `.np`. Its separable learned components are `.np` releases admitted independently; admitting a component does not admit the binding.
 
 ## CX-34 — registration of non-neural capabilities
 
-**G34-rNN-micromachine-registration:** A MicroMachine or pathway graph is registered only through CX-11 admission, and Forge-local indexes are revision-bound projections.
+**G34-rNN-primitive-registration:** A ForgePrimitive or pathway graph is registered only through CX-11 admission, and Forge-local indexes are revision-bound projections.
 
 ## CX-32 — payload is not a verified property
 

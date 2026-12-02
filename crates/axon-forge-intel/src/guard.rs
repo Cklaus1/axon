@@ -848,3 +848,165 @@ impl GuardReport {
             .collect()
     }
 }
+
+/// Optional Forge Semantic (v0.3) diff summary passed into [`check_pipeline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticDiffSummary {
+    /// Content reference of the semantic diff artifact.
+    pub diff_ref: String,
+    /// Symbols modified or invalidated by the candidate change.
+    pub changed_symbols: Vec<String>,
+    /// Named invariants or contract properties potentially affected.
+    pub invariant_deltas: Vec<String>,
+    /// Risk tier reported by semantic analysis (e.g. `low`, `medium`, `high`).
+    pub risk_tier: String,
+}
+
+impl SemanticDiffSummary {
+    /// Serialize to canonical JSON.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "diff_ref": self.diff_ref,
+            "changed_symbols": self.changed_symbols,
+            "invariant_deltas": self.invariant_deltas,
+            "risk_tier": self.risk_tier,
+        })
+    }
+}
+
+/// Outcome of checking whether a synthesized reproducer is relevant to the change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelevanceDecision {
+    /// Reproducer targets the declared requirements or changed symbols.
+    Relevant,
+    /// Reproducer is demonstrably unrelated to the change and may be quarantined.
+    Irrelevant { reason: String },
+    /// Relevance cannot be proven; fail closed by keeping the reproducer active.
+    Uncertain { reason: String },
+}
+
+/// Pluggable reproducer generator hook for [`check_pipeline`].
+pub trait ReproducerSynthesizer {
+    /// Synthesize candidate reproducers for `diff_ref` against `requirement_ids`.
+    fn synthesize(
+        &self,
+        base_rev: &str,
+        diff_ref: &str,
+        requirement_ids: &[String],
+        semantic_diff: Option<&SemanticDiffSummary>,
+    ) -> Vec<Reproducer>;
+}
+
+/// Pluggable relevance filter hook for synthesized reproducers in [`check_pipeline`].
+///
+/// Caller-pinned reproducers in `requirements.reproducers` are NEVER passed to
+/// this filter and can never be dropped.
+pub trait RelevanceVerifier {
+    /// Judge whether a synthesized reproducer is relevant to the change.
+    fn check_relevance(
+        &self,
+        reproducer: &Reproducer,
+        requirement_ids: &[String],
+        semantic_diff: Option<&SemanticDiffSummary>,
+    ) -> RelevanceDecision;
+}
+
+/// A synthesized reproducer excluded by a [`RelevanceVerifier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredReproducer {
+    pub reproducer_id: String,
+    pub reason: String,
+}
+
+/// Result of running the full Guard pipeline ([`check_pipeline`]).
+#[derive(Debug, Clone)]
+pub struct GuardPipelineReport {
+    /// Underlying [`GuardReport`] produced by [`check`].
+    pub report: GuardReport,
+    /// Optional Forge Semantic (v0.3) diff summary attached to this check.
+    pub semantic_diff: Option<SemanticDiffSummary>,
+    /// IDs of reproducers added by the [`ReproducerSynthesizer`] and run.
+    pub synthesized_ids: Vec<String>,
+    /// Synthesized reproducers quarantined as irrelevant.
+    pub filtered_reproducers: Vec<FilteredReproducer>,
+}
+
+impl GuardPipelineReport {
+    /// Serialize the pipeline report to canonical JSON.
+    pub fn to_value(&self) -> Value {
+        let filtered: Vec<Value> = self
+            .filtered_reproducers
+            .iter()
+            .map(|f| json!({"reproducer_id": f.reproducer_id, "reason": f.reason}))
+            .collect();
+        json!({
+            "report": self.report.to_value(),
+            "semantic_diff": self.semantic_diff.as_ref().map(SemanticDiffSummary::to_value),
+            "synthesized_ids": self.synthesized_ids,
+            "filtered_reproducers": filtered,
+        })
+    }
+}
+
+/// Run the full Guard workflow: merge caller-pinned reproducers with optional
+/// synthesized reproducers, filter irrelevant synthesized reproducers (never
+/// dropping caller-pinned ones), attach optional Forge Semantic diff context,
+/// and execute [`check`].
+#[allow(clippy::too_many_arguments)]
+pub fn check_pipeline(
+    runner: &dyn ProcRunner,
+    repo_snapshot_ref: &str,
+    base_rev: &str,
+    diff_ref: &str,
+    requirements: &GuardRequirements,
+    semantic_diff: Option<SemanticDiffSummary>,
+    synthesizer: Option<&dyn ReproducerSynthesizer>,
+    relevance_verifier: Option<&dyn RelevanceVerifier>,
+) -> Result<GuardPipelineReport> {
+    let mut merged = requirements.clone();
+    let mut seen_ids: std::collections::BTreeSet<String> = merged
+        .reproducers
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
+    let mut synthesized_ids = Vec::new();
+    let mut filtered_reproducers = Vec::new();
+
+    if let Some(synth) = synthesizer {
+        let generated = synth.synthesize(
+            base_rev,
+            diff_ref,
+            &requirements.requirement_ids,
+            semantic_diff.as_ref(),
+        );
+        for rep in generated {
+            if rep.id.is_empty() || seen_ids.contains(&rep.id) {
+                continue;
+            }
+            if let Some(verifier) = relevance_verifier {
+                if let RelevanceDecision::Irrelevant { reason } = verifier.check_relevance(
+                    &rep,
+                    &requirements.requirement_ids,
+                    semantic_diff.as_ref(),
+                ) {
+                    filtered_reproducers.push(FilteredReproducer {
+                        reproducer_id: rep.id,
+                        reason,
+                    });
+                    continue;
+                }
+            }
+            seen_ids.insert(rep.id.clone());
+            synthesized_ids.push(rep.id.clone());
+            merged.reproducers.push(rep);
+        }
+    }
+
+    let report = check(runner, repo_snapshot_ref, base_rev, diff_ref, &merged)?;
+    Ok(GuardPipelineReport {
+        report,
+        semantic_diff,
+        synthesized_ids,
+        filtered_reproducers,
+    })
+}

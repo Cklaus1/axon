@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::contracts::walk::Out;
 use crate::contracts::Dtype;
 
+use super::bounds::HostPrecision;
 use super::circuit::{Op, TypedCircuit};
 use super::native::inputs_value;
 use super::{EvalError, InputSlot};
@@ -164,6 +165,37 @@ impl SparseProgram {
         Ok(outputs)
     }
 
+    /// Runs the program once simulating `precision` (including `bf16` and
+    /// `fp16` round-to-nearest-even arithmetic) to qualify host-precision
+    /// exactness (`architecture/weight-space.md`).
+    pub fn run_at_precision(
+        &self,
+        inputs: &[i64],
+        precision: HostPrecision,
+    ) -> Result<Vec<i64>, EvalError> {
+        let in_bounds = |slot: &u32| *slot < self.width;
+        if !self.layers.iter().all(|l| l.shape_ok(self.width))
+            || !self.inputs.iter().all(|i| in_bounds(&i.slot))
+            || !self.outputs.iter().all(in_bounds)
+        {
+            return Err(EvalError::Malformed);
+        }
+        let width = self.width as usize;
+        let mut outputs = vec![0; self.outputs.len()];
+        match precision {
+            HostPrecision::Int64 => forward(self, &mut vec![0i64; width], inputs, &mut outputs)?,
+            HostPrecision::Fp32 => forward(self, &mut vec![0.0f32; width], inputs, &mut outputs)?,
+            HostPrecision::Fp64 => forward(self, &mut vec![0.0f64; width], inputs, &mut outputs)?,
+            HostPrecision::Bf16 => {
+                forward(self, &mut vec![Bf16(0.0); width], inputs, &mut outputs)?
+            }
+            HostPrecision::Fp16 => {
+                forward(self, &mut vec![Fp16(0.0); width], inputs, &mut outputs)?
+            }
+        }
+        Ok(outputs)
+    }
+
     /// The JSON form. Coefficients are decimal strings.
     pub fn to_value(&self) -> Value {
         let strings =
@@ -248,6 +280,107 @@ macro_rules! float_scalar {
 
 float_scalar!(f32);
 float_scalar!(f64);
+
+/// Software BF16 scalar (round-to-nearest-even on every op).
+#[derive(Debug, Clone, Copy)]
+struct Bf16(f32);
+
+impl Bf16 {
+    fn round(x: f32) -> f32 {
+        if x.is_nan() || x.is_infinite() || x == 0.0 {
+            return x;
+        }
+        let bits = x.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+        f32::from_bits(rounded)
+    }
+}
+
+impl Scalar for Bf16 {
+    fn from_int(value: i64) -> Bf16 {
+        Bf16(Self::round(value as f32))
+    }
+
+    fn add_product(self, coefficient: i64, x: Bf16) -> Option<Bf16> {
+        let prod = Self::round(Self::round(coefficient as f32) * x.0);
+        Some(Bf16(Self::round(self.0 + prod)))
+    }
+
+    fn relu(self) -> Bf16 {
+        Bf16(self.0.max(0.0))
+    }
+
+    fn to_int(self) -> Option<i64> {
+        self.0.to_int()
+    }
+}
+
+/// Software IEEE-754 FP16 scalar (round-to-nearest-even on every op).
+#[derive(Debug, Clone, Copy)]
+struct Fp16(f32);
+
+impl Fp16 {
+    fn round(x: f32) -> f32 {
+        if x.is_nan() || x.is_infinite() || x == 0.0 {
+            return x;
+        }
+        let bits = x.to_bits();
+        let sign = bits & 0x8000_0000;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+        let mant = bits & 0x007F_FFFF;
+        if exp > 15 {
+            return f32::from_bits(sign | 0x7F80_0000); // overflow -> inf
+        }
+        if exp < -24 {
+            return f32::from_bits(sign); // underflow -> signed zero
+        }
+        if exp < -14 {
+            // Subnormal in fp16: shift right by (-14 - exp) + 13 bits from 24-bit significand.
+            let full = 0x0080_0000 | mant;
+            let shift = (-14 - exp + 13) as u32;
+            let half = 1u32 << (shift - 1);
+            let lsb = (full >> shift) & 1;
+            let rounded = (full + half - 1 + lsb) >> shift;
+            if rounded == 0 {
+                return f32::from_bits(sign);
+            }
+            let val = (rounded as f32) * 2.0f32.powi(-24);
+            return if sign != 0 { -val } else { val };
+        }
+        // Normal fp16: 10 mantissa bits (drop low 13 bits with RNE).
+        let lsb = (mant >> 13) & 1;
+        let rounded_mant = mant + 0x0FFF + lsb;
+        let (final_exp, final_mant) = if rounded_mant >= 0x0080_0000 {
+            (exp + 1, 0)
+        } else {
+            (exp, rounded_mant & 0x007F_E000)
+        };
+        if final_exp > 15 {
+            return f32::from_bits(sign | 0x7F80_0000);
+        }
+        f32::from_bits(sign | (((final_exp + 127) as u32) << 23) | final_mant)
+    }
+}
+
+impl Scalar for Fp16 {
+    fn from_int(value: i64) -> Fp16 {
+        Fp16(Self::round(value as f32))
+    }
+
+    fn add_product(self, coefficient: i64, x: Fp16) -> Option<Fp16> {
+        let prod = Self::round(Self::round(coefficient as f32) * x.0);
+        Some(Fp16(Self::round(self.0 + prod)))
+    }
+
+    fn relu(self) -> Fp16 {
+        Fp16(self.0.max(0.0))
+    }
+
+    fn to_int(self) -> Option<i64> {
+        self.0.to_int()
+    }
+}
 
 #[derive(Debug)]
 enum State {

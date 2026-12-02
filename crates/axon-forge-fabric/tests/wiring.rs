@@ -14,7 +14,10 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axon_forge_fabric::{FabricCheckRunner, FabricRunner};
+use axon_forge_fabric::{
+    hardware_isolated, FabricCheckRunner, FabricEnd, FabricRunner, FabricSuiteCheckRunner,
+    OperatorSuiteRequest,
+};
 use axon_forge_intel::attach::{evidence_payload, Observation};
 use axon_forge_intel::contracts::{
     Contract, EvidenceClass, EvidenceKind, ExecutionStatus, VerificationStatus,
@@ -504,4 +507,158 @@ fn guard_over_fabric_never_reads_a_refusal_as_no_regression() {
     let report = guard::check(&runner, "snapshot:s", "rev:base", "diff:d", &requirements).unwrap();
     assert_eq!(env.spawn_count(), 0);
     assert_eq!(report.status, GuardStatus::Inconclusive);
+}
+
+// --------------------------------------------------- operator suites & E3/E4 isolation
+
+#[test]
+fn operator_suite_runs_against_published_workspace_version_and_feeds_verify() {
+    use axon_fabric::workspace::{Quota, WorkspaceStore, WorkspaceTree};
+
+    let env = Env::new();
+    let cand_dir = env.root().join("cand_pkg");
+    std::fs::create_dir_all(&cand_dir).unwrap();
+    std::fs::write(cand_dir.join("lib.ax"), "fn double(n: i64) -> i64 { n * 2 }\n").unwrap();
+
+    let suite_dir = env.root().join("suite_pkg");
+    std::fs::create_dir_all(&suite_dir).unwrap();
+    std::fs::write(
+        suite_dir.join("suite.ax"),
+        "mod lib\nuse lib.{double}\n@[test]\nfn t_double() { assert_eq(double(21), 42) }\n",
+    )
+    .unwrap();
+
+    // Publish candidate WorkspaceVersion and compute suite's pinned WorkspaceVersion ref.
+    let mut cfg = env.config("op-suite");
+    let store = WorkspaceStore::open(&cfg.submit.state_dir, &common::scope().tenant_id).unwrap();
+    let cand_tree = WorkspaceTree::import_dir(&cand_dir, &Quota::default()).unwrap();
+    let cand_ref = store.publish(&cand_tree).unwrap();
+    let suite_tree = WorkspaceTree::import_dir(&suite_dir, &Quota::default()).unwrap();
+    let suite_ref = suite_tree.reference().as_str().to_string();
+
+    // Rewrite registry with the registered operator suite `suite-double`.
+    let reg_path = env.root().join("suite-registry.json");
+    std::fs::write(
+        &reg_path,
+        serde_json::json!({
+            "schema": "cortex-check-registry/1",
+            "executors": [{
+                "id": common::CHECK_ID,
+                "path": env.exe,
+                "sha256": common::sha256_file(&env.exe),
+            }],
+            "checks": [{
+                "id": "suite-double",
+                "visibility": "visible",
+                "root": suite_dir,
+                "entry": "suite.ax",
+                "workspace_version_ref": suite_ref,
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cfg.submit.registry = axon_cortex::runner::CheckRegistry::load(&reg_path).unwrap();
+
+    let runner = FabricRunner::new(cfg);
+    let suite_checks = FabricSuiteCheckRunner::new(&runner, |check, candidate| {
+        (check.method == "pinned_tests" && candidate.candidate_ref == GOOD).then(|| {
+            OperatorSuiteRequest::new(
+                "suite-double",
+                cand_ref.as_str(),
+                Duration::from_secs(60),
+            )
+            .with_filter("t_double")
+        })
+    });
+    assert!(
+        !axon_forge_intel::verify::CheckRunner::isolated(&suite_checks),
+        "process-scoped local config is not hardware-isolated"
+    );
+
+    let p = plan("contract:c", &obligation(EvidenceClass::E2, false), "strategy:s").unwrap();
+    let obs = run(
+        &p,
+        &candidates(&[GOOD]),
+        &oracle(&[GOOD]),
+        &suite_checks,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].execution_status, ExecutionStatus::Success);
+    assert_eq!(obs[0].verification_status, VerificationStatus::Pass);
+    assert!(obs[0].external_execution_ref.is_some());
+    assert_eq!(obs[0].details["check"]["backend"], "process_scoped/local-interpreter");
+    assert_eq!(obs[0].details["check"]["hardware_isolated"], false);
+}
+
+#[test]
+fn protected_linux_operator_suite_fails_closed_without_filter_or_qualification() {
+    let env = Env::new();
+    let mut cfg = env.config("protected-fail-closed");
+    cfg.required.hardware_isolation = true;
+    cfg.required.os = axon_loop_contracts::Os::Linux;
+    cfg.submit.linux = None;
+
+    let runner = FabricRunner::new(cfg);
+
+    // Missing named test filter: refused before submission per PSV-6.
+    let no_filter = runner.run_operator_suite(&OperatorSuiteRequest::new(
+        "suite-double",
+        "acf1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        Duration::from_secs(10),
+    ));
+    assert!(
+        matches!(no_filter.end, FabricEnd::NotSubmitted { ref reason } if reason.contains("named test filter")),
+        "got {:?}",
+        no_filter.end
+    );
+    assert!(!no_filter.hardware_isolated);
+    assert!(no_filter.outcome.execution_receipt_ref.is_none());
+
+    // Named filter present, but no qualified Linux microVM backend: refused before submission.
+    let no_linux = runner.run_operator_suite(
+        &OperatorSuiteRequest::new(
+            "suite-double",
+            "acf1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Duration::from_secs(10),
+        )
+        .with_filter("t_double"),
+    );
+    assert!(
+        matches!(no_linux.end, FabricEnd::NotSubmitted { ref reason } if reason.contains("linux-microvm-protected")),
+        "got {:?}",
+        no_linux.end
+    );
+    assert!(!no_linux.hardware_isolated);
+    assert!(no_linux.outcome.execution_receipt_ref.is_none());
+
+    // CheckRunner reports `isolated() == true` when hardware_isolation is required,
+    // allowing protected E3/E4 obligations to reach Fabric instead of being dropped.
+    let suite_checks = FabricSuiteCheckRunner::new(&runner, |_, _| None);
+    assert!(axon_forge_intel::verify::CheckRunner::isolated(&suite_checks));
+}
+
+#[test]
+fn hardware_isolated_predicate_holds_only_for_protected_microvm_receipt() {
+    let env = Env::new();
+    let obs = observe(&env, "pred", EvidenceClass::E2, &[], &[GOOD]);
+    assert_eq!(obs[0].verification_status, VerificationStatus::Pass);
+    let (mut receipt, _) = env.recorded_receipt("pred-1");
+
+    let mut req = env.config("pred-cfg").required;
+    req.hardware_isolation = true;
+    req.os = axon_loop_contracts::Os::Linux;
+
+    // Local interpreter receipt is never hardware-isolated even when required.
+    assert!(!hardware_isolated(&req, &receipt));
+
+    // Only a receipt naming `linux-microvm-protected` with `required.hardware_isolation = true` passes.
+    receipt.backend_profile_ref = axon_loop_contracts::OpaqueRef::new("linux-microvm-protected").unwrap();
+    assert!(hardware_isolated(&req, &receipt));
+
+    // If caller did not require hardware isolation, predicate stays false.
+    req.hardware_isolation = false;
+    assert!(!hardware_isolated(&req, &receipt));
 }

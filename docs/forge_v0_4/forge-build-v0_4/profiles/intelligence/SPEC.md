@@ -13,15 +13,15 @@ Objective: independently verified task success per total resource spent, with qu
 - CX-22 section 6 forbids collapsing quality, latency and cost into one unreviewed scalar. The Performance Compiler reports a Pareto set and never a single score (section 8).
 - A Neural Program's output is a `ProposedValue` (CX-36 section 12). Forge verification MAY check it and emit an evidence payload; that does not construct a proof witness.
 
-## 3. MicroMachines
+## 3. Forge Primitives
 
-A MicroMachine is a versioned non-neural capability: a contract plus one or more interchangeable implementations. `architecture/micromachine-abi.md` and `schemas/micromachine-manifest.schema.json` are normative.
+A ForgePrimitive is a versioned non-neural capability: a contract plus one or more interchangeable implementations. `architecture/forge-primitive-abi.md` and `schemas/forge-primitive-manifest.schema.json` are normative.
 
 - Identity is independent of implementation. A change to input or output meaning is a new contract revision.
-- Every MicroMachine names a reference implementation. Optimized implementations are qualified against it.
-- A MicroMachine MUST declare an executable applicability guard. Unsupported or unknown input returns `Unsupported` or `Unknown`, never a partial answer.
+- Every ForgePrimitive names a reference implementation. Optimized implementations are qualified against it.
+- A ForgePrimitive MUST declare an executable applicability guard. Unsupported or unknown input returns `Unsupported` or `Unknown`, never a partial answer.
 - A manifest carries no lifecycle state and no learned weights.
-- Learned capabilities are Neural Programs, not MicroMachines.
+- Learned capabilities are Neural Programs, not Forge Primitives.
 
 ## 4. Verification engine
 

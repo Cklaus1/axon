@@ -1,0 +1,6 @@
+{
+  "schema": "forge.intel.primitive-provenance/1",
+  "capability": "forge.intel.perf_bench_oracle@1",
+  "author": "axon-forge-intel",
+  "source_path": "crates/axon-forge-intel/src/primitive/perf_bench.rs"
+}

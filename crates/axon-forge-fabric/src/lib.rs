@@ -47,9 +47,10 @@
 //!   process-scoped interpreter backend isolates nothing, so an observation
 //!   built on its receipt stays at evidence class E2 under the Forge payload
 //!   rule (`axon_forge_intel::attach::Observation::capped`). The
-//!   hardware-isolated profile serves only the operator-suite form, which a
-//!   process request cannot name, so no run through this crate is reported
-//!   as isolated today.
+//!   hardware-isolated profile (`linux-microvm-protected`) serves operator
+//!   suites (`check:<id>`) with a named test over a published
+//!   `WorkspaceVersion`, submitted via [`FabricRunner::run_operator_suite`]
+//!   and [`FabricSuiteCheckRunner`].
 //!
 //! # Mapping
 //!
@@ -67,7 +68,7 @@
 
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axon_fabric::psv::EvidenceClass as FabricEvidenceClass;
 use axon_fabric::{Submission, SubmitConfig};
@@ -75,9 +76,14 @@ use axon_forge_intel::contracts::ExecutionStatus;
 use axon_forge_intel::proc::{CancelToken, ProcEnd, ProcOutcome, ProcRequest, ProcRunner};
 use axon_forge_intel::verify::{Candidate, CheckOutcome, CheckRunner, CheckVerdict, PlannedCheck};
 use axon_loop_contracts::{
-    ExecutionReceipt, JobKind, Limits, ReceiptStatus, ReceiptVerification, Required,
+    ExecutionReceipt, JobKind, Limits, Os, ReceiptStatus, ReceiptVerification, Required,
 };
 use serde_json::{json, Map, Value};
+
+pub mod snapshot;
+pub use snapshot::{
+    FirecrackerSnapshotPool, MicroVmSnapshotManifest, SnapshotRestorePlan, PROTECTED_PROFILE,
+};
 
 /// The name of this seam in an observation's details.
 pub const SEAM: &str = "axon-fabric";
@@ -193,6 +199,68 @@ pub fn hardware_isolated(required: &Required, receipt: &ExecutionReceipt) -> boo
         && axon_fabric::backend::ALL.iter().any(|profile| {
             profile.hardware_isolation && profile.id == receipt.backend_profile_ref.as_str()
         })
+}
+
+/// An operator-registered check suite (`check:<suite_id>`) judging a published
+/// `WorkspaceVersion` under Compute Fabric.
+///
+/// Unlike [`ProcRequest`], which names a single candidate file and can only
+/// execute on a process-scoped backend (capped at E2), an operator suite over a
+/// published `WorkspaceVersion` with a named test filter satisfies Compute
+/// Fabric's PSV-6 contract for `linux-microvm-protected` and can legally yield
+/// hardware-isolated receipts (E3/E4) when a qualified Linux microVM backend is
+/// configured and executes the suite.
+#[derive(Debug, Clone)]
+pub struct OperatorSuiteRequest {
+    /// Suite id registered in the operator check registry (without the `check:` prefix).
+    pub suite_id: String,
+    /// Optional test filter (`argv[1]`). Mandatory when `required.hardware_isolation`
+    /// and `required.os == Os::Linux` (`linux-microvm-protected` PSV-6 rule).
+    pub test_filter: Option<String>,
+    /// Published `WorkspaceVersion` reference (`acf1:...`) in Fabric's workspace store.
+    pub workspace_version_ref: String,
+    /// Per-run wall-time ceiling (clamped to `FabricConfig::limits.wall_time_ms`).
+    pub deadline: Duration,
+    /// Per-run output byte ceiling (clamped to `FabricConfig::limits.output_bytes`).
+    pub max_output_bytes: usize,
+    /// Optional pre-submission cancellation token.
+    pub cancel: Option<CancelToken>,
+}
+
+impl OperatorSuiteRequest {
+    /// Create a request for `suite_id` judging `workspace_version_ref`.
+    pub fn new(
+        suite_id: impl Into<String>,
+        workspace_version_ref: impl Into<String>,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            suite_id: suite_id.into(),
+            test_filter: None,
+            workspace_version_ref: workspace_version_ref.into(),
+            deadline,
+            max_output_bytes: 1024 * 1024,
+            cancel: None,
+        }
+    }
+
+    /// Pin a named test inside the operator suite (required for `linux-microvm-protected`).
+    pub fn with_filter(mut self, filter: impl Into<String>) -> Self {
+        self.test_filter = Some(filter.into());
+        self
+    }
+
+    /// Override the maximum output byte ceiling.
+    pub fn with_max_output(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
+    /// Attach a pre-submission cancellation token.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
 }
 
 /// A process runner that runs a registered check under Compute Fabric.
@@ -417,6 +485,186 @@ impl FabricRunner {
                 file, &bytes,
             ),
         })
+    }
+
+    /// Run an operator-registered check suite (`check:<suite_id>`) over a
+    /// published `WorkspaceVersion` under Compute Fabric.
+    ///
+    /// When `config.required.hardware_isolation` and `config.required.os == Os::Linux`,
+    /// targets `linux-microvm-protected` using the qualified guest interpreter
+    /// (`axon_fabric::backend::LINUX_GUEST_AXON_ID`) and enforces a named test filter
+    /// (PSV-6). Fails closed if the guest qualification is missing, if Fabric refuses,
+    /// or if the resulting receipt does not name a hardware-isolated backend.
+    pub fn run_operator_suite(&self, request: &OperatorSuiteRequest) -> FabricRun {
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return FabricRun {
+                end: FabricEnd::Cancelled,
+                outcome: ProcOutcome::ended(ProcEnd::Cancelled),
+                operation_id: None,
+                submission: None,
+                hardware_isolated: false,
+            };
+        }
+        let not_submitted = |reason: String| FabricRun {
+            outcome: ProcOutcome::ended(ProcEnd::SpawnFailed(format!(
+                "not submitted to Fabric: {reason}"
+            ))),
+            end: FabricEnd::NotSubmitted { reason },
+            operation_id: None,
+            submission: None,
+            hardware_isolated: false,
+        };
+        if request.suite_id.is_empty()
+            || request.suite_id.starts_with("check:")
+            || request.suite_id.chars().any(char::is_whitespace)
+        {
+            return not_submitted(format!(
+                "suite_id {:?} must be a non-empty plain identifier without the `check:` prefix",
+                request.suite_id
+            ));
+        }
+        if request.workspace_version_ref.is_empty() {
+            return not_submitted(
+                "workspace_version_ref must name a published WorkspaceVersion".into(),
+            );
+        }
+        let config = &self.config;
+        let protected_linux =
+            config.required.hardware_isolation && config.required.os == Os::Linux;
+        if protected_linux
+            && request
+                .test_filter
+                .as_deref()
+                .is_none_or(|f| f.trim().is_empty())
+        {
+            return not_submitted(
+                "linux-microvm-protected runs an operator suite only with a named test filter"
+                    .into(),
+            );
+        }
+        let (executable_ref, executable_digest) = if protected_linux {
+            let Some(linux) = config.submit.linux.as_ref() else {
+                return not_submitted(
+                    "hardware_isolation on Linux requires a qualified linux-microvm-protected \
+                     backend in SubmitConfig::linux"
+                        .into(),
+                );
+            };
+            let q = match linux.qualification() {
+                Ok(q) => q,
+                Err(e) => {
+                    return not_submitted(format!(
+                        "linux-microvm-protected qualification invalid: {e}"
+                    ))
+                }
+            };
+            (
+                axon_fabric::backend::LINUX_GUEST_AXON_ID.to_string(),
+                axon_fabric::submit::linux_guest_executable_digest(&q.guest_axon_sha256)
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            let entry = match config.submit.registry.get(&config.check_id) {
+                Ok(e) => e,
+                Err(e) => return not_submitted(e.to_string()),
+            };
+            (
+                config.check_id.clone(),
+                axon_fabric::submit::executable_digest(&config.check_id, entry)
+                    .as_str()
+                    .to_string(),
+            )
+        };
+
+        let mut argv = vec![format!("check:{}", request.suite_id)];
+        if let Some(filter) = &request.test_filter {
+            argv.push(filter.clone());
+        }
+
+        let n = self.submitted.fetch_add(1, Ordering::Relaxed) + 1;
+        let operation_id = format!("{}-{n}", config.operation_prefix);
+        let deadline_ms = u64::try_from(request.deadline.as_millis()).unwrap_or(u64::MAX);
+        let output_bytes = u64::try_from(request.max_output_bytes).unwrap_or(u64::MAX);
+        let limits = Limits {
+            wall_time_ms: config.limits.wall_time_ms.min(deadline_ms).max(1),
+            output_bytes: config.limits.output_bytes.min(output_bytes).max(1),
+            ..config.limits.clone()
+        };
+        let body = json!({
+            "schema": "acf-compute-request/1",
+            "operation_id": operation_id,
+            "task_id": config.task_id,
+            "trial_id": config.trial_id,
+            "attempt_id": format!("attempt-{n}"),
+            "principal_ref": config.principal_ref,
+            "grant_ref": config.grant_ref,
+            "approval_ref": null,
+            "job_kind": JobKind::RegisteredCheck,
+            "registered_executable_ref": executable_ref,
+            "executable_digest": executable_digest,
+            "workspace_version_ref": request.workspace_version_ref,
+            "semantic_state_ref": null,
+            "policy_digest": config.policy_digest,
+            "required": config.required,
+            "limits": limits,
+            "argv": argv,
+            "result_schema_ref": "cortex-check-report/1",
+        });
+
+        let started = Instant::now();
+        let answer = axon_fabric::submit(&body.to_string(), &config.submit);
+        let elapsed = started.elapsed();
+
+        let submission = match answer {
+            Ok(submission) => submission,
+            Err(error) => {
+                let kind = error.kind();
+                let reason = error.to_string();
+                return FabricRun {
+                    outcome: ProcOutcome::ended(ProcEnd::SpawnFailed(format!(
+                        "Fabric refused the request ({kind}): {reason}"
+                    )))
+                    .with_elapsed(elapsed),
+                    end: FabricEnd::Refused { kind, reason },
+                    operation_id: Some(operation_id),
+                    submission: None,
+                    hardware_isolated: false,
+                };
+            }
+        };
+
+        let (end, proc_end, receipt_ref) =
+            judge(&submission, &operation_id, &request.workspace_version_ref);
+        let mut outcome = ProcOutcome::ended(proc_end).with_elapsed(elapsed);
+        if receipt_ref.is_some() {
+            if let Some(report) = &submission.check_report {
+                outcome.stdout = report.to_string().into_bytes();
+            }
+        }
+        if let Some(reason) = &submission.reason {
+            outcome.stderr = reason.clone().into_bytes();
+        }
+        for stream in [&mut outcome.stdout, &mut outcome.stderr] {
+            if stream.len() > request.max_output_bytes {
+                stream.truncate(request.max_output_bytes);
+                outcome.output_truncated = true;
+            }
+        }
+        let isolated =
+            receipt_ref.is_some() && hardware_isolated(&config.required, &submission.receipt);
+        outcome.execution_receipt_ref = receipt_ref;
+        FabricRun {
+            end,
+            outcome,
+            operation_id: Some(operation_id),
+            submission: Some(submission),
+            hardware_isolated: isolated,
+        }
     }
 }
 
@@ -665,5 +913,67 @@ where
             request.cancel = Some(cancel.clone());
         }
         self.runner.run_recorded(&request).check_outcome()
+    }
+}
+
+/// A [`CheckRunner`] that executes operator-registered check suites (`check:<id>`)
+/// over published `WorkspaceVersion`s via [`FabricRunner::run_operator_suite`].
+///
+/// When backed by a `FabricConfig` requiring `hardware_isolation = true` and a
+/// qualified `linux-microvm-protected` backend, receipts legally carry
+/// `execution_hardware_isolated = true`, unblocking E3/E4 Forge observations.
+pub struct FabricSuiteCheckRunner<'a, F> {
+    runner: &'a FabricRunner,
+    request_for: F,
+}
+
+impl<'a, F> FabricSuiteCheckRunner<'a, F>
+where
+    F: Fn(&PlannedCheck, &Candidate) -> Option<OperatorSuiteRequest>,
+{
+    /// `request_for` maps a planned check and candidate to an operator suite request,
+    /// or `None` when no suite applies (reported as not run).
+    pub fn new(runner: &'a FabricRunner, request_for: F) -> Self {
+        FabricSuiteCheckRunner {
+            runner,
+            request_for,
+        }
+    }
+}
+
+impl<F> CheckRunner for FabricSuiteCheckRunner<'_, F>
+where
+    F: Fn(&PlannedCheck, &Candidate) -> Option<OperatorSuiteRequest>,
+{
+    fn isolated(&self) -> bool {
+        self.runner.config.required.hardware_isolation
+    }
+
+    fn run_check(
+        &self,
+        check: &PlannedCheck,
+        candidate: &Candidate,
+        cancel: &CancelToken,
+    ) -> CheckOutcome {
+        let Some(mut request) = (self.request_for)(check, candidate) else {
+            let mut details = Map::new();
+            details.insert("seam".into(), SEAM.into());
+            details.insert("end".into(), "not_submitted".into());
+            details.insert(
+                "reason".into(),
+                "the caller maps this check on this candidate to no operator suite request".into(),
+            );
+            return CheckOutcome {
+                execution_status: ExecutionStatus::Unsupported,
+                verdict: None,
+                details,
+                execution_receipt_ref: None,
+                execution_hardware_isolated: false,
+            };
+        };
+        if cancel.is_cancelled() {
+            request.cancel = Some(cancel.clone());
+        }
+        self.runner.run_operator_suite(&request).check_outcome()
     }
 }

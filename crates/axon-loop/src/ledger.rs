@@ -231,6 +231,102 @@ pub enum Event {
         performance_report_refs: Vec<Ref>,
         evidence_payload_refs: Vec<Ref>,
     },
+    /// CX-11 / CX-34 live Forge Primitive admission (`crate::primitives`;
+    /// manifest bytes in `forge-primitives/`). Gated on a `SUBMIT_READY` CX-33
+    /// evaluation verdict.
+    PrimitiveAdmitted {
+        capability: String,
+        manifest_ref: Ref,
+        artifact_digest: String,
+        experiment_id: String,
+        intake_ref: Ref,
+        issuer_ref: axon_loop_contracts::OpaqueRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_uri: Option<String>,
+    },
+    /// Cortex Loop v2 multi-generation receipt (`crate::cortex_loop`; receipt
+    /// bytes in `cortex-loop-receipts/`). Enforces hard `WrongAcc == 0`,
+    /// monotonic accuracy ratchet, and epoch fencing.
+    CortexLoopGeneration {
+        campaign_id: String,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_generation: Option<u64>,
+        campaign_epoch: u64,
+        receipt_ref: Ref,
+        incumbent_ref: String,
+        candidate_ref: String,
+        promoted: bool,
+        pass_rate_bps: u64,
+        wrong_accepted: u64,
+        tokens_per_solve: u64,
+        p50_speedup_x100: u64,
+        wall_ms: u64,
+        primitive_offload_bps: u64,
+        #[serde(default)]
+        lever_kinds: Vec<String>,
+        #[serde(default)]
+        active_primitive_refs: Vec<String>,
+        #[serde(default)]
+        guard_reproducer_refs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        editswap_sha256: Option<String>,
+        #[serde(default)]
+        rejected_mutation_ids: Vec<String>,
+        issuer_ref: axon_loop_contracts::OpaqueRef,
+    },
+    /// Cortex Loop v2 atomic rollback restoring an earlier verified generation
+    /// and recording a permanent negative hypothesis.
+    CortexLoopRollback {
+        campaign_id: String,
+        from_generation: u64,
+        to_generation: u64,
+        campaign_epoch: u64,
+        reason: String,
+        rolled_back_ref: String,
+        restored_ref: String,
+        negative_mutation_id: String,
+        issuer_ref: axon_loop_contracts::OpaqueRef,
+    },
+    /// Cortex Loop v3 offline EditSwap weight consolidation graduation
+    /// (zero online learning; C4-pinned `adapter_sha256`, `WrongAcc == 0`).
+    CortexLoopWeightConsolidation {
+        campaign_id: String,
+        generation: u64,
+        campaign_epoch: u64,
+        student_model: String,
+        adapter_name: String,
+        adapter_sha256: String,
+        pairs_count: u64,
+        heldout_pass_rate_bps: u64,
+        heldout_wrong_accepted: u64,
+        receipt_ref: Ref,
+        issuer_ref: axon_loop_contracts::OpaqueRef,
+    },
+    /// Cortex Loop v3 counterfactual leave-one-out pruning decision retiring
+    /// dead-weight primitives, rules, or adapters cleanly.
+    CortexLoopPruning {
+        campaign_id: String,
+        campaign_epoch: u64,
+        pruned_component_ids: Vec<String>,
+        kept_component_ids: Vec<String>,
+        reason: String,
+        issuer_ref: axon_loop_contracts::OpaqueRef,
+    },
+    /// Cortex Loop v5 zero-trust federated multi-node skill bundle import
+    /// (requires valid `sha256:` `bundle_digest`, `proof_verified == true`,
+    /// `wrong_accepted == 0`, and CAS epoch fence).
+    CortexLoopFederatedImport {
+        campaign_id: String,
+        campaign_epoch: u64,
+        origin_node_id: String,
+        capability: String,
+        bundle_digest: String,
+        proof_kind: String,
+        perf_speedup_ppm: u64,
+        receipt_ref: Ref,
+        issuer_ref: axon_loop_contracts::OpaqueRef,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -373,6 +469,8 @@ const DEPENDENT: &[&str] = &[
     "forge-experiment-profiles",
     "forge-performance-reports",
     "forge-evidence-payloads",
+    "forge-primitives",
+    "cortex-loop-receipts",
 ];
 
 impl<'s> Tx<'s> {

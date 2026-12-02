@@ -37,15 +37,100 @@ const OP: &str = "ws.bounds";
 /// one of the nine PKG contracts.
 pub const CERTIFICATE_SCHEMA_TAG: &str = "forge.intel.ws-bounds-certificate/1";
 
+/// Host residual/activation precision classes, extending core dtypes with
+/// lower-precision host formats (`fp16`, `bf16`) that bindings must qualify
+/// against (`architecture/weight-space.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostPrecision {
+    /// 64-bit signed integer (`2^63 - 1` exact integer limit).
+    Int64,
+    /// IEEE-754 binary64 (`2^53` exact integer limit).
+    Fp64,
+    /// IEEE-754 binary32 (`2^24` exact integer limit).
+    Fp32,
+    /// IEEE-754 binary16 (`2^11 = 2048` exact integer limit).
+    Fp16,
+    /// Brain floating-point 16 (`2^8 = 256` exact integer limit).
+    Bf16,
+}
+
+impl HostPrecision {
+    /// Wire name of this host precision.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostPrecision::Int64 => "int64",
+            HostPrecision::Fp64 => "fp64",
+            HostPrecision::Fp32 => "fp32",
+            HostPrecision::Fp16 => "fp16",
+            HostPrecision::Bf16 => "bf16",
+        }
+    }
+
+    /// Largest magnitude up to which every integer is exactly represented and
+    /// sums/products of integers are exact: `2^63-1` (`int64`), `2^53`
+    /// (`fp64`), `2^24` (`fp32`), `2^11 = 2048` (`fp16`), `2^8 = 256` (`bf16`).
+    pub fn exact_integer_limit(self) -> u64 {
+        match self {
+            HostPrecision::Int64 => i64::MAX as u64,
+            HostPrecision::Fp64 => 1 << 53,
+            HostPrecision::Fp32 => 1 << 24,
+            HostPrecision::Fp16 => 1 << 11,
+            HostPrecision::Bf16 => 1 << 8,
+        }
+    }
+}
+
+impl From<Dtype> for HostPrecision {
+    fn from(dtype: Dtype) -> Self {
+        match dtype {
+            Dtype::Int64 => HostPrecision::Int64,
+            Dtype::Fp32 => HostPrecision::Fp32,
+            Dtype::Fp64 => HostPrecision::Fp64,
+        }
+    }
+}
+
 /// The largest magnitude up to which the dtype represents every integer and
 /// computes sums and products of integers exactly: `2^63 - 1` for `int64`,
 /// `2^24` for `fp32`, `2^53` for `fp64`.
 pub fn exact_integer_limit(dtype: Dtype) -> u64 {
-    match dtype {
-        Dtype::Int64 => i64::MAX as u64,
-        Dtype::Fp32 => 1 << 24,
-        Dtype::Fp64 => 1 << 53,
-    }
+    HostPrecision::from(dtype).exact_integer_limit()
+}
+
+/// Certifies that `circuit` stays within its declared wire ranges and within
+/// the exact integer limit of `host_precision` (including `bf16` and `fp16`
+/// host residual precisions). Returns the proved peak intermediate magnitude.
+pub fn certify_for_host_precision(
+    circuit: &TypedCircuit,
+    profile: &NumericProfile,
+    host_precision: HostPrecision,
+) -> Result<BoundsCertificate> {
+    let mut narrowed = profile.clone();
+    let host_limit = host_precision.exact_integer_limit();
+    let effective = match &profile.max_abs_intermediate {
+        Some(text) => match text.parse::<u64>() {
+            Ok(declared) if declared <= host_limit => declared,
+            Ok(_) => {
+                return Err(refuse(
+                    "numeric_profile.max_abs_intermediate",
+                    format!(
+                        "{text} is above {host_limit}, the largest magnitude {} computes \
+                         integers exactly up to",
+                        host_precision.as_str()
+                    ),
+                ))
+            }
+            Err(_) => {
+                return Err(refuse(
+                    "numeric_profile.max_abs_intermediate",
+                    format!("{text} does not fit 64 bits"),
+                ))
+            }
+        },
+        None => host_limit.min(exact_integer_limit(profile.dtype)),
+    };
+    narrowed.max_abs_intermediate = Some(effective.to_string());
+    certify(circuit, &narrowed)
 }
 
 /// The proved range of one wire, in raw units.

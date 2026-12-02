@@ -16,7 +16,7 @@ pub const DIRECT_NATIVE: &str = "direct_native";
 str_enum! {
     /// What the experiment changes.
     MutationClass {
-        MicromachineImplementation => "micromachine_implementation",
+        ForgePrimitiveImplementation => "forge_primitive_implementation",
         VerificationPlan => "verification_plan",
         PathwayGraph => "pathway_graph",
         LoopStrategy => "loop_strategy",

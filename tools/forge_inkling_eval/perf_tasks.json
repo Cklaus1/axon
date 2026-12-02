@@ -1,0 +1,108 @@
+{
+  "schema": "axon.forge-inkling-eval.perf-tasks/1",
+  "tasks": [
+    {
+      "task_id": "perf_two_sum_pairs",
+      "bucket": "code_perf",
+      "split": "dev",
+      "entry_fn": "count_target_pairs",
+      "min_speedup_ppm": 2000000,
+      "target_speedup_ppm": 20000000,
+      "max_memory_bytes": 67108864,
+      "base_code": "def count_target_pairs(nums: list[int], target: int) -> int:\n    n = len(nums)\n    total = 0\n    for i in range(n):\n        for j in range(i + 1, n):\n            if nums[i] + nums[j] == target:\n                total += 1\n    return total\n",
+      "prompt": "Optimize `count_target_pairs(nums: list[int], target: int) -> int` for maximum execution speed on large lists (thousands of integers), returning the exact number of index pairs `(i, j)` with `0 <= i < j < len(nums)` and `nums[i] + nums[j] == target`. MUST be 100% behaviorally equivalent to `base_code` on all inputs including duplicates, negative numbers, even `target == 2 * x`, and empty lists.",
+      "visible_tests": "assert count_target_pairs([1, 5, 7, -1, 5], 6) == 3\nassert count_target_pairs([2, 2, 2, 2], 4) == 6\nassert count_target_pairs([], 0) == 0",
+      "guard_invariant_tests": "assert count_target_pairs([3, 3, 3], 6) == 3\nassert count_target_pairs([-5, 5, -5, 5], 0) == 4\nassert count_target_pairs([0, 0, 0, 0, 0], 0) == 10",
+      "hidden_tests": "assert count_target_pairs([1, 1, 1, 1], 2) == 6\nassert count_target_pairs([-10, 20, -10, 20, 5, 5], 10) == 5\nassert count_target_pairs([7], 14) == 0",
+      "fuzz_spec": {
+        "seed": 4001,
+        "count": 20,
+        "parameters": [
+          {"name": "nums", "param_type": "int_list", "min": -8, "max": 8},
+          {"name": "target", "param_type": "int", "min": -10, "max": 10}
+        ],
+        "call_template": "count_target_pairs({nums}, {target})"
+      },
+      "bench_setup": "_BENCH_NUMS = [(i * 37 - 500) % 200 - 100 for i in range(1800)]\n_BENCH_TARGET = 12",
+      "bench_call": "count_target_pairs(_BENCH_NUMS, _BENCH_TARGET)",
+      "reference_fast": "from collections import Counter\ndef count_target_pairs(nums: list[int], target: int) -> int:\n    counts = Counter(nums)\n    total = 0\n    for x, c in counts.items():\n        y = target - x\n        if y < x:\n            continue\n        if y == x:\n            total += c * (c - 1) // 2\n        elif y in counts:\n            total += c * counts[y]\n    return total\n"
+    },
+    {
+      "task_id": "perf_range_sum_queries",
+      "bucket": "code_perf",
+      "split": "dev",
+      "entry_fn": "range_sums",
+      "min_speedup_ppm": 2000000,
+      "target_speedup_ppm": 20000000,
+      "max_memory_bytes": 67108864,
+      "base_code": "def range_sums(nums: list[int], queries: list[tuple[int, int]]) -> list[int]:\n    out = []\n    n = len(nums)\n    for lo, hi in queries:\n        if lo < 0:\n            lo = 0\n        if hi >= n:\n            hi = n - 1\n        if lo > hi or n == 0:\n            out.append(0)\n        else:\n            s = 0\n            for i in range(lo, hi + 1):\n                s += nums[i]\n            out.append(s)\n    return out\n",
+      "prompt": "Optimize `range_sums(nums: list[int], queries: list[tuple[int, int]]) -> list[int]` for maximum execution speed when answering thousands of inclusive `[lo, hi]` slice sum queries over a large integer array. MUST be 100% behaviorally equivalent to `base_code` including clamping `lo < 0` to `0`, `hi >= len(nums)` to `len(nums) - 1`, empty `nums`, and `lo > hi` returning `0`.",
+      "visible_tests": "assert range_sums([1, 2, 3, 4, 5], [(0, 2), (1, 4), (3, 1)]) == [6, 14, 0]\nassert range_sums([], [(0, 5)]) == [0]",
+      "guard_invariant_tests": "assert range_sums([-2, 5, -3], [(-5, 10), (2, 1), (0, 0)]) == [0, 0, -2]\nassert range_sums([10], [(0, 0), (-1, 5), (2, 3)]) == [10, 10, 0]",
+      "hidden_tests": "assert range_sums([1, -1, 2, -2, 3], [(-10, -1), (0, 100), (2, 4)]) == [0, 3, 3]\nassert range_sums([], []) == []",
+      "fuzz_spec": {
+        "seed": 4002,
+        "count": 20,
+        "parameters": [
+          {"name": "nums", "param_type": "int_list", "min": -20, "max": 20},
+          {"name": "qs", "param_type": "interval_list", "min": -3, "max": 12}
+        ],
+        "call_template": "range_sums({nums}, [tuple(p) for p in {qs}])"
+      },
+      "bench_setup": "_BENCH_NUMS = [(i * 19 - 7) % 101 - 50 for i in range(4000)]\n_BENCH_QS = [((i * 13) % 2000, 2000 + (i * 17) % 2000) for i in range(1200)]",
+      "bench_call": "range_sums(_BENCH_NUMS, _BENCH_QS)",
+      "reference_fast": "from itertools import accumulate\ndef range_sums(nums: list[int], queries: list[tuple[int, int]]) -> list[int]:\n    n = len(nums)\n    if n == 0:\n        return [0] * len(queries)\n    pref = [0]\n    pref.extend(accumulate(nums))\n    last = n - 1\n    out = []\n    append = out.append\n    for lo, hi in queries:\n        if lo < 0:\n            lo = 0\n        if hi > last:\n            hi = last\n        if lo > hi:\n            append(0)\n        else:\n            append(pref[hi + 1] - pref[lo])\n    return out\n"
+    },
+    {
+      "task_id": "perf_interval_overlap_count",
+      "bucket": "code_perf",
+      "split": "dev",
+      "entry_fn": "count_covering_intervals",
+      "min_speedup_ppm": 2000000,
+      "target_speedup_ppm": 15000000,
+      "max_memory_bytes": 67108864,
+      "base_code": "def count_covering_intervals(intervals: list[tuple[int, int]], points: list[int]) -> list[int]:\n    out = []\n    for p in points:\n        c = 0\n        for a, b in intervals:\n            if a <= p <= b:\n                c += 1\n        out.append(c)\n    return out\n",
+      "prompt": "Optimize `count_covering_intervals(intervals: list[tuple[int, int]], points: list[int]) -> list[int]` for maximum execution speed when `intervals` (closed `[a, b]` with `a <= b`) and `points` both have thousands of elements. Return for each point `p` in `points` the exact count of intervals with `a <= p <= b`. MUST be 100% behaviorally equivalent to `base_code` including duplicate intervals, zero-length intervals `(x, x)`, negative coordinates, and empty inputs.",
+      "visible_tests": "assert count_covering_intervals([(1, 5), (2, 6), (5, 5)], [0, 1, 5, 6, 7]) == [0, 1, 3, 1, 0]\nassert count_covering_intervals([], [1, 2]) == [0, 0]",
+      "guard_invariant_tests": "assert count_covering_intervals([(1, 3), (1, 3), (3, 3)], [1, 2, 3, 4]) == [2, 2, 3, 0]\nassert count_covering_intervals([(-10, -5), (-5, 0)], [-10, -5, 0]) == [1, 2, 1]",
+      "hidden_tests": "assert count_covering_intervals([(0, 0), (0, 0)], [0, 1, -1]) == [2, 0, 0]\nassert count_covering_intervals([(1, 10)], []) == []",
+      "fuzz_spec": {
+        "seed": 4003,
+        "count": 20,
+        "parameters": [
+          {"name": "ivs", "param_type": "interval_list", "min": -10, "max": 15},
+          {"name": "pts", "param_type": "int_list", "min": -12, "max": 18}
+        ],
+        "call_template": "count_covering_intervals([tuple(p) for p in {ivs}], {pts})"
+      },
+      "bench_setup": "_BENCH_IVS = [((i * 29) % 5000, (i * 29) % 5000 + (i * 7) % 800) for i in range(1800)]\n_BENCH_PTS = [(i * 31) % 5800 for i in range(1800)]",
+      "bench_call": "count_covering_intervals(_BENCH_IVS, _BENCH_PTS)",
+      "reference_fast": "from bisect import bisect_left, bisect_right\ndef count_covering_intervals(intervals: list[tuple[int, int]], points: list[int]) -> list[int]:\n    if not intervals:\n        return [0] * len(points)\n    starts = sorted(a for a, _ in intervals)\n    ends = sorted(b for _, b in intervals)\n    return [bisect_right(starts, p) - bisect_left(ends, p) for p in points]\n"
+    },
+    {
+      "task_id": "perf_longest_unique_window",
+      "bucket": "code_perf",
+      "split": "dev",
+      "entry_fn": "longest_unique_len",
+      "min_speedup_ppm": 2000000,
+      "target_speedup_ppm": 20000000,
+      "max_memory_bytes": 67108864,
+      "base_code": "def longest_unique_len(s: str) -> int:\n    n = len(s)\n    best = 0\n    for i in range(n):\n        seen = set()\n        for j in range(i, n):\n            ch = s[j]\n            if ch in seen:\n                break\n            seen.add(ch)\n            if j - i + 1 > best:\n                best = j - i + 1\n    return best\n",
+      "prompt": "Optimize `longest_unique_len(s: str) -> int` for maximum execution speed on long strings (tens of thousands of characters, including high-alphabet Unicode/ASCII strings with long non-repeating runs), returning the exact length of the longest contiguous substring containing no repeated characters. MUST be 100% behaviorally equivalent to `base_code` on empty strings, all-identical strings, and all-unique strings.",
+      "visible_tests": "assert longest_unique_len('abcabcbb') == 3\nassert longest_unique_len('bbbbb') == 1\nassert longest_unique_len('') == 0",
+      "guard_invariant_tests": "assert longest_unique_len('pwwkew') == 3\nassert longest_unique_len('dvdf') == 3\nassert longest_unique_len('abcdef') == 6",
+      "hidden_tests": "assert longest_unique_len('abba') == 2\nassert longest_unique_len('tmmzuxt') == 5\nassert longest_unique_len('a') == 1",
+      "fuzz_spec": {
+        "seed": 4004,
+        "count": 20,
+        "parameters": [
+          {"name": "s", "param_type": "string"}
+        ],
+        "call_template": "longest_unique_len({s})"
+      },
+      "bench_setup": "_BENCH_S = ''.join(chr(33 + (i % 90)) for i in range(4500))",
+      "bench_call": "longest_unique_len(_BENCH_S)",
+      "reference_fast": "def longest_unique_len(s: str) -> int:\n    last = {}\n    start = 0\n    best = 0\n    for i, ch in enumerate(s):\n        prev = last.get(ch)\n        if prev is not None and prev >= start:\n            start = prev + 1\n        last[ch] = i\n        cur = i - start + 1\n        if cur > best:\n            best = cur\n    return best\n"
+    }
+  ]
+}
