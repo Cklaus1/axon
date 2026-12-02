@@ -413,6 +413,211 @@ fn div(x: Range, y: Range) -> Range {
     }
 }
 
+// ── AX-212: in-bounds proof for `arr[i]` in `for i in 0..arr.len()` ──────────
+
+/// Methods that only read their receiver: calling one never resizes it.
+const READ_ONLY_METHODS: &[&str] = &["len", "is_empty", "sum", "contains", "first", "last"];
+
+fn strip_ref(mut e: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::UnaryOp {
+        op: ast::UnaryOp::Ref,
+        operand,
+    } = e
+    {
+        e = operand;
+    }
+    e
+}
+
+/// `arr.len()` / `len(arr)` (through `&`): the array's name.
+fn len_of(e: &ast::Expr) -> Option<&str> {
+    match e {
+        ast::Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } if method == "len" && args.is_empty() => match strip_ref(receiver) {
+            ast::Expr::Ident(a) => Some(a),
+            _ => None,
+        },
+        ast::Expr::Call { callee, args, .. } if args.len() == 1 => match (&**callee, strip_ref(&args[0])) {
+            (ast::Expr::Ident(f), ast::Expr::Ident(a)) if f == "len" => Some(a),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pattern_names<'a>(p: &'a ast::Pattern, out: &mut Vec<&'a str>) {
+    match p {
+        ast::Pattern::Ident(n) => out.push(n),
+        ast::Pattern::Some(p) | ast::Pattern::Ok(p) | ast::Pattern::Err(p) => {
+            pattern_names(p, out)
+        }
+        ast::Pattern::Struct { fields, .. } => {
+            for (f, p) in fields {
+                out.push(f);
+                pattern_names(p, out);
+            }
+        }
+        ast::Pattern::Tuple(ps) => ps.iter().for_each(|p| pattern_names(p, out)),
+        ast::Pattern::Wildcard | ast::Pattern::Literal(_) | ast::Pattern::None => {}
+    }
+}
+
+/// Every name `e` (a subtree) binds: `let`/`own`/`ref`, `for` variables and
+/// pattern binders.
+fn binders_in<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
+    use ast::Expr as E;
+    ast::walk_expr(e, &mut |x| match x {
+        E::Let { name, .. } | E::Own { name, .. } | E::RefBind { name, .. } => out.push(name),
+        E::For { var, .. } => out.push(var),
+        E::WhileLet { pattern, .. } => pattern_names(pattern, out),
+        E::Match { arms, .. } => arms.iter().for_each(|a| pattern_names(&a.pattern, out)),
+        _ => {}
+    });
+}
+
+/// The `Expr::Index { receiver, index }` nodes (by address) of `body` that are
+/// provably in bounds: `arr[i]` inside `for i in 0..arr.len()` (or
+/// `0..n` with `let n = arr.len()`), where `i` is the loop's unmodified
+/// induction variable, and neither `i`, `n` nor `arr` is rebound, assigned,
+/// resized (`&mut arr`, a non-read-only method, passed to a call) or shadowed.
+/// `i` counts from a non-negative literal below the length, so `0 <= i < len`.
+///
+/// A name must be bound exactly once in `body`, so a parameter array is only
+/// accepted through [`bounds_safe_indices_with_params`], which counts it.
+#[allow(dead_code)]
+pub(super) fn bounds_safe_indices<'a>(body: &'a ast::Expr) -> HashSet<*const ast::Expr> {
+    bounds_safe_indices_with_params(std::iter::empty(), body)
+}
+
+/// [`bounds_safe_indices`] for a function whose parameters are `params`.
+pub(super) fn bounds_safe_indices_with_params<'a>(
+    params: impl IntoIterator<Item = &'a str>,
+    body: &'a ast::Expr,
+) -> HashSet<*const ast::Expr> {
+    use ast::Expr as E;
+    let mut out = HashSet::new();
+    let mut bind_count: HashMap<&str, u32> = HashMap::new();
+    for p in params {
+        *bind_count.entry(p).or_default() += 1;
+    }
+    let mut names = Vec::new();
+    binders_in(body, &mut names);
+    for n in names {
+        *bind_count.entry(n).or_default() += 1;
+    }
+    // Names whose value or length may change behind the analysis' back.
+    let mut mutated: HashSet<&str> = HashSet::new();
+    let mut opaque = false;
+    // `let n = arr.len()`: n -> arr, and the preorder position of the let.
+    let mut len_lets: HashMap<&str, &str> = HashMap::new();
+    let mut fors: Vec<(&'a E, &'a str, &'a E, &'a [ast::Stmt])> = Vec::new();
+    ast::walk_expr(body, &mut |e| match e {
+        E::Lambda { .. }
+        | E::Spawn(_)
+        | E::Select(_)
+        | E::WithHandler { .. }
+        | E::Comptime(_)
+        | E::Own { .. }
+        | E::RefBind { .. }
+        | E::InlineAsm { .. } => opaque = true,
+        E::Let { name, value, .. } => {
+            if let Some(a) = len_of(value) {
+                len_lets.insert(name, a);
+            }
+        }
+        E::Assign { name, .. } => {
+            mutated.insert(name);
+        }
+        E::UnaryOp {
+            op: ast::UnaryOp::RefMut,
+            operand,
+        } => {
+            ast::walk_expr(operand, &mut |x| {
+                if let E::Ident(n) = x {
+                    mutated.insert(n);
+                }
+            });
+        }
+        E::MethodCall {
+            receiver, method, ..
+        } if !READ_ONLY_METHODS.contains(&method.as_str()) => {
+            ast::walk_expr(receiver, &mut |x| {
+                if let E::Ident(n) = x {
+                    mutated.insert(n);
+                }
+            });
+        }
+        E::Call { callee, args, .. } => {
+            let is_len = matches!(&**callee, E::Ident(f) if f == "len");
+            if !is_len {
+                for a in args {
+                    if let E::Ident(n) = strip_ref(a) {
+                        mutated.insert(n);
+                    }
+                }
+            }
+        }
+        E::For {
+            var,
+            start,
+            end,
+            inclusive: false,
+            body,
+        } if matches!(&**start, E::Literal(ast::Literal::Int(k)) if *k >= 0) => {
+            fors.push((e, var, end, body));
+        }
+        _ => {}
+    });
+    if opaque {
+        return out;
+    }
+    let once = |n: &str| bind_count.get(n).copied() == Some(1);
+    for (_, var, end, loop_body) in fors {
+        // The array the loop's bound is the length of.
+        let arr = match end {
+            E::Ident(n) if once(n) && !mutated.contains(n.as_str()) => match len_lets.get(n.as_str()) {
+                Some(a) => *a,
+                None => continue,
+            },
+            other => match len_of(other) {
+                Some(a) => a,
+                None => continue,
+            },
+        };
+        if !once(arr) || mutated.contains(arr) || mutated.contains(var) {
+            continue;
+        }
+        // No inner binder of the loop may shadow `i`, `arr` or the length.
+        let mut inner = Vec::new();
+        for s in loop_body {
+            binders_in(&s.expr, &mut inner);
+        }
+        let len_name = match end {
+            E::Ident(n) => Some(n.as_str()),
+            _ => None,
+        };
+        if inner
+            .iter()
+            .any(|n| *n == var || *n == arr || Some(*n) == len_name)
+        {
+            continue;
+        }
+        for s in loop_body {
+            ast::walk_expr(&s.expr, &mut |x| {
+                if let E::Index { receiver, index } = x {
+                    if matches!((&**receiver, &**index), (E::Ident(a), E::Ident(i)) if a == arr && i == var) {
+                        out.insert(x as *const ast::Expr);
+                    }
+                }
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +694,82 @@ mod tests {
         let src = "fn f(x: i64) -> i64 {\n    let a = x % 4000000000\n    a * a * 2\n}\n";
         // `a * a` < 1.6e19 does not fit i64 either.
         assert_eq!(proven(src), Vec::<String>::new());
+    }
+    /// How many `arr[..]` index nodes of `fn f` are proven, of how many.
+    fn safe_indices(src: &str) -> (usize, usize) {
+        let prog = body(src);
+        let f = prog
+            .items
+            .iter()
+            .find_map(|i| match i {
+                ast::Item::FnDef(f) if f.name == "f" => Some(f),
+                _ => None,
+            })
+            .expect("fn f");
+        let set = bounds_safe_indices_with_params(f.params.iter().map(|p| p.name.as_str()), &f.body);
+        let (mut hit, mut total) = (0, 0);
+        ast::walk_expr(&f.body, &mut |e| {
+            if let ast::Expr::Index { .. } = e {
+                total += 1;
+                if set.contains(&(e as *const ast::Expr)) {
+                    hit += 1;
+                }
+            }
+        });
+        (hit, total)
+    }
+
+    #[test]
+    fn index_by_loop_var_over_len_is_safe() {
+        let src = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (1, 1));
+        let src = "fn f() -> i64 {\n    let a = [1, 2, 3]\n    let s = 0\n    for i in 0..len(a) {\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (1, 1));
+    }
+
+    #[test]
+    fn index_through_a_len_variable_is_safe() {
+        let src = "fn f(a: &[i64]) -> i64 {\n    let n = a.len()\n    let s = 0\n    for i in 0..n {\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (1, 1));
+    }
+
+    #[test]
+    fn offsets_other_arrays_and_wrong_bounds_stay_checked() {
+        // a[i + 1], b[i] (b is not the bounded array), inclusive and 1-based.
+        let src = "fn f(a: &[i64], b: &[i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        s = s + a[i + 1] + b[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 2));
+        let src = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    for i in 0..=a.len() {\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
+        let src = "fn f(a: &[i64], k: i64) -> i64 {\n    let s = 0\n    for i in k..a.len() {\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
+    }
+
+    #[test]
+    fn resizing_reassigning_or_shadowing_defeats_the_proof() {
+        let cases = [
+            // array resized in the loop
+            "fn f(a: &mut [i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        a.push(1)\n        s = s + a[i]\n    }\n    s\n}\n",
+            // array reassigned
+            "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        a = [1]\n        s = s + a[i]\n    }\n    s\n}\n",
+            // induction variable assigned
+            "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        i = i + 5\n        s = s + a[i]\n    }\n    s\n}\n",
+            // array shadowed inside the loop
+            "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        let a = [1]\n        s = s + a[i]\n    }\n    s\n}\n",
+            // length variable reassigned
+            "fn f(a: &[i64]) -> i64 {\n    let n = a.len()\n    let s = 0\n    n = n + 1\n    for i in 0..n {\n        s = s + a[i]\n    }\n    s\n}\n",
+            // array escapes to a callee that may resize it
+            "fn f(a: &mut [i64]) -> i64 {\n    let s = 0\n    for i in 0..a.len() {\n        g(a)\n        s = s + a[i]\n    }\n    s\n}\n",
+            // length variable of another array
+            "fn f(a: &[i64], b: &[i64]) -> i64 {\n    let n = b.len()\n    let s = 0\n    for i in 0..n {\n        s = s + a[i]\n    }\n    s\n}\n",
+        ];
+        for src in cases {
+            assert_eq!(safe_indices(src).0, 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_closure_disables_the_index_proof() {
+        let src = "fn f(a: &[i64]) -> i64 {\n    let g = || 1\n    let s = 0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
     }
 }

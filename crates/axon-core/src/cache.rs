@@ -298,6 +298,235 @@ pub fn clean_cache(dir: &Path, older_than_secs: Option<u64>) -> (usize, usize) {
     (removed, errors)
 }
 
+// ── In-memory query memoization (task #219) ──────────────────────────────────
+
+/// A stage of the per-function / per-module compilation query pipeline.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueryStage {
+    Ast,
+    TypeCheck,
+    Ir,
+}
+
+impl QueryStage {
+    pub const ALL: [QueryStage; 3] = [QueryStage::Ast, QueryStage::TypeCheck, QueryStage::Ir];
+
+    fn index(self) -> usize {
+        match self {
+            QueryStage::Ast => 0,
+            QueryStage::TypeCheck => 1,
+            QueryStage::Ir => 2,
+        }
+    }
+}
+
+/// Hit / miss / invalidation counters for one [`QueryStage`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageStats {
+    pub hits: u64,
+    pub misses: u64,
+    /// Misses caused by an item whose content changed since it was cached.
+    pub invalidations: u64,
+}
+
+#[derive(Default)]
+struct StageCounters {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    invalidations: std::sync::atomic::AtomicU64,
+}
+
+/// Content-hash keyed memo table for incremental function/module queries.
+///
+/// Each entry is addressed by `(stage, item)` — `item` is a stable identity
+/// such as a module path or a qualified function name — and remembers the
+/// content key ([`cache_key`] over the item's source, the stage-relevant
+/// options and the compiler version) it was computed from. A lookup with the
+/// same content key is a hit; a different key (the item was edited, or the
+/// options/compiler changed) drops the stale value and recomputes it.
+/// Stages are independent: an IR result never answers an AST query.
+///
+/// The table is `Sync` (interior mutex + atomic counters), so it can be shared
+/// across the parallel per-module front end. The lock is NOT held while a
+/// value is computed, so concurrent misses on one item may both compute; the
+/// last one stored wins, which is harmless for pure queries.
+#[allow(dead_code)]
+pub struct QueryCache<V> {
+    entries: std::sync::Mutex<std::collections::HashMap<(QueryStage, String), (String, V)>>,
+    counters: [StageCounters; 3],
+    compiler_version: String,
+}
+
+#[allow(dead_code)]
+impl<V: Clone> QueryCache<V> {
+    /// An empty cache whose keys also bind `compiler_version`, so values from
+    /// a different compiler identity can never be returned.
+    pub fn new(compiler_version: &str) -> Self {
+        QueryCache {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            counters: Default::default(),
+            compiler_version: compiler_version.to_string(),
+        }
+    }
+
+    /// The content key for `source` under `options` at `stage`. Reuses
+    /// [`cache_key`]; the stage, the options and the compiler version go into
+    /// the version half, length-prefixed so no two inputs share a key.
+    pub fn content_key(&self, stage: QueryStage, source: &[u8], options: &str) -> String {
+        let salt = format!(
+            "query:{:?}:{}:{}:{}:{}",
+            stage,
+            options.len(),
+            options,
+            source.len(),
+            self.compiler_version
+        );
+        cache_key(source, &salt)
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<(QueryStage, String), (String, V)>>
+    {
+        // A panic inside a caller's closure never happens under the lock, so a
+        // poisoned map is still consistent.
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return the memoised value for `item` at `stage` if it was computed from
+    /// identical `source` + `options`; otherwise run `compute`, store and
+    /// return its result. Counts a hit or a miss (and an invalidation when a
+    /// stale entry for `item` is replaced).
+    pub fn get_or_compute<F>(
+        &self,
+        stage: QueryStage,
+        item: &str,
+        source: &[u8],
+        options: &str,
+        compute: F,
+    ) -> V
+    where
+        F: FnOnce() -> V,
+    {
+        match self.try_get_or_compute(stage, item, source, options, || {
+            Ok::<V, std::convert::Infallible>(compute())
+        }) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Fallible [`get_or_compute`](Self::get_or_compute): an `Err` is counted
+    /// as a miss, returned, and NOT cached (a stale entry is still dropped).
+    pub fn try_get_or_compute<E, F>(
+        &self,
+        stage: QueryStage,
+        item: &str,
+        source: &[u8],
+        options: &str,
+        compute: F,
+    ) -> Result<V, E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = self.content_key(stage, source, options);
+        let c = &self.counters[stage.index()];
+        {
+            let mut map = self.lock();
+            let slot = (stage, item.to_string());
+            match map.get(&slot) {
+                Some((k, v)) if *k == key => {
+                    c.hits.fetch_add(1, Relaxed);
+                    return Ok(v.clone());
+                }
+                Some(_) => {
+                    map.remove(&slot);
+                    c.invalidations.fetch_add(1, Relaxed);
+                }
+                None => {}
+            }
+        }
+        c.misses.fetch_add(1, Relaxed);
+        let v = compute()?;
+        self.lock()
+            .insert((stage, item.to_string()), (key, v.clone()));
+        Ok(v)
+    }
+
+    /// The cached value, without computing or touching the counters, if it
+    /// matches the current content.
+    pub fn peek(&self, stage: QueryStage, item: &str, source: &[u8], options: &str) -> Option<V> {
+        let key = self.content_key(stage, source, options);
+        self.lock()
+            .get(&(stage, item.to_string()))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Drop every stage's entry for `item`; returns how many were removed.
+    pub fn invalidate_item(&self, item: &str) -> usize {
+        let mut map = self.lock();
+        let before = map.len();
+        map.retain(|(_, it), _| it != item);
+        before - map.len()
+    }
+
+    /// Drop every entry of `stage`; returns how many were removed.
+    pub fn invalidate_stage(&self, stage: QueryStage) -> usize {
+        let mut map = self.lock();
+        let before = map.len();
+        map.retain(|(s, _), _| *s != stage);
+        before - map.len()
+    }
+
+    /// Drop all entries (counters are kept; see [`reset_stats`](Self::reset_stats)).
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Counters for one stage.
+    pub fn stats(&self, stage: QueryStage) -> StageStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = &self.counters[stage.index()];
+        StageStats {
+            hits: c.hits.load(Relaxed),
+            misses: c.misses.load(Relaxed),
+            invalidations: c.invalidations.load(Relaxed),
+        }
+    }
+
+    /// Counters summed over all stages.
+    pub fn total_stats(&self) -> StageStats {
+        QueryStage::ALL
+            .iter()
+            .map(|s| self.stats(*s))
+            .fold(StageStats::default(), |a, b| StageStats {
+                hits: a.hits + b.hits,
+                misses: a.misses + b.misses,
+                invalidations: a.invalidations + b.invalidations,
+            })
+    }
+
+    pub fn reset_stats(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for c in &self.counters {
+            c.hits.store(0, Relaxed);
+            c.misses.store(0, Relaxed);
+            c.invalidations.store(0, Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +605,112 @@ mod tests {
         // Not a cache entry at all.
         unusable(b"garbage that is long enough to have a header", ID);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn query_cache_hits_on_identical_content() {
+        let qc: QueryCache<u32> = QueryCache::new(ID);
+        let mut calls = 0;
+        for _ in 0..3 {
+            let v = qc.get_or_compute(QueryStage::Ast, "m::f", b"fn f() {}", "", || {
+                calls += 1;
+                7
+            });
+            assert_eq!(v, 7);
+        }
+        assert_eq!(calls, 1);
+        let s = qc.stats(QueryStage::Ast);
+        assert_eq!((s.hits, s.misses, s.invalidations), (2, 1, 0));
+        assert_eq!(qc.peek(QueryStage::Ast, "m::f", b"fn f() {}", ""), Some(7));
+    }
+
+    #[test]
+    fn query_cache_misses_and_invalidates_after_edit() {
+        let qc: QueryCache<String> = QueryCache::new(ID);
+        let a = qc.get_or_compute(QueryStage::TypeCheck, "m::f", b"v1", "", || "one".into());
+        let b = qc.get_or_compute(QueryStage::TypeCheck, "m::f", b"v2", "", || "two".into());
+        assert_eq!((a.as_str(), b.as_str()), ("one", "two"));
+        // Stale entry replaced, not kept alongside.
+        assert_eq!(qc.len(), 1);
+        assert_eq!(qc.peek(QueryStage::TypeCheck, "m::f", b"v1", ""), None);
+        let s = qc.stats(QueryStage::TypeCheck);
+        assert_eq!((s.hits, s.misses, s.invalidations), (0, 2, 1));
+        // Reverting the edit is a miss again (only the latest content is kept).
+        qc.get_or_compute(QueryStage::TypeCheck, "m::f", b"v1", "", || "one".into());
+        assert_eq!(qc.stats(QueryStage::TypeCheck).misses, 3);
+    }
+
+    #[test]
+    fn query_cache_options_and_version_are_part_of_the_key() {
+        let qc: QueryCache<u8> = QueryCache::new(ID);
+        qc.get_or_compute(QueryStage::Ir, "m", b"src", "-O0", || 0);
+        assert_eq!(qc.get_or_compute(QueryStage::Ir, "m", b"src", "-O2", || 2), 2);
+        assert_ne!(
+            qc.content_key(QueryStage::Ir, b"src", "-O2"),
+            QueryCache::<u8>::new("other-version").content_key(QueryStage::Ir, b"src", "-O2")
+        );
+        // Length prefixing: moving bytes between source and options changes the key.
+        assert_ne!(
+            qc.content_key(QueryStage::Ir, b"ab", "c"),
+            qc.content_key(QueryStage::Ir, b"a", "bc")
+        );
+    }
+
+    #[test]
+    fn query_cache_stages_are_separate() {
+        let qc: QueryCache<&'static str> = QueryCache::new(ID);
+        for st in QueryStage::ALL {
+            let name = match st {
+                QueryStage::Ast => "ast",
+                QueryStage::TypeCheck => "tc",
+                QueryStage::Ir => "ir",
+            };
+            assert_eq!(qc.get_or_compute(st, "m::f", b"same", "", || name), name);
+        }
+        assert_eq!(qc.len(), 3);
+        assert_eq!(qc.get_or_compute(QueryStage::Ir, "m::f", b"same", "", || "x"), "ir");
+        assert_eq!(qc.stats(QueryStage::Ast), StageStats { hits: 0, misses: 1, invalidations: 0 });
+        assert_eq!(qc.stats(QueryStage::Ir), StageStats { hits: 1, misses: 1, invalidations: 0 });
+        assert_eq!(qc.total_stats(), StageStats { hits: 1, misses: 3, invalidations: 0 });
+
+        assert_eq!(qc.invalidate_stage(QueryStage::Ast), 1);
+        assert_eq!(qc.invalidate_item("m::f"), 2);
+        assert!(qc.is_empty());
+        qc.reset_stats();
+        assert_eq!(qc.total_stats(), StageStats::default());
+    }
+
+    #[test]
+    fn query_cache_errors_are_counted_but_not_cached() {
+        let qc: QueryCache<u32> = QueryCache::new(ID);
+        let r: Result<u32, &str> =
+            qc.try_get_or_compute(QueryStage::TypeCheck, "f", b"bad", "", || Err("type error"));
+        assert_eq!(r, Err("type error"));
+        assert!(qc.is_empty());
+        let r: Result<u32, &str> =
+            qc.try_get_or_compute(QueryStage::TypeCheck, "f", b"bad", "", || Ok(1));
+        assert_eq!(r, Ok(1));
+        assert_eq!(qc.stats(QueryStage::TypeCheck).misses, 2);
+        assert_eq!(qc.stats(QueryStage::TypeCheck).hits, 0);
+    }
+
+    #[test]
+    fn query_cache_is_shareable_across_threads() {
+        let qc: std::sync::Arc<QueryCache<usize>> = std::sync::Arc::new(QueryCache::new(ID));
+        let hs: Vec<_> = (0..4)
+            .map(|i| {
+                let qc = qc.clone();
+                std::thread::spawn(move || {
+                    let item = format!("m{i}");
+                    for _ in 0..10 {
+                        assert_eq!(qc.get_or_compute(QueryStage::Ast, &item, b"s", "", || i), i);
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(qc.stats(QueryStage::Ast), StageStats { hits: 36, misses: 4, invalidations: 0 });
     }
 }

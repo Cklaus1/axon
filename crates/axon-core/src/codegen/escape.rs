@@ -38,7 +38,7 @@ use crate::ast::{self, Expr, HandlerExpr, Pattern, Stmt};
 /// Largest literal, by a conservative byte estimate, that gets a stack slot.
 /// Every slot is a fixed part of its function's frame (once per recursion
 /// level), so a big table keeps the heap buffer instead.
-const STACK_SLOT_MAX_BYTES: u64 = 1024;
+const STACK_SLOT_MAX_BYTES: u64 = 4096;
 
 /// Does an `n`-element literal of `elem` fit `STACK_SLOT_MAX_BYTES`? The
 /// estimate over-approximates the ABI size (every scalar rounded up to 8
@@ -77,6 +77,10 @@ pub(super) fn fits_stack_slot(elem: BasicTypeEnum<'_>, n: u32) -> bool {
 /// return a scalar (or `Option` of one): every native lowering is an inline
 /// loop over the buffer and none has a runtime extern that could keep the
 /// pointer. Anything not listed is assumed to retain its arguments.
+/// Array methods that only READ the receiver and return a scalar (or an
+/// `Option` of an element): `arr.len()` must not force `arr` to the heap.
+const READ_ONLY_ARRAY_METHODS: &[&str] = &["len", "is_empty", "sum", "contains", "first", "last"];
+
 const READ_ONLY_ARRAY_BUILTINS: &[&str] = &[
     "len",
     "arr_sum_i64",
@@ -318,8 +322,21 @@ impl Scanner<'_> {
                 self.expr(body, opaque);
             }
             Expr::Block(ss) => self.stmts(ss, opaque),
-            Expr::MethodCall { receiver, args, .. } => {
-                self.expr(receiver, opaque);
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) {
+                    match strip_ref(receiver) {
+                        Expr::Ident(_) if !opaque => {}
+                        Expr::Array(elems) => self.site(elems, SiteCond::Always, opaque),
+                        _ => self.expr(receiver, opaque),
+                    }
+                } else {
+                    self.expr(receiver, opaque);
+                }
                 self.exprs(args, opaque);
             }
             Expr::BinOp { left, right, .. } => {
@@ -507,5 +524,78 @@ impl ArrayEscape {
             })
             .map(|(site, _)| *site)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(src: &str) -> ast::Program {
+        let tokens = crate::lexer::Lexer::tokenize(src)
+            .expect("lexes")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        crate::parser::Parser::new(tokens)
+            .parse_program()
+            .expect("parses")
+    }
+
+    /// How many array-literal sites of `fn f` get a stack slot, and how many
+    /// literals it has.
+    fn promoted(src: &str) -> (usize, usize) {
+        let prog = parse(src);
+        let fns: Vec<(String, ast::FnDef)> = prog
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ast::Item::FnDef(f) => Some((f.name.clone(), f.clone())),
+                _ => None,
+            })
+            .collect();
+        let esc = ArrayEscape::analyze(&fns);
+        let f = &fns.iter().find(|(n, _)| n == "f").expect("fn f").1;
+        let sites = esc.stack_sites(f);
+        let mut total = 0;
+        let mut hit = 0;
+        ast::walk_expr(&f.body, &mut |e| {
+            if let Expr::Array(elems) = e {
+                if !elems.is_empty() {
+                    total += 1;
+                    if sites.contains(&(elems.as_ptr() as usize)) {
+                        hit += 1;
+                    }
+                }
+            }
+        });
+        (hit, total)
+    }
+
+    #[test]
+    fn len_method_keeps_the_literal_on_the_stack() {
+        let src = "fn f() -> i64 {\n    let a = [1, 2, 3]\n    a.len()\n}\n";
+        assert_eq!(promoted(src), (1, 1));
+    }
+
+    #[test]
+    fn read_only_methods_do_not_escape() {
+        for m in ["is_empty", "first", "last"] {
+            let src = format!("fn f() -> i64 {{\n    let a = [1, 2, 3]\n    let r = a.{m}()\n    0\n}}\n");
+            assert_eq!(promoted(&src), (1, 1), "{m}");
+        }
+        let src = "fn f() -> i64 {\n    let a = [1, 2, 3]\n    a.contains(2)\n    a.sum()\n}\n";
+        assert_eq!(promoted(src), (1, 1));
+    }
+
+    #[test]
+    fn other_methods_still_escape() {
+        let src = "fn f() -> i64 {\n    let a = [1, 2, 3]\n    a.push(4)\n    0\n}\n";
+        assert_eq!(promoted(src), (0, 1));
+    }
+
+    #[test]
+    fn stack_slot_limit_is_4k() {
+        assert_eq!(STACK_SLOT_MAX_BYTES, 4096);
     }
 }
