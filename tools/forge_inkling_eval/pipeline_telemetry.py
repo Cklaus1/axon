@@ -313,6 +313,8 @@ def collect_ecosystem_health(
     for cname, cdir in [
         ("gpumaster-overnight-g10", Path("/var/lib/axon-forge/campaigns/overnight-g10/loop_store")),
         ("gpumaster-hard-frontier-v1", Path("/var/lib/axon-forge/campaigns/hard-frontier-g2/loop_store")),
+        ("gpumaster-hard-frontier-dapo", Path("/var/lib/axon-forge/campaigns/hard-frontier-dapo/loop_store")),
+        ("gpumaster-speedup-e2e-v2", Path("/var/lib/axon-forge/campaigns/speedup-e2e-v2/loop_store")),
     ]:
         if cdir.is_dir() and DEFAULT_AXON_LOOP.is_file():
             pr = subprocess.run(
@@ -323,24 +325,33 @@ def collect_ecosystem_health(
             )
             if pr.returncode == 0:
                 d = json.loads(pr.stdout)
+                gens = d.get("generations", [])
+                latest_pass_bps = int(gens[-1].get("pass_rate_bps", 0)) if gens else 0
+                latest_tok = int(gens[-1].get("tokens_per_solve", 0)) if gens else 0
                 campaigns[cname] = {
                     "epoch": d.get("campaign_epoch"),
-                    "generations": len(d.get("generations", [])),
+                    "generations": len(gens),
+                    "latest_pass_rate_bps": latest_pass_bps,
+                    "latest_tokens_per_solve": latest_tok,
                     "consolidations": len(d.get("consolidations", [])),
                     "federated_imports": len(d.get("federated_imports", [])),
                     "wrong_acc_zero": d.get("ratchet_summary", {}).get("monotonic_wrong_acc_zero"),
                 }
 
+    # 9. Loopgate daily local-vs-frontier traffic & cost mix
+    cost_mix = _estimate_loopgate_daily_cost_mix()
+
     bottlenecks = analyze_bottlenecks(span_log)
     report = {
         "schema": "axon.ecosystem.health-perf/1",
         "ts_utc": utc_now(),
+        "date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "gpus": gpus,
         "components": {
             "cere_gpu0_inkling": cere_g0,
             "cere_gpu1_prod": cere_g1,
             "evo_tunnel_18351": {"tcp_listening": evo_tcp, "latency_ms": evo_ms},
-            "loopgate_3456": {"tcp_listening": lg_tcp, "latency_ms": lg_ms, "drift": lg_drift},
+            "loopgate_3456": {"tcp_listening": lg_tcp, "latency_ms": lg_ms, "drift": lg_drift, "daily_cost_mix": cost_mix},
             "forge_compiler": {"ok": forge_ok, "microbench_ms": forge_ms},
             "micode": micode_health,
             "microvm": microvm_health,
@@ -357,6 +368,7 @@ def collect_ecosystem_health(
         f"- **Generated (UTC):** `{report['ts_utc']}`",
         f"- **Spans Analyzed:** `{bottlenecks['total_spans']}` (Total Stage Wall: `{bottlenecks['total_wall_ms']} ms`)",
         f"- **Top 80% Bottlenecks:** `{', '.join(bottlenecks.get('pareto_80pct_drivers', [])) or 'collecting...'}`",
+        f"- **Loopgate Local vs. Frontier Share (sampled):** local `{cost_mix['local_share_pct']}%` / frontier `{cost_mix['frontier_share_pct']}%` (est. `${cost_mix['est_daily_frontier_usd']:.2f}` sampled)",
         "",
         "## Component Health",
         f"- **CERE GPU 0 (`Inkling-2-Mini` :18485):** `{'OK' if cere_g0['ok'] else 'DOWN'}` ({cere_g0['latency_ms']} ms)",
@@ -381,13 +393,240 @@ def collect_ecosystem_health(
     return report
 
 
+def _estimate_loopgate_daily_cost_mix(max_lines: int = 2000) -> dict[str, Any]:
+    """Read latest Loopgate JSONL capture to measure local vs. paid frontier offload share."""
+    root = Path.home() / ".claude-code-router" / "training-data"
+    local_turns = 0
+    frontier_turns = 0
+    est_usd = 0.0
+    if root.is_dir():
+        files = sorted(root.glob("train-*.jsonl"), reverse=True)
+        for fp in files[:1]:
+            with fp.open("r", encoding="utf-8", errors="replace") as f:
+                for idx, line in enumerate(f):
+                    if idx >= max_lines:
+                        break
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    model = str(rec.get("model") or rec.get("target_model") or "").lower()
+                    in_tok = int(rec.get("input_tokens") or rec.get("prompt_tokens") or 0)
+                    out_tok = int(rec.get("output_tokens") or rec.get("completion_tokens") or 0)
+                    if any(k in model for k in ("inkling", "local", "qwen", "cere", "ollama", "llama")):
+                        local_turns += 1
+                    else:
+                        frontier_turns += 1
+                        est_usd += (in_tok * 3.0 + out_tok * 15.0) / 1_000_000.0
+    total = local_turns + frontier_turns
+    return {
+        "sampled_turns": total,
+        "local_turns": local_turns,
+        "frontier_turns": frontier_turns,
+        "local_share_pct": round((local_turns / total) * 100.0, 1) if total else 0.0,
+        "frontier_share_pct": round((frontier_turns / total) * 100.0, 1) if total else 0.0,
+        "est_daily_frontier_usd": round(est_usd, 4),
+    }
+
+
+def _component_ok_map(rep: dict[str, Any]) -> dict[str, bool]:
+    c = rep.get("components", {})
+    return {
+        "cere_gpu0_inkling": bool(c.get("cere_gpu0_inkling", {}).get("ok")),
+        "cere_gpu1_prod": bool(c.get("cere_gpu1_prod", {}).get("ok")),
+        "evo_tunnel_18351": bool(c.get("evo_tunnel_18351", {}).get("tcp_listening")),
+        "loopgate_3456": bool(c.get("loopgate_3456", {}).get("tcp_listening")),
+        "forge_compiler": bool(c.get("forge_compiler", {}).get("ok")),
+        "micode_bridge": bool(c.get("micode", {}).get("code_mode_bridge_present")),
+        "micode_assembly": bool(c.get("micode", {}).get("assembly_hook_wired")),
+        "microvm": all(bool(v) for v in c.get("microvm", {}).values()) if c.get("microvm") else False,
+        "weightlab_nvme": bool(c.get("weightlab", {}).get("nvme_base_model_cached")),
+        "weightlab_warm_daemon": bool(c.get("weightlab", {}).get("warm_daemon_live")),
+    }
+
+
+def _stage_p95_map(rep: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for r in rep.get("bottlenecks", {}).get("ranked_stages", []):
+        out[f"{r['component']}.{r['stage']}"] = float(r.get("p95_ms", 0.0))
+    return out
+
+
+def take_daily_snapshot(
+    span_log: Path = DEFAULT_SPAN_LOG,
+    out_dir: Path = DEFAULT_HEALTH_OUT,
+    date_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Capture an immutable daily telemetry snapshot (`snapshots/YYYY-MM-DD.json`),
+    compute 1-day and 7-day rolling regression + opportunity diffs, append to
+    `daily_trend.jsonl`, and render `DAILY_TREND_DIGEST.md`.
+    """
+    rep = collect_ecosystem_health(span_log, out_dir)
+    date_str = date_override or rep["date_utc"]
+    rep["date_utc"] = date_str
+
+    snap_dir = out_dir / "snapshots"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = snap_dir / f"{date_str}.json"
+
+    # Load prior snapshots strictly earlier than today (for 1-day and 7-day baselines)
+    prior_snaps: list[tuple[str, dict[str, Any]]] = []
+    for p in sorted(snap_dir.glob("*.json")):
+        if p.stem < date_str:
+            try:
+                prior_snaps.append((p.stem, json.loads(p.read_text(encoding="utf-8"))))
+            except Exception:
+                continue
+    prev_1d = prior_snaps[-1][1] if prior_snaps else None
+    prev_7d = [s for _, s in prior_snaps[-7:]]
+
+    regressions: list[str] = []
+    opportunities: list[str] = []
+
+    # 1. Component health regressions (OK -> DOWN)
+    cur_ok = _component_ok_map(rep)
+    for k, is_ok in cur_ok.items():
+        if not is_ok:
+            regressions.append(f"COMPONENT_DOWN:{k}")
+    if prev_1d:
+        prev_ok = _component_ok_map(prev_1d)
+        for k, was_ok in prev_ok.items():
+            if was_ok and not cur_ok.get(k, False):
+                regressions.append(f"NEW_REGRESSION_1D:{k} flipped OK -> DOWN")
+
+    # 2. WrongAcc == 0 safety invariant across all campaigns
+    for cname, cinfo in rep["components"].get("axon_loop_campaigns", {}).items():
+        if cinfo.get("wrong_acc_zero") is False:
+            regressions.append(f"SAFETY_VIOLATION:{cname} wrong_acc_zero=False")
+
+    # 3. Security violations in Loopgate
+    sec_v = int(rep["components"]["loopgate_3456"]["drift"].get("security_violations_count", 0))
+    if sec_v > 0:
+        regressions.append(f"SECURITY_VIOLATIONS:loopgate={sec_v}")
+
+    # 4. Stage P95 latency regression vs 7-day rolling median (> +20% AND > 100ms delta)
+    cur_p95 = _stage_p95_map(rep)
+    if prev_7d:
+        for stg, val in cur_p95.items():
+            hist = sorted(m[stg] for m in (_stage_p95_map(s) for s in prev_7d) if stg in m and m[stg] > 0)
+            if hist:
+                med = hist[len(hist) // 2]
+                if val > med * 1.20 and (val - med) > 100.0:
+                    pct = round(((val - med) / med) * 100.0, 1)
+                    regressions.append(f"LATENCY_P95_REGRESSION_7D:{stg} +{pct}% ({med}ms -> {val}ms)")
+
+    # 5. Automatic Speed & Cost Opportunity Ranking
+    for r in rep.get("bottlenecks", {}).get("ranked_stages", [])[:3]:
+        if float(r.get("share_pct", 0.0)) >= 25.0:
+            opportunities.append(
+                f"SPEED_PARETO:{r['component']}.{r['stage']} consumes {r['share_pct']}% of wall-clock "
+                f"(p95={r['p95_ms']}ms, tokens={r['tokens']})"
+            )
+    cm = rep["components"]["loopgate_3456"]["daily_cost_mix"]
+    if cm["frontier_share_pct"] >= 30.0:
+        opportunities.append(
+            f"COST_DISTILLATION:Loopgate frontier share is {cm['frontier_share_pct']}% "
+            f"({cm['frontier_turns']}/{cm['sampled_turns']} sampled turns) — distill top domain into Inkling/Qwen3.8"
+        )
+    if not cur_ok.get("weightlab_warm_daemon"):
+        opportunities.append("SPEED_WEIGHTLAB:Warm WeightLab NVMe daemon (:18495) is offline — start to save ~70s/consolidation")
+
+    snapshot = {
+        "schema": "axon.ecosystem.daily-snapshot/1",
+        "date_utc": date_str,
+        "ts_utc": rep["ts_utc"],
+        "baseline_days_available": len(prior_snaps),
+        "all_components_healthy": all(cur_ok.values()),
+        "component_ok": cur_ok,
+        "regressions": regressions,
+        "opportunities": opportunities,
+        "health_report": rep,
+    }
+    snap_path.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+
+    # Append compact summary row to daily_trend.jsonl
+    trend_row = {
+        "date_utc": date_str,
+        "ts_utc": rep["ts_utc"],
+        "all_healthy": snapshot["all_components_healthy"],
+        "healthy_count": sum(1 for v in cur_ok.values() if v),
+        "total_components": len(cur_ok),
+        "total_spans": rep["bottlenecks"]["total_spans"],
+        "pareto_80pct": rep["bottlenecks"].get("pareto_80pct_drivers", []),
+        "local_share_pct": cm["local_share_pct"],
+        "frontier_share_pct": cm["frontier_share_pct"],
+        "regressions_count": len(regressions),
+        "opportunities_count": len(opportunities),
+    }
+    with (out_dir / "daily_trend.jsonl").open("a", encoding="utf-8") as tf:
+        tf.write(json.dumps(trend_row, sort_keys=True) + "\n")
+
+    # Render human-readable DAILY_TREND_DIGEST.md
+    digest_lines = [
+        f"# Axon Ecosystem Daily Telemetry Snapshot (`{date_str}`)",
+        "",
+        f"- **Captured (UTC):** `{rep['ts_utc']}`",
+        f"- **Snapshot File:** `{snap_path}`",
+        f"- **Components Healthy:** `{trend_row['healthy_count']}/{trend_row['total_components']}` (`all_healthy={snapshot['all_components_healthy']}`)",
+        f"- **Historical Baseline Days:** `{len(prior_snaps)}`",
+        f"- **Loopgate Local vs. Frontier Share:** `{cm['local_share_pct']}%` local / `{cm['frontier_share_pct']}%` frontier",
+        "",
+        "## Regressions & Health Alerts",
+    ]
+    if regressions:
+        for reg in regressions:
+            digest_lines.append(f"- **[ALERT]** `{reg}`")
+    else:
+        digest_lines.append("- **None** — all subsystems healthy and within 7-day latency/safety baselines.")
+
+    digest_lines.extend(["", "## Ranked Speed & Cost Opportunities"])
+    if opportunities:
+        for opp in opportunities:
+            digest_lines.append(f"- **[OPPORTUNITY]** {opp}")
+    else:
+        digest_lines.append("- No >25% single-stage bottleneck detected.")
+
+    digest_lines.extend(
+        [
+            "",
+            "## Recent Daily Trend",
+            "| Date (UTC) | Healthy | Spans | Top 80% Driver | Local % | Regressions |",
+            "|---|---:|---:|---|---:|---:|",
+        ]
+    )
+    for _, ps in prior_snaps[-6:]:
+        h_cnt = sum(1 for v in ps.get("component_ok", {}).values() if v)
+        h_tot = len(ps.get("component_ok", {}))
+        hr = ps.get("health_report", {})
+        drv = ", ".join(hr.get("bottlenecks", {}).get("pareto_80pct_drivers", [])[:1]) or "-"
+        loc = hr.get("components", {}).get("loopgate_3456", {}).get("daily_cost_mix", {}).get("local_share_pct", 0.0)
+        digest_lines.append(
+            f"| {ps['date_utc']} | {h_cnt}/{h_tot} | {hr.get('bottlenecks', {}).get('total_spans', 0)} | "
+            f"{drv} | {loc}% | {len(ps.get('regressions', []))} |"
+        )
+    cur_drv = ", ".join(rep["bottlenecks"].get("pareto_80pct_drivers", [])[:1]) or "-"
+    digest_lines.append(
+        f"| **{date_str}** | **{trend_row['healthy_count']}/{trend_row['total_components']}** | "
+        f"**{trend_row['total_spans']}** | **{cur_drv}** | **{cm['local_share_pct']}%** | **{len(regressions)}** |"
+    )
+    (out_dir / "DAILY_TREND_DIGEST.md").write_text("\n".join(digest_lines) + "\n", encoding="utf-8")
+    return snapshot
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Axon Ecosystem Pipeline Telemetry & Health Monitor")
     ap.add_argument("--span-log", type=Path, default=DEFAULT_SPAN_LOG)
     ap.add_argument("--out", type=Path, default=DEFAULT_HEALTH_OUT)
+    ap.add_argument("--daily-snapshot", action="store_true", help="Save immutable YYYY-MM-DD.json + 1d/7d regression/opportunity digest")
+    ap.add_argument("--date", default=None, help="Optional YYYY-MM-DD date override for daily snapshot")
     args = ap.parse_args()
-    rep = collect_ecosystem_health(args.span_log, args.out)
-    print(json.dumps(rep, indent=2))
+    if args.daily_snapshot:
+        snap = take_daily_snapshot(args.span_log, args.out, date_override=args.date)
+        print(json.dumps({k: v for k, v in snap.items() if k != "health_report"}, indent=2))
+    else:
+        rep = collect_ecosystem_health(args.span_log, args.out)
+        print(json.dumps(rep, indent=2))
     return 0
 
 
