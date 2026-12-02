@@ -446,7 +446,7 @@ def _try_tier2_escalation(
             prompt,
             seed=7,
             temperature=0.1,
-            max_tokens=4096,
+            max_tokens=2048,
         )
         toks = int(resp.prompt_tokens + resp.completion_tokens)
         code = run_eval.extract_python_code(resp.text or "")

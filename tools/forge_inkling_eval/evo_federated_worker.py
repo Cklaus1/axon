@@ -170,7 +170,7 @@ if '--with-vulkan-teacher' in sys.argv and tasks_file.is_file():
                     t['prompt'] + "\nReturn ONLY one clean ```python ... ``` implementation.",
                     seed=idx + 1,
                     temperature=0.1,
-                    max_tokens=4096,
+                    max_tokens=2048,
                 )
                 if res.error:
                     teacher_errors.append(f"{t['task_id']}:{res.error[:80]}")
