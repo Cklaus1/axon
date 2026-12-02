@@ -54,6 +54,7 @@ if str(HERE) not in sys.path:
 
 import fleet_governor as fg  # noqa: E402
 import loopgate_cost_shield as lcs  # noqa: E402
+import loopgate_cost_shield_v2 as lcs2  # noqa: E402
 import loopgate_optimizer as lgo  # noqa: E402
 import megabrain_harvest as mbh  # noqa: E402
 import pipeline_telemetry as ptel  # noqa: E402
@@ -679,6 +680,9 @@ class FusenRouterEngine:
         self.memo = lcs.SemanticMemoCache(db_path=memo_db)
         self.downshifter = lcs.TurnPhaseDownshifter()
         self.compactor = lcs.StaleToolOutputCompactor(keep_recent_turns=3)
+        self.tool_pruner = lcs2.DynamicToolSubsetPruner()
+        self.cache_opt = lcs2.CacheControlBreakpointOptimizer()
+        self.diff_enforcer = lcs2.SearchReplaceDiffEnforcer()
         self.singleflight = _SingleflightGate()
         self._lock = threading.Lock()
         self.stats: dict[str, int] = {
@@ -702,6 +706,10 @@ class FusenRouterEngine:
             "decision_gate_hits": 0,
             "post_critic_escalations": 0,
             "max_tokens_clamped": 0,
+            "tools_pruned_count": 0,
+            "tool_tokens_saved": 0,
+            "cache_breakpoints_applied": 0,
+            "diff_hints_injected": 0,
             "fallbacks": 0,
             "errors": 0,
         }
@@ -1499,13 +1507,57 @@ class FusenRouterEngine:
                 self.stats["errors"] += 1
             return code, "application/json", json.dumps(payload).encode("utf-8"), {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "decision_error"}
 
-        # Step 1 (#8 & #28): Prompt/tool canonicalization + stale tool-output compaction (non-mutating copy)
+        # Step 1 (#8, #28, #81, #84, #85): Prompt/tool canonicalization + stale compaction + Cost Shield v2
         clean_body = dict(body)
+        cost_shield_v2_on = os.environ.get("FUSEN_COST_SHIELD_V2", "1").strip().lower() not in ("0", "false", "no", "off")
         if api_shape == "anthropic":
             clean_body = lgo.canonicalize_anthropic_request(clean_body)["canonical_request"]
             if isinstance(clean_body.get("messages"), list) and len(clean_body["messages"]) > 6:
                 comp_msgs, _ = self.compactor.compact_messages(clean_body["messages"])
                 clean_body["messages"] = comp_msgs
+            if cost_shield_v2_on:
+                # #84 ToolRAG dynamic tool-subset pruning (activates only when >12 tools, preserving used/sticky tools)
+                c_tools = clean_body.get("tools")
+                if isinstance(c_tools, list) and len(c_tools) > 12:
+                    sticky: list[str] = []
+                    for msg in clean_body.get("messages") or []:
+                        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                            for blk in msg["content"]:
+                                if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("name"):
+                                    sticky.append(str(blk["name"]))
+                    try:
+                        pr = self.tool_pruner.prune(c_tools, prompt, top_k=8, sticky_tools=sticky)
+                        if pr.selected_tools and len(pr.selected_tools) < len(c_tools):
+                            clean_body["tools"] = pr.selected_tools
+                            with self._lock:
+                                self.stats["tools_pruned_count"] += len(pr.dropped_names)
+                                self.stats["tool_tokens_saved"] += int(pr.tokens_saved)
+                    except Exception:
+                        pass
+                # #81 Compact SEARCH/REPLACE diff hints on code-edit turns
+                low_prompt = prompt.lower()
+                if (
+                    len(prompt) > 60
+                    and clean_body.get("system")
+                    and any(k in low_prompt for k in ("refactor", "edit ", "modify ", "patch ", "rewrite ", "update the file", "fix the bug"))
+                ):
+                    try:
+                        new_sys = self.diff_enforcer.inject_diff_instructions(clean_body["system"])
+                        if new_sys != clean_body["system"]:
+                            clean_body["system"] = new_sys
+                            with self._lock:
+                                self.stats["diff_hints_injected"] += 1
+                    except Exception:
+                        pass
+                # #85 Optimal Anthropic prompt-cache breakpoint placement (max 4 breakpoints)
+                try:
+                    bp_rep = self.cache_opt.optimize(clean_body)
+                    if bp_rep.breakpoints_placed > 0 and isinstance(bp_rep.payload, dict):
+                        clean_body = bp_rep.payload
+                        with self._lock:
+                            self.stats["cache_breakpoints_applied"] += int(bp_rep.breakpoints_placed)
+                except Exception:
+                    pass
 
         # Step 2 (Tier 0a — #26 Semantic Memo Cache + #59 Near-miss 0.85..0.94 verification via fusen-decision)
         if not tools and not has_images and prompt and len(clean_body.get("messages") or []) <= 2:
