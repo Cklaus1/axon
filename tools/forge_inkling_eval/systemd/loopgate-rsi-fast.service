@@ -1,0 +1,15 @@
+[Unit]
+Description=Loopgate Two-Speed RSI Orchestrator — Fast Continuous Cycle (2h)
+After=network-online.target axon-forge-warm-weightlab.service
+Wants=axon-forge-warm-weightlab.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment="CUDA_VISIBLE_DEVICES=0"
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/loopgate_rsi_runner.py --mode fast
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+StandardOutput=journal
+StandardError=journal

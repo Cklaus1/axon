@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""
+Unit tests for:
+  1. `loopgate_rsi_runner.py` — Two-Speed Loopgate RSI Orchestrator, Metrics Ledger,
+     Blackout Guards, Watermark Gate, Forgetting/Calibration Promotion Gate, Flock Lock,
+     and `RSI_LOOP_REPORT.md` Scorecard.
+  2. `trainloop_bridge.py` — Loopgate v4 string outcomes (`harnessbench`, `compilebench`,
+     `auto_inferred`), `hard_outcome_verified` propagation on `tool_error_to_success`,
+     and `_wait`/`wait` low-signal polling chain filtering.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import loopgate_rsi_runner as rsi  # noqa: E402
+import trainloop_bridge as tlb  # noqa: E402
+
+
+def _utc(year: int, month: int, day: int, hour: int, minute: int) -> dt.datetime:
+    return dt.datetime(year, month, day, hour, minute, 0, tzinfo=dt.timezone.utc)
+
+
+def _make_config(tmp: Path) -> rsi.RunnerConfig:
+    return rsi.RunnerConfig(
+        telemetry_dir=tmp / "telemetry",
+        intake_dir=tmp / "intake",
+        adapters_dir=tmp / "adapters",
+        capture_dir=tmp / "capture",
+        trainloop_tools_dir=tmp / "trainloop_tools",
+        axon_root=tmp / "axon",
+        compilebench_dir=tmp / "compilebench",
+        weightlab_url="http://127.0.0.1:18495",
+    )
+
+
+def _mock_cmd_factory(
+    *,
+    outcomes_loaded: int = 120,
+    curated_written: int = 80,
+    outcome_backed: int = 60,
+    bridge_exported: int = 50,
+    bridge_recoveries: int = 40,
+    bridge_prefs: int = 10,
+    compilebench_ok: bool = True,
+    compilebench_oracle_fail: bool = False,
+):
+    calls: list[list[str]] = []
+
+    def _cmd(cmd: list[str], *, timeout_s: float = 300.0, cwd: Path | None = None) -> dict[str, Any]:
+        calls.append(list(cmd))
+        joined = " ".join(cmd)
+        if "auto-outcomes.js" in joined:
+            payload = {
+                "scanned": 25,
+                "skipped_already": 15,
+                "posted_success": 6,
+                "posted_failure": 2,
+                "posted_abandoned": 2,
+                "errors": 0,
+            }
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": "", "elapsed_ms": 12.5}
+        if "curate.js" in joined:
+            meta = {
+                "scanned": 100,
+                "written": curated_written,
+                "reward_sources": {
+                    "outcome": outcome_backed,
+                    "judge": 10,
+                    "heuristic": max(0, curated_written - outcome_backed - 10),
+                },
+                "by_preference": {"positive": 50, "negative": 20, "neutral": 10},
+                "outcomes_loaded": outcomes_loaded,
+            }
+            return {
+                "returncode": 0,
+                "stdout": "",
+                "stderr": f"TrainLoop curate: 100 turns scanned\n{json.dumps(meta)}\n",
+                "elapsed_ms": 22.0,
+            }
+        if "trainloop_bridge.py" in joined:
+            summary = {
+                "schema": "axon.forge.trainloop-intake/1",
+                "hard_outcome_sessions_indexed": outcomes_loaded,
+                "hard_outcome_verified_passes": max(1, outcomes_loaded - 5),
+                "resolved_preference_pairs_harvested": bridge_prefs,
+                "tool_recovery_chains_harvested": bridge_recoveries,
+                "exported_trajectories_count": bridge_exported,
+                "secrets_redacted": 3,
+                "mined_primitives_count": 1,
+            }
+            return {"returncode": 0, "stdout": json.dumps(summary), "stderr": "", "elapsed_ms": 31.0}
+        if "compilebench" in joined:
+            if compilebench_oracle_fail:
+                return {"returncode": 1, "stdout": "arr-sum oracle FAIL mismatch", "stderr": "", "elapsed_ms": 140.0}
+            return {
+                "returncode": 0 if compilebench_ok else 1,
+                "stdout": "arr-sum axon-native OK",
+                "stderr": "",
+                "elapsed_ms": 140.0,
+            }
+        if "--version" in joined:
+            return {"returncode": 0, "stdout": "axon 0.5.0", "stderr": "", "elapsed_ms": 5.0}
+        return {"returncode": 0, "stdout": "{}", "stderr": "", "elapsed_ms": 1.0}
+
+    return _cmd, calls
+
+
+def _mock_http_factory(
+    *,
+    brier_before: float = 0.35,
+    brier_after: float = 0.21,
+    ece_before: float = 0.30,
+    ece_after: float = 0.08,
+    adapter_sha: str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    health_ok: bool = True,
+    decide_ok: bool = True,
+):
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def _http(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout_s: float = 180.0,
+    ) -> tuple[int, dict[str, Any]]:
+        calls.append((method, url, payload))
+        if url.endswith("/healthz"):
+            return (200, {"ok": health_ok, "device": "cuda:0"}) if health_ok else (503, {"ok": False})
+        if url.endswith("/decide"):
+            if not decide_ok:
+                return 500, {"error": "decide_failed"}
+            return 200, {"schema": "fusen.decision/1", "decision": True, "p_true": 0.91, "latency_ms": 18.2}
+        if url.endswith("/calibrate_rlcd"):
+            return 200, {
+                "schema": "fusen.decision.rlcd/1",
+                "calibrated": True,
+                "samples": (payload or {}).get("max_samples", 64),
+                "temperature": 4.2,
+                "bias": 0.15,
+                "brier_before": 0.41,
+                "brier_after": 0.26,
+                "ece_before": 0.38,
+                "ece_after": 0.04,
+            }
+        if url.endswith("/train_rlcd_lora"):
+            out_dir = Path((payload or {}).get("out_dir") or "/tmp/mock-lora")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "adapter_model.safetensors").write_bytes(b"mock-safetensors-bytes")
+            (out_dir / "adapter_config.json").write_text('{"r": 4}\n', encoding="utf-8")
+            return 200, {
+                "schema": "fusen.decision.rlcd_lora/1",
+                "status": "ok",
+                "samples": (payload or {}).get("max_samples", 64),
+                "rank": (payload or {}).get("rank", 4),
+                "epoch_losses": [0.6812, 0.3941],
+                "brier_before": brier_before,
+                "brier_after": brier_after,
+                "ece_before": ece_before,
+                "ece_after": ece_after,
+                "out_dir": str(out_dir),
+                "adapter_sha256": adapter_sha,
+                "unloaded": True,
+                "train_ms": 1842.0,
+            }
+        return 404, {"error": "not found"}
+
+    return _http, calls
+
+
+class TestBlackoutWindowGuard(unittest.TestCase):
+    def test_blackout_times_blocked_and_allowed(self) -> None:
+        blocked = [
+            _utc(2026, 12, 2, 7, 25),
+            _utc(2026, 12, 2, 8, 30),
+            _utc(2026, 12, 2, 9, 54),
+        ]
+        allowed = [
+            _utc(2026, 12, 2, 6, 0),
+            _utc(2026, 12, 2, 10, 5),
+            _utc(2026, 12, 2, 18, 0),
+        ]
+        for ts in blocked:
+            self.assertTrue(rsi.is_in_fast_gpu_blackout(ts), f"fast should block GPU at {ts}")
+            self.assertTrue(rsi.is_in_nightly_blackout(ts), f"nightly should block at {ts}")
+        for ts in allowed:
+            self.assertFalse(rsi.is_in_fast_gpu_blackout(ts), f"fast should allow GPU at {ts}")
+            self.assertFalse(rsi.is_in_nightly_blackout(ts), f"nightly should allow at {ts}")
+
+        # Margin check: 07:05Z and 09:56Z are inside nightly [07:00, 10:00) but outside fast [07:25, 09:55)
+        self.assertTrue(rsi.is_in_nightly_blackout(_utc(2026, 12, 2, 7, 5)))
+        self.assertFalse(rsi.is_in_fast_gpu_blackout(_utc(2026, 12, 2, 7, 5)))
+        self.assertTrue(rsi.is_in_nightly_blackout(_utc(2026, 12, 2, 9, 56)))
+        self.assertFalse(rsi.is_in_fast_gpu_blackout(_utc(2026, 12, 2, 9, 56)))
+
+    def test_nightly_refuses_in_blackout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            cmd_fn, cmd_calls = _mock_cmd_factory()
+            http_fn, http_calls = _mock_http_factory()
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 40.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 0.0},
+                now_fn=lambda: _utc(2026, 12, 2, 8, 30),
+            )
+            res = runner.run(mode="nightly")
+            self.assertEqual(res["status"], "skipped_blackout")
+            self.assertTrue(res["skip_gpu"])
+            self.assertEqual(cmd_calls, [])
+            self.assertEqual(http_calls, [])
+            ledger = rsi.load_ledger(cfg.ledger_path)
+            self.assertEqual(len(ledger), 1)
+            self.assertEqual(ledger[0]["status"], "skipped_blackout")
+            self.assertTrue(cfg.report_path.is_file())
+
+    def test_fast_skips_gpu_in_blackout_runs_cpu_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            cmd_fn, cmd_calls = _mock_cmd_factory(outcomes_loaded=200)
+            http_fn, http_calls = _mock_http_factory()
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 38.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: _utc(2026, 12, 2, 8, 30),
+            )
+            res = runner.run(mode="fast", force_lora=True)
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue(res["skip_gpu"])
+            self.assertFalse(res["lora_triggered"])
+            self.assertEqual(len(cmd_calls), 3)  # auto-outcomes, curate, bridge
+            self.assertEqual(http_calls, [])  # zero GPU calls during blackout!
+
+
+class TestWatermarkAndPromotionGate(unittest.TestCase):
+    def test_watermark_below_50_skips_lora_and_force_lora_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            # Seed state watermark at 100 outcomes; current outcomes_loaded = 130 => delta=30 (<50)
+            st = rsi.default_state()
+            st["last_lora_outcome_count"] = 100
+            rsi.save_state(cfg.state_path, st)
+
+            cmd_fn, _ = _mock_cmd_factory(outcomes_loaded=130)
+            http_fn, http_calls = _mock_http_factory()
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 36.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 10.0},
+                now_fn=lambda: _utc(2026, 12, 2, 18, 0),
+            )
+            res1 = runner.run(mode="fast")
+            self.assertEqual(res1["status"], "ok")
+            self.assertFalse(res1["lora_triggered"])
+            self.assertEqual(res1["data_funnel"]["new_outcomes_since_last_lora"], 30)
+            self.assertIn("watermark_below_threshold", res1["lora_skip_reason"])
+            self.assertEqual([u for _, u, _ in http_calls], ["http://127.0.0.1:18495/calibrate_rlcd"])
+
+            # Now with --force-lora: micro-LoRA runs & promotes!
+            res2 = runner.run(mode="fast", force_lora=True)
+            self.assertEqual(res2["status"], "ok")
+            self.assertTrue(res2["lora_triggered"])
+            self.assertTrue(res2["learning"]["promoted"])
+            self.assertTrue((cfg.adapters_dir / "rlcd-lora-active").is_symlink())
+            self.assertTrue((cfg.adapters_dir / "active_manifest.json").is_file())
+            updated = rsi.load_state(cfg.state_path)
+            self.assertEqual(updated["last_lora_outcome_count"], 130)
+            self.assertEqual(updated["last_promoted_adapter_sha256"], res2["learning"]["adapter_sha256"])
+
+    def test_watermark_at_or_above_50_triggers_lora(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            st = rsi.default_state()
+            st["last_lora_outcome_count"] = 100
+            rsi.save_state(cfg.state_path, st)
+
+            cmd_fn, _ = _mock_cmd_factory(outcomes_loaded=150)  # delta = 50
+            http_fn, _ = _mock_http_factory()
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 42.0, "gpu_mem_mb": 32500.0, "gpu_util_pct": 12.0},
+                now_fn=lambda: _utc(2026, 12, 2, 18, 0),
+            )
+            res = runner.run(mode="fast")
+            self.assertTrue(res["lora_triggered"])
+            self.assertTrue(res["learning"]["promoted"])
+            self.assertEqual(res["learning"]["canary_probes"], 200)
+            self.assertEqual(res["learning"]["wrong_acc"], 0)
+
+    def test_promotion_gate_rejects_brier_regression_and_wrong_acc(self) -> None:
+        # Unit check on evaluate_promotion_gate directly
+        ok, reasons = rsi.evaluate_promotion_gate(
+            brier_before=0.25,
+            brier_after=0.25,  # no improvement
+            ece_before=0.10,
+            ece_after=0.09,
+            canary_passed=True,
+            wrong_acc=0,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("brier_not_improved" in r for r in reasons))
+
+        ok2, reasons2 = rsi.evaluate_promotion_gate(
+            brier_before=0.35,
+            brier_after=0.20,
+            ece_before=0.20,
+            ece_after=0.10,
+            canary_passed=True,
+            wrong_acc=1,  # wrong_acc > 0 MUST reject
+        )
+        self.assertFalse(ok2)
+        self.assertTrue(any("wrong_acc_nonzero" in r for r in reasons2))
+
+        # End-to-end fast cycle rejects candidate when brier regresses
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            cmd_fn, _ = _mock_cmd_factory(outcomes_loaded=80)
+            http_fn, _ = _mock_http_factory(brier_before=0.22, brier_after=0.28, ece_before=0.10, ece_after=0.15)
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 40.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: _utc(2026, 12, 2, 18, 0),
+            )
+            res = runner.run(mode="fast")
+            self.assertTrue(res["lora_triggered"])
+            self.assertFalse(res["learning"]["promoted"])
+            self.assertFalse(res["learning"]["canary_passed"])
+            self.assertFalse((cfg.adapters_dir / "rlcd-lora-active").exists())
+
+        # End-to-end fast cycle rejects candidate when trajectories contain wrong_accepted=True
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            cfg.intake_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.intake_dir / "trainloop_verified_trajectories.jsonl").write_text(
+                json.dumps({"task_id": "t1", "wrong_accepted": True}) + "\n",
+                encoding="utf-8",
+            )
+            cmd_fn, _ = _mock_cmd_factory(outcomes_loaded=80)
+            http_fn, _ = _mock_http_factory(brier_before=0.40, brier_after=0.15, ece_before=0.30, ece_after=0.05)
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 40.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: _utc(2026, 12, 2, 18, 0),
+            )
+            res = runner.run(mode="fast")
+            self.assertEqual(res["learning"]["wrong_acc"], 1)
+            self.assertFalse(res["learning"]["promoted"])
+            self.assertFalse((cfg.adapters_dir / "rlcd-lora-active").exists())
+
+
+class TestFullMockedCyclesAndFlock(unittest.TestCase):
+    def test_mocked_fast_and_nightly_cycles_emit_full_ledger_state_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_config(tmp)
+            # Create dummy compilebench harness so nightly regression gate runs it
+            cb_run = cfg.compilebench_dir / "harness" / "run.py"
+            cb_run.parent.mkdir(parents=True, exist_ok=True)
+            cb_run.write_text("# stub\n", encoding="utf-8")
+
+            cmd_fn, cmd_calls = _mock_cmd_factory(outcomes_loaded=90)
+            http_fn, http_calls = _mock_http_factory()
+            gpu_readings = iter(
+                [
+                    {"power_w": 36.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 5.0},
+                    {"power_w": 110.0, "gpu_mem_mb": 33500.0, "gpu_util_pct": 45.0},
+                    {"power_w": 40.0, "gpu_mem_mb": 32100.0, "gpu_util_pct": 2.0},
+                    {"power_w": 140.0, "gpu_mem_mb": 34200.0, "gpu_util_pct": 60.0},
+                ]
+            )
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: next(gpu_readings),
+                now_fn=lambda: _utc(2026, 12, 2, 6, 0),
+            )
+
+            fast_rec = runner.run(mode="fast")
+            self.assertEqual(fast_rec["schema"], "loopgate.rsi.cycle/1")
+            self.assertEqual(fast_rec["status"], "ok")
+            for k in (
+                "auto_outcomes_ms",
+                "curate_ms",
+                "bridge_ms",
+                "calibrate_rlcd_ms",
+                "lora_train_ms",
+                "canary_gate_ms",
+                "bench_gate_ms",
+                "total_ms",
+            ):
+                self.assertIn(k, fast_rec["stage_timings_ms"])
+            for k in (
+                "sessions_scanned",
+                "outcomes_posted",
+                "curated_examples",
+                "outcome_backed_examples",
+                "outcome_backed_pct",
+                "positive_examples",
+                "negative_examples",
+                "recovery_chains",
+                "resolved_pref_pairs",
+                "trajectories_exported",
+                "secrets_redacted",
+                "new_outcomes_since_last_lora",
+            ):
+                self.assertIn(k, fast_rec["data_funnel"])
+            for k in (
+                "brier_before",
+                "brier_after",
+                "brier_delta",
+                "ece_before",
+                "ece_after",
+                "ece_delta",
+                "loss_before",
+                "loss_after",
+                "canary_passed",
+                "canary_probes",
+                "wrong_acc",
+                "promoted",
+                "adapter_sha256",
+            ):
+                self.assertIn(k, fast_rec["learning"])
+            for k in (
+                "power_w_before",
+                "power_w_after",
+                "gpu_mem_mb_before",
+                "gpu_mem_mb_after",
+                "gpu_util_pct_before",
+                "gpu_util_pct_after",
+                "est_gpu_joules",
+                "intake_disk_bytes",
+                "adapter_disk_bytes",
+            ):
+                self.assertIn(k, fast_rec["resources"])
+            self.assertLess(fast_rec["learning"]["brier_delta"], 0.0)
+            self.assertIsNotNone(fast_rec["resources"]["est_gpu_joules"])
+
+            # Nightly cycle at 06:00Z (outside blackout)
+            nightly_rec = runner.run(mode="nightly")
+            self.assertEqual(nightly_rec["status"], "ok")
+            self.assertEqual(nightly_rec["since"], "2026-12-01")
+            self.assertTrue(nightly_rec["lora_triggered"])
+            self.assertTrue(nightly_rec["learning"]["promoted"])
+            self.assertTrue(nightly_rec["gates"]["bench"]["passed"])
+            # Verify nightly called /healthz, /decide, and compilebench
+            http_urls = [u for _, u, _ in http_calls]
+            self.assertTrue(any(u.endswith("/healthz") for u in http_urls))
+            self.assertTrue(any(u.endswith("/decide") for u in http_urls))
+            self.assertTrue(any("compilebench" in " ".join(c) for c in cmd_calls))
+
+            # Verify ledger, state, report
+            ledger = rsi.load_ledger(cfg.ledger_path)
+            self.assertEqual(len(ledger), 2)
+            state = rsi.load_state(cfg.state_path)
+            self.assertIsNotNone(state["last_fast_ts"])
+            self.assertIsNotNone(state["last_nightly_ts"])
+            self.assertEqual(state["consecutive_failures"], 0)
+            self.assertEqual(state["total_promotions"], 2)
+
+            report_text = cfg.report_path.read_text(encoding="utf-8")
+            self.assertIn("# Loopgate Two-Speed RSI Scorecard", report_text)
+            self.assertIn("## 24h & 7d Trends", report_text)
+            self.assertIn("## Per-Stage Latencies (ms)", report_text)
+            self.assertIn("## Data Yield & Quality Funnel", report_text)
+            self.assertIn("## Learning & Calibration Curves", report_text)
+            self.assertIn("## GPU 0 Resource & Energy Telemetry", report_text)
+            self.assertIn("## Promotion History", report_text)
+
+            # Test --mode report
+            rep_res = runner.run(mode="report")
+            self.assertEqual(rep_res["status"], "ok")
+            self.assertEqual(rep_res["cycles_recorded"], 2)
+
+    def test_flock_contention_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            cfg.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(cfg.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                cmd_fn, cmd_calls = _mock_cmd_factory()
+                http_fn, http_calls = _mock_http_factory()
+                runner = rsi.LoopgateRSIRunner(cfg, cmd_fn=cmd_fn, http_fn=http_fn)
+                res = runner.run(mode="fast")
+                self.assertEqual(res["status"], "skipped_lock_held")
+                self.assertEqual(cmd_calls, [])
+                self.assertEqual(http_calls, [])
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+
+class TestTrainloopBridgeV4OutcomesAndWaitFilter(unittest.TestCase):
+    def test_loopgate_v4_string_outcomes_and_recovery_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cap = Path(td)
+            outcomes_file = cap / "outcomes-2026-12-02.jsonl"
+            rows = [
+                # 1. Loopgate v4 harnessbench string outcome (score=1, wrong_acc=0) -> verified_pass=True
+                {
+                    "schema_version": "v4",
+                    "session_id": "sess-hb-pass",
+                    "outcome": "success",
+                    "source": "harnessbench",
+                    "metadata": {"task": "slugify", "score": 1, "wrong_acc": 0},
+                },
+                # 2. Loopgate v4 compilebench string outcome -> verified_pass=True
+                {
+                    "schema_version": "v4",
+                    "session_id": "sess-cb-pass",
+                    "outcome": "success",
+                    "source": "compilebench",
+                    "metadata": {"task": "arr-sum", "wrong_acc": 0},
+                },
+                # 3. Loopgate v4 auto_inferred test_passed=2 -> verified_pass=True
+                {
+                    "schema_version": "v4",
+                    "session_id": "sess-auto-pass",
+                    "outcome": "success",
+                    "source": "auto_inferred",
+                    "metadata": {"inferred_from": "tests_passed", "test_passed": 2, "test_failed": 0, "commit_count": 0},
+                },
+                # 4. Loopgate v4 auto_inferred commit_count=1 -> verified_pass=True
+                {
+                    "schema_version": "v4",
+                    "session_id": "sess-commit-pass",
+                    "outcome": "success",
+                    "source": "auto_inferred",
+                    "metadata": {"inferred_from": "git_log", "commit_count": 1},
+                },
+                # 5. Loopgate v4 failure string outcome -> verified_pass=False
+                {
+                    "schema_version": "v4",
+                    "session_id": "sess-fail",
+                    "outcome": "failure",
+                    "source": "auto_inferred",
+                    "metadata": {"test_passed": 0, "test_failed": 3},
+                },
+                # 6. Loopgate v4 wrong_acc > 0 -> verified_pass=False
+                {
+                    "schema_version": "v4",
+                    "session_id": "sess-wrong-acc",
+                    "outcome": "success",
+                    "source": "harnessbench",
+                    "metadata": {"score": 1, "wrong_acc": 1},
+                },
+                # 7. Legacy dict outcome -> still supported!
+                {
+                    "session_id": "sess-legacy-dict",
+                    "outcome": {"compiled": True, "tests_passed": 4, "tests_failed": 0},
+                    "outcome_source": "legacy_runner",
+                },
+            ]
+            outcomes_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            indexed = tlb.collect_hard_outcomes(cap)
+            self.assertEqual(len(indexed), 7)
+            verified_passes = sum(1 for v in indexed.values() if v["verified_pass"])
+            self.assertEqual(verified_passes, 5)
+            self.assertTrue(indexed["sess-hb-pass"]["verified_pass"])
+            self.assertTrue(indexed["sess-cb-pass"]["verified_pass"])
+            self.assertTrue(indexed["sess-auto-pass"]["verified_pass"])
+            self.assertTrue(indexed["sess-commit-pass"]["verified_pass"])
+            self.assertTrue(indexed["sess-legacy-dict"]["verified_pass"])
+            self.assertFalse(indexed["sess-fail"]["verified_pass"])
+            self.assertFalse(indexed["sess-wrong-acc"]["verified_pass"])
+
+            # Tool joins with both real `_bash` recovery and noisy `_wait` / `wait` polling chains
+            joins_file = cap / "tool-joins-2026-12-02.jsonl"
+            joins = [
+                # Real `_bash` error -> recovery in verified session `sess-auto-pass`
+                {
+                    "session_id": "sess-auto-pass",
+                    "tool_name": "_bash",
+                    "ts": "2026-12-02T23:10:01Z",
+                    "tool_input": {"cmd": "pytest bad_test.py"},
+                    "tool_result": {"is_error": True, "content": "AssertionError"},
+                },
+                {
+                    "session_id": "sess-auto-pass",
+                    "tool_name": "_bash",
+                    "ts": "2026-12-02T23:10:05Z",
+                    "tool_input": {"cmd": "pytest fixed_test.py"},
+                    "tool_result": {"is_error": False, "content": "2 passed"},
+                },
+                # Real `edit` error -> recovery in failing session `sess-fail` -> hard_outcome_verified=False
+                {
+                    "session_id": "sess-fail",
+                    "tool_name": "edit",
+                    "ts": "2026-12-02T23:11:01Z",
+                    "tool_input": {"path": "a.py", "old": "foo", "new": "bar"},
+                    "tool_result": {"is_error": True, "content": "target not found"},
+                },
+                {
+                    "session_id": "sess-fail",
+                    "tool_name": "edit",
+                    "ts": "2026-12-02T23:11:05Z",
+                    "tool_input": {"path": "a.py", "old": "foo()", "new": "bar()"},
+                    "tool_result": {"is_error": False, "content": "ok"},
+                },
+                # Low-signal `_wait` polling error -> success MUST be filtered out!
+                {
+                    "session_id": "sess-auto-pass",
+                    "tool_name": "_wait",
+                    "ts": "2026-12-02T23:12:01Z",
+                    "tool_input": {"ms": 1000},
+                    "tool_result": {"is_error": True, "content": "still running"},
+                },
+                {
+                    "session_id": "sess-auto-pass",
+                    "tool_name": "_wait",
+                    "ts": "2026-12-02T23:12:02Z",
+                    "tool_input": {"ms": 2000},
+                    "tool_result": {"is_error": False, "content": "done"},
+                },
+                # Low-signal `wait` polling error -> success MUST be filtered out!
+                {
+                    "session_id": "sess-hb-pass",
+                    "tool_name": "wait",
+                    "ts": "2026-12-02T23:13:01Z",
+                    "tool_input": {"seconds": 1},
+                    "tool_result": {"is_error": True, "content": "timeout"},
+                },
+                {
+                    "session_id": "sess-hb-pass",
+                    "tool_name": "wait",
+                    "ts": "2026-12-02T23:13:02Z",
+                    "tool_input": {"seconds": 2},
+                    "tool_result": {"is_error": False, "content": "ok"},
+                },
+            ]
+            joins_file.write_text("\n".join(json.dumps(r) for r in joins) + "\n", encoding="utf-8")
+
+            recs, _ = tlb.extract_tool_recovery_chains(cap, outcomes_by_session=indexed)
+            self.assertEqual(len(recs), 2)
+            buckets = {r["bucket"] for r in recs}
+            self.assertEqual(buckets, {"tool_recovery:_bash", "tool_recovery:edit"})
+            by_sess = {r["source_session_id"]: r for r in recs}
+            self.assertTrue(by_sess["sess-auto-pass"]["hard_outcome_verified"])
+            self.assertFalse(by_sess["sess-fail"]["hard_outcome_verified"])
+
+
+if __name__ == "__main__":
+    unittest.main()

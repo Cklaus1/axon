@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Loopgate RSI Nightly Off-Peak Consolidation at 06:00 UTC (01:00 EST, before 07:25Z evo blackout)
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 UTC
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -134,8 +134,15 @@ def _iter_jsonl_tail(path: Path, max_lines: int) -> Iterator[dict[str, Any]]:
 
 # ── 3. Hard Execution Outcomes + Teacher->Student Distillation Extractor ────
 
+LOW_SIGNAL_RECOVERY_TOOLS: frozenset[str] = frozenset({"_wait", "wait"})
+
+
 def collect_hard_outcomes(capture_dir: Path, max_files: int = 10, max_lines_per_file: int = 5000) -> dict[str, dict[str, Any]]:
-    """Index hard execution outcomes (`compiled`, `tests_passed`, `tests_failed`) by session_id & turn_id."""
+    """Index hard execution outcomes (`compiled`, `tests_passed`, `tests_failed`) by session_id & turn_id.
+
+    Supports both legacy dict `outcome` records and Loopgate v4 string `outcome` records
+    (`"success"`, `"failure"`, `"abandoned"`) with details in `rec["metadata"]`.
+    """
     by_session: dict[str, dict[str, Any]] = {}
     files = sorted(
         (p for p in capture_dir.glob("outcomes-*.jsonl") if not p.name.startswith("outcomes-tools-")),
@@ -145,13 +152,38 @@ def collect_hard_outcomes(capture_dir: Path, max_files: int = 10, max_lines_per_
         for rec in _iter_jsonl_tail(fp, max_lines_per_file):
             sid = rec.get("session_id")
             out = rec.get("outcome")
-            if not isinstance(sid, str) or not isinstance(out, dict):
+            if not isinstance(sid, str) or not sid:
                 continue
-            compiled = bool(out.get("compiled", False))
-            tp = int(out.get("tests_passed", 0) or 0)
-            tf = int(out.get("tests_failed", 0) or 0)
+            if isinstance(out, dict):
+                compiled = bool(out.get("compiled", False))
+                tp = int(out.get("tests_passed", 0) or 0)
+                tf = int(out.get("tests_failed", 0) or 0)
+                commits = int(out.get("commit_count", 0) or 0)
+                wrong_acc = int(out.get("wrong_acc", 0) or 0)
+                source = str(rec.get("source") or rec.get("outcome_source") or "trainloop_outcomes")
+                verified_pass = compiled and tf == 0 and wrong_acc == 0 and tp > 0
+            elif isinstance(out, str):
+                out_norm = out.strip().lower()
+                if out_norm not in ("success", "failure", "abandoned", "partial"):
+                    continue
+                meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+                raw_score = meta.get("score")
+                score_pass = 1 if (raw_score == 1 or raw_score == 1.0 or raw_score is True) else 0
+                tp = int(meta.get("test_passed") or meta.get("tests_passed") or score_pass)
+                tf = int(meta.get("test_failed") or meta.get("tests_failed") or (1 if out_norm == "failure" else 0))
+                commits = int(meta.get("commit_count") or 0)
+                wrong_acc = int(meta.get("wrong_acc") or 0)
+                source = str(rec.get("source") or rec.get("outcome_source") or "trainloop_outcomes")
+                compiled = out_norm == "success" and wrong_acc == 0
+                verified_pass = (
+                    out_norm == "success"
+                    and tf == 0
+                    and wrong_acc == 0
+                    and (tp > 0 or commits > 0 or source in ("harnessbench", "compilebench"))
+                )
+            else:
+                continue
             prev = by_session.get(sid)
-            verified_pass = compiled and tf == 0 and tp > 0
             if prev is None or (verified_pass and not prev["verified_pass"]):
                 by_session[sid] = {
                     "session_id": sid,
@@ -159,8 +191,10 @@ def collect_hard_outcomes(capture_dir: Path, max_files: int = 10, max_lines_per_
                     "compiled": compiled,
                     "tests_passed": tp,
                     "tests_failed": tf,
+                    "commit_count": commits,
+                    "wrong_acc": wrong_acc,
                     "verified_pass": verified_pass,
-                    "source": rec.get("outcome_source", "trainloop_outcomes"),
+                    "source": source,
                 }
     return by_session
 
@@ -169,11 +203,13 @@ def extract_tool_recovery_chains(
     capture_dir: Path,
     max_files: int = 5,
     max_lines_per_file: int = 4000,
+    outcomes_by_session: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """
     Scan `tool-joins-*.jsonl` for real error -> recovery trajectories within the same session
     (e.g. a failing `_bash`/`edit` command followed by a succeeding fix on the same tool),
-    and collect recurring tool patterns for Forge Primitive mining.
+    skipping low-signal wait-polling chains (`_wait` / `wait`), and collect recurring tool
+    patterns for Forge Primitive mining.
     """
     files = sorted(capture_dir.glob("tool-joins-*.jsonl"), reverse=True)[:max_files]
     by_sess_tool: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -186,6 +222,8 @@ def extract_tool_recovery_chains(
             if not isinstance(sid, str) or not isinstance(tname, str):
                 continue
             tool_freq[tname] += 1
+            if tname.strip().lower() in LOW_SIGNAL_RECOVERY_TOOLS:
+                continue
             tr = rec.get("tool_result") or {}
             is_err = bool(tr.get("is_error", False)) if isinstance(tr, dict) else False
             ti = rec.get("tool_input") or {}
@@ -198,8 +236,11 @@ def extract_tool_recovery_chains(
                 }
             )
 
+    outcomes_map = outcomes_by_session or {}
     recoveries: list[dict[str, Any]] = []
     for (sid, tname), events in by_sess_tool.items():
+        outcome_rec = outcomes_map.get(sid)
+        hard_verified = bool(outcome_rec and outcome_rec.get("verified_pass"))
         last_err: dict[str, Any] | None = None
         for ev in events:
             if ev["is_error"]:
@@ -222,6 +263,7 @@ def extract_tool_recovery_chains(
                             "rejected": f_clean[:800],
                             "verified": True,
                             "wrong_accepted": False,
+                            "hard_outcome_verified": hard_verified,
                             "outcome_kind": "tool_error_to_success",
                             "source_session_id": sid,
                         }
@@ -371,7 +413,7 @@ def harvest_trainloop_to_cortex(
     """End-to-end Loopgate (`trainloop`) harvest into Axon Cortex Loop intake."""
     out_dir.mkdir(parents=True, exist_ok=True)
     outcomes = collect_hard_outcomes(capture_dir)
-    tool_recs, tool_freq = extract_tool_recovery_chains(capture_dir)
+    tool_recs, tool_freq = extract_tool_recovery_chains(capture_dir, outcomes_by_session=outcomes)
     pref_pairs, secrets_redacted = extract_resolved_preference_pairs(capture_dir, outcomes)
 
     combined = (pref_pairs + tool_recs)[:max_export]

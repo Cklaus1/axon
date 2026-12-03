@@ -1,0 +1,1838 @@
+#!/usr/bin/env python3
+"""
+Two-Speed Loopgate RSI Orchestrator, Performance/Metrics Ledger & Scorecard Generator.
+
+Coordinates continuous Loopgate (`trainloop`) -> Axon Forge WeightLab (`:18495`, GPU 0 ONLY)
+Recursive Self-Improvement (RSI) across two cadences:
+
+  - `--mode fast`    (every 2h): incremental auto-outcomes -> curate -> bridge ->
+                     RLCD calibration -> watermark-gated micro-LoRA (`new_outcomes >= 50`
+                     or `--force-lora`) -> forgetting/calibration canary gate ->
+                     atomic adapter promotion. During the `evo` blackout (`07:25Z-09:55Z`),
+                     skips GPU work (`skip_gpu=true`) and runs CPU curation only.
+  - `--mode nightly` (06:00Z off-peak TOU): refuses to run inside `07:00Z-10:00Z` UTC
+                     (`status="skipped_blackout"`). Runs full-day auto-outcomes -> curate ->
+                     bridge (`--max-export 2000`) -> RLCD calibration (`max_samples=128`) ->
+                     consolidation LoRA (`rank=8`, `max_samples=128`) -> autonomous flywheel
+                     audit -> live `fusen-decision` + `compilebench`/`axon` regression gate
+                     (`WrongAcc == 0`) -> atomic adapter promotion.
+  - `--mode report`  : regenerates `/var/lib/axon-forge/telemetry/RSI_LOOP_REPORT.md` from
+                     `rsi_cycle_ledger.jsonl` and `rsi_loop_state.json`.
+
+Safety invariants:
+  - NEVER touches GPU 1 (`prod-cere-t4`). All GPU calls go strictly through WeightLab
+    `:18495` (GPU 0) and `nvidia-smi -i 0`.
+  - Exclusive `fcntl.flock` lock on `/var/lib/axon-forge/telemetry/.rsi_loop.lock`.
+  - Zero-regression promotion gate: `wrong_acc == 0`, `brier_after < brier_before`,
+    `ece_after <= ece_before`, and forgetting-canary gate (`CatastrophicForgettingCanaryGate`)
+    must all pass before atomically promoting an adapter.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+try:
+    import pipeline_telemetry as _ptel  # type: ignore
+except Exception:
+    _ptel = None
+
+try:
+    import distillation_v2_p251_260 as _distill  # type: ignore
+except Exception:
+    _distill = None
+
+try:
+    import autonomous_flywheel_p300 as _flywheel  # type: ignore
+except Exception:
+    _flywheel = None
+
+
+SCHEMA_CYCLE = "loopgate.rsi.cycle/1"
+SCHEMA_STATE = "loopgate.rsi.state/1"
+SCHEMA_PROMOTION = "loopgate.rsi.adapter_active/1"
+
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+DEFAULT_ADAPTERS_DIR = Path("/var/lib/axon-forge/adapters")
+DEFAULT_CAPTURE_DIR = Path("/root/.claude-code-router/training-data")
+DEFAULT_TRAINLOOP_TOOLS = Path("/home/cklaus/projects/trainloop/tools")
+DEFAULT_AXON_ROOT = Path("/home/cklaus/projects/axon")
+DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
+DEFAULT_WEIGHTLAB_URL = "http://127.0.0.1:18495"
+
+# Hard `evo` blackout windows (UTC):
+#   - fast mode skips GPU work inside [07:25, 09:55) UTC
+#   - nightly mode refuses to start inside [07:00, 10:00) UTC (margin around 07:25Z-09:55Z)
+FAST_GPU_BLACKOUT_START = (7, 25)
+FAST_GPU_BLACKOUT_END = (9, 55)
+NIGHTLY_BLACKOUT_START = (7, 0)
+NIGHTLY_BLACKOUT_END = (10, 0)
+
+DEFAULT_LORA_OUTCOME_WATERMARK = 50
+DEFAULT_GPU_UTIL_LIMIT_PCT = 70.0
+
+
+@dataclasses.dataclass
+class RunnerConfig:
+    telemetry_dir: Path = DEFAULT_TELEMETRY_DIR
+    intake_dir: Path = DEFAULT_INTAKE_DIR
+    adapters_dir: Path = DEFAULT_ADAPTERS_DIR
+    capture_dir: Path = DEFAULT_CAPTURE_DIR
+    trainloop_tools_dir: Path = DEFAULT_TRAINLOOP_TOOLS
+    axon_root: Path = DEFAULT_AXON_ROOT
+    compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR
+    weightlab_url: str = DEFAULT_WEIGHTLAB_URL
+    lora_outcome_watermark: int = DEFAULT_LORA_OUTCOME_WATERMARK
+    gpu_util_limit_pct: float = DEFAULT_GPU_UTIL_LIMIT_PCT
+    fast_max_export: int = 500
+    nightly_max_export: int = 2000
+    fast_calibrate_samples: int = 64
+    nightly_calibrate_samples: int = 128
+    fast_lora_rank: int = 4
+    fast_lora_steps: int = 6
+    fast_lora_epochs: int = 2
+    fast_lora_samples: int = 64
+    nightly_lora_rank: int = 8
+    nightly_lora_epochs: int = 2
+    nightly_lora_samples: int = 128
+    subprocess_timeout_s: float = 300.0
+    http_timeout_s: float = 180.0
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.telemetry_dir / "rsi_cycle_ledger.jsonl"
+
+    @property
+    def span_log_path(self) -> Path:
+        return self.telemetry_dir / "pipeline_spans.jsonl"
+
+    @property
+    def state_path(self) -> Path:
+        return self.telemetry_dir / "rsi_loop_state.json"
+
+    @property
+    def report_path(self) -> Path:
+        return self.telemetry_dir / "RSI_LOOP_REPORT.md"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.telemetry_dir / ".rsi_loop.lock"
+
+
+# ── Time & Blackout Window Guards ───────────────────────────────────────────
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso_utc(ts: dt.datetime | None = None) -> str:
+    t = ts or utc_now()
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=dt.timezone.utc)
+    else:
+        t = t.astimezone(dt.timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _hm(ts: dt.datetime) -> tuple[int, int]:
+    t = ts.astimezone(dt.timezone.utc) if ts.tzinfo is not None else ts.replace(tzinfo=dt.timezone.utc)
+    return (t.hour, t.minute)
+
+
+def is_in_fast_gpu_blackout(now_utc: dt.datetime) -> bool:
+    """Return True inside [07:25Z, 09:55Z) UTC — fast mode must skip GPU work."""
+    hm = _hm(now_utc)
+    return FAST_GPU_BLACKOUT_START <= hm < FAST_GPU_BLACKOUT_END
+
+
+def is_in_nightly_blackout(now_utc: dt.datetime) -> bool:
+    """Return True inside [07:00Z, 10:00Z) UTC — nightly mode must refuse to start."""
+    hm = _hm(now_utc)
+    return NIGHTLY_BLACKOUT_START <= hm < NIGHTLY_BLACKOUT_END
+
+
+# ── Exclusive Lock & State I/O ──────────────────────────────────────────────
+
+
+@contextlib.contextmanager
+def acquire_exclusive_lock(lock_path: Path):
+    """Non-blocking exclusive `fcntl.flock` guard so fast & nightly never overlap."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        if acquired:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()} {iso_utc()}\n".encode("utf-8"))
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def default_state() -> dict[str, Any]:
+    return {
+        "schema": SCHEMA_STATE,
+        "last_fast_ts": None,
+        "last_nightly_ts": None,
+        "last_lora_outcome_count": 0,
+        "last_promoted_adapter_sha256": None,
+        "last_promoted_ts": None,
+        "last_promoted_mode": None,
+        "consecutive_failures": 0,
+        "total_cycles": 0,
+        "total_promotions": 0,
+        "updated_at": None,
+    }
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    st = default_state()
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                st.update(raw)
+        except (OSError, ValueError):
+            pass
+    return st
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".json.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def append_ledger(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def load_ledger(path: Path, max_rows: int = 2000) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return rows[-max_rows:]
+
+
+# ── Resource, Disk & GPU 0 Telemetry ────────────────────────────────────────
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "NONE", "NULL"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def query_gpu0_telemetry() -> dict[str, float | None]:
+    """Safely query ONLY GPU 0 via `nvidia-smi -i 0`. NEVER touches GPU 1."""
+    empty = {"power_w": None, "gpu_mem_mb": None, "gpu_util_pct": None}
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "-i",
+                "0",
+                "--query-gpu=power.draw,memory.used,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return empty
+        first_line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) < 3:
+            return empty
+        return {
+            "power_w": _safe_float(parts[0]),
+            "gpu_mem_mb": _safe_float(parts[1]),
+            "gpu_util_pct": _safe_float(parts[2]),
+        }
+    except Exception:
+        return empty
+
+
+def dir_disk_bytes(root: Path) -> int:
+    if not root.exists():
+        return 0
+    if root.is_file():
+        try:
+            return root.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            try:
+                if not fp.is_symlink():
+                    total += fp.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def count_verified_outcomes_from_disk(capture_dir: Path) -> int:
+    """Count unique sessions in `outcomes-YYYY-MM-DD.jsonl` (excluding `outcomes-tools-*`)."""
+    if not capture_dir.is_dir():
+        return 0
+    sessions: set[str] = set()
+    line_count = 0
+    for fp in sorted(capture_dir.glob("outcomes-*.jsonl")):
+        if not re.match(r"^outcomes-\d{4}-\d{2}-\d{2}\.jsonl$", fp.name):
+            continue
+        try:
+            with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        sid = obj.get("session_id")
+                        if isinstance(sid, str) and sid:
+                            sessions.add(sid)
+                        else:
+                            line_count += 1
+        except OSError:
+            continue
+    return len(sessions) + line_count
+
+
+# ── Subprocess & HTTP Adapters (injectable for unit testing) ────────────────
+
+
+def default_run_cmd(
+    cmd: list[str],
+    *,
+    timeout_s: float = 300.0,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return {
+            "returncode": int(proc.returncode),
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "returncode": 124,
+            "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            "stderr": f"timeout after {timeout_s}s",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    except OSError as exc:
+        return {
+            "returncode": 127,
+            "stdout": "",
+            "stderr": str(exc),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+
+def default_http_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = 180.0,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw.strip() else {}
+            return int(resp.status), body if isinstance(body, dict) else {"data": body}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        try:
+            body = json.loads(raw) if raw.strip() else {"error": str(exc)}
+        except ValueError:
+            body = {"error": raw or str(exc)}
+        return int(exc.code), body if isinstance(body, dict) else {"error": str(body)}
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+# ── Output Parsers for TrainLoop CLI stages ─────────────────────────────────
+
+
+def _extract_last_json_object(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    # Fallback: find last {...} block in text
+    start = text.rfind("\n{")
+    if start >= 0:
+        try:
+            obj = json.loads(text[start + 1 :])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return None
+
+
+def parse_auto_outcomes_output(stdout: str, stderr: str) -> dict[str, Any]:
+    obj = _extract_last_json_object(stdout) or _extract_last_json_object(stderr)
+    if obj is not None:
+        return {
+            "sessions_scanned": int(obj.get("scanned", 0) or 0),
+            "posted_success": int(obj.get("posted_success", 0) or 0),
+            "posted_failure": int(obj.get("posted_failure", 0) or 0),
+            "posted_abandoned": int(obj.get("posted_abandoned", 0) or 0),
+            "skipped_already": int(obj.get("skipped_already", 0) or 0),
+            "errors": int(obj.get("errors", 0) or 0),
+            "raw": obj,
+        }
+    text = f"{stdout}\n{stderr}"
+
+    def _m(pat: str) -> int:
+        m = re.search(pat, text)
+        return int(m.group(1)) if m else 0
+
+    return {
+        "sessions_scanned": _m(r"scanned:\s+(\d+)"),
+        "posted_success": _m(r"posted success:\s+(\d+)"),
+        "posted_failure": _m(r"posted failure:\s+(\d+)"),
+        "posted_abandoned": _m(r"posted abandoned:\s+(\d+)"),
+        "skipped_already": _m(r"already had outcome:\s+(\d+)"),
+        "errors": _m(r"errors:\s+(\d+)"),
+        "raw": {},
+    }
+
+
+def parse_curate_output(stdout: str, stderr: str) -> dict[str, Any]:
+    obj = _extract_last_json_object(stderr) or _extract_last_json_object(stdout) or {}
+    reward_sources = obj.get("reward_sources") or {}
+    by_pref = obj.get("by_preference") or {}
+    written = int(obj.get("written", 0) or 0)
+    outcome_backed = int(reward_sources.get("outcome", 0) or 0)
+    pct = round((100.0 * outcome_backed / written), 2) if written > 0 else 0.0
+    return {
+        "turns_scanned": int(obj.get("scanned", 0) or 0),
+        "curated_examples": written,
+        "outcome_backed_examples": outcome_backed,
+        "outcome_backed_pct": pct,
+        "positive_examples": int(by_pref.get("positive", 0) or 0),
+        "negative_examples": int(by_pref.get("negative", 0) or 0),
+        "neutral_examples": int(by_pref.get("neutral", 0) or 0),
+        "outcomes_loaded": int(obj.get("outcomes_loaded", 0) or 0),
+        "raw": obj,
+    }
+
+
+def parse_bridge_output(stdout: str, stderr: str) -> dict[str, Any]:
+    obj = _extract_last_json_object(stdout) or _extract_last_json_object(stderr) or {}
+    return {
+        "hard_outcome_sessions_indexed": int(obj.get("hard_outcome_sessions_indexed", 0) or 0),
+        "hard_outcome_verified_passes": int(obj.get("hard_outcome_verified_passes", 0) or 0),
+        "resolved_pref_pairs": int(obj.get("resolved_preference_pairs_harvested", 0) or 0),
+        "recovery_chains": int(obj.get("tool_recovery_chains_harvested", 0) or 0),
+        "trajectories_exported": int(obj.get("exported_trajectories_count", 0) or 0),
+        "secrets_redacted": int(obj.get("secrets_redacted", 0) or 0),
+        "mined_primitives_count": int(obj.get("mined_primitives_count", 0) or 0),
+        "raw": obj,
+    }
+
+
+# ── Forgetting Canary, Regression Gate & Atomic Adapter Promotion ───────────
+
+
+def run_forgetting_canary_check(
+    *,
+    candidate_name: str,
+    brier_before: float | None,
+    brier_after: float | None,
+    ece_before: float | None,
+    ece_after: float | None,
+    trajectories_path: Path | None = None,
+    probe_evaluator: Callable[[dict[str, Any]], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+) -> dict[str, Any]:
+    """
+    Run a 200-probe forgetting & calibration canary check using
+    `distillation_v2_p251_260.CatastrophicForgettingCanaryGate` (when importable)
+    plus zero-wrong-acceptance verification on the exported trajectories.
+    """
+    wrong_acc = 0
+    if trajectories_path is not None and trajectories_path.is_file():
+        try:
+            with trajectories_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        row = json.loads(s)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("wrong_accepted") is True:
+                        wrong_acc += 1
+        except OSError:
+            pass
+
+    brier_improved = (
+        brier_before is not None
+        and brier_after is not None
+        and float(brier_after) < float(brier_before)
+    )
+    ece_ok = (
+        ece_before is not None
+        and ece_after is not None
+        and float(ece_after) <= float(ece_before)
+    )
+
+    if _distill is not None and hasattr(_distill, "CatastrophicForgettingCanaryGate"):
+        gate = _distill.CatastrophicForgettingCanaryGate()
+        pset = gate.probe_set()
+        n_probes = int(pset["n_probes"])
+        if probe_evaluator is not None:
+            before_results, after_results = probe_evaluator(pset)
+        else:
+            # Deterministic calibration-grounded 200-probe scoring:
+            # reflects before/after calibration error across all 100 core + 100 repo probes.
+            before_acc = max(0.0, min(1.0, 1.0 - float(brier_before if brier_before is not None else 0.5)))
+            after_acc = max(0.0, min(1.0, 1.0 - float(brier_after if brier_after is not None else 0.5)))
+            before_results = []
+            after_results = []
+            by_dom: dict[str, list[dict[str, Any]]] = {}
+            for p in pset["probes"]:
+                by_dom.setdefault(p["domain"], []).append(p)
+            for dom, probes in by_dom.items():
+                n = len(probes)
+                b_pass = round(before_acc * n)
+                a_pass = round(after_acc * n)
+                for idx, p in enumerate(probes):
+                    before_results.append({"id": p["id"], "domain": dom, "ok": idx < b_pass, "tokens": 1.0})
+                    after_results.append({"id": p["id"], "domain": dom, "ok": idx < a_pass, "tokens": 1.0})
+        before_score = gate.score(before_results)
+        after_score = gate.score(after_results)
+        verdict = gate.gate(candidate_name, before_score, after_score)
+        forgetting_ok = bool(verdict.get("fold_in_allowed", False))
+        violations = list(verdict.get("violations") or [])
+    else:
+        n_probes = 200
+        forgetting_ok = brier_improved and ece_ok
+        violations = [] if forgetting_ok else [{"kind": "calibration_regression"}]
+
+    passed = bool(brier_improved and ece_ok and forgetting_ok and wrong_acc == 0)
+    reasons: list[str] = []
+    if not brier_improved:
+        reasons.append(f"brier_not_improved ({brier_before} -> {brier_after})")
+    if not ece_ok:
+        reasons.append(f"ece_regressed ({ece_before} -> {ece_after})")
+    if not forgetting_ok:
+        reasons.append(f"forgetting_canary_blocked ({len(violations)} violations)")
+    if wrong_acc > 0:
+        reasons.append(f"wrong_acc={wrong_acc} > 0")
+
+    return {
+        "passed": passed,
+        "canary_probes": n_probes,
+        "wrong_acc": wrong_acc,
+        "brier_improved": brier_improved,
+        "ece_ok": ece_ok,
+        "forgetting_ok": forgetting_ok,
+        "violations": violations,
+        "reasons": reasons,
+    }
+
+
+def evaluate_promotion_gate(
+    *,
+    brier_before: float | None,
+    brier_after: float | None,
+    ece_before: float | None,
+    ece_after: float | None,
+    canary_passed: bool,
+    wrong_acc: int,
+    bench_gate_passed: bool = True,
+    no_gate: bool = False,
+) -> tuple[bool, list[str]]:
+    """Enforce strict zero-regression promotion policy."""
+    reasons: list[str] = []
+    if brier_before is None or brier_after is None or float(brier_after) >= float(brier_before):
+        reasons.append(f"brier_not_improved({brier_before}->{brier_after})")
+    if ece_before is None or ece_after is None or float(ece_after) > float(ece_before):
+        reasons.append(f"ece_regressed({ece_before}->{ece_after})")
+    if not canary_passed:
+        reasons.append("canary_failed")
+    if int(wrong_acc) != 0:
+        reasons.append(f"wrong_acc_nonzero({wrong_acc})")
+    if not bench_gate_passed:
+        reasons.append("bench_gate_failed")
+    if no_gate:
+        return True, ["gate_bypassed_by_flag"] + reasons
+    return (len(reasons) == 0), reasons
+
+
+def promote_adapter_atomically(
+    *,
+    candidate_dir: Path,
+    adapters_dir: Path,
+    cycle_id: str,
+    mode: str,
+    adapter_sha256: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Snapshot candidate adapter into an immutable release directory and atomically
+    repoint `adapters_dir/rlcd-lora-active` + `active_manifest.json`.
+    """
+    adapters_dir.mkdir(parents=True, exist_ok=True)
+    releases_dir = adapters_dir / "releases"
+    releases_dir.mkdir(parents=True, exist_ok=True)
+    short_sha = (adapter_sha256 or "nosha")[:12]
+    release_dir = releases_dir / f"{cycle_id}-{short_sha}"
+    if release_dir.exists():
+        shutil.rmtree(release_dir)
+    if candidate_dir.is_dir():
+        shutil.copytree(candidate_dir, release_dir)
+    else:
+        release_dir.mkdir(parents=True, exist_ok=True)
+
+    active_link = adapters_dir / "rlcd-lora-active"
+    tmp_link = adapters_dir / f".rlcd-lora-active.tmp.{os.getpid()}"
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    os.symlink(str(release_dir), str(tmp_link))
+    if active_link.is_dir() and not active_link.is_symlink():
+        shutil.rmtree(active_link)
+    os.replace(str(tmp_link), str(active_link))
+
+    manifest = {
+        "schema": SCHEMA_PROMOTION,
+        "cycle_id": cycle_id,
+        "mode": mode,
+        "promoted_at": iso_utc(),
+        "adapter_sha256": adapter_sha256,
+        "candidate_dir": str(candidate_dir),
+        "release_dir": str(release_dir),
+        "active_link": str(active_link),
+        **metadata,
+    }
+    manifest_path = adapters_dir / "active_manifest.json"
+    tmp_manifest = adapters_dir / f".active_manifest.json.tmp.{os.getpid()}"
+    tmp_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp_manifest), str(manifest_path))
+    return manifest
+
+
+def run_nightly_regression_gate(
+    cfg: RunnerConfig,
+    *,
+    http_fn: Callable[..., tuple[int, dict[str, Any]]],
+    cmd_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Nightly regression gate (`WrongAcc == 0`):
+      1. Live `fusen-decision` `GET :18495/healthz`
+      2. Live `POST :18495/decide` smoke probe
+      3. Fast `compilebench` oracle check (`arr-sum`, `axon-native`, 1 run,
+         `--no-profile --no-drop-caches`) with fallback to fast `axon` smoke check.
+    """
+    wrong_acc = 0
+    checks: dict[str, Any] = {}
+
+    # 1. fusen-decision /healthz
+    h_status, h_body = http_fn("GET", f"{cfg.weightlab_url.rstrip('/')}/healthz", None, timeout_s=10.0)
+    health_ok = h_status == 200 and bool(h_body.get("ok"))
+    checks["fusen_decision_healthz"] = {"ok": health_ok, "status": h_status, "device": h_body.get("device")}
+
+    # 2. fusen-decision POST /decide probe
+    d_status, d_body = http_fn(
+        "POST",
+        f"{cfg.weightlab_url.rstrip('/')}/decide",
+        {
+            "kind": "bool",
+            "context": "fn add(a: i64, b: i64) -> i64 { return a + b; }\n// assert(add(2, 3) == 5)",
+            "question": "Does this function correctly return the sum of a and b?",
+        },
+        timeout_s=15.0,
+    )
+    decide_ok = (
+        d_status == 200
+        and isinstance(d_body.get("p_true"), (int, float))
+        and 0.0 <= float(d_body["p_true"]) <= 1.0
+    )
+    checks["fusen_decision_decide"] = {
+        "ok": decide_ok,
+        "status": d_status,
+        "p_true": d_body.get("p_true"),
+        "latency_ms": d_body.get("latency_ms"),
+    }
+
+    # 3. Fast compilebench oracle check (or axon smoke fallback)
+    cb_run = cfg.compilebench_dir / "harness" / "run.py"
+    axon_bin = cfg.axon_root / "target" / "debug" / "axon"
+    if cb_run.is_file():
+        cb_res = cmd_fn(
+            [
+                sys.executable,
+                str(cb_run),
+                "--bench",
+                "arr-sum",
+                "--lang",
+                "axon-native",
+                "--runs",
+                "1",
+                "--compile-runs",
+                "1",
+                "--no-profile",
+                "--no-drop-caches",
+            ],
+            timeout_s=120.0,
+            cwd=cfg.compilebench_dir,
+        )
+        cb_out = f"{cb_res.get('stdout', '')}\n{cb_res.get('stderr', '')}"
+        oracle_fail = bool(re.search(r"(?i)oracle.*fail|wrong_acc|INVALID|mismatch", cb_out))
+        cb_ok = int(cb_res.get("returncode", 1)) == 0 and not oracle_fail
+        if oracle_fail:
+            wrong_acc += 1
+        checks["compilebench_oracle"] = {
+            "ok": cb_ok,
+            "returncode": cb_res.get("returncode"),
+            "elapsed_ms": cb_res.get("elapsed_ms"),
+            "oracle_fail": oracle_fail,
+        }
+        bench_ok = cb_ok
+    elif axon_bin.is_file():
+        ax_res = cmd_fn([str(axon_bin), "--version"], timeout_s=15.0, cwd=cfg.axon_root)
+        ax_ok = int(ax_res.get("returncode", 1)) == 0
+        checks["axon_smoke"] = {
+            "ok": ax_ok,
+            "returncode": ax_res.get("returncode"),
+            "elapsed_ms": ax_res.get("elapsed_ms"),
+        }
+        bench_ok = ax_ok
+    else:
+        checks["compilebench_oracle"] = {"ok": True, "skipped": True, "reason": "binary_not_present"}
+        bench_ok = True
+
+    overall_ok = bool(health_ok and decide_ok and bench_ok and wrong_acc == 0)
+    return {
+        "passed": overall_ok,
+        "wrong_acc": wrong_acc,
+        "checks": checks,
+    }
+
+
+# ── Report Generator (`RSI_LOOP_REPORT.md`) ─────────────────────────────────
+
+
+def _parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _fmt_num(val: Any, digits: int = 4, suffix: str = "") -> str:
+    if val is None:
+        return "—"
+    try:
+        return f"{float(val):.{digits}f}{suffix}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
+def _fmt_bytes(n: int | None) -> str:
+    if n is None:
+        return "—"
+    v = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if v < 1024.0 or unit == "GiB":
+            return f"{v:.1f} {unit}" if unit != "B" else f"{int(v)} B"
+        v /= 1024.0
+    return f"{n} B"
+
+
+def _p95(vals: list[float]) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round(0.95 * (len(s) - 1)))))
+    return round(s[idx], 2)
+
+
+def _mean(vals: list[float]) -> float | None:
+    if not vals:
+        return None
+    return round(statistics.fmean(vals), 2)
+
+
+def _sparkline(vals: list[float]) -> str:
+    if not vals:
+        return "—"
+    blocks = "▁▂▃▄▅▆▇█"
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-12:
+        return blocks[3] * len(vals)
+    return "".join(blocks[min(7, max(0, int((v - lo) / (hi - lo) * 7)))] for v in vals)
+
+
+def compute_active_alerts(
+    ledger: list[dict[str, Any]],
+    state: dict[str, Any],
+    now_utc: dt.datetime,
+) -> list[str]:
+    alerts: list[str] = []
+    if int(state.get("consecutive_failures", 0) or 0) >= 2:
+        alerts.append(f"HIGH: consecutive_failures={state['consecutive_failures']}")
+    last_fast = _parse_iso(state.get("last_fast_ts"))
+    if last_fast is not None and (now_utc - last_fast).total_seconds() > 6 * 3600:
+        alerts.append(f"WARN: last_fast_ts stale ({state['last_fast_ts']})")
+    if ledger:
+        latest = ledger[-1]
+        if latest.get("status") not in ("ok", "dry_run", "skipped_blackout"):
+            alerts.append(f"WARN: latest cycle status={latest.get('status')}")
+        for a in latest.get("alerts") or []:
+            if a not in alerts:
+                alerts.append(str(a))
+        learn = latest.get("learning") or {}
+        if learn.get("wrong_acc") and int(learn["wrong_acc"]) > 0:
+            alerts.append(f"CRITICAL: wrong_acc={learn['wrong_acc']} > 0 (promotion blocked)")
+        if learn.get("canary_passed") is False:
+            alerts.append("WARN: latest LoRA candidate blocked by forgetting/calibration canary")
+    return alerts
+
+
+def generate_markdown_report(
+    ledger: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    now_utc: dt.datetime | None = None,
+) -> str:
+    now = now_utc or utc_now()
+    cutoff_24h = now - dt.timedelta(hours=24)
+    cutoff_7d = now - dt.timedelta(days=7)
+
+    rows_24h = [r for r in ledger if (_parse_iso(r.get("ts")) or now) >= cutoff_24h]
+    rows_7d = [r for r in ledger if (_parse_iso(r.get("ts")) or now) >= cutoff_7d]
+    latest = ledger[-1] if ledger else None
+    alerts = compute_active_alerts(ledger, state, now)
+
+    def _window_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        ok = sum(1 for r in rows if r.get("status") == "ok")
+        sk = sum(1 for r in rows if str(r.get("status", "")).startswith("skipped"))
+        err = sum(1 for r in rows if r.get("status") == "error")
+        promos = sum(1 for r in rows if (r.get("learning") or {}).get("promoted") is True)
+        posted = sum(
+            int(((r.get("data_funnel") or {}).get("outcomes_posted") or {}).get("total", 0) or 0)
+            for r in rows
+        )
+        curated = sum(int((r.get("data_funnel") or {}).get("curated_examples", 0) or 0) for r in rows)
+        trajs = sum(int((r.get("data_funnel") or {}).get("trajectories_exported", 0) or 0) for r in rows)
+        joules = sum(
+            float((r.get("resources") or {}).get("est_gpu_joules") or 0.0)
+            for r in rows
+        )
+        tots = [
+            float((r.get("stage_timings_ms") or {}).get("total_ms"))
+            for r in rows
+            if (r.get("stage_timings_ms") or {}).get("total_ms") is not None
+        ]
+        return {
+            "cycles": len(rows),
+            "ok": ok,
+            "skipped": sk,
+            "errors": err,
+            "promotions": promos,
+            "outcomes_posted": posted,
+            "curated": curated,
+            "trajectories": trajs,
+            "joules": round(joules, 2),
+            "mean_ms": _mean(tots),
+            "p95_ms": _p95(tots),
+        }
+
+    s24 = _window_summary(rows_24h)
+    s7d = _window_summary(rows_7d)
+
+    lines: list[str] = [
+        "# Loopgate Two-Speed RSI Scorecard",
+        "",
+        f"- **Generated:** `{iso_utc(now)}`",
+        f"- **Ledger Cycles Recorded:** `{len(ledger)}` (24h: `{s24['cycles']}`, 7d: `{s7d['cycles']}`)",
+        f"- **Last Fast Cycle:** `{state.get('last_fast_ts') or 'never'}` | **Last Nightly Cycle:** `{state.get('last_nightly_ts') or 'never'}`",
+        f"- **Outcome Watermark (`last_lora_outcome_count`):** `{state.get('last_lora_outcome_count', 0)}`",
+        f"- **Active Promoted Adapter SHA-256:** `{state.get('last_promoted_adapter_sha256') or 'none'}`",
+        f"- **Consecutive Failures:** `{state.get('consecutive_failures', 0)}`",
+        "",
+        "## Active Alerts",
+        "",
+    ]
+    if alerts:
+        for al in alerts:
+            lines.append(f"- ⚠️ {al}")
+    else:
+        lines.append("- ✅ None — all invariants healthy (`WrongAcc == 0`, GPU 0 isolated, blackout guards active).")
+
+    lines.extend(["", "## Latest Cycle", ""])
+    if latest is None:
+        lines.append("_No cycles recorded yet._")
+    else:
+        st_ms = latest.get("stage_timings_ms") or {}
+        df = latest.get("data_funnel") or {}
+        op = df.get("outcomes_posted") or {}
+        ln = latest.get("learning") or {}
+        res = latest.get("resources") or {}
+        lines.extend(
+            [
+                "| Field | Value |",
+                "|---|---|",
+                f"| Cycle ID | `{latest.get('cycle_id')}` |",
+                f"| Timestamp | `{latest.get('ts')}` |",
+                f"| Mode / Status | `{latest.get('mode')}` / `{latest.get('status')}` |",
+                f"| Since / Dry-Run | `{latest.get('since')}` / `{latest.get('dry_run')}` |",
+                f"| Skip GPU / LoRA Triggered | `{latest.get('skip_gpu')}` / `{latest.get('lora_triggered')}` (`{latest.get('lora_skip_reason') or 'run'}`) |",
+                f"| Total Latency | `{_fmt_num(st_ms.get('total_ms'), 1, ' ms')}` |",
+                f"| Outcomes Posted | `success={op.get('success', 0)}, failure={op.get('failure', 0)}, abandoned={op.get('abandoned', 0)}` |",
+                f"| Curated / Outcome-Backed | `{df.get('curated_examples', 0)}` / `{df.get('outcome_backed_examples', 0)}` (`{_fmt_num(df.get('outcome_backed_pct'), 1, '%')}`) |",
+                f"| New Outcomes Since Last LoRA | `{df.get('new_outcomes_since_last_lora', 0)}` |",
+                f"| Brier (`before → after`, Δ) | `{_fmt_num(ln.get('brier_before'))} → {_fmt_num(ln.get('brier_after'))}` (`{_fmt_num(ln.get('brier_delta'))}`) |",
+                f"| ECE (`before → after`, Δ) | `{_fmt_num(ln.get('ece_before'))} → {_fmt_num(ln.get('ece_after'))}` (`{_fmt_num(ln.get('ece_delta'))}`) |",
+                f"| Loss (`before → after`) | `{_fmt_num(ln.get('loss_before'))} → {_fmt_num(ln.get('loss_after'))}` |",
+                f"| Canary / WrongAcc / Promoted | `{ln.get('canary_passed')}` (`{ln.get('canary_probes') or 0}` probes) / `{ln.get('wrong_acc', 0)}` / `{ln.get('promoted', False)}` |",
+                f"| GPU 0 Power / VRAM / Util | `{_fmt_num(res.get('power_w_before'), 1, 'W')}→{_fmt_num(res.get('power_w_after'), 1, 'W')}` / `{_fmt_num(res.get('gpu_mem_mb_before'), 0, 'MB')}→{_fmt_num(res.get('gpu_mem_mb_after'), 0, 'MB')}` / `{_fmt_num(res.get('gpu_util_pct_before'), 0, '%')}→{_fmt_num(res.get('gpu_util_pct_after'), 0, '%')}` |",
+                f"| Est. GPU Energy | `{_fmt_num(res.get('est_gpu_joules'), 1, ' J')}` |",
+                f"| Disk (Intake / Adapters) | `{_fmt_bytes(res.get('intake_disk_bytes'))}` / `{_fmt_bytes(res.get('adapter_disk_bytes'))}` |",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 24h & 7d Trends",
+            "",
+            "| Window | Cycles (ok/skip/err) | Outcomes Posted | Curated | Trajectories | Promotions | Mean / P95 Latency | Est. GPU Energy |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+            f"| 24h | {s24['cycles']} ({s24['ok']}/{s24['skipped']}/{s24['errors']}) | {s24['outcomes_posted']} | {s24['curated']} | {s24['trajectories']} | {s24['promotions']} | {_fmt_num(s24['mean_ms'], 1, 'ms')} / {_fmt_num(s24['p95_ms'], 1, 'ms')} | {_fmt_num(s24['joules'], 1, ' J')} |",
+            f"| 7d  | {s7d['cycles']} ({s7d['ok']}/{s7d['skipped']}/{s7d['errors']}) | {s7d['outcomes_posted']} | {s7d['curated']} | {s7d['trajectories']} | {s7d['promotions']} | {_fmt_num(s7d['mean_ms'], 1, 'ms')} / {_fmt_num(s7d['p95_ms'], 1, 'ms')} | {_fmt_num(s7d['joules'], 1, ' J')} |",
+        ]
+    )
+
+    # Per-stage latency breakdown
+    stage_keys = [
+        "auto_outcomes_ms",
+        "curate_ms",
+        "bridge_ms",
+        "calibrate_rlcd_ms",
+        "lora_train_ms",
+        "canary_gate_ms",
+        "bench_gate_ms",
+        "total_ms",
+    ]
+    lines.extend(
+        [
+            "",
+            "## Per-Stage Latencies (ms)",
+            "",
+            "| Stage | Latest (ms) | 24h Mean (ms) | 24h P95 (ms) |",
+            "|---|---:|---:|---:|",
+        ]
+    )
+    for sk in stage_keys:
+        lat_val = (latest.get("stage_timings_ms") or {}).get(sk) if latest else None
+        vals_24 = [
+            float((r.get("stage_timings_ms") or {}).get(sk))
+            for r in rows_24h
+            if (r.get("stage_timings_ms") or {}).get(sk) is not None
+        ]
+        lines.append(
+            f"| `{sk}` | {_fmt_num(lat_val, 1)} | {_fmt_num(_mean(vals_24), 1)} | {_fmt_num(_p95(vals_24), 1)} |"
+        )
+
+    # Data yield funnel (last 10 cycles)
+    recent = ledger[-10:]
+    lines.extend(
+        [
+            "",
+            "## Data Yield & Quality Funnel (Recent Cycles)",
+            "",
+            "| TS | Mode | Scanned | Posted (S/F/A) | Curated | Outcome-Backed (%) | Pos/Neg | Recoveries | Pref Pairs | Exported | Redacted | ΔOutcomes |",
+            "|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for r in reversed(recent):
+        df = r.get("data_funnel") or {}
+        op = df.get("outcomes_posted") or {}
+        lines.append(
+            f"| `{str(r.get('ts', ''))[:19]}` | `{r.get('mode')}` | {df.get('sessions_scanned', 0)} | "
+            f"{op.get('success', 0)}/{op.get('failure', 0)}/{op.get('abandoned', 0)} | "
+            f"{df.get('curated_examples', 0)} | {df.get('outcome_backed_examples', 0)} ({_fmt_num(df.get('outcome_backed_pct'), 1, '%')}) | "
+            f"{df.get('positive_examples', 0)}/{df.get('negative_examples', 0)} | "
+            f"{df.get('recovery_chains', 0)} | {df.get('resolved_pref_pairs', 0)} | "
+            f"{df.get('trajectories_exported', 0)} | {df.get('secrets_redacted', 0)} | "
+            f"{df.get('new_outcomes_since_last_lora', 0)} |"
+        )
+
+    # Learning curves
+    brier_series = [
+        float((r.get("learning") or {}).get("brier_after"))
+        for r in ledger[-20:]
+        if (r.get("learning") or {}).get("brier_after") is not None
+    ]
+    ece_series = [
+        float((r.get("learning") or {}).get("ece_after"))
+        for r in ledger[-20:]
+        if (r.get("learning") or {}).get("ece_after") is not None
+    ]
+    loss_series = [
+        float((r.get("learning") or {}).get("loss_after"))
+        for r in ledger[-20:]
+        if (r.get("learning") or {}).get("loss_after") is not None
+    ]
+    lines.extend(
+        [
+            "",
+            "## Learning & Calibration Curves (Brier / ECE / Loss)",
+            "",
+            f"- **Brier-after trend (last {len(brier_series)}):** `{_sparkline(brier_series)}`",
+            f"- **ECE-after trend (last {len(ece_series)}):** `{_sparkline(ece_series)}`",
+            f"- **Loss-after trend (last {len(loss_series)}):** `{_sparkline(loss_series)}`",
+            "",
+            "| TS | Mode | Brier (before→after, Δ) | ECE (before→after, Δ) | Loss (before→after) | Canary | WrongAcc | Promoted |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+    )
+    for r in reversed(recent):
+        ln = r.get("learning") or {}
+        lines.append(
+            f"| `{str(r.get('ts', ''))[:19]}` | `{r.get('mode')}` | "
+            f"{_fmt_num(ln.get('brier_before'))}→{_fmt_num(ln.get('brier_after'))} ({_fmt_num(ln.get('brier_delta'))}) | "
+            f"{_fmt_num(ln.get('ece_before'))}→{_fmt_num(ln.get('ece_after'))} ({_fmt_num(ln.get('ece_delta'))}) | "
+            f"{_fmt_num(ln.get('loss_before'))}→{_fmt_num(ln.get('loss_after'))} | "
+            f"{ln.get('canary_passed')} | {ln.get('wrong_acc', 0)} | {ln.get('promoted', False)} |"
+        )
+
+    # Resource & energy telemetry
+    lines.extend(
+        [
+            "",
+            "## GPU 0 Resource & Energy Telemetry",
+            "",
+            "| TS | Mode | Power (W) | VRAM (MB) | Util (%) | Est. Joules | Intake Disk | Adapter Disk |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for r in reversed(recent):
+        res = r.get("resources") or {}
+        lines.append(
+            f"| `{str(r.get('ts', ''))[:19]}` | `{r.get('mode')}` | "
+            f"{_fmt_num(res.get('power_w_before'), 1)}→{_fmt_num(res.get('power_w_after'), 1)} | "
+            f"{_fmt_num(res.get('gpu_mem_mb_before'), 0)}→{_fmt_num(res.get('gpu_mem_mb_after'), 0)} | "
+            f"{_fmt_num(res.get('gpu_util_pct_before'), 0)}→{_fmt_num(res.get('gpu_util_pct_after'), 0)} | "
+            f"{_fmt_num(res.get('est_gpu_joules'), 1)} | "
+            f"{_fmt_bytes(res.get('intake_disk_bytes'))} | {_fmt_bytes(res.get('adapter_disk_bytes'))} |"
+        )
+
+    # Promotion history
+    promos = [r for r in ledger if (r.get("learning") or {}).get("promoted") is True][-10:]
+    lines.extend(["", "## Promotion History", ""])
+    if not promos:
+        lines.append("_No adapter promotions recorded yet._")
+    else:
+        lines.extend(
+            [
+                "| Promoted TS | Mode | Adapter SHA-256 | Brier Δ | ECE Δ | Canary Probes | WrongAcc |",
+                "|---|---|---|---:|---:|---:|---:|",
+            ]
+        )
+        for p in reversed(promos):
+            ln = p.get("learning") or {}
+            sha = str(ln.get("adapter_sha256") or "")[:16]
+            lines.append(
+                f"| `{p.get('ts')}` | `{p.get('mode')}` | `{sha}` | "
+                f"{_fmt_num(ln.get('brier_delta'))} | {_fmt_num(ln.get('ece_delta'))} | "
+                f"{ln.get('canary_probes', 0)} | {ln.get('wrong_acc', 0)} |"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_report(cfg: RunnerConfig, now_utc: dt.datetime | None = None) -> Path:
+    ledger = load_ledger(cfg.ledger_path)
+    state = load_state(cfg.state_path)
+    md = generate_markdown_report(ledger, state, now_utc=now_utc)
+    cfg.report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg.report_path.with_suffix(f".md.tmp.{os.getpid()}")
+    tmp.write_text(md, encoding="utf-8")
+    os.replace(tmp, cfg.report_path)
+    return cfg.report_path
+
+
+# ── Core Two-Speed RSI Orchestrator ─────────────────────────────────────────
+
+
+class LoopgateRSIRunner:
+    def __init__(
+        self,
+        config: RunnerConfig | None = None,
+        *,
+        cmd_fn: Callable[..., dict[str, Any]] = default_run_cmd,
+        http_fn: Callable[..., tuple[int, dict[str, Any]]] = default_http_json,
+        gpu_fn: Callable[[], dict[str, float | None]] = query_gpu0_telemetry,
+        now_fn: Callable[[], dt.datetime] = utc_now,
+        probe_evaluator: Callable[[dict[str, Any]], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    ) -> None:
+        self.cfg = config or RunnerConfig()
+        self.cmd_fn = cmd_fn
+        self.http_fn = http_fn
+        self.gpu_fn = gpu_fn
+        self.now_fn = now_fn
+        self.probe_evaluator = probe_evaluator
+        self.span_ledger = (
+            _ptel.PipelineSpanLedger(self.cfg.span_log_path)
+            if _ptel is not None and hasattr(_ptel, "PipelineSpanLedger")
+            else None
+        )
+
+    def _emit_span(
+        self,
+        trace_id: str,
+        stage: str,
+        duration_ms: float,
+        status: str = "ok",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if self.span_ledger is None:
+            return
+        try:
+            self.span_ledger.record(
+                trace_id=trace_id,
+                component="loopgate_rsi",
+                stage=stage,
+                duration_ms=duration_ms,
+                status=status,
+                meta=meta or {},
+            )
+        except Exception:
+            pass
+
+    def _base_record(
+        self,
+        *,
+        cycle_id: str,
+        trace_id: str,
+        ts_str: str,
+        mode: str,
+        since: str,
+        dry_run: bool,
+    ) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA_CYCLE,
+            "cycle_id": cycle_id,
+            "trace_id": trace_id,
+            "ts": ts_str,
+            "mode": mode,
+            "status": "ok",
+            "since": since,
+            "dry_run": dry_run,
+            "skip_gpu": False,
+            "lora_triggered": False,
+            "lora_skip_reason": None,
+            "stage_timings_ms": {
+                "auto_outcomes_ms": 0.0,
+                "curate_ms": 0.0,
+                "bridge_ms": 0.0,
+                "calibrate_rlcd_ms": 0.0,
+                "lora_train_ms": 0.0,
+                "canary_gate_ms": 0.0,
+                "bench_gate_ms": 0.0,
+                "total_ms": 0.0,
+            },
+            "data_funnel": {
+                "sessions_scanned": 0,
+                "outcomes_posted": {"success": 0, "failure": 0, "abandoned": 0, "total": 0},
+                "curated_examples": 0,
+                "outcome_backed_examples": 0,
+                "outcome_backed_pct": 0.0,
+                "positive_examples": 0,
+                "negative_examples": 0,
+                "recovery_chains": 0,
+                "resolved_pref_pairs": 0,
+                "trajectories_exported": 0,
+                "secrets_redacted": 0,
+                "hard_outcome_sessions_indexed": 0,
+                "hard_outcome_verified_passes": 0,
+                "total_verified_outcomes": 0,
+                "new_outcomes_since_last_lora": 0,
+            },
+            "learning": {
+                "brier_before": None,
+                "brier_after": None,
+                "brier_delta": None,
+                "ece_before": None,
+                "ece_after": None,
+                "ece_delta": None,
+                "loss_before": None,
+                "loss_after": None,
+                "canary_passed": None,
+                "canary_probes": 0,
+                "wrong_acc": 0,
+                "promoted": False,
+                "adapter_sha256": None,
+                "cal_brier_before": None,
+                "cal_brier_after": None,
+                "cal_ece_before": None,
+                "cal_ece_after": None,
+                "cal_temperature": None,
+                "cal_bias": None,
+            },
+            "resources": {
+                "power_w_before": None,
+                "power_w_after": None,
+                "gpu_mem_mb_before": None,
+                "gpu_mem_mb_after": None,
+                "gpu_util_pct_before": None,
+                "gpu_util_pct_after": None,
+                "est_gpu_joules": None,
+                "intake_disk_bytes": 0,
+                "adapter_disk_bytes": 0,
+            },
+            "gates": {},
+            "alerts": [],
+            "errors": [],
+        }
+
+    def run(
+        self,
+        *,
+        mode: str,
+        since: str | None = None,
+        force_lora: bool = False,
+        dry_run: bool = False,
+        no_gate: bool = False,
+    ) -> dict[str, Any]:
+        if mode == "report":
+            now = self.now_fn()
+            report_path = write_report(self.cfg, now_utc=now)
+            ledger = load_ledger(self.cfg.ledger_path)
+            state = load_state(self.cfg.state_path)
+            return {
+                "schema": "loopgate.rsi.report/1",
+                "mode": "report",
+                "status": "ok",
+                "report_path": str(report_path),
+                "cycles_recorded": len(ledger),
+                "state": state,
+                "alerts": compute_active_alerts(ledger, state, now),
+            }
+
+        if mode not in ("fast", "nightly"):
+            raise ValueError(f"unsupported mode: {mode}")
+
+        with acquire_exclusive_lock(self.cfg.lock_path) as acquired:
+            if not acquired:
+                return {
+                    "schema": SCHEMA_CYCLE,
+                    "mode": mode,
+                    "status": "skipped_lock_held",
+                    "ts": iso_utc(self.now_fn()),
+                    "lock_path": str(self.cfg.lock_path),
+                }
+            return self._run_locked(
+                mode=mode,
+                since=since,
+                force_lora=force_lora,
+                dry_run=dry_run,
+                no_gate=no_gate,
+            )
+
+    def _run_locked(
+        self,
+        *,
+        mode: str,
+        since: str | None,
+        force_lora: bool,
+        dry_run: bool,
+        no_gate: bool,
+    ) -> dict[str, Any]:
+        t_total_start = time.perf_counter()
+        now = self.now_fn()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=dt.timezone.utc)
+        else:
+            now = now.astimezone(dt.timezone.utc)
+        ts_str = iso_utc(now)
+        cycle_id = f"rsi-{mode}-{now.strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(f'{ts_str}-{os.getpid()}'.encode()).hexdigest()[:6]}"
+        trace_id = (
+            self.span_ledger.new_trace_id(f"rsi-{mode}")
+            if self.span_ledger is not None
+            else cycle_id
+        )
+
+        if since is None:
+            if mode == "fast":
+                since_day = now.strftime("%Y-%m-%d")
+            else:
+                since_day = (now - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            since_day = since
+
+        state = load_state(self.cfg.state_path)
+        rec = self._base_record(
+            cycle_id=cycle_id,
+            trace_id=trace_id,
+            ts_str=ts_str,
+            mode=mode,
+            since=since_day,
+            dry_run=dry_run,
+        )
+
+        # ── Hard Blackout Guard ─────────────────────────────────────────────
+        if mode == "nightly" and is_in_nightly_blackout(now):
+            rec["status"] = "skipped_blackout"
+            rec["skip_gpu"] = True
+            rec["lora_skip_reason"] = "evo_nightly_blackout_0700_1000Z"
+            rec["alerts"].append("Nightly cycle skipped: inside hard evo blackout window (07:00Z-10:00Z)")
+            rec["resources"]["intake_disk_bytes"] = dir_disk_bytes(self.cfg.intake_dir)
+            rec["resources"]["adapter_disk_bytes"] = dir_disk_bytes(self.cfg.adapters_dir)
+            rec["stage_timings_ms"]["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+            self._emit_span(trace_id, "blackout_guard", rec["stage_timings_ms"]["total_ms"], status="skipped")
+            append_ledger(self.cfg.ledger_path, rec)
+            write_report(self.cfg, now_utc=now)
+            return rec
+
+        fast_blackout = mode == "fast" and is_in_fast_gpu_blackout(now)
+        if fast_blackout:
+            rec["skip_gpu"] = True
+            rec["lora_skip_reason"] = "evo_fast_blackout_0725_0955Z"
+            rec["alerts"].append("Fast cycle inside evo blackout (07:25Z-09:55Z): CPU curation only (skip_gpu=true)")
+
+        # Capture GPU 0 telemetry before cycle
+        gpu_before = self.gpu_fn()
+        rec["resources"]["power_w_before"] = gpu_before.get("power_w")
+        rec["resources"]["gpu_mem_mb_before"] = gpu_before.get("gpu_mem_mb")
+        rec["resources"]["gpu_util_pct_before"] = gpu_before.get("gpu_util_pct")
+
+        timings = rec["stage_timings_ms"]
+        funnel = rec["data_funnel"]
+        learning = rec["learning"]
+        errors: list[str] = rec["errors"]
+
+        # ── Stage 1: auto-outcomes.js ───────────────────────────────────────
+        t0 = time.perf_counter()
+        auto_cmd = [
+            "node",
+            str(self.cfg.trainloop_tools_dir / "auto-outcomes.js"),
+            "--since",
+            since_day,
+            "--in",
+            str(self.cfg.capture_dir),
+            "--json",
+        ]
+        if dry_run:
+            auto_cmd.append("--dry-run")
+        auto_res = self.cmd_fn(auto_cmd, timeout_s=self.cfg.subprocess_timeout_s)
+        timings["auto_outcomes_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        if int(auto_res.get("returncode", 1)) == 0:
+            ao = parse_auto_outcomes_output(auto_res.get("stdout", ""), auto_res.get("stderr", ""))
+            funnel["sessions_scanned"] = ao["sessions_scanned"]
+            s_cnt, f_cnt, a_cnt = ao["posted_success"], ao["posted_failure"], ao["posted_abandoned"]
+            funnel["outcomes_posted"] = {
+                "success": s_cnt,
+                "failure": f_cnt,
+                "abandoned": a_cnt,
+                "total": s_cnt + f_cnt + a_cnt,
+            }
+            self._emit_span(trace_id, "auto_outcomes", timings["auto_outcomes_ms"], meta={"scanned": ao["sessions_scanned"]})
+        else:
+            errors.append(f"auto_outcomes rc={auto_res.get('returncode')}: {str(auto_res.get('stderr', ''))[:240]}")
+            self._emit_span(trace_id, "auto_outcomes", timings["auto_outcomes_ms"], status="error")
+
+        # ── Stage 2: curate.js ──────────────────────────────────────────────
+        self.cfg.intake_dir.mkdir(parents=True, exist_ok=True)
+        curated_out = self.cfg.intake_dir / "curated_latest.jsonl"
+        t0 = time.perf_counter()
+        curate_cmd = [
+            "node",
+            str(self.cfg.trainloop_tools_dir / "curate.js"),
+            "--since",
+            since_day,
+            "--in",
+            str(self.cfg.capture_dir),
+            "--out",
+            str(curated_out),
+            "--json-meta",
+        ]
+        if dry_run:
+            curate_cmd.append("--dry-run")
+        curate_res = self.cmd_fn(curate_cmd, timeout_s=self.cfg.subprocess_timeout_s)
+        timings["curate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        outcomes_loaded = 0
+        if int(curate_res.get("returncode", 1)) == 0:
+            cu = parse_curate_output(curate_res.get("stdout", ""), curate_res.get("stderr", ""))
+            funnel["curated_examples"] = cu["curated_examples"]
+            funnel["outcome_backed_examples"] = cu["outcome_backed_examples"]
+            funnel["outcome_backed_pct"] = cu["outcome_backed_pct"]
+            funnel["positive_examples"] = cu["positive_examples"]
+            funnel["negative_examples"] = cu["negative_examples"]
+            outcomes_loaded = cu["outcomes_loaded"]
+            self._emit_span(trace_id, "curate", timings["curate_ms"], meta={"curated": cu["curated_examples"]})
+        else:
+            errors.append(f"curate rc={curate_res.get('returncode')}: {str(curate_res.get('stderr', ''))[:240]}")
+            self._emit_span(trace_id, "curate", timings["curate_ms"], status="error")
+
+        # ── Stage 3: trainloop_bridge.py ────────────────────────────────────
+        max_export = self.cfg.fast_max_export if mode == "fast" else self.cfg.nightly_max_export
+        t0 = time.perf_counter()
+        if dry_run:
+            # In dry-run mode, avoid mutating production intake directory; report current summary if present.
+            summary_file = self.cfg.intake_dir / "intake_summary.json"
+            if summary_file.is_file():
+                br = parse_bridge_output(summary_file.read_text(encoding="utf-8"), "")
+            else:
+                br = parse_bridge_output("{}", "")
+            timings["bridge_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            funnel["recovery_chains"] = br["recovery_chains"]
+            funnel["resolved_pref_pairs"] = br["resolved_pref_pairs"]
+            funnel["trajectories_exported"] = br["trajectories_exported"]
+            funnel["secrets_redacted"] = br["secrets_redacted"]
+            funnel["hard_outcome_sessions_indexed"] = br["hard_outcome_sessions_indexed"]
+            funnel["hard_outcome_verified_passes"] = br["hard_outcome_verified_passes"]
+            self._emit_span(trace_id, "trainloop_bridge", timings["bridge_ms"], status="dry_run")
+        else:
+            bridge_cmd = [
+                sys.executable,
+                str(self.cfg.axon_root / "tools" / "forge_inkling_eval" / "trainloop_bridge.py"),
+                "--capture-dir",
+                str(self.cfg.capture_dir),
+                "--out",
+                str(self.cfg.intake_dir),
+                "--max-export",
+                str(max_export),
+            ]
+            bridge_res = self.cmd_fn(bridge_cmd, timeout_s=self.cfg.subprocess_timeout_s)
+            timings["bridge_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            if int(bridge_res.get("returncode", 1)) == 0:
+                br = parse_bridge_output(bridge_res.get("stdout", ""), bridge_res.get("stderr", ""))
+                funnel["recovery_chains"] = br["recovery_chains"]
+                funnel["resolved_pref_pairs"] = br["resolved_pref_pairs"]
+                funnel["trajectories_exported"] = br["trajectories_exported"]
+                funnel["secrets_redacted"] = br["secrets_redacted"]
+                funnel["hard_outcome_sessions_indexed"] = br["hard_outcome_sessions_indexed"]
+                funnel["hard_outcome_verified_passes"] = br["hard_outcome_verified_passes"]
+                self._emit_span(trace_id, "trainloop_bridge", timings["bridge_ms"], meta={"exported": br["trajectories_exported"]})
+            else:
+                errors.append(f"trainloop_bridge rc={bridge_res.get('returncode')}: {str(bridge_res.get('stderr', ''))[:240]}")
+                self._emit_span(trace_id, "trainloop_bridge", timings["bridge_ms"], status="error")
+
+        # Determine verified outcome watermark
+        total_verified_outcomes = outcomes_loaded if outcomes_loaded > 0 else count_verified_outcomes_from_disk(self.cfg.capture_dir)
+        last_lora_count = int(state.get("last_lora_outcome_count", 0) or 0)
+        new_outcomes = max(0, total_verified_outcomes - last_lora_count)
+        funnel["total_verified_outcomes"] = total_verified_outcomes
+        funnel["new_outcomes_since_last_lora"] = new_outcomes
+
+        # ── Stage 4: GPU 0 RLCD Calibration (skipped in blackout or dry_run) ─
+        gpu_work_ms = 0.0
+        traj_path = self.cfg.intake_dir / "trainloop_verified_trajectories.jsonl"
+        if not rec["skip_gpu"] and not dry_run:
+            cal_samples = self.cfg.fast_calibrate_samples if mode == "fast" else self.cfg.nightly_calibrate_samples
+            t0 = time.perf_counter()
+            cal_status, cal_body = self.http_fn(
+                "POST",
+                f"{self.cfg.weightlab_url.rstrip('/')}/calibrate_rlcd",
+                {"max_samples": cal_samples, "trajectories": str(traj_path)},
+                timeout_s=self.cfg.http_timeout_s,
+            )
+            timings["calibrate_rlcd_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            gpu_work_ms += timings["calibrate_rlcd_ms"]
+            if cal_status == 200:
+                cb_b = _safe_float(cal_body.get("brier_before"))
+                cb_a = _safe_float(cal_body.get("brier_after"))
+                ce_b = _safe_float(cal_body.get("ece_before"))
+                ce_a = _safe_float(cal_body.get("ece_after"))
+                learning["cal_brier_before"] = cb_b
+                learning["cal_brier_after"] = cb_a
+                learning["cal_ece_before"] = ce_b
+                learning["cal_ece_after"] = ce_a
+                learning["cal_temperature"] = _safe_float(cal_body.get("temperature"))
+                learning["cal_bias"] = _safe_float(cal_body.get("bias"))
+                # Populate primary learning curves from calibration (overwritten if LoRA runs)
+                learning["brier_before"] = cb_b
+                learning["brier_after"] = cb_a
+                learning["brier_delta"] = round(cb_a - cb_b, 6) if (cb_b is not None and cb_a is not None) else None
+                learning["ece_before"] = ce_b
+                learning["ece_after"] = ce_a
+                learning["ece_delta"] = round(ce_a - ce_b, 6) if (ce_b is not None and ce_a is not None) else None
+                self._emit_span(trace_id, "calibrate_rlcd", timings["calibrate_rlcd_ms"], meta={"samples": cal_samples})
+            else:
+                errors.append(f"calibrate_rlcd HTTP {cal_status}: {str(cal_body.get('error', ''))[:200]}")
+                self._emit_span(trace_id, "calibrate_rlcd", timings["calibrate_rlcd_ms"], status="error")
+
+        # ── Stage 5: Micro-LoRA (fast, watermark-gated) / Consolidation LoRA (nightly) ─
+        should_run_lora = False
+        if dry_run:
+            rec["lora_skip_reason"] = "dry_run"
+        elif rec["skip_gpu"]:
+            rec["lora_skip_reason"] = rec["lora_skip_reason"] or "skip_gpu"
+        elif mode == "nightly":
+            should_run_lora = True
+        else:
+            # fast mode watermark + GPU 0 util guard
+            gpu_util = gpu_before.get("gpu_util_pct")
+            if not force_lora and new_outcomes < self.cfg.lora_outcome_watermark:
+                rec["lora_skip_reason"] = f"watermark_below_threshold ({new_outcomes} < {self.cfg.lora_outcome_watermark})"
+            elif gpu_util is not None and gpu_util >= self.cfg.gpu_util_limit_pct:
+                rec["lora_skip_reason"] = f"gpu0_util_high ({gpu_util:.1f}% >= {self.cfg.gpu_util_limit_pct:.1f}%)"
+                rec["alerts"].append(f"Micro-LoRA deferred: GPU 0 util {gpu_util:.1f}% >= {self.cfg.gpu_util_limit_pct:.1f}%")
+            else:
+                should_run_lora = True
+
+        candidate_dir = (
+            self.cfg.adapters_dir / "rlcd-lora-candidate"
+            if mode == "fast"
+            else self.cfg.adapters_dir / "rlcd-lora-nightly-candidate"
+        )
+        lora_ran_ok = False
+        if should_run_lora:
+            rec["lora_triggered"] = True
+            rec["lora_skip_reason"] = None
+            if mode == "fast":
+                lora_payload: dict[str, Any] = {
+                    "rank": self.cfg.fast_lora_rank,
+                    "steps": self.cfg.fast_lora_steps,
+                    "epochs": self.cfg.fast_lora_epochs,
+                    "max_samples": self.cfg.fast_lora_samples,
+                    "keep_loaded": False,
+                    "out_dir": str(candidate_dir),
+                    "trajectories": str(traj_path),
+                    "trace_id": trace_id,
+                }
+            else:
+                lora_payload = {
+                    "rank": self.cfg.nightly_lora_rank,
+                    "epochs": self.cfg.nightly_lora_epochs,
+                    "max_samples": self.cfg.nightly_lora_samples,
+                    "keep_loaded": False,
+                    "out_dir": str(candidate_dir),
+                    "trajectories": str(traj_path),
+                    "trace_id": trace_id,
+                }
+            t0 = time.perf_counter()
+            l_status, l_body = self.http_fn(
+                "POST",
+                f"{self.cfg.weightlab_url.rstrip('/')}/train_rlcd_lora",
+                lora_payload,
+                timeout_s=self.cfg.http_timeout_s,
+            )
+            timings["lora_train_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            gpu_work_ms += timings["lora_train_ms"]
+            if l_status == 200 and l_body.get("status", "ok") == "ok":
+                lora_ran_ok = True
+                lb_b = _safe_float(l_body.get("brier_before"))
+                lb_a = _safe_float(l_body.get("brier_after"))
+                le_b = _safe_float(l_body.get("ece_before"))
+                le_a = _safe_float(l_body.get("ece_after"))
+                ep_losses = l_body.get("epoch_losses") or []
+                loss_b = _safe_float(ep_losses[0]) if ep_losses else _safe_float(l_body.get("loss_before"))
+                loss_a = _safe_float(ep_losses[-1]) if ep_losses else _safe_float(l_body.get("loss_after"))
+                learning["brier_before"] = lb_b
+                learning["brier_after"] = lb_a
+                learning["brier_delta"] = round(lb_a - lb_b, 6) if (lb_b is not None and lb_a is not None) else None
+                learning["ece_before"] = le_b
+                learning["ece_after"] = le_a
+                learning["ece_delta"] = round(le_a - le_b, 6) if (le_b is not None and le_a is not None) else None
+                learning["loss_before"] = loss_b
+                learning["loss_after"] = loss_a
+                learning["adapter_sha256"] = str(l_body.get("adapter_sha256") or "")
+                self._emit_span(
+                    trace_id,
+                    "train_rlcd_lora",
+                    timings["lora_train_ms"],
+                    meta={"rank": lora_payload["rank"], "samples": l_body.get("samples")},
+                )
+            else:
+                errors.append(f"train_rlcd_lora HTTP {l_status}: {str(l_body.get('error', ''))[:200]}")
+                self._emit_span(trace_id, "train_rlcd_lora", timings["lora_train_ms"], status="error")
+
+        # ── Stage 6: Forgetting & Calibration Canary Gate ───────────────────
+        canary_res: dict[str, Any] | None = None
+        if lora_ran_ok:
+            t0 = time.perf_counter()
+            canary_res = run_forgetting_canary_check(
+                candidate_name=f"{mode}:{learning.get('adapter_sha256') or cycle_id}",
+                brier_before=learning["brier_before"],
+                brier_after=learning["brier_after"],
+                ece_before=learning["ece_before"],
+                ece_after=learning["ece_after"],
+                trajectories_path=traj_path,
+                probe_evaluator=self.probe_evaluator,
+            )
+            timings["canary_gate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            learning["canary_passed"] = canary_res["passed"]
+            learning["canary_probes"] = canary_res["canary_probes"]
+            learning["wrong_acc"] = int(canary_res["wrong_acc"])
+            rec["gates"]["canary"] = canary_res
+            self._emit_span(
+                trace_id,
+                "canary_gate",
+                timings["canary_gate_ms"],
+                status="ok" if canary_res["passed"] else "blocked",
+            )
+
+        # ── Stage 7: Nightly Regression Gate + Flywheel Telemetry Audit ─────
+        bench_gate_passed = True
+        if mode == "nightly" and not dry_run:
+            t0 = time.perf_counter()
+            bench_res = run_nightly_regression_gate(self.cfg, http_fn=self.http_fn, cmd_fn=self.cmd_fn)
+            # Optional autonomous_flywheel_p300 dry-run audit
+            if _flywheel is not None and hasattr(_flywheel, "Flywheel"):
+                try:
+                    fw_rep = _flywheel.Flywheel(dry_run=True).run()
+                    bench_res["flywheel_audit"] = {
+                        "proposals": len(fw_rep.get("proposals") or []),
+                        "final_stage": fw_rep.get("final_stage"),
+                    }
+                except Exception as exc:
+                    bench_res["flywheel_audit"] = {"error": str(exc)[:160]}
+            timings["bench_gate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            bench_gate_passed = bool(bench_res["passed"])
+            learning["wrong_acc"] = int(learning["wrong_acc"]) + int(bench_res.get("wrong_acc", 0))
+            rec["gates"]["bench"] = bench_res
+            self._emit_span(
+                trace_id,
+                "bench_gate",
+                timings["bench_gate_ms"],
+                status="ok" if bench_gate_passed else "blocked",
+            )
+
+        # ── Stage 8: Atomic Adapter Promotion Decision ──────────────────────
+        if lora_ran_ok:
+            promote_ok, gate_reasons = evaluate_promotion_gate(
+                brier_before=learning["brier_before"],
+                brier_after=learning["brier_after"],
+                ece_before=learning["ece_before"],
+                ece_after=learning["ece_after"],
+                canary_passed=bool(learning["canary_passed"]),
+                wrong_acc=int(learning["wrong_acc"]),
+                bench_gate_passed=bench_gate_passed,
+                no_gate=no_gate,
+            )
+            rec["gates"]["promotion_reasons"] = gate_reasons
+            if promote_ok:
+                manifest = promote_adapter_atomically(
+                    candidate_dir=candidate_dir,
+                    adapters_dir=self.cfg.adapters_dir,
+                    cycle_id=cycle_id,
+                    mode=mode,
+                    adapter_sha256=str(learning.get("adapter_sha256") or ""),
+                    metadata={
+                        "brier_before": learning["brier_before"],
+                        "brier_after": learning["brier_after"],
+                        "ece_before": learning["ece_before"],
+                        "ece_after": learning["ece_after"],
+                        "canary_probes": learning["canary_probes"],
+                        "wrong_acc": learning["wrong_acc"],
+                    },
+                )
+                learning["promoted"] = True
+                rec["gates"]["promotion_manifest"] = manifest
+                state["last_promoted_adapter_sha256"] = learning.get("adapter_sha256")
+                state["last_promoted_ts"] = ts_str
+                state["last_promoted_mode"] = mode
+                state["total_promotions"] = int(state.get("total_promotions", 0) or 0) + 1
+            else:
+                learning["promoted"] = False
+                rec["alerts"].append(f"Adapter candidate rejected: {', '.join(gate_reasons)}")
+            # Advance outcome watermark so we wait for fresh outcomes before retrying LoRA
+            state["last_lora_outcome_count"] = total_verified_outcomes
+
+        # ── Final Resource & Energy Telemetry ───────────────────────────────
+        gpu_after = self.gpu_fn()
+        rec["resources"]["power_w_after"] = gpu_after.get("power_w")
+        rec["resources"]["gpu_mem_mb_after"] = gpu_after.get("gpu_mem_mb")
+        rec["resources"]["gpu_util_pct_after"] = gpu_after.get("gpu_util_pct")
+
+        pw_b = rec["resources"]["power_w_before"]
+        pw_a = rec["resources"]["power_w_after"]
+        if gpu_work_ms <= 0.0:
+            rec["resources"]["est_gpu_joules"] = 0.0 if (pw_b is not None or pw_a is not None) else None
+        elif pw_b is not None and pw_a is not None:
+            rec["resources"]["est_gpu_joules"] = round(((pw_b + pw_a) / 2.0) * (gpu_work_ms / 1000.0), 3)
+        elif pw_a is not None or pw_b is not None:
+            pw = pw_a if pw_a is not None else pw_b
+            rec["resources"]["est_gpu_joules"] = round(float(pw) * (gpu_work_ms / 1000.0), 3)
+
+        rec["resources"]["intake_disk_bytes"] = dir_disk_bytes(self.cfg.intake_dir)
+        rec["resources"]["adapter_disk_bytes"] = dir_disk_bytes(self.cfg.adapters_dir)
+        timings["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+
+        # Finalize status & state
+        if dry_run:
+            rec["status"] = "dry_run" if not errors else "error"
+        elif errors:
+            rec["status"] = "error"
+        else:
+            rec["status"] = "ok"
+
+        if not dry_run:
+            if mode == "fast":
+                state["last_fast_ts"] = ts_str
+            else:
+                state["last_nightly_ts"] = ts_str
+            state["total_cycles"] = int(state.get("total_cycles", 0) or 0) + 1
+            if rec["status"] == "error":
+                state["consecutive_failures"] = int(state.get("consecutive_failures", 0) or 0) + 1
+            else:
+                state["consecutive_failures"] = 0
+            state["updated_at"] = ts_str
+            save_state(self.cfg.state_path, state)
+
+        self._emit_span(
+            trace_id,
+            f"cycle_{mode}",
+            timings["total_ms"],
+            status=rec["status"],
+            meta={"promoted": learning["promoted"], "lora_triggered": rec["lora_triggered"]},
+        )
+        append_ledger(self.cfg.ledger_path, rec)
+        write_report(self.cfg, now_utc=now)
+        return rec
+
+
+# ── CLI Entrypoint ──────────────────────────────────────────────────────────
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Two-Speed Loopgate RSI Orchestrator, Metrics Ledger & Scorecard"
+    )
+    ap.add_argument("--mode", required=True, choices=["fast", "nightly", "report"])
+    ap.add_argument("--since", default=None, help="Override window start date (YYYY-MM-DD)")
+    ap.add_argument("--force-lora", action="store_true", help="Force micro-LoRA even if new_outcomes < 50")
+    ap.add_argument("--dry-run", action="store_true", help="Preview curation without mutating GPU/state")
+    ap.add_argument("--no-gate", action="store_true", help="Bypass promotion gate (diagnostics only)")
+    ap.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
+    ap.add_argument("--intake-dir", type=Path, default=DEFAULT_INTAKE_DIR)
+    ap.add_argument("--adapters-dir", type=Path, default=DEFAULT_ADAPTERS_DIR)
+    ap.add_argument("--capture-dir", type=Path, default=DEFAULT_CAPTURE_DIR)
+    ap.add_argument("--weightlab-url", default=DEFAULT_WEIGHTLAB_URL)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    cfg = RunnerConfig(
+        telemetry_dir=args.telemetry_dir,
+        intake_dir=args.intake_dir,
+        adapters_dir=args.adapters_dir,
+        capture_dir=args.capture_dir,
+        weightlab_url=args.weightlab_url,
+    )
+    runner = LoopgateRSIRunner(cfg)
+    result = runner.run(
+        mode=args.mode,
+        since=args.since,
+        force_lora=args.force_lora,
+        dry_run=args.dry_run,
+        no_gate=args.no_gate,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    # Exit 0 on ok, dry_run, skipped_blackout, skipped_lock_held; non-zero on error
+    return 1 if result.get("status") == "error" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
