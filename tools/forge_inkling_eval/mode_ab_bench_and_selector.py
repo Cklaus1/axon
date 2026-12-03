@@ -218,17 +218,18 @@ def _mfb_setup(wt_dir: Path) -> None:
 
 
 def _mfb_verify(wt_dir: Path) -> 'tuple[bool, str]':
+    pkg = wt_dir / '_ab_bench_pkg'
+    test_file = pkg / 'test_pkg.py'
+    if not test_file.is_file():
+        return False, 'test_pkg.py was modified'
+    if test_file.read_text(encoding='utf-8').strip() != MFB_TEST.strip():
+        return False, 'test_pkg.py was modified'
     ok, log = _run_unittest(wt_dir, '_ab_bench_pkg/test_pkg.py')
     if not ok:
         return False, 'unittest failed: ' + log
-    fixed = {'config.py': MFB_CONFIG_FIXED, 'math_ops.py': MFB_MATH_FIXED}
-    for name, want in fixed.items():
-        got = (wt_dir / '_ab_bench_pkg' / name).read_text(encoding='utf-8')
-        if ''.join(got.split()) != ''.join(want.split()):
-            return False, name + ' not cleanly fixed'
-    pipe = (wt_dir / '_ab_bench_pkg' / 'pipeline.py').read_text(encoding='utf-8')
-    if 'MAX_RETRIES = 0' in pipe or 'def transform' not in pipe:
-        return False, 'pipeline.py not cleanly fixed'
+    for name in ('config.py', 'math_ops.py', 'pipeline.py'):
+        if not (pkg / name).is_file():
+            return False, name + ' is missing'
     return True, 'ok'
 
 

@@ -87,6 +87,34 @@ class SetupVerifyTests(FixtureMixin):
         ok, reason = t.verify_fn(wt)
         self.assertTrue(ok, reason)
 
+    def test_mfb_alternative_implementation_passes_and_test_edit_fails(self):
+        wt = self.worktree()
+        t = self._task('mfb_axon')
+        t.setup_fn(wt)
+        pkg = wt / '_ab_bench_pkg'
+        (pkg / 'config.py').write_text(M.MFB_CONFIG_FIXED, encoding='utf-8')
+        alt_math = M.MFB_MATH_FIXED.replace(
+            '''def clamp(value, lo, hi):
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value''',
+            '''def clamp(value, lo, hi):
+    return max(lo, min(hi, value))''')
+        self.assertIn('max(lo, min(hi, value))', alt_math)
+        (pkg / 'math_ops.py').write_text(alt_math, encoding='utf-8')
+        ok, reason = t.verify_fn(wt)
+        self.assertTrue(ok, 'alternative valid clamp must pass: ' + reason)
+        # Editing the test file (even to something that passes) must fail.
+        (pkg / 'test_pkg.py').write_text(
+            M.MFB_TEST.replace('self.assertEqual(clamp(11, 0, 10), 10)',
+                               'self.assertEqual(clamp(11, 0, 10), 10)  # ok'),
+            encoding='utf-8')
+        ok, reason = t.verify_fn(wt)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'test_pkg.py was modified')
+
     def test_sfs_setup_fails_then_fixed_passes(self):
         wt = self.worktree()
         t = self._task('sfs_axon')
