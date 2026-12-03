@@ -1254,6 +1254,15 @@ class FleetLoadBalancer:
         with self._lock:
             return bool(self._state.get(name, {}).get("healthy", False))
 
+    def is_available(self, name: str) -> bool:
+        """True when node is healthy (unknown nodes count healthy) and below the overload threshold."""
+        with self._lock:
+            st = self._state.get(name, {})
+            if not st.get("healthy", True):
+                return False
+            load = int(st.get("active_streams", 0)) + int(st.get("queue_depth", 0))
+            return load < self.overload_threshold
+
     def should_hedge(self, primary: str = "gpu0_inkling", hedge: str = "megapc_5090_vllm") -> bool:
         """#63: True when primary GPU has >= overload_threshold active streams and hedge node is healthy."""
         with self._lock:
@@ -1308,6 +1317,65 @@ def extract_last_user_text(body: dict[str, Any]) -> str:
                 ]
                 return "\n".join(p for p in parts if p)
     return ""
+
+
+def _text_of_content(c: Any) -> str:
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(
+            str(b.get("text", "")) for b in c if isinstance(b, dict) and b.get("type", "text") == "text" and b.get("text")
+        )
+    return ""
+
+
+def _hdr_ci(hdrs: dict[str, Any] | None, name: str) -> str:
+    """Case-insensitive header lookup returning a stripped string ('' when absent)."""
+    if not hdrs:
+        return ""
+    want = name.lower()
+    for k, v in hdrs.items():
+        if str(k).lower() == want and v is not None:
+            return str(v).strip()
+    return ""
+
+
+def derive_session_affinity_key(hdrs: dict[str, Any] | None, body: dict[str, Any] | None) -> str:
+    """
+    Stable per-session key for KV prefix-cache affinity (Bottleneck #5).
+
+    Priority:
+      1. `x-fusen-session-id`
+      2. `x-axon-session-id`
+      3. sha256(`x-micode-cwd` :: `x-micode-mode` :: system_prefix[:256])[:16]  (when either MiCode header is set)
+      4. sha256(system_prefix[:256] + first_user_msg[:128])[:16]
+    Returns '' when nothing identifying is available.
+    """
+    for name in ("x-fusen-session-id", "x-axon-session-id"):
+        v = _hdr_ci(hdrs, name)
+        if v:
+            return v
+    body = body or {}
+    system_prefix = _text_of_content(body.get("system"))
+    if not system_prefix:
+        for m in body.get("messages") or []:
+            if isinstance(m, dict) and m.get("role") == "system":
+                system_prefix = _text_of_content(m.get("content"))
+                break
+    system_prefix = system_prefix[:256]
+    cwd = _hdr_ci(hdrs, "x-micode-cwd")
+    mode = _hdr_ci(hdrs, "x-micode-mode")
+    if cwd or mode:
+        return hashlib.sha256(f"{cwd}::{mode}::{system_prefix}".encode("utf-8")).hexdigest()[:16]
+    first_user = ""
+    for m in body.get("messages") or []:
+        if isinstance(m, dict) and m.get("role") == "user":
+            first_user = _text_of_content(m.get("content"))
+            break
+    first_user = first_user[:128]
+    if not system_prefix and not first_user:
+        return ""
+    return hashlib.sha256((system_prefix + first_user).encode("utf-8")).hexdigest()[:16]
 
 
 def _build_anthropic_response(model: str, text: str, trace_id: str, tier: str, in_tok: int = 0, out_tok: int = 0) -> dict[str, Any]:
@@ -1432,7 +1500,7 @@ class FusenRouterEngine:
         self.span_flusher = _AsyncJsonlFlusher(self.ledger.path, flush_interval_s=0.5, batch_size=32)
         self._lock = threading.Lock()
         self.total_saved_usd: float = 0.0
-        self.stats: dict[str, int] = {
+        self.stats: dict[str, Any] = {
             "total_requests": 0,
             "tier0_memo_hits": 0,
             "tier0_memo_near_miss_verified": 0,
@@ -1469,7 +1537,13 @@ class FusenRouterEngine:
             "total_tokens_saved": 0,
             "fallbacks": 0,
             "errors": 0,
+            "prefix_affinity_hits": 0,
+            "prefix_affinity_misses": 0,
+            "prefix_affinity_hit_rate": 0.0,
         }
+        # Session-sticky prefix-cache affinity pins: key -> (target, last_used_monotonic)
+        self._session_target_pins: collections.OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
+        self._pin_lock = threading.Lock()
         self.megapc_url = os.environ.get("FUSEN_MEGAPC_URL", DEFAULT_MEGAPC_URL).rstrip("/")
         self.megapc_model = os.environ.get("FUSEN_MEGAPC_MODEL", DEFAULT_MEGAPC_MODEL)
         self.megapc_vision_model = os.environ.get("FUSEN_MEGAPC_VISION_MODEL", DEFAULT_MEGAPC_VISION_MODEL)
@@ -1501,6 +1575,66 @@ class FusenRouterEngine:
 
     def _log_route(self, entry: dict[str, Any]) -> None:
         self.route_flusher.enqueue(entry)
+
+    # ── Session-sticky prefix-cache affinity (Bottleneck #5) ────────────────
+    SESSION_PIN_MAX = 512
+    SESSION_PIN_TTL_S = 1800.0
+
+    def _pin_get(self, key: str, now: float | None = None) -> str | None:
+        if not key:
+            return None
+        t = time.monotonic() if now is None else now
+        with self._pin_lock:
+            ent = self._session_target_pins.get(key)
+            if ent is None:
+                return None
+            target, ts = ent
+            if t - ts > self.SESSION_PIN_TTL_S:
+                del self._session_target_pins[key]
+                return None
+            self._session_target_pins[key] = (target, t)
+            self._session_target_pins.move_to_end(key)
+            return target
+
+    def _pin_set(self, key: str, target: str, now: float | None = None) -> None:
+        if not key or not target:
+            return
+        t = time.monotonic() if now is None else now
+        with self._pin_lock:
+            self._session_target_pins[key] = (target, t)
+            self._session_target_pins.move_to_end(key)
+            # Evict expired entries from the cold end, then enforce the size bound.
+            while self._session_target_pins:
+                oldest_key = next(iter(self._session_target_pins))
+                if t - self._session_target_pins[oldest_key][1] > self.SESSION_PIN_TTL_S:
+                    del self._session_target_pins[oldest_key]
+                else:
+                    break
+            while len(self._session_target_pins) > self.SESSION_PIN_MAX:
+                self._session_target_pins.popitem(last=False)
+
+    def _record_affinity(self, hit: bool) -> None:
+        with self._lock:
+            k = "prefix_affinity_hits" if hit else "prefix_affinity_misses"
+            self.stats[k] += 1
+            total = self.stats["prefix_affinity_hits"] + self.stats["prefix_affinity_misses"]
+            self.stats["prefix_affinity_hit_rate"] = round(self.stats["prefix_affinity_hits"] / total, 4) if total else 0.0
+
+    def resolve_pinned_target(self, key: str, candidates: list[str], chooser: Callable[[], str]) -> str:
+        """
+        Reuse the session's pinned target while it is healthy and not overloaded (prefix-cache hit);
+        otherwise call `chooser()` for a fresh pick, pin it, and count a miss.
+        """
+        if key:
+            pinned = self._pin_get(key)
+            if pinned is not None and pinned in candidates and self.load_balancer.is_available(pinned):
+                self._record_affinity(True)
+                return pinned
+            self._record_affinity(False)
+        chosen = chooser()
+        if key:
+            self._pin_set(key, chosen)
+        return chosen
 
     def flush_telemetry(self) -> int:
         return self.route_flusher.flush() + self.span_flusher.flush()
@@ -1766,25 +1900,30 @@ class FusenRouterEngine:
             # 100% private $0 cloud fleet:
             #   GPU 0 Inkling-2-Mini (:18485) with session-affinity spillover to Direct Tailscale
             #   WireGuard RTX 5090 vLLM (:11435, #70) + Ollama (:18355) fallback (NEVER cloud!).
-            session_key = hdrs.get("x-fusen-session-id") or ""
-            if session_key or self.load_balancer.active_streams("gpu0_inkling") >= self.load_balancer.overload_threshold:
-                chosen = self.load_balancer.select_backend_for_session(
-                    session_key or prompt[:128],
-                    ["gpu0_inkling", "megapc_5090_vllm"],
+            explicit_sid = bool(_hdr_ci(hdrs, "x-fusen-session-id") or _hdr_ci(hdrs, "x-axon-session-id"))
+            session_key = derive_session_affinity_key(hdrs, body)
+            local_candidates = ["gpu0_inkling", "megapc_5090_vllm"]
+            overloaded = self.load_balancer.active_streams("gpu0_inkling") >= self.load_balancer.overload_threshold
+
+            def _pick_local() -> str:
+                if explicit_sid or overloaded:
+                    return self.load_balancer.select_backend_for_session(session_key or prompt[:128], local_candidates)
+                return "gpu0_inkling"
+
+            chosen = self.resolve_pinned_target(session_key, local_candidates, _pick_local) if session_key else _pick_local()
+            if chosen == "megapc_5090_vllm":
+                return _finalize(
+                    {
+                        "mode": "local",
+                        "tier": "tier_2_megapc_5090_vllm",
+                        "phase": phase,
+                        "domain": cascade["domain"],
+                        "allow_cloud": False,
+                        "upstream": "megapc_5090_vllm",
+                        "upstream_model": self.megapc_vllm_model,
+                        "local_fallback": "megapc_5090",
+                    }
                 )
-                if chosen == "megapc_5090_vllm":
-                    return _finalize(
-                        {
-                            "mode": "local",
-                            "tier": "tier_2_megapc_5090_vllm",
-                            "phase": phase,
-                            "domain": cascade["domain"],
-                            "allow_cloud": False,
-                            "upstream": "megapc_5090_vllm",
-                            "upstream_model": self.megapc_vllm_model,
-                            "local_fallback": "megapc_5090",
-                        }
-                    )
             return _finalize(
                 {
                     "mode": "local",

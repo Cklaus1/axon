@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Axon hourly metrics sweep at :05 UTC
+
+[Timer]
+OnCalendar=*-*-* *:05:00 UTC
+RandomizedDelaySec=15
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -80,6 +80,7 @@ DEFAULT_CAPTURE_DIR = Path("/root/.claude-code-router/training-data")
 DEFAULT_TRAINLOOP_TOOLS = Path("/home/cklaus/projects/trainloop/tools")
 DEFAULT_AXON_ROOT = Path("/home/cklaus/projects/axon")
 DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
+DEFAULT_HARNESSBENCH_DIR = Path("/home/cklaus/projects/aicoding/harnessbench")
 DEFAULT_WEIGHTLAB_URL = "http://127.0.0.1:18495"
 
 # Hard `evo` blackout windows (UTC):
@@ -103,6 +104,7 @@ class RunnerConfig:
     trainloop_tools_dir: Path = DEFAULT_TRAINLOOP_TOOLS
     axon_root: Path = DEFAULT_AXON_ROOT
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR
+    harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR
     weightlab_url: str = DEFAULT_WEIGHTLAB_URL
     lora_outcome_watermark: int = DEFAULT_LORA_OUTCOME_WATERMARK
     gpu_util_limit_pct: float = DEFAULT_GPU_UTIL_LIMIT_PCT
@@ -1000,6 +1002,9 @@ def generate_markdown_report(
     if latest is not None and isinstance(latest.get("diagnostics"), dict) and "improvements" in latest["diagnostics"]:
         lines.extend(_render_diagnostics_lines(latest["diagnostics"]))
 
+    if latest is not None:
+        lines.extend(_render_health_kpi_lines(latest.get("health_kpis")))
+        lines.extend(_render_coding_delta_lines(latest.get("coding_quality_delta")))
     lines.extend(
         [
             "",
@@ -1176,6 +1181,133 @@ def _read_json_file(path: Path | None) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def collect_loopgate_health_kpis(
+    trainloop_dir: Path | str | None,
+    since: str = "24h",
+    run_cmd_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Measurement Gap #1: live tool-error / truncation / DPO KPIs.
+
+    Invokes `node <trainloop_dir>/tools/rsi-health-kpis.js --since <since> --json` when the
+    script exists; fail-soft (returns None) when the dir, script, node, or output is missing
+    or unparseable.
+    """
+    if not trainloop_dir:
+        return None
+    script = Path(trainloop_dir) / "tools" / "rsi-health-kpis.js"
+    if not script.is_file():
+        return None
+    cmd = ["node", str(script), "--since", str(since), "--json"]
+    try:
+        res = (run_cmd_fn or default_run_cmd)(cmd, timeout_s=60.0)
+    except Exception:
+        return None
+    if not isinstance(res, dict) or int(res.get("returncode", 1)) != 0:
+        return None
+    out = (res.get("stdout") or "").strip()
+    if not out:
+        return None
+    try:
+        kpis = json.loads(out)
+    except ValueError:
+        # Tolerate log noise before the JSON payload: take the last JSON object.
+        start = out.find("{")
+        end = out.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            kpis = json.loads(out[start : end + 1])
+        except ValueError:
+            return None
+    return kpis if isinstance(kpis, dict) else None
+
+
+def _latest_harnessbench_row(harnessbench_dir: Path | str | None) -> dict[str, Any] | None:
+    """Latest row of the newest `harnessbench/results/runs-*.jsonl` (fail-soft None)."""
+    if not harnessbench_dir:
+        return None
+    results_dir = Path(harnessbench_dir) / "results"
+    try:
+        files = sorted(results_dir.glob("runs-*.jsonl"))
+    except OSError:
+        return None
+    for path in reversed(files):
+        try:
+            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                return row
+    return None
+
+
+def _rate(row: dict[str, Any] | None, key: str) -> float | None:
+    if not isinstance(row, dict):
+        return None
+    return _safe_float(row.get(key))
+
+
+def _delta(after: float | None, before: float | None) -> float | None:
+    if after is None or before is None:
+        return None
+    return round(after - before, 6)
+
+
+def compute_adapter_coding_delta(
+    harnessbench_dir: Path | str | None,
+    shadow_grade: dict[str, Any] | None,
+    prev_record: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Measurement Gap #4: end-to-end coding-quality delta of the promoted adapter —
+    Δpass@1, Δtok/pass, Δshadow_agreement. Fail-soft: absent inputs yield None fields.
+    """
+    row = _latest_harnessbench_row(harnessbench_dir)
+
+    prev = prev_record if isinstance(prev_record, dict) else {}
+    prev_delta = prev.get("coding_quality_delta") if isinstance(prev.get("coding_quality_delta"), dict) else {}
+
+    pass_before = _rate(prev_delta, "pass_at_1_after")
+    if pass_before is None:
+        pass_before = _rate(prev, "harnessbench_pass_at_1")
+    tok_before = _rate(prev_delta, "tok_per_pass_after")
+    if tok_before is None:
+        tok_before = _rate(prev, "harnessbench_tok_per_pass")
+    shadow_before = _rate(prev_delta, "shadow_agreement_after")
+    if shadow_before is None:
+        shadow_before = _rate(prev, "shadow_agreement")
+
+    pass_after = _rate(row, "pass_at_1")
+    tok_per_pass = _rate(row, "tok_per_pass")
+    if tok_per_pass is None:
+        toks = _safe_float((row or {}).get("total_tokens"))
+        passed = _safe_float((row or {}).get("passed"))
+        tok_per_pass = round(toks / passed, 2) if toks is not None and passed else None
+
+    grade = shadow_grade if isinstance(shadow_grade, dict) else {}
+    shadow_after = _safe_float(grade.get("agreement"))
+    if shadow_after is None:
+        shadow_after = _safe_float(grade.get("shadow_agreement"))
+
+    return {
+        "pass_at_1_before": pass_before,
+        "pass_at_1_after": pass_after,
+        "delta_pass_at_1": _delta(pass_after, pass_before),
+        "tok_per_pass_before": tok_before,
+        "tok_per_pass_after": tok_per_pass,
+        "delta_tok_per_pass": _delta(tok_per_pass, tok_before),
+        "shadow_agreement_before": shadow_before,
+        "shadow_agreement_after": shadow_after,
+        "delta_shadow_agreement": _delta(shadow_after, shadow_before),
+    }
+
+
 def build_cycle_diagnostics(
     record: dict[str, Any],
     prev_record: dict[str, Any] | None,
@@ -1262,6 +1394,47 @@ def build_cycle_diagnostics(
         "issues": issues,
         "next_experiments": next_experiments,
     }
+
+
+def _render_health_kpi_lines(kpis: Any) -> list[str]:
+    if not isinstance(kpis, dict) or not kpis:
+        return []
+    return [
+        "",
+        "## Live Loopgate Health KPIs",
+        "",
+        "| Turns | null_model % | max_tokens truncs | 16K hits | cache_read % | perm_denied | edit_miss | DPO pairs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| "
+        + " | ".join(
+            [
+                _fmt_num(kpis.get("total_turns"), 0),
+                _fmt_num(kpis.get("upstream_model_null_pct"), 2, "%"),
+                _fmt_num(kpis.get("max_tokens_truncations"), 0),
+                _fmt_num(kpis.get("hits_16k_output"), 0),
+                _fmt_num(kpis.get("prompt_cache_read_pct"), 2, "%"),
+                _fmt_num(kpis.get("permission_gate_denied"), 0),
+                _fmt_num(kpis.get("edit_target_not_found"), 0),
+                _fmt_num(kpis.get("preference_pairs_count"), 0),
+            ]
+        )
+        + " |",
+    ]
+
+
+def _render_coding_delta_lines(delta: Any) -> list[str]:
+    if not isinstance(delta, dict) or not delta or "error" in delta:
+        return []
+    return [
+        "",
+        "## Adapter Coding-Quality Delta (Δpass@1 / Δtok/pass / Δshadow)",
+        "",
+        "| Metric | Before | After | Δ |",
+        "| --- | --- | --- | --- |",
+        f"| pass@1 | {_fmt_num(delta.get('pass_at_1_before'))} | {_fmt_num(delta.get('pass_at_1_after'))} | {_fmt_num(delta.get('delta_pass_at_1'))} |",
+        f"| tok/pass | {_fmt_num(delta.get('tok_per_pass_before'), 1)} | {_fmt_num(delta.get('tok_per_pass_after'), 1)} | {_fmt_num(delta.get('delta_tok_per_pass'), 1)} |",
+        f"| shadow agreement | {_fmt_num(delta.get('shadow_agreement_before'))} | {_fmt_num(delta.get('shadow_agreement_after'))} | {_fmt_num(delta.get('delta_shadow_agreement'))} |",
+    ]
 
 
 def _render_diagnostics_lines(diag: dict[str, Any]) -> list[str]:
@@ -1915,13 +2088,31 @@ class LoopgateRSIRunner:
             meta={"promoted": learning["promoted"], "lora_triggered": rec["lora_triggered"]},
         )
         prev_rows = load_ledger(self.cfg.ledger_path, max_rows=5)
+        shadow_grade_latest = _read_json_file(self.cfg.telemetry_dir / "shadow_grade_latest.json")
+        live_kpis: dict[str, Any] | None = None
+        try:
+            live_kpis = collect_loopgate_health_kpis(
+                self.cfg.trainloop_tools_dir.parent, since_day, self.cmd_fn
+            )
+        except Exception:
+            live_kpis = None
+        if live_kpis is not None:
+            rec["health_kpis"] = live_kpis
+        try:
+            rec["coding_quality_delta"] = compute_adapter_coding_delta(
+                self.cfg.harnessbench_dir,
+                shadow_grade_latest,
+                prev_rows[-1] if prev_rows else None,
+            )
+        except Exception as exc:  # fail-soft
+            rec["coding_quality_delta"] = {"error": str(exc)[:160]}
         try:
             rec["diagnostics"] = build_cycle_diagnostics(
                 rec,
                 prev_rows[-1] if prev_rows else None,
-                shadow_grade=_read_json_file(self.cfg.telemetry_dir / "shadow_grade_latest.json"),
+                shadow_grade=shadow_grade_latest,
                 editswap_manifest=_read_json_file(EDITSWAP_MANIFEST_PATH),
-                kpis=_read_json_file(self.cfg.telemetry_dir / "loopgate_kpis.json"),
+                kpis=live_kpis or _read_json_file(self.cfg.telemetry_dir / "loopgate_kpis.json"),
             )
         except Exception as exc:  # diagnostics must never break a cycle
             rec["diagnostics"] = {"error": str(exc)[:160]}

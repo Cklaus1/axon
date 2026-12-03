@@ -33,6 +33,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -283,6 +284,46 @@ def _select_device(requested: str) -> Any:
     raise InklingTrainerError(f"unsupported device {requested!r}; use 'auto', 'cuda:0', or 'cpu'")
 
 
+DEFAULT_RSI_LEDGER = Path("/var/lib/axon-forge/telemetry/rsi_cycle_ledger.jsonl")
+
+
+def append_woud_cycle_to_rsi_ledger(
+    manifest: dict[str, Any],
+    ledger_path: Path = DEFAULT_RSI_LEDGER,
+) -> dict[str, Any]:
+    """
+    Measurement Gap #2: unify the `wo_ud` trainer into `rsi_cycle_ledger.jsonl` as a
+    `loopgate.rsi.cycle/1` record with `mode: "editswap_woud"`. Fail-soft: never raises.
+    """
+    record = {
+        "schema": "loopgate.rsi.cycle/1",
+        "mode": "editswap_woud",
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "edit_name": manifest.get("edit_name"),
+        "adapter_sha256": manifest.get("adapter_weights_sha256"),
+        "loss_before": manifest.get("loss_before"),
+        "loss_after": manifest.get("loss_after"),
+        "train_pairs": manifest.get("train_pairs"),
+        "parse_lora_ok": manifest.get("parse_lora_ok"),
+        "wrong_acc": 0,
+        "promoted": bool(manifest.get("promoted", False)),
+    }
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    except Exception:
+        pass
+    try:
+        import loopgate_rsi_runner  # type: ignore
+
+        if hasattr(loopgate_rsi_runner, "generate_markdown_report"):
+            loopgate_rsi_runner.generate_markdown_report(ledger_path.parent)
+    except Exception:
+        pass
+    return record
+
+
 def train_inkling_woud_lora(
     trajectories_path: Path,
     out_dir: Path,
@@ -299,6 +340,7 @@ def train_inkling_woud_lora(
     device_name: str = "auto",
     seed: int = 42,
     axon_root: Path = Path("/home/cklaus/projects/axon"),
+    rsi_ledger_path: Path = DEFAULT_RSI_LEDGER,
 ) -> dict[str, Any]:
     """
     Train a native Inkling-2-Mini `wo_ud` PEFT LoRA adapter on GPU 0 and export
@@ -592,6 +634,11 @@ def train_inkling_woud_lora(
     )
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+    rsi_record = append_woud_cycle_to_rsi_ledger(manifest, rsi_ledger_path)
+    print(f"[woud-trainer] rsi_cycle_ledger record -> {rsi_ledger_path} "
+          f"(loss {rsi_record['loss_before']} -> {rsi_record['loss_after']}, "
+          f"parse_lora_ok={rsi_record['parse_lora_ok']})")
+
     return {
         "status": "ok",
         "edit_name": edit_name,
@@ -727,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cuda:0", "cpu"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--axon-root", type=Path, default=Path("/home/cklaus/projects/axon"))
+    ap.add_argument("--rsi-ledger", type=Path, default=DEFAULT_RSI_LEDGER,
+                    help="rsi_cycle_ledger.jsonl to append the unified cycle record to")
     args = ap.parse_args(argv)
 
     try:
@@ -746,6 +795,7 @@ def main(argv: list[str] | None = None) -> int:
             device_name=args.device,
             seed=args.seed,
             axon_root=args.axon_root,
+            rsi_ledger_path=args.rsi_ledger,
         )
     except InklingTrainerError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
