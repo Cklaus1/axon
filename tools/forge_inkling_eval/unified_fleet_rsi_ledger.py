@@ -29,6 +29,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -41,6 +42,7 @@ from typing import Any, Callable, Iterable
 
 SCHEMA = "axon.fleet_rsi_ledger/1"
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge")
+DEFAULT_SINCE = os.environ.get("FLEET_RSI_SINCE", "24h")
 DEFAULT_TURNREFS_DIR = Path(
     os.environ.get("TRAINLOOP_DATA_DIR", str(Path.home() / ".claude-code-router" / "training-data"))
 )
@@ -236,11 +238,13 @@ def _default_nvidia_probe(index: int) -> dict[str, Any]:
     if len(parts) < 5:
         return {"ok": False, "error": "nvidia-smi short output"}
     used_mib, total_mib = _num(parts[1]), _num(parts[2])
+    util = _num(parts[3])
+    power = _num(parts[4])
     return {
         "ok": True,
         "name": parts[0],
-        "util_pct": _num(parts[3]),
-        "power_w": _num(parts[4]),
+        "util_pct": util,
+        "power_w": power,
         "vram_used_gib": round(used_mib / 1024.0, 2),
         "vram_total_gib": round(total_mib / 1024.0, 2),
     }
@@ -279,8 +283,9 @@ def probe_node(
         return entry
 
     idx = node.get("local_nvidia_index")
+    nv: dict[str, Any] = {}
     if idx is not None:
-        nv = (nvidia_probe or _default_nvidia_probe)(int(idx)) if nvidia_probe else _default_nvidia_probe(int(idx))
+        nv = (nvidia_probe or _default_nvidia_probe)(int(idx))
         if nv.get("ok"):
             entry["power_w"] = _num(nv.get("power_w")) or None
             entry["vram_used_gib"] = _num(nv.get("vram_used_gib")) or None
@@ -302,11 +307,18 @@ def probe_node(
                 continue
             ms = _num(body.get("latency_ms"), -1.0)
             ms = None if ms is None or ms < 0 else ms
-            if status == 200:
+            reported_down = (
+                str(body.get("status", "")).lower() == "down"
+                or body.get("ok") is False
+                or body.get("healthy") is False
+                or bool(body.get("down"))
+            )
+            if status == 200 and not reported_down:
                 best_ms = ms if best_ms is None else min(best_ms, ms)  # type: ignore[arg-type]
                 entry["status"] = "up"
                 entry["error"] = None
-    if entry["status"] != "up" and entry["power_w"] is not None:
+    if (entry["status"] != "up" and entry["power_w"] is not None
+            and node.get("local_nvidia_index") is not None):
         # Local GPU answers nvidia-smi even when the HTTP endpoint is down.
         entry["status"] = "up"
         entry["note"] = "http health failed; local nvidia-smi telemetry present"
@@ -425,7 +437,87 @@ def _latency_stats(waits_ms: list[float]) -> dict[str, Any]:
     }
 
 
-def compute_deduped_local_vs_frontier(turnrefs_path: Path | str) -> dict[str, Any]:
+def _since_cutoff(since: str | None, now_utc: dt.datetime | None = None) -> dt.datetime | None:
+    """Parse `--since` (`YYYY-MM-DD`, `24h`/`7d`, or `all`) into a UTC cutoff (None = all)."""
+    if not since or str(since).strip().lower() in ("all", "", "none", "*"):
+        return None
+    text = str(since).strip().lower()
+    if now_utc is None:
+        now_utc = utc_now()
+    now_utc = now_utc.astimezone(dt.timezone.utc)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([hdwm])", text)
+    if m:
+        amount, unit = float(m.group(1)), m.group(2)
+        # `m` is months (30d), not minutes.
+        factor = {"h": 1.0, "d": 24.0, "w": 168.0, "m": 43200.0}[unit]
+        return now_utc - dt.timedelta(hours=amount * factor)
+    try:
+        # A `YYYY-MM-DD` window starts at UTC midnight of that day.
+        return dt.datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _row_ts(rec: dict[str, Any]) -> dt.datetime | None:
+    for key in ("ts", "timestamp", "created_at", "time"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = dt.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.astimezone(dt.timezone.utc)
+        if isinstance(val, (int, float)):
+            try:
+                return dt.datetime.fromtimestamp(float(val), dt.timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                continue
+    return None
+
+
+def _file_day(fp: Path) -> dt.datetime | None:
+    """Day parsed from a `turnrefs-YYYY-MM-DD.jsonl` name (None when unparseable)."""
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", fp.name)
+    if not m:
+        return None
+    try:
+        return dt.datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def select_turnref_files(turnrefs_dir: Path | str, since: str | None = "24h",
+                         now_utc: dt.datetime | None = None) -> list[Path]:
+    """Pick the turnref files a `--since` window needs, so `--probe` skips 562K historical rows."""
+    path = Path(turnrefs_dir)
+    try:
+        if path.is_file():
+            files = [path]
+        elif path.is_dir():
+            files = sorted(path.glob("turnrefs-*.jsonl")) or sorted(path.glob("*.jsonl"))
+        else:
+            return []
+    except OSError:
+        return []
+    cutoff = _since_cutoff(since, now_utc)
+    if cutoff is None:
+        return files
+    kept: list[Path] = []
+    for fp in files:
+        day = _file_day(fp)
+        if day is None:
+            kept.append(fp)  # unparseable name: keep, filtered per row below
+            continue
+        if day.date() >= cutoff.date():
+            kept.append(fp)
+    return kept
+
+
+def compute_deduped_local_vs_frontier(turnrefs_path: Path | str,
+                                     since: str | None = "all",
+                                     now_utc: dt.datetime | None = None) -> dict[str, Any]:
     """
     True `$0` local share and Sonnet/local wall-clock drag from `turnrefs-*.jsonl`.
 
@@ -435,13 +527,15 @@ def compute_deduped_local_vs_frontier(turnrefs_path: Path | str) -> dict[str, An
     """
     path = Path(turnrefs_path)
     rows: list[dict[str, Any]] = []
+    cutoff = _since_cutoff(since, now_utc)
     try:
-        if path.is_dir():
-            files = sorted(path.glob("turnrefs-*.jsonl")) or sorted(path.glob("*.jsonl"))
-            for fp in files:
-                rows.extend(_read_jsonl(fp))
-        elif path.is_file():
-            rows.extend(_read_jsonl(path))
+        for fp in select_turnref_files(path, since, now_utc):
+            for rec in _read_jsonl(fp):
+                if cutoff is not None:
+                    ts = _row_ts(rec)
+                    if ts is not None and ts < cutoff:
+                        continue
+                rows.append(rec)
     except OSError:
         rows = []
 
@@ -579,6 +673,18 @@ def _read_jsonl(path: Path) -> Iterable[dict[str, Any]]:
 
 # ── Fleet economics ──────────────────────────────────────────────────────────
 
+def _cloud_gpu_idle(probe: dict[str, Any]) -> bool:
+    """A metered cloud box is *active* only when something says it is serving:
+    its health endpoint answered, or its GPU shows load/power. A box that
+    merely appears in the inventory (health endpoint down, no telemetry) is
+    provisioned, not active, and must not be billed as running."""
+    if probe.get("probed"):
+        return False
+    util = _num(probe.get("util_pct")) or 0.0
+    power = _num(probe.get("power_w")) or 0.0
+    return util <= 0.0 and power <= 0.1
+
+
 def compute_fleet_economics(
     probes: dict[str, dict[str, Any]],
     *,
@@ -616,6 +722,7 @@ def compute_fleet_economics(
             owned_w += watts
 
     owned_kwh_day = owned_w * SECONDS_PER_DAY / 3_600_000.0
+    active_cloud_usd_day = sum(hourly_usd * 24.0 for nid in cloud_nodes if (probes.get(nid) or {}).get("status") == "up")
     return {
         "active_nodes": active,
         "total_nodes": len(FLEET_NODES),
@@ -627,6 +734,8 @@ def compute_fleet_economics(
         "owned_electricity_usd_per_day": round(owned_kwh_day * kwh_usd, 4),
         "kwh_usd": kwh_usd,
         "cloud_metered_usd_per_day": round(cloud_usd_day, 4),
+        "cloud_if_running_usd_per_day": round(cloud_usd_day, 4),
+        "active_cloud_usd_per_day": round(active_cloud_usd_day, 4),
         "cloud_hourly_usd": hourly_usd,
         "blackout_protected_nodes": blackout_protected,
         "down_nodes": down,
@@ -733,6 +842,7 @@ def build_fleet_rsi_ledger(
     kwh_usd: float = KWH_USD,
     hourly_usd: float | None = None,
     write_outputs: bool = True,
+    since: str = DEFAULT_SINCE,
 ) -> dict[str, Any]:
     """Build the unified fleet RSI ledger and (atomically) write JSON + Markdown."""
     now_utc = (now_utc or utc_now()).astimezone(dt.timezone.utc)
@@ -745,7 +855,7 @@ def build_fleet_rsi_ledger(
         else {nid: {"node_id": nid, "status": "not_probed", "probed": False} for nid in FLEET_NODES}
     )
     economics = compute_fleet_economics(probes, kwh_usd=kwh_usd, hourly_usd=hourly_usd)
-    deduped = compute_deduped_local_vs_frontier(turnrefs_dir)
+    deduped = compute_deduped_local_vs_frontier(turnrefs_dir, since=since, now_utc=now_utc)
     kj, kj_source = _kj_per_verified_session(turnrefs_dir)
 
     ledger: dict[str, Any] = {
@@ -758,6 +868,7 @@ def build_fleet_rsi_ledger(
         "kj_per_verified_session": kj,
         "kj_source": kj_source,
         "turnrefs_dir": str(turnrefs_dir),
+        "since": since,
     }
     if write_outputs:
         try:
@@ -779,12 +890,13 @@ def fleet_summary_block(
     http_probe=None,
     nvidia_probe=None,
     probe: bool = False,
+    since: str = DEFAULT_SINCE,
 ) -> dict[str, Any]:
     """Compact summary for embedding in other reports (fail-soft: never raises)."""
     try:
         ledger = build_fleet_rsi_ledger(
             turnrefs_dir, now_utc=now_utc, http_probe=http_probe, nvidia_probe=nvidia_probe,
-            probe=probe, write_outputs=False,
+            probe=probe, write_outputs=False, since=since,
         )
         econ, ded = ledger["economics"], ledger["deduped_local_vs_frontier"]
         return {
@@ -795,6 +907,8 @@ def fleet_summary_block(
             "total_fleet_vram_gib": econ["total_fleet_vram_gib"],
             "owned_electricity_usd_per_day": econ["owned_electricity_usd_per_day"],
             "cloud_metered_usd_per_day": econ["cloud_metered_usd_per_day"],
+            "cloud_if_running_usd_per_day": econ["cloud_if_running_usd_per_day"],
+            "active_cloud_usd_per_day": econ["active_cloud_usd_per_day"],
             "zero_dollar_local_share_pct": ded["zero_dollar_local_share_pct"],
             "sonnet_wait_min": ded["sonnet_wait_min"],
             "local_wait_min": ded["local_wait_min"],
@@ -852,6 +966,8 @@ def _self_test() -> int:
     check(econ["total_fleet_vram_gib"] == 96 + 96 + 96 + 32 + 96, "fleet_vram_total")
     check(econ["owned_electricity_usd_per_day"] > 0, "owned_cost_positive")
     check(econ["cloud_metered_usd_per_day"] == 60.0, "cloud_cost_60_per_day")
+    check(econ["cloud_if_running_usd_per_day"] == 60.0, "cloud_if_running_60_per_day")
+    check(econ["active_cloud_usd_per_day"] == 60.0, "cloud_active_matches_when_gcp_up")
 
     with _tf.TemporaryDirectory() as td:
         tdir = Path(td)
@@ -867,7 +983,7 @@ def _self_test() -> int:
         ]
         (tdir / "turnrefs-2026-12-01.jsonl").write_text(
             "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-        ded = compute_deduped_local_vs_frontier(tdir)
+        ded = compute_deduped_local_vs_frontier(tdir, since="all")
         check(ded["raw_rows"] == 4 and ded["deduped_total_turns"] == 3, "fusen_hops_deduped")
         check(ded["dropped_duplicate_hops"] == 1, "one_hop_dropped")
         check(ded["zero_dollar_local_share_pct"] == round(100.0 * 2 / 3, 2), "local_share_exact")
@@ -886,7 +1002,7 @@ def _self_test() -> int:
         check(json.loads(j.read_text())["schema"] == SCHEMA, "json_schema")
         check("Unified Fleet RSI Ledger" in m.read_text(), "md_rendered")
         check(not list(tdir.glob(".fleet_rsi_ledger.json.*.tmp")), "no_tmp_leak")
-        summary = fleet_summary_block(tdir, probe=False)
+        summary = fleet_summary_block(tdir, probe=False, since="all")
         check(summary.get("zero_dollar_local_share_pct") == ded["zero_dollar_local_share_pct"], "summary_block")
 
     if os.environ.get(GCP_USD_HR_ENV) is None:
@@ -906,20 +1022,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true", help="run read-only HTTP/nvidia-smi probes")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     ap.add_argument("--turnrefs-dir", type=Path, default=DEFAULT_TURNREFS_DIR)
+    ap.add_argument("--since", default=DEFAULT_SINCE,
+                    help="scan window for turnrefs: YYYY-MM-DD, '24h'/'7d', or 'all' (default 24h)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--json", action="store_true", help="print the ledger as JSON")
     args = ap.parse_args(argv)
     if args.self_test:
         return _self_test()
     ledger = build_fleet_rsi_ledger(
-        args.turnrefs_dir, out_dir=args.out_dir, probe=args.probe,
+        args.turnrefs_dir, out_dir=args.out_dir, probe=args.probe, since=args.since,
     )
     if args.json:
         print(json.dumps(ledger, indent=2, sort_keys=True))
     else:
         econ, ded = ledger["economics"], ledger["deduped_local_vs_frontier"]
         print(f"nodes {econ['active_nodes']}/{econ['total_nodes']} active | VRAM {econ['total_fleet_vram_gib']} GiB | "
-              f"owned ${econ['owned_electricity_usd_per_day']}/day | cloud ${econ['cloud_metered_usd_per_day']}/day | "
+              f"owned ${econ['owned_electricity_usd_per_day']}/day | cloud ${econ['cloud_metered_usd_per_day']}/day "
+              f"(active ${econ['active_cloud_usd_per_day']}) | "
               f"$0 local {ded['zero_dollar_local_share_pct']}% | speedup {ded['speedup_ratio']}")
     return 0
 
