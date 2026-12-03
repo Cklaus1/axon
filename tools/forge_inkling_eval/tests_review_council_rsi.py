@@ -48,6 +48,7 @@ def _rows(path):
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
+@mock.patch.dict(os.environ, {"COUNCIL_USE_OMP_CLI": "0"})
 class TestReviewers(unittest.TestCase):
     def test_neon_posts_to_escalate(self):
         seen = {}
@@ -81,7 +82,7 @@ class TestReviewers(unittest.TestCase):
             rcr._http_post = orig
             os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
         self.assertEqual(seen["url"], "http://127.0.0.1:3456/v1/messages")
-        self.assertEqual(seen["payload"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(seen["payload"]["model"], "gpt-6.2-astra")
         self.assertEqual(seen["headers"]["X-Council-Reviewer"], "astra")
 
     def test_fable_posts_with_force_claude(self):
@@ -99,7 +100,7 @@ class TestReviewers(unittest.TestCase):
         finally:
             rcr._http_post = orig
             os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
-        self.assertEqual(seen["payload"]["model"], "claude-opus-5-5")
+        self.assertEqual(seen["payload"]["model"], "claude-fable-5-2")
         self.assertEqual(seen["headers"]["X-Council-Reviewer"], "fable")
         self.assertEqual(seen["headers"]["X-Fusen-Force-Claude"], "1")
 
@@ -191,6 +192,35 @@ class TestReviewers(unittest.TestCase):
                          {"neon": "ok", "astra": "error", "fable": "error"})
 
 
+class TestOmpCliFallback(unittest.TestCase):
+    def test_default_models_are_astra62_and_fable52(self):
+        self.assertEqual(rcr.DEFAULT_ASTRA_MODEL, "gpt-6.2-astra")
+        self.assertEqual(rcr.DEFAULT_FABLE_MODEL, "claude-fable-5-2")
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_omp_cli_fallback_extracts_assistant_message_end(self):
+        def end(role, blocks):
+            return json.dumps({"type": "message_end", "message": {"role": role, "content": blocks}})
+        old = end("assistant", [{"type": "text", "text": "old"}])
+        last = end("assistant", [{"type": "text", "text": "ax"}, {"type": "thinking", "text": "skip"},
+                                 None, {"type": "text", "text": 1}, {"type": "text", "text": "on"}])
+        with mock.patch.object(rcr.shutil, "which", return_value="/bin/omp") as which, \
+             mock.patch.object(rcr.subprocess, "run") as run:
+            for stdout, expected in [
+                ("\n".join([old, last, end("user", []), "[]", "log"]), "axon"),
+                (old + "\n" + end("assistant", []), old + "\n" + end("assistant", [])),
+                (" raw output\n", "raw output"),
+            ]:
+                run.return_value.stdout = stdout
+                self.assertEqual(rcr._astra_call("hi", 5), expected)
+                which.assert_called_with("omp")
+                run.assert_called_with(["/bin/omp", "-p", "--no-tools", "--mode", "json", "--model",
+                                        "gpt-6.2-astra", "hi"], capture_output=True, text=True, timeout=5, check=True)
+            which.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "omp CLI not found"):
+                rcr._omp_cli_call("model", "hi", 5)
+
+
 class TestClaudeCliFallback(unittest.TestCase):
     def setUp(self):
         self._saved = {k: os.environ.get(k) for k in
@@ -211,6 +241,7 @@ class TestClaudeCliFallback(unittest.TestCase):
         self.assertEqual(rcr._load_loopgate_auth_headers(),
                          {"Authorization": "Bearer tok-xyz", "anthropic-beta": "oauth-2025-04-20"})
 
+    @mock.patch.dict(os.environ, {"COUNCIL_USE_OMP_CLI": "0"})
     def test_claude_cli_fallback_when_no_env_auth(self):
         seen = {}
         class Proc:
@@ -226,7 +257,7 @@ class TestClaudeCliFallback(unittest.TestCase):
             which.assert_called_with("claude")
             run.assert_called_once()
         self.assertEqual(text, "- [compiler] cli finding")
-        self.assertEqual(seen["cmd"], ["/usr/bin/claude", "-p", "--model", "claude-sonnet-5-5",
+        self.assertEqual(seen["cmd"], ["/usr/bin/claude", "-p", "--model", "gpt-6.2-astra",
                                        "--no-session-persistence", "--tools", "", "--output-format", "json", "hi"])
         self.assertEqual(seen["timeout"], 12.5)
         self.assertEqual(seen["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:3456")
@@ -512,6 +543,7 @@ class TestTimeoutPlumbing(unittest.TestCase):
             rcr._run_one_reviewer = orig
         self.assertEqual(got, {"neon": 11.0, "astra": 11.0, "fable": 11.0})
 
+    @mock.patch.dict(os.environ, {"COUNCIL_USE_OMP_CLI": "0"})
     def test_live_callers_use_given_timeout(self):
         seen = {}
         def fake(url, payload, headers, timeout):
@@ -532,6 +564,7 @@ class TestTimeoutPlumbing(unittest.TestCase):
             os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
         self.assertEqual(seen["timeouts"], [9.5, 9.5, 9.5])
 
+    @mock.patch.dict(os.environ, {"COUNCIL_USE_OMP_CLI": "0"})
     def test_live_callers_default_timeout_120(self):
         seen = {}
         def fake(url, payload, headers, timeout):

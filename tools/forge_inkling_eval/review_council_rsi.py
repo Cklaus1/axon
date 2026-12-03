@@ -4,8 +4,8 @@
 Reviewers (parallel, ThreadPoolExecutor):
   neon  -> POST COUNCIL_NEON_URL     default http://127.0.0.1:18498/v1/agy/escalate
   astra -> POST COUNCIL_LOOPGATE_URL default http://127.0.0.1:3456/v1/messages
-           model COUNCIL_ASTRA_MODEL (default claude-sonnet-5-5), header X-Council-Reviewer: astra
-  fable -> POST COUNCIL_LOOPGATE_URL model COUNCIL_FABLE_MODEL (default claude-opus-5-5),
+           model COUNCIL_ASTRA_MODEL (default gpt-6.2-astra), header X-Council-Reviewer: astra
+  fable -> POST COUNCIL_LOOPGATE_URL model COUNCIL_FABLE_MODEL (default claude-fable-5-2),
            headers X-Council-Reviewer: fable, X-Fusen-Force-Claude: 1
 
 Per-reviewer errors/timeouts are captured, never raised. Sinks:
@@ -21,8 +21,8 @@ from typing import Any, Callable
 
 DEFAULT_NEON_URL = "http://127.0.0.1:18498/v1/agy/escalate"
 DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456/v1/messages"
-DEFAULT_ASTRA_MODEL = "claude-sonnet-5-5"
-DEFAULT_FABLE_MODEL = "claude-opus-5-5"
+DEFAULT_ASTRA_MODEL = "gpt-6.2-astra"
+DEFAULT_FABLE_MODEL = "claude-fable-5-2"
 DEFAULT_TIMEOUT = 120.0
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 LIBRARY_CATEGORIES = {"security", "compiler", "memory_safety", "architecture"}
@@ -88,6 +88,29 @@ def _load_loopgate_auth_headers() -> dict[str, str]:
         return {"Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20"}
     return {}
 
+def _omp_cli_call(model: str, prompt: str, timeout: float) -> str:
+    omp_bin = os.environ.get("COUNCIL_OMP_BIN") or shutil.which("omp")
+    if not omp_bin:
+        raise RuntimeError("omp CLI not found")
+    proc = subprocess.run([omp_bin, "-p", "--no-tools", "--mode", "json", "--model", model, prompt],
+                          capture_output=True, text=True, timeout=timeout, check=True)
+    for line in reversed(proc.stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            continue
+        message = event.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            text = "".join(block["text"] for block in message.get("content", [])
+                           if isinstance(block, dict) and block.get("type") == "text"
+                           and isinstance(block.get("text"), str))
+            if text:
+                return text
+            break
+    return proc.stdout.strip()
+
 def _claude_cli_call(model: str, prompt: str, timeout: float) -> str:
     claude_bin = os.environ.get("COUNCIL_CLAUDE_BIN") or shutil.which("claude")
     if not claude_bin:
@@ -106,6 +129,9 @@ def _loopgate_call(reviewer: str, model_env: str, default_model: str, extra: dic
     url = os.environ.get("COUNCIL_LOOPGATE_URL", DEFAULT_LOOPGATE_URL)
     model = os.environ.get(model_env, default_model)
     auth = _load_loopgate_auth_headers()
+    if (not auth and os.environ.get("COUNCIL_USE_OMP_CLI", "1") != "0"
+            and (os.environ.get("COUNCIL_OMP_BIN") or shutil.which("omp"))):
+        return _omp_cli_call(model, prompt, timeout)
     if (not auth and os.environ.get("COUNCIL_USE_CLAUDE_CLI", "1") != "0"
             and (os.environ.get("COUNCIL_CLAUDE_BIN") or shutil.which("claude"))):
         return _claude_cli_call(model, prompt, timeout)
