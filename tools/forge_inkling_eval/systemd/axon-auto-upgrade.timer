@@ -1,0 +1,15 @@
+[Unit]
+Description=Run the Axon ecosystem auto-upgrade twice an hour
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/ecosystem_auto_upgrade.py
+
+[Timer]
+# :10 and :40 past the hour, UTC. The wakeups also fire inside 07:00Z-10:00Z:
+# the in-tool blackout guard (not this schedule) is what keeps GPU0/GPU1/evo
+# untouched there; non-GPU components may still upgrade in that window.
+OnCalendar=*-*-* *:10,40:00 UTC
+RandomizedDelaySec=15
+Persistent=false
+Unit=axon-auto-upgrade.service
+
+[Install]
+WantedBy=timers.target
