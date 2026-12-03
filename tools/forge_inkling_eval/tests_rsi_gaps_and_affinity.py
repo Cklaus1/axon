@@ -438,7 +438,7 @@ class HourlySweepTests(unittest.TestCase):
         self.assertEqual(rows[0]["summary"]["tool_error_pct"], 100.0)
         self.assertIn("# Hourly Metrics Sweep", md)
         self.assertIn("Roofline Utilization", md)
-        self.assertIn("2026-05-02T10:00Z", md)
+        self.assertIn("2026-05-02 06:00 EDT", md)
 
     def test_run_sweep_failsoft_when_nothing_readable(self) -> None:
         with tempfile.TemporaryDirectory() as d:
