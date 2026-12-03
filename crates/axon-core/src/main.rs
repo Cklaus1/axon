@@ -4329,7 +4329,7 @@ fn cmd_build(
     }
 
     let artifact = BuildArtifact::of(&opts, &output);
-    match run_build_pipeline(&mut program, first, &output, &opts) {
+    match run_build_pipeline(&mut program, first, &files, &output, &opts) {
         Ok(()) => {
             let elapsed = start.elapsed().as_millis();
             // AX-39: name what was actually written. `--emit-llvm` used to
@@ -8342,6 +8342,7 @@ fn run_check_pipeline_inner(
 fn run_build_pipeline(
     program: &mut axon_core::ast::Program,
     source_path: &Path,
+    all_source_paths: &[PathBuf],
     output: &Path,
     opts: &BuildOptions,
 ) -> Result<(), String> {
@@ -8401,13 +8402,11 @@ fn run_build_pipeline(
 
     // ── Cache lookup ──────────────────────────────────────────────────────
     let cache = compiler_identity.map(|compiler_version| {
-        // Hash all source files to form the cache key.
+        // Hash EVERY CLI input file (path + bytes), sorted by path so the key
+        // does not depend on argument order. Hashing only `files[0]` served a
+        // stale binary after editing a secondary CLI file.
         let mut hasher_input = Vec::new();
-        // Include the source path stem as a namespace separator.
-        hasher_input.extend_from_slice(source_path.to_string_lossy().as_bytes());
-        if let Ok(bytes) = std::fs::read(source_path) {
-            hasher_input.extend_from_slice(&bytes);
-        }
+        hash_cli_sources(&mut hasher_input, source_path, all_source_paths);
 
         // …and the IMPORTED MODULES, which this comment already claimed to do.
         //
@@ -8528,6 +8527,385 @@ fn run_build_pipeline(
     )
 }
 
+#[cfg(feature = "codegen")]
+/// Fold every CLI input file (sorted by path; path + bytes) into a cache-key
+/// buffer. `entry` is hashed too so a single-file build is unchanged in shape.
+fn hash_cli_sources(buf: &mut Vec<u8>, entry: &Path, all: &[PathBuf]) {
+    buf.extend_from_slice(entry.to_string_lossy().as_bytes());
+    if let Ok(bytes) = std::fs::read(entry) {
+        buf.extend_from_slice(&bytes);
+    }
+    let mut sorted: Vec<&PathBuf> = all.iter().filter(|p| p.as_path() != entry).collect();
+    sorted.sort();
+    sorted.dedup();
+    for p in sorted {
+        buf.extend_from_slice(b"\0cli-file=");
+        buf.extend_from_slice(p.to_string_lossy().as_bytes());
+        buf.push(0);
+        if let Ok(bytes) = std::fs::read(p) {
+            buf.extend_from_slice(&bytes);
+        }
+    }
+}
+
+// ── #303: parallel, incrementally cached per-CGU codegen ─────────────────────
+
+/// Programs with fewer emitted functions than this keep the single-module path.
+#[cfg(feature = "codegen")]
+const CGU_MIN_FNS: usize = 24;
+/// Target number of functions per codegen unit.
+#[cfg(feature = "codegen")]
+const CGU_TARGET_FNS: usize = 10;
+
+/// One codegen unit: the emitted function names it owns and its cache key.
+#[cfg(feature = "codegen")]
+struct CguUnit {
+    owned_fns: std::collections::HashSet<String>,
+    emit_globals: bool,
+    key: String,
+}
+
+#[cfg(feature = "codegen")]
+struct CguPlan {
+    /// Hash of everything a CGU's object depends on besides its own bodies.
+    interface_hash: String,
+    /// Number of emitted functions (top-level + impl methods).
+    n_fns: usize,
+    /// CGU 0 first (it owns `main` and emits the globals).
+    cgus: Vec<CguUnit>,
+}
+
+/// Drop `Span { .. }` payloads from a `Debug` rendering so that moving code
+/// around in the file (which shifts every later byte offset) does not
+/// invalidate the keys of functions that did not change.
+#[cfg(feature = "codegen")]
+fn strip_spans(dbg: &str) -> String {
+    let mut out = String::with_capacity(dbg.len());
+    let mut rest = dbg;
+    while let Some(i) = rest.find("Span { ") {
+        out.push_str(&rest[..i]);
+        match rest[i..].find(" }") {
+            Some(j) => {
+                out.push_str("Span");
+                rest = &rest[i + j + 2..];
+            }
+            None => {
+                rest = &rest[i..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(feature = "codegen")]
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Function signature (NO body) as a span-free string.
+#[cfg(feature = "codegen")]
+fn fn_signature(f: &axon_core::ast::FnDef) -> String {
+    strip_spans(&format!(
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        f.public,
+        f.name,
+        f.generic_params,
+        f.generic_bounds,
+        f.params.iter().map(|p| (&p.name, &p.ty)).collect::<Vec<_>>(),
+        f.return_type,
+        f.attrs,
+        f.effect_row,
+    ))
+}
+
+/// Emitted (LLVM) name of every function codegen emits, with its definition.
+#[cfg(feature = "codegen")]
+fn cgu_emitted_fns(program: &axon_core::ast::Program) -> Vec<(String, &axon_core::ast::FnDef)> {
+    use axon_core::ast::{AxonType, Item};
+    let mut v = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::FnDef(f) => {
+                // Mirrors `Codegen::user_fn_llvm_name` (CS-4).
+                let name = if axon_core::builtins::is_builtin(&f.name) {
+                    format!("__axon_user_{}", f.name)
+                } else {
+                    f.name.clone()
+                };
+                v.push((name, f));
+            }
+            Item::ImplBlock(blk) => {
+                // Mirrors `ast_type_simple_name`.
+                let ty = match &blk.for_type {
+                    AxonType::Named(n) => n.clone(),
+                    AxonType::Generic { base, .. } => base.clone(),
+                    _ => "Unknown".to_string(),
+                };
+                for m in &blk.methods {
+                    v.push((format!("{ty}__{}", m.name), m));
+                }
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Partition the emitted functions into stable CGUs and compute every key.
+///
+/// A function's CGU is a hash of its emitted name, so editing or adding a
+/// function does not move the others (until the CGU count itself changes);
+/// `main` is always in CGU 0, which also emits the globals.
+#[cfg(feature = "codegen")]
+fn plan_cgus(
+    program: &axon_core::ast::Program,
+    compiler_identity: &str,
+    target_triple: &str,
+    opt: axon_core::codegen::OptLevel,
+    discharged: &axon_core::verify::Discharged,
+) -> CguPlan {
+    use axon_core::ast::Item;
+    use sha2::{Digest, Sha256};
+
+    let fns = cgu_emitted_fns(program);
+    let n_fns = fns.len();
+
+    // Interface: identity + target + opt + every non-fn declaration + every
+    // function signature. No function bodies.
+    let mut h = Sha256::new();
+    h.update(compiler_identity.as_bytes());
+    h.update(b"\0target=");
+    h.update(target_triple.as_bytes());
+    h.update(b"\0opt=");
+    h.update(opt.as_str().as_bytes());
+    for item in &program.items {
+        match item {
+            Item::FnDef(f) => {
+                h.update(b"\0fn=");
+                h.update(fn_signature(f).as_bytes());
+            }
+            Item::ImplBlock(blk) => {
+                h.update(b"\0impl=");
+                h.update(
+                    strip_spans(&format!(
+                        "{}|{:?}|{:?}",
+                        blk.trait_name, blk.for_type, blk.generic_params
+                    ))
+                    .as_bytes(),
+                );
+                for m in &blk.methods {
+                    h.update(b"\0method=");
+                    h.update(fn_signature(m).as_bytes());
+                }
+            }
+            other => {
+                h.update(b"\0decl=");
+                h.update(strip_spans(&format!("{other:?}")).as_bytes());
+            }
+        }
+    }
+    let interface_hash = format!("{:x}", h.finalize());
+
+    let n_cgu = n_fns.div_ceil(CGU_TARGET_FNS).max(1);
+    let mut buckets: Vec<Vec<&(String, &axon_core::ast::FnDef)>> = vec![Vec::new(); n_cgu];
+    for entry in &fns {
+        let i = if entry.0 == "main" {
+            0
+        } else {
+            (fnv1a64(&entry.0) % n_cgu as u64) as usize
+        };
+        buckets[i].push(entry);
+    }
+
+    let mut cgus = Vec::new();
+    for (i, mut bucket) in buckets.into_iter().enumerate() {
+        if i != 0 && bucket.is_empty() {
+            continue;
+        }
+        bucket.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut k = Sha256::new();
+        k.update(interface_hash.as_bytes());
+        k.update(if i == 0 { b"\0g=1" } else { b"\0g=0" });
+        for (name, f) in &bucket {
+            k.update(b"\0fn=");
+            k.update(name.as_bytes());
+            k.update(b"\0def=");
+            k.update(strip_spans(&format!("{f:?}")).as_bytes());
+            k.update([
+                u8::from(discharged.verify_proven(&f.name)),
+                u8::from(discharged.refine_return_proven(&f.name)),
+            ]);
+        }
+        cgus.push(CguUnit {
+            owned_fns: bucket.iter().map(|(n, _)| n.clone()).collect(),
+            emit_globals: i == 0,
+            key: format!("{:x}", k.finalize()),
+        });
+    }
+    CguPlan {
+        interface_hash,
+        n_fns,
+        cgus,
+    }
+}
+
+/// Compile one CGU to an object with its own LLVM context. Errors are the
+/// codegen/backend messages (one entry each).
+#[cfg(feature = "codegen")]
+#[allow(clippy::too_many_arguments)]
+fn compile_cgu_unit(
+    program: &axon_core::ast::Program,
+    unit: &CguUnit,
+    module_name: &str,
+    source_path: &Path,
+    opt: axon_core::codegen::OptLevel,
+    target_triple: Option<&str>,
+    discharged: &axon_core::verify::Discharged,
+) -> Result<axon_core::codegen::HostedObject, Vec<String>> {
+    let ctx = inkwell::context::Context::create();
+    let mut cg = axon_core::codegen::Codegen::new(&ctx, module_name);
+    cg.set_source_path(source_path.display().to_string());
+    cg.set_freestanding(false);
+    cg.set_target_triple(target_triple.unwrap_or_default());
+    cg.set_opt_level(opt);
+    cg.set_accumulate(opt.optimizes_for_speed());
+    cg.set_discharged(discharged.clone());
+    cg.declare_functions(program);
+    cg.emit_program_subset(program, &unit.owned_fns, unit.emit_globals);
+    if !cg.codegen_errors().is_empty() {
+        return Err(cg.codegen_errors().to_vec());
+    }
+    cg.compile_to_cgu_object(opt, target_triple, &unit.owned_fns)
+        .map_err(|e| vec![e])
+}
+
+/// Compile the cache-miss CGUs of `plan` in parallel, reuse the hits, persist
+/// the new objects, and link everything.
+#[cfg(feature = "codegen")]
+#[allow(clippy::too_many_arguments)]
+fn build_cgus_and_link(
+    program: &axon_core::ast::Program,
+    plan: &CguPlan,
+    module_name: &str,
+    source_path: &Path,
+    output: &Path,
+    opt: axon_core::codegen::OptLevel,
+    target_triple: Option<&str>,
+    discharged: &axon_core::verify::Discharged,
+    cache_write: Option<(&Path, &str)>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let cache = cache_write.and_then(|(entry, ident)| {
+        entry.parent().map(|d| (d.join("cgu"), ident.to_string()))
+    });
+    let cgu_path = |key: &str| {
+        cache
+            .as_ref()
+            .map(|(dir, _)| axon_core::cache_path(key, dir))
+    };
+
+    let mut objs: Vec<Option<axon_core::codegen::HostedObject>> = vec![None; plan.cgus.len()];
+    let mut misses: Vec<usize> = Vec::new();
+    for (i, unit) in plan.cgus.iter().enumerate() {
+        if let (Some(path), Some((_, ident))) = (cgu_path(&unit.key), cache.as_ref()) {
+            if let axon_core::CacheLookup::Hit {
+                object,
+                links_ai_runtime,
+            } = axon_core::read_axc(&path, ident)
+            {
+                objs[i] = Some(axon_core::codegen::HostedObject {
+                    bytes: object,
+                    links_ai_runtime,
+                });
+                continue;
+            }
+        }
+        misses.push(i);
+    }
+
+    if !misses.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(misses.len());
+        let next = AtomicUsize::new(0);
+        type Slot = Option<Result<axon_core::codegen::HostedObject, Vec<String>>>;
+        let results: Mutex<Vec<Slot>> = Mutex::new((0..plan.cgus.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (misses, next, results) = (&misses, &next, &results);
+                let spawned = std::thread::Builder::new()
+                    .stack_size(256 * 1024 * 1024)
+                    .spawn_scoped(scope, move || loop {
+                        let n = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&i) = misses.get(n) else { break };
+                        let r = compile_cgu_unit(
+                            program,
+                            &plan.cgus[i],
+                            module_name,
+                            source_path,
+                            opt,
+                            target_triple,
+                            discharged,
+                        );
+                        results.lock().unwrap()[i] = Some(r);
+                    });
+                if let Err(e) = spawned {
+                    results.lock().unwrap()[misses[0]] = Some(Err(vec![format!(
+                        "could not start a codegen thread: {e}"
+                    )]));
+                }
+            }
+        });
+
+        let mut errors: Vec<String> = Vec::new();
+        for (i, slot) in results.into_inner().unwrap().into_iter().enumerate() {
+            match slot {
+                Some(Ok(obj)) => {
+                    if let (Some(path), Some((_, ident))) = (cgu_path(&plan.cgus[i].key), &cache) {
+                        let _ = axon_core::write_axc(&path, &obj.bytes, obj.links_ai_runtime, ident);
+                    }
+                    objs[i] = Some(obj);
+                }
+                Some(Err(es)) => {
+                    // Program-wide diagnostics repeat in every CGU: dedupe.
+                    for e in es {
+                        if !errors.contains(&e) {
+                            errors.push(e);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if !errors.is_empty() {
+            for e in &errors {
+                eprintln!("{e}");
+            }
+            return Err(format!("{} codegen error(s); build aborted", errors.len()));
+        }
+        // #309: keep the CGU cache under budget (oldest first).
+        if let Some((dir, _)) = &cache {
+            let _ = axon_core::evict_to_budget(dir, axon_core::DEFAULT_CACHE_BUDGET_BYTES);
+        }
+    }
+
+    let objs: Vec<axon_core::codegen::HostedObject> = objs
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| "internal error: a codegen unit produced no object".to_string())?;
+    axon_core::codegen::link_hosted_objects(&objs, &output.to_string_lossy(), opt, target_triple)
+}
+
 /// Emit LLVM IR, compile it, write a hosted executable's object to the cache
 /// (`cache_write`), then link.
 #[cfg(feature = "codegen")]
@@ -8599,6 +8977,34 @@ fn build_ir_and_link(
             "axon: SMT discharged {} runtime obligation(s) statically (native checks elided)",
             discharged.total()
         );
+    }
+    // #303: large hosted executable builds split into codegen units that
+    // compile in parallel and are cached one by one (`cgu/<key>.axc`).
+    if !emit_obj && !emit_llvm && !freestanding && !shared {
+        let triple_str = match target_triple {
+            Some(t) => t.to_string(),
+            None => String::from_utf8_lossy(
+                inkwell::targets::TargetMachine::get_default_triple()
+                    .as_str()
+                    .to_bytes(),
+            )
+            .into_owned(),
+        };
+        let identity = cache_write.map(|(_, v)| v).unwrap_or("");
+        let plan = plan_cgus(&concrete_program, identity, &triple_str, opt, &discharged);
+        if plan.n_fns >= CGU_MIN_FNS {
+            return build_cgus_and_link(
+                &concrete_program,
+                &plan,
+                &module_name,
+                source_path,
+                output,
+                opt,
+                target_triple,
+                &discharged,
+                cache_write,
+            );
+        }
     }
     cg.set_discharged(discharged);
     cg.declare_functions(&concrete_program);
@@ -10676,5 +11082,111 @@ mod tests {
             Some(&serde_json::json!(["fs:read"])),
             "ATTACK: the manifest does not carry the program's capabilities: {json}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "codegen"))]
+mod cgu_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("axon-cgu-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn many_fns_source(leaf7: &str) -> String {
+        let mut s = String::new();
+        for i in 0..30 {
+            let body = if i == 7 { leaf7.to_string() } else { "x + 1".to_string() };
+            s.push_str(&format!("fn f{i}(x: i64) -> i64 {{\n    {body}\n}}\n"));
+        }
+        s.push_str("fn main() -> i64 {\n    f0(1) - 2\n}\n");
+        s
+    }
+
+    fn plan_of(src: &str) -> CguPlan {
+        let program = parse_source(src).expect("parses");
+        plan_cgus(
+            &program,
+            "test-id",
+            "x86_64-unknown-linux-gnu",
+            axon_core::codegen::OptLevel::O0,
+            &axon_core::verify::Discharged::default(),
+        )
+    }
+
+    #[test]
+    fn cgu_hash_cli_sources_sees_secondary_file_edit() {
+        let d = tmpdir("hash");
+        let (a, b) = (d.join("a.ax"), d.join("b.ax"));
+        std::fs::write(&a, "fn main() -> i64 { 0 }\n").unwrap();
+        std::fs::write(&b, "fn g() -> i64 { 1 }\n").unwrap();
+        let all = vec![a.clone(), b.clone()];
+        let hash = |all: &[PathBuf]| {
+            let mut buf = Vec::new();
+            hash_cli_sources(&mut buf, &a, all);
+            axon_core::cache_key(&buf, "v")
+        };
+        let h1 = hash(&all);
+        assert_eq!(h1, hash(&all), "hash is deterministic");
+        std::fs::write(&b, "fn g() -> i64 { 2 }\n").unwrap();
+        let h2 = hash(&all);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_ne!(h1, h2, "editing a secondary CLI file must change the hash");
+    }
+
+    #[test]
+    fn cgu_keys_change_only_for_the_edited_leaf() {
+        let before = plan_of(&many_fns_source("x + 1"));
+        // Longer body: shifts every later span offset, which must not matter.
+        let after = plan_of(&many_fns_source("x + 12345"));
+        assert!(before.n_fns >= CGU_MIN_FNS);
+        assert!(before.cgus.len() >= 2);
+        assert_eq!(before.interface_hash, after.interface_hash);
+        assert_eq!(before.cgus.len(), after.cgus.len());
+        let changed = before
+            .cgus
+            .iter()
+            .zip(&after.cgus)
+            .filter(|(a, b)| a.key != b.key)
+            .count();
+        assert_eq!(changed, 1, "exactly the CGU owning f7 must change");
+        for (a, b) in before.cgus.iter().zip(&after.cgus) {
+            assert_eq!(a.owned_fns, b.owned_fns, "partition is stable");
+        }
+        assert!(before.cgus[0].owned_fns.contains("main"));
+        assert!(before.cgus[0].emit_globals);
+    }
+
+    #[test]
+    fn cgu_link_two_objects_with_cross_cgu_call_runs() {
+        let src = "fn helper(x: i64) -> i64 {\n    x + 1\n}\nfn main() -> i64 {\n    helper(41) - 42\n}\n";
+        let program = parse_source(src).expect("parses");
+        let mk = |names: &[&str], globals: bool| CguUnit {
+            owned_fns: names.iter().map(|s| s.to_string()).collect(),
+            emit_globals: globals,
+            key: String::new(),
+        };
+        let opt = axon_core::codegen::OptLevel::O0;
+        let d = Path::new("cgu_link_test.ax");
+        let dis = axon_core::verify::Discharged::default();
+        let o0 = compile_cgu_unit(&program, &mk(&["main"], true), "m", d, opt, None, &dis)
+            .expect("cgu 0 compiles");
+        let o1 = compile_cgu_unit(&program, &mk(&["helper"], false), "m", d, opt, None, &dis)
+            .expect("cgu 1 compiles");
+        let dir = tmpdir("link");
+        let bin = dir.join("prog");
+        let linked = axon_core::codegen::link_hosted_objects(
+            &[o0, o1],
+            &bin.to_string_lossy(),
+            opt,
+            None,
+        );
+        let status = linked.map(|()| std::process::Command::new(&bin).status());
+        let _ = std::fs::remove_dir_all(&dir);
+        let status = status.expect("links").expect("runs");
+        assert!(status.success(), "binary exited with {status}");
     }
 }

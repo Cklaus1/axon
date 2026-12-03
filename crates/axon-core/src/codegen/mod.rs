@@ -60,7 +60,7 @@ pub use output::TestResult;
 
 // Re-export the public path that main.rs expects: the build cache stores a
 // `HostedObject` and a cache hit calls `link_hosted_object` (AX-34).
-pub use link::{compiler_target_dir, link_hosted_object, HostedObject, OptLevel};
+pub use link::{compiler_target_dir, link_hosted_object, link_hosted_objects, HostedObject, OptLevel};
 
 /// Phase 4 `@[adaptive]`: returns true if the attribute list contains an
 /// `adaptive` annotation (regardless of its argument list).  Used by
@@ -1305,6 +1305,29 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Emit LLVM IR for the entire program (call after `declare_functions`).
     pub fn emit_program(&mut self, program: &ast::Program) {
+        self.emit_program_inner(program, None, true);
+    }
+
+    /// #303: per-CGU emission. Every function is declared (External, so cross-CGU
+    /// calls link) but bodies are emitted ONLY for functions whose emitted name is
+    /// in `owned_fns`. Vtable thunks/globals are emitted only when `emit_globals`
+    /// (CGU 0); every other global is made module-private by
+    /// `link::emit_cgu_object_bytes`, so no symbol is defined twice.
+    pub fn emit_program_subset(
+        &mut self,
+        program: &ast::Program,
+        owned_fns: &std::collections::HashSet<String>,
+        emit_globals: bool,
+    ) {
+        self.emit_program_inner(program, Some(owned_fns), emit_globals);
+    }
+
+    fn emit_program_inner(
+        &mut self,
+        program: &ast::Program,
+        owned_fns: Option<&std::collections::HashSet<String>>,
+        emit_globals: bool,
+    ) {
         // Collect (mangled_name, FnDef) pairs for all functions including impl methods.
         let mut fn_work: Vec<(String, ast::FnDef)> = Vec::new();
         for item in &program.items {
@@ -1519,9 +1542,16 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         // Emit vtable thunk bodies (before user functions, so vtable globals can reference them).
-        self.emit_vtable_thunks(program);
-        // Emit vtable global constants.
-        self.emit_vtable_globals(program);
+        let has_impls = program
+            .items
+            .iter()
+            .any(|i| matches!(i, ast::Item::ImplBlock(_)));
+        // A CGU that calls through a vtable needs its own (private) copy.
+        if emit_globals || has_impls {
+            self.emit_vtable_thunks(program);
+            // Emit vtable global constants.
+            self.emit_vtable_globals(program);
+        }
         // AX-12: which array-literal sites may live on the stack (per-fn query
         // in `emit_fn` uses these parameter summaries).
         self.array_escape = escape::ArrayEscape::analyze(&fn_work);
@@ -1531,6 +1561,9 @@ impl<'ctx> Codegen<'ctx> {
                 Some(v) => v,
                 None => self.declare_one_fn_named(f, name),
             };
+            if owned_fns.is_some_and(|o| !o.contains(name.as_str())) {
+                continue;
+            }
             if !self.emit_accum_fn(name, f, llvm_fn) {
                 self.emit_fn(f, llvm_fn);
             }
