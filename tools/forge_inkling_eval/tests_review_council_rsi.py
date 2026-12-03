@@ -4,6 +4,7 @@ consensus tiers, and all 3 RSI sinks."""
 from __future__ import annotations
 import io, json, os, sys, tempfile, unittest, urllib.error
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -60,6 +61,7 @@ class TestReviewers(unittest.TestCase):
             rcr._neon_call("hi", 5)
         finally:
             rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
         self.assertEqual(seen["url"], "http://127.0.0.1:18498/v1/agy/escalate")
         self.assertEqual(seen["payload"]["prompt"], "hi")
 
@@ -71,11 +73,13 @@ class TestReviewers(unittest.TestCase):
         orig = rcr._http_post
         rcr._http_post = fake
         try:
-            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL"):
+            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL", "COUNCIL_USE_CLAUDE_CLI"):
                 os.environ.pop(k, None)
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
             rcr._astra_call("hi", 5)
         finally:
             rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
         self.assertEqual(seen["url"], "http://127.0.0.1:3456/v1/messages")
         self.assertEqual(seen["payload"]["model"], "claude-sonnet-5-5")
         self.assertEqual(seen["headers"]["X-Council-Reviewer"], "astra")
@@ -88,14 +92,61 @@ class TestReviewers(unittest.TestCase):
         orig = rcr._http_post
         rcr._http_post = fake
         try:
-            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_FABLE_MODEL"):
+            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_FABLE_MODEL", "COUNCIL_USE_CLAUDE_CLI"):
                 os.environ.pop(k, None)
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
             rcr._fable_call("hi", 5)
         finally:
             rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
         self.assertEqual(seen["payload"]["model"], "claude-opus-5-5")
         self.assertEqual(seen["headers"]["X-Council-Reviewer"], "fable")
         self.assertEqual(seen["headers"]["X-Fusen-Force-Claude"], "1")
+
+    def test_astra_sends_version_and_api_key_header(self):
+        seen = {}
+        def fake(url, payload, headers, timeout):
+            seen.update(url=url, headers=headers, timeout=timeout)
+            return '{"findings": []}'
+        orig = rcr._http_post
+        rcr._http_post = fake
+        try:
+            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL", "COUNCIL_USE_CLAUDE_CLI"):
+                os.environ.pop(k, None)
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
+            os.environ["ANTHROPIC_API_KEY"] = "sk-test-key"
+            rcr._astra_call("hi", 7.5)
+        finally:
+            rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+        self.assertEqual(seen["url"], "http://127.0.0.1:3456/v1/messages")
+        self.assertEqual(seen["headers"]["anthropic-version"], "2023-06-01")
+        self.assertEqual(seen["headers"]["x-api-key"], "sk-test-key")
+        self.assertEqual(seen["headers"]["X-Council-Reviewer"], "astra")
+        self.assertEqual(seen["timeout"], 7.5)
+
+    def test_fable_sends_version_and_api_key_header(self):
+        seen = {}
+        def fake(url, payload, headers, timeout):
+            seen.update(headers=headers, timeout=timeout)
+            return '{"findings": []}'
+        orig = rcr._http_post
+        rcr._http_post = fake
+        try:
+            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_FABLE_MODEL", "COUNCIL_USE_CLAUDE_CLI"):
+                os.environ.pop(k, None)
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
+            os.environ["ANTHROPIC_API_KEY"] = "sk-test-key"
+            rcr._fable_call("hi", 3.25)
+        finally:
+            rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+        self.assertEqual(seen["headers"]["anthropic-version"], "2023-06-01")
+        self.assertEqual(seen["headers"]["x-api-key"], "sk-test-key")
+        self.assertEqual(seen["headers"]["X-Fusen-Force-Claude"], "1")
+        self.assertEqual(seen["timeout"], 3.25)
 
     def test_env_overrides(self):
         seen = {}
@@ -106,11 +157,15 @@ class TestReviewers(unittest.TestCase):
         orig = rcr._http_post
         rcr._http_post = fake
         try:
+            for k in ("COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL", "COUNCIL_USE_CLAUDE_CLI"):
+                os.environ.pop(k, None)
             os.environ["COUNCIL_LOOPGATE_URL"] = "http://127.0.0.1:9999/v1/messages"
             os.environ["COUNCIL_ASTRA_MODEL"] = "custom-astra"
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
             rcr._astra_call("hi", 5)
         finally:
             rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
             os.environ.pop("COUNCIL_LOOPGATE_URL", None)
             os.environ.pop("COUNCIL_ASTRA_MODEL", None)
         self.assertEqual(seen["url"], "http://127.0.0.1:9999/v1/messages")
@@ -134,6 +189,70 @@ class TestReviewers(unittest.TestCase):
         rec = rcr.run_council("t", "B", "A", True, callers={"neon": lambda p: NEON_JSON})
         self.assertEqual({c["reviewer"]: c["status"] for c in rec["critiques"]},
                          {"neon": "ok", "astra": "error", "fable": "error"})
+
+
+class TestClaudeCliFallback(unittest.TestCase):
+    def setUp(self):
+        self._saved = {k: os.environ.get(k) for k in
+                       ("ANTHROPIC_API_KEY", "COUNCIL_BEARER_TOKEN", "COUNCIL_USE_CLAUDE_CLI",
+                        "COUNCIL_CLAUDE_BIN", "COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL")}
+        for k in self._saved:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_bearer_token_auth_headers(self):
+        os.environ["COUNCIL_BEARER_TOKEN"] = "tok-xyz"
+        self.assertEqual(rcr._load_loopgate_auth_headers(),
+                         {"Authorization": "Bearer tok-xyz", "anthropic-beta": "oauth-2025-04-20"})
+
+    def test_claude_cli_fallback_when_no_env_auth(self):
+        seen = {}
+        class Proc:
+            stdout = json.dumps({"result": "- [compiler] cli finding"})
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            seen["env"] = kw.get("env")
+            seen["timeout"] = kw.get("timeout")
+            return Proc()
+        with mock.patch.object(rcr.shutil, "which", return_value="/usr/bin/claude") as which, \
+             mock.patch.object(rcr.subprocess, "run", side_effect=fake_run) as run:
+            text = rcr._astra_call("hi", 12.5)
+            which.assert_called_with("claude")
+            run.assert_called_once()
+        self.assertEqual(text, "- [compiler] cli finding")
+        self.assertEqual(seen["cmd"], ["/usr/bin/claude", "-p", "--model", "claude-sonnet-5-5",
+                                       "--no-session-persistence", "--tools", "", "--output-format", "json", "hi"])
+        self.assertEqual(seen["timeout"], 12.5)
+        self.assertEqual(seen["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:3456")
+
+    def test_http_payload_includes_max_tokens(self):
+        seen = {}
+        def fake(url, payload, headers, timeout):
+            seen.update(payload=payload, headers=headers)
+            return '{"findings": []}'
+        os.environ["ANTHROPIC_API_KEY"] = "sk-test-key"
+        orig = rcr._http_post
+        rcr._http_post = fake
+        try:
+            rcr._fable_call("hi", 5)
+        finally:
+            rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
+        self.assertEqual(seen["payload"]["max_tokens"], 2048)
+        self.assertEqual(seen["payload"]["messages"], [{"role": "user", "content": "hi"}])
+
+    def test_critique_records_latency_ms(self):
+        rec = rcr.run_council("t", "B", "A", True, callers=_callers(fable=lambda p: (_ for _ in ()).throw(RuntimeError("boom"))))
+        for crit in rec["critiques"]:
+            self.assertIn("latency_ms", crit)
+            self.assertIsInstance(crit["latency_ms"], float)
+            self.assertGreaterEqual(crit["latency_ms"], 0.0)
 
 
 class TestParsing(unittest.TestCase):
@@ -276,6 +395,162 @@ class TestSinks(unittest.TestCase):
             self.assertTrue(res["sinks"]["council_dpo_pairs"]["written"])
             self.assertGreaterEqual(res["sinks"]["axon_library_rule_candidates"]["written"], 1)
             self.assertGreaterEqual(res["sinks"]["harness_policy_candidates"]["written"], 1)
+
+
+class TestLoopgateAuthHeaders(unittest.TestCase):
+    def setUp(self):
+        self._saved_key = os.environ.pop("ANTHROPIC_API_KEY", None)
+
+    def tearDown(self):
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+        if self._saved_key is not None:
+            os.environ["ANTHROPIC_API_KEY"] = self._saved_key
+
+    def test_env_api_key_wins(self):
+        os.environ["ANTHROPIC_API_KEY"] = "sk-abc123"
+        self.assertEqual(rcr._load_loopgate_auth_headers(), {"x-api-key": "sk-abc123"})
+
+    def test_env_api_key_ignores_credentials_fallback(self):
+        # With an env key present, no Authorization/Bearer header may appear.
+        os.environ["ANTHROPIC_API_KEY"] = "sk-abc123"
+        h = rcr._load_loopgate_auth_headers()
+        self.assertNotIn("Authorization", h)
+        self.assertNotIn("anthropic-beta", h)
+
+    def test_no_credentials_available_returns_empty(self):
+        # No env key and no local OAuth token available -> no auth headers.
+        self.assertEqual(rcr._load_loopgate_auth_headers(), {})
+
+    def test_never_leaks_token_into_repr(self):
+        os.environ["ANTHROPIC_API_KEY"] = "sk-secret-do-not-log"
+        h = rcr._load_loopgate_auth_headers()
+        self.assertEqual(list(h), ["x-api-key"])
+
+
+class TestTimeoutPlumbing(unittest.TestCase):
+    def test_default_timeout_is_120(self):
+        self.assertEqual(rcr.DEFAULT_TIMEOUT, 120.0)
+
+    def test_cli_parses_timeout_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buf, orig = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                rc = rcr.main(["--topic", "t", "--patch-before", "B", "--patch-after", "A",
+                               "--tests-passed", "--out-dir", tmp, "--json", "--timeout", "120"])
+            finally:
+                sys.stdout = orig
+            self.assertEqual(rc, 0)
+
+    def test_cli_timeout_default_is_120(self):
+        import argparse
+        ap = argparse.ArgumentParser()
+        # Reuse the real parser by invoking main with a sentinel that raises before any I/O.
+        seen = {}
+        orig = rcr.run_council
+        rcr.run_council = lambda *a, **kw: (seen.update(kw=kw, a=a), _record(None))[1]
+        try:
+            buf, out = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                rcr.main(["--out-dir", tempfile.mkdtemp(), "--json"])
+            finally:
+                sys.stdout = out
+        finally:
+            rcr.run_council = orig
+        self.assertEqual(seen["kw"]["timeout_s"], 120.0)
+
+    def test_cli_timeout_threads_into_run_council_and_live_callers(self):
+        seen = {}
+        orig_run = rcr.run_council
+        rcr.run_council = lambda *a, **kw: (seen.update(kw=kw, a=a), _record(None))[1]
+        orig_live = rcr.default_live_callers
+        live_args = {}
+        def fake_live(timeout_s=rcr.DEFAULT_TIMEOUT):
+            live_args["timeout_s"] = timeout_s
+            return _callers()
+        rcr.default_live_callers = fake_live
+        try:
+            buf, out = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                rcr.main(["--live", "--timeout", "33.5", "--out-dir", tempfile.mkdtemp(), "--json"])
+            finally:
+                sys.stdout = out
+        finally:
+            rcr.run_council = orig_run
+            rcr.default_live_callers = orig_live
+        self.assertEqual(seen["kw"]["timeout_s"], 33.5)
+        self.assertEqual(live_args["timeout_s"], 33.5)
+
+    def test_run_council_timeout_s_reaches_reviewer_callers(self):
+        got = {}
+        def caller(p):
+            return '{"findings": []}'
+        # _run_one_reviewer receives timeout; assert run_council passes timeout_s through.
+        orig = rcr._run_one_reviewer
+        def spy(name, prompt, callers, timeout):
+            got[name] = timeout
+            return orig(name, prompt, callers, timeout)
+        rcr._run_one_reviewer = spy
+        try:
+            rcr.run_council("t", "B", "A", True, callers=_callers(), timeout_s=42.0)
+        finally:
+            rcr._run_one_reviewer = orig
+        self.assertEqual(got, {"neon": 42.0, "astra": 42.0, "fable": 42.0})
+
+    def test_run_council_legacy_timeout_kwarg_still_works(self):
+        got = {}
+        orig = rcr._run_one_reviewer
+        def spy(name, prompt, callers, timeout):
+            got[name] = timeout
+            return orig(name, prompt, callers, timeout)
+        rcr._run_one_reviewer = spy
+        try:
+            rcr.run_council("t", "B", "A", True, callers=_callers(), timeout=11.0)
+        finally:
+            rcr._run_one_reviewer = orig
+        self.assertEqual(got, {"neon": 11.0, "astra": 11.0, "fable": 11.0})
+
+    def test_live_callers_use_given_timeout(self):
+        seen = {}
+        def fake(url, payload, headers, timeout):
+            seen.setdefault("timeouts", []).append(timeout)
+            return '{"findings": []}'
+        orig = rcr._http_post
+        rcr._http_post = fake
+        try:
+            for k in ("COUNCIL_NEON_URL", "COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL",
+                      "COUNCIL_FABLE_MODEL", "ANTHROPIC_API_KEY"):
+                os.environ.pop(k, None)
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
+            callers = rcr.default_live_callers(9.5)
+            for fn in callers.values():
+                fn("hi")
+        finally:
+            rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
+        self.assertEqual(seen["timeouts"], [9.5, 9.5, 9.5])
+
+    def test_live_callers_default_timeout_120(self):
+        seen = {}
+        def fake(url, payload, headers, timeout):
+            seen.setdefault("timeouts", []).append(timeout)
+            return '{"findings": []}'
+        orig = rcr._http_post
+        rcr._http_post = fake
+        try:
+            for k in ("COUNCIL_NEON_URL", "COUNCIL_LOOPGATE_URL", "COUNCIL_ASTRA_MODEL",
+                      "COUNCIL_FABLE_MODEL", "ANTHROPIC_API_KEY"):
+                os.environ.pop(k, None)
+            os.environ["COUNCIL_USE_CLAUDE_CLI"] = "0"
+            callers = rcr.default_live_callers()
+            for fn in callers.values():
+                fn("hi")
+        finally:
+            rcr._http_post = orig
+            os.environ.pop("COUNCIL_USE_CLAUDE_CLI", None)
+        self.assertEqual(seen["timeouts"], [120.0, 120.0, 120.0])
 
 
 class TestCLI(unittest.TestCase):

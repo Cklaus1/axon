@@ -13,7 +13,7 @@ Per-reviewer errors/timeouts are captured, never raised. Sinks:
   review_council_outcomes.jsonl (durable record appended every run).
 """
 from __future__ import annotations
-import argparse, datetime as dt, json, os, re, sys, tempfile
+import argparse, datetime as dt, json, os, re, shutil, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,7 +23,7 @@ DEFAULT_NEON_URL = "http://127.0.0.1:18498/v1/agy/escalate"
 DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456/v1/messages"
 DEFAULT_ASTRA_MODEL = "claude-sonnet-5-5"
 DEFAULT_FABLE_MODEL = "claude-opus-5-5"
-DEFAULT_TIMEOUT = 60.0
+DEFAULT_TIMEOUT = 120.0
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 LIBRARY_CATEGORIES = {"security", "compiler", "memory_safety", "architecture"}
 HARNESS_CATEGORIES = {"harness", "workflow", "tooling"}
@@ -75,11 +75,44 @@ def _neon_call(prompt: str, timeout: float) -> str:
     url = os.environ.get("COUNCIL_NEON_URL", DEFAULT_NEON_URL)
     return _http_post(url, {"prompt": prompt}, {"X-Council-Reviewer": "neon"}, timeout)
 
+def _load_loopgate_auth_headers() -> dict[str, str]:
+    """Auth headers for the Loopgate /v1/messages caller. Never log the token.
+
+    ANTHROPIC_API_KEY wins; otherwise COUNCIL_BEARER_TOKEN (OAuth); otherwise {}.
+    """
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if key:
+        return {"x-api-key": key}
+    tok = os.environ.get("COUNCIL_BEARER_TOKEN")
+    if tok:
+        return {"Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20"}
+    return {}
+
+def _claude_cli_call(model: str, prompt: str, timeout: float) -> str:
+    claude_bin = os.environ.get("COUNCIL_CLAUDE_BIN") or shutil.which("claude")
+    if not claude_bin:
+        raise RuntimeError("claude CLI not found")
+    base_url = os.environ.get("COUNCIL_LOOPGATE_URL", DEFAULT_LOOPGATE_URL).removesuffix("/v1/messages").rstrip("/")
+    env = {**os.environ, "ANTHROPIC_BASE_URL": base_url}
+    proc = subprocess.run([claude_bin, "-p", "--model", model, "--no-session-persistence",
+                           "--tools", "", "--output-format", "json", prompt],
+                          env=env, capture_output=True, text=True, timeout=timeout, check=True)
+    data = json.loads(proc.stdout)
+    if isinstance(data, dict) and "result" in data:
+        return str(data["result"])
+    return proc.stdout.strip()
+
 def _loopgate_call(reviewer: str, model_env: str, default_model: str, extra: dict, prompt: str, timeout: float) -> str:
     url = os.environ.get("COUNCIL_LOOPGATE_URL", DEFAULT_LOOPGATE_URL)
     model = os.environ.get(model_env, default_model)
-    payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
-    return _http_post(url, payload, {"X-Council-Reviewer": reviewer, **extra}, timeout)
+    auth = _load_loopgate_auth_headers()
+    if (not auth and os.environ.get("COUNCIL_USE_CLAUDE_CLI", "1") != "0"
+            and (os.environ.get("COUNCIL_CLAUDE_BIN") or shutil.which("claude"))):
+        return _claude_cli_call(model, prompt, timeout)
+    payload = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 2048}
+    headers = {"X-Council-Reviewer": reviewer, "anthropic-version": "2023-06-01",
+               **auth, **extra}
+    return _http_post(url, payload, headers, timeout)
 
 def _astra_call(prompt: str, timeout: float) -> str:
     return _loopgate_call("astra", "COUNCIL_ASTRA_MODEL", DEFAULT_ASTRA_MODEL, {}, prompt, timeout)
@@ -88,10 +121,10 @@ def _fable_call(prompt: str, timeout: float) -> str:
     return _loopgate_call("fable", "COUNCIL_FABLE_MODEL", DEFAULT_FABLE_MODEL,
                           {"X-Fusen-Force-Claude": "1"}, prompt, timeout)
 
-def default_live_callers() -> dict[str, Callable[[str], str]]:
-    return {"neon": lambda p: _neon_call(p, DEFAULT_TIMEOUT),
-            "astra": lambda p: _astra_call(p, DEFAULT_TIMEOUT),
-            "fable": lambda p: _fable_call(p, DEFAULT_TIMEOUT)}
+def default_live_callers(timeout_s: float = DEFAULT_TIMEOUT) -> dict[str, Callable[[str], str]]:
+    return {"neon": lambda p: _neon_call(p, timeout_s),
+            "astra": lambda p: _astra_call(p, timeout_s),
+            "fable": lambda p: _fable_call(p, timeout_s)}
 
 def default_mock_callers() -> dict[str, Callable[[str], str]]:
     return {
@@ -113,19 +146,28 @@ def default_mock_callers() -> dict[str, Callable[[str], str]]:
     }
 
 def _run_one_reviewer(name, prompt, callers, timeout):
+    t0 = time.monotonic()
+
+    def _latency():
+        return round((time.monotonic() - t0) * 1000.0, 1)
+
     call = callers.get(name)
     if call is None:
-        return {"reviewer": name, "status": "error", "error": "no_caller", "text": "", "findings": []}
+        return {"reviewer": name, "status": "error", "error": "no_caller", "text": "", "findings": [],
+                "latency_ms": _latency()}
     try:
         text = call(prompt)
         if not isinstance(text, str):
             text = json.dumps(text)
         return {"reviewer": name, "status": "ok", "text": text,
-                "findings": parse_reviewer_findings(text), "error": None}
+                "findings": parse_reviewer_findings(text), "error": None,
+                "latency_ms": _latency()}
     except Exception as exc:
-        return {"reviewer": name, "status": "error", "error": str(exc), "text": "", "findings": []}
+        return {"reviewer": name, "status": "error", "error": str(exc), "text": "", "findings": [],
+                "latency_ms": _latency()}
 
-def run_council(topic, patch_before, patch_after, tests_passed, callers=None, timeout=DEFAULT_TIMEOUT):
+def run_council(topic, patch_before, patch_after, tests_passed, callers=None, timeout=DEFAULT_TIMEOUT, timeout_s=None):
+    timeout_s = float(timeout if timeout_s is None else timeout_s)
     callers = callers if callers is not None else default_mock_callers()
     prompt = ("You are a review council reviewer. Critique the patch below for correctness, security, "
               "compiler/memory-safety, and harness/workflow. Respond ONLY with JSON: "
@@ -133,7 +175,7 @@ def run_council(topic, patch_before, patch_after, tests_passed, callers=None, ti
               '"severity": "info|low|medium|high|critical", "description": "..."}]}\n'
               f"Topic: {topic}\nPatch before: {patch_before}\nPatch after: {patch_after}\nTests passed: {tests_passed}")
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futs = {n: pool.submit(_run_one_reviewer, n, prompt, callers, timeout) for n in ("neon", "astra", "fable")}
+        futs = {n: pool.submit(_run_one_reviewer, n, prompt, callers, timeout_s) for n in ("neon", "astra", "fable")}
         results = [futs[n].result() for n in ("neon", "astra", "fable")]
     return {"topic": topic, "patch_before": patch_before, "patch_after": patch_after,
             "tests_passed": bool(tests_passed), "timestamp": _utc_now(), "critiques": results}
@@ -331,12 +373,15 @@ def main(argv=None):
     ap.add_argument("--tests-passed", action="store_true")
     ap.add_argument("--out-dir", default="review_council_out")
     ap.add_argument("--live", action="store_true", help="Call live reviewers (default: deterministic mock)")
+    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                    help="Per-reviewer HTTP timeout in seconds (default: 120.0)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
         return _self_test()
-    callers = default_live_callers() if args.live else default_mock_callers()
-    record = run_council(args.topic, args.patch_before, args.patch_after, args.tests_passed, callers=callers)
+    callers = default_live_callers(args.timeout) if args.live else default_mock_callers()
+    record = run_council(args.topic, args.patch_before, args.patch_after, args.tests_passed,
+                         callers=callers, timeout_s=args.timeout)
     result = route_council_to_rsi_sinks(record, args.out_dir)
     if args.json:
         print(json.dumps(result, indent=2))
