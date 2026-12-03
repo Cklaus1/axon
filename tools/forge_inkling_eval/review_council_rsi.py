@@ -267,6 +267,42 @@ def _jaccard(a, b):
         return 0.0
     return len(a & b) / len(a | b)
 
+_SUFFIXES = ("tion", "ment", "ness", "able", "ible", "ing", "ed", "es", "s")
+
+def _stem(word: str) -> str:
+    """Lightweight stemmer: strip common suffixes, keeping a sane minimum length."""
+    w = word
+    for suf in _SUFFIXES:
+        if len(w) > len(suf) + 2 and w.endswith(suf):
+            w = w[: -len(suf)]
+            break
+    return w if len(w) >= 3 else word
+
+def _stemmed_keywords(text: Any) -> set[str]:
+    return {_stem(w) for w in _keywords(text)}
+
+def _cluster_findings(flat):
+    """Group findings: title-keyword Jaccard >= 0.4, or same normalized category plus
+    description-keyword overlap (stemmed) so paraphrases from different reviewers merge."""
+    clusters = []
+    for item in flat:
+        kw = _keywords(f"{item.get('title','')} {item.get('category','')}")
+        cat = _normalize_category(item.get("category"))
+        desc_kw = _stemmed_keywords(item.get("description", ""))
+        for cl in clusters:
+            if _jaccard(kw, cl["_kw"]) >= 0.4:
+                cl["items"].append(item)
+                cl["_kw"] |= kw
+                break
+            if cat == cl["_cat"] and desc_kw and cl["_desc_kw"] and (desc_kw & cl["_desc_kw"]):
+                cl["items"].append(item)
+                cl["_kw"] |= kw
+                cl["_desc_kw"] |= desc_kw
+                break
+        else:
+            clusters.append({"items": [item], "_kw": set(kw), "_cat": cat, "_desc_kw": set(desc_kw)})
+    return clusters
+
 def synthesize_council_consensus(critiques):
     """Cluster findings by normalized title/category keywords; agreement_count = distinct reviewers.
 
@@ -277,16 +313,7 @@ def synthesize_council_consensus(critiques):
         reviewer = crit.get("reviewer") or "unknown"
         for finding in crit.get("findings") or []:
             flat.append({**finding, "reviewer": reviewer})
-    clusters = []
-    for item in flat:
-        kw = _keywords(f"{item.get('title','')} {item.get('category','')}")
-        for cl in clusters:
-            if _jaccard(kw, cl["_kw"]) >= 0.4:
-                cl["items"].append(item)
-                cl["_kw"] |= kw
-                break
-        else:
-            clusters.append({"items": [item], "_kw": set(kw)})
+    clusters = _cluster_findings(flat)
     out = []
     for cl in clusters:
         items = cl["items"]
