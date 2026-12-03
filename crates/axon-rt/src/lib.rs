@@ -33,6 +33,7 @@ pub mod adaptive_registry;
 pub mod fast_primitives;
 pub mod goal;
 pub mod provenance;
+pub mod region_arena;
 
 // R13 slice 4: the native-link side of the `native::gfx` mock shim — the
 // `#[no_mangle] extern "C"` `__axon_gfx_*` symbols codegen links, wrapping the

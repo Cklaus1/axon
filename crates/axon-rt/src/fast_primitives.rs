@@ -308,13 +308,13 @@ pub struct FastHasher(u64);
 impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
+        let chunks = bytes.as_chunks::<8>();
+        for c in chunks.0 {
             let mut b = [0u8; 8];
             b.copy_from_slice(c);
             self.write_u64(u64::from_le_bytes(b));
         }
-        let rem = chunks.remainder();
+        let rem = chunks.1;
         if !rem.is_empty() {
             let mut b = [0u8; 8];
             b[..rem.len()].copy_from_slice(rem);
