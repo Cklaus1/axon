@@ -71,6 +71,7 @@ BLACKOUT_END_MIN = 10 * 60
 
 AXON_REPO = "/home/cklaus/projects/axon"
 CERE_REPO = "/home/cklaus/projects/aicoding/cere/ai-cere"
+EVO_CERE_REPO = "/home/cklaus/projects/aicoding/ai-cere"
 EVO_HOST = "evo"
 EVO_INSTALL_JSON = "/opt/cere-evo/serve/INSTALL.json"
 EVO_VULKAN_LIB = "/opt/cere-evo/serve/libcere_executor_vulkan.so"
@@ -321,7 +322,7 @@ COMPONENTS: list[Component] = [
     Component("gpu1_prod_t4", CERE_REPO, "main",
               ["configs/runtime/prod-t4.toml", "cered"],
               gpu_serving=True, services=["cere-t4"]),
-    Component("evo_serve", CERE_REPO, "main",
+    Component("evo_serve", EVO_CERE_REPO, "main",
               ["configs/runtime", "cered", "deploy/install-evo-serve.sh"],
               gpu_serving=True),
 ]
