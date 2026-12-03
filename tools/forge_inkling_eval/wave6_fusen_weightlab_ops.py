@@ -8,9 +8,10 @@ cache verifier (#561-#566, #576-#580, #606, #610). Stdlib only.
     across the four arms, augmented with a p95 latency penalty and an
     error-burst cooldown; deterministic seeded mode for testing.
   - #610 `EvoOffPeakScheduler`: HARD blackout guard for Evo's 121 GiB AMD
-    Strix Halo GPU — never allowed inside [06:50Z, 10:05Z) (10-min safety
-    margin before the 07:00Z judge blackout, 5-min margin after 10:00Z), with
-    `seconds_until_shutdown` and explicit `auto_stop_required` at/after 06:50Z.
+    Strix Halo GPU — never allowed inside [08:50Z, 12:05Z) (10-min safety
+    margin before the 09:00Z judge blackout, 5-min margin after 12:00Z; the
+    4:00-7:00 AM ET judge window), with `seconds_until_shutdown` and explicit
+    `auto_stop_required` at/after 08:50Z.
   - #566 `EpsilonGreedyModeDispatcher`: wraps `ModeSelectorModel` (imported
     from `mode_ab_bench_and_selector.py` when available, clean fallback
     otherwise) with 5% epsilon-greedy shadow exploration so non-winning modes
@@ -52,11 +53,12 @@ DEFAULT_ERROR_BURST_THRESHOLD = 3
 DEFAULT_ERROR_BURST_WINDOW_S = 60.0
 DEFAULT_COOLDOWN_S = 300.0
 
-# #610: judge blackout is 07:00Z-10:00Z; we hard-guard [06:50Z, 10:05Z).
-EVO_JUDGE_BLACKOUT_START = dtime(7, 0)
-EVO_JUDGE_BLACKOUT_END = dtime(10, 0)
-EVO_BLACKOUT_START = dtime(6, 50)
-EVO_BLACKOUT_END = dtime(10, 5)
+# #610: judge blackout is 4:00-7:00 AM ET (09:00Z-12:00Z EST); we hard-guard
+# [08:50Z, 12:05Z) = 3:50 AM - 7:05 AM EST.
+EVO_JUDGE_BLACKOUT_START = dtime(9, 0)
+EVO_JUDGE_BLACKOUT_END = dtime(12, 0)
+EVO_BLACKOUT_START = dtime(8, 50)
+EVO_BLACKOUT_END = dtime(12, 5)
 EVO_SHUTDOWN_AT = EVO_BLACKOUT_START
 EVO_GPU_GIB = 121
 
@@ -251,9 +253,10 @@ class TailLatencyThompsonRouter:
 class EvoOffPeakScheduler:
     """Governs off-peak use of Evo's 121 GiB AMD Strix Halo GPU (#610).
 
-    HARD blackout: never allowed inside [06:50Z, 10:05Z) — a 10-minute safety
-    margin before the 07:00Z judge blackout and a 5-minute margin after
-    10:00Z. Emits `auto_stop_required=True` at/after 06:50Z.
+    HARD blackout: never allowed inside [08:50Z, 12:05Z) — a 10-minute safety
+    margin before the 09:00Z judge blackout and a 5-minute margin after
+    12:00Z (the 4:00-7:00 AM ET judge window). Emits `auto_stop_required=True`
+    at/after 08:50Z.
     """
 
     def __init__(self, blackout_start: dtime = EVO_BLACKOUT_START,
@@ -276,7 +279,7 @@ class EvoOffPeakScheduler:
         return t >= self.start or t < self.end  # window wraps midnight
 
     def seconds_until_shutdown(self, now_utc: Optional[datetime] = None) -> int:
-        """Seconds until the 06:50Z auto-stop; 0 once at/after it (same day)."""
+        """Seconds until the 08:50Z auto-stop; 0 once at/after it (same day)."""
         dt = _as_utc(now_utc)
         target = dt.replace(hour=self.shutdown_at.hour, minute=self.shutdown_at.minute,
                             second=0, microsecond=0)
@@ -287,7 +290,7 @@ class EvoOffPeakScheduler:
     def check(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
         dt = _as_utc(now_utc)
         blackout = self.in_blackout(dt)
-        # auto_stop_required is set at/after the shutdown mark (06:50Z) and
+        # auto_stop_required is set at/after the shutdown mark (08:50Z) and
         # cleared once the end of the guarded window has passed.
         auto_stop = self.shutdown_at <= dt.time() < self.end
         return {"allowed": not blackout,
@@ -664,13 +667,15 @@ def self_test() -> Dict[str, Any]:
     assert r2.choose(now=0.0)["arm"] == TailLatencyThompsonRouter(seed=42).choose(now=0.0)["arm"]
 
     evo = EvoOffPeakScheduler()
-    assert evo.check(datetime(2026, 5, 1, 6, 49, tzinfo=timezone.utc))["allowed"]
-    assert not evo.check(datetime(2026, 5, 1, 6, 50, tzinfo=timezone.utc))["allowed"]
-    assert evo.check(datetime(2026, 5, 1, 6, 50, tzinfo=timezone.utc))["auto_stop_required"]
-    assert not evo.check(datetime(2026, 5, 1, 10, 5, tzinfo=timezone.utc))["blackout"]
-    assert evo.check(datetime(2026, 5, 1, 10, 5, tzinfo=timezone.utc))["allowed"]
-    assert evo.seconds_until_shutdown(datetime(2026, 5, 1, 6, 45, tzinfo=timezone.utc)) == 300
-    assert evo.seconds_until_shutdown(datetime(2026, 5, 1, 6, 50, tzinfo=timezone.utc)) == 0
+    assert evo.check(datetime(2026, 5, 1, 8, 49, tzinfo=timezone.utc))["allowed"]
+    assert not evo.check(datetime(2026, 5, 1, 8, 50, tzinfo=timezone.utc))["allowed"]
+    assert evo.check(datetime(2026, 5, 1, 8, 50, tzinfo=timezone.utc))["auto_stop_required"]
+    assert not evo.check(datetime(2026, 5, 1, 9, 0, tzinfo=timezone.utc))["allowed"]
+    assert not evo.check(datetime(2026, 5, 1, 12, 4, tzinfo=timezone.utc))["allowed"]
+    assert not evo.check(datetime(2026, 5, 1, 12, 5, tzinfo=timezone.utc))["blackout"]
+    assert evo.check(datetime(2026, 5, 1, 12, 5, tzinfo=timezone.utc))["allowed"]
+    assert evo.seconds_until_shutdown(datetime(2026, 5, 1, 8, 45, tzinfo=timezone.utc)) == 300
+    assert evo.seconds_until_shutdown(datetime(2026, 5, 1, 8, 50, tzinfo=timezone.utc)) == 0
 
     disp = EpsilonGreedyModeDispatcher(seed=7, epsilon=0.05)
     base = disp.dispatch({"archetype": "multi_file_bugfix"})

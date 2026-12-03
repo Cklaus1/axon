@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Wave 6 #610 — Off-Peak Evo AMD Strix Halo (121 GiB) Bridge + hard 06:50Z UTC
-auto-stop guard.
+Wave 6 #610 — Off-Peak Evo AMD Strix Halo (121 GiB) Bridge + hard 08:50Z UTC
+(3:50 AM ET) auto-stop guard.
 
 Bridges GPU0-offload decisions onto Evo's 121 GiB Strix Halo during the
 off-peak window, gated by `EvoOffPeakScheduler` (wave6_fusen_weightlab_ops):
-  - HARD blackout [06:50Z, 10:05Z): ZERO network probes or requests ever reach
+  - HARD blackout [08:50Z, 12:05Z) (3:50 AM - 7:05 AM ET, around the
+    4:00-7:00 AM ET judge window): ZERO network probes or requests ever reach
     evo inside the window — the refusal happens before any I/O.
-  - At/after 06:50Z (before 10:05Z) `auto_stop_required=True`: the bridge
+  - At/after 08:50Z (before 12:05Z) `auto_stop_required=True`: the bridge
     writes a clean local offload-disable flag file and, only when
     EVO_ALLOW_REMOTE_STOP=1, issues an ssh stop.
   - Offload is granted only when the scheduler allows it, GPU0 has
@@ -95,7 +96,7 @@ def default_stop_cmd(pause_path: Path = PAUSE_FLAG_PATH,
 
 
 class EvoOffPeakBridge:
-    """Offload bridge to Evo's 121 GiB Strix Halo with the hard 06:50Z guard."""
+    """Offload bridge to Evo's 121 GiB Strix Halo with the hard 08:50Z guard."""
 
     def __init__(self, evo_url: str = DEFAULT_EVO_URL,
                  gpu0_inflight_threshold: int = DEFAULT_GPU0_INFLIGHT_THRESHOLD,
@@ -134,7 +135,7 @@ class EvoOffPeakBridge:
 
     def enforce_blackout_stop(self, now_utc: Optional[datetime] = None,
                               stop_cmd_fn: Optional[Callable[[], Dict[str, Any]]] = None) -> Dict[str, Any]:
-        """At/after 06:50Z (before 10:05Z) run the stop command and return an
+        """At/after 08:50Z (before 12:05Z) run the stop command and return an
         audit receipt; outside the guarded window, no-op."""
         dt = _as_utc(now_utc)
         verdict = self.scheduler.check(dt)
@@ -171,27 +172,29 @@ def self_test() -> Dict[str, Any]:
     day = datetime(2026, 5, 1)
     at = lambda h, m: day.replace(hour=h, minute=m, tzinfo=timezone.utc)  # noqa: E731
 
-    v = b.should_offload(3, now_utc=at(6, 50), health_probe_fn=probe)
+    v = b.should_offload(3, now_utc=at(8, 50), health_probe_fn=probe)
     assert not v["offload"] and v["reason"] == "blackout_refused_no_probe"
     assert v["auto_stop_required"] and v["seconds_until_shutdown"] == 0
-    v = b.should_offload(3, now_utc=at(10, 4), health_probe_fn=probe)
+    v = b.should_offload(3, now_utc=at(9, 0), health_probe_fn=probe)
     assert not v["offload"] and v["reason"] == "blackout_refused_no_probe"
-    assert probes == []  # ZERO probes inside [06:50Z, 10:05Z)
+    v = b.should_offload(3, now_utc=at(12, 4), health_probe_fn=probe)
+    assert not v["offload"] and v["reason"] == "blackout_refused_no_probe"
+    assert probes == []  # ZERO probes inside [08:50Z, 12:05Z)
 
-    v = b.should_offload(3, now_utc=at(10, 5), health_probe_fn=probe)
+    v = b.should_offload(3, now_utc=at(12, 5), health_probe_fn=probe)
     assert v["offload"] and v["reason"] == "off_peak_ok" and probes == [b.evo_url]
-    v = b.should_offload(3, now_utc=at(6, 49), health_probe_fn=probe)
+    v = b.should_offload(3, now_utc=at(8, 49), health_probe_fn=probe)
     assert v["offload"] and v["seconds_until_shutdown"] == 60
-    v = b.should_offload(1, now_utc=at(10, 5), health_probe_fn=probe)
+    v = b.should_offload(1, now_utc=at(12, 5), health_probe_fn=probe)
     assert not v["offload"] and v["reason"] == "gpu0_inflight_below_threshold"
-    v = b.should_offload(3, now_utc=at(10, 5), health_probe_fn=lambda u: False)
+    v = b.should_offload(3, now_utc=at(12, 5), health_probe_fn=lambda u: False)
     assert not v["offload"] and v["reason"] == "evo_unhealthy"
 
-    r = b.enforce_blackout_stop(now_utc=at(6, 50), stop_cmd_fn=stop)
+    r = b.enforce_blackout_stop(now_utc=at(8, 50), stop_cmd_fn=stop)
     assert r["auto_stop_required"] and r["action"] == "stop_invoked" and stops == [True]
-    r = b.enforce_blackout_stop(now_utc=at(6, 49), stop_cmd_fn=stop)
+    r = b.enforce_blackout_stop(now_utc=at(8, 49), stop_cmd_fn=stop)
     assert not r["auto_stop_required"] and r["action"] == "noop" and len(stops) == 1
-    r = b.enforce_blackout_stop(now_utc=at(10, 5), stop_cmd_fn=stop)
+    r = b.enforce_blackout_stop(now_utc=at(12, 5), stop_cmd_fn=stop)
     assert not r["auto_stop_required"] and r["action"] == "noop" and len(stops) == 1
 
     try:
@@ -209,12 +212,12 @@ def self_test() -> Dict[str, Any]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Wave 6 #610 — Evo Strix Halo off-peak bridge + hard 06:50Z auto-stop guard")
+        description="Wave 6 #610 — Evo Strix Halo off-peak bridge + hard 08:50Z (3:50 AM ET) auto-stop guard")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--status", action="store_true",
                     help="print the current offload verdict (no GPU0 count => threshold not met)")
     ap.add_argument("--enforce-stop", action="store_true",
-                    help="run the 06:50Z auto-stop (no-op outside the guarded window)")
+                    help="run the 08:50Z (3:50 AM ET) auto-stop (no-op outside the guarded window)")
     ap.add_argument("--gpu0-inflight", type=int, default=0)
     ap.add_argument("--evo-url", default=DEFAULT_EVO_URL)
     ap.add_argument("--threshold", type=int, default=DEFAULT_GPU0_INFLIGHT_THRESHOLD)
