@@ -607,3 +607,50 @@ class TestCLI(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class TestStemClusterFallback(unittest.TestCase):
+    def test_stemmer_strips_suffixes(self):
+        self.assertEqual(rcr._stem("swallowing"), "swallow")
+        self.assertEqual(rcr._stem("checking"), "check")
+        self.assertEqual(rcr._stem("timeouts"), "timeout")
+        self.assertEqual(rcr._stem("timeout"), "timeout")  # no suffix -> unchanged
+
+    def test_stemmed_keywords_dedupe(self):
+        self.assertEqual(rcr._stemmed_keywords("swallows and swallowing"), {"swallow"})
+
+    def test_description_overlap_clusters_paraphrases_same_category(self):
+        critiques = [
+            {"reviewer": "neon", "status": "ok", "findings": [
+                {"title": "Verifier times out silently", "category": "compiler", "severity": "high",
+                 "description": "the fallback swallows the verifier timeout rather than surfacing it"}]},
+            {"reviewer": "astra", "status": "ok", "findings": [
+                {"title": "Fallback drops a verifier error", "category": "compiler", "severity": "high",
+                 "description": "the fallback swallows verifier timeout errors instead of propagating"}]},
+        ]
+        cons = rcr.synthesize_council_consensus(critiques)
+        self.assertEqual(len(cons), 1)
+        self.assertEqual(cons[0]["agreement_count"], 2)
+
+    def test_no_cross_category_merge(self):
+        critiques = [
+            {"reviewer": "neon", "status": "ok", "findings": [
+                {"title": "Verifier timeout handling is wrong", "category": "compiler", "severity": "high",
+                 "description": "swallows the verifier timeout"}]},
+            {"reviewer": "astra", "status": "ok", "findings": [
+                {"title": "Fallback drops errors", "category": "memory_safety", "severity": "high",
+                 "description": "swallows the verifier timeout"}]},
+        ]
+        cons = rcr.synthesize_council_consensus(critiques)
+        self.assertEqual(len(cons), 2)
+
+    def test_description_overlap_without_category_match_stays_separate(self):
+        critiques = [
+            {"reviewer": "neon", "status": "ok", "findings": [
+                {"title": "Timeout handling bad", "category": "compiler", "severity": "high",
+                 "description": "the fallback swallows the verifier timeout"}]},
+            {"reviewer": "fable", "status": "ok", "findings": [
+                {"title": "Fallback broken", "category": "harness", "severity": "high",
+                 "description": "the fallback swallows the verifier timeout"}]},
+        ]
+        cons = rcr.synthesize_council_consensus(critiques)
+        self.assertEqual(len(cons), 2)
