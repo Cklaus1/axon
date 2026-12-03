@@ -1703,15 +1703,49 @@ impl<'ctx> super::Codegen<'ctx> {
             "oob",
         );
 
+        // #301/#302: `len` is a non-negative array length (the unsigned
+        // compare above already relies on it). Telling LLVM lets IndVarSimplify
+        // / CorrelatedValuePropagation turn `i <u len` into the loop's signed
+        // `i < len` exit test and delete the redundant check. Optimized builds
+        // only: O0 keeps the IR minimal.
+        if self.opt_level != crate::codegen::OptLevel::O0 {
+            self.emit_assume_nonneg(len);
+        }
         let panic_bb = self.ir.context.append_basic_block(llvm_fn, "bounds_panic");
         let ok_bb = self.ir.context.append_basic_block(llvm_fn, "bounds_ok");
-        build_wrappers::w_cond_br(&self.ir.builder, oob, panic_bb, ok_bb);
+        build_wrappers::w_cond_br_cold_then(
+            self.ir.context,
+            &self.ir.builder,
+            oob,
+            panic_bb,
+            ok_bb,
+        );
 
         self.ir.builder.position_at_end(panic_bb);
         let _ = build_wrappers::w_call(&self.ir.builder, panic_fn, &[idx.into(), len.into()], "");
         build_wrappers::w_unreachable(&self.ir.builder);
 
         self.ir.builder.position_at_end(ok_bb);
+    }
+
+    /// `llvm.assume(v >=s 0)` at the current insertion point. Best-effort:
+    /// silently skipped if the intrinsic can't be resolved.
+    pub(super) fn emit_assume_nonneg(&mut self, v: inkwell::values::IntValue<'ctx>) {
+        let Some(intr) = inkwell::intrinsics::Intrinsic::find("llvm.assume") else {
+            return;
+        };
+        let Some(decl) = intr.get_declaration(&self.ir.module, &[]) else {
+            return;
+        };
+        let zero = v.get_type().const_zero();
+        let Ok(ok) = self
+            .ir
+            .builder
+            .build_int_compare(IntPredicate::SGE, v, zero, "len_nonneg")
+        else {
+            return;
+        };
+        let _ = self.ir.builder.build_call(decl, &[ok.into()], "");
     }
 
     /// Checked `+`/`-`/`*` using the LLVM `llvm.{s,u}{add,sub,mul}.with.overflow`
@@ -8716,6 +8750,13 @@ impl<'ctx> super::Codegen<'ctx> {
             "ab_big",
         );
         self.emit_alloc_array_panic_if(too_big, builtin, count, 0, fn_val);
+        // #301/#302: past the guard above `count <=u isize::MAX/elem_size`, so
+        // it is a non-negative i64 and the stored `len` field is too. Say so
+        // once; LLVM carries it to every later `len` reload (bounds checks,
+        // `i < len` loop tests).
+        if self.opt_level != crate::codegen::OptLevel::O0 {
+            self.emit_assume_nonneg(count);
+        }
         let total = build_wrappers::w_int_mul(&self.ir.builder, count, elem_size, "ab_bytes");
         let dst_raw = self.emit_malloc(total, "ab_dst");
         // native-parity NP-5: a refused allocation (null, for a nonzero size)
@@ -13486,6 +13527,103 @@ mod checked_arith_ir_tests {
             .verify()
             .unwrap_or_else(|e| panic!("IR verification failed: {}\n{ir}", e.to_string()));
         ir
+    }
+
+    const IDX_LOOP_SRC: &str = "fn sum(a: &[i64]) -> i64 {\n    let mut s = 0\n    let mut i = 0\n    while i < len(a) {\n        s = s + a[i]\n        i = i + 1\n    }\n    s\n}\nfn small(x: i64) -> i64 { x + 1 }\nfn main() -> i64 {\n    let v = arr_repeat(3, 8)\n    small(sum(&v))\n}\n";
+
+    /// #301/#302: every bounds check is ONE unsigned compare whose trap edge
+    /// carries `branch_weights 1:100000`; the panic fn is `cold noreturn`;
+    /// optimized builds assume `len >= 0`; O0 stays minimal.
+    #[test]
+    fn bounds_check_is_single_ucmp_with_cold_weights_and_len_assume() {
+        let o2 = module_ir_at(IDX_LOOP_SRC, crate::codegen::OptLevel::O2);
+        let sum = fn_ir(&o2, "sum");
+        assert_eq!(
+            sum.matches("icmp uge").count(),
+            1,
+            "exactly one unsigned bounds compare:\n{sum}"
+        );
+        assert!(
+            sum.contains("!prof"),
+            "bounds branch must carry !prof weights:\n{sum}"
+        );
+        assert!(
+            o2.contains("!{!\"branch_weights\", i32 1, i32 100000}"),
+            "1:100000 cold weights missing:\n{o2}"
+        );
+        assert!(
+            sum.contains("@llvm.assume") || o2.contains("call void @llvm.assume"),
+            "len >= 0 assume missing at O2:\n{o2}"
+        );
+        let decl = o2
+            .lines()
+            .find(|l| l.starts_with("declare") && l.contains("@__axon_bounds_panic"))
+            .expect("panic decl");
+        let attr_id: String = decl
+            .rsplit('#')
+            .next()
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let attrs = o2
+            .lines()
+            .find(|l| l.starts_with(&format!("attributes #{attr_id} ")))
+            .expect("panic attr group");
+        assert!(
+            attrs.contains("noreturn") && attrs.contains("cold"),
+            "panic fn attrs missing: {attrs}"
+        );
+        // O0: no assume noise, but still the single compare + weights.
+        let o0 = module_ir_at(IDX_LOOP_SRC, crate::codegen::OptLevel::O0);
+        assert!(
+            !o0.contains("@llvm.assume"),
+            "O0 must not emit assume:\n{o0}"
+        );
+        assert_eq!(fn_ir(&o0, "sum").matches("icmp uge").count(), 1);
+    }
+
+    /// #301/#302: small non-recursive helpers get `inlinehint` at O2; loops,
+    /// self-recursion and O0 builds do not.
+    #[test]
+    fn small_nonrecursive_fns_get_inlinehint_only_when_optimized() {
+        let src = "fn small(x: i64) -> i64 { x + 1 }\nfn rec(n: i64) -> i64 { if n <= 0 { 0 } else { rec(n - 1) } }\nfn looped(n: i64) -> i64 {\n    let mut i = 0\n    while i < n { i = i + 1 }\n    i\n}\nfn main() -> i64 { small(rec(2)) + looped(3) }\n";
+        let attrs_of = |ir: &str, name: &str| -> String {
+            let d = ir
+                .lines()
+                .find(|l| l.starts_with("define") && l.contains(&format!(" @{name}(")))
+                .unwrap_or_else(|| panic!("no define for {name}"))
+                .to_string();
+            let attr_id = d.split('#').nth(1).map(|t| {
+                t.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            });
+            match attr_id {
+                Some(id) => ir
+                    .lines()
+                    .find(|l| l.starts_with(&format!("attributes #{id} ")))
+                    .unwrap_or("")
+                    .to_string(),
+                None => String::new(),
+            }
+        };
+        let o2 = module_ir_at(src, crate::codegen::OptLevel::O2);
+        assert!(attrs_of(&o2, "small").contains("inlinehint"));
+        assert!(!attrs_of(&o2, "rec").contains("inlinehint"));
+        assert!(!attrs_of(&o2, "looped").contains("inlinehint"));
+        let o0 = module_ir_at(src, crate::codegen::OptLevel::O0);
+        assert!(!attrs_of(&o0, "small").contains("inlinehint"));
+    }
+
+    /// #306: release links pass `--gc-sections` (ELF dead-code strip).
+    #[test]
+    fn release_link_line_keeps_gc_sections() {
+        let src = include_str!("link.rs");
+        assert!(
+            src.contains("--gc-sections"),
+            "#306: link.rs must pass --gc-sections"
+        );
     }
 
     /// The IR text of `define ... @<name>(` up to its closing brace.

@@ -298,6 +298,56 @@ pub fn clean_cache(dir: &Path, older_than_secs: Option<u64>) -> (usize, usize) {
     (removed, errors)
 }
 
+/// Default on-disk budget for the incremental cache (#309): 50 MB keeps
+/// `~/.cache/axon` compact without evicting a typical project's working set.
+pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 50 * 1024 * 1024;
+
+/// LRU-style disk budget (#309): delete the OLDEST `.axc` entries in `dir`
+/// (by modification time, ties broken by file name for determinism) until
+/// the total size of the remaining `.axc` files is `<= max_bytes`.
+///
+/// Only `*.axc` files are ever touched. Returns
+/// `(entries_removed, bytes_freed)`. A missing/unreadable directory is a
+/// no-op `(0, 0)`; a file that fails to delete is skipped (its bytes still
+/// count against the budget, so the next-oldest entry is evicted instead).
+pub fn evict_to_budget(dir: &Path, max_bytes: u64) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("axc") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total = total.saturating_add(meta.len());
+        files.push((mtime, path, meta.len()));
+    }
+    if total <= max_bytes {
+        return (0, 0);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (_, path, len) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+            freed += len;
+            removed += 1;
+        }
+    }
+    (removed, freed)
+}
+
 // ── In-memory query memoization (task #219) ──────────────────────────────────
 
 /// A stage of the per-function / per-module compilation query pipeline.
@@ -541,6 +591,38 @@ mod tests {
             std::env::temp_dir().join(format!("axon_cache_unit_{}_{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(format!("{name}.axc"))
+    }
+
+    #[test]
+    fn evict_to_budget_drops_oldest_entries_first_and_only_axc() {
+        let dir =
+            std::env::temp_dir().join(format!("axon_cache_unit_{}_evict", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        // 4 entries of 100 bytes, strictly increasing age: a(oldest)..d(newest).
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            let p = dir.join(format!("{name}.axc"));
+            std::fs::write(&p, vec![0u8; 100]).unwrap();
+            let age = std::time::Duration::from_secs(1000 - i as u64 * 100);
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - age).unwrap();
+        }
+        let other = dir.join("keep.txt");
+        std::fs::write(&other, vec![0u8; 500]).unwrap();
+
+        // Under budget: nothing happens.
+        assert_eq!(evict_to_budget(&dir, 400), (0, 0));
+        // 250-byte budget: must drop a and b (oldest), keep c and d.
+        assert_eq!(evict_to_budget(&dir, 250), (2, 200));
+        assert!(!dir.join("a.axc").exists() && !dir.join("b.axc").exists());
+        assert!(dir.join("c.axc").exists() && dir.join("d.axc").exists());
+        // Non-.axc files are never touched.
+        assert!(other.exists());
+        // Zero budget empties the cache; missing dir is a no-op.
+        assert_eq!(evict_to_budget(&dir, 0), (2, 200));
+        assert_eq!(evict_to_budget(&dir.join("nope"), 0), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

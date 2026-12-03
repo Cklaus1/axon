@@ -8664,6 +8664,10 @@ fn build_ir_and_link(
                     obj.links_ai_runtime,
                     compiler_version,
                 );
+                // #309: keep the cache dir under budget (oldest first).
+                if let Some(dir) = cache_path.parent() {
+                    let _ = axon_core::evict_to_budget(dir, axon_core::DEFAULT_CACHE_BUDGET_BYTES);
+                }
             });
         }
         axon_core::codegen::link_hosted_object(&obj, &out, opt, target_triple)
