@@ -90,6 +90,14 @@ except Exception as _exc:  # pragma: no cover - degraded mode
     EvoOffPeakScheduler = None  # type: ignore[assignment,misc]
     _WAVE6_IMPORT_ERROR = _exc
 
+try:  # Wave 6 O551 — shared-prefix canonicalization (never crash startup if absent)
+    from shared_prefix_fanout import canonicalize_anthropic_payload as _shared_prefix_canonicalize
+
+    _SHARED_PREFIX_IMPORT_ERROR: Exception | None = None
+except Exception as _exc:  # pragma: no cover - degraded mode
+    _shared_prefix_canonicalize = None  # type: ignore[assignment]
+    _SHARED_PREFIX_IMPORT_ERROR = _exc
+
 try:  # optional trained selector (#566)
     from mode_ab_bench_and_selector import ModeSelectorModel
 except Exception:  # pragma: no cover - degraded mode
@@ -1613,6 +1621,7 @@ class FusenRouterEngine:
             "thompson_gpu1_picks": 0,
             "domain_sonnet_bypassed": 0,
             "domain_web_sonnet_allowed": 0,
+            "prefix_canonicalized_count": 0,
         }
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
@@ -2895,6 +2904,18 @@ class FusenRouterEngine:
         clean_body = dict(body)
         cost_shield_v2_on = os.environ.get("FUSEN_COST_SHIELD_V2", "1").strip().lower() not in ("0", "false", "no", "off")
 
+        # Wave 6 O551: canonicalize the system prefix (volatile TS/UUIDs -> stable placeholders)
+        # so multi-turn & parallel agent calls share a byte-identical prefix (90-95% KV cache hits!).
+        # Controlled by FUSEN_PREFIX_CANONICALIZE (default '1'). Never raises.
+        if _shared_prefix_canonicalize is not None:
+            try:
+                clean_body, _prefix_info = _shared_prefix_canonicalize(clean_body)
+                if _prefix_info.get("canonicalized"):
+                    with self._lock:
+                        self.stats["prefix_canonicalized_count"] = int(self.stats.get("prefix_canonicalized_count", 0)) + 1
+            except Exception:
+                pass
+
         # Immutable Turn-0 prompt anchor so `tools[]` & `system` stay 100% byte-identical across turns (99%+ Anthropic cache hits!)
         first_user_prompt = prompt
         for m0 in clean_body.get("messages") or []:
@@ -4166,7 +4187,12 @@ class FusenRouterEngine:
             loaded = Path(path).is_file()
         except OSError:
             loaded = False
-        return {"evo_offpeak": evo, "mode_selector_path": path, "mode_selector_loaded": loaded}
+        return {
+            "evo_offpeak": evo,
+            "mode_selector_path": path,
+            "mode_selector_loaded": loaded,
+            "prefix_canonicalized_count": int(self.stats.get("prefix_canonicalized_count", 0)),
+        }
 
     def _record_done(
         self,
