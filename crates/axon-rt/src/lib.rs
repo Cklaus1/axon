@@ -30,6 +30,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod adaptive_registry;
+pub mod fast_primitives;
 pub mod goal;
 pub mod provenance;
 

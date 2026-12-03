@@ -330,6 +330,51 @@ fn run_linker(cmd: &mut Command) -> std::io::Result<ExitStatus> {
     time_passes::time("link", || cmd.status())
 }
 
+/// Wave 5 Pillar F (#482): the drop-in fast linker flag for a `cc`-driven link.
+///
+/// A multi-CGU link is dominated by the linker, not the code generator: on a
+/// Linux host `ld.bfd` is typically 3-5x slower than `lld`/`mold` on the same
+/// object set. When one of them is on `PATH` we pass `-fuse-ld=lld` (or
+/// `-fuse-ld=mold`) so the driver picks it up; when neither is installed the
+/// probe returns `None` and the link keeps the system default linker — the
+/// behaviour is then byte-for-byte what it was before this helper existed.
+///
+/// `AXON_LINKER` overrides the probe: `default`/`ld` force the system linker
+/// (returns `None`), while `lld`/`mold` request that one explicitly (and still
+/// require it to be on `PATH`, so a typo cannot produce a broken link line).
+/// Only Linux gets a probe: on macOS/Windows the driver's link recipe differs
+/// and an unknown `-fuse-ld=` value is a hard error rather than a fallback.
+fn preferred_fast_linker_flag() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match std::env::var("AXON_LINKER").ok() {
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "default" | "ld" => return None,
+            "lld" => return on_path("ld.lld").then_some("-fuse-ld=lld"),
+            "mold" => return on_path("mold").then_some("-fuse-ld=mold"),
+            _ => {}
+        },
+        None => {}
+    }
+    if on_path("ld.lld") {
+        Some("-fuse-ld=lld")
+    } else if on_path("mold") {
+        Some("-fuse-ld=mold")
+    } else {
+        None
+    }
+}
+
+/// `true` when `bin` resolves on `PATH` (or is an existing absolute path).
+fn on_path(bin: &str) -> bool {
+    let path = std::path::Path::new(bin);
+    if path.is_absolute() {
+        return path.is_file();
+    }
+    which::which(bin).is_ok()
+}
+
 /// Freestanding output links no libc, so the optimiser must not synthesise
 /// libc calls (loop-idiom recognition turning a fill/copy loop into
 /// `memset`/`memcpy`, printf→puts, …). `"no-builtins"` on every definition is
@@ -946,6 +991,16 @@ fn link_object_files(
         "-lpthread",
         "-lm",
     ]);
+    // #482: use lld/mold when the host has one (no-op otherwise). Only for the
+    // driver link — a direct `ld` invocation takes no `-fuse-ld=`.
+    let fast_linker = if linker_override.is_none() {
+        preferred_fast_linker_flag()
+    } else {
+        None
+    };
+    if let Some(flag) = fast_linker {
+        link_args.push(flag);
+    }
     if release {
         link_args.push("-Wl,--strip-debug");
     }
@@ -2450,6 +2505,61 @@ mod single_call_inline_tests {
         assert!(marked("v"), "the thunk's only callee is not always-inlined");
         for name in ["twice", "rec", "main"] {
             assert!(!marked(name), "fn {name} must not be always-inlined");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_linker_tests {
+    use super::*;
+
+    #[test]
+    fn env_override_forces_the_system_linker() {
+        for v in ["default", "ld", "", "  ", "DEFAULT", "Ld"] {
+            std::env::set_var("AXON_LINKER", v);
+            assert_eq!(preferred_fast_linker_flag(), None, "AXON_LINKER={v:?}");
+        }
+        std::env::remove_var("AXON_LINKER");
+    }
+
+    #[test]
+    fn explicit_request_is_honoured_only_when_the_linker_exists() {
+        std::env::set_var("AXON_LINKER", "lld");
+        let expected = on_path("ld.lld").then_some("-fuse-ld=lld");
+        assert_eq!(preferred_fast_linker_flag(), expected);
+
+        std::env::set_var("AXON_LINKER", "MOLD");
+        let expected = on_path("mold").then_some("-fuse-ld=mold");
+        assert_eq!(preferred_fast_linker_flag(), expected);
+
+        // An unknown name is not a linker: fall back to the auto-probe.
+        std::env::set_var("AXON_LINKER", "not-a-linker");
+        assert_eq!(preferred_fast_linker_flag(), auto_probe());
+        std::env::remove_var("AXON_LINKER");
+    }
+
+    #[test]
+    fn auto_probe_only_names_a_linker_that_is_installed() {
+        std::env::remove_var("AXON_LINKER");
+        match auto_probe() {
+            None => assert!(!on_path("ld.lld") && !on_path("mold")),
+            Some("-fuse-ld=lld") => assert!(on_path("ld.lld")),
+            Some("-fuse-ld=mold") => assert!(!on_path("ld.lld") && on_path("mold")),
+            Some(other) => panic!("unexpected flag {other:?}"),
+        }
+    }
+
+    /// The probe with no `AXON_LINKER` override (mirrors the `None` arm).
+    fn auto_probe() -> Option<&'static str> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        if on_path("ld.lld") {
+            Some("-fuse-ld=lld")
+        } else if on_path("mold") {
+            Some("-fuse-ld=mold")
+        } else {
+            None
         }
     }
 }
