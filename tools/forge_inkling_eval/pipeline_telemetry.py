@@ -377,10 +377,27 @@ def collect_ecosystem_health(
     }
     (out_dir / "pipeline_health.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
+    def _fmt_et(iso_utc_str: str) -> str:
+        """Convert an ISO UTC timestamp string into Eastern Time (America/New_York)."""
+        try:
+            from datetime import datetime, timezone, timedelta
+            tz_et = timezone(timedelta(hours=-5))
+            try:
+                from zoneinfo import ZoneInfo
+                tz_et = ZoneInfo("America/New_York")
+            except Exception:
+                pass
+            dt_obj = datetime.fromisoformat(str(iso_utc_str).replace("Z", "+00:00"))
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+            return dt_obj.astimezone(tz_et).strftime("%Y-%m-%d %H:%M:%S %Z")
+        except Exception:
+            return str(iso_utc_str)
+
     md_lines = [
         "# Axon Ecosystem Health & Pipeline Performance Report",
         "",
-        f"- **Generated (UTC):** `{report['ts_utc']}`",
+        f"- **Generated (ET):** `{_fmt_et(report['ts_utc'])}`",
         f"- **Spans Analyzed:** `{bottlenecks['total_spans']}` (Total Stage Wall: `{bottlenecks['total_wall_ms']} ms`)",
         f"- **Top 80% Bottlenecks:** `{', '.join(bottlenecks.get('pareto_80pct_drivers', [])) or 'collecting...'}`",
         f"- **Loopgate Local vs. Frontier Share (sampled):** local `{cost_mix['local_share_pct']}%` / frontier `{cost_mix['frontier_share_pct']}%` (est. `${cost_mix['est_daily_frontier_usd']:.2f}` sampled)",
@@ -615,10 +632,24 @@ def take_daily_snapshot(
         tf.write(json.dumps(trend_row, sort_keys=True) + "\n")
 
     # Render human-readable DAILY_TREND_DIGEST.md
+    try:
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+        _et = _tz(_td(hours=-5))
+        try:
+            from zoneinfo import ZoneInfo as _ZI
+            _et = _ZI("America/New_York")
+        except Exception:
+            pass
+        _cap_dt = _dt.fromisoformat(str(rep["ts_utc"]).replace("Z", "+00:00"))
+        if _cap_dt.tzinfo is None:
+            _cap_dt = _cap_dt.replace(tzinfo=_tz.utc)
+        _captured_et = _cap_dt.astimezone(_et).strftime("%Y-%m-%d %H:%M:%S %Z")
+    except Exception:
+        _captured_et = str(rep["ts_utc"])
     digest_lines = [
         f"# Axon Ecosystem Daily Telemetry Snapshot (`{date_str}`)",
         "",
-        f"- **Captured (UTC):** `{rep['ts_utc']}`",
+        f"- **Captured (ET):** `{_captured_et}`",
         f"- **Snapshot File:** `{snap_path}`",
         f"- **Components Healthy:** `{trend_row['healthy_count']}/{trend_row['total_components']}` (`all_healthy={snapshot['all_components_healthy']}`)",
         f"- **Historical Baseline Days:** `{len(prior_snaps)}`",

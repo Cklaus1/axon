@@ -1468,6 +1468,23 @@ def collect_dpo_sources(intake_dir: Path | str) -> list[Path]:
     return [base / name for name in ALL_DPO_SOURCES if (base / name).is_file()]
 
 
+def _kl_woud_input_digest(
+    trajectories: Path,
+    sources: list[Path],
+    extra_args: list[str] | None,
+) -> str:
+    h = hashlib.sha256()
+    for p in [trajectories, *sources]:
+        try:
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{p.name}:missing\n".encode("utf-8"))
+    for a in (extra_args or []):
+        h.update(f"arg:{a}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def maybe_run_kl_woud_dpo_training(
     cfg: RunnerConfig,
     *,
@@ -1476,7 +1493,12 @@ def maybe_run_kl_woud_dpo_training(
     out_dir: Path | str | None = None,
     extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Hook used by `run_cycle`: train only when new DPO pairs are present (fail-soft)."""
+    """Hook used by `run_cycle`: train only when new DPO pairs are present (fail-soft).
+
+    Skips the ~25 s CPU retrain when the input dataset fingerprint is unchanged
+    and `adapter_model.safetensors` already exists in `out_dir` (set
+    `RSI_FORCE_KL_WOUD=1` to force).
+    """
     intake = Path(cfg.intake_dir)
     sources = collect_dpo_sources(intake)
     pairs = sum(len(_read_jsonl_rows(p)) for p in sources)
@@ -1485,9 +1507,27 @@ def maybe_run_kl_woud_dpo_training(
                 "pairs": pairs, "cmd": []}
     trainer = Path(trainer_path or (Path(__file__).resolve().parent / "inkling_woud_trainer.py"))
     trajectories = intake / "trainloop_verified_trajectories.jsonl"
+    resolved_out = Path(out_dir or (Path(cfg.telemetry_dir) / "kl_woud_dpo"))
+    digest = _kl_woud_input_digest(trajectories, sources, extra_args)
+    digest_file = resolved_out / "kl_woud_digest.json"
+    adapter_file = resolved_out / "adapter_model.safetensors"
+    force_retrain = os.environ.get("RSI_FORCE_KL_WOUD", "0").strip() == "1"
+    if not force_retrain and adapter_file.is_file() and digest_file.is_file():
+        prev = _read_json_file(digest_file) or {}
+        if prev.get("digest") == digest:
+            return {
+                "ran": False,
+                "ok": True,
+                "skipped": True,
+                "reason": "unchanged_dataset_digest",
+                "digest": digest,
+                "dpo_sources_used": [p.name for p in sources],
+                "pairs": pairs,
+                "cmd": [],
+            }
     cmd = build_kl_woud_train_cmd(
         trainer, trajectories,
-        out_dir or (Path(cfg.telemetry_dir) / "kl_woud_dpo"),
+        resolved_out,
         sources, extra_args=extra_args,
     )
     try:
@@ -1497,9 +1537,17 @@ def maybe_run_kl_woud_dpo_training(
                 "dpo_sources_used": [p.name for p in sources], "pairs": 0, "cmd": cmd}
     res = res if isinstance(res, dict) else {}
     rc = int(res.get("returncode", res.get("rc", -1)))
+    if rc == 0:
+        try:
+            resolved_out.mkdir(parents=True, exist_ok=True)
+            tmp = digest_file.with_name(digest_file.name + ".tmp")
+            tmp.write_text(json.dumps({"digest": digest, "pairs": pairs}, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, digest_file)
+        except OSError:
+            pass
     return {"ran": True, "ok": rc == 0, "error": None if rc == 0 else str(res.get("stderr"))[:200],
             "dpo_sources_used": [p.name for p in sources],
-            "pairs": pairs, "cmd": cmd}
+            "pairs": pairs, "digest": digest, "cmd": cmd}
 
 
 def _stamp_wrong_acc_into_eval_manifest(
