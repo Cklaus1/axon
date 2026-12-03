@@ -133,6 +133,22 @@ impl<'ctx> super::Codegen<'ctx> {
         super::link::emit_hosted_object_bytes(&self.ir.module, opt, target_triple)
     }
 
+    /// #303: compile one CGU module to its object, in memory. `keep` is the set
+    /// of emitted names this CGU owns; they stay External (and are never pruned)
+    /// so other CGUs can call them.
+    pub fn compile_to_cgu_object(
+        &self,
+        opt: OptLevel,
+        target_triple: Option<&str>,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<HostedObject, String> {
+        crate::time_passes::time("ir_opt", || {
+            super::link::prune_unreachable_ai_callers_keep(&self.ir.module, Some(keep))
+        });
+        self.verify_ir()?;
+        super::link::emit_cgu_object_bytes(&self.ir.module, opt, target_triple, keep)
+    }
+
     /// AX-23: compile the hosted program to its relocatable object file at
     /// `output_path` WITHOUT linking (`axon build --emit-obj`). The object is
     /// the one `compile_to_binary_target` would link against axon-rt: the

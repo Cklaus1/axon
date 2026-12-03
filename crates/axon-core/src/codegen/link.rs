@@ -442,6 +442,35 @@ fn internalize_program_functions(module: &Module<'_>) {
     })
 }
 
+/// #303: internalize a CGU module. Every defined function not in `keep` (the
+/// CGU's owned user fns plus `main`) is a per-module builtin helper or vtable
+/// thunk and becomes internal; every defined global becomes private so the
+/// per-CGU string constants never collide across objects.
+fn internalize_cgu_symbols(module: &Module<'_>, keep: &std::collections::HashSet<String>) {
+    let naked = Attribute::get_named_enum_kind_id("naked");
+    let mut next = module.get_first_function();
+    while let Some(func) = next {
+        next = func.get_next_function();
+        let name = func.get_name().to_string_lossy().into_owned();
+        if func.count_basic_blocks() == 0
+            || func.get_linkage() != Linkage::External
+            || name == "main"
+            || keep.contains(&name)
+            || func.get_enum_attribute(AttributeLoc::Function, naked).is_some()
+        {
+            continue;
+        }
+        func.set_linkage(Linkage::Internal);
+    }
+    let mut g = module.get_first_global();
+    while let Some(global) = g {
+        g = global.get_next_global();
+        if global.get_initializer().is_some() && global.get_linkage() == Linkage::External {
+            global.set_linkage(Linkage::Internal);
+        }
+    }
+}
+
 // ── R14 Android cross-link support ────────────────────────────────────────────
 
 /// True when `triple` names an Android (bionic) target.
@@ -578,15 +607,53 @@ pub fn link_hosted_object(
     opt: OptLevel,
     target_triple: Option<&str>,
 ) -> Result<(), String> {
-    let obj_path = format!("{output_path}.o");
-    std::fs::write(&obj_path, &obj.bytes).map_err(|e| format!("object emit: {e}"))?;
-    let rt = if obj.links_ai_runtime {
-        Runtime::WithAi
-    } else {
-        Runtime::Base
+    link_hosted_objects(std::slice::from_ref(obj), output_path, opt, target_triple)
+}
+
+/// Link several hosted objects (one per codegen unit) into one binary. Each
+/// object is written to a distinct `<output_path>.<i>.o` temp file, ALL are
+/// handed to the linker beside the runtime staticlib, and the temp files are
+/// removed afterwards. The AI-capable runtime is linked when ANY object calls
+/// an `__axon_ai_*` builtin.
+pub fn link_hosted_objects(
+    objs: &[HostedObject],
+    output_path: &str,
+    opt: OptLevel,
+    target_triple: Option<&str>,
+) -> Result<(), String> {
+    if objs.is_empty() {
+        return Err("link: no objects to link".to_string());
+    }
+    let mut obj_paths: Vec<String> = Vec::with_capacity(objs.len());
+    let mut write_err: Option<String> = None;
+    for (i, obj) in objs.iter().enumerate() {
+        let p = if objs.len() == 1 {
+            format!("{output_path}.o")
+        } else {
+            format!("{output_path}.{i}.o")
+        };
+        match std::fs::write(&p, &obj.bytes) {
+            Ok(()) => obj_paths.push(p),
+            Err(e) => {
+                write_err = Some(format!("object emit: {e}"));
+                break;
+            }
+        }
+    }
+    let res = match write_err {
+        Some(e) => Err(e),
+        None => {
+            let rt = if objs.iter().any(|o| o.links_ai_runtime) {
+                Runtime::WithAi
+            } else {
+                Runtime::Base
+            };
+            link_object_files(&obj_paths, output_path, opt, target_triple, rt)
+        }
     };
-    let res = link_object_file(&obj_path, output_path, opt, target_triple, rt);
-    let _ = std::fs::remove_file(&obj_path);
+    for p in &obj_paths {
+        let _ = std::fs::remove_file(p);
+    }
     res
 }
 
@@ -702,11 +769,17 @@ fn prepare_hosted_module(
     module: &inkwell::module::Module<'_>,
     opt: OptLevel,
     target_triple: Option<&str>,
+    cgu_keep: Option<&std::collections::HashSet<String>>,
 ) -> Result<TargetMachine, String> {
     let (triple, machine) = hosted_target_machine(target_triple, opt)?;
     // Update the module's target triple so the emitted object is correct.
     module.set_triple(&triple);
-    internalize_program_functions(module);
+    // #303: CGU objects skip internalization — their defined functions must
+    // stay External so cross-CGU calls resolve at link time.
+    match cgu_keep {
+        None => internalize_program_functions(module),
+        Some(keep) => internalize_cgu_symbols(module, keep),
+    }
     optimize_module(module, &machine, opt)?;
     Ok(machine)
 }
@@ -720,7 +793,7 @@ pub(super) fn emit_hosted_object(
     opt: OptLevel,
     target_triple: Option<&str>,
 ) -> Result<(), String> {
-    let machine = prepare_hosted_module(module, opt, target_triple)?;
+    let machine = prepare_hosted_module(module, opt, target_triple, None)?;
     write_object(&machine, module, Path::new(obj_path)).map_err(|e| format!("object emit: {e}"))
 }
 
@@ -733,11 +806,29 @@ pub(super) fn emit_hosted_object_bytes(
     opt: OptLevel,
     target_triple: Option<&str>,
 ) -> Result<HostedObject, String> {
-    let machine = prepare_hosted_module(module, opt, target_triple)?;
+    let machine = prepare_hosted_module(module, opt, target_triple, None)?;
     let buf = time_passes::time("backend", || {
         machine.write_to_memory_buffer(module, FileType::Object)
     })
     .map_err(|e| format!("object emit: {e}"))?;
+    Ok(HostedObject {
+        bytes: buf.as_slice().to_vec(),
+        links_ai_runtime: Runtime::for_module(module) == Runtime::WithAi,
+    })
+}
+
+/// #303: emit one CGU's object. Same pipeline as [`emit_hosted_object_bytes`]
+/// except defined functions are NOT internalized (cross-CGU calls must link).
+pub(super) fn emit_cgu_object_bytes(
+    module: &inkwell::module::Module<'_>,
+    opt: OptLevel,
+    target_triple: Option<&str>,
+    keep: &std::collections::HashSet<String>,
+) -> Result<HostedObject, String> {
+    let machine = prepare_hosted_module(module, opt, target_triple, Some(keep))?;
+    let buf = machine
+        .write_to_memory_buffer(module, FileType::Object)
+        .map_err(|e| format!("object emit: {e}"))?;
     Ok(HostedObject {
         bytes: buf.as_slice().to_vec(),
         links_ai_runtime: Runtime::for_module(module) == Runtime::WithAi,
@@ -789,6 +880,16 @@ fn link_object_file(
     target_triple: Option<&str>,
     rt: Runtime,
 ) -> Result<(), String> {
+    link_object_files(&[obj_path.to_string()], output_path, opt, target_triple, rt)
+}
+
+fn link_object_files(
+    obj_paths: &[String],
+    output_path: &str,
+    opt: OptLevel,
+    target_triple: Option<&str>,
+    rt: Runtime,
+) -> Result<(), String> {
     // Optimised builds link the release-profile runtime staticlibs.
     let release = opt.is_optimized();
 
@@ -799,7 +900,10 @@ fn link_object_file(
     // link recipe below stays exactly as it was.
     if let Some(triple_str) = target_triple {
         if is_android_triple(triple_str) {
-            return android_link(obj_path, output_path, release, triple_str, false, rt);
+            if obj_paths.len() != 1 {
+                return Err("multi-object link is not supported for Android targets".to_string());
+            }
+            return android_link(&obj_paths[0], output_path, release, triple_str, false, rt);
         }
     }
 
@@ -832,8 +936,8 @@ fn link_object_file(
     // and all of std's formatting/unwinding machinery they could pull in.
     // `--release` also drops debug info (`--strip-debug`, which keeps the
     // symbol table for profilers and backtraces).
-    let mut link_args: Vec<&str> = vec![
-        obj_path,
+    let mut link_args: Vec<&str> = obj_paths.iter().map(String::as_str).collect();
+    link_args.extend_from_slice(&[
         rt_lib.as_str(),
         "-o",
         output_path,
@@ -841,7 +945,7 @@ fn link_object_file(
         "-Wl,--gc-sections",
         "-lpthread",
         "-lm",
-    ];
+    ]);
     if release {
         link_args.push("-Wl,--strip-debug");
     }
@@ -1143,12 +1247,22 @@ fn is_ai_extern(f: inkwell::values::FunctionValue<'_>) -> bool {
 /// For executables only: a shared library's entry points have no in-module
 /// callers and must not be pruned.
 pub(super) fn prune_unreachable_ai_callers(module: &inkwell::module::Module<'_>) {
+    prune_unreachable_ai_callers_keep(module, None)
+}
+
+/// As [`prune_unreachable_ai_callers`], but never deletes a function named in
+/// `keep` (a CGU's owned user fns, which other CGUs call).
+pub(super) fn prune_unreachable_ai_callers_keep(
+    module: &inkwell::module::Module<'_>,
+    keep: Option<&std::collections::HashSet<String>>,
+) {
     loop {
         let dead: Vec<_> = functions_reaching_ai(module)
             .into_iter()
             .filter(|f| {
                 f.count_basic_blocks() > 0
                     && f.get_name().to_bytes() != b"main"
+                    && !keep.is_some_and(|k| k.contains(&*f.get_name().to_string_lossy()))
                     && f.as_global_value().get_first_use().is_none()
             })
             .collect();
