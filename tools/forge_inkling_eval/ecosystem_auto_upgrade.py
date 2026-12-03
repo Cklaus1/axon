@@ -1,0 +1,1025 @@
+#!/usr/bin/env python3
+"""
+Axon Ecosystem Auto-Upgrader - SHA-change-driven, safety-gated deployment of the
+moving components of the Axon RSI ecosystem.
+
+Components:
+  loopgate            trainloop gateway :3456                (trainloop, branch cere-t4)
+  micode              /usr/local/bin/micode                  (micode, main)
+  axon_daemons        axon-fusen-router :18496, axon-forge-warm-weightlab :18495,
+                      axon-venus-delegate :18497, axon-agy-neon-bridge :18498
+  axon_compiler       compilebench axon-target release + toolchains.toml ref
+  gpu0_inkling_front  cere-inkling-dev-front :18485          (ai-cere, GPU 0)
+  gpu0_inkling_serve  cere-inkling-dev :18309                (ai-cere, GPU 0)
+  gpu1_prod_t4        cere-t4 :18307                         (ai-cere, GPU 1 prod)
+  evo_serve           evo (ssh) Vulkan serve                 (ai-cere remote)
+  editswap_active     /var/lib/axon-forge/editswap/active/eval_manifest.json
+
+Safety rules enforced here:
+  1. Hard blackout: GPU 0/1 serving and `evo` are NEVER touched inside
+     07:00Z-10:00Z UTC (margin around the 07:25Z-09:55Z window). Read-only
+     status / dry-run checks are always allowed.
+  2. Exclusive flock on /var/lib/axon-forge/telemetry/.auto_upgrade.lock.
+  3. In-flight guard: never restart cere-inkling-dev, cere-inkling-dev-front,
+     cere-t4 or axon-fusen-router while `micode exec` workers run -> deferred_busy.
+  4. Zero-work no-op: per-component watch paths vs `git diff --name-only
+     <last_sha>..HEAD`; unchanged -> `up_to_date`, no build, no restart.
+  5. Build -> Test -> Atomic swap / sanctioned installer -> Health probe ->
+     Auto-rollback.
+  6. The first run for a component only records a baseline SHA (never deploys on
+     first sight). Repos are never fetched/pulled/mutated by this tool.
+  7. The cere installers copy + relink only; this tool does the restart and the
+     health probe, and relinks the previous install on failure.
+
+CLI:
+  python3 ecosystem_auto_upgrade.py [--apply] [--dry-run] [--component NAME]
+                                    [--status] [--self-test]
+Default is --dry-run unless --apply is passed explicitly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+SCHEMA = "axon.auto_upgrade/1"
+
+TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+LOCK_PATH = TELEMETRY_DIR / ".auto_upgrade.lock"
+LEDGER_PATH = TELEMETRY_DIR / "auto_upgrade_ledger.jsonl"
+STATUS_MD_PATH = TELEMETRY_DIR / "AUTO_UPGRADE_STATUS.md"
+LAST_SHAS_PATH = TELEMETRY_DIR / "last_deployed_shas.json"
+EDITSWAP_MANIFEST = Path("/var/lib/axon-forge/editswap/active/eval_manifest.json")
+
+# Blackout (UTC), margin around the 07:25Z-09:55Z production window.
+BLACKOUT_START_MIN = 7 * 60
+BLACKOUT_END_MIN = 10 * 60
+
+AXON_REPO = "/home/cklaus/projects/axon"
+CERE_REPO = "/home/cklaus/projects/aicoding/cere/ai-cere"
+EVO_HOST = "evo"
+EVO_INSTALL_JSON = "/opt/cere-evo/serve/INSTALL.json"
+EVO_VULKAN_LIB = "/opt/cere-evo/serve/libcere_executor_vulkan.so"
+EVO_HEALTH_URL = "http://127.0.0.1:18350/v1/models"
+MICODE_BIN = Path("/usr/local/bin/micode")
+COMPILEBENCH = Path("/home/cklaus/projects/aicoding/compilebench")
+AXON_TARGET_DIR = COMPILEBENCH / ".toolchains" / "axon-target"
+TOOLCHAINS_TOML = COMPILEBENCH / "toolchains" / "toolchains.toml"
+CERE_OPT = Path("/opt/cere")
+PROD_T4_LINK = CERE_OPT / "prod-t4"
+FRONT_BIN_DIR = Path("/opt/cere-inkling-dev/front")
+FRONT_URL = "http://127.0.0.1:18485/v1/models"
+T4_URL = "http://127.0.0.1:18307/v1/models"
+GATEWAY_HEALTH_URL = "http://127.0.0.1:3456/__gateway/health"
+EDITSWAP_ON_URL = "http://127.0.0.1:18485/v1/cere/edits/forge-rsi-active/on"
+
+# daemon -> (port, source file, unit-test file) under tools/forge_inkling_eval/
+DAEMON_DIR = "tools/forge_inkling_eval/"
+AXON_DAEMONS: dict[str, tuple[int, str, str | None]] = {
+    "axon-fusen-router": (18496, "fusen_router.py", "tests_fusen_router.py"),
+    "axon-forge-warm-weightlab": (18495, "warm_weightlab_daemon.py",
+                                  "tests_weightlab_v2.py"),
+    "axon-venus-delegate": (18497, "venus_delegate_bridge.py",
+                            "tests_venus_delegate_bridge.py"),
+    "axon-agy-neon-bridge": (18498, "agy_neon_bridge.py",
+                             "tests_agy_neon_bridge.py"),
+}
+BUSY_GATED = frozenset({"cere-inkling-dev", "cere-inkling-dev-front", "cere-t4",
+                        "axon-fusen-router"})
+
+Runner = Callable[..., dict[str, Any]]
+Clock = Callable[[], datetime]
+HttpProbe = Callable[[str], Any]
+HttpPost = Callable[[str, bytes, dict[str, str]], Any]
+BusyChecker = Callable[[], bool]
+SshRunner = Callable[[str, str], dict[str, Any]]
+
+
+class LockBusy(RuntimeError):
+    """Another auto-upgrade run holds the exclusive lock."""
+
+
+# ---------------------------------------------------------------- primitives
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def default_runner(argv: list[str], cwd: str | None = None,
+                   env: dict[str, str] | None = None,
+                   timeout: int = 3600) -> dict[str, Any]:
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    try:
+        p = subprocess.run(argv, cwd=cwd, env=full_env, capture_output=True,
+                           text=True, timeout=timeout)
+        return {"ok": p.returncode == 0, "rc": p.returncode,
+                "stdout": p.stdout[-8000:], "stderr": p.stderr[-4000:]}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "rc": -1, "stdout": "", "stderr": str(exc)}
+
+
+def default_http_probe(url: str) -> Any:
+    """Return (status, body); body is parsed JSON when possible."""
+    req = urllib.request.Request(url, headers={"User-Agent": "axon-auto-upgrade/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status, raw = resp.status, resp.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:  # 401/5xx are answers, not transport errors
+        status, raw = exc.code, ""
+    try:
+        return status, json.loads(raw)
+    except json.JSONDecodeError:
+        return status, raw
+
+
+def default_http_post(url: str, body: bytes, headers: dict[str, str]) -> Any:
+    req = urllib.request.Request(url, data=body, method="POST", headers=dict(headers))
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status, resp.read(65536).decode("utf-8", "replace")
+
+
+def default_busy_checker() -> bool:
+    """True when active `micode exec` workers are running (in-flight work)."""
+    try:
+        out = subprocess.run(["pgrep", "-fa", "micode exec"], capture_output=True,
+                             text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return True  # fail closed: cannot tell -> treat as busy
+    me = str(os.getpid())
+    lines = [ln for ln in out.stdout.splitlines()
+             if ln.strip() and "pgrep" not in ln and not ln.startswith(me + " ")
+             and "ecosystem_auto_upgrade" not in ln]
+    return bool(lines)
+
+
+def default_ssh_runner(host: str, cmd: str) -> dict[str, Any]:
+    return default_runner(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                           host, cmd], timeout=900)
+
+
+def in_blackout(dt: datetime) -> bool:
+    minutes = dt.astimezone(timezone.utc).hour * 60 + dt.astimezone(timezone.utc).minute
+    return BLACKOUT_START_MIN <= minutes < BLACKOUT_END_MIN
+
+
+def parse_clock(value: str) -> datetime:
+    """Parse HH:MM[:SS] (UTC, fixed day) or a full ISO datetime."""
+    value = value.strip()
+    if "T" in value:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    parts = [int(p) for p in value.split(":")]
+    while len(parts) < 3:
+        parts.append(0)
+    return datetime(2000, 1, 1, parts[0], parts[1], parts[2], tzinfo=timezone.utc)
+
+
+# ------------------------------------------------------------------- helpers
+
+def watch_hit(files: list[str], watch_paths: list[str]) -> bool:
+    for f in files:
+        for w in watch_paths:
+            if f == w or f.startswith(w.rstrip("/") + "/"):
+                return True
+    return False
+
+
+@contextmanager
+def exclusive_lock(path: Path = LOCK_PATH) -> Iterator[Any]:
+    """Exclusive non-blocking flock; raises LockBusy on contention."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fh.close()
+        raise LockBusy(f"{path} held by another run: {exc}") from exc
+    try:
+        yield fh
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def append_ledger(record: dict[str, Any], path: Path = LEDGER_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def read_ledger(path: Path = LEDGER_PATH) -> list[dict[str, Any]]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for ln in lines:
+        try:
+            out.append(json.loads(ln))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def load_last_shas(path: Path = LAST_SHAS_PATH) -> dict[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_last_shas(shas: dict[str, str], path: Path = LAST_SHAS_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(shas, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def render_status_md(runs: list[dict[str, Any]]) -> str:
+    lines = ["# Axon Ecosystem Auto-Upgrade Status", ""]
+    if not runs:
+        return "\n".join(lines + ["_no runs recorded_", ""])
+    last = runs[-1]
+    lines += [f"- last run: {last.get('started_utc', '-')} ({last.get('mode', '-')})",
+              f"- blackout active at start: {last.get('blackout_active')}",
+              "- blackout window: 07:00Z-10:00Z UTC (GPU0 / GPU1 / evo hard guard)", "",
+              "| component | status | head | wall_ms | detail |",
+              "|---|---|---|---|---|"]
+    for c in last.get("components", []):
+        detail = str(c.get("detail", "")).replace("|", "/").replace("\n", " ")[:100]
+        lines.append(f"| {c.get('component')} | {c.get('status')} | "
+                     f"{str(c.get('head') or '-')[:12]} | {c.get('wall_ms', 0)} | {detail} |")
+    lines += ["", f"_ledger runs: {len(runs)}_", ""]
+    return "\n".join(lines)
+
+
+def write_status_md(runs: list[dict[str, Any]], path: Path = STATUS_MD_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(render_status_md(runs), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def status_report(path: Path = LEDGER_PATH) -> dict[str, Any]:
+    runs = read_ledger(path)
+    if not runs:
+        return {"schema": SCHEMA, "runs": 0, "components": {}}
+    last = runs[-1]
+    comps = {c["component"]: {"status": c["status"], "head": c.get("head", ""),
+                              "detail": c.get("detail", "")}
+             for c in last.get("components", [])}
+    return {"schema": SCHEMA, "runs": len(runs),
+            "last_run_utc": last.get("started_utc", ""), "components": comps}
+
+
+@dataclass
+class Component:
+    name: str
+    repo: str
+    branch: str
+    watch_paths: list[str]
+    gpu_serving: bool = False          # blackout-gated (GPU 0 / GPU 1 / evo)
+    services: list[str] = field(default_factory=list)   # restart targets
+
+
+COMPONENTS: list[Component] = [
+    Component("loopgate", "/home/cklaus/projects/trainloop", "cere-t4",
+              ["gateway", "lib", "bin"]),
+    Component("micode", "/home/cklaus/projects/aicoding/micode", "main", ["crates"]),
+    Component("axon_daemons", AXON_REPO, "main", ["tools/forge_inkling_eval"],
+              services=list(AXON_DAEMONS)),
+    Component("axon_compiler", AXON_REPO, "main", ["crates/axon-core"]),
+    Component("gpu0_inkling_front", CERE_REPO, "main", ["deploy/inkling-dev-front"],
+              gpu_serving=True, services=["cere-inkling-dev-front"]),
+    Component("gpu0_inkling_serve", CERE_REPO, "main",
+              ["configs/runtime/native-g0-inkling-fast.toml", "cered",
+               "scripts/live/inkling_dev.py"],
+              gpu_serving=True, services=["cere-inkling-dev"]),
+    Component("gpu1_prod_t4", CERE_REPO, "main",
+              ["configs/runtime/prod-t4.toml", "cered"],
+              gpu_serving=True, services=["cere-t4"]),
+    Component("evo_serve", CERE_REPO, "main",
+              ["configs/runtime", "cered", "deploy/install-evo-serve.sh"],
+              gpu_serving=True),
+]
+COMPONENT_NAMES = [c.name for c in COMPONENTS] + ["editswap_active"]
+
+
+@dataclass
+class Paths:
+    """Every filesystem location the upgrader writes; overridable for tests."""
+    state_dir: Path = TELEMETRY_DIR
+    micode_bin: Path = MICODE_BIN
+    axon_target: Path = AXON_TARGET_DIR
+    toolchains_toml: Path = TOOLCHAINS_TOML
+    compilebench: Path = COMPILEBENCH
+    front_bin: Path = FRONT_BIN_DIR / "inkling-dev-front"
+    editswap_manifest: Path = EDITSWAP_MANIFEST
+
+    @property
+    def last_shas(self) -> Path:
+        return self.state_dir / LAST_SHAS_PATH.name
+
+    @property
+    def ledger(self) -> Path:
+        return self.state_dir / LEDGER_PATH.name
+
+    @property
+    def status_md(self) -> Path:
+        return self.state_dir / STATUS_MD_PATH.name
+
+    @property
+    def lock(self) -> Path:
+        return self.state_dir / LOCK_PATH.name
+
+
+def find_keys(obj: Any, names: set[str]) -> list[Any]:
+    """Recursively collect values whose lower-cased key is in `names`."""
+    found: list[Any] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in names:
+                found.append(v)
+            found.extend(find_keys(v, names))
+    elif isinstance(obj, list):
+        for v in obj:
+            found.extend(find_keys(v, names))
+    return found
+
+
+ORACLE_BAD = r"ORACLE_MISMATCH|RUN_FAILED|BUILD_FAILED|COMPILE_FAILED|INVALID"
+WRONG_KEYS = {"wrongacc", "wrong_acc", "wrong_accepted", "heldout_wrong_accepted"}
+
+
+def pinned_library_sha(config_text: str) -> str | None:
+    m = re.search(r'^library_sha256\s*=\s*"([0-9a-f]{64})"\s*$', config_text, re.M)
+    return m.group(1) if m else None
+
+
+class AutoUpgrader:
+    def __init__(self, *, apply: bool = False, only: str | None = None,
+                 runner: Runner | None = None, clock: Clock | None = None,
+                 http_probe: HttpProbe | None = None,
+                 http_post: HttpPost | None = None,
+                 busy_checker: BusyChecker | None = None,
+                 ssh_runner: SshRunner | None = None,
+                 sleep: Callable[[float], None] | None = None,
+                 paths: Paths | None = None,
+                 components: list[Component] | None = None,
+                 operator_token: str | None = None,
+                 probe_retries: int = 6, probe_delay: float = 5.0) -> None:
+        self.apply = apply
+        self.only = only
+        self.runner = runner or default_runner
+        self.clock = clock or utc_now
+        self.http_probe = http_probe or default_http_probe
+        self.http_post = http_post or default_http_post
+        self.busy_checker = busy_checker or default_busy_checker
+        self.ssh = ssh_runner or default_ssh_runner
+        self.sleep = sleep or time.sleep
+        self.paths = paths or Paths()
+        self.components = components if components is not None else COMPONENTS
+        self.operator_token = (operator_token if operator_token is not None
+                               else os.environ.get("CERE_DEV_FRONT_OPERATOR_TOKEN"))
+        self.probe_retries = probe_retries
+        self.probe_delay = probe_delay
+        self.last_shas = load_last_shas(self.paths.last_shas)
+        self.results: list[dict[str, Any]] = []
+
+    # ---------------------------------------------------------------- utils
+    def _git(self, repo: str, *args: str) -> dict[str, Any]:
+        return self.runner(["git", "-C", repo, *args], timeout=60)
+
+    def _record(self, name: str, status: str, head: str, detail: str,
+                t0: float, **extra: Any) -> dict[str, Any]:
+        rec = {"component": name, "status": status, "head": head,
+               "detail": detail,
+               "wall_ms": round((time.monotonic() - t0) * 1000, 2), **extra}
+        self.results.append(rec)
+        return rec
+
+    def blackout(self) -> bool:
+        return in_blackout(self.clock())
+
+    def probe(self, url: str, ok_codes: tuple[int, ...] = (200,),
+              expect: Callable[[Any], bool] | None = None) -> tuple[bool, str]:
+        why = "no attempt"
+        for attempt in range(max(1, self.probe_retries)):
+            try:
+                res = self.http_probe(url)
+                status, body = res if isinstance(res, tuple) else (res, None)
+                if status in ok_codes and (expect is None or expect(body)):
+                    return True, f"{status}"
+                why = f"status {status} body {str(body)[:80]}"
+            except Exception as exc:  # noqa: BLE001 - any probe failure retries
+                why = f"{type(exc).__name__}: {exc}"
+            if attempt + 1 < self.probe_retries:
+                self.sleep(self.probe_delay)
+        return False, why
+
+    def _repo_state(self, comp: Component) -> tuple[str, str, str]:
+        head = self._git(comp.repo, "rev-parse", "HEAD")
+        branch = self._git(comp.repo, "rev-parse", "--abbrev-ref", "HEAD")
+        if not head["ok"]:
+            return "", "", head["stderr"][-120:]
+        return head["stdout"].strip(), branch["stdout"].strip(), ""
+
+    def _changed(self, repo: str, last: str, head: str) -> list[str] | None:
+        res = self._git(repo, "diff", "--name-only", f"{last}..{head}")
+        if not res["ok"]:
+            return None
+        return [ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]
+
+    # ------------------------------------------------------------ the gate
+    def evaluate(self, comp: Component,
+                 deploy: Callable[[Component, str, list[str], float], None]) -> None:
+        """Zero-work gate shared by every git-backed component."""
+        t0 = time.monotonic()
+        head, branch, err = self._repo_state(comp)
+        if not head:
+            self._record(comp.name, "error", "", f"git HEAD unavailable: {err}", t0)
+            return
+        if branch != comp.branch:
+            self._record(comp.name, "skipped_wrong_branch", head,
+                         f"on '{branch}', expected '{comp.branch}'", t0)
+            return
+        last = self.last_shas.get(comp.name, "")
+        if not last:
+            if self.apply:
+                self.last_shas[comp.name] = head
+            self._record(comp.name, "baseline_recorded" if self.apply
+                         else "dry_run_baseline", head,
+                         "first sight: recording baseline, nothing deployed", t0)
+            return
+        if last == head:
+            self._record(comp.name, "up_to_date", head, "HEAD == last deployed", t0)
+            return
+        files = self._changed(comp.repo, last, head)
+        if files is None:
+            self._record(comp.name, "error", head,
+                         f"git diff {last[:12]}..{head[:12]} failed", t0)
+            return
+        if not watch_hit(files, comp.watch_paths):
+            if self.apply:
+                self.last_shas[comp.name] = head
+            self._record(comp.name, "up_to_date", head,
+                         f"{len(files)} files changed, none in watch paths", t0)
+            return
+        if comp.gpu_serving and self.blackout():
+            status = "skipped_blackout" if self.apply else "dry_run_blocked_blackout"
+            self._record(comp.name, status, head,
+                         "07:00Z-10:00Z UTC hard blackout (GPU/evo untouched)", t0)
+            return
+        if not self.apply:
+            self._record(comp.name, "dry_run_would_upgrade", head,
+                         f"{len(files)} changed, watch hit", t0)
+            return
+        deploy(comp, head, files, t0)
+
+    def _done(self, comp: Component, head: str, detail: str, t0: float) -> None:
+        self.last_shas[comp.name] = head
+        self._record(comp.name, "deployed", head, detail, t0)
+
+    def _busy(self, comp: Component, head: str, t0: float, why: str) -> bool:
+        if self.busy_checker():
+            self._record(comp.name, "deferred_busy", head,
+                         f"active micode exec workers; {why}", t0)
+            return True
+        return False
+
+    # ------------------------------------------------------------- loopgate
+    def deploy_loopgate(self, comp: Component, head: str, files: list[str],
+                        t0: float) -> None:
+        smoke = self.runner(["bin/trainloop", "test-libs"], cwd=comp.repo, timeout=900)
+        if not smoke["ok"]:
+            self._record(comp.name, "failed_test", head,
+                         "smoke: " + smoke["stderr"][-160:], t0)
+            return
+        up = self.runner(["bin/trainloop", "upgrade"], cwd=comp.repo, timeout=1800)
+        if not up["ok"]:
+            self._record(comp.name, "failed_upgrade", head,
+                         "upgrade: " + up["stderr"][-160:], t0)
+            return
+        ok, why = self.probe(GATEWAY_HEALTH_URL,
+                             expect=lambda b: isinstance(b, dict)
+                             and b.get("settings_rejections") == 0)
+        if not ok:
+            self._record(comp.name, "failed_health", head,
+                         f"gateway health (settings_rejections==0): {why}", t0)
+            return
+        self._done(comp, head, "smoke ok, zero-downtime upgrade, health ok", t0)
+
+    # --------------------------------------------------------------- micode
+    def deploy_micode(self, comp: Component, head: str, files: list[str],
+                      t0: float) -> None:
+        if self._busy(comp, head, t0, "micode binary swap deferred"):
+            return
+        test = self.runner(["cargo", "test", "-p", "micode-core", "--lib"],
+                           cwd=comp.repo, timeout=3600)
+        if not test["ok"]:
+            self._record(comp.name, "failed_test", head, test["stderr"][-160:], t0)
+            return
+        build = self.runner(["cargo", "build", "--release", "-p", "micode"],
+                            cwd=comp.repo, timeout=3600)
+        new_bin = Path(comp.repo) / "target" / "release" / "micode"
+        if not build["ok"] or not new_bin.is_file():
+            self._record(comp.name, "failed_build", head, build["stderr"][-160:], t0)
+            return
+        live = self.paths.micode_bin
+        prev = live.with_name(live.name + ".prev")
+        try:
+            if live.is_file():
+                shutil.copy2(live, prev)
+            staged = live.with_name(live.name + ".new")
+            shutil.copy2(new_bin, staged)
+            os.chmod(staged, 0o755)
+            os.replace(staged, live)           # atomic install
+        except OSError as exc:
+            self._record(comp.name, "failed_install", head, str(exc), t0)
+            return
+        ver = self.runner([str(live), "--version"], timeout=60)
+        if not ver["ok"]:
+            rolled = "no .prev available"
+            if prev.is_file():
+                try:
+                    shutil.copy2(prev, live.with_name(live.name + ".rb"))
+                    os.replace(live.with_name(live.name + ".rb"), live)
+                    rolled = "rolled back to .prev"
+                except OSError as exc:
+                    rolled = f"ROLLBACK FAILED: {exc}"
+            self._record(comp.name, "failed_health", head,
+                         f"--version failed; {rolled}", t0, rolled=rolled)
+            return
+        self._done(comp, head, "tests ok, atomic install, --version ok", t0)
+
+    # --------------------------------------------------------- axon_daemons
+    def deploy_axon_daemons(self, comp: Component, head: str, files: list[str],
+                            t0: float) -> None:
+        names = {f[len(DAEMON_DIR):] for f in files if f.startswith(DAEMON_DIR)}
+        affected = [svc for svc, (_, src, tst) in AXON_DAEMONS.items()
+                    if src in names or (tst and tst in names)]
+        if not affected:
+            self._done(comp, head, "no daemon source changed; nothing restarted", t0)
+            return
+        if any(s in BUSY_GATED for s in affected) and \
+                self._busy(comp, head, t0, f"would restart {affected}"):
+            return
+        for svc in affected:
+            tst = AXON_DAEMONS[svc][2]
+            if tst:
+                res = self.runner([sys.executable, "-m", "unittest",
+                                   DAEMON_DIR + tst], cwd=comp.repo, timeout=900)
+                if not res["ok"]:
+                    self._record(comp.name, "failed_test", head,
+                                 f"{tst}: {res['stderr'][-160:]}", t0)
+                    return
+        restarted: list[str] = []
+        for svc in affected:
+            rs = self.runner(["systemctl", "restart", svc], timeout=120)
+            if not rs["ok"]:
+                self._record(comp.name, "failed_restart", head,
+                             f"{svc}: {rs['stderr'][-160:]}", t0, restarted=restarted)
+                return
+            restarted.append(svc)
+            ok, why = self.probe(f"http://127.0.0.1:{AXON_DAEMONS[svc][0]}/healthz")
+            if not ok:
+                self._record(comp.name, "failed_health", head,
+                             f"{svc} /healthz: {why}", t0, restarted=restarted)
+                return
+        self._done(comp, head, f"restarted {restarted}", t0)
+
+    # -------------------------------------------------------- axon_compiler
+    def deploy_axon_compiler(self, comp: Component, head: str, files: list[str],
+                             t0: float) -> None:
+        build = self.runner(["cargo", "build", "--release", "-p", "axon-core",
+                             "--bin", "axon"], cwd=comp.repo, timeout=3600)
+        built = Path(comp.repo) / "target" / "release" / "axon"
+        if not build["ok"] or not built.is_file():
+            self._record(comp.name, "failed_build", head, build["stderr"][-160:], t0)
+            return
+        target = self.paths.axon_target / "release" / "axon"
+        toml = self.paths.toolchains_toml
+        bak, toml_bak = target.with_name("axon.prev"), toml.with_name(toml.name + ".prev")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file():
+                shutil.copy2(target, bak)
+            old_toml = toml.read_text(encoding="utf-8") if toml.is_file() else ""
+            toml_bak.write_text(old_toml, encoding="utf-8")
+            staged = target.with_name("axon.new")
+            shutil.copy2(built, staged)
+            os.chmod(staged, 0o755)
+            os.replace(staged, target)
+            new_toml, n = re.subn(r'^(ref\s*=\s*)"[0-9a-f]{7,40}"',
+                                  rf'\g<1>"{head}"', old_toml, count=1, flags=re.M)
+            if n:
+                toml.write_text(new_toml, encoding="utf-8")
+        except OSError as exc:
+            self._record(comp.name, "failed_install", head, str(exc), t0)
+            return
+        oracle = self.runner(
+            [sys.executable, "harness/run.py", "--bench", "hello", "--lang", "axon",
+             "--runs", "1", "--compile-runs", "1", "--no-profile", "--no-drop-caches"],
+            cwd=str(self.paths.compilebench), timeout=1800)
+        if not self.oracle_clean(oracle):
+            rolled = []
+            try:
+                if bak.is_file():
+                    os.replace(bak, target)
+                    rolled.append("axon")
+                if toml_bak.is_file():
+                    os.replace(toml_bak, toml)
+                    rolled.append("toolchains.toml")
+            except OSError as exc:
+                rolled.append(f"ROLLBACK FAILED: {exc}")
+            self._record(comp.name, "failed_oracle", head,
+                         f"1-bench oracle failed (WrongAcc must be 0); rolled {rolled}",
+                         t0, rolled=rolled)
+            return
+        self._done(comp, head, "rebuilt, ref updated, 1-bench oracle WrongAcc==0", t0)
+
+    @staticmethod
+    def oracle_clean(res: dict[str, Any]) -> bool:
+        """WrongAcc == 0: clean exit, >=1 OK cell, no oracle-mismatch/failure status."""
+        text = res.get("stdout", "") + "\n" + res.get("stderr", "")
+        if not res.get("ok") or re.search(ORACLE_BAD, text):
+            return False
+        return bool(re.search(r": OK\s*$", text, re.M))
+
+    # ---------------------------------------------------- cere shared helpers
+    def _pinned_vs_built(self, comp: Component, config_rel: str,
+                         library: Path) -> tuple[bool, str]:
+        """library_sha256 pinned at HEAD must equal the built library's sha256."""
+        cfg = self._git(comp.repo, "show", f"HEAD:{config_rel}")
+        pinned = pinned_library_sha(cfg["stdout"]) if cfg["ok"] else None
+        if not pinned:
+            return False, f"no library_sha256 pinned in {config_rel}"
+        if not library.is_file() and not self.runner(
+                ["test", "-f", str(library)], timeout=10)["ok"]:
+            return False, f"{library} not built yet"
+        h = self.runner(["sha256sum", str(library)], timeout=120)
+        actual = h["stdout"].split()[0] if h["ok"] and h["stdout"].split() else ""
+        if actual != pinned:
+            return False, (f"library_sha256 mismatch: built {actual[:12] or '?'} "
+                           f"!= pinned {pinned[:12]}")
+        return True, pinned
+
+    def _readlink(self, link: Path) -> str:
+        res = self.runner(["readlink", "-f", str(link)], timeout=10)
+        return res["stdout"].strip() if res["ok"] else ""
+
+    def _relink(self, link: Path, target: str) -> bool:
+        tmp = f"{link}.rollback"
+        a = self.runner(["ln", "-sfn", target, tmp], timeout=30)
+        b = self.runner(["mv", "-T", tmp, str(link)], timeout=30) if a["ok"] else a
+        return bool(b["ok"])
+
+    def _cere_cycle(self, comp: Component, head: str, t0: float, *, install: list[str],
+                    link: Path, unit: str, url: str, ok_codes: tuple[int, ...],
+                    detail: str) -> None:
+        """installer -> restart -> probe; relink previous install on failure."""
+        prev = self._readlink(link)
+        ins = self.runner(install, cwd=comp.repo, timeout=3600)
+        if not ins["ok"]:
+            self._record(comp.name, "failed_install", head,
+                         "installer: " + ins["stderr"][-160:], t0)
+            return
+        rs = self.runner(["systemctl", "restart", unit], timeout=180)
+        ok, why = (self.probe(url, ok_codes) if rs["ok"]
+                   else (False, "restart: " + rs["stderr"][-120:]))
+        if ok:
+            self._done(comp, head, detail, t0)
+            return
+        rolled = "no previous install to relink"
+        if prev and prev != self._readlink(link):
+            good = self._relink(link, prev) and self.runner(
+                ["systemctl", "restart", unit], timeout=180)["ok"]
+            rolled = (f"relinked previous {Path(prev).name[:12]}" if good
+                      else "ROLLBACK FAILED")
+        self._record(comp.name, "failed_health", head, f"{unit}: {why}; {rolled}",
+                     t0, rolled=rolled)
+
+    # ---------------------------------------------------- gpu0 inkling front
+    def deploy_gpu0_front(self, comp: Component, head: str, files: list[str],
+                          t0: float) -> None:
+        if self._busy(comp, head, t0, "would restart cere-inkling-dev-front"):
+            return
+        test = self.runner(["go", "test", "./deploy/inkling-dev-front/..."],
+                           cwd=comp.repo, env={"GO111MODULE": "off"}, timeout=1200)
+        if not test["ok"]:
+            self._record(comp.name, "failed_test", head, test["stderr"][-160:], t0)
+            return
+        live = self.paths.front_bin
+        prev = live.with_name(live.name + ".prev")
+        try:
+            if live.is_file():
+                shutil.copy2(live, prev)
+        except OSError as exc:
+            self._record(comp.name, "failed_install", head, f"backup: {exc}", t0)
+            return
+        ins = self.runner(["deploy/install-inkling-dev-front.sh"], cwd=comp.repo,
+                          timeout=1800)
+        rs = self.runner(["systemctl", "restart", "cere-inkling-dev-front"],
+                         timeout=180) if ins["ok"] else ins
+        ok, why = (self.probe(FRONT_URL, (200, 401)) if rs["ok"]
+                   else (False, "install/restart: " + rs["stderr"][-120:]))
+        if ok:
+            self._done(comp, head, "go test ok, installer ok, :18485 alive", t0)
+            return
+        rolled = "no .prev to restore"
+        if prev.is_file():
+            try:
+                shutil.copy2(prev, live.with_name(live.name + ".rb"))
+                os.replace(live.with_name(live.name + ".rb"), live)
+                good = self.runner(["systemctl", "restart", "cere-inkling-dev-front"],
+                                   timeout=180)["ok"]
+                rolled = "restored .prev" if good else "restored .prev, restart FAILED"
+            except OSError as exc:
+                rolled = f"ROLLBACK FAILED: {exc}"
+        self._record(comp.name, "failed_health", head, f":18485: {why}; {rolled}",
+                     t0, rolled=rolled)
+
+    # --------------------------------------------------- gpu0 inkling serve
+    def deploy_gpu0_serve(self, comp: Component, head: str, files: list[str],
+                          t0: float) -> None:
+        lib = Path(comp.repo) / "build" / "native" / "libcere_executor.so"
+        pack = Path(comp.repo) / "wt" / "arms" / head
+        ok, info = self._pinned_vs_built(
+            comp, "configs/runtime/native-g0-inkling-fast.toml", lib)
+        if not ok:
+            self._record(comp.name, "skipped_not_built", head, info, t0)
+            return
+        if not pack.is_dir():
+            self._record(comp.name, "skipped_not_built", head,
+                         f"arm-pack {pack} not built yet", t0)
+            return
+        if self._busy(comp, head, t0, "would restart cere-inkling-dev"):
+            return
+        self._cere_cycle(
+            comp, head, t0,
+            install=["deploy/install-inkling-dev.sh", "--library", str(lib),
+                     "--arm-pack", str(pack), head],
+            link=Path("/opt/cere-inkling-dev/serve"), unit="cere-inkling-dev",
+            url=FRONT_URL, ok_codes=(200, 401),
+            detail="library_sha256 verified, installer ok, cere-inkling-dev healthy")
+
+    # ------------------------------------------------------- gpu1 prod t4
+    def deploy_gpu1_prod_t4(self, comp: Component, head: str, files: list[str],
+                            t0: float) -> None:
+        lib = Path(comp.repo) / "build" / "native" / "libcere_executor.so"
+        ok, info = self._pinned_vs_built(comp, "configs/runtime/prod-t4.toml", lib)
+        if not ok:
+            self._record(comp.name, "skipped_not_built", head, info, t0)
+            return
+        if self._busy(comp, head, t0, "would restart cere-t4"):
+            return
+        self._cere_cycle(
+            comp, head, t0,
+            install=["deploy/install-prod-t4.sh", "--library", str(lib), head],
+            link=PROD_T4_LINK, unit="cere-t4", url=T4_URL, ok_codes=(200,),
+            detail="library_sha256 verified, installer ok, :18307 /v1/models 200")
+
+    # ------------------------------------------------------------- evo serve
+    def evo_run(self, cmd: str) -> dict[str, Any]:
+        return self.ssh(EVO_HOST, cmd)
+
+    def run_evo(self, comp: Component) -> None:
+        t0 = time.monotonic()
+        if self.apply and self.blackout():       # never even open an ssh session
+            self._record(comp.name, "skipped_blackout", "",
+                         "07:00Z-10:00Z UTC hard evo blackout", t0)
+            return
+        h = self.evo_run(f"git -C {comp.repo} rev-parse HEAD")
+        if not h["ok"]:
+            self._record(comp.name, "error", "", "ssh evo HEAD: " + h["stderr"][-120:], t0)
+            return
+        head = h["stdout"].strip()
+        inst = self.evo_run(f"cat {EVO_INSTALL_JSON}")
+        installed = ""
+        if inst["ok"]:
+            try:
+                installed = str(json.loads(inst["stdout"]).get("commit", ""))
+            except json.JSONDecodeError:
+                installed = ""
+        if installed == head:
+            self.last_shas[comp.name] = head
+            self._record(comp.name, "up_to_date", head, "INSTALL.json commit == HEAD", t0)
+            return
+        if installed:
+            d = self.evo_run(f"git -C {comp.repo} diff --name-only {installed}..{head}")
+            if d["ok"] and not watch_hit(d["stdout"].split(), comp.watch_paths):
+                self._record(comp.name, "up_to_date", head,
+                             "changes outside evo watch paths", t0)
+                return
+        if not self.apply:
+            self._record(comp.name, "dry_run_would_upgrade", head,
+                         f"installed {installed[:12] or '-'} != HEAD", t0)
+            return
+        lib = f"{comp.repo}/build/vulkan/libcere_executor_vulkan.so"
+        if not self.evo_run(f"test -f {lib}")["ok"]:
+            self._record(comp.name, "skipped_not_built", head,
+                         "Vulkan libcere_executor_vulkan.so not built yet", t0)
+            return
+        prev = self.evo_run("readlink -f /opt/cere-evo/serve")["stdout"].strip()
+        ins = self.evo_run(f"cd {comp.repo} && sudo deploy/install-evo-serve.sh "
+                           f"--library {lib} {head}")
+        if not ins["ok"]:
+            self._record(comp.name, "failed_install", head,
+                         "install-evo-serve.sh: " + ins["stderr"][-160:], t0)
+            return
+        self.evo_run("sudo systemctl restart cere-evo")
+        ok, why = self._evo_health()
+        if ok:
+            self._done(comp, head, "installer ok, cere-evo healthy", t0)
+            return
+        rolled = "no previous install to relink"
+        if prev:
+            r = self.evo_run(f"sudo ln -sfn {prev} /opt/cere-evo/serve.rb && "
+                             f"sudo mv -T /opt/cere-evo/serve.rb /opt/cere-evo/serve && "
+                             f"sudo systemctl restart cere-evo")
+            rolled = f"relinked {Path(prev).name[:12]}" if r["ok"] else "ROLLBACK FAILED"
+        self._record(comp.name, "failed_health", head, f"evo: {why}; {rolled}", t0,
+                     rolled=rolled)
+
+    def _evo_health(self) -> tuple[bool, str]:
+        why = "no attempt"
+        for i in range(max(1, self.probe_retries)):
+            r = self.evo_run(f"curl -s -m 5 -o /dev/null -w '%{{http_code}}' "
+                             f"{EVO_HEALTH_URL}")
+            code = r["stdout"].strip()
+            if r["ok"] and code in ("200", "401"):
+                return True, code
+            why = f"http {code or r['stderr'][-60:]}"
+            if i + 1 < self.probe_retries:
+                self.sleep(self.probe_delay)
+        return False, why
+
+    # -------------------------------------------------------- editswap pin
+    def run_editswap(self) -> None:
+        t0 = time.monotonic()
+        name = "editswap_active"
+        try:
+            man = json.loads(self.paths.editswap_manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self._record(name, "up_to_date", "", "no active manifest", t0)
+            return
+        sha = str(man.get("adapter_weights_sha256", ""))
+        compat = (man.get("parse_lora_compat") or {}).get("ok") is True
+        wrong = find_keys(man, WRONG_KEYS)
+        wrong_ok = bool(wrong) and all(str(w) in ("0", "False") for w in wrong)
+        if not (sha and compat and wrong_ok):
+            self._record(name, "skipped_not_eligible", sha,
+                         f"gate: parse_lora_compat.ok={compat} wrong_acc={wrong or 'absent'}",
+                         t0)
+            return
+        if self.last_shas.get(name) == sha:
+            self._record(name, "up_to_date", sha, "adapter sha unchanged", t0)
+            return
+        if not self.apply:
+            self._record(name, "dry_run_would_upgrade", sha, "pin readiness", t0)
+            return
+        detail = "pin readiness recorded"
+        if self.operator_token:
+            if self.blackout():
+                detail += "; operator POST skipped (blackout)"
+            else:
+                try:
+                    st, _ = self.http_post(
+                        f"{EDITSWAP_ON_URL}?expected_sha256={sha}", b"",
+                        {"Authorization": f"Bearer {self.operator_token}"})
+                    if st != 200:
+                        self._record(name, "failed_health", sha,
+                                     f"operator on returned {st}", t0)
+                        return
+                    detail += "; operator on 200"
+                except Exception as exc:  # noqa: BLE001
+                    self._record(name, "failed_health", sha, f"operator on: {exc}", t0)
+                    return
+        self.last_shas[name] = sha
+        self._record(name, "pin_ready", sha, detail, t0)
+
+    # --------------------------------------------------------------- driver
+    def run(self) -> dict[str, Any]:
+        started = self.clock()
+        t_start = time.monotonic()
+        handlers = {
+            "loopgate": self.deploy_loopgate, "micode": self.deploy_micode,
+            "axon_daemons": self.deploy_axon_daemons,
+            "axon_compiler": self.deploy_axon_compiler,
+            "gpu0_inkling_front": self.deploy_gpu0_front,
+            "gpu0_inkling_serve": self.deploy_gpu0_serve,
+            "gpu1_prod_t4": self.deploy_gpu1_prod_t4,
+        }
+        for comp in self.components:
+            if self.only and self.only != comp.name:
+                continue
+            t0 = time.monotonic()
+            try:
+                if comp.name == "evo_serve":
+                    self.run_evo(comp)
+                else:
+                    self.evaluate(comp, handlers[comp.name])
+            except Exception as exc:  # noqa: BLE001 - one component never aborts the rest
+                self._record(comp.name, "error", "", f"{type(exc).__name__}: {exc}", t0)
+        if not self.only or self.only == "editswap_active":
+            try:
+                self.run_editswap()
+            except Exception as exc:  # noqa: BLE001
+                self._record("editswap_active", "error", "",
+                             f"{type(exc).__name__}: {exc}", time.monotonic())
+        if self.apply:
+            save_last_shas(self.last_shas, self.paths.last_shas)
+        return {"schema": SCHEMA, "mode": "apply" if self.apply else "dry_run",
+                "started_utc": _iso(started), "finished_utc": _iso(self.clock()),
+                "wall_ms": round((time.monotonic() - t_start) * 1000, 2),
+                "only": self.only, "blackout_active": in_blackout(started),
+                "components": self.results}
+
+
+def record_run(record: dict[str, Any], paths: Paths) -> None:
+    append_ledger(record, paths.ledger)
+    write_status_md(read_ledger(paths.ledger)[-200:], paths.status_md)
+
+
+# ---------------------------------------------------------------- self-test
+
+def run_self_test() -> dict[str, Any]:
+    """Offline invariants; never touches the network, repos or systemd."""
+    def at(h: int, m: int) -> datetime:
+        return datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)
+    checks = {
+        "blackout_0700": in_blackout(at(7, 0)), "blackout_0725": in_blackout(at(7, 25)),
+        "blackout_0950": in_blackout(at(9, 50)),
+        "open_0659": not in_blackout(at(6, 59)), "open_1000": not in_blackout(at(10, 0)),
+        "open_0100": not in_blackout(at(1, 0)),
+        "watch_dir": watch_hit(["crates/a/b.rs"], ["crates"]),
+        "watch_miss": not watch_hit(["docs/a.md"], ["crates"]),
+        "watch_no_prefix_bleed": not watch_hit(["cered2/x"], ["cered"]),
+        "components": len(COMPONENT_NAMES) == 9,
+        "gpu_gated": all(c.gpu_serving for c in COMPONENTS if c.name.startswith(
+            ("gpu", "evo"))),
+        "pin_parse": pinned_library_sha('library_sha256 = "' + "a" * 64 + '"\n') == "a" * 64,
+    }
+    return {"ok": all(checks.values()), "checks": checks}
+
+
+# ---------------------------------------------------------------------- CLI
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Axon ecosystem auto-upgrader")
+    ap.add_argument("--apply", action="store_true", help="deploy for real")
+    ap.add_argument("--dry-run", action="store_true", help="plan only (default)")
+    ap.add_argument("--component", choices=COMPONENT_NAMES)
+    ap.add_argument("--status", action="store_true", help="print last-run status")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--state-dir", default=str(TELEMETRY_DIR), help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    paths = Paths(state_dir=Path(args.state_dir))
+
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["ok"] else 1
+    if args.status:
+        print(json.dumps(status_report(paths.ledger), indent=2, sort_keys=True))
+        return 0
+    apply = args.apply and not args.dry_run      # --dry-run always wins
+    try:
+        with exclusive_lock(paths.lock):
+            record = AutoUpgrader(apply=apply, only=args.component, paths=paths).run()
+            record_run(record, paths)
+    except LockBusy as exc:
+        print(json.dumps({"schema": SCHEMA, "status": "skipped_locked",
+                          "detail": str(exc)}))
+        return 0
+    print(json.dumps(record, indent=2, sort_keys=True))
+    bad = [c for c in record["components"]
+           if c["status"].startswith("failed") or c["status"] == "error"]
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,36 @@
+[Unit]
+Description=Axon ecosystem auto-upgrade (SHA-driven, safety-gated deploy)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/ecosystem_auto_upgrade.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/ecosystem_auto_upgrade.py --apply
+Nice=15
+IOSchedulingClass=idle
+IOSchedulingPriority=7
+TimeoutStartSec=5400
+TimeoutStopSec=120
+# Never let a failed component leave a half-swapped unit running unattended:
+# the tool itself rolls back; on hard failure we just do not retry.
+Restart=no
+RemainAfterExit=no
+StandardOutput=append:/var/log/axon-auto-upgrade.log
+StandardError=append:/var/log/axon-auto-upgrade.log
+SyslogIdentifier=axon-auto-upgrade
+UMask=0027
+# The tool needs systemctl/restart, ssh to evo, cargo builds and writes under
+# /opt and /usr/local/bin, so it runs as root with a minimal hardened surface.
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=no
+MemoryMax=12G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target
