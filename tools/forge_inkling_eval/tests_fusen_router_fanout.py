@@ -158,6 +158,20 @@ class FanoutTests(__import__("unittest").TestCase):
         self.assertEqual(w6["fanout_runs"], 1)
         self.assertEqual(w6["fanout_total_candidates"], 1)
 
+    # 6. warm=False skips serial lane-0 warmup and fires all lanes in parallel.
+    def test_live_fanout_warm_false_skips_serial_warmup(self):
+        MockUpstream.responses = {1: "a", 2: "b", 3: "c", 4: "d"}
+        code, out, _ = _post(self.base + "/v1/fusen/fanout", {
+            "shared_prefix": "already warm prefix",
+            "tasks": ["t1", "t2", "t3", "t4"],
+            "endpoint_url": self.up_url,
+            "warm": False,
+        })
+        self.assertEqual(code, 200)
+        self.assertFalse(out["warm"])
+        self.assertEqual(out["total_candidates"], 4)
+        self.assertEqual(len(MockUpstream.seen), 4)
+
 
 if __name__ == "__main__":
     import unittest

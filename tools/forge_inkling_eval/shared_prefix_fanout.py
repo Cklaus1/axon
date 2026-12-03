@@ -451,6 +451,8 @@ def handle_fanout_request(
     temperature = body.get("temperature")
     if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
         temperature = None
+    warm_raw = body.get("warm", True)
+    warm = bool(warm_raw) if isinstance(warm_raw, bool) else str(warm_raw).strip().lower() not in ("0", "false", "no", "off")
     runner = SharedPrefixFanoutRunner(
         lanes=len(prompts),
         max_tokens=int(body.get("max_tokens") or 128),
@@ -461,7 +463,7 @@ def handle_fanout_request(
         timeout_s=timeout_s,
         system_prefix=canonical,
         prompts=prompts,
-        warm=True,
+        warm=warm,
         api_shape=api_shape,
     )
     res = runner.run()
@@ -493,6 +495,7 @@ def handle_fanout_request(
         "passed_count": sum(1 for c in candidates if c["passed"]),
         "total_candidates": len(candidates),
         "backend": backend,
+        "warm": warm,
     }
 
 
