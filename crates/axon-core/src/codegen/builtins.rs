@@ -3662,6 +3662,20 @@ impl<'ctx> super::Codegen<'ctx> {
                     .module
                     .add_function("__axon_bounds_panic", bp_ty, None);
             }
+            // #301/#302: the trap never returns and is never the expected
+            // path. `noreturn` + `cold` let LLVM sink every guard's panic
+            // block out of the loop body and drop code after it.
+            if let Some(f) = self.ir.module.get_function("__axon_bounds_panic") {
+                for name in ["cold", "noreturn"] {
+                    let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+                    let a = self.ir.context.create_enum_attribute(kind, 0);
+                    if f.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, kind)
+                        .is_none()
+                    {
+                        f.add_attribute(inkwell::attributes::AttributeLoc::Function, a);
+                    }
+                }
+            }
         }
 
         // ── Generic message panic (fixed-string runtime faults) ──────────────

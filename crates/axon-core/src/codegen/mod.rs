@@ -1113,6 +1113,28 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// #301/#302: true when `f`'s body has at most `max_stmts` statements
+    /// (every `Stmt` of every nested block counts) and contains no direct call
+    /// to `f` itself. Conservative: any loop makes it "not small" (inlining a
+    /// loop body is the inliner's call, not a hint's).
+    fn is_small_nonrecursive_fn(f: &ast::FnDef, max_stmts: usize) -> bool {
+        let mut stmts = 0usize;
+        let mut ok = true;
+        ast::walk_expr(&f.body, &mut |e| match e {
+            ast::Expr::Block(b) => stmts += b.len(),
+            ast::Expr::While { .. } | ast::Expr::WhileLet { .. } | ast::Expr::For { .. } => {
+                ok = false
+            }
+            ast::Expr::Call { callee, .. } => {
+                if matches!(&**callee, ast::Expr::Ident(n) if *n == f.name) {
+                    ok = false;
+                }
+            }
+            _ => {}
+        });
+        ok && stmts <= max_stmts
+    }
+
     fn declare_one_fn_named(&mut self, f: &ast::FnDef, name: &str) -> FunctionValue<'ctx> {
         // Build parameter type list.
         // Third site of the same bug as `declare_types`/`Type::Tuple`: this
@@ -1234,6 +1256,31 @@ impl<'ctx> Codegen<'ctx> {
                     let kind = Attribute::get_named_enum_kind_id(name);
                     fn_val.add_attribute(loc, self.ir.context.create_enum_attribute(kind, 0));
                 }
+            }
+        }
+
+        // #301/#302: small, directly non-recursive user fns get `inlinehint`
+        // in optimized builds so helpers (`idx`, `hash`, `push`-style
+        // wrappers) inline cleanly into hot loops. A hint only: the
+        // inliner still decides, so mutual recursion / the stack-overflow
+        // contract (see link.rs) are untouched.
+        if self.opt_level != OptLevel::O0
+            && name != "main"
+            && !f
+                .attrs
+                .iter()
+                .any(|a| a.name == "naked" || a.name == "noinline")
+            && Self::is_small_nonrecursive_fn(f, 15)
+        {
+            let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("inlinehint");
+            if fn_val
+                .get_enum_attribute(inkwell::attributes::AttributeLoc::Function, kind)
+                .is_none()
+            {
+                fn_val.add_attribute(
+                    inkwell::attributes::AttributeLoc::Function,
+                    self.ir.context.create_enum_attribute(kind, 0),
+                );
             }
         }
 

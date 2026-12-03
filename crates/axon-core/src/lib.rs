@@ -522,8 +522,8 @@ pub fn parse_source_files(paths: &[std::path::PathBuf]) -> Result<Vec<NamedProgr
 // ── Cache re-exports (Phase 4 §4) ────────────────────────────────────────────
 
 pub use cache::{
-    cache_key, cache_path, clean_cache, compiler_digest, default_cache_dir, read_axc, write_axc,
-    CacheLookup,
+    cache_key, cache_path, clean_cache, compiler_digest, default_cache_dir, evict_to_budget,
+    read_axc, write_axc, CacheLookup, DEFAULT_CACHE_BUDGET_BYTES,
 };
 
 // ── AXON_PATH module loading (Phase 4 §6) ────────────────────────────────────

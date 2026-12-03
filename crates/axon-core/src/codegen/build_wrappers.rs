@@ -448,6 +448,31 @@ pub(crate) fn w_cond_br<'ctx>(
         .unwrap();
 }
 
+/// #301/#302: conditional branch whose TRUE edge is the cold, never-expected
+/// one (a bounds/overflow trap). Attaches `!prof !{"branch_weights", 1, 100000}`
+/// (the same 1:100000 ratio rustc/clang use for `__builtin_expect`-cold
+/// edges), so block placement keeps the trap out of the hot loop and
+/// IndVarSimplify/CVP/LICM treat the guard as a rarely-taken exit.
+#[inline(never)]
+pub(crate) fn w_cond_br_cold_then<'ctx>(
+    ctx: &'ctx inkwell::context::Context,
+    b: &Builder<'ctx>,
+    cond: IntValue<'ctx>,
+    cold_block: BasicBlock<'ctx>,
+    hot_block: BasicBlock<'ctx>,
+) {
+    let br = b
+        .build_conditional_branch(cond, cold_block, hot_block)
+        .unwrap();
+    let i32_ty = ctx.i32_type();
+    let node = ctx.metadata_node(&[
+        ctx.metadata_string("branch_weights").into(),
+        i32_ty.const_int(1, false).into(),
+        i32_ty.const_int(100_000, false).into(),
+    ]);
+    let _ = br.set_metadata(node, ctx.get_kind_id("prof"));
+}
+
 #[inline(never)]
 pub(crate) fn w_ret_void(b: &Builder<'_>) {
     b.build_return(None).unwrap();
