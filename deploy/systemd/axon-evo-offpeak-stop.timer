@@ -1,8 +1,8 @@
 [Unit]
-Description=Hard 06:50Z UTC auto-stop for Evo off-peak offload (#610)
+Description=Hard 3:50 AM ET (08:50Z) auto-stop for Evo off-peak offload, before the 4:00-7:00 AM ET judge blackout (#610)
 
 [Timer]
-OnCalendar=*-*-* 06:50:00 UTC
+OnCalendar=*-*-* 03:50:00 America/New_York
 Persistent=true
 AccuracySec=1s
 

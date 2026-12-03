@@ -115,45 +115,45 @@ class TestEvoOffPeakScheduler(unittest.TestCase):
         self.evo = W.EvoOffPeakScheduler()
 
     def test_blackout_boundaries(self):
-        self.assertTrue(self.evo.check(utc(6, 49))["allowed"])
-        self.assertFalse(self.evo.check(utc(6, 50))["allowed"])   # hard start
-        self.assertFalse(self.evo.check(utc(7, 0))["allowed"])    # judge blackout
-        self.assertFalse(self.evo.check(utc(10, 4))["allowed"])   # 5-min margin
-        self.assertTrue(self.evo.check(utc(10, 5))["allowed"])    # window end open
+        self.assertTrue(self.evo.check(utc(8, 49))["allowed"])    # 1 min before start
+        self.assertFalse(self.evo.check(utc(8, 50))["allowed"])   # hard start
+        self.assertFalse(self.evo.check(utc(9, 0))["allowed"])    # judge blackout
+        self.assertFalse(self.evo.check(utc(12, 4))["allowed"])   # 5-min margin
+        self.assertTrue(self.evo.check(utc(12, 5))["allowed"])    # window end open
         self.assertTrue(self.evo.check(utc(3, 0))["allowed"])
-        self.assertFalse(self.evo.check(utc(9, 0))["allowed"])
+        self.assertFalse(self.evo.check(utc(10, 0))["allowed"])
 
     def test_auto_stop_required(self):
-        self.assertFalse(self.evo.check(utc(6, 49))["auto_stop_required"])
-        self.assertTrue(self.evo.check(utc(6, 50))["auto_stop_required"])
-        self.assertTrue(self.evo.check(utc(7, 0))["auto_stop_required"])
-        self.assertTrue(self.evo.check(utc(10, 4))["auto_stop_required"])
-        self.assertFalse(self.evo.check(utc(10, 5))["auto_stop_required"])
+        self.assertFalse(self.evo.check(utc(8, 49))["auto_stop_required"])
+        self.assertTrue(self.evo.check(utc(8, 50))["auto_stop_required"])
+        self.assertTrue(self.evo.check(utc(9, 0))["auto_stop_required"])
+        self.assertTrue(self.evo.check(utc(12, 4))["auto_stop_required"])
+        self.assertFalse(self.evo.check(utc(12, 5))["auto_stop_required"])
 
     def test_seconds_until_shutdown(self):
-        self.assertEqual(self.evo.seconds_until_shutdown(utc(6, 45)), 300)
-        self.assertEqual(self.evo.seconds_until_shutdown(utc(0, 0)), 6 * 3600 + 50 * 60)
-        self.assertEqual(self.evo.seconds_until_shutdown(utc(6, 50)), 0)
-        self.assertEqual(self.evo.seconds_until_shutdown(utc(12, 0)), 0)  # past
+        self.assertEqual(self.evo.seconds_until_shutdown(utc(8, 45)), 300)
+        self.assertEqual(self.evo.seconds_until_shutdown(utc(0, 0)), 8 * 3600 + 50 * 60)
+        self.assertEqual(self.evo.seconds_until_shutdown(utc(8, 50)), 0)
+        self.assertEqual(self.evo.seconds_until_shutdown(utc(13, 0)), 0)  # past
 
     def test_schedule_verdicts(self):
-        blocked = self.evo.schedule({"id": "j1"}, utc(8, 0))
+        blocked = self.evo.schedule({"id": "j1"}, utc(10, 0))
         self.assertFalse(blocked["allowed"])
         self.assertEqual(blocked["action"], "defer_judge_blackout")
         self.assertEqual(blocked["job_id"], "j1")
         self.assertGreater(blocked["seconds_until_window_end"], 0)
-        ok = self.evo.schedule({"id": "j2"}, utc(12, 0))
+        ok = self.evo.schedule({"id": "j2"}, utc(13, 0))
         self.assertTrue(ok["allowed"])
         self.assertEqual(ok["action"], "run")
 
     def test_naive_datetime_treated_as_utc(self):
-        self.assertFalse(self.evo.check(datetime(2026, 5, 1, 7, 30))["allowed"])
+        self.assertFalse(self.evo.check(datetime(2026, 5, 1, 10, 30))["allowed"])
 
     def test_gpu_size_and_validation(self):
         self.assertEqual(self.evo.gpu_gib, 121)
         from datetime import time as dtime
         with self.assertRaises(ValueError):
-            W.EvoOffPeakScheduler(blackout_start=dtime(6, 50), blackout_end=dtime(6, 50))
+            W.EvoOffPeakScheduler(blackout_start=dtime(8, 50), blackout_end=dtime(8, 50))
         with self.assertRaises(ValueError):
             W.EvoOffPeakScheduler(gpu_gib=0)
 

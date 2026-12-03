@@ -1,5 +1,5 @@
 [Unit]
-Description=Axon #610 Evo off-peak hard auto-stop guard (06:50Z UTC; refuses any evo traffic in [06:50Z,10:05Z))
+Description=Axon #610 Evo off-peak hard auto-stop guard (3:50 AM ET = 08:50Z; refuses any evo traffic in [08:50Z,12:05Z), the 4:00-7:00 AM ET judge window)
 Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/evo_offpeak_bridge.py
 After=network-online.target
 
