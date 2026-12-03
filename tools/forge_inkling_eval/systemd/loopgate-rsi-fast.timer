@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Loopgate RSI Fast Continuous Cycle every 2 hours at :15 UTC
+
+[Timer]
+OnCalendar=*-*-* 00/2:15:00 UTC
+RandomizedDelaySec=60
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
