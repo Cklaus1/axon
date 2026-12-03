@@ -81,6 +81,23 @@ except Exception as _exc:  # pragma: no cover - degraded mode
     COMPLEXITY_SYNTH = "multi_file_synthesis"
     _WAVE5_IMPORT_ERROR = _exc
 
+try:  # Wave 6 live wiring (#566/#610) — optional; never crash startup if absent
+    from wave6_fusen_weightlab_ops import EpsilonGreedyModeDispatcher, EvoOffPeakScheduler
+
+    _WAVE6_IMPORT_ERROR: Exception | None = None
+except Exception as _exc:  # pragma: no cover - degraded mode
+    EpsilonGreedyModeDispatcher = None  # type: ignore[assignment,misc]
+    EvoOffPeakScheduler = None  # type: ignore[assignment,misc]
+    _WAVE6_IMPORT_ERROR = _exc
+
+try:  # optional trained selector (#566)
+    from mode_ab_bench_and_selector import ModeSelectorModel
+except Exception:  # pragma: no cover - degraded mode
+    ModeSelectorModel = None  # type: ignore[assignment,misc]
+
+DEFAULT_MODE_SELECTOR_PATH = "/var/lib/axon-forge/mode_selector_model.json"
+WAVE6_EXPLORE_EPSILON = 0.05
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18496
 DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
@@ -4107,6 +4124,50 @@ class FusenRouterEngine:
             "nodes": nodes,
         }
 
+    # ── Wave 6 live endpoints (#566 mode dispatch, #610 Evo off-peak guard) ──
+    @staticmethod
+    def _mode_selector_path(model_path: str | None = None) -> str:
+        return str(model_path or os.environ.get("FUSEN_MODE_SELECTOR_PATH") or DEFAULT_MODE_SELECTOR_PATH)
+
+    def recommend_micode_mode(self, task_features: dict[str, Any], model_path: str | None = None) -> dict[str, Any]:
+        """Recommend a MiCode mode (shell/codemode/build) for a task archetype.
+
+        Loads the saved ModeSelectorModel when present (else archetype defaults), dispatches via
+        the epsilon-greedy dispatcher; shadow exploration only when ``task_features['explore']``.
+        """
+        if EpsilonGreedyModeDispatcher is None:
+            return {"ok": False, "error": "wave6 mode dispatcher unavailable", "model_loaded": False}
+        if not isinstance(task_features, dict):
+            return {"ok": False, "error": "task_features must be a JSON object", "model_loaded": False}
+        path = self._mode_selector_path(model_path)
+        model: Any = None
+        if ModeSelectorModel is not None and Path(path).is_file():
+            try:
+                model = ModeSelectorModel.load(path)
+            except Exception:
+                model = None
+        explore = bool(task_features.get("explore", False))
+        try:
+            disp = EpsilonGreedyModeDispatcher(model=model, epsilon=WAVE6_EXPLORE_EPSILON if explore else 0.0)
+            decision = disp.dispatch(task_features)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:200], "model_loaded": model is not None}
+        return {"ok": True, "model_loaded": model is not None, **decision}
+
+    def wave6_status(self) -> dict[str, Any]:
+        """Additive Wave 6 status block for /v1/fusen/stats; never raises."""
+        path = self._mode_selector_path()
+        evo: dict[str, Any]
+        try:
+            evo = EvoOffPeakScheduler().check() if EvoOffPeakScheduler is not None else {"available": False}
+        except Exception as exc:
+            evo = {"available": False, "error": str(exc)[:120]}
+        try:
+            loaded = Path(path).is_file()
+        except OSError:
+            loaded = False
+        return {"evo_offpeak": evo, "mode_selector_path": path, "mode_selector_loaded": loaded}
+
     def _record_done(
         self,
         trace_id: str,
@@ -4307,6 +4368,7 @@ def make_handler(engine: FusenRouterEngine):
                         },
                         "total_saved_usd": round(engine.total_saved_usd, 6),
                         "http_pool": engine.http_pool.stats(),
+                        "wave6": engine.wave6_status(),
                     },
                     indent=2,
                 ).encode("utf-8")
@@ -4393,6 +4455,17 @@ def make_handler(engine: FusenRouterEngine):
                     return
                 code, res = engine.handle_escalate_agy(body)
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_3_agy_neon"})
+                return
+
+            if self.path == "/v1/fusen/mode-recommend":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                res = engine.recommend_micode_mode(body)
+                self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
                 return
 
             if self.path in ("/v1/fusen/safety_check", "/v1/fusen/rank_files", "/v1/fusen/triage"):
