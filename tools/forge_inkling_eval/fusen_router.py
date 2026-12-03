@@ -82,7 +82,7 @@ except Exception as _exc:  # pragma: no cover - degraded mode
     _WAVE5_IMPORT_ERROR = _exc
 
 try:  # Wave 6 live wiring (#566/#610) — optional; never crash startup if absent
-    from wave6_fusen_weightlab_ops import EpsilonGreedyModeDispatcher, EvoOffPeakScheduler
+    from wave6_fusen_weightlab_ops import EpsilonGreedyModeDispatcher, EvoOffPeakScheduler, _as_utc
 
     _WAVE6_IMPORT_ERROR: Exception | None = None
 except Exception as _exc:  # pragma: no cover - degraded mode
@@ -92,10 +92,14 @@ except Exception as _exc:  # pragma: no cover - degraded mode
 
 try:  # Wave 6 O551 — shared-prefix canonicalization (never crash startup if absent)
     from shared_prefix_fanout import canonicalize_anthropic_payload as _shared_prefix_canonicalize
+    from shared_prefix_fanout import handle_fanout_request
 
     _SHARED_PREFIX_IMPORT_ERROR: Exception | None = None
 except Exception as _exc:  # pragma: no cover - degraded mode
     _shared_prefix_canonicalize = None  # type: ignore[assignment]
+
+    def handle_fanout_request(body: dict, **_kw: Any) -> tuple[int, dict]:  # type: ignore[misc]
+        return 503, {"error": "shared_prefix_fanout unavailable"}
     _SHARED_PREFIX_IMPORT_ERROR = _exc
 
 try:  # optional trained selector (#566)
@@ -1622,6 +1626,8 @@ class FusenRouterEngine:
             "domain_sonnet_bypassed": 0,
             "domain_web_sonnet_allowed": 0,
             "prefix_canonicalized_count": 0,
+            "fanout_runs": 0,
+            "fanout_total_candidates": 0,
         }
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
@@ -4184,6 +4190,11 @@ class FusenRouterEngine:
         except Exception as exc:
             evo = {"available": False, "error": str(exc)[:120]}
         try:
+            if isinstance(evo, dict) and evo.get("available"):
+                evo = {**evo, **EvoOffPeakScheduler().status(_as_utc(None))}
+        except Exception:
+            pass
+        try:
             loaded = Path(path).is_file()
         except OSError:
             loaded = False
@@ -4192,6 +4203,8 @@ class FusenRouterEngine:
             "mode_selector_path": path,
             "mode_selector_loaded": loaded,
             "prefix_canonicalized_count": int(self.stats.get("prefix_canonicalized_count", 0)),
+            "fanout_runs": int(self.stats.get("fanout_runs", 0)),
+            "fanout_total_candidates": int(self.stats.get("fanout_total_candidates", 0)),
         }
 
     def _record_done(
@@ -4238,6 +4251,28 @@ class FusenRouterEngine:
         )
 
 
+def _safe_header_value(value: Any, max_len: int = 200) -> str:
+    """Sanitize a custom HTTP response header value.
+
+    Strips CR/LF (and any other control chars) so an upstream 503 JSON body
+    with a trailing newline can never trigger `Invalid header value` / HTTP 502,
+    and truncates to a safe length.
+    """
+    s = value if isinstance(value, str) else str(value)
+    s = "".join(ch for ch in s if ch >= " " and ch != "\x7f")
+    s = s.strip()
+    if len(s) > max_len:
+        s = s[:max_len]
+    return s
+
+
+def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    """Sanitize every custom response header value (newline-safe, length-bounded)."""
+    if not headers:
+        return {}
+    return {str(k): _safe_header_value(v) for k, v in headers.items()}
+
+
 class _HandlerStreamWriter:
     """#132: Zero-buffering chunked SSE writer bound to a `BaseHTTPRequestHandler`."""
 
@@ -4268,7 +4303,7 @@ class _HandlerStreamWriter:
         else:
             self._handler.send_header("Connection", "close")
             self._handler.close_connection = True
-        for k, v in (extra_headers or {}).items():
+        for k, v in _sanitize_headers(extra_headers).items():
             if k.lower() not in ("content-length", "transfer-encoding"):
                 self._handler.send_header(k, v)
         self._handler.end_headers()
@@ -4314,7 +4349,9 @@ def make_handler(engine: FusenRouterEngine):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
-            for k, v in (extra_headers or {}).items():
+            for k, v in _sanitize_headers(extra_headers).items():
+                if k.lower() in ("content-length", "transfer-encoding"):
+                    continue
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(payload)
@@ -4492,6 +4529,27 @@ def make_handler(engine: FusenRouterEngine):
                     return
                 res = engine.recommend_micode_mode(body)
                 self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
+                return
+
+            if self.path == "/v1/fusen/fanout":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                code, res = handle_fanout_request(
+                    body,
+                    gpu0_url=engine.gpu0_url,
+                    gpu1_url=engine.loopgate_url,
+                    gpu0_token_file=DEFAULT_GPU0_TOKEN_FILE,
+                )
+                with engine._lock:
+                    engine.stats["fanout_runs"] = int(engine.stats.get("fanout_runs", 0)) + 1
+                    engine.stats["fanout_total_candidates"] = int(
+                        engine.stats.get("fanout_total_candidates", 0)
+                    ) + int(res.get("total_candidates") or 0)
+                self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
                 return
 
             if self.path in ("/v1/fusen/safety_check", "/v1/fusen/rank_files", "/v1/fusen/triage"):

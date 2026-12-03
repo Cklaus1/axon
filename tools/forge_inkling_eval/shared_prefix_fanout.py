@@ -34,6 +34,7 @@ import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable
 
 ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
@@ -195,13 +196,19 @@ class SharedPrefixFanoutRunner:
             raise ValueError("SharedPrefixFanoutRunner requires call_fn or url")
 
     @staticmethod
-    def _live_call_fn(url: str, model: str, timeout_s: float, api_shape: str) -> Callable[[dict], dict]:
+    def _live_call_fn(url: str, model: str, timeout_s: float, api_shape: str,
+                      auth_token: str = "", temperature: float | None = None) -> Callable[[dict], dict]:
         def call_fn(payload: dict) -> dict:
             body = dict(payload, model=model)
+            if temperature is not None:
+                body["temperature"] = float(temperature)
+            hdrs = {"Content-Type": "application/json"}
+            if auth_token:
+                hdrs["Authorization"] = f"Bearer {auth_token}"
             req = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=hdrs,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -250,6 +257,7 @@ class SharedPrefixFanoutRunner:
                 "cached_tokens": int(r.get("cached_tokens") or 0),
                 "tok_s": round(int(r.get("output_tokens") or 0) / max(1e-6, time.perf_counter() - t0), 2),
                 "text": str(r.get("text") or "")[:200],
+                "full_text": str(r.get("text") or ""),
                 "error": r.get("error") if not ok else None,
             }
         except Exception as exc:
@@ -320,6 +328,160 @@ class SharedPrefixFanoutRunner:
             "cache_hit_rate": round(total_cached / max(1, total_input), 4),
             "lane_results": lanes,
         }
+
+
+class PromptPrefixCanonicalizer:
+    """Stateful canonicalizer for a shared system prefix (stable across a fanout / fleet)."""
+
+    def __init__(self, enabled: bool | None = None) -> None:
+        self.enabled = canonical_env_enabled() if enabled is None else bool(enabled)
+
+    def canonicalize(self, text: str) -> tuple[str, dict]:
+        if not self.enabled:
+            raw = text if isinstance(text, str) else str(text or "")
+            return raw, {"replacements": 0, "prefix_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()}
+        return canonicalize_system_prefix(text)
+
+
+DEFAULT_FANOUT_MODEL_GPU0 = "inkling-2-mini"
+DEFAULT_FANOUT_MODEL_GPU1 = "claude-qwen"
+_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]*)?\s*(.*?)```", re.DOTALL)
+
+
+def _extract_json(text: str) -> bool:
+    """True when text is valid JSON, or holds valid JSON in a fenced block / braces."""
+    for cand in (text, *(m.group(1) for m in _FENCE_RE.finditer(text))):
+        cand = cand.strip()
+        if not cand:
+            continue
+        try:
+            json.loads(cand)
+            return True
+        except Exception:
+            pass
+        for opener, closer in (("{", "}"), ("[", "]")):
+            i, j = cand.find(opener), cand.rfind(closer)
+            if 0 <= i < j:
+                try:
+                    json.loads(cand[i : j + 1])
+                    return True
+                except Exception:
+                    continue
+    return False
+
+
+def _score_candidate(cand: dict, *, verify_json: bool, verify_regex: str | None) -> bool:
+    text = str(cand.get("text") or "")
+    if not cand.get("ok") or not text.strip():
+        return False
+    if verify_json and not _extract_json(text):
+        return False
+    if verify_regex:
+        try:
+            if re.search(verify_regex, text) is None:
+                return False
+        except re.error:
+            return False
+    return True
+
+
+def handle_fanout_request(
+    body: dict,
+    *,
+    gpu0_url: str = "http://127.0.0.1:18485",
+    gpu1_url: str = "http://127.0.0.1:3456",
+    gpu0_token_file: Path | None = None,
+) -> tuple[int, dict]:
+    """Live POST /v1/fusen/fanout: one canonical shared prefix, warm lane 0, N parallel lanes, scored winner."""
+    if not isinstance(body, dict):
+        return 400, {"error": "body must be a JSON object"}
+
+    shared_prefix = body.get("shared_prefix")
+    if not isinstance(shared_prefix, str) or not shared_prefix.strip():
+        return 400, {"error": "shared_prefix must be a non-empty string"}
+
+    tasks = body.get("tasks")
+    if isinstance(tasks, list) and tasks and all(isinstance(t, str) and t.strip() for t in tasks):
+        prompts = list(tasks)
+    elif isinstance(body.get("prompt"), str) and body["prompt"].strip():
+        n = body.get("n", 1)
+        if isinstance(n, bool) or not isinstance(n, int) or not (1 <= n <= 16):
+            return 400, {"error": "n must be an integer in 1..16"}
+        prompts = [body["prompt"]] * n
+    else:
+        return 400, {"error": "tasks must be a non-empty list of strings, or prompt (str) + n (int 1..16)"}
+
+    canonical, info = PromptPrefixCanonicalizer().canonicalize(shared_prefix)
+
+    backend = str(body.get("backend") or "gpu1").lower()
+    token = ""
+    if body.get("endpoint_url"):
+        url = str(body["endpoint_url"])
+        model = str(body.get("model") or DEFAULT_FANOUT_MODEL_GPU1)
+    elif backend == "gpu0":
+        url = gpu0_url.rstrip("/")
+        model = str(body.get("model") or DEFAULT_FANOUT_MODEL_GPU0)
+        tok_file = gpu0_token_file
+        if tok_file is not None and Path(tok_file).is_file():
+            try:
+                token = Path(tok_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+    else:
+        backend = "gpu1"
+        url = gpu1_url.rstrip("/")
+        model = str(body.get("model") or DEFAULT_FANOUT_MODEL_GPU1)
+
+    api_shape = str(body.get("api_shape") or "openai")
+    if not body.get("endpoint_url") and not url.endswith(("/v1/chat/completions", "/v1/messages")):
+        url = url + ("/v1/messages" if api_shape == "anthropic" else "/v1/chat/completions")
+    timeout_s = float(body.get("timeout_s") or 120.0)
+    temperature = body.get("temperature")
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+        temperature = None
+    runner = SharedPrefixFanoutRunner(
+        lanes=len(prompts),
+        max_tokens=int(body.get("max_tokens") or 128),
+        call_fn=SharedPrefixFanoutRunner._live_call_fn(
+            url, model, timeout_s, api_shape, auth_token=token, temperature=temperature
+        ),
+        model=model,
+        timeout_s=timeout_s,
+        system_prefix=canonical,
+        prompts=prompts,
+        warm=True,
+        api_shape=api_shape,
+    )
+    res = runner.run()
+
+    vj = bool(body.get("verify_json"))
+    vr = body.get("verify_regex")
+    candidates = [
+        {
+            "lane": r["lane"],
+            "prompt": prompts[r["lane"]][:200],
+            "text": r.get("full_text") or r["text"],
+            "ok": bool(r["ok"]),
+            "output_tokens": int(r["output_tokens"]),
+            "latency_s": r["latency_s"],
+            "passed": _score_candidate(
+                {**r, "text": r.get("full_text") or r["text"]}, verify_json=vj, verify_regex=vr
+            ),
+        }
+        for r in res["lane_results"]
+    ]
+    winner = next((c for c in candidates if c["passed"]), None)
+    return 200, {
+        "winner": winner,
+        "candidates": candidates,
+        "aggregate_tok_s": res["aggregate_tok_s"],
+        "wall_ms": round(float(res["wall_s"]) * 1000.0, 2),
+        "prefix_cache_hit_ratio": res["cache_hit_rate"],
+        "canonical_prefix_sha256": info["prefix_sha256"],
+        "passed_count": sum(1 for c in candidates if c["passed"]),
+        "total_candidates": len(candidates),
+        "backend": backend,
+    }
 
 
 def _self_test() -> int:
