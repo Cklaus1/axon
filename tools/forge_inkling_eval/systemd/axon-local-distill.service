@@ -1,0 +1,13 @@
+[Unit]
+Description=Axon local-to-local $0 distillation (GPU1 teacher -> GPU0 student) + synthetic compiler-fix pairs (07:00Z-10:00Z blackout enforced in code)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/local_distill_and_synth.py --mode all --max-pairs 20
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
