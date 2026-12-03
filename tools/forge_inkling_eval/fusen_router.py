@@ -107,6 +107,9 @@ DEFAULT_OPS_MAX_TOKENS = 512
 DEFAULT_LONG_CONTEXT_CHARS = 120_000
 DEFAULT_GPU0_MAX_CHARS = 160_000   # ~40K tokens; GPU 0 Inkling-2-Mini has 1M ctx
 DEFAULT_QWEN_MAX_CHARS = 520_000   # ~130K tokens; GPU 1 Qwen3.8-Flash-Next has 262K ctx
+# Domain-aware escalation: systems/security/compiler turns may ride local GPU 1 Qwen up to
+# 1.25x the normal Qwen ceiling (650K chars) instead of stalling on slow frontier Claude.
+DEFAULT_DOMAIN_QWEN_HEADROOM = 1.25
 DEFAULT_POST_CRITIC_THRESHOLD = 0.72
 DEFAULT_STALL_TIMEOUT_S = 90.0
 DEFAULT_NOISE_STRIP_MIN_CHARS = 1500
@@ -284,6 +287,33 @@ def parse_fusen_mode(model_id: str) -> str:
     if not m:
         return "auto"
     return (m.group(1) or "auto").lower()
+
+
+_DOMAIN_SYSTEMS_RE = re.compile(
+    r"\b(?:compiler|llvm|rustc|axon|kernel|cuda|blackwell|sm120|nvfp4|security|exploit|vulnerability"
+    r"|pentest|harness|micode|rsi|editswap|weightlab|loopgate|fusen|reverse[\s-]+engineering"
+    r"|syscall|ebpf|assembly|wasm)\b",
+    re.IGNORECASE,
+)
+_DOMAIN_WEB_RE = re.compile(
+    r"\b(?:react|next\.?js|css|html|tailwind|vue|svelte|frontend|landing\s+page|express|fastapi|django"
+    r"|crud|rest\s+api|dashboard|ui\s+component|typescript\s+app|sql\s+query)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_escalation_domain(prompt: str) -> str:
+    """Pure classifier: `systems_security_compiler` | `web_app_dev` | `general`.
+
+    Frontier Claude shows 27-73 s slowdowns on systems/security/compiler/harness/RSI/CUDA/kernel
+    prompts, while normal web/app dev escalations to Sonnet stay fast. Systems keywords win ties.
+    """
+    text = prompt or ""
+    if _DOMAIN_SYSTEMS_RE.search(text):
+        return "systems_security_compiler"
+    if _DOMAIN_WEB_RE.search(text):
+        return "web_app_dev"
+    return "general"
 
 
 def _load_gemini_api_key() -> str:
@@ -1564,6 +1594,8 @@ class FusenRouterEngine:
             "prefix_affinity_hit_rate": 0.0,
             "thompson_gpu0_picks": 0,
             "thompson_gpu1_picks": 0,
+            "domain_sonnet_bypassed": 0,
+            "domain_web_sonnet_allowed": 0,
         }
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
@@ -1587,6 +1619,15 @@ class FusenRouterEngine:
         except ValueError:
             self.qwen_max_chars = DEFAULT_QWEN_MAX_CHARS
         self._promoter_base_qwen_max_chars = self.qwen_max_chars
+        # Domain-aware escalation policy: systems/security/compiler turns bypass slow frontier
+        # Claude (local Qwen / Neon preferred); web/app dev keeps clean Sonnet escalation.
+        self.domain_escalation_policy = os.environ.get("FUSEN_DOMAIN_ESCALATION_POLICY", "1") == "1"
+        try:
+            self.domain_qwen_headroom = float(
+                os.environ.get("FUSEN_DOMAIN_QWEN_HEADROOM", "") or DEFAULT_DOMAIN_QWEN_HEADROOM
+            )
+        except ValueError:
+            self.domain_qwen_headroom = DEFAULT_DOMAIN_QWEN_HEADROOM
         self.megapc_model = os.environ.get("FUSEN_MEGAPC_MODEL", DEFAULT_MEGAPC_MODEL)
         self.megapc_vision_model = os.environ.get("FUSEN_MEGAPC_VISION_MODEL", DEFAULT_MEGAPC_VISION_MODEL)
         self.megapc_vision_fallback_model = os.environ.get(
@@ -2139,6 +2180,44 @@ class FusenRouterEngine:
                     "fallback_model": "claude-sonnet-5-5",
                 }
             )
+        esc_domain = classify_escalation_domain(prompt)
+        force_claude = str(_hdr_ci(hdrs, "x-fusen-force-claude") or "").strip() == "1"
+        if self.domain_escalation_policy and not force_claude:
+            if esc_domain == "systems_security_compiler" and est_chars < int(
+                self.qwen_max_chars * self.domain_qwen_headroom
+            ):
+                with self._lock:
+                    self.stats["domain_sonnet_bypassed"] += 1
+                if has_tools:
+                    return _finalize(
+                        {
+                            "mode": "auto",
+                            "tier": "tier_2_qwen_local",
+                            "phase": phase,
+                            "domain": cascade["domain"],
+                            "allow_cloud": True,
+                            "upstream": "loopgate_qwen",
+                            "upstream_model": "claude-qwen",
+                            "fallback_model": "claude-sonnet-5-5",
+                            "escalation_domain": esc_domain,
+                        }
+                    )
+                return _finalize(
+                    {
+                        "mode": "auto",
+                        "tier": "tier_3_frontier_opus",
+                        "phase": phase,
+                        "domain": cascade["domain"],
+                        "allow_cloud": True,
+                        "upstream": "loopgate_frontier",
+                        "upstream_model": "claude-opus-5-5" if phase == "plan_arch" else "claude-sonnet-5-5",
+                        "escalation_domain": esc_domain,
+                        "prefer_neon": True,
+                    }
+                )
+            if esc_domain == "web_app_dev":
+                with self._lock:
+                    self.stats["domain_web_sonnet_allowed"] += 1
         return _finalize(
             {
                 "mode": "auto",
@@ -2148,6 +2227,7 @@ class FusenRouterEngine:
                 "allow_cloud": True,
                 "upstream": "loopgate_frontier",
                 "upstream_model": "claude-opus-5-5" if phase == "plan_arch" else "claude-sonnet-5-5",
+                "escalation_domain": esc_domain,
             }
         )
 
@@ -3026,6 +3106,7 @@ class FusenRouterEngine:
             and (
                 (plan.get("tier") == "tier_3_frontier_opus" and plan.get("phase") == "plan_arch")
                 or local_failures >= 2
+                or bool(plan.get("prefer_neon"))
             )
         ):
             esc_code, esc_res = self.handle_escalate_agy(
