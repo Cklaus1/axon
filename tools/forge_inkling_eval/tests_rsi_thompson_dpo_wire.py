@@ -243,13 +243,14 @@ class MineFailureRecoveryDpoTests(unittest.TestCase):
 
 # ── 4. build_kl_woud_train_cmd / all 5 DPO sources ──────────────────────────
 class BuildKlWoudTrainCmdTests(unittest.TestCase):
-    def test_all_five_dpo_sources_defined(self) -> None:
+    def test_all_dpo_sources_defined(self) -> None:
         self.assertEqual(lrr.ALL_DPO_SOURCES, (
             "harvested_dpo_pairs.jsonl",
             "shadow_dpo_pairs.jsonl",
             "local_distill_dpo.jsonl",
             "failure_recovery_dpo.jsonl",
             "trainloop_verified_trajectories.jsonl",
+            "council_dpo_pairs.jsonl",
         ))
 
     def test_cmd_carries_all_sources_and_kl_flags(self) -> None:

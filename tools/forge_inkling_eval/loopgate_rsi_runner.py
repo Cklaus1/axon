@@ -1184,6 +1184,7 @@ ALL_DPO_SOURCES = (
     "local_distill_dpo.jsonl",
     "failure_recovery_dpo.jsonl",
     "trainloop_verified_trajectories.jsonl",
+    "council_dpo_pairs.jsonl",
 )
 
 # Arm-classifier keys for turnref outcomes
@@ -1283,13 +1284,23 @@ def collect_arm_outcomes_from_window(
             files = []
     except OSError:
         files = []
+    if since_day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(since_day).strip()):
+        day = str(since_day).strip()
+        files = [fp for fp in files
+                 if not fp.name.startswith("turnrefs-") or fp.name >= f"turnrefs-{day}.jsonl"]
 
     arm_outcomes: list[dict[str, Any]] = []
     sessions: dict[tuple[str, str], bool] = {}
     scanned = 0
     truncated = False
     for fp in files:
+        if len(arm_outcomes) >= max_updates:
+            truncated = True
+            break
         for rec in _read_jsonl_rows(fp):
+            if len(arm_outcomes) >= max_updates:
+                truncated = True
+                break
             scanned += 1
             if cutoff is not None:
                 ts = _turnref_ts(rec)
@@ -1424,13 +1435,16 @@ def build_kl_woud_train_cmd(
     out_dir: Path | str,
     dpo_sources: list[Path | str] | None = None,
     *,
-    python_exe: str = sys.executable,
+    python_exe: str | None = None,
     kl_lambda: float = 0.05,
     max_delta_norm: float = 0.04,
     max_chosen_chars: int = 1800,
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """KL-anchored conciseness DPO command over all available DPO sources."""
+    if python_exe is None:
+        cuda_venv_py = "/home/cklaus/.venvs/weightlab-cuda/bin/python"
+        python_exe = cuda_venv_py if os.path.exists(cuda_venv_py) else sys.executable
     sources = [str(p) for p in (dpo_sources or ALL_DPO_SOURCES) if str(p).strip()]
     cmd = [
         python_exe, str(trainer_path),
@@ -1443,6 +1457,8 @@ def build_kl_woud_train_cmd(
     ]
     if extra_args:
         cmd.extend(extra_args)
+    if "--device" not in (extra_args or []):
+        cmd.extend(["--device", "cpu"])
     return cmd
 
 
