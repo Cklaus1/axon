@@ -200,11 +200,20 @@ class SharedPrefixFanoutRunner:
                       auth_token: str = "", temperature: float | None = None) -> Callable[[dict], dict]:
         def call_fn(payload: dict) -> dict:
             body = dict(payload, model=model)
+            if api_shape == "openai" and "system" in body:
+                sys_txt = body.pop("system")
+                msgs = list(body.get("messages") or [])
+                if sys_txt:
+                    msgs = [{"role": "system", "content": sys_txt}] + msgs
+                body["messages"] = msgs
             if temperature is not None:
                 body["temperature"] = float(temperature)
             hdrs = {"Content-Type": "application/json"}
             if auth_token:
                 hdrs["Authorization"] = f"Bearer {auth_token}"
+            if api_shape == "anthropic":
+                hdrs.setdefault("anthropic-version", "2023-06-01")
+                hdrs.setdefault("x-api-key", auth_token or "dummy-local")
             req = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
@@ -227,9 +236,12 @@ class SharedPrefixFanoutRunner:
                     if isinstance(b, dict) and b.get("type") == "text"
                 )
                 u = obj.get("usage") or {}
-                in_t = int(u.get("input_tokens") or 0)
+                raw_in = int(u.get("input_tokens") or 0)
+                cache_read = int(u.get("cache_read_input_tokens") or 0)
+                cache_create = int(u.get("cache_creation_input_tokens") or 0)
+                in_t = (raw_in + cache_read + cache_create) if (cache_read + cache_create) > raw_in else raw_in
                 out_t = int(u.get("output_tokens") or 0)
-                cached = int(u.get("cache_read_input_tokens") or u.get("cache_creation_input_tokens") or 0)
+                cached = cache_read
             return {"ok": True, "text": text, "input_tokens": in_t, "output_tokens": out_t,
                     "cached_tokens": cached, "latency_s": None, "raw_status": 200}
         return call_fn
@@ -343,7 +355,7 @@ class PromptPrefixCanonicalizer:
         return canonicalize_system_prefix(text)
 
 
-DEFAULT_FANOUT_MODEL_GPU0 = "inkling-2-mini"
+DEFAULT_FANOUT_MODEL_GPU0 = "Inkling-2-Mini"
 DEFAULT_FANOUT_MODEL_GPU1 = "claude-qwen"
 _FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]*)?\s*(.*?)```", re.DOTALL)
 
@@ -432,7 +444,7 @@ def handle_fanout_request(
         url = gpu1_url.rstrip("/")
         model = str(body.get("model") or DEFAULT_FANOUT_MODEL_GPU1)
 
-    api_shape = str(body.get("api_shape") or "openai")
+    api_shape = str(body.get("api_shape") or ("openai" if backend == "gpu0" or body.get("endpoint_url") else "anthropic"))
     if not body.get("endpoint_url") and not url.endswith(("/v1/chat/completions", "/v1/messages")):
         url = url + ("/v1/messages" if api_shape == "anthropic" else "/v1/chat/completions")
     timeout_s = float(body.get("timeout_s") or 120.0)
