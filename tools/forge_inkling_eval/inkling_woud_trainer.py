@@ -341,6 +341,8 @@ def train_inkling_woud_lora(
     seed: int = 42,
     axon_root: Path = Path("/home/cklaus/projects/axon"),
     rsi_ledger_path: Path = DEFAULT_RSI_LEDGER,
+    kl_lambda: float = 0.05,
+    max_delta_norm: float = 0.08,
 ) -> dict[str, Any]:
     """
     Train a native Inkling-2-Mini `wo_ud` PEFT LoRA adapter on GPU 0 and export
@@ -354,6 +356,10 @@ def train_inkling_woud_lora(
         raise InklingTrainerError(f"unsupported objective {objective!r}; expected one of {VALID_OBJECTIVES}")
     if epochs < 2:
         raise InklingTrainerError("epochs must be >= 2 so both lora_A and lora_B receive non-zero updates")
+    if not math.isfinite(kl_lambda) or kl_lambda < 0.0:
+        raise InklingTrainerError(f"kl_lambda must be finite and >= 0, got {kl_lambda}")
+    if not math.isfinite(max_delta_norm) or max_delta_norm <= 0.0:
+        raise InklingTrainerError(f"max_delta_norm must be finite and > 0, got {max_delta_norm}")
 
     geom = load_inkling_geometry(config_path)
     layers = fet.parse_layer_spec(layers_spec)
@@ -440,6 +446,26 @@ def train_inkling_woud_lora(
     eps_low = 0.20
     eps_high = 0.28
     reg_lambda = 1e-4
+    max_layer_delta_norm = 0.0
+
+    def _clamp_lora_delta_norms() -> float:
+        """Rescale any layer's `B @ A` product to Frobenius norm <= max_delta_norm (direction preserved)."""
+        worst = 0.0
+        with torch.no_grad():
+            for layer in layers:
+                lkey = str(layer)
+                a = bank.lora_a[lkey]
+                b = bank.lora_b[lkey]
+                delta = b @ a
+                dn = float(torch.linalg.norm(delta).item())
+                if dn > worst:
+                    worst = dn
+                if dn > max_delta_norm:
+                    factor = max_delta_norm / dn
+                    a.mul_(math.sqrt(factor))
+                    b.mul_(math.sqrt(factor))
+                    worst = min(worst, max_delta_norm)
+        return worst
 
     initial_loss: float | None = None
     final_loss: float = 0.0
@@ -507,14 +533,18 @@ def train_inkling_woud_lora(
                     bank.lora_a[lkey].pow(2).mean() + bank.lora_b[lkey].pow(2).mean()
                 )
 
+                # #466 KL/EWC-style anchor: quadratic penalty on ||B @ A||_F^2 keeps
+                # wo_ud perturbations tightly anchored near base weights.
+                kl_anchor = kl_lambda * torch.linalg.norm(bank.lora_b[lkey] @ bank.lora_a[lkey]) ** 2
+
                 if objective == "opd" or objective == "sft":
-                    layer_loss = opd_loss + reg
+                    layer_loss = opd_loss + reg + kl_anchor
                 elif objective == "dapo":
-                    layer_loss = dapo_loss + 0.25 * opd_loss + reg
+                    layer_loss = dapo_loss + 0.25 * opd_loss + reg + kl_anchor
                 elif objective == "contrastive":
-                    layer_loss = contrastive_loss + 0.25 * opd_loss + reg
+                    layer_loss = contrastive_loss + 0.25 * opd_loss + reg + kl_anchor
                 else:  # dapo_opd
-                    layer_loss = opd_loss + 0.5 * dapo_loss + 0.5 * contrastive_loss + reg
+                    layer_loss = opd_loss + 0.5 * dapo_loss + 0.5 * contrastive_loss + reg + kl_anchor
 
                 total_loss = total_loss + layer_loss
 
@@ -522,6 +552,7 @@ def train_inkling_woud_lora(
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(bank.parameters(), 1.0)
             optimizer.step()
+            max_layer_delta_norm = _clamp_lora_delta_norms()
 
             loss_val = float(total_loss.detach().cpu().item())
             if not math.isfinite(loss_val):
@@ -530,6 +561,9 @@ def train_inkling_woud_lora(
                 initial_loss = loss_val
             final_loss = loss_val
             steps += 1
+
+    # Final hard clamp before export so every exported B @ A strictly respects the cap.
+    max_layer_delta_norm = _clamp_lora_delta_norms()
 
     train_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -546,6 +580,13 @@ def train_inkling_woud_lora(
         t_path = DEFAULT_TARGET_TEMPLATE.format(layer=layer)
         a_cpu = bank.lora_a[lkey].detach().to(device="cpu", dtype=torch.float32).contiguous()
         b_cpu = bank.lora_b[lkey].detach().to(device="cpu", dtype=torch.float32).contiguous()
+
+        delta_norm = float(torch.linalg.norm(b_cpu @ a_cpu).item())
+        if delta_norm > max_delta_norm + 1e-5:
+            raise InklingTrainerError(
+                f"layer {layer} delta norm {delta_norm} exceeds cap {max_delta_norm} before export"
+            )
+        max_layer_delta_norm = max(max_layer_delta_norm, delta_norm)
 
         if not torch.isfinite(a_cpu).all() or not torch.isfinite(b_cpu).all():
             raise InklingTrainerError(f"layer {layer} produced non-finite LoRA weights")
@@ -627,7 +668,14 @@ def train_inkling_woud_lora(
                 "train_ms": train_ms,
                 "initial_loss": round(initial_loss or 0.0, 6),
                 "final_loss": round(final_loss, 6),
+                "kl_lambda": kl_lambda,
+                "max_delta_norm": max_delta_norm,
+                "max_layer_delta_norm": round(max_layer_delta_norm, 6),
             },
+            "kl_lambda": kl_lambda,
+            "max_delta_norm": max_delta_norm,
+            "max_layer_delta_norm": round(max_layer_delta_norm, 6),
+            "kl_anchor_ok": bool(max_layer_delta_norm <= max_delta_norm + 1e-5),
             "parse_lora_compat": compat_report,
             "tensor_norms_sample": dict(list(tensor_norms.items())[:8]),
         }
@@ -654,6 +702,10 @@ def train_inkling_woud_lora(
         "train_ms": train_ms,
         "initial_loss": round(initial_loss or 0.0, 6),
         "final_loss": round(final_loss, 6),
+        "kl_lambda": kl_lambda,
+        "max_delta_norm": max_delta_norm,
+        "max_layer_delta_norm": round(max_layer_delta_norm, 6),
+        "kl_anchor_ok": bool(max_layer_delta_norm <= max_delta_norm + 1e-5),
         "sha256": sha256_hex,
         "adapter_config_path": str(cfg_path.resolve()),
         "weights_path": str(weights_path.resolve()),
@@ -757,6 +809,143 @@ def verify_cere_parse_lora_compat(
     }
 
 
+def _extract_pair_text(row: dict[str, Any], preferred_keys: tuple[str, ...], fallback_keys: tuple[str, ...]) -> str:
+    """Pull one response string from a DPO row, normalizing chosen/preferred/response aliases."""
+    for key in preferred_keys:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    for key in fallback_keys:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def build_concise_dpo_corpus(
+    source_paths: list[Path],
+    out_path: Path,
+    max_chosen_chars: int = 2400,
+) -> dict[str, Any]:
+    """
+    Conciseness-Regularized Multi-Source DPO Dataset Builder.
+
+    Ingests JSONL DPO sources (harvested_dpo_pairs.jsonl, shadow_dpo_pairs.jsonl,
+    local_distill_dpo.jsonl, wave5 failure mines, trainloop_verified_trajectories.jsonl),
+    normalizes `chosen`/`preferred`/`response` + `rejected` pairs into the verified
+    non-heldout `trainloop_verified_trajectories` format, applies a conciseness
+    preference filter (verbose `chosen` beyond `max_chosen_chars` is dropped; concise
+    verified fixes get a reward bonus), and writes the merged corpus JSONL plus
+    summary counts by source.
+    """
+    if not source_paths:
+        raise InklingTrainerError("source_paths must be non-empty")
+    if max_chosen_chars <= 0:
+        raise InklingTrainerError(f"max_chosen_chars must be > 0, got {max_chosen_chars}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    merged_rows: list[dict[str, Any]] = []
+    counts_by_source: dict[str, int] = {}
+    dropped_verbose = 0
+    dropped_heldout = 0
+    dropped_unverified = 0
+    dropped_invalid = 0
+
+    for src in source_paths:
+        src = Path(src)
+        counts_by_source.setdefault(str(src), 0)
+        if not src.is_file():
+            continue
+        for lineno, line in enumerate(src.read_text(encoding="utf-8").splitlines(), start=1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                row = json.loads(s)
+            except json.JSONDecodeError:
+                dropped_invalid += 1
+                continue
+            if not isinstance(row, dict):
+                dropped_invalid += 1
+                continue
+
+            split = str(row.get("split", "")).strip().lower()
+            if split == "heldout":
+                dropped_heldout += 1
+                continue
+            if row.get("wrong_accepted") is True:
+                dropped_invalid += 1
+                continue
+
+            chosen = _extract_pair_text(row, ("chosen", "preferred", "response"), ("verified_fix",))
+            rejected = _extract_pair_text(row, ("rejected", "failed_code"), ("student_rollout",))
+            prompt = row.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip() or not chosen.strip() or not rejected.strip():
+                dropped_invalid += 1
+                continue
+            if chosen.strip() == rejected.strip():
+                dropped_invalid += 1
+                continue
+
+            verified = row.get("verified") is True
+            if not verified:
+                # trainloop_verified_trajectories format requires verified=true pairs.
+                dropped_unverified += 1
+                continue
+
+            if len(chosen) > max_chosen_chars:
+                dropped_verbose += 1
+                continue
+
+            # Conciseness reward bonus: shorter verified fixes are preferred.
+            conciseness_bonus = 0.25 * (1.0 - len(chosen) / float(max_chosen_chars))
+            base_reward = float(row.get("reward", row.get("judge_confidence", 1.0)) or 1.0)
+            reward = max(0.0, min(1.5, base_reward + conciseness_bonus))
+
+            digest = hashlib.blake2b(
+                f"{prompt}\x1f{chosen}\x1f{rejected}".encode("utf-8"), digest_size=16
+            ).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+
+            task_id = str(row.get("task_id") or f"concise-dpo-{digest[:12]}")
+            merged_rows.append(
+                {
+                    "schema": "trainloop.verified-trajectory/1",
+                    "split": "train",
+                    "verified": True,
+                    "task_id": task_id,
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "verified_fix": chosen,
+                    "reward": round(reward, 6),
+                    "conciseness_bonus": round(conciseness_bonus, 6),
+                    "chosen_chars": len(chosen),
+                    "source": str(src),
+                }
+            )
+            counts_by_source[str(src)] += 1
+
+    with out_path.open("w", encoding="utf-8") as fh:
+        for row in merged_rows:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+    return {
+        "ok": True,
+        "out_path": str(out_path.resolve()),
+        "merged_count": len(merged_rows),
+        "counts_by_source": counts_by_source,
+        "dropped_verbose": dropped_verbose,
+        "dropped_heldout": dropped_heldout,
+        "dropped_unverified": dropped_unverified,
+        "dropped_invalid": dropped_invalid,
+        "max_chosen_chars": max_chosen_chars,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Native Inkling-2-Mini (inkling2_loop) wo_ud CUDA LoRA Trainer")
     ap.add_argument("--trajectories", type=Path, default=DEFAULT_TRAJECTORIES, help="Verified training JSONL")
@@ -776,11 +965,40 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--axon-root", type=Path, default=Path("/home/cklaus/projects/axon"))
     ap.add_argument("--rsi-ledger", type=Path, default=DEFAULT_RSI_LEDGER,
                     help="rsi_cycle_ledger.jsonl to append the unified cycle record to")
+    ap.add_argument("--kl-lambda", type=float, default=0.05,
+                    help="#466 KL/EWC-anchor penalty weight on mean(||B @ A||_F^2) (>= 0)")
+    ap.add_argument("--max-delta-norm", type=float, default=0.08,
+                    help="#466 hard Frobenius-norm cap on each layer's B @ A delta (> 0)")
+    ap.add_argument("--max-chosen-chars", type=int, default=2400,
+                    help="Conciseness filter: drop DPO pairs with chosen longer than this")
+    ap.add_argument("--merge-dpo-sources", default=None,
+                    help="Comma-separated JSONL DPO sources to merge into a concise corpus first")
+    ap.add_argument("--merged-dpo-out", type=Path, default=None,
+                    help="Output path for the merged concise DPO corpus (default: <out-dir>/merged_concise_dpo.jsonl)")
     args = ap.parse_args(argv)
 
     try:
+        trajectories_path = args.trajectories
+        if args.merge_dpo_sources:
+            sources = [Path(p.strip()) for p in args.merge_dpo_sources.split(",") if p.strip()]
+            if not sources:
+                raise InklingTrainerError("--merge-dpo-sources parsed to zero paths")
+            merged_out = args.merged_dpo_out or (args.out_dir / "merged_concise_dpo.jsonl")
+            merge_summary = build_concise_dpo_corpus(
+                source_paths=sources,
+                out_path=merged_out,
+                max_chosen_chars=args.max_chosen_chars,
+            )
+            print(f"[woud-trainer] merged concise DPO corpus -> {merged_out} "
+                  f"({merge_summary['merged_count']} pairs, "
+                  f"verbose_dropped={merge_summary['dropped_verbose']}, "
+                  f"heldout_dropped={merge_summary['dropped_heldout']})")
+            if merge_summary["merged_count"] == 0:
+                raise InklingTrainerError("--merge-dpo-sources produced zero usable pairs")
+            trajectories_path = merged_out
+
         res = train_inkling_woud_lora(
-            trajectories_path=args.trajectories,
+            trajectories_path=trajectories_path,
             out_dir=args.out_dir,
             edit_name=args.edit_name,
             config_path=args.config,
@@ -796,6 +1014,8 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             axon_root=args.axon_root,
             rsi_ledger_path=args.rsi_ledger,
+            kl_lambda=args.kl_lambda,
+            max_delta_norm=args.max_delta_norm,
         )
     except InklingTrainerError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
