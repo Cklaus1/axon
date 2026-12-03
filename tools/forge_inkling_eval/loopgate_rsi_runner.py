@@ -1003,7 +1003,7 @@ def generate_markdown_report(
         lines.extend(_render_diagnostics_lines(latest["diagnostics"]))
 
     if latest is not None:
-        lines.extend(_render_health_kpi_lines(latest.get("health_kpis")))
+        lines.extend(_render_health_kpi_lines(latest.get("health_kpis"), latest))
         lines.extend(_render_coding_delta_lines(latest.get("coding_quality_delta")))
     lines.extend(
         [
@@ -1396,10 +1396,30 @@ def build_cycle_diagnostics(
     }
 
 
-def _render_health_kpi_lines(kpis: Any) -> list[str]:
+def _kpi_p50(v: Any) -> float | None:
+    if isinstance(v, dict):
+        for k in ("p50_ms", "p50", "median"):
+            n = _safe_float(v.get(k))
+            if n is not None:
+                return n
+        return None
+    return _safe_float(v)
+
+
+def compute_kj_per_verified_pass(record: dict[str, Any] | None) -> float | None:
+    """kJ of estimated GPU energy per hard-verified pass (None when joules are unknown)."""
+    rec = record or {}
+    joules = _safe_float((rec.get("resources") or {}).get("est_gpu_joules"))
+    if joules is None:
+        return None
+    passes = int(_safe_float((rec.get("data_funnel") or {}).get("hard_outcome_verified_passes")) or 0)
+    return round(joules / 1000.0 / max(1, passes), 4)
+
+
+def _render_health_kpi_lines(kpis: Any, record: dict[str, Any] | None = None) -> list[str]:
     if not isinstance(kpis, dict) or not kpis:
         return []
-    return [
+    out = [
         "",
         "## Live Loopgate Health KPIs",
         "",
@@ -1420,6 +1440,122 @@ def _render_health_kpi_lines(kpis: Any) -> list[str]:
         )
         + " |",
     ]
+    ttft = kpis.get("ttft_by_route")
+    ttft_txt = None
+    if isinstance(ttft, dict) and ttft:
+        ttft_txt = ", ".join(f"{k}={_fmt_num(_kpi_p50(v), 0, 'ms')}" for k, v in sorted(ttft.items()))
+    tfe = _kpi_p50(kpis.get("turns_to_first_edit"))
+    spin = _safe_float(kpis.get("pct_sessions_zero_edits_gt_15_turns"))
+    kj = compute_kj_per_verified_pass(record)
+    if ttft_txt is not None or tfe is not None or spin is not None or kj is not None:
+        out += [
+            "",
+            "| TTFT by route (p50) | turns→first edit | % sessions 0 edits >15 turns | kJ / verified pass |",
+            "| --- | --- | --- | --- |",
+            f"| {ttft_txt or '—'} | {_fmt_num(tfe, 1)} | {_fmt_num(spin, 1, '%')} | {_fmt_num(kj, 3, ' kJ')} |",
+        ]
+    return out
+
+
+def evaluate_editswap_promotion_gate(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    wrong_acc: int | float = 0,
+    min_shadow_delta: float = 0.0,
+    min_pass_delta: float = 0.0,
+) -> dict[str, Any]:
+    """
+    #462 closed-loop coding-quality promotion gate for an editswap candidate.
+
+    `before`/`after` carry optional `pass_at_1`, `tok_per_pass`, `shadow_agreement`.
+    Hard fails: wrong_acc>0; pass@1 below before+min_pass_delta; shadow agreement below
+    before+min_shadow_delta; tok/pass bloat >15%. Metrics absent on either side are not judged.
+    """
+    b, a = before or {}, after or {}
+    reasons: list[str] = []
+    if (_safe_float(wrong_acc) or 0.0) > 0:
+        reasons.append(f"wrong_acc={wrong_acc}>0")
+    pb, pa = _safe_float(b.get("pass_at_1")), _safe_float(a.get("pass_at_1"))
+    if pb is not None and pa is not None and pa < pb + min_pass_delta:
+        reasons.append(f"pass_at_1_regressed({pb}->{pa}, min_delta={min_pass_delta})")
+    sb, sa = _safe_float(b.get("shadow_agreement")), _safe_float(a.get("shadow_agreement"))
+    if sb is not None and sa is not None and sa < sb + min_shadow_delta:
+        reasons.append(f"shadow_agreement_regressed({sb}->{sa}, min_delta={min_shadow_delta})")
+    tb, ta = _safe_float(b.get("tok_per_pass")), _safe_float(a.get("tok_per_pass"))
+    if tb is not None and ta is not None and ta > tb * 1.15:
+        reasons.append(f"tok_per_pass_bloat({tb}->{ta}, >15%)")
+    return {
+        "promote": not reasons,
+        "reasons": reasons,
+        "delta_pass_at_1": _delta(pa, pb),
+        "delta_tok_per_pass": _delta(ta, tb),
+        "delta_shadow_agreement": _delta(sa, sb),
+    }
+
+
+def check_live_post_promotion_regression(
+    prev_kpis: dict[str, Any] | None,
+    curr_kpis: dict[str, Any] | None,
+    edit_name: str = "forge-rsi-active",
+    front_url: str = "http://127.0.0.1:18485",
+    operator_token: str | None = None,
+    post_fn: Callable[..., Any] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    #462 auto-rollback: flag rollback when the live tool-error rate jumps >2.0pp or
+    shadow_agreement drops >0.03 after a promotion. With an operator token (and not dry-run)
+    POSTs `{front_url}/v1/cere/edits/{edit_name}/off`.
+    """
+    prev, curr = prev_kpis or {}, curr_kpis or {}
+    reasons: list[str] = []
+
+    def _tool_err(k: dict[str, Any]) -> float | None:
+        for key in ("tool_error_pct", "tool_error_rate_pct"):
+            v = _safe_float(k.get(key))
+            if v is not None:
+                return v
+        return None
+
+    te_p, te_c = _tool_err(prev), _tool_err(curr)
+    te_delta = round(te_c - te_p, 6) if te_p is not None and te_c is not None else None
+    if te_delta is not None and te_delta > 2.0:
+        reasons.append(f"tool_error_pct_jumped(+{te_delta:.2f}pp>2.0)")
+    sh_p, sh_c = _safe_float(prev.get("shadow_agreement")), _safe_float(curr.get("shadow_agreement"))
+    sh_delta = round(sh_c - sh_p, 6) if sh_p is not None and sh_c is not None else None
+    if sh_delta is not None and sh_delta < -0.03:
+        reasons.append(f"shadow_agreement_dropped({sh_delta:.3f}<-0.03)")
+
+    res: dict[str, Any] = {
+        "rollback_needed": bool(reasons),
+        "reasons": reasons,
+        "tool_error_delta_pp": te_delta,
+        "shadow_agreement_delta": sh_delta,
+        "rollback_attempted": False,
+        "rollback_ok": None,
+        "edit_name": edit_name,
+    }
+    if reasons and operator_token and not dry_run:
+        url = f"{front_url.rstrip('/')}/v1/cere/edits/{edit_name}/off"
+        res["rollback_attempted"] = True
+        res["rollback_url"] = url
+        try:
+            if post_fn is not None:
+                out = post_fn(url, {"Authorization": f"Bearer {operator_token}"}, {})
+            else:
+                req = urllib.request.Request(
+                    url, data=b"{}", method="POST",
+                    headers={"Authorization": f"Bearer {operator_token}", "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=10.0) as resp:  # noqa: S310 - operator-configured local URL
+                    out = resp.status
+            status = out[0] if isinstance(out, tuple) else out
+            res["rollback_status"] = status
+            res["rollback_ok"] = isinstance(status, int) and 200 <= status < 300
+        except Exception as exc:  # fail-soft: report, never raise into the cycle
+            res["rollback_ok"] = False
+            res["rollback_error"] = str(exc)[:160]
+    return res
 
 
 def _render_coding_delta_lines(delta: Any) -> list[str]:

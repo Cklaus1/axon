@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Axon local distillation + synthetic compiler-fix generator at :50 UTC
+
+[Timer]
+OnCalendar=*-*-* *:50:00 UTC
+RandomizedDelaySec=15
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

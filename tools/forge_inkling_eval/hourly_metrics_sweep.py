@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import os
 import re
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -119,7 +120,39 @@ def _blank_bucket() -> dict[str, Any]:
         "brier": None, "ece": None, "loss": None,
         "compile_ms_sum": 0.0, "compile_n": 0,
         "rsi_cycles": 0,
+        "ttft_local_ms": [], "turns_to_first_edit": [], "zero_edit_pct": [],
+        "joules": 0.0, "verified_passes": 0, "delta_pass_at_1": 0.0, "delta_pass_n": 0,
+        "out_tokens_all": 0.0, "merged_prs": 0,
     }
+
+
+def _p50(vals: list[float]) -> float | None:
+    return round(statistics.median(vals), 2) if vals else None
+
+
+def _kpi_scalar(v: Any, *keys: str) -> float | None:
+    """A KPI that is either a bare number or a dict carrying p50/median (or a local-route entry)."""
+    if isinstance(v, dict):
+        for k in keys + ("p50", "p50_ms", "median"):
+            n = _opt(v.get(k))
+            if n is not None:
+                return n
+        return None
+    return _opt(v)
+
+
+def count_merged_pr_times(repo: Path, since: dt.datetime, now: dt.datetime) -> list[str]:
+    """ISO commit times of merge commits in `repo` within the window (fail-soft: [])."""
+    import subprocess
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "log", "--merges", f"--since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+             f"--until={now.strftime('%Y-%m-%dT%H:%M:%SZ')}", "--format=%cI"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
 
 
 def aggregate(
@@ -130,6 +163,7 @@ def aggregate(
     turns: Iterable[dict[str, Any]] = (),
     tool_joins: Iterable[dict[str, Any]] = (),
     pref_pairs: Iterable[dict[str, Any]] = (),
+    merged_pr_times: Iterable[Any] = (),
     window_h: int = 24,
 ) -> dict[str, dict[str, Any]]:
     """Pure aggregation into per-UTC-hour raw buckets for the window ending at `now`."""
@@ -148,13 +182,18 @@ def aggregate(
             continue
         b["turns"] += 1
         target = str(r.get("upstream_target") or "")
-        if r.get("route") == "local" or _LOCAL_HOST_RE.match(target):
+        is_local = r.get("route") == "local" or bool(_LOCAL_HOST_RE.match(target))
+        if is_local:
             b["local_turns"] += 1
+            ttft = _opt(r.get("ttft_ms"))
+            if ttft is not None and ttft >= 0:
+                b["ttft_local_ms"].append(ttft)
         out = r.get("output") if isinstance(r.get("output"), dict) else {}
         if out.get("stop_reason") == "max_tokens":
             b["max_tokens"] += 1
         u = out.get("usage") or r.get("usage") or {}
         if isinstance(u, dict):
+            b["out_tokens_all"] += _num(u.get("output_tokens"))
             cr = _num(u.get("cache_read_input_tokens"))
             b["cache_read"] += cr
             b["prompt_total"] += _num(u.get("input_tokens")) + cr + _num(u.get("cache_creation_input_tokens"))
@@ -183,12 +222,38 @@ def aggregate(
         if b is not None:
             b["dpo_pairs"] += 1
 
+    for ts in merged_pr_times:
+        b = bucket({"ts": ts})
+        if b is not None:
+            b["merged_prs"] += 1
+
     for r in sorted(rsi_rows, key=lambda x: str(x.get("ts"))):
         b = bucket(r)
         if b is None:
             continue
         b["rsi_cycles"] += 1
         ln = r.get("learning") if isinstance(r.get("learning"), dict) else {}
+        res = r.get("resources") if isinstance(r.get("resources"), dict) else {}
+        b["joules"] += _num(res.get("est_gpu_joules"))
+        fun = r.get("data_funnel") if isinstance(r.get("data_funnel"), dict) else {}
+        b["verified_passes"] += int(_num(fun.get("hard_outcome_verified_passes")))
+        cq = r.get("coding_quality_delta") if isinstance(r.get("coding_quality_delta"), dict) else {}
+        dp = _opt(cq.get("delta_pass_at_1"))
+        if dp is not None:
+            b["delta_pass_at_1"] += dp
+            b["delta_pass_n"] += 1
+        hk = r.get("health_kpis") if isinstance(r.get("health_kpis"), dict) else {}
+        tf = _kpi_scalar(hk.get("turns_to_first_edit"))
+        if tf is not None:
+            b["turns_to_first_edit"].append(tf)
+        ze = _opt(hk.get("pct_sessions_zero_edits_gt_15_turns"))
+        if ze is not None:
+            b["zero_edit_pct"].append(ze)
+        tr = hk.get("ttft_by_route")
+        if isinstance(tr, dict):
+            tl = _kpi_scalar(tr.get("local"), "p50_ms")
+            if tl is not None:
+                b["ttft_local_ms"].append(tl)
         for dst, srcs in (("brier", ("brier_after",)), ("ece", ("ece_after",)), ("loss", ("loss_after",))):
             for s in srcs:
                 v = _opt(ln.get(s))
@@ -228,7 +293,20 @@ def finalize(buckets: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
             "max_tokens_per_hr": b["max_tokens"],
             "dpo_pairs_per_hr": b["dpo_pairs"],
             "rsi_cycles": b["rsi_cycles"],
+            "ttft_local_p50_ms": _p50(b["ttft_local_ms"]),
+            "turns_to_first_edit_p50": _p50(b["turns_to_first_edit"]),
+            "zero_edit_spin_pct": round(statistics.fmean(b["zero_edit_pct"]), 2) if b["zero_edit_pct"] else None,
+            "kj_per_verified_pass": (
+                round(b["joules"] / 1000.0 / max(1, b["verified_passes"]), 4) if b["rsi_cycles"] and b["joules"] > 0 else None
+            ),
         }
+        # ktok per merged PR; fall back to verified sessions when no merge commits were seen.
+        denom = b["merged_prs"] or b["verified_passes"]
+        row["ktok_per_merged_pr"] = round(b["out_tokens_all"] / 1000.0 / denom, 3) if denom and b["out_tokens_all"] else None
+        kwh = b["joules"] / 3_600_000.0
+        row["delta_pass_at_1_per_gpu_kwh"] = (
+            round(b["delta_pass_at_1"] / kwh, 4) if b["delta_pass_n"] and kwh > 0 else None
+        )
         for k in ("brier", "ece", "loss"):
             cur = b[k]
             row[k] = cur
@@ -282,6 +360,21 @@ def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt
         lines.append("| — | 0 | — | — | — | 0 | 0 | — | — | — |")
     lines += [
         "",
+        "## Economics, Latency & Spin",
+        "",
+        "| Hour (UTC) | TTFT local p50 ms | turns→first edit p50 | zero-edit spin % | kJ / verified pass | ktok / merged PR | Δpass@1 / GPU-kWh |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['hour']} | {_f(r.get('ttft_local_p50_ms'), 1)} | {_f(r.get('turns_to_first_edit_p50'), 1)} | "
+            f"{_f(r.get('zero_edit_spin_pct'), 1)} | {_f(r.get('kj_per_verified_pass'), 3)} | "
+            f"{_f(r.get('ktok_per_merged_pr'), 2)} | {_f(r.get('delta_pass_at_1_per_gpu_kwh'), 3)} |"
+        )
+    if not rows:
+        lines.append("| — | — | — | — | — | — | — |")
+    lines += [
+        "",
         "## Roofline Utilization (vs hardware theoretical limits)",
         "",
         "| Hour (UTC) | GPU0 Inkling tok/s (util of ~420) | GPU1 Qwen tok/s (util of ~460) | Axon compile ms (vs ~100ms) | Loopgate proxy ms (vs <5ms) |",
@@ -324,6 +417,7 @@ def run_sweep(
     now: dt.datetime | None = None,
     window_h: int = 24,
     out_dir: Path | None = None,
+    merged_pr_repo: Path | str | None = None,
 ) -> dict[str, Any]:
     now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     start = now - dt.timedelta(hours=window_h)
@@ -352,6 +446,7 @@ def run_sweep(
         turns=loopgate("turnrefs") + loopgate("turns"),
         tool_joins=loopgate("tool-joins"),
         pref_pairs=loopgate("preference-pairs"),
+        merged_pr_times=count_merged_pr_times(Path(merged_pr_repo), start, now) if merged_pr_repo else (),
         window_h=window_h,
     )
     rows = finalize(buckets)
@@ -379,8 +474,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--loopgate-dir", type=Path, default=DEFAULT_LOOPGATE_DIR)
     ap.add_argument("--window-h", type=int, default=24)
     ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--merged-pr-repo", type=Path, default=None,
+                    help="git repo whose merge commits count as merged PRs (default: verified-session fallback)")
     args = ap.parse_args(argv)
-    rec = run_sweep(args.telemetry_dir, args.loopgate_dir, window_h=args.window_h, out_dir=args.out_dir)
+    rec = run_sweep(args.telemetry_dir, args.loopgate_dir, window_h=args.window_h, out_dir=args.out_dir,
+                    merged_pr_repo=args.merged_pr_repo)
     print(json.dumps(rec["summary"], sort_keys=True))
     return 0
 

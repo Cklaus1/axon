@@ -26,6 +26,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import re
 import shlex
 import statistics
 import subprocess
@@ -193,6 +194,46 @@ def latest_compilebench_run(compilebench_dir: Path) -> Path | None:
     return runs[-1] if runs else None
 
 
+_USE_IMPORT_RE = re.compile(r"^\s*use\s+", re.MULTILINE)
+# Multi-file harness fixtures / deliberate-failure demos: never standalone-checkable.
+NON_STANDALONE_AXON_MODULES = frozenset({"contained_violation.ax"})
+
+
+def resolve_axon_bin(axon_root: Path, compilebench_dir: Path | None = None) -> Path | None:
+    """First existing axon binary: compilebench toolchain release, repo release, repo debug."""
+    candidates: list[Path] = []
+    if compilebench_dir is not None:
+        candidates.append(Path(compilebench_dir) / ".toolchains" / "axon-target" / "release" / "axon")
+    candidates.append(axon_root / "target" / "release" / "axon")
+    candidates.append(axon_root / "target" / "debug" / "axon")
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def is_standalone_axon_module(path: Path) -> bool:
+    """True when the `.ax` file needs no sibling module (`use ...`) and is not a known fixture."""
+    if path.name in NON_STANDALONE_AXON_MODULES:
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _USE_IMPORT_RE.search(text) is None
+
+
+def select_standalone_axon_modules(examples_dir: Path, limit: int = AXON_CHECK_MODULES) -> list[Path]:
+    """Up to `limit` sorted standalone `.ax` files (a multi-file example must not cause a false revert)."""
+    picked: list[Path] = []
+    for p in sorted(Path(examples_dir).glob("*.ax")):
+        if is_standalone_axon_module(p):
+            picked.append(p)
+            if len(picked) >= limit:
+                break
+    return picked
+
+
 def run_axon_cycle(
     *,
     out_dir: Path,
@@ -210,9 +251,9 @@ def run_axon_cycle(
 
     check: dict[str, Any] | None = None
     if not dry_run:
-        axon_bin = axon_root / "target" / "debug" / "axon"
-        modules = sorted((axon_root / "examples" / "asi").glob("*.ax"))[:AXON_CHECK_MODULES]
-        if axon_bin.is_file() and modules:
+        axon_bin = resolve_axon_bin(axon_root, compilebench_dir)
+        modules = select_standalone_axon_modules(axon_root / "examples" / "asi")
+        if axon_bin is not None and modules:
             passed, total_ms = 0, 0.0
             for m in modules:
                 res = cmd_fn([str(axon_bin), "check", str(m)], timeout_s=AXON_CHECK_TIMEOUT_S, cwd=axon_root)
