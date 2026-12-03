@@ -284,6 +284,11 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _safe_int(val: Any) -> int | None:
+    f = _safe_float(val)
+    return int(f) if f is not None else None
+
+
 def query_gpu0_telemetry() -> dict[str, float | None]:
     """Safely query ONLY GPU 0 via `nvidia-smi -i 0`. NEVER touches GPU 1."""
     empty = {"power_w": None, "gpu_mem_mb": None, "gpu_util_pct": None}
@@ -1168,7 +1173,317 @@ def write_report(cfg: RunnerConfig, now_utc: dt.datetime | None = None) -> Path:
     return cfg.report_path
 
 
+
+# Fusen outcome endpoint (default; env override)
+DEFAULT_FUSEN_OUTCOME_URL = os.environ.get("FUSEN_OUTCOME_URL", "http://127.0.0.1:18496/v1/fusen/outcome")
+
+# DPO sources consumed by the KL-anchored conciseness training stage
+ALL_DPO_SOURCES = (
+    "harvested_dpo_pairs.jsonl",
+    "shadow_dpo_pairs.jsonl",
+    "local_distill_dpo.jsonl",
+    "failure_recovery_dpo.jsonl",
+    "trainloop_verified_trajectories.jsonl",
+)
+
+# Arm-classifier keys for turnref outcomes
+ARM_INKLING_MODEL_KEYS = ("Inkling-2-Mini",)
+ARM_QWEN_MODEL_KEYS = ("Qwen3.8-Flash-Next", "claude-qwen")
+
 EDITSWAP_MANIFEST_PATH = Path("/var/lib/axon-forge/editswap/active/eval_manifest.json")
+
+
+def _read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except OSError:
+        return []
+    return rows
+
+
+def _turnref_ts(rec: dict[str, Any]) -> dt.datetime | None:
+    for key in ("ts", "timestamp", "created_at", "time"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = dt.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.astimezone(dt.timezone.utc)
+    return None
+
+
+def _turnref_model(rec: dict[str, Any]) -> str:
+    """Model string for a turnref row, checking the usual nested/flat keys."""
+    out = rec.get("output") if isinstance(rec.get("output"), dict) else {}
+    inp = rec.get("input") if isinstance(rec.get("input"), dict) else {}
+    for cand in (rec.get("upstream_model"), out.get("model"), inp.get("model"),
+                 rec.get("model"), rec.get("requested_model")):
+        if isinstance(cand, str) and cand.strip():
+            return cand
+    return ""
+
+
+def _turnref_arm(rec: dict[str, Any]) -> str | None:
+    model = _turnref_model(rec)
+    if any(k in model for k in ARM_INKLING_MODEL_KEYS):
+        return "gpu0_inkling"
+    if any(k in model for k in ARM_QWEN_MODEL_KEYS):
+        return "gpu1_qwen"
+    return None
+
+
+def _turnref_success(rec: dict[str, Any]) -> bool | None:
+    for src in (rec, rec.get("outcome"), rec.get("verification")):
+        if not isinstance(src, dict):
+            continue
+        if "verified" in src and src.get("verified") is not True:
+            return None
+        for key in ("success", "ok", "passed", "verified_pass"):
+            if isinstance(src.get(key), bool):
+                return bool(src[key])
+    return None
+
+
+def collect_arm_outcomes_from_window(
+    turnrefs_dir: Path | str,
+    since_day: str | None = None,
+    *,
+    max_updates: int = 40,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Verified per-arm turn/session outcomes for a cycle window (bounded to `max_updates`)."""
+    path = Path(turnrefs_dir)
+    cutoff: dt.datetime | None = None
+    if since_day and str(since_day).strip().lower() not in ("", "all"):
+        try:
+            cutoff = dt.datetime.strptime(str(since_day).strip(), "%Y-%m-%d").replace(
+                tzinfo=dt.timezone.utc)
+        except ValueError:
+            cutoff = None
+    try:
+        if path.is_file():
+            files = [path]
+        elif path.is_dir():
+            files = sorted(path.glob("turnrefs-*.jsonl")) or sorted(path.glob("*.jsonl"))
+        else:
+            files = []
+    except OSError:
+        files = []
+
+    arm_outcomes: list[dict[str, Any]] = []
+    sessions: dict[tuple[str, str], bool] = {}
+    scanned = 0
+    truncated = False
+    for fp in files:
+        for rec in _read_jsonl_rows(fp):
+            scanned += 1
+            if cutoff is not None:
+                ts = _turnref_ts(rec)
+                if ts is not None and ts < cutoff:
+                    continue
+            arm = _turnref_arm(rec)
+            if arm is None:
+                continue
+            success = _turnref_success(rec)
+            if success is None:
+                continue
+            if len(arm_outcomes) < max_updates:
+                arm_outcomes.append({"arm": arm, "success": success, "verified": True})
+            else:
+                truncated = True
+            sid = str(rec.get("session_id") or rec.get("turn_id") or "")
+            if sid:
+                key = (arm, sid)
+                sessions[key] = bool(sessions.get(key)) and success
+    counts: dict[str, dict[str, int]] = {
+        arm: {"total": 0, "success": 0} for arm in ("gpu0_inkling", "gpu1_qwen")
+    }
+    for item in arm_outcomes:
+        c = counts[item["arm"]]
+        c["total"] += 1
+        c["success"] += int(item["success"])
+    return {
+        "arm_outcomes": arm_outcomes,
+        "counts": counts,
+        "sessions_scanned": len(sessions),
+        "rows_scanned": scanned,
+        "truncated": truncated,
+        "files_scanned": len(files),
+    }
+
+
+def push_fusen_outcome_feedback(
+    arm_outcomes: list[dict[str, Any]],
+    shadow_agreement: float | None = None,
+    shadow_samples: int = 0,
+    fusen_url: str = DEFAULT_FUSEN_OUTCOME_URL,
+    timeout_s: float = 3.0,
+    http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Fail-soft push of verified arm outcomes (+ shadow agreement) to the Fusen router."""
+    post = http_post or default_http_json
+    pushed = 0
+    shadow_pushed = False
+    errors: list[str] = []
+    for item in list(arm_outcomes or [])[:40]:
+        arm = item.get("arm")
+        if arm not in ("gpu0_inkling", "gpu1_qwen") or item.get("verified") is not True:
+            continue
+        payload = {"arm": arm, "success": bool(item.get("success")), "verified": True}
+        try:
+            status, body = post("POST", fusen_url, payload, timeout_s=timeout_s)
+        except Exception as exc:  # never crash a cycle because Fusen is restarting
+            errors.append(f"arm:{arm}:{str(exc)[:120]}")
+            continue
+        if int(status) >= 400:
+            errors.append(f"arm:{arm}:http_{status}:{str((body or {}).get('error'))[:80]}")
+            continue
+        pushed += 1
+    if int(shadow_samples or 0) > 0:
+        payload = {"shadow_agreement": shadow_agreement, "samples": int(shadow_samples)}
+        try:
+            status, body = post("POST", fusen_url, payload, timeout_s=timeout_s)
+        except Exception as exc:
+            errors.append(f"shadow:{str(exc)[:120]}")
+        else:
+            if int(status) >= 400:
+                errors.append(f"shadow:http_{status}:{str((body or {}).get('error'))[:80]}")
+            else:
+                shadow_pushed = True
+    return {"pushed": pushed, "shadow_pushed": shadow_pushed, "errors": errors}
+
+
+def _extract_mined_count(stdout: str) -> int:
+    """Mined-pair count reported by `wave5-data-ops.js mine` (0 when silent)."""
+    obj = _extract_last_json_object(stdout)
+    if not obj:
+        return 0
+    for key in ("mined", "pairs", "written", "count", "total"):
+        val = _safe_int(obj.get(key))
+        if val and val > 0:
+            return val
+    return 0
+
+
+def mine_failure_recovery_dpo(
+    trainloop_root: Path | str,
+    data_dir: Path | str,
+    out_path: Path | str,
+    since_day: str | None,
+    limit: int = 200,
+    *,
+    run_cmd_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Mine failure->recovery DPO pairs via trainloop `wave5-data-ops.js` (fail-soft)."""
+    cmd = [
+        "node",
+        str(Path(trainloop_root) / "tools" / "wave5-data-ops.js"),
+        "mine",
+        "--in", str(data_dir),
+        "--since", str(since_day or "all"),
+        "--out", str(out_path),
+        "--limit", str(int(limit)),
+    ]
+    try:
+        res = (run_cmd_fn or default_run_cmd)(cmd, timeout_s=120.0)
+    except Exception as exc:
+        return {"ok": False, "mined": 0, "out_path": str(out_path), "cmd": cmd,
+                "error": str(exc)[:200]}
+    res = res if isinstance(res, dict) else {}
+    rc = int(res.get("returncode", res.get("rc", -1)))
+    if rc != 0:
+        return {"ok": False, "mined": 0, "out_path": str(out_path), "cmd": cmd,
+                "error": (res.get("stderr") or res.get("stdout") or f"rc={rc}")[:200]}
+    mined = _extract_mined_count(res.get("stdout") or "")
+    if not mined:
+        try:
+            with Path(out_path).open("r", encoding="utf-8", errors="replace") as fh:
+                mined = sum(1 for line in fh if line.strip())
+        except OSError:
+            mined = 0
+    return {"ok": True, "mined": mined, "out_path": str(out_path), "cmd": cmd, "error": None}
+
+
+def build_kl_woud_train_cmd(
+    trainer_path: Path | str,
+    trajectories: Path | str,
+    out_dir: Path | str,
+    dpo_sources: list[Path | str] | None = None,
+    *,
+    python_exe: str = sys.executable,
+    kl_lambda: float = 0.05,
+    max_delta_norm: float = 0.04,
+    max_chosen_chars: int = 1800,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """KL-anchored conciseness DPO command over all available DPO sources."""
+    sources = [str(p) for p in (dpo_sources or ALL_DPO_SOURCES) if str(p).strip()]
+    cmd = [
+        python_exe, str(trainer_path),
+        "--trajectories", str(trajectories),
+        "--out-dir", str(out_dir),
+        "--merge-dpo-sources", ",".join(sources),
+        "--kl-lambda", str(kl_lambda),
+        "--max-delta-norm", str(max_delta_norm),
+        "--max-chosen-chars", str(max_chosen_chars),
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    return cmd
+
+
+def collect_dpo_sources(intake_dir: Path | str) -> list[Path]:
+    """The DPO sources that actually exist on disk, in `ALL_DPO_SOURCES` order."""
+    base = Path(intake_dir)
+    return [base / name for name in ALL_DPO_SOURCES if (base / name).is_file()]
+
+
+def maybe_run_kl_woud_dpo_training(
+    cfg: RunnerConfig,
+    *,
+    run_cmd_fn: Callable[..., dict[str, Any]] | None = None,
+    trainer_path: Path | str | None = None,
+    out_dir: Path | str | None = None,
+    extra_args: list[str] | None = None,
+) -> dict[str, Any]:
+    """Hook used by `run_cycle`: train only when new DPO pairs are present (fail-soft)."""
+    intake = Path(cfg.intake_dir)
+    sources = collect_dpo_sources(intake)
+    pairs = sum(len(_read_jsonl_rows(p)) for p in sources)
+    if not sources or pairs <= 0:
+        return {"ran": False, "reason": "no_new_dpo_pairs", "dpo_sources_used": [],
+                "pairs": pairs, "cmd": []}
+    trainer = Path(trainer_path or (Path(__file__).resolve().parent / "inkling_woud_trainer.py"))
+    trajectories = intake / "trainloop_verified_trajectories.jsonl"
+    cmd = build_kl_woud_train_cmd(
+        trainer, trajectories,
+        out_dir or (Path(cfg.telemetry_dir) / "kl_woud_dpo"),
+        sources, extra_args=extra_args,
+    )
+    try:
+        res = (run_cmd_fn or default_run_cmd)(cmd, timeout_s=cfg.subprocess_timeout_s)
+    except Exception as exc:
+        return {"ran": True, "ok": False, "error": str(exc)[:200],
+                "dpo_sources_used": [p.name for p in sources], "pairs": 0, "cmd": cmd}
+    res = res if isinstance(res, dict) else {}
+    rc = int(res.get("returncode", res.get("rc", -1)))
+    return {"ran": True, "ok": rc == 0, "error": None if rc == 0 else str(res.get("stderr"))[:200],
+            "dpo_sources_used": [p.name for p in sources],
+            "pairs": pairs, "cmd": cmd}
 
 
 def _read_json_file(path: Path | None) -> dict[str, Any] | None:
@@ -1607,8 +1922,16 @@ class LoopgateRSIRunner:
         gpu_fn: Callable[[], dict[str, float | None]] = query_gpu0_telemetry,
         now_fn: Callable[[], dt.datetime] = utc_now,
         probe_evaluator: Callable[[dict[str, Any]], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+        woud_trainer_path: Path | str | None = None,
+        fusen_outcome_url: str | None = None,
+        fusen_http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
     ) -> None:
         self.cfg = config or RunnerConfig()
+        self.woud_trainer_path = Path(
+            woud_trainer_path or (Path(__file__).resolve().parent / "inkling_woud_trainer.py"))
+        self.fusen_outcome_url = fusen_outcome_url or os.environ.get(
+            "FUSEN_OUTCOME_URL", DEFAULT_FUSEN_OUTCOME_URL)
+        self.fusen_http_post = fusen_http_post
         self.cmd_fn = cmd_fn
         self.http_fn = http_fn
         self.gpu_fn = gpu_fn
@@ -1711,6 +2034,9 @@ class LoopgateRSIRunner:
                 "cal_ece_after": None,
                 "cal_temperature": None,
                 "cal_bias": None,
+                "dpo_sources_used": [],
+                "failure_recovery_mined": 0,
+                "kl_woud_dpo": {},
             },
             "resources": {
                 "power_w_before": None,
@@ -1840,6 +2166,33 @@ class LoopgateRSIRunner:
         rec["resources"]["gpu_util_pct_before"] = gpu_before.get("gpu_util_pct")
 
         timings = rec["stage_timings_ms"]
+
+        # ── Auto: verified arm outcomes -> Fusen feedback (fail-soft) ───────────
+        t0 = time.perf_counter()
+        arm_window = collect_arm_outcomes_from_window(self.cfg.capture_dir, since_day, max_updates=40)
+        shadow_grade_latest_early = _read_json_file(self.cfg.telemetry_dir / "shadow_grade_latest.json")
+        arm_push = push_fusen_outcome_feedback(
+            arm_window.get("arm_outcomes", []),
+            shadow_agreement=_safe_float((shadow_grade_latest_early or {}).get("shadow_agreement")),
+            shadow_samples=int((shadow_grade_latest_early or {}).get("samples") or 0),
+            fusen_url=self.fusen_outcome_url,
+            timeout_s=5.0,
+            http_post=self.fusen_http_post,
+        )
+        rec["fusion"] = {
+            "arm_outcomes_scanned": arm_window.get("rows_scanned", 0),
+            "arm_outcomes_recorded": len(arm_window.get("arm_outcomes", [])),
+            "arm_counts": arm_window.get("counts", {}),
+            "pushed": arm_push.get("pushed", 0),
+            "shadow_pushed": bool(arm_push.get("shadow_pushed")),
+            "errors": arm_push.get("errors", []),
+        }
+        timings["fusen_outcome_push_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._emit_span(
+            trace_id, "fusen_outcome_push", timings["fusen_outcome_push_ms"],
+            meta={"pushed": rec["fusion"]["pushed"],
+                  "shadow_pushed": rec["fusion"]["shadow_pushed"]},
+        )
         funnel = rec["data_funnel"]
         learning = rec["learning"]
         errors: list[str] = rec["errors"]
@@ -2174,6 +2527,42 @@ class LoopgateRSIRunner:
                 rec["alerts"].append(f"Adapter candidate rejected: {', '.join(gate_reasons)}")
             # Advance outcome watermark so we wait for fresh outcomes before retrying LoRA
             state["last_lora_outcome_count"] = total_verified_outcomes
+
+        # ── Stage 9: KL-anchored conciseness DPO over all 5 DPO sources ─────
+        if mode != "report":
+            t0 = time.perf_counter()
+            try:
+                mine_res = mine_failure_recovery_dpo(
+                    self.cfg.trainloop_tools_dir.parent,
+                    self.cfg.capture_dir,
+                    Path(self.cfg.intake_dir) / "failure_recovery_dpo.jsonl",
+                    since_day,
+                    limit=200,
+                    run_cmd_fn=self.cmd_fn,
+                )
+            except Exception as exc:  # fail-soft: mining must never break a cycle
+                mine_res = {"ok": False, "mined": 0, "error": str(exc)[:200]}
+            learning["failure_recovery_mined"] = int(mine_res.get("mined") or 0)
+            if not mine_res.get("ok") and mine_res.get("error"):
+                rec["errors"].append(f"mine_failure_recovery_dpo: {mine_res['error']}")
+            dpo_train = maybe_run_kl_woud_dpo_training(
+                self.cfg, run_cmd_fn=self.cmd_fn, trainer_path=self.woud_trainer_path,
+            )
+            learning["dpo_sources_used"] = dpo_train.get("dpo_sources_used", [])
+            learning["kl_woud_dpo"] = {
+                "ran": dpo_train.get("ran"), "ok": dpo_train.get("ok"),
+                "pairs": dpo_train.get("pairs"), "reason": dpo_train.get("reason"),
+                "cmd": dpo_train.get("cmd", []),
+            }
+            if dpo_train.get("error"):
+                rec["errors"].append(f"kl_woud_dpo: {dpo_train['error']}")
+            timings["kl_woud_dpo_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._emit_span(
+                trace_id, "kl_woud_dpo", timings["kl_woud_dpo_ms"],
+                status="ok" if dpo_train.get("ok") else "skipped",
+                meta={"sources": len(dpo_train.get("dpo_sources_used", [])),
+                      "failure_recovery_mined": learning["failure_recovery_mined"]},
+            )
 
         # ── Final Resource & Energy Telemetry ───────────────────────────────
         gpu_after = self.gpu_fn()
