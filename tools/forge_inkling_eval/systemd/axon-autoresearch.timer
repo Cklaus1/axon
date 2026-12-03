@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Axon autoresearch hourly at :20 UTC
+
+[Timer]
+OnCalendar=*-*-* *:20:00 UTC
+RandomizedDelaySec=15
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

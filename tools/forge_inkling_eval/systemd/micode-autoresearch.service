@@ -1,0 +1,13 @@
+[Unit]
+Description=MiCode ecosystem autoresearch cycle (CPU-only, evo blackout 07:25Z-09:55Z enforced in code)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/ecosystem_autoresearch.py --target micode
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

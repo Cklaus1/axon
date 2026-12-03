@@ -997,6 +997,9 @@ def generate_markdown_report(
             ]
         )
 
+    if latest is not None and isinstance(latest.get("diagnostics"), dict) and "improvements" in latest["diagnostics"]:
+        lines.extend(_render_diagnostics_lines(latest["diagnostics"]))
+
     lines.extend(
         [
             "",
@@ -1158,6 +1161,128 @@ def write_report(cfg: RunnerConfig, now_utc: dt.datetime | None = None) -> Path:
     tmp.write_text(md, encoding="utf-8")
     os.replace(tmp, cfg.report_path)
     return cfg.report_path
+
+
+EDITSWAP_MANIFEST_PATH = Path("/var/lib/axon-forge/editswap/active/eval_manifest.json")
+
+
+def _read_json_file(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def build_cycle_diagnostics(
+    record: dict[str, Any],
+    prev_record: dict[str, Any] | None,
+    shadow_grade: dict[str, Any] | None = None,
+    editswap_manifest: dict[str, Any] | None = None,
+    kpis: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Post-cycle diagnostics: improvements, performance, issues, ranked next experiments."""
+    ln = record.get("learning") or {}
+    prev_ln = (prev_record or {}).get("learning") or {}
+    funnel = record.get("data_funnel") or {}
+    st_ms = record.get("stage_timings_ms") or {}
+    shadow_grade = shadow_grade or {}
+    editswap_manifest = editswap_manifest or {}
+    kpis = kpis or {}
+
+    def _delta(key_delta: str, key_after: str) -> float | None:
+        d = _safe_float(ln.get(key_delta))
+        if d is not None:
+            return d
+        cur, prev = _safe_float(ln.get(key_after)), _safe_float(prev_ln.get(key_after))
+        return round(cur - prev, 6) if cur is not None and prev is not None else None
+
+    loss_b, loss_a = _safe_float(ln.get("loss_before")), _safe_float(ln.get("loss_after"))
+    loss_delta = round(loss_a - loss_b, 6) if loss_a is not None and loss_b is not None else None
+    shadow_agreement = _safe_float(
+        shadow_grade.get("agreement", shadow_grade.get("shadow_agreement", kpis.get("shadow_agreement")))
+    )
+    editswap_loss = _safe_float(
+        editswap_manifest.get("eval_loss", editswap_manifest.get("loss", editswap_manifest.get("editswap_loss")))
+    )
+    improvements = {
+        "brier_delta": _delta("brier_delta", "brier_after"),
+        "ece_delta": _delta("ece_delta", "ece_after"),
+        "loss_delta": loss_delta,
+        "shadow_agreement": shadow_agreement,
+        "editswap_loss": editswap_loss,
+    }
+
+    flags: list[str] = []
+    if (_safe_float(st_ms.get("curate_ms")) or 0.0) > 3000.0:
+        flags.append("curate_ms>3000")
+    if (_safe_float(st_ms.get("total_ms")) or 0.0) > 30000.0:
+        flags.append("total_ms>30000")
+    performance = {"stage_ms": {k: st_ms.get(k) for k in sorted(st_ms)}, "flags": flags}
+
+    issues: list[str] = []
+    if int(funnel.get("hard_outcome_verified_passes", 0) or 0) == 0:
+        issues.append("hard_outcome_verified_passes==0")
+    if shadow_agreement is not None and shadow_agreement < 0.80:
+        issues.append("shadow_agreement<0.80")
+    if int(ln.get("wrong_acc", 0) or 0) > 0:
+        issues.append("wrong_acc>0")
+    if int(_safe_float(kpis.get("max_tokens_truncations")) or 0) > 10:
+        issues.append("max_tokens_truncations>10")
+    if (_safe_float(kpis.get("upstream_model_null_pct")) or 0.0) > 20.0:
+        issues.append("upstream_model_null_pct>20")
+
+    plan: list[tuple[int, str]] = []
+    if "wrong_acc>0" in issues:
+        plan.append((0, "Block promotion and replay canary probes to find the wrong_acc regression source"))
+    if "hard_outcome_verified_passes==0" in issues:
+        plan.append((1, "Run compilebench/harnessbench to mint hard-verified outcomes before the next LoRA"))
+    if "shadow_agreement<0.80" in issues:
+        plan.append((2, "Audit shadow-vs-primary disagreements and re-calibrate RLCD temperature"))
+    if "upstream_model_null_pct>20" in issues:
+        plan.append((3, "Fix upstream model attribution in capture (null model rate too high)"))
+    if "max_tokens_truncations>10" in issues:
+        plan.append((4, "Raise max_tokens or trim prompts for truncating sessions"))
+    if "curate_ms>3000" in flags:
+        plan.append((5, "Verify --cursor incremental curate is active (curate_cursor.json) to cut curate latency"))
+    if "total_ms>30000" in flags:
+        plan.append((6, "Profile the slowest stage and defer GPU work off the fast path"))
+    if improvements["brier_delta"] is not None and improvements["brier_delta"] >= 0:
+        plan.append((7, "Brier did not improve: widen calibration samples or adjust LoRA rank/steps"))
+    if improvements["ece_delta"] is not None and improvements["ece_delta"] > 0:
+        plan.append((8, "ECE worsened: re-fit temperature/bias on fresher outcomes"))
+    if not plan:
+        plan.append((9, "No blocking issues: keep cadence and grow outcome-backed data toward next LoRA watermark"))
+    next_experiments = [txt for _, txt in sorted(plan, key=lambda x: x[0])]
+    return {
+        "improvements": improvements,
+        "performance": performance,
+        "issues": issues,
+        "next_experiments": next_experiments,
+    }
+
+
+def _render_diagnostics_lines(diag: dict[str, Any]) -> list[str]:
+    imp = diag.get("improvements") or {}
+    perf = diag.get("performance") or {}
+    st = perf.get("stage_ms") or {}
+    lines = [
+        "",
+        "## Post-Cycle Diagnostics & Next Experiments",
+        "",
+        f"- **Improvements:** Δbrier `{_fmt_num(imp.get('brier_delta'))}`, Δece `{_fmt_num(imp.get('ece_delta'))}`, "
+        f"Δloss `{_fmt_num(imp.get('loss_delta'))}`, shadow_agreement `{_fmt_num(imp.get('shadow_agreement'), 3)}`, "
+        f"editswap_loss `{_fmt_num(imp.get('editswap_loss'))}`",
+        f"- **Performance:** curate `{_fmt_num(st.get('curate_ms'), 1, ' ms')}`, total `{_fmt_num(st.get('total_ms'), 1, ' ms')}`, "
+        f"flags `{', '.join(perf.get('flags') or []) or 'none'}`",
+        f"- **Issues:** {', '.join('`%s`' % i for i in diag.get('issues') or []) or '✅ none'}",
+        "- **Next experiments (ranked):**",
+    ]
+    for i, exp in enumerate(diag.get("next_experiments") or [], 1):
+        lines.append(f"  {i}. {exp}")
+    return lines
 
 
 # ── Core Two-Speed RSI Orchestrator ─────────────────────────────────────────
@@ -1457,6 +1582,8 @@ class LoopgateRSIRunner:
         ]
         if dry_run:
             curate_cmd.append("--dry-run")
+        elif mode == "fast":
+            curate_cmd.extend(["--cursor", str(self.cfg.telemetry_dir / "curate_cursor.json")])
         curate_res = self.cmd_fn(curate_cmd, timeout_s=self.cfg.subprocess_timeout_s)
         timings["curate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         outcomes_loaded = 0
@@ -1787,6 +1914,17 @@ class LoopgateRSIRunner:
             status=rec["status"],
             meta={"promoted": learning["promoted"], "lora_triggered": rec["lora_triggered"]},
         )
+        prev_rows = load_ledger(self.cfg.ledger_path, max_rows=5)
+        try:
+            rec["diagnostics"] = build_cycle_diagnostics(
+                rec,
+                prev_rows[-1] if prev_rows else None,
+                shadow_grade=_read_json_file(self.cfg.telemetry_dir / "shadow_grade_latest.json"),
+                editswap_manifest=_read_json_file(EDITSWAP_MANIFEST_PATH),
+                kpis=_read_json_file(self.cfg.telemetry_dir / "loopgate_kpis.json"),
+            )
+        except Exception as exc:  # diagnostics must never break a cycle
+            rec["diagnostics"] = {"error": str(exc)[:160]}
         append_ledger(self.cfg.ledger_path, rec)
         write_report(self.cfg, now_utc=now)
         return rec
