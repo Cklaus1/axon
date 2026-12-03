@@ -17,7 +17,8 @@ Components:
 
 Safety rules enforced here:
   1. Hard blackout: GPU 0/1 serving and `evo` are NEVER touched inside
-     07:00Z-10:00Z UTC (margin around the 07:25Z-09:55Z window). Read-only
+     3:50 AM - 7:05 AM America/New_York (08:50Z-12:05Z in EST, 07:50Z-11:05Z
+     in EDT; margin around the 4:00-7:00 AM ET production window). Read-only
      status / dry-run checks are always allowed.
   2. Exclusive flock on /var/lib/axon-forge/telemetry/.auto_upgrade.lock.
   3. In-flight guard: never restart cere-inkling-dev, cere-inkling-dev-front,
@@ -56,6 +57,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+try:  # tz database may be absent on slim images; fall back to fixed EST/EDT
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+except Exception:  # noqa: BLE001
+    ET = None
+
 SCHEMA = "axon.auto_upgrade/1"
 
 TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
@@ -65,9 +72,15 @@ STATUS_MD_PATH = TELEMETRY_DIR / "AUTO_UPGRADE_STATUS.md"
 LAST_SHAS_PATH = TELEMETRY_DIR / "last_deployed_shas.json"
 EDITSWAP_MANIFEST = Path("/var/lib/axon-forge/editswap/active/eval_manifest.json")
 
-# Blackout (UTC), margin around the 07:25Z-09:55Z production window.
-BLACKOUT_START_MIN = 7 * 60
-BLACKOUT_END_MIN = 10 * 60
+# Blackout: 3:50 AM - 7:05 AM America/New_York (guards the 4:00-7:00 AM ET
+# production window; 08:50Z..12:04Z in EST, 07:50Z..11:04Z in EDT).
+BLACKOUT_START_MIN = 3 * 60 + 50
+BLACKOUT_END_MIN = 7 * 60 + 5
+BLACKOUT_LABEL = "03:50-07:05 America/New_York (08:50Z-12:05Z EST / 07:50Z-11:05Z EDT)"
+
+CARGO_BIN_DIRS = ("/root/.cargo/bin", "/home/cklaus/.cargo/bin")
+CERE_GPU0_STATUS = Path("/run/cere-inkling-dev/status.json")
+WARM_WEIGHTLAB_UNIT = "axon-forge-warm-weightlab.service"
 
 AXON_REPO = "/home/cklaus/projects/axon"
 CERE_REPO = "/home/cklaus/projects/aicoding/cere/ai-cere"
@@ -130,6 +143,11 @@ def default_runner(argv: list[str], cwd: str | None = None,
     full_env = dict(os.environ)
     if env:
         full_env.update(env)
+    # systemd services get a minimal PATH; make sure cargo is never ENOENT.
+    path = full_env.get("PATH", "")
+    missing = [d for d in CARGO_BIN_DIRS if d not in path.split(os.pathsep)]
+    if missing:
+        full_env["PATH"] = os.pathsep.join(missing + ([path] if path else []))
     try:
         p = subprocess.run(argv, cwd=cwd, env=full_env, capture_output=True,
                            text=True, timeout=timeout)
@@ -179,8 +197,53 @@ def default_ssh_runner(host: str, cmd: str) -> dict[str, Any]:
 
 
 def in_blackout(dt: datetime) -> bool:
-    minutes = dt.astimezone(timezone.utc).hour * 60 + dt.astimezone(timezone.utc).minute
+    """True inside 3:50-7:05 AM America/New_York; accepts UTC (or naive=UTC) datetimes."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if ET is not None:
+        local = dt.astimezone(ET)
+    else:  # fixed fallback: EST (-5); correct outside US DST only, unavailable otherwise
+        local = dt.astimezone(timezone(-5 * 3600))
+    minutes = local.hour * 60 + local.minute
     return BLACKOUT_START_MIN <= minutes < BLACKOUT_END_MIN
+
+
+def check_gpu0_reclaim_starvation(status_path, runner) -> dict:
+    """Reclaim GPU 0 for cere-inkling-dev when it is queued due to GPU0 app.
+
+    Reads `/run/cere-inkling-dev/status.json`; if it shows state == 'queued'
+    and `GPU0 app` in `why`, briefly stop axon-forge-warm-weightlab.service
+    (if active) so cere-inkling-dev can reclaim GPU 0. Best-effort: never
+    raises, never touches blackout.
+    """
+    out: dict = {"ok": True, "checked": False, "reclaimed": False, "why": ""}
+    try:
+        raw = Path(status_path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        out["why"] = f"unreadable status: {exc}"
+        return out
+    if not isinstance(data, dict):
+        out["why"] = "status not a dict"
+        return out
+    if data.get("state") != "queued":
+        out["why"] = f"state={data.get('state')!r} (not queued)"
+        return out
+    why = str(data.get("why") or "")
+    if "GPU0 app" not in why:
+        out["why"] = f"why={why!r} (no GPU0 app)"
+        return out
+    out["checked"] = True
+    res = runner(["systemctl", "is-active", "--quiet", WARM_WEIGHTLAB_UNIT], timeout=30)
+    if not (res or {}).get("ok"):
+        out["why"] = "warm-weightlab inactive; nothing to stop"
+        return out
+    out["why"] = f"queued for GPU0 app: {why}"
+    stop = runner(["systemctl", "stop", WARM_WEIGHTLAB_UNIT], timeout=120)
+    out["reclaimed"] = bool((stop or {}).get("ok"))
+    if not out["reclaimed"]:
+        out["why"] = str((stop or {}).get("stderr") or "stop failed") + " (`nag`: restart after reclaim)"
+    return out
 
 
 def parse_clock(value: str) -> datetime:
@@ -266,7 +329,7 @@ def render_status_md(runs: list[dict[str, Any]]) -> str:
     last = runs[-1]
     lines += [f"- last run: {last.get('started_utc', '-')} ({last.get('mode', '-')})",
               f"- blackout active at start: {last.get('blackout_active')}",
-              "- blackout window: 07:00Z-10:00Z UTC (GPU0 / GPU1 / evo hard guard)", "",
+              f"- blackout window: {BLACKOUT_LABEL} (GPU0 / GPU1 / evo hard guard)", "",
               "| component | status | head | wall_ms | detail |",
               "|---|---|---|---|---|"]
     for c in last.get("components", []):
@@ -492,7 +555,7 @@ class AutoUpgrader:
         if comp.gpu_serving and self.blackout():
             status = "skipped_blackout" if self.apply else "dry_run_blocked_blackout"
             self._record(comp.name, status, head,
-                         "07:00Z-10:00Z UTC hard blackout (GPU/evo untouched)", t0)
+                         f"{BLACKOUT_LABEL} hard blackout (GPU/evo untouched)", t0)
             return
         if not self.apply:
             self._record(comp.name, "dry_run_would_upgrade", head,
@@ -779,6 +842,12 @@ class AutoUpgrader:
             return
         if self._busy(comp, head, t0, "would restart cere-inkling-dev"):
             return
+        if self.apply and not self.blackout():
+            res = check_gpu0_reclaim_starvation(CERE_GPU0_STATUS, self.runner)
+            if res.get("checked"):
+                self._record("gpu0_reclaim",
+                             "reclaimed" if res.get("reclaimed") else "reclaim_failed",
+                             "", res.get("why", ""), t0)
         self._cere_cycle(
             comp, head, t0,
             install=["deploy/install-inkling-dev.sh", "--library", str(lib),
@@ -811,7 +880,7 @@ class AutoUpgrader:
         t0 = time.monotonic()
         if self.apply and self.blackout():       # never even open an ssh session
             self._record(comp.name, "skipped_blackout", "",
-                         "07:00Z-10:00Z UTC hard evo blackout", t0)
+                         f"{BLACKOUT_LABEL} hard evo blackout", t0)
             return
         h = self.evo_run(f"git -C {comp.repo} rev-parse HEAD")
         if not h["ok"]:
@@ -879,6 +948,34 @@ class AutoUpgrader:
         return False, why
 
     # -------------------------------------------------------- editswap pin
+    def _rsi_wrong_acc(self) -> list[Any]:
+        """wrong_acc from rsi_loop_state.json, else the latest ledger cycle."""
+        state = self.paths.state_dir / "rsi_loop_state.json"
+        try:
+            st = json.loads(state.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                vals = find_keys(st, {"wrong_acc"})
+                if vals:
+                    return vals
+        except (OSError, json.JSONDecodeError):
+            pass
+        ledger = self.paths.state_dir / "rsi_cycle_ledger.jsonl"
+        try:
+            lines = [ln for ln in ledger.read_text(encoding="utf-8").splitlines()
+                     if ln.strip()]
+            for ln in reversed(lines):
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    vals = find_keys(rec, {"wrong_acc"})
+                    if vals:
+                        return vals
+        except OSError:
+            pass
+        return []
+
     def run_editswap(self) -> None:
         t0 = time.monotonic()
         name = "editswap_active"
@@ -890,6 +987,10 @@ class AutoUpgrader:
         sha = str(man.get("adapter_weights_sha256", ""))
         compat = (man.get("parse_lora_compat") or {}).get("ok") is True
         wrong = find_keys(man, WRONG_KEYS)
+        if not wrong and man.get("kl_anchor_ok") is True and "wrong_acc" not in man:
+            # Manifest lacks an inline wrong_acc: fall back to the RSI loop
+            # state file / latest ledger cycle before blocking promotion.
+            wrong = self._rsi_wrong_acc()
         wrong_ok = bool(wrong) and all(str(w) in ("0", "False") for w in wrong)
         if not (sha and compat and wrong_ok):
             self._record(name, "skipped_not_eligible", sha,
@@ -970,11 +1071,11 @@ def record_run(record: dict[str, Any], paths: Paths) -> None:
 def run_self_test() -> dict[str, Any]:
     """Offline invariants; never touches the network, repos or systemd."""
     def at(h: int, m: int) -> datetime:
-        return datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)
+        return datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)  # EST (UTC-5)
     checks = {
-        "blackout_0700": in_blackout(at(7, 0)), "blackout_0725": in_blackout(at(7, 25)),
-        "blackout_0950": in_blackout(at(9, 50)),
-        "open_0659": not in_blackout(at(6, 59)), "open_1000": not in_blackout(at(10, 0)),
+        "blackout_0850": in_blackout(at(8, 50)), "blackout_0950": in_blackout(at(9, 50)),
+        "blackout_1204": in_blackout(at(12, 4)),
+        "open_0849": not in_blackout(at(8, 49)), "open_1205": not in_blackout(at(12, 5)),
         "open_0100": not in_blackout(at(1, 0)),
         "watch_dir": watch_hit(["crates/a/b.rs"], ["crates"]),
         "watch_miss": not watch_hit(["docs/a.md"], ["crates"]),

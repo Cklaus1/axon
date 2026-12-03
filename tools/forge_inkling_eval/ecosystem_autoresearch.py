@@ -4,7 +4,7 @@ Ecosystem autoresearch loop for the Axon compiler (compilebench) and MiCode (har
 
 Each cycle is cheap, CPU-only, and append-only:
 
-  --target axon    latest `compilebench` records (or, without --dry-run, a fast 10-module
+  --target axon    latest `compilebench` records (or, without --dry-run, a fast 25-module
                    `axon check`) -> `autoresearch.axon/1` row in autoresearch_axon_ledger.jsonl
   --target micode  latest `harnessbench/results/runs-*.jsonl` (optionally a `--live-probe`)
                    -> `autoresearch.micode/1` row in autoresearch_micode_ledger.jsonl
@@ -12,7 +12,7 @@ Each cycle is cheap, CPU-only, and append-only:
   --target report  only regenerate AUTORESEARCH_REPORT.md (Loopgate RSI + Axon + MiCode)
 
 Every row carries `improvements`, `performance`, `issues`, `next_experiments`,
-`keep_or_revert`. A hard `evo` blackout (07:25Z-09:55Z) makes axon/micode/all return
+`keep_or_revert`. A hard `evo` blackout (03:50-07:05 America/New_York) makes axon/micode/all return
 `status: skipped_blackout` without touching anything.
 
 Stdlib only. The live-probe command for MiCode comes from $AUTORESEARCH_MICODE_PROBE_CMD
@@ -34,6 +34,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 SCHEMA_AXON = "autoresearch.axon/1"
 SCHEMA_MICODE = "autoresearch.micode/1"
@@ -43,13 +44,29 @@ DEFAULT_AXON_ROOT = Path("/home/cklaus/projects/axon")
 DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
 DEFAULT_HARNESSBENCH_DIR = Path("/home/cklaus/projects/aicoding/harnessbench")
 
-BLACKOUT_START = (7, 25)
-BLACKOUT_END = (9, 55)
+# EVO blackout window: 03:50-07:05 America/New_York (evals own the box).
+# Compared against UTC datetimes via the ET offset (DST-safe).
+BLACKOUT_TZ = ZoneInfo("America/New_York")
+BLACKOUT_START = (3, 50)
+BLACKOUT_END = (7, 5)
 
-AXON_CHECK_MODULES = 10
+AXON_CHECK_MODULES = 25
 AXON_CHECK_TIMEOUT_S = 60.0
 SLOW_CHECK_MS = 5000.0
 MICODE_MIN_SUCCESS = 0.80
+MICODE_CEILING_SCORE = 0.99
+MICODE_CEILING_RUNS = 3
+MICODE_CEILING_HARD_TIERS = [
+    "05-boundary-bug-sweep",
+    "06-recover-after-error",
+    "09-context-marathon",
+    "10-context-marathon-ledger",
+    "12-deprecated-call-sweep",
+]
+MICODE_CEILING_NEXT_EXPERIMENT = (
+    "Harness ceiling saturated (mean_score >= "
+    f"{MICODE_CEILING_SCORE:.2f} for {MICODE_CEILING_RUNS} consecutive runs): "
+    "escalate to the hard tier — " + ", ".join(MICODE_CEILING_HARD_TIERS))
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -64,9 +81,10 @@ def iso_utc(ts: dt.datetime) -> str:
 
 
 def is_in_evo_blackout(now_utc: dt.datetime) -> bool:
-    """True inside [07:25Z, 09:55Z)."""
+    """True inside [03:50, 07:05) America/New_York, given a UTC datetime."""
     t = now_utc.astimezone(dt.timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=dt.timezone.utc)
-    return BLACKOUT_START <= (t.hour, t.minute) < BLACKOUT_END
+    et = t.astimezone(BLACKOUT_TZ)
+    return BLACKOUT_START <= (et.hour, et.minute) < BLACKOUT_END
 
 
 def _num(val: Any) -> float | None:
@@ -357,6 +375,32 @@ def summarize_harnessbench_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _mean_score_of(row: dict[str, Any]) -> float | None:
+    perf = row.get("performance") or {}
+    return _num(perf.get("mean_score"))
+
+
+def ceiling_saturated(
+    current: float | None,
+    prior_rows: list[dict[str, Any]],
+    *,
+    threshold: float = MICODE_CEILING_SCORE,
+    needed: int = MICODE_CEILING_RUNS,
+) -> bool:
+    """True when `mean_score >= threshold` held for `needed` consecutive runs
+    (the current cycle plus recent ledger rows, newest first)."""
+    scores = [current] + [_mean_score_of(r) for r in prior_rows]
+    streak = 0
+    for val in scores:
+        if val is not None and val >= threshold:
+            streak += 1
+            if streak >= needed:
+                return True
+        else:
+            return False
+    return False
+
+
 def run_micode_cycle(
     *,
     out_dir: Path,
@@ -408,8 +452,13 @@ def run_micode_cycle(
         next_experiments.append("Group failing tasks by criteria type and fix the most common failing criterion first")
     if "tool_error_rate>0.20" in issues:
         next_experiments.append("Inspect tool-call errors per harness; tighten tool schemas for the top offender")
-    if not next_experiments:
-        next_experiments.append("No blockers: add a harder task tier to the next harnessbench run")
+    ceiling = ceiling_saturated(
+        summary["mean_score"] if summary else None,
+        read_jsonl(ledger, 50),
+    )
+    if ceiling:
+        issues.append("ceiling_saturated")
+        next_experiments.append(MICODE_CEILING_NEXT_EXPERIMENT)
 
     row = {
         "schema": SCHEMA_MICODE,
@@ -426,6 +475,9 @@ def run_micode_cycle(
         "next_experiments": next_experiments,
         "keep_or_revert": decide_keep_or_revert(issues, regressions),
     }
+    if ceiling:
+        row["ceiling_saturated"] = True
+        row["recommended_hard_tier"] = list(MICODE_CEILING_HARD_TIERS)
     if not dry_run:
         append_jsonl(ledger, row)
     return row
@@ -471,6 +523,8 @@ def render_report(out_dir: Path, now: dt.datetime) -> str:
         ]
         for i, exp in enumerate(row.get("next_experiments") or [], 1):
             lines.append(f"  {i}. {exp}")
+        if row.get("recommended_hard_tier"):
+            lines.append(f"- Recommended hard tier: `{', '.join(row['recommended_hard_tier'])}`")
     lines.append("")
     return "\n".join(lines)
 
@@ -498,7 +552,7 @@ def run(
 ) -> dict[str, Any]:
     now = now or utc_now()
     if target != "report" and is_in_evo_blackout(now):
-        return {"status": "skipped_blackout", "target": target, "ts": iso_utc(now), "reason": "evo_blackout_0725_0955Z"}
+        return {"status": "skipped_blackout", "target": target, "ts": iso_utc(now), "reason": "evo_blackout_0350_0705_et"}
     result: dict[str, Any] = {"status": "ok", "target": target, "ts": iso_utc(now), "dry_run": dry_run}
     if target in ("axon", "all"):
         result["axon"] = run_axon_cycle(

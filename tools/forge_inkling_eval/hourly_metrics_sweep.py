@@ -28,9 +28,18 @@ from typing import Any, Iterable
 
 SCHEMA = "axon.hourly_sweep/1"
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
-DEFAULT_LOOPGATE_DIR = Path(
+DEFAULT_TRAINING_DIR = Path(
     os.environ.get("TRAINLOOP_DATA_DIR", str(Path.home() / ".claude-code-router" / "training-data"))
 )
+DEFAULT_LOOPGATE_DIR = DEFAULT_TRAINING_DIR
+# The old /var/lib/axon-forge/turnrefs never existed; use it only as a fallback.
+LEGACY_TURNREFS_DIR = Path("/var/lib/axon-forge/turnrefs")
+ET_TZ = dt.timezone(dt.timedelta(hours=-5))  # EST fallback; zoneinfo when available
+try:
+    from zoneinfo import ZoneInfo
+    ET_TZ = ZoneInfo("America/New_York")
+except Exception:  # noqa: BLE001 — slim images without tzdata
+    pass
 
 # Theoretical hardware limits for roofline utilisation.
 ROOFLINE = {
@@ -334,7 +343,25 @@ def _f(v: Any, digits: int = 2) -> str:
     return "—" if v is None else f"{float(v):.{digits}f}"
 
 
-def fleet_rsi_summary(turnrefs_dir: Path | str = "/var/lib/axon-forge/turnrefs",
+def _hour_label(hk: str) -> str:
+    """UTC hour key ('2026-12-03T06:00Z', see `hour_key`) -> Eastern label ('2026-12-03 01:00 EST')."""
+    try:
+        d = dt.datetime.strptime(hk, "%Y-%m-%dT%H:%MZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return hk
+    return d.astimezone(ET_TZ).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def default_turnrefs_dir() -> Path:
+    """Training-data dir first; legacy turnrefs dir only if it exists and training-data doesn't."""
+    if DEFAULT_TRAINING_DIR.is_dir():
+        return DEFAULT_TRAINING_DIR
+    if LEGACY_TURNREFS_DIR.is_dir():
+        return LEGACY_TURNREFS_DIR
+    return DEFAULT_TRAINING_DIR
+
+
+def fleet_rsi_summary(turnrefs_dir: Path | str | None = None,
                       out_dir: Path | str = "/var/lib/axon-forge",
                       now: dt.datetime | None = None,
                       probe: bool = True) -> dict[str, Any] | None:
@@ -343,7 +370,8 @@ def fleet_rsi_summary(turnrefs_dir: Path | str = "/var/lib/axon-forge/turnrefs",
         import unified_fleet_rsi_ledger as ufl
 
         led = ufl.build_fleet_rsi_ledger(
-            turnrefs_dir=turnrefs_dir, out_dir=out_dir, now_utc=now, probe=probe)
+            turnrefs_dir=Path(turnrefs_dir) if turnrefs_dir else default_turnrefs_dir(),
+            out_dir=out_dir, now_utc=now, probe=probe, since="24h")
         econ = led["economics"]
         ded = led["deduped_local_vs_frontier"]
         return {
@@ -367,7 +395,7 @@ def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt
     lines = [
         "# Hourly Metrics Sweep",
         "",
-        f"_Generated {now.strftime('%Y-%m-%dT%H:%M:%SZ')} — schema `{SCHEMA}` — window {summary['window_h']}h (UTC hours)_",
+        f"_Generated {now.astimezone(ET_TZ).strftime('%Y-%m-%d %H:%M %Z')} — schema `{SCHEMA}` — window {summary['window_h']}h (ET hours; ledger `ts` stays UTC ISO)_",
         "",
         "## Summary",
         "",
@@ -376,12 +404,12 @@ def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt
         "",
         "## Hourly Rates",
         "",
-        "| Hour (UTC) | turns/hr | local % | cache_read % | tool_err % | max_tokens/hr | DPO/hr | Brier Δ | ECE Δ | Loss Δ |",
+        "| Hour (ET) | turns/hr | local % | cache_read % | tool_err % | max_tokens/hr | DPO/hr | Brier Δ | ECE Δ | Loss Δ |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| {r['hour']} | {r['turns_per_hr']} | {_f(r['local_route_pct'], 1)} | {_f(r['cache_read_pct'], 1)} | "
+            f"| {_hour_label(r['hour'])} | {r['turns_per_hr']} | {_f(r['local_route_pct'], 1)} | {_f(r['cache_read_pct'], 1)} | "
             f"{_f(r['tool_error_pct'], 1)} | {r['max_tokens_per_hr']} | {r['dpo_pairs_per_hr']} | "
             f"{_f(r['brier_velocity'], 4)} | {_f(r['ece_velocity'], 4)} | {_f(r['loss_velocity'], 4)} |"
         )
@@ -391,12 +419,12 @@ def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt
         "",
         "## Economics, Latency & Spin",
         "",
-        "| Hour (UTC) | TTFT local p50 ms | turns→first edit p50 | zero-edit spin % | kJ / verified pass | ktok / merged PR | Δpass@1 / GPU-kWh |",
+        "| Hour (ET) | TTFT local p50 ms | turns→first edit p50 | zero-edit spin % | kJ / verified pass | ktok / merged PR | Δpass@1 / GPU-kWh |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| {r['hour']} | {_f(r.get('ttft_local_p50_ms'), 1)} | {_f(r.get('turns_to_first_edit_p50'), 1)} | "
+            f"| {_hour_label(r['hour'])} | {_f(r.get('ttft_local_p50_ms'), 1)} | {_f(r.get('turns_to_first_edit_p50'), 1)} | "
             f"{_f(r.get('zero_edit_spin_pct'), 1)} | {_f(r.get('kj_per_verified_pass'), 3)} | "
             f"{_f(r.get('ktok_per_merged_pr'), 2)} | {_f(r.get('delta_pass_at_1_per_gpu_kwh'), 3)} |"
         )
@@ -420,13 +448,13 @@ def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt
         "",
         "## Roofline Utilization (vs hardware theoretical limits)",
         "",
-        "| Hour (UTC) | GPU0 Inkling tok/s (util of ~420) | GPU1 Qwen tok/s (util of ~460) | Axon compile ms (vs ~100ms) | Loopgate proxy ms (vs <5ms) |",
+        "| Hour (ET) | GPU0 Inkling tok/s (util of ~420) | GPU1 Qwen tok/s (util of ~460) | Axon compile ms (vs ~100ms) | Loopgate proxy ms (vs <5ms) |",
         "| --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         ro = r["roofline"]
         lines.append(
-            f"| {r['hour']} | {_f(r['gpu0_inkling_tok_s'], 1)} ({_f(ro['gpu0_inkling_util_pct'], 1)}%) | "
+            f"| {_hour_label(r['hour'])} | {_f(r['gpu0_inkling_tok_s'], 1)} ({_f(ro['gpu0_inkling_util_pct'], 1)}%) | "
             f"{_f(r['gpu1_qwen_tok_s'], 1)} ({_f(ro['gpu1_qwen_util_pct'], 1)}%) | "
             f"{_f(r['axon_compile_ms'], 1)} ({_f(ro['axon_compile_util_pct'], 1)}%) | "
             f"{_f(r['loopgate_proxy_ms'], 2)} ({_f(ro['loopgate_proxy_util_pct'], 1)}%) |"
@@ -495,7 +523,8 @@ def run_sweep(
     rows = finalize(buckets)
     summary = summarize(rows, buckets, window_h)
     fleet = fleet_rsi_summary(
-        turnrefs_dir=Path(loopgate_dir) / "turnrefs" if loopgate_dir else "/var/lib/axon-forge/turnrefs",
+        turnrefs_dir=(Path(loopgate_dir) if loopgate_dir is not None
+                      else default_turnrefs_dir()),
         out_dir=out_dir or telemetry_dir,
         now=now,
         probe=os.environ.get("AXON_FORGE_FLEET_PROBE", "1") != "0",

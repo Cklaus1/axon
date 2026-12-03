@@ -1502,6 +1502,36 @@ def maybe_run_kl_woud_dpo_training(
             "pairs": pairs, "cmd": cmd}
 
 
+def _stamp_wrong_acc_into_eval_manifest(
+    wrong_acc: Any,
+    manifest_path: Path | str | None = EDITSWAP_MANIFEST_PATH,
+) -> dict[str, Any] | None:
+    """Ensure `wrong_acc` (int, e.g. 0 from the canary verdict) is stamped into the
+    active `eval_manifest.json` when it exists. Returns the updated dict or None.
+    Never raises — diagnostics must never break a cycle."""
+    if manifest_path is None:
+        return None
+    manifest_path = Path(manifest_path)
+    try:
+        data = _read_json_file(manifest_path)
+        if data is None:
+            return None
+        if isinstance(wrong_acc, bool):
+            wrong_val = 1 if wrong_acc else 0
+        else:
+            try:
+                wrong_val = int(wrong_acc)
+            except (TypeError, ValueError):
+                return None
+        data["wrong_acc"] = wrong_val
+        tmp = manifest_path.parent / (manifest_path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, manifest_path)
+        return data
+    except Exception:
+        return None
+
+
 def _read_json_file(path: Path | None) -> dict[str, Any] | None:
     if path is None:
         return None
@@ -2516,6 +2546,8 @@ class LoopgateRSIRunner:
                 no_gate=no_gate,
             )
             rec["gates"]["promotion_reasons"] = gate_reasons
+            # The active eval_manifest.json must carry the canary's wrong_acc.
+            _stamp_wrong_acc_into_eval_manifest(learning.get("wrong_acc"))
             if promote_ok:
                 manifest = promote_adapter_atomically(
                     candidate_dir=candidate_dir,

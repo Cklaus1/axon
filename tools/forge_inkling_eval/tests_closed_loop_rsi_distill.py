@@ -43,11 +43,11 @@ class StandaloneAxonModules(unittest.TestCase):
             names = [p.name for p in ear.select_standalone_axon_modules(d)]
             self.assertEqual(names, ["a.ax", "d.ax"])
 
-    def test_limit_is_ten(self) -> None:
+    def test_limit_is_twenty_five(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            for i in range(15):
+            for i in range(30):
                 (Path(td) / f"m{i:02}.ax").write_text("fn main() {}\n", encoding="utf-8")
-            self.assertEqual(len(ear.select_standalone_axon_modules(Path(td))), 10)
+            self.assertEqual(len(ear.select_standalone_axon_modules(Path(td))), 25)
 
     def test_bin_preference_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -86,12 +86,12 @@ class StandaloneAxonModules(unittest.TestCase):
             self.assertEqual((chk["modules"], chk["passed"]), (10, 10))
             self.assertNotIn("axon_check_failures=1", res["axon"]["issues"])
 
-    def test_live_repo_ten_of_ten(self) -> None:
+    def test_live_repo_twenty_five_of_twenty_five(self) -> None:
         axon = ear.resolve_axon_bin(lds.REPO_ROOT, None) or lds.resolve_axon_bin()
         if axon is None:
             self.skipTest("no axon binary available")
         mods = ear.select_standalone_axon_modules(lds.REPO_ROOT / "examples" / "asi")
-        self.assertEqual(len(mods), 10)
+        self.assertEqual(len(mods), 25)
         for m in mods:
             r = lds.default_run_cmd([str(axon), "check", str(m)])
             self.assertEqual(r["returncode"], 0, f"{m.name}: {r['stderr'][:200]}")

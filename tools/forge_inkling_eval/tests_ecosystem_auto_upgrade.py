@@ -87,7 +87,7 @@ class Base(unittest.TestCase):
     def seed(self, **shas):
         eau.save_last_shas(shas, self.paths().last_shas)
 
-    def upgrader(self, runner, comps, hour=12, apply=True, busy=False, probe=None,
+    def upgrader(self, runner, comps, hour=13, apply=True, busy=False, probe=None,
                  paths=None, **kw):
         return eau.AutoUpgrader(
             apply=apply, runner=runner, clock=lambda: at(hour), components=comps,
@@ -99,16 +99,25 @@ class Base(unittest.TestCase):
 
 class TestBlackout(Base):
     def test_blocked_times(self):
-        for h, m in [(7, 0), (7, 25), (8, 30), (9, 50), (9, 59)]:
+        # at() is 2025-03-04 (EST): 3:50-7:05 ET == 08:50Z..12:04Z.
+        for h, m in [(8, 50), (9, 0), (9, 50), (11, 0), (11, 59), (12, 4)]:
             self.assertTrue(eau.in_blackout(at(h, m)), f"{h}:{m}")
 
     def test_allowed_times(self):
-        for h, m in [(1, 0), (6, 59), (10, 0), (15, 0)]:
+        for h, m in [(1, 0), (8, 49), (12, 5), (15, 0)]:
             self.assertFalse(eau.in_blackout(at(h, m)), f"{h}:{m}")
+
+    def test_dst_boundaries(self):
+        # 2026-03-08: EDT starts at 07:00Z. 07:30Z is 3:30 AM EDT (allowed);
+        # 2026-11-01: EST resumes at 06:00Z. 07:30Z is 2:30 AM EST (allowed).
+        self.assertFalse(eau.in_blackout(datetime(2026, 3, 8, 7, 30, tzinfo=timezone.utc)))
+        self.assertTrue(eau.in_blackout(datetime(2026, 3, 8, 8, 0, tzinfo=timezone.utc)))
+        self.assertFalse(eau.in_blackout(datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc)))
+        self.assertTrue(eau.in_blackout(datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)))
 
     def test_parse_clock(self):
         self.assertEqual(eau.parse_clock("07:25").minute, 25)
-        self.assertTrue(eau.in_blackout(eau.parse_clock("08:30")))
+        self.assertTrue(eau.in_blackout(eau.parse_clock("09:30")))
         self.assertEqual(eau.parse_clock("2025-01-01T09:50:00Z").hour, 9)
 
     def test_gpu_components_blocked_in_blackout(self):
@@ -117,7 +126,7 @@ class TestBlackout(Base):
             r = FakeRunner(files=[watch + "/x"])
             comp = get(name)
             self.seed(**{name: OLD})
-            up = self.upgrader(r, [comp], hour=8)
+            up = self.upgrader(r, [comp], hour=9)
             up.run()
             self.assertEqual(up.results[0]["status"], "skipped_blackout", name)
             self.assertEqual(r.ran("systemctl"), [])
@@ -132,7 +141,7 @@ class TestBlackout(Base):
 
     def test_evo_never_opens_ssh_in_blackout(self):
         calls = []
-        up = self.upgrader(FakeRunner(), [get("evo_serve")], hour=7,
+        up = self.upgrader(FakeRunner(), [get("evo_serve")], hour=9,
                            ssh_runner=lambda h, c: calls.append(c) or ok(""))
         up.run()
         self.assertEqual(up.results[0]["status"], "skipped_blackout")
@@ -142,15 +151,15 @@ class TestBlackout(Base):
         comp = get("loopgate")
         self.seed(loopgate=OLD)
         r = FakeRunner(files=["gateway/x.py"])
-        up = self.upgrader(r, [comp], hour=8,
+        up = self.upgrader(r, [comp], hour=13,
                            probe=lambda u: (200, {"settings_rejections": 0}))
         up.run()
         self.assertEqual(up.results[0]["status"], "deployed")
 
     def test_blackout_flag_in_run_record(self):
-        rec = self.upgrader(FakeRunner(), [], hour=8).run()
+        rec = self.upgrader(FakeRunner(), [], hour=9).run()
         self.assertTrue(rec["blackout_active"])
-        rec = self.upgrader(FakeRunner(), [], hour=12).run()
+        rec = self.upgrader(FakeRunner(), [], hour=13).run()
         self.assertFalse(rec["blackout_active"])
 
 
@@ -452,7 +461,7 @@ class TestModesAndReporting(Base):
         md = eau.render_status_md([run])
         self.assertIn("| micode | deployed | " + NEW[:12], md)
         self.assertIn("a/b c", md)
-        self.assertIn("07:00Z-10:00Z", md)
+        self.assertIn("03:50-07:05 America/New_York", md)
 
     def test_status_report(self):
         self.assertEqual(eau.status_report(self.state / "none")["runs"], 0)

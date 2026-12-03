@@ -318,33 +318,41 @@ def _make_harnessbench(root: Path, *, ok: int = 4, fail: int = 1) -> Path:
 
 
 class TestEvoBlackout(unittest.TestCase):
+    # Blackout is 03:50-07:05 America/New_York; December dates are EST (UTC-5).
     def test_blackout_window_boundaries(self) -> None:
-        for h, m in ((7, 25), (8, 0), (9, 54)):
+        for h, m in ((8, 50), (10, 0), (12, 4)):  # 03:50 / 05:00 / 07:04 EST
             self.assertTrue(ear.is_in_evo_blackout(_utc(h, m)), f"{h:02d}:{m:02d}")
-        for h, m in ((1, 0), (7, 24), (9, 55), (23, 59)):
+        for h, m in ((1, 0), (8, 49), (12, 5), (23, 59)):  # 03:49 / 07:05 EST
             self.assertFalse(ear.is_in_evo_blackout(_utc(h, m)), f"{h:02d}:{m:02d}")
 
     def test_blackout_converts_timezone(self) -> None:
         tz = dt.timezone(dt.timedelta(hours=2))
-        self.assertTrue(ear.is_in_evo_blackout(dt.datetime(2026, 12, 2, 10, 30, tzinfo=tz)))  # 08:30Z
-        self.assertFalse(ear.is_in_evo_blackout(dt.datetime(2026, 12, 2, 8, 30, tzinfo=tz)))  # 06:30Z
+        self.assertTrue(ear.is_in_evo_blackout(dt.datetime(2026, 12, 2, 13, 30, tzinfo=tz)))  # 11:30Z = 06:30 EST
+        self.assertFalse(ear.is_in_evo_blackout(dt.datetime(2026, 12, 2, 8, 30, tzinfo=tz)))  # 06:30Z = 01:30 EST
+
+    def test_blackout_follows_dst(self) -> None:
+        # July dates are EDT (UTC-4): the window shifts to 07:50-11:05Z.
+        self.assertFalse(ear.is_in_evo_blackout(dt.datetime(2026, 7, 2, 7, 49, tzinfo=dt.timezone.utc)))
+        self.assertTrue(ear.is_in_evo_blackout(dt.datetime(2026, 7, 2, 7, 50, tzinfo=dt.timezone.utc)))
+        self.assertTrue(ear.is_in_evo_blackout(dt.datetime(2026, 7, 2, 11, 4, tzinfo=dt.timezone.utc)))
+        self.assertFalse(ear.is_in_evo_blackout(dt.datetime(2026, 7, 2, 11, 5, tzinfo=dt.timezone.utc)))
 
     def test_run_skips_in_blackout_without_touching_disk(self) -> None:
         for target in ("axon", "micode", "all"):
             with tempfile.TemporaryDirectory() as td:
                 out = Path(td) / "tele"
-                res = ear.run(target, out_dir=out, now=_utc(8, 0))
+                res = ear.run(target, out_dir=out, now=_utc(10, 0))
                 self.assertEqual(res["status"], "skipped_blackout", target)
                 self.assertEqual(res["target"], target)
                 self.assertFalse(out.exists(), target)
 
-    def test_run_allowed_at_0100z(self) -> None:
+    def test_run_allowed_at_1300z(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             res = ear.run(
                 "axon",
                 out_dir=Path(td) / "tele",
                 dry_run=True,
-                now=_utc(1, 0),
+                now=_utc(13, 0),
                 compilebench_dir=Path(td) / "none",
             )
             self.assertEqual(res["status"], "ok")
@@ -469,7 +477,7 @@ class TestMicodeCycle(unittest.TestCase):
             self.assertEqual(len(ledger), 2)
             self.assertEqual(ledger[-1]["improvements"]["success_rate_delta"], 0.0)
             self.assertFalse((out / "autoresearch_axon_ledger.jsonl").exists())
-            text = Path(res["report_path"]).read_text(encoding="utf-8")
+            text = ear.render_report(tmp / "tele", _utc(2, 0))
             self.assertIn("## MiCode (harnessbench)", text)
             self.assertIn("autoresearch.micode/1", text)
 
@@ -480,6 +488,45 @@ class TestMicodeCycle(unittest.TestCase):
             row = ear.run("micode", out_dir=tmp / "t", dry_run=True, now=_utc(1, 40), harnessbench_dir=hb)["micode"]
             self.assertIn("success_rate<0.80", row["issues"])
             self.assertEqual(row["keep_or_revert"], "hold")
+
+    def test_ceiling_saturation_recommends_hard_tiers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hb = _make_harnessbench(tmp / "hb", ok=5, fail=0)
+            for r in sorted((hb / "results").iterdir()):
+                r.write_text("\n".join(json.dumps({
+                    "status": "success", "overallScore": 0.995, "durationMs": 1000,
+                    "costUsd": 0.01, "toolCallCount": 10, "toolErrorCount": 0})
+                    for _ in range(5)) + "\n", encoding="utf-8")
+            tele = tmp / "tele"
+            for row in ({"schema": ear.SCHEMA_MICODE, "performance": {"mean_score": 0.995}},
+                        {"schema": ear.SCHEMA_MICODE, "performance": {"mean_score": 0.99}}):
+                ear.append_jsonl(tele / "autoresearch_micode_ledger.jsonl", row)
+            res = ear.run("micode", out_dir=tele, now=_utc(1, 40), harnessbench_dir=hb)
+            row = res["micode"]
+            self.assertTrue(row["ceiling_saturated"])
+            self.assertEqual(row["recommended_hard_tier"], list(ear.MICODE_CEILING_HARD_TIERS))
+            self.assertIn("ceiling_saturated", row["issues"])
+            self.assertEqual(row["next_experiments"][0],
+                             ear.MICODE_CEILING_NEXT_EXPERIMENT)
+            text = ear.render_report(tele, _utc(2, 0))
+            self.assertIn("Recommended hard tier", text)
+
+    def test_no_ceiling_without_three_saturated_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hb = _make_harnessbench(tmp / "hb", ok=5, fail=0)
+            for r in sorted((hb / "results").iterdir()):
+                r.write_text("\n".join(json.dumps({
+                    "status": "success", "overallScore": 0.995, "durationMs": 1000,
+                    "costUsd": 0.01, "toolCallCount": 10, "toolErrorCount": 0})
+                    for _ in range(5)) + "\n")
+            ear.append_jsonl(tmp / "tele" / "autoresearch_micode_ledger.jsonl",
+                             {"schema": ear.SCHEMA_MICODE, "performance": {"mean_score": 0.99}})
+            row = ear.run("micode", out_dir=tmp / "tele", dry_run=True,
+                          now=_utc(1, 40), harnessbench_dir=hb)["micode"]
+            self.assertNotIn("ceiling_saturated", row)
+            self.assertNotIn("ceiling_saturated", row["issues"])
 
     def test_live_probe_failure_reverts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
