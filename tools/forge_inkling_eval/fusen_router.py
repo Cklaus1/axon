@@ -89,6 +89,8 @@ DEFAULT_ROUTING_LOG = Path("/var/lib/axon-forge/telemetry/fusen_routing.jsonl")
 DEFAULT_MEMO_DB = Path("/var/lib/axon-forge/telemetry/fusen_memo.sqlite")
 DEFAULT_OPS_MAX_TOKENS = 512
 DEFAULT_LONG_CONTEXT_CHARS = 120_000
+DEFAULT_GPU0_MAX_CHARS = 160_000   # ~40K tokens; GPU 0 Inkling-2-Mini has 1M ctx
+DEFAULT_QWEN_MAX_CHARS = 520_000   # ~130K tokens; GPU 1 Qwen3.8-Flash-Next has 262K ctx
 DEFAULT_POST_CRITIC_THRESHOLD = 0.72
 DEFAULT_STALL_TIMEOUT_S = 90.0
 DEFAULT_NOISE_STRIP_MIN_CHARS = 1500
@@ -1506,6 +1508,9 @@ class FusenRouterEngine:
             "tier0_memo_near_miss_verified": 0,
             "tier0_wasm_hits": 0,
             "tier0_fusen_decision": 0,
+            "tier0_total": 0,
+            "tier1_total": 0,
+            "tier2_total": 0,
             "tier1_inkling_gpu0": 0,
             "tier2_qwen_local": 0,
             "tier2_megapc_5090": 0,
@@ -1521,6 +1526,7 @@ class FusenRouterEngine:
             "decision_gate_hits": 0,
             "post_critic_escalations": 0,
             "agy_neon_escalations": 0,
+            "sonnet_escalations_avoided": 0,
             "max_tokens_clamped": 0,
             "tools_pruned_count": 0,
             "tool_tokens_saved": 0,
@@ -1545,6 +1551,14 @@ class FusenRouterEngine:
         self._session_target_pins: collections.OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
         self._pin_lock = threading.Lock()
         self.megapc_url = os.environ.get("FUSEN_MEGAPC_URL", DEFAULT_MEGAPC_URL).rstrip("/")
+        try:
+            self.gpu0_max_chars = int(os.environ.get("FUSEN_GPU0_MAX_CHARS", "") or DEFAULT_GPU0_MAX_CHARS)
+        except ValueError:
+            self.gpu0_max_chars = DEFAULT_GPU0_MAX_CHARS
+        try:
+            self.qwen_max_chars = int(os.environ.get("FUSEN_QWEN_MAX_CHARS", "") or DEFAULT_QWEN_MAX_CHARS)
+        except ValueError:
+            self.qwen_max_chars = DEFAULT_QWEN_MAX_CHARS
         self.megapc_model = os.environ.get("FUSEN_MEGAPC_MODEL", DEFAULT_MEGAPC_MODEL)
         self.megapc_vision_model = os.environ.get("FUSEN_MEGAPC_VISION_MODEL", DEFAULT_MEGAPC_VISION_MODEL)
         self.megapc_vision_fallback_model = os.environ.get(
@@ -2019,11 +2033,14 @@ class FusenRouterEngine:
         if gated is not None:
             return _finalize(gated)
 
-        # Heuristic auto-cascade:
-        #   - ops_parse_commit (small context) -> Tier 1 GPU 0 Inkling-2-Mini ($0.0026/solve!)
-        #   - edit_refactor -> Tier 2 local Qwen3.8 (`claude-qwen` via Loopgate) with Sonnet fallback
-        #   - plan_arch -> Tier 3 Frontier (`claude-opus-5-5` / `claude-sonnet-5-5`)
-        if phase == "ops_parse_commit" and est_chars < 24_000:
+        # Heuristic auto-cascade (local-first; thresholds env-tunable via
+        # FUSEN_GPU0_MAX_CHARS / FUSEN_QWEN_MAX_CHARS — GPU 0 Inkling has 1M ctx,
+        # GPU 1 Qwen3.8 has 262K ctx, so small hardcoded cliffs were needlessly
+        # escalating 72% of turns to slow Sonnet):
+        #   - ops_parse_commit (< gpu0_max_chars) -> Tier 1 GPU 0 Inkling-2-Mini, local Qwen fallback FIRST
+        #   - edit_refactor / ops_parse_commit (< qwen_max_chars) -> Tier 2 local Qwen3.8 (`claude-qwen`) w/ Sonnet fallback
+        #   - plan_arch OR est_chars >= qwen_max_chars -> Tier 3 Frontier
+        if phase == "ops_parse_commit" and est_chars < self.gpu0_max_chars:
             return _finalize(
                 {
                     "mode": "auto",
@@ -2033,10 +2050,10 @@ class FusenRouterEngine:
                     "allow_cloud": True,
                     "upstream": "gpu0_inkling",
                     "upstream_model": "Inkling-2-Mini",
-                    "fallback_model": "claude-sonnet-5-5",
+                    "fallback_model": "claude-qwen",
                 }
             )
-        if phase == "edit_refactor" and est_chars < 64_000:
+        if phase in ("edit_refactor", "ops_parse_commit") and est_chars < self.qwen_max_chars:
             return _finalize(
                 {
                     "mode": "auto",
@@ -2923,6 +2940,54 @@ class FusenRouterEngine:
                 }
 
         plan = self.select_target(requested_model, clean_body, prompt, incoming_headers=incoming_headers)
+        # Fast Neon (`agy-neon-bridge` :18498) escalation option before slow Sonnet/Opus:
+        # tool-less Tier 3 auto turns (plan_arch, or >=2 local failures) go to agy --print
+        # (pure text/plan) unless the caller opts out with `x-fusen-no-neon: 1`.
+        # Tool-calling turns NEVER take this path — they continue on the Anthropic-wire upstream.
+        has_tools = bool(body.get("tools") or clean_body.get("tools"))
+        if (
+            os.environ.get("FUSEN_PREFER_NEON_ESCALATION", "1") == "1"
+            and parse_fusen_mode(requested_model) == "auto"
+            and not has_tools
+            and incoming_headers.get("x-fusen-no-neon", "").strip() != "1"
+            and (
+                (plan.get("tier") == "tier_3_frontier_opus" and plan.get("phase") == "plan_arch")
+                or local_failures >= 2
+            )
+        ):
+            esc_code, esc_res = self.handle_escalate_agy(
+                {
+                    "prompt": prompt,
+                    "reason": f"local_failed_{local_failures}x" if local_failures >= 2 else "fusen_auto_neon_plan",
+                    "effort": incoming_headers.get("x-fusen-agy-effort") or "high",
+                    "trace_id": trace_id,
+                }
+            )
+            if esc_code == 200 and esc_res.get("ok"):
+                with self._lock:
+                    self.stats["sonnet_escalations_avoided"] += 1
+                txt = str(esc_res.get("response") or "")
+                u = esc_res.get("usage") or {}
+                in_t = int(u.get("input_tokens") or 0)
+                out_t = int(u.get("output_tokens") or max(1, len(txt) // 4))
+                resp_obj = (
+                    _build_anthropic_response(requested_model, txt, trace_id, "tier_3_agy_neon", in_t, out_t)
+                    if api_shape == "anthropic"
+                    else _build_openai_response(requested_model, txt, trace_id, "tier_3_agy_neon", in_t, out_t)
+                )
+                resp_obj["agy_escalation"] = {
+                    "backend": esc_res.get("backend"),
+                    "conversation_id": esc_res.get("conversation_id"),
+                    "latency_ms": esc_res.get("latency_ms"),
+                }
+                self._record_done(trace_id, requested_model, "tier_3_agy_neon", "gemini-4-neon", t0)
+                raw = (_anthropic_to_sse(resp_obj) if api_shape == "anthropic" else _openai_to_sse(resp_obj)) if is_stream else json.dumps(resp_obj).encode("utf-8")
+                ctype = "text/event-stream" if is_stream else "application/json"
+                return 200, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": "tier_3_agy_neon",
+                    "X-Fusen-Target-Model": "gemini-4-neon",
+                }
         # #80: Apply adaptive max_tokens clamp for `ops_parse_commit` turns
         if plan.get("adaptive_max_tokens") is not None:
             clean_body = {**clean_body, "max_tokens": int(plan["adaptive_max_tokens"])}
@@ -3838,6 +3903,13 @@ class FusenRouterEngine:
         cache_hit: bool = False,
     ) -> None:
         dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        with self._lock:
+            if tier.startswith("tier_0"):
+                self.stats["tier0_total"] += 1
+            elif tier.startswith("tier_1"):
+                self.stats["tier1_total"] += 1
+            elif tier.startswith("tier_2"):
+                self.stats["tier2_total"] += 1
         self.span_flusher.enqueue(
             {
                 "schema": "axon.pipeline.span/1",
@@ -3981,11 +4053,23 @@ def make_handler(engine: FusenRouterEngine):
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
             elif self.path == "/v1/fusen/stats":
+                with engine._lock:
+                    _st = dict(engine.stats)
+                _total = int(_st.get("total_requests") or 0)
+                _local = (
+                    int(_st.get("tier0_total") or 0)
+                    + int(_st.get("tier1_total") or 0)
+                    + int(_st.get("tier2_total") or 0)
+                )
                 raw = json.dumps(
                     {
                         "schema": "fusen.router.stats/1",
                         "ts_utc": utc_now(),
-                        "stats": engine.stats,
+                        "stats": _st,
+                        "local_share_pct": round(100.0 * _local / _total, 2) if _total else 0.0,
+                        "gpu0_max_chars": engine.gpu0_max_chars,
+                        "qwen_max_chars": engine.qwen_max_chars,
+                        "prefer_neon_escalation": os.environ.get("FUSEN_PREFER_NEON_ESCALATION", "1") == "1",
                         "total_saved_usd": round(engine.total_saved_usd, 6),
                         "http_pool": engine.http_pool.stats(),
                     },
