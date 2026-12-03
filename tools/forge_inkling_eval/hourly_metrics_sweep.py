@@ -334,7 +334,36 @@ def _f(v: Any, digits: int = 2) -> str:
     return "—" if v is None else f"{float(v):.{digits}f}"
 
 
-def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt.datetime) -> str:
+def fleet_rsi_summary(turnrefs_dir: Path | str = "/var/lib/axon-forge/turnrefs",
+                      out_dir: Path | str = "/var/lib/axon-forge",
+                      now: dt.datetime | None = None,
+                      probe: bool = True) -> dict[str, Any] | None:
+    """Compact unified 4-node fleet RSI block; None when unavailable (never raises)."""
+    try:
+        import unified_fleet_rsi_ledger as ufl
+
+        led = ufl.build_fleet_rsi_ledger(
+            turnrefs_dir=turnrefs_dir, out_dir=out_dir, now_utc=now, probe=probe)
+        econ = led["economics"]
+        ded = led["deduped_local_vs_frontier"]
+        return {
+            "active_nodes": econ["active_nodes"],
+            "fleet_node_count": econ["total_nodes"],
+            "total_fleet_vram_gib": econ["total_fleet_vram_gib"],
+            "owned_power_usd_per_day": econ["owned_electricity_usd_per_day"],
+            "cloud_metered_usd_per_day": econ["cloud_metered_usd_per_day"],
+            "zero_dollar_local_share_pct": ded["zero_dollar_local_share_pct"],
+            "sonnet_wait_min": ded["sonnet_wait_min"],
+            "local_wait_min": ded["local_wait_min"],
+            "speedup_ratio": ded["speedup_ratio"],
+            "kj_per_verified_session": led["kj_per_verified_session"],
+        }
+    except Exception:  # noqa: BLE001 — the fleet block must never break the sweep
+        return None
+
+
+def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt.datetime,
+                    fleet: dict[str, Any] | None = None) -> str:
     lines = [
         "# Hourly Metrics Sweep",
         "",
@@ -373,6 +402,20 @@ def render_markdown(rows: list[dict[str, Any]], summary: dict[str, Any], now: dt
         )
     if not rows:
         lines.append("| — | — | — | — | — | — | — |")
+    lines += ["", "## Unified Fleet RSI (4-node: gpumaster x2 / evo / megapc 5090 / GCP)", ""]
+    if fleet is None:
+        lines.append("_Fleet RSI unavailable (ledger module degraded)._")
+    else:
+        lines += [
+            f"- Nodes: `{fleet['active_nodes']}/{fleet['fleet_node_count']}` active | "
+            f"fleet VRAM `{fleet['total_fleet_vram_gib']:.0f}` GiB",
+            f"- Cost/day: owned power `${fleet['owned_power_usd_per_day']}` | "
+            f"cloud metered `${fleet['cloud_metered_usd_per_day']}` (separate)",
+            f"- True $0 local share (deduped): `{fleet['zero_dollar_local_share_pct']}%` | "
+            f"kJ/verified session: `{fleet['kj_per_verified_session']}`",
+            f"- Sonnet wall-clock drag: `{fleet['sonnet_wait_min']}` min vs local "
+            f"`{fleet['local_wait_min']}` min (speedup `{fleet['speedup_ratio']}`)",
+        ]
     lines += [
         "",
         "## Roofline Utilization (vs hardware theoretical limits)",
@@ -451,16 +494,24 @@ def run_sweep(
     )
     rows = finalize(buckets)
     summary = summarize(rows, buckets, window_h)
+    fleet = fleet_rsi_summary(
+        turnrefs_dir=Path(loopgate_dir) / "turnrefs" if loopgate_dir else "/var/lib/axon-forge/turnrefs",
+        out_dir=out_dir or telemetry_dir,
+        now=now,
+        probe=os.environ.get("AXON_FORGE_FLEET_PROBE", "1") != "0",
+    )
     record = {
         "schema": SCHEMA,
         "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": summary,
         "hours": rows,
         "roofline_limits": ROOFLINE,
+        "fleet_rsi": fleet,
     }
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "HOURLY_METRICS_SWEEP.md").write_text(render_markdown(rows, summary, now), encoding="utf-8")
+        (out_dir / "HOURLY_METRICS_SWEEP.md").write_text(
+            render_markdown(rows, summary, now, fleet=fleet), encoding="utf-8")
         with (out_dir / "hourly_metrics_ledger.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
     except OSError as exc:
