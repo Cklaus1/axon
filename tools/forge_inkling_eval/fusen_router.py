@@ -65,6 +65,22 @@ import loopgate_optimizer as lgo  # noqa: E402
 import megabrain_harvest as mbh  # noqa: E402
 import pipeline_telemetry as ptel  # noqa: E402
 
+try:  # Wave 5 Pillar B (#417/#418/#427) — graceful when the module is absent
+    from fusen_wave5_routing import (
+        COMPLEXITY_FAST,
+        COMPLEXITY_SYNTH,
+        DualGpuThompsonRouter,
+        LocalShareAutoPromoter,
+    )
+
+    _WAVE5_IMPORT_ERROR: Exception | None = None
+except Exception as _exc:  # pragma: no cover - degraded mode
+    DualGpuThompsonRouter = None  # type: ignore[assignment]
+    LocalShareAutoPromoter = None  # type: ignore[assignment]
+    COMPLEXITY_FAST = "fast_edit_verify"
+    COMPLEXITY_SYNTH = "multi_file_synthesis"
+    _WAVE5_IMPORT_ERROR = _exc
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18496
 DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
@@ -1546,7 +1562,18 @@ class FusenRouterEngine:
             "prefix_affinity_hits": 0,
             "prefix_affinity_misses": 0,
             "prefix_affinity_hit_rate": 0.0,
+            "thompson_gpu0_picks": 0,
+            "thompson_gpu1_picks": 0,
         }
+        # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
+        self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
+        if self.thompson_enabled and DualGpuThompsonRouter is not None:
+            self.thompson_router: Any = DualGpuThompsonRouter()
+            self.local_promoter: Any = LocalShareAutoPromoter()
+        else:
+            self.thompson_enabled = False
+            self.thompson_router = None
+            self.local_promoter = None
         # Session-sticky prefix-cache affinity pins: key -> (target, last_used_monotonic)
         self._session_target_pins: collections.OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
         self._pin_lock = threading.Lock()
@@ -1559,6 +1586,7 @@ class FusenRouterEngine:
             self.qwen_max_chars = int(os.environ.get("FUSEN_QWEN_MAX_CHARS", "") or DEFAULT_QWEN_MAX_CHARS)
         except ValueError:
             self.qwen_max_chars = DEFAULT_QWEN_MAX_CHARS
+        self._promoter_base_qwen_max_chars = self.qwen_max_chars
         self.megapc_model = os.environ.get("FUSEN_MEGAPC_MODEL", DEFAULT_MEGAPC_MODEL)
         self.megapc_vision_model = os.environ.get("FUSEN_MEGAPC_VISION_MODEL", DEFAULT_MEGAPC_VISION_MODEL)
         self.megapc_vision_fallback_model = os.environ.get(
@@ -2051,6 +2079,51 @@ class FusenRouterEngine:
                     "upstream": "gpu0_inkling",
                     "upstream_model": "Inkling-2-Mini",
                     "fallback_model": "claude-qwen",
+                }
+            )
+        # #417/#418: live Thompson sampling between GPU 0 Inkling and GPU 1 Qwen
+        # for small edit/ops turns. Cold-start guarantees are preserved: the
+        # ops_parse_commit < gpu0_max_chars -> gpu0_inkling rule above still
+        # fires first, and a Thompson pick of gpu1_qwen lands on the same
+        # tier_2_qwen_local plan the cold-start cascade would have produced.
+        if (
+            self.thompson_enabled
+            and self.thompson_router is not None
+            and phase in ("edit_refactor", "ops_parse_commit")
+            and est_chars < self.qwen_max_chars
+            and est_chars < self.gpu0_max_chars
+        ):
+            gpu, pick = self._thompson_pick(prompt, phase, est_chars)
+            with self._lock:
+                if gpu == "gpu0_inkling":
+                    self.stats["thompson_gpu0_picks"] += 1
+                else:
+                    self.stats["thompson_gpu1_picks"] += 1
+            if gpu == "gpu0_inkling":
+                return _finalize(
+                    {
+                        "mode": "auto",
+                        "tier": "tier_1_inkling_gpu0",
+                        "phase": phase,
+                        "domain": cascade["domain"],
+                        "allow_cloud": True,
+                        "upstream": "gpu0_inkling",
+                        "upstream_model": "Inkling-2-Mini",
+                        "fallback_model": "claude-qwen",
+                        "thompson": pick,
+                    }
+                )
+            return _finalize(
+                {
+                    "mode": "auto",
+                    "tier": "tier_2_qwen_local",
+                    "phase": phase,
+                    "domain": cascade["domain"],
+                    "allow_cloud": True,
+                    "upstream": "loopgate_qwen",
+                    "upstream_model": "claude-qwen",
+                    "fallback_model": "claude-sonnet-5-5",
+                    "thompson": pick,
                 }
             )
         if phase in ("edit_refactor", "ops_parse_commit") and est_chars < self.qwen_max_chars:
@@ -3575,6 +3648,66 @@ class FusenRouterEngine:
             "ranked": scored[:top_k],
         }
 
+    @staticmethod
+    def _thompson_select(router: Any, task: dict[str, Any]) -> dict[str, Any]:
+        """Prefer the live `select(...)` API; fall back to `choose(...)` (#417/#418)."""
+        sel = getattr(router, "select", None)
+        if callable(sel):
+            return sel(task)
+        return router.choose(task)
+
+    def _thompson_pick(self, prompt: str, phase: str, est_chars: int) -> tuple[str, dict[str, Any]]:
+        complexity = (
+            COMPLEXITY_FAST
+            if phase == "ops_parse_commit" or est_chars < 48_000
+            else COMPLEXITY_SYNTH
+        )
+        pick = self._thompson_select(
+            self.thompson_router,
+            {"id": f"turn-{est_chars}", "prompt": prompt, "complexity": complexity},
+        )
+        return str(pick.get("gpu", "gpu1_qwen")), pick
+
+    def handle_fusen_outcome(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Live feedback endpoint: feed verified outcomes to the Thompson arms and
+        shadow-agreement samples to the local-share promoter (#417/#427)."""
+        if not self.thompson_enabled or self.thompson_router is None:
+            return 503, {"ok": False, "error": "thompson routing disabled (FUSEN_THOMPSON_ENABLED=0 or wave5 import failed)"}
+        arm = str(body.get("arm") or "")
+        if arm not in ("gpu0_inkling", "gpu1_qwen"):
+            return 400, {"ok": False, "error": f"arm must be gpu0_inkling|gpu1_qwen, got {arm!r}"}
+        res: dict[str, Any] = {"ok": True}
+        if "success" in body or "verified" in body:
+            success = bool(body.get("success", False))
+            verified = bool(body.get("verified", False))
+            res["thompson_update"] = self.thompson_router.record_outcome(
+                arm, verified=verified, success=success
+            )
+            with self._lock:
+                if verified:
+                    if arm == "gpu0_inkling":
+                        self.stats["thompson_gpu0_picks"] += 1
+                    else:
+                        self.stats["thompson_gpu1_picks"] += 1
+        if "shadow_agreement" in body:
+            samples = int(body.get("samples", 1) or 1)
+            agree = bool(float(body["shadow_agreement"]) >= 0.5)
+            promo = {"recorded": 0, "decision": None}
+            if self.local_promoter is not None:
+                for _ in range(max(1, samples)):
+                    self.local_promoter.record(agree, verified=True)
+                    promo["recorded"] += 1
+                promo["decision"] = self.local_promoter.evaluate()
+                if self.local_promoter.local_share() > 0.5:
+                    # Promoted: scale the qwen ceiling up with the local share.
+                    self.qwen_max_chars = int(
+                        self._promoter_base_qwen_max_chars * (1.0 + self.local_promoter.local_share())
+                    )
+                else:
+                    self.qwen_max_chars = self._promoter_base_qwen_max_chars
+            res["promoter"] = promo
+        return 200, res
+
     def handle_escalate_agy(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Escalate a hard architectural plan or repeated local failure to Antigravity (Gemini 4 Neon) via `:18498`."""
         url = f"{self.agy_bridge_url}/v1/agy/escalate"
@@ -4070,6 +4203,27 @@ def make_handler(engine: FusenRouterEngine):
                         "gpu0_max_chars": engine.gpu0_max_chars,
                         "qwen_max_chars": engine.qwen_max_chars,
                         "prefer_neon_escalation": os.environ.get("FUSEN_PREFER_NEON_ESCALATION", "1") == "1",
+                        "thompson": {
+                            "enabled": engine.thompson_enabled,
+                            "picks": {
+                                "gpu0": int(_st.get("thompson_gpu0_picks") or 0),
+                                "gpu1": int(_st.get("thompson_gpu1_picks") or 0),
+                            },
+                            "snapshot": engine.thompson_router.regret_snapshot()
+                            if engine.thompson_router is not None
+                            else None,
+                        },
+                        "local_promoter": {
+                            "current_target_local_share": engine.local_promoter.local_share()
+                            if engine.local_promoter is not None
+                            else None,
+                            "tier_index": engine.local_promoter.step
+                            if engine.local_promoter is not None
+                            else None,
+                            "last_decision": engine.local_promoter.history[-1]
+                            if engine.local_promoter is not None and engine.local_promoter.history
+                            else None,
+                        },
                         "total_saved_usd": round(engine.total_saved_usd, 6),
                         "http_pool": engine.http_pool.stats(),
                     },
@@ -4135,6 +4289,17 @@ def make_handler(engine: FusenRouterEngine):
                 elif code == 200 and subpath == "/decide_multihead":
                     with engine._lock:
                         engine.stats["tier0_fusen_decision"] += 4
+                self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
+                return
+
+            if self.path == "/v1/fusen/outcome":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                code, res = engine.handle_fusen_outcome(body)
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
                 return
 
