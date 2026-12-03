@@ -1,0 +1,10 @@
+[Unit]
+Description=Hard 06:50Z UTC auto-stop for Evo off-peak offload (#610)
+
+[Timer]
+OnCalendar=*-*-* 06:50:00 UTC
+Persistent=true
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

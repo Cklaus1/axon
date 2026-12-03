@@ -1,0 +1,14 @@
+[Unit]
+Description=Axon #610 Evo off-peak hard auto-stop guard (06:50Z UTC; refuses any evo traffic in [06:50Z,10:05Z))
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/evo_offpeak_bridge.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/evo_offpeak_bridge.py --enforce-stop
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
