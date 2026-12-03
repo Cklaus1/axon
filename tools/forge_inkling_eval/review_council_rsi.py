@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Review Council RSI: 3-way adversarial review of a patch -> 3 compounding RSI sinks.
+
+Reviewers (parallel, ThreadPoolExecutor):
+  neon  -> POST COUNCIL_NEON_URL     default http://127.0.0.1:18498/v1/agy/escalate
+  astra -> POST COUNCIL_LOOPGATE_URL default http://127.0.0.1:3456/v1/messages
+           model COUNCIL_ASTRA_MODEL (default claude-sonnet-5-5), header X-Council-Reviewer: astra
+  fable -> POST COUNCIL_LOOPGATE_URL model COUNCIL_FABLE_MODEL (default claude-opus-5-5),
+           headers X-Council-Reviewer: fable, X-Fusen-Force-Claude: 1
+
+Per-reviewer errors/timeouts are captured, never raised. Sinks:
+  council_dpo_pairs.jsonl, axon_library_rule_candidates.jsonl, harness_policy_candidates.jsonl,
+  review_council_outcomes.jsonl (durable record appended every run).
+"""
+from __future__ import annotations
+import argparse, datetime as dt, json, os, re, sys, tempfile
+import urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_NEON_URL = "http://127.0.0.1:18498/v1/agy/escalate"
+DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456/v1/messages"
+DEFAULT_ASTRA_MODEL = "claude-sonnet-5-5"
+DEFAULT_FABLE_MODEL = "claude-opus-5-5"
+DEFAULT_TIMEOUT = 60.0
+SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+LIBRARY_CATEGORIES = {"security", "compiler", "memory_safety", "architecture"}
+HARNESS_CATEGORIES = {"harness", "workflow", "tooling"}
+STOPWORDS = {"the","a","an","and","or","but","of","to","in","on","for","with","is","are","be","it","this","that","as","from","by","at","not","no"}
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+def _severity_rank(sev: Any) -> int:
+    return SEVERITY_RANK.get(str(sev or "").lower().strip(), 2)
+
+def _normalize_category(cat: Any) -> str:
+    s = re.sub(r"[^a-z0-9_]+", "_", str(cat or "general").lower().strip()).strip("_")
+    return s or "general"
+
+def _normalize_title(title: Any) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", str(title or "").lower())).strip()
+
+def _keywords(text: Any) -> set[str]:
+    return {w for w in _normalize_title(text).split() if w and w not in STOPWORDS}
+
+def _http_post(url: str, payload: dict, headers: dict, timeout: float) -> str:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        return raw
+    if isinstance(body, dict):
+        for key in ("text", "response", "message", "output", "content"):
+            v = body.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+            if isinstance(v, list):
+                parts = [i["text"] for i in v if isinstance(i, dict) and isinstance(i.get("text"), str)]
+                parts += [i for i in v if isinstance(i, str)]
+                if parts:
+                    return "\n".join(parts)
+        for key in ("result", "reply", "answer"):
+            v = body.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+    return raw
+
+def _neon_call(prompt: str, timeout: float) -> str:
+    url = os.environ.get("COUNCIL_NEON_URL", DEFAULT_NEON_URL)
+    return _http_post(url, {"prompt": prompt}, {"X-Council-Reviewer": "neon"}, timeout)
+
+def _loopgate_call(reviewer: str, model_env: str, default_model: str, extra: dict, prompt: str, timeout: float) -> str:
+    url = os.environ.get("COUNCIL_LOOPGATE_URL", DEFAULT_LOOPGATE_URL)
+    model = os.environ.get(model_env, default_model)
+    payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+    return _http_post(url, payload, {"X-Council-Reviewer": reviewer, **extra}, timeout)
+
+def _astra_call(prompt: str, timeout: float) -> str:
+    return _loopgate_call("astra", "COUNCIL_ASTRA_MODEL", DEFAULT_ASTRA_MODEL, {}, prompt, timeout)
+
+def _fable_call(prompt: str, timeout: float) -> str:
+    return _loopgate_call("fable", "COUNCIL_FABLE_MODEL", DEFAULT_FABLE_MODEL,
+                          {"X-Fusen-Force-Claude": "1"}, prompt, timeout)
+
+def default_live_callers() -> dict[str, Callable[[str], str]]:
+    return {"neon": lambda p: _neon_call(p, DEFAULT_TIMEOUT),
+            "astra": lambda p: _astra_call(p, DEFAULT_TIMEOUT),
+            "fable": lambda p: _fable_call(p, DEFAULT_TIMEOUT)}
+
+def default_mock_callers() -> dict[str, Callable[[str], str]]:
+    return {
+        "neon": lambda p: json.dumps({"findings": [
+            {"title": "Fallback path swallows verifier timeout", "category": "compiler",
+             "severity": "high", "description": "Empty except hides real failure."},
+            {"title": "Library rule stub missing preconditions", "category": "architecture",
+             "severity": "medium", "description": "Missing precondition check."},
+        ]}),
+        "astra": lambda p: json.dumps({"findings": [
+            {"title": "Fallback path swallows verifier timeout", "category": "compiler",
+             "severity": "high", "description": "Swallow-and-continue."},
+            {"title": "Harness policy examples too narrow", "category": "harness",
+             "severity": "medium", "description": "One example per category."},
+        ]}),
+        "fable": lambda p: ("- [compiler] Fallback path swallows verifier timeout\n"
+                            "- [harness] Harness policy examples too narrow\n"
+                            "- [memory_safety] Missing bounds check in sink append"),
+    }
+
+def _run_one_reviewer(name, prompt, callers, timeout):
+    call = callers.get(name)
+    if call is None:
+        return {"reviewer": name, "status": "error", "error": "no_caller", "text": "", "findings": []}
+    try:
+        text = call(prompt)
+        if not isinstance(text, str):
+            text = json.dumps(text)
+        return {"reviewer": name, "status": "ok", "text": text,
+                "findings": parse_reviewer_findings(text), "error": None}
+    except Exception as exc:
+        return {"reviewer": name, "status": "error", "error": str(exc), "text": "", "findings": []}
+
+def run_council(topic, patch_before, patch_after, tests_passed, callers=None, timeout=DEFAULT_TIMEOUT):
+    callers = callers if callers is not None else default_mock_callers()
+    prompt = ("You are a review council reviewer. Critique the patch below for correctness, security, "
+              "compiler/memory-safety, and harness/workflow. Respond ONLY with JSON: "
+              '{"findings": [{"title": "...", "category": "security|compiler|memory_safety|architecture|harness|workflow|tooling", '
+              '"severity": "info|low|medium|high|critical", "description": "..."}]}\n'
+              f"Topic: {topic}\nPatch before: {patch_before}\nPatch after: {patch_after}\nTests passed: {tests_passed}")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = {n: pool.submit(_run_one_reviewer, n, prompt, callers, timeout) for n in ("neon", "astra", "fable")}
+        results = [futs[n].result() for n in ("neon", "astra", "fable")]
+    return {"topic": topic, "patch_before": patch_before, "patch_after": patch_after,
+            "tests_passed": bool(tests_passed), "timestamp": _utc_now(), "critiques": results}
+
+_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)$")
+_TAG_RE = re.compile(r"^\[([a-z0-9_]+)\]\s*(.*)$", re.IGNORECASE)
+
+def _fallback_severity(text):
+    low = text.lower()
+    for sev in ("critical", "high", "medium", "low"):
+        if sev in low:
+            return sev
+    return "medium"
+
+def parse_reviewer_findings(text):
+    if not text:
+        return []
+    candidates = [text.strip()]
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if m:
+        candidates.append(m.group(0))
+    for cand in candidates:
+        try:
+            body = json.loads(cand)
+        except Exception:
+            continue
+        items = body.get("findings") if isinstance(body, dict) else (body if isinstance(body, list) else None)
+        if isinstance(items, list):
+            out = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or item.get("headline") or "").strip()
+                if not title:
+                    continue
+                out.append({"title": title,
+                            "category": _normalize_category(item.get("category")),
+                            "severity": str(item.get("severity") or "medium").lower().strip() or "medium",
+                            "description": str(item.get("description") or item.get("detail") or "").strip()})
+            if out:
+                return out
+    findings = []
+    for line in text.splitlines():
+        m = _BULLET_RE.match(line)
+        if not m:
+            continue
+        bullet = m.group(1).strip()
+        if len(bullet) < 4:
+            continue
+        category = "general"
+        tag = _TAG_RE.match(bullet)
+        if tag:
+            category = _normalize_category(tag.group(1))
+            bullet = tag.group(2).strip()
+        if len(bullet) < 4:
+            continue
+        findings.append({"title": bullet[:80], "category": category,
+                         "severity": _fallback_severity(bullet), "description": bullet})
+    return findings
+
+def _jaccard(a, b):
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+def synthesize_council_consensus(critiques):
+    """Cluster findings by normalized title/category keywords; agreement_count = distinct reviewers.
+
+    Sorted by (agreement_count desc, severity_rank desc).
+    """
+    flat = []
+    for crit in critiques or []:
+        reviewer = crit.get("reviewer") or "unknown"
+        for finding in crit.get("findings") or []:
+            flat.append({**finding, "reviewer": reviewer})
+    clusters = []
+    for item in flat:
+        kw = _keywords(f"{item.get('title','')} {item.get('category','')}")
+        for cl in clusters:
+            if _jaccard(kw, cl["_kw"]) >= 0.4:
+                cl["items"].append(item)
+                cl["_kw"] |= kw
+                break
+        else:
+            clusters.append({"items": [item], "_kw": set(kw)})
+    out = []
+    for cl in clusters:
+        items = cl["items"]
+        reviewers = sorted({it["reviewer"] for it in items})
+        max_rank = max(_severity_rank(it.get("severity")) for it in items)
+        sev = next(s for s, r in SEVERITY_RANK.items() if r == max_rank)
+        cats = [it.get("category", "general") for it in items]
+        titles = [it.get("title", "") for it in items]
+        out.append({"title": max(set(titles), key=titles.count),
+                    "category": max(set(cats), key=cats.count),
+                    "agreement_count": len(reviewers), "severity": sev,
+                    "severity_rank": max_rank, "reviewers": reviewers,
+                    "finding_count": len(items), "findings": items})
+    out.sort(key=lambda c: (-c["agreement_count"], -c["severity_rank"]))
+    return out
+
+def _axon_check_stub(title, category, severity):
+    safe = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:60] or "rule"
+    return (f"// generated_axon_check_stub (review_council_3way, severity={severity}, category={category})\n"
+            f"fn check_{safe}(target: Target) -> Result<(), Error> {{\n"
+            f"    // TODO: implement preconditions for: {title}\n"
+            f"    Ok(())\n}}\n")
+
+def _append_jsonl(path, rows):
+    with open(path, "a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+def route_council_to_rsi_sinks(record, out_dir):
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    consensus = record.get("consensus")
+    if consensus is None:
+        consensus = synthesize_council_consensus(record.get("critiques") or [])
+    result = {"sinks": {}, "consensus": consensus}
+    ts = _utc_now()
+    # Sink 1: DPO pairs — only when tests_passed is True and the patch actually changed.
+    dpo_path = out / "council_dpo_pairs.jsonl"
+    tests_passed = record.get("tests_passed") is True
+    before, after = record.get("patch_before"), record.get("patch_after")
+    dpo_written = False
+    if tests_passed and before is not None and after is not None and before != after:
+        _append_jsonl(dpo_path, [{"verified": True, "split": "train", "source": "review_council_3way",
+                                  "chosen": after, "rejected": before,
+                                  "consensus_titles": [c["title"] for c in consensus], "timestamp": ts}])
+        dpo_written = True
+    result["sinks"]["council_dpo_pairs"] = {"path": str(dpo_path), "written": dpo_written}
+    # Sink 2: axon library rule candidates.
+    rule_rows = []
+    for c in consensus:
+        cat = c.get("category", "general")
+        if cat not in LIBRARY_CATEGORIES:
+            continue
+        if c.get("agreement_count", 0) >= 2 or c.get("severity") == "critical":
+            rule_rows.append({"rule_id": "rule_" + re.sub(r"[^a-z0-9]+", "_", c["title"].lower()).strip("_")[:60],
+                              "title": c["title"], "category": cat, "severity": c.get("severity"),
+                              "agreement_count": c.get("agreement_count"), "reviewers": c.get("reviewers"),
+                              "generated_axon_check_stub": _axon_check_stub(c["title"], cat, c.get("severity", "medium")),
+                              "status": "candidate", "source": "review_council_3way", "timestamp": ts})
+    rule_path = out / "axon_library_rule_candidates.jsonl"
+    _append_jsonl(rule_path, rule_rows)
+    result["sinks"]["axon_library_rule_candidates"] = {"path": str(rule_path), "written": len(rule_rows)}
+    # Sink 3: harness policy candidates -> #474 PromptPolicyAutoresearch.
+    harness_rows = [{"title": c["title"], "category": c.get("category"), "severity": c.get("severity"),
+                     "agreement_count": c.get("agreement_count"), "reviewers": c.get("reviewers"),
+                     "source": "#474 PromptPolicyAutoresearch", "status": "candidate", "timestamp": ts}
+                    for c in consensus if c.get("category", "general") in HARNESS_CATEGORIES]
+    harness_path = out / "harness_policy_candidates.jsonl"
+    _append_jsonl(harness_path, harness_rows)
+    result["sinks"]["harness_policy_candidates"] = {"path": str(harness_path), "written": len(harness_rows)}
+    # Durable council record.
+    outcome = {"timestamp": ts, "topic": record.get("topic"), "tests_passed": tests_passed,
+               "patch_before": before, "patch_after": after,
+               "reviewers": [{"reviewer": r.get("reviewer"), "status": r.get("status"),
+                              "finding_count": len(r.get("findings") or []), "error": r.get("error")}
+                             for r in (record.get("critiques") or [])],
+               "consensus": [{"title": c["title"], "category": c["category"],
+                              "agreement_count": c["agreement_count"], "severity": c["severity"]} for c in consensus],
+               "sinks_written": {n: v["written"] for n, v in result["sinks"].items()}}
+    outcome_path = out / "review_council_outcomes.jsonl"
+    _append_jsonl(outcome_path, [outcome])
+    result["sinks"]["review_council_outcomes"] = {"path": str(outcome_path), "written": 1}
+    return result
+
+def _self_test():
+    with tempfile.TemporaryDirectory() as tmp:
+        record = {"topic": "self-test", "patch_before": "before:swallow", "patch_after": "after:propagate",
+                  "tests_passed": True, "critiques": [
+            {"reviewer": "neon", "status": "ok", "findings": [
+                {"title": "Fallback path swallows verifier timeout", "category": "compiler", "severity": "high", "description": "x"},
+                {"title": "Bounds check missing in sink append", "category": "memory_safety", "severity": "critical", "description": "y"}]},
+            {"reviewer": "astra", "status": "ok", "findings": [
+                {"title": "Fallback path swallows verifier timeout", "category": "compiler", "severity": "high", "description": "x"}]},
+            {"reviewer": "fable", "status": "error", "error": "timeout", "findings": []}]}
+        result = route_council_to_rsi_sinks(record, tmp)
+        assert result["sinks"]["council_dpo_pairs"]["written"] is True
+        assert result["sinks"]["axon_library_rule_candidates"]["written"] >= 1
+        assert result["sinks"]["review_council_outcomes"]["written"] == 1
+        rows = (Path(tmp) / "review_council_outcomes.jsonl").read_text().strip().splitlines()
+        assert len(rows) == 1
+        print("self-test PASS: 3 sinks written, council record appended")
+    return 0
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="3-way review council -> 3 compounding RSI sinks")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--topic", default="review council topic")
+    ap.add_argument("--patch-before", default="before")
+    ap.add_argument("--patch-after", default="after")
+    ap.add_argument("--tests-passed", action="store_true")
+    ap.add_argument("--out-dir", default="review_council_out")
+    ap.add_argument("--live", action="store_true", help="Call live reviewers (default: deterministic mock)")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    callers = default_live_callers() if args.live else default_mock_callers()
+    record = run_council(args.topic, args.patch_before, args.patch_after, args.tests_passed, callers=callers)
+    result = route_council_to_rsi_sinks(record, args.out_dir)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        ok = sum(1 for r in record["critiques"] if r["status"] == "ok")
+        print(f"council complete: {len(record['critiques'])} reviewers, {ok} ok, {len(result['consensus'])} consensus clusters")
+        for name, v in result["sinks"].items():
+            print(f"  {name}: {v}")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
