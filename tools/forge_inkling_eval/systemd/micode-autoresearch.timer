@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MiCode autoresearch hourly at :40 UTC
+
+[Timer]
+OnCalendar=*-*-* *:40:00 UTC
+RandomizedDelaySec=15
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

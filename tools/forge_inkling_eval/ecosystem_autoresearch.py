@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""
+Ecosystem autoresearch loop for the Axon compiler (compilebench) and MiCode (harnessbench).
+
+Each cycle is cheap, CPU-only, and append-only:
+
+  --target axon    latest `compilebench` records (or, without --dry-run, a fast 10-module
+                   `axon check`) -> `autoresearch.axon/1` row in autoresearch_axon_ledger.jsonl
+  --target micode  latest `harnessbench/results/runs-*.jsonl` (optionally a `--live-probe`)
+                   -> `autoresearch.micode/1` row in autoresearch_micode_ledger.jsonl
+  --target all     axon + micode, then the report
+  --target report  only regenerate AUTORESEARCH_REPORT.md (Loopgate RSI + Axon + MiCode)
+
+Every row carries `improvements`, `performance`, `issues`, `next_experiments`,
+`keep_or_revert`. A hard `evo` blackout (07:25Z-09:55Z) makes axon/micode/all return
+`status: skipped_blackout` without touching anything.
+
+Stdlib only. The live-probe command for MiCode comes from $AUTORESEARCH_MICODE_PROBE_CMD
+(shell-split); with no command configured the probe is recorded as unconfigured.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.util
+import json
+import os
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA_AXON = "autoresearch.axon/1"
+SCHEMA_MICODE = "autoresearch.micode/1"
+
+DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_AXON_ROOT = Path("/home/cklaus/projects/axon")
+DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
+DEFAULT_HARNESSBENCH_DIR = Path("/home/cklaus/projects/aicoding/harnessbench")
+
+BLACKOUT_START = (7, 25)
+BLACKOUT_END = (9, 55)
+
+AXON_CHECK_MODULES = 10
+AXON_CHECK_TIMEOUT_S = 60.0
+SLOW_CHECK_MS = 5000.0
+MICODE_MIN_SUCCESS = 0.80
+
+
+# ── Helpers ─────────────────────────────────────────────────────────────────
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso_utc(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_in_evo_blackout(now_utc: dt.datetime) -> bool:
+    """True inside [07:25Z, 09:55Z)."""
+    t = now_utc.astimezone(dt.timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=dt.timezone.utc)
+    return BLACKOUT_START <= (t.hour, t.minute) < BLACKOUT_END
+
+
+def _num(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _mean(vals: list[float]) -> float | None:
+    return round(statistics.fmean(vals), 4) if vals else None
+
+
+def read_jsonl(path: Path, max_rows: int = 5000) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except OSError:
+        return []
+    return rows[-max_rows:]
+
+
+def append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def default_run_cmd(cmd: list[str], timeout_s: float = 60.0, cwd: Path | None = None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(cwd) if cwd else None, check=False
+        )
+        rc, out, err = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        rc, out, err = 124, "", "timeout"
+    except OSError as exc:
+        rc, out, err = 127, "", str(exc)
+    return {
+        "returncode": rc,
+        "stdout": out,
+        "stderr": err,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def _load_regression_guard(compilebench_dir: Path) -> Any | None:
+    path = compilebench_dir / "harness" / "regression_guard.py"
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_cb_regression_guard", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod if hasattr(mod, "classify_tma_bottleneck") else None
+    except Exception:
+        return None
+
+
+def decide_keep_or_revert(issues: list[str], regressions: list[str]) -> str:
+    if regressions:
+        return "revert"
+    return "hold" if issues else "keep"
+
+
+# ── Axon target ─────────────────────────────────────────────────────────────
+
+
+def summarize_compilebench_run(run_dir: Path) -> dict[str, Any]:
+    """Aggregate `compilebench-record/1` JSON files of one run directory."""
+    statuses: dict[str, int] = {}
+    walls: list[float] = []
+    profile_metrics: dict[str, Any] | None = None
+    n = 0
+    for rec_path in sorted((run_dir / "records").glob("*.json")):
+        try:
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        n += 1
+        st = str(rec.get("status", "UNKNOWN"))
+        statuses[st] = statuses.get(st, 0) + 1
+        for s in (rec.get("runtime") or {}).get("samples") or []:
+            w = _num(s.get("wall_s")) if isinstance(s, dict) else None
+            if w is not None:
+                walls.append(w)
+        prof = rec.get("profile") or {}
+        if profile_metrics is None and isinstance(prof, dict):
+            m = prof.get("perf_metrics") or prof.get("metrics")
+            if isinstance(m, dict) and m:
+                profile_metrics = m
+    return {
+        "run_id": run_dir.name,
+        "records": n,
+        "status_counts": statuses,
+        "ok_records": statuses.get("OK", 0),
+        "mean_wall_s": _mean(walls),
+        "profile_metrics": profile_metrics,
+    }
+
+
+def latest_compilebench_run(compilebench_dir: Path) -> Path | None:
+    root = compilebench_dir / "results"
+    try:
+        runs = sorted(p for p in root.iterdir() if p.is_dir() and (p / "records").is_dir())
+    except OSError:
+        return None
+    return runs[-1] if runs else None
+
+
+def run_axon_cycle(
+    *,
+    out_dir: Path,
+    now: dt.datetime,
+    dry_run: bool,
+    axon_root: Path = DEFAULT_AXON_ROOT,
+    compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
+    cmd_fn: Callable[..., dict[str, Any]] = default_run_cmd,
+) -> dict[str, Any]:
+    ledger = out_dir / "autoresearch_axon_ledger.jsonl"
+    prev = (read_jsonl(ledger, 50) or [None])[-1]
+
+    run_dir = latest_compilebench_run(compilebench_dir)
+    cb = summarize_compilebench_run(run_dir) if run_dir else None
+
+    check: dict[str, Any] | None = None
+    if not dry_run:
+        axon_bin = axon_root / "target" / "debug" / "axon"
+        modules = sorted((axon_root / "examples" / "asi").glob("*.ax"))[:AXON_CHECK_MODULES]
+        if axon_bin.is_file() and modules:
+            passed, total_ms = 0, 0.0
+            for m in modules:
+                res = cmd_fn([str(axon_bin), "check", str(m)], timeout_s=AXON_CHECK_TIMEOUT_S, cwd=axon_root)
+                total_ms += float(res.get("elapsed_ms") or 0.0)
+                passed += 1 if int(res.get("returncode", 1)) == 0 else 0
+            check = {"modules": len(modules), "passed": passed, "total_ms": round(total_ms, 2)}
+        else:
+            check = {"modules": 0, "passed": 0, "total_ms": 0.0, "skipped": "axon_binary_or_modules_missing"}
+
+    tma: dict[str, Any] | None = None
+    if cb and cb.get("profile_metrics"):
+        guard = _load_regression_guard(compilebench_dir)
+        if guard is not None:
+            try:
+                tma = guard.classify_tma_bottleneck(cb["profile_metrics"])
+            except Exception as exc:
+                tma = {"error": str(exc)[:160]}
+
+    issues: list[str] = []
+    regressions: list[str] = []
+    if cb is None:
+        issues.append("no_compilebench_records")
+    elif cb["records"] and cb["ok_records"] < cb["records"]:
+        issues.append(f"compilebench_non_ok_records={cb['records'] - cb['ok_records']}")
+    if check and check.get("modules") and check["passed"] < check["modules"]:
+        regressions.append(f"axon_check_failures={check['modules'] - check['passed']}")
+    if check and check.get("modules") and check["total_ms"] / check["modules"] > SLOW_CHECK_MS:
+        issues.append("axon_check_slow")
+    prev_wall = _num(((prev or {}).get("performance") or {}).get("mean_wall_s"))
+    cur_wall = cb["mean_wall_s"] if cb else None
+    wall_delta = round(cur_wall - prev_wall, 6) if cur_wall is not None and prev_wall is not None else None
+    if wall_delta is not None and prev_wall and wall_delta > 0.10 * prev_wall:
+        regressions.append("mean_wall_s_regressed>10%")
+    if tma and tma.get("dominant"):
+        issues.append(f"tma_dominant={tma['dominant']}")
+
+    next_experiments: list[str] = []
+    if regressions:
+        next_experiments.append("Bisect the regression: rerun arr-sum axon-native vs previous commit")
+    if cb is None:
+        next_experiments.append("Run compilebench harness/run.py --bench arr-sum --lang axon-native --runs 1")
+    if tma and tma.get("dominant"):
+        hints = ((tma.get("categories") or [{}])[0].get("hints") or [])[:2]
+        for h in hints:
+            next_experiments.append(f"TMA {tma['dominant']}: {h.get('action') or h.get('id')}")
+        if not hints:
+            next_experiments.append(f"Investigate {tma['dominant']}-bound hot loop in arr-sum")
+    if "axon_check_slow" in issues:
+        next_experiments.append("Profile `axon check` front-end (parse/typecheck) on the slowest module")
+    if not next_experiments:
+        next_experiments.append("No blockers: widen the fast check to the next 10 modules")
+
+    row = {
+        "schema": SCHEMA_AXON,
+        "ts": iso_utc(now),
+        "target": "axon",
+        "dry_run": dry_run,
+        "improvements": {"mean_wall_s_delta": wall_delta, "ok_records": cb["ok_records"] if cb else None},
+        "performance": {
+            "mean_wall_s": cur_wall,
+            "run_id": cb["run_id"] if cb else None,
+            "records": cb["records"] if cb else 0,
+            "check": check,
+            "tma_dominant": (tma or {}).get("dominant"),
+        },
+        "issues": issues + regressions,
+        "next_experiments": next_experiments,
+        "keep_or_revert": decide_keep_or_revert(issues, regressions),
+    }
+    if not dry_run:
+        append_jsonl(ledger, row)
+    return row
+
+
+# ── MiCode target ───────────────────────────────────────────────────────────
+
+
+def latest_harnessbench_runs(harnessbench_dir: Path) -> Path | None:
+    try:
+        files = sorted((harnessbench_dir / "results").glob("runs-*.jsonl"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+    return files[-1] if files else None
+
+
+def summarize_harnessbench_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(rows)
+    ok = sum(1 for r in rows if r.get("status") == "success")
+    scores = [v for v in (_num(r.get("overallScore")) for r in rows) if v is not None]
+    durs = [v for v in (_num(r.get("durationMs")) for r in rows) if v is not None]
+    cost = sum(v for v in (_num(r.get("costUsd")) for r in rows) if v is not None)
+    tool_err = sum(int(_num(r.get("toolErrorCount")) or 0) for r in rows)
+    tool_calls = sum(int(_num(r.get("toolCallCount")) or 0) for r in rows)
+    return {
+        "runs": n,
+        "success_rate": round(ok / n, 4) if n else None,
+        "mean_score": _mean(scores),
+        "mean_duration_ms": _mean(durs),
+        "cost_usd": round(cost, 6),
+        "tool_error_rate": round(tool_err / tool_calls, 4) if tool_calls else None,
+    }
+
+
+def run_micode_cycle(
+    *,
+    out_dir: Path,
+    now: dt.datetime,
+    dry_run: bool,
+    live_probe: bool = False,
+    harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR,
+    cmd_fn: Callable[..., dict[str, Any]] = default_run_cmd,
+    probe_cmd: list[str] | None = None,
+) -> dict[str, Any]:
+    ledger = out_dir / "autoresearch_micode_ledger.jsonl"
+    prev = (read_jsonl(ledger, 50) or [None])[-1]
+
+    src = latest_harnessbench_runs(harnessbench_dir)
+    summary = summarize_harnessbench_rows(read_jsonl(src)) if src else None
+
+    probe: dict[str, Any] | None = None
+    if live_probe and not dry_run:
+        cmd = probe_cmd if probe_cmd is not None else shlex.split(os.environ.get("AUTORESEARCH_MICODE_PROBE_CMD", ""))
+        if cmd:
+            res = cmd_fn(cmd, timeout_s=120.0, cwd=harnessbench_dir)
+            probe = {"ok": int(res.get("returncode", 1)) == 0, "elapsed_ms": res.get("elapsed_ms")}
+        else:
+            probe = {"ok": None, "skipped": "AUTORESEARCH_MICODE_PROBE_CMD_unset"}
+
+    issues: list[str] = []
+    regressions: list[str] = []
+    if summary is None or not summary["runs"]:
+        issues.append("no_harnessbench_runs")
+    else:
+        if summary["success_rate"] is not None and summary["success_rate"] < MICODE_MIN_SUCCESS:
+            issues.append(f"success_rate<{MICODE_MIN_SUCCESS:.2f}")
+        if (summary["tool_error_rate"] or 0.0) > 0.20:
+            issues.append("tool_error_rate>0.20")
+    if probe and probe.get("ok") is False:
+        regressions.append("live_probe_failed")
+    prev_sr = _num(((prev or {}).get("performance") or {}).get("success_rate"))
+    cur_sr = summary["success_rate"] if summary else None
+    sr_delta = round(cur_sr - prev_sr, 4) if cur_sr is not None and prev_sr is not None else None
+    if sr_delta is not None and sr_delta < -0.05:
+        regressions.append("success_rate_dropped>5pt")
+
+    next_experiments: list[str] = []
+    if regressions:
+        next_experiments.append("Rerun the failing harnessbench tasks on the previous harness pin to isolate the regression")
+    if "no_harnessbench_runs" in issues:
+        next_experiments.append("Run `npm run bench` for a 3-task subset to seed runs-*.jsonl")
+    if f"success_rate<{MICODE_MIN_SUCCESS:.2f}" in issues:
+        next_experiments.append("Group failing tasks by criteria type and fix the most common failing criterion first")
+    if "tool_error_rate>0.20" in issues:
+        next_experiments.append("Inspect tool-call errors per harness; tighten tool schemas for the top offender")
+    if not next_experiments:
+        next_experiments.append("No blockers: add a harder task tier to the next harnessbench run")
+
+    row = {
+        "schema": SCHEMA_MICODE,
+        "ts": iso_utc(now),
+        "target": "micode",
+        "dry_run": dry_run,
+        "source": str(src) if src else None,
+        "improvements": {
+            "success_rate_delta": sr_delta,
+            "mean_score": summary["mean_score"] if summary else None,
+        },
+        "performance": {**(summary or {}), "probe": probe},
+        "issues": issues + regressions,
+        "next_experiments": next_experiments,
+        "keep_or_revert": decide_keep_or_revert(issues, regressions),
+    }
+    if not dry_run:
+        append_jsonl(ledger, row)
+    return row
+
+
+# ── Report ──────────────────────────────────────────────────────────────────
+
+
+def _fmt(val: Any) -> str:
+    return "—" if val is None else (f"{val:.4g}" if isinstance(val, float) else str(val))
+
+
+def render_report(out_dir: Path, now: dt.datetime) -> str:
+    rsi = (read_jsonl(out_dir / "rsi_cycle_ledger.jsonl", 50) or [None])[-1]
+    axon = (read_jsonl(out_dir / "autoresearch_axon_ledger.jsonl", 50) or [None])[-1]
+    mic = (read_jsonl(out_dir / "autoresearch_micode_ledger.jsonl", 50) or [None])[-1]
+    lines = ["# Ecosystem Autoresearch Report", "", f"- **Generated:** `{iso_utc(now)}`", ""]
+
+    lines += ["## Loopgate RSI", ""]
+    if rsi is None:
+        lines.append("_No Loopgate RSI cycles recorded._")
+    else:
+        ln = rsi.get("learning") or {}
+        lines += [
+            f"- Cycle `{rsi.get('cycle_id')}` (`{rsi.get('mode')}` / `{rsi.get('status')}`) at `{rsi.get('ts')}`",
+            f"- Brier Δ `{_fmt(ln.get('brier_delta'))}`, ECE Δ `{_fmt(ln.get('ece_delta'))}`, "
+            f"WrongAcc `{ln.get('wrong_acc', 0)}`, promoted `{ln.get('promoted', False)}`",
+        ]
+        diag = rsi.get("diagnostics") or {}
+        for exp in (diag.get("next_experiments") or [])[:3]:
+            lines.append(f"- Next: {exp}")
+
+    for title, row in (("Axon (compilebench)", axon), ("MiCode (harnessbench)", mic)):
+        lines += ["", f"## {title}", ""]
+        if row is None:
+            lines.append("_No autoresearch cycles recorded._")
+            continue
+        lines += [
+            f"- `{row.get('schema')}` at `{row.get('ts')}` — **{row.get('keep_or_revert')}**",
+            f"- Improvements: `{json.dumps(row.get('improvements'), sort_keys=True)}`",
+            f"- Issues: {', '.join('`%s`' % i for i in row.get('issues') or []) or '✅ none'}",
+            "- Next experiments:",
+        ]
+        for i, exp in enumerate(row.get("next_experiments") or [], 1):
+            lines.append(f"  {i}. {exp}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_report(out_dir: Path, now: dt.datetime) -> Path:
+    path = out_dir / "AUTORESEARCH_REPORT.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".md.tmp.{os.getpid()}")
+    tmp.write_text(render_report(out_dir, now), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────
+
+
+def run(
+    target: str,
+    *,
+    out_dir: Path,
+    dry_run: bool = False,
+    live_probe: bool = False,
+    now: dt.datetime | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    now = now or utc_now()
+    if target != "report" and is_in_evo_blackout(now):
+        return {"status": "skipped_blackout", "target": target, "ts": iso_utc(now), "reason": "evo_blackout_0725_0955Z"}
+    result: dict[str, Any] = {"status": "ok", "target": target, "ts": iso_utc(now), "dry_run": dry_run}
+    if target in ("axon", "all"):
+        result["axon"] = run_axon_cycle(
+            out_dir=out_dir, now=now, dry_run=dry_run, **{k: v for k, v in kwargs.items() if k in ("axon_root", "compilebench_dir", "cmd_fn")}
+        )
+    if target in ("micode", "all"):
+        result["micode"] = run_micode_cycle(
+            out_dir=out_dir,
+            now=now,
+            dry_run=dry_run,
+            live_probe=live_probe,
+            **{k: v for k, v in kwargs.items() if k in ("harnessbench_dir", "cmd_fn", "probe_cmd")},
+        )
+    if not dry_run:
+        result["report_path"] = str(write_report(out_dir, now))
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Axon + MiCode ecosystem autoresearch")
+    ap.add_argument("--target", required=True, choices=["axon", "micode", "all", "report"])
+    ap.add_argument("--dry-run", action="store_true", help="Read-only: no ledger/report writes, no subprocesses")
+    ap.add_argument("--live-probe", action="store_true", help="MiCode: run the configured fast probe command")
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    args = ap.parse_args(argv)
+    res = run(args.target, out_dir=args.out_dir, dry_run=args.dry_run, live_probe=args.live_probe)
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

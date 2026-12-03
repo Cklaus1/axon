@@ -1,9 +1,9 @@
 [Unit]
-Description=Run Loopgate RSI Fast Continuous Cycle every 2 hours at :15 UTC
+Description=Run Loopgate RSI Fast Continuous Cycle every 30 minutes at :00/:30 UTC
 
 [Timer]
-OnCalendar=*-*-* 00/2:15:00 UTC
-RandomizedDelaySec=60
+OnCalendar=*-*-* *:00,30:00 UTC
+RandomizedDelaySec=15
 Persistent=false
 AccuracySec=15s
 

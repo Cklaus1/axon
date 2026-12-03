@@ -1,5 +1,5 @@
 [Unit]
-Description=Loopgate Two-Speed RSI Orchestrator — Fast Continuous Cycle (2h)
+Description=Loopgate Two-Speed RSI Orchestrator — Fast Continuous Cycle (30m)
 After=network-online.target axon-forge-warm-weightlab.service
 Wants=axon-forge-warm-weightlab.service
 
