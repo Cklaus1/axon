@@ -103,11 +103,16 @@ class FusenRouterTests(unittest.TestCase):
             self.assertEqual(p["upstream_model"], "claude-qwen")
             self.assertEqual(p["tier"], "tier_2_qwen_local")
 
-            # 80K-char ops_parse_commit stays on GPU 0 Inkling with LOCAL Qwen fallback first
-            p = eng.select_target("claude-fusen", self._body(ops, 80_000), ops)
+            # 12K-char ops_parse_commit stays on GPU 0 Inkling with LOCAL Qwen fallback first;
+            # 80K-char (~20K tok) ops_parse_commit routes to 48-slot GPU 1 Qwen under FUSEN_LONG_PREFIX_GPU1_TOKENS=4000
+            p = eng.select_target("claude-fusen", self._body(ops, 12_000), ops)
             self.assertEqual(p["upstream"], "gpu0_inkling")
             self.assertEqual(p["upstream_model"], "Inkling-2-Mini")
             self.assertEqual(p["fallback_model"], "claude-qwen")
+
+            p_long = eng.select_target("claude-fusen", self._body(ops, 80_000), ops)
+            self.assertEqual(p_long["upstream"], "loopgate_qwen")
+            self.assertEqual(p_long["upstream_model"], "claude-qwen")
 
             # ops between gpu0 and qwen thresholds -> Qwen
             p = eng.select_target("claude-fusen", self._body(ops, 300_000), ops)
