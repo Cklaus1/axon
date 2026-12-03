@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import os
 import tempfile
 import threading
 import unittest
@@ -256,6 +257,97 @@ class FusenRouterTests(unittest.TestCase):
                 srv.server_close()
                 fake_up.shutdown()
                 fake_up.server_close()
+
+
+class Wave6LiveWiringTests(unittest.TestCase):
+    """Wave 6 live wiring: micode mode recommendation + Evo off-peak status block."""
+
+    def setUp(self) -> None:
+        self._saved_env = os.environ.pop("FUSEN_MODE_SELECTOR_PATH", None)
+        self.td = tempfile.mkdtemp()
+        self.eng = fr.FusenRouterEngine(
+            routing_log=Path(self.td) / "route.jsonl",
+            memo_db=Path(self.td) / "memo.sqlite",
+        )
+
+    def tearDown(self) -> None:
+        if self._saved_env is not None:
+            os.environ["FUSEN_MODE_SELECTOR_PATH"] = self._saved_env
+        else:
+            os.environ.pop("FUSEN_MODE_SELECTOR_PATH", None)
+
+    def _fake_handler(self, path: str, raw_body: bytes | None = None, headers: dict | None = None):
+        handler_cls = fr.make_handler(self.eng)
+        h = handler_cls.__new__(handler_cls)
+        h.path = path
+        h.rfile = __import__("io").BytesIO(raw_body if raw_body is not None else b"")
+        h.wfile = __import__("io").BytesIO()
+        h.headers = headers if headers is not None else {"Content-Length": str(len(raw_body or b""))}
+        h.send_error = lambda *a, **k: None  # never raise
+        sent = {}
+        orig_send = handler_cls.send_response
+        h.send_response = lambda code, *a, **k: sent.__setitem__("code", code)
+        h.send_header = lambda *a, **k: None
+        h.end_headers = lambda: None
+        return h, sent
+
+    def test_recommend_shell_for_git_and_multifile_and_codemode_for_repo_debug(self) -> None:
+        for arch in ("git_ops_cli", "multi_file_bugfix"):
+            d = self.eng.recommend_micode_mode({"archetype": arch})
+            self.assertTrue(d["ok"])
+            self.assertEqual(d["mode"], "shell", arch)
+            self.assertIn("--no-mcp", d["cli_flags"], arch)
+        d = self.eng.recommend_micode_mode({"archetype": "large_repo_test_debug"})
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["mode"], "codemode")
+
+    def test_recommend_loads_saved_model_from_env_path(self) -> None:
+        from mode_ab_bench_and_selector import ModeSelectorModel
+
+        records = []
+        for i in range(6):
+            records.append({"archetype": "large_repo_test_debug", "mode": "codemode",
+                            "passed": True, "wall_s": 10.0, "turns": 3, "tool_errors": 0,
+                            "round_idx": i, "task_id": "t%d" % i})
+            records.append({"archetype": "large_repo_test_debug", "mode": "shell",
+                            "passed": False, "wall_s": 40.0, "turns": 9, "tool_errors": 3,
+                            "round_idx": i, "task_id": "t%d" % i})
+        model = ModeSelectorModel.fit(records)
+        path = Path(self.td) / "mode_selector_model.json"
+        model.save(str(path))
+        os.environ["FUSEN_MODE_SELECTOR_PATH"] = str(path)
+
+        d = self.eng.recommend_micode_mode({"archetype": "large_repo_test_debug"})
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["model_loaded"])
+        self.assertEqual(d["mode"], "codemode")
+        self.assertEqual(d["greedy_mode"], "codemode")
+
+    def test_wave6_status_exposes_offpeak_fields(self) -> None:
+        st = self.eng.wave6_status()
+        self.assertIn("mode_selector_path", st)
+        self.assertIsInstance(st["mode_selector_loaded"], bool)
+        evo = st["evo_offpeak"]
+        self.assertIn("allowed", evo)
+        self.assertIn("auto_stop_required", evo)
+
+    def test_wave6_routes_via_method_level_handler(self) -> None:
+        h, sent = self._fake_handler("/v1/fusen/mode-recommend", b'{"archetype":"git_ops_cli"}')
+        h.do_POST()
+        self.assertEqual(sent.get("code"), 200)
+        body = json.loads(h.wfile.getvalue())
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["mode"], "shell")
+        self.assertIn("--no-mcp", body["cli_flags"])
+
+        h2, sent2 = self._fake_handler("/v1/fusen/stats")
+        h2.do_GET()
+        body2 = json.loads(h2.wfile.getvalue())
+        self.assertIn("wave6", body2)
+        self.assertIn("allowed", body2["wave6"]["evo_offpeak"])
+        self.assertIn("mode_selector_path", body2["wave6"])
+        self.assertIn("sonnet_escalations_avoided", body2["stats"])
+
 
 
 if __name__ == "__main__":
