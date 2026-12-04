@@ -407,7 +407,196 @@ class TestTrainLoopedCoderV5(unittest.TestCase):
         tensors.update(lfb.export_flat_dict())
         tensors.update(dsteer.export_flat_dict())
         tensors.update(rmem.export_flat_dict())
+        self.assertIn("repo_mem.sink_logit", tensors)
+        self.assertEqual(tuple(tensors["repo_mem.sink_logit"].shape), (1,))
         self.assertEqual(tv5.verify_cere_v4_v5_tensors(tensors, expect_v5=True), [])
+
+    def test_roi2_null_sink_repo_mem_exact_zero_out_of_repo_and_match_nonzero(self) -> None:
+        """ROI #2: out-of-repo orthogonal query produces exact zero delta; matching query is non-zero & matches mirror."""
+        torch.manual_seed(13)
+        hc, hidden, dim = 4, 32, 16
+        hc_dim = hc * hidden
+
+        # Keys lie strictly in basis dims [0, 1]
+        keys = torch.zeros(2, dim, dtype=torch.float32)
+        keys[0, 0] = 1.0
+        keys[1, 1] = 1.0
+        vals = torch.zeros(2, dim, dtype=torch.float32)
+        vals[0, 0] = 2.0
+        vals[1, 1] = -2.0
+
+        rm = tv5.RepoSymbolMemoryModule(keys=keys, vals=vals, hc=hc, hidden=hidden, cos_tau=0.25, sink_logit_init=1.5)
+        with torch.no_grad():
+            rm.norm.fill_(1.0)
+            rm.q_proj.zero_()
+            # Map hidden[0..dim-1] directly into q[0..dim-1]
+            for i in range(dim):
+                rm.q_proj[i, i] = 1.0
+            rm.out_proj.zero_()
+            rm.out_proj[:dim, :dim] = torch.eye(dim)
+            rm.gate.fill_(0.25)
+
+        # Query 0: out-of-repo (orthogonal to keys -> max_cos == 0.0 <= 0.25 -> rel_scale == 0.0 -> EXACT zero delta)
+        x_orth = torch.zeros(1, hc_dim, dtype=torch.float32)
+        for s in range(hc):
+            x_orth[0, s * hidden + 4] = 3.0  # dim 4 orthogonal to keys (dims 0, 1)
+
+        y_orth = rm(x_orth)
+        self.assertTrue(torch.equal(y_orth, x_orth), "Out-of-repo query must produce bit-exact zero delta")
+
+        # Query 1: in-repo match aligned with key[0] (max_cos == 1.0 > 0.25 -> rel_scale == 1.0 -> non-zero delta)
+        x_match = torch.zeros(1, hc_dim, dtype=torch.float32)
+        for s in range(hc):
+            x_match[0, s * hidden + 0] = 3.0
+
+        y_match = rm(x_match)
+        delta_match = (y_match - x_match).abs().max().item()
+        self.assertGreater(delta_match, 1e-3, "Matching in-repo query must produce non-zero delta")
+
+        # Exact parity with `apply_checkpoint_forward_exact`
+        exported = rm.export_flat_dict()
+        self.assertIn("repo_mem.sink_logit", exported)
+        self.assertAlmostEqual(float(exported["repo_mem.sink_logit"].item()), 1.5, places=5)
+        states_pair = torch.stack([torch.cat([x_orth, x_match], dim=0)], dim=1)  # [2, 1, hc_dim]
+        y_mirror = tv5.apply_checkpoint_forward_exact(
+            states_pair, exported, diag_code=0, latent_steps=0, enable_v5=True, repo_mem_cos_tau=0.25, hc=hc
+        )
+        self.assertTrue(torch.allclose(y_mirror[0], x_orth[0], atol=1e-6))
+        self.assertTrue(torch.allclose(y_mirror[1], y_match[0], atol=1e-5))
+
+        # Sidecar bank export for CERE_LOOP_REPO_MEM_BANK
+        with tempfile.TemporaryDirectory() as tmp:
+            bank_path = Path(tmp) / "axon_repo_bank.safetensors"
+            info = oracle.export_repo_mem_bank([_THIS_DIR], bank_path, max_symbols=32, dim=256)
+            self.assertTrue(Path(info["bank_safetensors"]).is_file())
+            self.assertTrue(Path(info["bank_json"]).is_file())
+            bank_t = load_file(info["bank_safetensors"])
+            self.assertEqual(set(bank_t.keys()), {"repo_mem.keys", "repo_mem.vals"})
+            self.assertEqual(bank_t["repo_mem.keys"].dtype, torch.float32)
+            self.assertEqual(bank_t["repo_mem.vals"].dtype, torch.float32)
+            self.assertEqual(tuple(bank_t["repo_mem.keys"].shape), (info["num_symbols"], 256))
+            bank_meta = json.loads(Path(info["bank_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(bank_meta["num_symbols"], info["num_symbols"])
+            self.assertEqual(bank_meta["fingerprint"], info["fingerprint"])
+
+    def test_roi3_shared_kv_and_roi4_multiturn_repair_training_paths(self) -> None:
+        """ROI #3 & ROI #4: verify shared-KV calibration path and multi-turn repair DiagSteer training."""
+        head, t2_recs, t1_recs = _make_synthetic_activations(
+            n_pairs=8, n_direct=4, seq_len=8, hc=4, hidden=32, vocab_size=64, seed=31
+        )
+        # Build distinct shared-KV T=2 activations (including a novel pair_id absent from t1_recs)
+        _, skv_recs, _ = _make_synthetic_activations(
+            n_pairs=8, n_direct=2, seq_len=8, hc=4, hidden=32, vocab_size=64, seed=41
+        )
+        for r in skv_recs:
+            r["pair_id"] = "skv_" + r["pair_id"]
+
+        # Build multi-turn repair-turn activation pairs with explicit diag_codes
+        repair_recs = []
+        for idx, p in enumerate(p for p in t2_recs if p["kind"] == "dapo_pair"):
+            dc = 1 + (idx % 6)
+            repair_recs.append(
+                {
+                    "pair_id": f"rep_{idx}",
+                    "kind": "repair_pair",
+                    "diag_code": dc,
+                    "diag_name": oracle.DIAG_CLASSES[dc],
+                    "chosen": p["chosen"],
+                    "rejected": p["rejected"],
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_v4 = Path(tmp) / "custom_v4"
+            out_v5 = Path(tmp) / "custom_v5"
+            res = tv5.train_v4_and_v5_from_activations(
+                head=head,
+                t2_recs=t2_recs,
+                t1_recs=t1_recs,
+                shared_kv_t2_recs=skv_recs,
+                repair_recs=repair_recs,
+                base_tensors={},
+                base_meta={"version": 3, "arch": "qwen4_exp"},
+                out_v4_dir=out_v4,
+                out_v5_dir=out_v5,
+                device=torch.device("cpu"),
+                repo_roots=[_THIS_DIR],
+                dapo_jsonl=None,
+                core_len=4,
+                num_experts=32,
+                top_k=6,
+                lock_top_k=2,
+                halt_hidden=16,
+                critic_hidden=24,
+                latent_rank=16,
+                diag_embed_dim=32,
+                repo_mem_max_symbols=16,
+                repo_mem_dim=32,
+                v4_epochs=2,
+                halt_epochs=8,
+                router_epochs=15,
+                critic_epochs=8,
+                v5_epochs=2,
+                repair_epochs=4,
+                verbose=False,
+            )
+
+            self.assertTrue(res["v4_metrics"]["shared_kv_calibrated"])
+            self.assertTrue(res["v5_metrics"]["shared_kv_calibrated"])
+            self.assertGreater(res["v4_metrics"]["halting_4gear"]["n_tokens"], 0)
+            self.assertTrue(res["v5_metrics"]["diag_oracle"]["trained_on_multiturn_repair"])
+            self.assertEqual(res["v5_metrics"]["diag_oracle"]["n_repair_recs"], len(repair_recs))
+
+            # Verify code_embed[0] remains bit-exact zero and full tensor contract passes
+            t_v5 = load_file(res["v5_safetensors"])
+            self.assertTrue(torch.equal(t_v5["diag_steer.code_embed"][0], torch.zeros(32)))
+            self.assertEqual(
+                tv5.verify_cere_v4_v5_tensors(
+                    t_v5,
+                    expect_v5=True,
+                    hc_dim=128,
+                    hidden=32,
+                    core_len=4,
+                    num_experts=32,
+                    halt_hidden=16,
+                    critic_hidden=24,
+                    latent_rank=16,
+                    diag_codes=64,
+                    diag_dim=32,
+                    repo_dim=32,
+                ),
+                [],
+            )
+
+    def test_roi4_build_multiturn_repair_rows(self) -> None:
+        """ROI #4: verify build_multiturn_repair_rows builds valid 2-turn conversations with diag codes."""
+        sample_rows = [
+            {
+                "id": "dapo_syn_1",
+                "prompt": "Write add(a, b) returning a + b.",
+                "rejected": "```python\ndef add(a, b:\n    return a + b\n```",
+                "chosen": "```python\ndef add(a, b):\n    return a + b\n```",
+            },
+            {
+                "id": "dapo_syn_2",
+                "prompt": "Return x / y safely.",
+                "rejected": "```python\ndef div(x):\n    return x / 0\n```",
+                "chosen": "```python\ndef div(x, y=1):\n    return x / y if y else 0\n```",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dapo.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in sample_rows) + "\n", encoding="utf-8")
+            rep = oracle.build_multiturn_repair_rows(p, max_rows=10)
+            self.assertEqual(len(rep), 2)
+            self.assertEqual(rep[0]["diag_code"], 1)
+            self.assertEqual(rep[0]["diag_name"], "syntax_err")
+            self.assertEqual(rep[1]["diag_code"], 10)
+            self.assertEqual(rep[1]["diag_name"], "zero_division")
+            msgs = rep[0]["messages_chosen"]
+            self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user", "assistant"])
+            self.assertIn("[1:syntax_err]", msgs[2]["content"])
+            self.assertEqual(msgs[3]["content"], sample_rows[0]["chosen"])
 
 
 class TestAblationBenchV2V5(unittest.TestCase):
@@ -509,9 +698,140 @@ class TestAblationBenchV2V5(unittest.TestCase):
             complete_fn=mock_complete,
             verbose=False,
         )
+        self.assertEqual(res_v5["suite_a"]["initial_pass"], 1)
         self.assertEqual(res_v5["suite_a"]["all_pass"], 2)
         self.assertEqual(res_v5["suite_a"]["repaired"], 1)
         self.assertEqual(seen_diag_headers, ["1"])
+
+    def test_roi4_truncation_continuation_prompt_and_suite_d_and_roi_presets(self) -> None:
+        """ROI #1-#5: verify ROI presets, Suite D repo tasks execution, and diag=40 truncation retry prompt."""
+        for preset in (
+            "roi1_adaptive_silent",
+            "roi2_repo_mem_nullsink",
+            "roi3_shared_kv_distilled",
+            "roi4_multiturn_diag",
+            "roi5_top2_locked_moe",
+            "roi_combo_winner",
+        ):
+            self.assertIn(preset, ab.ABLATION_ARM_PRESETS)
+
+        # Verify all 3 Suite D repo symbol tasks execute cleanly with their reference solutions
+        suite_d = ab.load_suite_d_tasks()
+        self.assertEqual(len(suite_d), 3)
+        for task in suite_d:
+            ok, err = ab.run_python_tests_isolated(
+                task["reference_solution"],
+                task["visible_tests"] + "\n" + task["hidden_tests"],
+            )
+            self.assertTrue(ok, f"Suite D task {task['task_id']} failed: {err}")
+
+        # Verify diag=40 truncation continuation prompt includes last 1000 chars of reasoning & skips re-explaining
+        long_prefix = "OLD_PREFIX_MARKER " * 20
+        tail_marker = "TAIL_CONTEXT_MARKER_999"
+        long_reasoning = long_prefix + ("x" * 1050) + tail_marker
+        trunc_msgs = ab.build_diag_repair_messages(
+            system_prompt=ab.SUITE_A_SYSTEM_PROMPT,
+            user_msg="Implement foo().",
+            out={"content": "", "reasoning": long_reasoning, "finish_reason": "length"},
+            diag_code=40,
+            diag_name="truncation_incomplete",
+            err_text="EMPTY_CONTENT",
+        )
+        self.assertEqual(len(trunc_msgs), 4)
+        self.assertIn(tail_marker, trunc_msgs[2]["content"])
+        self.assertNotIn("OLD_PREFIX_MARKER", trunc_msgs[2]["content"])
+        self.assertIn("skip re-explaining", trunc_msgs[3]["content"])
+        self.assertIn("```python", trunc_msgs[3]["content"])
+
+        # Also verify extract_activations.prepare_multiturn_repair_pair exact final-turn slicing
+        import extract_activations as ea
+
+        class _MockTok:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [ord(c) for c in text]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                return "".join(chr(i) for i in ids)
+
+            def apply_chat_template(
+                self,
+                msgs: list[dict[str, str]],
+                tokenize: bool = False,
+                add_generation_prompt: bool = True,
+                enable_thinking: bool = True,
+            ) -> str:
+                parts = []
+                for m in msgs:
+                    parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+                if add_generation_prompt:
+                    parts.append("<|im_start|>assistant\n")
+                return "".join(parts)
+
+        mt_tok = _MockTok()
+        msgs_mt, full_ids, st, en = ea.prepare_multiturn_repair_pair(
+            mt_tok,
+            user_turn_1="Write add(a,b).",
+            assistant_turn_1="def add(a,b:\n  return a+b",
+            user_turn_2="Compiler/test oracle diagnostic [1:syntax_err]: fix it.",
+            final_response="def add(a,b):\n  return a+b",
+            enable_thinking=True,
+        )
+        self.assertEqual(len(msgs_mt), 4)
+        self.assertEqual(mt_tok.decode(full_ids[st:en]), "def add(a,b):\n  return a+b")
+
+        # End-to-end mocked live run verifying diag=40 retry uses default max_tokens=3072 + Suite D reporting
+        seen_repair_max_tokens: list[int] = []
+        seen_diag_codes: list[str] = []
+        t0 = suite_d[0]
+
+        def mock_trunc_complete(
+            *,
+            port: int,
+            messages: list[dict[str, str]],
+            enable_thinking: bool,
+            max_tokens: int,
+            temperature: float = 0.0,
+            extra_headers: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            if not enable_thinking:
+                return {"content": "ok", "reasoning": "", "finish_reason": "stop", "prompt_tokens": 5, "completion_tokens": 2, "wall_s": 0.01}
+            if extra_headers and "X-Cere-Diag-Code" in extra_headers:
+                seen_diag_codes.append(extra_headers["X-Cere-Diag-Code"])
+                seen_repair_max_tokens.append(max_tokens)
+                return {
+                    "content": f"```python\n{t0['reference_solution']}\n```",
+                    "reasoning": "Done.",
+                    "finish_reason": "stop",
+                    "prompt_tokens": 50,
+                    "completion_tokens": 90,
+                    "wall_s": 0.2,
+                }
+            return {
+                "content": "",
+                "reasoning": long_reasoning,
+                "finish_reason": "length",
+                "prompt_tokens": 50,
+                "completion_tokens": 4096,
+                "wall_s": 1.0,
+            }
+
+        res = ab.evaluate_live_arm(
+            arm="roi4_multiturn_diag",
+            port=18319,
+            suite_a_tasks=[t0],
+            suite_b_tasks=[{"id": "d1", "prompt": "hi"}],
+            suite_d_tasks=[t0],
+            enable_diag_repair=True,
+            complete_fn=mock_trunc_complete,
+            verbose=False,
+        )
+        self.assertEqual(res["suite_a"]["initial_pass"], 0)
+        self.assertEqual(res["suite_a"]["all_pass"], 1)
+        self.assertEqual(res["suite_a"]["repaired"], 1)
+        self.assertIn("suite_d", res)
+        self.assertEqual(res["suite_d"]["all_pass"], 1)
+        self.assertEqual(seen_diag_codes, ["40", "40"])
+        self.assertEqual(seen_repair_max_tokens, [3072, 3072])
 
     def test_scorecard_deltas_verdicts_and_markdown_table(self) -> None:
         base = {

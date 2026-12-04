@@ -284,6 +284,42 @@ class TestPillar2DiverseMoERouter(unittest.TestCase):
         self.assertIn("core_steps.0.layer.mlp.gate.lora_a", exported)
         self.assertIn("core_steps.0.layer.mlp.gate.lora_b", exported)
 
+    def test_roi5_top2_locked_residual_moe_diversity(self) -> None:
+        """ROI #5: verify top-2-locked MoE router preserves Pass-0 top-2 experts and keeps overlap >= 0.33."""
+        torch.manual_seed(17)
+        core_len = 4
+        num_experts = 64
+        hidden = 32
+        n_tokens = 24
+
+        # Strong top-2 core coding experts + closer residual experts 2..15 (realistic Qwen3.8 router logit spectrum)
+        logits_p0 = torch.randn(n_tokens, core_len, num_experts) * 0.25
+        logits_p0[:, :, :2] += 1.2
+        logits_p0[:, :, 2:6] += 0.35
+
+        router = v4_tr.DiverseMoERouter(core_len=core_len, num_experts=num_experts, hidden=hidden)
+        res = v4_tr.train_diverse_moe_router(
+            router=router,
+            logits_p0=logits_p0,
+            device=torch.device("cpu"),
+            top_k=6,
+            lock_top_k=2,
+            epochs=40,
+            lr=0.05,
+            lambda_div=0.30,
+            lambda_jaccard=0.30,
+            lambda_kl=3.0,
+            kl_budget=0.04,
+            max_bias=0.06,
+            seed=17,
+        )
+        self.assertEqual(res["lock_top_k"], 2)
+        after = res["after"]
+        self.assertAlmostEqual(after["locked_topk_preserved_p0_p1"], 1.0, places=4)
+        self.assertGreaterEqual(after["top6_overlap_p0_p1"], 0.33)
+        self.assertLess(after["top6_overlap_p0_p1"], 1.0)
+        self.assertLess(after["kl_p0_p1"], 0.08)
+
 
 # ===========================================================================
 # Pillar 3 — Dual-Scale Hierarchical AttnRes & Safetensors Schema Tests

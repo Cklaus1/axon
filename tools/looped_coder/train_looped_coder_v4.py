@@ -589,31 +589,47 @@ def compute_cross_pass_diversity_loss(
     logits_pk_list: Sequence[torch.Tensor],
     *,
     top_k: int = DEFAULT_TOP_K,
+    lock_top_k: int = 2,
     lambda_div: float = 1.0,
     lambda_jaccard: float = 1.5,
     lambda_kl: float = 0.25,
     kl_budget: float = 1.2,
     entropy_floor_weight: float = 0.05,
 ) -> dict[str, torch.Tensor]:
-    """Compute Cross-Pass Expert-Diversity Loss + bounded KL anchor.
+    """Compute Cross-Pass Expert-Diversity Loss + bounded KL anchor with optional Top-`lock_top_k` Freeze.
+
+    When `lock_top_k > 0` (ROI #5 default `lock_top_k=2`), Pass-0's top-`lock_top_k` core experts
+    are masked so `router_bias` is zeroed on them during Pass `k >= 1` evaluation and excluded from
+    the Jaccard diversity penalty, preserving Pass-0's core experts while diversifying the residual slots.
 
     Combines:
       1. `L_cos`: pairwise cosine similarity between routing probability vectors across passes
       2. `L_jaccard`: differentiable top-k Jaccard overlap penalty discouraging reuse of
-         previous passes' top-k experts
+         previous passes' unlocked top-k experts
       3. `L_kl`: KL anchor (`relu(KL - kl_budget)^2 + 0.05 * KL`) keeping routing shift
          within a safe logit-stability envelope
       4. `L_load`: light load-balance entropy guard preventing collapse onto a single expert
     """
-    log_p0 = F.log_softmax(logits_p0.detach().float(), dim=-1)
+    lg0_ref = logits_p0.detach().float()
+    log_p0 = F.log_softmax(lg0_ref, dim=-1)
     p0 = log_p0.exp()
     probs_all = [p0]
     k = min(int(top_k), p0.shape[-1])
+    lock_k = max(0, min(int(lock_top_k), k - 1, p0.shape[-1]))
+
+    lock_mask: torch.Tensor | None = None
+    lock_mask_f: torch.Tensor | None = None
+    if lock_k > 0:
+        lock_idx = torch.topk(lg0_ref, k=lock_k, dim=-1).indices
+        lock_mask = torch.zeros_like(lg0_ref, dtype=torch.bool)
+        lock_mask.scatter_(-1, lock_idx, True)
+        lock_mask_f = lock_mask.float()
 
     kl_terms = []
     load_terms = []
     for lg_k in logits_pk_list:
-        log_pk = F.log_softmax(lg_k.float(), dim=-1)
+        eff_lg_k = torch.where(lock_mask, lg0_ref, lg_k.float()) if lock_mask is not None else lg_k.float()
+        log_pk = F.log_softmax(eff_lg_k, dim=-1)
         pk = log_pk.exp()
         probs_all.append(pk)
         # KL(p0 || pk) averaged across tokens & layers
@@ -633,19 +649,26 @@ def compute_cross_pass_diversity_loss(
         top_idx_i = torch.topk(pi.detach(), k=k, dim=-1).indices
         mask_i = torch.zeros_like(pi)
         mask_i.scatter_(-1, top_idx_i, 1.0)
-        pi_top = (pi.detach() * mask_i)
+        if lock_mask_f is not None:
+            # Exclude Pass-0's locked top-`lock_k` experts from overlap penalty so only residual slots diversify
+            mask_i = mask_i * (1.0 - lock_mask_f)
+        pi_top = pi.detach() * mask_i
         pi_top_norm = pi_top / pi_top.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
         for j in range(i + 1, n_p):
             pj = probs_all[j]
-            cos_ij = F.cosine_similarity(pi.detach(), pj, dim=-1).mean()
+            if lock_mask_f is not None:
+                unlock = 1.0 - lock_mask_f
+                cos_ij = F.cosine_similarity(pi.detach() * unlock, pj * unlock, dim=-1).mean()
+            else:
+                cos_ij = F.cosine_similarity(pi.detach(), pj, dim=-1).mean()
             cos_terms.append(cos_ij)
 
-            # Differentiable top-k Jaccard overlap: mass pj places on pass i's top-k experts
-            # combined with fuzzy min/max Jaccard over top-k support
+            # Differentiable top-k Jaccard overlap on unlocked slots
             mass_on_i_top = (pj * mask_i).sum(dim=-1)
-            inter_soft = torch.minimum(pi_top_norm, pj).sum(dim=-1)
-            union_soft = torch.maximum(pi_top_norm, pj).sum(dim=-1).clamp_min(1e-8)
+            pj_eff = (pj * (1.0 - lock_mask_f)) if lock_mask_f is not None else pj
+            inter_soft = torch.minimum(pi_top_norm, pj_eff).sum(dim=-1)
+            union_soft = torch.maximum(pi_top_norm, pj_eff).sum(dim=-1).clamp_min(1e-8)
             jacc_ij = (0.5 * mass_on_i_top + 0.5 * (inter_soft / union_soft)).mean()
             jacc_terms.append(jacc_ij)
 
@@ -673,6 +696,7 @@ def train_diverse_moe_router(
     hidden_states: torch.Tensor | None = None,
     expert_task_utility: torch.Tensor | None = None,
     top_k: int = DEFAULT_TOP_K,
+    lock_top_k: int = 2,
     epochs: int = 40,
     lr: float = 5e-2,
     lambda_div: float = 1.0,
@@ -685,24 +709,41 @@ def train_diverse_moe_router(
 ) -> dict[str, Any]:
     """Train `DiverseMoERouter` (`router_bias.pass_{1,2,3}` + optional `mlp.gate` LoRA).
 
-    Proves measurable top-6 expert overlap reduction (`overlap_after < overlap_before`)
-    and unique expert expansion (e.g. 6 -> 12-18) while keeping KL(p0 || pk) bounded.
+    Supports ROI #5 Top-`lock_top_k`-Frozen Residual Diversity (`lock_top_k=2` default): zeroes
+    `router_bias` on Pass-0's top-`lock_top_k` experts when evaluating Pass `k >= 1` logits so
+    Pass-0's core coding experts stay preserved while the residual slots diversify cleanly.
     """
     torch.manual_seed(seed)
     lg0 = logits_p0.detach().float().to(device)
     h_in = hidden_states.detach().float().to(device) if hidden_states is not None else None
     util = expert_task_utility.detach().float().to(device) if expert_task_utility is not None else None
 
+    k_eff = min(int(top_k), lg0.shape[-1])
+    lock_k = max(0, min(int(lock_top_k), k_eff - 1, lg0.shape[-1]))
+    lock_mask: torch.Tensor | None = None
+    lock_idx_p0: torch.Tensor | None = None
+    if lock_k > 0:
+        lock_idx_p0 = torch.topk(lg0, k=lock_k, dim=-1).indices
+        lock_mask = torch.zeros_like(lg0, dtype=torch.bool)
+        lock_mask.scatter_(-1, lock_idx_p0, True)
+
     def _base_for(p: int) -> torch.Tensor:
         if logits_p_base is not None and p in logits_p_base:
             return logits_p_base[p].detach().float().to(device)
         return lg0
 
+    def _route_locked(p: int) -> torch.Tensor:
+        base_p = _base_for(p)
+        lg_p = router.route_logits(base_p, p, h_in)
+        if lock_mask is not None:
+            lg_p = torch.where(lock_mask, base_p, lg_p)
+        return lg_p
+
     @torch.no_grad()
     def _eval_router() -> dict[str, float]:
-        lg1 = router.route_logits(_base_for(1), 1, h_in)
-        lg2 = router.route_logits(_base_for(2), 2, h_in)
-        lg3 = router.route_logits(_base_for(3), 3, h_in)
+        lg1 = _route_locked(1)
+        lg2 = _route_locked(2)
+        lg3 = _route_locked(3)
         p0 = F.softmax(lg0, dim=-1)
         log_p0 = F.log_softmax(lg0, dim=-1)
         p1 = F.softmax(lg1, dim=-1)
@@ -710,10 +751,17 @@ def train_diverse_moe_router(
         kl_01 = float((p0 * (log_p0 - F.log_softmax(lg1, dim=-1))).sum(dim=-1).mean().item())
         kl_02 = float((p0 * (log_p0 - F.log_softmax(lg2, dim=-1))).sum(dim=-1).mean().item())
         kl_03 = float((p0 * (log_p0 - F.log_softmax(lg3, dim=-1))).sum(dim=-1).mean().item())
+        locked_preserved = 1.0
+        if lock_idx_p0 is not None:
+            top1_idx = torch.topk(lg1, k=k_eff, dim=-1).indices  # [..., k_eff]
+            # Fraction of Pass-0's top-lock_k experts present in Pass-1's top-k
+            preserved = (lock_idx_p0.unsqueeze(-1) == top1_idx.unsqueeze(-2)).any(dim=-1).float()
+            locked_preserved = float(preserved.mean().item())
         return {
             "top6_overlap_p0_p1": round(compute_topk_jaccard_overlap(lg0, lg1, top_k=top_k), 5),
             "top6_overlap_p0_p2": round(compute_topk_jaccard_overlap(lg0, lg2, top_k=top_k), 5),
             "top6_overlap_p1_p2": round(compute_topk_jaccard_overlap(lg1, lg2, top_k=top_k), 5),
+            "locked_topk_preserved_p0_p1": round(locked_preserved, 5),
             "cos_sim_p0_p1": round(float(F.cosine_similarity(p0, p1, dim=-1).mean().item()), 5),
             "cos_sim_p0_p2": round(float(F.cosine_similarity(p0, p2, dim=-1).mean().item()), 5),
             "eff_unique_experts_p0_p1": round(compute_effective_unique_experts([lg0, lg1], top_k=top_k), 3),
@@ -737,14 +785,15 @@ def train_diverse_moe_router(
 
     for _ in range(1, epochs + 1):
         router.train()
-        lg1 = router.route_logits(_base_for(1), 1, h_in)
-        lg2 = router.route_logits(_base_for(2), 2, h_in)
-        lg3 = router.route_logits(_base_for(3), 3, h_in)
+        lg1 = _route_locked(1)
+        lg2 = _route_locked(2)
+        lg3 = _route_locked(3)
 
         losses = compute_cross_pass_diversity_loss(
             lg0,
             [lg1, lg2, lg3],
             top_k=top_k,
+            lock_top_k=lock_k,
             lambda_div=lambda_div,
             lambda_jaccard=lambda_jaccard,
             lambda_kl=lambda_kl,
@@ -768,6 +817,7 @@ def train_diverse_moe_router(
         "core_len": router.core_len,
         "num_experts": router.num_experts,
         "top_k": int(top_k),
+        "lock_top_k": int(lock_k),
         "enable_gate_lora": router.enable_gate_lora,
         "kl_budget": float(kl_budget),
         "before": before,
