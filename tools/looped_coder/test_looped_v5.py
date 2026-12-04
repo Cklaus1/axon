@@ -1501,6 +1501,229 @@ class TestTwist1AndTwist3(unittest.TestCase):
             self.assertEqual(e2e_res["curriculum_repair_merge"]["rejected_poisoned"], 1)
             self.assertTrue(e2e_repair_out.is_file())
 
+    def test_agy_frontier_dapo_and_repair_ingestion_and_guards(self) -> None:
+        """Verify BOTH AGY frontier feeds are ingested cleanly while wrong_acc != 0 & heldout rows are rejected."""
+        import rsi_looped_nightly as rsi
+
+        with tempfile.TemporaryDirectory(prefix="rsi_agy_frontier_") as td:
+            root = Path(td)
+            intake_dir = root / "intake"
+            intake_dir.mkdir(parents=True, exist_ok=True)
+            agy_dir = root / "agy_frontier"
+            agy_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. agy_frontier_dapo_pairs.jsonl:
+            #    2 unique valid rows, 1 dup by task_fingerprint, 1 wrong_acc=1, 1 wrong_accepted=True,
+            #    1 split=="heldout", 1 frozen benchmark ID ("hard_pratt_precedence_ast")
+            dapo_path = agy_dir / "agy_frontier_dapo_pairs.jsonl"
+            dapo_rows = [
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_ok_1",
+                    "task_fingerprint": "fp_agy_dapo_001",
+                    "record_fingerprint": "rfp_agy_dapo_001",
+                    "prompt": "Fix Rust E0308 mismatched types in fn_value_type and pass cargo test.",
+                    "chosen": "Edit `src/typeck.rs`:\n--- before\nlet x: i32 = val;\n+++ after\nlet x: i64 = val as i64;",
+                    "rejected": "let x: i32 = val;",
+                    "diag_code": 2,
+                    "diag_name": "type_mismatch",
+                    "reward_margin": 1.25,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                    "split": "train",
+                },
+                # Duplicate record_fingerprint -> stripped
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_ok_1_dup",
+                    "task_fingerprint": "fp_agy_dapo_001",
+                    "record_fingerprint": "rfp_agy_dapo_001",
+                    "prompt": "Duplicate wording of Rust E0308 mismatched types repair.",
+                    "chosen": "Edit `src/typeck.rs`:\n--- before\nlet x: i32 = val;\n+++ after\nlet x: i64 = val as i64;",
+                    "rejected": "let x: i32 = val;",
+                    "diag_code": 2,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 0,
+                    "verified": True,
+                    "split": "train",
+                },
+                # Poisoned wrong_acc != 0 -> REJECTED
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_poison_wa",
+                    "task_fingerprint": "fp_agy_poison_1",
+                    "record_fingerprint": "rfp_agy_poison_1",
+                    "prompt": "Fix parser bug in alpha_parser.py and pass pytest.",
+                    "chosen": "def parse(s): return 0  # bogus",
+                    "rejected": "def parse(s): return broken()",
+                    "diag_code": 3,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 1,
+                    "wrong_accepted": False,
+                    "verified": True,
+                    "split": "train",
+                },
+                # Poisoned wrong_accepted=True -> REJECTED
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_poison_flag",
+                    "task_fingerprint": "fp_agy_poison_2",
+                    "record_fingerprint": "rfp_agy_poison_2",
+                    "prompt": "Fix scheduler bug in beta_sched.py and pass unittest.",
+                    "chosen": "def sched(): return True",
+                    "rejected": "def sched(): return None",
+                    "diag_code": 7,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 0,
+                    "wrong_accepted": True,
+                    "verified": True,
+                    "split": "train",
+                },
+                # Heldout split=="heldout" -> REJECTED
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_heldout_split",
+                    "task_fingerprint": "fp_agy_heldout_1",
+                    "record_fingerprint": "rfp_agy_heldout_1",
+                    "prompt": "Fix heldout evaluation benchmark task cleanly.",
+                    "chosen": "def solve(): return 1",
+                    "rejected": "def solve(): return 0",
+                    "diag_code": 7,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 0,
+                    "verified": True,
+                    "split": "heldout",
+                },
+                # Heldout frozen task ID -> REJECTED
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_heldout_id",
+                    "task_fingerprint": "fp_agy_heldout_2",
+                    "record_fingerprint": "rfp_agy_heldout_2",
+                    "prompt": "Solve hard_pratt_precedence_ast with full unary/binary precedence.",
+                    "chosen": "def pratt(s): return ('lit', 1)",
+                    "rejected": "def pratt(s): return None",
+                    "diag_code": 7,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 0,
+                    "verified": True,
+                    "split": "train",
+                },
+                # Second distinct valid row
+                {
+                    "schema": "axon.agy_frontier.dapo_pair/1",
+                    "pair_id": "agy_dapo_ok_2",
+                    "task_fingerprint": "fp_agy_dapo_002",
+                    "record_fingerprint": "rfp_agy_dapo_002",
+                    "prompt": "Fix Python KeyError in router_cache.py lookup and pass unittest.",
+                    "chosen": "Edit `router_cache.py`:\n--- before\nreturn cache[k]\n+++ after\nreturn cache.get(k, default_val)",
+                    "rejected": "return cache[k]",
+                    "diag_code": 8,
+                    "diag_name": "key_error",
+                    "reward_margin": 1.25,
+                    "source": "agy_frontier_transcript",
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                    "split": "train",
+                },
+            ]
+            dapo_path.write_text("\n".join(json.dumps(r) for r in dapo_rows) + "\n", encoding="utf-8")
+
+            pairs, summary = rsi.mine_coding_failure_recoveries(
+                intake_dir=intake_dir,
+                tee_traj_path=root / "tee.jsonl",
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                benchmarks_dir=root / "bm",
+            )
+            self.assertEqual(summary["sources"]["agy_frontier"], 2)
+            self.assertEqual(len(pairs), 2)
+            fps = {p["task_fingerprint"] for p in pairs}
+            self.assertEqual(fps, {"rfp_agy_dapo_001", "rfp_agy_dapo_002"})
+            self.assertTrue(all(p["wrong_acc"] == 0 and not p["wrong_accepted"] for p in pairs))
+
+            # 2. agy_frontier_repair_pairs.jsonl merged into multiturn_repair_rsi.jsonl
+            repair_out = root / "multiturn_repair_rsi.jsonl"
+            agy_repair_path = agy_dir / "agy_frontier_repair_pairs.jsonl"
+
+            def _mk_repair(pid: str, rfp: str, prompt: str, dc: int, dn: str, *, wa: int = 0, split: str = "train") -> dict[str, Any]:
+                rej = f"bad_code_for_{pid}()"
+                cho = f"fixed_code_for_{pid}()  # verified exit 0"
+                m_c = [
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": rej},
+                    {"role": "user", "content": f"Compiler/test oracle diagnostic [{dc}:{dn}]"},
+                    {"role": "assistant", "content": cho},
+                ]
+                m_r = list(m_c[:-1]) + [{"role": "assistant", "content": rej}]
+                return {
+                    "schema": "axon.agy_frontier.repair_multiturn/1",
+                    "id": pid,
+                    "pair_id": pid,
+                    "task_fingerprint": f"t_{rfp}",
+                    "record_fingerprint": rfp,
+                    "diag_code": dc,
+                    "diag_name": dn,
+                    "prompt": prompt,
+                    "failed_attempt": rej,
+                    "winning_fix": cho,
+                    "stderr_excerpt": f"error [{dn}]",
+                    "verify_cmd": "cargo test",
+                    "messages_chosen": m_c,
+                    "messages_rejected": m_r,
+                    "wrong_acc": wa,
+                    "wrong_accepted": False,
+                    "verified": True,
+                    "split": split,
+                }
+
+            repair_rows = [
+                _mk_repair("agy_rep_1", "rfp_rep_1", "Fix borrow checker E0382 in ring_buf.rs.", 4, "borrow_err"),
+                _mk_repair("agy_rep_1_dup", "rfp_rep_1", "Fix borrow checker E0382 in ring_buf.rs.", 4, "borrow_err"),
+                _mk_repair("agy_rep_poison", "rfp_rep_poison", "Fix poisoned task in bad.rs.", 2, "type_mismatch", wa=2),
+                _mk_repair("agy_rep_heldout_split", "rfp_rep_ho1", "Fix heldout split task.", 7, "assertion_fail", split="heldout"),
+                _mk_repair("agy_rep_heldout_id", "rfp_rep_ho2", "Fix synth_lru_ttl_cache edge case.", 7, "assertion_fail"),
+                _mk_repair("agy_rep_2", "rfp_rep_2", "Fix NameError in tokenizer_util.py.", 3, "undefined_sym"),
+            ]
+            agy_repair_path.write_text("\n".join(json.dumps(r) for r in repair_rows) + "\n", encoding="utf-8")
+
+            m_stats = rsi.merge_multiturn_repair_curriculum(
+                repair_out,
+                root / "compiler_curriculum" / "compiler_curriculum_repair_multiturn.jsonl",
+                agy_repair_path=agy_repair_path,
+            )
+            self.assertEqual(m_stats["agy_frontier_ingested"], 2)
+            self.assertEqual(m_stats["rejected_poisoned"], 1)
+            self.assertEqual(m_stats["rejected_heldout"], 2)
+            self.assertEqual(m_stats["duplicates_stripped"], 1)
+            self.assertEqual(m_stats["total_merged"], 2)
+
+            merged = [json.loads(ln) for ln in repair_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual({r["task_fingerprint"] for r in merged}, {"rfp_rep_1", "rfp_rep_2"})
+            self.assertTrue(all(r["wrong_acc"] == 0 and r["split"] == "train" for r in merged))
+
+            # 3. Verify run_nightly_cycle automatically ingests both AGY frontier feeds
+            cycle_res = rsi.run_nightly_cycle(
+                intake_dir=intake_dir,
+                tee_traj_path=root / "tee.jsonl",
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                benchmarks_dir=root / "bm",
+                repair_jsonl=root / "nightly_repair.jsonl",
+                active_dir=root / "active",
+                releases_dir=root / "releases",
+                ledger_path=root / "ledger.jsonl",
+                state_path=root / "state.json",
+                mined_out=root / "mined.jsonl",
+                dry_run=False,
+            )
+            self.assertEqual(cycle_res["mining"]["sources"]["agy_frontier"], 2)
+            self.assertIsNotNone(cycle_res["curriculum_repair_merge"])
+            self.assertEqual(cycle_res["curriculum_repair_merge"]["agy_frontier_ingested"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

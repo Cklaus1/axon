@@ -79,6 +79,9 @@ DEFAULT_SUPEROPT_DAPO_PATH = DEFAULT_DATA_DIR / "superopt_wins_dapo.jsonl"
 DEFAULT_COMPILER_CURRICULUM_DIR = DEFAULT_DATA_DIR / "compiler_curriculum"
 DEFAULT_CURRICULUM_OPT_DAPO_PATH = DEFAULT_COMPILER_CURRICULUM_DIR / "compiler_curriculum_opt_dapo.jsonl"
 DEFAULT_CURRICULUM_REPAIR_PATH = DEFAULT_COMPILER_CURRICULUM_DIR / "compiler_curriculum_repair_multiturn.jsonl"
+DEFAULT_AGY_FRONTIER_DIR = DEFAULT_DATA_DIR / "agy_frontier"
+DEFAULT_AGY_DAPO_PATH = DEFAULT_AGY_FRONTIER_DIR / "agy_frontier_dapo_pairs.jsonl"
+DEFAULT_AGY_REPAIR_PATH = DEFAULT_AGY_FRONTIER_DIR / "agy_frontier_repair_pairs.jsonl"
 DEFAULT_T2_ACTS = DEFAULT_DATA_DIR / "acts_t2.pt"
 DEFAULT_T1_ACTS = DEFAULT_DATA_DIR / "acts_t1.pt"
 DEFAULT_REPAIR_JSONL = DEFAULT_DATA_DIR / "multiturn_repair_rsi.jsonl"
@@ -602,6 +605,86 @@ def _is_poisoned_wrong_acc(row: dict[str, Any]) -> bool:
     return wa_val != 0
 
 
+_HELDOUT_TASK_IDS_RE = re.compile(
+    r"(?:"
+    r"hard_pratt_precedence_ast|hard_myers_diff_patch|hard_raft_log_replication|hard_wasm_ssa_liveness|"
+    r"hard_btree_split_delete|hard_cron_dst_and_nth_weekday|hard_hindley_milner_unify|hard_regex_thompson_nfa_backref|"
+    r"synth_lru_ttl_cache|synth_lex_topo_or_cycle|synth_interval_coalescing_alloc|"
+    r"synth_tarjan_scc_longest_dag|synth_lsm_mvcc_compaction|synth_consistent_hash_ring|"
+    r"repo_diag_taxonomy_classifier|repo_symbol_rank_dedup|repo_nullsink_relevance_attn|"
+    r"\bhard_heldout_[a-z0-9_]+\b|\beval_heldout\.jsonl\b"
+    r")",
+    re.I,
+)
+
+
+def _is_heldout_eval_row(row: dict[str, Any]) -> bool:
+    """Anti-leakage guard: reject `split == 'heldout'` or frozen Suite A/B/C/D eval task IDs."""
+    if str(row.get("split") or "").strip().lower() == "heldout":
+        return True
+    for k in ("task_id", "id", "pair_id", "prompt", "chosen", "rejected", "winning_fix", "failed_attempt"):
+        v = row.get(k)
+        if isinstance(v, str) and v and _HELDOUT_TASK_IDS_RE.search(v):
+            return True
+    for mk in ("messages", "messages_chosen", "messages_rejected"):
+        msgs = row.get(mk)
+        if isinstance(msgs, list):
+            for m in msgs:
+                if isinstance(m, dict):
+                    c = m.get("content")
+                    if isinstance(c, str) and c and _HELDOUT_TASK_IDS_RE.search(c):
+                        return True
+    return False
+
+
+def _mine_from_agy_frontier_dapo(
+    agy_dapo_path: Path,
+    max_rows: int = 2000,
+) -> list[dict[str, Any]]:
+    """Ingest verified AGY frontier transcript DAPO pairs (`wrong_acc == 0`, non-heldout, deduped)."""
+    if not agy_dapo_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    seen_fps: set[str] = set()
+    seen_prompts: set[str] = set()
+    for r in _read_jsonl(agy_dapo_path, max_rows=max_rows):
+        if _is_poisoned_wrong_acc(r) or _is_heldout_eval_row(r):
+            continue
+        if r.get("verified") is False or r.get("hard_outcome_verified") is False:
+            continue
+        prompt = str(r.get("prompt") or "").strip()
+        chosen = str(r.get("chosen") or r.get("winning_fix") or "").strip()
+        rejected = str(r.get("rejected") or r.get("failed_attempt") or "").strip()
+        if len(prompt) < 16 or len(chosen) < 12 or len(rejected) < 8:
+            continue
+        if chosen == rejected:
+            continue
+        fp = str(r.get("record_fingerprint") or r.get("task_fingerprint") or "").strip()
+        prompt_key = _stable_hash(prompt[:256] + "||" + chosen[:200])
+        if (fp and fp in seen_fps) or prompt_key in seen_prompts:
+            continue
+        if fp:
+            seen_fps.add(fp)
+        seen_prompts.add(prompt_key)
+        item: dict[str, Any] = {
+            "source": str(r.get("source") or "agy_frontier_transcript"),
+            "bucket": str(r.get("bucket") or "agy_frontier_repair"),
+            "prompt": prompt,
+            "chosen_raw": chosen,
+            "rejected_raw": rejected,
+            "rejected_truncated": False,
+            "verified": bool(r.get("verified", True)),
+            "task_fingerprint": fp or prompt_key,
+        }
+        if r.get("diag_code") is not None:
+            try:
+                item["diag_code"] = int(r["diag_code"])
+            except (TypeError, ValueError):
+                pass
+        out.append(item)
+    return out
+
+
 def _mine_from_compiler_curriculum_opt(
     curriculum_opt_path: Path,
     max_rows: int = 2000,
@@ -671,13 +754,16 @@ def merge_multiturn_repair_curriculum(
     repair_jsonl: Path,
     curriculum_repair_path: Path = DEFAULT_CURRICULUM_REPAIR_PATH,
     *,
+    agy_repair_path: Path | None = None,
     out_jsonl: Path | None = None,
     max_rows: int = 2000,
 ) -> dict[str, Any]:
-    """Merge Lever #5 `compiler_curriculum_repair_multiturn.jsonl` into `multiturn_repair_rsi.jsonl`.
+    """Merge Lever #5 `compiler_curriculum_repair_multiturn.jsonl` and AGY frontier `agy_frontier_repair_pairs.jsonl`
+    into `multiturn_repair_rsi.jsonl`.
 
     Enforces:
       - `wrong_acc == 0` and `wrong_accepted == False` (poisoned rows rejected!)
+      - Heldout eval anti-leakage guard (`split == 'heldout'` or frozen benchmark IDs rejected!)
       - Valid `diag_code` (`1..63`), `messages_chosen`, and `messages_rejected` preserved
       - Deduplication by `task_fingerprint` and `(diag_code, prompt, chosen)` hash
       - Atomic write to `out_jsonl` (defaults to `repair_jsonl`)
@@ -689,12 +775,15 @@ def merge_multiturn_repair_curriculum(
 
     existing_kept = 0
     curriculum_ingested = 0
+    agy_frontier_ingested = 0
     rejected_poisoned = 0
+    rejected_heldout = 0
     rejected_invalid = 0
     duplicates_stripped = 0
 
-    def _ingest_rows(rows: list[dict[str, Any]], *, from_curriculum: bool) -> None:
-        nonlocal existing_kept, curriculum_ingested, rejected_poisoned, rejected_invalid, duplicates_stripped
+    def _ingest_rows(rows: list[dict[str, Any]], *, origin: str) -> None:
+        nonlocal existing_kept, curriculum_ingested, agy_frontier_ingested
+        nonlocal rejected_poisoned, rejected_heldout, rejected_invalid, duplicates_stripped
         for idx, r in enumerate(rows):
             if len(merged) >= max_rows:
                 break
@@ -703,6 +792,9 @@ def merge_multiturn_repair_curriculum(
                 continue
             if r.get("verified") is False or r.get("hard_outcome_verified") is False:
                 rejected_poisoned += 1
+                continue
+            if _is_heldout_eval_row(r):
+                rejected_heldout += 1
                 continue
 
             raw_dc = r.get("diag_code")
@@ -721,13 +813,13 @@ def merge_multiturn_repair_curriculum(
                 continue
 
             prompt = str(r.get("prompt") or msgs_chosen[0]["content"]).strip()
-            chosen = str(r.get("chosen") or msgs_chosen[-1]["content"]).strip()
-            rejected = str(r.get("rejected") or msgs_rejected[-1]["content"]).strip()
+            chosen = str(r.get("chosen") or r.get("winning_fix") or msgs_chosen[-1]["content"]).strip()
+            rejected = str(r.get("rejected") or r.get("failed_attempt") or msgs_rejected[-1]["content"]).strip()
             if not prompt or not chosen or not rejected or chosen == rejected:
                 rejected_invalid += 1
                 continue
 
-            fp = str(r.get("task_fingerprint") or "").strip()
+            fp = str(r.get("record_fingerprint") or r.get("task_fingerprint") or "").strip()
             dedup_key = _stable_hash(f"{diag_code}||{prompt[:256]}||{chosen[:200]}")
             if (fp and fp in seen_fps) or dedup_key in seen_keys:
                 duplicates_stripped += 1
@@ -736,11 +828,16 @@ def merge_multiturn_repair_curriculum(
                 seen_fps.add(fp)
             seen_keys.add(dedup_key)
 
+            default_src = (
+                "compiler_curriculum_repair"
+                if origin == "curriculum"
+                else ("agy_frontier_repair" if origin == "agy_frontier" else "oracle_build_repair")
+            )
             pair_id = str(r.get("pair_id") or r.get("id") or f"repair_{dedup_key}_{idx}")
             row_out: dict[str, Any] = {
                 "id": pair_id,
                 "pair_id": pair_id,
-                "source": str(r.get("source") or ("compiler_curriculum_repair" if from_curriculum else "oracle_build_repair")),
+                "source": str(r.get("source") or default_src),
                 "diag_code": diag_code,
                 "diag_name": str(r.get("diag_name") or f"diag_{diag_code}"),
                 "diag_detail": str(r.get("diag_detail") or ""),
@@ -754,19 +851,24 @@ def merge_multiturn_repair_curriculum(
                 "wrong_acc": 0,
                 "wrong_accepted": False,
                 "verified": True,
+                "split": "train",
             }
             if fp:
                 row_out["task_fingerprint"] = fp
             merged.append(row_out)
-            if from_curriculum:
+            if origin == "curriculum":
                 curriculum_ingested += 1
+            elif origin == "agy_frontier":
+                agy_frontier_ingested += 1
             else:
                 existing_kept += 1
 
     if repair_jsonl.is_file():
-        _ingest_rows(_read_jsonl(repair_jsonl, max_rows=max_rows), from_curriculum=False)
+        _ingest_rows(_read_jsonl(repair_jsonl, max_rows=max_rows), origin="existing")
     if curriculum_repair_path.is_file():
-        _ingest_rows(_read_jsonl(curriculum_repair_path, max_rows=max_rows), from_curriculum=True)
+        _ingest_rows(_read_jsonl(curriculum_repair_path, max_rows=max_rows), origin="curriculum")
+    if agy_repair_path is not None and agy_repair_path.is_file():
+        _ingest_rows(_read_jsonl(agy_repair_path, max_rows=max_rows), origin="agy_frontier")
 
     target_out.parent.mkdir(parents=True, exist_ok=True)
     tmp = target_out.with_suffix(f".jsonl.tmp.{os.getpid()}")
@@ -778,9 +880,12 @@ def merge_multiturn_repair_curriculum(
     return {
         "out_jsonl": str(target_out),
         "curriculum_repair_path": str(curriculum_repair_path),
+        "agy_repair_path": str(agy_repair_path) if agy_repair_path is not None else None,
         "existing_kept": existing_kept,
         "curriculum_ingested": curriculum_ingested,
+        "agy_frontier_ingested": agy_frontier_ingested,
         "rejected_poisoned": rejected_poisoned,
+        "rejected_heldout": rejected_heldout,
         "rejected_invalid": rejected_invalid,
         "duplicates_stripped": duplicates_stripped,
         "total_merged": len(merged),
@@ -796,6 +901,7 @@ def mine_coding_failure_recoveries(
     benchmarks_dir: Path = DEFAULT_BENCHMARKS_DIR,
     superopt_dapo_path: Path | None = None,
     curriculum_opt_path: Path | None = None,
+    agy_dapo_path: Path | None = None,
     max_pairs: int = 1000,
     min_think_chars: int = DEFAULT_MIN_THINK_CHARS,
     max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
@@ -810,6 +916,7 @@ def mine_coding_failure_recoveries(
         "benchmarks": 0,
         "superopt_wins": 0,
         "compiler_curriculum_opt": 0,
+        "agy_frontier": 0,
     }
 
     if superopt_dapo_path is None:
@@ -832,8 +939,18 @@ def mine_coding_failure_recoveries(
     else:
         resolved_curriculum_opt = curriculum_opt_path
 
-    # Prioritize verified 3x-6x superopt wins & Lever #5 compiler curriculum opt pairs first
-    # so they are never truncated by max_pairs.
+    if agy_dapo_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_agy_dapo = DEFAULT_AGY_DAPO_PATH
+        else:
+            cand_agy_parent = intake_dir.parent / "agy_frontier" / "agy_frontier_dapo_pairs.jsonl"
+            cand_agy_child = intake_dir / "agy_frontier_dapo_pairs.jsonl"
+            resolved_agy_dapo = cand_agy_parent if cand_agy_parent.is_file() else cand_agy_child
+    else:
+        resolved_agy_dapo = agy_dapo_path
+
+    # Prioritize verified 3x-6x superopt wins, Lever #5 compiler curriculum opt pairs, and
+    # verified AGY frontier transcript repair pairs first so they are never truncated by max_pairs.
     m_superopt = _mine_from_superopt_wins(resolved_superopt)
     by_source_counts["superopt_wins"] = len(m_superopt)
     raw_items.extend(m_superopt)
@@ -841,6 +958,10 @@ def mine_coding_failure_recoveries(
     m_curr_opt = _mine_from_compiler_curriculum_opt(resolved_curriculum_opt)
     by_source_counts["compiler_curriculum_opt"] = len(m_curr_opt)
     raw_items.extend(m_curr_opt)
+
+    m_agy = _mine_from_agy_frontier_dapo(resolved_agy_dapo)
+    by_source_counts["agy_frontier"] = len(m_agy)
+    raw_items.extend(m_agy)
 
     m_intake = _mine_from_intake(intake_dir)
     by_source_counts["intake"] = len(m_intake)
@@ -921,6 +1042,8 @@ def mine_coding_failure_recoveries(
         }
         if fp:
             curated_row["task_fingerprint"] = fp
+        if item.get("diag_code") is not None:
+            curated_row["diag_code"] = int(item["diag_code"])
         curated.append(curated_row)
         if len(curated) >= max_pairs:
             break
@@ -1155,6 +1278,8 @@ def run_nightly_cycle(
     superopt_dapo_path: Path | None = None,
     curriculum_opt_path: Path | None = None,
     curriculum_repair_path: Path | None = None,
+    agy_dapo_path: Path | None = None,
+    agy_repair_path: Path | None = None,
     repair_jsonl: Path | None = None,
     active_dir: Path = DEFAULT_ACTIVE_DIR,
     releases_dir: Path = DEFAULT_RELEASES_DIR,
@@ -1204,6 +1329,7 @@ def run_nightly_cycle(
         benchmarks_dir=benchmarks_dir,
         superopt_dapo_path=superopt_dapo_path,
         curriculum_opt_path=curriculum_opt_path,
+        agy_dapo_path=agy_dapo_path,
     )
 
     state = _load_rsi_state(state_path)
@@ -1262,13 +1388,21 @@ def run_nightly_cycle(
         else:
             cand_cr = intake_dir.parent / "compiler_curriculum" / "compiler_curriculum_repair_multiturn.jsonl"
             resolved_curr_repair = cand_cr if cand_cr.is_file() else (intake_dir / "compiler_curriculum_repair_multiturn.jsonl")
+    resolved_agy_repair = agy_repair_path
+    if resolved_agy_repair is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_agy_repair = DEFAULT_AGY_REPAIR_PATH
+        else:
+            cand_ar = intake_dir.parent / "agy_frontier" / "agy_frontier_repair_pairs.jsonl"
+            resolved_agy_repair = cand_ar if cand_ar.is_file() else (intake_dir / "agy_frontier_repair_pairs.jsonl")
     target_repair_jsonl = repair_jsonl if repair_jsonl is not None else (
         DEFAULT_REPAIR_JSONL if intake_dir == DEFAULT_INTAKE_DIR else None
     )
-    if (not dry_run) and target_repair_jsonl is not None and resolved_curr_repair.is_file():
+    if (not dry_run) and target_repair_jsonl is not None and (resolved_curr_repair.is_file() or resolved_agy_repair.is_file()):
         repair_merge_summary = merge_multiturn_repair_curriculum(
             target_repair_jsonl,
             resolved_curr_repair,
+            agy_repair_path=resolved_agy_repair,
         )
 
     # Bounded RLVR/DAPO refinement & evaluation summary
@@ -1416,6 +1550,8 @@ def run_e2e_v5_rsi_pipeline(
     superopt_dapo_path: Path | None = None,
     curriculum_opt_path: Path | None = None,
     curriculum_repair_path: Path | None = None,
+    agy_dapo_path: Path | None = None,
+    agy_repair_path: Path | None = None,
     mined_out: Path = DEFAULT_MINED_OUT,
     dapo_jsonl: Path | None = None,
     t2_acts: Path = DEFAULT_T2_ACTS,
@@ -1476,6 +1612,14 @@ def run_e2e_v5_rsi_pipeline(
             resolved_curriculum_repair = cand_cr if cand_cr.is_file() else (intake_dir / "compiler_curriculum_repair_multiturn.jsonl")
     else:
         resolved_curriculum_repair = curriculum_repair_path
+    if agy_repair_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_agy_repair = DEFAULT_AGY_REPAIR_PATH
+        else:
+            cand_ar = intake_dir.parent / "agy_frontier" / "agy_frontier_repair_pairs.jsonl"
+            resolved_agy_repair = cand_ar if cand_ar.is_file() else (intake_dir / "agy_frontier_repair_pairs.jsonl")
+    else:
+        resolved_agy_repair = agy_repair_path
     candidate_v5_ckpt = out_v5_dir / "ckpt_coder_v5.safetensors"
     suite_c_out = eval_dir / f"{cycle_id}_suite_c.json"
     live_arm_out = eval_dir / f"{cycle_id}_live_arm.json"
@@ -1576,9 +1720,9 @@ def run_e2e_v5_rsi_pipeline(
         {
             "stage": 2,
             "name": "oracle_repair_and_repo_bank",
-            "description": "Generate multi-turn compiler-repair dataset, merge Lever #5 repair curriculum, and refresh standalone axon_repo_mem_bank.safetensors",
+            "description": "Generate multi-turn compiler-repair dataset, merge Lever #5 + AGY frontier repair pairs, and refresh standalone axon_repo_mem_bank.safetensors",
             "gpu_required": False,
-            "inputs": [str(dapo_src), str(resolved_curriculum_repair), *[str(r) for r in repo_roots]],
+            "inputs": [str(dapo_src), str(resolved_curriculum_repair), str(resolved_agy_repair), *[str(r) for r in repo_roots]],
             "outputs": [str(repair_jsonl), str(repo_bank_out)],
             "commands": [cmd_build_repair, cmd_index_bank],
         },
@@ -1639,6 +1783,7 @@ def run_e2e_v5_rsi_pipeline(
             benchmarks_dir=benchmarks_dir,
             superopt_dapo_path=superopt_dapo_path,
             curriculum_opt_path=curriculum_opt_path,
+            agy_dapo_path=agy_dapo_path,
         )
         return {
             "schema": SCHEMA_LOOPED_RSI,
@@ -1693,6 +1838,7 @@ def run_e2e_v5_rsi_pipeline(
         benchmarks_dir=benchmarks_dir,
         superopt_dapo_path=superopt_dapo_path,
         curriculum_opt_path=curriculum_opt_path,
+        agy_dapo_path=agy_dapo_path,
     )
     state = _load_rsi_state(state_path)
     prev_mined = int(state.get("last_mined_count", 0))
@@ -1766,10 +1912,11 @@ def run_e2e_v5_rsi_pipeline(
                     _record_unified_rsi_lesson_failsoft(fail_rec, ledger_path=ledger_path)
                     return fail_rec
             st_entry: dict[str, Any] = {"stage": st_num, "name": st["name"], "ok": True, "commands": cmd_outs}
-            if st_num == 2 and resolved_curriculum_repair.is_file():
+            if st_num == 2 and (resolved_curriculum_repair.is_file() or resolved_agy_repair.is_file()):
                 repair_merge_summary = merge_multiturn_repair_curriculum(
                     repair_jsonl,
                     resolved_curriculum_repair,
+                    agy_repair_path=resolved_agy_repair,
                 )
                 st_entry["curriculum_repair_merge"] = repair_merge_summary
             stage_results.append(st_entry)
@@ -1889,6 +2036,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--superopt-dapo-path", type=Path, default=None)
     ap.add_argument("--curriculum-opt-path", type=Path, default=None)
     ap.add_argument("--curriculum-repair-path", type=Path, default=None)
+    ap.add_argument("--agy-dapo-path", type=Path, default=None)
+    ap.add_argument("--agy-repair-path", type=Path, default=None)
     ap.add_argument("--active-dir", type=Path, default=DEFAULT_ACTIVE_DIR)
     ap.add_argument("--releases-dir", type=Path, default=DEFAULT_RELEASES_DIR)
     ap.add_argument("--ledger", type=Path, default=None)
@@ -1943,6 +2092,8 @@ def main(argv: list[str] | None = None) -> int:
             superopt_dapo_path=args.superopt_dapo_path,
             curriculum_opt_path=args.curriculum_opt_path,
             curriculum_repair_path=args.curriculum_repair_path,
+            agy_dapo_path=args.agy_dapo_path,
+            agy_repair_path=args.agy_repair_path,
             mined_out=args.mined_out,
             t2_acts=args.t2_acts,
             t1_acts=args.t1_acts,
@@ -1969,6 +2120,8 @@ def main(argv: list[str] | None = None) -> int:
             superopt_dapo_path=args.superopt_dapo_path,
             curriculum_opt_path=args.curriculum_opt_path,
             curriculum_repair_path=args.curriculum_repair_path,
+            agy_dapo_path=args.agy_dapo_path,
+            agy_repair_path=args.agy_repair_path,
             active_dir=args.active_dir,
             releases_dir=args.releases_dir,
             ledger_path=ledger_path,

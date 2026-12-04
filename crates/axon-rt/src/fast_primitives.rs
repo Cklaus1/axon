@@ -48,13 +48,6 @@ fn lt_0x20_lanes(w: u64) -> u64 {
     zero_lanes(w & 0xE0E0_E0E0_E0E0_E0E0)
 }
 
-#[inline]
-fn load_word(bytes: &[u8], i: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&bytes[i..i + 8]);
-    u64::from_le_bytes(b)
-}
-
 /// Index of the first lane flagged in `lanes` (`lanes != 0`).
 #[inline]
 fn first_lane(lanes: u64) -> usize {
@@ -66,17 +59,20 @@ fn first_lane(lanes: u64) -> usize {
 pub fn skip_ws(bytes: &[u8], pos: usize) -> usize {
     let len = bytes.len();
     let mut i = pos.min(len);
-    while i + 8 <= len {
-        let ws = le_0x20_lanes(load_word(bytes, i));
+    let rest = &bytes[i..];
+    let (words, tail) = rest.as_chunks::<8>();
+    for (j, w) in words.iter().enumerate() {
+        let ws = le_0x20_lanes(u64::from_le_bytes(*w));
         // Whitespace lanes are the ones that are NOT stopping points; we stop
         // at the first lane that is not whitespace.
         let non_ws = !ws & HIGH;
         if non_ws != 0 {
-            return i + first_lane(non_ws);
+            return i + j * 8 + first_lane(non_ws);
         }
-        i += 8;
     }
-    while i < len && bytes[i] <= 0x20 {
+    i += words.len() * 8;
+    for &b in tail {
+        if b > 0x20 { break; }
         i += 1;
     }
     i
@@ -85,32 +81,48 @@ pub fn skip_ws(bytes: &[u8], pos: usize) -> usize {
 /// Safe core of [`swar_find_json_string_end`]: index of the terminating `"` of
 /// a JSON string body starting at `pos`, honouring `\` escapes (the escaped
 /// byte is skipped). An unescaped control byte (`< 0x20`) also stops the scan
+/// Safe core of [`swar_find_json_string_end`]: index of the terminating `"` of
+/// a JSON string body starting at `pos`, honouring `\` escapes (the escaped
+/// byte is skipped). An unescaped control byte (`< 0x20`) also stops the scan
 /// (malformed/unterminated string). Returns `bytes.len()` when neither exists.
 pub fn find_json_string_end(bytes: &[u8], pos: usize) -> usize {
     let len = bytes.len();
     let mut i = pos.min(len);
-    while i < len {
-        // Fast path: skip whole words that hold no quote, backslash or control.
-        while i + 8 <= len {
-            let w = load_word(bytes, i);
-            let hit = eq_lanes(w, b'"') | eq_lanes(w, b'\\') | lt_0x20_lanes(w);
+    loop {
+        let rest = &bytes[i..];
+        let (words, tail) = rest.as_chunks::<8>();
+        let mut stop: Option<usize> = None;
+        for (j, w) in words.iter().enumerate() {
+            let wl = u64::from_le_bytes(*w);
+            let hit = eq_lanes(wl, b'"') | eq_lanes(wl, b'\\') | lt_0x20_lanes(wl);
             if hit != 0 {
-                i += first_lane(hit);
+                stop = Some(i + j * 8 + first_lane(hit));
                 break;
             }
-            i += 8;
         }
-        if i >= len {
-            break;
+        if stop.is_none() {
+            for (k, &b) in tail.iter().enumerate() {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    stop = Some(i + words.len() * 8 + k);
+                    break;
+                }
+            }
+        }
+        if let Some(j) = stop {
+            i = j;
+        } else {
+            return len;
         }
         match bytes[i] {
             b'"' => return i,
             c if c < 0x20 => return i,
-            b'\\' => i += 2, // escape pair; the pair may straddle a word edge
+            b'\\' => i = (i + 2).min(len), // escape pair; may straddle word edge
             _ => i += 1,
         }
+        if i >= len {
+            return len;
+        }
     }
-    len
 }
 
 /// #479: skip ASCII whitespace (`<= 0x20`) from `pos`, 8 bytes per word.
@@ -190,12 +202,12 @@ impl SsoStr {
         self.tag != HEAP_TAG
     }
 
+    #[inline]
     fn heap_parts(&self) -> (*mut u8, usize) {
-        let mut p = [0u8; 8];
-        let mut l = [0u8; 8];
-        p.copy_from_slice(&self.buf[0..8]);
-        l.copy_from_slice(&self.buf[8..16]);
-        (u64::from_ne_bytes(p) as usize as *mut u8, u64::from_ne_bytes(l) as usize)
+        // SAFETY: callers guarantee heap layout (tag == HEAP_TAG) and `buf` is in-bounds.
+        let p = u64::from_ne_bytes(unsafe { std::ptr::read_unaligned(self.buf.as_ptr() as *const [u8; 8]) });
+        let l = u64::from_ne_bytes(unsafe { std::ptr::read_unaligned(self.buf.as_ptr().add(8) as *const [u8; 8]) });
+        (p as usize as *mut u8, l as usize)
     }
 
     /// The body.
@@ -268,7 +280,22 @@ impl std::fmt::Display for SsoStr {
 
 impl PartialEq for SsoStr {
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        if self.is_inline() && other.is_inline() {
+            let (a, b) = (self.buf, other.buf);
+            let (la, lb) = (self.tag as usize, other.tag as usize);
+            if la != lb { return false; }
+            // Branchless inline compare, 8-byte words then tail.
+            let mut i = 0;
+            while i + 8 <= la {
+                let av = unsafe { std::ptr::read_unaligned(a.as_ptr().add(i) as *const u64) };
+                let bv = unsafe { std::ptr::read_unaligned(b.as_ptr().add(i) as *const u64) };
+                if av != bv { return false; }
+                i += 8;
+            }
+            &a[i..la] == &b[i..la]
+        } else {
+            self.as_str() == other.as_str()
+        }
     }
 }
 impl Eq for SsoStr {}
@@ -381,9 +408,11 @@ fn group_free(ctrl: &[u8], base: usize) -> u32 {
 
 #[inline]
 fn group_mask(ctrl: &[u8], base: usize, f: impl Fn(u64) -> u64) -> u32 {
+    // SAFETY: callers guarantee `base + 16 <= ctrl.len()`.
     let mut m = 0u32;
     for half in 0..2 {
-        let lanes = f(load_word(ctrl, base + half * 8));
+        let w = unsafe { std::ptr::read_unaligned(ctrl.as_ptr().add(base + half * 8) as *const [u8; 8]) };
+        let lanes = f(u64::from_le_bytes(w));
         // Gather the 0x80-per-lane flags into one bit per lane.
         let bits = ((lanes >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32;
         m |= bits << (half * 8);
@@ -915,5 +944,106 @@ mod tests {
         fast_map_free(t);
         assert_eq!(fast_map_len(std::ptr::null()), 0);
         fast_map_free(std::ptr::null_mut());
+    }
+
+    // ── #506/#507 differential equivalence + micro-benchmark ──────────────
+
+    /// Naive scalar reference for the string scanner (simple byte loop).
+    fn scalar_ref_skip_ws(b: &[u8], pos: usize) -> usize {
+        let mut i = pos.min(b.len());
+        while i < b.len() && b[i] <= 0x20 { i += 1; }
+        i
+    }
+    fn scalar_ref_string_end(b: &[u8], pos: usize) -> usize {
+        let mut i = pos.min(b.len());
+        while i < b.len() {
+            match b[i] {
+                b'"' => return i,
+                c if c < 0x20 => return i,
+                b'\\' => i += 2,
+                _ => i += 1,
+            }
+        }
+        b.len()
+    }
+
+    fn gen_edge_bytes(rng_state: &mut u64, len: usize) -> Vec<u8> {
+        let alphabet: &[u8] = &[b' ', b'\t', b'\n', b'\r', 0x00, 0x1F, 0x20, 0x21, b'a', b'\"', b'\\', 0x7F, 0x80, 0xC3, 0xA9, 0xFF];
+        (0..len).map(|_| alphabet[(rng(rng_state) as usize) % alphabet.len()]).collect()
+    }
+
+    #[test]
+    fn differential_scanners_edge_cases() {
+        let mut s = 0x2024_5066_0A11_11A1u64;
+        // Sizes 0..64 plus unaligned slices.
+        let mut cases: Vec<(Vec<u8>, usize)> = Vec::new();
+        for len in 0..=64usize {
+            cases.push((gen_edge_bytes(&mut s, len), 0));
+            cases.push((gen_edge_bytes(&mut s, len), len / 2));
+            cases.push((gen_edge_bytes(&mut s, len), len));
+        }
+        // Unaligned slices: take offset slices of a 128-byte buffer.
+        let base: Vec<u8> = (0..128).map(|i| [b' ', b'\t', b'x', b'\"', b'\\', 0x1F, 0x80, 0xC3][i % 8]).collect();
+        for off in 0..=8usize {
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 33] {
+                if off + len <= base.len() {
+                    cases.push((base[off..off + len].to_vec(), 0));
+                }
+            }
+        }
+        for (v, pos) in cases {
+            assert_eq!(skip_ws(&v, pos), scalar_ref_skip_ws(&v, pos), "ws {v:?} @{pos}");
+            assert_eq!(find_json_string_end(&v, pos), scalar_ref_string_end(&v, pos), "str {v:?} @{pos}");
+        }
+    }
+
+    #[test]
+    fn differential_sso_and_map_quick() {
+        let mut s = 0xABCD_EFEF_0011_2233u64;
+        // SsoStr across inline/heap boundary incl. multibyte UTF-8.
+        for n in 0..=40usize {
+            let text = "é".repeat(n / 2) + &"x".repeat(n % 2);
+            let s_sso = SsoStr::new(&text);
+            assert_eq!(s_sso.as_str(), text.as_str());
+            assert_eq!(s_sso.len(), text.len());
+            assert_eq!(s_sso.is_inline(), text.len() <= SSO_INLINE_CAPACITY);
+            assert_eq!(s_sso, SsoStr::new(&text));
+        }
+        // FastHashMap: hash collisions via same-bucket ids (via SplitMix-ish).
+        let mut m: FastHashMap<u64, u64> = FastHashMap::new();
+        let mut std_map: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for i in 0..5000u64 {
+            let k = (rng(&mut s) % 17) ^ (i as u64 & 0); // heavy collisions
+            let v = rng(&mut s);
+            assert_eq!(m.insert(k, v), std_map.insert(k, v));
+        }
+        for k in 0..17u64 {
+            assert_eq!(m.get(&k).copied(), std_map.get(&k).copied());
+        }
+        for k in 0..17u64 {
+            let _ = m.remove(&k);
+        }
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn micro_bench_correctness_smoke() {
+        // Correctness-only smoke (not a timing assertion): verify the optimized
+        // paths stay exact on a representative workload.
+        let mut s = 0xFEED_FACE_1234_5678u64;
+        let big: Vec<u8> = (0..10_000).map(|_| [b' ', b'\t', b'x', b'\x01', 0xFF][(rng(&mut s) as usize) % 5]).collect();
+        let mut m: FastHashMap<i64, i64> = FastHashMap::new();
+        for i in 0..5000i64 {
+            m.insert((rng(&mut s) % 100) as i64, i);
+        }
+        let mut hits = 0usize;
+        for _i in 0..5000i64 {
+            if m.get(&((rng(&mut s) % 100) as i64)).is_some() { hits += 1; }
+        }
+        // Smoke: hits can be anything; loop must not hang or panic and all scanners work.
+        assert_eq!(skip_ws(&big, 0), scalar_ref_skip_ws(&big, 0));
+        assert_eq!(find_json_string_end(&big, 0), scalar_ref_string_end(&big, 0));
+        assert!(m.len() <= 5000);
+        let _ = hits;
     }
 }
