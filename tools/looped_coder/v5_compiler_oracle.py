@@ -1086,6 +1086,85 @@ def classify_coding_pair(
     }
 
 
+def build_multiturn_repair_rows(
+    dapo_jsonl: str | Path | Sequence[dict[str, Any]],
+    max_rows: int = 180,
+) -> list[dict[str, Any]]:
+    """Convert DAPO `(prompt, rejected, chosen)` pairs into real 2-turn compiler-repair examples.
+
+    For each DAPO pair:
+      - Classifies `rejected` with `classify_diagnostic` (via `classify_coding_pair` with semantic fallback)
+      - Formats a realistic 2-turn repair conversation:
+          Turn 1 user:      original coding prompt
+          Turn 1 assistant: buggy `rejected` attempt
+          Turn 2 user:      "Compiler/test oracle diagnostic [code:name]: ... Fix the bug..."
+          Turn 2 assistant: verified `chosen` repair (and `rejected` repeat baseline for DPO)
+      - Preserves `diag_code` (`1..63`) and `diag_name` on every returned record.
+    """
+    if isinstance(dapo_jsonl, (str, Path)):
+        src_path = Path(dapo_jsonl)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"DAPO jsonl not found: {src_path}")
+        with src_path.open(encoding="utf-8") as fh:
+            raw_rows = [json.loads(line) for line in fh if line.strip()]
+    else:
+        raw_rows = list(dapo_jsonl)
+
+    repair_rows: list[dict[str, Any]] = []
+    limit = max(0, int(max_rows))
+    for idx, row in enumerate(raw_rows):
+        if len(repair_rows) >= limit:
+            break
+        prompt = str(row.get("prompt") or "").strip()
+        rejected = str(row.get("rejected") or "").strip()
+        chosen = str(row.get("chosen") or "").strip()
+        stderr = str(row.get("stderr") or "").strip()
+        if not prompt or not rejected or not chosen or rejected == chosen:
+            continue
+
+        pair_id = str(row.get("id") or row.get("pair_id") or f"repair_{idx:04d}")
+        cls_info = classify_coding_pair(prompt=prompt, chosen=chosen, rejected=rejected, stderr=stderr)
+        diag_code = int(cls_info["rejected_diag_code"])
+        if diag_code <= 0 or diag_code >= NUM_DIAG_CODES:
+            diag_code = DIAG_NAME_TO_CODE["assertion_fail"]
+        diag_name = DIAG_CLASSES[diag_code]
+        diag_detail = str(cls_info.get("rejected_detail") or diag_name).strip()[:240]
+
+        repair_prompt = (
+            f"Compiler/test oracle diagnostic [{diag_code}:{diag_name}]: {diag_detail}\n"
+            f"Fix the bug in your previous response and output ONLY the complete corrected implementation."
+        )
+        messages_chosen = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": rejected},
+            {"role": "user", "content": repair_prompt},
+            {"role": "assistant", "content": chosen},
+        ]
+        messages_rejected = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": rejected},
+            {"role": "user", "content": repair_prompt},
+            {"role": "assistant", "content": rejected},
+        ]
+        repair_rows.append(
+            {
+                "id": pair_id,
+                "pair_id": pair_id,
+                "diag_code": diag_code,
+                "diag_name": diag_name,
+                "diag_detail": diag_detail,
+                "prompt": prompt,
+                "rejected": rejected,
+                "repair_prompt": repair_prompt,
+                "chosen": chosen,
+                "messages": messages_chosen,
+                "messages_chosen": messages_chosen,
+                "messages_rejected": messages_rejected,
+            }
+        )
+    return repair_rows
+
+
 # ===========================================================================
 # Pillar 3 — Deterministic Repo Symbol Memory Indexer (`build_repo_symbol_memory`)
 # ===========================================================================
@@ -1559,6 +1638,72 @@ def query_repo_symbol_memory(
     ]
 
 
+def export_repo_mem_bank(
+    repo_roots: Sequence[str | Path],
+    out_path: str | Path,
+    *,
+    max_symbols: int = DEFAULT_REPO_MEM_MAX_SYMBOLS,
+    dim: int = DEFAULT_REPO_MEM_DIM,
+    max_files_per_root: int = 800,
+    max_file_bytes: int = 256_000,
+) -> dict[str, Any]:
+    """Export a standalone `.safetensors` + sibling `.json` repo symbol memory bank.
+
+    Compatible with CERE's `CERE_LOOP_REPO_MEM_BANK` sidecar override, containing exact FP32 tensors:
+      - `repo_mem.keys`: `[M, dim]` (`M <= max_symbols`, contiguous FP32)
+      - `repo_mem.vals`: `[M, dim]` (`M <= max_symbols`, contiguous FP32)
+    """
+    from safetensors.torch import save_file
+
+    mem = build_repo_symbol_memory(
+        repo_roots,
+        max_symbols=max_symbols,
+        dim=dim,
+        max_files_per_root=max_files_per_root,
+        max_file_bytes=max_file_bytes,
+    )
+    out_st = Path(out_path)
+    if out_st.suffix != ".safetensors":
+        out_st = out_st.with_suffix(".safetensors")
+    out_st.parent.mkdir(parents=True, exist_ok=True)
+
+    tensors = {
+        "repo_mem.keys": mem["keys"].detach().cpu().contiguous().to(torch.float32),
+        "repo_mem.vals": mem["vals"].detach().cpu().contiguous().to(torch.float32),
+    }
+    tmp_st = out_st.parent / f".{out_st.name}.tmp"
+    save_file(tensors, str(tmp_st))
+    tmp_st.replace(out_st)
+
+    out_json = out_st.with_suffix(".json")
+    bank_bytes = int(out_st.stat().st_size)
+    meta = {
+        "schema": "cere_repo_mem_bank_v1",
+        "num_symbols": int(mem["num_symbols"]),
+        "dim": int(mem["dim"]),
+        "scanned_files": int(mem["scanned_files"]),
+        "fingerprint": str(mem["fingerprint"]),
+        "roots": [str(Path(r).resolve()) for r in repo_roots],
+        "bank_safetensors": str(out_st),
+        "bank_bytes": bank_bytes,
+        "symbols": mem["symbols"],
+    }
+    tmp_json = out_st.parent / f".{out_json.name}.tmp"
+    tmp_json.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp_json.replace(out_json)
+
+    return {
+        "bank_safetensors": str(out_st),
+        "bank_json": str(out_json),
+        "bank_bytes": bank_bytes,
+        "num_symbols": int(mem["num_symbols"]),
+        "dim": int(mem["dim"]),
+        "scanned_files": int(mem["scanned_files"]),
+        "fingerprint": str(mem["fingerprint"]),
+        "roots": meta["roots"],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon v5 Compiler Oracle & Repo Symbol Memory Indexer")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1574,13 +1719,33 @@ def main(argv: list[str] | None = None) -> int:
     p_idx.add_argument("--max-symbols", type=int, default=DEFAULT_REPO_MEM_MAX_SYMBOLS)
     p_idx.add_argument("--dim", type=int, default=DEFAULT_REPO_MEM_DIM)
     p_idx.add_argument("--out-pt", type=Path, default=None)
+    p_idx.add_argument("--out-bank", type=Path, default=None, help="Export standalone CERE_LOOP_REPO_MEM_BANK .safetensors + .json")
     p_idx.add_argument("--query", type=str, default=None)
+
+    p_rep = sub.add_parser("build-repair", help="Build multi-turn compiler-repair rows from DAPO jsonl")
+    p_rep.add_argument("--dapo-jsonl", type=Path, required=True)
+    p_rep.add_argument("--max-rows", type=int, default=180)
+    p_rep.add_argument("--out-jsonl", type=Path, required=True)
 
     args = ap.parse_args(argv)
     if args.cmd == "classify":
         code = args.file.read_text(encoding="utf-8") if args.file is not None else args.code
         res = classify_diagnostic(code, stderr=args.stderr, language=args.language)
         print(json.dumps(res.to_dict(), indent=2))
+        return 0
+
+    if args.cmd == "build-repair":
+        rows = build_multiturn_repair_rows(args.dapo_jsonl, max_rows=args.max_rows)
+        args.out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with args.out_jsonl.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        print(json.dumps({"n_rows": len(rows), "out_jsonl": str(args.out_jsonl)}, indent=2))
+        return 0
+
+    if args.out_bank is not None:
+        bank_info = export_repo_mem_bank(args.roots, args.out_bank, max_symbols=args.max_symbols, dim=args.dim)
+        print(json.dumps(bank_info, indent=2))
         return 0
 
     mem = build_repo_symbol_memory(args.roots, max_symbols=args.max_symbols, dim=args.dim)

@@ -310,7 +310,7 @@ class DiagSteerModule(nn.Module):
 
 
 class RepoSymbolMemoryModule(nn.Module):
-    """Exact PyTorch mirror of CERE `loop_adapter.cu::repo_mem_cross_attn`.
+    """Exact PyTorch mirror of CERE `loop_adapter.cu::repo_mem_cross_attn` (ROI #2 Null-Sink + Cosine Gate).
 
     Exact tensor names & shapes (FP32):
       - `repo_mem.norm.weight`: `[10240]` (`[hc_dim]`)
@@ -319,6 +319,7 @@ class RepoSymbolMemoryModule(nn.Module):
       - `repo_mem.vals`:        `[M, 256]` (`M <= 512`, deterministic repo symbol vals)
       - `repo_mem.out_proj`:    `[10240, 256]` (`[hc_dim, dim]`)
       - `repo_mem.gate`:        `[10240]` (`[hc_dim]`, zero-init)
+      - `repo_mem.sink_logit`:  `[1]` (learnable null-sink logit, init `1.5`)
     """
 
     def __init__(
@@ -328,6 +329,8 @@ class RepoSymbolMemoryModule(nn.Module):
         *,
         hc: int = HC,
         hidden: int = HIDDEN,
+        cos_tau: float = 0.25,
+        sink_logit_init: float = 1.5,
     ) -> None:
         super().__init__()
         if keys.ndim != 2 or vals.shape != keys.shape:
@@ -339,6 +342,7 @@ class RepoSymbolMemoryModule(nn.Module):
         self.hc_dim = self.hc * self.hidden
         self.num_slots = int(keys.shape[0])
         self.dim = int(keys.shape[1])
+        self.cos_tau = float(cos_tau)
 
         self.norm = nn.Parameter(torch.ones(self.hc_dim, dtype=torch.float32))
         self.q_proj = nn.Parameter(
@@ -351,8 +355,11 @@ class RepoSymbolMemoryModule(nn.Module):
             torch.randn(self.hc_dim, self.dim, dtype=torch.float32) * (1.0 / math.sqrt(self.dim))
         )
         self.gate = nn.Parameter(torch.zeros(self.hc_dim, dtype=torch.float32))
+        # ROI #2: Learnable null-sink logit (associated with zero value vector)
+        self.sink_logit = nn.Parameter(torch.tensor([float(sink_logit_init)], dtype=torch.float32))
 
-    def forward(self, x_hyper: torch.Tensor) -> torch.Tensor:
+    def forward(self, x_hyper: torch.Tensor, *, cos_tau: float | None = None) -> torch.Tensor:
+        tau = self.cos_tau if cos_tau is None else float(cos_tau)
         xf = x_hyper.float()
         n = xf.shape[0]
         x4 = xf.view(n, self.hc, self.hidden)
@@ -360,15 +367,29 @@ class RepoSymbolMemoryModule(nn.Module):
         h_norm = x4 * inv_rms * self.norm.view(1, self.hc, self.hidden)
         q_in = h_norm.mean(dim=1)  # [N, hidden]
         q = F.linear(q_in, self.q_proj)  # [N, dim]
+
+        # ROI #2: Cosine-relevance gate (zeroes out-of-repo noise when max_cos <= cos_tau)
+        q_unit = q / (q.norm(dim=-1, keepdim=True) + 1e-6)
+        k_unit = self.keys / (self.keys.norm(dim=-1, keepdim=True) + 1e-6)
+        cos = torch.matmul(q_unit, k_unit.t())  # [N, M]
+        max_cos = cos.max(dim=-1, keepdim=True).values  # [N, 1]
+        if tau > 0.0:
+            rel_scale = ((max_cos - tau) / max(1e-4, 1.0 - tau)).clamp(0.0, 1.0)
+        else:
+            rel_scale = torch.ones_like(max_cos)
+
+        # ROI #2: Append null-sink logit (value = 0.0) to softmax denominator
         scores = torch.matmul(q, self.keys.t()) / math.sqrt(float(self.dim))  # [N, M]
-        alpha = F.softmax(scores, dim=-1)
-        ctx = torch.matmul(alpha, self.vals)  # [N, dim]
+        sink = self.sink_logit.view(1, 1).expand(n, 1)  # [N, 1]
+        alpha = F.softmax(torch.cat([scores, sink], dim=-1), dim=-1)[:, :-1]  # [N, M]
+        ctx = torch.matmul(alpha, self.vals) * rel_scale  # [N, dim]
         delta = F.linear(ctx, self.out_proj)  # [N, hc_dim]
         return xf + self.gate.view(1, self.hc_dim) * delta
 
     @torch.no_grad()
     def clamp_gate(self, max_abs: float = 0.25) -> None:
         self.gate.clamp_(-max_abs, max_abs)
+        self.sink_logit.clamp_(-4.0, 6.0)
 
     def export_flat_dict(self) -> dict[str, torch.Tensor]:
         return {
@@ -378,6 +399,7 @@ class RepoSymbolMemoryModule(nn.Module):
             "repo_mem.vals": self.vals.detach().cpu().contiguous().to(torch.float32),
             "repo_mem.out_proj": self.out_proj.detach().cpu().contiguous().to(torch.float32),
             "repo_mem.gate": self.gate.detach().cpu().contiguous().to(torch.float32),
+            "repo_mem.sink_logit": self.sink_logit.detach().cpu().contiguous().to(torch.float32).view(1),
         }
 
 
@@ -394,6 +416,7 @@ def apply_checkpoint_forward_exact(
     diag_code: int = 0,
     latent_steps: int = 2,
     enable_v5: bool = True,
+    repo_mem_cos_tau: float = 0.25,
     hc: int = HC,
 ) -> torch.Tensor:
     """Exact PyTorch forward mirror for any v1/v2/v4/v5 checkpoint over captured `[N, n_states, hc_dim]`."""
@@ -435,7 +458,7 @@ def apply_checkpoint_forward_exact(
     if not enable_v5:
         return out
 
-    # v5 Pillar 3: Repo Symbol Memory
+    # v5 Pillar 3: Repo Symbol Memory (ROI #2 Null-Sink + Cosine-Relevance Gate)
     if all(
         k in tensors
         for k in (
@@ -453,12 +476,28 @@ def apply_checkpoint_forward_exact(
         rv = tensors["repo_mem.vals"].to(device=dev, dtype=torch.float32)
         ro = tensors["repo_mem.out_proj"].to(device=dev, dtype=torch.float32)
         rg = tensors["repo_mem.gate"].to(device=dev, dtype=torch.float32)
+        r_sink = tensors.get("repo_mem.sink_logit")
         x4 = out.view(-1, hc, hidden)
         inv_rms = torch.rsqrt(x4.pow(2).mean(dim=-1, keepdim=True) + RMS_EPS)
         q_in = (x4 * inv_rms * rn.view(1, hc, hidden)).mean(dim=1)
         q = F.linear(q_in, rq)
-        alpha = F.softmax(torch.matmul(q, rk.t()) / math.sqrt(float(rk.shape[1])), dim=-1)
-        ctx = torch.matmul(alpha, rv)
+
+        q_unit = q / (q.norm(dim=-1, keepdim=True) + 1e-6)
+        k_unit = rk / (rk.norm(dim=-1, keepdim=True) + 1e-6)
+        max_cos = torch.matmul(q_unit, k_unit.t()).max(dim=-1, keepdim=True).values
+        tau = float(repo_mem_cos_tau)
+        if tau > 0.0:
+            rel_scale = ((max_cos - tau) / max(1e-4, 1.0 - tau)).clamp(0.0, 1.0)
+        else:
+            rel_scale = torch.ones_like(max_cos)
+
+        scores = torch.matmul(q, rk.t()) / math.sqrt(float(rk.shape[1]))
+        if r_sink is not None:
+            sink_v = r_sink.to(device=dev, dtype=torch.float32).view(1, 1).expand(scores.shape[0], 1)
+            alpha = F.softmax(torch.cat([scores, sink_v], dim=-1), dim=-1)[:, :-1]
+        else:
+            alpha = F.softmax(scores, dim=-1)
+        ctx = torch.matmul(alpha, rv) * rel_scale
         out = out + rg.view(1, hc_dim) * F.linear(ctx, ro)
 
     # v5 Pillar 2: Diagnostic Steering
@@ -553,6 +592,7 @@ def verify_cere_v4_v5_tensors(
                 "repo_mem.q_proj": (repo_dim, hidden),
                 "repo_mem.out_proj": (hc_dim, repo_dim),
                 "repo_mem.gate": (hc_dim,),
+                "repo_mem.sink_logit": (1,),
             }
         )
 
@@ -738,23 +778,28 @@ def train_v4_and_v5_from_activations(
     out_v4_dir: Path,
     out_v5_dir: Path,
     device: torch.device,
+    shared_kv_t2_recs: list[dict[str, Any]] | None = None,
+    repair_recs: list[dict[str, Any]] | None = None,
     repo_roots: Sequence[str | Path] = DEFAULT_REPO_ROOTS,
     dapo_jsonl: Path | None = DEFAULT_DAPO_JSONL,
     base_model_dir: Path | None = None,
     core_len: int = DEFAULT_CORE_LEN,
     num_experts: int = DEFAULT_NUM_EXPERTS,
     top_k: int = DEFAULT_TOP_K,
+    lock_top_k: int = 2,
     halt_hidden: int = DEFAULT_HALT_HIDDEN,
     critic_hidden: int = DEFAULT_CRITIC_HIDDEN,
     latent_rank: int = DEFAULT_LATENT_RANK,
     diag_embed_dim: int = DEFAULT_DIAG_EMBED_DIM,
     repo_mem_max_symbols: int = DEFAULT_REPO_MEM_MAX_SYMBOLS,
     repo_mem_dim: int = DEFAULT_REPO_MEM_DIM,
+    repo_mem_cos_tau: float = 0.25,
     v4_epochs: int = 6,
     halt_epochs: int = 35,
     router_epochs: int = 35,
     critic_epochs: int = 40,
     v5_epochs: int = 6,
+    repair_epochs: int = 8,
     lr: float = 3e-3,
     dpo_beta: float = 0.25,
     sft_weight: float = 0.25,
@@ -765,21 +810,41 @@ def train_v4_and_v5_from_activations(
     seed: int = 42,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Train and export BOTH `ckpt_coder_v4.safetensors` AND `ckpt_coder_v5.safetensors` in one run."""
+    """Train and export BOTH `ckpt_coder_v4.safetensors` AND `ckpt_coder_v5.safetensors` in one run.
+
+    ROI #3: When `shared_kv_t2_recs` is provided (captured with `CERE_LOOP_SHARED_KV=1`), calibrates
+    `AttnRes`, `HaltingGate4Gear` (true shared-KV pass-0 vs pass-1 NLL deltas), and `LatentFeedbackModule`
+    directly on shared-KV states.
+    ROI #4: When `repair_recs` is provided (captured with `extract_activations.py --mode repair_turns`),
+    trains `DiagSteerModule` exclusively on real multi-turn compiler-repair turn activations.
+    """
     torch.manual_seed(seed)
     np.random.seed(seed)
     t0 = time.perf_counter()
 
-    dapo_pairs = [r for r in t2_recs if r.get("kind") == "dapo_pair"]
-    direct_recs = [r for r in t2_recs if r.get("kind") == "direct_sft"]
+    # ROI #3: Shared-KV calibration source selection (falls back 100% cleanly to t2_recs when omitted)
+    use_shared_kv = bool(shared_kv_t2_recs)
+    calib_recs = list(shared_kv_t2_recs) if use_shared_kv else list(t2_recs)
+    dapo_pairs = [r for r in calib_recs if r.get("kind") == "dapo_pair"]
+    direct_recs = [r for r in calib_recs if r.get("kind") == "direct_sft"]
+    if use_shared_kv and not direct_recs:
+        direct_recs = [r for r in t2_recs if r.get("kind") == "direct_sft"]
     t1_by_id = {r["pair_id"]: r["chosen"] for r in t1_recs if "pair_id" in r and "chosen" in r}
     if not dapo_pairs:
-        raise ValueError("No dapo_pair records found in t2_recs")
+        raise ValueError("No dapo_pair records found in active t2 activation records")
+
+    valid_repair_recs = [
+        r
+        for r in (repair_recs or [])
+        if isinstance(r, dict)
+        and "chosen" in r
+        and 1 <= int(r.get("diag_code", r["chosen"].get("diag_code", 0))) < NUM_DIAG_CODES
+    ]
 
     if verbose:
         print(
-            f"[v5-train] device={device} | dapo_pairs={len(dapo_pairs)} direct_sft={len(direct_recs)} "
-            f"t1_oracle={len(t1_by_id)}",
+            f"[v5-train] device={device} | shared_kv={use_shared_kv} | dapo_pairs={len(dapo_pairs)} "
+            f"direct_sft={len(direct_recs)} t1_oracle={len(t1_by_id)} repair_turns={len(valid_repair_recs)}",
             flush=True,
         )
 
@@ -804,19 +869,30 @@ def train_v4_and_v5_from_activations(
         for pid, item_t2 in [(p["pair_id"], p["chosen"]) for p in dapo_pairs] + [
             (d["pair_id"], d["chosen"]) for d in direct_recs
         ]:
-            if pid not in t1_by_id:
-                continue
-            item_t1 = t1_by_id[pid]
-            n_min = min(item_t2["targets"].shape[0], item_t1["targets"].shape[0])
-            if n_min < 2:
-                continue
-            coda2 = item_t2["resp_acts"][:n_min, -1, :].to(device)
-            coda1 = item_t1["resp_acts"][:n_min, -1, :].to(device)
-            tgt = item_t2["targets"][:n_min].to(device)
-            nll2 = -head.token_logprobs(coda2, tgt)
-            nll1 = -head.token_logprobs(coda1, tgt)
-            tok_deltas_list.append((nll1 - nll2).detach().cpu())
-            tok_acts_list.append(item_t2["resp_acts"][:n_min, 1 if item_t2["resp_acts"].shape[1] > 1 else -1, :].detach().cpu())
+            if pid in t1_by_id:
+                item_t1 = t1_by_id[pid]
+                n_min = min(item_t2["targets"].shape[0], item_t1["targets"].shape[0])
+                if n_min < 2:
+                    continue
+                coda2 = item_t2["resp_acts"][:n_min, -1, :].to(device)
+                coda1 = item_t1["resp_acts"][:n_min, -1, :].to(device)
+                tgt = item_t2["targets"][:n_min].to(device)
+                nll2 = -head.token_logprobs(coda2, tgt)
+                nll1 = -head.token_logprobs(coda1, tgt)
+                tok_deltas_list.append((nll1 - nll2).detach().cpu())
+                tok_acts_list.append(
+                    item_t2["resp_acts"][:n_min, 1 if item_t2["resp_acts"].shape[1] > 1 else -1, :].detach().cpu()
+                )
+            elif use_shared_kv and item_t2["resp_acts"].shape[1] >= 3 and item_t2["targets"].shape[0] >= 2:
+                # Direct shared-KV pass-0 vs pass-1/coda NLL delta when pair_id is absent from t1_recs
+                n_min = item_t2["targets"].shape[0]
+                p0_state = item_t2["resp_acts"][:n_min, 1, :].to(device)
+                coda2 = item_t2["resp_acts"][:n_min, -1, :].to(device)
+                tgt = item_t2["targets"][:n_min].to(device)
+                nll_p0 = -head.token_logprobs(p0_state, tgt)
+                nll_p1 = -head.token_logprobs(coda2, tgt)
+                tok_deltas_list.append((nll_p0 - nll_p1).detach().cpu())
+                tok_acts_list.append(item_t2["resp_acts"][:n_min, 1, :].detach().cpu())
 
     rng = np.random.RandomState(seed)
     perm = rng.permutation(len(dapo_pairs))
@@ -966,12 +1042,13 @@ def train_v4_and_v5_from_activations(
         logits_p0=router_logits_p0,
         device=device,
         top_k=top_k,
+        lock_top_k=lock_top_k,
         epochs=router_epochs,
         lambda_div=0.30,
-        lambda_jaccard=0.35,
-        lambda_kl=2.5,
-        kl_budget=0.08,
-        max_bias=0.15,
+        lambda_jaccard=0.30,
+        lambda_kl=3.0,
+        kl_budget=0.04,
+        max_bias=0.06,
         seed=seed,
     )
 
@@ -1021,7 +1098,9 @@ def train_v4_and_v5_from_activations(
             "loop_topology": "single",
             "attnres_stages": ["pass_1", "final"],
             "token_halting_4gear": True,
+            "shared_kv_calibrated": bool(use_shared_kv),
             "diverse_moe_router": True,
+            "router_lock_top_k": int(lock_top_k),
             "loop_cd_critic_search": True,
             "loop_cd_omegas": [0.0, 0.10, 0.20],
         }
@@ -1030,6 +1109,8 @@ def train_v4_and_v5_from_activations(
     v4_meta["coder_v4"] = {
         "n_dapo_pairs": len(dapo_pairs),
         "n_direct_sft": len(direct_recs),
+        "shared_kv_calibrated": bool(use_shared_kv),
+        "n_shared_kv_pairs": len(dapo_pairs) if use_shared_kv else 0,
         "warm_start_attnres": warm_attnres,
         "warm_start_halting": warm_halt,
         "base_val": v4_base_val,
@@ -1109,6 +1190,7 @@ def train_v4_and_v5_from_activations(
         vals=repo_mem_index["vals"],
         hc=head.hc,
         hidden=head.hidden,
+        cos_tau=repo_mem_cos_tau,
     ).to(device)
 
     @torch.no_grad()
@@ -1163,25 +1245,27 @@ def train_v4_and_v5_from_activations(
 
     v5_base_val = _eval_v5_stack(val_pairs, use_repo=False, use_diag=False, use_latent_steps=0)
 
-    # Jointly train Pillar 1 (`latent_feedback`) + Pillar 2 (`diag_steer`) + Pillar 3 (`repo_mem`)
-    # with modular dropout (so EACH pillar improves quality individually AND when combined!).
+    # ROI #4: When real multi-turn `repair_recs` are supplied, exclude `diag_steer` from single-turn
+    # prefill training and train it exclusively on real multi-turn compiler-repair turns below!
+    train_diag_jointly = len(valid_repair_recs) == 0
+
+    gate_params = [latent_fb.gate, repo_mem.gate, repo_mem.sink_logit]
+    body_params = [
+        latent_fb.norm,
+        latent_fb.proj_a,
+        latent_fb.proj_b,
+        repo_mem.norm,
+        repo_mem.q_proj,
+        repo_mem.out_proj,
+    ]
+    if train_diag_jointly:
+        gate_params.append(diag_steer.gate)
+        body_params.extend([diag_steer.code_embed, diag_steer.proj])
+
     opt_v5 = torch.optim.AdamW(
         [
-            {"params": [latent_fb.gate, diag_steer.gate, repo_mem.gate], "lr": lr, "weight_decay": 0.0},
-            {
-                "params": [
-                    latent_fb.norm,
-                    latent_fb.proj_a,
-                    latent_fb.proj_b,
-                    diag_steer.code_embed,
-                    diag_steer.proj,
-                    repo_mem.norm,
-                    repo_mem.q_proj,
-                    repo_mem.out_proj,
-                ],
-                "lr": lr * 1.2,
-                "weight_decay": 1e-4,
-            },
+            {"params": gate_params, "lr": lr, "weight_decay": 0.0},
+            {"params": body_params, "lr": lr * 1.2, "weight_decay": 1e-4},
         ]
     )
     sched_v5 = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -1194,9 +1278,13 @@ def train_v4_and_v5_from_activations(
     best_rm_state = {k: v.detach().cpu().clone() for k, v in repo_mem.state_dict().items()}
     best_v5_val = dict(v5_base_val)
 
+    v5_sft_w = max(sft_weight, 0.25)
+    v5_dkl_w = max(direct_kl_weight, 0.80)
+    v5_gate_l2 = max(gate_l2, 0.12)
+
     for ep in range(1, v5_epochs + 1):
         latent_fb.train()
-        diag_steer.train()
+        diag_steer.train(mode=train_diag_jointly)
         repo_mem.train()
         order = rng.permutation(len(trn_pairs))
         opt_v5.zero_grad()
@@ -1211,10 +1299,16 @@ def train_v4_and_v5_from_activations(
             tr = p["rejected"]["targets"].to(device)
 
             # Rotate pillar subsets + full stack so each pillar learns standalone AND synergistic gain!
-            mode = (step_idx + ep) % 4
-            use_repo = mode in (0, 3)
-            use_diag = mode in (1, 3)
-            l_steps = (1 + (step_idx % 2)) if mode in (2, 3) else 0
+            if train_diag_jointly:
+                mode = (step_idx + ep) % 4
+                use_repo = mode in (0, 3)
+                use_diag = mode in (1, 3)
+                l_steps = (1 + (step_idx % 2)) if mode in (2, 3) else 0
+            else:
+                mode = (step_idx + ep) % 3
+                use_repo = mode in (0, 2)
+                use_diag = False
+                l_steps = (1 + (step_idx % 2)) if mode in (1, 2) else 0
 
             hc_out, hr_out = hc_in, hr_in
             if use_repo:
@@ -1232,15 +1326,11 @@ def train_v4_and_v5_from_activations(
             delta_c = lpc.mean() - (-v4_ref_c_nll[pid])
             delta_r = lpr.mean() - (-v4_ref_r_nll[pid])
             loss_dpo = -F.logsigmoid(dpo_beta * 25.0 * (delta_c - delta_r))
-            # Balanced SFT + direct-KL + L2 gate regularization keeps chosen_nll tight while preserving
-            # held-out preference margin and preventing core-entry activation drift.
             loss_sft = -lpc.mean()
-            v5_sft_w = max(sft_weight, 0.25)
-            v5_dkl_w = max(direct_kl_weight, 0.80)
-            v5_gate_l2 = max(gate_l2, 0.12)
-            loss_reg = v5_gate_l2 * (
-                latent_fb.gate.pow(2).mean() + diag_steer.gate.pow(2).mean() + repo_mem.gate.pow(2).mean()
-            )
+            reg_gate_sum = latent_fb.gate.pow(2).mean() + repo_mem.gate.pow(2).mean()
+            if train_diag_jointly:
+                reg_gate_sum = reg_gate_sum + diag_steer.gate.pow(2).mean()
+            loss_reg = v5_gate_l2 * reg_gate_sum
             loss_dkl = torch.tensor(0.0, device=device)
             if v4_direct_cache and v5_dkl_w > 0.0 and (use_repo or l_steps > 0):
                 d_ref = v4_direct_cache[int(rng.randint(0, len(v4_direct_cache)))].to(device)
@@ -1255,26 +1345,28 @@ def train_v4_and_v5_from_activations(
             loss.backward()
 
             if (step_idx + 1) % accum == 0 or (step_idx + 1) == len(order):
-                torch.nn.utils.clip_grad_norm_(
-                    list(latent_fb.parameters()) + list(diag_steer.parameters()) + list(repo_mem.parameters()),
-                    1.0,
-                )
+                clip_params = list(latent_fb.parameters()) + list(repo_mem.parameters())
+                if train_diag_jointly:
+                    clip_params += list(diag_steer.parameters())
+                torch.nn.utils.clip_grad_norm_(clip_params, 1.0)
                 opt_v5.step()
                 sched_v5.step()
                 latent_fb.clamp_gate(max_abs=min(gate_clip, 0.04))
-                diag_steer.enforce_constraints(max_abs_gate=min(gate_clip, 0.10))
+                if train_diag_jointly:
+                    diag_steer.enforce_constraints(max_abs_gate=min(gate_clip, 0.10))
                 repo_mem.clamp_gate(max_abs=min(gate_clip, 0.04))
                 opt_v5.zero_grad()
 
         latent_fb.eval()
         diag_steer.eval()
         repo_mem.eval()
-        vm = _eval_v5_stack(val_pairs, use_repo=True, use_diag=True, use_latent_steps=2)
+        vm = _eval_v5_stack(val_pairs, use_repo=True, use_diag=train_diag_jointly, use_latent_steps=2)
         sc = vm["mean_margin"] - 0.15 * vm["chosen_nll"] - 0.4 * vm["direct_kl"]
         if sc > best_v5_score and vm["chosen_nll"] <= v5_base_val["chosen_nll"] + 0.06:
             best_v5_score = sc
             best_lf_state = {k: v.detach().cpu().clone() for k, v in latent_fb.state_dict().items()}
-            best_ds_state = {k: v.detach().cpu().clone() for k, v in diag_steer.state_dict().items()}
+            if train_diag_jointly:
+                best_ds_state = {k: v.detach().cpu().clone() for k, v in diag_steer.state_dict().items()}
             best_rm_state = {k: v.detach().cpu().clone() for k, v in repo_mem.state_dict().items()}
             best_v5_val = dict(vm)
         if verbose:
@@ -1285,8 +1377,147 @@ def train_v4_and_v5_from_activations(
             )
 
     latent_fb.load_state_dict(best_lf_state)
-    diag_steer.load_state_dict(best_ds_state)
     repo_mem.load_state_dict(best_rm_state)
+    if train_diag_jointly:
+        diag_steer.load_state_dict(best_ds_state)
+        diag_steer.enforce_constraints(max_abs_gate=min(gate_clip, 0.10))
+
+    # ROI #4: Dedicated Multi-Turn Compiler-Repair Training for `DiagSteerModule`
+    repair_train_summary: dict[str, Any] = {
+        "trained_on_multiturn_repair": False,
+        "n_repair_recs": 0,
+    }
+    if valid_repair_recs:
+        with torch.no_grad():
+            rep_items: list[dict[str, Any]] = []
+            for r_idx, rr in enumerate(valid_repair_recs):
+                dc = int(rr.get("diag_code", rr["chosen"].get("diag_code", 0)))
+                c_item = rr["chosen"]
+                hc_v4 = attnres(c_item["resp_acts"].to(device)).detach()
+                c_tgt = c_item["targets"].to(device)
+                ref_c_nll = float((-head.token_logprobs(hc_v4, c_tgt)).mean().item())
+                entry: dict[str, Any] = {
+                    "pair_id": str(rr.get("pair_id", f"rep_{r_idx}")),
+                    "diag_code": dc,
+                    "hc_v4": hc_v4.cpu(),
+                    "c_targets": c_item["targets"].cpu(),
+                    "ref_c_nll": ref_c_nll,
+                }
+                if rr.get("rejected") is not None:
+                    r_item = rr["rejected"]
+                    hr_v4 = attnres(r_item["resp_acts"].to(device)).detach()
+                    r_tgt = r_item["targets"].to(device)
+                    ref_r_nll = float((-head.token_logprobs(hr_v4, r_tgt)).mean().item())
+                    entry["hr_v4"] = hr_v4.cpu()
+                    entry["r_targets"] = r_item["targets"].cpu()
+                    entry["ref_r_nll"] = ref_r_nll
+                rep_items.append(entry)
+
+        rep_perm = rng.permutation(len(rep_items))
+        n_rep_val = max(1, min(len(rep_items) // 2, max(1, int(len(rep_items) * 0.15))))
+        rep_val = [rep_items[i] for i in rep_perm[:n_rep_val]]
+        rep_trn = [rep_items[i] for i in rep_perm[n_rep_val:]] or rep_val
+
+        @torch.no_grad()
+        def _eval_repair(items: Sequence[dict[str, Any]]) -> dict[str, float]:
+            wins = 0
+            n_paired = 0
+            margins: list[float] = []
+            nlls: list[float] = []
+            for it in items:
+                dc = it["diag_code"]
+                hc_x = diag_steer(it["hc_v4"].to(device), dc)
+                mc = float(head.token_logprobs(hc_x, it["c_targets"].to(device)).mean().item())
+                nlls.append(-mc)
+                if "hr_v4" in it:
+                    hr_x = diag_steer(it["hr_v4"].to(device), dc)
+                    mr = float(head.token_logprobs(hr_x, it["r_targets"].to(device)).mean().item())
+                    n_paired += 1
+                    if mc > mr:
+                        wins += 1
+                    margins.append(mc - mr)
+            return {
+                "pref_acc": round(wins / max(1, n_paired), 4) if n_paired > 0 else 0.0,
+                "mean_margin": round(float(np.mean(margins)), 5) if margins else 0.0,
+                "chosen_nll": round(float(np.mean(nlls)), 5) if nlls else 0.0,
+                "n_paired": n_paired,
+            }
+
+        rep_before = _eval_repair(rep_val)
+        opt_rep = torch.optim.AdamW(
+            [
+                {"params": [diag_steer.gate], "lr": lr, "weight_decay": 0.0},
+                {"params": [diag_steer.code_embed, diag_steer.proj], "lr": lr * 1.2, "weight_decay": 1e-4},
+            ]
+        )
+        rep_accum = min(4, max(1, len(rep_trn)))
+        sched_rep = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt_rep, T_max=max(1, repair_epochs * max(1, (len(rep_trn) + rep_accum - 1) // rep_accum))
+        )
+        best_rep_score = (
+            rep_before["mean_margin"] - 0.25 * rep_before["chosen_nll"]
+            if rep_before["n_paired"] > 0
+            else -rep_before["chosen_nll"]
+        )
+        best_rep_state = {k: v.detach().cpu().clone() for k, v in diag_steer.state_dict().items()}
+        best_rep_val = dict(rep_before)
+
+        for ep in range(1, repair_epochs + 1):
+            diag_steer.train()
+            r_order = rng.permutation(len(rep_trn))
+            opt_rep.zero_grad()
+            for s_idx, r_idx in enumerate(r_order):
+                it = rep_trn[r_idx]
+                dc = it["diag_code"]
+                hc_out = diag_steer(it["hc_v4"].to(device), dc)
+                lpc = head.token_logprobs(hc_out, it["c_targets"].to(device))
+                loss_sft = -lpc.mean()
+                loss_dpo = torch.tensor(0.0, device=device)
+                if "hr_v4" in it:
+                    hr_out = diag_steer(it["hr_v4"].to(device), dc)
+                    lpr = head.token_logprobs(hr_out, it["r_targets"].to(device))
+                    delta_c = lpc.mean() - (-it["ref_c_nll"])
+                    delta_r = lpr.mean() - (-it["ref_r_nll"])
+                    loss_dpo = -F.logsigmoid(dpo_beta * 25.0 * (delta_c - delta_r))
+                loss_reg = v5_gate_l2 * diag_steer.gate.pow(2).mean()
+                loss = (loss_dpo + max(sft_weight, 0.35) * loss_sft + loss_reg) / rep_accum
+                loss.backward()
+                if (s_idx + 1) % rep_accum == 0 or (s_idx + 1) == len(r_order):
+                    torch.nn.utils.clip_grad_norm_(diag_steer.parameters(), 1.0)
+                    opt_rep.step()
+                    sched_rep.step()
+                    diag_steer.enforce_constraints(max_abs_gate=min(gate_clip, 0.12))
+                    opt_rep.zero_grad()
+
+            diag_steer.eval()
+            rm_val = _eval_repair(rep_val)
+            r_sc = (
+                rm_val["mean_margin"] - 0.25 * rm_val["chosen_nll"]
+                if rm_val["n_paired"] > 0
+                else -rm_val["chosen_nll"]
+            )
+            if r_sc > best_rep_score and rm_val["chosen_nll"] <= rep_before["chosen_nll"] + 0.08:
+                best_rep_score = r_sc
+                best_rep_state = {k: v.detach().cpu().clone() for k, v in diag_steer.state_dict().items()}
+                best_rep_val = dict(rm_val)
+            if verbose:
+                print(
+                    f"[v5-repair-diag] ep {ep}/{repair_epochs} val_acc={rm_val['pref_acc']:.3f} "
+                    f"margin={rm_val['mean_margin']:+.4f} nll={rm_val['chosen_nll']:.4f}",
+                    flush=True,
+                )
+
+        diag_steer.load_state_dict(best_rep_state)
+        diag_steer.enforce_constraints(max_abs_gate=min(gate_clip, 0.12))
+        unique_diag_codes = sorted({it["diag_code"] for it in rep_items})
+        repair_train_summary = {
+            "trained_on_multiturn_repair": True,
+            "n_repair_recs": len(rep_items),
+            "unique_repair_diag_codes": unique_diag_codes,
+            "repair_val_before": rep_before,
+            "repair_val_after": best_rep_val,
+        }
+
     latent_fb.eval()
     diag_steer.eval()
     repo_mem.eval()
@@ -1338,10 +1569,14 @@ def train_v4_and_v5_from_activations(
             "repo_mem": True,
             "repo_mem_slots": int(repo_mem_index["num_symbols"]),
             "repo_mem_dim": int(repo_mem_index["dim"]),
+            "repo_mem_cos_tau": float(repo_mem.cos_tau),
+            "repo_mem_null_sink": True,
+            "shared_kv_calibrated": bool(use_shared_kv),
         }
     )
     v5_meta["loop_config"] = lc_v5
     v5_meta["coder_v5"] = {
+        "shared_kv_calibrated": bool(use_shared_kv),
         "val_ablation": v5_ablation_val,
         "gate_rms": {
             "latent_feedback": round(float(latent_fb.gate.pow(2).mean().sqrt().item()), 5),
@@ -1351,10 +1586,13 @@ def train_v4_and_v5_from_activations(
         "diag_oracle": {
             "n_labeled_pairs": len(diag_by_id),
             "unique_diag_codes": unique_diag_codes,
+            **repair_train_summary,
         },
         "repo_symbol_memory": {
             "num_symbols": int(repo_mem_index["num_symbols"]),
             "dim": int(repo_mem_index["dim"]),
+            "cos_tau": float(repo_mem.cos_tau),
+            "sink_logit": round(float(repo_mem.sink_logit.item()), 5),
             "scanned_files": int(repo_mem_index["scanned_files"]),
             "fingerprint": repo_mem_index["fingerprint"],
             "roots": [str(r) for r in repo_roots],
@@ -1390,6 +1628,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Train & export Axon Looped-Qwen3.8-Coder v4 + v5 checkpoints")
     ap.add_argument("--t2-acts", type=Path, required=True)
     ap.add_argument("--t1-acts", type=Path, required=True)
+    ap.add_argument(
+        "--shared-kv-t2-acts",
+        type=Path,
+        default=None,
+        help="Optional CERE_LOOP_SHARED_KV=1 T=2 activation dump for ROI #3 shared-KV calibration",
+    )
+    ap.add_argument(
+        "--repair-acts",
+        type=Path,
+        default=None,
+        help="Optional multi-turn repair-turn activation dump (extract_activations.py --mode repair_turns) for ROI #4",
+    )
     ap.add_argument("--base-ckpt", type=Path, default=None, help="Warm-start ckpt (default: v2 -> v1)")
     ap.add_argument("--base-meta", type=Path, default=None)
     ap.add_argument("--base-model-dir", type=Path, default=BASE_MODEL_DIR)
@@ -1400,9 +1650,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", default="auto", help="cpu | cuda:0 | auto")
     ap.add_argument("--v4-epochs", type=int, default=6)
     ap.add_argument("--v5-epochs", type=int, default=6)
+    ap.add_argument("--repair-epochs", type=int, default=8)
     ap.add_argument("--halt-epochs", type=int, default=35)
     ap.add_argument("--router-epochs", type=int, default=35)
     ap.add_argument("--critic-epochs", type=int, default=40)
+    ap.add_argument("--lock-top-k", type=int, default=2)
+    ap.add_argument("--repo-mem-cos-tau", type=float, default=0.25)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--seed", type=int, default=42)
     return ap
@@ -1429,11 +1682,23 @@ def main(argv: list[str] | None = None) -> int:
 
     t2_recs: list[dict[str, Any]] = torch.load(args.t2_acts, map_location="cpu", weights_only=False)
     t1_recs: list[dict[str, Any]] = torch.load(args.t1_acts, map_location="cpu", weights_only=False)
+    shared_kv_t2_recs = (
+        torch.load(args.shared_kv_t2_acts, map_location="cpu", weights_only=False)
+        if args.shared_kv_t2_acts is not None
+        else None
+    )
+    repair_recs = (
+        torch.load(args.repair_acts, map_location="cpu", weights_only=False)
+        if args.repair_acts is not None
+        else None
+    )
 
     res = train_v4_and_v5_from_activations(
         head=head,
         t2_recs=t2_recs,
         t1_recs=t1_recs,
+        shared_kv_t2_recs=shared_kv_t2_recs,
+        repair_recs=repair_recs,
         base_tensors=base_tensors,
         base_meta=base_meta,
         out_v4_dir=args.out_v4_dir,
@@ -1442,8 +1707,11 @@ def main(argv: list[str] | None = None) -> int:
         repo_roots=args.repo_roots,
         dapo_jsonl=args.dapo_jsonl,
         base_model_dir=args.base_model_dir,
+        lock_top_k=args.lock_top_k,
+        repo_mem_cos_tau=args.repo_mem_cos_tau,
         v4_epochs=args.v4_epochs,
         v5_epochs=args.v5_epochs,
+        repair_epochs=args.repair_epochs,
         halt_epochs=args.halt_epochs,
         router_epochs=args.router_epochs,
         critic_epochs=args.critic_epochs,

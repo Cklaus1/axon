@@ -180,7 +180,324 @@ ABLATION_ARM_PRESETS: dict[str, dict[str, Any]] = {
         },
         "description": "Full Looped-Qwen3.8-Coder-v5 stack",
     },
+    "roi1_adaptive_silent": {
+        "label": "ROI #1 (Adaptive Silent Thought)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_only",
+            "CERE_LOOP_LATENT_STEPS": "2",
+            "CERE_LOOP_LATENT_ADAPTIVE": "1",
+        },
+        "description": "ROI #1: halting-gated adaptive continuous silent thought (skips latent cycles on easy tokens)",
+    },
+    "roi2_repo_mem_nullsink": {
+        "label": "ROI #2 (Null-Sink Relevance-Gated RepoMem)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_only",
+            "CERE_LOOP_REPO_MEM": "1",
+            "CERE_LOOP_REPO_MEM_COS_TAU": "0.25",
+        },
+        "description": "ROI #2: null-sink + cosine-relevance gated RepoSymbolMemory with CERE_LOOP_REPO_MEM_BANK support",
+    },
+    "roi3_shared_kv_distilled": {
+        "label": "ROI #3 (Shared-KV Calibrated Token-Adaptive)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "token_adaptive",
+            "CERE_LOOP_SHARED_KV": "1",
+        },
+        "description": "ROI #3: token-adaptive shared-KV calibrated on live CERE_LOOP_SHARED_KV=1 activations",
+    },
+    "roi4_multiturn_diag": {
+        "label": "ROI #4 (Multi-Turn Compiler-Repair DiagSteer)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_only",
+            "CERE_LOOP_DIAG_STEER": "1",
+        },
+        "description": "ROI #4: real multi-turn compiler-repair trained DiagSteer + diag=40 truncation continuation",
+    },
+    "roi5_top2_locked_moe": {
+        "label": "ROI #5 (Top-2-Locked Residual Diverse MoE)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_only",
+            "CERE_LOOP_ROUTER_DIVERSITY": "0.15",
+            "CERE_LOOP_ROUTER_LOCK_TOPK": "2",
+        },
+        "description": "ROI #5: top-2-frozen residual MoE diversity preserving Pass-0 core coding experts",
+    },
+    "roi_combo_winner": {
+        "label": "ROI #1-#5 Combo Winner",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "token_adaptive",
+            "CERE_LOOP_SHARED_KV": "1",
+            "CERE_LOOP_LATENT_STEPS": "2",
+            "CERE_LOOP_LATENT_ADAPTIVE": "1",
+            "CERE_LOOP_REPO_MEM": "1",
+            "CERE_LOOP_REPO_MEM_COS_TAU": "0.25",
+            "CERE_LOOP_DIAG_STEER": "1",
+            "CERE_LOOP_ROUTER_DIVERSITY": "0.15",
+            "CERE_LOOP_ROUTER_LOCK_TOPK": "2",
+        },
+        "description": "Combined ROI #1-#5 winner stack across adaptive silent thought, null-sink RepoMem, shared-KV, multi-turn DiagSteer, and top-2-locked MoE",
+    },
 }
+
+# ===========================================================================
+# Suite D — In-Repo Axon `looped_coder` Symbol & Contract Recall Tasks (ROI #2)
+# ===========================================================================
+
+REPO_SYMBOL_TASKS: list[dict[str, Any]] = [
+    {
+        "task_id": "repo_diag_taxonomy_classifier",
+        "source": "repo_symbol_suite_d",
+        "entry_fn": "classify_axon_diag",
+        "prompt": (
+            "Implement `classify_axon_diag(code: str, stderr: str = '') -> tuple[int, str]` matching the "
+            "Axon `v5_compiler_oracle.py` `DIAG_CLASSES` / `classify_diagnostic` contract:\n"
+            "- Use the exact Axon diagnostic code table:\n"
+            "  0='ok', 1='syntax_err', 2='type_mismatch', 3='undefined_sym', 4='borrow_err',\n"
+            "  5='arity_err', 6='index_oob', 7='assertion_fail', 10='zero_division',\n"
+            "  40='truncation_incomplete', 63='unknown_err'.\n"
+            "- Priority 1: If `stderr.strip()` is non-empty, inspect it case-insensitively in order:\n"
+            "  * E0382 or 'use of moved value' or 'cannot borrow' -> (4, 'borrow_err')\n"
+            "  * 'positional argument' or 'unexpected keyword argument' -> (5, 'arity_err')\n"
+            "  * 'SyntaxError' or 'IndentationError' -> (1, 'syntax_err')\n"
+            "  * 'NameError' or 'UnboundLocalError' -> (3, 'undefined_sym')\n"
+            "  * 'TypeError' -> (2, 'type_mismatch')\n"
+            "  * 'IndexError' -> (6, 'index_oob')\n"
+            "  * 'AssertionError' -> (7, 'assertion_fail')\n"
+            "  * 'ZeroDivisionError' -> (10, 'zero_division')\n"
+            "  * 'EMPTY_CONTENT' or 'EMPTY_CODE' or 'finish_reason=length' -> (40, 'truncation_incomplete')\n"
+            "  * Any other non-empty stderr -> (63, 'unknown_err')\n"
+            "- Priority 2: If `stderr.strip()` is empty:\n"
+            "  * Empty/whitespace `code` -> (40, 'truncation_incomplete')\n"
+            "  * Parse `code` with `ast.parse`; if `SyntaxError` -> (1, 'syntax_err')\n"
+            "  * Otherwise -> (0, 'ok')."
+        ),
+        "visible_tests": (
+            "assert classify_axon_diag('def f(x):\\n    return x + 1\\n') == (0, 'ok')\n"
+            "assert classify_axon_diag('def f(x:\\n    return x') == (1, 'syntax_err')\n"
+            "assert classify_axon_diag('', stderr='EMPTY_CONTENT') == (40, 'truncation_incomplete')\n"
+            "assert classify_axon_diag('fn main() {}', stderr='error[E0382]: use of moved value') == (4, 'borrow_err')\n"
+        ),
+        "hidden_tests": (
+            "assert classify_axon_diag('   ') == (40, 'truncation_incomplete')\n"
+            "assert classify_axon_diag('x = 1', stderr='TypeError: f() takes 2 positional arguments but 3 were given') == (5, 'arity_err')\n"
+            "assert classify_axon_diag('x = 1', stderr='TypeError: unsupported operand') == (2, 'type_mismatch')\n"
+            "assert classify_axon_diag('x = 1', stderr='NameError: name foo is not defined') == (3, 'undefined_sym')\n"
+            "assert classify_axon_diag('x = 1', stderr='IndexError: list index out of range') == (6, 'index_oob')\n"
+            "assert classify_axon_diag('x = 1', stderr='AssertionError: bad result') == (7, 'assertion_fail')\n"
+            "assert classify_axon_diag('x = 1', stderr='ZeroDivisionError: division by zero') == (10, 'zero_division')\n"
+            "assert classify_axon_diag('x = 1', stderr='WeirdCustomBoom') == (63, 'unknown_err')\n"
+        ),
+        "reference_solution": (
+            "import ast\n"
+            "import re\n\n"
+            "def classify_axon_diag(code: str, stderr: str = '') -> tuple[int, str]:\n"
+            "    err = (stderr or '').strip()\n"
+            "    if err:\n"
+            "        rules = (\n"
+            "            (4, 'borrow_err', r'\\bE0382\\b|use of moved value|cannot borrow'),\n"
+            "            (5, 'arity_err', r'positional arguments?|unexpected keyword argument'),\n"
+            "            (1, 'syntax_err', r'\\b(?:SyntaxError|IndentationError)\\b'),\n"
+            "            (3, 'undefined_sym', r'\\b(?:NameError|UnboundLocalError)\\b'),\n"
+            "            (2, 'type_mismatch', r'\\bTypeError\\b'),\n"
+            "            (6, 'index_oob', r'\\bIndexError\\b'),\n"
+            "            (7, 'assertion_fail', r'\\bAssertionError\\b'),\n"
+            "            (10, 'zero_division', r'\\bZeroDivisionError\\b'),\n"
+            "            (40, 'truncation_incomplete', r'\\bEMPTY_CONTENT\\b|\\bEMPTY_CODE\\b|finish_reason=length'),\n"
+            "        )\n"
+            "        for cid, cname, pat in rules:\n"
+            "            if re.search(pat, err, re.I):\n"
+            "                return cid, cname\n"
+            "        return 63, 'unknown_err'\n"
+            "    src = (code or '').strip()\n"
+            "    if not src:\n"
+            "        return 40, 'truncation_incomplete'\n"
+            "    try:\n"
+            "        ast.parse(src)\n"
+            "    except SyntaxError:\n"
+            "        return 1, 'syntax_err'\n"
+            "    return 0, 'ok'\n"
+        ),
+    },
+    {
+        "task_id": "repo_symbol_rank_dedup",
+        "source": "repo_symbol_suite_d",
+        "entry_fn": "select_top_repo_symbols",
+        "prompt": (
+            "Implement `select_top_repo_symbols(symbols: list[dict], max_symbols: int = 512) -> list[dict]` "
+            "matching the Axon `v5_compiler_oracle.py::build_repo_symbol_memory` deterministic ranking & "
+            "deduplication contract.\n"
+            "Each symbol dict has keys: `name` (str), `qualified_name` (str), `kind` (str), `file` (str), "
+            "`line` (int), `doc` (str), `is_public` (bool).\n"
+            "Rank symbols deterministically by ascending tuple:\n"
+            "  1. `is_test`: 1 if `'/test'` in `file.lower()` or basename (`file.rsplit('/', 1)[-1].lower()`) "
+            "starts with `'test_'`, else 0\n"
+            "  2. `0 if is_public else 1`\n"
+            "  3. `0 if bool(doc) else 1`\n"
+            "  4. `kind_rank`: `{'contract':0, 'effect':1, 'trait':2, 'struct':3, 'class':4, 'fn':5, 'enum':6, 'type':7}` "
+            "(default 9 for unknown kinds)\n"
+            "  5. `file`, `line`, `name` lexicographically.\n"
+            "Deduplicate by `qualified_name` keeping the highest-ranked occurrence, and return at most `max_symbols` items."
+        ),
+        "visible_tests": (
+            "syms = [\n"
+            "    {'name': 'test_a', 'qualified_name': 't.test_a', 'kind': 'fn', 'file': 'pkg/test_mod.py', 'line': 1, 'doc': 'd', 'is_public': True},\n"
+            "    {'name': '_priv', 'qualified_name': 'p._priv', 'kind': 'fn', 'file': 'pkg/core.py', 'line': 2, 'doc': 'd', 'is_public': False},\n"
+            "    {'name': 'pub_cls', 'qualified_name': 'p.pub_cls', 'kind': 'class', 'file': 'pkg/core.py', 'line': 10, 'doc': 'doc', 'is_public': True},\n"
+            "    {'name': 'pub_fn', 'qualified_name': 'p.pub_fn', 'kind': 'fn', 'file': 'pkg/core.py', 'line': 5, 'doc': '', 'is_public': True},\n"
+            "]\n"
+            "out = select_top_repo_symbols(syms, max_symbols=3)\n"
+            "assert [s['name'] for s in out] == ['pub_cls', 'pub_fn', '_priv']\n"
+        ),
+        "hidden_tests": (
+            "syms2 = [\n"
+            "    {'name': 'c1', 'qualified_name': 'ax.c1', 'kind': 'contract', 'file': 'ax/verify.ax', 'line': 8, 'doc': 'c', 'is_public': True},\n"
+            "    {'name': 'c1_dup', 'qualified_name': 'ax.c1', 'kind': 'fn', 'file': 'ax/z.py', 'line': 99, 'doc': '', 'is_public': False},\n"
+            "    {'name': 'e1', 'qualified_name': 'ax.e1', 'kind': 'effect', 'file': 'ax/verify.ax', 'line': 1, 'doc': 'e', 'is_public': True},\n"
+            "    {'name': 't1', 'qualified_name': 'ax.t1', 'kind': 'trait', 'file': 'ax/tests/foo.rs', 'line': 1, 'doc': 't', 'is_public': True},\n"
+            "    {'name': 'u1', 'qualified_name': 'ax.u1', 'kind': 'macro', 'file': 'ax/m.rs', 'line': 1, 'doc': 'm', 'is_public': True},\n"
+            "]\n"
+            "out2 = select_top_repo_symbols(syms2, max_symbols=10)\n"
+            "assert [s['name'] for s in out2] == ['c1', 'e1', 'u1', 't1']\n"
+            "assert select_top_repo_symbols(syms2, max_symbols=0) == []\n"
+        ),
+        "reference_solution": (
+            "def select_top_repo_symbols(symbols: list[dict], max_symbols: int = 512) -> list[dict]:\n"
+            "    if max_symbols <= 0:\n"
+            "        return []\n"
+            "    kind_rank = {\n"
+            "        'contract': 0, 'effect': 1, 'trait': 2, 'struct': 3,\n"
+            "        'class': 4, 'fn': 5, 'enum': 6, 'type': 7,\n"
+            "    }\n"
+            "    def _key(s: dict):\n"
+            "        f = str(s.get('file', ''))\n"
+            "        fl = f.lower()\n"
+            "        base = fl.rsplit('/', 1)[-1]\n"
+            "        is_test = 1 if ('/test' in fl or base.startswith('test_')) else 0\n"
+            "        return (\n"
+            "            is_test,\n"
+            "            0 if s.get('is_public', False) else 1,\n"
+            "            0 if s.get('doc') else 1,\n"
+            "            kind_rank.get(str(s.get('kind', '')), 9),\n"
+            "            f,\n"
+            "            int(s.get('line', 0)),\n"
+            "            str(s.get('name', '')),\n"
+            "        )\n"
+            "    seen = set()\n"
+            "    out = []\n"
+            "    for s in sorted(symbols, key=_key):\n"
+            "        qn = s['qualified_name']\n"
+            "        if qn in seen:\n"
+            "            continue\n"
+            "        seen.add(qn)\n"
+            "        out.append(s)\n"
+            "        if len(out) >= max_symbols:\n"
+            "            break\n"
+            "    return out\n"
+        ),
+    },
+    {
+        "task_id": "repo_nullsink_relevance_attn",
+        "source": "repo_symbol_suite_d",
+        "entry_fn": "nullsink_repo_mem_context",
+        "prompt": (
+            "Implement `nullsink_repo_mem_context(q: list[float], keys: list[list[float]], vals: list[list[float]], "
+            "sink_logit: float = 1.5, cos_tau: float = 0.25) -> list[float]` in pure Python matching the Axon v5 "
+            "`RepoSymbolMemoryModule` / CERE `repo_mem_cross_attn` null-sink + cosine-relevance gating contract:\n"
+            "- Let `D = len(q)` and `M = len(keys)`.\n"
+            "- Compute cosine similarity `cos_m = dot(q, keys[m]) / ((norm(q) + 1e-6) * (norm(keys[m]) + 1e-6))`.\n"
+            "- Let `max_cos = max(cos_m)`.\n"
+            "- If `cos_tau > 0.0`, `rel_scale = min(1.0, max(0.0, (max_cos - cos_tau) / max(1e-4, 1.0 - cos_tau)))`, "
+            "else `rel_scale = 1.0`.\n"
+            "- Compute scaled logits `s_m = dot(q, keys[m]) / sqrt(D)` for `m = 0..M-1`, and append `sink_logit` "
+            "(representing a null-sink slot whose value vector is all zeros).\n"
+            "- Apply numerically stable softmax over the `M + 1` logits to get `alpha[0..M-1]` (dropping the sink weight).\n"
+            "- Return `[rel_scale * sum_m(alpha[m] * vals[m][d]) for d in range(D)]`."
+        ),
+        "visible_tests": (
+            "out_orth = nullsink_repo_mem_context([1.0, 0.0, 0.0, 0.0], [[0.0, 1.0, 0.0, 0.0]], [[5.0, 6.0, 7.0, 8.0]], sink_logit=1.5, cos_tau=0.25)\n"
+            "assert all(abs(v) < 1e-9 for v in out_orth)\n"
+            "out_match = nullsink_repo_mem_context([4.0, 0.0, 0.0, 0.0], [[1.0, 0.0, 0.0, 0.0]], [[2.0, 4.0, 6.0, 8.0]], sink_logit=1.5, cos_tau=0.25)\n"
+            "assert out_match[0] > 1.0 and abs(out_match[1] / out_match[0] - 2.0) < 1e-6\n"
+        ),
+        "hidden_tests": (
+            "import math\n"
+            "q = [2.0, 0.0, 0.0, 0.0]\n"
+            "ks = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]\n"
+            "vs = [[10.0, 0.0, 0.0, 0.0], [0.0, 10.0, 0.0, 0.0]]\n"
+            "r0 = nullsink_repo_mem_context(q, ks, vs, sink_logit=1.5, cos_tau=0.25)\n"
+            "scores = [1.0, 0.0, 1.5]\n"
+            "mx = max(scores)\n"
+            "ex = [math.exp(s - mx) for s in scores]\n"
+            "sm = sum(ex)\n"
+            "assert abs(r0[0] - 10.0 * ex[0] / sm) < 1e-5\n"
+            "assert abs(r0[1] - 10.0 * ex[1] / sm) < 1e-5\n"
+            "r_nogate = nullsink_repo_mem_context([1.0, 0.0, 0.0, 0.0], [[0.0, 1.0, 0.0, 0.0]], [[5.0, 0.0, 0.0, 0.0]], sink_logit=0.0, cos_tau=0.0)\n"
+            "assert abs(r_nogate[0] - 2.5) < 1e-5\n"
+        ),
+        "reference_solution": (
+            "import math\n\n"
+            "def nullsink_repo_mem_context(\n"
+            "    q: list[float],\n"
+            "    keys: list[list[float]],\n"
+            "    vals: list[list[float]],\n"
+            "    sink_logit: float = 1.5,\n"
+            "    cos_tau: float = 0.25,\n"
+            ") -> list[float]:\n"
+            "    dim = len(q)\n"
+            "    if dim == 0 or not keys:\n"
+            "        return [0.0] * dim\n"
+            "    q_norm = math.sqrt(sum(x * x for x in q)) + 1e-6\n"
+            "    inv_sqrt_d = 1.0 / math.sqrt(float(dim))\n"
+            "    max_cos = -1e9\n"
+            "    logits = []\n"
+            "    for k in keys:\n"
+            "        dot = sum(a * b for a, b in zip(q, k))\n"
+            "        k_norm = math.sqrt(sum(b * b for b in k)) + 1e-6\n"
+            "        c = dot / (q_norm * k_norm)\n"
+            "        if c > max_cos:\n"
+            "            max_cos = c\n"
+            "        logits.append(dot * inv_sqrt_d)\n"
+            "    if cos_tau > 0.0:\n"
+            "        rel_scale = min(1.0, max(0.0, (max_cos - cos_tau) / max(1e-4, 1.0 - cos_tau)))\n"
+            "    else:\n"
+            "        rel_scale = 1.0\n"
+            "    logits.append(float(sink_logit))\n"
+            "    mx = max(logits)\n"
+            "    exps = [math.exp(s - mx) for s in logits]\n"
+            "    inv_sum = 1.0 / sum(exps)\n"
+            "    alphas = [e * inv_sum for e in exps[:-1]]\n"
+            "    out = [0.0] * dim\n"
+            "    for a, v in zip(alphas, vals):\n"
+            "        for d in range(dim):\n"
+            "            out[d] += a * v[d]\n"
+            "    return [rel_scale * x for x in out]\n"
+        ),
+    },
+]
+
+
+def load_suite_d_tasks(repo_n: int = 3) -> list[dict[str, Any]]:
+    """Return optional Suite D in-repo Axon `looped_coder` symbol/contract tasks."""
+    return [dict(t) for t in REPO_SYMBOL_TASKS[: max(0, int(repo_n))]]
 
 
 # ===========================================================================
@@ -363,45 +680,76 @@ def chat_complete(
 # ===========================================================================
 
 
-def evaluate_live_arm(
+def build_diag_repair_messages(
     *,
-    arm: str,
-    port: int,
-    suite_a_tasks: Sequence[dict[str, Any]],
-    suite_b_tasks: Sequence[dict[str, Any]],
-    suite_a_max_tokens: int = 4096,
-    suite_b_max_tokens: int = 256,
-    system_prompt: str = SUITE_A_SYSTEM_PROMPT,
-    reasoning_effort: str | None = "low",
-    gear_header: int | None = None,
-    enable_diag_repair: bool = False,
-    diag_repair_max_tokens: int = 2048,
-    test_timeout_s: float = 10.0,
-    complete_fn: Callable[..., dict[str, Any]] | None = None,
-    verbose: bool = True,
-) -> dict[str, Any]:
-    """Run Suite A (10 executable coding tasks) and Suite B (10 direct coding parity tasks)."""
-    call = complete_fn or chat_complete
-    base_headers: dict[str, str] = {}
-    if gear_header is not None and gear_header > 0:
-        base_headers["X-Cere-Loop-Gear"] = str(int(gear_header))
-
-    if verbose:
-        print(
-            f"=== Live Ablation arm={arm} | Suite A={len(suite_a_tasks)} tasks (max_tok={suite_a_max_tokens}) "
-            f"| Suite B={len(suite_b_tasks)} direct tasks (max_tok={suite_b_max_tokens}) ===",
-            flush=True,
+    system_prompt: str,
+    user_msg: str,
+    out: dict[str, Any],
+    diag_code: int,
+    diag_name: str,
+    err_text: str,
+) -> list[dict[str, str]]:
+    """Build Pillar 2 live compiler-repair retry messages, with ROI #4 `diag=40` truncation continuation."""
+    content = (out.get("content") or "").strip()
+    reasoning = (out.get("reasoning") or "").strip()
+    is_trunc = int(diag_code) == 40 or not content or out.get("finish_reason") == "length"
+    if is_trunc:
+        reasoning_tail = reasoning[-1000:] if reasoning else ""
+        if reasoning_tail:
+            prev_assistant = (
+                (content + "\n\n" if content else "")
+                + f"[Previous truncated reasoning tail]\n{reasoning_tail}"
+            )
+        else:
+            prev_assistant = content or "```python\n```"
+        followup = (
+            f"Compiler/test oracle diagnostic [{diag_code}:{diag_name}]: your previous response was "
+            f"truncated before outputting the complete Python implementation.\n"
+            f"Using your reasoning tail above as context, skip re-explaining and immediately output "
+            f"ONLY the complete verified Python code inside a single ```python code block."
         )
+    else:
+        prev_assistant = content
+        followup = (
+            f"Compiler/test oracle diagnostic [{diag_code}:{diag_name}]: "
+            f"{err_text[:300]}\nFix the bug and output ONLY the complete corrected Python "
+            f"implementation in a single ```python code block."
+        )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_msg},
+        {"role": "assistant", "content": prev_assistant},
+        {"role": "user", "content": followup},
+    ]
 
-    a_results: list[dict[str, Any]] = []
-    a_vis_pass = 0
-    a_all_pass = 0
-    a_trunc = 0
-    a_toks = 0
-    a_wall = 0.0
-    a_repaired = 0
 
-    for idx, task in enumerate(suite_a_tasks):
+def _run_executable_suite(
+    *,
+    suite_tag: str,
+    tasks: Sequence[dict[str, Any]],
+    port: int,
+    call: Callable[..., dict[str, Any]],
+    base_headers: dict[str, str],
+    system_prompt: str,
+    max_tokens: int,
+    reasoning_effort: str | None,
+    use_reasoning_effort: bool,
+    enable_diag_repair: bool,
+    diag_repair_max_tokens: int,
+    test_timeout_s: float,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Run an executable Python coding suite (Suite A or Suite D) with optional Pillar 2 repair."""
+    results: list[dict[str, Any]] = []
+    initial_pass = 0
+    vis_pass = 0
+    all_pass = 0
+    trunc_cnt = 0
+    toks_sum = 0
+    wall_sum = 0.0
+    repaired_cnt = 0
+
+    for idx, task in enumerate(tasks):
         user_msg = (
             task["prompt"]
             + "\n\nOutput ONLY the complete Python implementation inside a single ```python code block."
@@ -411,13 +759,13 @@ def evaluate_live_arm(
             {"role": "user", "content": user_msg},
         ]
         call_kw: dict[str, Any] = {}
-        if complete_fn is None and reasoning_effort:
+        if use_reasoning_effort and reasoning_effort:
             call_kw["reasoning_effort"] = reasoning_effort
         out = call(
             port=port,
             messages=msgs,
             enable_thinking=True,
-            max_tokens=suite_a_max_tokens,
+            max_tokens=max_tokens,
             temperature=0.0,
             extra_headers=dict(base_headers) if base_headers else None,
             **call_kw,
@@ -435,6 +783,7 @@ def evaluate_live_arm(
             if vis_ok
             else (False, vis_err)
         )
+        initial_ok = bool(hid_ok)
         trunc = out["finish_reason"] == "length"
         diag = classify_diagnostic(code, stderr="" if hid_ok else hid_err)
 
@@ -446,19 +795,14 @@ def evaluate_live_arm(
         if enable_diag_repair and not hid_ok and diag.diag_code > 0:
             rep_headers = dict(base_headers)
             rep_headers["X-Cere-Diag-Code"] = str(diag.diag_code)
-            repair_msgs = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_msg},
-                {"role": "assistant", "content": out["content"] or "```python\n```"},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Compiler/test oracle diagnostic [{diag.diag_code}:{diag.diag_name}]: "
-                        f"{hid_err[:300]}\nFix the bug and output ONLY the complete corrected Python "
-                        f"implementation in a single ```python code block."
-                    ),
-                },
-            ]
+            repair_msgs = build_diag_repair_messages(
+                system_prompt=system_prompt,
+                user_msg=user_msg,
+                out=out,
+                diag_code=int(diag.diag_code),
+                diag_name=diag.diag_name,
+                err_text=hid_err,
+            )
             out2 = call(
                 port=port,
                 messages=repair_msgs,
@@ -486,26 +830,28 @@ def evaluate_live_arm(
             if h2:
                 vis_ok, hid_ok, hid_err = True, True, ""
                 repaired = True
-                a_repaired += 1
+                repaired_cnt += 1
 
-        a_vis_pass += int(vis_ok)
-        a_all_pass += int(hid_ok)
-        a_trunc += int(trunc)
-        a_toks += tot_toks
-        a_wall += tot_wall
+        initial_pass += int(initial_ok)
+        vis_pass += int(vis_ok)
+        all_pass += int(hid_ok)
+        trunc_cnt += int(trunc)
+        toks_sum += tot_toks
+        wall_sum += tot_wall
         tps = tot_toks / max(1e-3, tot_wall)
         status = "REPAIRED" if repaired else ("PASS" if hid_ok else ("VIS_ONLY" if vis_ok else ("TRUNC" if trunc else "FAIL")))
         if verbose:
             print(
-                f"  [A {idx+1:02d}/{len(suite_a_tasks)}] {task['task_id']:32s} {status:8s} "
+                f"  [{suite_tag} {idx+1:02d}/{len(tasks)}] {task['task_id']:32s} {status:8s} "
                 f"diag={diag.diag_code:02d}:{diag.diag_name:14s} tok={tot_toks:4d} wall={tot_wall:5.1f}s ({tps:5.1f} tok/s)",
                 flush=True,
             )
-        a_results.append(
+        results.append(
             {
                 "task_id": task["task_id"],
                 "source": task.get("source", ""),
                 "entry_fn": task["entry_fn"],
+                "initial_ok": initial_ok,
                 "vis_ok": vis_ok,
                 "all_ok": hid_ok,
                 "repaired": repaired,
@@ -518,6 +864,78 @@ def evaluate_live_arm(
                 "err": "" if hid_ok else hid_err[:240],
             }
         )
+
+    n = max(1, len(tasks))
+    frontier_sub = [r for r in results if r["source"] == "hard_frontier"]
+    synth_sub = [r for r in results if r["source"] == "v3_synthetic"]
+    return {
+        "n": len(tasks),
+        "initial_pass": initial_pass,
+        "initial_pass_at_1": round(initial_pass / n, 4),
+        "vis_pass": vis_pass,
+        "all_pass": all_pass,
+        "pass_at_1": round(all_pass / n, 4),
+        "repaired": repaired_cnt,
+        "truncations": trunc_cnt,
+        "mean_tokens": round(toks_sum / n, 1),
+        "total_tokens": toks_sum,
+        "total_wall_s": round(wall_sum, 3),
+        "tok_per_s": round(toks_sum / max(1e-3, wall_sum), 2),
+        "frontier_pass": sum(int(r["all_ok"]) for r in frontier_sub),
+        "frontier_n": len(frontier_sub),
+        "synth_pass": sum(int(r["all_ok"]) for r in synth_sub),
+        "synth_n": len(synth_sub),
+        "results": results,
+    }
+
+
+def evaluate_live_arm(
+    *,
+    arm: str,
+    port: int,
+    suite_a_tasks: Sequence[dict[str, Any]],
+    suite_b_tasks: Sequence[dict[str, Any]],
+    suite_d_tasks: Sequence[dict[str, Any]] | None = None,
+    suite_a_max_tokens: int = 4096,
+    suite_b_max_tokens: int = 256,
+    system_prompt: str = SUITE_A_SYSTEM_PROMPT,
+    reasoning_effort: str | None = "low",
+    gear_header: int | None = None,
+    enable_diag_repair: bool = False,
+    diag_repair_max_tokens: int = 3072,
+    test_timeout_s: float = 10.0,
+    complete_fn: Callable[..., dict[str, Any]] | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Run Suite A (10 executable coding tasks), Suite B (10 direct parity tasks), and optional Suite D (in-repo)."""
+    call = complete_fn or chat_complete
+    base_headers: dict[str, str] = {}
+    if gear_header is not None and gear_header > 0:
+        base_headers["X-Cere-Loop-Gear"] = str(int(gear_header))
+
+    if verbose:
+        d_str = f" | Suite D={len(suite_d_tasks)} repo tasks" if suite_d_tasks else ""
+        print(
+            f"=== Live Ablation arm={arm} | Suite A={len(suite_a_tasks)} tasks (max_tok={suite_a_max_tokens}) "
+            f"| Suite B={len(suite_b_tasks)} direct tasks (max_tok={suite_b_max_tokens}){d_str} ===",
+            flush=True,
+        )
+
+    suite_a_summary = _run_executable_suite(
+        suite_tag="A",
+        tasks=suite_a_tasks,
+        port=port,
+        call=call,
+        base_headers=base_headers,
+        system_prompt=system_prompt,
+        max_tokens=suite_a_max_tokens,
+        reasoning_effort=reasoning_effort,
+        use_reasoning_effort=(complete_fn is None),
+        enable_diag_repair=enable_diag_repair,
+        diag_repair_max_tokens=diag_repair_max_tokens,
+        test_timeout_s=test_timeout_s,
+        verbose=verbose,
+    )
 
     b_results: list[dict[str, Any]] = []
     b_toks = 0
@@ -551,30 +969,10 @@ def evaluate_live_arm(
                 flush=True,
             )
 
-    n_a = max(1, len(suite_a_tasks))
     n_b = max(1, len(suite_b_tasks))
-    frontier_sub = [r for r in a_results if r["source"] == "hard_frontier"]
-    synth_sub = [r for r in a_results if r["source"] == "v3_synthetic"]
-
     summary: dict[str, Any] = {
         "arm": arm,
-        "suite_a": {
-            "n": len(suite_a_tasks),
-            "vis_pass": a_vis_pass,
-            "all_pass": a_all_pass,
-            "pass_at_1": round(a_all_pass / n_a, 4),
-            "repaired": a_repaired,
-            "truncations": a_trunc,
-            "mean_tokens": round(a_toks / n_a, 1),
-            "total_tokens": a_toks,
-            "total_wall_s": round(a_wall, 3),
-            "tok_per_s": round(a_toks / max(1e-3, a_wall), 2),
-            "frontier_pass": sum(int(r["all_ok"]) for r in frontier_sub),
-            "frontier_n": len(frontier_sub),
-            "synth_pass": sum(int(r["all_ok"]) for r in synth_sub),
-            "synth_n": len(synth_sub),
-            "results": a_results,
-        },
+        "suite_a": suite_a_summary,
         "suite_b": {
             "n": len(suite_b_tasks),
             "mean_tokens": round(b_toks / n_b, 1),
@@ -584,6 +982,22 @@ def evaluate_live_arm(
             "results": b_results,
         },
     }
+    if suite_d_tasks:
+        summary["suite_d"] = _run_executable_suite(
+            suite_tag="D",
+            tasks=suite_d_tasks,
+            port=port,
+            call=call,
+            base_headers=base_headers,
+            system_prompt=system_prompt,
+            max_tokens=suite_a_max_tokens,
+            reasoning_effort=reasoning_effort,
+            use_reasoning_effort=(complete_fn is None),
+            enable_diag_repair=enable_diag_repair,
+            diag_repair_max_tokens=diag_repair_max_tokens,
+            test_timeout_s=test_timeout_s,
+            verbose=verbose,
+        )
     return summary
 
 
@@ -796,10 +1210,13 @@ def build_ablation_scorecard(
             suite_c_delta_pref=c_delta_pref,
         )
 
+        sd = arm_data.get("suite_d")
         rows.append(
             {
                 "arm": arm_data["arm"],
                 "is_baseline": is_base,
+                "suite_a_initial_pass": int(sa.get("initial_pass", sa["all_pass"])),
+                "suite_a_repaired": int(sa.get("repaired", 0)),
                 "suite_a_pass": int(sa["all_pass"]),
                 "suite_a_n": int(sa["n"]),
                 "pass_at_1": float(sa["pass_at_1"]),
@@ -817,6 +1234,9 @@ def build_ablation_scorecard(
                 "direct_total": parity_info["total"],
                 "direct_tok_per_s": float(sb["tok_per_s"]),
                 "delta_direct_tok_per_s": d_direct_tps,
+                "suite_d_pass": int(sd["all_pass"]) if sd else None,
+                "suite_d_n": int(sd["n"]) if sd else None,
+                "suite_d_pass_at_1": float(sd["pass_at_1"]) if sd else None,
                 "suite_c": c_entry,
                 "suite_c_delta_pref": c_delta_pref,
                 "verdict": verdict,
@@ -890,6 +1310,18 @@ def render_scorecard_markdown(scorecard: dict[str, Any]) -> str:
             cells = [row["arms"].get(a, "N/A") for a in arm_names]
             lines.append(f"| `{row['task_id']}` | " + " | ".join(cells) + " |")
 
+    suite_d_rows = [r for r in scorecard["arms"] if r.get("suite_d_n")]
+    if suite_d_rows:
+        lines.append("")
+        lines.append("## Suite D — In-Repo Axon `looped_coder` Symbol Recall")
+        lines.append("")
+        lines.append("| Arm | Suite D Pass | Pass@1 |")
+        lines.append("|---|---:|---:|")
+        for r in suite_d_rows:
+            lines.append(
+                f"| `{r['arm']}` | {r['suite_d_pass']}/{r['suite_d_n']} | {r['suite_d_pass_at_1']*100:.1f}% |"
+            )
+
     suite_c = scorecard.get("suite_c")
     if suite_c and suite_c.get("arms"):
         lines.append("")
@@ -928,6 +1360,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--suite-b-max-tokens", type=int, default=256)
     p_run.add_argument("--gear-header", type=int, default=None)
     p_run.add_argument("--enable-diag-repair", action="store_true")
+    p_run.add_argument("--diag-repair-max-tokens", type=int, default=3072)
+    p_run.add_argument("--include-repo-suite", action="store_true", help="Also run Suite D in-repo symbol recall tasks")
     p_run.add_argument("--out", type=Path, required=True)
 
     p_c = sub.add_parser("eval-suite-c", help="Evaluate Suite C (49 held-out Loopgate coding bugs) offline")
@@ -962,24 +1396,32 @@ def main(argv: list[str] | None = None) -> int:
             synth_n=args.synth_n,
         )
         suite_b = load_suite_b_tasks(eval_heldout=args.eval_heldout, direct_n=args.direct_n)
+        suite_d = load_suite_d_tasks() if args.include_repo_suite else None
         summary = evaluate_live_arm(
             arm=args.arm,
             port=args.port,
             suite_a_tasks=suite_a,
             suite_b_tasks=suite_b,
+            suite_d_tasks=suite_d,
             suite_a_max_tokens=args.suite_a_max_tokens,
             suite_b_max_tokens=args.suite_b_max_tokens,
             gear_header=args.gear_header,
             enable_diag_repair=args.enable_diag_repair,
+            diag_repair_max_tokens=args.diag_repair_max_tokens,
         )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         sa = summary["suite_a"]
         sb = summary["suite_b"]
+        sd_msg = ""
+        if "suite_d" in summary:
+            sd = summary["suite_d"]
+            sd_msg = f" | Suite D: {sd['all_pass']}/{sd['n']} ({sd['pass_at_1']*100:.1f}%)"
         print(
-            f"=== DONE arm={args.arm} | Suite A: {sa['all_pass']}/{sa['n']} ({sa['pass_at_1']*100:.1f}%, "
-            f"trunc={sa['truncations']}, {sa['mean_tokens']} tok/prob, {sa['tok_per_s']} tok/s) "
-            f"| Suite B: {sb['tok_per_s']} tok/s -> {args.out} ===",
+            f"=== DONE arm={args.arm} | Suite A: {sa['all_pass']}/{sa['n']} (init={sa['initial_pass']}/{sa['n']}, "
+            f"rep={sa['repaired']}, {sa['pass_at_1']*100:.1f}%, trunc={sa['truncations']}, "
+            f"{sa['mean_tokens']} tok/prob, {sa['tok_per_s']} tok/s) "
+            f"| Suite B: {sb['tok_per_s']} tok/s{sd_msg} -> {args.out} ===",
             flush=True,
         )
         return 0
