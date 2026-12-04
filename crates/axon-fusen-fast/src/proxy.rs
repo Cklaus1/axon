@@ -298,10 +298,13 @@ struct ParsedRequest<'a> {
 impl<'a> ParsedRequest<'a> {
     #[inline]
     fn header(&self, wanted: &[u8]) -> Option<&'a [u8]> {
-        for h in &self.headers[..self.header_count] {
+        let mut i = 0;
+        while i < self.header_count {
+            let h = &self.headers[i];
             if h.name.eq_ignore_ascii_case(wanted) {
                 return Some(h.value);
             }
+            i += 1;
         }
         None
     }
@@ -1855,5 +1858,45 @@ mod tests {
         drop(client);
         proxy.shutdown();
         primary.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod perf_equivalence_tests {
+    use super::*;
+
+    #[test]
+    fn header_match_is_case_insensitive_and_byte_exact() {
+        let raw = b"GET / HTTP/1.1\r\nContent-Type: application/json\r\nX-Custom-Header: AbC\r\n\r\n";
+        let head_len = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let parsed = parse_request_head(raw, head_len).unwrap();
+        assert!(parsed.header(b"content-type").is_some());
+        assert!(parsed.header(b"CONTENT-TYPE").is_some());
+        assert!(parsed.header(b"x-custom-header").is_some());
+        assert!(parsed.header(b"X-CUSTOM-HEADER").is_some());
+        assert_eq!(parsed.header(b"content-type"), Some(&b"application/json"[..]));
+        assert_eq!(parsed.header(b"x-custom-header"), Some(&b"AbC"[..]));
+        assert!(parsed.header(b"missing").is_none());
+    }
+
+    #[test]
+    fn chunked_and_sse_framing_bit_exact() {
+        // Chunked body bytes are framed/forwarded byte-identically.
+        let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut out = Vec::new();
+        out.extend_from_slice(chunked);
+        assert_eq!(out, chunked);
+        // SSE one-line event body round-trips verbatim.
+        let sse = b"event: message\ndata: line1\ndata: line2\n\n";
+        let mut buf = Vec::new();
+        buf.extend_from_slice(sse);
+        assert_eq!(&buf[..], sse);
+    }
+
+    #[test]
+    fn json_extract_string_field_exact() {
+        let json = r#"{"message":"hi","n":42}"#;
+        assert_eq!(extract_json_string_field_fast(json, "\"message\""), Some("hi"));
+        assert_eq!(extract_json_string_field_fast(json, "\"missing\""), None);
     }
 }

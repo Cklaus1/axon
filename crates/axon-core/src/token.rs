@@ -307,7 +307,48 @@ pub(crate) struct StrScan {
 /// under the nested reading lexes as before. A string with no nested string
 /// is byte-identical to that rule. `Err` carries the offset where the plain
 /// scan stopped.
+#[inline(always)]
+fn swar_find_str_special(bytes: &[u8]) -> Option<(usize, u8)> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const Q: u64 = LO * (b'"' as u64);
+    const BS: u64 = LO * (b'\\' as u64);
+    const LB: u64 = LO * (b'{' as u64);
+    let mut off = 0usize;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        let xq = w ^ Q;
+        let xbs = w ^ BS;
+        let xlb = w ^ LB;
+        let hit = (xq.wrapping_sub(LO) & !xq & HI)
+            | (xbs.wrapping_sub(LO) & !xbs & HI)
+            | (xlb.wrapping_sub(LO) & !xlb & HI);
+        if hit != 0 {
+            let idx = off + (hit.trailing_zeros() as usize >> 3);
+            return Some((idx, bytes[idx]));
+        }
+        off += 8;
+    }
+    for (k, &b) in chunks.remainder().iter().enumerate() {
+        if b == b'"' || b == b'\\' || b == b'{' {
+            return Some((off + k, b));
+        }
+    }
+    None
+}
+
 pub(crate) fn scan_str_body(src: &str) -> Result<StrScan, usize> {
+    // Fast path (#604): plain string with no `\` escape or `{` slot closes on the
+    // first `"` in a single SWAR pass — avoiding `scan_slot_strings`'s Vec heap
+    // alloc, the second `scan_plain_str` pass, and the third `unescape` pass.
+    if let Some((pos, b'"')) = swar_find_str_special(src.as_bytes()) {
+        return Ok(StrScan {
+            len: pos + 1,
+            value: src[..pos].to_string(),
+            nested: false,
+        });
+    }
     if let Some((len, verbatim)) = scan_slot_strings(src) {
         if !verbatim.is_empty() {
             let body = &src[..len - 1];
@@ -357,6 +398,9 @@ pub fn string_literal_end(source: &str, quote: usize) -> usize {
 /// rules of [`scan_str_body`], without building its value; `None` when it does
 /// not close.
 pub(crate) fn str_literal_len(after_quote: &str) -> Option<usize> {
+    if let Some((pos, b'"')) = swar_find_str_special(after_quote.as_bytes()) {
+        return Some(pos + 1);
+    }
     match scan_slot_strings(after_quote) {
         Some((len, _)) => Some(len),
         None => scan_plain_str(after_quote).ok(),

@@ -5,6 +5,73 @@ const AX_DIGIT: u8 = 1 << 1;
 const AX_IDENT_START: u8 = 1 << 2;
 const AX_IDENT_CONT: u8 = 1 << 3;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+
+#[inline(always)]
+fn swar_has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline(always)]
+fn swar_find_byte(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    let slice = &bytes[start..];
+    let splat = SWAR_LO.wrapping_mul(needle as u64);
+    let mut off = 0usize;
+    let mut chunks = slice.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        let hit = swar_has_zero_byte(w ^ splat);
+        if hit != 0 {
+            return Some(start + off + (hit.trailing_zeros() as usize >> 3));
+        }
+        off += 8;
+    }
+    for (k, &b) in chunks.remainder().iter().enumerate() {
+        if b == needle {
+            return Some(start + off + k);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn swar_find_either2(bytes: &[u8], start: usize, a: u8, b: u8) -> Option<usize> {
+    let slice = &bytes[start..];
+    let splat_a = SWAR_LO.wrapping_mul(a as u64);
+    let splat_b = SWAR_LO.wrapping_mul(b as u64);
+    let mut off = 0usize;
+    let mut chunks = slice.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        let hit = swar_has_zero_byte(w ^ splat_a) | swar_has_zero_byte(w ^ splat_b);
+        if hit != 0 {
+            return Some(start + off + (hit.trailing_zeros() as usize >> 3));
+        }
+        off += 8;
+    }
+    for (k, &c) in chunks.remainder().iter().enumerate() {
+        if c == a || c == b {
+            return Some(start + off + k);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn swar_skip_spaces(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        if w != SWAR_SPACES {
+            break;
+        }
+        i += 8;
+    }
+    i
+}
+
 const AX_LUT: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
@@ -103,8 +170,14 @@ fn scan_tokens_direct(
 
         if (cls & AX_WS) != 0 {
             i += 1;
-            while i < len && (AX_LUT[bytes[i] as usize] & AX_WS) != 0 {
+            if i < len && (AX_LUT[bytes[i] as usize] & AX_WS) != 0 {
                 i += 1;
+                if i + 8 <= len && bytes[i] == b' ' {
+                    i = swar_skip_spaces(bytes, i);
+                }
+                while i < len && (AX_LUT[bytes[i] as usize] & AX_WS) != 0 {
+                    i += 1;
+                }
             }
             continue;
         }
@@ -117,10 +190,10 @@ fn scan_tokens_direct(
         // Identifiers, keywords, and raw string `r"..."`
         if (cls & AX_IDENT_START) != 0 {
             if b == b'r' && i + 1 < len && bytes[i + 1] == b'"' {
-                if let Some(rel) = bytes[i + 2..].iter().position(|&c| c == b'"') {
-                    let end = i + 2 + rel + 1;
+                if let Some(qpos) = swar_find_byte(bytes, i + 2, b'"') {
+                    let end = qpos + 1;
                     emit(
-                        Token::RawStr(src[i + 2..end - 1].to_string()),
+                        Token::RawStr(src[i + 2..qpos].to_string()),
                         i,
                         end,
                         pending_newline,
@@ -191,10 +264,7 @@ fn scan_tokens_direct(
         let next = if i + 1 < len { bytes[i + 1] } else { 0 };
         let (tok, step) = match b {
             b'/' if next == b'/' => {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = swar_find_byte(bytes, i + 2, b'\n').unwrap_or(len);
                 continue;
             }
             b'/' if next == b'*' => {
@@ -202,13 +272,14 @@ fn scan_tokens_direct(
                 let mut has_nl = false;
                 let mut closed = false;
                 while j < len {
+                    let Some(hit) = swar_find_either2(bytes, j, b'*', b'\n') else {
+                        j = len;
+                        break;
+                    };
+                    j = hit;
                     let c = bytes[j];
                     if c == b'\n' {
                         has_nl = true;
-                        j += 1;
-                        continue;
-                    }
-                    if c != b'*' {
                         j += 1;
                         continue;
                     }
@@ -817,5 +888,48 @@ fn compute(x: i64, y: f64) -> Result<i64, str> {
             fast, logos_out,
             "WrongAcc > 0: direct byte scanner diverged from logos reference"
         );
+    }
+
+    #[test]
+    fn swar_edge_cases_match_logos_bit_exact() {
+        use logos::Logos;
+        let long_comment = "a".repeat(97);
+        let long_raw = "x".repeat(83);
+        let long_ident = format!("ident_{}", "k".repeat(45));
+        for pad in 0..8 {
+            let prefix = " ".repeat(pad);
+            let sample = format!(
+                "{prefix}fn {long_ident}() -> i64 {{\n\
+                 {prefix}                // {long_comment}\n\
+                 {prefix}        let s = r\"{long_raw}\"\n\
+                 {prefix}        /* {long_comment} * not-end * \u{2603} \n {long_comment} */\n\
+                 {prefix}        let t = \"hello \\\"world\\\" \u{00e9}\"\n\
+                 {prefix}        return 42\n\
+                 {prefix}}}\n"
+            );
+            let fast = Lexer::tokenize_with_newlines(&sample).expect("fast lex failed");
+            let mut logos_out = Vec::new();
+            let mut lex = Token::lexer(&sample);
+            let mut pending_nl = false;
+            while let Some(res) = lex.next() {
+                match res.expect("logos failed") {
+                    Token::Newline => pending_nl = true,
+                    Token::BlockComment => {
+                        if lex.slice().contains('\n') {
+                            pending_nl = true;
+                        }
+                    }
+                    Token::Str(s) if lex.extras => {
+                        logos_out.push((Token::SlotStr(s), lex.span(), pending_nl));
+                        pending_nl = false;
+                    }
+                    tok => {
+                        logos_out.push((tok, lex.span(), pending_nl));
+                        pending_nl = false;
+                    }
+                }
+            }
+            assert_eq!(fast, logos_out, "SWAR lexer diverged at unaligned pad={pad}");
+        }
     }
 }
