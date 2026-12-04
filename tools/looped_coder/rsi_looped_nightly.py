@@ -22,6 +22,7 @@ Supports `--dry-run` for pure CPU verification of mining, reward scoring, and ga
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -98,10 +99,93 @@ DEFAULT_V5_REPO_ROOTS: tuple[Path, ...] = (
 )
 
 
+def _gpu0_only_inkling_processes(min_heavy_mib: float = 1024.0) -> bool:
+    """Return True iff every heavy GPU 0 compute PID (>= 1024 MiB) belongs to `cere-inkling-dev`."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "-i", "0", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r.returncode != 0:
+            return False
+        heavy_pids: list[str] = []
+        for line in r.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            try:
+                mem_mib = float(parts[1])
+            except ValueError:
+                continue
+            if mem_mib >= min_heavy_mib:
+                heavy_pids.append(parts[0])
+        if not heavy_pids:
+            return False
+        for pid in heavy_pids:
+            cmdline_path = Path(f"/proc/{pid}/cmdline")
+            if not cmdline_path.is_file():
+                return False
+            cmd = cmdline_path.read_bytes().decode("utf-8", errors="ignore").replace("\x00", " ").lower()
+            if "inkling" not in cmd:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _drain_idle_inkling_gpu0(should_drain: bool, *, wait_s: float = 20.0):
+    """Temporarily stop idle `cere-inkling-dev.service` on GPU 0 and always restore it on exit."""
+    if not should_drain:
+        yield False
+        return
+    stopped = False
+    try:
+        r = subprocess.run(
+            ["systemctl", "stop", "cere-inkling-dev.service"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        stopped = r.returncode == 0
+        deadline = time.monotonic() + max(1.0, wait_s)
+        while time.monotonic() < deadline:
+            q = subprocess.run(
+                ["nvidia-smi", "-i", "0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if q.returncode == 0 and q.stdout.strip():
+                try:
+                    if float(q.stdout.strip().splitlines()[0].strip()) < 2000.0:
+                        break
+                except ValueError:
+                    pass
+            time.sleep(0.5)
+        yield stopped
+    finally:
+        if stopped:
+            subprocess.run(
+                ["systemctl", "start", "cere-inkling-dev.service"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+
+
 def check_gpu0_busy_for_looped(
     *,
     max_used_mib: float = 24000.0,
     max_util_pct: float = 60.0,
+    allow_idle_inkling: bool = False,
+    max_idle_inkling_util_pct: float = 10.0,
 ) -> tuple[bool, str]:
     """Dynamic GPU 0 busy guard (no hardcoded clock blackout; defers if cere-nightly-gpu or heavy job owns GPU 0)."""
     try:
@@ -129,10 +213,16 @@ def check_gpu0_busy_for_looped(
             if len(parts) >= 2:
                 mem_mb = float(parts[0])
                 util = float(parts[1])
-                if mem_mb > max_used_mib:
-                    return True, f"gpu0_vram_busy ({mem_mb:.0f} MiB > {max_used_mib:.0f} MiB)"
                 if util >= max_util_pct:
                     return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
+                if mem_mb > max_used_mib:
+                    if (
+                        allow_idle_inkling
+                        and util < max_idle_inkling_util_pct
+                        and _gpu0_only_inkling_processes()
+                    ):
+                        return False, f"idle_inkling_drainable ({mem_mb:.0f} MiB, util={util:.1f}%)"
+                    return True, f"gpu0_vram_busy ({mem_mb:.0f} MiB > {max_used_mib:.0f} MiB)"
     except Exception:
         pass
     return False, "idle"
@@ -1076,6 +1166,7 @@ def run_nightly_cycle(
     min_mined_pairs: int = 1,
     min_new_pairs: int = 0,
     dynamic_gpu0_guard: bool = False,
+    drain_idle_inkling: bool = False,
     v5_roi_mode: bool = False,
     state_path: Path = DEFAULT_STATE_PATH,
     repo_roots: tuple[Path, ...] = DEFAULT_V5_REPO_ROOTS,
@@ -1087,7 +1178,7 @@ def run_nightly_cycle(
     cycle_id = f"looped-rsi-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{_stable_hash(f'{ts}-{os.getpid()}')[:6]}"
 
     if dynamic_gpu0_guard:
-        busy, busy_reason = check_gpu0_busy_for_looped()
+        busy, busy_reason = check_gpu0_busy_for_looped(allow_idle_inkling=bool(drain_idle_inkling))
         if busy:
             record = {
                 "schema": SCHEMA_LOOPED_RSI,
@@ -1346,6 +1437,7 @@ def run_e2e_v5_rsi_pipeline(
     eval_metrics: dict[str, Any] | None = None,
     dry_run: bool = False,
     dynamic_gpu0_guard: bool = False,
+    drain_idle_inkling: bool = False,
     min_new_pairs: int = 0,
     python_bin: str = sys.executable,
     cmd_fn: Callable[[list[str]], dict[str, Any]] | None = None,
@@ -1569,8 +1661,9 @@ def run_e2e_v5_rsi_pipeline(
         }
 
     # Live execution path
+    should_drain_inkling = False
     if dynamic_gpu0_guard:
-        busy, busy_reason = check_gpu0_busy_for_looped()
+        busy, busy_reason = check_gpu0_busy_for_looped(allow_idle_inkling=bool(drain_idle_inkling))
         if busy:
             rec = {
                 "schema": SCHEMA_LOOPED_RSI,
@@ -1589,6 +1682,7 @@ def run_e2e_v5_rsi_pipeline(
             append_looped_rsi_ledger(ledger_path, rec)
             _record_unified_rsi_lesson_failsoft(rec, ledger_path=ledger_path)
             return rec
+        should_drain_inkling = bool(drain_idle_inkling and busy_reason.startswith("idle_inkling_drainable"))
 
     # Stage 1: Drain & mine
     pairs, mine_summary = mine_coding_failure_recoveries(
@@ -1637,47 +1731,48 @@ def run_e2e_v5_rsi_pipeline(
         {"stage": 1, "name": "drain_mine", "ok": True, "mined_pairs": len(pairs)}
     ]
 
-    # Execute subprocess Stages 2..5 sequentially; halt cleanly on first failure
+    # Execute subprocess Stages 2..5 sequentially; drain idle Inkling only around GPU Stages 3..5
     repair_merge_summary: dict[str, Any] | None = None
-    for st in dag:
-        st_num = int(st["stage"])
-        if st_num not in (2, 3, 4, 5):
-            continue
-        cmd_outs: list[dict[str, Any]] = []
-        for cmd in st["commands"]:
-            res = runner(cmd)
-            cmd_outs.append(res)
-            if int(res.get("returncode", 1)) != 0:
-                stage_results.append(
-                    {"stage": st_num, "name": st["name"], "ok": False, "commands": cmd_outs}
+    with _drain_idle_inkling_gpu0(should_drain_inkling):
+        for st in dag:
+            st_num = int(st["stage"])
+            if st_num not in (2, 3, 4, 5):
+                continue
+            cmd_outs: list[dict[str, Any]] = []
+            for cmd in st["commands"]:
+                res = runner(cmd)
+                cmd_outs.append(res)
+                if int(res.get("returncode", 1)) != 0:
+                    stage_results.append(
+                        {"stage": st_num, "name": st["name"], "ok": False, "commands": cmd_outs}
+                    )
+                    fail_rec = {
+                        "schema": SCHEMA_LOOPED_RSI,
+                        "event": "e2e_v5_rsi",
+                        "cycle_id": cycle_id,
+                        "ts": ts,
+                        "status": f"failed_stage_{st_num}",
+                        "failed_stage": st["name"],
+                        "dry_run": False,
+                        "execute_e2e": True,
+                        "gate_thresholds": thresholds,
+                        "dag": dag,
+                        "stage_results": stage_results,
+                        "mining": mine_summary,
+                        "promoted": False,
+                        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                    append_looped_rsi_ledger(ledger_path, fail_rec)
+                    _record_unified_rsi_lesson_failsoft(fail_rec, ledger_path=ledger_path)
+                    return fail_rec
+            st_entry: dict[str, Any] = {"stage": st_num, "name": st["name"], "ok": True, "commands": cmd_outs}
+            if st_num == 2 and resolved_curriculum_repair.is_file():
+                repair_merge_summary = merge_multiturn_repair_curriculum(
+                    repair_jsonl,
+                    resolved_curriculum_repair,
                 )
-                fail_rec = {
-                    "schema": SCHEMA_LOOPED_RSI,
-                    "event": "e2e_v5_rsi",
-                    "cycle_id": cycle_id,
-                    "ts": ts,
-                    "status": f"failed_stage_{st_num}",
-                    "failed_stage": st["name"],
-                    "dry_run": False,
-                    "execute_e2e": True,
-                    "gate_thresholds": thresholds,
-                    "dag": dag,
-                    "stage_results": stage_results,
-                    "mining": mine_summary,
-                    "promoted": False,
-                    "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
-                append_looped_rsi_ledger(ledger_path, fail_rec)
-                _record_unified_rsi_lesson_failsoft(fail_rec, ledger_path=ledger_path)
-                return fail_rec
-        st_entry: dict[str, Any] = {"stage": st_num, "name": st["name"], "ok": True, "commands": cmd_outs}
-        if st_num == 2 and resolved_curriculum_repair.is_file():
-            repair_merge_summary = merge_multiturn_repair_curriculum(
-                repair_jsonl,
-                resolved_curriculum_repair,
-            )
-            st_entry["curriculum_repair_merge"] = repair_merge_summary
-        stage_results.append(st_entry)
+                st_entry["curriculum_repair_merge"] = repair_merge_summary
+            stage_results.append(st_entry)
 
     # Stage 6: Parse frozen eval metrics & apply strict promotion gate
     resolved_metrics: dict[str, Any] = dict(eval_metrics) if eval_metrics else {}
@@ -1804,6 +1899,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-json", type=Path, default=None)
     ap.add_argument("--min-new-pairs", type=int, default=0, help="Watermark gate: require >= N new mined pairs")
     ap.add_argument("--dynamic-gpu0-guard", action="store_true", help="Defer cleanly if GPU 0 is busy")
+    ap.add_argument(
+        "--drain-idle-inkling",
+        action="store_true",
+        help="Allow GPU 0 RSI cycle when only idle cere-inkling-dev (<10% util) holds GPU 0 VRAM, draining & restoring it automatically",
+    )
     ap.add_argument("--v5-roi-mode", action="store_true", help="Target v5-roi checkpoint + refresh repo memory bank")
     ap.add_argument("--repo-bank-out", type=Path, default=DEFAULT_V5_REPO_BANK_OUT)
     ap.add_argument(
@@ -1856,6 +1956,7 @@ def main(argv: list[str] | None = None) -> int:
             eval_metrics=eval_metrics,
             dry_run=args.dry_run,
             dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+            drain_idle_inkling=bool(args.drain_idle_inkling),
             min_new_pairs=int(args.min_new_pairs),
         )
     else:
@@ -1877,6 +1978,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             min_new_pairs=int(args.min_new_pairs),
             dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+            drain_idle_inkling=bool(args.drain_idle_inkling),
             v5_roi_mode=bool(args.v5_roi_mode),
             state_path=state_path,
             repo_bank_out=args.repo_bank_out,
