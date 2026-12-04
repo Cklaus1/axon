@@ -1,0 +1,16 @@
+# Example capability manifest for `axon-meta-exec` (`forge.meta.execute`)
+# Deny-by-default: only explicitly listed workspace-relative globs and capabilities are granted.
+
+deterministic = true
+max_cpu_ms = 5000
+max_memory_mb = 512
+max_meta_rounds = 3
+prng_seed = 4708602607962854465
+
+[capabilities]
+filesystem_read = ["./src/**", "./schemas/**", "./assets/**"]
+filesystem_write = ["./generated/**"]
+network = false
+process_spawn = false
+environment_read = false
+secrets = false

@@ -1,0 +1,17 @@
+[package]
+name = "axon-polyglot"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Zero-FFI Polyglot Meta-Compiler & Cross-Language LTO Engine (Typed Python + Strict TypeScript + C + Rust -> Axon Polyglot IR -> LLVM IR -> Unified Native .so)"
+
+# Standalone workspace table so this crate can be built & tested independently
+# before root workspace integration.
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
