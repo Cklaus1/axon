@@ -121,6 +121,7 @@ class RunnerConfig:
     nightly_lora_samples: int = 128
     subprocess_timeout_s: float = 300.0
     http_timeout_s: float = 180.0
+    enable_looped_v3_rsi: bool = False
 
     @property
     def ledger_path(self) -> Path:
@@ -2660,6 +2661,62 @@ class LoopgateRSIRunner:
                       "failure_recovery_mined": learning["failure_recovery_mined"]},
             )
 
+        # ── Stage 10 (Opt-In): Pillar 3 Nightly RSI on 268 MB Loop Adapter ──
+        if mode == "nightly" and self.cfg.enable_looped_v3_rsi:
+            t0 = time.perf_counter()
+            looped_script = self.cfg.axon_root / "tools" / "looped_coder" / "rsi_looped_nightly.py"
+            looped_cmd = [
+                sys.executable,
+                str(looped_script),
+                "--intake-dir",
+                str(self.cfg.intake_dir),
+                "--telemetry-dir",
+                str(self.cfg.telemetry_dir),
+                "--compilebench-dir",
+                str(self.cfg.compilebench_dir),
+                "--harnessbench-dir",
+                str(self.cfg.harnessbench_dir),
+            ]
+            if dry_run:
+                looped_cmd.append("--dry-run")
+            try:
+                lr_res = self.cmd_fn(looped_cmd, timeout_s=self.cfg.subprocess_timeout_s)
+                lr_rc = int(lr_res.get("returncode", 1))
+                lr_parsed = _extract_last_json_object(str(lr_res.get("stdout") or "")) or {}
+                learning["looped_v3_rsi"] = {
+                    "enabled": True,
+                    "ok": lr_rc == 0,
+                    "returncode": lr_rc,
+                    "dry_run": bool(dry_run),
+                    "promoted": bool(lr_parsed.get("promoted", False)),
+                    "gate_passed": lr_parsed.get("gate_passed"),
+                    "gate_reasons": lr_parsed.get("gate_reasons") or [],
+                    "mining": lr_parsed.get("mining") or {},
+                    "cycle_id": lr_parsed.get("cycle_id"),
+                }
+                if lr_rc != 0:
+                    rec["alerts"].append(
+                        f"looped_v3_rsi rc={lr_rc}: {str(lr_res.get('stderr', ''))[:200]}"
+                    )
+            except Exception as exc:  # fail-soft: opt-in stage never disrupts existing RSI
+                learning["looped_v3_rsi"] = {
+                    "enabled": True,
+                    "ok": False,
+                    "error": str(exc)[:200],
+                }
+                rec["alerts"].append(f"looped_v3_rsi exception: {str(exc)[:160]}")
+            timings["looped_v3_rsi_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._emit_span(
+                trace_id,
+                "looped_v3_rsi",
+                timings["looped_v3_rsi_ms"],
+                status="ok" if learning["looped_v3_rsi"].get("ok") else "error",
+                meta={
+                    "promoted": learning["looped_v3_rsi"].get("promoted", False),
+                    "dry_run": bool(dry_run),
+                },
+            )
+
         # ── Final Resource & Energy Telemetry ───────────────────────────────
         gpu_after = self.gpu_fn()
         rec["resources"]["power_w_after"] = gpu_after.get("power_w")
@@ -2759,6 +2816,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapters-dir", type=Path, default=DEFAULT_ADAPTERS_DIR)
     ap.add_argument("--capture-dir", type=Path, default=DEFAULT_CAPTURE_DIR)
     ap.add_argument("--weightlab-url", default=DEFAULT_WEIGHTLAB_URL)
+    ap.add_argument(
+        "--enable-looped-v3-rsi",
+        action="store_true",
+        default=False,
+        help="Opt-in: run Pillar 3 nightly RSI on the 268 MB looped-coder adapter (default OFF)",
+    )
     return ap
 
 
@@ -2770,6 +2833,7 @@ def main(argv: list[str] | None = None) -> int:
         adapters_dir=args.adapters_dir,
         capture_dir=args.capture_dir,
         weightlab_url=args.weightlab_url,
+        enable_looped_v3_rsi=bool(args.enable_looped_v3_rsi),
     )
     runner = LoopgateRSIRunner(cfg)
     result = runner.run(

@@ -1417,6 +1417,134 @@ def _hdr_ci(hdrs: dict[str, Any] | None, name: str) -> str:
     return ""
 
 
+# Pillar 4: Adaptive 3-Gear Escalation (`X-Cere-Loop-Gear` 1 | 2 | 3)
+_LOOP_GEAR_FAILURE_RE = re.compile(
+    r"(?:Traceback\b|AssertionError\b|error\[E\d*|\bFAILED\b|SyntaxError\b|TypeError\b|panicked at\b|test result: FAILED)"
+)
+_LOOP_GEAR_CODING_HINT_RE = re.compile(
+    r"(?:```|\.(?:py|rs|ts|tsx|js|jsx|cu|cuh|cpp|cc|h|hpp|go|java|sh|toml|yaml|json)\b|"
+    r"\b(?:implement|write|fix|debug|refactor|optimize|compile|build|test|parse|function|class|def|fn|struct|impl|sql|regex|algorithm)\b)",
+    re.I,
+)
+
+
+def _extract_block_text_recursive(content: Any) -> str:
+    """Extract text from user/tool content including Anthropic `tool_result` blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for b in content:
+            if isinstance(b, dict):
+                btype = b.get("type")
+                if btype == "text" and b.get("text"):
+                    parts.append(str(b["text"]))
+                elif btype == "tool_result":
+                    inner = _extract_block_text_recursive(b.get("content"))
+                    if inner:
+                        parts.append(inner)
+                elif b.get("text"):
+                    parts.append(str(b["text"]))
+            elif isinstance(b, str):
+                parts.append(b)
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, dict) and "content" in content:
+        return _extract_block_text_recursive(content.get("content"))
+    return ""
+
+
+def _extract_latest_user_or_tool_text(body: dict[str, Any]) -> str:
+    """Extract text from the trailing user/tool turn(s) since the last assistant turn."""
+    msgs = body.get("messages") or []
+    if not isinstance(msgs, list) or not msgs:
+        return ""
+    trailing: list[str] = []
+    for m in reversed(msgs):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "").lower()
+        if role == "assistant":
+            if trailing:
+                break
+            continue
+        if role in ("user", "tool"):
+            txt = _extract_block_text_recursive(m.get("content"))
+            if txt:
+                trailing.append(txt)
+    if trailing:
+        trailing.reverse()
+        return "\n".join(trailing)
+    return ""
+
+
+def _is_thinking_disabled(body: dict[str, Any]) -> bool:
+    """Return True when the request explicitly selects Direct / no-thinking mode."""
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+        return True
+    if body.get("enable_thinking") is False:
+        return True
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and str(thinking.get("type") or "").strip().lower() in (
+        "disabled",
+        "off",
+        "none",
+    ):
+        return True
+    return False
+
+
+def _is_trivial_direct_turn(latest_text: str, body: dict[str, Any]) -> bool:
+    """Heuristic for trivial non-coding turns that run best at Gear 1 (T=1 stock parity)."""
+    stripped = (latest_text or "").strip()
+    if not stripped:
+        return True
+    if len(stripped) > 64:
+        return False
+    if "\n" in stripped:
+        return False
+    if _LOOP_GEAR_CODING_HINT_RE.search(stripped):
+        return False
+    if body.get("tools"):
+        return False
+    return True
+
+
+def select_cere_loop_gear(
+    body: dict[str, Any],
+    incoming_headers: dict[str, str] | None = None,
+    prompt: str | None = None,
+) -> tuple[int, str]:
+    """Compute adaptive CERE loop gear `(1 | 2 | 3, reason)` for `loopgate_qwen` / `qwen_tee_url`.
+
+    - Gear 1 (`T=1`): explicit `X-Cere-Loop-Gear: 1`, `enable_thinking == false`, or trivial turns
+      (100% stock speed & Direct parity).
+    - Gear 2 (`T=2`): standard thinking coding turns.
+    - Gear 3 (`T=3 + LoopCD ω=0.15`): explicit `X-Cere-Loop-Gear: 3`, `X-Fusen-Retry: 1`, or
+      test/compiler failure feedback (`Traceback`, `AssertionError`, `error[E`, `FAILED`) in
+      the latest user or tool turn.
+    """
+    explicit = _hdr_ci(incoming_headers, "x-cere-loop-gear")
+    if explicit in ("1", "2", "3"):
+        return int(explicit), "explicit_header"
+
+    if _is_thinking_disabled(body):
+        return 1, "direct_no_thinking"
+
+    retry_hdr = _hdr_ci(incoming_headers, "x-fusen-retry").lower()
+    if retry_hdr in ("1", "true", "yes"):
+        return 3, "fusen_retry_header"
+
+    latest_turn = _extract_latest_user_or_tool_text(body) or (prompt or "")
+    if _LOOP_GEAR_FAILURE_RE.search(latest_turn):
+        return 3, "failure_feedback_escalation"
+
+    if _is_trivial_direct_turn(latest_turn, body):
+        return 1, "trivial_turn"
+
+    return 2, "standard_thinking"
+
+
 def derive_session_affinity_key(hdrs: dict[str, Any] | None, body: dict[str, Any] | None) -> str:
     """
     Stable per-session key for KV prefix-cache affinity (Bottleneck #5).
@@ -1618,6 +1746,9 @@ class FusenRouterEngine:
             "stream_passthrough_count": 0,
             "stream_stalls_detected": 0,
             "fast_failover_429_529": 0,
+            "loop_gear_1": 0,
+            "loop_gear_2": 0,
+            "loop_gear_3": 0,
             "total_tokens_saved": 0,
             "fallbacks": 0,
             "errors": 0,
@@ -3420,7 +3551,20 @@ class FusenRouterEngine:
             if not plan["allow_cloud"]:
                 raise RuntimeError("fusen-local refused cloud dispatch")
             up_model = plan["upstream_model"]
+            is_loopgate_qwen = bool(plan.get("upstream") == "loopgate_qwen" or up_model == "claude-qwen")
             use_qwen_tee = bool(up_model == "claude-qwen" and self.qwen_tee_url)
+            loop_gear: int | None = None
+            loop_gear_hdrs: dict[str, str] = {}
+            qwen_extra_hdrs = dict(trace_hdrs)
+            if is_loopgate_qwen or use_qwen_tee:
+                loop_gear, _loop_gear_reason = select_cere_loop_gear(
+                    clean_body, incoming_headers, prompt=prompt
+                )
+                qwen_extra_hdrs["X-Cere-Loop-Gear"] = str(loop_gear)
+                loop_gear_hdrs["X-Fusen-Loop-Gear"] = str(loop_gear)
+                with self._lock:
+                    gear_key = f"loop_gear_{loop_gear}"
+                    self.stats[gear_key] = int(self.stats.get(gear_key, 0)) + 1
             if use_qwen_tee:
                 target_base_url = self.qwen_tee_url
                 up_payload = {**clean_body, "model": "Qwen3.8-Flash-Next"}
@@ -3434,7 +3578,7 @@ class FusenRouterEngine:
                 up_payload = {**clean_body, "model": up_model}
                 fwd_headers = incoming_headers
             selected_tier = plan["tier"]
-            extra_out = {}
+            extra_out: dict[str, str] = {**loop_gear_hdrs}
 
             if is_stream and stream_writer is not None:
                 pre_cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
@@ -3444,6 +3588,7 @@ class FusenRouterEngine:
                         "X-Fusen-Tier": selected_tier,
                         "X-Fusen-Target-Model": up_model,
                         **({"X-Fusen-Qwen-Path": "loopgate-tee"} if use_qwen_tee else {}),
+                        **loop_gear_hdrs,
                         **pre_cost_hdrs,
                     },
                     requested_model,
@@ -3454,7 +3599,7 @@ class FusenRouterEngine:
                         f"{target_base_url}{endpoint_suffix}",
                         up_payload,
                         fwd_headers,
-                        trace_hdrs,
+                        qwen_extra_hdrs,
                         stream_writer=stream_writer,
                         response_headers=stream_resp_hdrs,
                         timeout_s=240.0,
@@ -3467,7 +3612,7 @@ class FusenRouterEngine:
                         f"{self.loopgate_url}{endpoint_suffix}",
                         {**clean_body, "model": up_model},
                         incoming_headers,
-                        trace_hdrs,
+                        qwen_extra_hdrs,
                         stream_writer=stream_writer,
                         response_headers=stream_resp_hdrs,
                         timeout_s=240.0,
@@ -3486,7 +3631,7 @@ class FusenRouterEngine:
                         f"{target_base_url}{endpoint_suffix}",
                         up_payload,
                         fwd_headers,
-                        trace_hdrs,
+                        qwen_extra_hdrs,
                         timeout_s=240.0,
                     )
                 except Exception:
@@ -3496,7 +3641,7 @@ class FusenRouterEngine:
                         f"{self.loopgate_url}{endpoint_suffix}",
                         {**clean_body, "model": up_model},
                         incoming_headers,
-                        trace_hdrs,
+                        qwen_extra_hdrs,
                         timeout_s=240.0,
                     )
                 if use_qwen_tee:
