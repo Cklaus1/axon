@@ -249,10 +249,7 @@ impl Tier0Engine {
             // Special handling for unary bitmask keywords that remain part of the command.
             let prefix_lower = trimmed[..matched_len].trim();
             if kind == Tier0Kind::BitmaskMath
-                && matches!(
-                    prefix_lower.to_ascii_lowercase().as_str(),
-                    "hex" | "bin" | "popcount" | "clz" | "ctz"
-                )
+                && eq_icase_any(prefix_lower, &["hex", "bin", "popcount", "clz", "ctz"])
             {
                 if let Ok(output) = eval_bitmask(trimmed) {
                     return Some(Tier0Result { kind, output });
@@ -749,37 +746,46 @@ pub fn eval_semver(payload: &str) -> Result<String, &'static str> {
         return Err("empty semver command");
     }
 
-    let first = tokens[0].to_ascii_lowercase();
-    if first == "bump" {
+    let first = tokens[0];
+    if first.as_bytes().eq_ignore_ascii_case(b"bump") {
         if tokens.len() < 3 {
             return Err("usage: semver bump major|minor|patch <version>");
         }
         // Support both `bump minor 1.2.3` and `bump 1.2.3 minor`.
         let (part, ver_str) = if matches!(
-            tokens[1].to_ascii_lowercase().as_str(),
+            tokens[1],
             "major" | "minor" | "patch"
-        ) {
-            (tokens[1].to_ascii_lowercase(), tokens[2])
+        ) || tokens[1].as_bytes().eq_ignore_ascii_case(b"major")
+            || tokens[1].as_bytes().eq_ignore_ascii_case(b"minor")
+            || tokens[1].as_bytes().eq_ignore_ascii_case(b"patch")
+        {
+            (tokens[1], tokens[2])
         } else {
-            (tokens[2].to_ascii_lowercase(), tokens[1])
+            (tokens[2], tokens[1])
         };
         let v = SemVer::parse(ver_str)?;
-        let bumped = match part.as_str() {
-            "major" => v.bump_major(),
-            "minor" => v.bump_minor(),
-            "patch" => v.bump_patch(),
-            _ => return Err("unknown bump level"),
+        let pb = part.as_bytes();
+        let bumped = if pb.eq_ignore_ascii_case(b"major") {
+            v.bump_major()
+        } else if pb.eq_ignore_ascii_case(b"minor") {
+            v.bump_minor()
+        } else if pb.eq_ignore_ascii_case(b"patch") {
+            v.bump_patch()
+        } else {
+            return Err("unknown bump level");
         };
         return Ok(bumped.to_string());
     }
 
-    if matches!(first.as_str(), "major" | "minor" | "patch") && tokens.len() == 2 {
+    let fb = first.as_bytes();
+    if (fb.eq_ignore_ascii_case(b"major") || fb.eq_ignore_ascii_case(b"minor") || fb.eq_ignore_ascii_case(b"patch")) && tokens.len() == 2 {
         let v = SemVer::parse(tokens[1])?;
-        let bumped = match first.as_str() {
-            "major" => v.bump_major(),
-            "minor" => v.bump_minor(),
-            "patch" => v.bump_patch(),
-            _ => unreachable!(),
+        let bumped = if fb.eq_ignore_ascii_case(b"major") {
+            v.bump_major()
+        } else if fb.eq_ignore_ascii_case(b"minor") {
+            v.bump_minor()
+        } else {
+            v.bump_patch()
         };
         return Ok(bumped.to_string());
     }
@@ -1041,28 +1047,22 @@ pub fn eval_bitmask(input: &str) -> Result<String, &'static str> {
     if let Some((cmd, rest)) = split_first_word(trimmed) {
         let rest = rest.trim();
         if !rest.is_empty() {
-            match cmd.to_ascii_lowercase().as_str() {
-                "popcount" => {
-                    let v = parse_bit_expr(rest)?;
-                    return Ok(v.count_ones().to_string());
-                }
-                "clz" => {
-                    let v = parse_bit_expr(rest)?;
-                    return Ok(v.leading_zeros().to_string());
-                }
-                "ctz" => {
-                    let v = parse_bit_expr(rest)?;
-                    return Ok(v.trailing_zeros().to_string());
-                }
-                "hex" => {
-                    let v = parse_bit_expr(rest)?;
-                    return Ok(format!("0x{v:x}"));
-                }
-                "bin" => {
-                    let v = parse_bit_expr(rest)?;
-                    return Ok(format!("0b{v:b}"));
-                }
-                _ => {}
+            let cb = cmd.as_bytes();
+            if cb.eq_ignore_ascii_case(b"popcount") {
+                let v = parse_bit_expr(rest)?;
+                return Ok(v.count_ones().to_string());
+            } else if cb.eq_ignore_ascii_case(b"clz") {
+                let v = parse_bit_expr(rest)?;
+                return Ok(v.leading_zeros().to_string());
+            } else if cb.eq_ignore_ascii_case(b"ctz") {
+                let v = parse_bit_expr(rest)?;
+                return Ok(v.trailing_zeros().to_string());
+            } else if cb.eq_ignore_ascii_case(b"hex") {
+                let v = parse_bit_expr(rest)?;
+                return Ok(format!("0x{v:x}"));
+            } else if cb.eq_ignore_ascii_case(b"bin") {
+                let v = parse_bit_expr(rest)?;
+                return Ok(format!("0b{v:b}"));
             }
         }
     }
@@ -1079,6 +1079,11 @@ fn parse_bit_expr(expr: &str) -> Result<u64, &'static str> {
         return Err("trailing tokens in bitmask expression");
     }
     Ok(v)
+}
+
+#[inline]
+fn eq_icase_any<'a>(s: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|&c| s.as_bytes().eq_ignore_ascii_case(c.as_bytes()))
 }
 
 #[inline]
@@ -1140,34 +1145,29 @@ enum CronField {
 }
 
 fn parse_cron_atom(tok: &str, min: u32, max: u32, is_month: bool, is_dow: bool) -> Result<u32, &'static str> {
+    let tb = tok.as_bytes();
     if is_month {
-        match tok.to_ascii_uppercase().as_str() {
-            "JAN" => return Ok(1),
-            "FEB" => return Ok(2),
-            "MAR" => return Ok(3),
-            "APR" => return Ok(4),
-            "MAY" => return Ok(5),
-            "JUN" => return Ok(6),
-            "JUL" => return Ok(7),
-            "AUG" => return Ok(8),
-            "SEP" => return Ok(9),
-            "OCT" => return Ok(10),
-            "NOV" => return Ok(11),
-            "DEC" => return Ok(12),
-            _ => {}
-        }
+        if tb.eq_ignore_ascii_case(b"JAN") { return Ok(1); }
+        if tb.eq_ignore_ascii_case(b"FEB") { return Ok(2); }
+        if tb.eq_ignore_ascii_case(b"MAR") { return Ok(3); }
+        if tb.eq_ignore_ascii_case(b"APR") { return Ok(4); }
+        if tb.eq_ignore_ascii_case(b"MAY") { return Ok(5); }
+        if tb.eq_ignore_ascii_case(b"JUN") { return Ok(6); }
+        if tb.eq_ignore_ascii_case(b"JUL") { return Ok(7); }
+        if tb.eq_ignore_ascii_case(b"AUG") { return Ok(8); }
+        if tb.eq_ignore_ascii_case(b"SEP") { return Ok(9); }
+        if tb.eq_ignore_ascii_case(b"OCT") { return Ok(10); }
+        if tb.eq_ignore_ascii_case(b"NOV") { return Ok(11); }
+        if tb.eq_ignore_ascii_case(b"DEC") { return Ok(12); }
     }
     if is_dow {
-        match tok.to_ascii_uppercase().as_str() {
-            "SUN" => return Ok(0),
-            "MON" => return Ok(1),
-            "TUE" => return Ok(2),
-            "WED" => return Ok(3),
-            "THU" => return Ok(4),
-            "FRI" => return Ok(5),
-            "SAT" => return Ok(6),
-            _ => {}
-        }
+        if tb.eq_ignore_ascii_case(b"SUN") { return Ok(0); }
+        if tb.eq_ignore_ascii_case(b"MON") { return Ok(1); }
+        if tb.eq_ignore_ascii_case(b"TUE") { return Ok(2); }
+        if tb.eq_ignore_ascii_case(b"WED") { return Ok(3); }
+        if tb.eq_ignore_ascii_case(b"THU") { return Ok(4); }
+        if tb.eq_ignore_ascii_case(b"FRI") { return Ok(5); }
+        if tb.eq_ignore_ascii_case(b"SAT") { return Ok(6); }
     }
     let mut n = tok.parse::<u32>().map_err(|_| "invalid cron integer")?;
     if is_dow && n == 7 {
@@ -1228,15 +1228,20 @@ fn parse_cron_field(s: &str, min: u32, max: u32, is_month: bool, is_dow: bool) -
 /// Humanize a standard 5-field cron expression or `@alias`.
 pub fn eval_cron(input: &str) -> Result<String, &'static str> {
     let trimmed = input.trim().trim_matches('"').trim_matches('\'').trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "@yearly" | "@annually" => {
-            return Ok("At 00:00, on day 1 of the month, in January".to_string());
-        }
-        "@monthly" => return Ok("At 00:00, on day 1 of the month".to_string()),
-        "@weekly" => return Ok("At 00:00, on Sunday".to_string()),
-        "@daily" | "@midnight" => return Ok("At 00:00".to_string()),
-        "@hourly" => return Ok("Every hour at minute 0".to_string()),
-        _ => {}
+    if eq_icase_any(trimmed, &["@yearly", "@annually"]) {
+        return Ok("At 00:00, on day 1 of the month, in January".to_string());
+    }
+    if eq_icase_any(trimmed, &["@monthly"]) {
+        return Ok("At 00:00, on day 1 of the month".to_string());
+    }
+    if eq_icase_any(trimmed, &["@weekly"]) {
+        return Ok("At 00:00, on Sunday".to_string());
+    }
+    if eq_icase_any(trimmed, &["@daily", "@midnight"]) {
+        return Ok("At 00:00".to_string());
+    }
+    if eq_icase_any(trimmed, &["@hourly"]) {
+        return Ok("Every hour at minute 0".to_string());
     }
 
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1443,27 +1448,34 @@ impl Unit {
             "K" => return Some(Self::Kelvin),
             _ => {}
         }
-        match raw.to_ascii_lowercase().as_str() {
-            "ns" | "nanosecond" | "nanoseconds" => Some(Self::Ns),
-            "us" | "µs" | "microsecond" | "microseconds" => Some(Self::Us),
-            "ms" | "millisecond" | "milliseconds" => Some(Self::Ms),
-            "s" | "sec" | "secs" | "second" | "seconds" => Some(Self::Sec),
-            "min" | "mins" | "minute" | "minutes" => Some(Self::Min),
-            "h" | "hr" | "hrs" | "hour" | "hours" => Some(Self::Hour),
-            "b" | "byte" | "bytes" => Some(Self::Byte),
-            "kib" => Some(Self::KiB),
-            "mib" => Some(Self::MiB),
-            "gib" => Some(Self::GiB),
-            "tib" => Some(Self::TiB),
-            "kb" => Some(Self::KB),
-            "mb" => Some(Self::MB),
-            "gb" => Some(Self::GB),
-            "tb" => Some(Self::TB),
-            "c" | "degc" | "°c" | "celsius" => Some(Self::Celsius),
-            "f" | "degf" | "°f" | "fahrenheit" => Some(Self::Fahrenheit),
-            "k" | "kelvin" => Some(Self::Kelvin),
-            _ => None,
-        }
+        // ASCII byte-compare against lowercase candidates (handles mixed case without alloc).
+        let rb = raw.as_bytes();
+        if rb.eq_ignore_ascii_case(b"ns") || rb.eq_ignore_ascii_case(b"nanosecond") || rb.eq_ignore_ascii_case(b"nanoseconds") {
+            Some(Self::Ns)
+        } else if rb.eq_ignore_ascii_case(b"us") || raw == "µs" || rb.eq_ignore_ascii_case(b"microsecond") || rb.eq_ignore_ascii_case(b"microseconds") {
+            Some(Self::Us)
+        } else if rb.eq_ignore_ascii_case(b"ms") || rb.eq_ignore_ascii_case(b"millisecond") || rb.eq_ignore_ascii_case(b"milliseconds") {
+            Some(Self::Ms)
+        } else if rb.eq_ignore_ascii_case(b"s") || rb.eq_ignore_ascii_case(b"sec") || rb.eq_ignore_ascii_case(b"secs") || rb.eq_ignore_ascii_case(b"second") || rb.eq_ignore_ascii_case(b"seconds") {
+            Some(Self::Sec)
+        } else if rb.eq_ignore_ascii_case(b"min") || rb.eq_ignore_ascii_case(b"mins") || rb.eq_ignore_ascii_case(b"minute") || rb.eq_ignore_ascii_case(b"minutes") {
+            Some(Self::Min)
+        } else if rb.eq_ignore_ascii_case(b"h") || rb.eq_ignore_ascii_case(b"hr") || rb.eq_ignore_ascii_case(b"hrs") || rb.eq_ignore_ascii_case(b"hour") || rb.eq_ignore_ascii_case(b"hours") {
+            Some(Self::Hour)
+        } else if rb.eq_ignore_ascii_case(b"b") || rb.eq_ignore_ascii_case(b"byte") || rb.eq_ignore_ascii_case(b"bytes") {
+            Some(Self::Byte)
+        } else if rb.eq_ignore_ascii_case(b"kib") { Some(Self::KiB) }
+        else if rb.eq_ignore_ascii_case(b"mib") { Some(Self::MiB) }
+        else if rb.eq_ignore_ascii_case(b"gib") { Some(Self::GiB) }
+        else if rb.eq_ignore_ascii_case(b"tib") { Some(Self::TiB) }
+        else if rb.eq_ignore_ascii_case(b"kb") { Some(Self::KB) }
+        else if rb.eq_ignore_ascii_case(b"mb") { Some(Self::MB) }
+        else if rb.eq_ignore_ascii_case(b"gb") { Some(Self::GB) }
+        else if rb.eq_ignore_ascii_case(b"tb") { Some(Self::TB) }
+        else if rb.eq_ignore_ascii_case(b"c") || rb.eq_ignore_ascii_case(b"degc") || raw == "°c" || rb.eq_ignore_ascii_case(b"celsius") { Some(Self::Celsius) }
+        else if rb.eq_ignore_ascii_case(b"f") || rb.eq_ignore_ascii_case(b"degf") || raw == "°f" || rb.eq_ignore_ascii_case(b"fahrenheit") { Some(Self::Fahrenheit) }
+        else if rb.eq_ignore_ascii_case(b"k") || rb.eq_ignore_ascii_case(b"kelvin") { Some(Self::Kelvin) }
+        else { None }
     }
 
     const fn canonical_label(self) -> &'static str {
@@ -1593,6 +1605,7 @@ fn looks_like_unit_conversion(s: &str) -> bool {
         return false;
     }
     s.contains(" to ") || s.contains(" in ") || s.contains(" -> ")
+        || s.contains(" TO ") || s.contains(" IN ")
 }
 
 // ===========================================================================
@@ -2027,5 +2040,41 @@ mod tests {
         assert_eq!(eval_json_validate("{\"u\":\"\\u0041\"}"), "valid");
         assert!(eval_json_validate("{\"u\":\"\\u00G1\"}").starts_with("invalid:"));
         assert!(eval_json_validate("\"raw\nnewline\"").starts_with("invalid:"));
+    }
+}
+
+#[cfg(test)]
+mod perf_equivalence_tests {
+    use super::*;
+
+    #[test]
+    fn routing_decisions_are_case_insensitive() {
+        let eng = Tier0Engine::new();
+        let cases = [
+            "semver bump major 2.3.4",
+            "SemVer Bump major 2.3.4",
+            "SEMVER BUMP MAJOR 2.3.4",
+        ];
+        for c in cases {
+            let r = eng.intercept(c);
+            assert!(r.is_some(), "case: {c}");
+            assert_eq!(r.unwrap().output, "3.0.0");
+        }
+    }
+
+    #[test]
+    fn bitmask_and_units_stay_bit_exact() {
+        let eng = Tier0Engine::new();
+        assert_eq!(eng.intercept("popcount 255").unwrap().output, "8");
+        assert_eq!(eng.intercept("POPCOUNT 255").unwrap().output, "8");
+        assert_eq!(eng.intercept("hex 255").unwrap().output, "0xff");
+        assert_eq!(eng.intercept("HEX 255").unwrap().output, "0xff");
+        let a = eng.intercept("1.5 KB to B");
+        let b = eng.intercept("1.5 kb to B");
+        let c = eng.intercept("1.5 KB TO B");
+        assert!(a.is_some() && b.is_some() && c.is_some());
+        let out = a.unwrap().output;
+        assert_eq!(out, b.unwrap().output);
+        assert_eq!(out, c.unwrap().output);
     }
 }
