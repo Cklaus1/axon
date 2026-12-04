@@ -32,6 +32,7 @@ members = [
   "crates/axon-jobctl",
   "crates/axon-forge-intel",
   "crates/axon-forge-fabric",
+  "crates/axon-loopgate-tee",
 ]
 resolver = "2"
 

@@ -1,0 +1,49 @@
+# Option 2: Standalone Zero-Copy Rust Streaming Tee Proxy (axon-loopgate-tee)
+#
+# Replaces HAProxy (:3456) + Node.js loopgate (:3459) with a single Rust
+# hyper HTTP/1.1 keep-alive proxy (<0.5% overhead) that streams response chunks
+# via zero-copy `bytes::Bytes` while asynchronously reassembling SSE trajectories
+# into JSONL on a background worker.
+#
+# Use this config when the upstream inference server does NOT have its own
+# built-in out-of-band telemetry tap, or when you want proxy-level capture.
+# For Hybrid mode (cered built-in tap + zero-copy router with zero duplicate
+# capture), see `hybrid-router.toml`.
+
+[server]
+bind = "0.0.0.0:3456"
+connect_timeout_ms = 2000
+request_timeout_ms = 900000
+tcp_nodelay = true
+
+[[upstreams]]
+name = "cere-t4-primary"
+url = "http://127.0.0.1:18307"
+priority = 10
+health_path = "/readyz"
+enabled = true
+
+[[upstreams]]
+name = "cere-swap-secondary"
+url = "http://127.0.0.1:18317"
+priority = 20
+health_path = "/readyz"
+enabled = false
+
+[failover]
+enabled = true
+health_interval_ms = 5000
+unhealthy_after = 3
+healthy_after = 2
+retry_on_connect_error = true
+
+[tap]
+# "jsonl" | "unix_dgram" | "off"
+mode = "jsonl"
+spool_path = "/var/lib/loopgate/tap/trajectories.jsonl"
+unix_dgram_path = ""
+queue_capacity = 4096
+max_body_bytes = 262144
+# Reassemble SSE delta.content / delta.reasoning_content / usage strictly on
+# the background worker thread — NEVER on the hot forwarding path.
+parse_sse_async = true

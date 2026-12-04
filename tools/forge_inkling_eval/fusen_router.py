@@ -1559,6 +1559,9 @@ class FusenRouterEngine:
         else:
             self.gpu0_token = gpu0_token or ""
         self.loopgate_url = loopgate_url.rstrip("/")
+        # Zero-copy Rust tee proxy (:18308 -> cere-t4 :18307/:18317) for Tier-2 local Qwen (`claude-qwen`),
+        # bypassing HAProxy :3456 + Node gateway :3459 + Python substitute-proxy :18400. Set empty to revert.
+        self.qwen_tee_url = os.environ.get("FUSEN_QWEN_TEE_URL", "http://127.0.0.1:18308").strip().rstrip("/")
         self.decision_url = decision_url.rstrip("/")
         self.agy_bridge_url = os.environ.get("FUSEN_AGY_BRIDGE_URL", DEFAULT_AGY_BRIDGE_URL).rstrip("/")
         self.forge_bin = forge_bin
@@ -3417,7 +3420,19 @@ class FusenRouterEngine:
             if not plan["allow_cloud"]:
                 raise RuntimeError("fusen-local refused cloud dispatch")
             up_model = plan["upstream_model"]
-            up_payload = {**clean_body, "model": up_model}
+            use_qwen_tee = bool(up_model == "claude-qwen" and self.qwen_tee_url)
+            if use_qwen_tee:
+                target_base_url = self.qwen_tee_url
+                up_payload = {**clean_body, "model": "Qwen3.8-Flash-Next"}
+                fwd_headers = {
+                    k: v
+                    for k, v in incoming_headers.items()
+                    if k.lower() not in ("authorization", "x-api-key")
+                }
+            else:
+                target_base_url = self.loopgate_url
+                up_payload = {**clean_body, "model": up_model}
+                fwd_headers = incoming_headers
             selected_tier = plan["tier"]
             extra_out = {}
 
@@ -3428,20 +3443,35 @@ class FusenRouterEngine:
                         fg.TRACE_HEADER_NAME: trace_id,
                         "X-Fusen-Tier": selected_tier,
                         "X-Fusen-Target-Model": up_model,
+                        **({"X-Fusen-Qwen-Path": "loopgate-tee"} if use_qwen_tee else {}),
                         **pre_cost_hdrs,
                     },
                     requested_model,
                     confidence=plan.get("decision_confidence"),
                 )
-                code, ctype, raw, already_streamed = self._forward_http_stream(
-                    f"{self.loopgate_url}{endpoint_suffix}",
-                    up_payload,
-                    incoming_headers,
-                    trace_hdrs,
-                    stream_writer=stream_writer,
-                    response_headers=stream_resp_hdrs,
-                    timeout_s=240.0,
-                )
+                try:
+                    code, ctype, raw, already_streamed = self._forward_http_stream(
+                        f"{target_base_url}{endpoint_suffix}",
+                        up_payload,
+                        fwd_headers,
+                        trace_hdrs,
+                        stream_writer=stream_writer,
+                        response_headers=stream_resp_hdrs,
+                        timeout_s=240.0,
+                    )
+                except Exception:
+                    if not use_qwen_tee:
+                        raise
+                    # Seamless fallback to Loopgate :3456 if :18308 tee is unreachable
+                    code, ctype, raw, already_streamed = self._forward_http_stream(
+                        f"{self.loopgate_url}{endpoint_suffix}",
+                        {**clean_body, "model": up_model},
+                        incoming_headers,
+                        trace_hdrs,
+                        stream_writer=stream_writer,
+                        response_headers=stream_resp_hdrs,
+                        timeout_s=240.0,
+                    )
                 if already_streamed:
                     with self._lock:
                         if up_model == "claude-qwen":
@@ -3451,13 +3481,26 @@ class FusenRouterEngine:
                     self._record_done(trace_id, requested_model, selected_tier, up_model, t0)
                     return code, ctype, b"", {**stream_resp_hdrs, "X-Fusen-Streamed": "1"}
             else:
-                code, ctype, raw = self._forward_http(
-                    f"{self.loopgate_url}{endpoint_suffix}",
-                    up_payload,
-                    incoming_headers,
-                    trace_hdrs,
-                    timeout_s=240.0,
-                )
+                try:
+                    code, ctype, raw = self._forward_http(
+                        f"{target_base_url}{endpoint_suffix}",
+                        up_payload,
+                        fwd_headers,
+                        trace_hdrs,
+                        timeout_s=240.0,
+                    )
+                except Exception:
+                    if not use_qwen_tee:
+                        raise
+                    code, ctype, raw = self._forward_http(
+                        f"{self.loopgate_url}{endpoint_suffix}",
+                        {**clean_body, "model": up_model},
+                        incoming_headers,
+                        trace_hdrs,
+                        timeout_s=240.0,
+                    )
+                if use_qwen_tee:
+                    extra_out["X-Fusen-Qwen-Path"] = "loopgate-tee"
 
             if code in (429, 529):
                 raise _UpstreamOverloadedError(code, raw.decode("utf-8", errors="ignore")[:160])
