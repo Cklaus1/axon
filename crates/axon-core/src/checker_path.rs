@@ -13,10 +13,174 @@
 //! node id or a lookup in a non-empty type map), and renders exactly the string the
 //! old `format!` chain built.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+#[cfg(test)]
 use std::rc::Rc;
 
+/// Zero-allocation stack-linked path segment for [`PathRef`].
+#[derive(Clone, Copy)]
+enum RefSeg<'a> {
+    Root(&'a str),
+    Lit(&'static str),
+    Idx(&'static str, usize),
+    Named(&'static str, &'a str),
+    Field(&'a str),
+    /// `count` consecutive `.left` segments (used by `check_binop_chain` so
+    /// deep left-nested chains stay O(1) stack and zero heap allocation).
+    LeftChain(usize),
+}
+
+/// Stack-allocated persistent linked path (zero heap allocation per AST node).
+/// Renders byte-identically to [`NodePath`].
+#[derive(Clone, Copy)]
+pub(crate) struct PathRef<'a> {
+    parent: Option<&'a PathRef<'a>>,
+    seg: RefSeg<'a>,
+}
+
+impl<'a> PathRef<'a> {
+    #[inline]
+    pub(crate) fn root(text: &'a str) -> Self {
+        Self {
+            parent: None,
+            seg: RefSeg::Root(text),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn child(&'a self, name: &'static str) -> PathRef<'a> {
+        PathRef {
+            parent: Some(self),
+            seg: RefSeg::Lit(name),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn idx(&'a self, prefix: &'static str, i: usize) -> PathRef<'a> {
+        PathRef {
+            parent: Some(self),
+            seg: RefSeg::Idx(prefix, i),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn named(&'a self, prefix: &'static str, name: &'a str) -> PathRef<'a> {
+        PathRef {
+            parent: Some(self),
+            seg: RefSeg::Named(prefix, name),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn field(&'a self, name: &'a str) -> PathRef<'a> {
+        PathRef {
+            parent: Some(self),
+            seg: RefSeg::Field(name),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn left_chain(&'a self, count: usize) -> PathRef<'a> {
+        if count == 0 {
+            *self
+        } else {
+            PathRef {
+                parent: Some(self),
+                seg: RefSeg::LeftChain(count),
+            }
+        }
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let mut segs: Vec<RefSeg<'_>> = Vec::with_capacity(16);
+        let mut cur: Option<&PathRef<'_>> = Some(self);
+        while let Some(n) = cur {
+            segs.push(n.seg);
+            cur = n.parent;
+        }
+        let mut out = String::with_capacity(segs.len() * 8 + 16);
+        for seg in segs.into_iter().rev() {
+            match seg {
+                RefSeg::Root(t) => out.push_str(t),
+                RefSeg::Lit(n) => {
+                    out.push('.');
+                    out.push_str(n);
+                }
+                RefSeg::Idx(p, i) => {
+                    let _ = write!(out, ".{p}_{i}");
+                }
+                RefSeg::Named(p, n) => {
+                    out.push('.');
+                    out.push_str(p);
+                    out.push('_');
+                    out.push_str(n);
+                }
+                RefSeg::Field(n) => {
+                    out.push('.');
+                    out.push_str(n);
+                }
+                RefSeg::LeftChain(k) => {
+                    out.reserve(k * 5);
+                    for _ in 0..k {
+                        out.push_str(".left");
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn is(&self, text: &str) -> bool {
+        // Fast path for `#fn_<name>.body` (the common 2-segment case in check_expr).
+        if let RefSeg::Lit(lit) = self.seg {
+            if let Some(parent) = self.parent {
+                if parent.parent.is_none() {
+                    if let RefSeg::Root(root) = parent.seg {
+                        return text.len() == root.len() + 1 + lit.len()
+                            && text.as_bytes()[root.len()] == b'.'
+                            && text.starts_with(root)
+                            && text.ends_with(lit);
+                    }
+                }
+            }
+        }
+        let mut steps = 0usize;
+        let mut cur: Option<&PathRef<'_>> = Some(self);
+        while let Some(n) = cur {
+            steps += match n.seg {
+                RefSeg::LeftChain(k) => k,
+                _ => 1,
+            };
+            if steps > text.len() / 2 + 1 {
+                return false;
+            }
+            cur = n.parent;
+        }
+        self.render() == text
+    }
+}
+
+impl fmt::Display for PathRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+impl From<&PathRef<'_>> for String {
+    fn from(p: &PathRef<'_>) -> String {
+        p.render()
+    }
+}
+
+impl From<PathRef<'_>> for String {
+    fn from(p: PathRef<'_>) -> String {
+        p.render()
+    }
+}
+
 /// One step of a path, rendered with a leading `.` (the root has none).
+#[cfg(test)]
 enum Seg {
     /// The root, e.g. `#fn_main`: rendered verbatim.
     Root(Box<str>),
@@ -30,11 +194,13 @@ enum Seg {
     Field(Box<str>),
 }
 
+#[cfg(test)]
 struct Node {
     parent: Option<Rc<Node>>,
     seg: Seg,
 }
 
+#[cfg(test)]
 impl Drop for Node {
     /// Unlink the parents iteratively: the default drop of a uniquely-owned chain
     /// `N` nodes long would recurse `N` times.
@@ -50,9 +216,11 @@ impl Drop for Node {
 }
 
 /// A node's path from the root of its item. Cheap to clone and to extend.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct NodePath(Rc<Node>);
 
+#[cfg(test)]
 impl NodePath {
     pub(crate) fn root(text: impl Into<Box<str>>) -> Self {
         Self(Rc::new(Node {
@@ -142,18 +310,21 @@ impl NodePath {
     }
 }
 
+#[cfg(test)]
 impl fmt::Display for NodePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.render())
     }
 }
 
+#[cfg(test)]
 impl From<&NodePath> for String {
     fn from(p: &NodePath) -> String {
         p.render()
     }
 }
 
+#[cfg(test)]
 impl From<NodePath> for String {
     fn from(p: NodePath) -> String {
         p.render()

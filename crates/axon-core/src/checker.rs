@@ -23,11 +23,12 @@ use crate::error::{
     levenshtein, E1103, E1206, E1207, E1208, E1209, E1210, E1211, E1500, E1503, E1504, E1505,
     E1704, E1810, E2300, E2302,
 };
+use crate::fxhash::FxHashMap;
 use crate::types::Type;
 
 #[path = "checker_path.rs"]
 mod node_path;
-use node_path::NodePath;
+use node_path::PathRef;
 
 // ── Error codes ───────────────────────────────────────────────────────────────
 
@@ -650,6 +651,9 @@ pub struct CheckCtx {
     /// `sink(e)` be flagged even though `e`'s static type is a plain `str`. Reset
     /// per function in `check_fn`; populated as `let` bindings are walked.
     sensitive_locals: HashMap<String, (String, String)>,
+    /// Cached once per `check_program` call so `sealed_at` never locks the
+    /// global `SEALED_DIRS` mutex per function.
+    sealed_dirs: Vec<std::path::PathBuf>,
 }
 
 impl CheckCtx {
@@ -707,6 +711,7 @@ impl CheckCtx {
             exfiltrating_params: HashMap::new(),
             taint_returning_params: HashMap::new(),
             sensitive_locals: HashMap::new(),
+            sealed_dirs: Vec::new(),
         }
     }
 
@@ -762,7 +767,7 @@ impl CheckCtx {
     /// CS2-6: also an element of an array of fn values (`ops[0]`), the result
     /// of a call whose return is a fn (`mk()`), and a fn-typed struct field
     /// (`h.f`), so a call through any of them is checked like a call by name.
-    fn fn_value_type(&self, expr: &Expr, scope: &HashMap<String, Type>) -> Option<Type> {
+    fn fn_value_type(&self, expr: &Expr, scope: &FxHashMap<String, Type>) -> Option<Type> {
         match expr {
             Expr::Lambda { params, .. } => Some(Type::Fn(
                 params.iter().map(|p| self.lambda_param_type(p)).collect(),
@@ -814,8 +819,8 @@ impl CheckCtx {
 
     /// CS2-6: the syntactic type of `expr`, a fn value's `fn(..) -> ..` type
     /// when the fallback has none.
-    fn value_type(&self, expr: &Expr, scope: &HashMap<String, Type>) -> Type {
-        match self.resolve_expr_type(expr, &NodePath::root("#fn_value".to_string()), scope) {
+    fn value_type(&self, expr: &Expr, scope: &FxHashMap<String, Type>) -> Type {
+        match self.resolve_expr_type(expr, &PathRef::root("#fn_value"), scope) {
             Type::Unknown => self.fn_value_type(expr, scope).unwrap_or(Type::Unknown),
             ty => ty,
         }
@@ -866,6 +871,7 @@ impl CheckCtx {
         expr_types: HashMap<String, Type>,
     ) -> Vec<CheckError> {
         self.expr_types = expr_types;
+        self.sealed_dirs = crate::resolver::sealed_module_dirs();
 
         // Every declared module name (`mod helper`; every segment of a `use`
         // path), for the E0404 message of an unresolved `M::f` (see
@@ -1034,7 +1040,7 @@ impl CheckCtx {
         // O-SF-01: the fn type of each top-level `let` bound to a fn value, in
         // source order (one may name an earlier one). After the enums and
         // refinements, which a lambda's parameter annotations resolve through.
-        let no_locals = HashMap::new();
+        let no_locals = FxHashMap::default();
         for item in &program.items {
             if let Item::LetDef { name, value, .. } = item {
                 if let Some(ty) = self.fn_value_type(value, &no_locals) {
@@ -1647,15 +1653,13 @@ impl CheckCtx {
                 );
                 if self.sealed_at(td.span) {
                     if let Some(p) = td.refinement.as_deref() {
-                        self.check_sealed_predicate(
-                            p,
-                            &NodePath::root(format!("#typedef_{}.where", td.name)),
-                            td.span,
-                        );
+                        let root = format!("#typedef_{}.where", td.name);
+                        self.check_sealed_predicate(p, &PathRef::root(&root), td.span);
                     }
                 }
                 for field in &td.fields {
-                    let path = NodePath::root(format!("#typedef_{}.field_{}", td.name, field.name));
+                    let root = format!("#typedef_{}.field_{}", td.name, field.name);
+                    let path = PathRef::root(&root);
                     // `TypeField` has no span of its own, so the typedef's is
                     // the closest honest location -- the right `type` block,
                     // if not the exact field line.
@@ -1693,16 +1697,10 @@ impl CheckCtx {
                     );
                 }
                 if self.sealed_at(r.span) {
-                    self.check_axon_type(
-                        &r.base,
-                        &NodePath::root(format!("#refine_{}.base", r.name)),
-                        Some(r.span),
-                    );
-                    self.check_sealed_predicate(
-                        &r.predicate,
-                        &NodePath::root(format!("#refine_{}.where", r.name)),
-                        r.span,
-                    );
+                    let base_root = format!("#refine_{}.base", r.name);
+                    self.check_axon_type(&r.base, &PathRef::root(&base_root), Some(r.span));
+                    let where_root = format!("#refine_{}.where", r.name);
+                    self.check_sealed_predicate(&r.predicate, &PathRef::root(&where_root), r.span);
                 }
             }
             // Sealed items only: the type positions an unsealed program leaves
@@ -1719,8 +1717,8 @@ impl CheckCtx {
                 );
                 for v in &e.variants {
                     for f in &v.fields {
-                        let path =
-                            NodePath::root(format!("#enum_{}.{}.{}", e.name, v.name, f.name));
+                        let root = format!("#enum_{}.{}.{}", e.name, v.name, f.name);
+                        let path = PathRef::root(&root);
                         self.check_axon_type(&f.ty, &path, Some(e.span));
                     }
                 }
@@ -1739,12 +1737,13 @@ impl CheckCtx {
                 );
                 for m in &t.methods {
                     for p in &m.params {
-                        let path =
-                            NodePath::root(format!("#trait_{}.{}.{}", t.name, m.name, p.name));
+                        let root = format!("#trait_{}.{}.{}", t.name, m.name, p.name);
+                        let path = PathRef::root(&root);
                         self.check_axon_type(&p.ty, &path, Some(m.span));
                     }
                     if let Some(rt) = &m.return_type {
-                        let path = NodePath::root(format!("#trait_{}.{}.ret", t.name, m.name));
+                        let root = format!("#trait_{}.{}.ret", t.name, m.name);
+                        let path = PathRef::root(&root);
                         self.check_axon_type(rt, &path, Some(m.span));
                     }
                 }
@@ -1756,7 +1755,8 @@ impl CheckCtx {
             // refused by the merged check's backstop (E0004) while the same shape naming a
             // type nothing defines was accepted: an accept/refuse oracle.
             Item::LetDef { name, value, span } if self.sealed_at(*span) => {
-                self.check_sealed_predicate(value, &NodePath::root(format!("#let_{name}")), *span);
+                let root = format!("#let_{name}");
+                self.check_sealed_predicate(value, &PathRef::root(&root), *span);
             }
             Item::EnumDef(_)
             | Item::ModDecl(_)
@@ -1771,19 +1771,19 @@ impl CheckCtx {
     /// name-checked as one in a body is (amendment 117, loop finding 9): only
     /// fn calls in a predicate were, and a name nothing defines was accepted
     /// where the operator's own was refused. `_` is the implicit binder.
-    fn check_sealed_predicate(&mut self, pred: &Expr, path: &NodePath, span: crate::span::Span) {
+    fn check_sealed_predicate(&mut self, pred: &Expr, path: &PathRef<'_>, span: crate::span::Span) {
         let prev = self.current_span;
         self.current_span = span;
-        let mut scope: HashMap<String, Type> = HashMap::new();
+        let mut scope: FxHashMap<String, Type> = FxHashMap::default();
         scope.insert("_".to_string(), Type::Unknown);
         self.check_expr(pred, path, &mut scope);
         self.current_span = prev;
     }
 
     /// Whether `span` lies in a sealed module (a `--seal` run only).
+    #[inline]
     fn sealed_at(&self, span: crate::span::Span) -> bool {
-        let dirs = crate::resolver::sealed_module_dirs();
-        !dirs.is_empty() && crate::resolver::span_in_sealed(span, &dirs)
+        !self.sealed_dirs.is_empty() && crate::resolver::span_in_sealed(span, &self.sealed_dirs)
     }
 
     fn check_fn(&mut self, f: &FnDef) {
@@ -1802,18 +1802,26 @@ impl CheckCtx {
         }
         // Bring generic type params into scope so R08 doesn't flag them as
         // unknown, each with its declared bounds (CS2-5).
-        let mut generics: HashMap<String, Vec<String>> = f
-            .generic_params
-            .iter()
-            .map(|p| (p.clone(), Vec::new()))
-            .collect();
-        for (p, traits) in &f.generic_bounds {
-            generics
-                .entry(p.clone())
-                .or_default()
-                .extend(traits.iter().cloned());
-        }
-        let prev_generics = std::mem::replace(&mut self.current_generic_params, generics);
+        let prev_generics = if f.generic_params.is_empty() && f.generic_bounds.is_empty() {
+            if self.current_generic_params.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut self.current_generic_params))
+            }
+        } else {
+            let mut generics: HashMap<String, Vec<String>> = f
+                .generic_params
+                .iter()
+                .map(|p| (p.clone(), Vec::new()))
+                .collect();
+            for (p, traits) in &f.generic_bounds {
+                generics
+                    .entry(p.clone())
+                    .or_default()
+                    .extend(traits.iter().cloned());
+            }
+            Some(std::mem::replace(&mut self.current_generic_params, generics))
+        };
         // Seed `current_span` from the function header so any diagnostic raised
         // before we descend into the body is at least pointed at the function.
         let prev_span = self.current_span;
@@ -1827,9 +1835,10 @@ impl CheckCtx {
             for (_, bounds) in &f.generic_bounds {
                 for b in bounds {
                     if !self.trait_defs.contains_key(b) {
+                        let root = format!("#fn_{}.bound_{b}", f.name);
                         self.check_axon_type(
                             &AxonType::Named(b.clone()),
-                            &NodePath::root(format!("#fn_{}.bound_{b}", f.name)),
+                            &PathRef::root(&root),
                             Some(f.span),
                         );
                     }
@@ -1841,11 +1850,8 @@ impl CheckCtx {
         // (amendment 117, loop finding 9).
         if self.sealed_at(f.span) {
             if let Some(v) = &f.verify {
-                self.check_sealed_predicate(
-                    &v.predicate,
-                    &NodePath::root(format!("#fn_{}.verify", f.name)),
-                    f.span,
-                );
+                let root = format!("#fn_{}.verify", f.name);
+                self.check_sealed_predicate(&v.predicate, &PathRef::root(&root), f.span);
             }
         }
 
@@ -1979,16 +1985,23 @@ impl CheckCtx {
 
         // R08: validate parameter type annotations.
         for param in &f.params {
-            let path = NodePath::root(format!("#fn_{}.param_{}", f.name, param.name));
+            if matches!(&param.ty, AxonType::Named(n) if Type::from_name(n).is_some()) {
+                continue;
+            }
+            let root = format!("#fn_{}.param_{}", f.name, param.name);
+            let path = PathRef::root(&root);
             self.check_axon_type(&param.ty, &path, Some(param.span));
         }
 
         // R08: validate return type annotation.
         if let Option::Some(ret_ty) = &f.return_type {
-            let path = NodePath::root(format!("#fn_{}.return_type", f.name));
-            // No span on the return annotation itself; the fn's is the
-            // closest honest one.
-            self.check_axon_type(&ret_ty.clone(), &path, Some(f.span));
+            if !matches!(ret_ty, AxonType::Named(n) if Type::from_name(n).is_some()) {
+                let root = format!("#fn_{}.return_type", f.name);
+                let path = PathRef::root(&root);
+                // No span on the return annotation itself; the fn's is the
+                // closest honest one.
+                self.check_axon_type(ret_ty, &path, Some(f.span));
+            }
         }
 
         // Resolve the declared return type for R03 / R07 checks. `enumify` maps
@@ -1996,11 +2009,10 @@ impl CheckCtx {
         // and defaults unknown names to `Struct`, which would otherwise not match
         // an enum-variant literal's inferred `Type::Enum` (e.g. a function that
         // returns an enum: `fn make() -> Plan { Plan::Step { … } }`).
-        let known_enums = self.known_enums.clone();
         let resolved_ret = f
             .return_type
             .as_ref()
-            .map(|t| self.resolve_refinements(enumify(axon_type_to_type(t), &known_enums)))
+            .map(|t| self.resolve_refinements(enumify(axon_type_to_type(t), &self.known_enums)))
             .unwrap_or(Type::Unit);
 
         let prev_ret = self.current_ret_ty.replace(resolved_ret);
@@ -2013,14 +2025,17 @@ impl CheckCtx {
         };
         let prev_ret_refine = std::mem::replace(&mut self.current_ret_refinement, ret_refinement);
 
-        let fn_path = NodePath::root(format!("#fn_{}", f.name));
-        let mut scope: HashMap<String, Type> = HashMap::new();
+        let fn_root = format!("#fn_{}", f.name);
+        let fn_path = PathRef::root(&fn_root);
+        let mut scope: FxHashMap<String, Type> = FxHashMap::default();
+        scope.reserve(f.params.len() + 8);
 
         // Seed scope with parameters (same enum-aware resolution as the return
         // type). Phase 5: a refinement-typed param erases to its base, so
         // `n: Positive` binds as `i64` for arithmetic / arg compatibility.
         for param in &f.params {
-            let pty = self.resolve_refinements(enumify(axon_type_to_type(&param.ty), &known_enums));
+            let pty =
+                self.resolve_refinements(enumify(axon_type_to_type(&param.ty), &self.known_enums));
             scope.insert(param.name.clone(), pty);
         }
 
@@ -2043,7 +2058,9 @@ impl CheckCtx {
         self.confidence_observed = prev_observed;
         self.current_ret_ty = prev_ret;
         self.current_ret_refinement = prev_ret_refine;
-        self.current_generic_params = prev_generics;
+        if let Some(prev) = prev_generics {
+            self.current_generic_params = prev;
+        }
         self.current_span = prev_span;
     }
 
@@ -2053,7 +2070,7 @@ impl CheckCtx {
     /// result is E1201 (the refinement is provably violated). A non-constant
     /// argument can't be discharged here — that needs the SMT backend (§4) — so
     /// it's silently left for the runtime/solver (no E1202 noise yet). No Z3.
-    fn check_refinement_args(&mut self, fn_name: &str, args: &[Expr], node_path: &NodePath) {
+    fn check_refinement_args(&mut self, fn_name: &str, args: &[Expr], node_path: &PathRef<'_>) {
         let Some(slots) = self.fn_param_refinements.get(fn_name).cloned() else {
             return;
         };
@@ -2068,7 +2085,7 @@ impl CheckCtx {
         fn_name: &str,
         slots: &[Option<String>],
         args: &[Expr],
-        node_path: &NodePath,
+        node_path: &PathRef<'_>,
     ) {
         for (i, arg) in args.iter().enumerate() {
             let Some(Some(rname)) = slots.get(i) else {
@@ -2164,7 +2181,7 @@ impl CheckCtx {
     /// return type is a named refinement and `ret_expr` is a compile-time
     /// constant, the predicate must hold for it (else E1209). Same soundness as
     /// the argument obligation: only a provably-false constant errors.
-    fn check_return_refinement(&mut self, ret_expr: &Expr, node_path: &NodePath) {
+    fn check_return_refinement(&mut self, ret_expr: &Expr, node_path: &PathRef<'_>) {
         let Some(rname) = self.current_ret_refinement.clone() else {
             return;
         };
@@ -2215,7 +2232,7 @@ impl CheckCtx {
         annot: &Option<AxonType>,
         name: &str,
         value: &Expr,
-        node_path: &NodePath,
+        node_path: &PathRef<'_>,
     ) {
         let Some(AxonType::Named(rname)) = annot else {
             return;
@@ -2265,7 +2282,7 @@ impl CheckCtx {
         fname: &str,
         struct_name: &str,
         fexpr: &Expr,
-        node_path: &NodePath,
+        node_path: &PathRef<'_>,
     ) {
         let Some(pred) = self.refinement_pred.get(rname).cloned() else {
             return;
@@ -4039,7 +4056,7 @@ impl CheckCtx {
     // Statement
     // ─────────────────────────────────────────────────────────────────────────
 
-    fn check_stmt(&mut self, stmt: &Stmt, node_path: &NodePath, scope: &mut HashMap<String, Type>) {
+    fn check_stmt(&mut self, stmt: &Stmt, node_path: &PathRef<'_>, scope: &mut FxHashMap<String, Type>) {
         // Track the statement span so deeply-nested errors can attach a
         // useful source location (rustc-style `file:line:col`).
         if !stmt.span.is_dummy() {
@@ -4060,8 +4077,8 @@ impl CheckCtx {
     fn check_branch(
         &mut self,
         expr: &Expr,
-        node_path: &NodePath,
-        scope: &mut HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &mut FxHashMap<String, Type>,
     ) {
         match expr {
             Expr::Block(stmts) if declares_local(stmts) => {
@@ -4072,7 +4089,7 @@ impl CheckCtx {
         }
     }
 
-    fn check_expr(&mut self, expr: &Expr, node_path: &NodePath, scope: &mut HashMap<String, Type>) {
+    fn check_expr(&mut self, expr: &Expr, node_path: &PathRef<'_>, scope: &mut FxHashMap<String, Type>) {
         match expr {
             // ── Block ────────────────────────────────────────────────────────
             Expr::Block(stmts) => {
@@ -5344,36 +5361,81 @@ impl CheckCtx {
     fn check_binop_chain(
         &mut self,
         expr: &Expr,
-        node_path: &NodePath,
-        scope: &mut HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &mut FxHashMap<String, Type>,
     ) -> Option<Type> {
+        // Fast path: single BinOp (left is not a BinOp) — zero Vec / Rc allocations.
+        if let Expr::BinOp { op, left, right } = expr {
+            if !matches!(left.as_ref(), Expr::BinOp { .. }) {
+                let lpath = node_path.child("left");
+                let rpath = node_path.child("right");
+                self.check_expr(left, &lpath, scope);
+                let right_chain = if matches!(right.as_ref(), Expr::BinOp { .. }) {
+                    self.check_binop_chain(right, &rpath, scope)
+                } else {
+                    self.check_expr(right, &rpath, scope);
+                    Option::None
+                };
+                let (lleaf, rleaf) = if matches!(op, crate::ast::BinOp::Add) {
+                    let l = self.concat_leaf(left, &lpath, scope);
+                    let r = if matches!(right.as_ref(), Expr::BinOp { .. }) {
+                        right_chain.map(Option::Some)
+                    } else {
+                        self.concat_leaf(right, &rpath, scope)
+                    };
+                    (l, r)
+                } else {
+                    (Option::None, Option::None)
+                };
+                return self.check_binop_node(
+                    expr, node_path, op, left, right, &lpath, &rpath, lleaf, rleaf, scope,
+                );
+            }
+        }
+
+        #[derive(Clone, Copy)]
         struct Link<'e> {
             expr: &'e Expr,
             op: &'e crate::ast::BinOp,
             left: &'e Expr,
             right: &'e Expr,
-            path: NodePath,
+            depth: usize,
         }
-        let mut spine: Vec<Link<'_>> = Vec::new();
+        let mut stack_spine: [Option<Link<'_>>; 8] = [None; 8];
+        let mut stack_len = 0usize;
+        let mut heap_spine: Vec<Link<'_>> = Vec::new();
         let mut cur = expr;
-        let mut path = node_path.clone();
+        let mut depth = 0usize;
         while let Expr::BinOp { op, left, right } = cur {
-            spine.push(Link {
+            let link = Link {
                 expr: cur,
                 op,
                 left,
                 right,
-                path: path.clone(),
-            });
-            path = path.child("left");
+                depth,
+            };
+            if stack_len < stack_spine.len() {
+                stack_spine[stack_len] = Some(link);
+                stack_len += 1;
+            } else {
+                heap_spine.push(link);
+            }
+            depth += 1;
             cur = left;
         }
         // `cur` is the innermost left operand: not a `BinOp`.
-        self.check_expr(cur, &path, scope);
+        let leaf_path = node_path.left_chain(depth);
+        self.check_expr(cur, &leaf_path, scope);
         let mut inner: Option<Type> = Option::None;
-        for (n, link) in spine.iter().rev().enumerate() {
-            let lpath = link.path.child("left");
-            let rpath = link.path.child("right");
+        let mut n = 0usize;
+        for link in heap_spine
+            .iter()
+            .rev()
+            .chain(stack_spine[..stack_len].iter().rev().map(|o| o.as_ref().unwrap()))
+        {
+            let link_path = node_path.left_chain(link.depth);
+            let lpath = node_path.left_chain(link.depth + 1);
+            let rpath = link_path.child("right");
             let right_chain = if matches!(link.right, Expr::BinOp { .. }) {
                 self.check_binop_chain(link.right, &rpath, scope)
             } else {
@@ -5396,9 +5458,10 @@ impl CheckCtx {
                 (Option::None, Option::None)
             };
             inner = self.check_binop_node(
-                link.expr, &link.path, link.op, link.left, link.right, &lpath, &rpath, lleaf,
+                link.expr, &link_path, link.op, link.left, link.right, &lpath, &rpath, lleaf,
                 rleaf, scope,
             );
+            n += 1;
         }
         inner
     }
@@ -5411,15 +5474,15 @@ impl CheckCtx {
     fn check_binop_node(
         &mut self,
         expr: &Expr,
-        node_path: &NodePath,
+        node_path: &PathRef<'_>,
         op: &crate::ast::BinOp,
         left: &Expr,
         right: &Expr,
-        lpath: &NodePath,
-        rpath: &NodePath,
+        lpath: &PathRef<'_>,
+        rpath: &PathRef<'_>,
         lleaf: Option<Option<Type>>,
         rleaf: Option<Option<Type>>,
-        scope: &HashMap<String, Type>,
+        scope: &FxHashMap<String, Type>,
     ) -> Option<Type> {
         // The concatenation kind of `left + right`, from the operands' kinds.
         let cat = if matches!(op, crate::ast::BinOp::Add) {
@@ -5660,11 +5723,16 @@ impl CheckCtx {
         }
 
         // This node's own chain kind, for the `+` above it.
-        match self.resolve_expr_type(expr, node_path, scope) {
-            Type::Str => Option::Some(Type::Str),
-            t @ Type::Slice(_) => Option::Some(t),
-            _ => cat,
+        // Note: `resolve_expr_type` has no syntactic fallback for `Expr::BinOp`,
+        // so when `expr_types` is empty (production) it always returns `Unknown`.
+        if !self.expr_types.is_empty() {
+            match self.resolve_expr_type(expr, node_path, scope) {
+                Type::Str => return Option::Some(Type::Str),
+                t @ Type::Slice(_) => return Option::Some(t),
+                _ => {}
+            }
         }
+        cat
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -5676,8 +5744,8 @@ impl CheckCtx {
     fn check_stmt_result_ignored(
         &mut self,
         expr: &Expr,
-        node_path: &NodePath,
-        scope: &mut HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &mut FxHashMap<String, Type>,
     ) {
         match expr {
             // These consume / store the Result — not ignored.
@@ -5775,7 +5843,7 @@ impl CheckCtx {
     /// reader never wrote. Say that the comparison is the problem and show it
     /// as a match: once per comparison, naming the better-resolved wrapped
     /// operand (`found != None` is one mistake, not two).
-    fn check_wrapper_not_compared(&mut self, operands: [(&Type, &NodePath); 2], op: &str) {
+    fn check_wrapper_not_compared(&mut self, operands: [(&Type, &PathRef<'_>); 2], op: &str) {
         let wrapped =
             |ty: &Type| !ty.is_deferred() && (ty.is_option() || matches!(ty, Type::Result(_, _)));
         let Some((ty, node_path)) = operands
@@ -5820,7 +5888,7 @@ impl CheckCtx {
     /// — produced only infer's bare "type mismatch in arithmetic operands
     /// (expected i64)". That says the operands disagree and not WHICH side is
     /// wrapped, and carries no hint at all.
-    fn check_not_result_used_as_value(&mut self, ty: &Type, node_path: &NodePath) {
+    fn check_not_result_used_as_value(&mut self, ty: &Type, node_path: &PathRef<'_>) {
         if ty.is_deferred() {
             return; // R12: deferred types are transparent
         }
@@ -5851,7 +5919,7 @@ impl CheckCtx {
         }
     }
 
-    fn check_not_option_used_as_value(&mut self, ty: &Type, node_path: &NodePath) {
+    fn check_not_option_used_as_value(&mut self, ty: &Type, node_path: &PathRef<'_>) {
         if ty.is_deferred() {
             return; // R12: deferred types are transparent
         }
@@ -5899,7 +5967,7 @@ impl CheckCtx {
     /// index / negation site resolves to a native handle carrier. This is what
     /// makes a handle UNFORGEABLE at the surface: there is no operation that
     /// turns an i64 into a handle or pulls an index out of one.
-    fn check_handle_not_arithmetic(&mut self, ty: &Type, node_path: &NodePath, verb: &str) {
+    fn check_handle_not_arithmetic(&mut self, ty: &Type, node_path: &PathRef<'_>, verb: &str) {
         if crate::native::is_native_handle(ty) {
             let file = self.file.clone();
             self.errors.push(
@@ -5930,8 +5998,8 @@ impl CheckCtx {
         &mut self,
         nf: &crate::native::NativeFn,
         args: &[Expr],
-        node_path: &NodePath,
-        scope: &mut HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &mut FxHashMap<String, Type>,
     ) {
         let file = self.file.clone();
         if args.len() != nf.params.len() {
@@ -6019,7 +6087,7 @@ impl CheckCtx {
         }
     }
 
-    fn check_numeric_operand(&mut self, ty: &Type, node_path: &NodePath) {
+    fn check_numeric_operand(&mut self, ty: &Type, node_path: &PathRef<'_>) {
         // Skip unknowns, vars, deferred — only fire on concrete non-numeric types.
         if ty.is_deferred() || matches!(ty, Type::Unknown | Type::Var(_)) {
             return;
@@ -6080,8 +6148,8 @@ impl CheckCtx {
         &mut self,
         name: &str,
         args: &[Expr],
-        node_path: &NodePath,
-        scope: &mut HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &mut FxHashMap<String, Type>,
     ) {
         let sig = match self.call_sig(name, args).cloned() {
             Option::Some(s) => s,
@@ -6102,8 +6170,8 @@ impl CheckCtx {
         name: &str,
         sig: &FnSig,
         args: &[Expr],
-        node_path: &NodePath,
-        scope: &HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &FxHashMap<String, Type>,
     ) {
         // R05 — argument count.
         if args.len() != sig.params.len() {
@@ -6569,8 +6637,8 @@ impl CheckCtx {
         &mut self,
         fn_name: &str,
         args: &[Expr],
-        node_path: &NodePath,
-        scope: &mut HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &mut FxHashMap<String, Type>,
         sig: &FnSig,
     ) {
         let bounds = match self.fn_bounds.get(fn_name).cloned() {
@@ -6653,7 +6721,7 @@ impl CheckCtx {
     /// `Some`/`None`, `Ok`/`Err`, tuples and variant fields; stops where the
     /// type is unknown. A shorthand field (`E::V { f }`) and the parser's
     /// `__`-prefixed synthetic names are pure bindings and are skipped.
-    fn check_bare_variant_patterns(&mut self, pat: &Pattern, ty: &Type, node_path: &NodePath) {
+    fn check_bare_variant_patterns(&mut self, pat: &Pattern, ty: &Type, node_path: &PathRef<'_>) {
         match pat {
             Pattern::Ident(n) => {
                 if n.starts_with("__") {
@@ -6759,7 +6827,7 @@ impl CheckCtx {
     /// from `match` (and so `if let`) and `while let`. Only a known variant of a
     /// known enum other than the subject's is refused: an unknown one keeps its
     /// E0001 alone. Enum NAMES are compared (no type args).
-    fn check_foreign_variant_patterns(&mut self, pat: &Pattern, ty: &Type, node_path: &NodePath) {
+    fn check_foreign_variant_patterns(&mut self, pat: &Pattern, ty: &Type, node_path: &PathRef<'_>) {
         match pat {
             Pattern::Some(inner) => {
                 if let Type::Option(t) = ty {
@@ -6825,7 +6893,7 @@ impl CheckCtx {
         &mut self,
         subject_ty: &Type,
         arms: &[MatchArm],
-        node_path: &NodePath,
+        node_path: &PathRef<'_>,
     ) {
         if subject_ty.is_deferred() {
             return;
@@ -7335,7 +7403,7 @@ impl CheckCtx {
     /// LF-2: if `arms` is an `if let` desugar whose pattern is irrefutable
     /// (`if let x = e`, `if let (a, b) = t`, ...), push the `if let` W0004 and
     /// return true.
-    fn warn_irrefutable_if_let(&mut self, arms: &[MatchArm], node_path: &NodePath) -> bool {
+    fn warn_irrefutable_if_let(&mut self, arms: &[MatchArm], node_path: &PathRef<'_>) -> bool {
         if !crate::ast::is_if_let_desugar(arms)
             || arms[0].guard.is_some()
             || !self.pattern_irrefutable(&arms[0].pattern)
@@ -7379,8 +7447,8 @@ impl CheckCtx {
     fn check_return_type_match(
         &mut self,
         val_ty: &Type,
-        node_path: &NodePath,
-        _val_path: &NodePath,
+        node_path: &PathRef<'_>,
+        _val_path: &PathRef<'_>,
     ) {
         // R12: deferred types are always compatible.
         if val_ty.is_deferred() {
@@ -7631,7 +7699,7 @@ impl CheckCtx {
     fn check_axon_type(
         &mut self,
         ty: &AxonType,
-        node_path: &NodePath,
+        node_path: &PathRef<'_>,
         span: Option<crate::span::Span>,
     ) {
         match ty {
@@ -7743,7 +7811,7 @@ impl CheckCtx {
     // R11 — field access on non-struct
     // ─────────────────────────────────────────────────────────────────────────
 
-    fn check_field_access(&mut self, recv_ty: &Type, field: &str, node_path: &NodePath) {
+    fn check_field_access(&mut self, recv_ty: &Type, field: &str, node_path: &PathRef<'_>) {
         if recv_ty.is_deferred() {
             return; // R12
         }
@@ -7917,8 +7985,8 @@ impl CheckCtx {
     fn sensitive_flow_in(
         &self,
         arg: &Expr,
-        apath: &NodePath,
-        scope: &HashMap<String, Type>,
+        apath: &PathRef<'_>,
+        scope: &FxHashMap<String, Type>,
     ) -> Option<(String, String)> {
         // (a0) The arg is a bare local that was bound to a sensitive value earlier
         // in this function (`let e = u.email; sink(e)`). Its static type is a plain
@@ -8135,8 +8203,8 @@ impl CheckCtx {
     fn concat_leaf(
         &self,
         expr: &Expr,
-        node_path: &NodePath,
-        scope: &HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &FxHashMap<String, Type>,
     ) -> Option<Option<Type>> {
         match self.resolve_expr_type(expr, node_path, scope) {
             Type::Str => Option::Some(Option::Some(Type::Str)),
@@ -8166,8 +8234,8 @@ impl CheckCtx {
     fn resolve_expr_type(
         &self,
         expr: &Expr,
-        node_path: &NodePath,
-        scope: &HashMap<String, Type>,
+        node_path: &PathRef<'_>,
+        scope: &FxHashMap<String, Type>,
     ) -> Type {
         // 1. Use inference-provided type when available.
         // Inference's map is empty in production (only tests inject one); skip

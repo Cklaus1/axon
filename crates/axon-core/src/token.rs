@@ -598,6 +598,9 @@ fn scan_plain_str(src: &str) -> Result<usize, usize> {
 /// The value of a string literal's body: `\n`, `\t`, `\r`, `\\`, `\"` and `\0`
 /// are their characters; any other `\c` stays as written.
 fn unescape(s: &str) -> String {
+    if !s.as_bytes().contains(&b'\\') {
+        return s.to_string();
+    }
     let mut result = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -671,13 +674,35 @@ fn lex_block_comment(lex: &mut logos::Lexer<Token>) -> Result<(), ()> {
 ///
 /// A literal whose value does not fit (an integer past `i64`, a radix number
 /// past `i64`) is an error token over the whole literal, as before.
-fn lex_number(lex: &mut logos::Lexer<Token>) -> Result<Token, ()> {
-    let s = &lex.source().as_bytes()[lex.span().start..];
-    // The length of the run of bytes `s[from..]` satisfying `f`.
+/// Shared fast numeric scanner used by both logos (`lex_number`) and the
+/// direct byte-slice lexer (`Lexer::tokenize_split` / `tokenize_with_newlines`).
+/// Returns `Ok((token, consumed_bytes))` or `Err(consumed_bytes)`.
+pub(crate) fn scan_number_bytes(src: &str, start: usize) -> Result<(Token, usize), usize> {
+    let s = &src.as_bytes()[start..];
+    let slen = s.len();
+
+    // Hot fast path: plain decimal integer with no radix prefix, underscore,
+    // decimal point, exponent, or `d` suffix (covers >99% of numeric literals
+    // with zero heap allocations and a single byte scan).
+    let mut acc: i64 = (s[0] - b'0') as i64;
+    let mut i = 1usize;
+    while i < slen && s[i].is_ascii_digit() {
+        if i < 18 {
+            acc = acc * 10 + (s[i] - b'0') as i64;
+        }
+        i += 1;
+    }
+    let next_b = if i < slen { s[i] } else { 0 };
+    let is_plain_int = i <= 18
+        && !matches!(next_b, b'.' | b'e' | b'E' | b'd' | b'_')
+        && !(i == 1 && s[0] == b'0' && matches!(next_b, b'x' | b'X' | b'o' | b'O' | b'b' | b'B'));
+    if is_plain_int {
+        return Ok((Token::Int(acc), i));
+    }
+
     let run = |from: usize, f: fn(u8) -> bool| s[from..].iter().take_while(|&&c| f(c)).count();
     let is_digit = |c: u8| c.is_ascii_digit();
     let is_digit_us = |c: u8| c.is_ascii_digit() || c == b'_';
-    // `[eE][+-]?[0-9]+` at `at`: its length, 0 if there is none.
     let exponent = |at: usize| -> usize {
         if !matches!(s.get(at), Some(b'e' | b'E')) {
             return 0;
@@ -689,11 +714,14 @@ fn lex_number(lex: &mut logos::Lexer<Token>) -> Result<Token, ()> {
         }
     };
 
-    let digits = run(0, is_digit);
-    let int_len = run(0, is_digit_us);
+    let digits = i;
+    let int_len = if next_b == b'_' {
+        digits + run(digits, is_digit_us)
+    } else {
+        digits
+    };
     let (mut len, mut radix) = (int_len, 10);
 
-    // A radix prefix: `0x`, `0o`, `0b` and a digit of that radix.
     let prefixed = match (s[0], s.get(1)) {
         (b'0', Some(b'x' | b'X')) => Some((16, (|c: u8| c.is_ascii_hexdigit()) as fn(u8) -> bool)),
         (b'0', Some(b'o' | b'O')) => {
@@ -711,7 +739,6 @@ fn lex_number(lex: &mut logos::Lexer<Token>) -> Result<Token, ()> {
         }
     }
 
-    // A float: `digits.digits[exp]` or `digits exp`.
     let mut float = 0;
     if s.get(digits) == Some(&b'.') {
         let frac = run(digits + 1, is_digit);
@@ -730,7 +757,6 @@ fn lex_number(lex: &mut logos::Lexer<Token>) -> Result<Token, ()> {
         len = float;
     }
 
-    // A decimal: the integer run, optionally `.[0-9_]+`, then `d`.
     let frac_end = if s.get(int_len) == Some(&b'.') {
         match run(int_len + 1, is_digit_us) {
             0 => None,
@@ -739,36 +765,63 @@ fn lex_number(lex: &mut logos::Lexer<Token>) -> Result<Token, ()> {
     } else {
         Some(int_len)
     };
-    // The decimal's fraction has run out without a `d`. If it is no float
-    // either (an underscore in it or before it), nothing accepts there, and
-    // the token is an error over what was consumed: the generated machine
-    // never fell back to the integer in front of the `.`, so `1._` and
-    // `1.5_` have always been lexical errors. Kept, so no program changes.
     if let Some(e) = frac_end.filter(|&e| e > int_len) {
         let float_too = digits == int_len && run(int_len + 1, is_digit) == e - int_len - 1;
         if s.get(e) != Some(&b'd') && !float_too {
-            lex.bump(e - 1);
-            return Err(());
+            return Err(e);
         }
     }
     let decimal = frac_end.filter(|&e| s.get(e) == Some(&b'd')).map(|e| e + 1);
     if let Some(d) = decimal.filter(|&d| d > len) {
-        lex.bump(d - 1);
-        let lit = lex.slice();
-        return Ok(Token::Decimal(lit[..lit.len() - 1].to_string()));
+        let lit = &src[start..start + d];
+        return Ok((Token::Decimal(lit[..lit.len() - 1].to_string()), d));
     }
 
-    lex.bump(len - 1);
-    let lit = lex.slice();
+    let lit = &src[start..start + len];
     if is_float {
-        return lit.parse::<f64>().map(Token::Float).map_err(|_| ());
+        return lit
+            .parse::<f64>()
+            .map(|v| (Token::Float(v), len))
+            .map_err(|_| len);
     }
-    let (digits, radix) = if radix == 10 {
+    let (digits_s, radix) = if radix == 10 {
         (lit, 10)
     } else {
         (&lit[2..], radix)
     };
-    i64::from_str_radix(&digits.replace('_', ""), radix)
-        .map(Token::Int)
-        .map_err(|_| ())
+    if !digits_s.as_bytes().contains(&b'_') {
+        return i64::from_str_radix(digits_s, radix)
+            .map(|v| (Token::Int(v), len))
+            .map_err(|_| len);
+    }
+    if digits_s.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let mut n = 0usize;
+        for &b in digits_s.as_bytes() {
+            if b != b'_' {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        let cleaned = std::str::from_utf8(&buf[..n]).map_err(|_| len)?;
+        return i64::from_str_radix(cleaned, radix)
+            .map(|v| (Token::Int(v), len))
+            .map_err(|_| len);
+    }
+    i64::from_str_radix(&digits_s.replace('_', ""), radix)
+        .map(|v| (Token::Int(v), len))
+        .map_err(|_| len)
+}
+
+fn lex_number(lex: &mut logos::Lexer<Token>) -> Result<Token, ()> {
+    match scan_number_bytes(lex.source(), lex.span().start) {
+        Ok((tok, len)) => {
+            lex.bump(len - 1);
+            Ok(tok)
+        }
+        Err(len) => {
+            lex.bump(len - 1);
+            Err(())
+        }
+    }
 }

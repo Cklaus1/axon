@@ -1,5 +1,354 @@
-use crate::token::Token;
-use logos::Logos;
+use crate::token::{scan_number_bytes, scan_str_body, Token};
+
+const AX_WS: u8 = 1 << 0;
+const AX_DIGIT: u8 = 1 << 1;
+const AX_IDENT_START: u8 = 1 << 2;
+const AX_IDENT_CONT: u8 = 1 << 3;
+
+const AX_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut flags = 0u8;
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            flags |= AX_WS;
+        }
+        if b.is_ascii_digit() {
+            flags |= AX_DIGIT | AX_IDENT_CONT;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            flags |= AX_IDENT_START | AX_IDENT_CONT;
+        }
+        t[i] = flags;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn keyword_or_ident(ident: &str) -> Token {
+    match ident.len() {
+        2 => match ident {
+            "fn" => Token::Fn,
+            "if" => Token::If,
+            "in" => Token::In,
+            "as" => Token::As,
+            "Ok" => Token::Ok,
+            _ => Token::Ident(ident.to_string()),
+        },
+        3 => match ident {
+            "let" => Token::Let,
+            "own" => Token::Own,
+            "ref" => Token::Ref,
+            "mod" => Token::Mod,
+            "use" => Token::Use,
+            "Err" => Token::Err,
+            "pub" => Token::Pub,
+            "dyn" => Token::Dyn,
+            "for" => Token::For,
+            "asm" => Token::Asm,
+            _ => Token::Ident(ident.to_string()),
+        },
+        4 => match ident {
+            "type" => Token::Type,
+            "enum" => Token::Enum,
+            "else" => Token::Else,
+            "Some" => Token::Some,
+            "None" => Token::None,
+            "true" => Token::True,
+            "impl" => Token::Impl,
+            "self" => Token::SelfKw,
+            "chan" => Token::Chan,
+            _ => Token::Ident(ident.to_string()),
+        },
+        5 => match ident {
+            "match" => Token::Match,
+            "spawn" => Token::Spawn,
+            "while" => Token::While,
+            "break" => Token::Break,
+            "false" => Token::False,
+            "trait" => Token::Trait,
+            "where" => Token::Where,
+            _ => Token::Ident(ident.to_string()),
+        },
+        6 => match ident {
+            "select" => Token::Select,
+            "return" => Token::Return,
+            _ => Token::Ident(ident.to_string()),
+        },
+        8 => match ident {
+            "comptime" => Token::Comptime,
+            "continue" => Token::Continue,
+            _ => Token::Ident(ident.to_string()),
+        },
+        _ => Token::Ident(ident.to_string()),
+    }
+}
+
+/// Core single-pass byte-slice scanner (bit-exact with `Token::lexer`).
+#[inline]
+fn scan_tokens_direct(
+    src: &str,
+    mut emit: impl FnMut(Token, usize, usize, bool),
+) -> Result<(), LexError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut pending_newline = false;
+
+    while i < len {
+        let b = bytes[i];
+        let cls = AX_LUT[b as usize];
+
+        if (cls & AX_WS) != 0 {
+            i += 1;
+            while i < len && (AX_LUT[bytes[i] as usize] & AX_WS) != 0 {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\n' {
+            pending_newline = true;
+            i += 1;
+            continue;
+        }
+
+        // Identifiers, keywords, and raw string `r"..."`
+        if (cls & AX_IDENT_START) != 0 {
+            if b == b'r' && i + 1 < len && bytes[i + 1] == b'"' {
+                if let Some(rel) = bytes[i + 2..].iter().position(|&c| c == b'"') {
+                    let end = i + 2 + rel + 1;
+                    emit(
+                        Token::RawStr(src[i + 2..end - 1].to_string()),
+                        i,
+                        end,
+                        pending_newline,
+                    );
+                    pending_newline = false;
+                    i = end;
+                    continue;
+                }
+            }
+            let start = i;
+            i += 1;
+            while i < len && (AX_LUT[bytes[i] as usize] & AX_IDENT_CONT) != 0 {
+                i += 1;
+            }
+            emit(keyword_or_ident(&src[start..i]), start, i, pending_newline);
+            pending_newline = false;
+            continue;
+        }
+
+        // Numbers
+        if (cls & AX_DIGIT) != 0 {
+            match scan_number_bytes(src, i) {
+                Ok((tok, consumed)) => {
+                    let end = i + consumed;
+                    emit(tok, i, end, pending_newline);
+                    pending_newline = false;
+                    i = end;
+                    continue;
+                }
+                Err(consumed) => {
+                    let end = i + consumed;
+                    let slice = src[i..end].to_string();
+                    let span = i..end;
+                    if slice.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err(LexError::IntegerTooLarge { span, src: slice });
+                    }
+                    return Err(LexError::UnexpectedChar { span, src: slice });
+                }
+            }
+        }
+
+        // String literal
+        if b == b'"' {
+            match scan_str_body(&src[i + 1..]) {
+                Ok(scan) => {
+                    let end = i + 1 + scan.len;
+                    let tok = if scan.nested {
+                        Token::SlotStr(scan.value)
+                    } else {
+                        Token::Str(scan.value)
+                    };
+                    emit(tok, i, end, pending_newline);
+                    pending_newline = false;
+                    i = end;
+                    continue;
+                }
+                Err(at) => {
+                    let end = i + 1 + at;
+                    return Err(LexError::UnexpectedChar {
+                        span: i..end,
+                        src: src[i..end].to_string(),
+                    });
+                }
+            }
+        }
+
+        // Comments, operators, and delimiters
+        let next = if i + 1 < len { bytes[i + 1] } else { 0 };
+        let (tok, step) = match b {
+            b'/' if next == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if next == b'*' => {
+                let mut j = i + 2;
+                let mut has_nl = false;
+                let mut closed = false;
+                while j < len {
+                    let c = bytes[j];
+                    if c == b'\n' {
+                        has_nl = true;
+                        j += 1;
+                        continue;
+                    }
+                    if c != b'*' {
+                        j += 1;
+                        continue;
+                    }
+                    if j + 1 >= len {
+                        break;
+                    }
+                    let nx = bytes[j + 1];
+                    if nx == b'/' {
+                        j += 2;
+                        closed = true;
+                        break;
+                    }
+                    if nx == b'\n' {
+                        has_nl = true;
+                        j += 2;
+                    } else if nx < 0x80 {
+                        j += 2;
+                    } else {
+                        let ch = src[j + 1..].chars().next().unwrap();
+                        j += 1 + ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(LexError::UnexpectedChar {
+                        span: i..j,
+                        src: src[i..j].to_string(),
+                    });
+                }
+                if has_nl {
+                    pending_newline = true;
+                }
+                i = j;
+                continue;
+            }
+            b'(' => (Token::LParen, 1),
+            b')' => (Token::RParen, 1),
+            b'{' => (Token::LBrace, 1),
+            b'}' => (Token::RBrace, 1),
+            b'[' => (Token::LBracket, 1),
+            b']' => (Token::RBracket, 1),
+            b',' => (Token::Comma, 1),
+            b';' => (Token::Semi, 1),
+            b'+' => (Token::Plus, 1),
+            b'*' => (Token::Star, 1),
+            b'/' => (Token::Slash, 1),
+            b'%' => (Token::Percent, 1),
+            b'?' => (Token::Question, 1),
+            b'^' => (Token::Caret, 1),
+            b'~' => (Token::Tilde, 1),
+            b'@' => (Token::At, 1),
+            b'#' => (Token::Hash, 1),
+            b':' => {
+                if next == b':' {
+                    (Token::ColonColon, 2)
+                } else {
+                    (Token::Colon, 1)
+                }
+            }
+            b'-' => {
+                if next == b'>' {
+                    (Token::Arrow, 2)
+                } else {
+                    (Token::Minus, 1)
+                }
+            }
+            b'=' => {
+                if next == b'=' {
+                    (Token::EqEq, 2)
+                } else if next == b'>' {
+                    (Token::FatArrow, 2)
+                } else {
+                    (Token::Eq, 1)
+                }
+            }
+            b'!' => {
+                if next == b'=' {
+                    (Token::NotEq, 2)
+                } else {
+                    (Token::Bang, 1)
+                }
+            }
+            b'<' => {
+                if next == b'=' {
+                    (Token::LtEq, 2)
+                } else if next == b'<' {
+                    (Token::Shl, 2)
+                } else {
+                    (Token::Lt, 1)
+                }
+            }
+            b'>' => {
+                if next == b'=' {
+                    (Token::GtEq, 2)
+                } else if next == b'>' {
+                    (Token::Shr, 2)
+                } else {
+                    (Token::Gt, 1)
+                }
+            }
+            b'&' => {
+                if next == b'&' {
+                    (Token::And, 2)
+                } else {
+                    (Token::Ampersand, 1)
+                }
+            }
+            b'|' => {
+                if next == b'|' {
+                    (Token::Or, 2)
+                } else {
+                    (Token::Pipe, 1)
+                }
+            }
+            b'.' => {
+                if next == b'.' {
+                    if i + 2 < len && bytes[i + 2] == b'=' {
+                        (Token::DotDotEq, 3)
+                    } else {
+                        (Token::DotDot, 2)
+                    }
+                } else {
+                    (Token::Dot, 1)
+                }
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                let end = i + ch.len_utf8();
+                return Err(LexError::UnexpectedChar {
+                    span: i..end,
+                    src: src[i..end].to_string(),
+                });
+            }
+        };
+        emit(tok, i, i + step, pending_newline);
+        pending_newline = false;
+        i += step;
+    }
+
+    Ok(())
+}
 
 pub struct Lexer<'src> {
     _marker: std::marker::PhantomData<&'src ()>,
@@ -19,42 +368,30 @@ impl<'src> Lexer<'src> {
     pub fn tokenize_with_newlines(
         src: &str,
     ) -> Result<Vec<(Token, std::ops::Range<usize>, bool)>, LexError> {
-        let mut out = Vec::new();
-        let mut lex = Token::lexer(src);
-        let mut pending_newline = false;
-        while let Some(result) = lex.next() {
-            match result {
-                Ok(Token::Newline) => {
-                    pending_newline = true;
-                }
-                // Block comments are emitted so we can detect newlines inside them.
-                // A multi-line block comment counts as a newline boundary.
-                Ok(Token::BlockComment) => {
-                    if lex.slice().contains('\n') {
-                        pending_newline = true;
-                    }
-                }
-                // A string whose slot holds a string literal is its own token
-                // (`lex_str` flags it), so only an expression can take it.
-                Ok(Token::Str(s)) if lex.extras => {
-                    out.push((Token::SlotStr(s), lex.span(), pending_newline));
-                    pending_newline = false;
-                }
-                Ok(tok) => {
-                    out.push((tok, lex.span(), pending_newline));
-                    pending_newline = false;
-                }
-                Err(_) => {
-                    let slice = lex.slice().to_string();
-                    let span = lex.span();
-                    if slice.chars().all(|c| c.is_ascii_digit()) {
-                        return Err(LexError::IntegerTooLarge { span, src: slice });
-                    }
-                    return Err(LexError::UnexpectedChar { span, src: slice });
-                }
-            }
-        }
+        let mut out = Vec::with_capacity(src.len() / 3 + 16);
+        scan_tokens_direct(src, |tok, start, end, nl| {
+            out.push((tok, start..end, nl));
+        })?;
         Ok(out)
+    }
+
+    /// Single-pass split tokenization directly into `(tokens, spans, newlines)`
+    /// for `Parser::with_newlines`, eliminating the intermediate tuple vector
+    /// and copy pass.
+    pub fn tokenize_split(
+        src: &str,
+        sid: crate::span::SourceId,
+    ) -> Result<(Vec<Token>, Vec<crate::span::Span>, Vec<bool>), LexError> {
+        let cap = src.len() / 3 + 16;
+        let mut tokens = Vec::with_capacity(cap);
+        let mut spans = Vec::with_capacity(cap);
+        let mut newlines = Vec::with_capacity(cap);
+        scan_tokens_direct(src, |tok, start, end, nl| {
+            tokens.push(tok);
+            spans.push(crate::span::Span::with_source(start, end, sid));
+            newlines.push(nl);
+        })?;
+        Ok((tokens, spans, newlines))
     }
 
     /// Tokenize `src` without newline tracking (backward-compatible).
@@ -426,5 +763,59 @@ mod tests {
         assert_eq!(lex(r#""{" => 1, "}""#)[0], Token::Str("{".into()));
         // A nested reading that never closes falls back to the plain one.
         assert_eq!(lex(r#""{f(" x"#)[0], Token::Str("{f(".into()));
+    }
+
+    #[test]
+    fn direct_byte_scanner_matches_logos_bit_exact() {
+        use logos::Logos;
+        let sample = r#"
+// line comment
+/* multi-line
+   block comment */
+fn compute(x: i64, y: f64) -> Result<i64, str> {
+    let a = (x * 572190 + 310726) % 1000003
+    let b = 0xFF_00 | 0o755 & 0b1010_0101 ^ ~1
+    let c = 1.5e-2 + 3.14E+1
+    let d = 12.50d
+    let s = "hello {x + "!"} \n\t\"\\"
+    let raw = r"raw\n{no_interp}"
+    for i in 0..=10 {
+        if i <= 5 && i >= 1 || i != 3 && i == 2 {
+            a = a << 1 >> 1
+        }
+    }
+    match Ok(a) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+    Ok(a)
+}
+"#;
+        let fast = Lexer::tokenize_with_newlines(sample).expect("fast lexer failed");
+        let mut logos_out = Vec::new();
+        let mut lex = Token::lexer(sample);
+        let mut pending_nl = false;
+        while let Some(res) = lex.next() {
+            match res.expect("logos failed") {
+                Token::Newline => pending_nl = true,
+                Token::BlockComment => {
+                    if lex.slice().contains('\n') {
+                        pending_nl = true;
+                    }
+                }
+                Token::Str(s) if lex.extras => {
+                    logos_out.push((Token::SlotStr(s), lex.span(), pending_nl));
+                    pending_nl = false;
+                }
+                tok => {
+                    logos_out.push((tok, lex.span(), pending_nl));
+                    pending_nl = false;
+                }
+            }
+        }
+        assert_eq!(
+            fast, logos_out,
+            "WrongAcc > 0: direct byte scanner diverged from logos reference"
+        );
     }
 }

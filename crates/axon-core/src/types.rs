@@ -340,7 +340,7 @@ pub struct Constraint {
     pub lhs: Type,
     pub rhs: Type,
     /// Human-readable origin for error messages (e.g. `"call arg"`, `"binop"`).
-    pub origin: String,
+    pub origin: std::borrow::Cow<'static, str>,
     /// Source location captured when the constraint was pushed.
     pub span: crate::span::Span,
 }

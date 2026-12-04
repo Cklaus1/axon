@@ -308,6 +308,10 @@ pub struct Parser {
     /// `true` for token[i] when at least one `\n` preceded it in the source.
     newlines: Vec<bool>,
     pos: usize,
+    /// Non-zero while inside a speculative parse that may rewind `self.pos`.
+    /// When 0, owned `String` payloads inside `self.tokens` can be moved out
+    /// via `std::mem::take` instead of cloning.
+    backtrack_depth: u32,
     /// Number of currently open `(` or `[` delimiters.  When >0, ASI newline
     /// guards on binary operators are suppressed so that multi-line expressions
     /// inside parentheses / brackets parse correctly.
@@ -409,6 +413,7 @@ impl Parser {
             spans: vec![Span::dummy(); len],
             newlines: vec![false; len],
             pos: 0,
+            backtrack_depth: 0,
             paren_depth: 0,
             shr_pending: false,
             expr_depth: 0,
@@ -431,6 +436,7 @@ impl Parser {
             spans,
             newlines: vec![false; len],
             pos: 0,
+            backtrack_depth: 0,
             paren_depth: 0,
             shr_pending: false,
             expr_depth: 0,
@@ -452,6 +458,7 @@ impl Parser {
             spans,
             newlines,
             pos: 0,
+            backtrack_depth: 0,
             paren_depth: 0,
             shr_pending: false,
             expr_depth: 0,
@@ -481,10 +488,12 @@ impl Parser {
     /// token stream: `Span::new` yields `SourceId::UNKNOWN`, which makes the
     /// resulting diagnostic resolve against whatever file happens to be
     /// ambient at render time — the entry file, even for an imported module.
+    #[inline]
     fn sp(&self, start: usize, end: usize) -> Span {
         Span::with_source(start, end, self.source)
     }
 
+    #[inline]
     fn current_span(&self) -> Span {
         self.spans
             .get(self.pos)
@@ -517,6 +526,7 @@ impl Parser {
     /// Returns `true` if the token at the current position was preceded by a
     /// newline in the source AND we are not inside an open parenthesis/bracket
     /// context (where ASI is suppressed).
+    #[inline]
     fn preceded_by_newline(&self) -> bool {
         if self.paren_depth > 0 {
             return false;
@@ -526,6 +536,7 @@ impl Parser {
 
     // ── Primitives ───────────────────────────────────────────────────────────
 
+    #[inline]
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -534,6 +545,7 @@ impl Parser {
     /// `mut` is not a keyword, so it only counts when a type / place follows —
     /// a binding literally named `mut` (`&mut` at end of an expression) still
     /// parses as itself.
+    #[inline]
     fn at_mut_borrow(&self) -> bool {
         matches!(self.tokens.get(self.pos), Some(Token::Ident(s)) if s == "mut")
             && matches!(
@@ -542,12 +554,14 @@ impl Parser {
             )
     }
 
+    #[inline]
     fn advance(&mut self) -> Result<&Token> {
         let tok = self.tokens.get(self.pos).ok_or(ParseError::Eof)?;
         self.pos += 1;
         Ok(tok)
     }
 
+    #[inline]
     fn expect(&mut self, expected: &Token) -> Result<()> {
         let tok = self.advance()?;
         if std::mem::discriminant(tok) == std::mem::discriminant(expected) {
@@ -584,10 +598,12 @@ impl Parser {
 
     /// Returns `true` if the next token closes a generic argument list (`>` or
     /// a pending half of a previously-split `>>` token).
+    #[inline]
     fn at_gt(&self) -> bool {
         self.shr_pending || matches!(self.peek(), Some(Token::Gt) | Some(Token::Shr))
     }
 
+    #[inline]
     fn eat(&mut self, tok: &Token) -> bool {
         if self
             .peek()
@@ -601,13 +617,41 @@ impl Parser {
         }
     }
 
+    #[inline]
     fn expect_ident(&mut self) -> Result<String> {
-        match self.advance()? {
-            Token::Ident(s) => Ok(s.clone()),
-            tok => Err(ParseError::Unexpected(tok.clone(), "identifier".into())),
+        let pos = self.pos;
+        let tok = self.tokens.get_mut(pos).ok_or(ParseError::Eof)?;
+        self.pos += 1;
+        match tok {
+            Token::Ident(s) => {
+                if self.backtrack_depth == 0 {
+                    Ok(std::mem::take(s))
+                } else {
+                    Ok(s.clone())
+                }
+            }
+            other => Err(ParseError::Unexpected(other.clone(), "identifier".into())),
         }
     }
 
+    #[inline]
+    fn take_string_from_current(&mut self) -> String {
+        let pos = self.pos;
+        self.pos += 1;
+        let tok = &mut self.tokens[pos];
+        match tok {
+            Token::Ident(s) | Token::Str(s) | Token::SlotStr(s) | Token::RawStr(s) | Token::Decimal(s) => {
+                if self.backtrack_depth == 0 {
+                    std::mem::take(s)
+                } else {
+                    s.clone()
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
     fn at(&self, tok: &Token) -> bool {
         self.peek()
             .map(|t| std::mem::discriminant(t) == std::mem::discriminant(tok))
@@ -1637,7 +1681,10 @@ impl Parser {
             // predicate still falls back to the enum parse there).
             let checkpoint = self.pos;
             self.too_deep = false;
-            match self.parse_type() {
+            self.backtrack_depth += 1;
+            let parsed_base = self.parse_type();
+            self.backtrack_depth -= 1;
+            match parsed_base {
                 Err(e) if NEST_ALL && self.too_deep => return Err(e),
                 Ok(base) if self.at(&Token::Where) => {
                     self.expect(&Token::Where)?;
@@ -1929,7 +1976,7 @@ impl Parser {
         // a reader writes rather than from a corner.
         let saved_depth = self.paren_depth;
         self.paren_depth = 0;
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(8);
         while !self.at(&Token::RBrace) {
             let span = self.current_span();
             let expr = self.parse_expr()?;
@@ -1963,6 +2010,7 @@ impl Parser {
             self.too_deep = false;
         }
         let start = self.pos;
+        self.backtrack_depth += 1;
         let r = self.nested(Self::parse_expr_inner).and_then(|e| {
             if root && crate::ast::expr_height_exceeds(&e, MAX_EXPR_DEPTH) {
                 Err(self.refuse_tall(e))
@@ -1970,6 +2018,7 @@ impl Parser {
                 Ok(e)
             }
         });
+        self.backtrack_depth -= 1;
         if root && r.is_err() && self.too_deep {
             self.pos = start;
         }
@@ -2853,134 +2902,20 @@ impl Parser {
 
     // ── Binary ops with precedence climbing ─────────────────────────────────
 
-    /// Lowest-precedence binary layer: `||` (logical OR). Binds looser than `&&`,
-    /// so `a || b && c` parses as `a || (b && c)` (standard precedence).
+    /// Lowest-precedence binary layer: Pratt / precedence-climbing parser
+    /// covering all 9 binary precedence levels (`||` through `*`/`/`/`%`) in a
+    /// single loop instead of 9 nested recursive-descent calls per operand.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn parse_logical(&mut self) -> Result<Expr> {
-        let mut left = self.parse_logical_and()?;
-        let mut h = self.expr_h;
-        loop {
-            // ASI: an operator on a new line (outside parens) terminates the expression.
-            if self.preceded_by_newline() {
-                break;
-            }
-            if !matches!(self.peek(), Some(Token::Or)) {
-                break;
-            }
-            self.advance()?;
-            let right = self.parse_logical_and()?;
-            left = Expr::BinOp {
-                op: BinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
+        self.parse_binop_prec(1)
     }
 
-    /// Logical AND: `a && b` — tighter than `||`, looser than bitwise/comparison.
-    fn parse_logical_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_bitwise_or()?;
-        let mut h = self.expr_h;
-        loop {
-            if self.preceded_by_newline() {
-                break;
-            }
-            if !matches!(self.peek(), Some(Token::And)) {
-                break;
-            }
-            self.advance()?;
-            let right = self.parse_bitwise_or()?;
-            left = Expr::BinOp {
-                op: BinOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
+    #[inline]
+    fn parse_comparison(&mut self) -> Result<Expr> {
+        self.parse_binop_prec(6)
     }
 
-    /// Bitwise OR: `a | b` (lower precedence than XOR).
-    fn parse_bitwise_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_bitwise_xor()?;
-        let mut h = self.expr_h;
-        loop {
-            if self.preceded_by_newline() {
-                break;
-            }
-            // Token::Pipe (`|`) is also used for lambda params and match arms,
-            // but those contexts are fully consumed inside parse_primary/parse_match_arm
-            // before this layer is entered, so here it is always infix bitwise-OR.
-            if !matches!(self.peek(), Some(Token::Pipe)) {
-                break;
-            }
-            self.advance()?;
-            let right = self.parse_bitwise_xor()?;
-            left = Expr::BinOp {
-                op: BinOp::BitOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
-    }
-
-    /// Bitwise XOR: `a ^ b`.
-    fn parse_bitwise_xor(&mut self) -> Result<Expr> {
-        let mut left = self.parse_bitwise_and()?;
-        let mut h = self.expr_h;
-        loop {
-            if self.preceded_by_newline() {
-                break;
-            }
-            if !matches!(self.peek(), Some(Token::Caret)) {
-                break;
-            }
-            self.advance()?;
-            let right = self.parse_bitwise_and()?;
-            left = Expr::BinOp {
-                op: BinOp::BitXor,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
-    }
-
-    /// Bitwise AND: `a & b` (higher precedence than XOR).
-    fn parse_bitwise_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_comparison()?;
-        let mut h = self.expr_h;
-        loop {
-            if self.preceded_by_newline() {
-                break;
-            }
-            // Token::Ampersand (`&`) is also used as unary-ref in parse_primary;
-            // as an infix token here it is always bitwise AND.
-            if !matches!(self.peek(), Some(Token::Ampersand)) {
-                break;
-            }
-            self.advance()?;
-            let right = self.parse_comparison()?;
-            left = Expr::BinOp {
-                op: BinOp::BitAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
-    }
-
+    #[inline]
     fn is_comparison_op(tok: &Token) -> bool {
         matches!(
             tok,
@@ -2988,108 +2923,52 @@ impl Parser {
         )
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr> {
-        let mut left = self.parse_shift()?;
-        let mut h = self.expr_h;
-        // ASI: a comparison operator on a new line (outside parens) ends the expression.
-        if self.preceded_by_newline() {
-            return Ok(left);
+    #[inline]
+    fn infix_op(tok: &Token) -> Option<(u8, BinOp)> {
+        match tok {
+            Token::Or => Some((1, BinOp::Or)),
+            Token::And => Some((2, BinOp::And)),
+            Token::Pipe => Some((3, BinOp::BitOr)),
+            Token::Caret => Some((4, BinOp::BitXor)),
+            Token::Ampersand => Some((5, BinOp::BitAnd)),
+            Token::EqEq => Some((6, BinOp::Eq)),
+            Token::NotEq => Some((6, BinOp::NotEq)),
+            Token::Lt => Some((6, BinOp::Lt)),
+            Token::Gt => Some((6, BinOp::Gt)),
+            Token::LtEq => Some((6, BinOp::LtEq)),
+            Token::GtEq => Some((6, BinOp::GtEq)),
+            Token::Shl => Some((7, BinOp::Shl)),
+            Token::Shr => Some((7, BinOp::Shr)),
+            Token::Plus => Some((8, BinOp::Add)),
+            Token::Minus => Some((8, BinOp::Sub)),
+            Token::Star => Some((9, BinOp::Mul)),
+            Token::Slash => Some((9, BinOp::Div)),
+            Token::Percent => Some((9, BinOp::Rem)),
+            _ => None,
         }
-        let op = match self.peek() {
-            Some(Token::EqEq) => BinOp::Eq,
-            Some(Token::NotEq) => BinOp::NotEq,
-            Some(Token::Lt) => BinOp::Lt,
-            Some(Token::Gt) => BinOp::Gt,
-            Some(Token::LtEq) => BinOp::LtEq,
-            Some(Token::GtEq) => BinOp::GtEq,
-            _ => return Ok(left),
-        };
-        self.advance()?;
-        let right = self.parse_shift()?;
-        // Reject chained comparisons: `1 < 2 < 3` is almost certainly a bug.
-        if self.peek().map(Self::is_comparison_op).unwrap_or(false) {
-            return Err(ParseError::Other(
-                "chained comparisons are not supported; use parentheses".into(),
-            ));
-        }
-        left = Expr::BinOp {
-            op,
-            left: Box::new(left),
-            right: Box::new(right),
-        };
-        self.joined(&mut left, &mut h)?;
-        self.layer_h(h);
-        Ok(left)
     }
 
-    /// Bit shifts: `a << b` and `a >> b`.
-    fn parse_shift(&mut self) -> Result<Expr> {
-        let mut left = self.parse_additive()?;
-        let mut h = self.expr_h;
-        loop {
-            if self.preceded_by_newline() {
-                break;
-            }
-            let op = match self.peek() {
-                Some(Token::Shl) => BinOp::Shl,
-                Some(Token::Shr) => BinOp::Shr,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_additive()?;
-            left = Expr::BinOp {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
-        let mut h = self.expr_h;
-        loop {
-            // ASI: operator at the start of a new line (outside parens) terminates.
-            if self.preceded_by_newline() {
-                break;
-            }
-            let op = match self.peek() {
-                Some(Token::Plus) => BinOp::Add,
-                Some(Token::Minus) => BinOp::Sub,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_multiplicative()?;
-            left = Expr::BinOp {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-            self.joined(&mut left, &mut h)?;
-        }
-        self.layer_h(h);
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expr> {
+    fn parse_binop_prec(&mut self, min_prec: u8) -> Result<Expr> {
         let mut left = self.parse_postfix()?;
         let mut h = self.expr_h;
         loop {
-            // ASI: operator at the start of a new line (outside parens) terminates.
             if self.preceded_by_newline() {
                 break;
             }
-            let op = match self.peek() {
-                Some(Token::Star) => BinOp::Mul,
-                Some(Token::Slash) => BinOp::Div,
-                Some(Token::Percent) => BinOp::Rem,
-                _ => break,
+            let Some((prec, op)) = self.peek().and_then(Self::infix_op) else {
+                break;
             };
-            self.advance()?;
-            let right = self.parse_postfix()?;
+            if prec < min_prec {
+                break;
+            }
+            self.pos += 1;
+            let right = self.parse_binop_prec(prec + 1)?;
+            // Reject chained comparisons: `1 < 2 < 3` is almost certainly a bug.
+            if prec == 6 && self.peek().is_some_and(Self::is_comparison_op) {
+                return Err(ParseError::Other(
+                    "chained comparisons are not supported; use parentheses".into(),
+                ));
+            }
             left = Expr::BinOp {
                 op,
                 left: Box::new(left),
@@ -3522,54 +3401,39 @@ impl Parser {
                     }
                 }
             }
-            Some(Token::Int(_)) => {
-                if let Token::Int(n) = self.advance()?.clone() {
-                    Ok(Expr::Literal(Literal::Int(n)))
-                } else {
-                    unreachable!()
-                }
+            Some(&Token::Int(n)) => {
+                self.pos += 1;
+                Ok(Expr::Literal(Literal::Int(n)))
             }
-            Some(Token::Float(_)) => {
-                if let Token::Float(n) = self.advance()?.clone() {
-                    Ok(Expr::Literal(Literal::Float(n)))
-                } else {
-                    unreachable!()
-                }
+            Some(&Token::Float(n)) => {
+                self.pos += 1;
+                Ok(Expr::Literal(Literal::Float(n)))
             }
             // R21 — exact decimal literal `Nd`. Parse the captured digit string
             // into an i128 mantissa here so excess-precision/overflow is a clean
             // compile error, not a runtime surprise.
             Some(Token::Decimal(_)) => {
-                if let Token::Decimal(s) = self.advance()?.clone() {
-                    match crate::decimal::parse_decimal(&s) {
-                        Ok(m) => Ok(Expr::Literal(Literal::Decimal(m))),
-                        Err(e) => Err(ParseError::Other(format!("invalid decimal literal: {e}"))),
-                    }
-                } else {
-                    unreachable!()
+                let s = self.take_string_from_current();
+                match crate::decimal::parse_decimal(&s) {
+                    Ok(m) => Ok(Expr::Literal(Literal::Decimal(m))),
+                    Err(e) => Err(ParseError::Other(format!("invalid decimal literal: {e}"))),
                 }
             }
             // `SlotStr`: a string whose slot holds a string literal (CS4-2);
             // an expression reads it exactly like `Str`.
             Some(Token::Str(_) | Token::SlotStr(_)) => {
                 let lit = self.current_span();
-                if let Token::Str(s) | Token::SlotStr(s) = self.advance()?.clone() {
-                    self.refuse_adjacent_after_string(lit)?;
-                    parse_fmt_str_raw(&s, self.expr_depth, &mut self.too_deep, &mut self.tall)
-                } else {
-                    unreachable!()
-                }
+                let s = self.take_string_from_current();
+                self.refuse_adjacent_after_string(lit)?;
+                parse_fmt_str_raw(&s, self.expr_depth, &mut self.too_deep, &mut self.tall)
             }
             // Raw strings skip interpolation entirely — the body lands as a
             // plain string literal. `{` / `}` / `\` pass through untouched.
             Some(Token::RawStr(_)) => {
                 let lit = self.current_span();
-                if let Token::RawStr(s) = self.advance()?.clone() {
-                    self.refuse_adjacent_after_string(lit)?;
-                    Ok(Expr::Literal(Literal::Str(s)))
-                } else {
-                    unreachable!()
-                }
+                let s = self.take_string_from_current();
+                self.refuse_adjacent_after_string(lit)?;
+                Ok(Expr::Literal(Literal::Str(s)))
             }
             Some(Token::True) => {
                 self.advance()?;
@@ -3670,7 +3534,8 @@ impl Parser {
                 })
             }
             Some(Token::Ident(_)) => {
-                if let Token::Ident(name) = self.advance()?.clone() {
+                let name = self.take_string_from_current();
+                {
                     // ── Generic builtin: `ai_extract::<T>(prompt)` ──
                     // Mirrors the chan<T>() lowering: encode the type parameter
                     // in the callee name so infer/codegen can decode it.  The
@@ -3763,8 +3628,6 @@ impl Parser {
                             Ok(Expr::Ident(name))
                         }
                     }
-                } else {
-                    unreachable!()
                 }
             }
             Some(Token::Ampersand) => {
@@ -3921,7 +3784,8 @@ impl Parser {
             // processing, so it cannot be one: refuse, never re-read (CS4-2).
             Some(Token::SlotStr(_)) => Err(ParseError::Other(SLOT_STR_IN_PATTERN.into())),
             Some(Token::Ident(_)) => {
-                if let Token::Ident(name) = self.advance()?.clone() {
+                let name = self.take_string_from_current();
+                {
                     // Check for enum variant pattern: Enum :: Variant { fields }
                     let is_enum_variant = self.at(&Token::ColonColon);
                     if is_enum_variant {
@@ -3965,8 +3829,6 @@ impl Parser {
                     } else {
                         Ok(Pattern::Ident(name))
                     }
-                } else {
-                    unreachable!()
                 }
             }
             Some(tok) => Err(ParseError::Unexpected(tok.clone(), "pattern".into())),

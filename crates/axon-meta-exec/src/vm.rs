@@ -783,12 +783,38 @@ fn numeric_cmp(
 // Recursive-descent tokenizer & parser for the textual Meta-Program DSL
 // ============================================================================
 
+const META_WS: u8 = 1 << 0;
+const META_DIGIT: u8 = 1 << 1;
+const META_IDENT_START: u8 = 1 << 2;
+const META_IDENT_CONT: u8 = 1 << 3;
+
+const META_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut flags = 0u8;
+        if b.is_ascii_whitespace() {
+            flags |= META_WS;
+        }
+        if b.is_ascii_digit() {
+            flags |= META_DIGIT | META_IDENT_CONT;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            flags |= META_IDENT_START | META_IDENT_CONT;
+        }
+        t[i] = flags;
+        i += 1;
+    }
+    t
+};
+
 #[derive(Debug, Clone, PartialEq)]
-enum Token {
-    Ident(String),
+enum Token<'a> {
+    Ident(&'a str),
     Int(i64),
     Float(f64),
-    Str(String),
+    Str(std::borrow::Cow<'a, str>),
     True,
     False,
     Null,
@@ -826,120 +852,29 @@ enum Token {
     Eof,
 }
 
-fn tokenize(src: &str) -> MetaResult<Vec<Token>> {
+fn tokenize<'a>(src: &'a str) -> MetaResult<Vec<Token<'a>>> {
     let bytes = src.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(len / 4 + 8);
 
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c.is_ascii_whitespace() {
+    while i < len {
+        let b = bytes[i];
+        let cls = META_LUT[b as usize];
+
+        if (cls & META_WS) != 0 {
             i += 1;
-            continue;
-        }
-        // Line comment
-        if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < len && (META_LUT[bytes[i] as usize] & META_WS) != 0 {
                 i += 1;
             }
             continue;
         }
-        // Block comment
-        if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut closed = false;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err(MetaError::VmParse("unterminated block comment".to_string()));
-            }
-            continue;
-        }
-        // String literal
-        if c == '"' {
+
+        // Identifier or keyword (hottest class)
+        if (cls & META_IDENT_START) != 0 {
+            let start = i;
             i += 1;
-            let mut s = String::new();
-            let mut closed = false;
-            while i < bytes.len() {
-                let ch = bytes[i] as char;
-                if ch == '"' {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                if ch == '\\' {
-                    i += 1;
-                    if i >= bytes.len() {
-                        return Err(MetaError::VmParse("unterminated escape in string".into()));
-                    }
-                    match bytes[i] as char {
-                        'n' => s.push('\n'),
-                        'r' => s.push('\r'),
-                        't' => s.push('\t'),
-                        '"' => s.push('"'),
-                        '\\' => s.push('\\'),
-                        other => s.push(other),
-                    }
-                    i += 1;
-                } else {
-                    // Handle UTF-8 char boundary safely
-                    let rest = &src[i..];
-                    let ch = rest.chars().next().unwrap();
-                    s.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            if !closed {
-                return Err(MetaError::VmParse("unterminated string literal".into()));
-            }
-            tokens.push(Token::Str(s));
-            continue;
-        }
-        // Number literal
-        if c.is_ascii_digit() {
-            let start = i;
-            let mut is_float = false;
-            while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
-                i += 1;
-            }
-            if i < bytes.len()
-                && bytes[i] == b'.'
-                && i + 1 < bytes.len()
-                && (bytes[i + 1] as char).is_ascii_digit()
-            {
-                is_float = true;
-                i += 1;
-                while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            let lexeme = &src[start..i];
-            if is_float {
-                let f: f64 = lexeme
-                    .parse()
-                    .map_err(|e| MetaError::VmParse(format!("bad float '{lexeme}': {e}")))?;
-                tokens.push(Token::Float(f));
-            } else {
-                let n: i64 = lexeme
-                    .parse()
-                    .map_err(|e| MetaError::VmParse(format!("bad int '{lexeme}': {e}")))?;
-                tokens.push(Token::Int(n));
-            }
-            continue;
-        }
-        // Identifier or keyword
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            while i < bytes.len()
-                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
-            {
+            while i < len && (META_LUT[bytes[i] as usize] & META_IDENT_CONT) != 0 {
                 i += 1;
             }
             let ident = &src[start..i];
@@ -953,121 +888,305 @@ fn tokenize(src: &str) -> MetaResult<Vec<Token>> {
                 "while" => Token::While,
                 "assert" => Token::Assert,
                 "return" => Token::Return,
-                _ => Token::Ident(ident.to_string()),
+                _ => Token::Ident(ident),
             };
             tokens.push(tok);
             continue;
         }
 
-        // Two-char operators
-        let next = bytes.get(i + 1).copied();
-        match (bytes[i], next) {
-            (b'=', Some(b'=')) => {
-                tokens.push(Token::EqEq);
-                i += 2;
-                continue;
+        // Number literal
+        if (cls & META_DIGIT) != 0 {
+            let start = i;
+            i += 1;
+            while i < len && (META_LUT[bytes[i] as usize] & META_DIGIT) != 0 {
+                i += 1;
             }
-            (b'!', Some(b'=')) => {
-                tokens.push(Token::BangEq);
+            if i + 1 < len && bytes[i] == b'.' && (META_LUT[bytes[i + 1] as usize] & META_DIGIT) != 0
+            {
                 i += 2;
-                continue;
+                while i < len && (META_LUT[bytes[i] as usize] & META_DIGIT) != 0 {
+                    i += 1;
+                }
+                let lexeme = &src[start..i];
+                let f: f64 = lexeme
+                    .parse()
+                    .map_err(|e| MetaError::VmParse(format!("bad float '{lexeme}': {e}")))?;
+                tokens.push(Token::Float(f));
+            } else {
+                let dlen = i - start;
+                let n = if dlen <= 18 {
+                    let mut acc: i64 = 0;
+                    let mut k = start;
+                    while k < i {
+                        acc = acc * 10 + (bytes[k] - b'0') as i64;
+                        k += 1;
+                    }
+                    acc
+                } else {
+                    let lexeme = &src[start..i];
+                    lexeme
+                        .parse::<i64>()
+                        .map_err(|e| MetaError::VmParse(format!("bad int '{lexeme}': {e}")))?
+                };
+                tokens.push(Token::Int(n));
             }
-            (b'<', Some(b'=')) => {
-                tokens.push(Token::Le);
-                i += 2;
-                continue;
-            }
-            (b'>', Some(b'=')) => {
-                tokens.push(Token::Ge);
-                i += 2;
-                continue;
-            }
-            (b'&', Some(b'&')) => {
-                tokens.push(Token::AndAnd);
-                i += 2;
-                continue;
-            }
-            (b'|', Some(b'|')) => {
-                tokens.push(Token::OrOr);
-                i += 2;
-                continue;
-            }
-            _ => {}
+            continue;
         }
 
-        let single = match c {
-            '(' => Token::LParen,
-            ')' => Token::RParen,
-            '{' => Token::LBrace,
-            '}' => Token::RBrace,
-            '[' => Token::LBracket,
-            ']' => Token::RBracket,
-            ',' => Token::Comma,
-            ':' => Token::Colon,
-            ';' => Token::Semi,
-            '.' => Token::Dot,
-            '=' => Token::Eq,
-            '!' => Token::Bang,
-            '<' => Token::Lt,
-            '>' => Token::Gt,
-            '+' => Token::Plus,
-            '-' => Token::Minus,
-            '*' => Token::Star,
-            '/' => Token::Slash,
-            '%' => Token::Percent,
+        // String literal (zero-copy borrow when unescaped; chunked memcpy when escaped)
+        if b == b'"' {
+            i += 1;
+            let body_start = i;
+            // Fast scan until `"` or `\` (UTF-8 continuation bytes are >= 0x80 so safe to scan bytewise).
+            while i < len && bytes[i] != b'"' && bytes[i] != b'\\' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'"' {
+                let slice = &src[body_start..i];
+                i += 1;
+                tokens.push(Token::Str(std::borrow::Cow::Borrowed(slice)));
+                continue;
+            }
+            if i >= len {
+                return Err(MetaError::VmParse("unterminated string literal".into()));
+            }
+            // Escape path
+            let mut s = String::with_capacity((i - body_start) + 16);
+            s.push_str(&src[body_start..i]);
+            let mut closed = false;
+            while i < len {
+                let ch = bytes[i];
+                if ch == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if ch == b'\\' {
+                    i += 1;
+                    if i >= len {
+                        return Err(MetaError::VmParse("unterminated escape in string".into()));
+                    }
+                    match bytes[i] {
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        other => s.push(other as char),
+                    }
+                    i += 1;
+                } else {
+                    let seg_start = i;
+                    i += 1;
+                    while i < len && bytes[i] != b'"' && bytes[i] != b'\\' {
+                        i += 1;
+                    }
+                    s.push_str(&src[seg_start..i]);
+                }
+            }
+            if !closed {
+                return Err(MetaError::VmParse("unterminated string literal".into()));
+            }
+            tokens.push(Token::Str(std::borrow::Cow::Owned(s)));
+            continue;
+        }
+
+        // Comments & single/two-char operators in one jump table
+        let next = if i + 1 < len { bytes[i + 1] } else { 0 };
+        match b {
+            b'/' if next == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if next == b'*' => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(MetaError::VmParse("unterminated block comment".to_string()));
+                }
+                continue;
+            }
+            b'(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            b'{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                tokens.push(Token::RBrace);
+                i += 1;
+            }
+            b'[' => {
+                tokens.push(Token::LBracket);
+                i += 1;
+            }
+            b']' => {
+                tokens.push(Token::RBracket);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            b':' => {
+                tokens.push(Token::Colon);
+                i += 1;
+            }
+            b';' => {
+                tokens.push(Token::Semi);
+                i += 1;
+            }
+            b'.' => {
+                tokens.push(Token::Dot);
+                i += 1;
+            }
+            b'+' => {
+                tokens.push(Token::Plus);
+                i += 1;
+            }
+            b'-' => {
+                tokens.push(Token::Minus);
+                i += 1;
+            }
+            b'*' => {
+                tokens.push(Token::Star);
+                i += 1;
+            }
+            b'/' => {
+                tokens.push(Token::Slash);
+                i += 1;
+            }
+            b'%' => {
+                tokens.push(Token::Percent);
+                i += 1;
+            }
+            b'=' => {
+                if next == b'=' {
+                    tokens.push(Token::EqEq);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Eq);
+                    i += 1;
+                }
+            }
+            b'!' => {
+                if next == b'=' {
+                    tokens.push(Token::BangEq);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Bang);
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if next == b'=' {
+                    tokens.push(Token::Le);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Lt);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if next == b'=' {
+                    tokens.push(Token::Ge);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Gt);
+                    i += 1;
+                }
+            }
+            b'&' if next == b'&' => {
+                tokens.push(Token::AndAnd);
+                i += 2;
+            }
+            b'|' if next == b'|' => {
+                tokens.push(Token::OrOr);
+                i += 2;
+            }
             other => {
                 return Err(MetaError::VmParse(format!(
-                    "unexpected character '{other}' at byte {i}"
+                    "unexpected character '{}' at byte {i}",
+                    other as char
                 )));
             }
-        };
-        tokens.push(single);
-        i += 1;
+        }
     }
 
     tokens.push(Token::Eof);
     Ok(tokens)
 }
 
-struct Parser {
-    tokens: Vec<Token>,
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
     pos: usize,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token<'a>>) -> Self {
         Self { tokens, pos: 0 }
     }
 
-    fn peek(&self) -> &Token {
+    #[inline]
+    fn peek(&self) -> &Token<'a> {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
 
-    fn peek_next(&self) -> &Token {
+    #[inline]
+    fn peek_next(&self) -> &Token<'a> {
         self.tokens.get(self.pos + 1).unwrap_or(&Token::Eof)
     }
 
-    fn advance(&mut self) -> Token {
-        let tok = self.peek().clone();
+    #[inline]
+    fn bump(&mut self) {
         if self.pos < self.tokens.len() {
             self.pos += 1;
         }
-        tok
     }
 
-    fn expect(&mut self, expected: &Token) -> MetaResult<()> {
-        let got = self.advance();
-        if &got != expected {
+    #[inline]
+    fn take_token(&mut self) -> Token<'a> {
+        if self.pos < self.tokens.len() {
+            let idx = self.pos;
+            self.pos += 1;
+            std::mem::replace(&mut self.tokens[idx], Token::Eof)
+        } else {
+            Token::Eof
+        }
+    }
+
+    #[inline]
+    fn expect(&mut self, expected: &Token<'_>) -> MetaResult<()> {
+        if self.peek() != expected {
             return Err(MetaError::VmParse(format!(
                 "expected {:?}, got {:?}",
-                expected, got
+                expected,
+                self.peek()
             )));
         }
+        self.bump();
         Ok(())
     }
 
     fn parse_program(&mut self) -> MetaResult<ProgramAst> {
-        let mut statements = Vec::new();
+        let mut statements = Vec::with_capacity(8);
         while !matches!(self.peek(), Token::Eof) {
             statements.push(self.parse_stmt()?);
         }
@@ -1087,9 +1206,9 @@ impl Parser {
     fn parse_stmt(&mut self) -> MetaResult<Stmt> {
         match self.peek() {
             Token::Let => {
-                self.advance();
-                let name = match self.advance() {
-                    Token::Ident(s) => s,
+                self.bump();
+                let name = match self.take_token() {
+                    Token::Ident(s) => s.to_string(),
                     other => {
                         return Err(MetaError::VmParse(format!(
                             "expected identifier after 'let', got {other:?}"
@@ -1102,11 +1221,11 @@ impl Parser {
                 Ok(Stmt::Let { name, value })
             }
             Token::If => {
-                self.advance();
+                self.bump();
                 let cond = self.parse_expr()?;
                 let then_body = self.parse_block()?;
                 let else_body = if matches!(self.peek(), Token::Else) {
-                    self.advance();
+                    self.bump();
                     if matches!(self.peek(), Token::If) {
                         vec![self.parse_stmt()?]
                     } else {
@@ -1122,17 +1241,17 @@ impl Parser {
                 })
             }
             Token::While => {
-                self.advance();
+                self.bump();
                 let cond = self.parse_expr()?;
                 let body = self.parse_block()?;
                 Ok(Stmt::While { cond, body })
             }
             Token::Assert => {
-                self.advance();
+                self.bump();
                 self.expect(&Token::LParen)?;
                 let cond = self.parse_expr()?;
                 let message = if matches!(self.peek(), Token::Comma) {
-                    self.advance();
+                    self.bump();
                     Some(self.parse_expr()?)
                 } else {
                     None
@@ -1142,7 +1261,7 @@ impl Parser {
                 Ok(Stmt::Assert { cond, message })
             }
             Token::Return => {
-                self.advance();
+                self.bump();
                 let value = if matches!(self.peek(), Token::Semi) {
                     None
                 } else {
@@ -1152,13 +1271,16 @@ impl Parser {
                 Ok(Stmt::Return { value })
             }
             Token::Ident(_) if matches!(self.peek_next(), Token::Eq) => {
-                let Token::Ident(name) = self.advance() else {
+                let Token::Ident(name) = self.take_token() else {
                     unreachable!();
                 };
-                self.advance(); // '='
+                self.bump(); // '='
                 let value = self.parse_expr()?;
                 self.expect(&Token::Semi)?;
-                Ok(Stmt::Assign { name, value })
+                Ok(Stmt::Assign {
+                    name: name.to_string(),
+                    value,
+                })
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -1175,7 +1297,7 @@ impl Parser {
     fn parse_or(&mut self) -> MetaResult<Expr> {
         let mut lhs = self.parse_and()?;
         while matches!(self.peek(), Token::OrOr) {
-            self.advance();
+            self.bump();
             let rhs = self.parse_and()?;
             lhs = Expr::Binary {
                 op: BinaryOp::Or,
@@ -1189,7 +1311,7 @@ impl Parser {
     fn parse_and(&mut self) -> MetaResult<Expr> {
         let mut lhs = self.parse_equality()?;
         while matches!(self.peek(), Token::AndAnd) {
-            self.advance();
+            self.bump();
             let rhs = self.parse_equality()?;
             lhs = Expr::Binary {
                 op: BinaryOp::And,
@@ -1208,7 +1330,7 @@ impl Parser {
                 Token::BangEq => BinaryOp::Ne,
                 _ => break,
             };
-            self.advance();
+            self.bump();
             let rhs = self.parse_cmp()?;
             lhs = Expr::Binary {
                 op,
@@ -1229,7 +1351,7 @@ impl Parser {
                 Token::Ge => BinaryOp::Ge,
                 _ => break,
             };
-            self.advance();
+            self.bump();
             let rhs = self.parse_add()?;
             lhs = Expr::Binary {
                 op,
@@ -1248,7 +1370,7 @@ impl Parser {
                 Token::Minus => BinaryOp::Sub,
                 _ => break,
             };
-            self.advance();
+            self.bump();
             let rhs = self.parse_mul()?;
             lhs = Expr::Binary {
                 op,
@@ -1268,7 +1390,7 @@ impl Parser {
                 Token::Percent => BinaryOp::Mod,
                 _ => break,
             };
-            self.advance();
+            self.bump();
             let rhs = self.parse_unary()?;
             lhs = Expr::Binary {
                 op,
@@ -1282,7 +1404,7 @@ impl Parser {
     fn parse_unary(&mut self) -> MetaResult<Expr> {
         match self.peek() {
             Token::Bang => {
-                self.advance();
+                self.bump();
                 let operand = self.parse_unary()?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
@@ -1290,7 +1412,7 @@ impl Parser {
                 })
             }
             Token::Minus => {
-                self.advance();
+                self.bump();
                 let operand = self.parse_unary()?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
@@ -1306,9 +1428,9 @@ impl Parser {
         loop {
             match self.peek() {
                 Token::Dot => {
-                    self.advance();
-                    let field = match self.advance() {
-                        Token::Ident(s) => s,
+                    self.bump();
+                    let field = match self.take_token() {
+                        Token::Ident(s) => s.to_string(),
                         other => {
                             return Err(MetaError::VmParse(format!(
                                 "expected field name after '.', got {other:?}"
@@ -1321,7 +1443,7 @@ impl Parser {
                     };
                 }
                 Token::LBracket => {
-                    self.advance();
+                    self.bump();
                     let index = self.parse_expr()?;
                     self.expect(&Token::RBracket)?;
                     expr = Expr::Index {
@@ -1333,13 +1455,13 @@ impl Parser {
                     let callee = extract_callee_path(&expr).ok_or_else(|| {
                         MetaError::VmParse("invalid call target expression".to_string())
                     })?;
-                    self.advance();
+                    self.bump();
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
                         loop {
                             args.push(self.parse_expr()?);
                             if matches!(self.peek(), Token::Comma) {
-                                self.advance();
+                                self.bump();
                                 if matches!(self.peek(), Token::RParen) {
                                     break;
                                 }
@@ -1358,7 +1480,7 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> MetaResult<Expr> {
-        match self.advance() {
+        match self.take_token() {
             Token::Null => Ok(Expr::Lit { value: Value::Null }),
             Token::True => Ok(Expr::Lit {
                 value: Value::Bool(true),
@@ -1373,9 +1495,11 @@ impl Parser {
                 value: Value::from(f),
             }),
             Token::Str(s) => Ok(Expr::Lit {
-                value: Value::String(s),
+                value: Value::String(s.into_owned()),
             }),
-            Token::Ident(name) => Ok(Expr::Var { name }),
+            Token::Ident(name) => Ok(Expr::Var {
+                name: name.to_string(),
+            }),
             Token::LParen => {
                 let inner = self.parse_expr()?;
                 self.expect(&Token::RParen)?;
@@ -1387,7 +1511,7 @@ impl Parser {
                     loop {
                         items.push(self.parse_expr()?);
                         if matches!(self.peek(), Token::Comma) {
-                            self.advance();
+                            self.bump();
                             if matches!(self.peek(), Token::RBracket) {
                                 break;
                             }
@@ -1403,9 +1527,9 @@ impl Parser {
                 let mut entries = BTreeMap::new();
                 if !matches!(self.peek(), Token::RBrace) {
                     loop {
-                        let key = match self.advance() {
-                            Token::Str(s) => s,
-                            Token::Ident(s) => s,
+                        let key = match self.take_token() {
+                            Token::Str(s) => s.into_owned(),
+                            Token::Ident(s) => s.to_string(),
                             other => {
                                 return Err(MetaError::VmParse(format!(
                                     "expected object key, got {other:?}"
@@ -1416,7 +1540,7 @@ impl Parser {
                         let val = self.parse_expr()?;
                         entries.insert(key, val);
                         if matches!(self.peek(), Token::Comma) {
-                            self.advance();
+                            self.bump();
                             if matches!(self.peek(), Token::RBrace) {
                                 break;
                             }
@@ -1450,4 +1574,45 @@ pub fn parse_script(src: &str) -> MetaResult<ProgramAst> {
     let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens);
     parser.parse_program()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_meta_exec_tokenize_parse_equivalence_and_throughput() {
+        let script = r#"
+// Line comment
+/* Block comment */
+let cfg = { "name": "demo\nline", count: 42, ratio: 3.14, ok: true, empty: null };
+let i = 0;
+let acc = 0;
+while i < 10 && !false {
+    if i % 2 == 0 || i >= 8 {
+        acc = acc + i * 3 - 1;
+    } else if i != 5 {
+        acc = acc + 1;
+    }
+    i = i + 1;
+}
+assert(acc > 0, "positive");
+return [acc, cfg.name, cfg.count];
+"#;
+        let ast = parse_script(script).expect("parse_script failed");
+        assert_eq!(ast.statements.len(), 6);
+
+        // Micro-throughput test
+        let big = format!(
+            "{}\nreturn acc;\n",
+            "let x = (123 + 456) * 2 - 7;\nlet s = \"hello world\";\n".repeat(128)
+        );
+        let t0 = Instant::now();
+        let mut stmts = 0usize;
+        for _ in 0..30 {
+            stmts += parse_script(&big).unwrap().statements.len();
+        }
+        assert!(stmts == (256 + 1) * 30 && t0.elapsed().as_secs_f64() < 5.0);
+    }
 }

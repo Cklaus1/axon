@@ -179,7 +179,9 @@ fn join_state(a: &BindingState, b: BindingState) -> BindingState {
 /// Best-effort type inference for a binding's RHS, used to track Copy status
 /// without access to the full inference context.
 /// Returns `None` when the type cannot be determined (caller treats as Copy).
-fn infer_expr_type(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
+use crate::fxhash::FxHashMap;
+
+fn infer_expr_type(expr: &Expr, known: &FxHashMap<String, Type>) -> Option<Type> {
     // A `BinOp` has its left operand's type: skip down a long left-nested chain
     // with a loop, not one frame per term (AX-64).
     let mut expr = expr;
@@ -218,12 +220,12 @@ fn infer_expr_type(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
 // ── Ownership graph ───────────────────────────────────────────────────────────
 
 pub struct OwnershipGraph {
-    bindings: HashMap<String, BindingState>,
+    bindings: FxHashMap<String, BindingState>,
     /// Stack of lexical scopes; each entry is the list of names introduced.
     scopes: Vec<Vec<String>>,
     pub errors: Vec<BorrowError>,
     /// Semantic types from the type checker (used for Copy-type detection).
-    types: HashMap<String, Type>,
+    types: FxHashMap<String, Type>,
     /// Span of the statement currently being checked (updated at each stmt boundary).
     current_span: Span,
     /// How many enclosing match arms or loops have a pattern that binds
@@ -234,20 +236,24 @@ pub struct OwnershipGraph {
 
 impl OwnershipGraph {
     fn new(param_types: HashMap<String, Type>) -> Self {
-        let mut g = OwnershipGraph {
-            bindings: HashMap::new(),
-            scopes: vec![Vec::new()],
+        let mut bindings = FxHashMap::default();
+        bindings.reserve(param_types.len() + 8);
+        let mut types = FxHashMap::default();
+        types.reserve(param_types.len() + 8);
+        let mut scope0 = Vec::with_capacity(param_types.len() + 8);
+        for (name, ty) in param_types {
+            bindings.insert(name.clone(), BindingState::Owned);
+            scope0.push(name.clone());
+            types.insert(name, ty);
+        }
+        OwnershipGraph {
+            bindings,
+            scopes: vec![scope0],
             errors: Vec::new(),
-            types: param_types.clone(),
+            types,
             current_span: Span::dummy(),
             exit_bound: 0,
-        };
-        // Parameters start as Owned.
-        for name in param_types.keys() {
-            g.bindings.insert(name.clone(), BindingState::Owned);
-            g.scopes[0].push(name.clone());
         }
-        g
     }
 
     fn push_scope(&mut self) {
@@ -633,7 +639,7 @@ impl OwnershipGraph {
         let snapshot = self.bindings.clone();
         let exit_local = self.exit_bound > 0 || snapshot.contains_key("exit");
         let mut tried = snapshot.clone();
-        let mut joined: Option<HashMap<String, BindingState>> = None;
+        let mut joined: Option<FxHashMap<String, BindingState>> = None;
         for arm in arms {
             self.bindings = tried.clone();
             self.push_scope();
