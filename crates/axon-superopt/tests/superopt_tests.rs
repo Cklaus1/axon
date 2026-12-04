@@ -1,7 +1,9 @@
 use axon_superopt::compiler::{CompiledKernel, CompilerConfig};
 use axon_superopt::engine::{EngineConfig, SuperoptEngine};
-use axon_superopt::llm_proposer::LlmProposerConfig;
-use axon_superopt::lockfile::SuperoptLockfile;
+use axon_superopt::llm_proposer::{classify_superopt_diag, LlmProposerConfig};
+use axon_superopt::lockfile::{
+    utc_timestamp_iso8601, LockEntry, SuperoptDapoPair, SuperoptLockfile,
+};
 use axon_superopt::profiler::{benchmark_abba, AbbaConfig};
 use axon_superopt::synth::Candidate;
 use axon_superopt::ticket::{
@@ -637,8 +639,16 @@ int64_t mock_llm_kernel(const int64_t *a, int64_t n) {
         "attempt 1 must send X-Cere-Loop-Gear: 2"
     );
     assert!(
+        reqs[0].contains("X-Cere-Diag-Code: 0"),
+        "attempt 1 must send X-Cere-Diag-Code: 0"
+    );
+    assert!(
         reqs[1].contains("X-Cere-Loop-Gear: 3"),
         "attempt 2 must escalate to X-Cere-Loop-Gear: 3"
+    );
+    assert!(
+        reqs[1].contains("X-Cere-Diag-Code: 7"),
+        "attempt 2 after equivalence failure must send X-Cere-Diag-Code: 7"
     );
     assert!(
         reqs[1].contains("Minimal Counterexample"),
@@ -707,4 +717,229 @@ entry:
     .unwrap();
     let abba = benchmark_abba(&k1, &k2, &AbbaConfig::default());
     assert!(abba.baseline.median_ns > 0.0 && abba.candidate.median_ns > 0.0);
+}
+
+#[test]
+fn test_classify_superopt_diag_and_retry_header_emission() {
+    // 1. Unit-test exact diagnostic code mapping
+    assert_eq!(classify_superopt_diag(""), 0);
+    assert_eq!(
+        classify_superopt_diag("compilation failed: error: expected ';' after expression"),
+        1
+    );
+    assert_eq!(classify_superopt_diag("syntax error near token '}'"), 1);
+    assert_eq!(
+        classify_superopt_diag("compilation failed: error: conflicting types for 'foo'"),
+        2
+    );
+    assert_eq!(
+        classify_superopt_diag("type mismatch: incompatible pointer type"),
+        2
+    );
+    assert_eq!(classify_superopt_diag("C ABI signature mismatch"), 2);
+    assert_eq!(
+        classify_superopt_diag("equivalence failed (wrong_acc=3) on fuzz_7: expected=42, actual=40"),
+        7
+    );
+    assert_eq!(classify_superopt_diag("fuzz oracle assertion mismatch"), 7);
+    assert_eq!(
+        classify_superopt_diag("kernel execution timed out (possible infinite loop)"),
+        14
+    );
+    assert_eq!(classify_superopt_diag("timeout after 5000ms"), 14);
+
+    // 2. Verify live HTTP retry sends X-Cere-Diag-Code: 0 on attempt 1 -> X-Cere-Diag-Code: 1 on syntax error retry
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_requests);
+
+    let syntax_broken_reply = r#"```c
+#include <stdint.h>
+int64_t mock_diag_kernel(const int64_t *a, int64_t n) {
+    int64_t sum = 0
+    return sum;
+}
+```"#;
+
+    let valid_fast_reply = r#"```c
+#include <stdint.h>
+int64_t mock_diag_kernel(const int64_t * __restrict__ a, int64_t n) {
+    int64_t sum = 0;
+    int64_t cnt = 0;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t m = (uint64_t)(-(int64_t)(a[i] > 0));
+        sum = (int64_t)((uint64_t)sum + (((uint64_t)(a[i] * 3 + 7)) & m));
+        cnt = (int64_t)((uint64_t)cnt + (((uint64_t)1) & m));
+    }
+    return sum + cnt;
+}
+```"#;
+
+    let server = thread::spawn(move || {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 32768];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            captured_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let content = if idx == 0 {
+                syntax_broken_reply
+            } else {
+                valid_fast_reply
+            };
+            let body = serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": content } }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let orig = r#"
+#include <stdint.h>
+int64_t mock_diag_kernel(const int64_t *a, int64_t n) {
+    int64_t sum = 0;
+    int64_t cnt = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (a[i] > 0) {
+            sum += a[i] * 3 + 7;
+            cnt += 1;
+        }
+    }
+    return sum + cnt;
+}
+"#;
+    let mut ticket = ExperimentTicket::new_c(
+        "mock_diag_kernel",
+        "int64_t mock_diag_kernel(const int64_t *a, int64_t n)",
+        orig,
+        "diag_code_retry",
+    );
+    ticket.min_speedup = 1.20;
+    ticket.max_fuzz_cases = 1024;
+
+    let mut llm_cfg = LlmProposerConfig::default();
+    llm_cfg.endpoint = format!("http://{addr}/v1/chat/completions");
+    llm_cfg.fallback_endpoint = None;
+
+    let engine = SuperoptEngine::new(EngineConfig {
+        enable_live_llm: true,
+        llm_max_attempts: 2,
+        llm_config: llm_cfg,
+        ..EngineConfig::default()
+    });
+    let outcome = engine
+        .optimize_ticket_with_candidates(&ticket, Some(Vec::new()))
+        .unwrap();
+    server.join().unwrap();
+
+    let reqs = captured_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].contains("X-Cere-Loop-Gear: 2"));
+    assert!(reqs[0].contains("X-Cere-Diag-Code: 0"));
+    assert!(reqs[1].contains("X-Cere-Loop-Gear: 3"));
+    assert!(
+        reqs[1].contains("X-Cere-Diag-Code: 1"),
+        "syntax error retry must emit X-Cere-Diag-Code: 1, got headers:\n{}",
+        &reqs[1][..reqs[1].len().min(400)]
+    );
+    assert!(outcome.promoted);
+    assert_eq!(outcome.wrong_acc, 0);
+}
+
+#[test]
+fn test_export_dapo_pairs_jsonl_enforces_wrong_acc_zero_and_min_speedup() {
+    let tmp = TempDir::new().unwrap();
+    let dapo_out = tmp.path().join("superopt_wins_dapo.jsonl");
+
+    let base_fast = "int64_t k_fast(const int64_t *a, int64_t n) { int64_t s=0; for(int64_t i=0;i<n;i++) if(a[i]>0) s+=a[i]; return s; }";
+    let opt_fast = "int64_t k_fast(const int64_t * __restrict__ a, int64_t n) { int64_t s=0; for(int64_t i=0;i<n;i++) { uint64_t m=(uint64_t)(-(int64_t)(a[i]>0)); s+=(int64_t)((uint64_t)a[i]&m); } return s; }";
+    let opt_slow = "int64_t k_slow(int64_t x) { return x + 1; }";
+    let opt_buggy = "int64_t k_buggy(int64_t x) { return x + 2; }";
+
+    let mut lf = SuperoptLockfile::new();
+    lf.upsert_verified(LockEntry {
+        input_sha256: sha256_hex(base_fast.as_bytes()),
+        fn_name: "k_fast".into(),
+        c_signature: "int64_t k_fast(const int64_t *a, int64_t n)".into(),
+        source_lang: SourceLang::C,
+        baseline_source: Some(base_fast.into()),
+        candidate_sha256: sha256_hex(opt_fast.as_bytes()),
+        candidate_source: opt_fast.into(),
+        speedup_ratio: 4.25,
+        baseline_median_ns: 4250.0,
+        candidate_median_ns: 1000.0,
+        fuzz_cases_passed: 1024,
+        wrong_acc: 0,
+        timestamp: utc_timestamp_iso8601(),
+        strategy: "BranchlessSelect".into(),
+    })
+    .unwrap();
+
+    // Entry below min_speedup threshold (1.20 < 1.50)
+    lf.upsert_verified(LockEntry {
+        input_sha256: sha256_hex(b"slow_base"),
+        fn_name: "k_slow".into(),
+        c_signature: "int64_t k_slow(int64_t x)".into(),
+        source_lang: SourceLang::C,
+        baseline_source: Some("int64_t k_slow(int64_t x) { return x + 1 - 0; }".into()),
+        candidate_sha256: sha256_hex(opt_slow.as_bytes()),
+        candidate_source: opt_slow.into(),
+        speedup_ratio: 1.20,
+        baseline_median_ns: 120.0,
+        candidate_median_ns: 100.0,
+        fuzz_cases_passed: 1024,
+        wrong_acc: 0,
+        timestamp: utc_timestamp_iso8601(),
+        strategy: "MinorTweaks".into(),
+    })
+    .unwrap();
+
+    // Inject a tampered wrong_acc=1 entry directly to ensure export hard-blocks it!
+    lf.entries.insert(
+        sha256_hex(b"buggy_base"),
+        LockEntry {
+            input_sha256: sha256_hex(b"buggy_base"),
+            fn_name: "k_buggy".into(),
+            c_signature: "int64_t k_buggy(int64_t x)".into(),
+            source_lang: SourceLang::C,
+            baseline_source: Some("int64_t k_buggy(int64_t x) { return x; }".into()),
+            candidate_sha256: sha256_hex(opt_buggy.as_bytes()),
+            candidate_source: opt_buggy.into(),
+            speedup_ratio: 9.5,
+            baseline_median_ns: 950.0,
+            candidate_median_ns: 100.0,
+            fuzz_cases_passed: 1024,
+            wrong_acc: 1,
+            timestamp: utc_timestamp_iso8601(),
+            strategy: "TamperedBuggy".into(),
+        },
+    );
+
+    let exported = lf.export_dapo_pairs_jsonl(&dapo_out, 1.50).unwrap();
+    assert_eq!(exported, 1, "only WrongAcc==0 && speedup>=1.50 entry should export");
+
+    let raw = std::fs::read_to_string(&dapo_out).unwrap();
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1);
+    let pair: SuperoptDapoPair = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(pair.source, "superopt_wins");
+    assert_eq!(pair.fn_name, "k_fast");
+    assert_eq!(pair.wrong_acc, 0);
+    assert!(!pair.wrong_accepted);
+    assert!(pair.verified);
+    assert!(pair.speedup_ratio >= 4.2);
+    assert_eq!(pair.baseline_code, base_fast);
+    assert_eq!(pair.optimized_code, opt_fast);
+    assert!(pair.chosen.contains(opt_fast));
+    assert!(pair.rejected.contains(base_fast));
 }

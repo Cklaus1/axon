@@ -42,12 +42,14 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -56,6 +58,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+try:
+    import rsi_knowledge_ledger as _rsi_ledger  # type: ignore
+except Exception:
+    _rsi_ledger = None
 
 try:  # tz database may be absent on slim images; fall back to fixed EST/EDT
     from zoneinfo import ZoneInfo
@@ -70,6 +81,8 @@ LOCK_PATH = TELEMETRY_DIR / ".auto_upgrade.lock"
 LEDGER_PATH = TELEMETRY_DIR / "auto_upgrade_ledger.jsonl"
 STATUS_MD_PATH = TELEMETRY_DIR / "AUTO_UPGRADE_STATUS.md"
 LAST_SHAS_PATH = TELEMETRY_DIR / "last_deployed_shas.json"
+SUPEROPT_LOCKFILE_PATH = TELEMETRY_DIR / "superopt.lock.json"
+SELFBENCH_BASELINE_PATH = TELEMETRY_DIR / "axon_tools_perf_baseline.json"
 EDITSWAP_MANIFEST = Path("/var/lib/axon-forge/editswap/active/eval_manifest.json")
 
 # Blackout: 3:50 AM - 7:05 AM America/New_York (guards the 4:00-7:00 AM ET
@@ -83,6 +96,7 @@ CERE_GPU0_STATUS = Path("/run/cere-inkling-dev/status.json")
 WARM_WEIGHTLAB_UNIT = "axon-forge-warm-weightlab.service"
 
 AXON_REPO = "/home/cklaus/projects/axon"
+SELFBENCH_SCRIPT = Path(AXON_REPO) / "tools" / "axon_selfbench" / "axon_selfbench.py"
 CERE_REPO = "/home/cklaus/projects/aicoding/cere/ai-cere"
 EVO_CERE_REPO = "/home/cklaus/projects/aicoding/ai-cere"
 EVO_HOST = "evo"
@@ -322,6 +336,356 @@ def save_last_shas(shas: dict[str, str], path: Path = LAST_SHAS_PATH) -> None:
     os.replace(tmp, path)
 
 
+def inspect_superopt_lockfile(
+    lockfile_path: Path = SUPEROPT_LOCKFILE_PATH,
+) -> dict[str, Any]:
+    """Read verified `WrongAcc == 0` entries from `superopt.lock.json` and quarantine poisoned ones.
+
+    Returns a telemetry/status summary exposing:
+      - `present`: bool
+      - `path`: str
+      - `lockfile_sha256`: hex SHA-256 of the lockfile bytes (or None if absent)
+      - `schema_version`: int | None
+      - `total_entries`: int
+      - `verified_wins`: list of verified (`wrong_acc == 0`) entry summaries
+      - `verified_wins_count`: int
+      - `quarantined_nonzero_wa`: list of poisoned (`wrong_acc != 0` / `wrong_accepted`) entries
+      - `quarantined_count`: int
+      - `status`: "ok" | "empty" | "absent" | "quarantined_poison" | "invalid_json"
+    """
+    p = Path(lockfile_path)
+    if not p.is_file():
+        return {
+            "present": False,
+            "path": str(p),
+            "lockfile_sha256": None,
+            "schema_version": None,
+            "total_entries": 0,
+            "verified_wins": [],
+            "verified_wins_count": 0,
+            "quarantined_nonzero_wa": [],
+            "quarantined_count": 0,
+            "status": "absent",
+        }
+    try:
+        raw_bytes = p.read_bytes()
+    except OSError as exc:
+        return {
+            "present": False,
+            "path": str(p),
+            "lockfile_sha256": None,
+            "schema_version": None,
+            "total_entries": 0,
+            "verified_wins": [],
+            "verified_wins_count": 0,
+            "quarantined_nonzero_wa": [],
+            "quarantined_count": 0,
+            "status": "unreadable",
+            "error": str(exc),
+        }
+    lock_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        return {
+            "present": True,
+            "path": str(p),
+            "lockfile_sha256": lock_sha,
+            "schema_version": None,
+            "total_entries": 0,
+            "verified_wins": [],
+            "verified_wins_count": 0,
+            "quarantined_nonzero_wa": [],
+            "quarantined_count": 0,
+            "status": "invalid_json",
+            "error": str(exc),
+        }
+
+    schema_ver = doc.get("schema_version") if isinstance(doc, dict) else None
+    raw_entries = doc.get("entries") if isinstance(doc, dict) else None
+    items: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_entries, dict):
+        for k, v in sorted(raw_entries.items()):
+            if isinstance(v, dict):
+                items.append((str(k), v))
+    elif isinstance(raw_entries, list):
+        for idx, v in enumerate(raw_entries):
+            if isinstance(v, dict):
+                items.append((str(v.get("input_sha256") or v.get("fn_name") or idx), v))
+
+    verified_wins: list[dict[str, Any]] = []
+    quarantined_nonzero_wa: list[dict[str, Any]] = []
+
+    for entry_key, entry in items:
+        raw_wa = entry.get("wrong_acc")
+        if raw_wa is None:
+            raw_wa = entry.get("WrongAcc", 0)
+        try:
+            wa_int = int(raw_wa) if raw_wa is not None else 0
+        except (TypeError, ValueError):
+            wa_int = 1
+        wa_flag = bool(entry.get("wrong_accepted", False))
+        fn_name = str(entry.get("fn_name") or entry_key)
+        in_sha = str(entry.get("input_sha256") or entry_key)
+        if wa_int != 0 or wa_flag:
+            quarantined_nonzero_wa.append({
+                "key": entry_key,
+                "fn_name": fn_name,
+                "input_sha256": in_sha,
+                "wrong_acc": wa_int if wa_int != 0 else 1,
+                "reason": "wrong_acc_nonzero",
+            })
+        else:
+            verified_wins.append({
+                "key": entry_key,
+                "fn_name": fn_name,
+                "input_sha256": in_sha,
+                "candidate_sha256": str(entry.get("candidate_sha256") or ""),
+                "source_lang": str(entry.get("source_lang") or "c"),
+                "speedup_ratio": float(entry.get("speedup_ratio") or 1.0),
+                "strategy": str(entry.get("strategy") or ""),
+                "wrong_acc": 0,
+            })
+
+    if quarantined_nonzero_wa:
+        status = "quarantined_poison"
+    elif verified_wins:
+        status = "ok"
+    else:
+        status = "empty"
+
+    return {
+        "present": True,
+        "path": str(p),
+        "lockfile_sha256": lock_sha,
+        "schema_version": schema_ver,
+        "total_entries": len(items),
+        "verified_wins": verified_wins,
+        "verified_wins_count": len(verified_wins),
+        "quarantined_nonzero_wa": quarantined_nonzero_wa,
+        "quarantined_count": len(quarantined_nonzero_wa),
+        "status": status,
+    }
+
+
+def _parse_selfbench_payload(res: dict[str, Any], out_dir: Path) -> dict[str, Any] | None:
+    """Parse JSON output from `axon_selfbench.py --compare --json` or fallback history file."""
+    stdout = str(res.get("stdout") or "").strip()
+    if stdout:
+        try:
+            obj = json.loads(stdout)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            # Handle any leading log lines before the JSON object
+            idx = stdout.find("{")
+            if idx >= 0:
+                try:
+                    obj = json.loads(stdout[idx:])
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    pass
+    hist = out_dir / "axon_tools_perf_history.jsonl"
+    if hist.is_file():
+        lines = [ln.strip() for ln in hist.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    return {"snapshot": obj, "comparison": obj.get("comparison")}
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def run_axon_selfbench_gate(
+    suite: str = "axon-vm",
+    trials: int = 2,
+    baseline_path: Path = SELFBENCH_BASELINE_PATH,
+    *,
+    runner: Runner | None = None,
+    selfbench_script: Path = SELFBENCH_SCRIPT,
+    timeout: int = 600,
+) -> tuple[bool, dict[str, Any]]:
+    """Run `tools/axon_selfbench/axon_selfbench.py --compare` as a hard deployment gate.
+
+    - Fail-open with `status == "skipped_no_baseline"` when `baseline_path` does not exist.
+    - Hard-FAILS (`ok=False`) if ANY benchmark reports `wrong_acc != 0` / `FAILED_CORRECTNESS`
+      or verdict `REGRESSED` (`> 5%` slower than baseline).
+    """
+    baseline = Path(baseline_path)
+    if not baseline.is_file():
+        return True, {
+            "ok": True,
+            "status": "skipped_no_baseline",
+            "suite": suite,
+            "trials": int(trials),
+            "baseline_path": str(baseline),
+            "overall_verdict": "SKIPPED_NO_BASELINE",
+            "wrong_acc_failures": [],
+            "regressed": [],
+            "counts": {},
+        }
+
+    script = Path(selfbench_script)
+    if runner is None and not script.is_file():
+        return True, {
+            "ok": True,
+            "status": "skipped_no_script",
+            "suite": suite,
+            "trials": int(trials),
+            "baseline_path": str(baseline),
+            "overall_verdict": "SKIPPED_NO_SCRIPT",
+            "wrong_acc_failures": [],
+            "regressed": [],
+            "counts": {},
+        }
+
+    run_fn = runner or default_runner
+    with tempfile.TemporaryDirectory(prefix="axon_selfbench_gate_") as td:
+        out_dir = Path(td)
+        argv = [
+            sys.executable,
+            str(script),
+            "--compare",
+            "--suite",
+            str(suite),
+            "--trials",
+            str(max(1, int(trials))),
+            "--baseline",
+            str(baseline),
+            "--out-dir",
+            str(out_dir),
+            "--json",
+        ]
+        res = run_fn(argv, timeout=timeout)
+        payload = _parse_selfbench_payload(res, out_dir)
+
+    if payload is None:
+        ok = bool(res.get("ok"))
+        return ok, {
+            "ok": ok,
+            "status": "passed" if ok else "failed_error",
+            "suite": suite,
+            "trials": int(trials),
+            "baseline_path": str(baseline),
+            "rc": int(res.get("rc", -1)),
+            "overall_verdict": "PASS" if ok else "ERROR",
+            "wrong_acc_failures": [],
+            "regressed": [],
+            "counts": {},
+            "stderr": str(res.get("stderr") or "")[-300:],
+        }
+
+    comparison = payload.get("comparison") if isinstance(payload.get("comparison"), dict) else None
+    if comparison is None and "rows" in payload:
+        comparison = payload
+    snapshot = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else {}
+
+    rows: list[dict[str, Any]] = []
+    if isinstance(comparison, dict) and isinstance(comparison.get("rows"), list):
+        rows = [r for r in comparison["rows"] if isinstance(r, dict)]
+    benchmarks: list[dict[str, Any]] = []
+    if isinstance(snapshot.get("benchmarks"), list):
+        benchmarks = [b for b in snapshot["benchmarks"] if isinstance(b, dict)]
+
+    wrong_acc_failures: list[dict[str, Any]] = []
+    regressed: list[dict[str, Any]] = []
+    seen_wa: set[str] = set()
+    seen_reg: set[str] = set()
+
+    for item in rows + benchmarks:
+        bid = str(item.get("bench_id") or "unknown")
+        raw_wa = item.get("wrong_acc", 0)
+        try:
+            wa = int(raw_wa) if raw_wa is not None else 0
+        except (TypeError, ValueError):
+            wa = 1
+        verdict = str(item.get("verdict") or "").upper()
+        corr_ok = item.get("correctness_ok")
+        status_field = str(item.get("status") or "ok").lower()
+
+        if (wa != 0 or verdict == "FAILED_CORRECTNESS" or (status_field == "ok" and corr_ok is False)) and bid not in seen_wa:
+            seen_wa.add(bid)
+            wrong_acc_failures.append({
+                "bench_id": bid,
+                "wrong_acc": wa,
+                "correctness_ok": corr_ok,
+                "verdict": verdict or "FAILED_CORRECTNESS",
+            })
+
+        delta_pct = item.get("delta_pct")
+        try:
+            delta_val = float(delta_pct) if delta_pct is not None else None
+        except (TypeError, ValueError):
+            delta_val = None
+        if (verdict == "REGRESSED" or (delta_val is not None and delta_val > 5.0)) and bid not in seen_reg:
+            seen_reg.add(bid)
+            regressed.append({
+                "bench_id": bid,
+                "delta_pct": delta_val,
+                "speedup_ratio": item.get("speedup_ratio"),
+                "verdict": verdict or "REGRESSED",
+            })
+
+    overall = str((comparison or {}).get("overall_verdict") or "").upper()
+    counts = dict((comparison or {}).get("counts") or {}) if isinstance(comparison, dict) else {}
+
+    if wrong_acc_failures or overall == "FAILED_CORRECTNESS":
+        return False, {
+            "ok": False,
+            "status": "failed_wrong_acc",
+            "suite": suite,
+            "trials": int(trials),
+            "baseline_path": str(baseline),
+            "rc": int(res.get("rc", 1)),
+            "overall_verdict": overall or "FAILED_CORRECTNESS",
+            "wrong_acc_failures": wrong_acc_failures,
+            "regressed": regressed,
+            "counts": counts,
+        }
+    if regressed or overall == "REGRESSED":
+        return False, {
+            "ok": False,
+            "status": "failed_regression",
+            "suite": suite,
+            "trials": int(trials),
+            "baseline_path": str(baseline),
+            "rc": int(res.get("rc", 1)),
+            "overall_verdict": overall or "REGRESSED",
+            "wrong_acc_failures": wrong_acc_failures,
+            "regressed": regressed,
+            "counts": counts,
+        }
+    if not res.get("ok") and overall not in ("PASS", "IMPROVED", "NEW"):
+        return False, {
+            "ok": False,
+            "status": "failed_error",
+            "suite": suite,
+            "trials": int(trials),
+            "baseline_path": str(baseline),
+            "rc": int(res.get("rc", 1)),
+            "overall_verdict": overall or "ERROR",
+            "wrong_acc_failures": wrong_acc_failures,
+            "regressed": regressed,
+            "counts": counts,
+            "stderr": str(res.get("stderr") or "")[-300:],
+        }
+    return True, {
+        "ok": True,
+        "status": "passed",
+        "suite": suite,
+        "trials": int(trials),
+        "baseline_path": str(baseline),
+        "rc": int(res.get("rc", 0)),
+        "overall_verdict": overall or "PASS",
+        "wrong_acc_failures": [],
+        "regressed": [],
+        "counts": counts,
+    }
+
+
 def render_status_md(runs: list[dict[str, Any]]) -> str:
     lines = ["# Axon Ecosystem Auto-Upgrade Status", ""]
     if not runs:
@@ -329,7 +693,17 @@ def render_status_md(runs: list[dict[str, Any]]) -> str:
     last = runs[-1]
     lines += [f"- last run: {last.get('started_utc', '-')} ({last.get('mode', '-')})",
               f"- blackout active at start: {last.get('blackout_active')}",
-              f"- blackout window: {BLACKOUT_LABEL} (GPU0 / GPU1 / evo hard guard)", "",
+              f"- blackout window: {BLACKOUT_LABEL} (GPU0 / GPU1 / evo hard guard)"]
+    lock_info = last.get("superopt_lockfile")
+    if isinstance(lock_info, dict):
+        sha_short = (str(lock_info.get("lockfile_sha256") or "-")[:12])
+        lines.append(
+            f"- superopt lockfile: status={lock_info.get('status', '-')} "
+            f"verified_wins={lock_info.get('verified_wins_count', len(lock_info.get('verified_wins') or []))} "
+            f"quarantined_nonzero_wa={lock_info.get('quarantined_count', len(lock_info.get('quarantined_nonzero_wa') or []))} "
+            f"sha256={sha_short}"
+        )
+    lines += ["",
               "| component | status | head | wall_ms | detail |",
               "|---|---|---|---|---|"]
     for c in last.get("components", []):
@@ -347,16 +721,22 @@ def write_status_md(runs: list[dict[str, Any]], path: Path = STATUS_MD_PATH) -> 
     os.replace(tmp, path)
 
 
-def status_report(path: Path = LEDGER_PATH) -> dict[str, Any]:
+def status_report(
+    path: Path = LEDGER_PATH,
+    lockfile_path: Path | None = None,
+) -> dict[str, Any]:
     runs = read_ledger(path)
+    lf_path = lockfile_path if lockfile_path is not None else (Path(path).parent / SUPEROPT_LOCKFILE_PATH.name)
+    lock_summary = inspect_superopt_lockfile(lf_path)
     if not runs:
-        return {"schema": SCHEMA, "runs": 0, "components": {}}
+        return {"schema": SCHEMA, "runs": 0, "components": {}, "superopt_lockfile": lock_summary}
     last = runs[-1]
     comps = {c["component"]: {"status": c["status"], "head": c.get("head", ""),
                               "detail": c.get("detail", "")}
              for c in last.get("components", [])}
     return {"schema": SCHEMA, "runs": len(runs),
-            "last_run_utc": last.get("started_utc", ""), "components": comps}
+            "last_run_utc": last.get("started_utc", ""), "components": comps,
+            "superopt_lockfile": lock_summary}
 
 
 @dataclass
@@ -402,6 +782,9 @@ class Paths:
     compilebench: Path = COMPILEBENCH
     front_bin: Path = FRONT_BIN_DIR / "inkling-dev-front"
     editswap_manifest: Path = EDITSWAP_MANIFEST
+    superopt_lockfile: Path | None = None
+    selfbench_baseline: Path | None = None
+    selfbench_script: Path = SELFBENCH_SCRIPT
 
     @property
     def last_shas(self) -> Path:
@@ -418,6 +801,16 @@ class Paths:
     @property
     def lock(self) -> Path:
         return self.state_dir / LOCK_PATH.name
+
+    @property
+    def lockfile(self) -> Path:
+        return (self.superopt_lockfile if self.superopt_lockfile is not None
+                else self.state_dir / SUPEROPT_LOCKFILE_PATH.name)
+
+    @property
+    def baseline(self) -> Path:
+        return (self.selfbench_baseline if self.selfbench_baseline is not None
+                else self.state_dir / SELFBENCH_BASELINE_PATH.name)
 
 
 def find_keys(obj: Any, names: set[str]) -> list[Any]:
@@ -454,7 +847,10 @@ class AutoUpgrader:
                  paths: Paths | None = None,
                  components: list[Component] | None = None,
                  operator_token: str | None = None,
-                 probe_retries: int = 6, probe_delay: float = 5.0) -> None:
+                 probe_retries: int = 6, probe_delay: float = 5.0,
+                 skip_selfbench: bool = False,
+                 selfbench_suite: str = "axon-vm",
+                 selfbench_trials: int = 2) -> None:
         self.apply = apply
         self.only = only
         self.runner = runner or default_runner
@@ -470,6 +866,9 @@ class AutoUpgrader:
                                else os.environ.get("CERE_DEV_FRONT_OPERATOR_TOKEN"))
         self.probe_retries = probe_retries
         self.probe_delay = probe_delay
+        self.skip_selfbench = skip_selfbench
+        self.selfbench_suite = selfbench_suite
+        self.selfbench_trials = selfbench_trials
         self.last_shas = load_last_shas(self.paths.last_shas)
         self.results: list[dict[str, Any]] = []
 
@@ -684,9 +1083,22 @@ class AutoUpgrader:
         if not build["ok"] or not built.is_file():
             self._record(comp.name, "failed_build", head, build["stderr"][-160:], t0)
             return
+        rt_dir = self.paths.compilebench / ".toolchains" / "axon-runtime"
+        snap_json = self.paths.compilebench / ".toolchains" / "axon-src" / "SNAPSHOT.json"
+        if rt_dir.is_dir():
+            for profile, extra in (("release", ["--release"]), ("debug", [])):
+                rt_build = self.runner(
+                    ["cargo", "build", *extra, "-p", "axon-rt", "-p", "axon-rt-ai"],
+                    cwd=comp.repo, timeout=3600)
+                if not rt_build["ok"]:
+                    self._record(comp.name, "failed_build", head,
+                                 f"axon-rt ({profile}): " + rt_build["stderr"][-160:], t0)
+                    return
         target = self.paths.axon_target / "release" / "axon"
         toml = self.paths.toolchains_toml
         bak, toml_bak = target.with_name("axon.prev"), toml.with_name(toml.name + ".prev")
+        snap_bak = snap_json.with_name("SNAPSHOT.json.prev")
+        rt_backups: list[tuple[Path, Path]] = []
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.is_file():
@@ -701,15 +1113,70 @@ class AutoUpgrader:
                                   rf'\g<1>"{head}"', old_toml, count=1, flags=re.M)
             if n:
                 toml.write_text(new_toml, encoding="utf-8")
+            # Keep compilebench provenance (SNAPSHOT.json + axon-runtime RUNTIME.json)
+            # in sync with toolchains.toml so probe.py does not fail with SNAPSHOT_MISMATCH.
+            if snap_json.is_file():
+                shutil.copy2(snap_json, snap_bak)
+                try:
+                    snap_doc = json.loads(snap_json.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    snap_doc = {"source": comp.repo}
+                subj = self._git(comp.repo, "log", "-1", "--format=%s", head)
+                snap_doc.update({
+                    "source": comp.repo,
+                    "commit": head,
+                    "subject": subj["stdout"].strip() if subj["ok"] else snap_doc.get("subject", ""),
+                    "dirty": False,
+                    "snapshot_utc": _iso(self.clock()),
+                })
+                snap_json.write_text(json.dumps(snap_doc, indent=2) + "\n", encoding="utf-8")
+            if rt_dir.is_dir():
+                rustc_res = self.runner(["rustc", "--version"], cwd=comp.repo, timeout=30)
+                rustc_ver = rustc_res["stdout"].strip() if rustc_res["ok"] else ""
+                for profile in ("release", "debug"):
+                    prof_dir = rt_dir / profile
+                    prof_dir.mkdir(parents=True, exist_ok=True)
+                    libs_meta: dict[str, dict[str, Any]] = {}
+                    for lib_name in ("libaxon_rt.a", "libaxon_rt_ai.a"):
+                        src_lib = Path(comp.repo) / "target" / profile / lib_name
+                        dst_lib = prof_dir / lib_name
+                        if src_lib.is_file():
+                            if dst_lib.is_file():
+                                lib_bak = dst_lib.with_name(lib_name + ".prev")
+                                shutil.copy2(dst_lib, lib_bak)
+                                rt_backups.append((lib_bak, dst_lib))
+                            staged_lib = dst_lib.with_name(lib_name + ".new")
+                            shutil.copy2(src_lib, staged_lib)
+                            os.replace(staged_lib, dst_lib)
+                        if dst_lib.is_file():
+                            raw = dst_lib.read_bytes()
+                            libs_meta[lib_name] = {
+                                "bytes": len(raw),
+                                "sha256": hashlib.sha256(raw).hexdigest(),
+                            }
+                    rt_json = prof_dir / "RUNTIME.json"
+                    if rt_json.is_file():
+                        rt_json_bak = prof_dir / "RUNTIME.json.prev"
+                        shutil.copy2(rt_json, rt_json_bak)
+                        rt_backups.append((rt_json_bak, rt_json))
+                        try:
+                            prev_rt = json.loads(rt_json.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            prev_rt = {}
+                    else:
+                        prev_rt = {}
+                    rt_doc = {
+                        "profile": profile,
+                        "rustc": rustc_ver or prev_rt.get("rustc", ""),
+                        "snapshot_commit": head,
+                        "libs": libs_meta,
+                    }
+                    rt_json.write_text(json.dumps(rt_doc, indent=2) + "\n", encoding="utf-8")
         except OSError as exc:
             self._record(comp.name, "failed_install", head, str(exc), t0)
             return
-        oracle = self.runner(
-            [sys.executable, "harness/run.py", "--bench", "hello", "--lang", "axon",
-             "--runs", "1", "--compile-runs", "1", "--no-profile", "--no-drop-caches"],
-            cwd=str(self.paths.compilebench), timeout=1800)
-        if not self.oracle_clean(oracle):
-            rolled = []
+        def _rollback_compiler() -> list[str]:
+            rolled: list[str] = []
             try:
                 if bak.is_file():
                     os.replace(bak, target)
@@ -717,13 +1184,70 @@ class AutoUpgrader:
                 if toml_bak.is_file():
                     os.replace(toml_bak, toml)
                     rolled.append("toolchains.toml")
+                if snap_bak.is_file():
+                    os.replace(snap_bak, snap_json)
+                    rolled.append("SNAPSHOT.json")
+                for bpath, dpath in rt_backups:
+                    if bpath.is_file():
+                        os.replace(bpath, dpath)
+                if rt_backups:
+                    rolled.append("axon-runtime")
             except OSError as exc:
                 rolled.append(f"ROLLBACK FAILED: {exc}")
+            return rolled
+
+        oracle = self.runner(
+            [sys.executable, "harness/run.py", "--bench", "hello", "--lang", "axon",
+             "--runs", "1", "--compile-runs", "1", "--no-profile", "--no-drop-caches"],
+            cwd=str(self.paths.compilebench), timeout=1800)
+        if not self.oracle_clean(oracle):
+            rolled = _rollback_compiler()
+            diag = (oracle.get("stdout") or oracle.get("stderr") or "").strip().splitlines()
+            tail = diag[-1][:140] if diag else "no output"
             self._record(comp.name, "failed_oracle", head,
-                         f"1-bench oracle failed (WrongAcc must be 0); rolled {rolled}",
+                         f"1-bench oracle failed (WrongAcc must be 0): {tail}; rolled {rolled}",
                          t0, rolled=rolled)
             return
-        self._done(comp, head, "rebuilt, ref updated, 1-bench oracle WrongAcc==0", t0)
+
+        if not self.skip_selfbench:
+            sb_ok, sb_info = run_axon_selfbench_gate(
+                suite=self.selfbench_suite,
+                trials=self.selfbench_trials,
+                baseline_path=self.paths.baseline,
+                runner=self.runner,
+                selfbench_script=self.paths.selfbench_script,
+            )
+            if not sb_ok:
+                rolled = _rollback_compiler()
+                sb_status = str(sb_info.get("status") or "failed_selfbench")
+                sb_verdict = str(sb_info.get("overall_verdict") or sb_status)
+                self._record(
+                    comp.name,
+                    "failed_selfbench",
+                    head,
+                    f"axon-selfbench gate failed ({sb_status}/{sb_verdict}); rolled {rolled}",
+                    t0,
+                    rolled=rolled,
+                    selfbench=sb_info,
+                )
+                return
+        else:
+            sb_info = {
+                "ok": True,
+                "status": "skipped_by_flag",
+                "suite": self.selfbench_suite,
+                "trials": self.selfbench_trials,
+            }
+
+        self.last_shas[comp.name] = head
+        self._record(
+            comp.name,
+            "deployed",
+            head,
+            f"rebuilt, ref+provenance updated, 1-bench oracle WrongAcc==0, selfbench={sb_info.get('status')}",
+            t0,
+            selfbench=sb_info,
+        )
 
     @staticmethod
     def oracle_clean(res: dict[str, Any]) -> bool:
@@ -1054,16 +1578,23 @@ class AutoUpgrader:
                              f"{type(exc).__name__}: {exc}", time.monotonic())
         if self.apply:
             save_last_shas(self.last_shas, self.paths.last_shas)
+        superopt_lockfile = inspect_superopt_lockfile(self.paths.lockfile)
         return {"schema": SCHEMA, "mode": "apply" if self.apply else "dry_run",
                 "started_utc": _iso(started), "finished_utc": _iso(self.clock()),
                 "wall_ms": round((time.monotonic() - t_start) * 1000, 2),
                 "only": self.only, "blackout_active": in_blackout(started),
+                "superopt_lockfile": superopt_lockfile,
                 "components": self.results}
 
 
 def record_run(record: dict[str, Any], paths: Paths) -> None:
     append_ledger(record, paths.ledger)
     write_status_md(read_ledger(paths.ledger)[-200:], paths.status_md)
+    if _rsi_ledger is not None:
+        try:
+            _rsi_ledger.record_auto_upgrade_run(record, telemetry_dir=paths.state_dir)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- self-test
@@ -1097,6 +1628,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--component", choices=COMPONENT_NAMES)
     ap.add_argument("--status", action="store_true", help="print last-run status")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--skip-selfbench", action="store_true",
+                    help="skip axon-selfbench regression/WrongAcc gate (emergency fast runs)")
     ap.add_argument("--state-dir", default=str(TELEMETRY_DIR), help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     paths = Paths(state_dir=Path(args.state_dir))
@@ -1106,12 +1639,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["ok"] else 1
     if args.status:
-        print(json.dumps(status_report(paths.ledger), indent=2, sort_keys=True))
+        print(json.dumps(status_report(paths.ledger, lockfile_path=paths.lockfile), indent=2, sort_keys=True))
         return 0
     apply = args.apply and not args.dry_run      # --dry-run always wins
     try:
         with exclusive_lock(paths.lock):
-            record = AutoUpgrader(apply=apply, only=args.component, paths=paths).run()
+            record = AutoUpgrader(
+                apply=apply, only=args.component, paths=paths,
+                skip_selfbench=args.skip_selfbench,
+            ).run()
             record_run(record, paths)
     except LockBusy as exc:
         print(json.dumps({"schema": SCHEMA, "status": "skipped_locked",

@@ -306,7 +306,7 @@ def p1_multihead_decide(prompt: str, context: dict[str, Any] | None = None) -> d
     return cli.decide(prompt, context)
 
 
-def parse_fusen_mode(model_id: str) -> str:
+def _parse_fusen_mode_py(model_id: str) -> str:
     """Map `(claude-)?fusen(-fast|-max|-local)?` or `(claude-)?gemini-*` -> routing mode."""
     mg = _GEMINI_MODEL_RE.match((model_id or "").strip())
     if mg:
@@ -331,7 +331,7 @@ _DOMAIN_WEB_RE = re.compile(
 )
 
 
-def classify_escalation_domain(prompt: str) -> str:
+def _classify_escalation_domain_py(prompt: str) -> str:
     """Pure classifier: `systems_security_compiler` | `web_app_dev` | `general`.
 
     Frontier Claude shows 27-73 s slowdowns on systems/security/compiler/harness/RSI/CUDA/kernel
@@ -343,6 +343,25 @@ def classify_escalation_domain(prompt: str) -> str:
     if _DOMAIN_WEB_RE.search(text):
         return "web_app_dev"
     return "general"
+
+
+# Lever #3: Optional native C/LLVM-LTO acceleration via `axon-polyglot` (opt-out via
+# `FUSEN_DISABLE_POLYGLOT_ACCEL=1`; 100% identical pure-Python fallback if unavailable).
+_POLYGLOT_ACCEL: Any = None
+parse_fusen_mode = _parse_fusen_mode_py
+classify_escalation_domain = _classify_escalation_domain_py
+score_prompt_complexity: Callable[..., float] | None = None
+try:
+    if os.environ.get("FUSEN_DISABLE_POLYGLOT_ACCEL", "").strip().lower() not in ("1", "true", "yes", "on"):
+        import fusen_polyglot_accel as _fpa
+
+        _POLYGLOT_ACCEL = _fpa.get_default_accel()
+        if _POLYGLOT_ACCEL.is_accelerated():
+            parse_fusen_mode = _POLYGLOT_ACCEL.parse_fusen_mode
+            classify_escalation_domain = _POLYGLOT_ACCEL.classify_escalation_domain
+        score_prompt_complexity = _POLYGLOT_ACCEL.score_complexity
+except Exception:  # pragma: no cover - degraded mode
+    _POLYGLOT_ACCEL = None
 
 
 def _load_gemini_api_key() -> str:
@@ -1543,6 +1562,60 @@ def select_cere_loop_gear(
         return 1, "trivial_turn"
 
     return 2, "standard_thinking"
+
+
+# Twist #1: Task-Mode Header Routing Policy (`X-Cere-Loop-Gear` + `X-Cere-Diag-Code`)
+LOOPED_V5_TASK_MODES: tuple[str, ...] = (
+    "direct",
+    "standard",
+    "repair",
+    "hard_single_shot",
+    "in_repo",
+)
+
+
+def select_looped_v5_headers(
+    mode: str = "standard",
+    diag_code: int | None = None,
+    in_repo: bool = False,
+    *,
+    hard_gear: int = 3,
+) -> dict[str, str]:
+    """Build clean Looped-Qwen3.8-Coder-v5 task-mode routing headers.
+
+    Policy (Twist #1):
+      - `direct`: Gear 1 (`T=1`, 100% Direct parity, never emits `X-Cere-Diag-Code`).
+      - `standard` / `repair`: Gear 2 (`T=2`) + `X-Cere-Diag-Code` when `1 <= diag_code <= 63`.
+      - `hard_single_shot`: Gear 2 or 3 (`hard_gear` clamped to `{2, 3}`, default `3`)
+        + `X-Cere-Diag-Code` when `1 <= diag_code <= 63`.
+      - `in_repo` (or `in_repo=True` on non-direct/non-hard modes): Gear 2 (`T=2`,
+        RepoMem `tau=0.45` active) + `X-Cere-Diag-Code` when `1 <= diag_code <= 63`.
+    """
+    norm = (mode or "standard").strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in ("direct", "no_thinking", "fast_direct"):
+        return {"X-Cere-Loop-Gear": "1"}
+
+    if norm in ("hard_single_shot", "hard", "frontier", "single_shot_hard"):
+        gear = 3 if int(hard_gear) >= 3 else 2
+    elif norm in ("in_repo", "repo", "repo_symbol"):
+        gear = 2
+    elif norm in ("repair", "standard"):
+        gear = 2
+    else:
+        gear = 2
+
+    if in_repo and norm not in ("hard_single_shot", "hard", "frontier", "single_shot_hard"):
+        gear = 2
+
+    headers: dict[str, str] = {"X-Cere-Loop-Gear": str(gear)}
+    if diag_code is not None:
+        try:
+            dc = int(diag_code)
+        except (TypeError, ValueError):
+            dc = 0
+        if 1 <= dc <= 63:
+            headers["X-Cere-Diag-Code"] = str(dc)
+    return headers
 
 
 def derive_session_affinity_key(hdrs: dict[str, Any] | None, body: dict[str, Any] | None) -> str:
@@ -3557,11 +3630,40 @@ class FusenRouterEngine:
             loop_gear_hdrs: dict[str, str] = {}
             qwen_extra_hdrs = dict(trace_hdrs)
             if is_loopgate_qwen or use_qwen_tee:
-                loop_gear, _loop_gear_reason = select_cere_loop_gear(
-                    clean_body, incoming_headers, prompt=prompt
-                )
-                qwen_extra_hdrs["X-Cere-Loop-Gear"] = str(loop_gear)
-                loop_gear_hdrs["X-Fusen-Loop-Gear"] = str(loop_gear)
+                task_mode_hdr = _hdr_ci(incoming_headers, "x-fusen-task-mode")
+                diag_hdr_raw = _hdr_ci(incoming_headers, "x-cere-diag-code")
+                in_repo_hdr = _hdr_ci(incoming_headers, "x-fusen-in-repo").lower() in ("1", "true", "yes")
+                diag_hdr_val: int | None = None
+                if diag_hdr_raw:
+                    try:
+                        parsed_dc = int(diag_hdr_raw)
+                        if 1 <= parsed_dc <= 63:
+                            diag_hdr_val = parsed_dc
+                    except ValueError:
+                        diag_hdr_val = None
+                if task_mode_hdr:
+                    explicit_g = _hdr_ci(incoming_headers, "x-cere-loop-gear")
+                    hard_g = 2 if explicit_g == "2" else 3
+                    v5_hdrs = select_looped_v5_headers(
+                        mode=task_mode_hdr,
+                        diag_code=diag_hdr_val,
+                        in_repo=in_repo_hdr,
+                        hard_gear=hard_g,
+                    )
+                    qwen_extra_hdrs.update(v5_hdrs)
+                    loop_gear = int(v5_hdrs["X-Cere-Loop-Gear"])
+                    loop_gear_hdrs["X-Fusen-Loop-Gear"] = str(loop_gear)
+                    if "X-Cere-Diag-Code" in v5_hdrs:
+                        loop_gear_hdrs["X-Fusen-Diag-Code"] = v5_hdrs["X-Cere-Diag-Code"]
+                else:
+                    loop_gear, _loop_gear_reason = select_cere_loop_gear(
+                        clean_body, incoming_headers, prompt=prompt
+                    )
+                    qwen_extra_hdrs["X-Cere-Loop-Gear"] = str(loop_gear)
+                    loop_gear_hdrs["X-Fusen-Loop-Gear"] = str(loop_gear)
+                    if diag_hdr_val is not None and loop_gear >= 2:
+                        qwen_extra_hdrs["X-Cere-Diag-Code"] = str(diag_hdr_val)
+                        loop_gear_hdrs["X-Fusen-Diag-Code"] = str(diag_hdr_val)
                 with self._lock:
                     gear_key = f"loop_gear_{loop_gear}"
                     self.stats[gear_key] = int(self.stats.get(gear_key, 0)) + 1

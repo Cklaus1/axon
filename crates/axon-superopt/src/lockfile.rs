@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const LOCKFILE_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_SUPEROPT_DAPO_OUT: &str =
+    "/var/lib/axon-forge/looped_coder_data/superopt_wins_dapo.jsonl";
+pub const SUPEROPT_DAPO_SCHEMA: &str = "axon.superopt.dapo_pair/1";
 
 #[derive(Debug, Error)]
 pub enum LockfileError {
@@ -27,6 +30,8 @@ pub struct LockEntry {
     pub fn_name: String,
     pub c_signature: String,
     pub source_lang: SourceLang,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_source: Option<String>,
     pub candidate_sha256: String,
     pub candidate_source: String,
     pub speedup_ratio: f64,
@@ -148,6 +153,119 @@ impl SuperoptLockfile {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Export verified (`wrong_acc == 0`, `speedup_ratio >= min_speedup`) lockfile wins
+    /// as Qwen3.8 v5 DAPO preference pairs (`baseline_code -> optimized_code`) in JSONL format.
+    pub fn export_dapo_pairs_jsonl(
+        &self,
+        out_path: impl AsRef<Path>,
+        min_speedup: f64,
+    ) -> Result<usize, LockfileError> {
+        let p = out_path.as_ref();
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut lines = String::new();
+        let mut exported = 0usize;
+
+        for entry in self.entries.values() {
+            if entry.wrong_acc != 0 || entry.speedup_ratio < min_speedup {
+                continue;
+            }
+            if entry.validate().is_err() {
+                continue;
+            }
+
+            let ext = entry.source_lang.file_extension();
+            let lang_label = match entry.source_lang {
+                SourceLang::C => "C",
+                SourceLang::LlvmIr => "LLVM IR",
+            };
+            let baseline_code = entry
+                .baseline_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "/* baseline kernel input_sha256={} */\n{};",
+                        entry.input_sha256, entry.c_signature
+                    )
+                });
+            let optimized_code = entry.candidate_source.trim().to_string();
+            if baseline_code == optimized_code || optimized_code.is_empty() {
+                continue;
+            }
+
+            let prompt = format!(
+                "Superoptimize the following {lang_label} function `{}` (`{}`) for maximum speed over clang -O3 with zero-tolerance equivalence (WrongAcc == 0):\n\n```{ext}\n{baseline_code}\n```",
+                entry.fn_name, entry.c_signature
+            );
+            let pair = SuperoptDapoPair {
+                schema: SUPEROPT_DAPO_SCHEMA.to_string(),
+                source: "superopt_wins".to_string(),
+                bucket: "superopt_verified_speedup".to_string(),
+                fn_name: entry.fn_name.clone(),
+                c_signature: entry.c_signature.clone(),
+                source_lang: entry.source_lang,
+                strategy: entry.strategy.clone(),
+                input_sha256: entry.input_sha256.clone(),
+                candidate_sha256: entry.candidate_sha256.clone(),
+                speedup_ratio: entry.speedup_ratio,
+                baseline_median_ns: entry.baseline_median_ns,
+                candidate_median_ns: entry.candidate_median_ns,
+                fuzz_cases_passed: entry.fuzz_cases_passed,
+                wrong_acc: 0,
+                wrong_accepted: false,
+                verified: true,
+                timestamp: entry.timestamp.clone(),
+                prompt,
+                rejected: format!("```{ext}\n{baseline_code}\n```"),
+                chosen: format!("```{ext}\n{optimized_code}\n```"),
+                baseline_code,
+                optimized_code,
+            };
+            lines.push_str(&serde_json::to_string(&pair)?);
+            lines.push('\n');
+            exported += 1;
+        }
+
+        let tmp_path = p.with_extension("jsonl.tmp");
+        fs::write(&tmp_path, lines)?;
+        fs::rename(&tmp_path, p)?;
+        Ok(exported)
+    }
+}
+
+/// Verified superopt win formatted as a Qwen3.8 v5 DAPO `(baseline -> optimized)` training pair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SuperoptDapoPair {
+    pub schema: String,
+    pub source: String,
+    pub bucket: String,
+    pub fn_name: String,
+    pub c_signature: String,
+    pub source_lang: SourceLang,
+    pub strategy: String,
+    pub input_sha256: String,
+    pub candidate_sha256: String,
+    pub speedup_ratio: f64,
+    pub baseline_median_ns: f64,
+    pub candidate_median_ns: f64,
+    pub fuzz_cases_passed: usize,
+    pub wrong_acc: u64,
+    pub wrong_accepted: bool,
+    pub verified: bool,
+    pub timestamp: String,
+    pub prompt: String,
+    pub baseline_code: String,
+    pub optimized_code: String,
+    pub rejected: String,
+    pub chosen: String,
 }
 
 /// Format current UTC wall-clock time as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) without external crates.
@@ -194,6 +312,7 @@ mod tests {
             fn_name: "f".into(),
             c_signature: "int64_t f(int64_t x)".into(),
             source_lang: SourceLang::C,
+            baseline_source: None,
             candidate_sha256: sha256_hex(src.as_bytes()),
             candidate_source: src.into(),
             speedup_ratio: 2.0,

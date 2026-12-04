@@ -982,5 +982,525 @@ class TestAblationBenchV2V5(unittest.TestCase):
                 self.assertEqual(sc_c["arms"][arm]["n_bugs"], 6)
 
 
+class TestTwist1AndTwist3(unittest.TestCase):
+    def test_twist1_cos_tau_045_defaults_and_presets(self) -> None:
+        # 1. Default cos_tau = 0.45 in train_looped_coder_v5 & ablation_bench_v2_v5
+        self.assertAlmostEqual(tv5.DEFAULT_REPO_MEM_COS_TAU, 0.45, places=6)
+        self.assertAlmostEqual(ab.DEFAULT_REPO_MEM_COS_TAU, 0.45, places=6)
+        keys = torch.eye(4, dtype=torch.float32)
+        vals = torch.eye(4, dtype=torch.float32)
+        rm = tv5.RepoSymbolMemoryModule(keys=keys, vals=vals, hc=4, hidden=16)
+        self.assertAlmostEqual(rm.cos_tau, 0.45, places=6)
+        args = tv5.build_arg_parser().parse_args(["--t2-acts", "/tmp/t2.pt", "--t1-acts", "/tmp/t1.pt"])
+        self.assertAlmostEqual(args.repo_mem_cos_tau, 0.45, places=6)
+
+        # 2. Verify all 3 Twist #1/#2 presets have exact env specs
+        p_code_only = ab.ABLATION_ARM_PRESETS["twist2_code_only_silent"]["env"]
+        self.assertEqual(p_code_only["CERE_LOOP_PASSES"], "2")
+        self.assertEqual(p_code_only["CERE_LOOP_POLICY"], "think_mode")
+        self.assertEqual(p_code_only["CERE_LOOP_LATENT_STEPS"], "1")
+        self.assertEqual(p_code_only["CERE_LOOP_LATENT_CODE_ONLY"], "1")
+
+        p_combo = ab.ABLATION_ARM_PRESETS["twist1_combo_tau45"]["env"]
+        self.assertEqual(p_combo["CERE_LOOP_PASSES"], "2")
+        self.assertEqual(p_combo["CERE_LOOP_POLICY"], "think_mode")
+        self.assertEqual(p_combo["CERE_LOOP_LATENT_STEPS"], "1")
+        self.assertEqual(p_combo["CERE_LOOP_DIAG_STEER"], "1")
+        self.assertEqual(p_combo["CERE_LOOP_REPO_MEM"], "1")
+        self.assertEqual(p_combo["CERE_LOOP_REPO_MEM_TAU"], "0.45")
+
+        p_diag = ab.ABLATION_ARM_PRESETS["twist2_plus_diag_repair"]["env"]
+        self.assertEqual(p_diag["CERE_LOOP_PASSES"], "2")
+        self.assertEqual(p_diag["CERE_LOOP_POLICY"], "think_mode")
+        self.assertEqual(p_diag["CERE_LOOP_LATENT_STEPS"], "1")
+        self.assertEqual(p_diag["CERE_LOOP_LATENT_CODE_ONLY"], "1")
+        self.assertEqual(p_diag["CERE_LOOP_DIAG_STEER"], "1")
+
+    def test_twist1_fusen_router_task_mode_headers(self) -> None:
+        forge_dir = _THIS_DIR.parent / "forge_inkling_eval"
+        if str(forge_dir) not in sys.path:
+            sys.path.insert(0, str(forge_dir))
+        import fusen_router as fr
+
+        # Direct -> gear 1, never sends diag code even if supplied
+        self.assertEqual(
+            fr.select_looped_v5_headers("direct", diag_code=7, in_repo=True),
+            {"X-Cere-Loop-Gear": "1"},
+        )
+        # Standard -> gear 2 (+ optional diag code)
+        self.assertEqual(
+            fr.select_looped_v5_headers("standard", diag_code=None, in_repo=False),
+            {"X-Cere-Loop-Gear": "2"},
+        )
+        self.assertEqual(
+            fr.select_looped_v5_headers("standard", diag_code=3, in_repo=False),
+            {"X-Cere-Loop-Gear": "2", "X-Cere-Diag-Code": "3"},
+        )
+        # Repair -> gear 2 + X-Cere-Diag-Code
+        self.assertEqual(
+            fr.select_looped_v5_headers("repair", diag_code=40, in_repo=False),
+            {"X-Cere-Loop-Gear": "2", "X-Cere-Diag-Code": "40"},
+        )
+        # Hard single-shot -> gear 3 (default) or gear 2 (when hard_gear=2)
+        self.assertEqual(
+            fr.select_looped_v5_headers("hard_single_shot", diag_code=None, in_repo=False),
+            {"X-Cere-Loop-Gear": "3"},
+        )
+        self.assertEqual(
+            fr.select_looped_v5_headers("hard_single_shot", diag_code=None, in_repo=False, hard_gear=2),
+            {"X-Cere-Loop-Gear": "2"},
+        )
+        # In-Repo -> gear 2
+        self.assertEqual(
+            fr.select_looped_v5_headers("in_repo", diag_code=None, in_repo=True),
+            {"X-Cere-Loop-Gear": "2"},
+        )
+        # Out-of-range diag_code (0, 64) omitted cleanly
+        self.assertEqual(
+            fr.select_looped_v5_headers("repair", diag_code=0, in_repo=False),
+            {"X-Cere-Loop-Gear": "2"},
+        )
+        self.assertEqual(
+            fr.select_looped_v5_headers("repair", diag_code=64, in_repo=False),
+            {"X-Cere-Loop-Gear": "2"},
+        )
+
+        # End-to-end FusenRouterEngine._execute_inference task-mode propagation
+        with tempfile.TemporaryDirectory(prefix="fusen_v5_hdr_") as td:
+            root = Path(td)
+            router = fr.FusenRouterEngine(
+                routing_log=root / "routing.jsonl",
+                memo_db=root / "memo.sqlite",
+            )
+            router.qwen_tee_url = "http://127.0.0.1:18308"
+            captured: list[dict[str, str]] = []
+
+            def fake_fwd(url, payload, incoming_headers, extra_headers, timeout_s=180.0):
+                captured.append(router._build_forward_headers(incoming_headers, extra_headers))
+                resp = {
+                    "id": "chatcmpl-v5",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+                }
+                return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+            router._forward_http = fake_fwd  # type: ignore[method-assign]
+            router.select_target = lambda *a, **kw: {  # type: ignore[method-assign]
+                "mode": "auto",
+                "tier": "tier_2_qwen_local",
+                "phase": "edit_refactor",
+                "domain": "coding",
+                "allow_cloud": True,
+                "upstream": "loopgate_qwen",
+                "upstream_model": "claude-qwen",
+            }
+            code, _, _, resp_hdrs = router._execute_inference(
+                "openai",
+                {"model": "fusen", "messages": [{"role": "user", "content": "Fix syntax error in parser.py"}]},
+                {"X-Fusen-Task-Mode": "repair", "X-Cere-Diag-Code": "1"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(captured[-1].get("X-Cere-Loop-Gear"), "2")
+            self.assertEqual(captured[-1].get("X-Cere-Diag-Code"), "1")
+            self.assertEqual(resp_hdrs.get("X-Fusen-Loop-Gear"), "2")
+            self.assertEqual(resp_hdrs.get("X-Fusen-Diag-Code"), "1")
+
+    def test_twist3_e2e_7stage_rsi_dry_run_gate_and_mock_promotion(self) -> None:
+        import rsi_looped_nightly as rsi
+
+        # 1. Gate unit tests
+        ok, reasons = rsi.evaluate_v5_e2e_promotion_gate(
+            wrong_acc=0, direct_parity=1.0, suite_c_acc=0.6939, suite_a_pass=0.70
+        )
+        self.assertTrue(ok, f"Expected gate pass at exact boundary, got {reasons}")
+        self.assertEqual(reasons, [])
+
+        for bad_kw, tag in (
+            ({"wrong_acc": 1, "direct_parity": 1.0, "suite_c_acc": 0.75, "suite_a_pass": 0.80}, "wrong_acc_nonzero"),
+            ({"wrong_acc": 0, "direct_parity": 0.90, "suite_c_acc": 0.75, "suite_a_pass": 0.80}, "direct_parity_below_floor"),
+            ({"wrong_acc": 0, "direct_parity": 1.0, "suite_c_acc": 0.65, "suite_a_pass": 0.80}, "suite_c_acc_below_floor"),
+            ({"wrong_acc": 0, "direct_parity": 1.0, "suite_c_acc": 0.75, "suite_a_pass": 0.60}, "suite_a_pass_below_floor"),
+        ):
+            ok_bad, r_bad = rsi.evaluate_v5_e2e_promotion_gate(**bad_kw)
+            self.assertFalse(ok_bad)
+            self.assertTrue(any(tag in r for r in r_bad), f"Expected {tag} in {r_bad}")
+
+        # 2. Dry-run DAG & gate thresholds check (no GPU, no mutations)
+        with tempfile.TemporaryDirectory(prefix="rsi_e2e_") as td:
+            root = Path(td)
+            plan = rsi.run_e2e_v5_rsi_pipeline(
+                intake_dir=root / "intake",
+                tee_traj_path=root / "tee.jsonl",
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                benchmarks_dir=root / "bm",
+                mined_out=root / "mined.jsonl",
+                t2_acts=root / "acts_t2.pt",
+                t1_acts=root / "acts_t1.pt",
+                repair_jsonl=root / "repair.jsonl",
+                repair_acts=root / "acts_repair.pt",
+                repo_roots=(_THIS_DIR,),
+                repo_bank_out=root / "axon_repo_mem_bank.safetensors",
+                out_v4_dir=root / "v4_cand",
+                out_v5_dir=root / "v5_cand",
+                eval_dir=root / "eval",
+                active_dir=root / "active",
+                releases_dir=root / "releases",
+                ledger_path=root / "ledger.jsonl",
+                state_path=root / "state.json",
+                dry_run=True,
+            )
+            self.assertEqual(plan["status"], "dry_run_plan")
+            self.assertFalse(plan["gpu_touched"])
+            self.assertFalse(plan["promoted"])
+            self.assertEqual(len(plan["dag"]), 7)
+            self.assertEqual([s["stage"] for s in plan["dag"]], [1, 2, 3, 4, 5, 6, 7])
+            self.assertEqual(plan["gate_thresholds"]["wrong_acc"], 0)
+            self.assertAlmostEqual(plan["gate_thresholds"]["direct_parity"], 1.0)
+            self.assertAlmostEqual(plan["gate_thresholds"]["suite_c_acc_min"], 0.6939)
+            self.assertAlmostEqual(plan["gate_thresholds"]["suite_a_pass_min"], 0.70)
+
+            s2_cmds = plan["dag"][1]["commands"]
+            self.assertTrue(any("build-repair" in c for c in s2_cmds))
+            self.assertTrue(any("index" in c and "--out-bank" in c for c in s2_cmds))
+            s3_cmd = plan["dag"][2]["commands"][0]
+            self.assertIn("--mode", s3_cmd)
+            self.assertIn("repair_turns", s3_cmd)
+            s4_cmd = plan["dag"][3]["commands"][0]
+            self.assertIn("--repair-acts", s4_cmd)
+            self.assertIn("--repo-mem-cos-tau", s4_cmd)
+            self.assertIn("0.45", s4_cmd)
+            self.assertFalse((root / "ledger.jsonl").exists())
+
+            # 3. Mocked end-to-end live run verifying atomic promotion + rollback pointer
+            active_dir = root / "active"
+            releases_dir = root / "releases"
+            incumbent_dir = releases_dir / "incumbent-v4"
+            incumbent_dir.mkdir(parents=True, exist_ok=True)
+            inc_ckpt = incumbent_dir / "ckpt.safetensors"
+            inc_ckpt.write_bytes(b"INCUMBENT_CKPT")
+            active_dir.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(inc_ckpt), str(active_dir / "ckpt.safetensors"))
+
+            v5_cand_dir = root / "v5_cand"
+            executed_cmds: list[list[str]] = []
+
+            def fake_cmd(cmd: list[str]) -> dict[str, Any]:
+                executed_cmds.append(list(cmd))
+                if any("train_looped_coder_v5.py" in tok for tok in cmd):
+                    v5_cand_dir.mkdir(parents=True, exist_ok=True)
+                    (v5_cand_dir / "ckpt_coder_v5.safetensors").write_bytes(b"NEW_V5_CKPT")
+                    (v5_cand_dir / "ckpt_coder_v5.json").write_text('{"version": 5}\n', encoding="utf-8")
+                return {"cmd": cmd, "returncode": 0, "stdout": "{}", "stderr": "", "wall_ms": 1.0}
+
+            res = rsi.run_e2e_v5_rsi_pipeline(
+                intake_dir=root / "intake",
+                tee_traj_path=root / "tee.jsonl",
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                benchmarks_dir=root / "bm",
+                mined_out=root / "mined.jsonl",
+                t2_acts=root / "acts_t2.pt",
+                t1_acts=root / "acts_t1.pt",
+                repair_jsonl=root / "repair.jsonl",
+                repair_acts=root / "acts_repair.pt",
+                repo_roots=(_THIS_DIR,),
+                repo_bank_out=root / "axon_repo_mem_bank.safetensors",
+                out_v4_dir=root / "v4_cand",
+                out_v5_dir=v5_cand_dir,
+                eval_dir=root / "eval",
+                active_dir=active_dir,
+                releases_dir=releases_dir,
+                ledger_path=root / "ledger.jsonl",
+                state_path=root / "state.json",
+                eval_metrics={
+                    "wrong_acc": 0,
+                    "direct_parity": 1.0,
+                    "suite_c_acc": 0.7347,
+                    "suite_a_pass": 0.80,
+                    "suite_d_pass": 1.0,
+                },
+                dry_run=False,
+                cmd_fn=fake_cmd,
+            )
+            self.assertEqual(res["status"], "promoted")
+            self.assertTrue(res["gate_passed"])
+            self.assertTrue(res["promoted"])
+            self.assertEqual(len(executed_cmds), 6)  # 2 (S2) + 1 (S3) + 1 (S4) + 2 (S5)
+            self.assertTrue((active_dir / "ckpt.safetensors").is_symlink())
+            self.assertTrue((active_dir / "prev_ckpt.safetensors").is_symlink())
+            self.assertEqual((active_dir / "ckpt.safetensors").read_bytes(), b"NEW_V5_CKPT")
+            self.assertEqual(os.readlink(active_dir / "prev_ckpt.safetensors"), str(inc_ckpt))
+            self.assertTrue((root / "ledger.jsonl").is_file())
+
+    def test_lever5_compiler_curriculum_opt_and_repair_ingestion_guards(self) -> None:
+        """Lever #5: verify opt DAPO + multiturn repair curriculum ingestion, WrongAcc==0 guard, and dedup."""
+        import rsi_looped_nightly as rsi
+
+        with tempfile.TemporaryDirectory(prefix="rsi_lever5_") as td:
+            root = Path(td)
+            intake_dir = root / "intake"
+            intake_dir.mkdir(parents=True, exist_ok=True)
+            cc_dir = root / "compiler_curriculum"
+            cc_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. compiler_curriculum_opt_dapo.jsonl: 2 unique valid rows, 1 dup by task_fingerprint,
+            #    1 dup by prompt, 1 poisoned wrong_acc=2, 1 poisoned wrong_accepted=True
+            opt_path = cc_dir / "compiler_curriculum_opt_dapo.jsonl"
+            opt_rows = [
+                {
+                    "pair_id": "cc_opt_1",
+                    "task_fingerprint": "fp_opt_001",
+                    "source": "compiler_curriculum:opt:sliding_window",
+                    "bucket": "compiler_curriculum_opt:sliding_window",
+                    "prompt": "Optimize range_sum_v1(arr, queries) from O(Q*N) to O(N+Q) with WrongAcc == 0.",
+                    "chosen": "def range_sum_v1(arr, qs):\n    p=[0]\n    for x in arr: p.append(p[-1]+x)\n    return [p[r]-p[l] for l,r in qs]",
+                    "rejected": "def range_sum_v1(arr, qs):\n    return [sum(arr[l:r]) for l,r in qs]",
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                    "speedup_ratio": 4.2,
+                },
+                # Duplicate task_fingerprint -> must be stripped
+                {
+                    "pair_id": "cc_opt_1_dup_fp",
+                    "task_fingerprint": "fp_opt_001",
+                    "source": "compiler_curriculum:opt:sliding_window",
+                    "prompt": "Different wording but same task_fingerprint for range_sum_v1(arr, queries).",
+                    "chosen": "def range_sum_v1_alt(arr, qs):\n    p=[0]\n    for x in arr: p.append(p[-1]+x)\n    return [p[r]-p[l] for l,r in qs]",
+                    "rejected": "def range_sum_v1_alt(arr, qs):\n    return [sum(arr[l:r]) for l,r in qs]",
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                },
+                # Duplicate prompt+chosen with different fingerprint -> must be stripped
+                {
+                    "pair_id": "cc_opt_1_dup_prompt",
+                    "task_fingerprint": "fp_opt_001_other",
+                    "source": "compiler_curriculum:opt:sliding_window",
+                    "prompt": "Optimize range_sum_v1(arr, queries) from O(Q*N) to O(N+Q) with WrongAcc == 0.",
+                    "chosen": "def range_sum_v1(arr, qs):\n    p=[0]\n    for x in arr: p.append(p[-1]+x)\n    return [p[r]-p[l] for l,r in qs]",
+                    "rejected": "def range_sum_v1(arr, qs):\n    return [sum(arr[l:r]) for l,r in qs]",
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                },
+                # Poisoned wrong_acc != 0 -> MUST BE REJECTED
+                {
+                    "pair_id": "cc_opt_poison_wa",
+                    "task_fingerprint": "fp_opt_poison_1",
+                    "prompt": "Optimize poisoned_kernel_wa(arr) for maximum speed.",
+                    "chosen": "def poisoned_kernel_wa(arr):\n    return 42  # WRONG",
+                    "rejected": "def poisoned_kernel_wa(arr):\n    return sum(arr)",
+                    "wrong_acc": 2,
+                    "wrong_accepted": False,
+                    "verified": True,
+                },
+                # Poisoned wrong_accepted=True -> MUST BE REJECTED
+                {
+                    "pair_id": "cc_opt_poison_flag",
+                    "task_fingerprint": "fp_opt_poison_2",
+                    "prompt": "Optimize poisoned_kernel_flag(arr) for maximum speed.",
+                    "chosen": "def poisoned_kernel_flag(arr):\n    return 0  # WRONG",
+                    "rejected": "def poisoned_kernel_flag(arr):\n    return sum(arr)",
+                    "wrong_acc": 0,
+                    "wrong_accepted": True,
+                    "verified": True,
+                },
+                # Second distinct valid curriculum row
+                {
+                    "pair_id": "cc_opt_2",
+                    "task_fingerprint": "fp_opt_002",
+                    "source": "compiler_curriculum:opt:branchless",
+                    "prompt": "Optimize clamp_sum_v2(xs) with branchless clamping and WrongAcc == 0.",
+                    "chosen": "def clamp_sum_v2(xs):\n    return sum(-10 if x < -10 else (10 if x > 10 else x) for x in xs)",
+                    "rejected": "def clamp_sum_v2(xs):\n    t=0\n    for x in xs:\n        t+=max(-10,min(10,x))\n    return t",
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                },
+            ]
+            opt_path.write_text("\n".join(json.dumps(r) for r in opt_rows) + "\n", encoding="utf-8")
+
+            pairs, summary = rsi.mine_coding_failure_recoveries(
+                intake_dir=intake_dir,
+                tee_traj_path=root / "tee.jsonl",
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                benchmarks_dir=root / "bm",
+            )
+            self.assertEqual(summary["sources"]["compiler_curriculum_opt"], 2)
+            self.assertEqual(len(pairs), 2)
+            fps = {p["task_fingerprint"] for p in pairs}
+            self.assertEqual(fps, {"fp_opt_001", "fp_opt_002"})
+            self.assertTrue(all(p["wrong_acc"] == 0 and not p["wrong_accepted"] for p in pairs))
+
+            # 2. compiler_curriculum_repair_multiturn.jsonl merger into multiturn_repair_rsi.jsonl
+            existing_repair = root / "multiturn_repair_rsi.jsonl"
+            base_msg_c = [
+                {"role": "user", "content": "Fix existing_fn(x) off-by-one bug."},
+                {"role": "assistant", "content": "def existing_fn(x): return x[len(x)]"},
+                {"role": "user", "content": "Compiler/test oracle diagnostic [6:index_oob]: IndexError"},
+                {"role": "assistant", "content": "def existing_fn(x): return x[-1] if x else 0"},
+            ]
+            base_msg_r = list(base_msg_c[:-1]) + [{"role": "assistant", "content": "def existing_fn(x): return x[len(x)]"}]
+            existing_repair.write_text(
+                json.dumps({
+                    "id": "existing_1",
+                    "diag_code": 6,
+                    "diag_name": "index_oob",
+                    "task_fingerprint": "fp_rep_existing",
+                    "prompt": "Fix existing_fn(x) off-by-one bug.",
+                    "rejected": "def existing_fn(x): return x[len(x)]",
+                    "chosen": "def existing_fn(x): return x[-1] if x else 0",
+                    "messages_chosen": base_msg_c,
+                    "messages_rejected": base_msg_r,
+                    "wrong_acc": 0,
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            curr_repair_path = cc_dir / "compiler_curriculum_repair_multiturn.jsonl"
+            c_msg_ok = [
+                {"role": "user", "content": "Write ax_clamp_sum(xs) in Axon."},
+                {"role": "assistant", "content": "fn ax_clamp_sum(xs: &[i64]) -> i64 { bad_sym }"},
+                {"role": "user", "content": "Compiler/test oracle diagnostic [3:undefined_sym]: E0001"},
+                {"role": "assistant", "content": "fn ax_clamp_sum(xs: &[i64]) -> i64 { 0 }"},
+            ]
+            c_msg_rej = list(c_msg_ok[:-1]) + [{"role": "assistant", "content": "fn ax_clamp_sum(xs: &[i64]) -> i64 { bad_sym }"}]
+            curr_repair_rows = [
+                # Valid curriculum repair row
+                {
+                    "id": "cc_rep_ok",
+                    "task_fingerprint": "fp_rep_cc_001",
+                    "diag_code": 3,
+                    "diag_name": "undefined_sym",
+                    "prompt": "Write ax_clamp_sum(xs) in Axon.",
+                    "rejected": "fn ax_clamp_sum(xs: &[i64]) -> i64 { bad_sym }",
+                    "chosen": "fn ax_clamp_sum(xs: &[i64]) -> i64 { 0 }",
+                    "messages_chosen": c_msg_ok,
+                    "messages_rejected": c_msg_rej,
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                },
+                # Duplicate of existing row by task_fingerprint -> stripped
+                {
+                    "id": "cc_rep_dup_existing",
+                    "task_fingerprint": "fp_rep_existing",
+                    "diag_code": 6,
+                    "diag_name": "index_oob",
+                    "prompt": "Fix existing_fn(x) off-by-one bug.",
+                    "rejected": "def existing_fn(x): return x[len(x)]",
+                    "chosen": "def existing_fn(x): return x[-1] if x else 0",
+                    "messages_chosen": base_msg_c,
+                    "messages_rejected": base_msg_r,
+                    "wrong_acc": 0,
+                    "verified": True,
+                },
+                # Duplicate of curriculum row -> stripped
+                {
+                    "id": "cc_rep_dup_self",
+                    "task_fingerprint": "fp_rep_cc_001",
+                    "diag_code": 3,
+                    "diag_name": "undefined_sym",
+                    "prompt": "Write ax_clamp_sum(xs) in Axon.",
+                    "rejected": "fn ax_clamp_sum(xs: &[i64]) -> i64 { bad_sym }",
+                    "chosen": "fn ax_clamp_sum(xs: &[i64]) -> i64 { 0 }",
+                    "messages_chosen": c_msg_ok,
+                    "messages_rejected": c_msg_rej,
+                    "wrong_acc": 0,
+                    "verified": True,
+                },
+                # Poisoned wrong_acc != 0 -> REJECTED
+                {
+                    "id": "cc_rep_poison",
+                    "task_fingerprint": "fp_rep_poison",
+                    "diag_code": 2,
+                    "diag_name": "type_mismatch",
+                    "prompt": "Write poisoned_repair(x).",
+                    "rejected": "def poisoned_repair(x): return 'a' + 1",
+                    "chosen": "def poisoned_repair(x): return -999",
+                    "messages_chosen": [
+                        {"role": "user", "content": "Write poisoned_repair(x)."},
+                        {"role": "assistant", "content": "def poisoned_repair(x): return 'a' + 1"},
+                        {"role": "user", "content": "diag [2:type_mismatch]"},
+                        {"role": "assistant", "content": "def poisoned_repair(x): return -999"},
+                    ],
+                    "messages_rejected": [
+                        {"role": "user", "content": "Write poisoned_repair(x)."},
+                        {"role": "assistant", "content": "def poisoned_repair(x): return 'a' + 1"},
+                        {"role": "user", "content": "diag [2:type_mismatch]"},
+                        {"role": "assistant", "content": "def poisoned_repair(x): return 'a' + 1"},
+                    ],
+                    "wrong_acc": 1,
+                    "wrong_accepted": False,
+                    "verified": True,
+                },
+            ]
+            curr_repair_path.write_text("\n".join(json.dumps(r) for r in curr_repair_rows) + "\n", encoding="utf-8")
+
+            m_stats = rsi.merge_multiturn_repair_curriculum(existing_repair, curr_repair_path)
+            self.assertEqual(m_stats["existing_kept"], 1)
+            self.assertEqual(m_stats["curriculum_ingested"], 1)
+            self.assertEqual(m_stats["rejected_poisoned"], 1)
+            self.assertEqual(m_stats["duplicates_stripped"], 2)
+            self.assertEqual(m_stats["total_merged"], 2)
+
+            merged_rows = [json.loads(ln) for ln in existing_repair.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(merged_rows), 2)
+            by_fp = {r["task_fingerprint"]: r for r in merged_rows}
+            self.assertIn("fp_rep_existing", by_fp)
+            self.assertIn("fp_rep_cc_001", by_fp)
+            self.assertNotIn("fp_rep_poison", by_fp)
+            cc_row = by_fp["fp_rep_cc_001"]
+            self.assertEqual(cc_row["diag_code"], 3)
+            self.assertEqual(cc_row["wrong_acc"], 0)
+            self.assertEqual(len(cc_row["messages_chosen"]), 4)
+            self.assertEqual(len(cc_row["messages_rejected"]), 4)
+
+            # 3. End-to-end pipeline Stage 2 automatically merges curriculum_repair into repair_jsonl
+            e2e_repair_out = root / "e2e_multiturn_repair_rsi.jsonl"
+            v5_cand_dir = root / "v5_cand"
+
+            def fake_cmd(cmd: list[str]) -> dict[str, Any]:
+                if any("train_looped_coder_v5.py" in tok for tok in cmd):
+                    v5_cand_dir.mkdir(parents=True, exist_ok=True)
+                    (v5_cand_dir / "ckpt_coder_v5.safetensors").write_bytes(b"V5_WITH_CURRICULUM")
+                    (v5_cand_dir / "ckpt_coder_v5.json").write_text('{"version": 5}\n', encoding="utf-8")
+                return {"cmd": cmd, "returncode": 0, "stdout": "{}", "stderr": "", "wall_ms": 1.0}
+
+            e2e_res = rsi.run_e2e_v5_rsi_pipeline(
+                intake_dir=intake_dir,
+                tee_traj_path=root / "tee.jsonl",
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                benchmarks_dir=root / "bm",
+                mined_out=root / "mined.jsonl",
+                t2_acts=root / "acts_t2.pt",
+                t1_acts=root / "acts_t1.pt",
+                repair_jsonl=e2e_repair_out,
+                repair_acts=root / "acts_repair.pt",
+                repo_roots=(_THIS_DIR,),
+                repo_bank_out=root / "bank.safetensors",
+                out_v4_dir=root / "v4_cand",
+                out_v5_dir=v5_cand_dir,
+                eval_dir=root / "eval",
+                active_dir=root / "active",
+                releases_dir=root / "releases",
+                ledger_path=root / "ledger.jsonl",
+                state_path=root / "state.json",
+                eval_metrics={"wrong_acc": 0, "direct_parity": 1.0, "suite_c_acc": 0.72, "suite_a_pass": 0.80},
+                dry_run=False,
+                cmd_fn=fake_cmd,
+            )
+            self.assertEqual(e2e_res["mining"]["sources"]["compiler_curriculum_opt"], 2)
+            self.assertIsNotNone(e2e_res["curriculum_repair_merge"])
+            self.assertEqual(e2e_res["curriculum_repair_merge"]["curriculum_ingested"], 2)
+            self.assertEqual(e2e_res["curriculum_repair_merge"]["rejected_poisoned"], 1)
+            self.assertTrue(e2e_repair_out.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

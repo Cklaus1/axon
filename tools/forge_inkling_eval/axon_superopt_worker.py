@@ -1,0 +1,1869 @@
+#!/usr/bin/env python3
+"""Scheduled pure-CPU `axon-superopt` Ticket Consumer Worker (Track C Flywheel — Lever #1).
+
+Closes the Track C self-improving compiler loop:
+  Signal #6 (`superopt_hot_loop_tickets.jsonl`)
+    -> `axon_superopt_worker.py` (prioritize, dedup, lower/translate, invoke `axon-superopt`)
+    -> Hard Equivalence Gate (`WrongAcc == 0`; `WrongAcc > 0` quarantined to `superopt_counterexamples.jsonl`)
+    -> Paired ABBA Native Microbenchmark (`>= min_speedup`, default `1.5x`)
+    -> Content-Addressed `superopt.lock.json`
+    -> Deduplicated Qwen3.8 v5 DAPO Pairs (`superopt_wins_dapo.jsonl` + looped_coder mirror)
+    -> RSI Knowledge Ledger (`rsi_knowledge_ledger.py`) + ET Markdown Report (`SUPEROPT_WORKER_REPORT.md`)
+
+SAFETY GUARANTEES:
+- Pure CPU only: NEVER touches GPU 0 or GPU 1, NEVER restarts services, NEVER calls `:18307`.
+- Default `--mode gear1` is 100% offline deterministic CPU synthesis (`BranchlessSelect`,
+  `SimdRestrictHint`, `UnrollAndAccumulate`, `StrengthReduceAndClosedForm`, composed passes).
+- `--mode auto` only enables live LLM proposals when `--llm-endpoint` is explicitly provided
+  (e.g., `http://127.0.0.1:18308/v1`), and strictly refuses `:18307`.
+- Zero-tolerance equivalence: any candidate with `WrongAcc > 0` or `verification.passed == False`
+  is quarantined into `superopt_counterexamples.jsonl` and NEVER exported as a win.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+try:
+    from zoneinfo import ZoneInfo
+
+    ET_TZ: dt.tzinfo = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover - fallback if tzdata missing
+    ET_TZ = dt.timezone(dt.timedelta(hours=-5), name="EST")
+
+SCHEMA_WORKER_STATE = "axon.superopt.worker_state/1"
+SCHEMA_WORKER_LEDGER = "axon.superopt.worker_run/1"
+SCHEMA_COUNTEREXAMPLE = "axon.superopt.counterexample/1"
+SCHEMA_SUPEROPT_DAPO = "axon.superopt.dapo_pair/1"
+
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_TICKETS_PATH = DEFAULT_TELEMETRY_DIR / "superopt_hot_loop_tickets.jsonl"
+DEFAULT_STATE_PATH = DEFAULT_TELEMETRY_DIR / "superopt_worker_state.json"
+DEFAULT_LOCKFILE_PATH = DEFAULT_TELEMETRY_DIR / "superopt.lock.json"
+DEFAULT_DAPO_OUT = DEFAULT_TELEMETRY_DIR / "superopt_wins_dapo.jsonl"
+DEFAULT_LOOPED_DAPO_MIRROR = Path("/var/lib/axon-forge/looped_coder_data/superopt_wins_dapo.jsonl")
+DEFAULT_COUNTEREXAMPLES_OUT = DEFAULT_TELEMETRY_DIR / "superopt_counterexamples.jsonl"
+DEFAULT_LEDGER_OUT = DEFAULT_TELEMETRY_DIR / "superopt_worker_ledger.jsonl"
+DEFAULT_REPORT_OUT = DEFAULT_TELEMETRY_DIR / "SUPEROPT_WORKER_REPORT.md"
+DEFAULT_AXON_SUPEROPT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-superopt")
+
+FORBIDDEN_LLM_PORTS = frozenset({18307})
+ACTIVE_TICKET_STATUSES = frozenset({"", "ready", "pending", "open"})
+
+_TYPE_KEYWORDS = frozenset(
+    {
+        "void",
+        "int",
+        "long",
+        "short",
+        "char",
+        "signed",
+        "unsigned",
+        "double",
+        "float",
+        "int64_t",
+        "i64",
+        "f64",
+        "size_t",
+        "ssize_t",
+        "const",
+        "__restrict__",
+        "restrict",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Time & Atomic I/O Helpers
+# ---------------------------------------------------------------------------
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_et_timestamp(ts_utc: str | dt.datetime | None = None) -> str:
+    if ts_utc is None:
+        parsed = dt.datetime.now(dt.timezone.utc)
+    elif isinstance(ts_utc, dt.datetime):
+        parsed = ts_utc if ts_utc.tzinfo is not None else ts_utc.replace(tzinfo=dt.timezone.utc)
+    else:
+        s = str(ts_utc).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            parsed = dt.datetime.fromisoformat(s)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            parsed = parsed.astimezone(dt.timezone.utc)
+        except Exception:
+            return str(ts_utc)
+    et_dt = parsed.astimezone(ET_TZ)
+    tz_label = et_dt.tzname() or "ET"
+    return f"{et_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_label}"
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: Path, obj: Any) -> None:
+    atomic_write_text(path, json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except Exception:
+                continue
+    return rows
+
+
+def append_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def validate_llm_endpoint(endpoint: str | None) -> str | None:
+    """Validate optional LLM endpoint; strictly forbid `:18307` (`cere-t4.service`)."""
+    if endpoint is None:
+        return None
+    cleaned = endpoint.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    port = parsed.port
+    if port in FORBIDDEN_LLM_PORTS or ":18307" in cleaned:
+        raise ValueError(
+            "SAFETY BLOCK: axon_superopt_worker refuses to call port 18307 (cere-t4.service). "
+            "Use --mode gear1 (offline CPU) or pass an explicit non-18307 endpoint (e.g. http://127.0.0.1:18308/v1)."
+        )
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Invalid --llm-endpoint URL scheme: {cleaned!r}")
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# C ABI Signature Parser (mirrors crates/axon-superopt/src/ticket.rs)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_c_type(raw: str) -> str:
+    s = raw.replace("__restrict__", " ").replace("__restrict", " ").replace("restrict", " ")
+    s = s.replace("*", " * ")
+    tokens = s.split()
+    is_const = False
+    ptr_depth = 0
+    base_tokens: list[str] = []
+    for tok in tokens:
+        if tok == "const":
+            is_const = True
+        elif tok == "*":
+            ptr_depth += 1
+        else:
+            base_tokens.append(tok)
+    base_joined = " ".join(base_tokens)
+    if base_joined in (
+        "int64_t",
+        "i64",
+        "long",
+        "long long",
+        "long int",
+        "long long int",
+        "signed long",
+        "signed long long",
+        "ssize_t",
+    ):
+        canonical_base = "i64"
+    elif base_joined in ("double", "f64"):
+        canonical_base = "f64"
+    elif base_joined == "void":
+        canonical_base = "void"
+    else:
+        canonical_base = base_joined
+
+    out = ""
+    if is_const and ptr_depth > 0:
+        out += "const "
+    out += canonical_base + ("*" * ptr_depth)
+    return out
+
+
+def _normalize_c_param(param: str) -> str:
+    cleaned = param.replace("__restrict__", " ").replace("__restrict", " ").replace("restrict", " ")
+    spaced = cleaned.strip().replace("*", " * ")
+    tokens = spaced.split()
+    if len(tokens) >= 2 and tokens[-1] != "*" and tokens[-1].strip("*") not in _TYPE_KEYWORDS:
+        tokens.pop()
+    return _normalize_c_type(" ".join(tokens))
+
+
+def _extract_c_return_type(before_paren: str) -> str:
+    tokens = before_paren.split()
+    if len(tokens) <= 1:
+        return before_paren.strip()
+    last = tokens[-1]
+    has_ident = any(c.isalnum() or c == "_" for c in last)
+    if has_ident and last.strip("*") not in _TYPE_KEYWORDS:
+        prefix = " ".join(tokens[:-1])
+        leading_stars = ""
+        for ch in last:
+            if ch == "*":
+                leading_stars += "*"
+            else:
+                break
+        return prefix + leading_stars
+    return before_paren.strip()
+
+
+def parse_c_abi_signature(sig: str) -> str | None:
+    """Return one of axon-superopt's 5 supported C ABI classes, or None if unsupported."""
+    trimmed = (sig or "").strip()
+    if not trimmed:
+        return None
+    if "->" in trimmed:
+        args_part, ret_part = trimmed.split("->", 1)
+        ret = _normalize_c_type(ret_part)
+        inner = args_part.strip().lstrip("(").rstrip(")").strip()
+        args = [] if (not inner or inner == "void") else [_normalize_c_param(p) for p in inner.split(",")]
+    else:
+        open_idx = trimmed.find("(")
+        close_idx = trimmed.rfind(")")
+        if open_idx < 0 or close_idx < open_idx:
+            return None
+        before_paren = trimmed[:open_idx].strip()
+        args_raw = trimmed[open_idx + 1 : close_idx].strip()
+        ret = _normalize_c_type(_extract_c_return_type(before_paren))
+        args = [] if (not args_raw or args_raw == "void") else [_normalize_c_param(p) for p in args_raw.split(",")]
+
+    t_args = tuple(args)
+    if ret == "i64" and t_args == ("i64",):
+        return "ScalarI64"
+    if ret == "i64" and t_args == ("i64", "i64"):
+        return "BinaryI64"
+    if ret == "i64" and t_args in (("const i64*", "i64"), ("i64*", "i64")):
+        return "ArrayI64Reduce"
+    if ret == "f64" and t_args in (("const f64*", "i64"), ("f64*", "i64")):
+        return "ArrayF64Reduce"
+    if ret == "void" and t_args in (("const i64*", "i64*", "i64"), ("i64*", "i64*", "i64")):
+        return "ArrayI64Transform"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Pure-Numeric Rust -> C ABI Lowering & Ticket Classification
+# ---------------------------------------------------------------------------
+
+_RUST_FN_HEADER_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:->\s*([^{]+))?\s*\{",
+    re.MULTILINE,
+)
+
+_RUST_DISALLOWED_BODY_TOKENS = (
+    "self",
+    "Self",
+    "Vec",
+    "String",
+    "HashMap",
+    "BTreeMap",
+    "HashSet",
+    "Option",
+    "Result",
+    "Box<",
+    "Arc<",
+    "Rc<",
+    "println!",
+    "eprintln!",
+    "format!",
+    "vec!",
+    "assert",
+    "panic!",
+    "match ",
+    "::",
+    ".iter(",
+    ".into_iter(",
+    ".map(",
+    ".filter(",
+    ".collect(",
+    ".push(",
+    ".swap(",
+    ".chunks",
+    "unsafe ",
+)
+
+
+def _parse_rust_param(raw: str) -> tuple[str, str] | None:
+    s = raw.strip()
+    if not s or ":" not in s:
+        return None
+    name_part, ty_part = s.split(":", 1)
+    name = name_part.strip().removeprefix("mut ").strip()
+    ty = re.sub(r"\s+", " ", ty_part.strip())
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+        return None
+    return name, ty
+
+
+def _translate_rust_numeric_body_to_c(
+    body: str,
+    *,
+    ret_c_type: str,
+    len_ident_map: dict[str, str],
+) -> str | None:
+    """Conservatively lower a pure numeric Rust function body into C99.
+
+    Returns None whenever any construct cannot be lowered with exact semantics.
+    """
+    for bad in _RUST_DISALLOWED_BODY_TOKENS:
+        if bad in body:
+            return None
+
+    lines_out: list[str] = []
+    raw_lines = body.splitlines()
+
+    # Track trailing implicit return expression (last non-empty non-comment line before `}`)
+    non_empty_indices = [
+        idx
+        for idx, ln in enumerate(raw_lines)
+        if ln.strip() and not ln.strip().startswith("//")
+    ]
+    last_code_idx = non_empty_indices[-1] if non_empty_indices else -1
+
+    for idx, raw_ln in enumerate(raw_lines):
+        stripped = raw_ln.strip()
+        if not stripped:
+            lines_out.append("")
+            continue
+        if stripped.startswith("//"):
+            lines_out.append("    " + stripped)
+            continue
+
+        ln = stripped
+        # Replace `<arr>.len() as i64` or `<arr>.len()` with `n`
+        for arr_name, n_var in len_ident_map.items():
+            ln = re.sub(rf"\b{re.escape(arr_name)}\.len\(\)\s*(?:as\s+(?:i64|usize))?", n_var, ln)
+
+        # Reject remaining dot-method calls (e.g. `.sin_cos()`, `.wrapping_add()`)
+        if re.search(r"\.[A-Za-z_][A-Za-z0-9_]*\s*\(", ln):
+            return None
+
+        # Strip simple numeric type suffixes (`0i64`, `1_i64`, `0.0f64`)
+        ln = re.sub(r"\b(\d+(?:\.\d+)?)_?(?:i64|f64|usize)\b", r"\1", ln)
+        ln = re.sub(r"\s+as\s+i64\b", "", ln)
+        ln = re.sub(r"\s+as\s+f64\b", "", ln)
+        ln = re.sub(r"\s+as\s+usize\b", "", ln)
+
+        # `for i in 0..n {`
+        m_for = re.match(r"^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+0\.\.([A-Za-z0-9_]+)\s*\{$", ln)
+        if m_for:
+            var, bound = m_for.group(1), m_for.group(2)
+            lines_out.append(f"    for (int64_t {var} = 0; {var} < {bound}; {var}++) {{")
+            continue
+
+        # `while cond {`
+        m_while = re.match(r"^while\s+(.+)\s*\{$", ln)
+        if m_while:
+            lines_out.append(f"    while ({m_while.group(1).strip()}) {{")
+            continue
+
+        # `if cond {` / `} else if cond {` / `} else {`
+        m_elif = re.match(r"^\}\s*else\s+if\s+(.+)\s*\{$", ln)
+        if m_elif:
+            lines_out.append(f"    }} else if ({m_elif.group(1).strip()}) {{")
+            continue
+        m_if = re.match(r"^if\s+(.+)\s*\{$", ln)
+        if m_if:
+            lines_out.append(f"    if ({m_if.group(1).strip()}) {{")
+            continue
+        if re.match(r"^\}\s*else\s*\{$", ln):
+            lines_out.append("    } else {")
+            continue
+
+        # `let [mut] x [: ty] = expr;`
+        m_let = re.match(
+            r"^let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([A-Za-z0-9_]+))?\s*=\s*(.+);$",
+            ln,
+        )
+        if m_let:
+            var, ty_hint, expr = m_let.group(1), (m_let.group(2) or "").strip(), m_let.group(3).strip()
+            if ty_hint in ("f64",):
+                c_ty = "double"
+            elif ty_hint in ("i64", "usize", "isize"):
+                c_ty = "int64_t"
+            elif "." in expr and ret_c_type == "double":
+                c_ty = "double"
+            else:
+                c_ty = "double" if (ret_c_type == "double" and re.search(r"\d+\.\d+", expr)) else "int64_t"
+            lines_out.append(f"    {c_ty} {var} = {expr};")
+            continue
+
+        # Trailing implicit return expression in non-void Rust function
+        if (
+            idx == last_code_idx
+            and ret_c_type != "void"
+            and not ln.startswith("return ")
+            and not ln.endswith(";")
+            and ln not in ("{", "}")
+        ):
+            lines_out.append(f"    return {ln};")
+            continue
+
+        if ln in ("{", "}") or ln.endswith(";"):
+            lines_out.append("    " + ln)
+            continue
+
+        return None
+
+    return "\n".join(lines_out)
+
+
+def try_lower_rust_to_c_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
+    """Attempt deterministic, semantics-preserving lowering of a pure numeric Rust function to C ABI."""
+    src = str(ticket.get("source_code") or "").strip()
+    if not src:
+        return None
+    m = _RUST_FN_HEADER_RE.search(src)
+    if not m:
+        return None
+    fn_name = m.group(1).strip()
+    params_raw = m.group(2).strip()
+    ret_raw = re.sub(r"\s+", " ", (m.group(3) or "").strip())
+
+    # Extract function body inside outer braces
+    open_brace = m.end() - 1
+    close_brace = src.rfind("}")
+    if close_brace <= open_brace:
+        return None
+    body = src[open_brace + 1 : close_brace]
+
+    raw_param_list = [p for p in params_raw.split(",") if p.strip()] if params_raw else []
+    parsed_params: list[tuple[str, str]] = []
+    for p in raw_param_list:
+        pp = _parse_rust_param(p)
+        if pp is None:
+            return None
+        parsed_params.append(pp)
+
+    # Map strictly onto axon-superopt's 5 native C ABI classes
+    c_sig: str | None = None
+    abi_class: str | None = None
+    ret_c_type = "void"
+    len_ident_map: dict[str, str] = {}
+
+    if len(parsed_params) == 1 and parsed_params[0][1] == "i64" and ret_raw == "i64":
+        p0 = parsed_params[0][0]
+        c_sig = f"int64_t {fn_name}(int64_t {p0})"
+        abi_class = "ScalarI64"
+        ret_c_type = "int64_t"
+    elif (
+        len(parsed_params) == 2
+        and parsed_params[0][1] == "i64"
+        and parsed_params[1][1] == "i64"
+        and ret_raw == "i64"
+    ):
+        p0, p1 = parsed_params[0][0], parsed_params[1][0]
+        c_sig = f"int64_t {fn_name}(int64_t {p0}, int64_t {p1})"
+        abi_class = "BinaryI64"
+        ret_c_type = "int64_t"
+    elif len(parsed_params) == 1 and parsed_params[0][1] == "&[i64]" and ret_raw == "i64":
+        p0 = parsed_params[0][0]
+        c_sig = f"int64_t {fn_name}(const int64_t *{p0}, int64_t n)"
+        abi_class = "ArrayI64Reduce"
+        ret_c_type = "int64_t"
+        len_ident_map[p0] = "n"
+    elif len(parsed_params) == 1 and parsed_params[0][1] == "&[f64]" and ret_raw == "f64":
+        p0 = parsed_params[0][0]
+        c_sig = f"double {fn_name}(const double *{p0}, int64_t n)"
+        abi_class = "ArrayF64Reduce"
+        ret_c_type = "double"
+        len_ident_map[p0] = "n"
+    elif (
+        len(parsed_params) == 2
+        and parsed_params[0][1] == "&[i64]"
+        and parsed_params[1][1] == "&mut [i64]"
+        and ret_raw in ("", "()")
+    ):
+        p0, p1 = parsed_params[0][0], parsed_params[1][0]
+        c_sig = f"void {fn_name}(const int64_t *{p0}, int64_t *{p1}, int64_t n)"
+        abi_class = "ArrayI64Transform"
+        ret_c_type = "void"
+        len_ident_map[p0] = "n"
+        len_ident_map[p1] = "n"
+    else:
+        return None
+
+    c_body = _translate_rust_numeric_body_to_c(body, ret_c_type=ret_c_type, len_ident_map=len_ident_map)
+    if c_body is None:
+        return None
+
+    c_source = f"#include <stdint.h>\n\n{c_sig} {{\n{c_body}\n}}\n"
+    return {
+        "kind": "request_optimization_experiment",
+        "ticket_id": str(ticket.get("ticket_id") or f"rust-lowered-{fn_name}"),
+        "fn_name": fn_name,
+        "source_lang": "c",
+        "ir_sha256": sha256_text(c_source),
+        "source_code": c_source,
+        "c_signature": c_sig,
+        "abi_class": abi_class,
+        "goal": str(ticket.get("goal") or "minimize_latency"),
+        "min_speedup": float(ticket.get("min_speedup") or 1.5),
+        "max_fuzz_cases": max(1024, int(ticket.get("max_fuzz_cases") or 1024)),
+        "max_ulp": 64 if abi_class == "ArrayF64Reduce" else ticket.get("max_ulp"),
+        "lowered_from": "rust",
+    }
+
+
+def _recommend_gear1_strategies(ticket: dict[str, Any]) -> list[str]:
+    goal = str(ticket.get("goal") or "").lower()
+    src = str(ticket.get("source_code") or "")
+    loop_depth = int(ticket.get("loop_depth") or 1)
+    numeric_ops = int(ticket.get("numeric_ops") or 0)
+    recs: list[str] = []
+    if "if " in src or "if(" in src or goal == "branchless":
+        recs.append("BranchlessSelect")
+    if numeric_ops >= 12 or goal == "simd" or loop_depth >= 2:
+        recs.append("SimdRestrictHint")
+        recs.append("UnrollAndAccumulate")
+    if not recs:
+        recs.append("StrengthReduceAndClosedForm")
+    return recs
+
+
+def _classify_non_c_rust_reason(ticket: dict[str, Any]) -> str:
+    sig = str(ticket.get("c_signature") or "")
+    fn = str(ticket.get("fn_name") or "")
+    if sig.endswith("()") or fn.startswith(("test_", "bench_", "r20_")):
+        return "rust_test_or_zero_arg_not_c_abi"
+    if "&self" in sig or "&mut self" in sig:
+        if "f32" in sig:
+            return "rust_method_self_f32_slice_needs_llvm_ir_lowering"
+        return "rust_method_self_abi_needs_llvm_ir_lowering"
+    if any(tok in sig for tok in ("&str", "String", "Vec<", "HashMap", "Result<", "Option<", "&[u8]")):
+        return "rust_str_or_collection_abi_not_in_c_abi"
+    return "rust_non_c_abi_needs_llvm_ir_lowering"
+
+
+def _ensure_c_headers(source_code: str) -> str:
+    if ("int64_t" in source_code or "uint64_t" in source_code or "int32_t" in source_code) and "#include <stdint.h>" not in source_code:
+        return "#include <stdint.h>\n" + source_code
+    return source_code
+
+
+def compute_source_sha256(ticket: dict[str, Any]) -> str:
+    src = str(ticket.get("source_code") or "")
+    if src:
+        return sha256_text(src)
+    ir_sha = str(ticket.get("ir_sha256") or "").strip().lower()
+    if ir_sha:
+        return ir_sha
+    return sha256_text(json.dumps(ticket, sort_keys=True))
+
+
+def classify_ticket(ticket: dict[str, Any], *, min_speedup: float = 1.5) -> dict[str, Any]:
+    """Classify a ticket into an execution tier and prepare an `axon-superopt` ticket if executable.
+
+    Tiers (lower = higher execution priority):
+      0: Native C / LLVM-IR ticket with valid `axon-superopt` C ABI signature
+      1: Pure-numeric Rust ticket deterministically lowered to valid C ABI
+      2: Non-C-ABI ticket (e.g., complex Rust AST/slice/f32 method) — triaged honestly, never faked
+    """
+    lang_raw = str(ticket.get("source_lang") or "c").strip().lower()
+    sig = str(ticket.get("c_signature") or "").strip()
+    fn_name = str(ticket.get("fn_name") or "").strip()
+    src = str(ticket.get("source_code") or "")
+    recs = _recommend_gear1_strategies(ticket)
+
+    if lang_raw in ("c", "c99", "c11", "llvm_ir", "ll", "llvm", "llvm-ir"):
+        norm_lang = "llvm_ir" if lang_raw in ("llvm_ir", "ll", "llvm", "llvm-ir") else "c"
+        abi_class = parse_c_abi_signature(sig)
+        if abi_class and fn_name and src.strip():
+            prepared_src = _ensure_c_headers(src) if norm_lang == "c" else src
+            eff_min_speedup = max(float(min_speedup), float(ticket.get("min_speedup") or 0.0))
+            st: dict[str, Any] = {
+                "kind": str(ticket.get("kind") or "request_optimization_experiment"),
+                "ticket_id": str(ticket.get("ticket_id") or f"c-{fn_name}-{sha256_text(prepared_src)[:8]}"),
+                "fn_name": fn_name,
+                "source_lang": norm_lang,
+                "ir_sha256": sha256_text(prepared_src),
+                "source_code": prepared_src,
+                "c_signature": sig,
+                "goal": str(ticket.get("goal") or "minimize_latency"),
+                "min_speedup": eff_min_speedup,
+                "max_fuzz_cases": max(1024, int(ticket.get("max_fuzz_cases") or 1024)),
+            }
+            if ticket.get("max_ulp") is not None:
+                st["max_ulp"] = int(ticket["max_ulp"])
+            elif abi_class == "ArrayF64Reduce":
+                st["max_ulp"] = 64
+            return {
+                "executable": True,
+                "tier": 0,
+                "abi_class": abi_class,
+                "reason": f"native_{norm_lang}_{abi_class}",
+                "superopt_ticket": st,
+                "recommended_strategies": recs,
+            }
+        return {
+            "executable": False,
+            "tier": 2,
+            "abi_class": None,
+            "reason": "unsupported_c_signature_or_empty_source",
+            "superopt_ticket": None,
+            "recommended_strategies": recs,
+        }
+
+    if lang_raw == "rust":
+        lowered = try_lower_rust_to_c_ticket(ticket)
+        if lowered is not None:
+            lowered["min_speedup"] = max(float(min_speedup), float(lowered.get("min_speedup") or 0.0))
+            return {
+                "executable": True,
+                "tier": 1,
+                "abi_class": lowered.get("abi_class"),
+                "reason": f"rust_lowered_to_c_{lowered.get('abi_class')}",
+                "superopt_ticket": {k: v for k, v in lowered.items() if k not in ("abi_class", "lowered_from")},
+                "recommended_strategies": recs,
+            }
+        return {
+            "executable": False,
+            "tier": 2,
+            "abi_class": None,
+            "reason": _classify_non_c_rust_reason(ticket),
+            "superopt_ticket": None,
+            "recommended_strategies": recs,
+        }
+
+    return {
+        "executable": False,
+        "tier": 2,
+        "abi_class": None,
+        "reason": f"unsupported_source_lang_{lang_raw}",
+        "superopt_ticket": None,
+        "recommended_strategies": recs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# State & Ticket Selection / Prioritization
+# ---------------------------------------------------------------------------
+
+
+def load_worker_state(state_path: Path) -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "schema": SCHEMA_WORKER_STATE,
+        "updated_utc": "",
+        "updated_et": "",
+        "total_runs": 0,
+        "total_tickets_processed": 0,
+        "total_verified_wins": 0,
+        "total_dapo_exported": 0,
+        "total_counterexamples_quarantined": 0,
+        "total_deferred_non_c_abi": 0,
+        "processed": {},
+        "input_sha_to_ticket_id": {},
+        "dapo_exported_keys": [],
+        "counterexample_keys": [],
+    }
+    if not state_path.is_file():
+        return default_state
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            for k, v in default_state.items():
+                loaded.setdefault(k, v)
+            if not isinstance(loaded.get("processed"), dict):
+                loaded["processed"] = {}
+            if not isinstance(loaded.get("input_sha_to_ticket_id"), dict):
+                loaded["input_sha_to_ticket_id"] = {}
+            return loaded
+    except Exception:
+        pass
+    return default_state
+
+
+def load_unique_tickets(tickets_path: Path) -> list[dict[str, Any]]:
+    raw = read_jsonl(tickets_path)
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for idx, row in enumerate(raw):
+        tid = str(row.get("ticket_id") or row.get("dedup_key") or "").strip()
+        if not tid:
+            fn = str(row.get("fn_name") or f"anon_{idx}").strip()
+            tid = f"ticket-{fn}-{compute_source_sha256(row)[:8]}"
+        row = dict(row)
+        row["ticket_id"] = tid
+        row["_source_sha256"] = compute_source_sha256(row)
+        if tid not in by_id:
+            order.append(tid)
+        by_id[tid] = row
+    return [by_id[tid] for tid in order]
+
+
+def select_pending_tickets(
+    tickets: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    max_tickets: int,
+    min_speedup: float = 1.5,
+    force: bool = False,
+    ticket_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deduplicate against cursor state, prioritize executable & high-score tickets, and cap batch."""
+    processed_map: dict[str, Any] = state.get("processed") or {}
+    filter_set = set(ticket_ids) if ticket_ids else None
+
+    skipped_already_processed = 0
+    skipped_inactive_status = 0
+    pending: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    for ticket in tickets:
+        tid = str(ticket["ticket_id"])
+        if filter_set is not None and tid not in filter_set:
+            continue
+        status_val = str(ticket.get("status") or "").strip().lower()
+        if not force and status_val not in ACTIVE_TICKET_STATUSES:
+            skipped_inactive_status += 1
+            continue
+
+        src_sha = str(ticket.get("_source_sha256") or compute_source_sha256(ticket))
+        prev = processed_map.get(tid)
+        if not force and isinstance(prev, dict) and prev.get("source_sha256") == src_sha:
+            skipped_already_processed += 1
+            continue
+
+        cls = classify_ticket(ticket, min_speedup=min_speedup)
+        pending.append((ticket, cls))
+
+    # Prioritize: Tier 0 (native C/LLVM-IR) -> Tier 1 (lowered Rust numeric) -> Tier 2 (Rust triage),
+    # breaking ties by descending priority_score then deterministic ticket_id.
+    pending.sort(
+        key=lambda item: (
+            int(item[1]["tier"]),
+            -float(item[0].get("priority_score") or 0.0),
+            str(item[0]["ticket_id"]),
+        )
+    )
+
+    cap = max(0, int(max_tickets))
+    selected = pending[:cap]
+    remaining = pending[cap:]
+    return {
+        "selected": selected,
+        "remaining": remaining,
+        "skipped_already_processed": skipped_already_processed,
+        "skipped_inactive_status": skipped_inactive_status,
+        "total_pending_before_cap": len(pending),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subprocess Execution (`axon-superopt run` & `axon-superopt export-dapo`)
+# ---------------------------------------------------------------------------
+
+
+def _extract_counterexamples_from_outcome(
+    ticket: dict[str, Any],
+    superopt_ticket: dict[str, Any],
+    outcome: dict[str, Any],
+    *,
+    ts_utc: str,
+    ts_et: str,
+) -> list[dict[str, Any]]:
+    """Extract every `WrongAcc > 0` / failed-equivalence candidate for quarantine."""
+    quarantined: list[dict[str, Any]] = []
+    tid = str(ticket["ticket_id"])
+    fn_name = str(outcome.get("fn_name") or superopt_ticket.get("fn_name") or "")
+    c_sig = str(superopt_ticket.get("c_signature") or ticket.get("c_signature") or "")
+    in_sha = str(outcome.get("input_sha256") or superopt_ticket.get("ir_sha256") or "")
+
+    winner = outcome.get("winner") if isinstance(outcome.get("winner"), dict) else None
+    verified_src = (
+        str(winner.get("candidate_source") or "").strip()
+        if (winner and int(winner.get("wrong_acc", 1)) == 0)
+        else str(superopt_ticket.get("source_code") or "").strip()
+    )
+
+    for ev in outcome.get("candidates_evaluated") or []:
+        if not isinstance(ev, dict):
+            continue
+        ver = ev.get("verification") if isinstance(ev.get("verification"), dict) else None
+        if ver is None:
+            continue
+        wa = int(ver.get("wrong_acc") or 0)
+        passed = bool(ver.get("passed", True))
+        cx = ver.get("counterexample") if isinstance(ver.get("counterexample"), dict) else None
+        if wa <= 0 and passed and cx is None:
+            continue
+        wa = max(1, wa)
+        cx_case = str((cx or {}).get("case_name") or "mismatch")
+        cx_idx = int((cx or {}).get("case_index") or 0)
+        cand_sha = str(ev.get("candidate_sha256") or "")
+        dedup_key = f"{tid}:{cand_sha}:{cx_case}:{cx_idx}"
+        quarantined.append(
+            {
+                "schema": SCHEMA_COUNTEREXAMPLE,
+                "dedup_key": dedup_key,
+                "ticket_id": tid,
+                "crate_or_suite": str(ticket.get("crate_or_suite") or ""),
+                "fn_name": fn_name,
+                "c_signature": c_sig,
+                "input_sha256": in_sha,
+                "candidate_sha256": cand_sha,
+                "strategy": str(ev.get("strategy") or "unknown"),
+                "wrong_acc": wa,
+                "counterexample": cx,
+                "candidate_source": str(
+                    ev.get("candidate_source") or ev.get("failed_code") or ev.get("rejected_source") or ""
+                ),
+                "verified_source": verified_src,
+                "rejection_reason": str(ev.get("rejection_reason") or f"WrongAcc={wa}"),
+                "ts_utc": ts_utc,
+                "ts_et": ts_et,
+            }
+        )
+
+    # Extra defense-in-depth: if a supposed winner ever carried wrong_acc > 0, quarantine it too!
+    if winner and int(winner.get("wrong_acc") or 0) > 0:
+        wa = int(winner.get("wrong_acc") or 1)
+        cand_sha = str(winner.get("candidate_sha256") or "")
+        quarantined.append(
+            {
+                "schema": SCHEMA_COUNTEREXAMPLE,
+                "dedup_key": f"{tid}:{cand_sha}:winner_hard_gate_violation:0",
+                "ticket_id": tid,
+                "crate_or_suite": str(ticket.get("crate_or_suite") or ""),
+                "fn_name": fn_name,
+                "c_signature": c_sig,
+                "input_sha256": in_sha,
+                "candidate_sha256": cand_sha,
+                "strategy": str(winner.get("strategy") or "unknown"),
+                "wrong_acc": wa,
+                "counterexample": None,
+                "candidate_source": str(winner.get("candidate_source") or ""),
+                "verified_source": str(superopt_ticket.get("source_code") or "").strip(),
+                "rejection_reason": f"HARD GATE VIOLATION: winner had wrong_acc={wa}",
+                "ts_utc": ts_utc,
+                "ts_et": ts_et,
+            }
+        )
+
+    return quarantined
+
+
+def invoke_axon_superopt_run(
+    superopt_ticket: dict[str, Any],
+    *,
+    axon_superopt_bin: Path,
+    lockfile_path: Path,
+    mode: str = "gear1",
+    llm_endpoint: str | None = None,
+    force: bool = False,
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    """Run `/home/cklaus/projects/axon/target/release/axon-superopt run --json` on one ticket."""
+    if not axon_superopt_bin.is_file():
+        raise FileNotFoundError(f"axon-superopt binary not found: {axon_superopt_bin}")
+
+    validated_endpoint = validate_llm_endpoint(llm_endpoint)
+    lockfile_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="axon-superopt-worker-") as td:
+        tpath = Path(td) / "ticket.jsonl"
+        tpath.write_text(json.dumps(superopt_ticket, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        cmd = [
+            str(axon_superopt_bin),
+            "run",
+            "--tickets",
+            str(tpath),
+            "--lockfile",
+            str(lockfile_path),
+            "--json",
+        ]
+        if force:
+            cmd.append("--force")
+        if mode == "auto" and validated_endpoint:
+            cmd.extend(["--live-llm", "--llm-url", validated_endpoint])
+
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"axon-superopt run failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        parsed = json.loads(proc.stdout)
+        if not isinstance(parsed, list) or not parsed:
+            raise RuntimeError("axon-superopt run returned empty JSON outcomes list")
+        return parsed[0]
+
+
+def quarantine_counterexamples(
+    counterexamples_out: Path,
+    new_rows: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Deduplicate and append `WrongAcc > 0` counterexamples to `superopt_counterexamples.jsonl`."""
+    existing = read_jsonl(counterexamples_out)
+    seen: set[str] = set()
+    for r in existing:
+        k = str(r.get("dedup_key") or "")
+        if not k:
+            cx = r.get("counterexample") if isinstance(r.get("counterexample"), dict) else {}
+            k = f"{r.get('ticket_id', '')}:{r.get('candidate_sha256', '')}:{cx.get('case_name', '')}:{cx.get('case_index', 0)}"
+        seen.add(k)
+
+    to_add: list[dict[str, Any]] = []
+    for row in new_rows:
+        k = str(row.get("dedup_key") or "")
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        to_add.append(row)
+
+    if to_add and not dry_run:
+        append_jsonl(counterexamples_out, to_add)
+    return len(to_add), len(existing) + len(to_add), sorted(seen)
+
+
+def _export_dapo_from_lockfile_python(lockfile_path: Path, min_speedup: float) -> list[dict[str, Any]]:
+    """Fallback Python lockfile -> DAPO pair converter matching `axon-superopt export-dapo` exactly."""
+    if not lockfile_path.is_file():
+        return []
+    lf = json.loads(lockfile_path.read_text(encoding="utf-8"))
+    entries = lf.get("entries") if isinstance(lf, dict) else {}
+    if not isinstance(entries, dict):
+        return []
+    pairs: list[dict[str, Any]] = []
+    for entry in entries.values():
+        if not isinstance(entry, dict):
+            continue
+        if int(entry.get("wrong_acc", 1)) != 0:
+            continue
+        speedup = float(entry.get("speedup_ratio") or 0.0)
+        if speedup < min_speedup:
+            continue
+        cand_src = str(entry.get("candidate_source") or "").strip()
+        if not cand_src:
+            continue
+        if sha256_text(str(entry.get("candidate_source") or "")) != str(entry.get("candidate_sha256") or ""):
+            continue
+        lang = str(entry.get("source_lang") or "c")
+        ext = "ll" if lang == "llvm_ir" else "c"
+        lang_label = "LLVM IR" if lang == "llvm_ir" else "C"
+        base_src = str(entry.get("baseline_source") or "").strip()
+        if not base_src:
+            base_src = f"/* baseline kernel input_sha256={entry.get('input_sha256', '')} */\n{entry.get('c_signature', '')};"
+        if base_src == cand_src:
+            continue
+        fn_name = str(entry.get("fn_name") or "kernel")
+        c_sig = str(entry.get("c_signature") or "")
+        prompt = (
+            f"Superoptimize the following {lang_label} function `{fn_name}` (`{c_sig}`) "
+            f"for maximum speed over clang -O3 with zero-tolerance equivalence (WrongAcc == 0):\n\n"
+            f"```{ext}\n{base_src}\n```"
+        )
+        pairs.append(
+            {
+                "schema": SCHEMA_SUPEROPT_DAPO,
+                "source": "superopt_wins",
+                "bucket": "superopt_verified_speedup",
+                "fn_name": fn_name,
+                "c_signature": c_sig,
+                "source_lang": lang,
+                "strategy": str(entry.get("strategy") or ""),
+                "input_sha256": str(entry.get("input_sha256") or ""),
+                "candidate_sha256": str(entry.get("candidate_sha256") or ""),
+                "speedup_ratio": speedup,
+                "baseline_median_ns": float(entry.get("baseline_median_ns") or 0.0),
+                "candidate_median_ns": float(entry.get("candidate_median_ns") or 0.0),
+                "fuzz_cases_passed": int(entry.get("fuzz_cases_passed") or 0),
+                "wrong_acc": 0,
+                "wrong_accepted": False,
+                "verified": True,
+                "timestamp": str(entry.get("timestamp") or utc_now_iso()),
+                "prompt": prompt,
+                "baseline_code": base_src,
+                "optimized_code": cand_src,
+                "rejected": f"```{ext}\n{base_src}\n```",
+                "chosen": f"```{ext}\n{cand_src}\n```",
+            }
+        )
+    return pairs
+
+
+def export_verified_dapo_wins(
+    *,
+    lockfile_path: Path,
+    dapo_out: Path,
+    min_speedup: float,
+    axon_superopt_bin: Path,
+    input_sha_to_ticket_id: dict[str, str],
+    looped_mirror_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Export verified (`WrongAcc == 0`, `>= min_speedup`) lockfile wins into deduplicated DAPO JSONL."""
+    exported_candidates: list[dict[str, Any]] = []
+    used_cli_export = False
+
+    if lockfile_path.is_file():
+        if axon_superopt_bin.is_file():
+            with tempfile.TemporaryDirectory(prefix="axon-superopt-dapo-") as td:
+                tmp_export = Path(td) / "exported.jsonl"
+                proc = subprocess.run(
+                    [
+                        str(axon_superopt_bin),
+                        "export-dapo",
+                        "--lockfile",
+                        str(lockfile_path),
+                        "--out",
+                        str(tmp_export),
+                        "--min-speedup",
+                        f"{float(min_speedup):.6f}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode == 0 and tmp_export.is_file():
+                    exported_candidates = read_jsonl(tmp_export)
+                    used_cli_export = True
+                else:
+                    exported_candidates = _export_dapo_from_lockfile_python(lockfile_path, min_speedup)
+        else:
+            exported_candidates = _export_dapo_from_lockfile_python(lockfile_path, min_speedup)
+
+    # Load existing verified DAPO rows and deduplicate by (ticket_id, candidate_sha256)
+    existing_rows = read_jsonl(dapo_out)
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    existing_keys: set[tuple[str, str]] = set()
+
+    def _is_valid_verified_dapo_row(row: dict[str, Any], *, check_min_speedup: bool) -> bool:
+        # HARD GATE: WrongAcc == 0 and wrong_accepted == False!
+        if int(row.get("wrong_acc", 1) or 0) != 0:
+            return False
+        if bool(row.get("wrong_accepted", False)):
+            return False
+        if row.get("verified") is False:
+            return False
+        speedup = float(row.get("speedup_ratio") or 0.0)
+        if check_min_speedup and speedup < float(min_speedup):
+            return False
+        base = str(row.get("rejected") or row.get("baseline_code") or "").strip()
+        opt = str(row.get("chosen") or row.get("optimized_code") or "").strip()
+        if not base or not opt or base == opt:
+            return False
+        return True
+
+    def _row_dedup_key(row: dict[str, Any]) -> tuple[str, str]:
+        in_sha = str(row.get("input_sha256") or "").strip().lower()
+        cand_sha = str(row.get("candidate_sha256") or "").strip().lower()
+        fn_name = str(row.get("fn_name") or "kernel").strip()
+        tid = str(row.get("ticket_id") or input_sha_to_ticket_id.get(in_sha) or f"superopt-{fn_name}-{in_sha[:12]}")
+        return tid, cand_sha
+
+    for row in existing_rows:
+        if not _is_valid_verified_dapo_row(row, check_min_speedup=False):
+            continue
+        tid, cand_sha = _row_dedup_key(row)
+        row = dict(row)
+        row["ticket_id"] = tid
+        row["wrong_acc"] = 0
+        row["wrong_accepted"] = False
+        row["verified"] = True
+        merged[(tid, cand_sha)] = row
+        existing_keys.add((tid, cand_sha))
+
+    new_exported = 0
+    for row in exported_candidates:
+        if not _is_valid_verified_dapo_row(row, check_min_speedup=True):
+            continue
+        tid, cand_sha = _row_dedup_key(row)
+        row = dict(row)
+        row["ticket_id"] = tid
+        row["wrong_acc"] = 0
+        row["wrong_accepted"] = False
+        row["verified"] = True
+        key = (tid, cand_sha)
+        if key not in merged:
+            merged[key] = row
+            new_exported += 1
+        elif float(row.get("speedup_ratio") or 0.0) > float(merged[key].get("speedup_ratio") or 0.0):
+            merged[key] = row
+
+    ordered_rows = sorted(
+        merged.values(),
+        key=lambda r: (-float(r.get("speedup_ratio") or 0.0), str(r.get("ticket_id") or ""), str(r.get("candidate_sha256") or "")),
+    )
+
+    if not dry_run and (new_exported > 0 or (ordered_rows and not dapo_out.is_file())):
+        payload = "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in ordered_rows)
+        atomic_write_text(dapo_out, payload)
+        if looped_mirror_path is not None and looped_mirror_path != dapo_out:
+            try:
+                atomic_write_text(looped_mirror_path, payload)
+            except Exception:
+                pass
+
+    return {
+        "new_exported": new_exported,
+        "total_dapo_rows": len(ordered_rows),
+        "used_cli_export": used_cli_export,
+        "dapo_keys": [f"{tid}:{csha}" for tid, csha in sorted(merged.keys())],
+        "rows": ordered_rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# RSI Knowledge Ledger Integration (fail-soft)
+# ---------------------------------------------------------------------------
+
+
+def log_to_rsi_knowledge_ledger(
+    summary: dict[str, Any],
+    *,
+    telemetry_dir: Path | None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    if dry_run or telemetry_dir is None:
+        return {"ok": False, "skipped": True}
+    try:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import rsi_knowledge_ledger  # type: ignore
+
+        wins = int(summary.get("verified_wins") or 0)
+        cx_new = int(summary.get("counterexamples_new") or 0)
+        errors = int(summary.get("errors") or 0)
+        deferred = int(summary.get("deferred_non_c_abi") or 0)
+        new_proc = int(summary.get("new_processed") or 0)
+        dapo_new = int(summary.get("dapo_exported_new") or 0)
+        dapo_total = int(summary.get("dapo_exported_total") or 0)
+        max_sp = float(summary.get("max_speedup") or 0.0)
+
+        if wins > 0:
+            outcome = "WIN"
+        elif errors > 0 and new_proc == 0:
+            outcome = "FAIL"
+        elif new_proc == 0:
+            outcome = "DEFERRED"
+        else:
+            outcome = "NEUTRAL"
+
+        what_changed = (
+            f"Consumed {new_proc} Signal #6 superopt ticket(s) (mode={summary.get('mode', 'gear1')}): "
+            f"{wins} verified win(s) (WrongAcc==0, max={max_sp:.2f}x), "
+            f"{dapo_new} new DAPO pair(s) (total={dapo_total}), "
+            f"{cx_new} quarantined counterexample(s), {deferred} non-C-ABI Rust ticket(s) triaged."
+        )
+
+        failure_why = None
+        if errors > 0:
+            failure_why = f"axon-superopt-worker hit {errors} execution error(s)"
+        elif cx_new > 0 and wins == 0:
+            failure_why = f"axon-superopt-worker quarantined {cx_new} WrongAcc>0 candidate(s) with 0 promoted wins"
+
+        lesson_rule = ""
+        if wins > 0:
+            lesson_rule = (
+                "Gear-1 deterministic superopt passes (BranchlessSelect/SimdRestrictHint/UnrollAndAccumulate) "
+                "produce verified WrongAcc==0 >=1.5x DAPO wins for C ABI kernels with zero GPU usage."
+            )
+        elif deferred > 0:
+            lesson_rule = (
+                "Signal #6 Rust crate hot loops require either C ABI lowering or rustc --emit=llvm-ir "
+                "before axon-superopt's clang/LLVM-IR verifier can ABBA-benchmark them."
+            )
+
+        opps: list[dict[str, Any]] = []
+        if deferred > 0:
+            opps.append(
+                {
+                    "title": "Add rustc --emit=llvm-ir lowering adapter for Signal #6 Rust hot loops (axon-audio-mel / axon-core)",
+                    "priority": "P2",
+                    "impact": "Unlocks direct ABBA + WrongAcc==0 superoptimization on all 80 Signal #6 Rust hot-loop tickets",
+                    "component": "axon-superopt-worker",
+                    "detail": f"{deferred} Rust hot-loop ticket(s) triaged this run had non-C-ABI signatures (e.g., &self, &[f32], &str).",
+                    "status": "open",
+                }
+            )
+
+        return rsi_knowledge_ledger.record_rsi_cycle_lesson(
+            loop="axon-superopt-worker",
+            cycle_id=str(summary.get("run_id") or utc_now_iso()),
+            outcome=outcome,
+            what_changed=what_changed,
+            metrics={
+                "new_processed": new_proc,
+                "verified_wins": wins,
+                "max_speedup": round(max_sp, 3),
+                "dapo_exported_new": dapo_new,
+                "dapo_exported_total": dapo_total,
+                "counterexamples_new": cx_new,
+                "deferred_non_c_abi": deferred,
+                "remaining_pending": int(summary.get("remaining_pending") or 0),
+            },
+            failure_root_cause=failure_why,
+            lesson_rule=lesson_rule,
+            opportunities=opps,
+            promoted=wins > 0,
+            telemetry_dir=telemetry_dir,
+            fail_soft=True,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Eastern Time Markdown Report Renderer
+# ---------------------------------------------------------------------------
+
+
+def _md_cell(val: Any, max_len: int = 80) -> str:
+    s = re.sub(r"\s+", " ", str(val if val is not None else "—")).strip()
+    if not s:
+        return "—"
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s.replace("|", "\\|")
+
+
+def render_worker_report_markdown(
+    *,
+    summary: dict[str, Any],
+    run_outcomes: list[dict[str, Any]],
+    dapo_rows: list[dict[str, Any]],
+    counterexamples: list[dict[str, Any]],
+    remaining_tickets: list[tuple[dict[str, Any], dict[str, Any]]],
+    lockfile_entries_count: int,
+) -> str:
+    ts_et = str(summary.get("ts_et") or format_et_timestamp())
+    ts_utc = str(summary.get("ts_utc") or utc_now_iso())
+
+    lines: list[str] = [
+        "# Axon Superopt Scheduled Worker Report",
+        "",
+        f"- **Last Run (ET):** `{ts_et}` (`{ts_utc}`)",
+        f"- **Run ID:** `{summary.get('run_id', '—')}`",
+        f"- **Mode:** `{summary.get('mode', 'gear1')}` (Pure CPU, `WrongAcc == 0` hard gate, `min_speedup >= {summary.get('min_speedup', 1.5):.2f}x`)",
+        f"- **Dry Run:** `{bool(summary.get('dry_run', False))}`",
+        "",
+        "## Run Summary",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Total Tickets in Queue | {summary.get('total_tickets_in_queue', 0)} |",
+        f"| Newly Processed This Run | {summary.get('new_processed', 0)} |",
+        f"| Skipped (Already Processed Dedup) | {summary.get('skipped_already_processed', 0)} |",
+        f"| Remaining Unprocessed | {summary.get('remaining_pending', 0)} |",
+        f"| Verified Wins (`WrongAcc == 0`) This Run | {summary.get('verified_wins', 0)} |",
+        f"| Max Verified ABBA Speedup This Run | {float(summary.get('max_speedup') or 0.0):.2f}x |",
+        f"| Deferred Non-C-ABI (Triaged) | {summary.get('deferred_non_c_abi', 0)} |",
+        f"| Quarantined Counterexamples (`WrongAcc > 0`) New / Total | {summary.get('counterexamples_new', 0)} / {summary.get('counterexamples_total', 0)} |",
+        f"| DAPO Wins Exported New / Total | {summary.get('dapo_exported_new', 0)} / {summary.get('dapo_exported_total', 0)} |",
+        f"| Lockfile Verified Entries (`superopt.lock.json`) | {lockfile_entries_count} |",
+        "",
+        "## This Run Ticket Outcomes",
+        "",
+    ]
+
+    if run_outcomes:
+        lines.extend(
+            [
+                "| Ticket ID | Function | Lang | Tier | Status | Strategy | ABBA Speedup | WrongAcc | Notes |",
+                "| --- | --- | --- | ---: | --- | --- | ---: | ---: | --- |",
+            ]
+        )
+        for o in run_outcomes:
+            sp = f"{float(o['speedup_ratio']):.2f}x" if o.get("speedup_ratio") else "—"
+            lines.append(
+                f"| `{_md_cell(o.get('ticket_id'), 48)}` "
+                f"| `{_md_cell(o.get('fn_name'), 32)}` "
+                f"| {_md_cell(o.get('source_lang'), 10)} "
+                f"| {o.get('tier', 2)} "
+                f"| `{_md_cell(o.get('status'), 24)}` "
+                f"| {_md_cell(o.get('strategy') or '—', 34)} "
+                f"| {sp} "
+                f"| {int(o.get('wrong_acc') or 0)} "
+                f"| {_md_cell(o.get('reason') or '—', 64)} |"
+            )
+    else:
+        lines.append("_No new tickets processed in this run (cursor up to date or empty queue)._")
+
+    lines.extend(["", "## Verified Wins Exported to DAPO (`WrongAcc == 0`)", ""])
+    if dapo_rows:
+        lines.extend(
+            [
+                "| Ticket ID | Function | Strategy | ABBA Speedup | Baseline ns | Candidate ns | Fuzz Passed | WrongAcc | Candidate SHA |",
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for r in dapo_rows[:25]:
+            lines.append(
+                f"| `{_md_cell(r.get('ticket_id'), 44)}` "
+                f"| `{_md_cell(r.get('fn_name'), 28)}` "
+                f"| {_md_cell(r.get('strategy'), 34)} "
+                f"| **{float(r.get('speedup_ratio') or 0.0):.2f}x** "
+                f"| {float(r.get('baseline_median_ns') or 0.0):.1f} "
+                f"| {float(r.get('candidate_median_ns') or 0.0):.1f} "
+                f"| {int(r.get('fuzz_cases_passed') or 0)} "
+                f"| {int(r.get('wrong_acc') or 0)} "
+                f"| `{str(r.get('candidate_sha256') or '')[:12]}` |"
+            )
+    else:
+        lines.append("_No verified `>= min_speedup` DAPO wins exported yet._")
+
+    lines.extend(["", "## Quarantined Counterexamples (`WrongAcc > 0` — Never Exported)", ""])
+    if counterexamples:
+        lines.extend(
+            [
+                "| Time (ET) | Ticket ID | Function | Strategy | WrongAcc | Rejection / Counterexample |",
+                "| --- | --- | --- | --- | ---: | --- |",
+            ]
+        )
+        for cx in counterexamples[-20:][::-1]:
+            lines.append(
+                f"| `{_md_cell(cx.get('ts_et') or format_et_timestamp(cx.get('ts_utc')), 26)}` "
+                f"| `{_md_cell(cx.get('ticket_id'), 40)}` "
+                f"| `{_md_cell(cx.get('fn_name'), 28)}` "
+                f"| {_md_cell(cx.get('strategy'), 30)} "
+                f"| {int(cx.get('wrong_acc') or 1)} "
+                f"| {_md_cell(cx.get('rejection_reason'), 80)} |"
+            )
+    else:
+        lines.append("_Zero `WrongAcc > 0` counterexamples quarantined._")
+
+    lines.extend(["", "## Top Remaining Unprocessed Tickets", ""])
+    if remaining_tickets:
+        lines.extend(
+            [
+                "| Priority | Tier | Ticket ID | Crate/Suite | Function | Lang | Goal | Classification |",
+                "| ---: | ---: | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for t, cls in remaining_tickets[:10]:
+            lines.append(
+                f"| {float(t.get('priority_score') or 0.0):.2f} "
+                f"| {cls.get('tier', 2)} "
+                f"| `{_md_cell(t.get('ticket_id'), 44)}` "
+                f"| {_md_cell(t.get('crate_or_suite') or '—', 20)} "
+                f"| `{_md_cell(t.get('fn_name'), 28)}` "
+                f"| {_md_cell(t.get('source_lang'), 10)} "
+                f"| {_md_cell(t.get('goal'), 18)} "
+                f"| {_md_cell(cls.get('reason'), 48)} |"
+            )
+    else:
+        lines.append("_All tickets in queue have been processed._")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Main Worker Cycle
+# ---------------------------------------------------------------------------
+
+
+def run_worker_cycle(
+    *,
+    tickets_path: Path = DEFAULT_TICKETS_PATH,
+    state_path: Path = DEFAULT_STATE_PATH,
+    lockfile_path: Path = DEFAULT_LOCKFILE_PATH,
+    dapo_out: Path = DEFAULT_DAPO_OUT,
+    counterexamples_out: Path | None = None,
+    ledger_out: Path = DEFAULT_LEDGER_OUT,
+    report_out: Path = DEFAULT_REPORT_OUT,
+    axon_superopt_bin: Path = DEFAULT_AXON_SUPEROPT_BIN,
+    max_tickets: int = 5,
+    min_speedup: float = 1.5,
+    mode: str = "gear1",
+    llm_endpoint: str | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    ticket_ids: list[str] | None = None,
+    knowledge_ledger_dir: Path | None = None,
+    looped_mirror_path: Path | None = None,
+    runner_fn: Any = None,
+) -> dict[str, Any]:
+    """Execute one bounded, idempotent, pure-CPU `axon-superopt` worker cycle."""
+    t0 = time.monotonic()
+    validated_endpoint = validate_llm_endpoint(llm_endpoint)
+    if mode not in ("gear1", "auto"):
+        raise ValueError(f"Unsupported mode: {mode!r} (expected 'gear1' or 'auto')")
+
+    cx_path = counterexamples_out if counterexamples_out is not None else (dapo_out.parent / "superopt_counterexamples.jsonl")
+    ts_utc = utc_now_iso()
+    ts_et = format_et_timestamp(ts_utc)
+    run_id = f"superopt-worker-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+
+    # Auto-configure looped_coder mirror ONLY when targeting production default dapo_out
+    if looped_mirror_path is None and dapo_out.resolve() == DEFAULT_DAPO_OUT.resolve():
+        looped_mirror_path = DEFAULT_LOOPED_DAPO_MIRROR
+
+    # Auto-configure RSI Knowledge Ledger ONLY for production default telemetry dir unless explicitly provided
+    if knowledge_ledger_dir is None and state_path.resolve().parent == DEFAULT_TELEMETRY_DIR.resolve():
+        knowledge_ledger_dir = DEFAULT_TELEMETRY_DIR
+
+    state = load_worker_state(state_path)
+    tickets = load_unique_tickets(tickets_path)
+    sel_info = select_pending_tickets(
+        tickets,
+        state,
+        max_tickets=max_tickets,
+        min_speedup=min_speedup,
+        force=force,
+        ticket_ids=ticket_ids,
+    )
+    selected: list[tuple[dict[str, Any], dict[str, Any]]] = sel_info["selected"]
+    remaining: list[tuple[dict[str, Any], dict[str, Any]]] = sel_info["remaining"]
+
+    execute_fn = runner_fn or invoke_axon_superopt_run
+
+    run_outcomes: list[dict[str, Any]] = []
+    quarantined_batch: list[dict[str, Any]] = []
+    verified_wins = 0
+    no_promotions = 0
+    deferred_non_c_abi = 0
+    errors = 0
+    max_speedup = 0.0
+
+    input_sha_map: dict[str, str] = dict(state.get("input_sha_to_ticket_id") or {})
+
+    for ticket, cls in selected:
+        tid = str(ticket["ticket_id"])
+        src_sha = str(ticket.get("_source_sha256") or compute_source_sha256(ticket))
+        fn_name = str(ticket.get("fn_name") or "")
+        crate = str(ticket.get("crate_or_suite") or "")
+        src_lang = str(ticket.get("source_lang") or "")
+        tier = int(cls["tier"])
+
+        if not cls["executable"]:
+            deferred_non_c_abi += 1
+            rec = {
+                "ticket_id": tid,
+                "crate_or_suite": crate,
+                "fn_name": fn_name,
+                "source_lang": src_lang,
+                "source_sha256": src_sha,
+                "tier": tier,
+                "status": "deferred_non_c_abi",
+                "promoted": False,
+                "wrong_acc": 0,
+                "speedup_ratio": 0.0,
+                "strategy": "",
+                "candidate_sha256": "",
+                "recommended_strategies": cls.get("recommended_strategies") or [],
+                "reason": str(cls["reason"]),
+                "processed_utc": ts_utc,
+                "processed_et": ts_et,
+            }
+            run_outcomes.append(rec)
+            if not dry_run:
+                state["processed"][tid] = rec
+            continue
+
+        superopt_ticket = dict(cls["superopt_ticket"])
+        input_sha_map[str(superopt_ticket.get("ir_sha256") or "").lower()] = tid
+
+        if dry_run:
+            rec = {
+                "ticket_id": tid,
+                "crate_or_suite": crate,
+                "fn_name": fn_name,
+                "source_lang": superopt_ticket.get("source_lang", src_lang),
+                "source_sha256": src_sha,
+                "tier": tier,
+                "status": "dry_run_ready",
+                "promoted": False,
+                "wrong_acc": 0,
+                "speedup_ratio": 0.0,
+                "strategy": ",".join(cls.get("recommended_strategies") or []),
+                "candidate_sha256": "",
+                "reason": f"would execute axon-superopt ({cls['reason']})",
+                "processed_utc": ts_utc,
+                "processed_et": ts_et,
+            }
+            run_outcomes.append(rec)
+            continue
+
+        try:
+            outcome = execute_fn(
+                superopt_ticket,
+                axon_superopt_bin=axon_superopt_bin,
+                lockfile_path=lockfile_path,
+                mode=mode,
+                llm_endpoint=validated_endpoint,
+                force=force,
+            )
+            in_sha = str(outcome.get("input_sha256") or superopt_ticket.get("ir_sha256") or "").lower()
+            if in_sha:
+                input_sha_map[in_sha] = tid
+
+            cx_list = _extract_counterexamples_from_outcome(
+                ticket,
+                superopt_ticket,
+                outcome,
+                ts_utc=ts_utc,
+                ts_et=ts_et,
+            )
+            quarantined_batch.extend(cx_list)
+
+            winner = outcome.get("winner") if isinstance(outcome.get("winner"), dict) else None
+            outcome_wa = int(outcome.get("wrong_acc") or 0)
+            winner_wa = int(winner.get("wrong_acc") or 0) if winner else 0
+            winner_speedup = float(winner.get("speedup_ratio") or 0.0) if winner else 0.0
+
+            # HARD EQUIVALENCE GATE: NEVER promote or count any WrongAcc > 0 winner!
+            if (
+                bool(outcome.get("promoted"))
+                and winner is not None
+                and outcome_wa == 0
+                and winner_wa == 0
+                and winner_speedup >= float(min_speedup)
+            ):
+                verified_wins += 1
+                max_speedup = max(max_speedup, winner_speedup)
+                rec = {
+                    "ticket_id": tid,
+                    "crate_or_suite": crate,
+                    "fn_name": fn_name,
+                    "source_lang": superopt_ticket.get("source_lang", src_lang),
+                    "source_sha256": src_sha,
+                    "input_sha256": in_sha,
+                    "tier": tier,
+                    "status": "promoted",
+                    "promoted": True,
+                    "from_lockfile": bool(outcome.get("from_lockfile", False)),
+                    "wrong_acc": 0,
+                    "speedup_ratio": round(winner_speedup, 4),
+                    "baseline_median_ns": float(winner.get("baseline_median_ns") or 0.0),
+                    "candidate_median_ns": float(winner.get("candidate_median_ns") or 0.0),
+                    "fuzz_cases_passed": int(winner.get("fuzz_cases_passed") or 0),
+                    "strategy": str(winner.get("strategy") or ""),
+                    "candidate_sha256": str(winner.get("candidate_sha256") or ""),
+                    "counterexamples_found": len(cx_list),
+                    "reason": f"verified WrongAcc==0 ABBA {winner_speedup:.2f}x",
+                    "processed_utc": ts_utc,
+                    "processed_et": ts_et,
+                }
+            elif winner_wa > 0 or (cx_list and not bool(outcome.get("promoted"))):
+                no_promotions += 1
+                rec = {
+                    "ticket_id": tid,
+                    "crate_or_suite": crate,
+                    "fn_name": fn_name,
+                    "source_lang": superopt_ticket.get("source_lang", src_lang),
+                    "source_sha256": src_sha,
+                    "input_sha256": in_sha,
+                    "tier": tier,
+                    "status": "quarantined_wrong_acc",
+                    "promoted": False,
+                    "wrong_acc": max(1, outcome_wa, winner_wa),
+                    "speedup_ratio": 0.0,
+                    "strategy": str((winner or {}).get("strategy") or ""),
+                    "candidate_sha256": str((winner or {}).get("candidate_sha256") or ""),
+                    "counterexamples_found": len(cx_list),
+                    "reason": f"quarantined {len(cx_list)} WrongAcc>0 counterexample(s); zero wins exported",
+                    "processed_utc": ts_utc,
+                    "processed_et": ts_et,
+                }
+            else:
+                no_promotions += 1
+                rec = {
+                    "ticket_id": tid,
+                    "crate_or_suite": crate,
+                    "fn_name": fn_name,
+                    "source_lang": superopt_ticket.get("source_lang", src_lang),
+                    "source_sha256": src_sha,
+                    "input_sha256": in_sha,
+                    "tier": tier,
+                    "status": "no_promotion",
+                    "promoted": False,
+                    "wrong_acc": 0,
+                    "speedup_ratio": round(winner_speedup, 4),
+                    "strategy": str((winner or {}).get("strategy") or ""),
+                    "candidate_sha256": str((winner or {}).get("candidate_sha256") or ""),
+                    "counterexamples_found": len(cx_list),
+                    "reason": (
+                        f"below min_speedup {min_speedup:.2f}x (best={winner_speedup:.2f}x)"
+                        if winner_speedup > 0
+                        else f"no candidate beat min_speedup {min_speedup:.2f}x ({len(outcome.get('candidates_evaluated') or [])} evaluated)"
+                    ),
+                    "processed_utc": ts_utc,
+                    "processed_et": ts_et,
+                }
+            run_outcomes.append(rec)
+            state["processed"][tid] = rec
+        except Exception as exc:
+            errors += 1
+            rec = {
+                "ticket_id": tid,
+                "crate_or_suite": crate,
+                "fn_name": fn_name,
+                "source_lang": src_lang,
+                "source_sha256": src_sha,
+                "tier": tier,
+                "status": "error",
+                "promoted": False,
+                "wrong_acc": 0,
+                "speedup_ratio": 0.0,
+                "strategy": "",
+                "candidate_sha256": "",
+                "reason": f"{type(exc).__name__}: {exc}",
+                "processed_utc": ts_utc,
+                "processed_et": ts_et,
+            }
+            run_outcomes.append(rec)
+            # Do NOT poison cursor on transient subprocess error unless you want retries;
+            # keep out of state["processed"] so the next run can retry.
+
+    # Quarantine any WrongAcc > 0 counterexamples (deduplicated)
+    cx_new, cx_total, cx_keys = quarantine_counterexamples(cx_path, quarantined_batch, dry_run=dry_run)
+
+    # Export verified WrongAcc == 0 >= min_speedup wins to DAPO JSONL (deduplicated)
+    dapo_res = export_verified_dapo_wins(
+        lockfile_path=lockfile_path,
+        dapo_out=dapo_out,
+        min_speedup=min_speedup,
+        axon_superopt_bin=axon_superopt_bin,
+        input_sha_to_ticket_id=input_sha_map,
+        looped_mirror_path=looped_mirror_path,
+        dry_run=dry_run,
+    )
+
+    # Count lockfile entries
+    lockfile_entries_count = 0
+    if lockfile_path.is_file():
+        try:
+            lf_obj = json.loads(lockfile_path.read_text(encoding="utf-8"))
+            if isinstance(lf_obj, dict) and isinstance(lf_obj.get("entries"), dict):
+                lockfile_entries_count = len(lf_obj["entries"])
+        except Exception:
+            pass
+
+    new_processed = len([o for o in run_outcomes if o.get("status") not in ("error", "dry_run_ready")])
+    duration_sec = round(time.monotonic() - t0, 3)
+
+    summary: dict[str, Any] = {
+        "schema": SCHEMA_WORKER_LEDGER,
+        "run_id": run_id,
+        "ts_utc": ts_utc,
+        "ts_et": ts_et,
+        "mode": mode,
+        "dry_run": bool(dry_run),
+        "force": bool(force),
+        "max_tickets": int(max_tickets),
+        "min_speedup": float(min_speedup),
+        "total_tickets_in_queue": len(tickets),
+        "selected_count": len(selected),
+        "new_processed": new_processed,
+        "skipped_already_processed": int(sel_info["skipped_already_processed"]),
+        "skipped_inactive_status": int(sel_info["skipped_inactive_status"]),
+        "remaining_pending": len(remaining) + (len(selected) if dry_run else 0),
+        "verified_wins": verified_wins,
+        "no_promotions": no_promotions,
+        "deferred_non_c_abi": deferred_non_c_abi,
+        "errors": errors,
+        "max_speedup": round(max_speedup, 4),
+        "wrong_acc_violations_exported": 0,
+        "counterexamples_new": cx_new,
+        "counterexamples_total": cx_total,
+        "dapo_exported_new": int(dapo_res["new_exported"]),
+        "dapo_exported_total": int(dapo_res["total_dapo_rows"]),
+        "used_cli_export": bool(dapo_res["used_cli_export"]),
+        "lockfile_entries": lockfile_entries_count,
+        "processed_ticket_ids": [o["ticket_id"] for o in run_outcomes],
+        "outcomes": run_outcomes,
+        "duration_sec": duration_sec,
+        "paths": {
+            "tickets": str(tickets_path),
+            "state": str(state_path),
+            "lockfile": str(lockfile_path),
+            "dapo_out": str(dapo_out),
+            "counterexamples_out": str(cx_path),
+            "ledger_out": str(ledger_out),
+            "report_out": str(report_out),
+        },
+    }
+
+    if not dry_run:
+        state["schema"] = SCHEMA_WORKER_STATE
+        state["updated_utc"] = ts_utc
+        state["updated_et"] = ts_et
+        state["total_runs"] = int(state.get("total_runs") or 0) + 1
+        state["total_tickets_processed"] = len(state["processed"])
+        state["total_verified_wins"] = sum(
+            1 for v in state["processed"].values() if isinstance(v, dict) and v.get("status") == "promoted"
+        )
+        state["total_deferred_non_c_abi"] = sum(
+            1 for v in state["processed"].values() if isinstance(v, dict) and v.get("status") == "deferred_non_c_abi"
+        )
+        state["total_dapo_exported"] = int(dapo_res["total_dapo_rows"])
+        state["total_counterexamples_quarantined"] = cx_total
+        state["input_sha_to_ticket_id"] = input_sha_map
+        state["dapo_exported_keys"] = dapo_res["dapo_keys"]
+        state["counterexample_keys"] = cx_keys
+        atomic_write_json(state_path, state)
+
+        ledger_entry = {k: v for k, v in summary.items() if k != "outcomes"}
+        append_jsonl(ledger_out, [ledger_entry])
+
+        # Log into unified RSI Knowledge Ledger (fail-soft)
+        if new_processed > 0 or dapo_res["new_exported"] > 0 or cx_new > 0:
+            kl_res = log_to_rsi_knowledge_ledger(summary, telemetry_dir=knowledge_ledger_dir, dry_run=False)
+            summary["knowledge_ledger"] = {"ok": bool(kl_res.get("ok", False))}
+        else:
+            summary["knowledge_ledger"] = {"ok": True, "skipped": "no_new_activity"}
+
+        # Render ET Markdown Report atomically
+        all_cx = read_jsonl(cx_path)
+        md_text = render_worker_report_markdown(
+            summary=summary,
+            run_outcomes=run_outcomes,
+            dapo_rows=dapo_res["rows"],
+            counterexamples=all_cx,
+            remaining_tickets=remaining,
+            lockfile_entries_count=lockfile_entries_count,
+        )
+        atomic_write_text(report_out, md_text)
+    else:
+        summary["knowledge_ledger"] = {"ok": True, "skipped": "dry_run"}
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=(
+            "Scheduled pure-CPU axon-superopt Ticket Consumer Worker: "
+            "consumes Signal #6 tickets -> WrongAcc==0 + ABBA -> superopt.lock.json -> superopt_wins_dapo.jsonl"
+        )
+    )
+    ap.add_argument("--tickets-path", type=Path, default=DEFAULT_TICKETS_PATH)
+    ap.add_argument("--state-path", type=Path, default=DEFAULT_STATE_PATH)
+    ap.add_argument("--lockfile", type=Path, default=DEFAULT_LOCKFILE_PATH)
+    ap.add_argument("--dapo-out", type=Path, default=DEFAULT_DAPO_OUT)
+    ap.add_argument("--counterexamples-out", type=Path, default=None)
+    ap.add_argument("--ledger-out", type=Path, default=DEFAULT_LEDGER_OUT)
+    ap.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_OUT)
+    ap.add_argument("--axon-superopt-bin", type=Path, default=DEFAULT_AXON_SUPEROPT_BIN)
+    ap.add_argument("--max-tickets", type=int, default=5, help="Max new tickets to process per run (default: 5)")
+    ap.add_argument("--min-speedup", type=float, default=1.5, help="Minimum verified ABBA speedup (default: 1.5)")
+    ap.add_argument(
+        "--mode",
+        choices=("gear1", "auto"),
+        default="gear1",
+        help="gear1=offline deterministic CPU passes only; auto=escalate to --llm-endpoint if explicitly set",
+    )
+    ap.add_argument(
+        "--llm-endpoint",
+        type=str,
+        default=None,
+        help="Optional explicit OpenAI-compatible URL for --mode auto (e.g. http://127.0.0.1:18308/v1; :18307 forbidden)",
+    )
+    ap.add_argument(
+        "--ticket-id",
+        action="append",
+        dest="ticket_ids",
+        default=None,
+        help="Optional filter to process only specific ticket_id(s) (repeatable)",
+    )
+    ap.add_argument("--force", action="store_true", help="Re-process tickets even if already in state cursor")
+    ap.add_argument("--dry-run", action="store_true", help="Plan and inspect without mutating disk or running clang")
+    ap.add_argument("--json", action="store_true", help="Emit full JSON summary to stdout")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    summary = run_worker_cycle(
+        tickets_path=args.tickets_path,
+        state_path=args.state_path,
+        lockfile_path=args.lockfile,
+        dapo_out=args.dapo_out,
+        counterexamples_out=args.counterexamples_out,
+        ledger_out=args.ledger_out,
+        report_out=args.report_out,
+        axon_superopt_bin=args.axon_superopt_bin,
+        max_tickets=args.max_tickets,
+        min_speedup=args.min_speedup,
+        mode=args.mode,
+        llm_endpoint=args.llm_endpoint,
+        force=args.force,
+        dry_run=args.dry_run,
+        ticket_ids=args.ticket_ids,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False))
+    else:
+        print(
+            f"[axon-superopt-worker] {summary['ts_et']} | mode={summary['mode']} | "
+            f"processed={summary['new_processed']} skipped={summary['skipped_already_processed']} "
+            f"remaining={summary['remaining_pending']} | wins={summary['verified_wins']} "
+            f"(max={summary['max_speedup']:.2f}x) | dapo={summary['dapo_exported_new']}/{summary['dapo_exported_total']} | "
+            f"quarantined_cx={summary['counterexamples_new']}/{summary['counterexamples_total']} | "
+            f"deferred_non_c={summary['deferred_non_c_abi']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -98,6 +98,7 @@ DEFAULT_REPO_ROOTS: tuple[Path, ...] = (
 
 DEFAULT_LATENT_RANK = 128
 DEFAULT_DIAG_EMBED_DIM = 256
+DEFAULT_REPO_MEM_COS_TAU = 0.45
 
 
 # ===========================================================================
@@ -329,7 +330,7 @@ class RepoSymbolMemoryModule(nn.Module):
         *,
         hc: int = HC,
         hidden: int = HIDDEN,
-        cos_tau: float = 0.25,
+        cos_tau: float = DEFAULT_REPO_MEM_COS_TAU,
         sink_logit_init: float = 1.5,
     ) -> None:
         super().__init__()
@@ -416,7 +417,7 @@ def apply_checkpoint_forward_exact(
     diag_code: int = 0,
     latent_steps: int = 2,
     enable_v5: bool = True,
-    repo_mem_cos_tau: float = 0.25,
+    repo_mem_cos_tau: float = DEFAULT_REPO_MEM_COS_TAU,
     hc: int = HC,
 ) -> torch.Tensor:
     """Exact PyTorch forward mirror for any v1/v2/v4/v5 checkpoint over captured `[N, n_states, hc_dim]`."""
@@ -793,7 +794,7 @@ def train_v4_and_v5_from_activations(
     diag_embed_dim: int = DEFAULT_DIAG_EMBED_DIM,
     repo_mem_max_symbols: int = DEFAULT_REPO_MEM_MAX_SYMBOLS,
     repo_mem_dim: int = DEFAULT_REPO_MEM_DIM,
-    repo_mem_cos_tau: float = 0.25,
+    repo_mem_cos_tau: float = DEFAULT_REPO_MEM_COS_TAU,
     v4_epochs: int = 6,
     halt_epochs: int = 35,
     router_epochs: int = 35,
@@ -1655,7 +1656,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--router-epochs", type=int, default=35)
     ap.add_argument("--critic-epochs", type=int, default=40)
     ap.add_argument("--lock-top-k", type=int, default=2)
-    ap.add_argument("--repo-mem-cos-tau", type=float, default=0.25)
+    ap.add_argument("--repo-mem-cos-tau", type=float, default=DEFAULT_REPO_MEM_COS_TAU)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--seed", type=int, default=42)
     return ap

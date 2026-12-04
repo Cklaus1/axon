@@ -12,6 +12,7 @@
 
 pub mod compiler;
 pub mod engine;
+pub mod gpu_backend;
 pub mod llm_proposer;
 pub mod lockfile;
 pub mod profiler;
@@ -21,11 +22,22 @@ pub mod verify;
 
 pub use compiler::{CompileError, CompiledKernel, CompilerConfig};
 pub use engine::{CandidateEvaluation, EngineConfig, EngineError, OptimizationOutcome, SuperoptEngine};
-pub use llm_proposer::{
-    FailureFeedback, LlmProposer, LlmProposerConfig, LlmProposerError, DEFAULT_FUSEN_ROUTER_URL,
-    DEFAULT_LOOPGATE_TEE_URL,
+pub use gpu_backend::{
+    apply_gpu_strategy, build_gpu_plan, builtin_cere_gpu_tickets, classify_gpu_diag,
+    classify_gpu_diag_detailed, compile_cuda_to_ptx, compute_abba_gpu_speedup,
+    export_gpu_wins_dapo_jsonl, synthesize_gpu_candidates, verify_gpu_outputs_strict,
+    GpuAbbaResult, GpuBackendError, GpuCounterexample, GpuDapoPair, GpuDiagInfo, GpuDiffSummary,
+    GpuDtype, GpuHardwareProfile, GpuKernelFamily, GpuKernelShape, GpuKernelTicket,
+    GpuNumericalTolerance, GpuPlanReport, GpuRewriteCandidate, GpuSafetyError, GpuSafetyPolicy,
+    GpuStrategy, GpuSuperoptWin, GpuTarget, GpuVerifyResult, PtxCompileReport, PtxResourceStats,
 };
-pub use lockfile::{LockEntry, LockfileError, SuperoptLockfile};
+pub use llm_proposer::{
+    classify_superopt_diag, FailureFeedback, LlmProposer, LlmProposerConfig, LlmProposerError,
+    DEFAULT_FUSEN_ROUTER_URL, DEFAULT_LOOPGATE_TEE_URL,
+};
+pub use lockfile::{
+    LockEntry, LockfileError, SuperoptDapoPair, SuperoptLockfile, DEFAULT_SUPEROPT_DAPO_OUT,
+};
 pub use profiler::{benchmark_abba, profile_kernel, profile_source, AbbaConfig, AbbaResult, ProfileReport};
 pub use synth::{Candidate, DeterministicSynthesizer};
 pub use ticket::{

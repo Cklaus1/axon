@@ -68,6 +68,11 @@ try:
 except Exception:
     _flywheel = None
 
+try:
+    import rsi_knowledge_ledger as _rsi_ledger  # type: ignore
+except Exception:
+    _rsi_ledger = None
+
 
 SCHEMA_CYCLE = "loopgate.rsi.cycle/1"
 SCHEMA_STATE = "loopgate.rsi.state/1"
@@ -1445,6 +1450,7 @@ def mine_failure_recovery_dpo(
     """Mine failure->recovery DPO pairs via trainloop `wave5-data-ops.js` (fail-soft)."""
     cmd = [
         "node",
+        "--max-old-space-size=8192",
         str(Path(trainloop_root) / "tools" / "wave5-data-ops.js"),
         "mine",
         "--in", str(data_dir),
@@ -2297,6 +2303,8 @@ class LoopgateRSIRunner:
                 self._emit_span(trace_id, "gpu0_dynamic_guard", rec["stage_timings_ms"]["total_ms"], status="skipped")
                 append_ledger(self.cfg.ledger_path, rec)
                 write_report(self.cfg, now_utc=now)
+                if _rsi_ledger is not None and not dry_run:
+                    _rsi_ledger.record_loopgate_rsi_cycle(rec, telemetry_dir=self.cfg.telemetry_dir)
                 return rec
             if mode == "fast" and gpu_busy:
                 rec["skip_gpu"] = True
@@ -2313,6 +2321,8 @@ class LoopgateRSIRunner:
                 self._emit_span(trace_id, "blackout_guard", rec["stage_timings_ms"]["total_ms"], status="skipped")
                 append_ledger(self.cfg.ledger_path, rec)
                 write_report(self.cfg, now_utc=now)
+                if _rsi_ledger is not None and not dry_run:
+                    _rsi_ledger.record_loopgate_rsi_cycle(rec, telemetry_dir=self.cfg.telemetry_dir)
                 return rec
 
             fast_blackout = mode == "fast" and is_in_fast_gpu_blackout(now)
@@ -2935,6 +2945,8 @@ class LoopgateRSIRunner:
             rec["diagnostics"] = {"error": str(exc)[:160]}
         append_ledger(self.cfg.ledger_path, rec)
         write_report(self.cfg, now_utc=now)
+        if _rsi_ledger is not None and not dry_run:
+            _rsi_ledger.record_loopgate_rsi_cycle(rec, telemetry_dir=self.cfg.telemetry_dir)
         return rec
 
 

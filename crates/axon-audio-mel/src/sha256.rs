@@ -95,6 +95,94 @@ impl Sha256 {
         Self::compress_words(state, w);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sha,ssse3,sse4.1")]
+    unsafe fn compress_blocks_shani(state: &mut [u32; 8], mut data: &[u8]) {
+        use std::arch::x86_64::*;
+
+        let shuf = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let s0 = _mm_shuffle_epi32::<0x1B>(_mm_loadu_si128(state.as_ptr() as *const __m128i));
+        let s1 =
+            _mm_shuffle_epi32::<0x1B>(_mm_loadu_si128(state.as_ptr().add(4) as *const __m128i));
+        let mut abef = _mm_unpackhi_epi64(s1, s0);
+        let mut cdgh = _mm_unpacklo_epi64(s1, s0);
+
+        let kp = K.as_ptr() as *const __m128i;
+
+        while data.len() >= 64 {
+            let dp = data.as_ptr() as *const __m128i;
+            let abef_save = abef;
+            let cdgh_save = cdgh;
+
+            let mut msg0 = _mm_shuffle_epi8(_mm_loadu_si128(dp), shuf);
+            let mut msg1 = _mm_shuffle_epi8(_mm_loadu_si128(dp.add(1)), shuf);
+            let mut msg2 = _mm_shuffle_epi8(_mm_loadu_si128(dp.add(2)), shuf);
+            let mut msg3 = _mm_shuffle_epi8(_mm_loadu_si128(dp.add(3)), shuf);
+
+            macro_rules! round4 {
+                ($m:expr, $ki:expr) => {
+                    let msg = _mm_add_epi32($m, _mm_loadu_si128(kp.add($ki)));
+                    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, msg);
+                    let msg = _mm_shuffle_epi32::<0x0E>(msg);
+                    abef = _mm_sha256rnds2_epu32(abef, cdgh, msg);
+                };
+            }
+            macro_rules! schedule {
+                ($m0:expr, $m1:expr, $m2:expr, $m3:expr) => {
+                    $m0 = _mm_sha256msg1_epu32($m0, $m1);
+                    let tmp = _mm_alignr_epi8::<4>($m3, $m2);
+                    $m0 = _mm_add_epi32($m0, tmp);
+                    $m0 = _mm_sha256msg2_epu32($m0, $m3);
+                };
+            }
+
+            // Rounds 0..15
+            round4!(msg0, 0);
+            round4!(msg1, 1);
+            round4!(msg2, 2);
+            round4!(msg3, 3);
+
+            // Rounds 16..31
+            schedule!(msg0, msg1, msg2, msg3);
+            round4!(msg0, 4);
+            schedule!(msg1, msg2, msg3, msg0);
+            round4!(msg1, 5);
+            schedule!(msg2, msg3, msg0, msg1);
+            round4!(msg2, 6);
+            schedule!(msg3, msg0, msg1, msg2);
+            round4!(msg3, 7);
+
+            // Rounds 32..47
+            schedule!(msg0, msg1, msg2, msg3);
+            round4!(msg0, 8);
+            schedule!(msg1, msg2, msg3, msg0);
+            round4!(msg1, 9);
+            schedule!(msg2, msg3, msg0, msg1);
+            round4!(msg2, 10);
+            schedule!(msg3, msg0, msg1, msg2);
+            round4!(msg3, 11);
+
+            // Rounds 48..63
+            schedule!(msg0, msg1, msg2, msg3);
+            round4!(msg0, 12);
+            schedule!(msg1, msg2, msg3, msg0);
+            round4!(msg1, 13);
+            schedule!(msg2, msg3, msg0, msg1);
+            round4!(msg2, 14);
+            schedule!(msg3, msg0, msg1, msg2);
+            round4!(msg3, 15);
+
+            abef = _mm_add_epi32(abef, abef_save);
+            cdgh = _mm_add_epi32(cdgh, cdgh_save);
+            data = &data[64..];
+        }
+
+        let out0 = _mm_shuffle_epi32::<0x1B>(_mm_unpackhi_epi64(cdgh, abef));
+        let out1 = _mm_shuffle_epi32::<0x1B>(_mm_unpacklo_epi64(cdgh, abef));
+        _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, out0);
+        _mm_storeu_si128(state.as_mut_ptr().add(4) as *mut __m128i, out1);
+    }
+
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
 
@@ -110,10 +198,26 @@ impl Sha256 {
             }
         }
 
-        while data.len() >= 64 {
-            let blk: &[u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.state, blk);
-            data = &data[64..];
+        if data.len() >= 64 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("sha")
+                    && is_x86_feature_detected!("ssse3")
+                    && is_x86_feature_detected!("sse4.1")
+                {
+                    let aligned_len = data.len() & !63usize;
+                    // SAFETY: SHA-NI + SSSE3 + SSE4.1 runtime-verified.
+                    unsafe {
+                        Self::compress_blocks_shani(&mut self.state, &data[..aligned_len]);
+                    }
+                    data = &data[aligned_len..];
+                }
+            }
+            while data.len() >= 64 {
+                let blk: &[u8; 64] = data[..64].try_into().unwrap();
+                Self::compress(&mut self.state, blk);
+                data = &data[64..];
+            }
         }
 
         if !data.is_empty() {
@@ -123,39 +227,35 @@ impl Sha256 {
     }
 
     /// Hash an `f32` PCM slice efficiently without heap copies.
-    /// Uses direct word-level compression when block-aligned.
+    /// Uses hardware SHA-NI directly over little-endian bytes when available.
     pub fn update_f32_slice(&mut self, samples: &[f32]) {
-        if self.block_len == 0 {
-            let mut chunks = samples.chunks_exact(16);
-            let mut w = [0u32; 64];
-            let mut blocks = 0u64;
-            for ch in &mut chunks {
-                for i in 0..16 {
-                    w[i] = ch[i].to_bits().swap_bytes();
-                }
-                Self::compress_words(&mut self.state, w);
-                blocks += 1;
-            }
-            self.total_bits = self.total_bits.wrapping_add(blocks * 512);
-            for &s in chunks.remainder() {
-                self.update(&s.to_le_bytes());
-            }
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: Every `f32` is 4 bytes of initialized memory; on little-endian targets
+            // its raw byte representation is identical to `f32::to_le_bytes()`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(samples.as_ptr() as *const u8, samples.len() * 4)
+            };
+            self.update(bytes);
             return;
         }
-        let mut buf = [0u8; 64];
-        let mut chunks = samples.chunks_exact(16);
-        for ch in &mut chunks {
-            for (i, &s) in ch.iter().enumerate() {
-                buf[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut buf = [0u8; 64];
+            let mut chunks = samples.chunks_exact(16);
+            for ch in &mut chunks {
+                for (i, &s) in ch.iter().enumerate() {
+                    buf[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+                }
+                self.update(&buf);
             }
-            self.update(&buf);
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            for (i, &s) in rem.iter().enumerate() {
-                buf[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                for (i, &s) in rem.iter().enumerate() {
+                    buf[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+                }
+                self.update(&buf[..rem.len() * 4]);
             }
-            self.update(&buf[..rem.len() * 4]);
         }
     }
 

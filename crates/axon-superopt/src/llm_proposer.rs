@@ -75,6 +75,90 @@ pub struct LlmProposer {
     config: LlmProposerConfig,
 }
 
+/// Map a superoptimizer compiler/verifier/runtime failure message to the CERE
+/// diagnostic steering code sent via `X-Cere-Diag-Code` on retries:
+/// - `0`: initial attempt / no diagnostic error
+/// - `1`: syntax / parse error
+/// - `2`: type / signature mismatch
+/// - `7`: fuzz / oracle / equivalence assertion mismatch
+/// - `14`: timeout / infinite loop
+pub fn classify_superopt_diag(err_msg: &str) -> u8 {
+    let lower = err_msg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return 0;
+    }
+
+    // 14: timeout / infinite loop
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("infinite loop")
+        || lower.contains("deadline")
+        || lower.contains("watchdog")
+        || lower.contains("sigxcpu")
+        || lower.contains("hung")
+    {
+        return 14;
+    }
+
+    // 7: fuzz / oracle / equivalence assertion mismatch
+    if lower.contains("equivalence")
+        || lower.contains("wrong_acc")
+        || lower.contains("counterexample")
+        || lower.contains("fuzz")
+        || lower.contains("oracle")
+        || lower.contains("assertion")
+        || lower.contains("actual=")
+        || lower.contains("ulp")
+        || lower.contains("output mismatch")
+        || lower.contains("result mismatch")
+        || lower.contains("value mismatch")
+    {
+        return 7;
+    }
+
+    // 2: type / signature / symbol / ABI mismatch
+    if lower.contains("type mismatch")
+        || lower.contains("signature mismatch")
+        || lower.contains("conflicting types")
+        || lower.contains("incompatible")
+        || lower.contains("cannot convert")
+        || lower.contains("conversion")
+        || lower.contains("undeclared")
+        || lower.contains("too many arguments")
+        || lower.contains("too few arguments")
+        || lower.contains("missing symbol")
+        || lower.contains("unresolved symbol")
+        || lower.contains("wrong type")
+        || lower.contains("invalid operands")
+        || lower.contains("type error")
+        || lower.contains("signature")
+        || lower.contains("abi")
+        || lower.contains("type")
+    {
+        return 2;
+    }
+
+    // 1: syntax / parse error
+    if lower.contains("syntax")
+        || lower.contains("parse")
+        || lower.contains("expected ';'")
+        || lower.contains("expected ')'")
+        || lower.contains("expected '}'")
+        || lower.contains("expected expression")
+        || lower.contains("expected identifier")
+        || lower.contains("unexpected token")
+        || lower.contains("unterminated")
+        || lower.contains("stray")
+        || lower.contains("invalid preprocessing")
+        || lower.contains("compilation failed")
+        || lower.contains("clang")
+    {
+        return 1;
+    }
+
+    0
+}
+
 impl LlmProposer {
     pub fn new(config: LlmProposerConfig) -> Self {
         Self { config }
@@ -90,6 +174,25 @@ impl LlmProposer {
         }
     }
 
+    /// Compute `X-Cere-Diag-Code` for a given 1-based attempt and optional failure feedback:
+    /// Attempt 1 -> `0`; Attempt >= 2 -> `classify_superopt_diag(&fb.reason)` (or `7` if a counterexample exists).
+    pub fn diag_code_for_attempt(attempt: usize, feedback: Option<&FailureFeedback>) -> u8 {
+        if attempt <= 1 {
+            return 0;
+        }
+        match feedback {
+            Some(fb) => {
+                let code = classify_superopt_diag(&fb.reason);
+                if code == 0 && fb.counterexample.is_some() {
+                    7
+                } else {
+                    code
+                }
+            }
+            None => 0,
+        }
+    }
+
     /// Propose a candidate rewrite for `ticket` on `attempt` (1 = Gear 2, >=2 = Gear 3).
     pub fn propose(
         &self,
@@ -98,6 +201,7 @@ impl LlmProposer {
         feedback: Option<&FailureFeedback>,
     ) -> Result<Candidate, LlmProposerError> {
         let gear = Self::gear_for_attempt(attempt);
+        let diag_code = Self::diag_code_for_attempt(attempt, feedback);
         let prompt = build_superopt_prompt(ticket, gear, feedback);
         let req_body = ChatCompletionRequest {
             model: self.config.model.clone(),
@@ -116,12 +220,13 @@ impl LlmProposer {
         };
         let payload = serde_json::to_string(&req_body)?;
 
-        let primary_res = self.post_chat_completion(&self.config.endpoint, gear, &payload);
+        let primary_res =
+            self.post_chat_completion(&self.config.endpoint, gear, diag_code, &payload);
         let response_text = match primary_res {
             Ok(txt) => txt,
             Err(primary_err) => {
                 if let Some(ref fallback) = self.config.fallback_endpoint {
-                    self.post_chat_completion(fallback, gear, &payload)
+                    self.post_chat_completion(fallback, gear, diag_code, &payload)
                         .map_err(|_| primary_err)?
                 } else {
                     return Err(primary_err);
@@ -144,7 +249,7 @@ impl LlmProposer {
             code,
             ticket.source_lang,
             format!(
-                "Proposed via {} with X-Cere-Loop-Gear: {gear}",
+                "Proposed via {} with X-Cere-Loop-Gear: {gear}, X-Cere-Diag-Code: {diag_code}",
                 self.config.model
             ),
         ))
@@ -154,6 +259,7 @@ impl LlmProposer {
         &self,
         url: &str,
         gear: u8,
+        diag_code: u8,
         json_payload: &str,
     ) -> Result<String, LlmProposerError> {
         let (host_port, path) = parse_http_url(url)?;
@@ -171,6 +277,7 @@ impl LlmProposer {
              Host: {host_port}\r\n\
              Content-Type: application/json\r\n\
              X-Cere-Loop-Gear: {gear}\r\n\
+             X-Cere-Diag-Code: {diag_code}\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\
              \r\n\

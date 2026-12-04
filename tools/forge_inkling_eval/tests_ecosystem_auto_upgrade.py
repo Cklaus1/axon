@@ -488,6 +488,270 @@ class TestModesAndReporting(Base):
         self.assertEqual(up.results[0]["status"], "pin_ready")
 
 
+class TestLever2SuperoptAndSelfbench(Base):
+    def test_inspect_superopt_lockfile_absent_valid_and_poisoned(self):
+        missing = self.tmp / "missing_superopt.lock.json"
+        rep_absent = eau.inspect_superopt_lockfile(missing)
+        self.assertFalse(rep_absent["present"])
+        self.assertIsNone(rep_absent["lockfile_sha256"])
+        self.assertEqual(rep_absent["verified_wins"], [])
+        self.assertEqual(rep_absent["quarantined_nonzero_wa"], [])
+        self.assertEqual(rep_absent["status"], "absent")
+
+        lockfile = self.state / "superopt.lock.json"
+        clean_doc = {
+            "schema_version": 1,
+            "entries": {
+                "1111": {
+                    "input_sha256": "1111",
+                    "fn_name": "fusen_routing_score",
+                    "source_lang": "c",
+                    "candidate_sha256": "aaaa",
+                    "speedup_ratio": 3.25,
+                    "wrong_acc": 0,
+                    "strategy": "BranchlessSelect",
+                }
+            },
+        }
+        lockfile.write_text(json.dumps(clean_doc, indent=2), encoding="utf-8")
+        rep_clean = eau.inspect_superopt_lockfile(lockfile)
+        self.assertTrue(rep_clean["present"])
+        self.assertEqual(rep_clean["status"], "ok")
+        self.assertEqual(len(rep_clean["lockfile_sha256"]), 64)
+        self.assertEqual(len(rep_clean["verified_wins"]), 1)
+        self.assertEqual(rep_clean["verified_wins"][0]["fn_name"], "fusen_routing_score")
+        self.assertEqual(rep_clean["quarantined_nonzero_wa"], [])
+
+        # Poisoned entry with wrong_acc > 0 must be strictly quarantined
+        poison_doc = {
+            "schema_version": 1,
+            "entries": {
+                "1111": clean_doc["entries"]["1111"],
+                "2222": {
+                    "input_sha256": "2222",
+                    "fn_name": "poisoned_kernel",
+                    "source_lang": "c",
+                    "candidate_sha256": "bbbb",
+                    "speedup_ratio": 9.9,
+                    "wrong_acc": 3,
+                    "strategy": "BrokenRewrite",
+                },
+                "3333": {
+                    "input_sha256": "3333",
+                    "fn_name": "poisoned_flag_kernel",
+                    "source_lang": "c",
+                    "wrong_acc": 0,
+                    "wrong_accepted": True,
+                },
+            },
+        }
+        lockfile.write_text(json.dumps(poison_doc, indent=2), encoding="utf-8")
+        rep_poison = eau.inspect_superopt_lockfile(lockfile)
+        self.assertEqual(rep_poison["status"], "quarantined_poison")
+        self.assertEqual(len(rep_poison["verified_wins"]), 1)
+        self.assertEqual(len(rep_poison["quarantined_nonzero_wa"]), 2)
+        q_names = {q["fn_name"] for q in rep_poison["quarantined_nonzero_wa"]}
+        self.assertEqual(q_names, {"poisoned_kernel", "poisoned_flag_kernel"})
+
+        # Verify exposure in dry-run record, status_report, and render_status_md
+        up = self.upgrader(FakeRunner(), [], apply=False)
+        rec = up.run()
+        self.assertIn("superopt_lockfile", rec)
+        self.assertEqual(rec["superopt_lockfile"]["lockfile_sha256"], rep_poison["lockfile_sha256"])
+        self.assertEqual(len(rec["superopt_lockfile"]["quarantined_nonzero_wa"]), 2)
+        srep = eau.status_report(self.paths().ledger, lockfile_path=lockfile)
+        self.assertEqual(srep["superopt_lockfile"]["verified_wins_count"], 1)
+        md = eau.render_status_md([rec])
+        self.assertIn("superopt lockfile:", md)
+        self.assertIn("quarantined_nonzero_wa=2", md)
+
+    def test_run_axon_selfbench_gate_all_outcomes(self):
+        # 1. Missing baseline -> fail-open skipped_no_baseline
+        ok_miss, info_miss = eau.run_axon_selfbench_gate(
+            suite="axon-vm",
+            trials=2,
+            baseline_path=self.tmp / "nonexistent_baseline.json",
+        )
+        self.assertTrue(ok_miss)
+        self.assertEqual(info_miss["status"], "skipped_no_baseline")
+
+        baseline = self.tmp / "axon_tools_perf_baseline.json"
+        baseline.write_text(json.dumps({"benchmarks": []}), encoding="utf-8")
+
+        # 2. Clean PASS comparison
+        pass_payload = {
+            "snapshot": {"benchmarks": [{"bench_id": "axon_vm_boot", "status": "ok", "correctness_ok": True, "wrong_acc": 0}]},
+            "comparison": {
+                "overall_verdict": "PASS",
+                "counts": {"PASS": 1, "REGRESSED": 0, "FAILED_CORRECTNESS": 0},
+                "rows": [
+                    {"bench_id": "axon_vm_boot", "status": "ok", "delta_pct": 1.2, "speedup_ratio": 0.988,
+                     "correctness_ok": True, "wrong_acc": 0, "verdict": "PASS"},
+                ],
+            },
+        }
+        seen_cmds: list[list[str]] = []
+
+        def fake_pass(argv, **kw):
+            seen_cmds.append(list(argv))
+            return ok(json.dumps(pass_payload))
+
+        ok_p, info_p = eau.run_axon_selfbench_gate(
+            suite="axon-vm", trials=2, baseline_path=baseline, runner=fake_pass
+        )
+        self.assertTrue(ok_p)
+        self.assertEqual(info_p["status"], "passed")
+        self.assertEqual(info_p["overall_verdict"], "PASS")
+        self.assertIn("--compare", seen_cmds[0])
+        self.assertIn("--suite", seen_cmds[0])
+        self.assertIn("axon-vm", seen_cmds[0])
+        self.assertIn("--trials", seen_cmds[0])
+        self.assertIn("2", seen_cmds[0])
+        self.assertIn("--out-dir", seen_cmds[0])
+
+        # 3. Regression (>5% slower / verdict REGRESSED) blocks deployment
+        reg_payload = {
+            "snapshot": {"benchmarks": [{"bench_id": "axon_vm_boot", "status": "ok", "correctness_ok": True, "wrong_acc": 0}]},
+            "comparison": {
+                "overall_verdict": "REGRESSED",
+                "counts": {"PASS": 0, "REGRESSED": 1, "FAILED_CORRECTNESS": 0},
+                "rows": [
+                    {"bench_id": "axon_vm_boot", "status": "ok", "delta_pct": 8.4, "speedup_ratio": 0.922,
+                     "correctness_ok": True, "wrong_acc": 0, "verdict": "REGRESSED"},
+                ],
+            },
+        }
+        ok_r, info_r = eau.run_axon_selfbench_gate(
+            suite="axon-vm", trials=2, baseline_path=baseline,
+            runner=lambda argv, **kw: {"ok": False, "rc": 1, "stdout": json.dumps(reg_payload), "stderr": ""},
+        )
+        self.assertFalse(ok_r)
+        self.assertEqual(info_r["status"], "failed_regression")
+        self.assertEqual(len(info_r["regressed"]), 1)
+        self.assertEqual(info_r["regressed"][0]["bench_id"], "axon_vm_boot")
+
+        # 4. WrongAcc != 0 blocks deployment immediately
+        wa_payload = {
+            "snapshot": {"benchmarks": [{"bench_id": "axon_vm_boot", "status": "ok", "correctness_ok": False, "wrong_acc": 2}]},
+            "comparison": {
+                "overall_verdict": "FAILED_CORRECTNESS",
+                "counts": {"PASS": 0, "REGRESSED": 0, "FAILED_CORRECTNESS": 1},
+                "rows": [
+                    {"bench_id": "axon_vm_boot", "status": "ok", "delta_pct": -10.0, "speedup_ratio": 1.11,
+                     "correctness_ok": False, "wrong_acc": 2, "verdict": "FAILED_CORRECTNESS"},
+                ],
+            },
+        }
+        ok_w, info_w = eau.run_axon_selfbench_gate(
+            suite="axon-vm", trials=2, baseline_path=baseline,
+            runner=lambda argv, **kw: {"ok": False, "rc": 1, "stdout": json.dumps(wa_payload), "stderr": ""},
+        )
+        self.assertFalse(ok_w)
+        self.assertEqual(info_w["status"], "failed_wrong_acc")
+        self.assertEqual(len(info_w["wrong_acc_failures"]), 1)
+        self.assertEqual(info_w["wrong_acc_failures"][0]["wrong_acc"], 2)
+
+    def _setup_compiler_sandbox(self):
+        repo = self.tmp / "axon_repo"
+        built = repo / "target" / "release" / "axon"
+        built.parent.mkdir(parents=True, exist_ok=True)
+        built.write_text("NEW-AXON-BIN", encoding="utf-8")
+
+        axon_target = self.tmp / "sandbox" / "axon-target"
+        target_bin = axon_target / "release" / "axon"
+        target_bin.parent.mkdir(parents=True, exist_ok=True)
+        target_bin.write_text("OLD-AXON-BIN", encoding="utf-8")
+
+        toml = self.tmp / "sandbox" / "toolchains.toml"
+        toml.write_text(f'[axon]\nref = "{OLD}"\n', encoding="utf-8")
+
+        cb_dir = self.tmp / "sandbox" / "compilebench"
+        cb_dir.mkdir(parents=True, exist_ok=True)
+
+        baseline = self.state / "axon_tools_perf_baseline.json"
+        baseline.write_text(json.dumps({"benchmarks": []}), encoding="utf-8")
+
+        comp = get("axon_compiler", repo=str(repo))
+        paths = self.paths(
+            axon_target=axon_target,
+            toolchains_toml=toml,
+            compilebench=cb_dir,
+            selfbench_baseline=baseline,
+        )
+        self.seed(axon_compiler=OLD)
+        return comp, paths, target_bin, toml
+
+    def test_deploy_axon_compiler_rolls_back_on_selfbench_regression_and_wrong_acc(self):
+        # Case 1: REGRESSED triggers clean rollback of axon binary & toolchains.toml
+        comp, paths, target_bin, toml = self._setup_compiler_sandbox()
+        reg_json = json.dumps({
+            "snapshot": {"benchmarks": [{"bench_id": "vm_eval", "status": "ok", "correctness_ok": True, "wrong_acc": 0}]},
+            "comparison": {
+                "overall_verdict": "REGRESSED",
+                "counts": {"REGRESSED": 1},
+                "rows": [{"bench_id": "vm_eval", "status": "ok", "delta_pct": 12.5, "correctness_ok": True,
+                          "wrong_acc": 0, "verdict": "REGRESSED"}],
+            },
+        })
+        r = FakeRunner(
+            files=["crates/axon-core/src/lib.rs"],
+            overrides=[
+                (lambda a: any("harness/run.py" in x for x in a), ok("hello: OK\n")),
+                (lambda a: any("axon_selfbench.py" in x for x in a),
+                 {"ok": False, "rc": 1, "stdout": reg_json, "stderr": ""}),
+            ],
+        )
+        up = self.upgrader(r, [comp], paths=paths)
+        up.run()
+        res = up.results[0]
+        self.assertEqual(res["status"], "failed_selfbench")
+        self.assertIn("axon", res["rolled"])
+        self.assertIn("toolchains.toml", res["rolled"])
+        self.assertEqual(target_bin.read_text(encoding="utf-8"), "OLD-AXON-BIN")
+        self.assertIn(OLD, toml.read_text(encoding="utf-8"))
+        self.assertEqual(up.last_shas["axon_compiler"], OLD)
+
+        # Case 2: WrongAcc != 0 triggers clean rollback
+        comp2, paths2, target_bin2, toml2 = self._setup_compiler_sandbox()
+        wa_json = json.dumps({
+            "snapshot": {"benchmarks": [{"bench_id": "vm_eval", "status": "ok", "correctness_ok": False, "wrong_acc": 1}]},
+            "comparison": {
+                "overall_verdict": "FAILED_CORRECTNESS",
+                "counts": {"FAILED_CORRECTNESS": 1},
+                "rows": [{"bench_id": "vm_eval", "status": "ok", "delta_pct": -1.0, "correctness_ok": False,
+                          "wrong_acc": 1, "verdict": "FAILED_CORRECTNESS"}],
+            },
+        })
+        r2 = FakeRunner(
+            files=["crates/axon-core/src/lib.rs"],
+            overrides=[
+                (lambda a: any("harness/run.py" in x for x in a), ok("hello: OK\n")),
+                (lambda a: any("axon_selfbench.py" in x for x in a),
+                 {"ok": False, "rc": 1, "stdout": wa_json, "stderr": ""}),
+            ],
+        )
+        up2 = self.upgrader(r2, [comp2], paths=paths2)
+        up2.run()
+        self.assertEqual(up2.results[0]["status"], "failed_selfbench")
+        self.assertEqual(target_bin2.read_text(encoding="utf-8"), "OLD-AXON-BIN")
+        self.assertIn(OLD, toml2.read_text(encoding="utf-8"))
+
+        # Case 3: --skip-selfbench bypasses selfbench gate and deploys cleanly
+        comp3, paths3, target_bin3, toml3 = self._setup_compiler_sandbox()
+        r3 = FakeRunner(
+            files=["crates/axon-core/src/lib.rs"],
+            overrides=[(lambda a: any("harness/run.py" in x for x in a), ok("hello: OK\n"))],
+        )
+        up3 = self.upgrader(r3, [comp3], paths=paths3, skip_selfbench=True)
+        up3.run()
+        self.assertEqual(up3.results[0]["status"], "deployed")
+        self.assertEqual(up3.results[0]["selfbench"]["status"], "skipped_by_flag")
+        self.assertEqual(target_bin3.read_text(encoding="utf-8"), "NEW-AXON-BIN")
+        self.assertIn(NEW, toml3.read_text(encoding="utf-8"))
+        self.assertEqual(up3.last_shas["axon_compiler"], NEW)
+        self.assertFalse(any(any("axon_selfbench.py" in x for x in c) for c in r3.calls))
+
+
 class TestSelfTestAndUnits(unittest.TestCase):
     def test_self_test_function(self):
         res = eau.run_self_test()
