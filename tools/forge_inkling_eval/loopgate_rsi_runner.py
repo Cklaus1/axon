@@ -122,6 +122,7 @@ class RunnerConfig:
     subprocess_timeout_s: float = 300.0
     http_timeout_s: float = 180.0
     enable_looped_v3_rsi: bool = False
+    enable_looped_v4_rsi: bool = False
 
     @property
     def ledger_path(self) -> Path:
@@ -2717,6 +2718,64 @@ class LoopgateRSIRunner:
                 },
             )
 
+        # ── Stage 11 (Opt-In): Pillar 5 Repo-Level RLVR on <500 MB Coder-v4 Adapter ──
+        if mode == "nightly" and self.cfg.enable_looped_v4_rsi:
+            t0 = time.perf_counter()
+            v4_script = self.cfg.axon_root / "tools" / "looped_coder" / "v4_repo_rlvr.py"
+            v4_cmd = [
+                sys.executable,
+                str(v4_script),
+                "--repo-root",
+                str(self.cfg.axon_root),
+                "--intake-dir",
+                str(self.cfg.intake_dir),
+                "--telemetry-dir",
+                str(self.cfg.telemetry_dir),
+                "--compilebench-dir",
+                str(self.cfg.compilebench_dir),
+                "--harnessbench-dir",
+                str(self.cfg.harnessbench_dir),
+            ]
+            if dry_run:
+                v4_cmd.append("--dry-run")
+            try:
+                v4_res = self.cmd_fn(v4_cmd, timeout_s=self.cfg.subprocess_timeout_s)
+                v4_rc = int(v4_res.get("returncode", 1))
+                v4_parsed = _extract_last_json_object(str(v4_res.get("stdout") or "")) or {}
+                learning["looped_v4_rsi"] = {
+                    "enabled": True,
+                    "ok": v4_rc == 0,
+                    "returncode": v4_rc,
+                    "dry_run": bool(dry_run),
+                    "promoted": bool(v4_parsed.get("promoted", False)),
+                    "gate_passed": v4_parsed.get("gate_passed"),
+                    "gate_reasons": v4_parsed.get("gate_reasons") or [],
+                    "mining": v4_parsed.get("mining") or {},
+                    "cycle_id": v4_parsed.get("cycle_id"),
+                }
+                if v4_rc != 0:
+                    rec["alerts"].append(
+                        f"looped_v4_rsi rc={v4_rc}: {str(v4_res.get('stderr', ''))[:200]}"
+                    )
+            except Exception as exc:  # fail-soft: opt-in stage never disrupts existing RSI
+                learning["looped_v4_rsi"] = {
+                    "enabled": True,
+                    "ok": False,
+                    "error": str(exc)[:200],
+                }
+                rec["alerts"].append(f"looped_v4_rsi exception: {str(exc)[:160]}")
+            timings["looped_v4_rsi_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._emit_span(
+                trace_id,
+                "looped_v4_rsi",
+                timings["looped_v4_rsi_ms"],
+                status="ok" if learning["looped_v4_rsi"].get("ok") else "error",
+                meta={
+                    "promoted": learning["looped_v4_rsi"].get("promoted", False),
+                    "dry_run": bool(dry_run),
+                },
+            )
+
         # ── Final Resource & Energy Telemetry ───────────────────────────────
         gpu_after = self.gpu_fn()
         rec["resources"]["power_w_after"] = gpu_after.get("power_w")
@@ -2822,6 +2881,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt-in: run Pillar 3 nightly RSI on the 268 MB looped-coder adapter (default OFF)",
     )
+    ap.add_argument(
+        "--enable-looped-v4-rsi",
+        action="store_true",
+        default=False,
+        help="Opt-in: run Pillar 5 nightly repo-level RLVR on the <500 MB looped-coder v4 adapter (default OFF)",
+    )
     return ap
 
 
@@ -2834,6 +2899,7 @@ def main(argv: list[str] | None = None) -> int:
         capture_dir=args.capture_dir,
         weightlab_url=args.weightlab_url,
         enable_looped_v3_rsi=bool(args.enable_looped_v3_rsi),
+        enable_looped_v4_rsi=bool(args.enable_looped_v4_rsi),
     )
     runner = LoopgateRSIRunner(cfg)
     result = runner.run(
