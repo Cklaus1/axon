@@ -89,6 +89,84 @@ pub mod lsp;
 // ASI Layer-2
 pub mod verify;
 
+pub(crate) mod fxhash {
+    use std::collections::{HashMap, HashSet};
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    /// Fast non-cryptographic 64-bit FxHash (zero external dependencies) for
+    /// internal compiler tables (resolver, infer, checker).
+    #[derive(Default)]
+    pub(crate) struct FxHasher {
+        hash: u64,
+    }
+
+    const K: u64 = 0x517cc1b727220a95;
+
+    impl FxHasher {
+        #[inline]
+        fn add_to_hash(&mut self, i: u64) {
+            self.hash = self.hash.rotate_left(5).bitxor(i).wrapping_mul(K);
+        }
+    }
+
+    use std::ops::BitXor;
+
+    impl Hasher for FxHasher {
+        #[inline]
+        fn write(&mut self, mut bytes: &[u8]) {
+            while bytes.len() >= 8 {
+                let n = u64::from_ne_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                self.add_to_hash(n);
+                bytes = &bytes[8..];
+            }
+            if bytes.len() >= 4 {
+                let n = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+                self.add_to_hash(n);
+                bytes = &bytes[4..];
+            }
+            if bytes.len() >= 2 {
+                let n = u16::from_ne_bytes([bytes[0], bytes[1]]) as u64;
+                self.add_to_hash(n);
+                bytes = &bytes[2..];
+            }
+            if let Some(&b) = bytes.first() {
+                self.add_to_hash(b as u64);
+            }
+        }
+
+        #[inline]
+        fn write_u8(&mut self, i: u8) {
+            self.add_to_hash(i as u64);
+        }
+        #[inline]
+        fn write_u16(&mut self, i: u16) {
+            self.add_to_hash(i as u64);
+        }
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.add_to_hash(i as u64);
+        }
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.add_to_hash(i);
+        }
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.add_to_hash(i as u64);
+        }
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.hash
+        }
+    }
+
+    pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+    pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+    pub(crate) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+}
+
 use std::collections::HashMap;
 
 use lexer::{LexError, Lexer};
@@ -122,15 +200,7 @@ pub fn parse_source(src: &str) -> Result<ast::Program, AxonError> {
 /// `load_use_decls` can merge a module's items into the entry program without
 /// their offsets becoming unattributable.
 pub fn parse_source_in(src: &str, sid: span::SourceId) -> Result<ast::Program, AxonError> {
-    let raw = Lexer::tokenize_with_newlines(src)?;
-    let mut tokens = Vec::with_capacity(raw.len());
-    let mut spans = Vec::with_capacity(raw.len());
-    let mut newlines = Vec::with_capacity(raw.len());
-    for (tok, range, nl) in raw {
-        spans.push(span::Span::with_source(range.start, range.end, sid));
-        tokens.push(tok);
-        newlines.push(nl);
-    }
+    let (tokens, spans, newlines) = Lexer::tokenize_split(src, sid)?;
     let program = Parser::with_newlines(tokens, spans, newlines).parse_program()?;
     Ok(program)
 }
@@ -164,19 +234,11 @@ pub fn parse_source_located_in(
     // defect AXON_FOR_RLM §2 fixed at the parse tier, one tier lower. The
     // message already carries the span as `… at 60..61`, so the offset is
     // recoverable without changing the lexer's error type.
-    let raw = Lexer::tokenize_with_newlines(src).map_err(|e| {
+    let (tokens, spans, newlines) = Lexer::tokenize_split(src, sid).map_err(|e| {
         let msg = e.to_string();
         let offset = lex_error_offset(&msg).unwrap_or(0);
         (msg, offset)
     })?;
-    let mut tokens = Vec::with_capacity(raw.len());
-    let mut spans = Vec::with_capacity(raw.len());
-    let mut newlines = Vec::with_capacity(raw.len());
-    for (tok, range, nl) in raw {
-        spans.push(span::Span::with_source(range.start, range.end, sid));
-        tokens.push(tok);
-        newlines.push(nl);
-    }
     match Parser::with_newlines(tokens, spans, newlines).parse_program_located() {
         Ok(p) => Ok(p),
         Err((e, span)) => Err((e.to_string(), span.start)),

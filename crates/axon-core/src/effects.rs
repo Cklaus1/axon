@@ -98,11 +98,23 @@ fn all_fn_defs(program: &Program) -> Vec<&crate::ast::FnDef> {
 }
 
 pub fn check_effects(program: &Program) -> Vec<EffectError> {
+    let fns = all_fn_defs(program);
+    let has_closed_row = fns.iter().any(|f| {
+        f.name != "main"
+            && f.effect_row
+                .as_ref()
+                .is_some_and(|row| row.row_var.is_none())
+    });
+    let has_verify = fns.iter().any(|f| f.verify.is_some());
+    if !has_closed_row && !has_verify {
+        return Vec::new();
+    }
+
     // fn name → its declared concrete effect set (independent of openness).
-    let mut declared: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut declared: HashMap<String, HashSet<String>> = HashMap::with_capacity(fns.len());
     // fn name → whether its row is open (a row variable present).
-    let mut open: HashMap<String, bool> = HashMap::new();
-    for f in all_fn_defs(program) {
+    let mut open: HashMap<String, bool> = HashMap::with_capacity(fns.len());
+    for &f in &fns {
         let (set, is_open) = match &f.effect_row {
             Some(row) => (row.effects.iter().cloned().collect(), row.row_var.is_some()),
             None => (HashSet::new(), false),

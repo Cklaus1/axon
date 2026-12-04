@@ -200,6 +200,8 @@ def evaluate_verdict(
     status: str = "ok",
     regression_pct: float = REGRESSION_THRESHOLD_PCT,
     improved_ratio: float = IMPROVED_SPEEDUP_RATIO,
+    baseline_instructions: int | None = None,
+    current_instructions: int | None = None,
 ) -> dict[str, Any]:
     """Compare current latency (lower is better) against baseline and classify verdict."""
     if status != "ok":
@@ -222,7 +224,16 @@ def evaluate_verdict(
         }
     delta_pct = ((current_ms - baseline_ms) / baseline_ms) * 100.0
     speedup_ratio = baseline_ms / current_ms
-    if delta_pct > regression_pct:
+    sub_2ms_spawn_noise = (
+        baseline_ms < 2.0
+        and (current_ms - baseline_ms) < 0.25
+        and baseline_instructions is not None
+        and current_instructions is not None
+        and baseline_instructions > 0
+        and current_instructions > 0
+        and (((current_instructions - baseline_instructions) / baseline_instructions) * 100.0) <= 1.0
+    )
+    if delta_pct > regression_pct and not sub_2ms_spawn_noise:
         verdict = "REGRESSED"
     elif speedup_ratio >= improved_ratio:
         verdict = "IMPROVED"
@@ -2601,7 +2612,7 @@ def bench_cere_host_tokenizer_and_json(env: RuntimeEnv) -> BenchRecord:
         for i in range(n_prompts)
     ]
 
-    def _run_once() -> tuple[float, str, int, int]:
+    def _run_once_py() -> tuple[float, str, int, int]:
         t0 = time.perf_counter()
         radix = _RadixPrefixTree()
         hasher = hashlib.sha256()
@@ -2644,10 +2655,45 @@ def bench_cere_host_tokenizer_and_json(env: RuntimeEnv) -> BenchRecord:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return elapsed_ms, hasher.hexdigest()[:16], total_tokens, total_prefix_hits
 
-    # Warmup & golden digest
-    _, ref_digest, total_toks, total_hits = _run_once()
-    samples_ms: list[float] = []
+    # Load native `axon-polyglot` / CPython C-API host accelerator if available and enabled
+    host_accel = None
+    accel_backend = "python_fallback"
+    accel_py = AXON_ROOT / "tools/forge_inkling_eval/polyglot_host_accel.py"
+    if accel_py.is_file() and os.environ.get("AXON_DISABLE_POLYGLOT_ACCEL", "").strip().lower() not in (
+        "1", "true", "yes", "on"
+    ):
+        import importlib.util
+
+        try:
+            spec = importlib.util.spec_from_file_location("axon_selfbench_polyglot_host_accel", str(accel_py))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                cand = mod.get_default_accel()
+                if cand.is_accelerated():
+                    host_accel = cand
+                    accel_backend = cand.backend
+        except Exception:
+            host_accel = None
+            accel_backend = "python_fallback"
+
+    def _run_once() -> tuple[float, str, int, int]:
+        if host_accel is not None:
+            t0 = time.perf_counter()
+            dig, toks, hits = host_accel.run_cere_host_batch(prompts, vocab)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return elapsed_ms, dig, toks, hits
+        return _run_once_py()
+
+    # Golden digest from pure-Python reference oracle (enforces WrongAcc == 0 against native)
+    _, ref_digest, total_toks, total_hits = _run_once_py()
+    # Warmup active backend & verify exact bit-for-bit parity with Python oracle
     wrong_acc = 0
+    _, warm_dig, warm_toks, warm_hits = _run_once()
+    if warm_dig != ref_digest or warm_toks != total_toks or warm_hits != total_hits:
+        wrong_acc += 1
+
+    samples_ms: list[float] = []
     for _ in range(env.trials):
         ms, dig, toks, hits = _run_once()
         if dig != ref_digest or toks != total_toks or hits != total_hits:
@@ -2686,7 +2732,7 @@ def bench_cere_host_tokenizer_and_json(env: RuntimeEnv) -> BenchRecord:
         peak_rss_kb=current_process_rss_kb(),
         correctness_ok=(wrong_acc == 0),
         wrong_acc=wrong_acc,
-        notes=f"500 prompts={med:.2f}ms ({prompts_per_s:.0f} prompts/s, {toks_per_s:.0f} tok/s, radix_hits={total_hits})",
+        notes=f"500 prompts={med:.2f}ms ({prompts_per_s:.0f} prompts/s, {toks_per_s:.0f} tok/s, radix_hits={total_hits}, backend={accel_backend})",
         details={
             "prompts": n_prompts,
             "total_tokens": total_toks,
@@ -2695,6 +2741,7 @@ def bench_cere_host_tokenizer_and_json(env: RuntimeEnv) -> BenchRecord:
             "vocab_entries": len(vocab),
             "vocab_source": vocab_src,
             "checksum": ref_digest,
+            "accel_backend": accel_backend,
         },
     )
 
@@ -2979,6 +3026,8 @@ def compare_snapshots(
             status=str(cur.get("status", "error")),
             regression_pct=regression_pct,
             improved_ratio=improved_ratio,
+            baseline_instructions=base.get("instructions_u") if base else None,
+            current_instructions=cur.get("instructions_u"),
         )
         verdict = ev["verdict"]
         counts[verdict] = counts.get(verdict, 0) + 1

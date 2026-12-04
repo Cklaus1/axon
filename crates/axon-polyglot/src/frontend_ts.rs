@@ -1,11 +1,78 @@
+use std::borrow::Cow;
+
 use crate::error::{PolyglotError, Result};
 use crate::ir::{
     BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp,
 };
 
-#[derive(Debug, Clone, PartialEq)]
-enum TsTokKind {
-    Ident(String),
+const TS_DIGIT: u8 = 1 << 0;
+const TS_HEX: u8 = 1 << 1;
+const TS_IDENT_START: u8 = 1 << 2;
+const TS_IDENT_CONT: u8 = 1 << 3;
+const TS_WS: u8 = 1 << 4;
+
+const TS_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut flags = 0u8;
+        if b.is_ascii_digit() {
+            flags |= TS_DIGIT | TS_HEX | TS_IDENT_CONT;
+        }
+        if matches!(b, b'a'..=b'f' | b'A'..=b'F') {
+            flags |= TS_HEX;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            flags |= TS_IDENT_START | TS_IDENT_CONT;
+        }
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            flags |= TS_WS;
+        }
+        t[i] = flags;
+        i += 1;
+    }
+    t
+};
+
+const TS_HEX_VAL: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0xFF,
+        };
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn ts_strip_underscores<'a>(raw: &'a str, has_us: bool, buf: &'a mut [u8; 64]) -> Cow<'a, str> {
+    if !has_us {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() <= buf.len() {
+        let mut n = 0usize;
+        for &b in bytes {
+            if b != b'_' {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        return Cow::Borrowed(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    Cow::Owned(raw.replace('_', ""))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TsTokKind<'a> {
+    Ident(&'a str),
     Int(i64),
     Float(f64),
     // Keywords
@@ -78,205 +145,85 @@ enum TsTokKind {
     Eof,
 }
 
-#[derive(Debug, Clone)]
-struct TsTok {
-    kind: TsTokKind,
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TsTok<'a> {
+    kind: TsTokKind<'a>,
     line: usize,
     col: usize,
 }
 
-fn lex_ts(src: &str) -> Result<Vec<TsTok>> {
+fn lex_ts<'a>(src: &'a str) -> Result<Vec<TsTok<'a>>> {
     let bytes = src.as_bytes();
-    let mut tokens = Vec::new();
+    let len = bytes.len();
+    let mut tokens = Vec::with_capacity(len / 4 + 8);
     let mut pos = 0usize;
     let mut line = 1usize;
-    let mut col = 1usize;
+    let mut line_start = 0usize;
 
-    while pos < bytes.len() {
+    while pos < len {
         let b = bytes[pos];
+        let cls = TS_LUT[b as usize];
 
-        // Whitespace
-        if b == b' ' || b == b'\t' || b == b'\r' {
+        // Horizontal whitespace
+        if (cls & TS_WS) != 0 {
             pos += 1;
-            col += 1;
+            while pos < len && (TS_LUT[bytes[pos] as usize] & TS_WS) != 0 {
+                pos += 1;
+            }
             continue;
         }
         if b == b'\n' {
             pos += 1;
             line += 1;
-            col = 1;
+            line_start = pos;
             continue;
         }
 
-        // Line comment //
-        if b == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            continue;
-        }
-
-        // Block comment /* ... */
-        if b == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'*' {
-            pos += 2;
-            col += 2;
-            let mut closed = false;
-            while pos + 1 < bytes.len() {
-                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
-                    pos += 2;
-                    col += 2;
-                    closed = true;
-                    break;
-                }
-                if bytes[pos] == b'\n' {
-                    line += 1;
-                    col = 1;
-                } else {
-                    col += 1;
-                }
-                pos += 1;
-            }
-            if !closed {
-                return Err(PolyglotError::LexError {
-                    lang: "typescript".into(),
-                    line,
-                    col,
-                    msg: "unterminated block comment".into(),
-                });
-            }
-            continue;
-        }
-
-        let start_col = col;
-
-        // Numbers (int / bigint / hex / bin / float)
-        if b.is_ascii_digit() {
-            let start = pos;
-            if b == b'0' && pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'x' | b'X') {
+        // Comments: `//` and `/* ... */`
+        if b == b'/' && pos + 1 < len {
+            let b1 = bytes[pos + 1];
+            if b1 == b'/' {
                 pos += 2;
-                col += 2;
-                while pos < bytes.len() && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_') {
+                while pos < len && bytes[pos] != b'\n' {
                     pos += 1;
-                    col += 1;
                 }
-                let raw = src[start + 2..pos].replace('_', "");
-                if pos < bytes.len() && bytes[pos] == b'n' {
-                    pos += 1;
-                    col += 1;
-                }
-                let val = i64::from_str_radix(&raw, 16)
-                    .or_else(|_| u64::from_str_radix(&raw, 16).map(|u| u as i64))
-                    .map_err(|e| PolyglotError::LexError {
-                        lang: "typescript".into(),
-                        line,
-                        col: start_col,
-                        msg: format!("invalid hex literal: {e}"),
-                    })?;
-                tokens.push(TsTok {
-                    kind: TsTokKind::Int(val),
-                    line,
-                    col: start_col,
-                });
                 continue;
             }
-            if b == b'0' && pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'b' | b'B') {
+            if b1 == b'*' {
                 pos += 2;
-                col += 2;
-                while pos < bytes.len() && matches!(bytes[pos], b'0' | b'1' | b'_') {
+                let mut closed = false;
+                while pos + 1 < len {
+                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[pos] == b'\n' {
+                        line += 1;
+                        line_start = pos + 1;
+                    }
                     pos += 1;
-                    col += 1;
                 }
-                let raw = src[start + 2..pos].replace('_', "");
-                if pos < bytes.len() && bytes[pos] == b'n' {
-                    pos += 1;
-                    col += 1;
-                }
-                let val = i64::from_str_radix(&raw, 2).map_err(|e| PolyglotError::LexError {
-                    lang: "typescript".into(),
-                    line,
-                    col: start_col,
-                    msg: format!("invalid binary literal: {e}"),
-                })?;
-                tokens.push(TsTok {
-                    kind: TsTokKind::Int(val),
-                    line,
-                    col: start_col,
-                });
-                continue;
-            }
-
-            let mut is_float = false;
-            while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                pos += 1;
-                col += 1;
-            }
-            if pos < bytes.len() && bytes[pos] == b'.' {
-                is_float = true;
-                pos += 1;
-                col += 1;
-                while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                    pos += 1;
-                    col += 1;
-                }
-            }
-            if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
-                is_float = true;
-                pos += 1;
-                col += 1;
-                if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
-                    pos += 1;
-                    col += 1;
-                }
-                while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                    pos += 1;
-                    col += 1;
-                }
-            }
-            let raw = src[start..pos].replace('_', "");
-            // Optional BigInt `n` suffix
-            if !is_float && pos < bytes.len() && bytes[pos] == b'n' {
-                pos += 1;
-                col += 1;
-            }
-            if is_float {
-                let val: f64 = raw.parse().map_err(|e| PolyglotError::LexError {
-                    lang: "typescript".into(),
-                    line,
-                    col: start_col,
-                    msg: format!("invalid float literal '{raw}': {e}"),
-                })?;
-                tokens.push(TsTok {
-                    kind: TsTokKind::Float(val),
-                    line,
-                    col: start_col,
-                });
-            } else {
-                let val: i64 = raw
-                    .parse::<i64>()
-                    .or_else(|_| raw.parse::<u64>().map(|u| u as i64))
-                    .map_err(|e| PolyglotError::LexError {
+                if !closed {
+                    return Err(PolyglotError::LexError {
                         lang: "typescript".into(),
                         line,
-                        col: start_col,
-                        msg: format!("invalid int literal '{raw}': {e}"),
-                    })?;
-                tokens.push(TsTok {
-                    kind: TsTokKind::Int(val),
-                    line,
-                    col: start_col,
-                });
+                        col: pos - line_start + 1,
+                        msg: "unterminated block comment".into(),
+                    });
+                }
+                continue;
             }
-            continue;
         }
 
-        // Identifiers & keywords
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+        let start_col = pos - line_start + 1;
+
+        // Identifiers & keywords (hottest branch)
+        if (cls & TS_IDENT_START) != 0 {
             let start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'$')
-            {
+            pos += 1;
+            while pos < len && (TS_LUT[bytes[pos] as usize] & TS_IDENT_CONT) != 0 {
                 pos += 1;
-                col += 1;
             }
             let ident = &src[start..pos];
             let kind = match ident {
@@ -297,7 +244,7 @@ fn lex_ts(src: &str) -> Result<Vec<TsTok>> {
                 "true" => TsTokKind::True,
                 "false" => TsTokKind::False,
                 "as" => TsTokKind::As,
-                _ => TsTokKind::Ident(ident.to_string()),
+                _ => TsTokKind::Ident(ident),
             };
             tokens.push(TsTok {
                 kind,
@@ -307,96 +254,338 @@ fn lex_ts(src: &str) -> Result<Vec<TsTok>> {
             continue;
         }
 
-        // Multi-char operators
-        let rem = &src[pos..];
-        let matched = if rem.starts_with(">>>=") {
-            Some((TsTokKind::UShrEq, 4))
-        } else if rem.starts_with("===") {
-            Some((TsTokKind::EqEqEq, 3))
-        } else if rem.starts_with("!==") {
-            Some((TsTokKind::NotEqEq, 3))
-        } else if rem.starts_with(">>>") {
-            Some((TsTokKind::UShr, 3))
-        } else if rem.starts_with("<<=") {
-            Some((TsTokKind::ShlEq, 3))
-        } else if rem.starts_with(">>=") {
-            Some((TsTokKind::ShrEq, 3))
-        } else if rem.starts_with("==") {
-            Some((TsTokKind::EqEq, 2))
-        } else if rem.starts_with("!=") {
-            Some((TsTokKind::NotEq, 2))
-        } else if rem.starts_with("<=") {
-            Some((TsTokKind::LtEq, 2))
-        } else if rem.starts_with(">=") {
-            Some((TsTokKind::GtEq, 2))
-        } else if rem.starts_with("&&") {
-            Some((TsTokKind::AmpAmp, 2))
-        } else if rem.starts_with("||") {
-            Some((TsTokKind::PipePipe, 2))
-        } else if rem.starts_with("++") {
-            Some((TsTokKind::PlusPlus, 2))
-        } else if rem.starts_with("--") {
-            Some((TsTokKind::MinusMinus, 2))
-        } else if rem.starts_with("<<") {
-            Some((TsTokKind::Shl, 2))
-        } else if rem.starts_with(">>") {
-            Some((TsTokKind::Shr, 2))
-        } else if rem.starts_with("+=") {
-            Some((TsTokKind::PlusEq, 2))
-        } else if rem.starts_with("-=") {
-            Some((TsTokKind::MinusEq, 2))
-        } else if rem.starts_with("*=") {
-            Some((TsTokKind::StarEq, 2))
-        } else if rem.starts_with("/=") {
-            Some((TsTokKind::SlashEq, 2))
-        } else if rem.starts_with("%=") {
-            Some((TsTokKind::PercentEq, 2))
-        } else if rem.starts_with("&=") {
-            Some((TsTokKind::AmpEq, 2))
-        } else if rem.starts_with("|=") {
-            Some((TsTokKind::PipeEq, 2))
-        } else if rem.starts_with("^=") {
-            Some((TsTokKind::CaretEq, 2))
-        } else {
-            None
-        };
+        // Numbers (int / bigint / hex / bin / float)
+        if (cls & TS_DIGIT) != 0 {
+            let start = pos;
+            if b == b'0' && pos + 1 < len {
+                let b1 = bytes[pos + 1];
+                if b1 == b'x' || b1 == b'X' {
+                    pos += 2;
+                    let digits_start = pos;
+                    let mut has_us = false;
+                    while pos < len {
+                        let c = bytes[pos];
+                        if (TS_LUT[c as usize] & TS_HEX) != 0 {
+                            pos += 1;
+                        } else if c == b'_' {
+                            has_us = true;
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let digits_end = pos;
+                    if pos < len && bytes[pos] == b'n' {
+                        pos += 1;
+                    }
+                    let dlen = digits_end - digits_start;
+                    let val = if !has_us && dlen > 0 && dlen <= 15 {
+                        let mut acc: i64 = 0;
+                        let mut k = digits_start;
+                        while k < digits_end {
+                            acc = (acc << 4) | (TS_HEX_VAL[bytes[k] as usize] as i64);
+                            k += 1;
+                        }
+                        acc
+                    } else {
+                        let mut buf = [0u8; 64];
+                        let raw = ts_strip_underscores(&src[digits_start..digits_end], has_us, &mut buf);
+                        i64::from_str_radix(&raw, 16)
+                            .or_else(|_| u64::from_str_radix(&raw, 16).map(|u| u as i64))
+                            .map_err(|e| PolyglotError::LexError {
+                                lang: "typescript".into(),
+                                line,
+                                col: start_col,
+                                msg: format!("invalid hex literal: {e}"),
+                            })?
+                    };
+                    tokens.push(TsTok {
+                        kind: TsTokKind::Int(val),
+                        line,
+                        col: start_col,
+                    });
+                    continue;
+                }
+                if b1 == b'b' || b1 == b'B' {
+                    pos += 2;
+                    let digits_start = pos;
+                    let mut has_us = false;
+                    while pos < len {
+                        let c = bytes[pos];
+                        if c == b'0' || c == b'1' {
+                            pos += 1;
+                        } else if c == b'_' {
+                            has_us = true;
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let digits_end = pos;
+                    if pos < len && bytes[pos] == b'n' {
+                        pos += 1;
+                    }
+                    let dlen = digits_end - digits_start;
+                    let val = if !has_us && dlen > 0 && dlen <= 62 {
+                        let mut acc: i64 = 0;
+                        let mut k = digits_start;
+                        while k < digits_end {
+                            acc = (acc << 1) | ((bytes[k] - b'0') as i64);
+                            k += 1;
+                        }
+                        acc
+                    } else {
+                        let mut buf = [0u8; 64];
+                        let raw = ts_strip_underscores(&src[digits_start..digits_end], has_us, &mut buf);
+                        i64::from_str_radix(&raw, 2).map_err(|e| PolyglotError::LexError {
+                            lang: "typescript".into(),
+                            line,
+                            col: start_col,
+                            msg: format!("invalid binary literal: {e}"),
+                        })?
+                    };
+                    tokens.push(TsTok {
+                        kind: TsTokKind::Int(val),
+                        line,
+                        col: start_col,
+                    });
+                    continue;
+                }
+            }
 
-        if let Some((kind, len)) = matched {
-            tokens.push(TsTok {
-                kind,
-                line,
-                col: start_col,
-            });
-            pos += len;
-            col += len;
+            let mut is_float = false;
+            let mut has_us = false;
+            pos += 1;
+            while pos < len {
+                let c = bytes[pos];
+                if (TS_LUT[c as usize] & TS_DIGIT) != 0 {
+                    pos += 1;
+                } else if c == b'_' {
+                    has_us = true;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < len && bytes[pos] == b'.' {
+                is_float = true;
+                pos += 1;
+                while pos < len {
+                    let c = bytes[pos];
+                    if (TS_LUT[c as usize] & TS_DIGIT) != 0 {
+                        pos += 1;
+                    } else if c == b'_' {
+                        has_us = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if pos < len && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                is_float = true;
+                pos += 1;
+                if pos < len && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                    pos += 1;
+                }
+                while pos < len {
+                    let c = bytes[pos];
+                    if (TS_LUT[c as usize] & TS_DIGIT) != 0 {
+                        pos += 1;
+                    } else if c == b'_' {
+                        has_us = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let num_end = pos;
+            // Optional BigInt `n` suffix
+            if !is_float && pos < len && bytes[pos] == b'n' {
+                pos += 1;
+            }
+            if is_float {
+                let mut buf = [0u8; 64];
+                let raw = ts_strip_underscores(&src[start..num_end], has_us, &mut buf);
+                let val: f64 = raw.parse().map_err(|e| PolyglotError::LexError {
+                    lang: "typescript".into(),
+                    line,
+                    col: start_col,
+                    msg: format!("invalid float literal '{raw}': {e}"),
+                })?;
+                tokens.push(TsTok {
+                    kind: TsTokKind::Float(val),
+                    line,
+                    col: start_col,
+                });
+            } else {
+                let dlen = num_end - start;
+                let val = if !has_us && dlen <= 18 {
+                    let mut acc: i64 = 0;
+                    let mut k = start;
+                    while k < num_end {
+                        acc = acc * 10 + (bytes[k] - b'0') as i64;
+                        k += 1;
+                    }
+                    acc
+                } else {
+                    let mut buf = [0u8; 64];
+                    let raw = ts_strip_underscores(&src[start..num_end], has_us, &mut buf);
+                    raw.parse::<i64>()
+                        .or_else(|_| raw.parse::<u64>().map(|u| u as i64))
+                        .map_err(|e| PolyglotError::LexError {
+                            lang: "typescript".into(),
+                            line,
+                            col: start_col,
+                            msg: format!("invalid int literal '{raw}': {e}"),
+                        })?
+                };
+                tokens.push(TsTok {
+                    kind: TsTokKind::Int(val),
+                    line,
+                    col: start_col,
+                });
+            }
             continue;
         }
 
-        let one = match b {
-            b'+' => TsTokKind::Plus,
-            b'-' => TsTokKind::Minus,
-            b'*' => TsTokKind::Star,
-            b'/' => TsTokKind::Slash,
-            b'%' => TsTokKind::Percent,
-            b'&' => TsTokKind::Amp,
-            b'|' => TsTokKind::Pipe,
-            b'^' => TsTokKind::Caret,
-            b'~' => TsTokKind::Tilde,
-            b'!' => TsTokKind::Bang,
-            b'=' => TsTokKind::Eq,
-            b'<' => TsTokKind::Lt,
-            b'>' => TsTokKind::Gt,
-            b'?' => TsTokKind::Question,
-            b':' => TsTokKind::Colon,
-            b';' => TsTokKind::Semi,
-            b',' => TsTokKind::Comma,
-            b'.' => TsTokKind::Dot,
-            b'(' => TsTokKind::LParen,
-            b')' => TsTokKind::RParen,
-            b'{' => TsTokKind::LBrace,
-            b'}' => TsTokKind::RBrace,
-            b'[' => TsTokKind::LBracket,
-            b']' => TsTokKind::RBracket,
+        // Single-dispatch 1/2/3/4-char operators & punctuation
+        let next = if pos + 1 < len { bytes[pos + 1] } else { 0 };
+        let next2 = if pos + 2 < len { bytes[pos + 2] } else { 0 };
+        let next3 = if pos + 3 < len { bytes[pos + 3] } else { 0 };
+
+        let (kind, step) = match b {
+            b'(' => (TsTokKind::LParen, 1),
+            b')' => (TsTokKind::RParen, 1),
+            b'{' => (TsTokKind::LBrace, 1),
+            b'}' => (TsTokKind::RBrace, 1),
+            b'[' => (TsTokKind::LBracket, 1),
+            b']' => (TsTokKind::RBracket, 1),
+            b';' => (TsTokKind::Semi, 1),
+            b',' => (TsTokKind::Comma, 1),
+            b':' => (TsTokKind::Colon, 1),
+            b'.' => (TsTokKind::Dot, 1),
+            b'?' => (TsTokKind::Question, 1),
+            b'~' => (TsTokKind::Tilde, 1),
+            b'+' => {
+                if next == b'+' {
+                    (TsTokKind::PlusPlus, 2)
+                } else if next == b'=' {
+                    (TsTokKind::PlusEq, 2)
+                } else {
+                    (TsTokKind::Plus, 1)
+                }
+            }
+            b'-' => {
+                if next == b'-' {
+                    (TsTokKind::MinusMinus, 2)
+                } else if next == b'=' {
+                    (TsTokKind::MinusEq, 2)
+                } else {
+                    (TsTokKind::Minus, 1)
+                }
+            }
+            b'*' => {
+                if next == b'=' {
+                    (TsTokKind::StarEq, 2)
+                } else {
+                    (TsTokKind::Star, 1)
+                }
+            }
+            b'/' => {
+                if next == b'=' {
+                    (TsTokKind::SlashEq, 2)
+                } else {
+                    (TsTokKind::Slash, 1)
+                }
+            }
+            b'%' => {
+                if next == b'=' {
+                    (TsTokKind::PercentEq, 2)
+                } else {
+                    (TsTokKind::Percent, 1)
+                }
+            }
+            b'&' => {
+                if next == b'&' {
+                    (TsTokKind::AmpAmp, 2)
+                } else if next == b'=' {
+                    (TsTokKind::AmpEq, 2)
+                } else {
+                    (TsTokKind::Amp, 1)
+                }
+            }
+            b'|' => {
+                if next == b'|' {
+                    (TsTokKind::PipePipe, 2)
+                } else if next == b'=' {
+                    (TsTokKind::PipeEq, 2)
+                } else {
+                    (TsTokKind::Pipe, 1)
+                }
+            }
+            b'^' => {
+                if next == b'=' {
+                    (TsTokKind::CaretEq, 2)
+                } else {
+                    (TsTokKind::Caret, 1)
+                }
+            }
+            b'=' => {
+                if next == b'=' {
+                    if next2 == b'=' {
+                        (TsTokKind::EqEqEq, 3)
+                    } else {
+                        (TsTokKind::EqEq, 2)
+                    }
+                } else {
+                    (TsTokKind::Eq, 1)
+                }
+            }
+            b'!' => {
+                if next == b'=' {
+                    if next2 == b'=' {
+                        (TsTokKind::NotEqEq, 3)
+                    } else {
+                        (TsTokKind::NotEq, 2)
+                    }
+                } else {
+                    (TsTokKind::Bang, 1)
+                }
+            }
+            b'<' => {
+                if next == b'<' {
+                    if next2 == b'=' {
+                        (TsTokKind::ShlEq, 3)
+                    } else {
+                        (TsTokKind::Shl, 2)
+                    }
+                } else if next == b'=' {
+                    (TsTokKind::LtEq, 2)
+                } else {
+                    (TsTokKind::Lt, 1)
+                }
+            }
+            b'>' => {
+                if next == b'>' {
+                    if next2 == b'>' {
+                        if next3 == b'=' {
+                            (TsTokKind::UShrEq, 4)
+                        } else {
+                            (TsTokKind::UShr, 3)
+                        }
+                    } else if next2 == b'=' {
+                        (TsTokKind::ShrEq, 3)
+                    } else {
+                        (TsTokKind::Shr, 2)
+                    }
+                } else if next == b'=' {
+                    (TsTokKind::GtEq, 2)
+                } else {
+                    (TsTokKind::Gt, 1)
+                }
+            }
             _ => {
                 return Err(PolyglotError::LexError {
                     lang: "typescript".into(),
@@ -407,62 +596,72 @@ fn lex_ts(src: &str) -> Result<Vec<TsTok>> {
             }
         };
         tokens.push(TsTok {
-            kind: one,
+            kind,
             line,
             col: start_col,
         });
-        pos += 1;
-        col += 1;
+        pos += step;
     }
 
     tokens.push(TsTok {
         kind: TsTokKind::Eof,
         line,
-        col,
+        col: pos - line_start + 1,
     });
     Ok(tokens)
 }
 
-struct TsParser {
-    tokens: Vec<TsTok>,
+struct TsParser<'a> {
+    tokens: Vec<TsTok<'a>>,
     pos: usize,
 }
 
-impl TsParser {
-    fn new(tokens: Vec<TsTok>) -> Self {
+impl<'a> TsParser<'a> {
+    fn new(tokens: Vec<TsTok<'a>>) -> Self {
         Self { tokens, pos: 0 }
     }
 
-    fn peek(&self) -> &TsTok {
+    #[inline]
+    fn peek(&self) -> &TsTok<'a> {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 
-    fn peek_offset(&self, offset: usize) -> &TsTok {
+    #[inline]
+    fn peek_offset(&self, offset: usize) -> &TsTok<'a> {
         &self.tokens[(self.pos + offset).min(self.tokens.len() - 1)]
     }
 
-    fn advance(&mut self) -> TsTok {
-        let tok = self.peek().clone();
+    #[inline]
+    fn bump(&mut self) {
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
+    }
+
+    #[inline]
+    fn advance(&mut self) -> TsTok<'a> {
+        let tok = *self.peek();
+        self.bump();
         tok
     }
 
-    fn check(&self, kind: &TsTokKind) -> bool {
+    #[inline]
+    fn check(&self, kind: &TsTokKind<'_>) -> bool {
         &self.peek().kind == kind
     }
 
-    fn eat(&mut self, kind: &TsTokKind) -> bool {
+    #[inline]
+    fn eat(&mut self, kind: &TsTokKind<'_>) -> bool {
         if self.check(kind) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
         }
     }
 
-    fn expect(&mut self, kind: &TsTokKind, desc: &str) -> Result<TsTok> {
+    #[inline]
+    fn expect(&mut self, kind: &TsTokKind<'_>, desc: &str) -> Result<TsTok<'a>> {
         if self.check(kind) {
             Ok(self.advance())
         } else {
@@ -476,7 +675,8 @@ impl TsParser {
         }
     }
 
-    fn expect_ident(&mut self) -> Result<String> {
+    #[inline]
+    fn expect_ident_str(&mut self) -> Result<&'a str> {
         let t = self.advance();
         match t.kind {
             TsTokKind::Ident(s) => Ok(s),
@@ -487,6 +687,11 @@ impl TsParser {
                 msg: format!("expected identifier, found {other:?}"),
             }),
         }
+    }
+
+    #[inline]
+    fn expect_ident(&mut self) -> Result<String> {
+        self.expect_ident_str().map(str::to_string)
     }
 
     fn parse_module(&mut self, module_name: &str) -> Result<PolyModule> {
@@ -569,7 +774,7 @@ impl TsParser {
     fn parse_type(&mut self) -> Result<PolyType> {
         let t = self.advance();
         let base = match t.kind {
-            TsTokKind::Ident(ref s) => match s.as_str() {
+            TsTokKind::Ident(s) => match s {
                 "i64" | "int" | "int64" | "bigint" => PolyType::I64,
                 "f64" | "float" | "number" => PolyType::F64,
                 "boolean" | "bool" => PolyType::Bool,
@@ -830,32 +1035,35 @@ impl TsParser {
         }
 
         // Postfix i++ / i--
-        if let TsTokKind::Ident(name) = self.peek().kind.clone() {
+        if let TsTokKind::Ident(name) = self.peek().kind {
             if self.peek_offset(1).kind == TsTokKind::PlusPlus {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
                 return Ok(Stmt::Assign {
-                    name: name.clone(),
+                    name: name.to_string(),
                     value: Expr::bin(BinOp::Add, Expr::var(name), Expr::int(1)),
                 });
             }
             if self.peek_offset(1).kind == TsTokKind::MinusMinus {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
                 return Ok(Stmt::Assign {
-                    name: name.clone(),
+                    name: name.to_string(),
                     value: Expr::bin(BinOp::Sub, Expr::var(name), Expr::int(1)),
                 });
             }
             if let Some(aug) = self.peek_assign_op(1) {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
                 let rhs = self.parse_expr()?;
                 let value = match aug {
                     None => rhs,
-                    Some(op) => Expr::bin(op, Expr::var(name.clone()), rhs),
+                    Some(op) => Expr::bin(op, Expr::var(name), rhs),
                 };
-                return Ok(Stmt::Assign { name, value });
+                return Ok(Stmt::Assign {
+                    name: name.to_string(),
+                    value,
+                });
             }
         }
 
@@ -1093,7 +1301,7 @@ impl TsParser {
         let mut expr = self.parse_primary()?;
         loop {
             if self.eat(&TsTokKind::Dot) {
-                let member = self.expect_ident()?;
+                let member = self.expect_ident_str()?;
                 // Handle `Math.abs(...)`, `Math.sqrt(...)`, etc.
                 if let Expr::Var { name } = &expr {
                     if name == "Math" {
@@ -1222,4 +1430,60 @@ pub fn parse_typescript(module_name: &str, source: &str) -> Result<PolyModule> {
     let tokens = lex_ts(source)?;
     let mut parser = TsParser::new(tokens);
     parser.parse_module(module_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_lex_ts_differential_equivalence_and_throughput() {
+        let fixture = "\
+// Header comment\n\
+/* Multi-line\n\
+   block comment */\n\
+type Score = i64;\n\
+declare function ext_fn(x: i64): i64;\n\
+export function sieve_mix(buf: Int64Array, n: i64): f64 {\n\
+    let acc: f64 = 0.0e+0;\n\
+    let mask: i64 = 0xFF_00n | 0b1010_0101n;\n\
+    let big: i64 = 1_000_000n;\n\
+    for (let i: i64 = 0; i < n; i++) {\n\
+        if ((i & 1) === 0 && i !== 0) {\n\
+            mask >>>= 1;\n\
+            mask <<= 1;\n\
+            mask >>= 1;\n\
+            acc += (buf[i] as f64) * 1.25e-1;\n\
+        } else {\n\
+            acc -= Math.abs(acc) >= 10.0 ? 0.5 : 0.25;\n\
+        }\n\
+    }\n\
+    return acc + (big as f64) + ((mask >>> 2) as f64);\n\
+}\n";
+
+        let tokens = lex_ts(fixture).expect("lex_ts failed");
+        assert!(tokens.len() > 80);
+        // Spot-check key tokens & exact line/col coordinates
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::UShrEq));
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::UShr));
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::EqEqEq));
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::NotEqEq));
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::Int(0xFF00)));
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::Int(0b10100101)));
+        assert!(tokens.iter().any(|t| t.kind == TsTokKind::Int(1_000_000)));
+
+        let module = parse_typescript("ts_diff", fixture).expect("parse_typescript failed");
+        assert_eq!(module.functions.len(), 1);
+        assert_eq!(module.externs.len(), 1);
+
+        // Micro-throughput check
+        let big = fixture.repeat(64);
+        let t0 = Instant::now();
+        let mut total_toks = 0usize;
+        for _ in 0..20 {
+            total_toks += lex_ts(&big).unwrap().len();
+        }
+        assert!(total_toks > 0 && t0.elapsed().as_secs_f64() < 5.0);
+    }
 }

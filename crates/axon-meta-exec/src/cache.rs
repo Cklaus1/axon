@@ -79,11 +79,59 @@ impl ExecutionReceipt {
     }
 
     fn compute_receipt_sha256(&self) -> MetaResult<String> {
-        let mut clone = self.clone();
-        clone.receipt_sha256.clear();
-        let canonical = serde_json::to_string(&clone)
+        #[derive(Serialize)]
+        struct ReceiptForHash<'a> {
+            receipt_version: u32,
+            input_digest: &'a str,
+            program_digest: &'a str,
+            policy_digest: &'a str,
+            phase: Phase,
+            deterministic: bool,
+            fuel_used: u64,
+            memory_peak_bytes: u64,
+            virtual_time_ms: u64,
+            files_read: &'a BTreeMap<String, String>,
+            files_written: &'a BTreeMap<String, String>,
+            input_ir_hash: &'a str,
+            output_ir_hash: &'a str,
+            ir_delta_hash: &'a str,
+            receipt_sha256: &'static str,
+        }
+
+        struct Sha256Writer(Sha256);
+        impl std::io::Write for Sha256Writer {
+            #[inline]
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            #[inline]
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let view = ReceiptForHash {
+            receipt_version: self.receipt_version,
+            input_digest: &self.input_digest,
+            program_digest: &self.program_digest,
+            policy_digest: &self.policy_digest,
+            phase: self.phase,
+            deterministic: self.deterministic,
+            fuel_used: self.fuel_used,
+            memory_peak_bytes: self.memory_peak_bytes,
+            virtual_time_ms: self.virtual_time_ms,
+            files_read: &self.files_read,
+            files_written: &self.files_written,
+            input_ir_hash: &self.input_ir_hash,
+            output_ir_hash: &self.output_ir_hash,
+            ir_delta_hash: &self.ir_delta_hash,
+            receipt_sha256: "",
+        };
+        let mut writer = Sha256Writer(Sha256::new());
+        serde_json::to_writer(&mut writer, &view)
             .map_err(|e| MetaError::Io(format!("failed to serialize receipt: {e}")))?;
-        Ok(sha256_hex(canonical.as_bytes()))
+        Ok(hex::encode(writer.0.finalize()))
     }
 }
 

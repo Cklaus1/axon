@@ -28,6 +28,7 @@ use crate::ast::{
 };
 use crate::builtins::{BUILTINS, DEFERRED_ATTRS};
 use crate::error::levenshtein;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 // ── Diagnostic plumbing ───────────────────────────────────────────────────────
 //
@@ -253,36 +254,47 @@ impl Symbol {
 /// Scopes are maintained as a stack of `HashMap`s.  Lookup walks from the
 /// innermost scope outward, mirroring Axon's lexical scoping rules.
 pub struct SymbolTable {
-    scopes: Vec<HashMap<String, Symbol>>,
+    scopes: Vec<FxHashMap<String, Symbol>>,
+    free_scopes: Vec<FxHashMap<String, Symbol>>,
 }
 
 impl SymbolTable {
     /// Create a new table with a single (global) scope already pushed.
     pub fn new() -> Self {
+        let mut global = FxHashMap::default();
+        global.reserve(512);
         Self {
-            scopes: vec![HashMap::new()],
+            scopes: vec![global],
+            free_scopes: Vec::with_capacity(8),
         }
     }
 
     /// Push a fresh inner scope (e.g. entering a block or function body).
+    #[inline]
     pub fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+        let scope = self.free_scopes.pop().unwrap_or_default();
+        self.scopes.push(scope);
     }
 
     /// Pop the innermost scope.  Panics in debug builds if the global scope
     /// would be popped (that is a resolver bug, not a user error).
+    #[inline]
     pub fn pop_scope(&mut self) {
         debug_assert!(
             self.scopes.len() > 1,
             "resolver bug: attempted to pop the global scope"
         );
-        self.scopes.pop();
+        if let Some(mut s) = self.scopes.pop() {
+            s.clear();
+            self.free_scopes.push(s);
+        }
     }
 
     /// Define `name` in the current (innermost) scope.
     ///
     /// Returns the previous symbol if one already existed **in the same scope**
     /// (shadowing an outer scope is not considered a duplicate).
+    #[inline]
     pub fn define(&mut self, name: String, sym: Symbol) -> Option<Symbol> {
         let scope = self
             .scopes
@@ -292,6 +304,7 @@ impl SymbolTable {
     }
 
     /// Look up `name` walking from the innermost scope outward.
+    #[inline]
     pub fn lookup(&self, name: &str) -> Option<&Symbol> {
         for scope in self.scopes.iter().rev() {
             if let Some(sym) = scope.get(name) {
@@ -1762,21 +1775,24 @@ impl<'a> Resolver<'a> {
     /// shadow could make one instance unused while the name is used elsewhere) is
     /// NOT flagged. `_`-prefixed names are the conventional ignore-opt-out.
     fn check_unused_locals(&mut self, body: &Expr) {
-        use std::collections::{HashMap, HashSet};
-        // (name → first-binding span) and a bound-count to skip shadowed names.
-        let mut bound: HashMap<String, crate::span::Span> = HashMap::new();
-        let mut bound_count: HashMap<String, u32> = HashMap::new();
-        let mut used: HashSet<String> = HashSet::new();
-        collect_binds_and_uses(body, &mut bound, &mut bound_count, &mut used);
+        // (name → (first-binding span, bound-count)) using borrowed &str keys (zero String clones).
+        let mut bound: FxHashMap<&str, (crate::span::Span, u32)> = FxHashMap::default();
+        let mut used: FxHashSet<&str> = FxHashSet::default();
+        collect_binds_and_uses(body, &mut bound, &mut used);
         // Deterministic order: sort by the binding's span start.
-        let mut unused: Vec<(String, crate::span::Span)> = bound
+        let mut unused: Vec<(&str, crate::span::Span)> = bound
             .into_iter()
-            .filter(|(name, _)| {
-                !name.starts_with('_')
-                    && !used.contains(name)
-                    && bound_count.get(name).copied().unwrap_or(0) == 1
+            .filter_map(|(name, (span, count))| {
+                if count == 1 && !name.starts_with('_') && !used.contains(name) {
+                    Some((name, span))
+                } else {
+                    None
+                }
             })
             .collect();
+        if unused.is_empty() {
+            return;
+        }
         unused.sort_by_key(|(_, span)| span.start);
         for (name, span) in unused {
             let mut d = Diagnostic::warning(
@@ -2018,13 +2034,21 @@ impl<'a> Resolver<'a> {
             // ── Identifier lookup ─────────────────────────────────────────
             Expr::Ident(name) => {
                 let is_callee = std::mem::take(&mut self.ident_is_callee);
-                if self.refuse_non_value_name(name, is_callee) {
-                    return;
+                match self.table.lookup(name) {
+                    Some(Symbol::Local { .. }) => return,
+                    Some(Symbol::Mod { .. } | Symbol::Type { .. } | Symbol::Enum { .. }) => {
+                        self.refuse_non_value_name(name, is_callee);
+                        return;
+                    }
+                    Some(Symbol::Builtin { .. } | Symbol::Fn { .. }) => {
+                        if !is_callee {
+                            self.check_fn_value_ref(name);
+                        }
+                        return;
+                    }
+                    None => {}
                 }
-                if !is_callee {
-                    self.check_fn_value_ref(name);
-                }
-                if self.table.lookup(name).is_none() {
+                {
                     if let Some(p) = &self.predicate {
                         let d = Diagnostic::error(
                             p.code,
@@ -2137,16 +2161,30 @@ impl<'a> Resolver<'a> {
             // AX-64: no frame per link of a left-nested chain (`a + b + c + …`,
             // built in a loop by the parser): operands in source order, the
             // innermost left one first.
+            Expr::BinOp { left, right, .. } if !matches!(left.as_ref(), Expr::BinOp { .. }) => {
+                self.resolve_expr(left);
+                self.resolve_expr(right);
+            }
             Expr::BinOp { .. } => {
-                let mut rights = Vec::new();
+                let mut stack_rights: [Option<&Expr>; 8] = [None; 8];
+                let mut stack_len = 0usize;
+                let mut heap_rights: Vec<&Expr> = Vec::new();
                 let mut cur = expr;
                 while let Expr::BinOp { left, right, .. } = cur {
-                    rights.push(&**right);
+                    if stack_len < stack_rights.len() {
+                        stack_rights[stack_len] = Some(&**right);
+                        stack_len += 1;
+                    } else {
+                        heap_rights.push(&**right);
+                    }
                     cur = left;
                 }
                 self.resolve_expr(cur);
-                for r in rights.into_iter().rev() {
+                for r in heap_rights.into_iter().rev() {
                     self.resolve_expr(r);
+                }
+                for r in stack_rights[..stack_len].iter().rev() {
+                    self.resolve_expr(r.unwrap());
                 }
             }
             Expr::UnaryOp { operand, .. } => {
@@ -2799,17 +2837,173 @@ pub fn fill_captures(program: &mut Program) {
     for item in &mut program.items {
         match item {
             Item::FnDef(f) => {
+                if !expr_has_lambda(&f.body) {
+                    continue;
+                }
                 let outer: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
                 fill_captures_expr(&mut f.body, &outer);
             }
             Item::ImplBlock(blk) => {
                 for m in &mut blk.methods {
+                    if !expr_has_lambda(&m.body) {
+                        continue;
+                    }
                     let outer: HashSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
                     fill_captures_expr(&mut m.body, &outer);
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn expr_has_lambda(expr: &Expr) -> bool {
+    let mut stack: Vec<&Expr> = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Lambda { .. } => return true,
+            Expr::BinOp { left, right, .. } => {
+                stack.push(right);
+                cur = left;
+                continue;
+            }
+            Expr::Block(stmts) => {
+                for s in stmts {
+                    stack.push(&s.expr);
+                }
+            }
+            Expr::Let { value, .. }
+            | Expr::Own { value, .. }
+            | Expr::RefBind { value, .. }
+            | Expr::Assign { value, .. }
+            | Expr::UnaryOp { operand: value, .. }
+            | Expr::Question(value)
+            | Expr::Some(value)
+            | Expr::Ok(value)
+            | Expr::Err(value)
+            | Expr::FieldAccess {
+                receiver: value, ..
+            }
+            | Expr::Spawn(value)
+            | Expr::Comptime(value) => {
+                cur = value;
+                continue;
+            }
+            Expr::AssignTo { place, value } => {
+                stack.push(value);
+                cur = place;
+                continue;
+            }
+            Expr::Return(Some(e)) => {
+                cur = e;
+                continue;
+            }
+            Expr::Call { callee, args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                cur = callee;
+                continue;
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                cur = receiver;
+                continue;
+            }
+            Expr::If { cond, then, else_ } => {
+                if let Some(e) = else_ {
+                    stack.push(e);
+                }
+                stack.push(then);
+                cur = cond;
+                continue;
+            }
+            Expr::Match { subject, arms } => {
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                    stack.push(&arm.body);
+                }
+                cur = subject;
+                continue;
+            }
+            Expr::While { cond, body } => {
+                for s in body {
+                    stack.push(&s.expr);
+                }
+                cur = cond;
+                continue;
+            }
+            Expr::WhileLet { expr, body, .. } => {
+                for s in body {
+                    stack.push(&s.expr);
+                }
+                cur = expr;
+                continue;
+            }
+            Expr::For {
+                start, end, body, ..
+            } => {
+                for s in body {
+                    stack.push(&s.expr);
+                }
+                stack.push(end);
+                cur = start;
+                continue;
+            }
+            Expr::Index { receiver, index } => {
+                stack.push(index);
+                cur = receiver;
+                continue;
+            }
+            Expr::Tuple(elems) | Expr::Array(elems) => {
+                for e in elems {
+                    stack.push(e);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    stack.push(v);
+                }
+            }
+            Expr::FmtStr { parts } => {
+                for p in parts {
+                    if let FmtPart::Expr(e) = p {
+                        stack.push(e);
+                    }
+                }
+            }
+            Expr::Select(arms) => {
+                for arm in arms {
+                    stack.push(&arm.recv);
+                    stack.push(&arm.body);
+                }
+            }
+            Expr::WithHandler { handler, body } => {
+                if let crate::ast::HandlerExpr::Inline { arms, return_arm } = handler.as_ref() {
+                    for arm in arms.iter().chain(return_arm.as_deref()) {
+                        stack.push(&arm.body);
+                    }
+                }
+                cur = body;
+                continue;
+            }
+            Expr::Literal(_)
+            | Expr::Ident(_)
+            | Expr::None
+            | Expr::Return(None)
+            | Expr::Break
+            | Expr::Continue
+            | Expr::InlineAsm { .. } => {}
+        }
+        let Some(next) = stack.pop() else {
+            return false;
+        };
+        cur = next;
     }
 }
 
@@ -3178,176 +3372,179 @@ fn collect_free_vars_stmts(
 /// Used by the W0006 unused-local lint. Binding names from patterns, loop vars,
 /// and lambda params are NOT collected as lint targets (only `let`-family
 /// bindings), but their bodies ARE walked for uses.
-fn collect_binds_and_uses(
-    e: &Expr,
-    bound: &mut std::collections::HashMap<String, crate::span::Span>,
-    bound_count: &mut std::collections::HashMap<String, u32>,
-    used: &mut std::collections::HashSet<String>,
+fn collect_binds_and_uses<'a>(
+    e: &'a Expr,
+    bound: &mut FxHashMap<&'a str, (crate::span::Span, u32)>,
+    used: &mut FxHashSet<&'a str>,
 ) {
     use crate::ast::Expr as E;
     match e {
         E::Let { name, value, .. }
         | E::Own { name, value, .. }
         | E::RefBind { name, value, .. } => {
-            // The value is evaluated/used; walk it first. The binding span is
-            // attached by the enclosing Stmt walk (see the block case), so a
-            // top-level Let reached directly records a dummy span (still warns).
-            collect_binds_and_uses(value, bound, bound_count, used);
-            bound
-                .entry(name.clone())
-                .or_insert_with(crate::span::Span::dummy);
-            *bound_count.entry(name.clone()).or_insert(0) += 1;
+            collect_binds_and_uses(value, bound, used);
+            let entry = bound
+                .entry(name.as_str())
+                .or_insert((crate::span::Span::dummy(), 0));
+            entry.1 += 1;
         }
         E::Ident(name) => {
-            used.insert(name.clone());
+            used.insert(name.as_str());
         }
         E::Assign { name, value } => {
-            // An assignment target counts as a use (conservative — avoids
-            // false-positives on assigned-for-side-effect patterns).
-            used.insert(name.clone());
-            collect_binds_and_uses(value, bound, bound_count, used);
+            used.insert(name.as_str());
+            collect_binds_and_uses(value, bound, used);
         }
         E::AssignTo { place, value } => {
-            collect_binds_and_uses(place, bound, bound_count, used);
-            collect_binds_and_uses(value, bound, bound_count, used);
+            collect_binds_and_uses(place, bound, used);
+            collect_binds_and_uses(value, bound, used);
         }
         E::Block(stmts) => {
             for s in stmts {
-                // For a `let`-family binding, record the STMT's span (the Let
-                // expr itself carries none) so the warning points at the source.
                 if let E::Let { name, .. } | E::Own { name, .. } | E::RefBind { name, .. } = &s.expr
                 {
                     if !s.span.is_dummy() {
-                        bound.insert(name.clone(), s.span);
+                        bound
+                            .entry(name.as_str())
+                            .and_modify(|e| e.0 = s.span)
+                            .or_insert((s.span, 0));
                     }
                 }
-                collect_binds_and_uses(&s.expr, bound, bound_count, used);
+                collect_binds_and_uses(&s.expr, bound, used);
             }
         }
         E::While { cond, body } => {
-            // The condition is a USE site (`while i < n` reads `n`).
-            collect_binds_and_uses(cond, bound, bound_count, used);
+            collect_binds_and_uses(cond, bound, used);
             for s in body {
-                collect_binds_and_uses(&s.expr, bound, bound_count, used);
+                collect_binds_and_uses(&s.expr, bound, used);
             }
         }
         E::WhileLet { expr, body, .. } => {
-            collect_binds_and_uses(expr, bound, bound_count, used);
+            collect_binds_and_uses(expr, bound, used);
             for s in body {
-                collect_binds_and_uses(&s.expr, bound, bound_count, used);
+                collect_binds_and_uses(&s.expr, bound, used);
             }
         }
         E::For {
             start, end, body, ..
         } => {
-            collect_binds_and_uses(start, bound, bound_count, used);
-            collect_binds_and_uses(end, bound, bound_count, used);
+            collect_binds_and_uses(start, bound, used);
+            collect_binds_and_uses(end, bound, used);
             for s in body {
                 if let E::Let { name, .. } | E::Own { name, .. } | E::RefBind { name, .. } = &s.expr
                 {
                     if !s.span.is_dummy() {
-                        bound.insert(name.clone(), s.span);
+                        bound
+                            .entry(name.as_str())
+                            .and_modify(|e| e.0 = s.span)
+                            .or_insert((s.span, 0));
                     }
                 }
-                collect_binds_and_uses(&s.expr, bound, bound_count, used);
+                collect_binds_and_uses(&s.expr, bound, used);
             }
         }
         E::Call { callee, args, .. } => {
-            collect_binds_and_uses(callee, bound, bound_count, used);
+            collect_binds_and_uses(callee, bound, used);
             for a in args {
-                collect_binds_and_uses(a, bound, bound_count, used);
+                collect_binds_and_uses(a, bound, used);
             }
         }
         E::MethodCall { receiver, args, .. } => {
-            collect_binds_and_uses(receiver, bound, bound_count, used);
+            collect_binds_and_uses(receiver, bound, used);
             for a in args {
-                collect_binds_and_uses(a, bound, bound_count, used);
+                collect_binds_and_uses(a, bound, used);
             }
         }
-        // AX-64: no frame per link of a left-nested chain (see `resolve_expr`).
+        E::BinOp { left, right, .. } if !matches!(left.as_ref(), E::BinOp { .. }) => {
+            collect_binds_and_uses(left, bound, used);
+            collect_binds_and_uses(right, bound, used);
+        }
         E::BinOp { .. } => {
-            let mut rights = Vec::new();
+            let mut stack_rights: [Option<&'a Expr>; 8] = [None; 8];
+            let mut stack_len = 0usize;
+            let mut heap_rights: Vec<&'a Expr> = Vec::new();
             let mut cur = e;
             while let E::BinOp { left, right, .. } = cur {
-                rights.push(&**right);
+                if stack_len < stack_rights.len() {
+                    stack_rights[stack_len] = Some(&**right);
+                    stack_len += 1;
+                } else {
+                    heap_rights.push(&**right);
+                }
                 cur = left;
             }
-            collect_binds_and_uses(cur, bound, bound_count, used);
-            for r in rights.into_iter().rev() {
-                collect_binds_and_uses(r, bound, bound_count, used);
+            collect_binds_and_uses(cur, bound, used);
+            for r in heap_rights.into_iter().rev() {
+                collect_binds_and_uses(r, bound, used);
+            }
+            for r in stack_rights[..stack_len].iter().rev() {
+                collect_binds_and_uses(r.unwrap(), bound, used);
             }
         }
-        E::UnaryOp { operand, .. } => collect_binds_and_uses(operand, bound, bound_count, used),
+        E::UnaryOp { operand, .. } => collect_binds_and_uses(operand, bound, used),
         E::Question(inner) | E::Spawn(inner) | E::Comptime(inner) => {
-            collect_binds_and_uses(inner, bound, bound_count, used)
+            collect_binds_and_uses(inner, bound, used)
         }
         E::Match { subject, arms } => {
-            collect_binds_and_uses(subject, bound, bound_count, used);
+            collect_binds_and_uses(subject, bound, used);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_binds_and_uses(g, bound, bound_count, used);
+                    collect_binds_and_uses(g, bound, used);
                 }
-                collect_binds_and_uses(&arm.body, bound, bound_count, used);
+                collect_binds_and_uses(&arm.body, bound, used);
             }
         }
         E::If { cond, then, else_ } => {
-            collect_binds_and_uses(cond, bound, bound_count, used);
-            collect_binds_and_uses(then, bound, bound_count, used);
+            collect_binds_and_uses(cond, bound, used);
+            collect_binds_and_uses(then, bound, used);
             if let Some(els) = else_ {
-                collect_binds_and_uses(els, bound, bound_count, used);
+                collect_binds_and_uses(els, bound, used);
             }
         }
         E::Select(arms) => {
             for arm in arms {
-                collect_binds_and_uses(&arm.recv, bound, bound_count, used);
-                collect_binds_and_uses(&arm.body, bound, bound_count, used);
+                collect_binds_and_uses(&arm.recv, bound, used);
+                collect_binds_and_uses(&arm.body, bound, used);
             }
         }
-        // A lambda's captures are uses of outer names; its body params are its
-        // own bindings (not lint targets here). Walk the body for uses.
         E::Lambda { body, captures, .. } => {
             for (cap, _) in captures {
-                used.insert(cap.clone());
+                used.insert(cap.as_str());
             }
-            collect_binds_and_uses(body, bound, bound_count, used);
+            collect_binds_and_uses(body, bound, used);
         }
-        E::Return(Some(inner)) => collect_binds_and_uses(inner, bound, bound_count, used),
-        E::FieldAccess { receiver, .. } => {
-            collect_binds_and_uses(receiver, bound, bound_count, used)
-        }
+        E::Return(Some(inner)) => collect_binds_and_uses(inner, bound, used),
+        E::FieldAccess { receiver, .. } => collect_binds_and_uses(receiver, bound, used),
         E::Index { receiver, index } => {
-            collect_binds_and_uses(receiver, bound, bound_count, used);
-            collect_binds_and_uses(index, bound, bound_count, used);
+            collect_binds_and_uses(receiver, bound, used);
+            collect_binds_and_uses(index, bound, used);
         }
         E::Tuple(elems) | E::Array(elems) => {
             for el in elems {
-                collect_binds_and_uses(el, bound, bound_count, used);
+                collect_binds_and_uses(el, bound, used);
             }
         }
         E::FmtStr { parts } => {
             for part in parts {
                 if let crate::ast::FmtPart::Expr(inner) = part {
-                    collect_binds_and_uses(inner, bound, bound_count, used);
+                    collect_binds_and_uses(inner, bound, used);
                 }
             }
         }
-        E::Ok(inner) | E::Err(inner) | E::Some(inner) => {
-            collect_binds_and_uses(inner, bound, bound_count, used)
-        }
+        E::Ok(inner) | E::Err(inner) | E::Some(inner) => collect_binds_and_uses(inner, bound, used),
         E::StructLit { fields, .. } => {
             for (_, v) in fields {
-                collect_binds_and_uses(v, bound, bound_count, used);
+                collect_binds_and_uses(v, bound, used);
             }
         }
         E::WithHandler { handler, body } => {
             if let crate::ast::HandlerExpr::Inline { arms, return_arm } = handler.as_ref() {
                 for arm in arms.iter().chain(return_arm.as_deref()) {
-                    collect_binds_and_uses(&arm.body, bound, bound_count, used);
+                    collect_binds_and_uses(&arm.body, bound, used);
                 }
             }
-            collect_binds_and_uses(body, bound, bound_count, used);
+            collect_binds_and_uses(body, bound, used);
         }
-        // Leaves with no sub-expressions / no uses.
         E::Literal(_)
         | E::None
         | E::Return(None)

@@ -10,12 +10,14 @@
 //! type" error. Type mismatches during unification produce E0102.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::ast::{
     AxonType, BinOp, Expr, FmtPart, FnDef, Item, Literal as AstLiteral, MatchArm, Pattern, Program,
     UnaryOp,
 };
 use crate::builtins::builtin_sigs;
+use crate::fxhash::FxHashMap;
 use crate::types::{Constraint, Substitution, Type};
 
 // ── Error codes ───────────────────────────────────────────────────────────────
@@ -638,29 +640,38 @@ impl InferError {
 
 /// Lexical scope: a stack of frames, innermost last.
 pub struct Scope {
-    frames: Vec<HashMap<String, Type>>,
+    frames: Vec<FxHashMap<String, Type>>,
+    free_frames: Vec<FxHashMap<String, Type>>,
 }
 
 impl Scope {
     pub fn new() -> Self {
         Scope {
-            frames: vec![HashMap::new()],
+            frames: vec![FxHashMap::default()],
+            free_frames: Vec::with_capacity(8),
         }
     }
 
     /// Push a new inner scope frame.
+    #[inline]
     pub fn push(&mut self) {
-        self.frames.push(HashMap::new());
+        let frame = self.free_frames.pop().unwrap_or_default();
+        self.frames.push(frame);
     }
 
     /// Pop the innermost scope frame.
+    #[inline]
     pub fn pop(&mut self) {
         if self.frames.len() > 1 {
-            self.frames.pop();
+            if let Some(mut f) = self.frames.pop() {
+                f.clear();
+                self.free_frames.push(f);
+            }
         }
     }
 
     /// Bind `name` to `ty` in the innermost frame.
+    #[inline]
     pub fn bind(&mut self, name: String, ty: Type) {
         if let Some(frame) = self.frames.last_mut() {
             frame.insert(name, ty);
@@ -668,6 +679,7 @@ impl Scope {
     }
 
     /// Look up `name`, walking from innermost to outermost frame.
+    #[inline]
     pub fn lookup(&self, name: &str) -> Option<&Type> {
         for frame in self.frames.iter().rev() {
             if let Some(ty) = frame.get(name) {
@@ -1061,6 +1073,10 @@ pub struct InferCtx {
     /// lambdas in one array or `if`) derives no kind: the call reaching one of
     /// those lambdas need not be the call that reaches the other.
     all_lambda_params: Vec<u32>,
+    /// True inside `infer_program` (which drains `constraints` via `solve()`):
+    /// allows skipping trivial concrete scalar identity constraints (`I64 == I64`)
+    /// while preserving full constraint lists for direct `infer_expr` callers/tests.
+    skip_trivial_constraints: bool,
 }
 
 /// What [`InferCtx::infer_predicate`] found in one predicate.
@@ -1112,13 +1128,44 @@ impl InferCtx {
 
     /// Create a fresh context and pre-register all built-in signatures.
     pub fn new(file: impl Into<String>) -> Self {
-        let mut ctx = InferCtx {
+        static BUILTIN_CACHE: OnceLock<(HashMap<String, FnSig>, HashMap<String, Vec<String>>)> =
+            OnceLock::new();
+        let (fn_sigs, builtin_generic_params) = BUILTIN_CACHE
+            .get_or_init(|| {
+                let raw = builtin_sigs();
+                let mut sigs = HashMap::with_capacity(raw.len());
+                let mut generics = HashMap::new();
+                for (name, sig) in raw {
+                    let params: Vec<Type> = sig.params.iter().map(|s| parse_type_str(s)).collect();
+                    let ret = parse_type_str(&sig.ret);
+                    let tp_names = builtin_type_param_names(&params, &ret);
+                    let (params, ret) = if tp_names.is_empty() {
+                        (params, ret)
+                    } else {
+                        (
+                            params
+                                .iter()
+                                .map(|t| promote_type_params(t, &tp_names))
+                                .collect(),
+                            promote_type_params(&ret, &tp_names),
+                        )
+                    };
+                    if !tp_names.is_empty() {
+                        generics.insert(name.clone(), tp_names);
+                    }
+                    sigs.insert(name, FnSig { params, ret });
+                }
+                (sigs, generics)
+            })
+            .clone();
+
+        InferCtx {
             next_var: 0,
             constraints: Vec::new(),
-            fn_sigs: HashMap::new(),
+            fn_sigs,
             user_fn_sigs: HashMap::new(),
             generic_fn_params: HashMap::new(),
-            builtin_generic_params: HashMap::new(),
+            builtin_generic_params,
             call_instantiations: Vec::new(),
             len_obligations: Vec::new(),
             num_obligations: Vec::new(),
@@ -1148,32 +1195,8 @@ impl InferCtx {
             lambda_calls: 0,
             pending_calls: 0,
             all_lambda_params: Vec::new(),
-        };
-        for (name, sig) in builtin_sigs() {
-            let params: Vec<Type> = sig.params.iter().map(|s| parse_type_str(s)).collect();
-            let ret = parse_type_str(&sig.ret);
-            // Promote type-variable slots to `TypeParam` and register the builtin
-            // as generic, so each CALL SITE instantiates fresh `Var`s via
-            // `instantiate_sig` — vars that unify once and then stay bound, rather
-            // than `Deferred` wildcards that silently swallow a mismatch.
-            let tp_names = builtin_type_param_names(&params, &ret);
-            let (params, ret) = if tp_names.is_empty() {
-                (params, ret)
-            } else {
-                (
-                    params
-                        .iter()
-                        .map(|t| promote_type_params(t, &tp_names))
-                        .collect(),
-                    promote_type_params(&ret, &tp_names),
-                )
-            };
-            if !tp_names.is_empty() {
-                ctx.builtin_generic_params.insert(name.clone(), tp_names);
-            }
-            ctx.fn_sigs.insert(name, FnSig { params, ret });
+            skip_trivial_constraints: false,
         }
-        ctx
     }
 
     /// Allocate a fresh unification variable.
@@ -1310,12 +1333,48 @@ impl InferCtx {
     }
 
     /// Record that `lhs` and `rhs` must unify.
+    #[inline]
     pub fn constrain(&mut self, lhs: Type, rhs: Type, origin: &str) {
         let span = self.current_stmt_span;
         self.constraints.push(Constraint {
             lhs,
             rhs,
-            origin: origin.to_string(),
+            origin: std::borrow::Cow::Owned(origin.to_string()),
+            span,
+        });
+    }
+
+    /// Zero-allocation variant of [`Self::constrain`] for static origin labels.
+    #[inline]
+    fn constrain_static(&mut self, lhs: Type, rhs: Type, origin: &'static str) {
+        if self.skip_trivial_constraints
+            && lhs == rhs
+            && matches!(
+                lhs,
+                Type::I8
+                    | Type::I16
+                    | Type::I32
+                    | Type::I64
+                    | Type::U8
+                    | Type::U16
+                    | Type::U32
+                    | Type::U64
+                    | Type::F32
+                    | Type::F64
+                    | Type::Decimal
+                    | Type::Bool
+                    | Type::Str
+                    | Type::Unit
+                    | Type::Never
+            )
+        {
+            return;
+        }
+        let span = self.current_stmt_span;
+        self.constraints.push(Constraint {
+            lhs,
+            rhs,
+            origin: std::borrow::Cow::Borrowed(origin),
             span,
         });
     }
@@ -1752,16 +1811,40 @@ impl InferCtx {
     /// first, the order the recursion visited it in (left operand, right
     /// operand, then the node's own constraints).
     fn infer_binop_chain(&mut self, expr: &Expr, scope: &mut Scope, ret_ty: &Type) -> Type {
-        let mut spine: Vec<(&BinOp, &Expr, &Expr)> = Vec::new();
+        if let Expr::BinOp { op, left, right } = expr {
+            if !matches!(left.as_ref(), Expr::BinOp { .. }) {
+                let lt = self.infer_expr(left, scope, ret_ty);
+                let short_circuit = matches!(op, BinOp::And | BinOp::Or);
+                self.cond_depth += u32::from(short_circuit);
+                let rt = self.infer_expr(right, scope, ret_ty);
+                self.cond_depth -= u32::from(short_circuit);
+                return self.infer_binop_node(op, left, right, lt, rt);
+            }
+        }
+        let mut stack_spine: [Option<(&BinOp, &Expr, &Expr)>; 8] = [None; 8];
+        let mut stack_len = 0usize;
+        let mut heap_spine: Vec<(&BinOp, &Expr, &Expr)> = Vec::new();
         let mut cur = expr;
         while let Expr::BinOp { op, left, right } = cur {
-            spine.push((op, left, right));
+            if stack_len < stack_spine.len() {
+                stack_spine[stack_len] = Some((op, left, right));
+                stack_len += 1;
+            } else {
+                heap_spine.push((op, left, right));
+            }
             cur = left;
         }
         // `cur` is the innermost left operand: not a `BinOp`.
         let mut lt = self.infer_expr(cur, scope, ret_ty);
-        for (op, left, right) in spine.into_iter().rev() {
-            // CS3-2: the right operand of `&&`/`||` may not run.
+        for (op, left, right) in heap_spine.into_iter().rev() {
+            let short_circuit = matches!(op, BinOp::And | BinOp::Or);
+            self.cond_depth += u32::from(short_circuit);
+            let rt = self.infer_expr(right, scope, ret_ty);
+            self.cond_depth -= u32::from(short_circuit);
+            lt = self.infer_binop_node(op, left, right, lt, rt);
+        }
+        for entry in stack_spine[..stack_len].iter().rev() {
+            let (op, left, right) = entry.unwrap();
             let short_circuit = matches!(op, BinOp::And | BinOp::Or);
             self.cond_depth += u32::from(short_circuit);
             let rt = self.infer_expr(right, scope, ret_ty);
@@ -1850,7 +1933,7 @@ impl InferCtx {
                         || (is_sized_int(&lt) && is_int_lit(right))
                         || (is_sized_int(&rt) && is_int_lit(left)));
                 if !skip_constrain {
-                    self.constrain(lt.clone(), rt.clone(), "arithmetic operands");
+                    self.constrain_static(lt.clone(), rt.clone(), "arithmetic operands");
                 }
                 // Fix #4: also constrain both operands to be numeric.
                 // We emit a constraint to I64 which will unify cleanly
@@ -1877,7 +1960,7 @@ impl InferCtx {
                         || (is_sized_int(&lt) && is_int_lit(right))
                         || (is_sized_int(&rt) && is_int_lit(left)));
                 if !skip_constrain {
-                    self.constrain(lt.clone(), rt.clone(), "equality operands");
+                    self.constrain_static(lt.clone(), rt.clone(), "equality operands");
                 }
                 if is_unc(&lt) || is_unc(&rt) {
                     Type::Uncertain(Box::new(Type::Bool))
@@ -1893,7 +1976,7 @@ impl InferCtx {
                         || (is_sized_int(&lt) && is_int_lit(right))
                         || (is_sized_int(&rt) && is_int_lit(left)));
                 if !skip_constrain {
-                    self.constrain(lt.clone(), rt.clone(), "comparison operands");
+                    self.constrain_static(lt.clone(), rt.clone(), "comparison operands");
                 }
                 if is_unc(&lt) || is_unc(&rt) {
                     Type::Uncertain(Box::new(Type::Bool))
@@ -1905,10 +1988,10 @@ impl InferCtx {
                 // For Uncertain<bool> operands, do not constrain to plain
                 // bool — soft unification handles the inner unification.
                 if !is_unc(&lt) {
-                    self.constrain(lt.clone(), Type::Bool, "logical operand");
+                    self.constrain_static(lt.clone(), Type::Bool, "logical operand");
                 }
                 if !is_unc(&rt) {
-                    self.constrain(rt.clone(), Type::Bool, "logical operand");
+                    self.constrain_static(rt.clone(), Type::Bool, "logical operand");
                 }
                 if is_unc(&lt) || is_unc(&rt) {
                     Type::Uncertain(Box::new(Type::Bool))
@@ -1924,8 +2007,8 @@ impl InferCtx {
                     // No cross-width constraint needed; runtime handles the masking.
                     ty
                 } else {
-                    self.constrain(lt.clone(), Type::I64, "bitwise operand");
-                    self.constrain(rt, Type::I64, "bitwise operand");
+                    self.constrain_static(lt.clone(), Type::I64, "bitwise operand");
+                    self.constrain_static(rt, Type::I64, "bitwise operand");
                     Type::I64
                 }
             }
@@ -3374,6 +3457,8 @@ impl InferCtx {
     ///
     /// Returns the resulting `Substitution`; errors are in `self.errors`.
     pub fn infer_program(&mut self, program: &Program) -> Substitution {
+        let prev_skip = self.skip_trivial_constraints;
+        self.skip_trivial_constraints = true;
         self.collect_sigs(program);
         // Process module-level let bindings first so functions can reference them.
         let mut module_scope = Scope::new();
@@ -3429,6 +3514,7 @@ impl InferCtx {
             }
         }
         let subst = self.solve();
+        self.skip_trivial_constraints = prev_skip;
         for (recv, ty) in std::mem::take(&mut self.method_receiver_vars) {
             // A fn body sees its declared `T` as `Deferred("T")`; the checker
             // keeps only names that are the enclosing fn's type params.
@@ -3669,9 +3755,31 @@ impl InferCtx {
     pub fn solve(&mut self) -> Substitution {
         let mut subst = std::mem::take(&mut self.partial);
         let constraints = std::mem::take(&mut self.constraints);
-        for c in &constraints {
+        for c in constraints {
+            if c.lhs == c.rhs
+                && matches!(
+                    c.lhs,
+                    Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::U64
+                        | Type::F32
+                        | Type::F64
+                        | Type::Decimal
+                        | Type::Bool
+                        | Type::Str
+                        | Type::Unit
+                        | Type::Never
+                )
+            {
+                continue;
+            }
             self.current_stmt_span = c.span;
-            self.unify(c.lhs.clone(), c.rhs.clone(), &c.origin, &mut subst);
+            self.unify(c.lhs, c.rhs, &c.origin, &mut subst);
         }
         // CS-5: a deferred `len` arg is fine as `[T]`, else it must be `str`.
         for (ty, span, from_for) in std::mem::take(&mut self.len_obligations) {
@@ -4906,7 +5014,7 @@ fn main() -> i64 {
         let (mut ctx, mut scope) = ctx();
         let ty = ctx.infer_expr(&e, &mut scope, &Type::Unit);
         assert_eq!(ty, Type::I64);
-        let origins: Vec<&str> = ctx.constraints.iter().map(|c| c.origin.as_str()).collect();
+        let origins: Vec<&str> = ctx.constraints.iter().map(|c| c.origin.as_ref()).collect();
         assert_eq!(origins, vec!["arithmetic operands", "arithmetic operands"]);
         assert_eq!(
             (&ctx.constraints[0].lhs, &ctx.constraints[0].rhs),

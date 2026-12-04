@@ -1,14 +1,103 @@
+use std::borrow::Cow;
+
 use crate::error::{PolyglotError, Result};
 use crate::ir::{
     BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp,
 };
 
+const PY_DIGIT: u8 = 1 << 0;
+const PY_HEX: u8 = 1 << 1;
+const PY_IDENT_START: u8 = 1 << 2;
+const PY_IDENT_CONT: u8 = 1 << 3;
+const PY_WS: u8 = 1 << 4;
+
+const PY_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut flags = 0u8;
+        if b.is_ascii_digit() {
+            flags |= PY_DIGIT | PY_HEX | PY_IDENT_CONT;
+        }
+        if matches!(b, b'a'..=b'f' | b'A'..=b'F') {
+            flags |= PY_HEX;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            flags |= PY_IDENT_START | PY_IDENT_CONT;
+        }
+        if b == b' ' || b == b'\t' {
+            flags |= PY_WS;
+        }
+        t[i] = flags;
+        i += 1;
+    }
+    t
+};
+
+const HEX_VAL: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0xFF,
+        };
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn next_line<'a>(src: &'a str, cursor: &mut usize) -> Option<&'a str> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if *cursor >= len {
+        return None;
+    }
+    let start = *cursor;
+    let mut end = start;
+    while end < len && bytes[end] != b'\n' {
+        end += 1;
+    }
+    *cursor = if end < len { end + 1 } else { end };
+    let stripped_end = if end > start && bytes[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
+    Some(&src[start..stripped_end])
+}
+
+#[inline]
+fn strip_underscores<'a>(raw: &'a str, has_us: bool, buf: &'a mut [u8; 64]) -> Cow<'a, str> {
+    if !has_us {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() <= buf.len() {
+        let mut n = 0usize;
+        for &b in bytes {
+            if b != b'_' {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        // Safe: all input bytes are ASCII digits/hex/dot/e/+- from validated slice.
+        return Cow::Borrowed(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    Cow::Owned(raw.replace('_', ""))
+}
+
 #[derive(Debug, Clone, PartialEq)]
-enum PyTokKind {
-    Ident(String),
+enum PyTokKind<'a> {
+    Ident(&'a str),
     Int(i64),
     Float(f64),
-    Str(String),
+    Str(Cow<'a, str>),
     // Keywords
     Def,
     Return,
@@ -78,33 +167,32 @@ enum PyTokKind {
     Eof,
 }
 
-#[derive(Debug, Clone)]
-struct PyTok {
-    kind: PyTokKind,
+#[derive(Debug, Clone, PartialEq)]
+struct PyTok<'a> {
+    kind: PyTokKind<'a>,
     line: usize,
     col: usize,
 }
 
-fn lex_python(src: &str) -> Result<Vec<PyTok>> {
-    let mut tokens = Vec::new();
-    let mut indent_stack: Vec<usize> = vec![0];
+fn lex_python<'a>(src: &'a str) -> Result<Vec<PyTok<'a>>> {
+    let mut tokens = Vec::with_capacity(src.len() / 4 + 8);
+    let mut indent_stack: Vec<usize> = Vec::with_capacity(8);
+    indent_stack.push(0);
     let mut bracket_depth: usize = 0;
 
-    let lines: Vec<&str> = src.lines().collect();
-    let mut line_idx = 0;
+    let mut cursor = 0usize;
+    let mut line_count = 0usize;
 
-    while line_idx < lines.len() {
-        let raw_line = lines[line_idx];
-        let line_no = line_idx + 1;
-
-        // Strip trailing \r
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    while let Some(line) = next_line(src, &mut cursor) {
+        line_count += 1;
+        let line_no = line_count;
         let bytes = line.as_bytes();
+        let len = bytes.len();
 
         // Check if blank or comment-only line
         let mut indent = 0usize;
         let mut pos = 0usize;
-        while pos < bytes.len() {
+        while pos < len {
             match bytes[pos] {
                 b' ' => {
                     indent += 1;
@@ -118,8 +206,7 @@ fn lex_python(src: &str) -> Result<Vec<PyTok>> {
             }
         }
 
-        if pos >= bytes.len() || bytes[pos] == b'#' {
-            line_idx += 1;
+        if pos >= len || bytes[pos] == b'#' {
             continue;
         }
 
@@ -154,216 +241,28 @@ fn lex_python(src: &str) -> Result<Vec<PyTok>> {
         }
 
         // Tokenize content of this line
-        while pos < bytes.len() {
+        while pos < len {
             let b = bytes[pos];
-            let col = pos + 1;
+            let cls = PY_LUT[b as usize];
 
-            if b == b' ' || b == b'\t' {
+            if (cls & PY_WS) != 0 {
                 pos += 1;
+                while pos < len && (PY_LUT[bytes[pos] as usize] & PY_WS) != 0 {
+                    pos += 1;
+                }
                 continue;
             }
             if b == b'#' {
                 break;
             }
 
-            // Triple-quoted or single-quoted string (for docstrings / annotations)
-            if b == b'"' || b == b'\'' {
-                let quote = b;
-                let is_triple = pos + 2 < bytes.len()
-                    && bytes[pos + 1] == quote
-                    && bytes[pos + 2] == quote;
-                if is_triple {
-                    pos += 3;
-                    let mut s = String::new();
-                    let mut closed = false;
-                    // Search on current line and subsequent lines
-                    loop {
-                        let cur_bytes = lines[line_idx]
-                            .strip_suffix('\r')
-                            .unwrap_or(lines[line_idx])
-                            .as_bytes();
-                        while pos < cur_bytes.len() {
-                            if pos + 2 < cur_bytes.len()
-                                && cur_bytes[pos] == quote
-                                && cur_bytes[pos + 1] == quote
-                                && cur_bytes[pos + 2] == quote
-                            {
-                                pos += 3;
-                                closed = true;
-                                break;
-                            }
-                            s.push(cur_bytes[pos] as char);
-                            pos += 1;
-                        }
-                        if closed {
-                            break;
-                        }
-                        s.push('\n');
-                        line_idx += 1;
-                        if line_idx >= lines.len() {
-                            return Err(PolyglotError::LexError {
-                                lang: "python".into(),
-                                line: line_no,
-                                col,
-                                msg: "unterminated triple-quoted string".into(),
-                            });
-                        }
-                        pos = 0;
-                    }
-                    tokens.push(PyTok {
-                        kind: PyTokKind::Str(s),
-                        line: line_no,
-                        col,
-                    });
-                    // Re-sync `bytes` reference if we crossed lines
-                    if line_idx + 1 != line_no {
-                        break;
-                    }
-                    continue;
-                } else {
-                    pos += 1;
-                    let mut s = String::new();
-                    let mut closed = false;
-                    while pos < bytes.len() {
-                        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                            pos += 2;
-                            continue;
-                        }
-                        if bytes[pos] == quote {
-                            pos += 1;
-                            closed = true;
-                            break;
-                        }
-                        s.push(bytes[pos] as char);
-                        pos += 1;
-                    }
-                    if !closed {
-                        return Err(PolyglotError::LexError {
-                            lang: "python".into(),
-                            line: line_no,
-                            col,
-                            msg: "unterminated string literal".into(),
-                        });
-                    }
-                    tokens.push(PyTok {
-                        kind: PyTokKind::Str(s),
-                        line: line_no,
-                        col,
-                    });
-                    continue;
-                }
-            }
+            let col = pos + 1;
 
-            // Numbers (int / hex / bin / float)
-            if b.is_ascii_digit() {
+            // Identifiers & keywords (most common token class)
+            if (cls & PY_IDENT_START) != 0 {
                 let start = pos;
-                let mut is_float = false;
-                if b == b'0' && pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'x' | b'X') {
-                    pos += 2;
-                    while pos < bytes.len()
-                        && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_')
-                    {
-                        pos += 1;
-                    }
-                    let raw = line[start + 2..pos].replace('_', "");
-                    let val = i64::from_str_radix(&raw, 16)
-                        .or_else(|_| u64::from_str_radix(&raw, 16).map(|u| u as i64))
-                        .map_err(|e| PolyglotError::LexError {
-                            lang: "python".into(),
-                            line: line_no,
-                            col,
-                            msg: format!("invalid hex literal: {e}"),
-                        })?;
-                    tokens.push(PyTok {
-                        kind: PyTokKind::Int(val),
-                        line: line_no,
-                        col,
-                    });
-                    continue;
-                } else if b == b'0'
-                    && pos + 1 < bytes.len()
-                    && matches!(bytes[pos + 1], b'b' | b'B')
-                {
-                    pos += 2;
-                    while pos < bytes.len() && matches!(bytes[pos], b'0' | b'1' | b'_') {
-                        pos += 1;
-                    }
-                    let raw = line[start + 2..pos].replace('_', "");
-                    let val = i64::from_str_radix(&raw, 2).map_err(|e| PolyglotError::LexError {
-                        lang: "python".into(),
-                        line: line_no,
-                        col,
-                        msg: format!("invalid binary literal: {e}"),
-                    })?;
-                    tokens.push(PyTok {
-                        kind: PyTokKind::Int(val),
-                        line: line_no,
-                        col,
-                    });
-                    continue;
-                }
-
-                while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                    pos += 1;
-                }
-                if pos < bytes.len()
-                    && bytes[pos] == b'.'
-                    && (pos + 1 >= bytes.len() || bytes[pos + 1] != b'.')
-                {
-                    is_float = true;
-                    pos += 1;
-                    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                        pos += 1;
-                    }
-                }
-                if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
-                    is_float = true;
-                    pos += 1;
-                    if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
-                        pos += 1;
-                    }
-                    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                        pos += 1;
-                    }
-                }
-                let raw = line[start..pos].replace('_', "");
-                if is_float {
-                    let val: f64 = raw.parse().map_err(|e| PolyglotError::LexError {
-                        lang: "python".into(),
-                        line: line_no,
-                        col,
-                        msg: format!("invalid float literal '{raw}': {e}"),
-                    })?;
-                    tokens.push(PyTok {
-                        kind: PyTokKind::Float(val),
-                        line: line_no,
-                        col,
-                    });
-                } else {
-                    let val: i64 = raw
-                        .parse::<i64>()
-                        .or_else(|_| raw.parse::<u64>().map(|u| u as i64))
-                        .map_err(|e| PolyglotError::LexError {
-                            lang: "python".into(),
-                            line: line_no,
-                            col,
-                            msg: format!("invalid int literal '{raw}': {e}"),
-                        })?;
-                    tokens.push(PyTok {
-                        kind: PyTokKind::Int(val),
-                        line: line_no,
-                        col,
-                    });
-                }
-                continue;
-            }
-
-            // Identifiers & keywords
-            if b.is_ascii_alphabetic() || b == b'_' {
-                let start = pos;
-                while pos < bytes.len()
-                    && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
-                {
+                pos += 1;
+                while pos < len && (PY_LUT[bytes[pos] as usize] & PY_IDENT_CONT) != 0 {
                     pos += 1;
                 }
                 let ident = &line[start..pos];
@@ -387,7 +286,7 @@ fn lex_python(src: &str) -> Result<Vec<PyTok>> {
                     "pass" => PyTokKind::Pass,
                     "import" => PyTokKind::Import,
                     "from" => PyTokKind::From,
-                    _ => PyTokKind::Ident(ident.to_string()),
+                    _ => PyTokKind::Ident(ident),
                 };
                 tokens.push(PyTok {
                     kind,
@@ -397,126 +296,481 @@ fn lex_python(src: &str) -> Result<Vec<PyTok>> {
                 continue;
             }
 
-            // 3-char operators
-            let rem = &line[pos..];
-            if rem.starts_with("...") {
-                tokens.push(PyTok {
-                    kind: PyTokKind::Ellipsis,
-                    line: line_no,
-                    col,
-                });
-                pos += 3;
-                continue;
-            }
-            if rem.starts_with("//=") {
-                tokens.push(PyTok {
-                    kind: PyTokKind::SlashSlashEq,
-                    line: line_no,
-                    col,
-                });
-                pos += 3;
-                continue;
-            }
-            if rem.starts_with("<<=") {
-                tokens.push(PyTok {
-                    kind: PyTokKind::ShlEq,
-                    line: line_no,
-                    col,
-                });
-                pos += 3;
-                continue;
-            }
-            if rem.starts_with(">>=") {
-                tokens.push(PyTok {
-                    kind: PyTokKind::ShrEq,
-                    line: line_no,
-                    col,
-                });
-                pos += 3;
+            // Numbers (int / hex / bin / float)
+            if (cls & PY_DIGIT) != 0 {
+                let start = pos;
+                if b == b'0' && pos + 1 < len {
+                    let b1 = bytes[pos + 1];
+                    if b1 == b'x' || b1 == b'X' {
+                        pos += 2;
+                        let digits_start = pos;
+                        let mut has_us = false;
+                        while pos < len {
+                            let c = bytes[pos];
+                            if (PY_LUT[c as usize] & PY_HEX) != 0 {
+                                pos += 1;
+                            } else if c == b'_' {
+                                has_us = true;
+                                pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let dlen = pos - digits_start;
+                        let val = if !has_us && dlen > 0 && dlen <= 15 {
+                            let mut acc: i64 = 0;
+                            let mut k = digits_start;
+                            while k < pos {
+                                acc = (acc << 4) | (HEX_VAL[bytes[k] as usize] as i64);
+                                k += 1;
+                            }
+                            acc
+                        } else {
+                            let mut buf = [0u8; 64];
+                            let raw = strip_underscores(&line[digits_start..pos], has_us, &mut buf);
+                            i64::from_str_radix(&raw, 16)
+                                .or_else(|_| u64::from_str_radix(&raw, 16).map(|u| u as i64))
+                                .map_err(|e| PolyglotError::LexError {
+                                    lang: "python".into(),
+                                    line: line_no,
+                                    col,
+                                    msg: format!("invalid hex literal: {e}"),
+                                })?
+                        };
+                        tokens.push(PyTok {
+                            kind: PyTokKind::Int(val),
+                            line: line_no,
+                            col,
+                        });
+                        continue;
+                    } else if b1 == b'b' || b1 == b'B' {
+                        pos += 2;
+                        let digits_start = pos;
+                        let mut has_us = false;
+                        while pos < len {
+                            let c = bytes[pos];
+                            if c == b'0' || c == b'1' {
+                                pos += 1;
+                            } else if c == b'_' {
+                                has_us = true;
+                                pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let dlen = pos - digits_start;
+                        let val = if !has_us && dlen > 0 && dlen <= 62 {
+                            let mut acc: i64 = 0;
+                            let mut k = digits_start;
+                            while k < pos {
+                                acc = (acc << 1) | ((bytes[k] - b'0') as i64);
+                                k += 1;
+                            }
+                            acc
+                        } else {
+                            let mut buf = [0u8; 64];
+                            let raw = strip_underscores(&line[digits_start..pos], has_us, &mut buf);
+                            i64::from_str_radix(&raw, 2).map_err(|e| PolyglotError::LexError {
+                                lang: "python".into(),
+                                line: line_no,
+                                col,
+                                msg: format!("invalid binary literal: {e}"),
+                            })?
+                        };
+                        tokens.push(PyTok {
+                            kind: PyTokKind::Int(val),
+                            line: line_no,
+                            col,
+                        });
+                        continue;
+                    }
+                }
+
+                let mut is_float = false;
+                let mut has_us = false;
+                pos += 1;
+                while pos < len {
+                    let c = bytes[pos];
+                    if (PY_LUT[c as usize] & PY_DIGIT) != 0 {
+                        pos += 1;
+                    } else if c == b'_' {
+                        has_us = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos < len && bytes[pos] == b'.' && (pos + 1 >= len || bytes[pos + 1] != b'.') {
+                    is_float = true;
+                    pos += 1;
+                    while pos < len {
+                        let c = bytes[pos];
+                        if (PY_LUT[c as usize] & PY_DIGIT) != 0 {
+                            pos += 1;
+                        } else if c == b'_' {
+                            has_us = true;
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if pos < len && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                    is_float = true;
+                    pos += 1;
+                    if pos < len && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                        pos += 1;
+                    }
+                    while pos < len {
+                        let c = bytes[pos];
+                        if (PY_LUT[c as usize] & PY_DIGIT) != 0 {
+                            pos += 1;
+                        } else if c == b'_' {
+                            has_us = true;
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if is_float {
+                    let mut buf = [0u8; 64];
+                    let raw = strip_underscores(&line[start..pos], has_us, &mut buf);
+                    let val: f64 = raw.parse().map_err(|e| PolyglotError::LexError {
+                        lang: "python".into(),
+                        line: line_no,
+                        col,
+                        msg: format!("invalid float literal '{raw}': {e}"),
+                    })?;
+                    tokens.push(PyTok {
+                        kind: PyTokKind::Float(val),
+                        line: line_no,
+                        col,
+                    });
+                } else {
+                    let dlen = pos - start;
+                    let val = if !has_us && dlen <= 18 {
+                        let mut acc: i64 = 0;
+                        let mut k = start;
+                        while k < pos {
+                            acc = acc * 10 + (bytes[k] - b'0') as i64;
+                            k += 1;
+                        }
+                        acc
+                    } else {
+                        let mut buf = [0u8; 64];
+                        let raw = strip_underscores(&line[start..pos], has_us, &mut buf);
+                        raw.parse::<i64>()
+                            .or_else(|_| raw.parse::<u64>().map(|u| u as i64))
+                            .map_err(|e| PolyglotError::LexError {
+                                lang: "python".into(),
+                                line: line_no,
+                                col,
+                                msg: format!("invalid int literal '{raw}': {e}"),
+                            })?
+                    };
+                    tokens.push(PyTok {
+                        kind: PyTokKind::Int(val),
+                        line: line_no,
+                        col,
+                    });
+                }
                 continue;
             }
 
-            // 2-char operators
-            let two_tok = if rem.starts_with("==") {
-                Some(PyTokKind::EqEq)
-            } else if rem.starts_with("!=") {
-                Some(PyTokKind::NotEq)
-            } else if rem.starts_with("<=") {
-                Some(PyTokKind::LtEq)
-            } else if rem.starts_with(">=") {
-                Some(PyTokKind::GtEq)
-            } else if rem.starts_with("->") {
-                Some(PyTokKind::Arrow)
-            } else if rem.starts_with("//") {
-                Some(PyTokKind::SlashSlash)
-            } else if rem.starts_with("**") {
-                Some(PyTokKind::StarStar)
-            } else if rem.starts_with("<<") {
-                Some(PyTokKind::Shl)
-            } else if rem.starts_with(">>") {
-                Some(PyTokKind::Shr)
-            } else if rem.starts_with("+=") {
-                Some(PyTokKind::PlusEq)
-            } else if rem.starts_with("-=") {
-                Some(PyTokKind::MinusEq)
-            } else if rem.starts_with("*=") {
-                Some(PyTokKind::StarEq)
-            } else if rem.starts_with("/=") {
-                Some(PyTokKind::SlashEq)
-            } else if rem.starts_with("%=") {
-                Some(PyTokKind::PercentEq)
-            } else if rem.starts_with("&=") {
-                Some(PyTokKind::AmpEq)
-            } else if rem.starts_with("|=") {
-                Some(PyTokKind::PipeEq)
-            } else if rem.starts_with("^=") {
-                Some(PyTokKind::CaretEq)
-            } else {
-                None
-            };
-            if let Some(kind) = two_tok {
-                tokens.push(PyTok {
-                    kind,
-                    line: line_no,
-                    col,
-                });
-                pos += 2;
-                continue;
+            // Triple-quoted or single-quoted string (for docstrings / annotations)
+            if b == b'"' || b == b'\'' {
+                let quote = b;
+                let is_triple =
+                    pos + 2 < len && bytes[pos + 1] == quote && bytes[pos + 2] == quote;
+                if is_triple {
+                    pos += 3;
+                    let mut cur_line = line;
+                    let mut cur_bytes = bytes;
+                    // Fast path: closed on the same line with ASCII bytes -> zero-copy borrow.
+                    let start_same = pos;
+                    let mut closed = false;
+                    let mut non_ascii = false;
+                    while pos < cur_bytes.len() {
+                        if pos + 2 < cur_bytes.len()
+                            && cur_bytes[pos] == quote
+                            && cur_bytes[pos + 1] == quote
+                            && cur_bytes[pos + 2] == quote
+                        {
+                            let body_end = pos;
+                            pos += 3;
+                            closed = true;
+                            let val = if !non_ascii {
+                                Cow::Borrowed(&cur_line[start_same..body_end])
+                            } else {
+                                let mut s = String::with_capacity(body_end - start_same);
+                                for &ch in &cur_bytes[start_same..body_end] {
+                                    s.push(ch as char);
+                                }
+                                Cow::Owned(s)
+                            };
+                            tokens.push(PyTok {
+                                kind: PyTokKind::Str(val),
+                                line: line_no,
+                                col,
+                            });
+                            break;
+                        }
+                        if cur_bytes[pos] >= 0x80 {
+                            non_ascii = true;
+                        }
+                        pos += 1;
+                    }
+                    if closed {
+                        continue;
+                    }
+                    // Multi-line triple-quoted string
+                    let mut s = String::with_capacity(64);
+                    if !non_ascii {
+                        s.push_str(&cur_line[start_same..]);
+                    } else {
+                        for &ch in &cur_bytes[start_same..] {
+                            s.push(ch as char);
+                        }
+                    }
+                    loop {
+                        s.push('\n');
+                        let Some(nl) = next_line(src, &mut cursor) else {
+                            return Err(PolyglotError::LexError {
+                                lang: "python".into(),
+                                line: line_no,
+                                col,
+                                msg: "unterminated triple-quoted string".into(),
+                            });
+                        };
+                        line_count += 1;
+                        cur_line = nl;
+                        cur_bytes = nl.as_bytes();
+                        pos = 0;
+                        let mut seg_non_ascii = false;
+                        while pos < cur_bytes.len() {
+                            if pos + 2 < cur_bytes.len()
+                                && cur_bytes[pos] == quote
+                                && cur_bytes[pos + 1] == quote
+                                && cur_bytes[pos + 2] == quote
+                            {
+                                if !seg_non_ascii {
+                                    s.push_str(&cur_line[..pos]);
+                                } else {
+                                    for &ch in &cur_bytes[..pos] {
+                                        s.push(ch as char);
+                                    }
+                                }
+                                closed = true;
+                                break;
+                            }
+                            if cur_bytes[pos] >= 0x80 {
+                                seg_non_ascii = true;
+                            }
+                            pos += 1;
+                        }
+                        if closed {
+                            break;
+                        }
+                        if !seg_non_ascii {
+                            s.push_str(cur_line);
+                        } else {
+                            for &ch in cur_bytes {
+                                s.push(ch as char);
+                            }
+                        }
+                    }
+                    tokens.push(PyTok {
+                        kind: PyTokKind::Str(Cow::Owned(s)),
+                        line: line_no,
+                        col,
+                    });
+                    break;
+                } else {
+                    pos += 1;
+                    let body_start = pos;
+                    let mut has_escape_or_non_ascii = false;
+                    let mut closed = false;
+                    while pos < len {
+                        let c = bytes[pos];
+                        if c == b'\\' && pos + 1 < len {
+                            has_escape_or_non_ascii = true;
+                            pos += 2;
+                            continue;
+                        }
+                        if c == quote {
+                            let body_end = pos;
+                            pos += 1;
+                            closed = true;
+                            let val = if !has_escape_or_non_ascii {
+                                Cow::Borrowed(&line[body_start..body_end])
+                            } else {
+                                let mut s = String::with_capacity(body_end - body_start);
+                                let mut k = body_start;
+                                while k < body_end {
+                                    if bytes[k] == b'\\' && k + 1 < body_end {
+                                        k += 2;
+                                        continue;
+                                    }
+                                    s.push(bytes[k] as char);
+                                    k += 1;
+                                }
+                                Cow::Owned(s)
+                            };
+                            tokens.push(PyTok {
+                                kind: PyTokKind::Str(val),
+                                line: line_no,
+                                col,
+                            });
+                            break;
+                        }
+                        if c >= 0x80 {
+                            has_escape_or_non_ascii = true;
+                        }
+                        pos += 1;
+                    }
+                    if !closed {
+                        return Err(PolyglotError::LexError {
+                            lang: "python".into(),
+                            line: line_no,
+                            col,
+                            msg: "unterminated string literal".into(),
+                        });
+                    }
+                    continue;
+                }
             }
 
-            // 1-char operators
-            let one_tok = match b {
-                b'+' => PyTokKind::Plus,
-                b'-' => PyTokKind::Minus,
-                b'*' => PyTokKind::Star,
-                b'/' => PyTokKind::Slash,
-                b'%' => PyTokKind::Percent,
-                b'&' => PyTokKind::Amp,
-                b'|' => PyTokKind::Pipe,
-                b'^' => PyTokKind::Caret,
-                b'~' => PyTokKind::Tilde,
-                b'=' => PyTokKind::Eq,
-                b'<' => PyTokKind::Lt,
-                b'>' => PyTokKind::Gt,
-                b':' => PyTokKind::Colon,
-                b',' => PyTokKind::Comma,
-                b'.' => PyTokKind::Dot,
-                b'@' => PyTokKind::At,
+            // Single-dispatch 1/2/3-char operators & punctuation
+            let next = if pos + 1 < len { bytes[pos + 1] } else { 0 };
+            let next2 = if pos + 2 < len { bytes[pos + 2] } else { 0 };
+            let (kind, step) = match b {
                 b'(' => {
                     bracket_depth += 1;
-                    PyTokKind::LParen
+                    (PyTokKind::LParen, 1)
                 }
                 b')' => {
                     bracket_depth = bracket_depth.saturating_sub(1);
-                    PyTokKind::RParen
+                    (PyTokKind::RParen, 1)
                 }
                 b'[' => {
                     bracket_depth += 1;
-                    PyTokKind::LBracket
+                    (PyTokKind::LBracket, 1)
                 }
                 b']' => {
                     bracket_depth = bracket_depth.saturating_sub(1);
-                    PyTokKind::RBracket
+                    (PyTokKind::RBracket, 1)
+                }
+                b':' => (PyTokKind::Colon, 1),
+                b',' => (PyTokKind::Comma, 1),
+                b'@' => (PyTokKind::At, 1),
+                b'~' => (PyTokKind::Tilde, 1),
+                b'.' => {
+                    if next == b'.' && next2 == b'.' {
+                        (PyTokKind::Ellipsis, 3)
+                    } else {
+                        (PyTokKind::Dot, 1)
+                    }
+                }
+                b'+' => {
+                    if next == b'=' {
+                        (PyTokKind::PlusEq, 2)
+                    } else {
+                        (PyTokKind::Plus, 1)
+                    }
+                }
+                b'-' => {
+                    if next == b'>' {
+                        (PyTokKind::Arrow, 2)
+                    } else if next == b'=' {
+                        (PyTokKind::MinusEq, 2)
+                    } else {
+                        (PyTokKind::Minus, 1)
+                    }
+                }
+                b'*' => {
+                    if next == b'*' {
+                        (PyTokKind::StarStar, 2)
+                    } else if next == b'=' {
+                        (PyTokKind::StarEq, 2)
+                    } else {
+                        (PyTokKind::Star, 1)
+                    }
+                }
+                b'/' => {
+                    if next == b'/' {
+                        if next2 == b'=' {
+                            (PyTokKind::SlashSlashEq, 3)
+                        } else {
+                            (PyTokKind::SlashSlash, 2)
+                        }
+                    } else if next == b'=' {
+                        (PyTokKind::SlashEq, 2)
+                    } else {
+                        (PyTokKind::Slash, 1)
+                    }
+                }
+                b'%' => {
+                    if next == b'=' {
+                        (PyTokKind::PercentEq, 2)
+                    } else {
+                        (PyTokKind::Percent, 1)
+                    }
+                }
+                b'&' => {
+                    if next == b'=' {
+                        (PyTokKind::AmpEq, 2)
+                    } else {
+                        (PyTokKind::Amp, 1)
+                    }
+                }
+                b'|' => {
+                    if next == b'=' {
+                        (PyTokKind::PipeEq, 2)
+                    } else {
+                        (PyTokKind::Pipe, 1)
+                    }
+                }
+                b'^' => {
+                    if next == b'=' {
+                        (PyTokKind::CaretEq, 2)
+                    } else {
+                        (PyTokKind::Caret, 1)
+                    }
+                }
+                b'=' => {
+                    if next == b'=' {
+                        (PyTokKind::EqEq, 2)
+                    } else {
+                        (PyTokKind::Eq, 1)
+                    }
+                }
+                b'!' if next == b'=' => (PyTokKind::NotEq, 2),
+                b'<' => {
+                    if next == b'<' {
+                        if next2 == b'=' {
+                            (PyTokKind::ShlEq, 3)
+                        } else {
+                            (PyTokKind::Shl, 2)
+                        }
+                    } else if next == b'=' {
+                        (PyTokKind::LtEq, 2)
+                    } else {
+                        (PyTokKind::Lt, 1)
+                    }
+                }
+                b'>' => {
+                    if next == b'>' {
+                        if next2 == b'=' {
+                            (PyTokKind::ShrEq, 3)
+                        } else {
+                            (PyTokKind::Shr, 2)
+                        }
+                    } else if next == b'=' {
+                        (PyTokKind::GtEq, 2)
+                    } else {
+                        (PyTokKind::Gt, 1)
+                    }
                 }
                 _ => {
                     return Err(PolyglotError::LexError {
@@ -528,81 +782,92 @@ fn lex_python(src: &str) -> Result<Vec<PyTok>> {
                 }
             };
             tokens.push(PyTok {
-                kind: one_tok,
+                kind,
                 line: line_no,
                 col,
             });
-            pos += 1;
+            pos += step;
         }
 
         if bracket_depth == 0 {
             tokens.push(PyTok {
                 kind: PyTokKind::Newline,
                 line: line_no,
-                col: bytes.len() + 1,
+                col: len + 1,
             });
         }
-        line_idx += 1;
     }
 
     while indent_stack.len() > 1 {
         indent_stack.pop();
         tokens.push(PyTok {
             kind: PyTokKind::Dedent,
-            line: lines.len() + 1,
+            line: line_count + 1,
             col: 1,
         });
     }
     tokens.push(PyTok {
         kind: PyTokKind::Eof,
-        line: lines.len() + 1,
+        line: line_count + 1,
         col: 1,
     });
     Ok(tokens)
 }
 
-struct PyParser {
-    tokens: Vec<PyTok>,
+struct PyParser<'a> {
+    tokens: Vec<PyTok<'a>>,
     pos: usize,
 }
 
-impl PyParser {
-    fn new(tokens: Vec<PyTok>) -> Self {
+impl<'a> PyParser<'a> {
+    fn new(tokens: Vec<PyTok<'a>>) -> Self {
         Self { tokens, pos: 0 }
     }
 
-    fn peek(&self) -> &PyTok {
+    #[inline]
+    fn peek(&self) -> &PyTok<'a> {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 
-    fn peek_offset(&self, offset: usize) -> &PyTok {
+    #[inline]
+    fn peek_offset(&self, offset: usize) -> &PyTok<'a> {
         &self.tokens[(self.pos + offset).min(self.tokens.len() - 1)]
     }
 
-    fn advance(&mut self) -> PyTok {
-        let tok = self.peek().clone();
+    #[inline]
+    fn bump(&mut self) {
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
+    }
+
+    #[inline]
+    fn advance(&mut self) -> PyTok<'a> {
+        let tok = self.peek().clone();
+        self.bump();
         tok
     }
 
-    fn check(&self, kind: &PyTokKind) -> bool {
+    #[inline]
+    fn check(&self, kind: &PyTokKind<'_>) -> bool {
         &self.peek().kind == kind
     }
 
-    fn eat(&mut self, kind: &PyTokKind) -> bool {
+    #[inline]
+    fn eat(&mut self, kind: &PyTokKind<'_>) -> bool {
         if self.check(kind) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
         }
     }
 
-    fn expect(&mut self, kind: &PyTokKind, desc: &str) -> Result<PyTok> {
+    #[inline]
+    fn expect(&mut self, kind: &PyTokKind<'_>, desc: &str) -> Result<()> {
         if self.check(kind) {
-            Ok(self.advance())
+            self.bump();
+            Ok(())
         } else {
             let t = self.peek();
             Err(PolyglotError::ParseError {
@@ -614,21 +879,36 @@ impl PyParser {
         }
     }
 
+    #[inline]
     fn skip_newlines(&mut self) {
-        while self.eat(&PyTokKind::Newline) {}
+        while matches!(self.peek().kind, PyTokKind::Newline) {
+            self.bump();
+        }
     }
 
-    fn expect_ident(&mut self) -> Result<String> {
-        let t = self.advance();
-        match t.kind {
-            PyTokKind::Ident(s) => Ok(s),
-            other => Err(PolyglotError::ParseError {
-                lang: "python".into(),
-                line: t.line,
-                col: t.col,
-                msg: format!("expected identifier, found {other:?}"),
-            }),
+    #[inline]
+    fn expect_ident_str(&mut self) -> Result<&'a str> {
+        let idx = self.pos.min(self.tokens.len() - 1);
+        match self.tokens[idx].kind {
+            PyTokKind::Ident(s) => {
+                self.bump();
+                Ok(s)
+            }
+            _ => {
+                let t = &self.tokens[idx];
+                Err(PolyglotError::ParseError {
+                    lang: "python".into(),
+                    line: t.line,
+                    col: t.col,
+                    msg: format!("expected identifier, found {:?}", t.kind),
+                })
+            }
         }
+    }
+
+    #[inline]
+    fn expect_ident(&mut self) -> Result<String> {
+        self.expect_ident_str().map(str::to_string)
     }
 
     fn parse_module(&mut self, module_name: &str) -> Result<PolyModule> {
@@ -657,19 +937,20 @@ impl PyParser {
             let mut is_extern = false;
 
             while self.eat(&PyTokKind::At) {
-                let dec = self.expect_ident()?;
+                let dec = self.expect_ident_str()?;
                 // Optional decorator args (...)
                 if self.eat(&PyTokKind::LParen) {
                     let mut depth = 1usize;
                     while depth > 0 && !self.check(&PyTokKind::Eof) {
-                        match self.advance().kind {
+                        match self.peek().kind {
                             PyTokKind::LParen => depth += 1,
                             PyTokKind::RParen => depth -= 1,
                             _ => {}
                         }
+                        self.bump();
                     }
                 }
-                match dec.as_str() {
+                match dec {
                     "pure" => pure = true,
                     "noalias" => noalias = true,
                     "alias" => noalias = false,
@@ -789,7 +1070,7 @@ impl PyParser {
         let t = self.advance();
         match t.kind {
             PyTokKind::NoneKw => Ok(PolyType::Void),
-            PyTokKind::Ident(ref s) => match s.as_str() {
+            PyTokKind::Ident(s) => match s {
                 "int" | "i64" => Ok(PolyType::I64),
                 "float" | "f64" => Ok(PolyType::F64),
                 "bool" => Ok(PolyType::Bool),
@@ -797,9 +1078,9 @@ impl PyParser {
                 "bytes" | "bytearray" => Ok(PolyType::PtrU8),
                 "list" | "List" | "ptr" | "Ptr" | "Sequence" | "MutableSequence" => {
                     self.expect(&PyTokKind::LBracket, "'['")?;
-                    let inner = self.expect_ident()?;
+                    let inner = self.expect_ident_str()?;
                     self.expect(&PyTokKind::RBracket, "']'")?;
-                    match inner.as_str() {
+                    match inner {
                         "int" | "i64" => Ok(PolyType::PtrI64),
                         "float" | "f64" => Ok(PolyType::PtrF64),
                         "u8" | "byte" => Ok(PolyType::PtrU8),
@@ -859,20 +1140,20 @@ impl PyParser {
     }
 
     fn parse_stmt(&mut self) -> Result<Option<Stmt>> {
-        match self.peek().kind.clone() {
+        match &self.peek().kind {
             PyTokKind::Pass | PyTokKind::Ellipsis => {
-                self.advance();
+                self.bump();
                 self.skip_newlines();
                 Ok(None)
             }
             PyTokKind::Str(_) => {
                 // Docstring statement
-                self.advance();
+                self.bump();
                 self.skip_newlines();
                 Ok(None)
             }
             PyTokKind::Return => {
-                self.advance();
+                self.bump();
                 let value = if self.check(&PyTokKind::Newline)
                     || self.check(&PyTokKind::Dedent)
                     || self.check(&PyTokKind::Eof)
@@ -885,35 +1166,35 @@ impl PyParser {
                 Ok(Some(Stmt::Return { value }))
             }
             PyTokKind::Break => {
-                self.advance();
+                self.bump();
                 self.skip_newlines();
                 Ok(Some(Stmt::Break))
             }
             PyTokKind::Continue => {
-                self.advance();
+                self.bump();
                 self.skip_newlines();
                 Ok(Some(Stmt::Continue))
             }
             PyTokKind::If => Ok(Some(self.parse_if()?)),
             PyTokKind::While => {
-                self.advance();
+                self.bump();
                 let cond = self.parse_expr()?;
                 self.expect(&PyTokKind::Colon, "':'")?;
                 let body = self.parse_block()?;
                 Ok(Some(Stmt::While { cond, body }))
             }
             PyTokKind::For => Ok(Some(self.parse_for()?)),
-            PyTokKind::Ident(name) => {
+            &PyTokKind::Ident(name) => {
                 // Typed local declaration: `x: int = expr`
                 if self.peek_offset(1).kind == PyTokKind::Colon {
-                    self.advance(); // ident
-                    self.advance(); // :
+                    self.bump(); // ident
+                    self.bump(); // :
                     let ty = self.parse_type()?;
                     self.expect(&PyTokKind::Eq, "'='")?;
                     let init = self.parse_expr()?;
                     self.skip_newlines();
                     return Ok(Some(Stmt::VarDecl {
-                        name,
+                        name: name.to_string(),
                         ty: Some(ty),
                         init,
                     }));
@@ -921,15 +1202,18 @@ impl PyParser {
 
                 // Direct assignment or augmented assignment: `x = expr`, `x += expr`, etc.
                 if let Some(aug) = self.peek_assign_op(1) {
-                    self.advance(); // ident
-                    self.advance(); // op
+                    self.bump(); // ident
+                    self.bump(); // op
                     let rhs = self.parse_expr()?;
                     self.skip_newlines();
                     let value = match aug {
                         None => rhs,
-                        Some(op) => Expr::bin(op, Expr::var(name.clone()), rhs),
+                        Some(op) => Expr::bin(op, Expr::var(name), rhs),
                     };
-                    return Ok(Some(Stmt::Assign { name, value }));
+                    return Ok(Some(Stmt::Assign {
+                        name: name.to_string(),
+                        value,
+                    }));
                 }
 
                 // Parse full expression (handles `arr[i] = val`, `arr[i] += val`, or `func(a, b)`)
@@ -1061,7 +1345,7 @@ impl PyParser {
         self.expect(&PyTokKind::For, "'for'")?;
         let var = self.expect_ident()?;
         self.expect(&PyTokKind::In, "'in'")?;
-        let iter_fn = self.expect_ident()?;
+        let iter_fn = self.expect_ident_str()?;
         if iter_fn != "range" {
             let t = self.peek();
             return Err(PolyglotError::ParseError {
@@ -1382,4 +1666,374 @@ pub fn parse_python(module_name: &str, source: &str) -> Result<PolyModule> {
     let tokens = lex_python(source)?;
     let mut parser = PyParser::new(tokens);
     parser.parse_module(module_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Reference oracle implementation (pre-optimization algorithm) for differential equivalence.
+    fn ref_lex_python_oracle(src: &str) -> Result<Vec<(String, usize, usize)>> {
+        let mut tokens: Vec<(String, usize, usize)> = Vec::new();
+        let mut indent_stack: Vec<usize> = vec![0];
+        let mut bracket_depth: usize = 0;
+        let lines: Vec<&str> = src.lines().collect();
+        let mut line_idx = 0;
+        while line_idx < lines.len() {
+            let line_no = line_idx + 1;
+            let line = lines[line_idx].strip_suffix('\r').unwrap_or(lines[line_idx]);
+            let bytes = line.as_bytes();
+            let mut indent = 0usize;
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b' ' => {
+                        indent += 1;
+                        pos += 1;
+                    }
+                    b'\t' => {
+                        indent += 4;
+                        pos += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if pos >= bytes.len() || bytes[pos] == b'#' {
+                line_idx += 1;
+                continue;
+            }
+            if bracket_depth == 0 {
+                let current = *indent_stack.last().unwrap();
+                if indent > current {
+                    indent_stack.push(indent);
+                    tokens.push(("Indent".into(), line_no, 1));
+                } else if indent < current {
+                    while indent < *indent_stack.last().unwrap() {
+                        indent_stack.pop();
+                        tokens.push(("Dedent".into(), line_no, 1));
+                    }
+                }
+            }
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                let col = pos + 1;
+                if b == b' ' || b == b'\t' {
+                    pos += 1;
+                    continue;
+                }
+                if b == b'#' {
+                    break;
+                }
+                if b == b'"' || b == b'\'' {
+                    let quote = b;
+                    let is_triple = pos + 2 < bytes.len()
+                        && bytes[pos + 1] == quote
+                        && bytes[pos + 2] == quote;
+                    if is_triple {
+                        pos += 3;
+                        let mut s = String::new();
+                        let mut closed = false;
+                        loop {
+                            let cur_bytes = lines[line_idx]
+                                .strip_suffix('\r')
+                                .unwrap_or(lines[line_idx])
+                                .as_bytes();
+                            while pos < cur_bytes.len() {
+                                if pos + 2 < cur_bytes.len()
+                                    && cur_bytes[pos] == quote
+                                    && cur_bytes[pos + 1] == quote
+                                    && cur_bytes[pos + 2] == quote
+                                {
+                                    pos += 3;
+                                    closed = true;
+                                    break;
+                                }
+                                s.push(cur_bytes[pos] as char);
+                                pos += 1;
+                            }
+                            if closed {
+                                break;
+                            }
+                            s.push('\n');
+                            line_idx += 1;
+                            pos = 0;
+                        }
+                        tokens.push((format!("Str({s:?})"), line_no, col));
+                        if line_idx + 1 != line_no {
+                            break;
+                        }
+                        continue;
+                    } else {
+                        pos += 1;
+                        let mut s = String::new();
+                        while pos < bytes.len() {
+                            if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                                pos += 2;
+                                continue;
+                            }
+                            if bytes[pos] == quote {
+                                pos += 1;
+                                break;
+                            }
+                            s.push(bytes[pos] as char);
+                            pos += 1;
+                        }
+                        tokens.push((format!("Str({s:?})"), line_no, col));
+                        continue;
+                    }
+                }
+                if b.is_ascii_digit() {
+                    let start = pos;
+                    let mut is_float = false;
+                    if b == b'0' && pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'x' | b'X') {
+                        pos += 2;
+                        while pos < bytes.len()
+                            && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_')
+                        {
+                            pos += 1;
+                        }
+                        let raw = line[start + 2..pos].replace('_', "");
+                        let val = i64::from_str_radix(&raw, 16)
+                            .or_else(|_| u64::from_str_radix(&raw, 16).map(|u| u as i64))
+                            .unwrap();
+                        tokens.push((format!("Int({val})"), line_no, col));
+                        continue;
+                    } else if b == b'0'
+                        && pos + 1 < bytes.len()
+                        && matches!(bytes[pos + 1], b'b' | b'B')
+                    {
+                        pos += 2;
+                        while pos < bytes.len() && matches!(bytes[pos], b'0' | b'1' | b'_') {
+                            pos += 1;
+                        }
+                        let raw = line[start + 2..pos].replace('_', "");
+                        let val = i64::from_str_radix(&raw, 2).unwrap();
+                        tokens.push((format!("Int({val})"), line_no, col));
+                        continue;
+                    }
+                    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+                        pos += 1;
+                    }
+                    if pos < bytes.len()
+                        && bytes[pos] == b'.'
+                        && (pos + 1 >= bytes.len() || bytes[pos + 1] != b'.')
+                    {
+                        is_float = true;
+                        pos += 1;
+                        while pos < bytes.len()
+                            && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_')
+                        {
+                            pos += 1;
+                        }
+                    }
+                    if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
+                        is_float = true;
+                        pos += 1;
+                        if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+                            pos += 1;
+                        }
+                        while pos < bytes.len()
+                            && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_')
+                        {
+                            pos += 1;
+                        }
+                    }
+                    let raw = line[start..pos].replace('_', "");
+                    if is_float {
+                        let val: f64 = raw.parse().unwrap();
+                        tokens.push((format!("Float({val:?})"), line_no, col));
+                    } else {
+                        let val: i64 = raw
+                            .parse::<i64>()
+                            .or_else(|_| raw.parse::<u64>().map(|u| u as i64))
+                            .unwrap();
+                        tokens.push((format!("Int({val})"), line_no, col));
+                    }
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = pos;
+                    while pos < bytes.len()
+                        && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+                    {
+                        pos += 1;
+                    }
+                    let ident = &line[start..pos];
+                    let tag = match ident {
+                        "def" => "Def".into(),
+                        "return" => "Return".into(),
+                        "if" => "If".into(),
+                        "elif" => "Elif".into(),
+                        "else" => "Else".into(),
+                        "for" => "For".into(),
+                        "in" => "In".into(),
+                        "while" => "While".into(),
+                        "and" => "And".into(),
+                        "or" => "Or".into(),
+                        "not" => "Not".into(),
+                        "True" => "True".into(),
+                        "False" => "False".into(),
+                        "None" => "NoneKw".into(),
+                        "break" => "Break".into(),
+                        "continue" => "Continue".into(),
+                        "pass" => "Pass".into(),
+                        "import" => "Import".into(),
+                        "from" => "From".into(),
+                        _ => format!("Ident({ident:?})"),
+                    };
+                    tokens.push((tag, line_no, col));
+                    continue;
+                }
+                let rem = &line[pos..];
+                let (tag, step) = if rem.starts_with("...") {
+                    ("Ellipsis", 3)
+                } else if rem.starts_with("//=") {
+                    ("SlashSlashEq", 3)
+                } else if rem.starts_with("<<=") {
+                    ("ShlEq", 3)
+                } else if rem.starts_with(">>=") {
+                    ("ShrEq", 3)
+                } else if rem.starts_with("==") {
+                    ("EqEq", 2)
+                } else if rem.starts_with("!=") {
+                    ("NotEq", 2)
+                } else if rem.starts_with("<=") {
+                    ("LtEq", 2)
+                } else if rem.starts_with(">=") {
+                    ("GtEq", 2)
+                } else if rem.starts_with("->") {
+                    ("Arrow", 2)
+                } else if rem.starts_with("//") {
+                    ("SlashSlash", 2)
+                } else if rem.starts_with("**") {
+                    ("StarStar", 2)
+                } else if rem.starts_with("<<") {
+                    ("Shl", 2)
+                } else if rem.starts_with(">>") {
+                    ("Shr", 2)
+                } else if rem.starts_with("+=") {
+                    ("PlusEq", 2)
+                } else if rem.starts_with("-=") {
+                    ("MinusEq", 2)
+                } else if rem.starts_with("*=") {
+                    ("StarEq", 2)
+                } else if rem.starts_with("/=") {
+                    ("SlashEq", 2)
+                } else if rem.starts_with("%=") {
+                    ("PercentEq", 2)
+                } else if rem.starts_with("&=") {
+                    ("AmpEq", 2)
+                } else if rem.starts_with("|=") {
+                    ("PipeEq", 2)
+                } else if rem.starts_with("^=") {
+                    ("CaretEq", 2)
+                } else {
+                    let s = match b {
+                        b'+' => "Plus",
+                        b'-' => "Minus",
+                        b'*' => "Star",
+                        b'/' => "Slash",
+                        b'%' => "Percent",
+                        b'&' => "Amp",
+                        b'|' => "Pipe",
+                        b'^' => "Caret",
+                        b'~' => "Tilde",
+                        b'=' => "Eq",
+                        b'<' => "Lt",
+                        b'>' => "Gt",
+                        b':' => "Colon",
+                        b',' => "Comma",
+                        b'.' => "Dot",
+                        b'@' => "At",
+                        b'(' => {
+                            bracket_depth += 1;
+                            "LParen"
+                        }
+                        b')' => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            "RParen"
+                        }
+                        b'[' => {
+                            bracket_depth += 1;
+                            "LBracket"
+                        }
+                        b']' => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            "RBracket"
+                        }
+                        _ => panic!("unexpected char"),
+                    };
+                    (s, 1)
+                };
+                tokens.push((tag.into(), line_no, col));
+                pos += step;
+            }
+            if bracket_depth == 0 {
+                tokens.push(("Newline".into(), line_no, bytes.len() + 1));
+            }
+            line_idx += 1;
+        }
+        while indent_stack.len() > 1 {
+            indent_stack.pop();
+            tokens.push(("Dedent".into(), lines.len() + 1, 1));
+        }
+        tokens.push(("Eof".into(), lines.len() + 1, 1));
+        Ok(tokens)
+    }
+
+    #[test]
+    fn test_lex_python_differential_equivalence_and_throughput() {
+        let fixture = concat!(
+            "\"\"\"Module docstring\nspanning lines\"\"\"\r\n",
+            "from typing import List\n",
+            "@pure\n",
+            "@fastmath\n",
+            "def kernel(a: list[float], b: list[float], n: int) -> float:\n",
+            "    \"\"\"Inline docstring\"\"\"\n",
+            "    'escaped \\'quote\\' ok'\n",
+            "    acc: float = 0.0e+0\n",
+            "    mask: int = 0xFF_00_AA | 0b1010_0101\n",
+            "    big: int = 1_000_000\n",
+            "    for i in range(0, n, 1):\n",
+            "        x = (a[i] * b[i]\n",
+            "            + 1.5e-2)\n",
+            "        if i % 2 == 0 and not (i != 0):\n",
+            "            acc += x\n",
+            "        elif i >= 10 or i <= 2:\n",
+            "            mask <<= 1\n",
+            "            mask >>= 1\n",
+            "            big //= 2\n",
+            "        else:\n",
+            "            acc -= x ** 2\n",
+            "    return acc\n",
+            "def ext_stub(x: int) -> int: ...\n",
+        );
+
+        let fast = lex_python(fixture).expect("fast lex_python failed");
+        let fast_norm: Vec<(String, usize, usize)> = fast
+            .iter()
+            .map(|t| (format!("{:?}", t.kind), t.line, t.col))
+            .collect();
+        let oracle = ref_lex_python_oracle(fixture).expect("oracle failed");
+        assert_eq!(
+            fast_norm, oracle,
+            "WrongAcc > 0: lex_python diverged from reference oracle"
+        );
+
+        // Verify full parse produces valid IR
+        let module = parse_python("diff_test", fixture).expect("parse_python failed");
+        assert_eq!(module.functions.len(), 1);
+        assert_eq!(module.externs.len(), 1);
+
+        // Micro-throughput sanity check on repeated fixture
+        let big = fixture.repeat(64);
+        let t0 = Instant::now();
+        let mut total_toks = 0usize;
+        for _ in 0..20 {
+            total_toks += lex_python(&big).unwrap().len();
+        }
+        let elapsed = t0.elapsed();
+        assert!(total_toks > 0 && elapsed.as_secs_f64() < 5.0);
+    }
 }
