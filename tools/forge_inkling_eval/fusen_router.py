@@ -1101,6 +1101,88 @@ _TRAILING_EXAMPLE_RE = re.compile(r"(?:\n|\s)(?:Examples?|Usage\s+example|e\.g\.
 _MULTI_WS_RE = re.compile(r"[ \t\r\n]+")
 
 
+# #821 — deterministic prefix canonicalization (sorted keys + volatile timestamp
+# normalization) for cache-key / prefix views only. Never mutates the input body.
+PREFIX_CANON_STATS: dict[str, int] = {"prefix_canonicalized_count": 0, "prefix_keys_sorted_count": 0}
+_PREFIX_CANON_LOCK = threading.Lock()
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
+_VOLATILE_TS_RES = (
+    re.compile(r"(?im)^(\s*(?:current\s+(?:time|date(?:\s*/\s*time)?)|today(?:'s date)?|date|now|timestamp)\s*[:=]\s*).+$"),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
+)
+_TS_PLACEHOLDER = "<TS>"
+
+
+def _sort_keys_recursive(node: Any) -> tuple[Any, int]:
+    if isinstance(node, dict):
+        n = 1 if list(node.keys()) != sorted(node.keys(), key=str) else 0
+        out = {}
+        for k in sorted(node.keys(), key=str):
+            v, c = _sort_keys_recursive(node[k])
+            out[k] = v
+            n += c
+        return out, n
+    if isinstance(node, list):
+        res, n = [], 0
+        for v in node:
+            v2, c = _sort_keys_recursive(v)
+            res.append(v2)
+            n += c
+        return res, n
+    return node, 0
+
+
+def _normalize_volatile_ts(text: str) -> str:
+    """Replace wall-clock timestamps outside fenced code blocks."""
+    parts: list[str] = []
+    last = 0
+    for m in _CODE_FENCE_RE.finditer(text):
+        parts.append(_ts_sub(text[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(_ts_sub(text[last:]))
+    return "".join(parts)
+
+
+def _ts_sub(seg: str) -> str:
+    seg = _VOLATILE_TS_RES[0].sub(lambda m: m.group(1) + _TS_PLACEHOLDER, seg)
+    return _VOLATILE_TS_RES[1].sub(_TS_PLACEHOLDER, seg)
+
+
+def _normalize_system_ts(system: Any) -> Any:
+    if isinstance(system, str):
+        return _normalize_volatile_ts(system)
+    if isinstance(system, list):
+        out = []
+        for b in system:
+            if isinstance(b, dict) and isinstance(b.get("text"), str):
+                b = dict(b)
+                b["text"] = _normalize_volatile_ts(b["text"])
+            out.append(b)
+        return out
+    return system
+
+
+def canonicalize_prefix_view(body: dict[str, Any], stats: dict[str, int] | None = None) -> dict[str, Any]:
+    """Pure, deterministic cache-key view of a request prefix (tools + system).
+
+    Recursively sorts JSON object keys in tool definitions and system blocks and
+    normalizes volatile timestamps in the system prompt (outside code fences).
+    Messages (user code) are NOT included or modified. Returns
+    ``{"tools": ..., "system": ..., "serialized": str, "key": sha256hex}``.
+    """
+    tools, n1 = _sort_keys_recursive(copy.deepcopy(body.get("tools") or []))
+    system, n2 = _sort_keys_recursive(copy.deepcopy(body.get("system") or ""))
+    system = _normalize_system_ts(system)
+    serialized = json.dumps({"system": system, "tools": tools}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    target = PREFIX_CANON_STATS if stats is None else stats
+    with _PREFIX_CANON_LOCK:
+        target["prefix_canonicalized_count"] = target.get("prefix_canonicalized_count", 0) + 1
+        target["prefix_keys_sorted_count"] = target.get("prefix_keys_sorted_count", 0) + n1 + n2
+    return {"tools": tools, "system": system, "serialized": serialized,
+            "key": hashlib.sha256(serialized.encode("utf-8")).hexdigest()}
+
+
 def _minify_desc_text(desc: str, threshold: int = DEFAULT_SCHEMA_MINIFY_DESC_CHARS) -> str:
     if not isinstance(desc, str) or len(desc) <= threshold:
         return desc
@@ -1833,6 +1915,7 @@ class FusenRouterEngine:
             "domain_sonnet_bypassed": 0,
             "domain_web_sonnet_allowed": 0,
             "prefix_canonicalized_count": 0,
+            "prefix_keys_sorted_count": 0,
             "fanout_runs": 0,
             "fanout_total_candidates": 0,
         }
@@ -3154,6 +3237,15 @@ class FusenRouterEngine:
                 if _prefix_info.get("canonicalized"):
                     with self._lock:
                         self.stats["prefix_canonicalized_count"] = int(self.stats.get("prefix_canonicalized_count", 0)) + 1
+            except Exception:
+                pass
+        if isinstance(clean_body.get("tools"), list) and clean_body["tools"]:
+            try:
+                _sorted_tools, _n_sorted = _sort_keys_recursive(clean_body["tools"])
+                if _n_sorted > 0:
+                    clean_body["tools"] = _sorted_tools
+                    with self._lock:
+                        self.stats["prefix_keys_sorted_count"] = int(self.stats.get("prefix_keys_sorted_count", 0)) + _n_sorted
             except Exception:
                 pass
 
@@ -4521,6 +4613,7 @@ class FusenRouterEngine:
             "mode_selector_path": path,
             "mode_selector_loaded": loaded,
             "prefix_canonicalized_count": int(self.stats.get("prefix_canonicalized_count", 0)),
+            "prefix_keys_sorted_count": int(self.stats.get("prefix_keys_sorted_count", 0)),
             "fanout_runs": int(self.stats.get("fanout_runs", 0)),
             "fanout_total_candidates": int(self.stats.get("fanout_total_candidates", 0)),
         }

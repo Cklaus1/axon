@@ -355,5 +355,42 @@ class Wave6LiveWiringTests(unittest.TestCase):
 
 
 
+class PrefixCanonicalizeTests(unittest.TestCase):
+    def _tool(self, order):
+        props = {"path": {"type": "string", "description": "p"}, "n": {"type": "integer"}}
+        d = {"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": props, "required": ["path"]}}
+        return {k: d[k] for k in order}
+
+    def test_permuted_keys_byte_identical(self):
+        a = {"tools": [self._tool(["name", "description", "input_schema"])], "system": "S"}
+        b = {"tools": [self._tool(["input_schema", "name", "description"])], "system": "S"}
+        b["tools"][0]["input_schema"] = dict(reversed(list(b["tools"][0]["input_schema"].items())))
+        st = {}
+        va, vb = fr.canonicalize_prefix_view(a, st), fr.canonicalize_prefix_view(b, st)
+        self.assertEqual(va["serialized"].encode(), vb["serialized"].encode())
+        self.assertEqual(va["key"], vb["key"])
+        self.assertEqual(st["prefix_canonicalized_count"], 2)
+        self.assertGreater(st["prefix_keys_sorted_count"], 0)
+
+    def test_timestamps_normalized_code_preserved(self):
+        code = "```py\nTS = '2024-01-01T00:00:00Z'\n```"
+        s1 = [{"type": "text", "text": "Current time: 2025-06-01 10:00\n" + code}]
+        s2 = [{"type": "text", "text": "Current time: 2025-06-02 11:30\n" + code}]
+        body = {"system": s1, "messages": [{"role": "user", "content": code}]}
+        v1 = fr.canonicalize_prefix_view(body, {})
+        v2 = fr.canonicalize_prefix_view({"system": s2}, {})
+        self.assertEqual(v1["key"], v2["key"])
+        wrong_acc = 0 if code in v1["system"][0]["text"] else 1
+        wrong_acc += 0 if body["messages"][0]["content"] == code else 1
+        wrong_acc += 0 if s1[0]["text"].startswith("Current time: 2025-06-01") else 1
+        self.assertEqual(wrong_acc, 0)
+
+    def test_global_stats_increment(self):
+        before = dict(fr.PREFIX_CANON_STATS)
+        fr.canonicalize_prefix_view({"tools": [{"b": 1, "a": 2}]})
+        self.assertEqual(fr.PREFIX_CANON_STATS["prefix_canonicalized_count"], before["prefix_canonicalized_count"] + 1)
+        self.assertEqual(fr.PREFIX_CANON_STATS["prefix_keys_sorted_count"], before["prefix_keys_sorted_count"] + 1)
+
+
 if __name__ == "__main__":
     unittest.main()
