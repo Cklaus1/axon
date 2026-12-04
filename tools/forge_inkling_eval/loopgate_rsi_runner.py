@@ -123,6 +123,10 @@ class RunnerConfig:
     http_timeout_s: float = 180.0
     enable_looped_v3_rsi: bool = False
     enable_looped_v4_rsi: bool = False
+    dynamic_gpu0_guard: bool = False
+    consolidation_watermark: int = 0
+    daily_force_hour_et: int | None = None
+    gpu0_busy_vram_mib: float = 24000.0
 
     @property
     def ledger_path(self) -> Path:
@@ -173,9 +177,46 @@ def is_in_fast_gpu_blackout(now_utc: dt.datetime) -> bool:
 
 
 def is_in_nightly_blackout(now_utc: dt.datetime) -> bool:
-    """Return True inside [07:00Z, 10:00Z) UTC — nightly mode must refuse to start."""
+    """Return True inside [07:00Z, 10:00Z) UTC — legacy nightly clock blackout."""
     hm = _hm(now_utc)
     return NIGHTLY_BLACKOUT_START <= hm < NIGHTLY_BLACKOUT_END
+
+
+def check_gpu0_busy(
+    cmd_fn: Callable[..., dict[str, Any]],
+    gpu_info: dict[str, Any],
+    *,
+    max_used_mib: float = 24000.0,
+    max_util_pct: float = 60.0,
+) -> tuple[bool, str]:
+    """Dynamic GPU 0 contention guard (replaces hardcoded clock blackouts for local GPU 0 RSI).
+
+    Returns `(True, reason)` if `cere-nightly-gpu.service` is active or GPU 0 VRAM/util indicates
+    another heavy workload owns the card; `(False, "idle")` otherwise.
+    """
+    try:
+        st = cmd_fn(["systemctl", "is-active", "cere-nightly-gpu.service"], timeout_s=5.0)
+        if int(st.get("returncode", 1)) == 0 and str(st.get("stdout", "")).strip() == "active":
+            return True, "cere_nightly_gpu_active"
+    except Exception:
+        pass
+    mem_mb = _safe_float(gpu_info.get("gpu_mem_mb"))
+    if mem_mb is not None and mem_mb > max_used_mib:
+        return True, f"gpu0_vram_busy ({mem_mb:.0f} MiB > {max_used_mib:.0f} MiB)"
+    util = _safe_float(gpu_info.get("gpu_util_pct"))
+    if util is not None and util >= max_util_pct:
+        return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
+    return False, "idle"
+
+
+def _et_hour(now_utc: dt.datetime) -> int:
+    """Return local America/New_York hour (0..23) for daily-force scheduling."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return now_utc.astimezone(ZoneInfo("America/New_York")).hour
+    except Exception:
+        return (now_utc.hour - 5) % 24
 
 
 # ── Exclusive Lock & State I/O ──────────────────────────────────────────────
@@ -2235,25 +2276,50 @@ class LoopgateRSIRunner:
             dry_run=dry_run,
         )
 
-        # ── Hard Blackout Guard ─────────────────────────────────────────────
-        if mode == "nightly" and is_in_nightly_blackout(now):
-            rec["status"] = "skipped_blackout"
-            rec["skip_gpu"] = True
-            rec["lora_skip_reason"] = "evo_nightly_blackout_0700_1000Z"
-            rec["alerts"].append("Nightly cycle skipped: inside hard evo blackout window (07:00Z-10:00Z)")
-            rec["resources"]["intake_disk_bytes"] = dir_disk_bytes(self.cfg.intake_dir)
-            rec["resources"]["adapter_disk_bytes"] = dir_disk_bytes(self.cfg.adapters_dir)
-            rec["stage_timings_ms"]["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
-            self._emit_span(trace_id, "blackout_guard", rec["stage_timings_ms"]["total_ms"], status="skipped")
-            append_ledger(self.cfg.ledger_path, rec)
-            write_report(self.cfg, now_utc=now)
-            return rec
+        # ── GPU 0 Guard: dynamic contention check (3h mode) OR legacy clock blackout ──
+        if self.cfg.dynamic_gpu0_guard:
+            gpu_probe = self.gpu_fn()
+            gpu_busy, busy_reason = check_gpu0_busy(
+                self.cmd_fn,
+                gpu_probe,
+                max_used_mib=self.cfg.gpu0_busy_vram_mib,
+                max_util_pct=self.cfg.gpu_util_limit_pct,
+            )
+            if mode == "nightly" and gpu_busy:
+                rec["status"] = "deferred_gpu0_busy"
+                rec["skip_gpu"] = True
+                rec["lora_skip_reason"] = busy_reason
+                rec["resources"]["gpu_mem_mb_before"] = gpu_probe.get("gpu_mem_mb")
+                rec["resources"]["gpu_util_pct_before"] = gpu_probe.get("gpu_util_pct")
+                rec["resources"]["intake_disk_bytes"] = dir_disk_bytes(self.cfg.intake_dir)
+                rec["resources"]["adapter_disk_bytes"] = dir_disk_bytes(self.cfg.adapters_dir)
+                rec["stage_timings_ms"]["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+                self._emit_span(trace_id, "gpu0_dynamic_guard", rec["stage_timings_ms"]["total_ms"], status="skipped")
+                append_ledger(self.cfg.ledger_path, rec)
+                write_report(self.cfg, now_utc=now)
+                return rec
+            if mode == "fast" and gpu_busy:
+                rec["skip_gpu"] = True
+                rec["lora_skip_reason"] = busy_reason
+        else:
+            if mode == "nightly" and is_in_nightly_blackout(now):
+                rec["status"] = "skipped_blackout"
+                rec["skip_gpu"] = True
+                rec["lora_skip_reason"] = "evo_nightly_blackout_0700_1000Z"
+                rec["alerts"].append("Nightly cycle skipped: inside hard evo blackout window (07:00Z-10:00Z)")
+                rec["resources"]["intake_disk_bytes"] = dir_disk_bytes(self.cfg.intake_dir)
+                rec["resources"]["adapter_disk_bytes"] = dir_disk_bytes(self.cfg.adapters_dir)
+                rec["stage_timings_ms"]["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+                self._emit_span(trace_id, "blackout_guard", rec["stage_timings_ms"]["total_ms"], status="skipped")
+                append_ledger(self.cfg.ledger_path, rec)
+                write_report(self.cfg, now_utc=now)
+                return rec
 
-        fast_blackout = mode == "fast" and is_in_fast_gpu_blackout(now)
-        if fast_blackout:
-            rec["skip_gpu"] = True
-            rec["lora_skip_reason"] = "evo_fast_blackout_0725_0955Z"
-            rec["alerts"].append("Fast cycle inside evo blackout (07:25Z-09:55Z): CPU curation only (skip_gpu=true)")
+            fast_blackout = mode == "fast" and is_in_fast_gpu_blackout(now)
+            if fast_blackout:
+                rec["skip_gpu"] = True
+                rec["lora_skip_reason"] = "evo_fast_blackout_0725_0955Z"
+                rec["alerts"].append("Fast cycle inside evo blackout (07:25Z-09:55Z): CPU curation only (skip_gpu=true)")
 
         # Capture GPU 0 telemetry before cycle
         gpu_before = self.gpu_fn()
@@ -2453,7 +2519,21 @@ class LoopgateRSIRunner:
         elif rec["skip_gpu"]:
             rec["lora_skip_reason"] = rec["lora_skip_reason"] or "skip_gpu"
         elif mode == "nightly":
-            should_run_lora = True
+            daily_force = (
+                self.cfg.daily_force_hour_et is not None
+                and _et_hour(now) == int(self.cfg.daily_force_hour_et)
+            )
+            if (
+                self.cfg.consolidation_watermark > 0
+                and not force_lora
+                and not daily_force
+                and new_outcomes < self.cfg.consolidation_watermark
+            ):
+                rec["lora_skip_reason"] = (
+                    f"consolidation_watermark_below_threshold ({new_outcomes} < {self.cfg.consolidation_watermark})"
+                )
+            else:
+                should_run_lora = True
         else:
             # fast mode watermark + GPU 0 util guard
             gpu_util = gpu_before.get("gpu_util_pct")
@@ -2887,6 +2967,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt-in: run Pillar 5 nightly repo-level RLVR on the <500 MB looped-coder v4 adapter (default OFF)",
     )
+    ap.add_argument(
+        "--dynamic-gpu0-guard",
+        action="store_true",
+        default=False,
+        help="Use dynamic GPU 0 busy/VRAM check (cere-nightly-gpu + nvidia-smi) instead of hardcoded clock blackout",
+    )
+    ap.add_argument(
+        "--consolidation-watermark",
+        type=int,
+        default=0,
+        help="Minimum new outcomes required for consolidation LoRA in --mode nightly (0 = always run)",
+    )
+    ap.add_argument(
+        "--daily-force-hour-et",
+        type=int,
+        default=None,
+        help="Optional ET hour (0..23) that forces one daily consolidation even below watermark",
+    )
     return ap
 
 
@@ -2900,6 +2998,9 @@ def main(argv: list[str] | None = None) -> int:
         weightlab_url=args.weightlab_url,
         enable_looped_v3_rsi=bool(args.enable_looped_v3_rsi),
         enable_looped_v4_rsi=bool(args.enable_looped_v4_rsi),
+        dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+        consolidation_watermark=int(args.consolidation_watermark),
+        daily_force_hour_et=args.daily_force_hour_et,
     )
     runner = LoopgateRSIRunner(cfg)
     result = runner.run(

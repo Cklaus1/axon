@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -60,6 +61,69 @@ DEFAULT_BENCHMARKS_DIR = Path("/var/lib/axon-forge/benchmarks")
 DEFAULT_ACTIVE_DIR = Path("/root/models/edits/looped-qwen38-coder-active")
 DEFAULT_RELEASES_DIR = Path("/root/models/edits/looped-qwen38-coder-releases")
 DEFAULT_MINED_OUT = Path("/var/lib/axon-forge/looped_coder_data/nightly_rsi_mined.jsonl")
+DEFAULT_STATE_PATH = DEFAULT_TELEMETRY_DIR / "looped_v5_rsi_state.json"
+DEFAULT_V5_REPO_BANK_OUT = Path("/root/models/edits/looped-qwen38-coder-v5-roi/axon_repo_mem_bank.safetensors")
+DEFAULT_V5_REPO_ROOTS: tuple[Path, ...] = (
+    Path("/home/cklaus/projects/axon/tools/looped_coder"),
+    Path("/home/cklaus/projects/axon/crates/axon-meta-exec/src"),
+    Path("/home/cklaus/projects/axon/crates/axon-superopt/src"),
+)
+
+
+def check_gpu0_busy_for_looped(
+    *,
+    max_used_mib: float = 24000.0,
+    max_util_pct: float = 60.0,
+) -> tuple[bool, str]:
+    """Dynamic GPU 0 busy guard (no hardcoded clock blackout; defers if cere-nightly-gpu or heavy job owns GPU 0)."""
+    try:
+        r = subprocess.run(
+            ["systemctl", "is-active", "cere-nightly-gpu.service"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip() == "active":
+            return True, "cere_nightly_gpu_active"
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "-i", "0", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) >= 2:
+                mem_mb = float(parts[0])
+                util = float(parts[1])
+                if mem_mb > max_used_mib:
+                    return True, f"gpu0_vram_busy ({mem_mb:.0f} MiB > {max_used_mib:.0f} MiB)"
+                if util >= max_util_pct:
+                    return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
+    except Exception:
+        pass
+    return False, "idle"
+
+
+def _load_rsi_state(path: Path) -> dict[str, Any]:
+    if path.is_file():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"last_mined_count": 0, "last_cycle_ts": None, "cycles": 0}
+
+
+def _save_rsi_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".json.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
 
 _FAILURE_FEEDBACK_RE = re.compile(
     r"(?:Traceback \(most recent call last\)|AssertionError|error\[E\d+\]|FAILED|SyntaxError|TypeError|panic!|exit code [1-9])",
@@ -691,11 +755,35 @@ def run_nightly_cycle(
     eval_metrics: dict[str, Any] | None = None,
     dry_run: bool = False,
     min_mined_pairs: int = 1,
+    min_new_pairs: int = 0,
+    dynamic_gpu0_guard: bool = False,
+    v5_roi_mode: bool = False,
+    state_path: Path = DEFAULT_STATE_PATH,
+    repo_roots: tuple[Path, ...] = DEFAULT_V5_REPO_ROOTS,
+    repo_bank_out: Path = DEFAULT_V5_REPO_BANK_OUT,
 ) -> dict[str, Any]:
-    """Run one closed-loop nightly RSI cycle on the 268 MB loop adapter."""
+    """Run one closed-loop RSI cycle on the Looped-Qwen3.8 Loop Adapter (3h watermark-gated or nightly)."""
     t0 = time.perf_counter()
     ts = utc_now_iso()
     cycle_id = f"looped-rsi-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{_stable_hash(f'{ts}-{os.getpid()}')[:6]}"
+
+    if dynamic_gpu0_guard:
+        busy, busy_reason = check_gpu0_busy_for_looped()
+        if busy:
+            record = {
+                "schema": SCHEMA_LOOPED_RSI,
+                "event": "cycle",
+                "cycle_id": cycle_id,
+                "ts": ts,
+                "status": "deferred_gpu0_busy",
+                "reason": busy_reason,
+                "dry_run": bool(dry_run),
+                "promoted": False,
+                "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            if not dry_run:
+                append_looped_rsi_ledger(ledger_path, record)
+            return record
 
     pairs, mine_summary = mine_coding_failure_recoveries(
         intake_dir=intake_dir,
@@ -704,6 +792,47 @@ def run_nightly_cycle(
         harnessbench_dir=harnessbench_dir,
         benchmarks_dir=benchmarks_dir,
     )
+
+    state = _load_rsi_state(state_path)
+    prev_mined = int(state.get("last_mined_count", 0))
+    new_pairs_delta = max(0, len(pairs) - prev_mined)
+
+    # Optional v5-ROI mode: refresh standalone repo symbol bank if torch/safetensors available
+    repo_bank_info: dict[str, Any] | None = None
+    if v5_roi_mode and not dry_run:
+        existing_roots = [r for r in repo_roots if r.exists()]
+        if existing_roots:
+            try:
+                from v5_compiler_oracle import export_repo_mem_bank  # noqa: E402
+
+                repo_bank_info = export_repo_mem_bank(existing_roots, repo_bank_out)
+            except Exception as exc:
+                repo_bank_info = {"skipped": str(exc)[:120]}
+
+    if min_new_pairs > 0 and new_pairs_delta < min_new_pairs:
+        record = {
+            "schema": SCHEMA_LOOPED_RSI,
+            "event": "cycle",
+            "cycle_id": cycle_id,
+            "ts": ts,
+            "status": "skipped_watermark",
+            "reason": f"new_pairs_below_watermark ({new_pairs_delta} < {min_new_pairs})",
+            "new_pairs_delta": new_pairs_delta,
+            "prev_mined_count": prev_mined,
+            "total_mined_count": len(pairs),
+            "dry_run": bool(dry_run),
+            "v5_roi_mode": bool(v5_roi_mode),
+            "repo_bank": repo_bank_info,
+            "mining": mine_summary,
+            "promoted": False,
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        if not dry_run:
+            state["last_cycle_ts"] = ts
+            state["cycles"] = int(state.get("cycles", 0)) + 1
+            _save_rsi_state(state_path, state)
+            append_looped_rsi_ledger(ledger_path, record)
+        return record
 
     if not dry_run and mined_out is not None:
         mined_out.parent.mkdir(parents=True, exist_ok=True)
@@ -762,9 +891,13 @@ def run_nightly_cycle(
         "event": "cycle",
         "cycle_id": cycle_id,
         "ts": ts,
+        "status": "ok",
         "dry_run": bool(dry_run),
+        "v5_roi_mode": bool(v5_roi_mode),
+        "new_pairs_delta": new_pairs_delta,
+        "repo_bank": repo_bank_info,
         "base_weights_frozen": True,
-        "adapter_target": "looped-qwen38-coder-268mb",
+        "adapter_target": "looped-qwen38-coder-v5-roi" if v5_roi_mode else "looped-qwen38-coder-268mb",
         "mining": mine_summary,
         "eval_metrics": eval_metrics,
         "gate_passed": gate_ok,
@@ -775,6 +908,10 @@ def run_nightly_cycle(
     }
 
     if not dry_run:
+        state["last_mined_count"] = len(pairs)
+        state["last_cycle_ts"] = ts
+        state["cycles"] = int(state.get("cycles", 0)) + 1
+        _save_rsi_state(state_path, state)
         append_looped_rsi_ledger(ledger_path, record)
 
     return record
@@ -782,7 +919,7 @@ def run_nightly_cycle(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Pillar 3: Closed-Loop Nightly RSI on the 268 MB Looped-Qwen3.8 Loop Adapter"
+        description="Closed-Loop 3h/Nightly RSI on the Looped-Qwen3.8 Loop Adapter"
     )
     ap.add_argument("--dry-run", action="store_true", help="Pure CPU verification without GPU or symlink mutations")
     ap.add_argument("--rollback", action="store_true", help="Atomically rollback active symlink to prev_ckpt")
@@ -795,10 +932,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--active-dir", type=Path, default=DEFAULT_ACTIVE_DIR)
     ap.add_argument("--releases-dir", type=Path, default=DEFAULT_RELEASES_DIR)
     ap.add_argument("--ledger", type=Path, default=None)
+    ap.add_argument("--state-path", type=Path, default=None)
     ap.add_argument("--mined-out", type=Path, default=DEFAULT_MINED_OUT)
     ap.add_argument("--candidate-ckpt", type=Path, default=None)
     ap.add_argument("--eval-metrics-json", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
+    ap.add_argument("--min-new-pairs", type=int, default=0, help="Watermark gate: require >= N new mined pairs")
+    ap.add_argument("--dynamic-gpu0-guard", action="store_true", help="Defer cleanly if GPU 0 is busy")
+    ap.add_argument("--v5-roi-mode", action="store_true", help="Target v5-roi checkpoint + refresh repo memory bank")
+    ap.add_argument("--repo-bank-out", type=Path, default=DEFAULT_V5_REPO_BANK_OUT)
     return ap
 
 
@@ -806,6 +948,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     tee_path = args.tee_traj_path or (args.telemetry_dir / "loopgate_tee_trajectories.jsonl")
     ledger_path = args.ledger or (args.telemetry_dir / "looped_rsi_ledger.jsonl")
+    state_path = args.state_path or (args.telemetry_dir / "looped_v5_rsi_state.json")
 
     if args.rollback:
         res = rollback_looped_adapter(active_dir=args.active_dir, ledger_path=ledger_path)
@@ -829,6 +972,11 @@ def main(argv: list[str] | None = None) -> int:
         candidate_ckpt=args.candidate_ckpt,
         eval_metrics=eval_metrics,
         dry_run=args.dry_run,
+        min_new_pairs=int(args.min_new_pairs),
+        dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+        v5_roi_mode=bool(args.v5_roi_mode),
+        state_path=state_path,
+        repo_bank_out=args.repo_bank_out,
     )
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
