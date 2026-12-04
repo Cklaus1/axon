@@ -192,17 +192,24 @@ class HaltingGate4Gear(nn.Module):
             with torch.no_grad():
                 self.w1.copy_(tensors["halting_gate.w1"].float())
                 self.b1.copy_(tensors["halting_gate.b1"].float())
-                self.w2.copy_(tensors["halting_gate.w2"].float().view(-1))
-                self.b2.copy_(tensors["halting_gate.b2"].float().view(1))
+                # CERE `halting_probe` uses halt-probability convention (`p_halt = sigmoid(w2·h + b2) >= 0.5 => HALT`),
+                # whereas `HaltingGate4Gear.score` models loop-difficulty `s_t` (higher => MORE passes). Negate on load.
+                self.w2.copy_(-tensors["halting_gate.w2"].float().view(-1))
+                self.b2.copy_(-tensors["halting_gate.b2"].float().view(1))
             return True
         return False
 
     def export_flat_dict(self) -> dict[str, torch.Tensor]:
+        # Export in exact CERE `halting_probe` halt-logit convention:
+        #   halt_logit = tau_12 - s_t = (-w2) · SiLU(w1 · x + b1) + (tau_12 - b2)
+        # so `sigmoid(halt_logit) >= 0.5  <=>  s_t <= tau_12` (easy/boilerplate tokens halt at T=1;
+        # hard tokens `s_t > tau_12` continue to T>=2).
+        t12 = self.tau_12.detach()
         return {
             "halting_gate.w1": self.w1.detach().cpu().contiguous().to(torch.float32),
             "halting_gate.b1": self.b1.detach().cpu().contiguous().to(torch.float32),
-            "halting_gate.w2": self.w2.detach().cpu().contiguous().to(torch.float32),
-            "halting_gate.b2": self.b2.detach().cpu().contiguous().to(torch.float32),
+            "halting_gate.w2": (-self.w2.detach()).cpu().contiguous().to(torch.float32),
+            "halting_gate.b2": (t12 - self.b2.detach()).view(1).cpu().contiguous().to(torch.float32),
         }
 
 
