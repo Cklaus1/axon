@@ -1,0 +1,407 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::error::{PolyglotError, Result};
+use crate::frontend_c::{compile_c_to_bitcode, parse_c_signatures};
+use crate::frontend_python::parse_python;
+use crate::frontend_rust::{compile_rust_to_bitcode, parse_rust_signatures};
+use crate::frontend_ts::parse_typescript;
+use crate::ir::PolyModule;
+use crate::llvm_emit::emit_llvm_ir;
+
+/// A single input compilation unit for `LtoPipeline`.
+#[derive(Debug, Clone)]
+pub enum SourceUnit {
+    Python { name: String, source: String },
+    TypeScript { name: String, source: String },
+    C { name: String, source: String },
+    Rust { name: String, source: String },
+    PolyIr(PolyModule),
+}
+
+impl SourceUnit {
+    /// Load a `SourceUnit` from disk based on file extension (`.py`, `.ts`, `.c`, `.rs`, `.json`).
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let source = fs::read_to_string(path)?;
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match ext.as_str() {
+            "py" => Ok(SourceUnit::Python { name, source }),
+            "ts" | "mts" | "js" => Ok(SourceUnit::TypeScript { name, source }),
+            "c" => Ok(SourceUnit::C { name, source }),
+            "rs" => Ok(SourceUnit::Rust { name, source }),
+            "json" => Ok(SourceUnit::PolyIr(PolyModule::from_json(&source)?)),
+            other => Err(PolyglotError::LinkError(format!(
+                "unsupported source file extension '.{other}' for {}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Configuration for the host LLVM/Clang/Rustc cross-language LTO toolchain.
+#[derive(Debug, Clone)]
+pub struct LtoConfig {
+    pub clang_path: PathBuf,
+    pub rustc_path: PathBuf,
+    pub objdump_path: PathBuf,
+    pub nm_path: PathBuf,
+    pub opt_level: u8,
+    pub march_native: bool,
+    pub verify_inlining: bool,
+}
+
+impl Default for LtoConfig {
+    fn default() -> Self {
+        let objdump_path = if Path::new("/usr/lib/llvm-21/bin/llvm-objdump").exists() {
+            PathBuf::from("/usr/lib/llvm-21/bin/llvm-objdump")
+        } else if Path::new("/usr/bin/llvm-objdump-21").exists() {
+            PathBuf::from("/usr/bin/llvm-objdump-21")
+        } else {
+            PathBuf::from("/usr/bin/objdump")
+        };
+
+        let rustc_path = if Path::new("/root/.cargo/bin/rustc").exists() {
+            PathBuf::from("/root/.cargo/bin/rustc")
+        } else {
+            PathBuf::from("rustc")
+        };
+
+        Self {
+            clang_path: PathBuf::from("/usr/bin/clang"),
+            rustc_path,
+            objdump_path,
+            nm_path: PathBuf::from("/usr/bin/nm"),
+            opt_level: 3,
+            march_native: false,
+            verify_inlining: true,
+        }
+    }
+}
+
+/// Disassembly & symbol verification report for an LTO-compiled shared library.
+#[derive(Debug, Clone, Default)]
+pub struct InlineReport {
+    pub exported_text_symbols: Vec<String>,
+    /// Map from function name -> external call targets still present in its machine code.
+    pub remaining_calls: BTreeMap<String, Vec<String>>,
+    /// Map from function name -> total x86_64 instruction count in `.text`.
+    pub instruction_counts: BTreeMap<String, usize>,
+}
+
+impl InlineReport {
+    /// Returns true if `caller` has NO direct machine-code call instructions to `callee`.
+    pub fn is_inlined(&self, caller: &str, callee: &str) -> bool {
+        match self.remaining_calls.get(caller) {
+            Some(targets) => !targets.iter().any(|t| t == callee || t == &format!("{callee}@plt")),
+            None => false,
+        }
+    }
+}
+
+/// Result of compiling and LTO-linking polyglot sources into a single native `.so`.
+#[derive(Debug, Clone)]
+pub struct LtoArtifact {
+    pub so_path: PathBuf,
+    pub merged_ir: PolyModule,
+    pub emitted_llvm_ir: String,
+    pub bitcode_files: Vec<PathBuf>,
+    pub inline_report: InlineReport,
+}
+
+/// Unified Zero-FFI Cross-Language LTO Pipeline (`Python + TypeScript + C + Rust -> .so`).
+pub struct LtoPipeline {
+    config: LtoConfig,
+}
+
+impl LtoPipeline {
+    pub fn new(config: LtoConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn default_host() -> Self {
+        Self::new(LtoConfig::default())
+    }
+
+    /// Compile all `units` across Python, TypeScript, C, Rust, and PolyIR into ONE unified native `.so`
+    /// using LLVM `-O3 -flto=full -fuse-ld=lld -shared -fPIC`.
+    pub fn compile_and_link(
+        &self,
+        units: &[SourceUnit],
+        work_dir: &Path,
+        output_so: &Path,
+    ) -> Result<LtoArtifact> {
+        fs::create_dir_all(work_dir)?;
+        if let Some(parent) = output_so.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut merged_ir = PolyModule::new("axon_polyglot_unified");
+        let mut bitcode_files: Vec<PathBuf> = Vec::new();
+        let mut all_known_fns: HashSet<String> = HashSet::new();
+
+        for (idx, unit) in units.iter().enumerate() {
+            match unit {
+                SourceUnit::Python { name, source } => {
+                    let m = parse_python(name, source)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::TypeScript { name, source } => {
+                    let m = parse_typescript(name, source)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::PolyIr(m) => {
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m.clone());
+                }
+                SourceUnit::C { name, source } => {
+                    let sigs = parse_c_signatures(source)?;
+                    for s in sigs {
+                        all_known_fns.insert(s.name.clone());
+                        merged_ir.add_extern(s);
+                    }
+                    let safe_name = sanitize_filename(name);
+                    let c_path = work_dir.join(format!("{idx:02}_{safe_name}.c"));
+                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
+                    fs::write(&c_path, source)?;
+                    compile_c_to_bitcode(
+                        &self.config.clang_path,
+                        &c_path,
+                        &bc_path,
+                        self.config.opt_level,
+                    )?;
+                    bitcode_files.push(bc_path);
+                }
+                SourceUnit::Rust { name, source } => {
+                    let sigs = parse_rust_signatures(source)?;
+                    for s in sigs {
+                        all_known_fns.insert(s.name.clone());
+                        merged_ir.add_extern(s);
+                    }
+                    let safe_name = sanitize_filename(name);
+                    let rs_path = work_dir.join(format!("{idx:02}_{safe_name}.rs"));
+                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
+                    fs::write(&rs_path, source)?;
+                    compile_rust_to_bitcode(
+                        &self.config.rustc_path,
+                        &rs_path,
+                        &bc_path,
+                        self.config.opt_level,
+                    )?;
+                    bitcode_files.push(bc_path);
+                }
+            }
+        }
+
+        merged_ir.prune_defined_externs();
+
+        // Emit unified LLVM 21 IR (.ll) for all Python / TypeScript / PolyIR functions
+        let emitted_llvm_ir = if !merged_ir.functions.is_empty() {
+            let ll = emit_llvm_ir(&merged_ir)?;
+            let ll_path = work_dir.join("polyglot_ir.ll");
+            let bc_path = work_dir.join("polyglot_ir.bc");
+            fs::write(&ll_path, &ll)?;
+
+            // Lower .ll -> .bc with full LTO metadata so lld performs unified cross-language LTO
+            let opt_flag = format!("-O{}", self.config.opt_level.min(3));
+            let mut cmd = Command::new(&self.config.clang_path);
+            cmd.arg(&opt_flag)
+                .arg("-flto=full")
+                .arg("-fPIC")
+                .arg("-fno-semantic-interposition")
+                .arg("-Wno-override-module")
+                .arg("-emit-llvm")
+                .arg("-c")
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&bc_path);
+            if self.config.march_native {
+                cmd.arg("-march=native");
+            }
+            let out = cmd.output()?;
+            if !out.status.success() {
+                return Err(PolyglotError::ToolchainError {
+                    cmd: format!(
+                        "{} {opt_flag} -flto=full -emit-llvm -c {}",
+                        self.config.clang_path.display(),
+                        ll_path.display()
+                    ),
+                    code: out.status.code(),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                });
+            }
+            bitcode_files.insert(0, bc_path);
+            ll
+        } else {
+            String::new()
+        };
+
+        if bitcode_files.is_empty() {
+            return Err(PolyglotError::LinkError(
+                "no compilable units provided".into(),
+            ));
+        }
+
+        // Link all bitcode modules (Python + TS + C + Rust) into ONE native `.so` with Full LTO + LLD
+        let opt_flag = format!("-O{}", self.config.opt_level.min(3));
+        let mut link_cmd = Command::new(&self.config.clang_path);
+        link_cmd
+            .arg(&opt_flag)
+            .arg("-flto=full")
+            .arg("-fuse-ld=lld")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-fno-semantic-interposition")
+            .arg("-Wno-override-module");
+        if self.config.march_native {
+            link_cmd.arg("-march=native");
+        }
+        for bc in &bitcode_files {
+            link_cmd.arg(bc);
+        }
+        link_cmd.arg("-o").arg(output_so).arg("-lm");
+
+        let link_out = link_cmd.output()?;
+        if !link_out.status.success() {
+            return Err(PolyglotError::ToolchainError {
+                cmd: format!(
+                    "{} {opt_flag} -flto=full -fuse-ld=lld -shared -fPIC ... -o {}",
+                    self.config.clang_path.display(),
+                    output_so.display()
+                ),
+                code: link_out.status.code(),
+                stderr: String::from_utf8_lossy(&link_out.stderr).to_string(),
+            });
+        }
+
+        let inline_report = if self.config.verify_inlining {
+            self.inspect_shared_object(output_so)?
+        } else {
+            InlineReport::default()
+        };
+
+        Ok(LtoArtifact {
+            so_path: output_so.to_path_buf(),
+            merged_ir,
+            emitted_llvm_ir,
+            bitcode_files,
+            inline_report,
+        })
+    }
+
+    /// Inspect a compiled `.so` using `nm` and `llvm-objdump` to list exported symbols and
+    /// check which cross-language calls remain vs. were inlined by LLVM LTO.
+    pub fn inspect_shared_object(&self, so_path: &Path) -> Result<InlineReport> {
+        let mut report = InlineReport::default();
+
+        // 1. Exported dynamic text symbols via `nm -D --defined-only`
+        if let Ok(nm_out) = Command::new(&self.config.nm_path)
+            .arg("-D")
+            .arg("--defined-only")
+            .arg(so_path)
+            .output()
+        {
+            if nm_out.status.success() {
+                let stdout = String::from_utf8_lossy(&nm_out.stdout);
+                for line in stdout.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 3 && matches!(parts[1], "T" | "W") {
+                        let sym = parts[2].to_string();
+                        if !sym.starts_with('_') {
+                            report.exported_text_symbols.push(sym);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Disassemble `.text` via `llvm-objdump -d` to verify LTO inlining
+        if let Ok(od_out) = Command::new(&self.config.objdump_path)
+            .arg("-d")
+            .arg(so_path)
+            .output()
+        {
+            if od_out.status.success() {
+                let stdout = String::from_utf8_lossy(&od_out.stdout);
+                let mut current_fn: Option<String> = None;
+
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    // Function header: `0000000000001630 <py_pipeline>:`
+                    if let Some(lt) = trimmed.find('<') {
+                        if trimmed.ends_with(">:") {
+                            let fname = trimmed[lt + 1..trimmed.len() - 2].to_string();
+                            current_fn = Some(fname.clone());
+                            report.remaining_calls.entry(fname.clone()).or_default();
+                            report.instruction_counts.entry(fname).or_insert(0);
+                            continue;
+                        }
+                    }
+
+                    if let Some(ref cur) = current_fn {
+                        if trimmed.is_empty() || trimmed.starts_with("Disassembly") {
+                            continue;
+                        }
+                        // Instruction lines start with hex address followed by ':'
+                        if trimmed.contains(':') {
+                            *report.instruction_counts.entry(cur.clone()).or_insert(0) += 1;
+
+                            // Check for `call` / `callq` instructions with `<target>`
+                            if (trimmed.contains("\tcall") || trimmed.contains(" call"))
+                                && trimmed.contains('<')
+                                && trimmed.contains('>')
+                            {
+                                if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>'))
+                                {
+                                    if gt > lt + 1 {
+                                        let target = trimmed[lt + 1..gt].to_string();
+                                        let list =
+                                            report.remaining_calls.entry(cur.clone()).or_default();
+                                        if !list.contains(&target) {
+                                            list.push(target);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}

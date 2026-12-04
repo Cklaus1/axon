@@ -1,0 +1,30 @@
+
+[package]
+name = "axon-meta-exec"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "First-class, capability-controlled, deterministic, phased compile-time execution (forge.meta.execute)"
+
+[lib]
+name = "axon_meta_exec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axon-meta-exec"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+toml = "0.8"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

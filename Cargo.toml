@@ -33,6 +33,9 @@ members = [
   "crates/axon-forge-intel",
   "crates/axon-forge-fabric",
   "crates/axon-loopgate-tee",
+  "crates/axon-meta-exec",
+  "crates/axon-polyglot",
+  "crates/axon-superopt",
 ]
 resolver = "2"
 
