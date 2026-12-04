@@ -288,12 +288,20 @@ enum PreparedReqBody {
     },
 }
 
+/// Only tap `POST /v1/*` inference endpoints; never tap probes (`/healthz`, `/readyz`,
+/// `/metrics`, `/health`, `/status`) or any `GET` requests.
+#[inline]
+pub fn should_tap_request(method: &http::Method, path: &str) -> bool {
+    method == http::Method::POST && path.starts_with("/v1/")
+}
+
 async fn prepare_request_body(
     mut incoming: Incoming,
     content_length: Option<u64>,
     state: &ProxyState,
+    tap_this_req: bool,
 ) -> Result<PreparedReqBody, hyper::Error> {
-    let tap_enabled = state.tap_sender.is_some();
+    let tap_enabled = tap_this_req && state.tap_sender.is_some();
     let tap_cap = state.config.tap.max_body_bytes;
     let can_failover =
         state.config.failover.enabled && state.config.failover.retry_on_connect_error;
@@ -434,8 +442,9 @@ async fn proxy_request(
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
+    let tap_this_req = state.tap_sender.is_some() && should_tap_request(&method, &path_str);
 
-    let prepared = match prepare_request_body(incoming_body, content_length, &state).await {
+    let prepared = match prepare_request_body(incoming_body, content_length, &state, tap_this_req).await {
         Ok(p) => p,
         Err(e) => {
             state.stats.requests_errors.fetch_add(1, Ordering::Relaxed);
@@ -544,43 +553,47 @@ async fn proxy_request(
 
                 let (resp_parts, up_body) = up_resp.into_parts();
 
-                let capture = state.tap_sender.as_ref().map(|sender| {
-                    let (req_chunks, req_bytes, req_truncated) = match &streamed_opt {
-                        LeftOrRight::Buffered {
-                            chunks,
-                            total_bytes,
-                            truncated_for_tap,
-                        } => {
-                            let (sliced, trunc) = slice_for_tap(chunks, sender.max_body_bytes());
-                            (sliced, *total_bytes, *truncated_for_tap || trunc)
-                        }
-                        LeftOrRight::Streamed(_) => streamed_tap_meta
-                            .take()
-                            .unwrap_or_else(|| (Vec::new(), 0, true)),
-                    };
+                let capture = if tap_this_req {
+                    state.tap_sender.as_ref().map(|sender| {
+                        let (req_chunks, req_bytes, req_truncated) = match &streamed_opt {
+                            LeftOrRight::Buffered {
+                                chunks,
+                                total_bytes,
+                                truncated_for_tap,
+                            } => {
+                                let (sliced, trunc) = slice_for_tap(chunks, sender.max_body_bytes());
+                                (sliced, *total_bytes, *truncated_for_tap || trunc)
+                            }
+                            LeftOrRight::Streamed(_) => streamed_tap_meta
+                                .take()
+                                .unwrap_or_else(|| (Vec::new(), 0, true)),
+                        };
 
-                    ResponseTapCapture {
-                        sender: sender.clone(),
-                        started,
-                        ts_ms,
-                        method: method.as_str().to_string(),
-                        path: path_str,
-                        query: query_str,
-                        upstream: upstream.name.clone(),
-                        failover_used,
-                        status: status.as_u16(),
-                        req_content_type,
-                        resp_content_type,
-                        req_chunks,
-                        req_bytes,
-                        req_truncated,
-                        resp_chunks: Vec::new(),
-                        resp_bytes: 0,
-                        captured_resp_bytes: 0,
-                        resp_truncated: false,
-                        ttfb_ms: None,
-                    }
-                });
+                        ResponseTapCapture {
+                            sender: sender.clone(),
+                            started,
+                            ts_ms,
+                            method: method.as_str().to_string(),
+                            path: path_str,
+                            query: query_str,
+                            upstream: upstream.name.clone(),
+                            failover_used,
+                            status: status.as_u16(),
+                            req_content_type,
+                            resp_content_type,
+                            req_chunks,
+                            req_bytes,
+                            req_truncated,
+                            resp_chunks: Vec::new(),
+                            resp_bytes: 0,
+                            captured_resp_bytes: 0,
+                            resp_truncated: false,
+                            ttfb_ms: None,
+                        }
+                    })
+                } else {
+                    None
+                };
 
                 let tee_body = TeeBody::new(up_body, Arc::clone(&state.stats), capture, in_flight);
 

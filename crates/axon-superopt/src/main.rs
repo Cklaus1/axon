@@ -1,7 +1,10 @@
 use axon_superopt::compiler::{CompiledKernel, CompilerConfig};
 use axon_superopt::engine::{EngineConfig, SuperoptEngine};
+use axon_superopt::gpu_backend::{
+    build_gpu_plan, builtin_cere_gpu_tickets, GpuKernelTicket, GpuSafetyPolicy, GpuTarget,
+};
 use axon_superopt::llm_proposer::{LlmProposerConfig, DEFAULT_LOOPGATE_TEE_URL};
-use axon_superopt::lockfile::SuperoptLockfile;
+use axon_superopt::lockfile::{SuperoptLockfile, DEFAULT_SUPEROPT_DAPO_OUT};
 use axon_superopt::profiler::{benchmark_abba, AbbaConfig};
 use axon_superopt::ticket::{KernelSignature, SourceLang};
 use axon_superopt::verify::{verify_kernels, VerifyConfig};
@@ -74,6 +77,39 @@ enum Commands {
         lockfile: PathBuf,
         #[arg(long)]
         sha: String,
+    },
+    /// Export verified WrongAcc == 0 superopt wins as Qwen3.8 v5 DAPO training pairs JSONL.
+    ExportDapo {
+        /// Path to content-addressed `superopt.lock.json`.
+        #[arg(long, default_value = "superopt.lock.json")]
+        lockfile: PathBuf,
+        /// Destination JSONL file for Qwen3.8 v5 DAPO pairs.
+        #[arg(long, default_value = DEFAULT_SUPEROPT_DAPO_OUT)]
+        out: PathBuf,
+        /// Minimum verified ABBA speedup ratio required to export a pair.
+        #[arg(long, default_value_t = 1.5)]
+        min_speedup: f64,
+    },
+    /// Generate Gear-1 GPU rewrites (CUDA SM120/SM89 or Triton) and optional pure-CPU PTX dry-compile stats.
+    GpuPlan {
+        /// Optional GPU target filter: cuda_sm120, cuda_sm89, or triton_sm120.
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional JSON/JSONL file containing custom GPU kernel tickets (defaults to built-in `cere` catalog).
+        #[arg(long)]
+        ticket: Option<PathBuf>,
+        /// Compile CUDA kernels to PTX purely on CPU (`nvcc --ptx` or `clang++` NVPTX fallback; ZERO GPU execution).
+        #[arg(long, default_value_t = false)]
+        compile_ptx: bool,
+        /// Explicit opt-in flag for runtime GPU execution (OFF by default; GPU 1 prod is hard-blocked).
+        #[arg(long, default_value_t = false)]
+        execute_gpu: bool,
+        /// Target GPU device ID (checked against `GpuSafetyPolicy` when `--execute-gpu` is passed; GPU 1 blocked).
+        #[arg(long, default_value_t = 0)]
+        device: u32,
+        /// Output full structured JSON plan to stdout.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -195,6 +231,117 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     eprintln!("no verified entry for input_sha256={sha}");
                     Ok(ExitCode::FAILURE)
                 }
+            }
+        }
+        Commands::ExportDapo {
+            lockfile,
+            out,
+            min_speedup,
+        } => {
+            let lf = SuperoptLockfile::load(&lockfile)?;
+            let count = lf.export_dapo_pairs_jsonl(&out, min_speedup)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "exported_pairs": count,
+                    "lockfile": lockfile,
+                    "out": out,
+                    "min_speedup": min_speedup,
+                })
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::GpuPlan {
+            target,
+            ticket,
+            compile_ptx,
+            execute_gpu,
+            device,
+            json,
+        } => {
+            let target_filter = match target {
+                Some(ref raw) => Some(GpuTarget::parse(raw)?),
+                None => None,
+            };
+            let mut safety = GpuSafetyPolicy::default();
+            if execute_gpu {
+                safety.execute_gpu = true;
+                // Strictly enforce GPU safety policy (hard-blocks prod GPU 1 by default).
+                safety.check_execution_allowed(device, 512, None, None)?;
+            }
+
+            let tickets = match ticket {
+                Some(ref path) => GpuKernelTicket::load_file(path)?,
+                None => builtin_cere_gpu_tickets(),
+            };
+
+            let report = build_gpu_plan(&tickets, target_filter, compile_ptx, &safety);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "GPU Plan (pure-CPU, gpu_execution_performed={}) | kernels={} | candidates={} | ptx_ok={} | ptx_fail={}",
+                    report.gpu_execution_performed,
+                    report.kernels_planned,
+                    report.total_candidates,
+                    report.ptx_compiled_ok,
+                    report.ptx_compiled_failed,
+                );
+                for k in &report.kernels {
+                    let base_info = k
+                        .baseline_ptx
+                        .as_ref()
+                        .map(|p| {
+                            format!(
+                                "ptx={}({}) regs={:?} smem={:?}B spills={:?}/{:?}B",
+                                p.compiled,
+                                p.compiler_used,
+                                p.stats.registers_used,
+                                p.stats.shared_mem_bytes,
+                                p.stats.spill_store_bytes,
+                                p.stats.spill_load_bytes
+                            )
+                        })
+                        .unwrap_or_else(|| "ptx=skipped".to_string());
+                    println!(
+                        "  [{} | {} | {}] {} ({})",
+                        k.cere_kernel_id.as_deref().unwrap_or("-"),
+                        k.target.as_str(),
+                        k.dtype.as_str(),
+                        k.kernel_name,
+                        base_info
+                    );
+                    for c in &k.candidates {
+                        let ptx_tag = c
+                            .ptx_compile
+                            .as_ref()
+                            .map(|p| {
+                                format!(
+                                    "ptx={} regs={:?} smem={:?}B spills={:?}/{:?}B instrs={}",
+                                    p.compiled,
+                                    p.stats.registers_used,
+                                    p.stats.shared_mem_bytes,
+                                    p.stats.spill_store_bytes,
+                                    p.stats.spill_load_bytes,
+                                    p.stats.ptx_instruction_count
+                                )
+                            })
+                            .unwrap_or_else(|| "ptx=skipped".to_string());
+                        println!(
+                            "    - {:<44} | +{} -{} lines | {} | sha={}",
+                            c.strategy,
+                            c.diff.lines_added,
+                            c.diff.lines_removed,
+                            ptx_tag,
+                            &c.candidate_sha256[..12]
+                        );
+                    }
+                }
+            }
+            if report.ptx_compiled_failed > 0 {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
             }
         }
     }

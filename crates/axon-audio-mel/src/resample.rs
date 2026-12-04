@@ -112,17 +112,44 @@ impl WindowedSincResampler {
             out[o] = acc as f32;
         }
 
-        // Fast interior loop: zero bounds checks, symmetric folded FP64 MAC
+        // Fast interior loop: polyphase 3-channel AVX2+FMA FP64 MAC (or scalar fallback)
         if first_interior <= last_interior && last_interior < n_out {
-            for o in first_interior..=last_interior {
-                let center = o * 3;
-                let mut acc = (input_48k[center] as f64) * c0;
-                for d in 1..=DECIM3_HALF_TAPS {
-                    let s_lo = input_48k[center - d] as f64;
-                    let s_hi = input_48k[center + d] as f64;
-                    acc = (s_lo + s_hi).mul_add(hk[d - 1], acc);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: AVX2+FMA verified; bounds checked by first_interior..=last_interior.
+                    unsafe {
+                        Self::resample_interior_polyphase_avx2(
+                            input_48k,
+                            false,
+                            first_interior,
+                            last_interior,
+                            hk,
+                            c0,
+                            &mut out,
+                        );
+                    }
+                } else {
+                    Self::resample_mono_interior_scalar(
+                        input_48k,
+                        first_interior,
+                        last_interior,
+                        hk,
+                        c0,
+                        &mut out,
+                    );
                 }
-                out[o] = acc as f32;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                Self::resample_mono_interior_scalar(
+                    input_48k,
+                    first_interior,
+                    last_interior,
+                    hk,
+                    c0,
+                    &mut out,
+                );
             }
         }
 
@@ -140,6 +167,27 @@ impl WindowedSincResampler {
         }
 
         out
+    }
+
+    #[inline]
+    fn resample_mono_interior_scalar(
+        input_48k: &[f32],
+        first_interior: usize,
+        last_interior: usize,
+        hk: &[f64; DECIM3_HALF_TAPS],
+        c0: f64,
+        out: &mut [f32],
+    ) {
+        for o in first_interior..=last_interior {
+            let center = o * 3;
+            let mut acc = (input_48k[center] as f64) * c0;
+            for d in 1..=DECIM3_HALF_TAPS {
+                let s_lo = input_48k[center - d] as f64;
+                let s_hi = input_48k[center + d] as f64;
+                acc += (s_lo + s_hi) * hk[d - 1];
+            }
+            out[o] = acc as f32;
+        }
     }
 
     /// Fused 48 kHz interleaved stereo -> 16 kHz mono FP64 windowed-sinc
@@ -173,45 +221,48 @@ impl WindowedSincResampler {
             for d in 1..=DECIM3_HALF_TAPS {
                 let lo = (center - d as isize).clamp(0, (n_frames_48k - 1) as isize) as usize;
                 let hi = (center + d as isize).clamp(0, (n_frames_48k - 1) as isize) as usize;
-                acc = (sample_sum(lo) + sample_sum(hi)).mul_add(hk_half[d - 1], acc);
+                acc += (sample_sum(lo) + sample_sum(hi)) * hk_half[d - 1];
             }
             out[o] = acc as f32;
         }
 
         if first_interior <= last_interior && last_interior < n_out {
-            let mut o = first_interior;
-            let end_unroll = last_interior.saturating_sub(3);
-            while o <= end_unroll {
-                let c_0 = o * 3;
-                let c_1 = c_0 + 3;
-                let c_2 = c_0 + 6;
-                let c_3 = c_0 + 9;
-                let mut acc0 = sample_sum(c_0) * c0;
-                let mut acc1 = sample_sum(c_1) * c0;
-                let mut acc2 = sample_sum(c_2) * c0;
-                let mut acc3 = sample_sum(c_3) * c0;
-                for d in 1..=DECIM3_HALF_TAPS {
-                    let w = hk_half[d - 1];
-                    acc0 = (sample_sum(c_0 - d) + sample_sum(c_0 + d)).mul_add(w, acc0);
-                    acc1 = (sample_sum(c_1 - d) + sample_sum(c_1 + d)).mul_add(w, acc1);
-                    acc2 = (sample_sum(c_2 - d) + sample_sum(c_2 + d)).mul_add(w, acc2);
-                    acc3 = (sample_sum(c_3 - d) + sample_sum(c_3 + d)).mul_add(w, acc3);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: AVX2+FMA verified; bounds checked by first_interior..=last_interior.
+                    unsafe {
+                        Self::resample_interior_polyphase_avx2(
+                            stereo_48k,
+                            true,
+                            first_interior,
+                            last_interior,
+                            &hk_half,
+                            c0,
+                            &mut out,
+                        );
+                    }
+                } else {
+                    Self::resample_stereo_interior_scalar(
+                        stereo_48k,
+                        first_interior,
+                        last_interior,
+                        &hk_half,
+                        c0,
+                        &mut out,
+                    );
                 }
-                out[o] = acc0 as f32;
-                out[o + 1] = acc1 as f32;
-                out[o + 2] = acc2 as f32;
-                out[o + 3] = acc3 as f32;
-                o += 4;
             }
-            while o <= last_interior {
-                let center = o * 3;
-                let mut acc = sample_sum(center) * c0;
-                for d in 1..=DECIM3_HALF_TAPS {
-                    let s = sample_sum(center - d) + sample_sum(center + d);
-                    acc = s.mul_add(hk_half[d - 1], acc);
-                }
-                out[o] = acc as f32;
-                o += 1;
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                Self::resample_stereo_interior_scalar(
+                    stereo_48k,
+                    first_interior,
+                    last_interior,
+                    &hk_half,
+                    c0,
+                    &mut out,
+                );
             }
         }
 
@@ -222,12 +273,246 @@ impl WindowedSincResampler {
             for d in 1..=DECIM3_HALF_TAPS {
                 let lo = (center - d as isize).clamp(0, (n_frames_48k - 1) as isize) as usize;
                 let hi = (center + d as isize).clamp(0, (n_frames_48k - 1) as isize) as usize;
-                acc = (sample_sum(lo) + sample_sum(hi)).mul_add(hk_half[d - 1], acc);
+                acc += (sample_sum(lo) + sample_sum(hi)) * hk_half[d - 1];
             }
             out[o] = acc as f32;
         }
 
         out
+    }
+
+    #[inline]
+    fn resample_stereo_interior_scalar(
+        stereo_48k: &[f32],
+        first_interior: usize,
+        last_interior: usize,
+        hk_half: &[f64; DECIM3_HALF_TAPS],
+        c0: f64,
+        out: &mut [f32],
+    ) {
+        let sample_sum = |idx: usize| -> f64 {
+            let p = idx * 2;
+            (stereo_48k[p] as f64) + (stereo_48k[p + 1] as f64)
+        };
+        for o in first_interior..=last_interior {
+            let center = o * 3;
+            let mut acc = sample_sum(center) * c0;
+            for d in 1..=DECIM3_HALF_TAPS {
+                let s = sample_sum(center - d) + sample_sum(center + d);
+                acc += s * hk_half[d - 1];
+            }
+            out[o] = acc as f32;
+        }
+    }
+
+    /// Cache-blocked 3-phase polyphase AVX2+FMA FP64 3:1 windowed-sinc decimation.
+    ///
+    /// Deinterleaves each 1024-output block into 3 L1-resident polyphase FP64 arrays
+    /// `(p0, p1, p2)` once (eliminating 11x redundant stereo L+R summation), then
+    /// evaluates all 33 symmetric FP64 taps using 100% contiguous 256-bit AVX2 loads
+    /// and hardware FMA4x2 unrolling (8 output samples per inner iteration).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn resample_interior_polyphase_avx2(
+        input: &[f32],
+        is_stereo: bool,
+        first_interior: usize,
+        last_interior: usize,
+        hk: &[f64; DECIM3_HALF_TAPS],
+        c0: f64,
+        out: &mut [f32],
+    ) {
+        use std::arch::x86_64::*;
+
+        const BLK: usize = 1024;
+        const BUF_LEN: usize = BLK + 16;
+
+        let mut p0 = [0.0f64; BUF_LEN];
+        let mut p1 = [0.0f64; BUF_LEN];
+        let mut p2 = [0.0f64; BUF_LEN];
+
+        let p0p = p0.as_mut_ptr();
+        let p1p = p1.as_mut_ptr();
+        let p2p = p2.as_mut_ptr();
+        let inp = input.as_ptr();
+        let outp = out.as_mut_ptr();
+
+        let vc0 = _mm256_set1_pd(c0);
+        let vw = [
+            _mm256_set1_pd(hk[0]),
+            _mm256_set1_pd(hk[1]),
+            _mm256_set1_pd(hk[2]),
+            _mm256_set1_pd(hk[3]),
+            _mm256_set1_pd(hk[4]),
+            _mm256_set1_pd(hk[5]),
+            _mm256_set1_pd(hk[6]),
+            _mm256_set1_pd(hk[7]),
+            _mm256_set1_pd(hk[8]),
+            _mm256_set1_pd(hk[9]),
+            _mm256_set1_pd(hk[10]),
+            _mm256_set1_pd(hk[11]),
+            _mm256_set1_pd(hk[12]),
+            _mm256_set1_pd(hk[13]),
+            _mm256_set1_pd(hk[14]),
+            _mm256_set1_pd(hk[15]),
+        ];
+
+        let mut o_start = first_interior;
+        let total_end = last_interior + 1;
+        while o_start < total_end {
+            let o_end = (o_start + BLK).min(total_end);
+            let cnt = o_end - o_start;
+            let g_base = o_start - 6;
+
+            // 1. Fill L1-resident polyphase buffers (each input sample read & summed ONCE)
+            if is_stereo {
+                // g_local = 0: only p2[0] = sample_sum(3*g_base + 2)
+                let i0 = (3 * g_base + 2) * 2;
+                *p2p.add(0) = (*inp.add(i0) as f64) + (*inp.add(i0 + 1) as f64);
+
+                // g_local = 1 ..= cnt + 9: all 3 phases strictly in bounds
+                let n_full = cnt + 9;
+                let mut g = 1usize;
+                while g <= n_full {
+                    let base_s = (3 * (g_base + g)) * 2;
+                    let s0 = (*inp.add(base_s) as f64) + (*inp.add(base_s + 1) as f64);
+                    let s1 = (*inp.add(base_s + 2) as f64) + (*inp.add(base_s + 3) as f64);
+                    let s2 = (*inp.add(base_s + 4) as f64) + (*inp.add(base_s + 5) as f64);
+                    *p0p.add(g) = s0;
+                    *p1p.add(g) = s1;
+                    *p2p.add(g) = s2;
+                    g += 1;
+                }
+
+                // g_local = cnt + 10: only p0 and p1 needed (p1 = 3*(o_end-1) + 16)
+                let g_last = cnt + 10;
+                let base_last = (3 * (g_base + g_last)) * 2;
+                *p0p.add(g_last) = (*inp.add(base_last) as f64) + (*inp.add(base_last + 1) as f64);
+                *p1p.add(g_last) =
+                    (*inp.add(base_last + 2) as f64) + (*inp.add(base_last + 3) as f64);
+            } else {
+                *p2p.add(0) = *inp.add(3 * g_base + 2) as f64;
+                let n_full = cnt + 9;
+                let mut g = 1usize;
+                while g <= n_full {
+                    let base_s = 3 * (g_base + g);
+                    *p0p.add(g) = *inp.add(base_s) as f64;
+                    *p1p.add(g) = *inp.add(base_s + 1) as f64;
+                    *p2p.add(g) = *inp.add(base_s + 2) as f64;
+                    g += 1;
+                }
+                let g_last = cnt + 10;
+                let base_last = 3 * (g_base + g_last);
+                *p0p.add(g_last) = *inp.add(base_last) as f64;
+                *p1p.add(g_last) = *inp.add(base_last + 1) as f64;
+            }
+
+            // 2. Contiguous 4-wide (unrolled 2x = 8 outputs/iter) AVX2+FMA FP64 FIR
+            let mut local = 0usize;
+            while local + 8 <= cnt {
+                let k0 = 6 + local;
+                let k1 = k0 + 4;
+
+                let mut a0 = _mm256_mul_pd(_mm256_loadu_pd(p0p.add(k0)), vc0);
+                let mut a1 = _mm256_mul_pd(_mm256_loadu_pd(p0p.add(k1)), vc0);
+
+                // Macro-style inline tap pair accumulation for d = 1..=16
+                macro_rules! tap {
+                    ($wi:expr, $lo_p:expr, $lo_off:expr, $hi_p:expr, $hi_off:expr) => {
+                        let w = vw[$wi];
+                        let s0 = _mm256_add_pd(
+                            _mm256_loadu_pd($lo_p.offset(k0 as isize + $lo_off)),
+                            _mm256_loadu_pd($hi_p.offset(k0 as isize + $hi_off)),
+                        );
+                        let s1 = _mm256_add_pd(
+                            _mm256_loadu_pd($lo_p.offset(k1 as isize + $lo_off)),
+                            _mm256_loadu_pd($hi_p.offset(k1 as isize + $hi_off)),
+                        );
+                        a0 = _mm256_fmadd_pd(s0, w, a0);
+                        a1 = _mm256_fmadd_pd(s1, w, a1);
+                    };
+                }
+
+                tap!(0, p2p, -1, p1p, 0);   // d = 1
+                tap!(1, p1p, -1, p2p, 0);   // d = 2
+                tap!(2, p0p, -1, p0p, 1);   // d = 3
+                tap!(3, p2p, -2, p1p, 1);   // d = 4
+                tap!(4, p1p, -2, p2p, 1);   // d = 5
+                tap!(5, p0p, -2, p0p, 2);   // d = 6
+                tap!(6, p2p, -3, p1p, 2);   // d = 7
+                tap!(7, p1p, -3, p2p, 2);   // d = 8
+                tap!(8, p0p, -3, p0p, 3);   // d = 9
+                tap!(9, p2p, -4, p1p, 3);   // d = 10
+                tap!(10, p1p, -4, p2p, 3);  // d = 11
+                tap!(11, p0p, -4, p0p, 4);  // d = 12
+                tap!(12, p2p, -5, p1p, 4);  // d = 13
+                tap!(13, p1p, -5, p2p, 4);  // d = 14
+                tap!(14, p0p, -5, p0p, 5);  // d = 15
+                tap!(15, p2p, -6, p1p, 5);  // d = 16
+
+                _mm_storeu_ps(outp.add(o_start + local), _mm256_cvtpd_ps(a0));
+                _mm_storeu_ps(outp.add(o_start + local + 4), _mm256_cvtpd_ps(a1));
+                local += 8;
+            }
+
+            while local + 4 <= cnt {
+                let k0 = 6 + local;
+                let mut a0 = _mm256_mul_pd(_mm256_loadu_pd(p0p.add(k0)), vc0);
+                macro_rules! tap4 {
+                    ($wi:expr, $lo_p:expr, $lo_off:expr, $hi_p:expr, $hi_off:expr) => {
+                        let s0 = _mm256_add_pd(
+                            _mm256_loadu_pd($lo_p.offset(k0 as isize + $lo_off)),
+                            _mm256_loadu_pd($hi_p.offset(k0 as isize + $hi_off)),
+                        );
+                        a0 = _mm256_fmadd_pd(s0, vw[$wi], a0);
+                    };
+                }
+                tap4!(0, p2p, -1, p1p, 0);
+                tap4!(1, p1p, -1, p2p, 0);
+                tap4!(2, p0p, -1, p0p, 1);
+                tap4!(3, p2p, -2, p1p, 1);
+                tap4!(4, p1p, -2, p2p, 1);
+                tap4!(5, p0p, -2, p0p, 2);
+                tap4!(6, p2p, -3, p1p, 2);
+                tap4!(7, p1p, -3, p2p, 2);
+                tap4!(8, p0p, -3, p0p, 3);
+                tap4!(9, p2p, -4, p1p, 3);
+                tap4!(10, p1p, -4, p2p, 3);
+                tap4!(11, p0p, -4, p0p, 4);
+                tap4!(12, p2p, -5, p1p, 4);
+                tap4!(13, p1p, -5, p2p, 4);
+                tap4!(14, p0p, -5, p0p, 5);
+                tap4!(15, p2p, -6, p1p, 5);
+
+                _mm_storeu_ps(outp.add(o_start + local), _mm256_cvtpd_ps(a0));
+                local += 4;
+            }
+
+            while local < cnt {
+                let k = 6 + local;
+                let mut acc = *p0p.add(k) * c0;
+                acc += (*p2p.add(k - 1) + *p1p.add(k)) * hk[0];
+                acc += (*p1p.add(k - 1) + *p2p.add(k)) * hk[1];
+                acc += (*p0p.add(k - 1) + *p0p.add(k + 1)) * hk[2];
+                acc += (*p2p.add(k - 2) + *p1p.add(k + 1)) * hk[3];
+                acc += (*p1p.add(k - 2) + *p2p.add(k + 1)) * hk[4];
+                acc += (*p0p.add(k - 2) + *p0p.add(k + 2)) * hk[5];
+                acc += (*p2p.add(k - 3) + *p1p.add(k + 2)) * hk[6];
+                acc += (*p1p.add(k - 3) + *p2p.add(k + 2)) * hk[7];
+                acc += (*p0p.add(k - 3) + *p0p.add(k + 3)) * hk[8];
+                acc += (*p2p.add(k - 4) + *p1p.add(k + 3)) * hk[9];
+                acc += (*p1p.add(k - 4) + *p2p.add(k + 3)) * hk[10];
+                acc += (*p0p.add(k - 4) + *p0p.add(k + 4)) * hk[11];
+                acc += (*p2p.add(k - 5) + *p1p.add(k + 4)) * hk[12];
+                acc += (*p1p.add(k - 5) + *p2p.add(k + 4)) * hk[13];
+                acc += (*p0p.add(k - 5) + *p0p.add(k + 5)) * hk[14];
+                acc += (*p2p.add(k - 6) + *p1p.add(k + 5)) * hk[15];
+                *outp.add(o_start + local) = acc as f32;
+                local += 1;
+            }
+
+            o_start = o_end;
+        }
     }
 
     /// General arbitrary-ratio FP64 windowed-sinc resampler (`src_rate` -> `dst_rate`).
@@ -356,5 +641,70 @@ mod tests {
         for &v in &out {
             assert!((v - 0.75).abs() < 1e-4, "general DC drift: {v}");
         }
+    }
+
+    #[test]
+    fn differential_polyphase_vs_scalar_wrong_acc_zero() {
+        let rs = WindowedSincResampler::new();
+        let hk = &rs.half_kernel_3x;
+        let c0 = rs.center_tap_3x;
+        let mut hk_half = [0.0f64; DECIM3_HALF_TAPS];
+        for i in 0..DECIM3_HALF_TAPS {
+            hk_half[i] = hk[i] * 0.5;
+        }
+
+        // Test diverse lengths: tiny, exact block boundary, non-multiple of 8, multi-block
+        let lengths = [21usize, 99, 1000, 3075, 4501, 12_347];
+        let mut state = 0xfeed_face_cafe_beefu64;
+        let mut next_f32 = || -> f32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+
+        let mut wrong_acc = 0usize;
+        for &n_frames in &lengths {
+            let mono: Vec<f32> = (0..n_frames).map(|_| next_f32()).collect();
+            let opt_mono = rs.resample_48k_to_16k_mono(&mono);
+            let mut ref_mono = opt_mono.clone();
+            let first_i = (DECIM3_HALF_TAPS + 2) / 3;
+            let last_i = n_frames.saturating_sub(DECIM3_HALF_TAPS + 1) / 3;
+            if first_i <= last_i && last_i < ref_mono.len() {
+                WindowedSincResampler::resample_mono_interior_scalar(
+                    &mono,
+                    first_i,
+                    last_i,
+                    hk,
+                    c0,
+                    &mut ref_mono,
+                );
+            }
+            for (a, b) in opt_mono.iter().zip(ref_mono.iter()) {
+                if (a - b).abs() > 1e-6 {
+                    wrong_acc += 1;
+                }
+            }
+
+            let stereo: Vec<f32> = (0..(n_frames * 2)).map(|_| next_f32()).collect();
+            let opt_st = rs.resample_48k_stereo_to_16k_mono(&stereo);
+            let mut ref_st = opt_st.clone();
+            if first_i <= last_i && last_i < ref_st.len() {
+                WindowedSincResampler::resample_stereo_interior_scalar(
+                    &stereo,
+                    first_i,
+                    last_i,
+                    &hk_half,
+                    c0 * 0.5,
+                    &mut ref_st,
+                );
+            }
+            for (a, b) in opt_st.iter().zip(ref_st.iter()) {
+                if (a - b).abs() > 1e-6 {
+                    wrong_acc += 1;
+                }
+            }
+        }
+        assert_eq!(wrong_acc, 0, "Resampler WrongAcc != 0 ({wrong_acc})");
     }
 }

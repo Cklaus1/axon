@@ -174,8 +174,10 @@ class WarmWeightLabState:
             raise RuntimeError("REFUSED: Warm WeightLab must NEVER run on GPU 1 (prod)")
         if not base_model_path.exists():
             raise RuntimeError(f"Base model not found at {base_model_path}")
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA GPU 0 is required for Warm WeightLab")
+        allow_cpu = os.environ.get("WEIGHTLAB_ALLOW_CPU", "0").strip().lower() in {"1", "true", "yes"}
+        use_cuda = torch.cuda.is_available()
+        if not use_cuda and not allow_cpu:
+            raise RuntimeError("CUDA GPU 0 is required for Warm WeightLab (set WEIGHTLAB_ALLOW_CPU=1 for CPU coexist mode)")
 
         self.base_model_path = base_model_path
         self.axon_root = axon_root
@@ -184,34 +186,40 @@ class WarmWeightLabState:
         self.last_train_ms = 0.0
         self.ledger = ptel.PipelineSpanLedger()
 
-        # #134 + #135: Enable GPU 0 TF32, cuDNN benchmark, and BF16/FP8 autocast fast-path
-        torch.backends.cuda.matmul.allow_tf32 = True
-        self.tf32_enabled = True
+        # #134 + #135: Enable GPU 0 TF32, cuDNN benchmark, and BF16/FP8 autocast fast-path (no-op in CPU coexist mode)
+        self.tf32_enabled = False
         self.cudnn_benchmark = False
-        if hasattr(torch.backends, "cudnn"):
-            torch.backends.cudnn.allow_tf32 = True
-            torch.backends.cudnn.benchmark = True
-            self.cudnn_benchmark = True
         self.autocast_dtype = torch.bfloat16
-        self.precision_mode = "bf16"
-        want_fp8 = os.environ.get("FUSEN_DECISION_FP8") == "1" or os.environ.get("FUSEN_DECISION_DTYPE", "").lower() == "fp8"
-        if want_fp8 and hasattr(torch, "float8_e4m3fn"):
-            try:
-                cc = torch.cuda.get_device_capability(0)
-                if cc >= (8, 9):
-                    self.precision_mode = "fp8_bf16_hybrid"
-            except Exception:
-                pass
+        self.precision_mode = "cpu_bf16" if not use_cuda else "bf16"
+        if use_cuda:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            self.tf32_enabled = True
+            if hasattr(torch.backends, "cudnn"):
+                torch.backends.cudnn.allow_tf32 = True
+                torch.backends.cudnn.benchmark = True
+                self.cudnn_benchmark = True
+            want_fp8 = os.environ.get("FUSEN_DECISION_FP8") == "1" or os.environ.get("FUSEN_DECISION_DTYPE", "").lower() == "fp8"
+            if want_fp8 and hasattr(torch, "float8_e4m3fn"):
+                try:
+                    cc = torch.cuda.get_device_capability(0)
+                    if cc >= (8, 9):
+                        self.precision_mode = "fp8_bf16_hybrid"
+                except Exception:
+                    pass
 
         t0 = time.perf_counter()
         self.tokenizer = AutoTokenizer.from_pretrained(str(base_model_path), trust_remote_code=True)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        load_kwargs: dict[str, Any] = {
+            "torch_dtype": torch.bfloat16,
+            "trust_remote_code": True,
+        }
+        if use_cuda:
+            load_kwargs["device_map"] = "auto"
         self.base_model = AutoModelForCausalLM.from_pretrained(
             str(base_model_path),
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
-            trust_remote_code=True,
+            **load_kwargs,
         )
         self.base_model.eval()
         self._uncompiled_base_model = self.base_model

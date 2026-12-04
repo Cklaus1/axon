@@ -326,6 +326,10 @@ fn write_jsonl_event(
     line_buf: &mut Vec<u8>,
     stats: &Arc<ProxyStats>,
 ) {
+    // Defense-in-depth: never persist non-POST or non-/v1/* probe traffic into the trajectory spool.
+    if event.method != "POST" || !event.path.starts_with("/v1/") {
+        return;
+    }
     let record = build_trajectory_record(event, parse_sse_async);
     line_buf.clear();
     if let Err(e) = serde_json::to_writer(&mut *line_buf, &record) {

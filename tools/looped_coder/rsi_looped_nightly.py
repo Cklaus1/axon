@@ -32,12 +32,21 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Ensure sibling module imports work whether run as script or imported as package
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
+
+_FORGE_EVAL_DIR = _THIS_DIR.parent / "forge_inkling_eval"
+if _FORGE_EVAL_DIR.is_dir() and str(_FORGE_EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_FORGE_EVAL_DIR))
+
+try:
+    import rsi_knowledge_ledger as _rsi_ledger  # type: ignore
+except Exception:
+    _rsi_ledger = None
 
 from v3_rollout_and_compress import (  # noqa: E402
     DEFAULT_CONCISE_MIN_CHARS,
@@ -63,6 +72,25 @@ DEFAULT_RELEASES_DIR = Path("/root/models/edits/looped-qwen38-coder-releases")
 DEFAULT_MINED_OUT = Path("/var/lib/axon-forge/looped_coder_data/nightly_rsi_mined.jsonl")
 DEFAULT_STATE_PATH = DEFAULT_TELEMETRY_DIR / "looped_v5_rsi_state.json"
 DEFAULT_V5_REPO_BANK_OUT = Path("/root/models/edits/looped-qwen38-coder-v5-roi/axon_repo_mem_bank.safetensors")
+DEFAULT_V5_REPO_MEM_COS_TAU = 0.45
+DEFAULT_DATA_DIR = Path("/var/lib/axon-forge/looped_coder_data")
+DEFAULT_SUPEROPT_DAPO_PATH = DEFAULT_DATA_DIR / "superopt_wins_dapo.jsonl"
+DEFAULT_COMPILER_CURRICULUM_DIR = DEFAULT_DATA_DIR / "compiler_curriculum"
+DEFAULT_CURRICULUM_OPT_DAPO_PATH = DEFAULT_COMPILER_CURRICULUM_DIR / "compiler_curriculum_opt_dapo.jsonl"
+DEFAULT_CURRICULUM_REPAIR_PATH = DEFAULT_COMPILER_CURRICULUM_DIR / "compiler_curriculum_repair_multiturn.jsonl"
+DEFAULT_T2_ACTS = DEFAULT_DATA_DIR / "acts_t2.pt"
+DEFAULT_T1_ACTS = DEFAULT_DATA_DIR / "acts_t1.pt"
+DEFAULT_REPAIR_JSONL = DEFAULT_DATA_DIR / "multiturn_repair_rsi.jsonl"
+DEFAULT_REPAIR_ACTS = DEFAULT_DATA_DIR / "acts_repair_turns_rsi.pt"
+DEFAULT_V4_CAND_DIR = Path("/root/models/edits/looped-qwen38-coder-v4-rsi-cand")
+DEFAULT_V5_CAND_DIR = Path("/root/models/edits/looped-qwen38-coder-v5-rsi-cand")
+DEFAULT_E2E_EVAL_DIR = DEFAULT_TELEMETRY_DIR / "looped_v5_e2e_eval"
+DEFAULT_V5_GATE_THRESHOLDS: dict[str, Any] = {
+    "wrong_acc": 0,
+    "direct_parity": 1.0,
+    "suite_c_acc_min": 0.6939,
+    "suite_a_pass_min": 0.70,
+}
 DEFAULT_V5_REPO_ROOTS: tuple[Path, ...] = (
     Path("/home/cklaus/projects/axon/tools/looped_coder"),
     Path("/home/cklaus/projects/axon/crates/axon-meta-exec/src"),
@@ -432,6 +460,243 @@ def _mine_from_bench_dir(bench_dir: Path, label: str) -> list[dict[str, Any]]:
     return out
 
 
+def _mine_from_superopt_wins(superopt_dapo_path: Path, max_rows: int = 2000) -> list[dict[str, Any]]:
+    """Mine verified `WrongAcc == 0` superopt wins (`baseline_code -> optimized_code`) as DAPO pairs."""
+    if not superopt_dapo_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for r in _read_jsonl(superopt_dapo_path, max_rows=max_rows):
+        # Hard poisoning guard: NEVER ingest wrong_accepted or non-zero wrong_acc superopt rows!
+        if bool(r.get("wrong_accepted", False)) or int(r.get("wrong_acc", 0) or 0) != 0:
+            continue
+        baseline = str(r.get("rejected") or r.get("baseline_code") or "").strip()
+        optimized = str(r.get("chosen") or r.get("optimized_code") or r.get("candidate_source") or "").strip()
+        prompt = str(r.get("prompt") or "").strip()
+        if not prompt and baseline:
+            fn_name = str(r.get("fn_name") or "kernel").strip()
+            c_sig = str(r.get("c_signature") or "").strip()
+            prompt = (
+                f"Superoptimize `{fn_name}` ({c_sig}) for maximum speed over clang -O3 "
+                f"with zero-tolerance equivalence (WrongAcc == 0):\n\n{baseline}"
+            )
+        if len(prompt) < 16 or len(optimized) < 12 or len(baseline) < 8:
+            continue
+        if optimized == baseline:
+            continue
+        out.append(
+            {
+                "source": "superopt_wins",
+                "bucket": str(r.get("bucket") or "superopt_verified_speedup"),
+                "prompt": prompt,
+                "chosen_raw": optimized,
+                "rejected_raw": baseline,
+                "rejected_truncated": False,
+                "verified": bool(r.get("verified", True)),
+                "speedup_ratio": float(r.get("speedup_ratio", 1.0) or 1.0),
+            }
+        )
+    return out
+
+
+def _is_poisoned_wrong_acc(row: dict[str, Any]) -> bool:
+    """Return True if a row carries non-zero `wrong_acc` or `wrong_accepted=True`."""
+    if bool(row.get("wrong_accepted", False)):
+        return True
+    raw_wa = row.get("wrong_acc", 0)
+    if raw_wa is None:
+        raw_wa = row.get("WrongAcc", 0)
+    try:
+        wa_val = int(raw_wa) if raw_wa is not None else 0
+    except (TypeError, ValueError):
+        return True
+    return wa_val != 0
+
+
+def _mine_from_compiler_curriculum_opt(
+    curriculum_opt_path: Path,
+    max_rows: int = 2000,
+) -> list[dict[str, Any]]:
+    """Ingest Lever #5 `compiler_curriculum_opt_dapo.jsonl` pairs (`wrong_acc == 0`, deduped by `task_fingerprint`/prompt)."""
+    if not curriculum_opt_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    seen_fps: set[str] = set()
+    seen_prompts: set[str] = set()
+    for r in _read_jsonl(curriculum_opt_path, max_rows=max_rows):
+        # Hard poisoning guard: NEVER ingest wrong_acc != 0 or unverified rows!
+        if _is_poisoned_wrong_acc(r):
+            continue
+        if r.get("verified") is False or r.get("hard_outcome_verified") is False:
+            continue
+        prompt = str(r.get("prompt") or "").strip()
+        optimized = str(
+            r.get("chosen") or r.get("optimized_code") or r.get("verified_fast_code") or ""
+        ).strip()
+        baseline = str(
+            r.get("rejected") or r.get("baseline_code") or r.get("slow_code") or ""
+        ).strip()
+        if len(prompt) < 16 or len(optimized) < 12 or len(baseline) < 8:
+            continue
+        if optimized == baseline:
+            continue
+        fp = str(r.get("task_fingerprint") or "").strip()
+        prompt_key = _stable_hash(prompt[:256] + "||" + optimized[:200])
+        if (fp and fp in seen_fps) or prompt_key in seen_prompts:
+            continue
+        if fp:
+            seen_fps.add(fp)
+        seen_prompts.add(prompt_key)
+        out.append(
+            {
+                "source": str(r.get("source") or "compiler_curriculum_opt"),
+                "bucket": str(r.get("bucket") or "compiler_curriculum_opt"),
+                "prompt": prompt,
+                "chosen_raw": optimized,
+                "rejected_raw": baseline,
+                "rejected_truncated": False,
+                "verified": bool(r.get("verified", True)),
+                "speedup_ratio": float(r.get("speedup_ratio") or r.get("speedup_x") or 1.0),
+                "task_fingerprint": fp or prompt_key,
+            }
+        )
+    return out
+
+
+def _normalize_repair_messages(msgs: Any) -> list[dict[str, str]] | None:
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        return None
+    norm: list[dict[str, str]] = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            return None
+        role = str(m.get("role") or "").strip()
+        content = str(m.get("content") or "")
+        if not role or not content.strip():
+            return None
+        norm.append({"role": role, "content": content})
+    return norm
+
+
+def merge_multiturn_repair_curriculum(
+    repair_jsonl: Path,
+    curriculum_repair_path: Path = DEFAULT_CURRICULUM_REPAIR_PATH,
+    *,
+    out_jsonl: Path | None = None,
+    max_rows: int = 2000,
+) -> dict[str, Any]:
+    """Merge Lever #5 `compiler_curriculum_repair_multiturn.jsonl` into `multiturn_repair_rsi.jsonl`.
+
+    Enforces:
+      - `wrong_acc == 0` and `wrong_accepted == False` (poisoned rows rejected!)
+      - Valid `diag_code` (`1..63`), `messages_chosen`, and `messages_rejected` preserved
+      - Deduplication by `task_fingerprint` and `(diag_code, prompt, chosen)` hash
+      - Atomic write to `out_jsonl` (defaults to `repair_jsonl`)
+    """
+    target_out = out_jsonl if out_jsonl is not None else repair_jsonl
+    merged: list[dict[str, Any]] = []
+    seen_fps: set[str] = set()
+    seen_keys: set[str] = set()
+
+    existing_kept = 0
+    curriculum_ingested = 0
+    rejected_poisoned = 0
+    rejected_invalid = 0
+    duplicates_stripped = 0
+
+    def _ingest_rows(rows: list[dict[str, Any]], *, from_curriculum: bool) -> None:
+        nonlocal existing_kept, curriculum_ingested, rejected_poisoned, rejected_invalid, duplicates_stripped
+        for idx, r in enumerate(rows):
+            if len(merged) >= max_rows:
+                break
+            if _is_poisoned_wrong_acc(r):
+                rejected_poisoned += 1
+                continue
+            if r.get("verified") is False or r.get("hard_outcome_verified") is False:
+                rejected_poisoned += 1
+                continue
+
+            raw_dc = r.get("diag_code")
+            try:
+                diag_code = int(raw_dc) if raw_dc is not None else 0
+            except (TypeError, ValueError):
+                diag_code = 0
+            if diag_code < 1 or diag_code >= 64:
+                rejected_invalid += 1
+                continue
+
+            msgs_chosen = _normalize_repair_messages(r.get("messages_chosen") or r.get("messages"))
+            msgs_rejected = _normalize_repair_messages(r.get("messages_rejected"))
+            if msgs_chosen is None or msgs_rejected is None:
+                rejected_invalid += 1
+                continue
+
+            prompt = str(r.get("prompt") or msgs_chosen[0]["content"]).strip()
+            chosen = str(r.get("chosen") or msgs_chosen[-1]["content"]).strip()
+            rejected = str(r.get("rejected") or msgs_rejected[-1]["content"]).strip()
+            if not prompt or not chosen or not rejected or chosen == rejected:
+                rejected_invalid += 1
+                continue
+
+            fp = str(r.get("task_fingerprint") or "").strip()
+            dedup_key = _stable_hash(f"{diag_code}||{prompt[:256]}||{chosen[:200]}")
+            if (fp and fp in seen_fps) or dedup_key in seen_keys:
+                duplicates_stripped += 1
+                continue
+            if fp:
+                seen_fps.add(fp)
+            seen_keys.add(dedup_key)
+
+            pair_id = str(r.get("pair_id") or r.get("id") or f"repair_{dedup_key}_{idx}")
+            row_out: dict[str, Any] = {
+                "id": pair_id,
+                "pair_id": pair_id,
+                "source": str(r.get("source") or ("compiler_curriculum_repair" if from_curriculum else "oracle_build_repair")),
+                "diag_code": diag_code,
+                "diag_name": str(r.get("diag_name") or f"diag_{diag_code}"),
+                "diag_detail": str(r.get("diag_detail") or ""),
+                "prompt": prompt,
+                "rejected": rejected,
+                "repair_prompt": str(r.get("repair_prompt") or (msgs_chosen[2]["content"] if len(msgs_chosen) >= 3 else "")),
+                "chosen": chosen,
+                "messages": msgs_chosen,
+                "messages_chosen": msgs_chosen,
+                "messages_rejected": msgs_rejected,
+                "wrong_acc": 0,
+                "wrong_accepted": False,
+                "verified": True,
+            }
+            if fp:
+                row_out["task_fingerprint"] = fp
+            merged.append(row_out)
+            if from_curriculum:
+                curriculum_ingested += 1
+            else:
+                existing_kept += 1
+
+    if repair_jsonl.is_file():
+        _ingest_rows(_read_jsonl(repair_jsonl, max_rows=max_rows), from_curriculum=False)
+    if curriculum_repair_path.is_file():
+        _ingest_rows(_read_jsonl(curriculum_repair_path, max_rows=max_rows), from_curriculum=True)
+
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_out.with_suffix(f".jsonl.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as fout:
+        for row in merged:
+            fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(str(tmp), str(target_out))
+
+    return {
+        "out_jsonl": str(target_out),
+        "curriculum_repair_path": str(curriculum_repair_path),
+        "existing_kept": existing_kept,
+        "curriculum_ingested": curriculum_ingested,
+        "rejected_poisoned": rejected_poisoned,
+        "rejected_invalid": rejected_invalid,
+        "duplicates_stripped": duplicates_stripped,
+        "total_merged": len(merged),
+    }
+
+
 def mine_coding_failure_recoveries(
     *,
     intake_dir: Path = DEFAULT_INTAKE_DIR,
@@ -439,6 +704,8 @@ def mine_coding_failure_recoveries(
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
     harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR,
     benchmarks_dir: Path = DEFAULT_BENCHMARKS_DIR,
+    superopt_dapo_path: Path | None = None,
+    curriculum_opt_path: Path | None = None,
     max_pairs: int = 1000,
     min_think_chars: int = DEFAULT_MIN_THINK_CHARS,
     max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
@@ -451,7 +718,39 @@ def mine_coding_failure_recoveries(
         "compilebench": 0,
         "harnessbench": 0,
         "benchmarks": 0,
+        "superopt_wins": 0,
+        "compiler_curriculum_opt": 0,
     }
+
+    if superopt_dapo_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_superopt = DEFAULT_SUPEROPT_DAPO_PATH
+        else:
+            cand_parent = intake_dir.parent / "superopt_wins_dapo.jsonl"
+            cand_child = intake_dir / "superopt_wins_dapo.jsonl"
+            resolved_superopt = cand_parent if cand_parent.is_file() else cand_child
+    else:
+        resolved_superopt = superopt_dapo_path
+
+    if curriculum_opt_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_curriculum_opt = DEFAULT_CURRICULUM_OPT_DAPO_PATH
+        else:
+            cand_cc_parent = intake_dir.parent / "compiler_curriculum" / "compiler_curriculum_opt_dapo.jsonl"
+            cand_cc_child = intake_dir / "compiler_curriculum_opt_dapo.jsonl"
+            resolved_curriculum_opt = cand_cc_parent if cand_cc_parent.is_file() else cand_cc_child
+    else:
+        resolved_curriculum_opt = curriculum_opt_path
+
+    # Prioritize verified 3x-6x superopt wins & Lever #5 compiler curriculum opt pairs first
+    # so they are never truncated by max_pairs.
+    m_superopt = _mine_from_superopt_wins(resolved_superopt)
+    by_source_counts["superopt_wins"] = len(m_superopt)
+    raw_items.extend(m_superopt)
+
+    m_curr_opt = _mine_from_compiler_curriculum_opt(resolved_curriculum_opt)
+    by_source_counts["compiler_curriculum_opt"] = len(m_curr_opt)
+    raw_items.extend(m_curr_opt)
 
     m_intake = _mine_from_intake(intake_dir)
     by_source_counts["intake"] = len(m_intake)
@@ -474,12 +773,16 @@ def mine_coding_failure_recoveries(
     raw_items.extend(m_bm)
 
     seen: set[str] = set()
+    seen_fps: set[str] = set()
     curated: list[dict[str, Any]] = []
     for item in raw_items:
         key = _stable_hash(item["prompt"][:256] + "||" + item["chosen_raw"][:200])
-        if key in seen:
+        fp = str(item.get("task_fingerprint") or "").strip()
+        if key in seen or (fp and fp in seen_fps):
             continue
         seen.add(key)
+        if fp:
+            seen_fps.add(fp)
 
         c_think, c_body = _split_think_and_body(item["chosen_raw"])
         if c_think:
@@ -511,22 +814,24 @@ def mine_coding_failure_recoveries(
             concise_max_chars=max_think_chars,
         )
         margin = round(chosen_rw["reward"] - rejected_rw["reward"], 4)
-        curated.append(
-            {
-                "pair_id": f"rsi_{key}",
-                "source": item["source"],
-                "bucket": item["bucket"],
-                "prompt": item["prompt"],
-                "chosen": chosen_final,
-                "rejected": item["rejected_raw"],
-                "chosen_reward": chosen_rw["reward"],
-                "rejected_reward": rejected_rw["reward"],
-                "reward_margin": margin,
-                "reward_weight": round(max(0.25, min(2.0, margin)), 4),
-                "verified": bool(item.get("verified", True)),
-                "wrong_accepted": False,
-            }
-        )
+        curated_row: dict[str, Any] = {
+            "pair_id": f"rsi_{key}",
+            "source": item["source"],
+            "bucket": item["bucket"],
+            "prompt": item["prompt"],
+            "chosen": chosen_final,
+            "rejected": item["rejected_raw"],
+            "chosen_reward": chosen_rw["reward"],
+            "rejected_reward": rejected_rw["reward"],
+            "reward_margin": margin,
+            "reward_weight": round(max(0.25, min(2.0, margin)), 4),
+            "verified": bool(item.get("verified", True)),
+            "wrong_acc": 0,
+            "wrong_accepted": False,
+        }
+        if fp:
+            curated_row["task_fingerprint"] = fp
+        curated.append(curated_row)
         if len(curated) >= max_pairs:
             break
 
@@ -609,6 +914,16 @@ def append_looped_rsi_ledger(ledger_path: Path, record: dict[str, Any]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def _record_unified_rsi_lesson_failsoft(record: dict[str, Any], *, ledger_path: Path) -> None:
+    """Fail-soft bridge into the unified RSI lessons & opportunities ledger."""
+    if _rsi_ledger is None:
+        return
+    try:
+        _rsi_ledger.record_looped_coder_cycle(record, telemetry_dir=ledger_path.parent)
+    except Exception:
+        pass
 
 
 def promote_looped_adapter_atomically(
@@ -747,6 +1062,10 @@ def run_nightly_cycle(
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
     harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR,
     benchmarks_dir: Path = DEFAULT_BENCHMARKS_DIR,
+    superopt_dapo_path: Path | None = None,
+    curriculum_opt_path: Path | None = None,
+    curriculum_repair_path: Path | None = None,
+    repair_jsonl: Path | None = None,
     active_dir: Path = DEFAULT_ACTIVE_DIR,
     releases_dir: Path = DEFAULT_RELEASES_DIR,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
@@ -783,6 +1102,7 @@ def run_nightly_cycle(
             }
             if not dry_run:
                 append_looped_rsi_ledger(ledger_path, record)
+                _record_unified_rsi_lesson_failsoft(record, ledger_path=ledger_path)
             return record
 
     pairs, mine_summary = mine_coding_failure_recoveries(
@@ -791,6 +1111,8 @@ def run_nightly_cycle(
         compilebench_dir=compilebench_dir,
         harnessbench_dir=harnessbench_dir,
         benchmarks_dir=benchmarks_dir,
+        superopt_dapo_path=superopt_dapo_path,
+        curriculum_opt_path=curriculum_opt_path,
     )
 
     state = _load_rsi_state(state_path)
@@ -832,6 +1154,7 @@ def run_nightly_cycle(
             state["cycles"] = int(state.get("cycles", 0)) + 1
             _save_rsi_state(state_path, state)
             append_looped_rsi_ledger(ledger_path, record)
+            _record_unified_rsi_lesson_failsoft(record, ledger_path=ledger_path)
         return record
 
     if not dry_run and mined_out is not None:
@@ -839,6 +1162,23 @@ def run_nightly_cycle(
         with mined_out.open("w", encoding="utf-8") as fout:
             for p in pairs:
                 fout.write(json.dumps(p, ensure_ascii=False) + "\n")
+
+    repair_merge_summary: dict[str, Any] | None = None
+    resolved_curr_repair = curriculum_repair_path
+    if resolved_curr_repair is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_curr_repair = DEFAULT_CURRICULUM_REPAIR_PATH
+        else:
+            cand_cr = intake_dir.parent / "compiler_curriculum" / "compiler_curriculum_repair_multiturn.jsonl"
+            resolved_curr_repair = cand_cr if cand_cr.is_file() else (intake_dir / "compiler_curriculum_repair_multiturn.jsonl")
+    target_repair_jsonl = repair_jsonl if repair_jsonl is not None else (
+        DEFAULT_REPAIR_JSONL if intake_dir == DEFAULT_INTAKE_DIR else None
+    )
+    if (not dry_run) and target_repair_jsonl is not None and resolved_curr_repair.is_file():
+        repair_merge_summary = merge_multiturn_repair_curriculum(
+            target_repair_jsonl,
+            resolved_curr_repair,
+        )
 
     # Bounded RLVR/DAPO refinement & evaluation summary
     if eval_metrics is None:
@@ -899,6 +1239,7 @@ def run_nightly_cycle(
         "base_weights_frozen": True,
         "adapter_target": "looped-qwen38-coder-v5-roi" if v5_roi_mode else "looped-qwen38-coder-268mb",
         "mining": mine_summary,
+        "curriculum_repair_merge": repair_merge_summary,
         "eval_metrics": eval_metrics,
         "gate_passed": gate_ok,
         "gate_reasons": gate_reasons,
@@ -913,7 +1254,528 @@ def run_nightly_cycle(
         state["cycles"] = int(state.get("cycles", 0)) + 1
         _save_rsi_state(state_path, state)
         append_looped_rsi_ledger(ledger_path, record)
+        _record_unified_rsi_lesson_failsoft(record, ledger_path=ledger_path)
 
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Twist #3: End-to-End 7-Stage Looped-Qwen3.8-Coder-v5 RSI Pipeline
+# ---------------------------------------------------------------------------
+
+
+def evaluate_v5_e2e_promotion_gate(
+    *,
+    wrong_acc: int,
+    direct_parity: float,
+    suite_c_acc: float,
+    suite_a_pass: float,
+    suite_d_pass: float | None = None,
+    min_direct_parity: float = DEFAULT_V5_GATE_THRESHOLDS["direct_parity"],
+    min_suite_c_acc: float = DEFAULT_V5_GATE_THRESHOLDS["suite_c_acc_min"],
+    min_suite_a_pass: float = DEFAULT_V5_GATE_THRESHOLDS["suite_a_pass_min"],
+) -> tuple[bool, list[str]]:
+    """Strict Frozen Suite A+B+C+D Promotion Gate for End-to-End v5 RSI.
+
+    Hard invariants:
+      1. `wrong_acc == 0`
+      2. `direct_parity == 1.0` (`>= min_direct_parity`)
+      3. `suite_c_acc >= 0.6939` (held-out Loopgate real bugs floor)
+      4. `suite_a_pass >= 0.70` (frozen Suite A executable pass@1 floor)
+    """
+    reasons: list[str] = []
+    if int(wrong_acc) != 0:
+        reasons.append(f"wrong_acc_nonzero({wrong_acc})")
+    if float(direct_parity) < float(min_direct_parity) - 1e-9:
+        reasons.append(f"direct_parity_below_floor({direct_parity:.4f}<{min_direct_parity:.4f})")
+    if float(suite_c_acc) < float(min_suite_c_acc) - 1e-9:
+        reasons.append(f"suite_c_acc_below_floor({suite_c_acc:.4f}<{min_suite_c_acc:.4f})")
+    if float(suite_a_pass) < float(min_suite_a_pass) - 1e-9:
+        reasons.append(f"suite_a_pass_below_floor({suite_a_pass:.4f}<{min_suite_a_pass:.4f})")
+    if suite_d_pass is not None and float(suite_d_pass) < 0.0:
+        reasons.append(f"invalid_suite_d_pass({suite_d_pass})")
+    return (len(reasons) == 0), reasons
+
+
+def _default_e2e_cmd_runner(cmd: list[str], *, timeout_s: float = 1800.0) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return {
+        "cmd": list(cmd),
+        "returncode": int(proc.returncode),
+        "stdout": proc.stdout[-4000:],
+        "stderr": proc.stderr[-2000:],
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def run_e2e_v5_rsi_pipeline(
+    *,
+    intake_dir: Path = DEFAULT_INTAKE_DIR,
+    tee_traj_path: Path = DEFAULT_TEE_TRAJ_PATH,
+    compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
+    harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR,
+    benchmarks_dir: Path = DEFAULT_BENCHMARKS_DIR,
+    superopt_dapo_path: Path | None = None,
+    curriculum_opt_path: Path | None = None,
+    curriculum_repair_path: Path | None = None,
+    mined_out: Path = DEFAULT_MINED_OUT,
+    dapo_jsonl: Path | None = None,
+    t2_acts: Path = DEFAULT_T2_ACTS,
+    t1_acts: Path = DEFAULT_T1_ACTS,
+    repair_jsonl: Path = DEFAULT_REPAIR_JSONL,
+    repair_acts: Path = DEFAULT_REPAIR_ACTS,
+    repo_roots: tuple[Path, ...] = DEFAULT_V5_REPO_ROOTS,
+    repo_bank_out: Path = DEFAULT_V5_REPO_BANK_OUT,
+    out_v4_dir: Path = DEFAULT_V4_CAND_DIR,
+    out_v5_dir: Path = DEFAULT_V5_CAND_DIR,
+    eval_dir: Path = DEFAULT_E2E_EVAL_DIR,
+    active_dir: Path = DEFAULT_ACTIVE_DIR,
+    releases_dir: Path = DEFAULT_RELEASES_DIR,
+    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    state_path: Path = DEFAULT_STATE_PATH,
+    cered_port: int = 18319,
+    repo_mem_cos_tau: float = DEFAULT_V5_REPO_MEM_COS_TAU,
+    gate_thresholds: dict[str, Any] | None = None,
+    eval_metrics: dict[str, Any] | None = None,
+    dry_run: bool = False,
+    dynamic_gpu0_guard: bool = False,
+    min_new_pairs: int = 0,
+    python_bin: str = sys.executable,
+    cmd_fn: Callable[[list[str]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Orchestrate the end-to-end 7-stage Looped-Qwen3.8-Coder-v5 RSI pipeline.
+
+    Stages:
+      1. Drain `loopgate_tee_trajectories.jsonl` + `trainloop-intake/` -> `mined_out`
+      2. `v5_compiler_oracle.py build-repair` + `v5_compiler_oracle.py index --out-bank`
+      3. `extract_activations.py --mode repair_turns` (exact CERE GPU 0 activation capture)
+      4. `train_looped_coder_v5.py --repair-acts ... --repo-mem-cos-tau 0.45`
+      5. Frozen Suite A+B+C+D evaluation (`ablation_bench_v2_v5.py eval-suite-c` + `run-arm`)
+      6. Strict promotion gate (`wrong_acc == 0`, `direct_parity == 1.0`, `suite_c_acc >= 0.6939`, `suite_a_pass >= 0.70`)
+      7. Atomic symlink promotion to `/root/models/edits/looped-qwen38-coder-active/ckpt.safetensors` with rollback pointer
+
+    With `dry_run=True`, returns the exact 7-stage planned command DAG and gate thresholds
+    without touching GPU, spawning subprocesses, or mutating symlinks/state.
+    """
+    t0 = time.perf_counter()
+    ts = utc_now_iso()
+    cycle_id = (
+        f"looped-v5-e2e-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        f"-{_stable_hash(f'{ts}-{os.getpid()}')[:6]}"
+    )
+
+    thresholds = dict(DEFAULT_V5_GATE_THRESHOLDS)
+    if gate_thresholds:
+        thresholds.update(gate_thresholds)
+
+    dapo_src = dapo_jsonl if dapo_jsonl is not None else mined_out
+    if curriculum_repair_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_curriculum_repair = DEFAULT_CURRICULUM_REPAIR_PATH
+        else:
+            cand_cr = intake_dir.parent / "compiler_curriculum" / "compiler_curriculum_repair_multiturn.jsonl"
+            resolved_curriculum_repair = cand_cr if cand_cr.is_file() else (intake_dir / "compiler_curriculum_repair_multiturn.jsonl")
+    else:
+        resolved_curriculum_repair = curriculum_repair_path
+    candidate_v5_ckpt = out_v5_dir / "ckpt_coder_v5.safetensors"
+    suite_c_out = eval_dir / f"{cycle_id}_suite_c.json"
+    live_arm_out = eval_dir / f"{cycle_id}_live_arm.json"
+    tau_str = f"{float(repo_mem_cos_tau):.2f}"
+
+    oracle_script = _THIS_DIR / "v5_compiler_oracle.py"
+    extract_script = _THIS_DIR / "extract_activations.py"
+    train_script = _THIS_DIR / "train_looped_coder_v5.py"
+    ablation_script = _THIS_DIR / "ablation_bench_v2_v5.py"
+
+    cmd_build_repair = [
+        python_bin,
+        str(oracle_script),
+        "build-repair",
+        "--dapo-jsonl",
+        str(dapo_src),
+        "--out-jsonl",
+        str(repair_jsonl),
+    ]
+    cmd_index_bank = [
+        python_bin,
+        str(oracle_script),
+        "index",
+        "--roots",
+        *[str(r) for r in repo_roots],
+        "--out-bank",
+        str(repo_bank_out),
+    ]
+    cmd_extract_repair = [
+        python_bin,
+        str(extract_script),
+        "--mode",
+        "repair_turns",
+        "--port",
+        str(int(cered_port)),
+        "--repair-jsonl",
+        str(repair_jsonl),
+        "--out-file",
+        str(repair_acts),
+    ]
+    cmd_train_v5 = [
+        python_bin,
+        str(train_script),
+        "--t2-acts",
+        str(t2_acts),
+        "--t1-acts",
+        str(t1_acts),
+        "--repair-acts",
+        str(repair_acts),
+        "--repo-mem-cos-tau",
+        tau_str,
+        "--out-v4-dir",
+        str(out_v4_dir),
+        "--out-v5-dir",
+        str(out_v5_dir),
+        "--repo-roots",
+        *[str(r) for r in repo_roots],
+    ]
+    cmd_eval_suite_c = [
+        python_bin,
+        str(ablation_script),
+        "eval-suite-c",
+        "--t1-acts",
+        str(t1_acts),
+        "--t2-acts",
+        str(t2_acts),
+        "--repo-mem-cos-tau",
+        tau_str,
+        "--ckpt",
+        f"v5_cand={candidate_v5_ckpt}",
+        "--out",
+        str(suite_c_out),
+    ]
+    cmd_eval_live_abd = [
+        python_bin,
+        str(ablation_script),
+        "run-arm",
+        "--arm",
+        "twist1_combo_tau45",
+        "--port",
+        str(int(cered_port)),
+        "--enable-diag-repair",
+        "--include-repo-suite",
+        "--out",
+        str(live_arm_out),
+    ]
+
+    dag: list[dict[str, Any]] = [
+        {
+            "stage": 1,
+            "name": "drain_mine",
+            "description": "Drain loopgate_tee_trajectories.jsonl + trainloop-intake/ into curated failure->recovery JSONL",
+            "gpu_required": False,
+            "inputs": [str(tee_traj_path), str(intake_dir)],
+            "outputs": [str(mined_out)],
+            "commands": [],
+        },
+        {
+            "stage": 2,
+            "name": "oracle_repair_and_repo_bank",
+            "description": "Generate multi-turn compiler-repair dataset, merge Lever #5 repair curriculum, and refresh standalone axon_repo_mem_bank.safetensors",
+            "gpu_required": False,
+            "inputs": [str(dapo_src), str(resolved_curriculum_repair), *[str(r) for r in repo_roots]],
+            "outputs": [str(repair_jsonl), str(repo_bank_out)],
+            "commands": [cmd_build_repair, cmd_index_bank],
+        },
+        {
+            "stage": 3,
+            "name": "capture_repair_activations",
+            "description": "Capture exact CERE GPU 0 activations on multi-turn compiler-repair conversations",
+            "gpu_required": True,
+            "inputs": [str(repair_jsonl)],
+            "outputs": [str(repair_acts)],
+            "commands": [cmd_extract_repair],
+        },
+        {
+            "stage": 4,
+            "name": "train_v5_adapter",
+            "description": f"Train dual v4+v5 loop adapter with --repair-acts and --repo-mem-cos-tau {tau_str}",
+            "gpu_required": True,
+            "inputs": [str(t2_acts), str(t1_acts), str(repair_acts)],
+            "outputs": [str(out_v4_dir / "ckpt_coder_v4.safetensors"), str(candidate_v5_ckpt)],
+            "commands": [cmd_train_v5],
+        },
+        {
+            "stage": 5,
+            "name": "frozen_eval_suites",
+            "description": "Evaluate candidate on Frozen Suite A+B+C+D (offline Suite C + live Suite A/B/D)",
+            "gpu_required": True,
+            "inputs": [str(candidate_v5_ckpt)],
+            "outputs": [str(suite_c_out), str(live_arm_out)],
+            "commands": [cmd_eval_suite_c, cmd_eval_live_abd],
+        },
+        {
+            "stage": 6,
+            "name": "strict_promotion_gate",
+            "description": "Enforce Frozen Suite A+B+C+D hard promotion gate (zero regression + quality floors)",
+            "gpu_required": False,
+            "inputs": [str(suite_c_out), str(live_arm_out)],
+            "outputs": [],
+            "gate_thresholds": dict(thresholds),
+            "commands": [],
+        },
+        {
+            "stage": 7,
+            "name": "atomic_promote",
+            "description": "Atomically promote candidate checkpoint symlink with prev_ckpt.safetensors rollback pointer",
+            "gpu_required": False,
+            "inputs": [str(candidate_v5_ckpt)],
+            "outputs": [str(active_dir / "ckpt.safetensors"), str(active_dir / "prev_ckpt.safetensors")],
+            "commands": [],
+        },
+    ]
+
+    if dry_run:
+        pairs, mine_summary = mine_coding_failure_recoveries(
+            intake_dir=intake_dir,
+            tee_traj_path=tee_traj_path,
+            compilebench_dir=compilebench_dir,
+            harnessbench_dir=harnessbench_dir,
+            benchmarks_dir=benchmarks_dir,
+            superopt_dapo_path=superopt_dapo_path,
+            curriculum_opt_path=curriculum_opt_path,
+        )
+        return {
+            "schema": SCHEMA_LOOPED_RSI,
+            "event": "e2e_v5_rsi",
+            "cycle_id": cycle_id,
+            "ts": ts,
+            "status": "dry_run_plan",
+            "dry_run": True,
+            "execute_e2e": True,
+            "gpu_touched": False,
+            "repo_mem_cos_tau": float(repo_mem_cos_tau),
+            "gate_thresholds": thresholds,
+            "dag": dag,
+            "mining": mine_summary,
+            "total_mined_count": len(pairs),
+            "active_link": str(active_dir / "ckpt.safetensors"),
+            "rollback_link": str(active_dir / "prev_ckpt.safetensors"),
+            "promoted": False,
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # Live execution path
+    if dynamic_gpu0_guard:
+        busy, busy_reason = check_gpu0_busy_for_looped()
+        if busy:
+            rec = {
+                "schema": SCHEMA_LOOPED_RSI,
+                "event": "e2e_v5_rsi",
+                "cycle_id": cycle_id,
+                "ts": ts,
+                "status": "deferred_gpu0_busy",
+                "reason": busy_reason,
+                "dry_run": False,
+                "execute_e2e": True,
+                "gate_thresholds": thresholds,
+                "dag": dag,
+                "promoted": False,
+                "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            append_looped_rsi_ledger(ledger_path, rec)
+            _record_unified_rsi_lesson_failsoft(rec, ledger_path=ledger_path)
+            return rec
+
+    # Stage 1: Drain & mine
+    pairs, mine_summary = mine_coding_failure_recoveries(
+        intake_dir=intake_dir,
+        tee_traj_path=tee_traj_path,
+        compilebench_dir=compilebench_dir,
+        harnessbench_dir=harnessbench_dir,
+        benchmarks_dir=benchmarks_dir,
+        superopt_dapo_path=superopt_dapo_path,
+        curriculum_opt_path=curriculum_opt_path,
+    )
+    state = _load_rsi_state(state_path)
+    prev_mined = int(state.get("last_mined_count", 0))
+    new_pairs_delta = max(0, len(pairs) - prev_mined)
+    if min_new_pairs > 0 and new_pairs_delta < min_new_pairs:
+        rec = {
+            "schema": SCHEMA_LOOPED_RSI,
+            "event": "e2e_v5_rsi",
+            "cycle_id": cycle_id,
+            "ts": ts,
+            "status": "skipped_watermark",
+            "reason": f"new_pairs_below_watermark ({new_pairs_delta} < {min_new_pairs})",
+            "new_pairs_delta": new_pairs_delta,
+            "dry_run": False,
+            "execute_e2e": True,
+            "gate_thresholds": thresholds,
+            "dag": dag,
+            "mining": mine_summary,
+            "promoted": False,
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        state["last_cycle_ts"] = ts
+        state["cycles"] = int(state.get("cycles", 0)) + 1
+        _save_rsi_state(state_path, state)
+        append_looped_rsi_ledger(ledger_path, rec)
+        _record_unified_rsi_lesson_failsoft(rec, ledger_path=ledger_path)
+        return rec
+
+    mined_out.parent.mkdir(parents=True, exist_ok=True)
+    with mined_out.open("w", encoding="utf-8") as fout:
+        for p in pairs:
+            fout.write(json.dumps(p, ensure_ascii=False) + "\n")
+
+    runner = cmd_fn or _default_e2e_cmd_runner
+    stage_results: list[dict[str, Any]] = [
+        {"stage": 1, "name": "drain_mine", "ok": True, "mined_pairs": len(pairs)}
+    ]
+
+    # Execute subprocess Stages 2..5 sequentially; halt cleanly on first failure
+    repair_merge_summary: dict[str, Any] | None = None
+    for st in dag:
+        st_num = int(st["stage"])
+        if st_num not in (2, 3, 4, 5):
+            continue
+        cmd_outs: list[dict[str, Any]] = []
+        for cmd in st["commands"]:
+            res = runner(cmd)
+            cmd_outs.append(res)
+            if int(res.get("returncode", 1)) != 0:
+                stage_results.append(
+                    {"stage": st_num, "name": st["name"], "ok": False, "commands": cmd_outs}
+                )
+                fail_rec = {
+                    "schema": SCHEMA_LOOPED_RSI,
+                    "event": "e2e_v5_rsi",
+                    "cycle_id": cycle_id,
+                    "ts": ts,
+                    "status": f"failed_stage_{st_num}",
+                    "failed_stage": st["name"],
+                    "dry_run": False,
+                    "execute_e2e": True,
+                    "gate_thresholds": thresholds,
+                    "dag": dag,
+                    "stage_results": stage_results,
+                    "mining": mine_summary,
+                    "promoted": False,
+                    "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+                append_looped_rsi_ledger(ledger_path, fail_rec)
+                _record_unified_rsi_lesson_failsoft(fail_rec, ledger_path=ledger_path)
+                return fail_rec
+        st_entry: dict[str, Any] = {"stage": st_num, "name": st["name"], "ok": True, "commands": cmd_outs}
+        if st_num == 2 and resolved_curriculum_repair.is_file():
+            repair_merge_summary = merge_multiturn_repair_curriculum(
+                repair_jsonl,
+                resolved_curriculum_repair,
+            )
+            st_entry["curriculum_repair_merge"] = repair_merge_summary
+        stage_results.append(st_entry)
+
+    # Stage 6: Parse frozen eval metrics & apply strict promotion gate
+    resolved_metrics: dict[str, Any] = dict(eval_metrics) if eval_metrics else {}
+    if not resolved_metrics:
+        suite_c_acc = 0.0
+        if suite_c_out.is_file():
+            sc_data = json.loads(suite_c_out.read_text(encoding="utf-8"))
+            arm_c = (sc_data.get("arms") or {}).get("v5_cand") or {}
+            suite_c_acc = float(arm_c.get("pref_acc", 0.0))
+        suite_a_pass = 0.0
+        suite_d_pass: float | None = None
+        direct_parity = 0.0
+        wrong_acc = 0
+        if live_arm_out.is_file():
+            la_data = json.loads(live_arm_out.read_text(encoding="utf-8"))
+            suite_a_pass = float((la_data.get("suite_a") or {}).get("pass_at_1", 0.0))
+            if "suite_d" in la_data and isinstance(la_data["suite_d"], dict):
+                suite_d_pass = float(la_data["suite_d"].get("pass_at_1", 0.0))
+            direct_parity = float(la_data.get("direct_parity", 1.0))
+            wrong_acc = int(la_data.get("wrong_acc", 0))
+        resolved_metrics = {
+            "wrong_acc": wrong_acc,
+            "direct_parity": direct_parity,
+            "suite_c_acc": suite_c_acc,
+            "suite_a_pass": suite_a_pass,
+            "suite_d_pass": suite_d_pass,
+        }
+
+    gate_ok, gate_reasons = evaluate_v5_e2e_promotion_gate(
+        wrong_acc=int(resolved_metrics.get("wrong_acc", 0)),
+        direct_parity=float(resolved_metrics.get("direct_parity", 0.0)),
+        suite_c_acc=float(resolved_metrics.get("suite_c_acc", 0.0)),
+        suite_a_pass=float(resolved_metrics.get("suite_a_pass", 0.0)),
+        suite_d_pass=resolved_metrics.get("suite_d_pass"),
+        min_direct_parity=float(thresholds["direct_parity"]),
+        min_suite_c_acc=float(thresholds["suite_c_acc_min"]),
+        min_suite_a_pass=float(thresholds["suite_a_pass_min"]),
+    )
+    stage_results.append(
+        {
+            "stage": 6,
+            "name": "strict_promotion_gate",
+            "ok": gate_ok,
+            "gate_reasons": gate_reasons,
+            "eval_metrics": resolved_metrics,
+        }
+    )
+
+    # Stage 7: Atomic symlink promotion with rollback pointer
+    promoted = False
+    promotion_manifest: dict[str, Any] | None = None
+    if gate_ok and candidate_v5_ckpt.is_file():
+        promotion_manifest = promote_looped_adapter_atomically(
+            candidate_ckpt=candidate_v5_ckpt,
+            active_dir=active_dir,
+            releases_dir=releases_dir,
+            cycle_id=cycle_id,
+            metrics=resolved_metrics,
+            ledger_path=None,
+        )
+        promoted = True
+    stage_results.append(
+        {
+            "stage": 7,
+            "name": "atomic_promote",
+            "ok": promoted,
+            "active_link": str(active_dir / "ckpt.safetensors"),
+            "rollback_link": (promotion_manifest or {}).get("rollback_link"),
+        }
+    )
+
+    record = {
+        "schema": SCHEMA_LOOPED_RSI,
+        "event": "e2e_v5_rsi",
+        "cycle_id": cycle_id,
+        "ts": ts,
+        "status": "promoted" if promoted else "rejected_gate",
+        "dry_run": False,
+        "execute_e2e": True,
+        "repo_mem_cos_tau": float(repo_mem_cos_tau),
+        "gate_thresholds": thresholds,
+        "dag": dag,
+        "stage_results": stage_results,
+        "mining": mine_summary,
+        "curriculum_repair_merge": repair_merge_summary,
+        "eval_metrics": resolved_metrics,
+        "gate_passed": gate_ok,
+        "gate_reasons": gate_reasons,
+        "promoted": promoted,
+        "promotion_manifest": promotion_manifest,
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+    state["last_mined_count"] = len(pairs)
+    state["last_cycle_ts"] = ts
+    state["cycles"] = int(state.get("cycles", 0)) + 1
+    _save_rsi_state(state_path, state)
+    append_looped_rsi_ledger(ledger_path, record)
+    _record_unified_rsi_lesson_failsoft(record, ledger_path=ledger_path)
     return record
 
 
@@ -929,6 +1791,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--compilebench-dir", type=Path, default=DEFAULT_COMPILEBENCH_DIR)
     ap.add_argument("--harnessbench-dir", type=Path, default=DEFAULT_HARNESSBENCH_DIR)
     ap.add_argument("--benchmarks-dir", type=Path, default=DEFAULT_BENCHMARKS_DIR)
+    ap.add_argument("--superopt-dapo-path", type=Path, default=None)
+    ap.add_argument("--curriculum-opt-path", type=Path, default=None)
+    ap.add_argument("--curriculum-repair-path", type=Path, default=None)
     ap.add_argument("--active-dir", type=Path, default=DEFAULT_ACTIVE_DIR)
     ap.add_argument("--releases-dir", type=Path, default=DEFAULT_RELEASES_DIR)
     ap.add_argument("--ledger", type=Path, default=None)
@@ -941,6 +1806,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dynamic-gpu0-guard", action="store_true", help="Defer cleanly if GPU 0 is busy")
     ap.add_argument("--v5-roi-mode", action="store_true", help="Target v5-roi checkpoint + refresh repo memory bank")
     ap.add_argument("--repo-bank-out", type=Path, default=DEFAULT_V5_REPO_BANK_OUT)
+    ap.add_argument(
+        "--execute-e2e",
+        action="store_true",
+        help="Orchestrate the full 7-stage v5 RSI pipeline (with --dry-run returning exact DAG & gate thresholds)",
+    )
+    ap.add_argument("--cered-port", type=int, default=18319)
+    ap.add_argument("--t2-acts", type=Path, default=DEFAULT_T2_ACTS)
+    ap.add_argument("--t1-acts", type=Path, default=DEFAULT_T1_ACTS)
+    ap.add_argument("--repo-mem-cos-tau", type=float, default=DEFAULT_V5_REPO_MEM_COS_TAU)
     return ap
 
 
@@ -959,25 +1833,54 @@ def main(argv: list[str] | None = None) -> int:
     if args.eval_metrics_json is not None and args.eval_metrics_json.is_file():
         eval_metrics = json.loads(args.eval_metrics_json.read_text(encoding="utf-8"))
 
-    res = run_nightly_cycle(
-        intake_dir=args.intake_dir,
-        tee_traj_path=tee_path,
-        compilebench_dir=args.compilebench_dir,
-        harnessbench_dir=args.harnessbench_dir,
-        benchmarks_dir=args.benchmarks_dir,
-        active_dir=args.active_dir,
-        releases_dir=args.releases_dir,
-        ledger_path=ledger_path,
-        mined_out=args.mined_out,
-        candidate_ckpt=args.candidate_ckpt,
-        eval_metrics=eval_metrics,
-        dry_run=args.dry_run,
-        min_new_pairs=int(args.min_new_pairs),
-        dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
-        v5_roi_mode=bool(args.v5_roi_mode),
-        state_path=state_path,
-        repo_bank_out=args.repo_bank_out,
-    )
+    if args.execute_e2e:
+        res = run_e2e_v5_rsi_pipeline(
+            intake_dir=args.intake_dir,
+            tee_traj_path=tee_path,
+            compilebench_dir=args.compilebench_dir,
+            harnessbench_dir=args.harnessbench_dir,
+            benchmarks_dir=args.benchmarks_dir,
+            superopt_dapo_path=args.superopt_dapo_path,
+            curriculum_opt_path=args.curriculum_opt_path,
+            curriculum_repair_path=args.curriculum_repair_path,
+            mined_out=args.mined_out,
+            t2_acts=args.t2_acts,
+            t1_acts=args.t1_acts,
+            repo_bank_out=args.repo_bank_out,
+            active_dir=args.active_dir,
+            releases_dir=args.releases_dir,
+            ledger_path=ledger_path,
+            state_path=state_path,
+            cered_port=int(args.cered_port),
+            repo_mem_cos_tau=float(args.repo_mem_cos_tau),
+            eval_metrics=eval_metrics,
+            dry_run=args.dry_run,
+            dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+            min_new_pairs=int(args.min_new_pairs),
+        )
+    else:
+        res = run_nightly_cycle(
+            intake_dir=args.intake_dir,
+            tee_traj_path=tee_path,
+            compilebench_dir=args.compilebench_dir,
+            harnessbench_dir=args.harnessbench_dir,
+            benchmarks_dir=args.benchmarks_dir,
+            superopt_dapo_path=args.superopt_dapo_path,
+            curriculum_opt_path=args.curriculum_opt_path,
+            curriculum_repair_path=args.curriculum_repair_path,
+            active_dir=args.active_dir,
+            releases_dir=args.releases_dir,
+            ledger_path=ledger_path,
+            mined_out=args.mined_out,
+            candidate_ckpt=args.candidate_ckpt,
+            eval_metrics=eval_metrics,
+            dry_run=args.dry_run,
+            min_new_pairs=int(args.min_new_pairs),
+            dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+            v5_roi_mode=bool(args.v5_roi_mode),
+            state_path=state_path,
+            repo_bank_out=args.repo_bank_out,
+        )
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")

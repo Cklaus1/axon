@@ -867,9 +867,12 @@ async fn test_unix_dgram_tap_mode() {
     let resp = client
         .request(
             Request::builder()
-                .method("GET")
-                .uri(format!("http://{}/v1/models", proxy.local_addr))
-                .body(Full::new(Bytes::new()))
+                .method("POST")
+                .uri(format!("http://{}/v1/completions", proxy.local_addr))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(
+                    b"{\"model\":\"m-dgram\",\"prompt\":\"hi\"}",
+                )))
                 .unwrap(),
         )
         .await
@@ -883,12 +886,112 @@ async fn test_unix_dgram_tap_mode() {
         .expect("should receive unix datagram trajectory")
         .unwrap();
     let rec: TrajectoryRecord = serde_json::from_slice(&buf[..n]).unwrap();
-    assert_eq!(rec.path, "/v1/models");
+    assert_eq!(rec.method, "POST");
+    assert_eq!(rec.path, "/v1/completions");
     assert_eq!(rec.status, 200);
     assert_eq!(rec.model.as_deref(), Some("m-dgram"));
 
     proxy.shutdown().await;
     mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_probe_paths_and_get_requests_are_not_tapped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = tmp.path().join("filtered_trajectories.jsonl");
+
+    let mock = MockServer::start(move |req| async move {
+        let _ = req.into_body().collect().await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(channel_body_from_chunks(vec![Bytes::from_static(
+                b"{\"status\":\"ok\",\"model\":\"qwen-t4\"}",
+            )]))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = Config {
+        server: ServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            connect_timeout_ms: 2000,
+            request_timeout_ms: 10_000,
+            tcp_nodelay: true,
+        },
+        upstreams: vec![UpstreamConfig {
+            name: "probe-up".to_string(),
+            url: format!("http://{}", mock.addr),
+            priority: 10,
+            health_path: "/readyz".to_string(),
+            enabled: true,
+        }],
+        failover: FailoverConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        tap: TapConfig {
+            mode: TapMode::Jsonl,
+            spool_path: spool.to_string_lossy().into_owned(),
+            unix_dgram_path: String::new(),
+            queue_capacity: 64,
+            max_body_bytes: 65_536,
+            parse_sse_async: true,
+        },
+    };
+
+    let proxy = start_proxy(cfg).await.unwrap();
+    let client = build_test_client();
+
+    for (method, path) in [
+        ("GET", "/healthz"),
+        ("GET", "/readyz"),
+        ("GET", "/metrics"),
+        ("GET", "/health"),
+        ("GET", "/status"),
+        ("GET", "/v1/models"),
+        ("POST", "/healthz"),
+    ] {
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("http://{}{}", proxy.local_addr, path))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    let resp = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{}/v1/chat/completions", proxy.local_addr))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(
+                    b"{\"model\":\"qwen-t4\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.unwrap();
+
+    proxy.shutdown().await;
+    mock.shutdown().await;
+
+    let raw = std::fs::read_to_string(&spool).unwrap();
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "only POST /v1/* should be tapped, got: {}", raw);
+    let rec: TrajectoryRecord = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(rec.method, "POST");
+    assert_eq!(rec.path, "/v1/chat/completions");
+    assert_eq!(rec.model.as_deref(), Some("qwen-t4"));
 }
 
 #[tokio::test]

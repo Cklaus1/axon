@@ -373,6 +373,7 @@ impl SuperoptEngine {
                     fn_name: ticket.fn_name.clone(),
                     c_signature: ticket.c_signature.clone(),
                     source_lang: cand.source_lang,
+                    baseline_source: Some(ticket.source_code.clone()),
                     candidate_sha256: cand.candidate_sha256.clone(),
                     candidate_source: cand.source_code.clone(),
                     speedup_ratio: abba.speedup_ratio,

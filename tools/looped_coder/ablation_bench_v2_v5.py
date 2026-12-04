@@ -42,6 +42,7 @@ from v5_compiler_oracle import classify_diagnostic  # noqa: E402
 
 FRONTIER_JSON = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/hard_frontier_tasks.json")
 EVAL_HELDOUT = Path("/var/lib/axon-forge/looped_coder_data/eval_heldout.jsonl")
+DEFAULT_REPO_MEM_COS_TAU = 0.45
 
 # Clean system prompt paired with native Jinja `reasoning_effort="low"` to avoid xhigh truncation.
 SUITE_A_SYSTEM_PROMPT = (
@@ -200,9 +201,9 @@ ABLATION_ARM_PRESETS: dict[str, dict[str, Any]] = {
             "CERE_LOOP_MAX_PASSES": "3",
             "CERE_LOOP_POLICY": "think_only",
             "CERE_LOOP_REPO_MEM": "1",
-            "CERE_LOOP_REPO_MEM_COS_TAU": "0.25",
+            "CERE_LOOP_REPO_MEM_TAU": "0.45",
         },
-        "description": "ROI #2: null-sink + cosine-relevance gated RepoSymbolMemory with CERE_LOOP_REPO_MEM_BANK support",
+        "description": "ROI #2: null-sink + cosine-relevance gated RepoSymbolMemory (tau=0.45) with CERE_LOOP_REPO_MEM_BANK support",
     },
     "roi3_shared_kv_distilled": {
         "label": "ROI #3 (Shared-KV Calibrated Token-Adaptive)",
@@ -249,12 +250,52 @@ ABLATION_ARM_PRESETS: dict[str, dict[str, Any]] = {
             "CERE_LOOP_LATENT_STEPS": "2",
             "CERE_LOOP_LATENT_ADAPTIVE": "1",
             "CERE_LOOP_REPO_MEM": "1",
-            "CERE_LOOP_REPO_MEM_COS_TAU": "0.25",
+            "CERE_LOOP_REPO_MEM_TAU": "0.45",
             "CERE_LOOP_DIAG_STEER": "1",
             "CERE_LOOP_ROUTER_DIVERSITY": "0.15",
             "CERE_LOOP_ROUTER_LOCK_TOPK": "2",
         },
-        "description": "Combined ROI #1-#5 winner stack across adaptive silent thought, null-sink RepoMem, shared-KV, multi-turn DiagSteer, and top-2-locked MoE",
+        "description": "Combined ROI #1-#5 winner stack across adaptive silent thought, null-sink RepoMem (tau=0.45), shared-KV, multi-turn DiagSteer, and top-2-locked MoE",
+    },
+    "twist2_code_only_silent": {
+        "label": "Twist #2 (Code-Only Silent Thought)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_mode",
+            "CERE_LOOP_LATENT_STEPS": "1",
+            "CERE_LOOP_LATENT_CODE_ONLY": "1",
+        },
+        "description": "Twist #2: T=2 think_mode with 1-step silent thought gated exclusively to post-</think> code emission",
+    },
+    "twist1_combo_tau45": {
+        "label": "Twist #1 Combo (Latent-1 + DiagSteer + RepoMem tau=0.45)",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_mode",
+            "CERE_LOOP_LATENT_STEPS": "1",
+            "CERE_LOOP_LATENT_CODE_ONLY": "1",
+            "CERE_LOOP_DIAG_STEER": "1",
+            "CERE_LOOP_REPO_MEM": "1",
+            "CERE_LOOP_REPO_MEM_TAU": "0.45",
+        },
+        "description": "Twist #1 production combo: T=2 think_mode + code-only silent thought + DiagSteer + RepoMem (tau=0.45)",
+    },
+    "twist2_plus_diag_repair": {
+        "label": "Twist #2 + DiagSteer Repair",
+        "version": "v5",
+        "env": {
+            "CERE_LOOP_PASSES": "2",
+            "CERE_LOOP_MAX_PASSES": "3",
+            "CERE_LOOP_POLICY": "think_mode",
+            "CERE_LOOP_LATENT_STEPS": "1",
+            "CERE_LOOP_LATENT_CODE_ONLY": "1",
+            "CERE_LOOP_DIAG_STEER": "1",
+        },
+        "description": "Twist #2 code-only 1-step silent thought combined with Pillar 2 compiler diagnostic steering",
     },
 }
 
@@ -1014,6 +1055,7 @@ def evaluate_suite_c_offline(
     checkpoints: dict[str, Path | dict[str, Any]],
     device: Any,
     diag_codes: dict[str, int] | None = None,
+    repo_mem_cos_tau: float = DEFAULT_REPO_MEM_COS_TAU,
 ) -> dict[str, Any]:
     """Evaluate exact-activation preference accuracy & chosen NLL across Stock T=1, v1, v2, v4, v5.
 
@@ -1046,8 +1088,12 @@ def evaluate_suite_c_offline(
                 hc_out = hc_states[:, -1, :].float()
                 hr_out = hr_states[:, -1, :].float()
             else:
-                hc_out = apply_checkpoint_forward_exact(hc_states, tensors, diag_code=dc, enable_v5=use_v5)
-                hr_out = apply_checkpoint_forward_exact(hr_states, tensors, diag_code=dc, enable_v5=use_v5)
+                hc_out = apply_checkpoint_forward_exact(
+                    hc_states, tensors, diag_code=dc, enable_v5=use_v5, repo_mem_cos_tau=repo_mem_cos_tau
+                )
+                hr_out = apply_checkpoint_forward_exact(
+                    hr_states, tensors, diag_code=dc, enable_v5=use_v5, repo_mem_cos_tau=repo_mem_cos_tau
+                )
             lpc = head.token_logprobs(hc_out, c["targets"].to(device))
             lpr = head.token_logprobs(hr_out, r["targets"].to(device))
             mc = float(lpc.mean().item())
@@ -1369,6 +1415,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--t2-acts", type=Path, required=True)
     p_c.add_argument("--ckpt", action="append", default=[], help="name=path.safetensors (repeatable)")
     p_c.add_argument("--base-model-dir", type=Path, default=Path("/root/models/qwen38-flash-next/Qwen3.8-Flash-Next-NVFP4"))
+    p_c.add_argument("--repo-mem-cos-tau", type=float, default=DEFAULT_REPO_MEM_COS_TAU)
     p_c.add_argument("--device", default="auto")
     p_c.add_argument("--out", type=Path, required=True)
 
@@ -1448,6 +1495,7 @@ def main(argv: list[str] | None = None) -> int:
             t2_pairs=t2_pairs,
             checkpoints=ckpts,
             device=dev,
+            repo_mem_cos_tau=args.repo_mem_cos_tau,
         )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")

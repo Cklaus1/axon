@@ -244,7 +244,7 @@ class TestBlackoutWindowGuard(unittest.TestCase):
             self.assertEqual(res["status"], "ok")
             self.assertTrue(res["skip_gpu"])
             self.assertFalse(res["lora_triggered"])
-            self.assertEqual(len(cmd_calls), 3)  # auto-outcomes, curate, bridge
+            self.assertEqual(len(cmd_calls), 4)  # auto-outcomes, curate, bridge, wave5-data-ops mine
             self.assertEqual(http_calls, [])  # zero GPU calls during blackout!
 
 
