@@ -1,0 +1,48 @@
+# Hybrid Mode (Recommended): Pure Zero-Copy Router + Automatic Failover Gateway
+#
+# Pair this config with `cered` having `[telemetry.tap] enabled = true`
+# (see `direct-cered-tap.toml`):
+#   - Direct internal callers -> `cered` (:18307) directly = 0.0% proxy tax
+#   - Gateway/failover callers -> `axon-loopgate-tee` (:3456) -> `cered` (:18307 / :18317)
+#     = <0.5% overhead, pure zero-copy `bytes::Bytes` forwarding, automatic
+#     health-checked failover, and ZERO duplicate trajectory capture!
+#
+# With `mode = "off"`, `axon-loopgate-tee` does not spawn a tap worker, does not
+# open or touch any spool file, and performs zero `Bytes::clone()` on the hot path.
+
+[server]
+bind = "0.0.0.0:3456"
+connect_timeout_ms = 2000
+request_timeout_ms = 900000
+tcp_nodelay = true
+
+[[upstreams]]
+name = "cere-t4-primary"
+url = "http://127.0.0.1:18307"
+priority = 10
+health_path = "/readyz"
+enabled = true
+
+[[upstreams]]
+name = "cere-swap-failover"
+url = "http://127.0.0.1:18317"
+priority = 20
+health_path = "/readyz"
+enabled = true
+
+[failover]
+enabled = true
+health_interval_ms = 5000
+unhealthy_after = 3
+healthy_after = 2
+retry_on_connect_error = true
+
+[tap]
+# Disabled here because `cered` owns the single canonical trajectory spool.
+# Switch to "jsonl" or "unix_dgram" if fronting an upstream without native tap.
+mode = "off"
+spool_path = "/var/lib/loopgate/tap/trajectories.jsonl"
+unix_dgram_path = ""
+queue_capacity = 4096
+max_body_bytes = 262144
+parse_sse_async = true

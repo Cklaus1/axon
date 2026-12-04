@@ -1,0 +1,22 @@
+# Option 1 (and Hybrid cered side): Direct-to-cered Out-of-Band Telemetry Tap
+#
+# Reference snippet to include in `cered` configuration so `cered` itself writes
+# trajectories asynchronously off its token streaming hot path (0.0% proxy tax
+# for direct internal callers hitting :18307 directly).
+#
+# When paired with `hybrid-router.toml` (`axon-loopgate-tee` with `[tap] mode = "off"`),
+# BOTH direct internal traffic (:18307) and external/failover gateway traffic (:3456)
+# land in a single canonical JSONL spool with ZERO duplicate capture!
+
+[telemetry.tap]
+enabled = true
+# "jsonl" | "unix_dgram" | "off"
+mode = "jsonl"
+spool_path = "/var/lib/loopgate/tap/trajectories.jsonl"
+unix_dgram_path = ""
+queue_capacity = 4096
+max_body_bytes = 262144
+# Reassemble SSE deltas / reasoning / usage asynchronously on the tap worker.
+parse_sse_async = true
+# Never block token streaming if disk/consumer falls behind; drop + count instead.
+drop_on_full = true

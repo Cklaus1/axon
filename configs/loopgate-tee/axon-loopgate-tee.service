@@ -1,0 +1,35 @@
+# Ready-to-install systemd unit template for axon-loopgate-tee
+#
+# Install manually when ready to cut over from HAProxy (:3456) + Node.js (:3459):
+#   sudo install -m 0755 target/release/axon-loopgate-tee /usr/local/bin/axon-loopgate-tee
+#   sudo mkdir -p /etc/axon-loopgate-tee /var/lib/loopgate/tap
+#   sudo cp configs/loopgate-tee/hybrid-router.toml /etc/axon-loopgate-tee/config.toml
+#   sudo cp configs/loopgate-tee/axon-loopgate-tee.service /etc/systemd/system/axon-loopgate-tee.service
+#   sudo systemctl daemon-reload
+#   # Stop legacy HAProxy/loopgate before starting on :3456:
+#   # sudo systemctl enable --now axon-loopgate-tee
+
+[Unit]
+Description=Axon Loopgate Zero-Copy Streaming Tee Proxy
+Documentation=https://github.com/cklaus/axon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/axon-loopgate-tee --config /etc/axon-loopgate-tee/config.toml --check-config
+ExecStart=/usr/local/bin/axon-loopgate-tee --config /etc/axon-loopgate-tee/config.toml
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+KillSignal=SIGTERM
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/loopgate/tap
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
