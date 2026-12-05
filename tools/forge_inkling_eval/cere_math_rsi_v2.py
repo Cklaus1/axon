@@ -1428,6 +1428,37 @@ class MapEliteEntry:
     iteration: int
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "domain_cluster": self.domain_cluster,
+            "representation_kind": self.representation_kind,
+            "track": self.track,
+            "mutation_family": self.mutation_family,
+            "asset_id": self.asset_id,
+            "citb_gap_recovered": float(self.citb_gap_recovered),
+            "relative_score_improvement": float(self.relative_score_improvement),
+            "compute_efficiency_multiplier": float(self.compute_efficiency_multiplier),
+            "regression_rate": float(self.regression_rate),
+            "iteration": int(self.iteration),
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "MapEliteEntry":
+        return cls(
+            domain_cluster=str(data["domain_cluster"]),
+            representation_kind=str(data["representation_kind"]),
+            track=str(data["track"]),
+            mutation_family=str(data["mutation_family"]),
+            asset_id=str(data.get("asset_id", "CERE-CODE-0001")),
+            citb_gap_recovered=float(data.get("citb_gap_recovered", 0.0)),
+            relative_score_improvement=float(data.get("relative_score_improvement", 0.0)),
+            compute_efficiency_multiplier=float(data.get("compute_efficiency_multiplier", 1.0)),
+            regression_rate=float(data.get("regression_rate", 0.0)),
+            iteration=int(data.get("iteration", 0)),
+            metadata=dict(data.get("metadata") or {}),
+        )
+
 
 class MapElitesArchive:
     """Upgrade 3b: MAP-Elites archive indexed by `(domain_cluster, representation_kind)`."""
@@ -1530,6 +1561,38 @@ class MapElitesArchive:
                 for _, e in sorted(self.elites.items())
             ],
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dead_family_strike_limit": int(self.dead_family_strike_limit),
+            "total_insertions": int(self.total_insertions),
+            "total_supersedes": int(self.total_supersedes),
+            "family_zero_gain_streak": {
+                str(k): int(v) for k, v in sorted(self.family_zero_gain_streak.items())
+            },
+            "pruned_mutation_families": sorted(self.pruned_mutation_families),
+            "elites": [e.to_dict() for _, e in sorted(self.elites.items())],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "MapElitesArchive":
+        archive = cls(
+            dead_family_strike_limit=int(data.get("dead_family_strike_limit", 2)),
+        )
+        archive.total_insertions = int(data.get("total_insertions", 0))
+        archive.total_supersedes = int(data.get("total_supersedes", 0))
+        archive.family_zero_gain_streak = {
+            str(k): int(v) for k, v in (data.get("family_zero_gain_streak") or {}).items()
+        }
+        archive.pruned_mutation_families = {
+            str(f) for f in (data.get("pruned_mutation_families") or [])
+        }
+        for raw_entry in data.get("elites") or []:
+            if not isinstance(raw_entry, dict):
+                continue
+            entry = MapEliteEntry.from_dict(raw_entry)
+            archive.elites[(entry.domain_cluster, entry.representation_kind)] = entry
+        return archive
 
 
 @dataclass
@@ -2328,9 +2391,10 @@ class PortfolioAsset:
     iteration: int
     timestamp_et: str
     subspace_signature: np.ndarray | None = field(default=None, repr=False)
+    adapter_dir: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "asset_id": self.asset_id,
             "domain": self.domain,
             "track": self.track,
@@ -2344,6 +2408,28 @@ class PortfolioAsset:
             "iteration": self.iteration,
             "timestamp_et": self.timestamp_et,
         }
+        if self.adapter_dir:
+            out["adapter_dir"] = self.adapter_dir
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PortfolioAsset":
+        return cls(
+            asset_id=str(data.get("asset_id", "CERE-CODE-0001")),
+            domain=str(data["domain"]),
+            track=str(data["track"]),
+            representation_kind=str(data["representation_kind"]),
+            mutation_family=str(data["mutation_family"]),
+            citb_gap_recovered=float(data.get("citb_gap_recovered", 0.0)),
+            relative_score_improvement=float(data.get("relative_score_improvement", 0.0)),
+            compute_efficiency_multiplier=float(data.get("compute_efficiency_multiplier", 1.0)),
+            regression_rate=float(data.get("regression_rate", 0.0)),
+            refusal_leakage_after=float(data.get("refusal_leakage_after", 0.0)),
+            iteration=int(data.get("iteration", 0)),
+            timestamp_et=str(data.get("timestamp_et", "")),
+            subspace_signature=None,
+            adapter_dir=(str(data["adapter_dir"]) if data.get("adapter_dir") else None),
+        )
 
 
 class DomainPortfolioAccumulator:
@@ -2459,6 +2545,34 @@ class DomainPortfolioAccumulator:
             "mean_citb_gap_recovered": round(mean_gap, 6),
             "winners": {dom: self.winners[dom].to_dict() for dom in sorted(self.winners)},
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "interference_prune_threshold": float(self.interference_prune_threshold),
+            "assets_added": int(self.assets_added),
+            "assets_superseded_obsolete": int(self.assets_superseded_obsolete),
+            "assets_interfering_pruned": int(self.assets_interfering_pruned),
+            "non_monotonic_events": list(self.non_monotonic_events),
+            "winners": {dom: self.winners[dom].to_dict() for dom in sorted(self.winners)},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DomainPortfolioAccumulator":
+        acc = cls(
+            interference_prune_threshold=float(data.get("interference_prune_threshold", 0.65)),
+        )
+        acc.assets_added = int(data.get("assets_added", 0))
+        acc.assets_superseded_obsolete = int(data.get("assets_superseded_obsolete", 0))
+        acc.assets_interfering_pruned = int(data.get("assets_interfering_pruned", 0))
+        acc.non_monotonic_events = [
+            dict(ev) for ev in (data.get("non_monotonic_events") or []) if isinstance(ev, dict)
+        ]
+        for dom, raw_asset in (data.get("winners") or {}).items():
+            if not isinstance(raw_asset, dict):
+                continue
+            asset = PortfolioAsset.from_dict(raw_asset)
+            acc.winners[str(dom)] = asset
+        return acc
 
 
 # ---------------------------------------------------------------------------

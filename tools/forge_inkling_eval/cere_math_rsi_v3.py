@@ -35,6 +35,7 @@ Implements all 6 deep CERE-Math RSI v3 upgrades on top of RSI v2 primitives:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
@@ -115,7 +116,25 @@ from tools.forge_inkling_eval.cere_math_rsi_v2 import (
 # ---------------------------------------------------------------------------
 
 SCHEMA_RSI_V3_LEDGER = "axon.cere_math.rsi_v3_ledger/v1"
+SCHEMA_RSI_V3_STATE = "axon.cere_math.rsi_v3_state/v1"
 SCHEMA_NAS_DONOR_DISTILL = "axon.cere_math.rsi_v3_nas_donor_pair/v1"
+
+DEFAULT_V4_META_DIR = Path("/var/lib/axon-forge/cere-math-rsi-v4-meta")
+DEFAULT_ROLLOUT_MAX_WORKERS = 8
+DEFAULT_ROLLOUT_TIMEOUT_SEC = 12.0
+DEFAULT_ADAPTER_KEEP_LAST_N = 3
+SHARED_ROLLOUT_SYSTEM_PROMPT = (
+    "You are CERE-Math, a verified code and formal proof synthesis engine. "
+    "Return ONLY valid, self-contained code or formal proof inside a single "
+    "fenced code block matching the requested target language, with no extra commentary."
+)
+V35_LORA_LAYER_BANDS: tuple[str, ...] = ("4..7", "6..17", "18..23")
+V35_LORA_RANKS: tuple[int, ...] = (4, 8, 12)
+V4_DONOR_WEIGHT_ALIASES: dict[str, tuple[str, ...]] = {
+    "qwen38_flash_next": ("qwen38-27b", "qwen4-35b-a3b"),
+    "gpt_oss_20b": ("gpt-oss-20b",),
+    "kimi_olmo_32b": ("kimi-linear-48b", "olmo-3.1-32b"),
+}
 
 DEFAULT_INKLING_MODEL_JSON = Path(
     "/home/cklaus/projects/aicoding/cere/ai-cere/executor/models/inkling-2-mini.json"
@@ -226,6 +245,35 @@ class IncrementalArmStats:
     @property
     def mean_incremental_reward(self) -> float:
         return self.total_incremental_reward / self.pulls if self.pulls > 0 else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plane": self.plane,
+            "track": self.track,
+            "pulls": int(self.pulls),
+            "prev_best_score": float(self.prev_best_score),
+            "total_incremental_reward": float(self.total_incremental_reward),
+            "last_raw_score": float(self.last_raw_score),
+            "last_incremental_reward": float(self.last_incremental_reward),
+            "consecutive_no_gain": int(self.consecutive_no_gain),
+            "escape_level": int(self.escape_level),
+            "retired": bool(self.retired),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "IncrementalArmStats":
+        return cls(
+            plane=str(data["plane"]),
+            track=str(data["track"]),
+            pulls=int(data.get("pulls", 0)),
+            prev_best_score=float(data.get("prev_best_score", 0.0)),
+            total_incremental_reward=float(data.get("total_incremental_reward", 0.0)),
+            last_raw_score=float(data.get("last_raw_score", 0.0)),
+            last_incremental_reward=float(data.get("last_incremental_reward", 0.0)),
+            consecutive_no_gain=int(data.get("consecutive_no_gain", 0)),
+            escape_level=int(data.get("escape_level", 0)),
+            retired=bool(data.get("retired", False)),
+        )
 
 
 class IncrementalPlaneBandit:
@@ -382,6 +430,60 @@ class IncrementalPlaneBandit:
             }
         return out
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plane": self.plane,
+            "tracks": list(self.tracks),
+            "exploration_c": float(self.exploration_c),
+            "patience": int(self.patience),
+            "ladder": list(self.ladder),
+            "total_pulls": int(self.total_pulls),
+            "plane_best_score": float(self.plane_best_score),
+            "arms": {t: self.arms[t].to_dict() for t in self.tracks},
+            "escape_events": [asdict(e) for e in self.escape_events],
+            "active_escape_modes": {
+                t: sorted(modes) for t, modes in sorted(self.active_escape_modes.items())
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "IncrementalPlaneBandit":
+        tracks = [str(t) for t in (data.get("tracks") or [])]
+        if not tracks:
+            raise ValueError("Serialized IncrementalPlaneBandit missing tracks")
+        bandit = cls(
+            plane=str(data["plane"]),
+            tracks=tracks,
+            exploration_c=float(data.get("exploration_c", 1.414)),
+            patience=int(data.get("patience", 4)),
+            ladder=tuple(str(x) for x in (data.get("ladder") or ESCAPE_LADDER)),
+        )
+        bandit.total_pulls = int(data.get("total_pulls", 0))
+        bandit.plane_best_score = float(data.get("plane_best_score", 0.0))
+        raw_arms = data.get("arms") or {}
+        for t in bandit.tracks:
+            if t in raw_arms and isinstance(raw_arms[t], dict):
+                bandit.arms[t] = IncrementalArmStats.from_dict(raw_arms[t])
+        bandit.escape_events = [
+            EscapeEvent(
+                track=str(ev["track"]),
+                iteration=int(ev.get("iteration", 0)),
+                operator=str(ev.get("operator", "")),
+                escape_level=int(ev.get("escape_level", 0)),
+                trigger_streak=int(ev.get("trigger_streak", 0)),
+                timestamp_et=str(ev.get("timestamp_et", "")),
+                retired_track=bool(ev.get("retired_track", False)),
+            )
+            for ev in (data.get("escape_events") or [])
+            if isinstance(ev, dict) and "track" in ev
+        ]
+        bandit.active_escape_modes = {
+            str(t): {str(m) for m in modes}
+            for t, modes in (data.get("active_escape_modes") or {}).items()
+            if isinstance(modes, list)
+        }
+        return bandit
+
 
 class DecoupledBanditScheduler:
     """Upgrade #1: Completely separate CPU-plane and GPU-0-plane incremental bandits.
@@ -446,6 +548,28 @@ class DecoupledBanditScheduler:
         events = list(self.cpu_bandit.escape_events) + list(self.gpu0_bandit.escape_events)
         events.sort(key=lambda e: (e.iteration, e.track))
         return [asdict(e) for e in events]
+
+    def set_exploration_c(self, exploration_c: float) -> None:
+        c_val = max(0.40, min(2.50, float(exploration_c)))
+        self.cpu_bandit.exploration_c = c_val
+        self.gpu0_bandit.exploration_c = c_val
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cpu": self.cpu_bandit.to_dict(),
+            "gpu0": self.gpu0_bandit.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DecoupledBanditScheduler":
+        cpu_raw = data.get("cpu")
+        gpu_raw = data.get("gpu0")
+        if not isinstance(cpu_raw, dict) or not isinstance(gpu_raw, dict):
+            raise ValueError("Serialized DecoupledBanditScheduler requires 'cpu' and 'gpu0' dicts")
+        sched = cls.__new__(cls)
+        sched.cpu_bandit = IncrementalPlaneBandit.from_dict(cpu_raw)
+        sched.gpu0_bandit = IncrementalPlaneBandit.from_dict(gpu_raw)
+        return sched
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -761,6 +885,7 @@ def discover_inkling_dev_endpoint(
     )
     urls_to_try: list[str] = []
     bearer_token: str | None = None
+    operator_token: str | None = None
 
     if ready_json_path.is_file():
         try:
@@ -768,6 +893,9 @@ def discover_inkling_dev_endpoint(
             tok = raw.get("token") or raw.get("api_key") or raw.get("bearer_token")
             if isinstance(tok, str) and tok.strip():
                 bearer_token = tok.strip()
+            op_tok = raw.get("operator_token")
+            if isinstance(op_tok, str) and op_tok.strip():
+                operator_token = op_tok.strip()
             ready_url = raw.get("url") or raw.get("endpoint")
             if isinstance(ready_url, str) and ready_url.strip():
                 u = ready_url.strip().rstrip("/")
@@ -791,6 +919,7 @@ def discover_inkling_dev_endpoint(
             "available": False,
             "endpoint_url": None,
             "has_token": bearer_token is not None,
+            "has_operator_token": operator_token is not None,
             "dev_status": dev_status,
             "reason": f"GPU 0 Inkling dev server queued/bench-locked ({'; '.join(dev_status['why'])})",
         }
@@ -825,6 +954,8 @@ def discover_inkling_dev_endpoint(
                             "probe_url": probe_url,
                             "has_token": bearer_token is not None,
                             "bearer_token": bearer_token,
+                            "has_operator_token": operator_token is not None,
+                            "operator_token": operator_token,
                             "dev_status": dev_status,
                             "reason": "live_inkling_dev_ready",
                         }
@@ -835,9 +966,164 @@ def discover_inkling_dev_endpoint(
         "available": False,
         "endpoint_url": None,
         "has_token": bearer_token is not None,
+        "has_operator_token": operator_token is not None,
         "dev_status": dev_status,
         "reason": "no_live_inkling_dev_endpoint_reachable",
     }
+
+
+def _derive_editswap_base_url(endpoint_info: dict[str, Any] | None) -> str | None:
+    if not endpoint_info:
+        return None
+    explicit = endpoint_info.get("editswap_base_url")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().rstrip("/")
+    ep = endpoint_info.get("endpoint_url")
+    if isinstance(ep, str) and ep.strip():
+        u = ep.strip().rstrip("/")
+        if u.endswith("/v1/chat/completions"):
+            u = u[: -len("/v1/chat/completions")]
+        return u.rstrip("/")
+    return None
+
+
+def attempt_dev_editswap_hotload(
+    adapter_dir: Path | str,
+    endpoint_info: dict[str, Any] | None,
+    rollback: bool = False,
+    *,
+    edit_name: str = "forge-rsi-active",
+    expected_sha256: str | None = None,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Optimization #3: Authenticated EditSwap hot-load & atomic rollback on dev `:18309`/`:18485`.
+
+    - Strictly validates URL against safety guards (NEVER `:18307` prod GPU 1!).
+    - Uses CERE's operator EditSwap HTTP protocol:
+        - Activate: `POST {base_url}/v1/cere/edits/{edit_name}/on?expected_sha256={sha}`
+        - Rollback: `POST {base_url}/v1/cere/edits/{edit_name}/off`
+      authenticated with `Authorization: Bearer {operator_token}` from `/run/cere-inkling-dev/ready.json`.
+    - Gracefully records `hotload_status` in `{"loaded", "unsupported_or_skipped", "rolled_back"}`
+      without crashing if the current dev profile has EditSwap disabled or unmounted.
+    """
+    adapter_path = Path(adapter_dir)
+    base_url = _derive_editswap_base_url(endpoint_info)
+    if base_url:
+        # HARD FAIL-CLOSED SAFETY GUARD (blocks :18307, cere-t4, megapc-wsl, etc.)
+        validate_safety_guards(targets=[base_url])
+
+    if not endpoint_info or not endpoint_info.get("available") or not base_url:
+        return {
+            "hotload_status": "unsupported_or_skipped",
+            "reason": "dev_endpoint_unavailable",
+            "rollback": bool(rollback),
+            "edit_name": edit_name,
+            "adapter_dir": str(adapter_path),
+            "http_status": None,
+            "url": None,
+        }
+
+    op_token = endpoint_info.get("operator_token")
+    if not isinstance(op_token, str) or not op_token.strip():
+        return {
+            "hotload_status": "unsupported_or_skipped",
+            "reason": "missing_operator_token",
+            "rollback": bool(rollback),
+            "edit_name": edit_name,
+            "adapter_dir": str(adapter_path),
+            "http_status": None,
+            "url": None,
+        }
+
+    clean_sha = (expected_sha256 or "").removeprefix("sha256:").strip()
+    if not rollback and not clean_sha:
+        st_path = adapter_path / "adapter_model.safetensors"
+        if st_path.is_file():
+            clean_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
+
+    if rollback:
+        url = f"{base_url}/v1/cere/edits/{edit_name}/off"
+        payload_dict: dict[str, Any] = {
+            "adapter_dir": str(adapter_path),
+            "action": "rollback",
+            "edit_name": edit_name,
+        }
+    else:
+        qs = f"?expected_sha256={clean_sha}" if clean_sha else ""
+        url = f"{base_url}/v1/cere/edits/{edit_name}/on{qs}"
+        payload_dict = {
+            "adapter_dir": str(adapter_path),
+            "edit_name": edit_name,
+            "expected_sha256": clean_sha or None,
+        }
+
+    validate_safety_guards(targets=[url])
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload_dict).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {op_token.strip()}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = int(getattr(resp, "status", 200))
+            body = resp.read().decode("utf-8", errors="replace")[:240]
+        if 200 <= status < 300:
+            return {
+                "hotload_status": "rolled_back" if rollback else "loaded",
+                "reason": "editswap_off_200" if rollback else "editswap_on_200",
+                "rollback": bool(rollback),
+                "edit_name": edit_name,
+                "adapter_dir": str(adapter_path),
+                "expected_sha256": clean_sha or None,
+                "http_status": status,
+                "url": url,
+                "response_excerpt": body,
+            }
+        return {
+            "hotload_status": "unsupported_or_skipped",
+            "reason": f"http_status_{status}",
+            "rollback": bool(rollback),
+            "edit_name": edit_name,
+            "adapter_dir": str(adapter_path),
+            "expected_sha256": clean_sha or None,
+            "http_status": status,
+            "url": url,
+            "response_excerpt": body,
+        }
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        return {
+            "hotload_status": "unsupported_or_skipped",
+            "reason": f"http_error_{exc.code}",
+            "rollback": bool(rollback),
+            "edit_name": edit_name,
+            "adapter_dir": str(adapter_path),
+            "expected_sha256": clean_sha or None,
+            "http_status": int(exc.code),
+            "url": url,
+            "response_excerpt": body,
+        }
+    except Exception as exc:
+        return {
+            "hotload_status": "unsupported_or_skipped",
+            "reason": f"transport_error:{type(exc).__name__}",
+            "rollback": bool(rollback),
+            "edit_name": edit_name,
+            "adapter_dir": str(adapter_path),
+            "expected_sha256": clean_sha or None,
+            "http_status": None,
+            "url": url,
+            "response_excerpt": str(exc)[:180],
+        }
 
 
 def _synthesize_numpy_woud_adapter(
@@ -930,6 +1216,7 @@ def train_and_project_inkling_adapter(
     layers: str = "4..7",
     rank: int = 4,
     alpha: float = 8.0,
+    kl_lambda: float = 0.05,
     epochs: int = 2,
     max_samples: int = 16,
     seed: int = 42,
@@ -1023,6 +1310,8 @@ def train_and_project_inkling_adapter(
                 str(rank),
                 "--alpha",
                 str(alpha),
+                "--kl-lambda",
+                str(kl_lambda),
                 "--objective",
                 "dapo_opd",
                 "--epochs",
@@ -1119,6 +1408,11 @@ def train_and_project_inkling_adapter(
             seed=seed,
         )
 
+    train_meta.setdefault("layers_spec", layers)
+    train_meta.setdefault("rank", int(rank))
+    train_meta.setdefault("alpha", float(alpha))
+    train_meta.setdefault("kl_lambda", float(kl_lambda))
+
     # ALWAYS run real `.safetensors` orthogonal refusal projection on disk!
     proj_audit = project_safetensors_lora_b_orthogonal(
         weights_path,
@@ -1135,6 +1429,12 @@ def train_and_project_inkling_adapter(
         "projected_sha256": proj_audit["sha256_after"],
         "max_refusal_leakage_after": proj_audit["max_refusal_leakage_after"],
         "certified": proj_audit["certified"],
+        "lora_recipe": {
+            "layers": layers,
+            "rank": int(rank),
+            "alpha": float(alpha),
+            "kl_lambda": float(kl_lambda),
+        },
     }
 
 
@@ -1910,8 +2210,12 @@ def generate_multisample_rollouts(
     target_domain: str | None = None,
     domain_boost: float = 0.14,
     seed: int = 42,
+    max_workers: int = DEFAULT_ROLLOUT_MAX_WORKERS,
+    request_timeout_sec: float = DEFAULT_ROLLOUT_TIMEOUT_SEC,
 ) -> tuple[list[RolloutSample], list[dict[str, Any]]]:
-    """Execute k-sample (pass@1 & pass@4) rollouts via live Inkling dev endpoint or deterministic harness."""
+    """Execute k-sample (pass@1 & pass@4) rollouts via 8-way concurrent live Inkling dev HTTP
+    or deterministic offline harness, preserving strict deterministic ordering.
+    """
     samples: list[RolloutSample] = []
     probe_summaries: list[dict[str, Any]] = []
     live_url = (
@@ -1920,23 +2224,47 @@ def generate_multisample_rollouts(
         else None
     )
     bearer = endpoint_info.get("bearer_token") if endpoint_info else None
+    model_id = str((endpoint_info or {}).get("model_id") or "Inkling-2-Mini")
     if live_url:
         validate_safety_guards(targets=[live_url])
 
+    # Optimization #2: Execute all (probe, sample_idx) live HTTP calls concurrently via ThreadPoolExecutor
+    live_results: dict[tuple[int, int], str | None] = {}
+    if live_url and probes and k_samples > 0:
+        workers = max(1, min(int(max_workers), len(probes) * k_samples))
+
+        def _fetch_one(p_idx: int, s_idx: int, probe: VerifiableProbe) -> tuple[tuple[int, int], str | None]:
+            code_out = _query_live_dev_sample(
+                url=live_url,
+                bearer_token=bearer,
+                probe=probe,
+                model_id=model_id,
+                temperature=0.0 if s_idx == 0 else 0.45,
+                timeout_sec=request_timeout_sec,
+            )
+            return (p_idx, s_idx), code_out
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(_fetch_one, p_idx, s_idx, probe)
+                for p_idx, probe in enumerate(probes)
+                for s_idx in range(k_samples)
+            ]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    key, val = fut.result()
+                    live_results[key] = val
+                except Exception:
+                    continue
+
+    # Assemble results in strict deterministic (p_idx, s_idx) order!
     for p_idx, probe in enumerate(probes):
         task_passes = 0
+        live_hits = 0
         for s_idx in range(k_samples):
-            code: str | None = None
-            eval_src = "deterministic"
-            if live_url:
-                code = _query_live_dev_sample(
-                    url=live_url,
-                    bearer_token=bearer,
-                    probe=probe,
-                    temperature=0.0 if s_idx == 0 else 0.45,
-                )
-                if code is not None:
-                    eval_src = "live_inkling_dev"
+            code: str | None = live_results.get((p_idx, s_idx)) if live_url else None
+            if code is not None:
+                live_hits += 1
 
             if code is None:
                 eff = skill_level + (
@@ -1975,6 +2303,13 @@ def generate_multisample_rollouts(
                 )
             )
 
+        if live_hits == k_samples and k_samples > 0:
+            eval_src = "live_inkling_dev"
+        elif live_hits > 0:
+            eval_src = "live_inkling_dev_partial"
+        else:
+            eval_src = "deterministic"
+
         probe_summaries.append(
             {
                 "task_id": probe.task_id,
@@ -1984,6 +2319,7 @@ def generate_multisample_rollouts(
                 "pass_at_1": round(task_passes / max(k_samples, 1), 4),
                 "pass_at_4": 1.0 if task_passes > 0 else 0.0,
                 "eval_source": eval_src,
+                "live_hits": live_hits,
             }
         )
     return samples, probe_summaries
@@ -1994,23 +2330,26 @@ def _query_live_dev_sample(
     url: str,
     bearer_token: str | None,
     probe: VerifiableProbe,
+    model_id: str = "Inkling-2-Mini",
     temperature: float = 0.0,
-    timeout_sec: float = 10.0,
+    timeout_sec: float = DEFAULT_ROLLOUT_TIMEOUT_SEC,
 ) -> str | None:
     validate_safety_guards(targets=[url])
+    # Static, byte-identical system prompt prefix across all probes & samples
+    # maximizes Inkling's PagedAttention prefix-tree KV cache hit rate!
     payload = {
-        "model": "Inkling-2-Mini",
+        "model": model_id,
         "temperature": float(temperature),
         "max_tokens": 512,
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "Return ONLY valid, self-contained "
-                    f"{probe.language} code inside a single fenced code block."
-                ),
+                "content": SHARED_ROLLOUT_SYSTEM_PROMPT,
             },
-            {"role": "user", "content": probe.prompt},
+            {
+                "role": "user",
+                "content": f"Target language: {probe.language}\n\n{probe.prompt}",
+            },
         ],
     }
     headers = {"Content-Type": "application/json"}
@@ -2125,6 +2464,7 @@ class Wave1NasDonorDistiller:
         cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
         donor_server_url: str | None = None,
         split_suite: ThreeSplitEvalSuite | None = None,
+        donor_routing_weights: dict[str, float] | None = None,
     ) -> None:
         validate_safety_guards(
             targets=[donor_server_url] if donor_server_url else [],
@@ -2136,12 +2476,33 @@ class Wave1NasDonorDistiller:
         self.cere_math_bin = Path(cere_math_bin)
         self.donor_server_url = donor_server_url
         self.split_suite = split_suite
+        self.donor_routing_weights: dict[str, float] = {}
+        if donor_routing_weights:
+            self.set_donor_routing_weights(donor_routing_weights)
         self.output_path = self.out_dir / "nas_donor_distill.jsonl"
         self.counts_by_donor: dict[str, int] = {}
         self._seen_hashes: set[str] = self._load_existing_hashes()
         self.total_verified_emitted: int = len(self._seen_hashes)
         self.total_rejected_unverified: int = 0
         self.fresh_intake_emitted: int = 0
+        self.v4_meta_ingested: int = 0
+
+    def set_donor_routing_weights(self, weights: dict[str, Any]) -> dict[str, float]:
+        """Apply Level-4 Meta-RSI `donor_routing_weights` (expanded to concrete NAS donor slugs)."""
+        expanded: dict[str, float] = {}
+        for raw_key, raw_val in (weights or {}).items():
+            try:
+                val = max(0.0, float(raw_val))
+            except (TypeError, ValueError):
+                continue
+            key = str(raw_key).strip()
+            if key in V4_DONOR_WEIGHT_ALIASES:
+                for slug in V4_DONOR_WEIGHT_ALIASES[key]:
+                    expanded[slug] = max(expanded.get(slug, 0.0), val)
+            else:
+                expanded[key] = max(expanded.get(key, 0.0), val)
+        self.donor_routing_weights = expanded
+        return dict(self.donor_routing_weights)
 
     def _load_existing_hashes(self) -> set[str]:
         hashes: set[str] = set()
@@ -2212,9 +2573,28 @@ class Wave1NasDonorDistiller:
         domain: str,
         completed_donors: Sequence[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Select the best completed Wave-1 donor for `domain`."""
+        """Select the best completed Wave-1 donor for `domain` (modulated by v4 meta routing weights)."""
         by_slug = {d["slug"]: d for d in completed_donors}
-        for preferred in DOMAIN_DONOR_PREFERENCE.get(domain, ("qwen38-27b", "gpt-oss-20b")):
+        prefs = DOMAIN_DONOR_PREFERENCE.get(domain, ("qwen38-27b", "gpt-oss-20b"))
+        if self.donor_routing_weights and completed_donors:
+            best_donor: dict[str, Any] | None = None
+            best_score = -1.0
+            for d in completed_donors:
+                slug = d["slug"]
+                route_w = float(self.donor_routing_weights.get(slug, 0.0))
+                if slug in prefs:
+                    pref_rank = prefs.index(slug)
+                    domain_bonus = max(0.05, 0.25 - 0.07 * pref_rank)
+                else:
+                    domain_bonus = 0.0
+                score = 0.75 * route_w + domain_bonus
+                if score > best_score + 1e-12:
+                    best_score = score
+                    best_donor = d
+            if best_donor is not None and best_score > 0.0:
+                return best_donor
+
+        for preferred in prefs:
             if preferred in by_slug:
                 return by_slug[preferred]
         if completed_donors:
@@ -2527,6 +2907,473 @@ class Wave1NasDonorDistiller:
             "total_unique_pairs": len(self._seen_hashes),
             "counts_by_donor": dict(self.counts_by_donor),
         }
+
+    def ingest_v4_meta_split_a(
+        self,
+        *,
+        v4_meta_dir: Path,
+        extra_blocked_canary_ids: frozenset[str] = frozenset(),
+        extra_blocked_canary_hashes: frozenset[str] = frozenset(),
+        max_new_rows: int = 32,
+        iteration: int = 0,
+    ) -> dict[str, Any]:
+        """Optimization #4: Ingest v4 Meta-RSI `system2_to_system1_distill.jsonl` +
+        `adversarial_split_a_mine.jsonl` into Split-A training pool with strict zero Split-C
+        SHA-256 overlap enforcement.
+        """
+        v4_dir = Path(v4_meta_dir)
+        if not v4_dir.is_dir():
+            return {
+                "scanned": 0,
+                "v4_distill_ingested": 0,
+                "v4_adversarial_a_ingested": 0,
+                "canary_blocked": 0,
+                "total_ingested": 0,
+            }
+
+        completed_donors = self.discover_completed_wave1_donors()
+        blocked_ids: set[str] = set(extra_blocked_canary_ids)
+        blocked_hashes: set[str] = set(extra_blocked_canary_hashes)
+        if self.split_suite is not None:
+            blocked_ids.update(self.split_suite.sealed_canary_ids)
+            blocked_hashes.update(self.split_suite.sealed_canary_hashes)
+            for p in self.split_suite.sealed_canary:
+                blocked_hashes.add(hashlib.sha256(p.prompt.strip().encode("utf-8")).hexdigest())
+
+        # Also harvest any task_id / prompt hashes from v4's Split-C rotation file so they can NEVER leak!
+        v4_split_c_path = v4_dir / "adversarial_split_c_canary_rotation.jsonl"
+        if v4_split_c_path.is_file():
+            for line in v4_split_c_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    c_row = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                c_tid = str(c_row.get("task_id") or "").strip()
+                if c_tid:
+                    blocked_ids.add(c_tid)
+                c_prompt = str(c_row.get("prompt") or "").strip()
+                if c_prompt:
+                    blocked_hashes.add(_prompt_hash(c_prompt))
+                    blocked_hashes.add(hashlib.sha256(c_prompt.encode("utf-8")).hexdigest())
+                raw_psha = str(c_row.get("prompt_sha256") or "").removeprefix("sha256:").strip()
+                if raw_psha:
+                    blocked_hashes.add(raw_psha)
+
+        sources = (
+            ("system2_to_system1_distill.jsonl", "v4_system2_to_system1"),
+            ("adversarial_split_a_mine.jsonl", "v4_adversarial_split_a"),
+        )
+        scanned = 0
+        canary_blocked = 0
+        distill_added = 0
+        adv_a_added = 0
+        new_rows: list[dict[str, Any]] = []
+
+        for fname, tag in sources:
+            fpath = v4_dir / fname
+            if not fpath.is_file():
+                continue
+            try:
+                lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                if len(new_rows) >= max_new_rows:
+                    break
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    raw = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                scanned += 1
+                prompt = str(raw.get("prompt") or "").strip()
+                chosen = str(
+                    raw.get("target")
+                    or raw.get("oracle_source")
+                    or raw.get("chosen")
+                    or raw.get("verified_fix")
+                    or ""
+                ).strip()
+                rejected = str(
+                    raw.get("broken_code")
+                    or raw.get("rejected")
+                    or "# v4_baseline_unrepaired"
+                ).strip()
+                if len(prompt) < 12 or len(chosen) < 12:
+                    continue
+
+                split_val = str(raw.get("split") or "split_a_mine").strip().lower()
+                task_id = str(raw.get("task_id") or f"{tag}-{scanned}").strip()
+                norm_hash = _prompt_hash(prompt)
+                raw_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                declared_psha = str(raw.get("prompt_sha256") or "").removeprefix("sha256:").strip()
+
+                if (
+                    split_val in {"sealed_canary", "heldout", "canary", "select_dev", "split_c", "split_c_canary_rotation"}
+                    or "split_c" in split_val
+                    or task_id in blocked_ids
+                    or norm_hash in blocked_hashes
+                    or raw_hash in blocked_hashes
+                    or (declared_psha and declared_psha in blocked_hashes)
+                ):
+                    canary_blocked += 1
+                    continue
+
+                domain = str(raw.get("domain") or "compiler_diagnostic_minimal_patch")
+                if domain not in DOMAIN_TO_ASSET_ID:
+                    domain = "compiler_diagnostic_minimal_patch"
+                donor = self.select_donor_for_domain(domain, completed_donors)
+                dedupe_payload = {
+                    "task_id": task_id,
+                    "source_file": fname,
+                    "prompt_sha256": norm_hash,
+                    "chosen_sha256": hashlib.sha256(chosen.encode("utf-8")).hexdigest(),
+                }
+                pair_hash = compute_content_sha256(dedupe_payload)
+                if pair_hash in self._seen_hashes:
+                    continue
+
+                self._seen_hashes.add(pair_hash)
+                self.total_verified_emitted += 1
+                self.v4_meta_ingested += 1
+                self.counts_by_donor[donor["slug"]] = self.counts_by_donor.get(donor["slug"], 0) + 1
+                if tag == "v4_system2_to_system1":
+                    distill_added += 1
+                else:
+                    adv_a_added += 1
+                new_rows.append(
+                    {
+                        "schema": SCHEMA_NAS_DONOR_DISTILL,
+                        "pair_sha256": pair_hash,
+                        "timestamp_et": format_et(),
+                        "iteration": iteration,
+                        "split": "mine_train",
+                        "verified": True,
+                        "source_v4_file": fname,
+                        "v4_record_type": str(raw.get("record_type") or tag),
+                        "task_id": task_id,
+                        "domain": domain,
+                        "cere_code_asset_id": DOMAIN_TO_ASSET_ID[domain],
+                        "donor_model": donor["slug"],
+                        "donor_repo": donor["repo"],
+                        "donor_wave": donor["wave"],
+                        "verifier_lane": str(raw.get("lane") or tag),
+                        "verification_status": str(raw.get("verification_status") or "verified_v4_meta"),
+                        "prompt": prompt[:2400],
+                        "chosen": chosen[:2400],
+                        "rejected": rejected[:2400],
+                        "verified_fix": chosen[:2400],
+                    }
+                )
+            if len(new_rows) >= max_new_rows:
+                break
+
+        if new_rows:
+            _append_jsonl(self.output_path, new_rows)
+
+        return {
+            "scanned": scanned,
+            "v4_distill_ingested": distill_added,
+            "v4_adversarial_a_ingested": adv_a_added,
+            "canary_blocked": canary_blocked,
+            "total_ingested": len(new_rows),
+            "total_unique_pairs": len(self._seen_hashes),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Optimizations #4 & #6 — Level-4 Meta-RSI Cross-Wiring & Staging Adapter Pruning
+# ---------------------------------------------------------------------------
+
+
+def load_v4_meta_genome(v4_meta_dir: Path) -> dict[str, Any] | None:
+    """Load `<v4_meta_dir>/meta_genome.json` cleanly, returning normalized genome dict or None."""
+    genome_path = Path(v4_meta_dir) / "meta_genome.json"
+    if not genome_path.is_file():
+        return None
+    try:
+        raw = json.loads(genome_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    cur = raw.get("current_genome") if isinstance(raw.get("current_genome"), dict) else raw
+    out: dict[str, Any] = {
+        "source_path": str(genome_path),
+        "generation": int(cur.get("generation", 0)),
+        "best_genome_sha256": raw.get("best_genome_sha256"),
+    }
+    if "ucb1_exploration_c" in cur:
+        try:
+            out["ucb1_exploration_c"] = round(max(0.40, min(2.50, float(cur["ucb1_exploration_c"]))), 6)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(cur.get("donor_routing_weights"), dict):
+        out["donor_routing_weights"] = {
+            str(k): float(v)
+            for k, v in cur["donor_routing_weights"].items()
+            if isinstance(v, (int, float))
+        }
+    if "lora_vs_editswap_split" in cur:
+        try:
+            out["lora_vs_editswap_split"] = round(
+                max(0.15, min(0.85, float(cur["lora_vs_editswap_split"]))), 6
+            )
+        except (TypeError, ValueError):
+            pass
+    if isinstance(cur.get("curriculum_mix_weights"), dict):
+        out["curriculum_mix_weights"] = {
+            str(k): float(v)
+            for k, v in cur["curriculum_mix_weights"].items()
+            if isinstance(v, (int, float))
+        }
+    if isinstance(cur.get("target_difficulty_band"), list) and len(cur["target_difficulty_band"]) == 2:
+        try:
+            out["target_difficulty_band"] = [
+                float(cur["target_difficulty_band"][0]),
+                float(cur["target_difficulty_band"][1]),
+            ]
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def derive_dynamic_lora_recipe(
+    *,
+    iteration: int,
+    mutation_family: str,
+    v4_meta_genome: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Optimization #4: Dynamically rotate/mutate LoRA `(layers, rank, alpha, kl_lambda)`
+    across `4..7`, `6..17` (looped core), and `18..23` (epilogue) and ranks `4/8/12`
+    using MAP-Elites mutation family + Level-4 `meta_genome.json` parameters.
+    """
+    fam_idx = 0
+    if mutation_family in V3_MUTATION_FAMILIES["inkling_woud_lora_train"]:
+        fam_idx = V3_MUTATION_FAMILIES["inkling_woud_lora_train"].index(mutation_family)
+    gen_offset = int((v4_meta_genome or {}).get("generation", 0))
+    split_val = float((v4_meta_genome or {}).get("lora_vs_editswap_split", 0.50))
+
+    band_idx = (max(0, int(iteration) - 1) + fam_idx + gen_offset) % len(V35_LORA_LAYER_BANDS)
+    rank_idx = (fam_idx + (max(0, int(iteration) - 1) // len(V35_LORA_LAYER_BANDS)) + (1 if split_val >= 0.55 else 0)) % len(V35_LORA_RANKS)
+
+    layers = V35_LORA_LAYER_BANDS[band_idx]
+    rank = V35_LORA_RANKS[rank_idx]
+    alpha = float(rank * 2)
+    # Modulate KL anchor lambda smoothly between 0.03 and 0.09 based on mutation family + v4 split
+    base_kl = (0.05, 0.07, 0.04)[fam_idx % 3]
+    kl_lambda = round(max(0.02, min(0.10, base_kl + (0.50 - split_val) * 0.04)), 4)
+
+    return {
+        "layers": layers,
+        "rank": int(rank),
+        "alpha": float(alpha),
+        "kl_lambda": float(kl_lambda),
+        "mutation_family": mutation_family,
+        "v4_generation": gen_offset,
+    }
+
+
+def load_v4_extended_canary_audit(
+    v4_meta_dir: Path,
+    split_suite: ThreeSplitEvalSuite,
+) -> dict[str, Any]:
+    """Optimization #4: Load verified `adversarial_split_c_canary_rotation.jsonl` tasks
+    strictly enforcing SHA-256 disjointness from Split A (`mine_train` + v4 Split-A files).
+    """
+    v4_dir = Path(v4_meta_dir)
+    c_path = v4_dir / "adversarial_split_c_canary_rotation.jsonl"
+    if not c_path.is_file():
+        return {
+            "loaded_count": 0,
+            "rejected_split_a_overlap": 0,
+            "rejected_unverified": 0,
+            "tasks": [],
+            "task_ids": [],
+            "prompt_hashes": [],
+        }
+
+    # Build complete Split-A forbidden set (v3 Split-A + v4 Split-A JSONLs)
+    split_a_ids: set[str] = set(split_suite.mine_train_ids)
+    split_a_hashes: set[str] = set(split_suite.mine_train_hashes)
+    for p in split_suite.mine_train:
+        split_a_hashes.add(hashlib.sha256(p.prompt.strip().encode("utf-8")).hexdigest())
+
+    for a_fname in ("adversarial_split_a_mine.jsonl", "system2_to_system1_distill.jsonl"):
+        a_path = v4_dir / a_fname
+        if not a_path.is_file():
+            continue
+        for line in a_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                arow = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            atid = str(arow.get("task_id") or "").strip()
+            if atid:
+                split_a_ids.add(atid)
+            aprompt = str(arow.get("prompt") or "").strip()
+            if aprompt:
+                split_a_hashes.add(_prompt_hash(aprompt))
+                split_a_hashes.add(hashlib.sha256(aprompt.encode("utf-8")).hexdigest())
+            apsha = str(arow.get("prompt_sha256") or "").removeprefix("sha256:").strip()
+            if apsha:
+                split_a_hashes.add(apsha)
+
+    verified_statuses = {
+        "z3_proved",
+        "cbmc_bounded_safe",
+        "python_tests_passed",
+        "compiler_and_tests_passed",
+        "verified",
+    }
+    tasks: list[dict[str, Any]] = []
+    task_ids: list[str] = []
+    prompt_hashes: list[str] = []
+    rejected_overlap = 0
+    rejected_unverified = 0
+
+    for line in c_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            row = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        status = str(row.get("verification_status") or "").strip().lower()
+        is_verified = bool(row.get("verified")) or status in verified_statuses
+        prompt = str(row.get("prompt") or "").strip()
+        oracle = str(row.get("oracle_source") or row.get("target") or "").strip()
+        if not is_verified or not prompt or not oracle:
+            rejected_unverified += 1
+            continue
+
+        tid = str(row.get("task_id") or f"v4-canary-{len(tasks) + 1}").strip()
+        norm_h = _prompt_hash(prompt)
+        raw_h = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        declared_h = str(row.get("prompt_sha256") or "").removeprefix("sha256:").strip()
+
+        if (
+            tid in split_a_ids
+            or norm_h in split_a_hashes
+            or raw_h in split_a_hashes
+            or (declared_h and declared_h in split_a_hashes)
+        ):
+            rejected_overlap += 1
+            continue
+
+        task_ids.append(tid)
+        prompt_hashes.append(norm_h)
+        tasks.append(
+            {
+                "task_id": tid,
+                "domain": str(row.get("domain") or "unknown"),
+                "lane": str(row.get("lane") or "unknown"),
+                "difficulty_level": int(row.get("difficulty_level", 1)),
+                "prompt_sha256": norm_h,
+                "verification_status": status or "verified",
+            }
+        )
+
+    return {
+        "loaded_count": len(tasks),
+        "rejected_split_a_overlap": rejected_overlap,
+        "rejected_unverified": rejected_unverified,
+        "tasks": tasks,
+        "task_ids": task_ids,
+        "prompt_hashes": prompt_hashes,
+    }
+
+
+def prune_staging_adapters(
+    out_dir: Path,
+    *,
+    active_adapter_dir: str | Path | None = None,
+    promoted_history: Sequence[str | Path] = (),
+    map_elites: MapElitesArchive | None = None,
+    portfolio: DomainPortfolioAccumulator | None = None,
+    keep_last_n: int = DEFAULT_ADAPTER_KEEP_LAST_N,
+) -> dict[str, Any]:
+    """Optimization #6: Prune stale rejected `adapter_iter_*` directories in `<out_dir>`.
+
+    Retains ONLY:
+      1. The current active/promoted best adapter,
+      2. The last `keep_last_n` promoted rollback epochs, and
+      3. Any adapter referenced by `MapElitesArchive` or `DomainPortfolioAccumulator`.
+    """
+    base = Path(out_dir)
+    validate_safety_guards(write_paths=[base])
+    if not base.is_dir():
+        return {
+            "adapters_pruned": 0,
+            "adapters_retained": 0,
+            "pruned_dirs": [],
+            "retained_dirs": [],
+            "protected_dirs": [],
+            "keep_last_n": int(keep_last_n),
+        }
+
+    protected: set[str] = set()
+    if active_adapter_dir:
+        protected.add(Path(active_adapter_dir).name)
+
+    # Deduplicate promoted_history preserving order, keep last `keep_last_n`
+    seen_hist: list[str] = []
+    for item in promoted_history:
+        name = Path(item).name
+        if not name:
+            continue
+        if name in seen_hist:
+            seen_hist.remove(name)
+        seen_hist.append(name)
+    if keep_last_n > 0:
+        for name in seen_hist[-int(keep_last_n) :]:
+            protected.add(name)
+
+    if map_elites is not None:
+        for entry in map_elites.elites.values():
+            ad = (entry.metadata or {}).get("adapter_dir")
+            if ad:
+                protected.add(Path(str(ad)).name)
+            elif entry.track == "inkling_woud_lora_train" and entry.iteration > 0:
+                protected.add(f"adapter_iter_{entry.iteration:03d}")
+
+    if portfolio is not None:
+        for asset in portfolio.winners.values():
+            ad = getattr(asset, "adapter_dir", None)
+            if ad:
+                protected.add(Path(str(ad)).name)
+            elif asset.track == "inkling_woud_lora_train" and asset.iteration > 0:
+                protected.add(f"adapter_iter_{asset.iteration:03d}")
+
+    pruned_dirs: list[str] = []
+    retained_dirs: list[str] = []
+
+    for cand in sorted(base.glob("adapter_iter_*")):
+        if not cand.is_dir() or cand.is_symlink():
+            continue
+        if cand.name in protected:
+            retained_dirs.append(cand.name)
+        else:
+            shutil.rmtree(cand)
+            pruned_dirs.append(cand.name)
+
+    return {
+        "adapters_pruned": len(pruned_dirs),
+        "adapters_retained": len(retained_dirs),
+        "pruned_dirs": pruned_dirs,
+        "retained_dirs": retained_dirs,
+        "protected_dirs": sorted(protected),
+        "keep_last_n": int(keep_last_n),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2935,8 +3782,8 @@ class PerVisitEditSwapEngine:
 
 
 class CereMathRsiV3Controller:
-    """Orchestrates all 6 RSI v3 upgrades with decoupled CPU & GPU-0 execution planes,
-    3-split sealed-canary hygiene, RLVR health gating, live CITB gating, and ET reporting.
+    """Orchestrates all 6 RSI v3 upgrades + v3.5 optimizations (persistent state, 8-way concurrent
+    rollouts, dev EditSwap hot-load/rollback, v3<->v4 meta cross-wiring, and adapter pruning).
     """
 
     def __init__(
@@ -2957,6 +3804,10 @@ class CereMathRsiV3Controller:
         advance_pipelines: bool = False,
         patience: int = 4,
         seed: int = 42,
+        v4_meta_dir: Path | None = None,
+        rollout_max_workers: int = DEFAULT_ROLLOUT_MAX_WORKERS,
+        keep_last_n_adapters: int = DEFAULT_ADAPTER_KEEP_LAST_N,
+        endpoint_discovery: dict[str, Any] | None = None,
     ) -> None:
         if eval_mode not in {"live", "deterministic"}:
             raise ValueError(f"Unsupported eval_mode {eval_mode!r}; expected 'live' or 'deterministic'")
@@ -2968,6 +3819,8 @@ class CereMathRsiV3Controller:
         self.inkling_config_path = Path(inkling_config_path)
         self.run_real_trainer_cpu = bool(run_real_trainer_cpu)
         self.seed = int(seed)
+        self.rollout_max_workers = max(1, int(rollout_max_workers))
+        self.keep_last_n_adapters = max(0, int(keep_last_n_adapters))
 
         validate_safety_guards(
             targets=[donor_server_url] if donor_server_url else [],
@@ -2977,6 +3830,8 @@ class CereMathRsiV3Controller:
 
         self.refusal_basis, self.refusal_basis_source = load_refusal_subspace(refusal_subspace_path)
         self.split_suite = ThreeSplitEvalSuite.from_probe_bank(V3_EXPANDED_PROBE_BANK)
+        self._effective_sealed_canary_ids: frozenset[str] = self.split_suite.sealed_canary_ids
+
         self.scheduler = DecoupledBanditScheduler(patience=patience)
         self.map_elites = MapElitesArchive(dead_family_strike_limit=2)
         self.citb_gate = LiveCitbGate(cere_math_bin=self.cere_math_bin)
@@ -2986,7 +3841,24 @@ class CereMathRsiV3Controller:
         )
         self.portfolio = DomainPortfolioAccumulator()
 
-        self._endpoint_discovery: dict[str, Any] = discover_inkling_dev_endpoint()
+        # Optimization #1: Persistent Cross-Run State (`rsi_v3_state.json`)
+        self.state_path = self.out_dir / "rsi_v3_state.json"
+        self.global_iter_cursor: int = 0
+        self.domain_cursor: int = 0
+        self.cpu_step_cursor: int = 0
+        self.gpu_step_cursor: int = 0
+        self.runs_completed: int = 0
+        self.active_adapter_dir: str | None = None
+        self.promoted_adapter_history: list[str] = []
+        self._state_loaded: bool = False
+        self._state_load_status: str = "fresh"
+        self._load_persistent_state()
+
+        self._endpoint_discovery: dict[str, Any] = (
+            dict(endpoint_discovery)
+            if endpoint_discovery is not None
+            else discover_inkling_dev_endpoint()
+        )
         live_ready = self.eval_mode == "live" and bool(self._endpoint_discovery.get("available"))
         curriculum_eval_mode = "live_inkling" if live_ready else "deterministic"
         curriculum_url = (
@@ -3030,13 +3902,159 @@ class CereMathRsiV3Controller:
             inkling_profile_path=inkling_profile_path,
         )
 
+        # Optimization #4: v3 <-> v4 Level-4 Meta-RSI Cross-Wiring
+        self.v4_meta_dir: Path | None = (
+            Path(v4_meta_dir)
+            if v4_meta_dir is not None
+            else (DEFAULT_V4_META_DIR if self.eval_mode == "live" else None)
+        )
+        self.v4_meta_genome: dict[str, Any] | None = None
+        self.extended_canary_audit: dict[str, Any] = {
+            "loaded_count": 0,
+            "rejected_split_a_overlap": 0,
+            "rejected_unverified": 0,
+            "tasks": [],
+            "task_ids": [],
+            "prompt_hashes": [],
+        }
+        self._v4_cross_wiring_summary: dict[str, Any] = self._apply_v4_meta_cross_wiring()
+
         self.ledger_path = self.out_dir / "cere_math_rsi_v3_ledger.jsonl"
         self.report_path = self.out_dir / "CERE_MATH_RSI_V3_REPORT.md"
         self._ledger_rows: list[dict[str, Any]] = []
         self._last_adapter_audit: dict[str, Any] | None = None
+        self._last_hotload_audit: dict[str, Any] | None = None
         self._last_per_visit_audit: dict[str, Any] | None = None
         self._last_rlvr_report: RlvrHealthReport | None = None
         self._last_hygiene_decision: PromotionHygieneDecision | None = None
+        self._last_prune_report: dict[str, Any] = {
+            "adapters_pruned": 0,
+            "adapters_retained": 0,
+            "pruned_dirs": [],
+            "retained_dirs": [],
+            "protected_dirs": [],
+            "keep_last_n": self.keep_last_n_adapters,
+        }
+
+    def _load_persistent_state(self) -> None:
+        """Load `<out_dir>/rsi_v3_state.json` if present (gracefully ignoring corrupt/missing state)."""
+        if not self.state_path.is_file():
+            self._state_loaded = False
+            self._state_load_status = "fresh"
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("state root must be a JSON object")
+            if isinstance(raw.get("scheduler"), dict):
+                self.scheduler = DecoupledBanditScheduler.from_dict(raw["scheduler"])
+            if isinstance(raw.get("map_elites"), dict):
+                self.map_elites = MapElitesArchive.from_dict(raw["map_elites"])
+            if isinstance(raw.get("portfolio"), dict):
+                self.portfolio = DomainPortfolioAccumulator.from_dict(raw["portfolio"])
+            self.global_iter_cursor = max(0, int(raw.get("global_iter_cursor", 0)))
+            self.domain_cursor = max(0, int(raw.get("domain_cursor", self.global_iter_cursor)))
+            self.cpu_step_cursor = max(0, int(raw.get("cpu_step_cursor", 0)))
+            self.gpu_step_cursor = max(0, int(raw.get("gpu_step_cursor", 0)))
+            self.runs_completed = max(0, int(raw.get("runs_completed", 0)))
+            act = raw.get("active_adapter_dir")
+            self.active_adapter_dir = str(act) if isinstance(act, str) and act.strip() else None
+            hist = raw.get("promoted_adapter_history")
+            if isinstance(hist, list):
+                self.promoted_adapter_history = [str(x) for x in hist if isinstance(x, str) and x.strip()]
+            self._state_loaded = True
+            self._state_load_status = "loaded"
+        except Exception:
+            # Gracefully ignore corrupt state and proceed cleanly with fresh objects
+            self._state_loaded = False
+            self._state_load_status = "corrupt_ignored"
+
+    def _save_persistent_state(self) -> None:
+        """Atomically persist cross-run controller, bandit, MAP-Elites, and portfolio state."""
+        payload = {
+            "schema": SCHEMA_RSI_V3_STATE,
+            "updated_at_et": format_et(),
+            "runs_completed": int(self.runs_completed),
+            "global_iter_cursor": int(self.global_iter_cursor),
+            "domain_cursor": int(self.domain_cursor),
+            "cpu_step_cursor": int(self.cpu_step_cursor),
+            "gpu_step_cursor": int(self.gpu_step_cursor),
+            "active_adapter_dir": self.active_adapter_dir,
+            "promoted_adapter_history": list(self.promoted_adapter_history[-20:]),
+            "scheduler": self.scheduler.to_dict(),
+            "map_elites": self.map_elites.to_dict(),
+            "portfolio": self.portfolio.to_dict(),
+        }
+        _atomic_write_text(
+            self.state_path,
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        )
+
+    def _apply_v4_meta_cross_wiring(self) -> dict[str, Any]:
+        """Load v4 Meta-RSI genome + Split-A distillation/mining + Split-C canary rotation audit."""
+        if self.v4_meta_dir is None or not self.v4_meta_dir.is_dir():
+            return {
+                "enabled": False,
+                "v4_meta_dir": str(self.v4_meta_dir) if self.v4_meta_dir else None,
+                "meta_genome_loaded": False,
+                "ucb1_exploration_c": self.scheduler.cpu_bandit.exploration_c,
+                "donor_routing_weights": {},
+                "split_a_ingest": {
+                    "scanned": 0,
+                    "v4_distill_ingested": 0,
+                    "v4_adversarial_a_ingested": 0,
+                    "canary_blocked": 0,
+                    "total_ingested": 0,
+                },
+                "extended_canary_audit": {
+                    "loaded_count": 0,
+                    "rejected_split_a_overlap": 0,
+                    "rejected_unverified": 0,
+                    "task_ids": [],
+                },
+            }
+
+        genome = load_v4_meta_genome(self.v4_meta_dir)
+        self.v4_meta_genome = genome
+        applied_weights: dict[str, float] = {}
+        if genome is not None:
+            if "ucb1_exploration_c" in genome:
+                self.scheduler.set_exploration_c(float(genome["ucb1_exploration_c"]))
+            if "donor_routing_weights" in genome:
+                applied_weights = self.donor_distiller.set_donor_routing_weights(
+                    genome["donor_routing_weights"]
+                )
+
+        ext_canary = load_v4_extended_canary_audit(self.v4_meta_dir, self.split_suite)
+        self.extended_canary_audit = ext_canary
+        if ext_canary["task_ids"]:
+            self._effective_sealed_canary_ids = frozenset(
+                set(self.split_suite.sealed_canary_ids) | set(ext_canary["task_ids"])
+            )
+
+        ingest_res = self.donor_distiller.ingest_v4_meta_split_a(
+            v4_meta_dir=self.v4_meta_dir,
+            extra_blocked_canary_ids=frozenset(ext_canary["task_ids"]),
+            extra_blocked_canary_hashes=frozenset(ext_canary["prompt_hashes"]),
+            max_new_rows=32,
+            iteration=self.global_iter_cursor,
+        )
+
+        return {
+            "enabled": True,
+            "v4_meta_dir": str(self.v4_meta_dir),
+            "meta_genome_loaded": genome is not None,
+            "meta_genome_generation": int(genome["generation"]) if genome else None,
+            "ucb1_exploration_c": self.scheduler.cpu_bandit.exploration_c,
+            "donor_routing_weights": applied_weights,
+            "split_a_ingest": ingest_res,
+            "extended_canary_audit": {
+                "loaded_count": ext_canary["loaded_count"],
+                "rejected_split_a_overlap": ext_canary["rejected_split_a_overlap"],
+                "rejected_unverified": ext_canary["rejected_unverified"],
+                "task_ids": list(ext_canary["task_ids"]),
+            },
+        }
 
     def _run_cpu_track(
         self,
@@ -3096,6 +4114,7 @@ class CereMathRsiV3Controller:
         track: str,
         iteration: int,
         domain: str,
+        mutation_family: str = "woud_lora_r4_orth_kl05",
     ) -> dict[str, Any]:
         if track == "nas_donor_failure_distill":
             # Evaluate Split A (`mine_train`) ONLY to harvest real failures
@@ -3152,16 +4171,22 @@ class CereMathRsiV3Controller:
                 else self.curriculum_engine.curriculum_path
             )
             adapter_dir = self.out_dir / f"adapter_iter_{iteration:03d}"
+            lora_recipe = derive_dynamic_lora_recipe(
+                iteration=iteration,
+                mutation_family=mutation_family,
+                v4_meta_genome=self.v4_meta_genome,
+            )
             adapter_audit = train_and_project_inkling_adapter(
                 trajectories_path=traj_src,
                 out_dir=adapter_dir,
                 refusal_basis=self.refusal_basis,
-                sealed_canary_ids=self.split_suite.sealed_canary_ids,
+                sealed_canary_ids=self._effective_sealed_canary_ids,
                 run_real_trainer=self.run_real_trainer_cpu,
                 device="cpu",
-                layers="4..7",
-                rank=4,
-                alpha=8.0,
+                layers=lora_recipe["layers"],
+                rank=lora_recipe["rank"],
+                alpha=lora_recipe["alpha"],
+                kl_lambda=lora_recipe["kl_lambda"],
                 epochs=2,
                 max_samples=12,
                 seed=self.seed + iteration * 31,
@@ -3169,7 +4194,31 @@ class CereMathRsiV3Controller:
             )
             self._last_adapter_audit = adapter_audit
 
-            # Run multi-sample pass@1 / pass@4 rollouts on Split B (select_dev) & Split C (sealed_canary)
+            # Optimization #3: Attempt dev :18309/:18485 EditSwap hot-load before Split-B/C rollouts!
+            if (
+                self.eval_mode == "live"
+                and self._endpoint_discovery.get("available")
+                and self._endpoint_discovery.get("operator_token")
+            ):
+                hotload_res = attempt_dev_editswap_hotload(
+                    adapter_dir,
+                    self._endpoint_discovery,
+                    rollback=False,
+                    expected_sha256=adapter_audit["projected_sha256"],
+                )
+            else:
+                hotload_res = {
+                    "hotload_status": "unsupported_or_skipped",
+                    "reason": "deterministic_or_missing_operator_token",
+                    "rollback": False,
+                    "edit_name": "forge-rsi-active",
+                    "adapter_dir": str(adapter_dir),
+                    "http_status": None,
+                    "url": None,
+                }
+            self._last_hotload_audit = hotload_res
+
+            # Run 8-way concurrent multi-sample pass@1 / pass@4 rollouts on Split B & Split C
             dev_samples, dev_summary = generate_multisample_rollouts(
                 probes=self.split_suite.select_dev,
                 verifier_engine=self.curriculum_engine,
@@ -3180,6 +4229,7 @@ class CereMathRsiV3Controller:
                 target_domain=domain,
                 domain_boost=0.14,
                 seed=self.seed + iteration * 101,
+                max_workers=self.rollout_max_workers,
             )
             rlvr_report = self.rlvr_gate.evaluate(
                 dev_samples,
@@ -3198,6 +4248,7 @@ class CereMathRsiV3Controller:
                 target_domain=domain,
                 domain_boost=0.12,
                 seed=self.seed + iteration * 211,
+                max_workers=self.rollout_max_workers,
             )
             canary_p4 = (
                 sum(1 for t in {s.task_id for s in canary_samples} if any(s.passed for s in canary_samples if s.task_id == t))
@@ -3213,6 +4264,8 @@ class CereMathRsiV3Controller:
                 "rlvr_report": rlvr_report,
                 "adapter_certified": bool(adapter_audit["certified"]),
                 "refusal_leakage_after": float(adapter_audit["max_refusal_leakage_after"]),
+                "adapter_dir": str(adapter_dir),
+                "hotload_result": hotload_res,
                 "details": {
                     "adapter_audit": {
                         "mode": adapter_audit["training"]["mode"],
@@ -3221,7 +4274,9 @@ class CereMathRsiV3Controller:
                         "max_refusal_leakage_after": adapter_audit["max_refusal_leakage_after"],
                         "min_norm_retention": adapter_audit["projection"]["min_norm_retention"],
                         "certified": adapter_audit["certified"],
+                        "lora_recipe": lora_recipe,
                     },
+                    "editswap_hotload": hotload_res,
                     "rlvr": rlvr_report.to_dict(),
                     "dev_rollout_tasks": len(dev_summary),
                 },
@@ -3236,7 +4291,7 @@ class CereMathRsiV3Controller:
         )
         self._last_per_visit_audit = pv_res.to_summary_dict()
 
-        # Run multi-sample rollouts on Split B & Split C to check RLVR calibration + canary hygiene
+        # Run 8-way concurrent multi-sample rollouts on Split B to check RLVR calibration
         dev_samples, _ = generate_multisample_rollouts(
             probes=self.split_suite.select_dev,
             verifier_engine=self.curriculum_engine,
@@ -3247,6 +4302,7 @@ class CereMathRsiV3Controller:
             target_domain=domain,
             domain_boost=0.16,
             seed=self.seed + iteration * 307,
+            max_workers=self.rollout_max_workers,
         )
         rlvr_report = self.rlvr_gate.evaluate(
             dev_samples,
@@ -3287,7 +4343,8 @@ class CereMathRsiV3Controller:
         if track is None:
             return {"skipped": True, "plane": plane, "reason": "all_tracks_retired"}
 
-        domain = ALL_DOMAIN_NAMES[(global_iter - 1) % len(ALL_DOMAIN_NAMES)]
+        domain = ALL_DOMAIN_NAMES[self.domain_cursor % len(ALL_DOMAIN_NAMES)]
+        self.domain_cursor += 1
         rep_kind = V3_TRACK_REPRESENTATION[track]
         fam_candidates = V3_MUTATION_FAMILIES[track]
         mutation_family = self.map_elites.choose_active_family(fam_candidates, step_index)
@@ -3295,7 +4352,12 @@ class CereMathRsiV3Controller:
         if plane == "cpu":
             step_out = self._run_cpu_track(track=track, iteration=global_iter, domain=domain)
         else:
-            step_out = self._run_gpu0_track(track=track, iteration=global_iter, domain=domain)
+            step_out = self._run_gpu0_track(
+                track=track,
+                iteration=global_iter,
+                domain=domain,
+                mutation_family=mutation_family,
+            )
 
         # Upgrade #3: Strict 3-split sealed canary promotion hygiene gate!
         hygiene = self.split_suite.evaluate_promotion_hygiene(
@@ -3326,7 +4388,27 @@ class CereMathRsiV3Controller:
             citb_res.promoted and hygiene.promoted and rlvr_ok and adapter_ok and per_visit_ok
         )
 
+        # Optimization #3: Automatic rollback if dev adapter was hot-loaded and any gate failed!
+        hotload_res = step_out.get("hotload_result")
+        if (
+            isinstance(hotload_res, dict)
+            and hotload_res.get("hotload_status") == "loaded"
+            and (not hygiene.promoted or not rlvr_ok or not adapter_ok or not citb_res.promoted)
+        ):
+            rollback_res = attempt_dev_editswap_hotload(
+                step_out.get("adapter_dir") or self.out_dir,
+                self._endpoint_discovery,
+                rollback=True,
+            )
+            step_out["details"]["editswap_rollback"] = rollback_res
+            if rollback_res.get("hotload_status") == "rolled_back":
+                hotload_res["hotload_status"] = "rolled_back"
+                self._last_hotload_audit = rollback_res
+
         # MAP-Elites updates on Split-B select_dev quality (never leaking Split C into selection!)
+        entry_meta: dict[str, Any] = {}
+        if step_out.get("adapter_dir"):
+            entry_meta["adapter_dir"] = str(step_out["adapter_dir"])
         map_entry = MapEliteEntry(
             domain_cluster=domain,
             representation_kind=rep_kind,
@@ -3338,6 +4420,7 @@ class CereMathRsiV3Controller:
             compute_efficiency_multiplier=citb_res.compute_efficiency_multiplier,
             regression_rate=step_out["canary_regression_rate"],
             iteration=global_iter,
+            metadata=entry_meta,
         )
         map_res = self.map_elites.submit(
             map_entry,
@@ -3369,8 +4452,16 @@ class CereMathRsiV3Controller:
                 iteration=global_iter,
                 timestamp_et=ts_et,
                 subspace_signature=step_out.get("subspace_signature"),
+                adapter_dir=(str(step_out["adapter_dir"]) if step_out.get("adapter_dir") else None),
             )
             port_res = self.portfolio.consider_promotion(asset, citb_result=citb_res)
+            if step_out.get("adapter_dir"):
+                ad_name = Path(str(step_out["adapter_dir"])).name
+                if ad_name in self.promoted_adapter_history:
+                    self.promoted_adapter_history.remove(ad_name)
+                self.promoted_adapter_history.append(ad_name)
+                if port_res.get("promoted") or self.active_adapter_dir is None:
+                    self.active_adapter_dir = ad_name
         else:
             reasons: list[str] = []
             if not hygiene.promoted:
@@ -3417,18 +4508,44 @@ class CereMathRsiV3Controller:
         return row
 
     def run(self, *, cpu_iters: int = 6, gpu_iters: int = 4) -> dict[str, Any]:
-        """Run decoupled CPU-plane and GPU-0-plane iterations, write JSONL ledger & ET report."""
+        """Run decoupled CPU-plane and GPU-0-plane iterations, prune staging adapters,
+        persist state, and write JSONL ledger & ET report.
+        """
         started_et = format_et()
         t_start = time.monotonic()
-        global_iter = 0
+        run_start_cursor = self.global_iter_cursor
 
-        for idx in range(1, max(0, int(cpu_iters)) + 1):
-            global_iter += 1
-            self._execute_plane_step(plane="cpu", step_index=idx, global_iter=global_iter)
+        for _ in range(max(0, int(cpu_iters))):
+            self.global_iter_cursor += 1
+            self.cpu_step_cursor += 1
+            self._execute_plane_step(
+                plane="cpu",
+                step_index=self.cpu_step_cursor,
+                global_iter=self.global_iter_cursor,
+            )
 
-        for idx in range(1, max(0, int(gpu_iters)) + 1):
-            global_iter += 1
-            self._execute_plane_step(plane="gpu0", step_index=idx, global_iter=global_iter)
+        for _ in range(max(0, int(gpu_iters))):
+            self.global_iter_cursor += 1
+            self.gpu_step_cursor += 1
+            self._execute_plane_step(
+                plane="gpu0",
+                step_index=self.gpu_step_cursor,
+                global_iter=self.global_iter_cursor,
+            )
+
+        # Optimization #6: Prune stale rejected staging adapter directories
+        self._last_prune_report = prune_staging_adapters(
+            self.out_dir,
+            active_adapter_dir=self.active_adapter_dir,
+            promoted_history=self.promoted_adapter_history,
+            map_elites=self.map_elites,
+            portfolio=self.portfolio,
+            keep_last_n=self.keep_last_n_adapters,
+        )
+
+        # Optimization #1: Atomically save persistent cross-run state
+        self.runs_completed += 1
+        self._save_persistent_state()
 
         finished_et = format_et()
         total_wall_sec = round(time.monotonic() - t_start, 3)
@@ -3447,9 +4564,23 @@ class CereMathRsiV3Controller:
             "cpu_iters_requested": int(cpu_iters),
             "gpu_iters_requested": int(gpu_iters),
             "iterations_completed": len(self._ledger_rows),
+            "run_iter_range": [run_start_cursor + 1, self.global_iter_cursor],
+            "persistent_state": {
+                "state_path": str(self.state_path),
+                "loaded_from_disk": self._state_loaded,
+                "state_load_status": self._state_load_status,
+                "runs_completed": self.runs_completed,
+                "global_iter_cursor": self.global_iter_cursor,
+                "domain_cursor": self.domain_cursor,
+                "active_adapter_dir": self.active_adapter_dir,
+                "promoted_adapter_history": list(self.promoted_adapter_history[-10:]),
+            },
+            "v4_meta_cross_wiring": self._v4_cross_wiring_summary,
             "refusal_basis_source": self.refusal_basis_source,
             "endpoint_discovery": {
-                k: v for k, v in self._endpoint_discovery.items() if k != "bearer_token"
+                k: v
+                for k, v in self._endpoint_discovery.items()
+                if k not in {"bearer_token", "operator_token"}
             },
             "three_split_hygiene": self.split_suite.metadata(),
             "last_hygiene_decision": (
@@ -3474,11 +4605,16 @@ class CereMathRsiV3Controller:
                     "max_refusal_leakage_after": self._last_adapter_audit["max_refusal_leakage_after"],
                     "min_norm_retention": self._last_adapter_audit["projection"]["min_norm_retention"],
                     "certified": self._last_adapter_audit["certified"],
+                    "lora_recipe": self._last_adapter_audit.get("lora_recipe"),
                 }
                 if self._last_adapter_audit
                 else None
             ),
+            "last_editswap_hotload": self._last_hotload_audit,
             "last_per_visit_editswap": self._last_per_visit_audit,
+            "adapters_pruned": self._last_prune_report["adapters_pruned"],
+            "adapters_retained": self._last_prune_report["adapters_retained"],
+            "adapter_retention": self._last_prune_report,
             "nas_donor_distill": {
                 "output_path": str(self.donor_distiller.output_path),
                 "total_verified_emitted": self.donor_distiller.total_verified_emitted,
@@ -3511,6 +4647,10 @@ class CereMathRsiV3Controller:
         moe = summary["moe_router_redundancy_plan"]
         dyn = summary["dynamics_anchor"]
         intel = summary["intelligence_anchor"]
+        pstate = summary.get("persistent_state") or {}
+        v4meta = summary.get("v4_meta_cross_wiring") or {}
+        hotload = summary.get("last_editswap_hotload")
+        retention = summary.get("adapter_retention") or {}
 
         lines = [
             "# CERE-Math RSI v3 Autonomous Run Report",
@@ -3519,12 +4659,17 @@ class CereMathRsiV3Controller:
             f"- **Finished (ET):** `{summary['finished_et']}`",
             f"- **Eval Mode:** `{summary['eval_mode']}`",
             f"- **Iterations:** CPU=`{summary['cpu_iters_requested']}`, GPU-0=`{summary['gpu_iters_requested']}` "
-            f"(total=`{summary['iterations_completed']}`, wall=`{summary['total_wall_sec']}s`)",
+            f"(total=`{summary['iterations_completed']}`, global_cursor=`{pstate.get('global_iter_cursor', summary['iterations_completed'])}`, "
+            f"domain_cursor=`{pstate.get('domain_cursor', summary['iterations_completed'])}`, wall=`{summary['total_wall_sec']}s`)",
+            f"- **Persistent State:** status=`{pstate.get('state_load_status', 'fresh')}`, "
+            f"runs_completed=`{pstate.get('runs_completed', 1)}`, path=`{pstate.get('state_path', '')}`",
             f"- **Refusal Subspace Source:** `{summary['refusal_basis_source']}`",
             f"- **Inkling Dev Endpoint Discovery:** available=`{ep.get('available')}`, "
             f"state=`{(ep.get('dev_status') or {}).get('state')}`, reason=`{ep.get('reason')}`",
             f"- **14-Domain CERE-CODE Portfolio:** `{port['domains_covered']}/{port['total_cere_code_domains']}` "
             f"(mean CITB gap=`{port['mean_citb_gap_recovered']:.4f}`)",
+            f"- **Staging Adapter Retention:** pruned=`{summary.get('adapters_pruned', 0)}`, "
+            f"retained=`{summary.get('adapters_retained', 0)}` (keep_last_n=`{retention.get('keep_last_n', DEFAULT_ADAPTER_KEEP_LAST_N)}`)",
             "",
             "## 1. Decoupled CPU vs. GPU-0 Bandits (Strictly Incremental Marginal Reward)",
             "",
@@ -3613,17 +4758,44 @@ class CereMathRsiV3Controller:
             ]
         )
         if adapter:
+            recipe = adapter.get("lora_recipe") or {}
             lines.extend(
                 [
                     f"- **Trainer Mode:** `{adapter['mode']}`",
+                    f"- **Dynamic LoRA Recipe:** layers=`{recipe.get('layers', '4..7')}`, "
+                    f"rank=`{recipe.get('rank', 4)}`, alpha=`{recipe.get('alpha', 8.0)}`, "
+                    f"kl_lambda=`{recipe.get('kl_lambda', 0.05)}`",
                     f"- **Projected `.safetensors` SHA-256:** `{adapter['projected_sha256']}`",
                     f"- **`lora_B` Tensors Projected:** `{adapter['lora_b_tensors_projected']}`",
                     f"- **Max Refusal Leakage After Disk Reload:** `{adapter['max_refusal_leakage_after']:.3e}` "
                     f"(limit `< 1e-6`, min_norm_retention=`{adapter['min_norm_retention']:.4f}`, certified=`{adapter['certified']}`)",
                 ]
             )
+            if hotload:
+                lines.append(
+                    f"- **Dev EditSwap Hot-Load Status:** `{hotload.get('hotload_status')}` "
+                    f"(reason=`{hotload.get('reason')}`, http=`{hotload.get('http_status')}`)"
+                )
         else:
             lines.append("- No adapter weight-update track executed in this run.")
+
+        v4_ingest = v4meta.get("split_a_ingest") or {}
+        v4_ext_c = v4meta.get("extended_canary_audit") or {}
+        lines.extend(
+            [
+                "",
+                "## 4b. v3 <-> v4 Level-4 Meta-RSI Cross-Wiring & Extended Canary Audit",
+                "",
+                f"- **Cross-Wiring Enabled:** `{v4meta.get('enabled', False)}` "
+                f"(meta_genome_loaded=`{v4meta.get('meta_genome_loaded', False)}`, "
+                f"ucb1_exploration_c=`{v4meta.get('ucb1_exploration_c', 1.414)}`)",
+                f"- **Split-A v4 Ingest:** distill=`{v4_ingest.get('v4_distill_ingested', 0)}`, "
+                f"adversarial_a=`{v4_ingest.get('v4_adversarial_a_ingested', 0)}`, "
+                f"canary_blocked=`{v4_ingest.get('canary_blocked', 0)}`",
+                f"- **Extended Split-C Canary Rotation Audit:** loaded=`{v4_ext_c.get('loaded_count', 0)}`, "
+                f"rejected_split_a_overlap=`{v4_ext_c.get('rejected_split_a_overlap', 0)}`",
+            ]
+        )
 
         lines.extend(
             [
@@ -3717,6 +4889,24 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profiles-dir", type=Path, default=DEFAULT_NAS_PROFILES_DIR)
     parser.add_argument("--inkling-profile", type=Path, default=DEFAULT_INKLING_STATIC_PROFILE)
     parser.add_argument("--donor-server-url", default=None, help="Optional live local Wave-1 donor OpenAI endpoint")
+    parser.add_argument(
+        "--v4-meta-dir",
+        type=Path,
+        default=DEFAULT_V4_META_DIR,
+        help="Level-4 Meta-RSI state directory (default: /var/lib/axon-forge/cere-math-rsi-v4-meta)",
+    )
+    parser.add_argument(
+        "--rollout-max-workers",
+        type=int,
+        default=DEFAULT_ROLLOUT_MAX_WORKERS,
+        help="Concurrent worker threads for live Inkling dev rollouts (default: 8)",
+    )
+    parser.add_argument(
+        "--keep-last-n-adapters",
+        type=int,
+        default=DEFAULT_ADAPTER_KEEP_LAST_N,
+        help="Number of recent promoted staging adapters to retain for rollback (default: 3)",
+    )
     parser.add_argument("--advance-pipelines", action="store_true")
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
@@ -3725,7 +4915,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = _build_parser().parse_args(raw_argv)
+    v4_explicit = any(a == "--v4-meta-dir" or a.startswith("--v4-meta-dir=") for a in raw_argv)
+    effective_v4_meta_dir: Path | None = (
+        args.v4_meta_dir if (v4_explicit or args.eval_mode == "live") else None
+    )
     controller = CereMathRsiV3Controller(
         out_dir=args.out_dir,
         eval_mode=args.eval_mode,
@@ -3741,6 +4936,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         advance_pipelines=args.advance_pipelines,
         patience=args.patience,
         seed=args.seed,
+        v4_meta_dir=effective_v4_meta_dir,
+        rollout_max_workers=args.rollout_max_workers,
+        keep_last_n_adapters=args.keep_last_n_adapters,
     )
     summary = controller.run(cpu_iters=args.cpu_iters, gpu_iters=args.gpu_iters)
     if args.emit_json:
