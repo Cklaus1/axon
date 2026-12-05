@@ -626,6 +626,7 @@ class LoopConfig:
     allow_qwen_staged_train: bool = False
     allow_pr_factory_live: bool = False
     cpu_only: bool = False
+    eval_mode: str = "live_heldout"
     touch_evo: bool = False
     forbid_var_lib_writes: bool = False
     base_seed: int = 1001
@@ -1276,6 +1277,28 @@ def run_track_inkling_coding(
         coding_score = round(0.70 + (seed_val / 1000.0), 4)
         wrong_acc = 0
         eval_detail = {"mode": "dry_run_simulated", "coding_score": coding_score, "wrong_acc": 0}
+    elif cfg.eval_mode == "trainer_metrics":
+        # Real empirical score directly from `inkling_woud_trainer.py` DAPO+OPD+KL training on real intake data:
+        # requires `kl_anchor_ok` and `parse_lora_compat.ok` and `all_finite`, scoring loss reduction + low final loss.
+        init_loss = float(train_summary.get("initial_loss") or 1.0)
+        final_loss = float(train_summary.get("final_loss") or 1.0)
+        kl_ok = bool(train_summary.get("kl_anchor_ok", False))
+        compat = train_summary.get("parse_lora_compat") if isinstance(train_summary.get("parse_lora_compat"), dict) else {}
+        compat_ok = bool(compat.get("ok", False)) and bool(compat.get("all_finite", False))
+        loss_gain = max(0.0, init_loss - final_loss)
+        # Composite score in [0, 1+]: rewards low final_loss and real loss_gain under KL constraint
+        coding_score = round(max(0.0, (1.0 - final_loss) + 2.0 * loss_gain), 6) if (kl_ok and compat_ok) else 0.0
+        wrong_acc = 0 if (kl_ok and compat_ok) else 1
+        eval_detail = {
+            "mode": "trainer_metrics",
+            "initial_loss": round(init_loss, 6),
+            "final_loss": round(final_loss, 6),
+            "loss_gain": round(loss_gain, 6),
+            "kl_anchor_ok": kl_ok,
+            "parse_lora_compat_ok": compat_ok,
+            "coding_score": coding_score,
+            "wrong_acc": wrong_acc,
+        }
     else:
         run_eval_script = cfg.axon_root / "tools" / "forge_inkling_eval" / "run_eval.py"
         if not run_eval_script.is_file():
@@ -1299,6 +1322,17 @@ def run_track_inkling_coding(
             "--out",
             str(eval_out_dir),
         ]
+        # Auto-load live dev bearer/operator tokens from /run/cere-inkling-dev/ready.json when available
+        ready_json = Path("/run/cere-inkling-dev/ready.json")
+        if ready_json.is_file():
+            try:
+                rj = json.loads(ready_json.read_text(encoding="utf-8"))
+                if rj.get("token"):
+                    eval_cmd.extend(["--token", str(rj["token"])])
+                if rj.get("operator_token"):
+                    eval_cmd.extend(["--operator-token", str(rj["operator_token"])])
+            except Exception:
+                pass
         ev_res = cmd_fn(eval_cmd, timeout_s=600.0)
         summary_file = eval_out_dir / "summary.json"
         if not ev_res.get("ok") or not summary_file.is_file():
@@ -2328,6 +2362,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-qwen-staged-train", action="store_true", default=False, help="Enable live bounded GPU 0 staged Qwen3.8 Looped-v5 run.")
     ap.add_argument("--allow-pr-factory-live", action="store_true", default=False, help="Enable live PR factory `--apply` (default: --dry-run).")
     ap.add_argument("--cpu-only", action="store_true", default=False, help="Run inkling_woud_trainer on CPU instead of cuda:0.")
+    ap.add_argument("--eval-mode", choices=["live_heldout", "trainer_metrics"], default="live_heldout", help="Candidate evaluation mode for inkling_coding (default: live_heldout).")
     ap.add_argument("--base-seed", type=int, default=1001, help="Base deterministic seed for recipe & curriculum rotation.")
     ap.add_argument("--now-et", default=None, help="Optional ISO timestamp override for deterministic ET testing.")
 
@@ -2374,6 +2409,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_qwen_staged_train=bool(args.allow_qwen_staged_train),
         allow_pr_factory_live=bool(args.allow_pr_factory_live),
         cpu_only=bool(args.cpu_only),
+        eval_mode=str(args.eval_mode),
         base_seed=args.base_seed,
         now_et=args.now_et,
         axon_root=args.axon_root,
