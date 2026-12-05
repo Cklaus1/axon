@@ -1,0 +1,16 @@
+[Unit]
+Description=Axon RSI Health Watchdog — Detect Green Exit-0 Zombies & Silent Breaks (Pure CPU)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/axon_rsi_health_watchdog.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_rsi_health_watchdog.py
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+MemoryMax=512M
+TimeoutStartSec=120

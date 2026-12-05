@@ -1,0 +1,17 @@
+[Unit]
+Description=Axon Harness Friction & Truncation Remediation Loop (Daily 01:30 ET, Pure CPU + Optional $0 Local micode)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/axon_harness_friction_fixer.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment="PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_harness_friction_fixer.py --propose-pr --max-prs 1
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=1200
+MemoryMax=8G
