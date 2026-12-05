@@ -10,6 +10,7 @@ description = "Zero-FFI Polyglot Meta-Compiler & Cross-Language LTO Engine (Type
 # before root workspace integration.
 
 [dependencies]
+axon-meta-exec = { path = "../axon-meta-exec" }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

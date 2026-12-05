@@ -54,5 +54,5 @@ pub use tier3c4_dyn_runtime::{
     DYN_TAG_FLOAT, DYN_TAG_INT, DYN_TAG_LIST, DYN_TAG_NULL,
 };
 pub use meta_build_driver::{
-    BuildUnitSpec, MetaBuildDriver, MetaBuildGraph, MetaBuildNode, MetaBuildReceipt,
+    BuildUnitSpec, MetaBuildDriver, MetaBuildGraph, MetaBuildNode, MetaBuildReceipt, MetaExecStep,
 };

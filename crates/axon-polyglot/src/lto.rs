@@ -369,6 +369,260 @@ impl LtoPipeline {
         })
     }
 
+    /// Compile and link mixed-language units (`Python + TypeScript + C + Rust + PolyIr`) into a
+    /// standalone native Linux ELF executable binary with ZERO Cargo scaffolding (`Cargo.toml`/`Cargo.lock`/`target/`).
+    ///
+    /// - If a `SourceUnit::Rust` contains `fn main(`, all other units are compiled to `-O3` PIC
+    ///   objects archived into `libaxon_poly_units.a` and linked by `rustc` directly (giving full
+    ///   Rust `std` support + direct native calls into Python/TS/C/Meta-Exec functions).
+    /// - Otherwise (e.g., C `int main()`), links all LLVM bitcode/objects directly via `clang -O3 -flto=full -fuse-ld=lld`.
+    pub fn compile_and_link_executable(
+        &self,
+        units: &[SourceUnit],
+        work_dir: &Path,
+        output_bin: &Path,
+    ) -> Result<LtoArtifact> {
+        fs::create_dir_all(work_dir)?;
+        if let Some(parent) = output_bin.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        // Detect whether a Rust unit provides `fn main(`.
+        let rust_main_idx = units.iter().position(|u| match u {
+            SourceUnit::Rust { source, .. } => {
+                source.contains("fn main(") || source.contains("fn main (")
+            }
+            _ => false,
+        });
+
+        let opt_flag = format!("-O{}", self.config.opt_level.min(3));
+        let mut merged_ir = PolyModule::new("axon_polyglot_bin");
+        let mut obj_files: Vec<PathBuf> = Vec::new();
+        let mut bitcode_files: Vec<PathBuf> = Vec::new();
+        let mut rust_entry_path: Option<PathBuf> = None;
+
+        for (idx, unit) in units.iter().enumerate() {
+            if Some(idx) == rust_main_idx {
+                if let SourceUnit::Rust { name, source } = unit {
+                    let safe = sanitize_filename(name);
+                    let rs_path = work_dir.join(format!("{idx:02}_{safe}_main.rs"));
+                    fs::write(&rs_path, source)?;
+                    rust_entry_path = Some(rs_path);
+                }
+                continue;
+            }
+
+            match unit {
+                SourceUnit::Python { name, source } => {
+                    let m = parse_python(name, source)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::TypeScript { name, source } => {
+                    let m = parse_typescript(name, source)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::PolyIr(m) => {
+                    merged_ir.merge(m.clone());
+                }
+                SourceUnit::C { name, source } => {
+                    for s in parse_c_signatures(source)? {
+                        merged_ir.add_extern(s);
+                    }
+                    let safe = sanitize_filename(name);
+                    let c_path = work_dir.join(format!("{idx:02}_{safe}.c"));
+                    fs::write(&c_path, source)?;
+                    if rust_main_idx.is_some() {
+                        let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
+                        let out = Command::new(&self.config.clang_path)
+                            .arg(&opt_flag)
+                            .arg("-fPIC")
+                            .arg("-c")
+                            .arg(&c_path)
+                            .arg("-o")
+                            .arg(&o_path)
+                            .output()?;
+                        if !out.status.success() {
+                            return Err(PolyglotError::ToolchainError {
+                                cmd: format!("clang {opt_flag} -c {}", c_path.display()),
+                                code: out.status.code(),
+                                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                            });
+                        }
+                        obj_files.push(o_path);
+                    } else {
+                        let bc_path = work_dir.join(format!("{idx:02}_{safe}.bc"));
+                        compile_c_to_bitcode(
+                            &self.config.clang_path,
+                            &c_path,
+                            &bc_path,
+                            self.config.opt_level,
+                        )?;
+                        bitcode_files.push(bc_path);
+                    }
+                }
+                SourceUnit::Rust { name, source } => {
+                    let (augmented, tramp_sigs) = synthesize_rust_cabi_trampolines(source);
+                    for s in parse_rust_signatures(source)?
+                        .into_iter()
+                        .chain(tramp_sigs.into_iter())
+                    {
+                        merged_ir.add_extern(s);
+                    }
+                    let safe = sanitize_filename(name);
+                    let rs_path = work_dir.join(format!("{idx:02}_{safe}.rs"));
+                    let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
+                    fs::write(&rs_path, &augmented)?;
+                    compile_rust_to_obj(
+                        &self.config.rustc_path,
+                        &rs_path,
+                        &o_path,
+                        self.config.opt_level,
+                    )?;
+                    obj_files.push(o_path);
+                }
+            }
+        }
+
+        merged_ir.prune_defined_externs();
+
+        let emitted_llvm_ir = if !merged_ir.functions.is_empty() {
+            let ll = emit_llvm_ir(&merged_ir)?;
+            let ll_path = work_dir.join("polyglot_ir.ll");
+            fs::write(&ll_path, &ll)?;
+
+            if rust_main_idx.is_some() {
+                let o_path = work_dir.join("polyglot_ir.o");
+                let out = Command::new(&self.config.clang_path)
+                    .arg(&opt_flag)
+                    .arg("-fPIC")
+                    .arg("-Wno-override-module")
+                    .arg("-c")
+                    .arg(&ll_path)
+                    .arg("-o")
+                    .arg(&o_path)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(PolyglotError::ToolchainError {
+                        cmd: format!("clang {opt_flag} -c {}", ll_path.display()),
+                        code: out.status.code(),
+                        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                    });
+                }
+                obj_files.insert(0, o_path);
+            } else {
+                let bc_path = work_dir.join("polyglot_ir.bc");
+                let out = Command::new(&self.config.clang_path)
+                    .arg(&opt_flag)
+                    .arg("-flto=full")
+                    .arg("-fPIE")
+                    .arg("-Wno-override-module")
+                    .arg("-emit-llvm")
+                    .arg("-c")
+                    .arg(&ll_path)
+                    .arg("-o")
+                    .arg(&bc_path)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(PolyglotError::ToolchainError {
+                        cmd: format!("clang {opt_flag} -flto=full -emit-llvm -c {}", ll_path.display()),
+                        code: out.status.code(),
+                        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                    });
+                }
+                bitcode_files.insert(0, bc_path);
+            }
+            ll
+        } else {
+            String::new()
+        };
+
+        if let Some(rs_main) = rust_entry_path {
+            let mut rustc_cmd = Command::new(&self.config.rustc_path);
+            rustc_cmd
+                .arg("--crate-type=bin")
+                .arg("-C")
+                .arg(format!("opt-level={}", self.config.opt_level.min(3)))
+                .arg(&rs_main)
+                .arg("-o")
+                .arg(output_bin);
+
+            if !obj_files.is_empty() {
+                let lib_a = work_dir.join("libaxon_poly_units.a");
+                let _ = fs::remove_file(&lib_a);
+                let mut ar_cmd = Command::new("ar");
+                ar_cmd.arg("rcs").arg(&lib_a);
+                for o in &obj_files {
+                    ar_cmd.arg(o);
+                }
+                let ar_out = ar_cmd.output()?;
+                if !ar_out.status.success() {
+                    return Err(PolyglotError::ToolchainError {
+                        cmd: format!("ar rcs {}", lib_a.display()),
+                        code: ar_out.status.code(),
+                        stderr: String::from_utf8_lossy(&ar_out.stderr).to_string(),
+                    });
+                }
+                rustc_cmd
+                    .arg("-L")
+                    .arg(format!("native={}", work_dir.display()))
+                    .arg("-l")
+                    .arg("static=axon_poly_units");
+            }
+
+            let out = rustc_cmd.output()?;
+            if !out.status.success() {
+                return Err(PolyglotError::ToolchainError {
+                    cmd: format!(
+                        "{} --crate-type=bin {} -o {}",
+                        self.config.rustc_path.display(),
+                        rs_main.display(),
+                        output_bin.display()
+                    ),
+                    code: out.status.code(),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                });
+            }
+        } else {
+            let mut link_cmd = Command::new(&self.config.clang_path);
+            link_cmd
+                .arg(&opt_flag)
+                .arg("-flto=full")
+                .arg("-fuse-ld=lld")
+                .arg("-fPIE")
+                .arg("-pie")
+                .arg("-Wno-override-module");
+            for bc in &bitcode_files {
+                link_cmd.arg(bc);
+            }
+            for o in &obj_files {
+                link_cmd.arg(o);
+            }
+            link_cmd.arg("-o").arg(output_bin).arg("-lm");
+            let out = link_cmd.output()?;
+            if !out.status.success() {
+                return Err(PolyglotError::ToolchainError {
+                    cmd: format!(
+                        "{} {opt_flag} -flto=full -fuse-ld=lld ... -o {}",
+                        self.config.clang_path.display(),
+                        output_bin.display()
+                    ),
+                    code: out.status.code(),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                });
+            }
+        }
+
+        Ok(LtoArtifact {
+            so_path: output_bin.to_path_buf(),
+            merged_ir,
+            emitted_llvm_ir,
+            bitcode_files,
+            inline_report: InlineReport::default(),
+        })
+    }
+
     /// Inspect a compiled `.so` using `nm` and `llvm-objdump` to list exported symbols and
     /// check which cross-language calls remain vs. were inlined by LLVM LTO.
     pub fn inspect_shared_object(&self, so_path: &Path) -> Result<InlineReport> {
