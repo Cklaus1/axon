@@ -1,0 +1,15 @@
+[Unit]
+Description=Axon Pillar #6 ROI-Driven UCB Meta-Scheduler (Dynamic Compute Allocation & Swap Guard)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/rsi_roi_meta_scheduler.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/rsi_roi_meta_scheduler.py
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

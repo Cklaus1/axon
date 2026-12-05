@@ -2036,6 +2036,22 @@ def main() -> None:
                     "wrong_acc": g_wa,
                 }
     graduated_info["arm_metrics"] = grad_arm_metrics
+    if grad_ids:
+        try:
+            import anti_forgetting_guard as _anti_forget  # type: ignore
+
+            best_arm_name = "cortex_wave_editswap" if "cortex_wave_editswap" in arms else "cortex_wave_full"
+            cur_grad_results = {
+                o.task_id: {"passed": bool(o.passed_hidden), "wrong_accepted": bool(o.wrong_accepted)}
+                for o in arms.get(best_arm_name, [])
+                if o.task_id in grad_ids
+            }
+            graduated_info["cumulative_ratchet"] = _anti_forget.evaluate_cumulative_hard_ratchet(
+                cur_grad_results,
+                dry_run=mock_mode,
+            )
+        except Exception as exc:
+            graduated_info["cumulative_ratchet"] = {"error": str(exc)[:160]}
 
     summary = {
         "mode": args.mode,

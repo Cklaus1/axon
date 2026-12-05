@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon ROI-Driven UCB Meta-Scheduler every 2 hours ET at :35 (Pure CPU)
+
+[Timer]
+OnCalendar=*-*-* 00/2:35:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

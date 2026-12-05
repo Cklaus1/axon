@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon Async Fleet Search & Verification Offload every 3 hours ET at :52 (Hard Evo 03:50-07:05 ET Blackout, 5090 Opt-In OFF)
+
+[Timer]
+OnCalendar=*-*-* 00,03,06,09,12,15,18,21:52:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

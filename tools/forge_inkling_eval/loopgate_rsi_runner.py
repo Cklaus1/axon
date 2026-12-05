@@ -84,6 +84,11 @@ try:
 except Exception:
     _eval_grad = None
 
+try:
+    import anti_forgetting_guard as _anti_forget  # type: ignore
+except Exception:
+    _anti_forget = None
+
 
 SCHEMA_CYCLE = "loopgate.rsi.cycle/1"
 SCHEMA_STATE = "loopgate.rsi.state/1"
@@ -1782,6 +1787,9 @@ def build_verifier_backed_dpo_corpus(
     target = out_path or (in_dir / VERIFIER_SUPER_TEACHER_DPO)
 
     candidate_sources: list[tuple[str, Path]] = [
+        ("on_policy_rlvr_grpo", in_dir / "on_policy_rlvr_dapo.jsonl"),
+        ("repo_selfplay_goldilocks", lc_dir / "repo_selfplay" / "goldilocks_rlvr_tasks.jsonl"),
+        ("fleet_async_search_wins", tel_dir / "fleet_search_wins.jsonl"),
         ("compiler_curriculum_opt", lc_dir / "compiler_curriculum" / "compiler_curriculum_opt_dapo.jsonl"),
         ("compiler_curriculum_repair", lc_dir / "compiler_curriculum" / "compiler_curriculum_repair_multiturn.jsonl"),
         ("superopt_cpu_wins", tel_dir / "superopt_wins_dapo.jsonl"),
@@ -1861,6 +1869,15 @@ def build_verifier_backed_dpo_corpus(
     total_compared = len(merged) + pure_distill_count
     vb_share_pct = round(100.0 * len(merged) / max(1, total_compared), 2) if total_compared else 0.0
 
+    # Pillar 5 (Anti-forgetting): maintain stratified anchor replay buffer & mix 25% anchors
+    replay_info: dict[str, Any] = {}
+    if _anti_forget is not None and merged:
+        anchor_path = in_dir / "anchor_replay_buffer.jsonl"
+        _anti_forget.update_anchor_replay_buffer(merged, anchor_path=anchor_path, dry_run=dry_run)
+        merged, replay_info = _anti_forget.build_stratified_replay_mix(
+            merged, anchor_path=anchor_path, anchor_ratio=0.25, max_total=max(512, len(merged) + 64)
+        )
+
     if not dry_run and merged:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(f".jsonl.tmp.{os.getpid()}")
@@ -1877,6 +1894,7 @@ def build_verifier_backed_dpo_corpus(
         "verifier_backed_share_pct": vb_share_pct,
         "rejected_poisoned": rejected_poisoned,
         "by_source": by_source,
+        "stratified_replay": replay_info,
     }
 
 
@@ -2525,10 +2543,15 @@ def compute_adapter_coding_delta(
     harnessbench_dir: Path | str | None,
     shadow_grade: dict[str, Any] | None,
     prev_record: dict[str, Any] | None,
+    *,
+    telemetry_dir: Path | str | None = None,
+    live_kpis: dict[str, Any] | None = None,
+    active_adapter_sha: str | None = None,
 ) -> dict[str, Any]:
     """
-    Measurement Gap #4: end-to-end coding-quality delta of the promoted adapter —
-    Δpass@1, Δtok/pass, Δshadow_agreement. Fail-soft: absent inputs yield None fields.
+    Measurement Gap #4 + Live Causal Attribution: end-to-end coding-quality delta of the
+    promoted adapter — Δpass@1, Δtok/pass, Δshadow_agreement, live coding pass rate,
+    implicit revert rate, and turns-to-first-edit p50. Fail-soft: absent inputs yield None.
     """
     row = _latest_harnessbench_row(harnessbench_dir)
 
@@ -2546,18 +2569,76 @@ def compute_adapter_coding_delta(
         shadow_before = _rate(prev, "shadow_agreement")
 
     pass_after = _rate(row, "pass_at_1")
+    if pass_after is None and isinstance(row, dict):
+        oscore = _safe_float(row.get("overallScore"))
+        if oscore is not None:
+            pass_after = round(oscore, 4)
+        elif row.get("status") in ("success", "failed", "error"):
+            pass_after = 1.0 if row.get("status") == "success" else 0.0
+
     tok_per_pass = _rate(row, "tok_per_pass")
-    if tok_per_pass is None:
-        toks = _safe_float((row or {}).get("total_tokens"))
-        passed = _safe_float((row or {}).get("passed"))
-        tok_per_pass = round(toks / passed, 2) if toks is not None and passed else None
+    if tok_per_pass is None and isinstance(row, dict):
+        toks = _safe_float(row.get("total_tokens"))
+        passed = _safe_float(row.get("passed"))
+        if toks is not None and passed:
+            tok_per_pass = round(toks / passed, 2)
+        else:
+            tu = row.get("tokenUsage") if isinstance(row.get("tokenUsage"), dict) else {}
+            out_toks = _safe_float(tu.get("outputTokens"))
+            crit_passed = _safe_float(row.get("criteriaPassed"))
+            if out_toks is not None and (crit_passed or (pass_after and pass_after > 0)):
+                denom = crit_passed if (crit_passed and crit_passed > 0) else 1.0
+                tok_per_pass = round(out_toks / denom, 2)
 
     grade = shadow_grade if isinstance(shadow_grade, dict) else {}
     shadow_after = _safe_float(grade.get("agreement"))
     if shadow_after is None:
         shadow_after = _safe_float(grade.get("shadow_agreement"))
 
+    # Live Signal #2 (request_outcome_links.jsonl) + Signal #5 (adapter_attribution_latest.json)
+    live_coding_pass_rate: float | None = None
+    implicit_revert_rate: float | None = None
+    sig5_rollback_groups: int = 0
+    if telemetry_dir is not None:
+        tdir = Path(telemetry_dir)
+        links = _read_jsonl_rows(tdir / "request_outcome_links.jsonl")[-500:]
+        if links:
+            reverts = sum(1 for r in links if bool(r.get("implicit_revert")))
+            clean = sum(
+                1
+                for r in links
+                if (not bool(r.get("implicit_revert")))
+                and int(r.get("diag_code", 0) or 0) == 0
+                and r.get("outcome") not in ("failure", "abandoned", "error")
+            )
+            live_coding_pass_rate = round(clean / len(links), 4)
+            implicit_revert_rate = round(reverts / len(links), 4)
+        attr = _read_json_file(tdir / "adapter_attribution_latest.json") or {}
+        if isinstance(attr, dict):
+            rb_groups = attr.get("rollback_recommended_groups")
+            if isinstance(rb_groups, list):
+                sig5_rollback_groups = len(rb_groups)
+            elif isinstance(rb_groups, int):
+                sig5_rollback_groups = rb_groups
+            else:
+                sig5_rollback_groups = sum(
+                    1 for g in (attr.get("groups") or []) if isinstance(g, dict) and g.get("rollback_recommended")
+                )
+            if not active_adapter_sha:
+                am = attr.get("active_manifest") if isinstance(attr.get("active_manifest"), dict) else {}
+                active_adapter_sha = str(am.get("adapter_sha256") or "") or None
+
+    tfe_p50: float | None = None
+    if isinstance(live_kpis, dict):
+        tfe_obj = live_kpis.get("turns_to_first_edit")
+        if isinstance(tfe_obj, dict):
+            tfe_p50 = _safe_float(tfe_obj.get("median"))
+
+    live_pass_before = _rate(prev_delta, "live_coding_pass_rate")
+    revert_before = _rate(prev_delta, "implicit_revert_rate")
+
     return {
+        "active_adapter_sha": (active_adapter_sha or "")[:16] or None,
         "pass_at_1_before": pass_before,
         "pass_at_1_after": pass_after,
         "delta_pass_at_1": _delta(pass_after, pass_before),
@@ -2567,6 +2648,12 @@ def compute_adapter_coding_delta(
         "shadow_agreement_before": shadow_before,
         "shadow_agreement_after": shadow_after,
         "delta_shadow_agreement": _delta(shadow_after, shadow_before),
+        "live_coding_pass_rate": live_coding_pass_rate,
+        "delta_live_coding_pass_rate": _delta(live_coding_pass_rate, live_pass_before),
+        "implicit_revert_rate": implicit_revert_rate,
+        "delta_implicit_revert_rate": _delta(implicit_revert_rate, revert_before),
+        "turns_to_first_edit_p50": tfe_p50,
+        "signal5_rollback_recommended_groups": sig5_rollback_groups,
     }
 
 
@@ -2820,19 +2907,151 @@ def check_live_post_promotion_regression(
     return res
 
 
+def rollback_active_adapter_atomically(
+    adapters_dir: Path,
+    *,
+    reason: str,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Atomically roll back `rlcd-lora-active` symlink to `rlcd-lora-prev`."""
+    active_link = Path(adapters_dir) / "rlcd-lora-active"
+    prev_link = Path(adapters_dir) / "rlcd-lora-prev"
+    if not prev_link.exists() and not prev_link.is_symlink():
+        return {
+            "rolled_back": False,
+            "reason": "no_prev_adapter_symlink",
+            "active_link": str(active_link),
+        }
+    prev_target = os.readlink(prev_link) if prev_link.is_symlink() else str(prev_link.resolve())
+    cur_target = os.readlink(active_link) if active_link.is_symlink() else (str(active_link) if active_link.exists() else "")
+    if dry_run:
+        return {
+            "rolled_back": False,
+            "dry_run": True,
+            "would_rollback_to": prev_target,
+            "from_target": cur_target,
+            "reason": reason,
+        }
+    tmp_link = Path(adapters_dir) / f".rlcd-lora-rollback-{os.getpid()}"
+    try:
+        if tmp_link.exists() or tmp_link.is_symlink():
+            tmp_link.unlink()
+        os.symlink(prev_target, tmp_link)
+        os.replace(tmp_link, active_link)
+    except OSError as exc:
+        return {"rolled_back": False, "error": str(exc)[:200], "reason": reason}
+    return {
+        "rolled_back": True,
+        "rolled_back_to": prev_target,
+        "from_target": cur_target,
+        "reason": reason,
+        "ts": iso_utc(),
+    }
+
+
+def check_signal5_adapter_rollback(
+    attribution_path: Path,
+    *,
+    active_adapter_sha: str | None,
+    adapters_dir: Path,
+    state: dict[str, Any],
+    min_flagged_groups: int = 2,
+    dry_run: bool = False,
+    operator_token: str | None = None,
+    front_url: str = "http://127.0.0.1:18485",
+    post_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Wire Signal #5 (`adapter_attribution_latest.json` `rollback_recommended`) into auto-rollback.
+
+    Idempotent: records rolled-back SHA prefixes in `state['rolled_back_adapter_shas']` so the
+    same bad SHA is rolled back once instead of oscillating.
+    """
+    attr = _read_json_file(attribution_path)
+    if not isinstance(attr, dict):
+        return {"checked": False, "rollback_triggered": False, "reason": "attribution_missing"}
+    groups = attr.get("groups") or []
+    active_prefix = (active_adapter_sha or "").strip().lower()[:16]
+    if not active_prefix:
+        am = attr.get("active_manifest") if isinstance(attr.get("active_manifest"), dict) else {}
+        active_prefix = str(am.get("adapter_sha256") or "").strip().lower()[:16]
+    if not active_prefix:
+        return {"checked": True, "rollback_triggered": False, "reason": "no_active_adapter_sha"}
+
+    flagged = [
+        g
+        for g in groups
+        if isinstance(g, dict)
+        and bool(g.get("rollback_recommended"))
+        and str(g.get("adapter_sha") or "").strip().lower().startswith(active_prefix[:12])
+    ]
+    inference_gears = {
+        str(g.get("gear") or "")
+        for g in flagged
+        if any(k in str(g.get("gear") or "").lower() for k in ("tier_", "inkling", "qwen", "fusen", "loopgate"))
+    }
+    already_rolled = set(state.get("rolled_back_adapter_shas") or [])
+    needs_rollback = (len(flagged) >= min_flagged_groups or bool(inference_gears)) and (
+        active_prefix not in already_rolled
+    )
+    res: dict[str, Any] = {
+        "checked": True,
+        "active_adapter_sha": active_prefix,
+        "flagged_groups_count": len(flagged),
+        "flagged_gears": sorted({str(g.get("gear") or "") for g in flagged}),
+        "already_rolled_back": active_prefix in already_rolled,
+        "rollback_triggered": False,
+        "adapter_rollback": None,
+        "editswap_off": None,
+    }
+    if not needs_rollback:
+        return res
+
+    reason = (
+        f"signal5_rollback_recommended(sha={active_prefix}, "
+        f"groups={len(flagged)}, gears={res['flagged_gears'][:5]})"
+    )
+    res["rollback_triggered"] = True
+    res["reason"] = reason
+    rb_res = rollback_active_adapter_atomically(adapters_dir, reason=reason, dry_run=dry_run)
+    res["adapter_rollback"] = rb_res
+    if rb_res.get("rolled_back") and not dry_run:
+        already_rolled.add(active_prefix)
+        state["rolled_back_adapter_shas"] = sorted(already_rolled)[-32:]
+        state["last_auto_rollback"] = {
+            "ts": iso_utc(),
+            "adapter_sha": active_prefix,
+            "reason": reason,
+            "rolled_back_to": rb_res.get("rolled_back_to"),
+        }
+    if operator_token and not dry_run:
+        res["editswap_off"] = check_live_post_promotion_regression(
+            {"tool_error_pct": 0.0},
+            {"tool_error_pct": 5.0},
+            front_url=front_url,
+            operator_token=operator_token,
+            post_fn=post_fn,
+            dry_run=dry_run,
+        )
+    return res
+
+
 def _render_coding_delta_lines(delta: Any) -> list[str]:
     if not isinstance(delta, dict) or not delta or "error" in delta:
         return []
-    return [
+    lines = [
         "",
-        "## Adapter Coding-Quality Delta (Δpass@1 / Δtok/pass / Δshadow)",
+        "## Adapter Coding-Quality Delta (Δpass@1 / Δtok/pass / Δshadow / Live Coding)",
         "",
         "| Metric | Before | After | Δ |",
         "| --- | --- | --- | --- |",
-        f"| pass@1 | {_fmt_num(delta.get('pass_at_1_before'))} | {_fmt_num(delta.get('pass_at_1_after'))} | {_fmt_num(delta.get('delta_pass_at_1'))} |",
+        f"| pass@1 (harnessbench) | {_fmt_num(delta.get('pass_at_1_before'))} | {_fmt_num(delta.get('pass_at_1_after'))} | {_fmt_num(delta.get('delta_pass_at_1'))} |",
         f"| tok/pass | {_fmt_num(delta.get('tok_per_pass_before'), 1)} | {_fmt_num(delta.get('tok_per_pass_after'), 1)} | {_fmt_num(delta.get('delta_tok_per_pass'), 1)} |",
         f"| shadow agreement | {_fmt_num(delta.get('shadow_agreement_before'))} | {_fmt_num(delta.get('shadow_agreement_after'))} | {_fmt_num(delta.get('delta_shadow_agreement'))} |",
+        f"| live coding pass rate (Signal #2) | — | {_fmt_num(delta.get('live_coding_pass_rate'))} | {_fmt_num(delta.get('delta_live_coding_pass_rate'))} |",
+        f"| implicit revert rate (Signal #2) | — | {_fmt_num(delta.get('implicit_revert_rate'))} | {_fmt_num(delta.get('delta_implicit_revert_rate'))} |",
+        f"| turns→first edit p50 / Signal #5 rollback flags | — | {_fmt_num(delta.get('turns_to_first_edit_p50'), 1)} / {delta.get('signal5_rollback_recommended_groups', 0)} | — |",
     ]
+    return lines
 
 
 def _render_diagnostics_lines(diag: dict[str, Any]) -> list[str]:
@@ -3561,6 +3780,25 @@ class LoopgateRSIRunner:
                     promote_ok = False
                     gate_reasons.extend(g_reasons)
                     rec["gates"]["promotion_reasons"] = gate_reasons
+
+            # Pillar 5 (Anti-forgetting entropy-collapse guard): halt promotion if output diversity collapses
+            if _anti_forget is not None:
+                recent_traj_rows = _read_jsonl_rows(traj_path)[-40:]
+                sample_texts = [
+                    str(r.get("chosen") or r.get("verified_fix") or r.get("output") or "")
+                    for r in recent_traj_rows
+                    if str(r.get("chosen") or r.get("verified_fix") or r.get("output") or "").strip()
+                ]
+                ent_res = _anti_forget.check_entropy_collapse(
+                    sample_texts,
+                    state_path=self.cfg.telemetry_dir / "entropy_collapse_state.json",
+                    dry_run=dry_run,
+                )
+                rec["gates"]["entropy_guard"] = ent_res
+                if ent_res.get("collapse_detected") and not no_gate:
+                    promote_ok = False
+                    gate_reasons.extend(ent_res.get("reasons") or ["entropy_collapse_detected"])
+                    rec["gates"]["promotion_reasons"] = gate_reasons
             eval_manifest_path = (
                 EDITSWAP_MANIFEST_PATH
                 if self.cfg.telemetry_dir == DEFAULT_TELEMETRY_DIR
@@ -3652,6 +3890,25 @@ class LoopgateRSIRunner:
                 if not g_ok and not no_gate:
                     promote_ok = False
                     gate_reasons.extend(g_reasons)
+                    rec["gates"]["promotion_reasons"] = gate_reasons
+
+            # Pillar 5 (Anti-forgetting entropy-collapse guard): halt promotion if output diversity collapses
+            if _anti_forget is not None:
+                recent_traj_rows = _read_jsonl_rows(traj_path)[-40:]
+                sample_texts = [
+                    str(r.get("chosen") or r.get("verified_fix") or r.get("output") or "")
+                    for r in recent_traj_rows
+                    if str(r.get("chosen") or r.get("verified_fix") or r.get("output") or "").strip()
+                ]
+                ent_res = _anti_forget.check_entropy_collapse(
+                    sample_texts,
+                    state_path=self.cfg.telemetry_dir / "entropy_collapse_state.json",
+                    dry_run=dry_run,
+                )
+                rec["gates"]["entropy_guard"] = ent_res
+                if ent_res.get("collapse_detected") and not no_gate:
+                    promote_ok = False
+                    gate_reasons.extend(ent_res.get("reasons") or ["entropy_collapse_detected"])
                     rec["gates"]["promotion_reasons"] = gate_reasons
 
             if promote_ok:
@@ -3946,9 +4203,29 @@ class LoopgateRSIRunner:
                 self.cfg.harnessbench_dir,
                 shadow_grade_latest,
                 prev_rows[-1] if prev_rows else None,
+                telemetry_dir=self.cfg.telemetry_dir,
+                live_kpis=live_kpis,
+                active_adapter_sha=state.get("last_promoted_adapter_sha256"),
             )
         except Exception as exc:  # fail-soft
             rec["coding_quality_delta"] = {"error": str(exc)[:160]}
+        # Signal #5 live causal auto-rollback hook
+        try:
+            sig5_rb = check_signal5_adapter_rollback(
+                self.cfg.telemetry_dir / "adapter_attribution_latest.json",
+                active_adapter_sha=state.get("last_promoted_adapter_sha256"),
+                adapters_dir=self.cfg.adapters_dir,
+                state=state,
+                dry_run=dry_run,
+                operator_token=os.environ.get("CERE_DEV_FRONT_OPERATOR_TOKEN"),
+            )
+            rec["signal5_auto_rollback"] = sig5_rb
+            if sig5_rb.get("rollback_triggered"):
+                rec["alerts"].append(f"Signal #5 auto-rollback: {sig5_rb.get('reason')}")
+                if not dry_run:
+                    save_state(self.cfg.state_path, state)
+        except Exception as exc:
+            rec["signal5_auto_rollback"] = {"error": str(exc)[:160]}
         try:
             rec["diagnostics"] = build_cycle_diagnostics(
                 rec,

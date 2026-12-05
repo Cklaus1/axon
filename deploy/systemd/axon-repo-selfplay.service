@@ -1,0 +1,15 @@
+[Unit]
+Description=Axon Pillar #2 Goldilocks Repo-Mutating Self-Play Proposer (Pure CPU, WrongAcc==0 Verified)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/repo_selfplay_proposer.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/repo_selfplay_proposer.py --max-python 6 --max-rust 4
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

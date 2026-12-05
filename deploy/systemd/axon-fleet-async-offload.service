@@ -1,0 +1,15 @@
+[Unit]
+Description=Axon Pillar #7 Async Fleet Search & Verification Offload (Hard Evo Blackout & 5090 Opt-In Guard)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/fleet_async_search_offload.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/fleet_async_search_offload.py --apply
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

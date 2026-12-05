@@ -1231,6 +1231,15 @@ def main(argv: list[str] | None = None) -> int:
         remediations_out=args.remediations_out,
         report_md_out=args.report_md_out,
     )
+    try:
+        import counterfactual_24h_verifier as _cf24  # type: ignore
+
+        res["counterfactual_24h"] = _cf24.run_counterfactual_24h_verification(
+            telemetry_dir=args.report_md_out.parent,
+            dry_run=args.dry_run,
+        )
+    except Exception as exc:
+        res["counterfactual_24h"] = {"error": str(exc)[:160]}
 
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
