@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon GPU 0 Superopt Worker daily at 22:30 ET (Loop #4 — Lever #6 SM120, bounded 600s GPU 0 short slot)
+
+[Timer]
+OnCalendar=*-*-* 22:30:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

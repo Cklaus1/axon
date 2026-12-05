@@ -1,0 +1,14 @@
+[Unit]
+Description=Axon Hub-and-Spoke Fleet RSI Sync (Safe Bidirectional --pull-verified with Hard Evo Blackout & 5090 Opt-In Guard)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/fleet_rsi_sync.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/fleet_rsi_sync.py --pull-verified
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon Fleet RSI Sync (--pull-verified) every 3 hours ET at :45 (hard evo 03:50-07:05 ET blackout, 5090 opt-in OFF)
+
+[Timer]
+OnCalendar=*-*-* 00,03,06,09,12,15,18,21:45:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

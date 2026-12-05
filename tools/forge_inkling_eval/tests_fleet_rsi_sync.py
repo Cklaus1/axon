@@ -682,6 +682,96 @@ class TestFleetRsiSync(unittest.TestCase):
             self.assertTrue((res.get("knowledge_ledger") or {}).get("ok"))
             self.assertTrue((hub["out_dir"] / "rsi_lessons_ledger.jsonl").is_file())
 
+    def test_pull_verified_self_test_and_guards(self) -> None:
+        st = frs.self_test()
+        self.assertEqual(st["self_test"], "PASS")
+        self.assertIn("evo_blackout_0350_0705_et_refusal", st["checks"])
+        self.assertIn("megapc_5090_opt_in_default_off", st["checks"])
+        self.assertIn("peer_candidate_sha256_dedup", st["checks"])
+
+    def test_pull_verified_dry_run_is_zero_ssh_and_updates_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hub = _make_fake_hub(Path(td))
+            calls: list[list[str]] = []
+
+            def fail_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+                calls.append(cmd)
+                raise AssertionError("Dry-run --pull-verified MUST NOT call SSH/rsync")
+
+            res = frs.run_fleet_sync(
+                apply=False,
+                pull_verified=True,
+                dry_run=True,
+                now_et="2026-12-04T14:00:00-05:00",
+                gcp_key_path=Path(td) / "missing_key",
+                gcp_host="",
+                out_dir=hub["out_dir"],
+                fleet_config_path=hub["fleet_config"],
+                qwen38_ckpt_path=hub["qwen38_ckpt"],
+                qwen38_bank_path=hub["qwen38_bank"],
+                inkling_ckpt_path=hub["inkling_ckpt"],
+                inkling_bank_path=hub["inkling_bank"],
+                adapters_dir=hub["adapters_dir"],
+                last_deployed_shas_path=hub["last_deployed_shas"],
+                looped_ledger_path=hub["looped_ledger"],
+                looped_data_dir=hub["data_dir"],
+                log_knowledge_ledger=False,
+                executor=fail_exec,
+                env={},
+            )
+            self.assertEqual(calls, [])
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["pull_verified"]["evo"]["status"], "planned_pull_dry_run")
+            self.assertEqual(res["pull_verified"]["megapc_5090"]["status"], "skipped_5090_opt_in_guard")
+            self.assertEqual(res["pull_verified"]["gcp_rtx_pro_6000"]["status"], "awaiting_ssh_key")
+            md = Path(res["report_path"]).read_text(encoding="utf-8")
+            self.assertIn("Bidirectional Verified Artifact Pull-Back", md)
+            self.assertIn("2026-12-04 14:00:00 EST", md)
+
+    def test_pull_verified_sha256sums_mismatch_rejected_and_5090_opt_in_works(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            good_code = "def fast(x): return x"
+            good_sha = hashlib.sha256(good_code.encode("utf-8")).hexdigest()
+
+            def fake_exec_bad_sum(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+                dest = Path(cmd[-1])
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "superopt_wins_dapo.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "target": "triton_sm120",
+                            "fn_name": "k_tampered_file",
+                            "optimized_code": good_code,
+                            "candidate_sha256": good_sha,
+                            "wrong_acc": 0,
+                            "verified": True,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (dest / "SHA256SUMS").write_text(
+                    f"{'0' * 64}  superopt_wins_dapo.jsonl\n",
+                    encoding="utf-8",
+                )
+                return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+            res = frs.pull_verified_from_peer(
+                "megapc_5090",
+                frs.DEFAULT_PEER_NODES["megapc_5090"],
+                now_et=frs.parse_now_et("2026-12-04T14:00:00-05:00"),
+                include_5090=True,
+                dry_run=False,
+                out_dir=tmp,
+                run_id="t-badsum",
+                executor=fake_exec_bad_sum,
+            )
+            self.assertEqual(res["status"], "pulled_all_rejected")
+            self.assertEqual(res["ingest"]["accepted_new"], 0)
+            self.assertEqual(res["ingest"]["rejected_count"], 1)
+            self.assertIn("sha256sums_mismatch", str(res["ingest"]["rejected_samples"]))
+
 
 if __name__ == "__main__":
     unittest.main()

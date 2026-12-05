@@ -1,0 +1,14 @@
+[Unit]
+Description=Axon GPU 0 Superopt Worker (Loop #4 — Lever #6 SM120 via gpu_queue --class short --short-bound 600, WrongAcc==0)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/axon_gpu_superopt_worker.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_gpu_superopt_worker.py --short-bound 600 --min-speedup-pct 0.5
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
