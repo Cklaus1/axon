@@ -113,8 +113,17 @@ def ensure_cargo_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env["PATH"] = ":".join(parts)
     # Route $0 local `micode exec --model claude-fusen-local` through Loopgate gateway (:3456)
     # instead of direct Anthropic cloud API (which rejects local alias with HTTP 404).
-    if not env.get("ANTHROPIC_BASE_URL"):
-        env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:3456"
+    # Note: micode reads MICODE_PROVIDER_BASE_URL directly (ignoring ANTHROPIC_BASE_URL),
+    # and without the three suppression flags it writes `.micode/` into the git worktree,
+    # tripping Gate #1's strict single-file diff scope check.
+    gateway_url = env.get("MICODE_PROVIDER_BASE_URL") or env.get("ANTHROPIC_BASE_URL") or "http://127.0.0.1:3456"
+    env["ANTHROPIC_BASE_URL"] = gateway_url
+    env["MICODE_PROVIDER_BASE_URL"] = gateway_url
+    if not env.get("ANTHROPIC_API_KEY"):
+        env["ANTHROPIC_API_KEY"] = "dummy-not-a-real-key"
+    env.setdefault("MICODE_SESSION_LOG", "0")
+    env.setdefault("MICODE_SKILLS_BUILTINS", "off")
+    env.setdefault("MICODE_CAPTURE_TRUST_CASES", "off")
     if extra_env:
         env.update(extra_env)
     return env

@@ -278,6 +278,16 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             });
             let mut cfg = LtoConfig::default();
             cfg.opt_level = opt_level;
+            for p in &inputs {
+                if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("c")).unwrap_or(false) {
+                    if let Some(parent) = p.parent() {
+                        let inc = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent.to_path_buf() };
+                        if !cfg.c_include_dirs.contains(&inc) {
+                            cfg.c_include_dirs.push(inc);
+                        }
+                    }
+                }
+            }
             let pipeline = LtoPipeline::new(cfg);
             let artifact = pipeline.compile_and_link(&units, &dir, &output)?;
 
@@ -464,12 +474,23 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             driver.lto_config.lto_mode = match lto.to_ascii_lowercase().as_str() {
                 "thin" => LtoMode::Thin,
                 "full" => LtoMode::Full,
+                "none" => LtoMode::None,
                 other => {
                     return Err(PolyglotError::LinkError(format!(
-                        "unsupported --lto mode '{other}' (expected 'full' or 'thin')"
+                        "unsupported --lto mode '{other}' (expected 'full', 'thin', or 'none')"
                     )));
                 }
             };
+            for p in &inputs {
+                if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("c")).unwrap_or(false) {
+                    if let Some(parent) = p.parent() {
+                        let inc = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent.to_path_buf() };
+                        if !driver.lto_config.c_include_dirs.contains(&inc) {
+                            driver.lto_config.c_include_dirs.push(inc);
+                        }
+                    }
+                }
+            }
             driver.lto_config.march_native = !portable;
             driver.lto_config.pgo_profile = pgo_profile;
             driver.lto_config.rust_rlib_dirs = rlib_dirs;

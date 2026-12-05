@@ -362,15 +362,34 @@ fn build_crate_release_test_bins(
         "/root/.cargo/bin:{}",
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = Command::new(&cargo)
-        .current_dir(overlay_root)
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(overlay_root)
         .env("PATH", path_env)
         .env("CARGO_TARGET_DIR", shared_target_dir)
+        // Clear compiler wrappers/rustflags so crates with strict build.rs gates
+        // (e.g. axon-fabric) compile cleanly inside isolated crate-superopt overlays.
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_LINKER");
+    if std::env::var_os("HOME").is_none() && Path::new("/root").is_dir() {
+        cmd.env("HOME", "/root");
+    }
+    if std::env::var_os("RUSTUP_HOME").is_none() && Path::new("/root/.rustup").is_dir() {
+        cmd.env("RUSTUP_HOME", "/root/.rustup");
+    }
+    if std::env::var_os("CARGO_HOME").is_none() && Path::new("/root/.cargo").is_dir() {
+        cmd.env("CARGO_HOME", "/root/.cargo");
+    }
+    let out = cmd
         .args([
             "test",
             "--release",
             "--no-run",
             "--message-format=json",
+            "--config",
+            "build.rustc-wrapper=\"\"",
             "--config",
             "profile.release.lto=\"thin\"",
             "--config",

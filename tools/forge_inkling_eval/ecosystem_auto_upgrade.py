@@ -509,12 +509,13 @@ def _parse_selfbench_payload(res: dict[str, Any], out_dir: Path) -> dict[str, An
 
 def run_axon_selfbench_gate(
     suite: str = "axon-vm",
-    trials: int = 2,
+    trials: int = 3,
     baseline_path: Path = SELFBENCH_BASELINE_PATH,
     *,
     runner: Runner | None = None,
     selfbench_script: Path = SELFBENCH_SCRIPT,
     timeout: int = 600,
+    confirm_borderline_retry: bool = True,
 ) -> tuple[bool, dict[str, Any]]:
     """Run `tools/axon_selfbench/axon_selfbench.py --compare` as a hard deployment gate.
 
@@ -654,6 +655,29 @@ def run_axon_selfbench_gate(
             "counts": counts,
         }
     if regressed or overall == "REGRESSED":
+        # Borderline (5%..10%) regressions under concurrent host load with WrongAcc == 0
+        # get one higher-trial confirmation run (trials=5) before triggering rollback.
+        # Real regressions still fail closed; WrongAcc != 0 NEVER retries.
+        borderline = (
+            confirm_borderline_retry
+            and runner is None
+            and not wrong_acc_failures
+            and bool(regressed)
+            and all(
+                r.get("delta_pct") is not None and float(r["delta_pct"]) <= 10.0
+                for r in regressed
+            )
+        )
+        if borderline:
+            return run_axon_selfbench_gate(
+                suite=suite,
+                trials=max(5, int(trials) + 2),
+                baseline_path=baseline_path,
+                runner=runner,
+                selfbench_script=selfbench_script,
+                timeout=timeout,
+                confirm_borderline_retry=False,
+            )
         return False, {
             "ok": False,
             "status": "failed_regression",

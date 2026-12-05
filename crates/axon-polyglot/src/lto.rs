@@ -53,12 +53,14 @@ impl SourceUnit {
     }
 }
 
-/// Link-time optimization mode (`-flto=full` for peak release speed, `-flto=thin` for fast parallel links).
+/// Link-time optimization mode (`-flto=full` for peak release speed, `-flto=thin` for parallel
+/// cached ThinLTO links, `none` for fastest incremental per-unit native `.o` dev rebuilds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LtoMode {
     #[default]
     Full,
     Thin,
+    None,
 }
 
 impl LtoMode {
@@ -66,6 +68,7 @@ impl LtoMode {
         match self {
             LtoMode::Full => "-flto=full",
             LtoMode::Thin => "-flto=thin",
+            LtoMode::None => "",
         }
     }
 
@@ -73,6 +76,7 @@ impl LtoMode {
         match self {
             LtoMode::Full => 1,
             LtoMode::Thin => 2,
+            LtoMode::None => 3,
         }
     }
 }
@@ -112,6 +116,8 @@ pub struct LtoConfig {
     pub rust_externs: Vec<(String, PathBuf)>,
     /// Shared `.rlib` pool directories scanned for `lib<crate>[-<hash>].rlib` (`-L dependency=<dir>`).
     pub rust_rlib_dirs: Vec<PathBuf>,
+    /// Extra `-I <dir>` include search paths for C source units (auto-populated from C input parent dirs).
+    pub c_include_dirs: Vec<PathBuf>,
 }
 
 /// Discover prebuilt `.rlib` files in `dir` (`lib<name>-<hash>.rlib` or `lib<name>.rlib`),
@@ -186,6 +192,7 @@ impl Default for LtoConfig {
             pgo_generate_dir: None,
             rust_externs: Vec::new(),
             rust_rlib_dirs: Vec::new(),
+            c_include_dirs: Vec::new(),
         }
     }
 }
@@ -489,6 +496,7 @@ impl LtoPipeline {
         if self.config.march_native {
             link_cmd.arg("-march=native");
         }
+        self.apply_thinlto_cache_flags(&mut link_cmd);
         self.apply_pgo_flags(&mut link_cmd);
         for bc in &bitcode_files {
             link_cmd.arg(bc);
@@ -654,7 +662,7 @@ impl LtoPipeline {
                         merged_ir.add_extern(s);
                     }
                     let safe = sanitize_filename(name);
-                    if rust_main_idx.is_some() {
+                    if rust_main_idx.is_some() || self.config.lto_mode == LtoMode::None {
                         bin_jobs.push(BinJob::CObj {
                             idx,
                             safe,
@@ -711,6 +719,9 @@ impl LtoPipeline {
                                     .arg(&c_path)
                                     .arg("-o")
                                     .arg(&o_path);
+                                for inc in &self.config.c_include_dirs {
+                                    cmd.arg("-I").arg(inc);
+                                }
                                 if self.config.march_native {
                                     cmd.arg("-march=native");
                                 }
@@ -943,9 +954,11 @@ impl LtoPipeline {
             }
         } else {
             let mut link_cmd = Command::new(&self.config.clang_path);
+            link_cmd.arg(&opt_flag);
+            if !lto_flag.is_empty() {
+                link_cmd.arg(lto_flag);
+            }
             link_cmd
-                .arg(&opt_flag)
-                .arg(lto_flag)
                 .arg("-fuse-ld=lld")
                 .arg("-fPIE")
                 .arg("-pie")
@@ -953,6 +966,7 @@ impl LtoPipeline {
             if self.config.march_native {
                 link_cmd.arg("-march=native");
             }
+            self.apply_thinlto_cache_flags(&mut link_cmd);
             self.apply_pgo_flags(&mut link_cmd);
             for bc in &bitcode_files {
                 link_cmd.arg(bc);
@@ -986,6 +1000,16 @@ impl LtoPipeline {
         })
     }
 
+    fn apply_thinlto_cache_flags(&self, cmd: &mut Command) {
+        if self.config.lto_mode == LtoMode::Thin {
+            if let Some(ref uc) = self.config.unit_cache_dir {
+                let cache_dir = uc.join("thinlto_cache");
+                let _ = fs::create_dir_all(&cache_dir);
+                cmd.arg(format!("-Wl,--thinlto-cache-dir={}", cache_dir.display()));
+            }
+        }
+    }
+
     fn apply_pgo_flags(&self, cmd: &mut Command) {
         if let Some(ref gen_dir) = self.config.pgo_generate_dir {
             cmd.arg(format!("-fprofile-generate={}", gen_dir.display()));
@@ -1001,6 +1025,7 @@ impl LtoPipeline {
             && !self.config.march_native
             && self.config.pgo_profile.is_none()
             && self.config.pgo_generate_dir.is_none()
+            && self.config.c_include_dirs.is_empty()
         {
             return compile_c_to_bitcode(
                 &self.config.clang_path,
@@ -1012,15 +1037,20 @@ impl LtoPipeline {
         let opt_flag = format!("-O{}", self.config.opt_level.min(3));
         let lto_flag = self.config.lto_mode.as_clang_flag();
         let mut cmd = Command::new(&self.config.clang_path);
-        cmd.arg(&opt_flag)
-            .arg(lto_flag)
-            .arg("-fPIC")
+        cmd.arg(&opt_flag);
+        if !lto_flag.is_empty() {
+            cmd.arg(lto_flag);
+        }
+        cmd.arg("-fPIC")
             .arg("-fno-semantic-interposition")
             .arg("-emit-llvm")
             .arg("-c")
             .arg(c_path)
             .arg("-o")
             .arg(bc_path);
+        for inc in &self.config.c_include_dirs {
+            cmd.arg("-I").arg(inc);
+        }
         if self.config.march_native {
             cmd.arg("-march=native");
         }

@@ -2540,11 +2540,14 @@ impl<'ctx> Codegen<'ctx> {
                     // dict_keys→[str], arr_chunk→[[i64]], …) are single-sourced in
                     // `fixed_collection_return_type` — registering one is a match
                     // arm there, not a new branch in this 160-line heuristic.
-                    // `arr_repeat(true, n)` is a `[bool]` (1-byte elements), not the
-                    // `[i64]` the constant table would claim.
+                    // `arr_repeat(true, n)` is a `[bool]` (1-byte elements) and
+                    // `arr_repeat(0.0, n)` is a `[f64]` (8-byte float elements), not
+                    // the `[i64]` the constant table would claim.
                     if name == "arr_repeat" && args.len() == 2 {
-                        if let Some(Type::Bool) = self.infer_expr_sem_type(&args[0]) {
-                            return Some(Type::Slice(Box::new(Type::Bool)));
+                        match self.infer_expr_sem_type(&args[0]) {
+                            Some(Type::Bool) => return Some(Type::Slice(Box::new(Type::Bool))),
+                            Some(Type::F64) => return Some(Type::Slice(Box::new(Type::F64))),
+                            _ => {}
                         }
                     }
                     if let Some(t) = Self::fixed_collection_return_type(name) {

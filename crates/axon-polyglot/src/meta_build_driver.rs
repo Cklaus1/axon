@@ -763,6 +763,8 @@ impl MetaBuildDriver {
         } else {
             pipeline.compile_and_link(&units, &work_dir, &cached_artifact)?
         };
+        // Remove temporary per-build scratch copies (unit_bc_cache retains reusable units).
+        let _ = fs::remove_dir_all(&work_dir);
 
         let final_out = if let Some(dest) = explicit_output {
             if let Some(p) = dest.parent() {

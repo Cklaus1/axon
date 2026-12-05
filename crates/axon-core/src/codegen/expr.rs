@@ -8925,6 +8925,35 @@ impl<'ctx> super::Codegen<'ctx> {
         })
     }
 
+    /// `arr_repeat(v: f64, n: i64)` → native `[f64]` filled in a tight LLVM loop
+    /// (zero O(N²) `arr_push` realloc overhead).
+    pub(super) fn emit_arr_f64_repeat(
+        &mut self,
+        v: inkwell::values::FloatValue<'ctx>,
+        n: inkwell::values::IntValue<'ctx>,
+        fn_val: FunctionValue<'ctx>,
+    ) -> Option<BasicValueEnum<'ctx>> {
+        let i64_ty = self.ir.context.i64_type();
+        let pos = build_wrappers::w_int_compare(
+            &self.ir.builder,
+            inkwell::IntPredicate::SGT,
+            n,
+            i64_ty.const_zero(),
+            "rpf_pos",
+        );
+        let count = self
+            .ir
+            .builder
+            .build_select(pos, n, i64_ty.const_zero(), "rpf_cnt")
+            .unwrap()
+            .into_int_value();
+        let elem_ty: BasicTypeEnum<'ctx> = v.get_type().into();
+        let stored: BasicValueEnum<'ctx> = v.into();
+        self.emit_arr_build_elem("arr_repeat", elem_ty, count, fn_val, move |slf, dp, _i| {
+            build_wrappers::w_store(&slf.ir.builder, dp, stored);
+        })
+    }
+
     /// `a + b` on arrays of any element type with a layout → a fresh array
     /// holding `a`'s elements then `b`'s (interp: `(Add, Array(a), Array(b))`).
     /// Two memcpys into one malloc'd buffer. Elements that themselves own an
@@ -12531,11 +12560,17 @@ impl<'ctx> super::Codegen<'ctx> {
                 }
             }
             if name == "arr_repeat" && args.len() == 2 {
-                if let (Some(BasicValueEnum::IntValue(v)), Some(BasicValueEnum::IntValue(n))) = (
+                match (
                     self.emit_expr(&args[0], fn_val),
                     self.emit_expr(&args[1], fn_val),
                 ) {
-                    return self.emit_arr_i64_repeat(v, n, fn_val);
+                    (Some(BasicValueEnum::IntValue(v)), Some(BasicValueEnum::IntValue(n))) => {
+                        return self.emit_arr_i64_repeat(v, n, fn_val);
+                    }
+                    (Some(BasicValueEnum::FloatValue(v)), Some(BasicValueEnum::IntValue(n))) => {
+                        return self.emit_arr_f64_repeat(v, n, fn_val);
+                    }
+                    _ => {}
                 }
             }
             // arr_concat(a, b) → a ++ b: the same lowering as array `+`, for
