@@ -663,3 +663,691 @@ def test_fresh_trainloop_intake_blocks_canary_and_persists_donor_counts(tmp_path
     )
     assert reloaded.counts_by_donor == {"qwen38-27b": 1}
     assert reloaded.total_verified_emitted == 1
+
+
+# ---------------------------------------------------------------------------
+# RSI v3.5 Optimization #1 — Persistent Cross-Run State (`rsi_v3_state.json`)
+# ---------------------------------------------------------------------------
+
+
+def test_v35_persistent_state_roundtrip_and_two_consecutive_runs_reach_14_of_14(
+    tmp_path: Path,
+) -> None:
+    # 1) Direct serialization roundtrip on DecoupledBanditScheduler, MapElitesArchive, DomainPortfolioAccumulator
+    sched = v3.DecoupledBanditScheduler(patience=2, exploration_c=1.25)
+    sched.record_outcome("cpu", "formal_oracle_mining", new_score=0.65, iteration=1)
+    sched.record_outcome("cpu", "formal_oracle_mining", new_score=0.65, iteration=2)
+    sched.record_outcome("cpu", "formal_oracle_mining", new_score=0.60, iteration=3)  # triggers escape
+    sched.record_outcome("gpu0", "inkling_woud_lora_train", new_score=0.72, iteration=4)
+    sched_rt = v3.DecoupledBanditScheduler.from_dict(sched.to_dict())
+    assert sched_rt.cpu_bandit.total_pulls == 3
+    assert sched_rt.gpu0_bandit.total_pulls == 1
+    assert abs(sched_rt.cpu_bandit.exploration_c - 1.25) < 1e-9
+    assert abs(sched_rt.cpu_bandit.arms["formal_oracle_mining"].prev_best_score - 0.65) < 1e-9
+    assert len(sched_rt.cpu_bandit.escape_events) == 1
+    assert sched_rt.cpu_bandit.arms["formal_oracle_mining"].escape_level == 1
+
+    archive = v3.MapElitesArchive(dead_family_strike_limit=2)
+    e1 = v3.MapEliteEntry(
+        domain_cluster="compiler_diagnostic_minimal_patch",
+        representation_kind="woud_lora_orth_safetensors",
+        track="inkling_woud_lora_train",
+        mutation_family="woud_lora_r4_orth_kl05",
+        asset_id="CERE-CODE-0004",
+        citb_gap_recovered=0.32,
+        relative_score_improvement=0.45,
+        compute_efficiency_multiplier=2.1,
+        regression_rate=0.004,
+        iteration=3,
+        metadata={"adapter_dir": "adapter_iter_003"},
+    )
+    archive.submit(e1, regression_gate_passed=True)
+    # 2 zero-gain strikes prune dead family
+    e_dead = v3.MapEliteEntry(
+        domain_cluster="compiler_diagnostic_minimal_patch",
+        representation_kind="woud_lora_orth_safetensors",
+        track="inkling_woud_lora_train",
+        mutation_family="dead_fam_x",
+        asset_id="CERE-CODE-0004",
+        citb_gap_recovered=0.0,
+        relative_score_improvement=0.0,
+        compute_efficiency_multiplier=1.0,
+        regression_rate=0.0,
+        iteration=4,
+    )
+    archive.submit(e_dead, regression_gate_passed=False)
+    archive.submit(e_dead, regression_gate_passed=False)
+    assert "dead_fam_x" in archive.pruned_mutation_families
+    archive_rt = v3.MapElitesArchive.from_dict(archive.to_dict())
+    assert "dead_fam_x" in archive_rt.pruned_mutation_families
+    assert archive_rt.family_zero_gain_streak["dead_fam_x"] == 2
+    assert len(archive_rt.elites) == 1
+    assert next(iter(archive_rt.elites.values())).metadata["adapter_dir"] == "adapter_iter_003"
+
+    # 2) Two consecutive controller runs on the same out_dir:
+    #    Run 1 (5 CPU + 4 GPU = 9 iters) covers domains 1-9, saves rsi_v3_state.json
+    #    Run 2 (5 CPU + 4 GPU = 9 iters) reloads state, continues global_iter_cursor 10..18,
+    #    covers remaining domains 10-14 + mutates winners -> reaches 14/14!
+    out_dir = tmp_path / "persistent_runs"
+    ctrl1 = v3.CereMathRsiV3Controller(out_dir=out_dir, eval_mode="deterministic", seed=42)
+    # Seed a pruned family before Run 1 completes to verify it persists across runs
+    ctrl1.map_elites.pruned_mutation_families.add("synthetic_pruned_family_v35")
+    sum1 = ctrl1.run(cpu_iters=5, gpu_iters=4)
+    state_file = out_dir / "rsi_v3_state.json"
+    assert state_file.is_file()
+    assert sum1["persistent_state"]["global_iter_cursor"] == 9
+    assert sum1["persistent_state"]["domain_cursor"] == 9
+    assert sum1["persistent_state"]["runs_completed"] == 1
+    assert sum1["portfolio"]["domains_covered"] <= 9
+    assert sum1["bandits"]["cpu"]["total_pulls"] == 5
+    assert sum1["bandits"]["gpu0"]["total_pulls"] == 4
+
+    ctrl2 = v3.CereMathRsiV3Controller(out_dir=out_dir, eval_mode="deterministic", seed=42)
+    assert ctrl2._state_loaded is True
+    assert ctrl2.global_iter_cursor == 9
+    assert ctrl2.domain_cursor == 9
+    assert "synthetic_pruned_family_v35" in ctrl2.map_elites.pruned_mutation_families
+    sum2 = ctrl2.run(cpu_iters=5, gpu_iters=4)
+    assert sum2["run_iter_range"] == [10, 18]
+    assert sum2["persistent_state"]["global_iter_cursor"] == 18
+    assert sum2["persistent_state"]["domain_cursor"] == 18
+    assert sum2["persistent_state"]["runs_completed"] == 2
+    assert sum2["bandits"]["cpu"]["total_pulls"] == 10
+    assert sum2["bandits"]["gpu0"]["total_pulls"] == 8
+    assert "synthetic_pruned_family_v35" in sum2["map_elites"]["pruned_mutation_families"]
+    assert sum2["portfolio"]["domains_covered"] == 14
+
+    # 3) Corrupt state file is gracefully ignored without crashing
+    corrupt_dir = tmp_path / "corrupt_state"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "rsi_v3_state.json").write_text("{corrupt json!!!", encoding="utf-8")
+    ctrl3 = v3.CereMathRsiV3Controller(out_dir=corrupt_dir, eval_mode="deterministic")
+    assert ctrl3._state_loaded is False
+    assert ctrl3._state_load_status == "corrupt_ignored"
+    assert ctrl3.global_iter_cursor == 0
+
+
+# ---------------------------------------------------------------------------
+# RSI v3.5 Optimization #2 — 8-Way Concurrent Live Rollouts (`ThreadPoolExecutor`)
+# ---------------------------------------------------------------------------
+
+
+def test_v35_parallel_live_rollouts_deterministic_order_shared_prefix_and_speedup(
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import time
+
+    suite = v3.ThreeSplitEvalSuite.from_probe_bank()
+    # Pick 4 fast python_assert probes -> 4 * 4 = 16 requests; each sleeps 0.08s
+    # Serial would take >= 1.28s; 8-way parallel takes ~0.16-0.30s!
+    py_probes = [p for p in v3.V3_EXPANDED_PROBE_BANK if p.verifier_kind == "python_assert"][:4]
+    prompt_to_probe = {p.prompt: p for p in py_probes}
+    lock = threading.Lock()
+    observed_system_prompts: set[str] = set()
+    max_concurrent = 0
+    in_flight = 0
+
+    class _MockInklingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal in_flight, max_concurrent
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            msgs = body.get("messages") or []
+            sys_msg = str(msgs[0].get("content", "")) if msgs else ""
+            user_msg = str(msgs[1].get("content", "")) if len(msgs) > 1 else ""
+            with lock:
+                observed_system_prompts.add(sys_msg)
+                in_flight += 1
+                if in_flight > max_concurrent:
+                    max_concurrent = in_flight
+            try:
+                time.sleep(0.08)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+            # Match probe and return its reference solution inside a fenced block
+            code_reply = "def fallback(): return 0"
+            for pr_text, probe in prompt_to_probe.items():
+                if pr_text in user_msg:
+                    code_reply = probe.reference_solution
+                    break
+            resp_obj = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": f"```python\n{code_reply}\n```",
+                        }
+                    }
+                ]
+            }
+            raw = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockInklingHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        verifier = v3.FailureCurriculumEngine(
+            out_dir=tmp_path,
+            eval_mode="deterministic",
+            cere_math_bin=DEFAULT_CERE_MATH_BIN,
+            probes=py_probes,
+        )
+        ep_info = {
+            "available": True,
+            "endpoint_url": f"http://127.0.0.1:{port}/v1/chat/completions",
+            "model_id": "Inkling-2-Mini",
+            "bearer_token": "tok-parallel-test",
+        }
+        t0 = time.monotonic()
+        samples, summaries = v3.generate_multisample_rollouts(
+            probes=py_probes,
+            verifier_engine=verifier,
+            eval_mode="live",
+            endpoint_info=ep_info,
+            k_samples=4,
+            max_workers=8,
+            request_timeout_sec=12.0,
+        )
+        elapsed = time.monotonic() - t0
+
+        # Strictly faster than serial (16 * 0.08s = 1.28s) and observed concurrency > 1!
+        assert max_concurrent >= 4, f"Expected parallel execution, max_concurrent={max_concurrent}"
+        assert elapsed < 1.05, f"Expected parallel speedup over 1.28s serial, got {elapsed:.3f}s"
+
+        # Shared static system prompt prefix across EVERY request (PagedAttention KV cache!)
+        assert observed_system_prompts == {v3.SHARED_ROLLOUT_SYSTEM_PROMPT}
+
+        # Strict deterministic ordering matching (probe_idx, sample_idx)
+        assert len(samples) == len(py_probes) * 4
+        expected_task_order = [p.task_id for p in py_probes for _ in range(4)]
+        assert [s.task_id for s in samples] == expected_task_order
+        assert [row["task_id"] for row in summaries] == [p.task_id for p in py_probes]
+        assert all(row["eval_source"] == "live_inkling_dev" for row in summaries)
+        assert all(s.passed for s in samples)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# RSI v3.5 Optimization #3 — Dev EditSwap Hot-Load & Automatic Rollback Hook
+# ---------------------------------------------------------------------------
+
+
+def test_v35_dev_editswap_hotload_auth_safety_and_auto_rollback_on_failed_gate(
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    op_token = "operator-secret-v35-test"
+    recorded_calls: list[dict[str, object]] = []
+
+    class _MockEditSwapHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization")
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+            recorded_calls.append({"path": self.path, "auth": auth, "body": raw_body})
+            if auth != f"Bearer {op_token}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path.startswith("/v1/cere/edits/forge-rsi-active/on"):
+                out = json.dumps({"status": "active", "edit": "forge-rsi-active"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            if self.path == "/v1/cere/edits/forge-rsi-active/off":
+                out = json.dumps({"status": "inactive", "rolled_back": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockEditSwapHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        adapter_dir = tmp_path / "adapter_iter_001"
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        (adapter_dir / "adapter_model.safetensors").write_bytes(b"mock-safetensors-bytes")
+
+        # 1) Safety guard HARD BLOCKS prod GPU 1 :18307!
+        with pytest.raises(SafetyGuardError):
+            v3.attempt_dev_editswap_hotload(
+                adapter_dir,
+                {
+                    "available": True,
+                    "endpoint_url": "http://127.0.0.1:18307/v1/chat/completions",
+                    "operator_token": op_token,
+                },
+            )
+
+        # 2) Authenticated hot-load succeeds ("loaded") and explicit rollback succeeds ("rolled_back")
+        ep_info = {
+            "available": True,
+            "endpoint_url": f"http://127.0.0.1:{port}/v1/chat/completions",
+            "model_id": "Inkling-2-Mini",
+            "bearer_token": "user-token",
+            "operator_token": op_token,
+            "has_token": True,
+            "has_operator_token": True,
+        }
+        on_res = v3.attempt_dev_editswap_hotload(adapter_dir, ep_info, rollback=False)
+        assert on_res["hotload_status"] == "loaded"
+        assert on_res["http_status"] == 200
+        assert recorded_calls[-1]["auth"] == f"Bearer {op_token}"
+        assert "/v1/cere/edits/forge-rsi-active/on?expected_sha256=" in str(recorded_calls[-1]["path"])
+
+        off_res = v3.attempt_dev_editswap_hotload(adapter_dir, ep_info, rollback=True)
+        assert off_res["hotload_status"] == "rolled_back"
+        assert off_res["http_status"] == 200
+        assert recorded_calls[-1]["path"] == "/v1/cere/edits/forge-rsi-active/off"
+
+        # 3) Missing operator_token degrades gracefully to "unsupported_or_skipped"
+        skip_res = v3.attempt_dev_editswap_hotload(
+            adapter_dir,
+            {"available": True, "endpoint_url": f"http://127.0.0.1:{port}/v1/chat/completions"},
+        )
+        assert skip_res["hotload_status"] == "unsupported_or_skipped"
+
+        # 4) Controller automatic rollback when Split-C canary hygiene fails (Goodhart OverfittingAlert!)
+        recorded_calls.clear()
+        ctrl = v3.CereMathRsiV3Controller(
+            out_dir=tmp_path / "ctrl_rollback",
+            eval_mode="live",
+            endpoint_discovery=ep_info,
+            v4_meta_dir=tmp_path / "no_v4_dir",
+        )
+        # Stub _run_gpu0_track to perform real hot-load and return an overfitting canary score (0.50 vs dev 0.92)
+        def _fake_gpu0_overfit(*, track: str, iteration: int, domain: str, mutation_family: str = "") -> dict[str, object]:
+            ad = ctrl.out_dir / f"adapter_iter_{iteration:03d}"
+            ad.mkdir(parents=True, exist_ok=True)
+            (ad / "adapter_model.safetensors").write_bytes(b"candidate-overfit-weights")
+            hl = v3.attempt_dev_editswap_hotload(ad, ctrl._endpoint_discovery, rollback=False)
+            ctrl._last_hotload_audit = hl
+            return {
+                "small_baseline_score": 0.44,
+                "dev_score": 0.92,
+                "canary_score": 0.50,  # ratio=0.543 < 0.85 -> OverfittingAlert!
+                "canary_regression_rate": 0.01,
+                "adapter_certified": True,
+                "adapter_dir": str(ad),
+                "hotload_result": hl,
+                "details": {"editswap_hotload": hl},
+            }
+
+        ctrl._run_gpu0_track = _fake_gpu0_overfit  # type: ignore[method-assign]
+        row = ctrl._execute_plane_step(plane="gpu0", step_index=1, global_iter=1)
+        assert row["promoted"] is False
+        assert row["hygiene"]["verdict"] == "OverfittingAlert"
+        assert row["details"]["editswap_rollback"]["hotload_status"] == "rolled_back"
+        # Verify BOTH /on and automatic /off were sent with operator_token auth!
+        paths = [str(c["path"]) for c in recorded_calls]
+        assert any("/v1/cere/edits/forge-rsi-active/on" in p for p in paths)
+        assert "/v1/cere/edits/forge-rsi-active/off" in paths
+        assert all(c["auth"] == f"Bearer {op_token}" for c in recorded_calls)
+
+        # 5) Automatic rollback also triggers on failed RLVR health gate (even if canary hygiene passes!)
+        recorded_calls.clear()
+        failed_rlvr = v3.RlvrHealthReport(
+            passed=False,
+            blocking_reasons=["entropy_collapse"],
+            pass_at_1=0.75,
+            pass_at_4=0.75,
+            diversity_ratio=1.0,
+            baseline_diversity=1.5,
+            shannon_entropy=0.4,
+            baseline_entropy=3.0,
+            entropy_drop_frac=0.86,
+            ece=0.05,
+            brier_score=0.02,
+            num_tasks=4,
+            num_samples=16,
+            dynamics_anchor={},
+        )
+
+        def _fake_gpu0_rlvr_fail(*, track: str, iteration: int, domain: str, mutation_family: str = "") -> dict[str, object]:
+            ad = ctrl.out_dir / f"adapter_iter_{iteration:03d}"
+            ad.mkdir(parents=True, exist_ok=True)
+            (ad / "adapter_model.safetensors").write_bytes(b"candidate-rlvr-fail-weights")
+            hl = v3.attempt_dev_editswap_hotload(ad, ctrl._endpoint_discovery, rollback=False)
+            ctrl._last_hotload_audit = hl
+            return {
+                "small_baseline_score": 0.44,
+                "dev_score": 0.85,
+                "canary_score": 0.84,  # hygiene passes, RLVR fails!
+                "canary_regression_rate": 0.004,
+                "rlvr_report": failed_rlvr,
+                "adapter_certified": True,
+                "adapter_dir": str(ad),
+                "hotload_result": hl,
+                "details": {"editswap_hotload": hl},
+            }
+
+        ctrl._run_gpu0_track = _fake_gpu0_rlvr_fail  # type: ignore[method-assign]
+        row2 = ctrl._execute_plane_step(plane="gpu0", step_index=2, global_iter=2)
+        assert row2["promoted"] is False
+        assert row2["details"]["editswap_rollback"]["hotload_status"] == "rolled_back"
+        assert "/v1/cere/edits/forge-rsi-active/off" in [str(c["path"]) for c in recorded_calls]
+
+        # 6) Verify neither bearer_token nor operator_token leaks in run() summary or report!
+        summary = ctrl.run(cpu_iters=0, gpu_iters=0)
+        assert "bearer_token" not in summary["endpoint_discovery"]
+        assert "operator_token" not in summary["endpoint_discovery"]
+        report_text = Path(summary["report_path"]).read_text(encoding="utf-8")
+        assert op_token not in report_text
+        assert "UTC" not in report_text
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# RSI v3.5 Optimization #4 — v3 <-> v4 Level-4 Meta-RSI Cross-Wiring
+# ---------------------------------------------------------------------------
+
+
+def test_v35_v4_meta_cross_wiring_genome_distill_and_split_c_isolation(
+    tmp_path: Path,
+) -> None:
+    suite = v3.ThreeSplitEvalSuite.from_probe_bank()
+    v4_dir = tmp_path / "v4_meta"
+    v4_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) Write meta_genome.json with custom ucb1_exploration_c and strong gpt_oss_20b routing weight
+    (v4_dir / "meta_genome.json").write_text(
+        json.dumps(
+            {
+                "schema": "axon.cere_math.meta_genome/v1",
+                "current_genome": {
+                    "generation": 3,
+                    "ucb1_exploration_c": 1.12,
+                    "lora_vs_editswap_split": 0.62,
+                    "donor_routing_weights": {
+                        "gpt_oss_20b": 0.80,
+                        "qwen38_flash_next": 0.12,
+                        "kimi_olmo_32b": 0.08,
+                    },
+                    "target_difficulty_band": [0.45, 0.80],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2) Write system2_to_system1_distill.jsonl with 1 clean row + 1 leaked Split-C canary row
+    canary_probe = suite.sealed_canary[0]
+    (v4_dir / "system2_to_system1_distill.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "task_id": "s2s1-clean-001",
+                        "domain": "type_borrow_memory_safety",
+                        "lane": "python_assert",
+                        "record_type": "system1_one_shot",
+                        "prompt": "Write safe_slice_bounds(length: int, start: int, end: int) -> bool checking 0 <= start <= end <= length.",
+                        "target": "def safe_slice_bounds(length: int, start: int, end: int) -> bool:\n    return 0 <= start <= end <= length",
+                        "verification_status": "compiler_and_tests_passed",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "task_id": "disguised-canary-leak",
+                        "domain": canary_probe.domain,
+                        "lane": "python_assert",
+                        "record_type": "system1_one_shot",
+                        "prompt": canary_probe.prompt,  # SHA-256 matches Split-C sealed_canary!
+                        "target": canary_probe.reference_solution,
+                        "verification_status": "compiler_and_tests_passed",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 3) Write adversarial_split_a_mine.jsonl with 1 clean Split-A row + 1 row matching v4 Split-C rotation
+    split_c_rot_prompt = "[formal_spec][L2][Split-C] Prove x >= 0 and y >= 0 implies x + y >= 0 in QF_LIA."
+    (v4_dir / "adversarial_split_a_mine.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "task_id": "adv-a-clean-001",
+                        "domain": "compiler_diagnostic_minimal_patch",
+                        "lane": "smt2_z3",
+                        "split": "split_a_mine",
+                        "prompt": "[compiler][L2][Split-A] Prove 0 <= x <= 10 implies 2*x <= 20 in QF_LIA.",
+                        "oracle_source": "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (and (<= 0 x) (<= x 10)))\n(assert (> (* 2 x) 20))\n(check-sat)",
+                        "verification_status": "z3_proved",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "task_id": "adv-a-leaked-from-rot-c",
+                        "domain": "formal_spec_contract_synthesis",
+                        "lane": "smt2_z3",
+                        "split": "split_a_mine",
+                        "prompt": split_c_rot_prompt,  # Overlaps adversarial_split_c_canary_rotation!
+                        "oracle_source": "(set-logic QF_LIA)\n(check-sat)",
+                        "verification_status": "z3_proved",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 4) Write adversarial_split_c_canary_rotation.jsonl with 1 clean disjoint canary + 1 overlapping Split A
+    (v4_dir / "adversarial_split_c_canary_rotation.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "task_id": "adv-c-disjoint-001",
+                        "domain": "security_adversarial_invariants",
+                        "lane": "smt2_z3",
+                        "split": "split_c_canary_rotation",
+                        "difficulty_level": 2,
+                        "prompt": "[security][L2][Split-C] Prove header=16 and payload<=512 implies total<=528.",
+                        "oracle_source": "(set-logic QF_LIA)\n(declare-const p Int)\n(assert (and (<= 0 p) (<= p 512)))\n(assert (> (+ 16 p) 528))\n(check-sat)",
+                        "verification_status": "z3_proved",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "task_id": "adv-c-overlapping-a",
+                        "domain": "formal_spec_contract_synthesis",
+                        "lane": "smt2_z3",
+                        "split": "split_c_canary_rotation",
+                        "difficulty_level": 2,
+                        "prompt": split_c_rot_prompt,  # Overlaps adversarial_split_a_mine.jsonl!
+                        "oracle_source": "(set-logic QF_LIA)\n(check-sat)",
+                        "verification_status": "z3_proved",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Mock NAS manifest so donor routing selection is verifiable
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "qwen38-27b": {"repo": "Qwen/Qwen3.8-27B", "wave": 1, "status": "completed", "actual_gb": 55.6},
+                    "gpt-oss-20b": {"repo": "openai/gpt-oss-20b", "wave": 1, "status": "completed", "actual_gb": 41.3},
+                    "olmo-3.1-32b": {"repo": "allenai/Olmo-3.1-32B-Instruct", "wave": 1, "status": "completed", "actual_gb": 64.5},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "v3_wired"
+    ctrl = v3.CereMathRsiV3Controller(
+        out_dir=out_dir,
+        eval_mode="deterministic",
+        manifest_path=manifest,
+        v4_meta_dir=v4_dir,
+    )
+
+    # Verify meta_genome.json applied to bandit & donor distiller!
+    assert abs(ctrl.scheduler.cpu_bandit.exploration_c - 1.12) < 1e-6
+    assert abs(ctrl.scheduler.gpu0_bandit.exploration_c - 1.12) < 1e-6
+    selected_donor = ctrl.donor_distiller.select_donor_for_domain(
+        "numerical_stability_quantization",
+        ctrl.donor_distiller.discover_completed_wave1_donors(),
+    )
+    assert selected_donor["slug"] == "gpt-oss-20b"  # Overrides default qwen38-27b via v4 weights!
+
+    # Verify Split-A ingestion ingested ONLY clean rows and BLOCKED both Split-C leaks!
+    v4_sum = ctrl._v4_cross_wiring_summary
+    assert v4_sum["enabled"] is True
+    assert v4_sum["meta_genome_loaded"] is True
+    assert v4_sum["split_a_ingest"]["v4_distill_ingested"] == 1
+    assert v4_sum["split_a_ingest"]["v4_adversarial_a_ingested"] == 1
+    assert v4_sum["split_a_ingest"]["canary_blocked"] == 2
+    emitted_ids = [
+        json.loads(ln)["task_id"]
+        for ln in ctrl.donor_distiller.output_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert set(emitted_ids) == {"s2s1-clean-001", "adv-a-clean-001"}
+
+    # Verify extended Split-C canary rotation audit rejected overlapping Split-A task and kept clean disjoint task!
+    assert v4_sum["extended_canary_audit"]["loaded_count"] == 1
+    assert v4_sum["extended_canary_audit"]["rejected_split_a_overlap"] == 1
+    assert v4_sum["extended_canary_audit"]["task_ids"] == ["adv-c-disjoint-001"]
+
+    # Verify dynamic LoRA recipe rotates across all 3 layer bands (4..7, 6..17, 18..23) and ranks (4, 8, 12)!
+    recipes = [
+        v3.derive_dynamic_lora_recipe(
+            iteration=i,
+            mutation_family=v3.V3_MUTATION_FAMILIES["inkling_woud_lora_train"][i % 3],
+            v4_meta_genome=ctrl.v4_meta_genome,
+        )
+        for i in range(1, 10)
+    ]
+    assert {r["layers"] for r in recipes} == {"4..7", "6..17", "18..23"}
+    assert {r["rank"] for r in recipes} == {4, 8, 12}
+    assert all(r["alpha"] == float(r["rank"] * 2) for r in recipes)
+
+
+# ---------------------------------------------------------------------------
+# RSI v3.5 Optimization #6 — Staging Adapter Retention & Automatic Pruning
+# ---------------------------------------------------------------------------
+
+
+def test_v35_prune_staging_adapters_keeps_incumbent_last3_and_archive_winners(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "staging_prune"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(1, 10):
+        d = out_dir / f"adapter_iter_{idx:03d}"
+        d.mkdir()
+        (d / "adapter_model.safetensors").write_bytes(b"weights")
+
+    # MAP-Elites references adapter_iter_001
+    archive = v3.MapElitesArchive()
+    archive.submit(
+        v3.MapEliteEntry(
+            domain_cluster="compiler_diagnostic_minimal_patch",
+            representation_kind="woud_lora_orth_safetensors",
+            track="inkling_woud_lora_train",
+            mutation_family="woud_lora_r4_orth_kl05",
+            asset_id="CERE-CODE-0004",
+            citb_gap_recovered=0.35,
+            relative_score_improvement=0.5,
+            compute_efficiency_multiplier=2.0,
+            regression_rate=0.003,
+            iteration=1,
+            metadata={"adapter_dir": str(out_dir / "adapter_iter_001")},
+        ),
+        regression_gate_passed=True,
+    )
+
+    # DomainPortfolioAccumulator references adapter_iter_002
+    portfolio = v3.DomainPortfolioAccumulator()
+    portfolio.winners["type_borrow_memory_safety"] = v3.PortfolioAsset(
+        asset_id="CERE-CODE-0001",
+        domain="type_borrow_memory_safety",
+        track="inkling_woud_lora_train",
+        representation_kind="woud_lora_orth_safetensors",
+        mutation_family="woud_lora_r8_orth_kl08",
+        citb_gap_recovered=0.38,
+        relative_score_improvement=0.52,
+        compute_efficiency_multiplier=2.1,
+        regression_rate=0.004,
+        refusal_leakage_after=1e-8,
+        iteration=2,
+        timestamp_et=v3.format_et(),
+        adapter_dir=str(out_dir / "adapter_iter_002"),
+    )
+
+    # Promoted history has 4 entries -> keep_last_n=3 retains 005, 006, 007 (NOT 004!)
+    # Active incumbent is 007 (already in last 3); rejected stale dirs are 003, 004, 008, 009
+    report = v3.prune_staging_adapters(
+        out_dir,
+        active_adapter_dir="adapter_iter_007",
+        promoted_history=[
+            "adapter_iter_004",
+            "adapter_iter_005",
+            "adapter_iter_006",
+            "adapter_iter_007",
+        ],
+        map_elites=archive,
+        portfolio=portfolio,
+        keep_last_n=3,
+    )
+
+    assert report["adapters_retained"] == 5
+    assert report["adapters_pruned"] == 4
+    assert set(report["retained_dirs"]) == {
+        "adapter_iter_001",
+        "adapter_iter_002",
+        "adapter_iter_005",
+        "adapter_iter_006",
+        "adapter_iter_007",
+    }
+    assert set(report["pruned_dirs"]) == {
+        "adapter_iter_003",
+        "adapter_iter_004",
+        "adapter_iter_008",
+        "adapter_iter_009",
+    }
+    for name in report["retained_dirs"]:
+        assert (out_dir / name).is_dir()
+    for name in report["pruned_dirs"]:
+        assert not (out_dir / name).exists()
