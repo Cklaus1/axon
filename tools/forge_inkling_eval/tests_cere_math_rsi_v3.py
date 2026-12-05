@@ -542,3 +542,124 @@ def test_end_to_end_rsi_v3_cli_run_et_report_and_zero_telemetry_writes(
     assert "pass@4" in report_text
     assert "342" in report_text
     assert "422" in report_text
+
+
+def test_discover_inkling_dev_endpoint_uses_v1_models_with_bearer_token(tmp_path: Path) -> None:
+    """Gap #1 regression test: /health returns 404 while /v1/models returns 200 with Bearer auth."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    expected_token = "test-inkling-dev-bearer-token-123"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/v1/models":
+                if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps({"data": [{"id": "Inkling-2-Mini"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        ready_json = tmp_path / "ready.json"
+        status_json = tmp_path / "status.json"
+        ready_json.write_text(json.dumps({"token": expected_token, "model": "Inkling-2-Mini"}), encoding="utf-8")
+        status_json.write_text(json.dumps({"state": "serving", "model": "Inkling-2-Mini"}), encoding="utf-8")
+
+        info = v3.discover_inkling_dev_endpoint(
+            ready_json_path=ready_json,
+            status_json_path=status_json,
+            candidate_urls=(f"http://127.0.0.1:{port}/v1/chat/completions",),
+            probe_timeout_sec=2.0,
+        )
+        assert info["available"] is True
+        assert info["model_id"] == "Inkling-2-Mini"
+        assert info["has_token"] is True
+        assert info["probe_url"].endswith("/v1/models")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fresh_trainloop_intake_blocks_canary_and_persists_donor_counts(tmp_path: Path) -> None:
+    """Gap #3 regression test: harvests fresh intake, blocks Split-C canary, persists counts_by_donor."""
+    suite = v3.ThreeSplitEvalSuite.from_probe_bank(v3.V3_EXPANDED_PROBE_BANK)
+    manifest = tmp_path / "download_manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "qwen38-27b": {"repo": "Qwen/Qwen3.8-27B", "wave": 1, "status": "completed", "actual_gb": 55.6},
+                    "inkling-2-small": {"repo": "thinkingmachines/Inkling-2-Small", "wave": 2, "status": "completed", "actual_gb": 393.5},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    intake_dir = tmp_path / "intake"
+    intake_dir.mkdir()
+    canary_probe = suite.sealed_canary[0]
+    (intake_dir / "failure_recovery_dpo.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "task_id": canary_probe.task_id,
+                        "prompt": canary_probe.prompt,
+                        "chosen": "def leaked(): return 1",
+                        "rejected": "def broken(): return 0",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "task_id": "fresh-rust-borrow-fix-001",
+                        "domain": "type_borrow_memory_safety",
+                        "prompt": "Fix Rust borrow checker error E0502 in ring buffer slice mutation.",
+                        "chosen": "let len = buf.len(); buf[0] = len;",
+                        "rejected": "buf[0] = buf.len(); // borrow conflict",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out"
+    distiller = v3.Wave1NasDonorDistiller(
+        out_dir=out_dir,
+        manifest_path=manifest,
+        profiles_dir=tmp_path / "profiles",
+        split_suite=suite,
+    )
+    donors = distiller.discover_completed_wave1_donors()
+    assert {d["slug"] for d in donors} == {"qwen38-27b", "inkling-2-small"}
+
+    res = distiller.ingest_fresh_trainloop_intake(intake_dir=intake_dir, max_new_rows=5, iteration=1)
+    assert res["canary_blocked"] == 1
+    assert res["fresh_emitted"] == 1
+    assert res["counts_by_donor"]["qwen38-27b"] == 1
+
+    # Reload a fresh distiller on the same out_dir and verify counts_by_donor persists!
+    reloaded = v3.Wave1NasDonorDistiller(
+        out_dir=out_dir,
+        manifest_path=manifest,
+        profiles_dir=tmp_path / "profiles",
+        split_suite=suite,
+    )
+    assert reloaded.counts_by_donor == {"qwen38-27b": 1}
+    assert reloaded.total_verified_emitted == 1

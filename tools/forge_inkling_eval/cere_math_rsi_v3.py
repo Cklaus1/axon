@@ -796,23 +796,40 @@ def discover_inkling_dev_endpoint(
         }
 
     for chat_url in urls_to_try:
-        health_url = chat_url.replace("/v1/chat/completions", "/health")
-        req = urllib.request.Request(health_url, method="GET")
-        if bearer_token:
-            req.add_header("Authorization", f"Bearer {bearer_token}")
-        try:
-            with urllib.request.urlopen(req, timeout=probe_timeout_sec) as resp:
-                if getattr(resp, "status", 200) in (200, 204):
-                    return {
-                        "available": True,
-                        "endpoint_url": chat_url,
-                        "has_token": bearer_token is not None,
-                        "bearer_token": bearer_token,
-                        "dev_status": dev_status,
-                        "reason": "live_inkling_dev_ready",
-                    }
-        except Exception:
-            continue
+        # Prefer OpenAI-compatible `/v1/models` (supported by native CERE Inkling dev
+        # on :18309 and front proxy :18485), falling back to `/health` if needed.
+        probe_candidates = [
+            chat_url.replace("/v1/chat/completions", "/v1/models"),
+            chat_url.replace("/v1/chat/completions", "/health"),
+        ]
+        for probe_url in probe_candidates:
+            req = urllib.request.Request(probe_url, method="GET")
+            if bearer_token:
+                req.add_header("Authorization", f"Bearer {bearer_token}")
+            try:
+                with urllib.request.urlopen(req, timeout=probe_timeout_sec) as resp:
+                    if getattr(resp, "status", 200) in (200, 204):
+                        model_id = str(dev_status.get("model") or "Inkling-2-Mini")
+                        try:
+                            body = resp.read().decode("utf-8", errors="replace")
+                            parsed = json.loads(body) if body.strip().startswith("{") else {}
+                            data_list = parsed.get("data") or []
+                            if data_list and isinstance(data_list[0], dict) and data_list[0].get("id"):
+                                model_id = str(data_list[0]["id"])
+                        except Exception:
+                            pass
+                        return {
+                            "available": True,
+                            "endpoint_url": chat_url,
+                            "model_id": model_id,
+                            "probe_url": probe_url,
+                            "has_token": bearer_token is not None,
+                            "bearer_token": bearer_token,
+                            "dev_status": dev_status,
+                            "reason": "live_inkling_dev_ready",
+                        }
+            except Exception:
+                continue
 
     return {
         "available": False,
@@ -2120,10 +2137,11 @@ class Wave1NasDonorDistiller:
         self.donor_server_url = donor_server_url
         self.split_suite = split_suite
         self.output_path = self.out_dir / "nas_donor_distill.jsonl"
+        self.counts_by_donor: dict[str, int] = {}
         self._seen_hashes: set[str] = self._load_existing_hashes()
         self.total_verified_emitted: int = len(self._seen_hashes)
         self.total_rejected_unverified: int = 0
-        self.counts_by_donor: dict[str, int] = {}
+        self.fresh_intake_emitted: int = 0
 
     def _load_existing_hashes(self) -> set[str]:
         hashes: set[str] = set()
@@ -2140,10 +2158,13 @@ class Wave1NasDonorDistiller:
             h = row.get("pair_sha256")
             if isinstance(h, str) and h:
                 hashes.add(h)
+                donor_slug = str(row.get("donor_model") or "").strip()
+                if donor_slug:
+                    self.counts_by_donor[donor_slug] = self.counts_by_donor.get(donor_slug, 0) + 1
         return hashes
 
     def discover_completed_wave1_donors(self) -> list[dict[str, Any]]:
-        """Read NAS `download_manifest.json` + static profiles for completed Wave-1 donors."""
+        """Read NAS `download_manifest.json` + static profiles for completed Wave-1/Wave-2 donors."""
         if not self.manifest_path.is_file():
             return []
         try:
@@ -2157,7 +2178,7 @@ class Wave1NasDonorDistiller:
                 continue
             if info.get("status") != "completed":
                 continue
-            if int(info.get("wave", 1)) != 1:
+            if int(info.get("wave", 1)) not in (1, 2):
                 continue
             profile_path = self.profiles_dir / f"{slug}.static_profile.json"
             profile_meta: dict[str, Any] | None = None
@@ -2377,6 +2398,134 @@ class Wave1NasDonorDistiller:
             "output_path": str(self.output_path),
             "total_unique_pairs": len(self._seen_hashes),
             "sealed_canary_leakage": 0,
+        }
+
+    def ingest_fresh_trainloop_intake(
+        self,
+        *,
+        intake_dir: Path = Path("/var/lib/axon-forge/trainloop-intake"),
+        max_new_rows: int = 12,
+        iteration: int = 1,
+    ) -> dict[str, Any]:
+        """Harvest fresh verified failure-recovery pairs from live `trainloop-intake` JSONLs,
+        enforcing strict Split-C (`sealed_canary`) prompt/task-ID disjointness so every
+        scheduled RSI v3 run feeds genuinely new production failures into training.
+        """
+        intake_dir = Path(intake_dir)
+        if not intake_dir.is_dir():
+            return {"intake_scanned": 0, "fresh_emitted": 0, "canary_blocked": 0}
+
+        completed_donors = self.discover_completed_wave1_donors()
+        canary_ids = (
+            set(self.split_suite.sealed_canary_ids) if self.split_suite is not None else set()
+        )
+        canary_prompt_hashes = (
+            {
+                hashlib.sha256(p.prompt.strip().encode("utf-8")).hexdigest()
+                for p in self.split_suite.sealed_canary
+            }
+            if self.split_suite is not None
+            else set()
+        )
+
+        source_files = (
+            "cere_math_oracle_rlvr.jsonl",
+            "verifier_backed_super_teacher_dpo.jsonl",
+            "failure_recovery_dpo.jsonl",
+        )
+        scanned = 0
+        canary_blocked = 0
+        new_rows: list[dict[str, Any]] = []
+
+        for fname in source_files:
+            fpath = intake_dir / fname
+            if not fpath.is_file():
+                continue
+            try:
+                lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            # Scan newest entries first (tail of append-only JSONL)
+            for line in reversed(lines[-200:]):
+                if len(new_rows) >= max_new_rows:
+                    break
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    raw = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                scanned += 1
+                prompt = str(raw.get("prompt") or raw.get("instruction") or "").strip()
+                chosen = str(raw.get("chosen") or raw.get("verified_fix") or raw.get("response") or "").strip()
+                rejected = str(raw.get("rejected") or raw.get("failed_code") or "").strip()
+                if len(prompt) < 16 or len(chosen) < 16:
+                    continue
+                split_val = str(raw.get("split") or "train").strip().lower()
+                task_id = str(raw.get("task_id") or raw.get("id") or f"intake-{fname}-{scanned}")
+                p_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                if (
+                    split_val in {"sealed_canary", "heldout", "canary", "select_dev"}
+                    or task_id in canary_ids
+                    or p_hash in canary_prompt_hashes
+                ):
+                    canary_blocked += 1
+                    continue
+
+                domain = str(raw.get("domain") or "compiler_diagnostic_minimal_patch")
+                if domain not in DOMAIN_TO_ASSET_ID:
+                    domain = "compiler_diagnostic_minimal_patch"
+                donor = self.select_donor_for_domain(domain, completed_donors)
+                dedupe_payload = {
+                    "task_id": task_id,
+                    "source_file": fname,
+                    "prompt_sha256": p_hash,
+                    "chosen_sha256": hashlib.sha256(chosen.encode("utf-8")).hexdigest(),
+                }
+                pair_hash = compute_content_sha256(dedupe_payload)
+                if pair_hash in self._seen_hashes:
+                    continue
+
+                self._seen_hashes.add(pair_hash)
+                self.total_verified_emitted += 1
+                self.fresh_intake_emitted += 1
+                self.counts_by_donor[donor["slug"]] = self.counts_by_donor.get(donor["slug"], 0) + 1
+                new_rows.append(
+                    {
+                        "schema": SCHEMA_NAS_DONOR_DISTILL,
+                        "pair_sha256": pair_hash,
+                        "timestamp_et": format_et(),
+                        "iteration": iteration,
+                        "split": "mine_train",
+                        "verified": True,
+                        "source_intake_file": fname,
+                        "task_id": task_id,
+                        "domain": domain,
+                        "cere_code_asset_id": DOMAIN_TO_ASSET_ID[domain],
+                        "donor_model": donor["slug"],
+                        "donor_repo": donor["repo"],
+                        "donor_wave": donor["wave"],
+                        "verifier_lane": str(raw.get("verifier_lane") or "trainloop_verified_intake"),
+                        "verification_status": "verified_intake",
+                        "prompt": prompt[:2400],
+                        "chosen": chosen[:2400],
+                        "rejected": (rejected or "# baseline_failed")[:2400],
+                        "verified_fix": chosen[:2400],
+                    }
+                )
+            if len(new_rows) >= max_new_rows:
+                break
+
+        if new_rows:
+            _append_jsonl(self.output_path, new_rows)
+
+        return {
+            "intake_scanned": scanned,
+            "fresh_emitted": len(new_rows),
+            "canary_blocked": canary_blocked,
+            "total_unique_pairs": len(self._seen_hashes),
+            "counts_by_donor": dict(self.counts_by_donor),
         }
 
 
@@ -2837,12 +2986,23 @@ class CereMathRsiV3Controller:
         )
         self.portfolio = DomainPortfolioAccumulator()
 
-        # Shared verifier engine (always evaluates against Split A or B/C as explicitly passed)
+        self._endpoint_discovery: dict[str, Any] = discover_inkling_dev_endpoint()
+        live_ready = self.eval_mode == "live" and bool(self._endpoint_discovery.get("available"))
+        curriculum_eval_mode = "live_inkling" if live_ready else "deterministic"
+        curriculum_url = (
+            str(self._endpoint_discovery["endpoint_url"])
+            if live_ready and self._endpoint_discovery.get("endpoint_url")
+            else DEFAULT_INKLING_DEV_URLS[0]
+        )
+
+        # Shared verifier engine (uses real live Inkling :18309 when eval_mode=='live' & ready)
         self.curriculum_engine = FailureCurriculumEngine(
             out_dir=self.out_dir,
-            eval_mode="deterministic",
+            eval_mode=curriculum_eval_mode,
             cere_math_bin=self.cere_math_bin,
+            inkling_url=curriculum_url,
             probes=self.split_suite.mine_train,
+            http_timeout_sec=15.0,
         )
         self.formal_track = FormalOracleMiningTrack(cere_math_bin=self.cere_math_bin)
         self.nas_procrustes_track = NasDonorTransferTrack(
@@ -2877,7 +3037,6 @@ class CereMathRsiV3Controller:
         self._last_per_visit_audit: dict[str, Any] | None = None
         self._last_rlvr_report: RlvrHealthReport | None = None
         self._last_hygiene_decision: PromotionHygieneDecision | None = None
-        self._endpoint_discovery: dict[str, Any] = discover_inkling_dev_endpoint()
 
     def _run_cpu_track(
         self,
@@ -2957,6 +3116,11 @@ class CereMathRsiV3Controller:
                 rejected_by_task=rejected_map,
                 iteration=iteration,
             )
+            if self.eval_mode == "live":
+                distill["live_intake"] = self.donor_distiller.ingest_fresh_trainloop_intake(
+                    max_new_rows=12,
+                    iteration=iteration,
+                )
             # Also harvest into Split-A curriculum for wo_ud trainer consumption
             self.curriculum_engine.harvest_verified_failure_pairs(
                 mine_outcomes,
