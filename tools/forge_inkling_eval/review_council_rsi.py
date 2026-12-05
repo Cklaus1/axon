@@ -73,7 +73,13 @@ def _http_post(url: str, payload: dict, headers: dict, timeout: float) -> str:
 
 def _neon_call(prompt: str, timeout: float) -> str:
     url = os.environ.get("COUNCIL_NEON_URL", DEFAULT_NEON_URL)
-    return _http_post(url, {"prompt": prompt}, {"X-Council-Reviewer": "neon"}, timeout)
+    bridge_timeout_s = max(10, int(timeout))
+    payload: dict[str, Any] = {"prompt": prompt, "timeout_s": bridge_timeout_s}
+    effort = (os.environ.get("COUNCIL_NEON_EFFORT") or "").strip().lower()
+    if effort in ("low", "medium", "high", "xhigh", "max"):
+        payload["effort"] = effort
+    # Allow slight HTTP grace above bridge_timeout_s so the bridge returns its structured JSON cleanly.
+    return _http_post(url, payload, {"X-Council-Reviewer": "neon"}, float(bridge_timeout_s) + 20.0)
 
 def _load_loopgate_auth_headers() -> dict[str, str]:
     """Auth headers for the Loopgate /v1/messages caller. Never log the token.
@@ -216,6 +222,45 @@ def _fallback_severity(text):
             return sev
     return "medium"
 
+def _normalize_finding_items(items: list[Any]) -> list[dict[str, str]]:
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("headline") or "").strip()
+        if not title:
+            continue
+        out.append({"title": title,
+                    "category": _normalize_category(item.get("category")),
+                    "severity": str(item.get("severity") or "medium").lower().strip() or "medium",
+                    "description": str(item.get("description") or item.get("detail") or "").strip()})
+    return out
+
+def _salvage_truncated_findings_json(text: str) -> list[dict[str, str]]:
+    """Recover complete finding objects from a truncated `{"findings": [{...}, ...` stream."""
+    m = re.search(r'"findings"\s*:\s*\[', text)
+    if not m:
+        return []
+    dec = json.JSONDecoder()
+    idx = m.end()
+    n = len(text)
+    raw_items: list[Any] = []
+    while idx < n:
+        while idx < n and text[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= n or text[idx] == "]":
+            break
+        if text[idx] != "{":
+            break
+        try:
+            obj, end = dec.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            raw_items.append(obj)
+        idx = end
+    return _normalize_finding_items(raw_items)
+
 def parse_reviewer_findings(text):
     if not text:
         return []
@@ -230,19 +275,12 @@ def parse_reviewer_findings(text):
             continue
         items = body.get("findings") if isinstance(body, dict) else (body if isinstance(body, list) else None)
         if isinstance(items, list):
-            out = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                title = str(item.get("title") or item.get("headline") or "").strip()
-                if not title:
-                    continue
-                out.append({"title": title,
-                            "category": _normalize_category(item.get("category")),
-                            "severity": str(item.get("severity") or "medium").lower().strip() or "medium",
-                            "description": str(item.get("description") or item.get("detail") or "").strip()})
+            out = _normalize_finding_items(items)
             if out:
                 return out
+    salvaged = _salvage_truncated_findings_json(text)
+    if salvaged:
+        return salvaged
     findings = []
     for line in text.splitlines():
         m = _BULLET_RE.match(line)
