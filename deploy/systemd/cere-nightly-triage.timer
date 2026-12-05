@@ -1,0 +1,10 @@
+[Unit]
+Description=Run CERE Nightly GPU Triage daily at 05:30 ET (Loop #6 — read-only against ai-cere nightly outputs)
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

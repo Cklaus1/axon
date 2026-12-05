@@ -52,8 +52,10 @@ if str(HERE) not in sys.path:
 
 SCHEMA_MANIFEST = "axon.fleet_release_manifest/1"
 SCHEMA_SYNC_RUN = "axon.fleet_rsi_sync/1"
+SCHEMA_INGESTED_WIN = "axon.fleet_ingested_win/1"
 
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_INGESTED_WINS_FILENAME = "fleet_ingested_wins.jsonl"
 DEFAULT_FLEET_CONFIG = Path("/etc/axon-forge/fleet_nodes.json")
 
 DEFAULT_QWEN38_CKPT = Path("/root/models/edits/looped-qwen38-coder-active/ckpt.safetensors")
@@ -72,12 +74,23 @@ DEFAULT_GCP_MAX_MINUTES = 45
 GCP_USD_HR_ENV = "GCP_RTX_PRO_6000_USD_HR"
 GCP_USD_HR_DEFAULT = 2.50
 MEGAPC_OPT_IN_ENV = "AXON_FLEET_ENABLE_MEGAPC_SYNC"
+MEGAPC_INCLUDE_5090_ENV = "AXON_FLEET_INCLUDE_5090"
 
 # Hard blackout window for evo in America/New_York: [03:50, 07:05) ET
 EVO_BLACKOUT_START_MIN = 3 * 60 + 50  # 03:50 ET
 EVO_BLACKOUT_END_MIN = 7 * 60 + 5     # 07:05 ET
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Verified artifact filenames eligible for bidirectional pull-back from permitted peers
+REMOTE_PULL_ARTIFACTS: tuple[str, ...] = (
+    "superopt_wins_dapo.jsonl",
+    "superopt_gpu_wins_dapo.jsonl",
+    "active_manifest.json",
+    "editswap_lora_manifest.json",
+    "verified_lora_manifests.jsonl",
+    "SHA256SUMS",
+)
 
 # Canonical peer definitions matching unified_fleet_rsi_ledger.py
 DEFAULT_PEER_NODES: dict[str, dict[str, Any]] = {
@@ -91,6 +104,7 @@ DEFAULT_PEER_NODES: dict[str, dict[str, Any]] = {
         "cost_mode": "owned_power",
         "role": "federated_lora_synth_offpeak",
         "remote_dir": "/var/lib/axon-forge-evo/models/qwen3.8-fusen",
+        "remote_telemetry_dir": "/var/lib/axon-forge-evo/telemetry",
         "blackout_et": ["03:50", "07:05"],
         "read_only": False,
     },
@@ -104,6 +118,7 @@ DEFAULT_PEER_NODES: dict[str, dict[str, Any]] = {
         "cost_mode": "owned_power",
         "role": "canary_verifier_hedge",
         "remote_dir": "/var/lib/axon-forge-canary/models/qwen3.8-fusen",
+        "remote_telemetry_dir": "/var/lib/axon-forge-canary/telemetry",
         "read_only": True,
     },
     "gcp_rtx_pro_6000": {
@@ -116,6 +131,7 @@ DEFAULT_PEER_NODES: dict[str, dict[str, Any]] = {
         "hourly_usd": GCP_USD_HR_DEFAULT,
         "role": "burst_sm120_trainer_ablation",
         "remote_dir": "/var/lib/axon-gcp-burst",
+        "remote_telemetry_dir": "/var/lib/axon-gcp-burst/telemetry",
         "read_only": False,
         "key_path": str(DEFAULT_GCP_KEY_PATH),
     },
@@ -1508,6 +1524,375 @@ def rollback_node(
     return base
 
 
+# ── Bidirectional Verified Artifact Pull-Back (`--pull-verified`) ────────────
+
+
+def parse_sha256sums(path: Path) -> dict[str, str]:
+    """Parse a standard `sha256sum` file into `{filename: sha256_hex}`."""
+    sums: dict[str, str] = {}
+    if not path.is_file():
+        return sums
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split(None, 1)
+            if len(parts) != 2:
+                continue
+            digest = parts[0].strip().lower()
+            fname = parts[1].strip().lstrip("*").strip()
+            if is_valid_sha256(digest) and fname:
+                sums[Path(fname).name] = digest
+    except OSError:
+        return sums
+    return sums
+
+
+def validate_pulled_artifact_record(
+    record: dict[str, Any],
+    *,
+    peer: str,
+    artifact_type: str,
+    source_file: str = "",
+    staging_dir: Path | None = None,
+    checksum_map: dict[str, str] | None = None,
+) -> tuple[bool, dict[str, Any] | None, list[str]]:
+    """Fail-closed verifier for any record pulled from a peer node.
+
+    Requires:
+      - Exact `wrong_acc == 0` (rejects nonzero, None, bool)
+      - `wrong_accepted is not True`, `verified is not False`, `gate_passed is not False`
+      - Valid 64-hex SHA-256 (`candidate_sha256`, or `adapter_sha256`/`bundle_sha256`/`sha256` for LoRA/EditSwap)
+      - Exact SHA-256 content verification whenever `optimized_code` SHA is attested or companion
+        `SHA256SUMS` / staged file bytes are present.
+    """
+    reasons: list[str] = []
+    if not isinstance(record, dict):
+        return False, None, ["record_not_dict"]
+
+    # 1. Strict WrongAcc == 0 gate
+    wrong_acc = record.get("wrong_acc")
+    if not is_exact_zero_wrong_acc(wrong_acc):
+        reasons.append(f"wrong_acc_nonzero_or_missing:{wrong_acc!r}")
+    if record.get("wrong_accepted") is True:
+        reasons.append("wrong_accepted_true")
+    if record.get("verified") is False:
+        reasons.append("verified_false")
+    if record.get("gate_passed") is False:
+        reasons.append("gate_passed_false")
+
+    # 2. Candidate SHA-256 extraction & format validation
+    raw_sha = (
+        record.get("candidate_sha256")
+        or record.get("adapter_sha256")
+        or record.get("bundle_sha256")
+        or record.get("sha256")
+        or ""
+    )
+    candidate_sha = str(raw_sha).strip().lower()
+    if not is_valid_sha256(candidate_sha):
+        reasons.append(f"invalid_or_missing_candidate_sha256:{raw_sha!r}")
+
+    if "input_sha256" in record and record.get("input_sha256") is not None:
+        if not is_valid_sha256(record.get("input_sha256")):
+            reasons.append("invalid_input_sha256")
+
+    # 3. Cryptographic digest verification against code/file payload when applicable
+    opt_code = record.get("optimized_code")
+    if isinstance(opt_code, str) and opt_code:
+        computed_code_sha = hashlib.sha256(opt_code.encode("utf-8")).hexdigest()
+        explicit_code_sha = record.get("code_sha256") or record.get("optimized_code_sha256")
+        if explicit_code_sha is not None:
+            if not is_valid_sha256(explicit_code_sha) or str(explicit_code_sha).strip().lower() != computed_code_sha:
+                reasons.append("code_sha256_mismatch")
+        target = str(record.get("target") or "").strip().lower()
+        if target in ("triton_sm120", "cuda_sm120") or record.get("verify_code_sha256") is True:
+            if is_valid_sha256(candidate_sha) and computed_code_sha != candidate_sha:
+                reasons.append(
+                    f"candidate_sha256_code_mismatch:expected={candidate_sha[:12]}..actual={computed_code_sha[:12]}.."
+                )
+
+    # Verify companion SHA256SUMS digest of the pulled source file if present
+    if checksum_map and source_file and source_file in checksum_map and staging_dir is not None:
+        sf_path = staging_dir / source_file
+        if sf_path.is_file():
+            actual_fsha, _ = sha256_file(sf_path)
+            if actual_fsha != checksum_map[source_file]:
+                reasons.append(f"sha256sums_mismatch:{source_file}")
+
+    # Verify staged safetensors / payload file digest if named in a manifest record
+    if staging_dir is not None:
+        logical_name = record.get("logical_name") or record.get("weights_file")
+        if isinstance(logical_name, str) and logical_name.strip():
+            cand_file = staging_dir / Path(logical_name).name
+            if cand_file.is_file() and is_valid_sha256(candidate_sha):
+                actual_wsha, _ = sha256_file(cand_file)
+                if actual_wsha != candidate_sha:
+                    reasons.append(f"artifact_file_sha256_mismatch:{cand_file.name}")
+
+    if reasons:
+        return False, None, reasons
+
+    normalized = {
+        "schema": SCHEMA_INGESTED_WIN,
+        "peer": peer,
+        "candidate_sha256": candidate_sha,
+        "artifact_type": artifact_type,
+        "source_file": source_file,
+        "wrong_acc": 0,
+        "sha256_verified": True,
+        "fn_name": record.get("fn_name") or record.get("cycle_id") or record.get("artifact_id") or artifact_type,
+        "target": record.get("target") or artifact_type,
+        "speedup_ratio": record.get("speedup_ratio"),
+        "payload": record,
+    }
+    return True, normalized, []
+
+
+def ingest_verified_peer_records(
+    peer: str,
+    typed_records: list[tuple[str, str, dict[str, Any]]],
+    *,
+    ingested_path: Path,
+    now_et: dt.datetime,
+    staging_dir: Path | None = None,
+    checksum_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Validate, deduplicate by `(peer, candidate_sha256)`, and append into `fleet_ingested_wins.jsonl`."""
+    existing_rows = _read_jsonl(ingested_path)
+    seen_keys: set[tuple[str, str]] = set()
+    for row in existing_rows:
+        p_id = str(row.get("peer") or "").strip()
+        c_sha = str(row.get("candidate_sha256") or "").strip().lower()
+        if p_id and c_sha:
+            seen_keys.add((p_id, c_sha))
+
+    accepted_rows: list[dict[str, Any]] = []
+    deduped_count = 0
+    rejected_count = 0
+    rejected_samples: list[dict[str, Any]] = []
+
+    ingested_utc = format_utc_iso(now_et)
+    ingested_et = format_et(now_et)
+
+    for artifact_type, source_file, raw_rec in typed_records:
+        ok, norm, reasons = validate_pulled_artifact_record(
+            raw_rec,
+            peer=peer,
+            artifact_type=artifact_type,
+            source_file=source_file,
+            staging_dir=staging_dir,
+            checksum_map=checksum_map,
+        )
+        if not ok or norm is None:
+            rejected_count += 1
+            if len(rejected_samples) < 20:
+                rejected_samples.append({"source_file": source_file, "reasons": reasons})
+            continue
+
+        dedup_key = (peer, norm["candidate_sha256"])
+        if dedup_key in seen_keys:
+            deduped_count += 1
+            continue
+
+        seen_keys.add(dedup_key)
+        norm["ingested_utc"] = ingested_utc
+        norm["ingested_et"] = ingested_et
+        accepted_rows.append(norm)
+
+    if accepted_rows:
+        ingested_path.parent.mkdir(parents=True, exist_ok=True)
+        with ingested_path.open("a", encoding="utf-8") as fh:
+            for row in accepted_rows:
+                fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
+            fh.flush()
+
+    return {
+        "records_scanned": len(typed_records),
+        "accepted_new": len(accepted_rows),
+        "deduped_existing": deduped_count,
+        "rejected_count": rejected_count,
+        "rejected_samples": rejected_samples,
+        "existing_before": len(existing_rows),
+        "total_ingested_after": len(existing_rows) + len(accepted_rows),
+        "ingested_path": str(ingested_path),
+    }
+
+
+def _collect_staged_peer_records(staging_dir: Path) -> tuple[list[tuple[str, str, dict[str, Any]]], dict[str, str]]:
+    """Load pulled manifest/JSONL files from `staging_dir` along with optional `SHA256SUMS`."""
+    checksum_map = parse_sha256sums(staging_dir / "SHA256SUMS")
+    typed_records: list[tuple[str, str, dict[str, Any]]] = []
+
+    for fname, atype in (
+        ("superopt_wins_dapo.jsonl", "superopt_win"),
+        ("superopt_gpu_wins_dapo.jsonl", "superopt_gpu_win"),
+        ("verified_lora_manifests.jsonl", "editswap_lora_manifest"),
+    ):
+        fpath = staging_dir / fname
+        if fpath.is_file():
+            for row in _read_jsonl(fpath):
+                typed_records.append((atype, fname, row))
+
+    for fname in ("active_manifest.json", "editswap_lora_manifest.json"):
+        fpath = staging_dir / fname
+        if fpath.is_file():
+            obj = _read_json(fpath)
+            if obj is not None:
+                typed_records.append(("editswap_lora_manifest", fname, obj))
+
+    return typed_records, checksum_map
+
+
+def pull_verified_from_peer(
+    node_id: str,
+    node_cfg: dict[str, Any],
+    *,
+    now_et: dt.datetime,
+    include_5090: bool = False,
+    gcp_key_path: Path | None = None,
+    gcp_host: str | None = None,
+    dry_run: bool = False,
+    out_dir: Path = DEFAULT_TELEMETRY_DIR,
+    run_id: str = "pull",
+    executor: CommandExecutor | None = None,
+) -> dict[str, Any]:
+    """Pull ONLY verified artifact manifests (`wrong_acc == 0` + SHA-256 verified) from a permitted peer."""
+    base: dict[str, Any] = {
+        "node_id": node_id,
+        "host": node_cfg.get("host"),
+        "dry_run": bool(dry_run),
+        "executed": False,
+        "commands": [],
+        "execution_receipts": [],
+        "ingest": {
+            "records_scanned": 0,
+            "accepted_new": 0,
+            "deduped_existing": 0,
+            "rejected_count": 0,
+            "ingested_path": str(out_dir / DEFAULT_INGESTED_WINS_FILENAME),
+        },
+    }
+
+    # 1. HARD EVO BLACKOUT GUARD (03:50 - 07:05 ET) — BEFORE any SSH/rsync!
+    if node_id == "evo":
+        blackout = check_evo_blackout_et(now_et)
+        base["blackout"] = blackout
+        if blackout["in_blackout"]:
+            base["status"] = "deferred_blackout_et"
+            base["reason"] = blackout["reason"]
+            return base
+
+    # 2. HARD 5090 (megapc-wsl) OPT-IN GUARD — default OFF!
+    if node_id == "megapc_5090" and not include_5090:
+        base["status"] = "skipped_5090_opt_in_guard"
+        base["reason"] = (
+            "megapc-wsl (5090) pull-back is opt-in only (default OFF). "
+            f"Pass --include-5090 or set {MEGAPC_INCLUDE_5090_ENV}=1 to include."
+        )
+        return base
+
+    # 3. HARD GCP KEY/HOST GATE ($0 idle when unconfigured)
+    key_path: Path | None = None
+    if node_id == "gcp_rtx_pro_6000":
+        kp = gcp_key_path if gcp_key_path is not None else Path(str(node_cfg.get("key_path") or DEFAULT_GCP_KEY_PATH))
+        host = (gcp_host if gcp_host is not None else str(node_cfg.get("host") or "")).strip()
+        base["host"] = host or None
+        base["idle_burn_usd"] = 0.0
+        if not kp.is_file() or not host:
+            base["status"] = "awaiting_ssh_key"
+            base["reason"] = "gcp_rtx_pro_6000 skipped at $0 idle (SSH key or host absent)."
+            return base
+        key_path = kp
+    else:
+        host = str(node_cfg.get("host") or "").strip()
+        if not host:
+            base["status"] = "skipped_no_host"
+            base["reason"] = f"No SSH host configured for {node_id}."
+            return base
+
+    remote_tel_dir = str(
+        node_cfg.get("remote_telemetry_dir") or f"/var/lib/axon-forge-{node_id}/telemetry"
+    ).rstrip("/")
+    staging_dir = out_dir / "fleet_pull_staging" / node_id / run_id
+    ingested_path = out_dir / DEFAULT_INGESTED_WINS_FILENAME
+
+    rsync_sources = [f"{host}:{remote_tel_dir}/{fname}" for fname in REMOTE_PULL_ARTIFACTS]
+    pull_cmd = {
+        "name": f"pull_verified_manifests_{node_id}",
+        "argv": [
+            "rsync",
+            "-az",
+            "--checksum",
+            "--ignore-missing-args",
+            "-e",
+            _rsync_ssh_transport(key_path=key_path, connect_timeout=8),
+            *rsync_sources,
+            f"{staging_dir}/",
+        ],
+        "timeout_s": 120,
+    }
+    base["remote_telemetry_dir"] = remote_tel_dir
+    base["staging_dir"] = str(staging_dir)
+    base["commands"] = [pull_cmd]
+
+    if dry_run:
+        base["status"] = "planned_pull_dry_run"
+        base["reason"] = f"Verified pull-back plan ready for {node_id} (dry-run; zero SSH/rsync I/O)."
+        return base
+
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    exec_fn = executor or _default_executor
+    res = exec_fn(pull_cmd["argv"], int(pull_cmd["timeout_s"]))
+    base["executed"] = True
+    base["execution_receipts"] = [{"step": pull_cmd["name"], **res}]
+
+    typed_records, checksum_map = _collect_staged_peer_records(staging_dir)
+
+    # rsync returns 23 when some optional remote files don't exist; treat as unreachable only if
+    # connection failed or nothing was staged on a non-zero exit.
+    if not res.get("ok") and not typed_records:
+        rc = int(res.get("returncode") or 1)
+        stderr_txt = str(res.get("stderr") or "").strip()
+        if rc == 23 and "No such file" in stderr_txt:
+            base["status"] = "pulled_no_remote_artifacts"
+            base["reason"] = f"Peer {node_id} reachable but no verified manifests found under {remote_tel_dir}."
+        else:
+            base["status"] = "peer_unreachable"
+            base["reason"] = f"Peer {node_id} pull-back skipped/unreachable (rc={rc}): {stderr_txt[:180]}"
+        return base
+
+    ingest_stats = ingest_verified_peer_records(
+        node_id,
+        typed_records,
+        ingested_path=ingested_path,
+        now_et=now_et,
+        staging_dir=staging_dir,
+        checksum_map=checksum_map,
+    )
+    base["ingest"] = ingest_stats
+
+    if ingest_stats["accepted_new"] > 0:
+        base["status"] = "pulled_verified"
+        base["reason"] = (
+            f"Ingested {ingest_stats['accepted_new']} new verified artifact(s) from {node_id} "
+            f"(deduped={ingest_stats['deduped_existing']}, rejected={ingest_stats['rejected_count']})."
+        )
+    elif ingest_stats["rejected_count"] > 0 and ingest_stats["deduped_existing"] == 0:
+        base["status"] = "pulled_all_rejected"
+        base["reason"] = (
+            f"All {ingest_stats['rejected_count']} pulled record(s) from {node_id} failed WrongAcc==0 / SHA-256 gate."
+        )
+    else:
+        base["status"] = "pulled_no_new_artifacts"
+        base["reason"] = (
+            f"Pulled from {node_id}; 0 new records (deduped={ingest_stats['deduped_existing']}, "
+            f"rejected={ingest_stats['rejected_count']})."
+        )
+    return base
+
+
 # ── Report Rendering (ET Markdown) & Telemetry Persistence ───────────────────
 
 
@@ -1521,7 +1906,12 @@ def render_fleet_sync_markdown(run_record: dict[str, Any]) -> str:
     """Render `/var/lib/axon-forge/telemetry/FLEET_RSI_SYNC_REPORT.md` in America/New_York ET."""
     manifest = run_record.get("manifest") or {}
     nodes = run_record.get("nodes") or {}
-    mode_label = "APPLY" if run_record.get("apply") else "DRY-RUN (Safe Plan)"
+    if run_record.get("apply"):
+        mode_label = "APPLY + PULL-VERIFIED" if run_record.get("pull_verified_enabled") else "APPLY"
+    elif run_record.get("pull_verified_enabled") and not run_record.get("dry_run"):
+        mode_label = "PULL-VERIFIED (Safe Bidirectional Pull-Back)"
+    else:
+        mode_label = "DRY-RUN (Safe Plan)"
     et_str = run_record.get("ts_et") or "—"
     manifest_status = manifest.get("status", "unknown")
     manifest_sha = manifest.get("manifest_sha256") or "—"
@@ -1619,12 +2009,39 @@ def render_fleet_sync_markdown(run_record: dict[str, Any]) -> str:
         ]
     )
 
+    pull_results = run_record.get("pull_verified") or {}
+    if pull_results:
+        ps = run_record.get("pull_summary") or {}
+        lines.extend(
+            [
+                "",
+                "## 4. Bidirectional Verified Artifact Pull-Back (`--pull-verified`)",
+                "",
+                f"- **Ingested Sink:** `{ps.get('ingested_path', str(DEFAULT_TELEMETRY_DIR / DEFAULT_INGESTED_WINS_FILENAME))}`",
+                f"- **Accepted New:** `{ps.get('accepted_new', 0)}` | **Deduped:** `{ps.get('deduped_existing', 0)}` | **Rejected (`WrongAcc!=0` / Bad SHA):** `{ps.get('rejected_count', 0)}`",
+                "",
+                "| Peer | Status | Scanned | Accepted | Deduped | Rejected | Details |",
+                "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for nid in VALID_PEER_IDS:
+            pres = pull_results.get(nid)
+            if not pres:
+                continue
+            ing = pres.get("ingest") or {}
+            preason = str(pres.get("reason") or "—").replace("|", "\\|")
+            lines.append(
+                f"| `{nid}` | `{pres.get('status', '—')}` | {ing.get('records_scanned', 0)} | "
+                f"{ing.get('accepted_new', 0)} | {ing.get('deduped_existing', 0)} | "
+                f"{ing.get('rejected_count', 0)} | {preason} |"
+            )
+
     if run_record.get("rollback"):
         rb = run_record["rollback"]
         lines.extend(
             [
                 "",
-                "## 4. Atomic Rollback Receipt",
+                "## 5. Atomic Rollback Receipt",
                 "",
                 f"- **Node:** `{rb.get('node_id')}`",
                 f"- **Status:** `{rb.get('status')}`",
@@ -1667,10 +2084,11 @@ def _log_to_knowledge_ledger_fail_soft(
         str(st).endswith("_failed") or st in ("refused_fail_closed", "blocked_manifest_gate", "blocked_canary_gate")
         for st in statuses.values()
     ) or not manifest.get("publishable")
+    pull_accepted = int((run_record.get("pull_summary") or {}).get("accepted_new") or 0)
     any_synced = any(
         st in ("synced_verified", "synced_canary_verified", "burst_completed_autostopped")
         for st in statuses.values()
-    )
+    ) or pull_accepted > 0
 
     if any_failed:
         outcome = "FAIL"
@@ -1698,8 +2116,8 @@ def _log_to_knowledge_ledger_fail_soft(
         cycle_id=str(run_record.get("run_id")),
         outcome=outcome,
         what_changed=(
-            f"Fleet RSI sync ({'apply' if run_record.get('apply') else 'dry-run'}): "
-            f"manifest={manifest.get('status')} qwen3.8={qwen.get('version_tag')} peers={statuses}"
+            f"Fleet RSI sync ({'apply' if run_record.get('apply') else ('pull-verified' if run_record.get('pull_verified_enabled') and not run_record.get('dry_run') else 'dry-run')}): "
+            f"manifest={manifest.get('status')} qwen3.8={qwen.get('version_tag')} peers={statuses} pull_accepted={pull_accepted}"
         ),
         metrics={
             "publishable": manifest.get("publishable"),
@@ -1707,6 +2125,7 @@ def _log_to_knowledge_ledger_fail_soft(
             "evo_status": statuses.get("evo"),
             "megapc_status": statuses.get("megapc_5090"),
             "gcp_status": statuses.get("gcp_rtx_pro_6000"),
+            "pull_accepted_new": pull_accepted,
         },
         failure_root_cause="; ".join(manifest.get("gate_violations") or []) or None,
         lesson_rule="Enforce WrongAcc==0 + SHA-256 fail-closed gates, evo 03:50-07:05 ET blackout, megapc opt-in lock, and GCP auto-stop.",
@@ -1725,8 +2144,11 @@ def _log_to_knowledge_ledger_fail_soft(
 def run_fleet_sync(
     *,
     apply: bool = False,
+    pull_verified: bool = False,
+    dry_run: bool | None = None,
     nodes_filter: list[str] | None = None,
     enable_megapc_sync: bool = False,
+    include_5090: bool = False,
     megapc_canary_receipt_path: Path | None = None,
     gcp_key_path: Path | None = None,
     gcp_host: str | None = None,
@@ -1752,11 +2174,18 @@ def run_fleet_sync(
     executor: CommandExecutor | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run one complete Hub-and-Spoke Fleet RSI sync (or rollback) cycle."""
+    """Run one complete Hub-and-Spoke Fleet RSI sync (push plan/apply, verified pull-back, or rollback) cycle."""
     env_map = os.environ if env is None else env
     now = parse_now_et(now_et)
     run_id = f"fleet-sync-{now.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    megapc_opted_in = bool(enable_megapc_sync) or (env_map.get(MEGAPC_OPT_IN_ENV) == "1")
+    megapc_opted_in = (
+        bool(enable_megapc_sync)
+        or bool(include_5090)
+        or (env_map.get(MEGAPC_OPT_IN_ENV) == "1")
+        or (env_map.get(MEGAPC_INCLUDE_5090_ENV) == "1")
+    )
+    effective_dry_run = bool(dry_run) if dry_run is not None else (not bool(apply) and not bool(pull_verified))
+    effective_apply = bool(apply) and not effective_dry_run
 
     fleet_nodes = load_fleet_nodes(fleet_config_path=fleet_config_path, env=env_map)
     selected_nodes = list(VALID_PEER_IDS) if not nodes_filter else [n for n in nodes_filter if n in VALID_PEER_IDS]
@@ -1778,6 +2207,7 @@ def run_fleet_sync(
 
     canary_receipt = _read_json(megapc_canary_receipt_path) if megapc_canary_receipt_path else None
     node_results: dict[str, Any] = {}
+    pull_results: dict[str, Any] = {}
     rollback_res: dict[str, Any] | None = None
 
     if rollback_target:
@@ -1786,7 +2216,7 @@ def run_fleet_sync(
             fleet_nodes.get(rollback_target, {}),
             now_et=now,
             enable_megapc_sync=megapc_opted_in,
-            apply=apply,
+            apply=effective_apply,
             executor=executor,
         )
     else:
@@ -1796,7 +2226,7 @@ def run_fleet_sync(
                     manifest,
                     fleet_nodes["evo"],
                     now_et=now,
-                    apply=apply,
+                    apply=effective_apply,
                     executor=executor,
                 )
             elif nid == "megapc_5090":
@@ -1805,7 +2235,7 @@ def run_fleet_sync(
                     fleet_nodes["megapc_5090"],
                     enable_megapc_sync=megapc_opted_in,
                     canary_receipt=canary_receipt,
-                    apply=apply,
+                    apply=effective_apply,
                     executor=executor,
                 )
             elif nid == "gcp_rtx_pro_6000":
@@ -1819,23 +2249,50 @@ def run_fleet_sync(
                     max_minutes=gcp_max_minutes,
                     new_verified_pairs=gcp_new_pairs,
                     force_burst=force_gcp_burst,
-                    apply=apply,
+                    apply=effective_apply,
                     out_dir=out_dir,
                     looped_data_dir=looped_data_dir,
                     executor=executor,
                 )
+
+            if pull_verified:
+                pull_results[nid] = pull_verified_from_peer(
+                    nid,
+                    fleet_nodes[nid],
+                    now_et=now,
+                    include_5090=megapc_opted_in,
+                    gcp_key_path=gcp_key_path,
+                    gcp_host=gcp_host,
+                    dry_run=effective_dry_run,
+                    out_dir=out_dir,
+                    run_id=run_id,
+                    executor=executor,
+                )
+
+    pull_summary = {
+        "enabled": bool(pull_verified),
+        "records_scanned": sum(int((r.get("ingest") or {}).get("records_scanned") or 0) for r in pull_results.values()),
+        "accepted_new": sum(int((r.get("ingest") or {}).get("accepted_new") or 0) for r in pull_results.values()),
+        "deduped_existing": sum(int((r.get("ingest") or {}).get("deduped_existing") or 0) for r in pull_results.values()),
+        "rejected_count": sum(int((r.get("ingest") or {}).get("rejected_count") or 0) for r in pull_results.values()),
+        "ingested_path": str(out_dir / DEFAULT_INGESTED_WINS_FILENAME),
+    }
 
     run_record: dict[str, Any] = {
         "schema": SCHEMA_SYNC_RUN,
         "run_id": run_id,
         "ts_utc": format_utc_iso(now),
         "ts_et": format_et(now),
-        "apply": bool(apply),
-        "dry_run": not bool(apply),
+        "apply": effective_apply,
+        "pull_verified_enabled": bool(pull_verified),
+        "include_5090": megapc_opted_in,
+        "dry_run": effective_dry_run,
         "selected_nodes": selected_nodes,
         "evo_blackout": check_evo_blackout_et(now),
         "manifest": manifest,
         "nodes": node_results,
+        "pull_verified": pull_results,
+        "pull_summary": pull_summary,
         "rollback": rollback_res,
     }
 
@@ -1859,6 +2316,182 @@ def run_fleet_sync(
     return run_record
 
 
+# ── Fast In-Process Self-Test (Zero Network/SSH) ─────────────────────────────
+
+
+def self_test() -> dict[str, Any]:
+    """Verify blackout refusal, 5090 opt-in guard, bad-SHA/nonzero-wrong_acc rejection, and dedup."""
+    t0 = time.perf_counter()
+    ssh_calls: list[list[str]] = []
+
+    def fail_if_called(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+        ssh_calls.append(cmd)
+        raise AssertionError(f"Unexpected SSH/rsync execution: {cmd}")
+
+    with tempfile.TemporaryDirectory(prefix="axon_fleet_sync_selftest_") as td:
+        tmp = Path(td)
+
+        # 1. Evo blackout refusal during pull-back ([03:50, 07:05) ET -> ZERO SSH calls)
+        for iso_ts, expect_blocked in (
+            ("2026-12-04T03:49:00-05:00", False),
+            ("2026-12-04T03:50:00-05:00", True),
+            ("2026-12-04T05:30:00-05:00", True),
+            ("2026-12-04T07:04:59-05:00", True),
+            ("2026-12-04T07:05:00-05:00", False),
+        ):
+            blk = check_evo_blackout_et(parse_now_et(iso_ts))
+            assert blk["in_blackout"] is expect_blocked, f"Blackout boundary failed for {iso_ts}"
+        evo_blk_pull = pull_verified_from_peer(
+            "evo",
+            DEFAULT_PEER_NODES["evo"],
+            now_et=parse_now_et("2026-12-04T05:30:00-05:00"),
+            dry_run=False,
+            out_dir=tmp,
+            executor=fail_if_called,
+        )
+        assert evo_blk_pull["status"] == "deferred_blackout_et"
+        assert evo_blk_pull["executed"] is False
+        assert ssh_calls == []
+
+        # 2. megapc-wsl (5090) opt-in guard (default OFF -> ZERO SSH calls)
+        mega_pull = pull_verified_from_peer(
+            "megapc_5090",
+            DEFAULT_PEER_NODES["megapc_5090"],
+            now_et=parse_now_et("2026-12-04T14:00:00-05:00"),
+            include_5090=False,
+            dry_run=False,
+            out_dir=tmp,
+            executor=fail_if_called,
+        )
+        assert mega_pull["status"] == "skipped_5090_opt_in_guard"
+        assert mega_pull["executed"] is False
+        assert ssh_calls == []
+
+        # 3. gcp_rtx_pro_6000 cleanly skipped at $0 when key/host absent
+        gcp_pull = pull_verified_from_peer(
+            "gcp_rtx_pro_6000",
+            DEFAULT_PEER_NODES["gcp_rtx_pro_6000"],
+            now_et=parse_now_et("2026-12-04T14:00:00-05:00"),
+            gcp_key_path=tmp / "missing_key",
+            gcp_host="",
+            dry_run=False,
+            out_dir=tmp,
+            executor=fail_if_called,
+        )
+        assert gcp_pull["status"] == "awaiting_ssh_key"
+        assert gcp_pull["idle_burn_usd"] == 0.0
+        assert ssh_calls == []
+
+        # 4. Bad SHA-256 / tampered code SHA / nonzero wrong_acc rejection + (peer, candidate_sha256) dedup
+        good_code = "def fast_kernel(x): return x * 2"
+        good_sha = hashlib.sha256(good_code.encode("utf-8")).hexdigest()
+        lora_sha = hashlib.sha256(b"VERIFIED_EDITSWAP_LORA_WEIGHTS").hexdigest()
+
+        def fake_pull_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+            dest = Path(cmd[-1])
+            dest.mkdir(parents=True, exist_ok=True)
+            rows = [
+                # Valid superopt win
+                {
+                    "schema": "axon.superopt.dapo_pair/1",
+                    "target": "triton_sm120",
+                    "fn_name": "evo_fast_kernel",
+                    "optimized_code": good_code,
+                    "candidate_sha256": good_sha,
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "verified": True,
+                    "speedup_ratio": 1.42,
+                },
+                # Rejected: nonzero wrong_acc
+                {
+                    "schema": "axon.superopt.dapo_pair/1",
+                    "target": "triton_sm120",
+                    "fn_name": "bad_wrong_acc_kernel",
+                    "optimized_code": good_code,
+                    "candidate_sha256": good_sha,
+                    "wrong_acc": 1,
+                    "verified": True,
+                    "speedup_ratio": 3.5,
+                },
+                # Rejected: invalid SHA-256
+                {
+                    "schema": "axon.superopt.dapo_pair/1",
+                    "target": "triton_sm120",
+                    "fn_name": "bad_sha_kernel",
+                    "optimized_code": good_code,
+                    "candidate_sha256": "not-a-valid-sha256",
+                    "wrong_acc": 0,
+                    "verified": True,
+                },
+                # Rejected: valid hex SHA-256 but tampered optimized_code mismatch
+                {
+                    "schema": "axon.superopt.dapo_pair/1",
+                    "target": "triton_sm120",
+                    "fn_name": "tampered_code_kernel",
+                    "optimized_code": "def tampered(x): return x + 999",
+                    "candidate_sha256": good_sha,
+                    "wrong_acc": 0,
+                    "verified": True,
+                },
+            ]
+            (dest / "superopt_wins_dapo.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            (dest / "active_manifest.json").write_text(
+                json.dumps({"cycle_id": "evo-lora-1", "adapter_sha256": lora_sha, "wrong_acc": 0, "gate_passed": True}),
+                encoding="utf-8",
+            )
+            return {"ok": True, "returncode": 0, "stdout": "ok", "stderr": ""}
+
+        p1 = pull_verified_from_peer(
+            "evo",
+            DEFAULT_PEER_NODES["evo"],
+            now_et=parse_now_et("2026-12-04T14:00:00-05:00"),
+            dry_run=False,
+            out_dir=tmp,
+            run_id="selftest-1",
+            executor=fake_pull_exec,
+        )
+        assert p1["status"] == "pulled_verified", p1
+        assert p1["ingest"]["accepted_new"] == 2, p1["ingest"]
+        assert p1["ingest"]["rejected_count"] == 3, p1["ingest"]
+        assert p1["ingest"]["deduped_existing"] == 0
+
+        # Second pull with identical records must deduplicate cleanly by (peer, candidate_sha256)
+        p2 = pull_verified_from_peer(
+            "evo",
+            DEFAULT_PEER_NODES["evo"],
+            now_et=parse_now_et("2026-12-04T14:05:00-05:00"),
+            dry_run=False,
+            out_dir=tmp,
+            run_id="selftest-2",
+            executor=fake_pull_exec,
+        )
+        assert p2["ingest"]["accepted_new"] == 0, p2["ingest"]
+        assert p2["ingest"]["deduped_existing"] == 2, p2["ingest"]
+        assert p2["ingest"]["rejected_count"] == 3, p2["ingest"]
+
+        ingested = _read_jsonl(tmp / DEFAULT_INGESTED_WINS_FILENAME)
+        assert len(ingested) == 2
+        assert all(r["wrong_acc"] == 0 and r["sha256_verified"] is True for r in ingested)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "self_test": "PASS",
+        "component": "fleet_rsi_sync",
+        "checks": [
+            "evo_blackout_0350_0705_et_refusal",
+            "megapc_5090_opt_in_default_off",
+            "gcp_missing_key_zero_idle_skip",
+            "bad_sha_and_code_tamper_rejection",
+            "nonzero_wrong_acc_rejection",
+            "peer_candidate_sha256_dedup",
+        ],
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def _parse_nodes_arg(raw: str) -> list[str]:
     val = (raw or "all").strip().lower()
     if val in ("all", "*"):
@@ -1872,20 +2505,32 @@ def _parse_nodes_arg(raw: str) -> list[str]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Hub-and-Spoke Multi-Node Fleet RSI Update Loop Orchestrator (gpumaster -> evo, megapc_5090, gcp_rtx_pro_6000)"
+        description="Hub-and-Spoke Multi-Node Fleet RSI Update Loop Orchestrator (gpumaster <-> evo, megapc_5090, gcp_rtx_pro_6000)"
+    )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        default=False,
+        help="Run fast pure-CPU self-test (blackout refusal, 5090 opt-in guard, bad-SHA/wrong_acc rejection, dedup).",
     )
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument(
         "--dry-run",
         action="store_true",
-        default=True,
-        help="Safe plan mode (default): build manifest, evaluate all peer guards, render ET report, NEVER open SSH.",
+        default=None,
+        help="Safe plan mode (default when neither --apply nor --pull-verified is set): NEVER open SSH.",
     )
     mode_grp.add_argument(
         "--apply",
         action="store_true",
         default=False,
-        help="Execute SSH/rsync ONLY for eligible, non-blackout, opted-in, keyed nodes.",
+        help="Execute push SSH/rsync ONLY for eligible, non-blackout, opted-in, keyed nodes.",
+    )
+    ap.add_argument(
+        "--pull-verified",
+        action="store_true",
+        default=False,
+        help="Pull ONLY verified manifests (wrong_acc==0 + SHA-256 verified) from permitted reachable peers into fleet_ingested_wins.jsonl (dry-run safe when --dry-run is set).",
     )
     ap.add_argument(
         "--nodes",
@@ -1897,6 +2542,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Explicit opt-in required to stage/promote on megapc_5090 (also honors AXON_FLEET_ENABLE_MEGAPC_SYNC=1).",
+    )
+    ap.add_argument(
+        "--include-5090",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in required to include megapc-wsl (RTX 5090) in sync/pull-back (default OFF; also honors AXON_FLEET_INCLUDE_5090=1).",
     )
     ap.add_argument(
         "--megapc-canary-receipt",
@@ -1922,6 +2573,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    if args.self_test:
+        print(json.dumps(self_test(), indent=2))
+        return 0
+
     try:
         nodes_filter = _parse_nodes_arg(args.nodes)
     except argparse.ArgumentTypeError as exc:
@@ -1929,8 +2584,11 @@ def main(argv: list[str] | None = None) -> int:
 
     result = run_fleet_sync(
         apply=bool(args.apply),
+        pull_verified=bool(args.pull_verified),
+        dry_run=args.dry_run,
         nodes_filter=nodes_filter,
         enable_megapc_sync=bool(args.enable_megapc_sync),
+        include_5090=bool(args.include_5090),
         megapc_canary_receipt_path=args.megapc_canary_receipt,
         gcp_key_path=args.gcp_key_path,
         gcp_host=args.gcp_host,
@@ -1949,12 +2607,20 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         manifest = result["manifest"]
+        if result["apply"]:
+            mode_s = "APPLY"
+        elif result.get("pull_verified_enabled") and not result.get("dry_run"):
+            mode_s = "PULL-VERIFIED"
+        else:
+            mode_s = "DRY-RUN"
         print(
-            f"[fleet_rsi_sync] run_id={result['run_id']} mode={'APPLY' if result['apply'] else 'DRY-RUN'} "
+            f"[fleet_rsi_sync] run_id={result['run_id']} mode={mode_s} "
             f"et={result['ts_et']} manifest={manifest['status']}"
         )
         for nid, nres in result["nodes"].items():
             print(f"  - {nid}: {nres['status']} ({nres.get('reason', '')})")
+        for nid, pres in (result.get("pull_verified") or {}).items():
+            print(f"  - pull[{nid}]: {pres['status']} ({pres.get('reason', '')})")
         if result.get("rollback"):
             rb = result["rollback"]
             print(f"  - rollback[{rb['node_id']}]: {rb['status']} ({rb.get('reason', '')})")
