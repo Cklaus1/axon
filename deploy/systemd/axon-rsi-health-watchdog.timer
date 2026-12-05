@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon RSI Health Watchdog every 2 hours at :25 ET (pure CPU, staggered off :00/:15/:30/:45)
+
+[Timer]
+OnCalendar=*-*-* 00/2:25:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

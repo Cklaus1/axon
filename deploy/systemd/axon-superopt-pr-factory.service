@@ -1,0 +1,17 @@
+[Unit]
+Description=Axon Superopt PR Factory — Close Rust Hot-Loop Backlog via $0 Local micode + Gate #1/#2 (Pure CPU + GPU0 Dev)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/axon_superopt_pr_factory.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment="PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_superopt_pr_factory.py --apply --max-tickets 2
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=2400
+MemoryMax=8G
