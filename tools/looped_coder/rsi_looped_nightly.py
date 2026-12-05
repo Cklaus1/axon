@@ -2051,7 +2051,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--drain-idle-inkling",
         action="store_true",
-        help="Allow GPU 0 RSI cycle when only idle cere-inkling-dev (<10% util) holds GPU 0 VRAM, draining & restoring it automatically",
+        help="Allow GPU 0 RSI cycle when only idle cere-inkling-dev (<10%% util) holds GPU 0 VRAM, draining & restoring it automatically",
     )
     ap.add_argument("--v5-roi-mode", action="store_true", help="Target v5-roi checkpoint + refresh repo memory bank")
     ap.add_argument("--repo-bank-out", type=Path, default=DEFAULT_V5_REPO_BANK_OUT)
