@@ -449,3 +449,505 @@ pub fn optimize_tier3c1_vec_f32(
         reports,
     })
 }
+
+fn compile_and_run_tier3c1_harness(
+    rustc_path: &Path,
+    fn_name: &str,
+    family: Tier3C1Family,
+    harness_src: &str,
+) -> Result<Tier3C1AbbaReport> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let work: PathBuf =
+        std::env::temp_dir().join(format!("axon_t3c1_{fn_name}_{}_{nanos}", std::process::id()));
+    fs::create_dir_all(&work)?;
+    let rs_path = work.join("harness.rs");
+    let bin_path = work.join("harness_bin");
+    fs::write(&rs_path, harness_src)?;
+
+    let comp = Command::new(rustc_path)
+        .arg("-C")
+        .arg("opt-level=3")
+        .arg("-C")
+        .arg("target-cpu=native")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()?;
+    if !comp.status.success() {
+        let stderr = String::from_utf8_lossy(&comp.stderr).to_string();
+        let _ = fs::remove_dir_all(&work);
+        return Err(PolyglotError::ToolchainError {
+            cmd: format!("{} -C opt-level=3 {}", rustc_path.display(), rs_path.display()),
+            code: comp.status.code(),
+            stderr,
+        });
+    }
+
+    let run = Command::new(&bin_path).output()?;
+    let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let _ = fs::remove_dir_all(&work);
+
+    if !run.status.success() {
+        return Err(PolyglotError::ToolchainError {
+            cmd: bin_path.display().to_string(),
+            code: run.status.code(),
+            stderr: String::from_utf8_lossy(&run.stderr).to_string(),
+        });
+    }
+
+    let parts: Vec<&str> = stdout.split('|').collect();
+    if parts.first() == Some(&"PASS") && parts.len() >= 5 {
+        Ok(Tier3C1AbbaReport {
+            fn_name: fn_name.to_string(),
+            family,
+            passed: true,
+            wrong_acc: 0,
+            cases_verified: parts[1].parse::<usize>().unwrap_or(0),
+            baseline_median_ns: parts[2].parse::<f64>().unwrap_or(0.0),
+            candidate_median_ns: parts[3].parse::<f64>().unwrap_or(0.0),
+            speedup_ratio: parts[4].parse::<f64>().unwrap_or(0.0),
+            counterexample: None,
+        })
+    } else {
+        let verified = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let ce = parts.get(2).map(|s| s.to_string()).unwrap_or(stdout);
+        Ok(Tier3C1AbbaReport {
+            fn_name: fn_name.to_string(),
+            family,
+            passed: false,
+            wrong_acc: 1,
+            cases_verified: verified,
+            baseline_median_ns: 0.0,
+            candidate_median_ns: 0.0,
+            speedup_ratio: 0.0,
+            counterexample: Some(ce),
+        })
+    }
+}
+
+/// Deterministic Tier-3C-1 candidate synthesizer for Rust `(&[u8]) -> Vec<u8>` byte transforms.
+pub fn synthesize_tier3c1_bytes_vec_candidates(baseline_code: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let param_name = baseline_code
+        .find(": &[u8]")
+        .and_then(|colon| {
+            baseline_code[..colon]
+                .rsplit(['(', ',', ' ', '\t', '\n'])
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("data");
+
+    if baseline_code.contains("Vec::new()") {
+        let cand = baseline_code.replace(
+            "Vec::new()",
+            &format!("Vec::with_capacity({param_name}.len())"),
+        );
+        if cand != baseline_code {
+            out.push(("PreAllocBytesCapacity".to_string(), cand));
+        }
+    }
+
+    let indexed_loop = format!("for i in 0..{param_name}.len()");
+    if baseline_code.contains("Vec::new()") && baseline_code.contains(&indexed_loop) {
+        let lines: Vec<&str> = baseline_code.lines().collect();
+        let push_count = lines.iter().filter(|l| l.contains(".push(")).count();
+        if push_count == 1 {
+            let mut rewritten = String::with_capacity(baseline_code.len() + 64);
+            let mut out_var = "out".to_string();
+            for line in &lines {
+                let t = line.trim();
+                if t.starts_with("let mut ") && t.contains("Vec::new()") {
+                    if let Some(v) = t
+                        .strip_prefix("let mut ")
+                        .and_then(|r| r.split([' ', '=', ':']).next())
+                    {
+                        out_var = v.to_string();
+                    }
+                    rewritten.push_str(&format!(
+                        "    let mut {out_var} = vec![0u8; {param_name}.len()];\n"
+                    ));
+                } else if t.contains(&format!("{out_var}.push(")) && t.ends_with(");") {
+                    let inner = t
+                        .split_once(&format!("{out_var}.push("))
+                        .map(|(_, r)| r.trim_end_matches(");"))
+                        .unwrap_or("0u8");
+                    rewritten.push_str(&format!("        {out_var}[i] = {inner};\n"));
+                } else {
+                    rewritten.push_str(line);
+                    rewritten.push('\n');
+                }
+            }
+            if rewritten != baseline_code {
+                out.push(("PreSizedBytesSliceWrite".to_string(), rewritten));
+            }
+        }
+    }
+    out
+}
+
+/// Differential + ABBA superoptimizer for Rust `(&[u8]) -> Vec<u8>` functions (`WrongAcc == 0`).
+pub fn optimize_tier3c1_bytes_vec(
+    rustc_path: &Path,
+    fn_name: &str,
+    baseline_code: &str,
+    min_speedup: f64,
+    fuzz_cases: usize,
+    abba_rounds: usize,
+) -> Result<Tier3C1SuperoptOutcome> {
+    let candidates = synthesize_tier3c1_bytes_vec_candidates(baseline_code);
+    let mut reports = Vec::with_capacity(candidates.len());
+    let mut best_strategy: Option<String> = None;
+    let mut best_speedup = 0.0f64;
+    let mut best_source: Option<String> = None;
+
+    for (strat, cand_src) in candidates {
+        let harness = format!(
+            r#"
+use std::hint::black_box;
+use std::time::Instant;
+
+mod baseline {{
+{baseline_code}
+}}
+
+mod candidate {{
+{cand_src}
+}}
+
+struct XorShift64(u64);
+impl XorShift64 {{
+    fn next_u64(&mut self) -> u64 {{
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }}
+}}
+
+fn median(mut v: Vec<f64>) -> f64 {{
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {{ return 0.0; }}
+    if n % 2 == 1 {{ v[n / 2] }} else {{ 0.5 * (v[n / 2 - 1] + v[n / 2]) }}
+}}
+
+fn main() {{
+    let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+    let mut cases: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0u8],
+        vec![b'a', b'Z', b'0', 255u8],
+        b"Hello, Axon Meta-Compiler 12345!\n\t".to_vec(),
+    ];
+    for _ in 0..{fuzz_cases} {{
+        let len = (rng.next_u64() as usize) % 512;
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {{ v.push((rng.next_u64() & 0xff) as u8); }}
+        cases.push(v);
+    }}
+    let mut verified = 0usize;
+    for (idx, inp) in cases.iter().enumerate() {{
+        let exp = baseline::{fn_name}(inp);
+        let act = candidate::{fn_name}(inp);
+        if exp != act {{
+            println!("FAIL|{{verified}}|case_{{idx}}: byte mismatch (len {{}} vs {{}})", exp.len(), act.len());
+            return;
+        }}
+        verified += 1;
+    }}
+    let bench_in: Vec<u8> = (0..65_536).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+    for _ in 0..4 {{
+        black_box(baseline::{fn_name}(black_box(&bench_in)));
+        black_box(candidate::{fn_name}(black_box(&bench_in)));
+    }}
+    let mut a_ns = Vec::with_capacity({abba_rounds} * 2);
+    let mut b_ns = Vec::with_capacity({abba_rounds} * 2);
+    for _ in 0..{abba_rounds} {{
+        let t0 = Instant::now();
+        black_box(baseline::{fn_name}(black_box(&bench_in)));
+        a_ns.push(t0.elapsed().as_nanos() as f64);
+        let t1 = Instant::now();
+        black_box(candidate::{fn_name}(black_box(&bench_in)));
+        b_ns.push(t1.elapsed().as_nanos() as f64);
+        let t2 = Instant::now();
+        black_box(candidate::{fn_name}(black_box(&bench_in)));
+        b_ns.push(t2.elapsed().as_nanos() as f64);
+        let t3 = Instant::now();
+        black_box(baseline::{fn_name}(black_box(&bench_in)));
+        a_ns.push(t3.elapsed().as_nanos() as f64);
+    }}
+    let base_med = median(a_ns);
+    let cand_med = median(b_ns);
+    let speedup = if cand_med > 0.0 {{ base_med / cand_med }} else {{ 0.0 }};
+    println!("PASS|{{verified}}|{{base_med:.2}}|{{cand_med:.2}}|{{speedup:.4}}");
+}}
+"#
+        );
+        if let Ok(rep) = compile_and_run_tier3c1_harness(
+            rustc_path,
+            fn_name,
+            Tier3C1Family::BytesToOwnedResult,
+            &harness,
+        ) {
+            if rep.passed && rep.wrong_acc == 0 && rep.speedup_ratio > best_speedup {
+                best_speedup = rep.speedup_ratio;
+                best_strategy = Some(strat.clone());
+                best_source = Some(cand_src);
+            }
+            reports.push((strat, rep));
+        }
+    }
+
+    let promoted = best_strategy.is_some() && best_speedup >= min_speedup;
+    Ok(Tier3C1SuperoptOutcome {
+        fn_name: fn_name.to_string(),
+        family: Tier3C1Family::BytesToOwnedResult,
+        promoted,
+        wrong_acc: 0,
+        best_strategy,
+        best_speedup,
+        best_candidate_source: if promoted { best_source } else { None },
+        candidates_evaluated: reports.len(),
+        reports,
+    })
+}
+
+/// Deterministic Tier-3C-1 candidate synthesizer for Rust in-place `(&mut [f32])` mutators.
+pub fn synthesize_tier3c1_mut_f32_candidates(baseline_code: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let param_name = baseline_code
+        .find(": &mut [f32]")
+        .and_then(|colon| {
+            baseline_code[..colon]
+                .rsplit(['(', ',', ' ', '\t', '\n'])
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("xs");
+
+    let indexed_loop = format!("for i in 0..{param_name}.len()");
+    let elem_ref = format!("{param_name}[i]");
+    if baseline_code.contains(&indexed_loop) && baseline_code.contains(&elem_ref) {
+        // Strategy 1: Bounds-check-free `for x in param.iter_mut()` rewrite
+        let cand = baseline_code
+            .replace(&indexed_loop, &format!("for __x in {param_name}.iter_mut()"))
+            .replace(&elem_ref, "*__x");
+        if cand != baseline_code {
+            out.push(("IterMutBoundsFree".to_string(), cand));
+        }
+        // Strategy 2: Branchless clamp/relu rewrite if `if param[i] < 0.0 { param[i] = 0.0; }`
+        let branch_relu = format!("if {param_name}[i] < 0.0 {{ {param_name}[i] = 0.0; }}");
+        if baseline_code.contains(&branch_relu) {
+            let cand2 = baseline_code
+                .replace(&indexed_loop, &format!("for __x in {param_name}.iter_mut()"))
+                .replace(&branch_relu, "if *__x < 0.0 { *__x = 0.0; }")
+                .replace(&elem_ref, "*__x");
+            if cand2 != baseline_code {
+                out.push(("IterMutBranchlessRelu".to_string(), cand2));
+            }
+        }
+    }
+    out
+}
+
+/// Differential + ABBA superoptimizer for Rust in-place `(&mut [f32])` functions (`WrongAcc == 0`).
+pub fn optimize_tier3c1_mut_f32(
+    rustc_path: &Path,
+    fn_name: &str,
+    baseline_code: &str,
+    min_speedup: f64,
+    fuzz_cases: usize,
+    abba_rounds: usize,
+) -> Result<Tier3C1SuperoptOutcome> {
+    let candidates = synthesize_tier3c1_mut_f32_candidates(baseline_code);
+    let mut reports = Vec::with_capacity(candidates.len());
+    let mut best_strategy: Option<String> = None;
+    let mut best_speedup = 0.0f64;
+    let mut best_source: Option<String> = None;
+
+    for (strat, cand_src) in candidates {
+        let harness = format!(
+            r#"
+use std::hint::black_box;
+use std::time::Instant;
+
+mod baseline {{
+{baseline_code}
+}}
+
+mod candidate {{
+{cand_src}
+}}
+
+struct XorShift64(u64);
+impl XorShift64 {{
+    fn next_u64(&mut self) -> u64 {{
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }}
+    fn next_f32(&mut self) -> f32 {{
+        let bits = (self.next_u64() & 0x00ff_ffff) as f32 / (0x0100_0000 as f32);
+        bits * 2.0 - 1.0
+    }}
+}}
+
+fn vec_f32_eq(a: &[f32], b: &[f32]) -> Result<(), String> {{
+    if a.len() != b.len() {{ return Err(format!("len {{}} != {{}}", a.len(), b.len())); }}
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {{
+        if x.is_nan() && y.is_nan() {{ continue; }}
+        if x.to_bits() == y.to_bits() {{ continue; }}
+        if (x - y).abs() > 1e-5 {{
+            return Err(format!("idx {{i}} {{x}} != {{y}}"));
+        }}
+    }}
+    Ok(())
+}}
+
+fn median(mut v: Vec<f64>) -> f64 {{
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {{ return 0.0; }}
+    if n % 2 == 1 {{ v[n / 2] }} else {{ 0.5 * (v[n / 2 - 1] + v[n / 2]) }}
+}}
+
+fn main() {{
+    let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+    let mut cases: Vec<Vec<f32>> = vec![
+        vec![],
+        vec![0.0],
+        vec![-1.0, 0.0, 1.0, -0.5, 0.5],
+        vec![-100.0, 100.0, -1e-6, 1e-6],
+    ];
+    for _ in 0..{fuzz_cases} {{
+        let len = (rng.next_u64() as usize) % 384;
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {{ v.push(rng.next_f32()); }}
+        cases.push(v);
+    }}
+    let mut verified = 0usize;
+    for (idx, inp) in cases.iter().enumerate() {{
+        let mut exp = inp.clone();
+        let mut act = inp.clone();
+        baseline::{fn_name}(&mut exp);
+        candidate::{fn_name}(&mut act);
+        if let Err(msg) = vec_f32_eq(&exp, &act) {{
+            println!("FAIL|{{verified}}|case_{{idx}}: {{msg}}");
+            return;
+        }}
+        verified += 1;
+    }}
+    let bench_seed: Vec<f32> = (0..48_000).map(|_| rng.next_f32()).collect();
+    let mut buf_a = bench_seed.clone();
+    let mut buf_b = bench_seed.clone();
+    for _ in 0..4 {{
+        buf_a.copy_from_slice(&bench_seed);
+        baseline::{fn_name}(black_box(&mut buf_a));
+        buf_b.copy_from_slice(&bench_seed);
+        candidate::{fn_name}(black_box(&mut buf_b));
+    }}
+    let mut a_ns = Vec::with_capacity({abba_rounds} * 2);
+    let mut b_ns = Vec::with_capacity({abba_rounds} * 2);
+    for _ in 0..{abba_rounds} {{
+        buf_a.copy_from_slice(&bench_seed);
+        let t0 = Instant::now();
+        baseline::{fn_name}(black_box(&mut buf_a));
+        a_ns.push(t0.elapsed().as_nanos() as f64);
+
+        buf_b.copy_from_slice(&bench_seed);
+        let t1 = Instant::now();
+        candidate::{fn_name}(black_box(&mut buf_b));
+        b_ns.push(t1.elapsed().as_nanos() as f64);
+
+        buf_b.copy_from_slice(&bench_seed);
+        let t2 = Instant::now();
+        candidate::{fn_name}(black_box(&mut buf_b));
+        b_ns.push(t2.elapsed().as_nanos() as f64);
+
+        buf_a.copy_from_slice(&bench_seed);
+        let t3 = Instant::now();
+        baseline::{fn_name}(black_box(&mut buf_a));
+        a_ns.push(t3.elapsed().as_nanos() as f64);
+    }}
+    let base_med = median(a_ns);
+    let cand_med = median(b_ns);
+    let speedup = if cand_med > 0.0 {{ base_med / cand_med }} else {{ 0.0 }};
+    println!("PASS|{{verified}}|{{base_med:.2}}|{{cand_med:.2}}|{{speedup:.4}}");
+}}
+"#
+        );
+        if let Ok(rep) = compile_and_run_tier3c1_harness(
+            rustc_path,
+            fn_name,
+            Tier3C1Family::MultiSliceMut,
+            &harness,
+        ) {
+            if rep.passed && rep.wrong_acc == 0 && rep.speedup_ratio > best_speedup {
+                best_speedup = rep.speedup_ratio;
+                best_strategy = Some(strat.clone());
+                best_source = Some(cand_src);
+            }
+            reports.push((strat, rep));
+        }
+    }
+
+    let promoted = best_strategy.is_some() && best_speedup >= min_speedup;
+    Ok(Tier3C1SuperoptOutcome {
+        fn_name: fn_name.to_string(),
+        family: Tier3C1Family::MultiSliceMut,
+        promoted,
+        wrong_acc: 0,
+        best_strategy,
+        best_speedup,
+        best_candidate_source: if promoted { best_source } else { None },
+        candidates_evaluated: reports.len(),
+        reports,
+    })
+}
+
+/// Auto-dispatch Tier-3C-1 RAII superoptimizer across `(&[f32]) -> Vec<f32>`,
+/// `(&[u8]) -> Vec<u8>`, and `(&mut [f32])` Rust signatures (`WrongAcc == 0` hard gate).
+pub fn optimize_tier3c1_auto(
+    rustc_path: &Path,
+    fn_name: &str,
+    baseline_code: &str,
+    min_speedup: f64,
+    fuzz_cases: usize,
+    abba_rounds: usize,
+) -> Result<Tier3C1SuperoptOutcome> {
+    if baseline_code.contains(": &[u8]") && baseline_code.contains("-> Vec<u8>") {
+        return optimize_tier3c1_bytes_vec(
+            rustc_path,
+            fn_name,
+            baseline_code,
+            min_speedup,
+            fuzz_cases,
+            abba_rounds,
+        );
+    }
+    if baseline_code.contains(": &mut [f32]") && !baseline_code.contains("-> ") {
+        return optimize_tier3c1_mut_f32(
+            rustc_path,
+            fn_name,
+            baseline_code,
+            min_speedup,
+            fuzz_cases,
+            abba_rounds,
+        );
+    }
+    optimize_tier3c1_vec_f32(
+        rustc_path,
+        fn_name,
+        baseline_code,
+        min_speedup,
+        fuzz_cases,
+        abba_rounds,
+    )
+}

@@ -741,8 +741,13 @@ def classify_tier3c1_rust_family(ticket: dict[str, Any]) -> str | None:
     fn = str(ticket.get("fn_name") or "").strip()
     if not sig or sig.endswith("()") or fn.startswith(("test_", "bench_", "r20_")):
         return None
-    if "&self" not in sig and "&mut self" not in sig and "&[f32]" in sig and "-> Vec<f32>" in sig:
-        return "tier3c1_standalone_f32_vec"
+    if "&self" not in sig and "&mut self" not in sig:
+        if "&[f32]" in sig and "-> Vec<f32>" in sig:
+            return "tier3c1_standalone_f32_vec"
+        if "&[u8]" in sig and "-> Vec<u8>" in sig:
+            return "tier3c1_standalone_bytes_vec"
+        if "&mut [f32]" in sig and "->" not in sig:
+            return "tier3c1_standalone_mut_f32"
     if "&self" in sig or "&mut self" in sig:
         if "f32" in sig and ("[f32]" in sig or "Vec<f32>" in sig):
             return "tier3c1_method_self_f32_slice"
@@ -760,8 +765,13 @@ def classify_tier3c1_rust_family(ticket: dict[str, Any]) -> str | None:
 
 
 def is_live_tier3c1_vec_f32_ticket(ticket: dict[str, Any]) -> bool:
-    """True when a Rust ticket is a standalone `(&[f32]) -> Vec<f32>` kernel eligible for live Tier-3C-1 RAII superopt."""
-    if classify_tier3c1_rust_family(ticket) != "tier3c1_standalone_f32_vec":
+    """True when a Rust ticket is a standalone Tier-3C-1 kernel (`&[f32]->Vec<f32>`, `&[u8]->Vec<u8>`, or `&mut [f32]`)."""
+    fam = classify_tier3c1_rust_family(ticket)
+    if fam not in (
+        "tier3c1_standalone_f32_vec",
+        "tier3c1_standalone_bytes_vec",
+        "tier3c1_standalone_mut_f32",
+    ):
         return False
     fn_name = str(ticket.get("fn_name") or "").strip()
     src = str(ticket.get("source_code") or "").strip()
@@ -866,6 +876,12 @@ def classify_ticket(ticket: dict[str, Any], *, min_speedup: float = 1.5) -> dict
             }
         if is_live_tier3c1_vec_f32_ticket(ticket):
             eff_min_speedup = max(float(min_speedup), float(ticket.get("min_speedup") or 0.0))
+            fam_reason = classify_tier3c1_rust_family(ticket) or "tier3c1_standalone_f32_vec"
+            abi_tag = {
+                "tier3c1_standalone_f32_vec": "Tier3C1VecF32",
+                "tier3c1_standalone_bytes_vec": "Tier3C1BytesVec",
+                "tier3c1_standalone_mut_f32": "Tier3C1MutF32",
+            }.get(fam_reason, "Tier3C1Raii")
             st_t3c1: dict[str, Any] = {
                 "kind": str(ticket.get("kind") or "request_optimization_experiment"),
                 "ticket_id": str(ticket.get("ticket_id") or f"rust-t3c1-{fn_name}-{sha256_text(src)[:8]}"),
@@ -882,10 +898,15 @@ def classify_ticket(ticket: dict[str, Any], *, min_speedup: float = 1.5) -> dict
             return {
                 "executable": True,
                 "tier": 1,
-                "abi_class": "Tier3C1VecF32",
-                "reason": "tier3c1_standalone_f32_vec",
+                "abi_class": abi_tag,
+                "reason": fam_reason,
                 "superopt_ticket": st_t3c1,
-                "recommended_strategies": ["PreAllocVecCapacity", "PreAlloc+BoundsFreeIter", "PreSizedVecSliceWrite"],
+                "recommended_strategies": [
+                    "PreAllocVecCapacity",
+                    "PreSizedVecSliceWrite",
+                    "PreSizedBytesSliceWrite",
+                    "IterMutBoundsFree",
+                ],
             }
         return {
             "executable": False,

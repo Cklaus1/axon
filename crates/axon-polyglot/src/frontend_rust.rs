@@ -321,10 +321,16 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
             continue;
         }
 
-        // Synthesize ABI-stable trampoline `<fn_name>_cabi`
+        // Synthesize ABI-stable trampoline `<fn_name>_cabi` AND (when any param is a slice/str)
+        // a flat `(ptr, len)` trampoline `<fn_name>_flat` whose LLVM IR signature matches Clang/PolyIR
+        // bit-for-bit (`ptr, i64`), enabling 100% zero-call cross-language LTO inlining!
         let mut abi_params = Vec::new();
         let mut call_args = Vec::new();
         let mut decl_params = Vec::new();
+        let mut flat_abi_params = Vec::new();
+        let mut flat_call_args = Vec::new();
+        let mut flat_decl_params = Vec::new();
+        let mut has_slice_param = false;
         for (pname, ty, raw_ty) in &parsed_params {
             decl_params.push(Param {
                 name: pname.clone(),
@@ -334,54 +340,109 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
             match (ty, raw_ty.as_str()) {
                 (PolyType::SliceF32, "&[f32]") => {
                     need_slice_defs = true;
+                    has_slice_param = true;
                     abi_params.push(format!("{pname}: __AxonSliceF32"));
                     call_args.push(format!(
                         "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
                     ));
+                    flat_abi_params.push(format!("{pname}_ptr: *const f32"));
+                    flat_abi_params.push(format!("{pname}_len: i64"));
+                    flat_call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}_ptr, {pname}_len.max(0) as usize) }}"
+                    ));
+                    flat_decl_params.push(Param { name: format!("{pname}_ptr"), ty: PolyType::PtrF32, noalias: true });
+                    flat_decl_params.push(Param { name: format!("{pname}_len"), ty: PolyType::I64, noalias: false });
                 }
                 (PolyType::SliceF64, "&[f64]") => {
                     need_slice_defs = true;
+                    has_slice_param = true;
                     abi_params.push(format!("{pname}: __AxonSliceF64"));
                     call_args.push(format!(
                         "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
                     ));
+                    flat_abi_params.push(format!("{pname}_ptr: *const f64"));
+                    flat_abi_params.push(format!("{pname}_len: i64"));
+                    flat_call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}_ptr, {pname}_len.max(0) as usize) }}"
+                    ));
+                    flat_decl_params.push(Param { name: format!("{pname}_ptr"), ty: PolyType::PtrF64, noalias: true });
+                    flat_decl_params.push(Param { name: format!("{pname}_len"), ty: PolyType::I64, noalias: false });
                 }
                 (PolyType::SliceI64, "&[i64]") => {
                     need_slice_defs = true;
+                    has_slice_param = true;
                     abi_params.push(format!("{pname}: __AxonSliceI64"));
                     call_args.push(format!(
                         "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
                     ));
+                    flat_abi_params.push(format!("{pname}_ptr: *const i64"));
+                    flat_abi_params.push(format!("{pname}_len: i64"));
+                    flat_call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}_ptr, {pname}_len.max(0) as usize) }}"
+                    ));
+                    flat_decl_params.push(Param { name: format!("{pname}_ptr"), ty: PolyType::PtrI64, noalias: true });
+                    flat_decl_params.push(Param { name: format!("{pname}_len"), ty: PolyType::I64, noalias: false });
                 }
                 (PolyType::SliceI32, "&[i32]") => {
                     need_slice_defs = true;
+                    has_slice_param = true;
                     abi_params.push(format!("{pname}: __AxonSliceI32"));
                     call_args.push(format!(
                         "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
                     ));
+                    flat_abi_params.push(format!("{pname}_ptr: *const i32"));
+                    flat_abi_params.push(format!("{pname}_len: i64"));
+                    flat_call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}_ptr, {pname}_len.max(0) as usize) }}"
+                    ));
+                    flat_decl_params.push(Param { name: format!("{pname}_ptr"), ty: PolyType::PtrI32, noalias: true });
+                    flat_decl_params.push(Param { name: format!("{pname}_len"), ty: PolyType::I64, noalias: false });
                 }
                 (PolyType::SliceU8, "&[u8]") => {
                     need_slice_defs = true;
+                    has_slice_param = true;
                     abi_params.push(format!("{pname}: __AxonSliceU8"));
                     call_args.push(format!(
                         "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
                     ));
+                    flat_abi_params.push(format!("{pname}_ptr: *const u8"));
+                    flat_abi_params.push(format!("{pname}_len: i64"));
+                    flat_call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}_ptr, {pname}_len.max(0) as usize) }}"
+                    ));
+                    flat_decl_params.push(Param { name: format!("{pname}_ptr"), ty: PolyType::PtrU8, noalias: true });
+                    flat_decl_params.push(Param { name: format!("{pname}_len"), ty: PolyType::I64, noalias: false });
                 }
                 (PolyType::StrSlice, "&str") => {
                     need_slice_defs = true;
+                    has_slice_param = true;
                     abi_params.push(format!("{pname}: __AxonSliceU8"));
                     call_args.push(format!(
                         "unsafe {{ core::str::from_utf8_unchecked(core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize)) }}"
                     ));
+                    flat_abi_params.push(format!("{pname}_ptr: *const u8"));
+                    flat_abi_params.push(format!("{pname}_len: i64"));
+                    flat_call_args.push(format!(
+                        "unsafe {{ core::str::from_utf8_unchecked(core::slice::from_raw_parts({pname}_ptr, {pname}_len.max(0) as usize)) }}"
+                    ));
+                    flat_decl_params.push(Param { name: format!("{pname}_ptr"), ty: PolyType::PtrU8, noalias: true });
+                    flat_decl_params.push(Param { name: format!("{pname}_len"), ty: PolyType::I64, noalias: false });
                 }
                 _ => {
                     abi_params.push(format!("{pname}: {raw_ty}"));
                     call_args.push(pname.clone());
+                    flat_abi_params.push(format!("{pname}: {raw_ty}"));
+                    flat_call_args.push(pname.clone());
+                    flat_decl_params.push(Param {
+                        name: pname.clone(),
+                        ty: *ty,
+                        noalias: ty.is_ptr(),
+                    });
                 }
             }
         }
 
-        let (abi_ret, body_expr) = if ret_is_opt_i64 {
+        let (abi_ret, body_expr, flat_body_expr) = if ret_is_opt_i64 {
             need_opt_defs = true;
             (
                 "__AxonOptI64".to_string(),
@@ -389,6 +450,7 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
                     "match {fn_name}({}) {{ Some(v) => __AxonOptI64 {{ is_some: true, val: v }}, None => __AxonOptI64 {{ is_some: false, val: 0 }} }}",
                     call_args.join(", ")
                 ),
+                None,
             )
         } else if ret_is_opt_f64 {
             need_opt_defs = true;
@@ -398,6 +460,7 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
                     "match {fn_name}({}) {{ Some(v) => __AxonOptF64 {{ is_some: true, val: v }}, None => __AxonOptF64 {{ is_some: false, val: 0.0 }} }}",
                     call_args.join(", ")
                 ),
+                None,
             )
         } else if ret_is_res_i64 {
             need_opt_defs = true;
@@ -407,6 +470,7 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
                     "match {fn_name}({}) {{ Ok(v) => __AxonResI64 {{ is_ok: true, ok: v, err: 0 }}, Err(e) => __AxonResI64 {{ is_ok: false, ok: 0, err: e }} }}",
                     call_args.join(", ")
                 ),
+                None,
             )
         } else {
             let ret_s = match ret_type {
@@ -419,7 +483,11 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
                 PolyType::Void => "()",
                 _ => continue,
             };
-            (ret_s.to_string(), format!("{fn_name}({})", call_args.join(", ")))
+            (
+                ret_s.to_string(),
+                format!("{fn_name}({})", call_args.join(", ")),
+                Some(format!("{fn_name}({})", flat_call_args.join(", "))),
+            )
         };
 
         let tramp_name = format!("{fn_name}_cabi");
@@ -434,6 +502,23 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
             ret_type,
             pure: false,
         });
+
+        if has_slice_param {
+            if let Some(fbody) = flat_body_expr {
+                let flat_name = format!("{fn_name}_flat");
+                extra_code.push_str(&format!(
+                    "\n#[no_mangle]\npub extern \"C\" fn {flat_name}({}) -> {abi_ret} {{\n    {fbody}\n}}\n",
+                    flat_abi_params.join(", ")
+                ));
+                decls.push(ExternDecl {
+                    name: flat_name,
+                    source_lang: SourceLang::Rust,
+                    params: flat_decl_params,
+                    ret_type,
+                    pure: false,
+                });
+            }
+        }
     }
 
     if decls.is_empty() {

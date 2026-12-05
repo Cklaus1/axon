@@ -53,6 +53,44 @@ impl SourceUnit {
     }
 }
 
+/// Link-time optimization mode (`-flto=full` for peak release speed, `-flto=thin` for fast parallel links).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LtoMode {
+    #[default]
+    Full,
+    Thin,
+}
+
+impl LtoMode {
+    pub fn as_clang_flag(self) -> &'static str {
+        match self {
+            LtoMode::Full => "-flto=full",
+            LtoMode::Thin => "-flto=thin",
+        }
+    }
+
+    pub fn tag(self) -> u8 {
+        match self {
+            LtoMode::Full => 1,
+            LtoMode::Thin => 2,
+        }
+    }
+}
+
+/// Find host LLVM `llvm-profdata` tool for `--pgo-auto`.
+pub fn default_llvm_profdata_path() -> PathBuf {
+    for cand in [
+        "/usr/lib/llvm-21/bin/llvm-profdata",
+        "/usr/bin/llvm-profdata-21",
+        "/usr/bin/llvm-profdata",
+    ] {
+        if Path::new(cand).exists() {
+            return PathBuf::from(cand);
+        }
+    }
+    PathBuf::from("llvm-profdata")
+}
+
 /// Configuration for the host LLVM/Clang/Rustc cross-language LTO toolchain.
 #[derive(Debug, Clone)]
 pub struct LtoConfig {
@@ -61,12 +99,15 @@ pub struct LtoConfig {
     pub objdump_path: PathBuf,
     pub nm_path: PathBuf,
     pub opt_level: u8,
+    pub lto_mode: LtoMode,
     pub march_native: bool,
     pub verify_inlining: bool,
     /// Optional per-unit content-addressed `.bc`/`.o` cache directory for fast incremental rebuilds.
     pub unit_cache_dir: Option<PathBuf>,
     /// Optional LLVM PGO `.profdata` profile path passed via `-fprofile-use=<path>`.
     pub pgo_profile: Option<PathBuf>,
+    /// Optional LLVM PGO instrumentation directory passed via `-fprofile-generate=<dir>`.
+    pub pgo_generate_dir: Option<PathBuf>,
 }
 
 impl Default for LtoConfig {
@@ -91,10 +132,12 @@ impl Default for LtoConfig {
             objdump_path,
             nm_path: PathBuf::from("/usr/bin/nm"),
             opt_level: 3,
+            lto_mode: LtoMode::Full,
             march_native: true,
             verify_inlining: true,
             unit_cache_dir: None,
             pgo_profile: None,
+            pgo_generate_dir: None,
         }
     }
 }
@@ -170,6 +213,20 @@ impl LtoPipeline {
             let _ = fs::create_dir_all(uc);
         }
 
+        enum NativeJob {
+            C {
+                idx: usize,
+                safe_name: String,
+                source: String,
+            },
+            Rust {
+                idx: usize,
+                safe_name: String,
+                augmented_source: String,
+            },
+        }
+        let mut native_jobs: Vec<NativeJob> = Vec::new();
+
         for (idx, unit) in units.iter().enumerate() {
             match unit {
                 SourceUnit::Python { name, source } => {
@@ -198,29 +255,11 @@ impl LtoPipeline {
                         all_known_fns.insert(s.name.clone());
                         merged_ir.add_extern(s);
                     }
-                    let safe_name = sanitize_filename(name);
-                    let c_path = work_dir.join(format!("{idx:02}_{safe_name}.c"));
-                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
-                    let cache_slot = self.unit_cache_slot("c", source, "bc");
-                    if let Some(ref cached_bc) = cache_slot {
-                        if cached_bc.is_file() && fs::copy(cached_bc, &bc_path).is_ok() {
-                            unit_cache_hits += 1;
-                            bitcode_files.push(bc_path);
-                            continue;
-                        }
-                    }
-                    unit_cache_misses += 1;
-                    fs::write(&c_path, source)?;
-                    compile_c_to_bitcode(
-                        &self.config.clang_path,
-                        &c_path,
-                        &bc_path,
-                        self.config.opt_level,
-                    )?;
-                    if let Some(ref cached_bc) = cache_slot {
-                        let _ = fs::copy(&bc_path, cached_bc);
-                    }
-                    bitcode_files.push(bc_path);
+                    native_jobs.push(NativeJob::C {
+                        idx,
+                        safe_name: sanitize_filename(name),
+                        source: source.clone(),
+                    });
                 }
                 SourceUnit::Rust { name, source } => {
                     let (augmented_source, tramp_sigs) = synthesize_rust_cabi_trampolines(source);
@@ -229,49 +268,116 @@ impl LtoPipeline {
                         all_known_fns.insert(s.name.clone());
                         merged_ir.add_extern(s);
                     }
-                    let safe_name = sanitize_filename(name);
-                    let rs_path = work_dir.join(format!("{idx:02}_{safe_name}.rs"));
-                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
-                    fs::write(&rs_path, &augmented_source)?;
-                    let cache_slot = self.unit_cache_slot("rs", &augmented_source, "bc");
-                    if let Some(ref cached_bc) = cache_slot {
-                        if cached_bc.is_file() && fs::copy(cached_bc, &bc_path).is_ok() {
-                            unit_cache_hits += 1;
-                            rust_bc_to_rs.push((bc_path.clone(), rs_path));
-                            bitcode_files.push(bc_path);
-                            continue;
-                        }
-                    }
-                    unit_cache_misses += 1;
-                    // Prefer LLVM-21 sanitized IR -> bitcode (eliminates rustc LLVM 23 vs clang LLVM 21 skew
-                    // and restores 100% cross-language LTO inlining even for Rust `&[f32]` / `&str` slices!).
-                    if compile_rust_to_llvm21_bitcode(
-                        &self.config.rustc_path,
-                        &self.config.clang_path,
-                        &rs_path,
-                        &bc_path,
-                        self.config.opt_level,
-                        self.config.march_native,
-                    )
-                    .is_err()
-                    {
-                        compile_rust_to_bitcode(
-                            &self.config.rustc_path,
-                            &rs_path,
-                            &bc_path,
-                            self.config.opt_level,
-                        )?;
-                    }
-                    if let Some(ref cached_bc) = cache_slot {
-                        let _ = fs::copy(&bc_path, cached_bc);
-                    }
-                    rust_bc_to_rs.push((bc_path.clone(), rs_path));
-                    bitcode_files.push(bc_path);
+                    native_jobs.push(NativeJob::Rust {
+                        idx,
+                        safe_name: sanitize_filename(name),
+                        augmented_source,
+                    });
                 }
             }
         }
 
+        // Compile all independent C / Rust native units in parallel using std::thread::scope!
+        let job_results: Vec<Result<(PathBuf, Option<PathBuf>, bool)>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = native_jobs
+                    .iter()
+                    .map(|job| {
+                        scope.spawn(move || -> Result<(PathBuf, Option<PathBuf>, bool)> {
+                            match job {
+                                NativeJob::C {
+                                    idx,
+                                    safe_name,
+                                    source,
+                                } => {
+                                    let c_path = work_dir.join(format!("{idx:02}_{safe_name}.c"));
+                                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
+                                    let cache_slot = self.unit_cache_slot("c", source, "bc");
+                                    if let Some(ref cached_bc) = cache_slot {
+                                        if cached_bc.is_file()
+                                            && fs::copy(cached_bc, &bc_path).is_ok()
+                                        {
+                                            return Ok((bc_path, None, true));
+                                        }
+                                    }
+                                    fs::write(&c_path, source)?;
+                                    self.compile_c_unit_bc(&c_path, &bc_path)?;
+                                    if let Some(ref cached_bc) = cache_slot {
+                                        let _ = fs::copy(&bc_path, cached_bc);
+                                    }
+                                    Ok((bc_path, None, false))
+                                }
+                                NativeJob::Rust {
+                                    idx,
+                                    safe_name,
+                                    augmented_source,
+                                } => {
+                                    let rs_path = work_dir.join(format!("{idx:02}_{safe_name}.rs"));
+                                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
+                                    fs::write(&rs_path, augmented_source)?;
+                                    let cache_slot =
+                                        self.unit_cache_slot("rs", augmented_source, "bc");
+                                    if let Some(ref cached_bc) = cache_slot {
+                                        if cached_bc.is_file()
+                                            && fs::copy(cached_bc, &bc_path).is_ok()
+                                        {
+                                            return Ok((bc_path, Some(rs_path), true));
+                                        }
+                                    }
+                                    if compile_rust_to_llvm21_bitcode(
+                                        &self.config.rustc_path,
+                                        &self.config.clang_path,
+                                        &rs_path,
+                                        &bc_path,
+                                        self.config.opt_level,
+                                        self.config.march_native,
+                                    )
+                                    .is_err()
+                                    {
+                                        compile_rust_to_bitcode(
+                                            &self.config.rustc_path,
+                                            &rs_path,
+                                            &bc_path,
+                                            self.config.opt_level,
+                                        )?;
+                                    }
+                                    if let Some(ref cached_bc) = cache_slot {
+                                        let _ = fs::copy(&bc_path, cached_bc);
+                                    }
+                                    Ok((bc_path, Some(rs_path), false))
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(PolyglotError::LinkError(
+                                "parallel unit compilation worker panicked".into(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+
+        for res in job_results {
+            let (bc_path, maybe_rs, cache_hit) = res?;
+            if cache_hit {
+                unit_cache_hits += 1;
+            } else {
+                unit_cache_misses += 1;
+            }
+            if let Some(rs_path) = maybe_rs {
+                rust_bc_to_rs.push((bc_path.clone(), rs_path));
+            }
+            bitcode_files.push(bc_path);
+        }
+
         merged_ir.prune_defined_externs();
+
+        let lto_flag = self.config.lto_mode.as_clang_flag();
 
         // Emit unified LLVM 21 IR (.ll) for all Python / TypeScript / PolyIR functions
         let emitted_llvm_ir = if !merged_ir.functions.is_empty() {
@@ -280,11 +386,11 @@ impl LtoPipeline {
             let bc_path = work_dir.join("polyglot_ir.bc");
             fs::write(&ll_path, &ll)?;
 
-            // Lower .ll -> .bc with full LTO metadata so lld performs unified cross-language LTO
+            // Lower .ll -> .bc with LTO metadata so lld performs unified cross-language LTO
             let opt_flag = format!("-O{}", self.config.opt_level.min(3));
             let mut cmd = Command::new(&self.config.clang_path);
             cmd.arg(&opt_flag)
-                .arg("-flto=full")
+                .arg(lto_flag)
                 .arg("-fPIC")
                 .arg("-fno-semantic-interposition")
                 .arg("-Wno-override-module")
@@ -296,16 +402,12 @@ impl LtoPipeline {
             if self.config.march_native {
                 cmd.arg("-march=native");
             }
-            if let Some(ref pgo) = self.config.pgo_profile {
-                if pgo.is_file() {
-                    cmd.arg(format!("-fprofile-use={}", pgo.display()));
-                }
-            }
+            self.apply_pgo_flags(&mut cmd);
             let out = cmd.output()?;
             if !out.status.success() {
                 return Err(PolyglotError::ToolchainError {
                     cmd: format!(
-                        "{} {opt_flag} -flto=full -emit-llvm -c {}",
+                        "{} {opt_flag} {lto_flag} -emit-llvm -c {}",
                         self.config.clang_path.display(),
                         ll_path.display()
                     ),
@@ -325,12 +427,12 @@ impl LtoPipeline {
             ));
         }
 
-        // Link all bitcode modules (Python + TS + C + Rust) into ONE native `.so` with Full LTO + LLD
+        // Link all bitcode modules (Python + TS + C + Rust) into ONE native `.so` with LTO + LLD
         let opt_flag = format!("-O{}", self.config.opt_level.min(3));
         let mut link_cmd = Command::new(&self.config.clang_path);
         link_cmd
             .arg(&opt_flag)
-            .arg("-flto=full")
+            .arg(lto_flag)
             .arg("-fuse-ld=lld")
             .arg("-shared")
             .arg("-fPIC")
@@ -339,6 +441,7 @@ impl LtoPipeline {
         if self.config.march_native {
             link_cmd.arg("-march=native");
         }
+        self.apply_pgo_flags(&mut link_cmd);
         for bc in &bitcode_files {
             link_cmd.arg(bc);
         }
@@ -348,7 +451,7 @@ impl LtoPipeline {
         if !link_out.status.success() {
             let stderr = String::from_utf8_lossy(&link_out.stderr).to_string();
             // Graceful fallback for LLVM bitcode version skew (e.g. rustc LLVM 23 vs clang LLVM 21):
-            // recompile Rust units to native `-O3` PIC `.o` while keeping full LTO across Python/TS/C/PolyIR!
+            // recompile Rust units to native `-O3` PIC `.o` while keeping LTO across Python/TS/C/PolyIR!
             if !rust_bc_to_rs.is_empty()
                 && (stderr.contains("Unknown attribute kind")
                     || stderr.contains("Invalid record")
@@ -372,7 +475,7 @@ impl LtoPipeline {
                 let mut retry_cmd = Command::new(&self.config.clang_path);
                 retry_cmd
                     .arg(&opt_flag)
-                    .arg("-flto=full")
+                    .arg(lto_flag)
                     .arg("-fuse-ld=lld")
                     .arg("-shared")
                     .arg("-fPIC")
@@ -381,6 +484,7 @@ impl LtoPipeline {
                 if self.config.march_native {
                     retry_cmd.arg("-march=native");
                 }
+                self.apply_pgo_flags(&mut retry_cmd);
                 for inp in &fallback_inputs {
                     retry_cmd.arg(inp);
                 }
@@ -389,7 +493,7 @@ impl LtoPipeline {
                 if !retry_out.status.success() {
                     return Err(PolyglotError::ToolchainError {
                         cmd: format!(
-                            "{} {opt_flag} -flto=full -fuse-ld=lld -shared -fPIC (rust-obj fallback) ... -o {}",
+                            "{} {opt_flag} {lto_flag} -fuse-ld=lld -shared -fPIC (rust-obj fallback) ... -o {}",
                             self.config.clang_path.display(),
                             output_so.display()
                         ),
@@ -400,7 +504,7 @@ impl LtoPipeline {
             } else {
                 return Err(PolyglotError::ToolchainError {
                     cmd: format!(
-                        "{} {opt_flag} -flto=full -fuse-ld=lld -shared -fPIC ... -o {}",
+                        "{} {opt_flag} {lto_flag} -fuse-ld=lld -shared -fPIC ... -o {}",
                         self.config.clang_path.display(),
                         output_so.display()
                     ),
@@ -456,10 +560,23 @@ impl LtoPipeline {
         });
 
         let opt_flag = format!("-O{}", self.config.opt_level.min(3));
+        let lto_flag = self.config.lto_mode.as_clang_flag();
         let mut merged_ir = PolyModule::new("axon_polyglot_bin");
         let mut obj_files: Vec<PathBuf> = Vec::new();
         let mut bitcode_files: Vec<PathBuf> = Vec::new();
         let mut rust_entry_path: Option<PathBuf> = None;
+        let mut unit_cache_hits = 0usize;
+        let mut unit_cache_misses = 0usize;
+        if let Some(ref uc) = self.config.unit_cache_dir {
+            let _ = fs::create_dir_all(uc);
+        }
+
+        enum BinJob {
+            CObj { idx: usize, safe: String, source: String },
+            CBc { idx: usize, safe: String, source: String },
+            RustObj { idx: usize, safe: String, augmented: String },
+        }
+        let mut bin_jobs: Vec<BinJob> = Vec::new();
 
         for (idx, unit) in units.iter().enumerate() {
             if Some(idx) == rust_main_idx {
@@ -489,35 +606,18 @@ impl LtoPipeline {
                         merged_ir.add_extern(s);
                     }
                     let safe = sanitize_filename(name);
-                    let c_path = work_dir.join(format!("{idx:02}_{safe}.c"));
-                    fs::write(&c_path, source)?;
                     if rust_main_idx.is_some() {
-                        let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
-                        let out = Command::new(&self.config.clang_path)
-                            .arg(&opt_flag)
-                            .arg("-fPIC")
-                            .arg("-c")
-                            .arg(&c_path)
-                            .arg("-o")
-                            .arg(&o_path)
-                            .output()?;
-                        if !out.status.success() {
-                            return Err(PolyglotError::ToolchainError {
-                                cmd: format!("clang {opt_flag} -c {}", c_path.display()),
-                                code: out.status.code(),
-                                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-                            });
-                        }
-                        obj_files.push(o_path);
+                        bin_jobs.push(BinJob::CObj {
+                            idx,
+                            safe,
+                            source: source.clone(),
+                        });
                     } else {
-                        let bc_path = work_dir.join(format!("{idx:02}_{safe}.bc"));
-                        compile_c_to_bitcode(
-                            &self.config.clang_path,
-                            &c_path,
-                            &bc_path,
-                            self.config.opt_level,
-                        )?;
-                        bitcode_files.push(bc_path);
+                        bin_jobs.push(BinJob::CBc {
+                            idx,
+                            safe,
+                            source: source.clone(),
+                        });
                     }
                 }
                 SourceUnit::Rust { name, source } => {
@@ -529,17 +629,125 @@ impl LtoPipeline {
                         merged_ir.add_extern(s);
                     }
                     let safe = sanitize_filename(name);
-                    let rs_path = work_dir.join(format!("{idx:02}_{safe}.rs"));
-                    let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
-                    fs::write(&rs_path, &augmented)?;
-                    compile_rust_to_obj(
-                        &self.config.rustc_path,
-                        &rs_path,
-                        &o_path,
-                        self.config.opt_level,
-                    )?;
-                    obj_files.push(o_path);
+                    bin_jobs.push(BinJob::RustObj {
+                        idx,
+                        safe,
+                        augmented,
+                    });
                 }
+            }
+        }
+
+        // Parallel per-unit compilation + unit_bc_cache for `--bin` executables!
+        let bin_results: Vec<Result<(PathBuf, bool, bool)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bin_jobs
+                .iter()
+                .map(|job| {
+                    let opt_flag = opt_flag.clone();
+                    scope.spawn(move || -> Result<(PathBuf, bool, bool)> {
+                        match job {
+                            BinJob::CObj { idx, safe, source } => {
+                                let c_path = work_dir.join(format!("{idx:02}_{safe}.c"));
+                                let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
+                                let slot = self.unit_cache_slot("c_obj", source, "o");
+                                if let Some(ref cached) = slot {
+                                    if cached.is_file() && fs::copy(cached, &o_path).is_ok() {
+                                        return Ok((o_path, false, true));
+                                    }
+                                }
+                                fs::write(&c_path, source)?;
+                                let mut cmd = Command::new(&self.config.clang_path);
+                                cmd.arg(&opt_flag)
+                                    .arg("-fPIC")
+                                    .arg("-c")
+                                    .arg(&c_path)
+                                    .arg("-o")
+                                    .arg(&o_path);
+                                if self.config.march_native {
+                                    cmd.arg("-march=native");
+                                }
+                                self.apply_pgo_flags(&mut cmd);
+                                let out = cmd.output()?;
+                                if !out.status.success() {
+                                    return Err(PolyglotError::ToolchainError {
+                                        cmd: format!("clang {opt_flag} -c {}", c_path.display()),
+                                        code: out.status.code(),
+                                        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                                    });
+                                }
+                                if let Some(ref cached) = slot {
+                                    let _ = fs::copy(&o_path, cached);
+                                }
+                                Ok((o_path, false, false))
+                            }
+                            BinJob::CBc { idx, safe, source } => {
+                                let c_path = work_dir.join(format!("{idx:02}_{safe}.c"));
+                                let bc_path = work_dir.join(format!("{idx:02}_{safe}.bc"));
+                                let slot = self.unit_cache_slot("c_bin", source, "bc");
+                                if let Some(ref cached) = slot {
+                                    if cached.is_file() && fs::copy(cached, &bc_path).is_ok() {
+                                        return Ok((bc_path, true, true));
+                                    }
+                                }
+                                fs::write(&c_path, source)?;
+                                self.compile_c_unit_bc(&c_path, &bc_path)?;
+                                if let Some(ref cached) = slot {
+                                    let _ = fs::copy(&bc_path, cached);
+                                }
+                                Ok((bc_path, true, false))
+                            }
+                            BinJob::RustObj {
+                                idx,
+                                safe,
+                                augmented,
+                            } => {
+                                let rs_path = work_dir.join(format!("{idx:02}_{safe}.rs"));
+                                let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
+                                let slot = self.unit_cache_slot("rs_obj", augmented, "o");
+                                if let Some(ref cached) = slot {
+                                    if cached.is_file() && fs::copy(cached, &o_path).is_ok() {
+                                        return Ok((o_path, false, true));
+                                    }
+                                }
+                                fs::write(&rs_path, augmented)?;
+                                compile_rust_to_obj(
+                                    &self.config.rustc_path,
+                                    &rs_path,
+                                    &o_path,
+                                    self.config.opt_level,
+                                )?;
+                                if let Some(ref cached) = slot {
+                                    let _ = fs::copy(&o_path, cached);
+                                }
+                                Ok((o_path, false, false))
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(PolyglotError::LinkError(
+                            "parallel bin unit worker panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+        for res in bin_results {
+            let (path, is_bc, hit) = res?;
+            if hit {
+                unit_cache_hits += 1;
+            } else {
+                unit_cache_misses += 1;
+            }
+            if is_bc {
+                bitcode_files.push(path);
+            } else {
+                obj_files.push(path);
             }
         }
 
@@ -552,15 +760,19 @@ impl LtoPipeline {
 
             if rust_main_idx.is_some() {
                 let o_path = work_dir.join("polyglot_ir.o");
-                let out = Command::new(&self.config.clang_path)
-                    .arg(&opt_flag)
+                let mut cmd = Command::new(&self.config.clang_path);
+                cmd.arg(&opt_flag)
                     .arg("-fPIC")
                     .arg("-Wno-override-module")
                     .arg("-c")
                     .arg(&ll_path)
                     .arg("-o")
-                    .arg(&o_path)
-                    .output()?;
+                    .arg(&o_path);
+                if self.config.march_native {
+                    cmd.arg("-march=native");
+                }
+                self.apply_pgo_flags(&mut cmd);
+                let out = cmd.output()?;
                 if !out.status.success() {
                     return Err(PolyglotError::ToolchainError {
                         cmd: format!("clang {opt_flag} -c {}", ll_path.display()),
@@ -571,20 +783,27 @@ impl LtoPipeline {
                 obj_files.insert(0, o_path);
             } else {
                 let bc_path = work_dir.join("polyglot_ir.bc");
-                let out = Command::new(&self.config.clang_path)
-                    .arg(&opt_flag)
-                    .arg("-flto=full")
+                let mut cmd = Command::new(&self.config.clang_path);
+                cmd.arg(&opt_flag)
+                    .arg(lto_flag)
                     .arg("-fPIE")
                     .arg("-Wno-override-module")
                     .arg("-emit-llvm")
                     .arg("-c")
                     .arg(&ll_path)
                     .arg("-o")
-                    .arg(&bc_path)
-                    .output()?;
+                    .arg(&bc_path);
+                if self.config.march_native {
+                    cmd.arg("-march=native");
+                }
+                self.apply_pgo_flags(&mut cmd);
+                let out = cmd.output()?;
                 if !out.status.success() {
                     return Err(PolyglotError::ToolchainError {
-                        cmd: format!("clang {opt_flag} -flto=full -emit-llvm -c {}", ll_path.display()),
+                        cmd: format!(
+                            "clang {opt_flag} {lto_flag} -emit-llvm -c {}",
+                            ll_path.display()
+                        ),
                         code: out.status.code(),
                         stderr: String::from_utf8_lossy(&out.stderr).to_string(),
                     });
@@ -601,10 +820,11 @@ impl LtoPipeline {
             rustc_cmd
                 .arg("--crate-type=bin")
                 .arg("-C")
-                .arg(format!("opt-level={}", self.config.opt_level.min(3)))
-                .arg(&rs_main)
-                .arg("-o")
-                .arg(output_bin);
+                .arg(format!("opt-level={}", self.config.opt_level.min(3)));
+            if self.config.march_native {
+                rustc_cmd.arg("-C").arg("target-cpu=native");
+            }
+            rustc_cmd.arg(&rs_main).arg("-o").arg(output_bin);
 
             if !obj_files.is_empty() {
                 let lib_a = work_dir.join("libaxon_poly_units.a");
@@ -646,11 +866,15 @@ impl LtoPipeline {
             let mut link_cmd = Command::new(&self.config.clang_path);
             link_cmd
                 .arg(&opt_flag)
-                .arg("-flto=full")
+                .arg(lto_flag)
                 .arg("-fuse-ld=lld")
                 .arg("-fPIE")
                 .arg("-pie")
                 .arg("-Wno-override-module");
+            if self.config.march_native {
+                link_cmd.arg("-march=native");
+            }
+            self.apply_pgo_flags(&mut link_cmd);
             for bc in &bitcode_files {
                 link_cmd.arg(bc);
             }
@@ -662,7 +886,7 @@ impl LtoPipeline {
             if !out.status.success() {
                 return Err(PolyglotError::ToolchainError {
                     cmd: format!(
-                        "{} {opt_flag} -flto=full -fuse-ld=lld ... -o {}",
+                        "{} {opt_flag} {lto_flag} -fuse-ld=lld ... -o {}",
                         self.config.clang_path.display(),
                         output_bin.display()
                     ),
@@ -672,16 +896,69 @@ impl LtoPipeline {
             }
         }
 
-        let unit_cache_misses = obj_files.len() + bitcode_files.len();
         Ok(LtoArtifact {
             so_path: output_bin.to_path_buf(),
             merged_ir,
             emitted_llvm_ir,
             bitcode_files,
             inline_report: InlineReport::default(),
-            unit_cache_hits: 0,
+            unit_cache_hits,
             unit_cache_misses,
         })
+    }
+
+    fn apply_pgo_flags(&self, cmd: &mut Command) {
+        if let Some(ref gen_dir) = self.config.pgo_generate_dir {
+            cmd.arg(format!("-fprofile-generate={}", gen_dir.display()));
+        } else if let Some(ref pgo) = self.config.pgo_profile {
+            if pgo.is_file() {
+                cmd.arg(format!("-fprofile-use={}", pgo.display()));
+            }
+        }
+    }
+
+    fn compile_c_unit_bc(&self, c_path: &Path, bc_path: &Path) -> Result<()> {
+        if self.config.lto_mode == LtoMode::Full
+            && !self.config.march_native
+            && self.config.pgo_profile.is_none()
+            && self.config.pgo_generate_dir.is_none()
+        {
+            return compile_c_to_bitcode(
+                &self.config.clang_path,
+                c_path,
+                bc_path,
+                self.config.opt_level,
+            );
+        }
+        let opt_flag = format!("-O{}", self.config.opt_level.min(3));
+        let lto_flag = self.config.lto_mode.as_clang_flag();
+        let mut cmd = Command::new(&self.config.clang_path);
+        cmd.arg(&opt_flag)
+            .arg(lto_flag)
+            .arg("-fPIC")
+            .arg("-fno-semantic-interposition")
+            .arg("-emit-llvm")
+            .arg("-c")
+            .arg(c_path)
+            .arg("-o")
+            .arg(bc_path);
+        if self.config.march_native {
+            cmd.arg("-march=native");
+        }
+        self.apply_pgo_flags(&mut cmd);
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(PolyglotError::ToolchainError {
+                cmd: format!(
+                    "{} {opt_flag} {lto_flag} -emit-llvm -c {}",
+                    self.config.clang_path.display(),
+                    c_path.display()
+                ),
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn unit_cache_slot(&self, kind: &str, source: &str, ext: &str) -> Option<PathBuf> {
@@ -695,8 +972,16 @@ impl LtoPipeline {
             }
         };
         feed(kind.as_bytes());
-        feed(&[self.config.opt_level, u8::from(self.config.march_native)]);
-        if let Some(ref pgo) = self.config.pgo_profile {
+        feed(&[
+            self.config.opt_level,
+            self.config.lto_mode.tag(),
+            u8::from(self.config.march_native),
+        ]);
+        if let Some(ref pgo_gen) = self.config.pgo_generate_dir {
+            feed(b"pgo_gen:");
+            feed(pgo_gen.to_string_lossy().as_bytes());
+        } else if let Some(ref pgo) = self.config.pgo_profile {
+            feed(b"pgo_use:");
             feed(pgo.to_string_lossy().as_bytes());
         }
         feed(source.as_bytes());

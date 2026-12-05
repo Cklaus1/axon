@@ -2269,20 +2269,24 @@ impl<'a> FnEmitter<'a> {
                 ));
                 return Ok((r, PolyType::F64));
             }
-            "thread_id_x" | "block_id_x" | "block_dim_x" if args.is_empty() => {
+            "thread_id_x" | "thread_id_y" | "thread_id_z" | "block_id_x" | "block_id_y"
+            | "block_id_z" | "block_dim_x" | "block_dim_y" | "block_dim_z" | "grid_dim_x"
+            | "grid_dim_y" | "grid_dim_z"
+                if args.is_empty() =>
+            {
                 let (decl, name) = match callee {
-                    "thread_id_x" => (
-                        "declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()",
-                        "@llvm.nvvm.read.ptx.sreg.tid.x",
-                    ),
-                    "block_id_x" => (
-                        "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()",
-                        "@llvm.nvvm.read.ptx.sreg.ctaid.x",
-                    ),
-                    "block_dim_x" => (
-                        "declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()",
-                        "@llvm.nvvm.read.ptx.sreg.ntid.x",
-                    ),
+                    "thread_id_x" => ("declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()", "@llvm.nvvm.read.ptx.sreg.tid.x"),
+                    "thread_id_y" => ("declare i32 @llvm.nvvm.read.ptx.sreg.tid.y()", "@llvm.nvvm.read.ptx.sreg.tid.y"),
+                    "thread_id_z" => ("declare i32 @llvm.nvvm.read.ptx.sreg.tid.z()", "@llvm.nvvm.read.ptx.sreg.tid.z"),
+                    "block_id_x" => ("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()", "@llvm.nvvm.read.ptx.sreg.ctaid.x"),
+                    "block_id_y" => ("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()", "@llvm.nvvm.read.ptx.sreg.ctaid.y"),
+                    "block_id_z" => ("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.z()", "@llvm.nvvm.read.ptx.sreg.ctaid.z"),
+                    "block_dim_x" => ("declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()", "@llvm.nvvm.read.ptx.sreg.ntid.x"),
+                    "block_dim_y" => ("declare i32 @llvm.nvvm.read.ptx.sreg.ntid.y()", "@llvm.nvvm.read.ptx.sreg.ntid.y"),
+                    "block_dim_z" => ("declare i32 @llvm.nvvm.read.ptx.sreg.ntid.z()", "@llvm.nvvm.read.ptx.sreg.ntid.z"),
+                    "grid_dim_x" => ("declare i32 @llvm.nvvm.read.ptx.sreg.nctaid.x()", "@llvm.nvvm.read.ptx.sreg.nctaid.x"),
+                    "grid_dim_y" => ("declare i32 @llvm.nvvm.read.ptx.sreg.nctaid.y()", "@llvm.nvvm.read.ptx.sreg.nctaid.y"),
+                    "grid_dim_z" => ("declare i32 @llvm.nvvm.read.ptx.sreg.nctaid.z()", "@llvm.nvvm.read.ptx.sreg.nctaid.z"),
                     _ => unreachable!(),
                 };
                 self.used_intrinsics.insert(decl);
@@ -2292,26 +2296,96 @@ impl<'a> FnEmitter<'a> {
                 self.emit_line(&format!("{r} = zext i32 {raw32} to i64"));
                 return Ok((r, PolyType::I64));
             }
-            "global_id_x" if args.is_empty() => {
-                self.used_intrinsics
-                    .insert("declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()");
-                self.used_intrinsics
-                    .insert("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()");
-                self.used_intrinsics
-                    .insert("declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()");
+            "global_id_x" | "global_id_y" | "global_id_z" if args.is_empty() => {
+                let (d_tid, n_tid, d_bid, n_bid, d_bdim, n_bdim) = match callee {
+                    "global_id_x" => (
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()", "@llvm.nvvm.read.ptx.sreg.tid.x",
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()", "@llvm.nvvm.read.ptx.sreg.ctaid.x",
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()", "@llvm.nvvm.read.ptx.sreg.ntid.x",
+                    ),
+                    "global_id_y" => (
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.tid.y()", "@llvm.nvvm.read.ptx.sreg.tid.y",
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()", "@llvm.nvvm.read.ptx.sreg.ctaid.y",
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ntid.y()", "@llvm.nvvm.read.ptx.sreg.ntid.y",
+                    ),
+                    "global_id_z" => (
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.tid.z()", "@llvm.nvvm.read.ptx.sreg.tid.z",
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.z()", "@llvm.nvvm.read.ptx.sreg.ctaid.z",
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ntid.z()", "@llvm.nvvm.read.ptx.sreg.ntid.z",
+                    ),
+                    _ => unreachable!(),
+                };
+                self.used_intrinsics.insert(d_tid);
+                self.used_intrinsics.insert(d_bid);
+                self.used_intrinsics.insert(d_bdim);
                 let tid = self.fresh_reg();
                 let bid = self.fresh_reg();
                 let bdim = self.fresh_reg();
                 let prod = self.fresh_reg();
                 let gid32 = self.fresh_reg();
                 let gid64 = self.fresh_reg();
-                self.emit_line(&format!("{tid} = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()"));
-                self.emit_line(&format!("{bid} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()"));
-                self.emit_line(&format!("{bdim} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()"));
+                self.emit_line(&format!("{tid} = call i32 {n_tid}()"));
+                self.emit_line(&format!("{bid} = call i32 {n_bid}()"));
+                self.emit_line(&format!("{bdim} = call i32 {n_bdim}()"));
                 self.emit_line(&format!("{prod} = mul i32 {bid}, {bdim}"));
                 self.emit_line(&format!("{gid32} = add i32 {prod}, {tid}"));
                 self.emit_line(&format!("{gid64} = zext i32 {gid32} to i64"));
                 return Ok((gid64, PolyType::I64));
+            }
+            "sync_threads" | "syncthreads" if args.is_empty() => {
+                self.used_intrinsics.insert("declare void @llvm.nvvm.barrier0()");
+                self.emit_line("call void @llvm.nvvm.barrier0()");
+                return Ok(("0".to_string(), PolyType::Void));
+            }
+            "fma_f32" if args.len() == 3 => {
+                let (av, at) = self.emit_expr(&args[0])?;
+                let (bv, bt) = self.emit_expr(&args[1])?;
+                let (cv, ct) = self.emit_expr(&args[2])?;
+                let a = self.coerce(av, at, PolyType::F32)?;
+                let b = self.coerce(bv, bt, PolyType::F32)?;
+                let c = self.coerce(cv, ct, PolyType::F32)?;
+                self.used_intrinsics
+                    .insert("declare float @llvm.fma.f32(float, float, float)");
+                let r = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{r} = call float @llvm.fma.f32(float {a}, float {b}, float {c})"
+                ));
+                return Ok((r, PolyType::F32));
+            }
+            "fma_f64" if args.len() == 3 => {
+                let (av, at) = self.emit_expr(&args[0])?;
+                let (bv, bt) = self.emit_expr(&args[1])?;
+                let (cv, ct) = self.emit_expr(&args[2])?;
+                let a = self.coerce(av, at, PolyType::F64)?;
+                let b = self.coerce(bv, bt, PolyType::F64)?;
+                let c = self.coerce(cv, ct, PolyType::F64)?;
+                self.used_intrinsics
+                    .insert("declare double @llvm.fma.f64(double, double, double)");
+                let r = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{r} = call double @llvm.fma.f64(double {a}, double {b}, double {c})"
+                ));
+                return Ok((r, PolyType::F64));
+            }
+            "exp2_f32" if args.len() == 1 => {
+                let (av, at) = self.emit_expr(&args[0])?;
+                let a = self.coerce(av, at, PolyType::F32)?;
+                self.used_intrinsics
+                    .insert("declare float @llvm.exp2.f32(float)");
+                let r = self.fresh_reg();
+                self.emit_line(&format!("{r} = call float @llvm.exp2.f32(float {a})"));
+                return Ok((r, PolyType::F32));
+            }
+            "rsqrt_f32" if args.len() == 1 => {
+                let (av, at) = self.emit_expr(&args[0])?;
+                let a = self.coerce(av, at, PolyType::F32)?;
+                self.used_intrinsics
+                    .insert("declare float @llvm.sqrt.f32(float)");
+                let sq = self.fresh_reg();
+                let r = self.fresh_reg();
+                self.emit_line(&format!("{sq} = call float @llvm.sqrt.f32(float {a})"));
+                self.emit_line(&format!("{r} = fdiv {}float 1.0, {sq}", self.fmf()));
+                return Ok((r, PolyType::F32));
             }
             _ => {}
         }
@@ -2337,22 +2411,60 @@ impl<'a> FnEmitter<'a> {
             });
         }
 
-        let mut llvm_args = Vec::with_capacity(args.len());
-        for (arg_expr, expected_ty) in args.iter().zip(param_tys.iter()) {
-            let (av, at) = self.emit_expr(arg_expr)?;
-            let coerced = self.coerce(av, at, *expected_ty)?;
-            let elty = self.llvm_ty(*expected_ty);
-            llvm_args.push(format!("{elty} {coerced}"));
-        }
+        // `#4` Automatic flat `(ptr, len)` ABI upgrade for Rust slice trampolines:
+        // If calling `<fn>_cabi(slice)` and `<fn>_flat(ptr, len)` exists, unpack `%axon.slice`
+        // into two scalar registers so LLVM 21 Full/Thin LTO achieves 100% zero-call inlining!
+        let flat_target = callee
+            .strip_suffix("_cabi")
+            .map(|stem| format!("{stem}_flat"))
+            .filter(|flat_name| {
+                param_tys.iter().any(|t| t.is_slice())
+                    && self
+                        .sigs
+                        .get(flat_name)
+                        .map(|(_, r)| *r == ret_ty)
+                        .unwrap_or(false)
+            });
+
+        let mut llvm_args = Vec::with_capacity(args.len() * 2);
+        let actual_callee = if let Some(ref flat_name) = flat_target {
+            for (arg_expr, expected_ty) in args.iter().zip(param_tys.iter()) {
+                let (av, at) = self.emit_expr(arg_expr)?;
+                let coerced = self.coerce(av, at, *expected_ty)?;
+                if expected_ty.is_slice() {
+                    let p_reg = self.fresh_reg();
+                    let l_reg = self.fresh_reg();
+                    self.emit_line(&format!("{p_reg} = extractvalue %axon.slice {coerced}, 0"));
+                    self.emit_line(&format!("{l_reg} = extractvalue %axon.slice {coerced}, 1"));
+                    llvm_args.push(format!("ptr {p_reg}"));
+                    llvm_args.push(format!("i64 {l_reg}"));
+                } else {
+                    let elty = self.llvm_ty(*expected_ty);
+                    llvm_args.push(format!("{elty} {coerced}"));
+                }
+            }
+            flat_name.as_str()
+        } else {
+            for (arg_expr, expected_ty) in args.iter().zip(param_tys.iter()) {
+                let (av, at) = self.emit_expr(arg_expr)?;
+                let coerced = self.coerce(av, at, *expected_ty)?;
+                let elty = self.llvm_ty(*expected_ty);
+                llvm_args.push(format!("{elty} {coerced}"));
+            }
+            callee
+        };
 
         if ret_ty == PolyType::Void {
-            self.emit_line(&format!("call void @{callee}({})", llvm_args.join(", ")));
+            self.emit_line(&format!(
+                "call void @{actual_callee}({})",
+                llvm_args.join(", ")
+            ));
             Ok(("0".to_string(), PolyType::Void))
         } else {
             let r = self.fresh_reg();
             let rlty = self.llvm_ty(ret_ty);
             self.emit_line(&format!(
-                "{r} = call {rlty} @{callee}({})",
+                "{r} = call {rlty} @{actual_callee}({})",
                 llvm_args.join(", ")
             ));
             Ok((r, ret_ty))

@@ -604,6 +604,35 @@ class TestAxonSuperoptWorker(unittest.TestCase):
         dapo_rows = worker.read_jsonl(self.dapo_out)
         self.assertTrue(any(r["fn_name"] == "audio_gain_f32" and r["wrong_acc"] == 0 for r in dapo_rows))
 
+        # Also verify classification of new Wave-2 Tier-3C-1 families: &[u8]->Vec<u8> and &mut [f32]
+        bytes_cls = worker.classify_ticket(
+            {
+                "ticket_id": "t3c1-bytes-1",
+                "fn_name": "xor_mask_bytes",
+                "source_lang": "rust",
+                "c_signature": "pub fn xor_mask_bytes(data: &[u8]) -> Vec<u8>",
+                "source_code": "pub fn xor_mask_bytes(data: &[u8]) -> Vec<u8> { Vec::new() }",
+            },
+            min_speedup=1.05,
+        )
+        self.assertTrue(bytes_cls["executable"])
+        self.assertEqual(bytes_cls["abi_class"], "Tier3C1BytesVec")
+        self.assertEqual(bytes_cls["reason"], "tier3c1_standalone_bytes_vec")
+
+        mut_cls = worker.classify_ticket(
+            {
+                "ticket_id": "t3c1-mut-1",
+                "fn_name": "relu_scale_inplace",
+                "source_lang": "rust",
+                "c_signature": "pub fn relu_scale_inplace(xs: &mut [f32])",
+                "source_code": "pub fn relu_scale_inplace(xs: &mut [f32]) {}",
+            },
+            min_speedup=1.05,
+        )
+        self.assertTrue(mut_cls["executable"])
+        self.assertEqual(mut_cls["abi_class"], "Tier3C1MutF32")
+        self.assertEqual(mut_cls["reason"], "tier3c1_standalone_mut_f32")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, emit_llvm_ir, optimize_tier3c1_vec_f32, BuildUnitSpec, LtoConfig,
-    LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError,
-    SourceUnit,
+    compile_module_to_ptx, emit_llvm_ir, optimize_tier3c1_auto, verify_ptx_with_ptxas,
+    BuildUnitSpec, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep,
+    PolyModule, PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -120,6 +120,14 @@ enum Commands {
         #[arg(long)]
         pgo_profile: Option<PathBuf>,
 
+        /// LTO mode: `full` (peak release speed, default) or `thin` (parallel fast dev link)
+        #[arg(long, default_value = "full")]
+        lto: String,
+
+        /// One-command 2-step PGO: build instrumented -> run workload cmd (`{bin}` or `$AXON_PGO_BIN`) -> merge -> rebuild
+        #[arg(long)]
+        pgo_auto: Option<String>,
+
         /// `#2` Enable `axon-superopt` lockfile replay (`WrongAcc == 0` verified winners)
         #[arg(long)]
         superopt: bool,
@@ -172,6 +180,10 @@ enum Commands {
         /// Optional path to write PTX assembly (prints to stdout if omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Run pure-CPU static PTX / `ptxas -v` verification and print resource stats JSON
+        #[arg(long)]
+        verify_ptx: bool,
     },
 
     /// Inspect an existing compiled .so for exported symbols and cross-language LTO inlining
@@ -315,6 +327,8 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             opt_level,
             portable,
             pgo_profile,
+            lto,
+            pgo_auto,
             superopt,
             lockfile,
             emit_tickets,
@@ -386,6 +400,15 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 .unwrap_or_else(|| std::env::temp_dir().join("axon_polyglot_meta_cache"));
             let mut driver = MetaBuildDriver::new(cdir);
             driver.lto_config.opt_level = opt_level;
+            driver.lto_config.lto_mode = match lto.to_ascii_lowercase().as_str() {
+                "thin" => LtoMode::Thin,
+                "full" => LtoMode::Full,
+                other => {
+                    return Err(PolyglotError::LinkError(format!(
+                        "unsupported --lto mode '{other}' (expected 'full' or 'thin')"
+                    )));
+                }
+            };
             driver.lto_config.march_native = !portable;
             driver.lto_config.pgo_profile = pgo_profile;
             if superopt || lockfile.is_some() {
@@ -395,7 +418,18 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             }
             driver.superopt.emit_tickets_path = emit_tickets;
 
-            let receipt = driver.build_with_options(&graph, &meta_steps, bin, output.as_deref())?;
+            let receipt = if let Some(ref workload_cmd) = pgo_auto {
+                let (rec, _profdata) = driver.build_with_pgo_auto(
+                    &graph,
+                    &meta_steps,
+                    bin,
+                    output.as_deref(),
+                    workload_cmd,
+                )?;
+                rec
+            } else {
+                driver.build_with_options(&graph, &meta_steps, bin, output.as_deref())?
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
@@ -422,7 +456,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         } => {
             let src = fs::read_to_string(&input)?;
             let cfg = LtoConfig::default();
-            let outcome = optimize_tier3c1_vec_f32(
+            let outcome = optimize_tier3c1_auto(
                 &cfg.rustc_path,
                 &fn_name,
                 &src,
@@ -432,7 +466,12 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
-        Commands::EmitPtx { inputs, sm, output } => {
+        Commands::EmitPtx {
+            inputs,
+            sm,
+            output,
+            verify_ptx,
+        } => {
             let mut merged = PolyModule::new("axon_gpu_ptx");
             for p in &inputs {
                 match SourceUnit::from_file(p)? {
@@ -453,15 +492,21 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             let art = compile_module_to_ptx(&merged, &sm)?;
             if let Some(out) = output {
                 fs::write(&out, &art.ptx_source)?;
-                println!(
-                    "Compiled {} GPU kernel(s) ({}) -> {} ({} bytes)",
-                    art.kernel_names.len(),
-                    art.sm_arch,
-                    out.display(),
-                    art.ptx_source.len()
-                );
-            } else {
+                if !verify_ptx {
+                    println!(
+                        "Compiled {} GPU kernel(s) ({}) -> {} ({} bytes)",
+                        art.kernel_names.len(),
+                        art.sm_arch,
+                        out.display(),
+                        art.ptx_source.len()
+                    );
+                }
+            } else if !verify_ptx {
                 println!("{}", art.ptx_source);
+            }
+            if verify_ptx {
+                let stats = verify_ptx_with_ptxas(&art.ptx_source, &art.sm_arch)?;
+                println!("{}", serde_json::to_string_pretty(&stats)?);
             }
         }
         Commands::Inspect { so_path } => {

@@ -31,7 +31,10 @@ pub use ir::{
 };
 pub use llvm_emit::emit_llvm_ir;
 pub use loader::NativeLibrary;
-pub use lto::{InlineReport, LtoArtifact, LtoConfig, LtoPipeline, SourceUnit};
+pub use lto::{
+    default_llvm_profdata_path, InlineReport, LtoArtifact, LtoConfig, LtoMode, LtoPipeline,
+    SourceUnit,
+};
 pub use meta_bridge::lower_semantic_module_json;
 pub use tier3a_outline::{
     outline_python_hot_regions, outline_ts_hot_regions, wrap_function_with_deopt_guards,
@@ -43,8 +46,10 @@ pub use tier3b_closed_world::{
     IteratorPipeline, LoweredRustIterKernel, StacklessGeneratorSpec,
 };
 pub use tier3c1_raii_crate::{
-    classify_tier3c1_signature, generate_raii_vec_f32_harness, optimize_tier3c1_vec_f32,
-    run_tier3c1_vec_f32_differential_abba, synthesize_tier3c1_vec_f32_candidates,
+    classify_tier3c1_signature, generate_raii_vec_f32_harness, optimize_tier3c1_auto,
+    optimize_tier3c1_bytes_vec, optimize_tier3c1_mut_f32, optimize_tier3c1_vec_f32,
+    run_tier3c1_vec_f32_differential_abba, synthesize_tier3c1_bytes_vec_candidates,
+    synthesize_tier3c1_mut_f32_candidates, synthesize_tier3c1_vec_f32_candidates,
     Tier3C1AbbaReport, Tier3C1Family, Tier3C1SuperoptOutcome,
 };
 pub use tier3c2_protocol_fastpath::{
@@ -60,4 +65,7 @@ pub use meta_build_driver::{
     BuildUnitSpec, MetaBuildDriver, MetaBuildGraph, MetaBuildNode, MetaBuildReceipt, MetaExecStep,
     SuperoptBuildOptions,
 };
-pub use nvptx_emit::{compile_module_to_ptx, emit_nvptx_llvm_ir, PtxArtifact};
+pub use nvptx_emit::{
+    compile_module_to_ptx, emit_nvptx_llvm_ir, verify_ptx_with_ptxas, PtxArtifact,
+    PtxVerificationStats,
+};

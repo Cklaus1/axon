@@ -26,8 +26,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{PolyglotError, Result};
 use crate::frontend_c::parse_c_signatures;
+use crate::frontend_python::parse_python;
 use crate::ir::CapabilityTier;
-use crate::lto::{LtoConfig, LtoPipeline, SourceUnit};
+use crate::llvm_emit::emit_llvm_ir;
+use crate::lto::{default_llvm_profdata_path, LtoConfig, LtoPipeline, SourceUnit};
 use crate::meta_bridge::lower_semantic_module_json;
 use crate::tier3c4_dyn_runtime::emit_tier3c4_dyn_runtime_c;
 
@@ -184,11 +186,70 @@ struct SuperoptLockEntryWire {
     #[serde(default)]
     #[allow(dead_code)]
     c_signature: String,
+    #[serde(default)]
+    source_lang: String,
     candidate_source: String,
     speedup_ratio: f64,
     wrong_acc: u64,
     #[serde(default)]
     strategy: String,
+}
+
+fn extract_single_rust_pub_fn(source: &str) -> Option<(String, String)> {
+    let mut found: Option<(String, String)> = None;
+    for line in source.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("pub fn ") {
+            let name = rest.split('(').next()?.trim();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if found.is_some() {
+                return None; // multiple pub fns -> rely on exact input_sha256 only
+            }
+            let sig = t.trim_end_matches('{').trim().to_string();
+            found = Some((name.to_string(), sig));
+        }
+    }
+    found
+}
+
+fn poly_type_to_c_sig(ty: crate::ir::PolyType) -> &'static str {
+    use crate::ir::PolyType;
+    match ty {
+        PolyType::I64 => "int64_t",
+        PolyType::I32 => "int32_t",
+        PolyType::U32 => "uint32_t",
+        PolyType::F64 => "double",
+        PolyType::F32 => "float",
+        PolyType::Bool => "int",
+        PolyType::Void => "void",
+        PolyType::PtrI64 => "int64_t*",
+        PolyType::PtrF64 => "double*",
+        PolyType::PtrF32 => "float*",
+        PolyType::PtrI32 => "int32_t*",
+        PolyType::PtrU8 => "uint8_t*",
+        _ => "void*",
+    }
+}
+
+fn append_ticket_jsonl(
+    tp: &Path,
+    ticket: &serde_json::Value,
+    src_sha: String,
+    existing_ticket_shas: &mut BTreeSet<String>,
+    emitted: &mut usize,
+) {
+    if let Some(p) = tp.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    use std::io::Write;
+    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(tp) {
+        if writeln!(fh, "{ticket}").is_ok() {
+            existing_ticket_shas.insert(src_sha);
+            *emitted += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,10 +403,10 @@ impl MetaBuildDriver {
         let mut superopt_substituted_fns: Vec<String> = Vec::new();
         let mut superopt_tickets_emitted = 0usize;
 
-        // 1b. `#2` Superopt lockfile replay (`WrongAcc == 0` verified winners) & ticket emission!
+        // 1b. `#2` Superopt lockfile replay (`WrongAcc == 0` verified winners) & ticket emission across C + Rust + Python!
         if self.superopt.lockfile_path.is_some() || self.superopt.emit_tickets_path.is_some() {
             let mut by_sha: BTreeMap<String, SuperoptLockEntryWire> = BTreeMap::new();
-            let mut by_fn: BTreeMap<String, SuperoptLockEntryWire> = BTreeMap::new();
+            let mut by_lang_fn: BTreeMap<(String, String), SuperoptLockEntryWire> = BTreeMap::new();
             if let Some(ref lp) = self.superopt.lockfile_path {
                 if let Ok(raw) = fs::read_to_string(lp) {
                     if let Ok(lf) = serde_json::from_str::<SuperoptLockfileWire>(&raw) {
@@ -354,7 +415,12 @@ impl MetaBuildDriver {
                                 && entry.speedup_ratio >= self.superopt.min_locked_speedup
                                 && !entry.candidate_source.trim().is_empty()
                             {
-                                by_fn.insert(entry.fn_name.clone(), entry.clone());
+                                let norm_lang = if entry.source_lang.trim().is_empty() {
+                                    "c".to_string()
+                                } else {
+                                    entry.source_lang.trim().to_ascii_lowercase()
+                                };
+                                by_lang_fn.insert((norm_lang, entry.fn_name.clone()), entry.clone());
                                 by_sha.insert(k, entry);
                             }
                         }
@@ -376,63 +442,185 @@ impl MetaBuildDriver {
             }
 
             for node in graph.nodes.values_mut() {
-                if let BuildUnitSpec::C { ref mut source } = node.unit {
-                    let src_sha = sha256_hex_str(source);
-                    let mut matched: Option<SuperoptLockEntryWire> = by_sha.get(&src_sha).cloned();
-                    if matched.is_none() {
-                        if let Ok(decls) = parse_c_signatures(source) {
-                            if decls.len() == 1 {
-                                matched = by_fn.get(&decls[0].name).cloned();
+                match &mut node.unit {
+                    BuildUnitSpec::C { ref mut source } => {
+                        let src_sha = sha256_hex_str(source);
+                        let mut matched: Option<SuperoptLockEntryWire> = by_sha
+                            .get(&src_sha)
+                            .filter(|e| e.source_lang.is_empty() || e.source_lang.eq_ignore_ascii_case("c"))
+                            .cloned();
+                        if matched.is_none() {
+                            if let Ok(decls) = parse_c_signatures(source) {
+                                if decls.len() == 1 {
+                                    matched = by_lang_fn
+                                        .get(&("c".to_string(), decls[0].name.clone()))
+                                        .cloned();
+                                }
                             }
                         }
-                    }
 
-                    if let Some(entry) = matched {
-                        *source = entry.candidate_source.clone();
-                        superopt_lock_hits += 1;
-                        superopt_substituted_fns.push(format!(
-                            "{}({:.2}x:{})",
-                            entry.fn_name, entry.speedup_ratio, entry.strategy
-                        ));
-                    } else if let Some(ref tp) = self.superopt.emit_tickets_path {
-                        if !existing_ticket_shas.contains(&src_sha) {
-                            if let Ok(decls) = parse_c_signatures(source) {
-                                if let Some(d) = decls.first() {
-                                    let ticket = serde_json::json!({
-                                        "kind": "request_optimization_experiment",
-                                        "ticket_id": format!("polybuild-{}-{}", d.name, &src_sha[..8]),
-                                        "fn_name": d.name,
-                                        "source_lang": "c",
-                                        "ir_sha256": src_sha,
-                                        "source_code": source,
-                                        "goal": "minimize_latency",
-                                        "min_speedup": 1.15
-                                    });
-                                    if let Some(p) = tp.parent() {
-                                        let _ = fs::create_dir_all(p);
-                                    }
-                                    use std::io::Write;
-                                    if let Ok(mut fh) = fs::OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(tp)
-                                    {
-                                        let _ = writeln!(fh, "{ticket}");
-                                        existing_ticket_shas.insert(src_sha);
-                                        superopt_tickets_emitted += 1;
+                        if let Some(entry) = matched {
+                            *source = entry.candidate_source.clone();
+                            superopt_lock_hits += 1;
+                            superopt_substituted_fns.push(format!(
+                                "{}({:.2}x:{})",
+                                entry.fn_name, entry.speedup_ratio, entry.strategy
+                            ));
+                        } else if let Some(ref tp) = self.superopt.emit_tickets_path {
+                            if !existing_ticket_shas.contains(&src_sha) {
+                                if let Ok(decls) = parse_c_signatures(source) {
+                                    if let Some(d) = decls.first() {
+                                        let ticket = serde_json::json!({
+                                            "kind": "request_optimization_experiment",
+                                            "ticket_id": format!("polybuild-c-{}-{}", d.name, &src_sha[..8]),
+                                            "fn_name": d.name,
+                                            "source_lang": "c",
+                                            "ir_sha256": src_sha,
+                                            "source_code": source,
+                                            "goal": "minimize_latency",
+                                            "min_speedup": 1.15
+                                        });
+                                        append_ticket_jsonl(
+                                            tp,
+                                            &ticket,
+                                            src_sha,
+                                            &mut existing_ticket_shas,
+                                            &mut superopt_tickets_emitted,
+                                        );
                                     }
                                 }
                             }
                         }
                     }
+                    BuildUnitSpec::Rust { ref mut source } => {
+                        let src_sha = sha256_hex_str(source);
+                        let mut matched: Option<SuperoptLockEntryWire> = by_sha
+                            .get(&src_sha)
+                            .filter(|e| e.source_lang.eq_ignore_ascii_case("rust"))
+                            .cloned();
+                        let single_fn = extract_single_rust_pub_fn(source);
+                        if matched.is_none() {
+                            if let Some((ref fname, _)) = single_fn {
+                                matched = by_lang_fn
+                                    .get(&("rust".to_string(), fname.clone()))
+                                    .cloned();
+                            }
+                        }
+                        if let Some(entry) = matched {
+                            *source = entry.candidate_source.clone();
+                            superopt_lock_hits += 1;
+                            superopt_substituted_fns.push(format!(
+                                "{}({:.2}x:{})",
+                                entry.fn_name, entry.speedup_ratio, entry.strategy
+                            ));
+                        } else if let Some(ref tp) = self.superopt.emit_tickets_path {
+                            if !existing_ticket_shas.contains(&src_sha) {
+                                if let Some((fname, fsig)) = single_fn {
+                                    let ticket = serde_json::json!({
+                                        "kind": "request_optimization_experiment",
+                                        "ticket_id": format!("polybuild-rs-{}-{}", fname, &src_sha[..8]),
+                                        "fn_name": fname,
+                                        "source_lang": "rust",
+                                        "c_signature": fsig,
+                                        "ir_sha256": src_sha,
+                                        "source_code": source,
+                                        "goal": "minimize_latency",
+                                        "min_speedup": 1.15
+                                    });
+                                    append_ticket_jsonl(
+                                        tp,
+                                        &ticket,
+                                        src_sha,
+                                        &mut existing_ticket_shas,
+                                        &mut superopt_tickets_emitted,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    BuildUnitSpec::Python { source } => {
+                        let src_sha = sha256_hex_str(source);
+                        let parsed = parse_python(&node.id, source).ok();
+                        let mut replacement_c: Option<(SuperoptLockEntryWire, String)> = None;
+                        if let Some(ref m) = parsed {
+                            if m.functions.len() == 1 {
+                                let fname = &m.functions[0].name;
+                                let hit = by_sha
+                                    .get(&src_sha)
+                                    .filter(|e| e.source_lang.is_empty() || e.source_lang.eq_ignore_ascii_case("c"))
+                                    .or_else(|| by_lang_fn.get(&("c".to_string(), fname.clone())))
+                                    .cloned();
+                                if let Some(entry) = hit {
+                                    let cand = entry.candidate_source.clone();
+                                    replacement_c = Some((entry, cand));
+                                } else if let Some(ref tp) = self.superopt.emit_tickets_path {
+                                    if !existing_ticket_shas.contains(&src_sha) {
+                                        if let Ok(ll) = emit_llvm_ir(m) {
+                                            let f = &m.functions[0];
+                                            let params_sig: Vec<String> = f
+                                                .params
+                                                .iter()
+                                                .map(|p| format!("{} {}", poly_type_to_c_sig(p.ty), p.name))
+                                                .collect();
+                                            let c_sig = format!(
+                                                "{} {}({})",
+                                                poly_type_to_c_sig(f.ret_type),
+                                                f.name,
+                                                params_sig.join(", ")
+                                            );
+                                            let ticket = serde_json::json!({
+                                                "kind": "request_optimization_experiment",
+                                                "ticket_id": format!("polybuild-py-{}-{}", f.name, &src_sha[..8]),
+                                                "fn_name": f.name,
+                                                "source_lang": "llvm_ir",
+                                                "c_signature": c_sig,
+                                                "ir_sha256": src_sha,
+                                                "source_code": ll,
+                                                "goal": "minimize_latency",
+                                                "min_speedup": 1.15
+                                            });
+                                            append_ticket_jsonl(
+                                                tp,
+                                                &ticket,
+                                                src_sha,
+                                                &mut existing_ticket_shas,
+                                                &mut superopt_tickets_emitted,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((entry, cand_c)) = replacement_c {
+                            node.unit = BuildUnitSpec::C { source: cand_c };
+                            superopt_lock_hits += 1;
+                            superopt_substituted_fns.push(format!(
+                                "{}({:.2}x:{})",
+                                entry.fn_name, entry.speedup_ratio, entry.strategy
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
         let order = graph.topo_sort()?;
         let mode_salt = (if emit_executable { 128u8 } else { 0u8 })
-            ^ (if self.lto_config.march_native { 64u8 } else { 0u8 });
-        let digest = graph.content_digest(&order, self.lto_config.opt_level.wrapping_add(mode_salt));
+            ^ (if self.lto_config.march_native { 64u8 } else { 0u8 })
+            ^ (self.lto_config.lto_mode.tag() << 4)
+            ^ (if self.lto_config.pgo_generate_dir.is_some() { 8u8 } else { 0u8 })
+            ^ (if self.lto_config.pgo_profile.is_some() { 4u8 } else { 0u8 });
+        let mut digest = graph.content_digest(&order, self.lto_config.opt_level.wrapping_add(mode_salt));
+        if let Some(ref pgo) = self.lto_config.pgo_profile {
+            if let Ok(bytes) = fs::read(pgo) {
+                let mut h = Sha256::new();
+                h.update(digest.as_bytes());
+                h.update(&bytes);
+                let hex = format!("{:x}", h.finalize());
+                digest = hex[..32].to_string();
+            }
+        }
 
         fs::create_dir_all(&self.cache_dir)?;
         let entry_dir = self.cache_dir.join(&digest);
@@ -552,5 +740,109 @@ impl MetaBuildDriver {
         };
         let _ = fs::write(&receipt_path, serde_json::to_string_pretty(&receipt)?);
         Ok(receipt)
+    }
+
+    /// One-command 2-step LLVM PGO (`--pgo-auto`):
+    ///   1. Build an instrumented artifact with `-fprofile-generate=<prof_dir>`.
+    ///   2. Execute `workload_cmd` (replacing `{bin}` and setting `AXON_PGO_BIN` + `LLVM_PROFILE_FILE`).
+    ///   3. Merge collected `.profraw` files via `llvm-profdata merge -o merged.profdata`.
+    ///   4. Rebuild the final PGO-optimized artifact with `-fprofile-use=merged.profdata`.
+    pub fn build_with_pgo_auto(
+        &self,
+        base_graph: &MetaBuildGraph,
+        meta_steps: &[MetaExecStep],
+        emit_executable: bool,
+        explicit_output: Option<&Path>,
+        workload_cmd: &str,
+    ) -> Result<(MetaBuildReceipt, PathBuf)> {
+        let pgo_work = self.cache_dir.join(format!("pgo_auto_{}", std::process::id()));
+        let profraw_dir = pgo_work.join("profraw");
+        let _ = fs::remove_dir_all(&pgo_work);
+        fs::create_dir_all(&profraw_dir)?;
+
+        let inst_artifact = pgo_work.join(if emit_executable {
+            format!("{}_pgo_inst", base_graph.name)
+        } else {
+            format!("lib{}_pgo_inst.so", base_graph.name)
+        });
+
+        // Step 1: Instrumented build
+        let mut inst_driver = MetaBuildDriver {
+            cache_dir: self.cache_dir.clone(),
+            lto_config: self.lto_config.clone(),
+            superopt: self.superopt.clone(),
+        };
+        inst_driver.lto_config.pgo_profile = None;
+        inst_driver.lto_config.pgo_generate_dir = Some(profraw_dir.clone());
+        let inst_receipt = inst_driver.build_with_options(
+            base_graph,
+            meta_steps,
+            emit_executable,
+            Some(&inst_artifact),
+        )?;
+
+        // Step 2: Run workload command
+        let expanded_cmd = workload_cmd.replace("{bin}", &inst_receipt.so_path.to_string_lossy());
+        let prof_pattern = profraw_dir.join("axon_%p_%m.profraw");
+        let run_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&expanded_cmd)
+            .env("AXON_PGO_BIN", &inst_receipt.so_path)
+            .env("LLVM_PROFILE_FILE", &prof_pattern)
+            .output()?;
+        if !run_out.status.success() {
+            return Err(PolyglotError::ToolchainError {
+                cmd: expanded_cmd,
+                code: run_out.status.code(),
+                stderr: String::from_utf8_lossy(&run_out.stderr).to_string(),
+            });
+        }
+
+        // Step 3: Collect .profraw files and merge with llvm-profdata
+        let mut raw_files: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&profraw_dir)? {
+            let p = entry?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("profraw") {
+                raw_files.push(p);
+            }
+        }
+        if raw_files.is_empty() {
+            return Err(PolyglotError::LinkError(format!(
+                "PGO workload produced zero .profraw files in {}",
+                profraw_dir.display()
+            )));
+        }
+
+        let merged_profdata = pgo_work.join("merged.profdata");
+        let profdata_bin = default_llvm_profdata_path();
+        let mut merge_cmd = std::process::Command::new(&profdata_bin);
+        merge_cmd.arg("merge").arg("-output").arg(&merged_profdata);
+        for rf in &raw_files {
+            merge_cmd.arg(rf);
+        }
+        let merge_out = merge_cmd.output()?;
+        if !merge_out.status.success() {
+            return Err(PolyglotError::ToolchainError {
+                cmd: format!("{} merge -output {}", profdata_bin.display(), merged_profdata.display()),
+                code: merge_out.status.code(),
+                stderr: String::from_utf8_lossy(&merge_out.stderr).to_string(),
+            });
+        }
+
+        // Step 4: Final PGO-optimized rebuild
+        let mut opt_driver = MetaBuildDriver {
+            cache_dir: self.cache_dir.clone(),
+            lto_config: self.lto_config.clone(),
+            superopt: self.superopt.clone(),
+        };
+        opt_driver.lto_config.pgo_generate_dir = None;
+        opt_driver.lto_config.pgo_profile = Some(merged_profdata.clone());
+        let final_receipt = opt_driver.build_with_options(
+            base_graph,
+            meta_steps,
+            emit_executable,
+            explicit_output,
+        )?;
+        Ok((final_receipt, merged_profdata))
     }
 }
