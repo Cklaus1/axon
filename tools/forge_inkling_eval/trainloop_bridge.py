@@ -403,6 +403,87 @@ def inspect_trainloop_golden_evals(trainloop_repo: Path) -> dict[str, Any]:
     }
 
 
+def export_failure_recovery_dpo_pairs(
+    tool_recs: list[dict[str, Any]],
+    out_path: Path,
+) -> int:
+    """Export harvested tool failure->recovery chains as deduplicated DPO pairs.
+
+    Merges with any existing valid rows in `out_path` (e.g. `wave5-data-ops.js mine`
+    max_tokens/edit pairs) and writes atomically, never truncating existing pairs to 0B.
+    """
+    existing: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _pair_key(row: dict[str, Any]) -> str:
+        for k in ("pair_id", "task_id"):
+            v = str(row.get(k) or "").strip()
+            if v:
+                return f"{k}:{v}"
+        ch = str(row.get("chosen") or row.get("verified_fix") or row.get("preferred_output") or "").strip()
+        rj = str(row.get("rejected") or row.get("failed_code") or row.get("rejected_output") or "").strip()
+        return "sha:" + hashlib.sha256(f"{ch}\0{rj}".encode("utf-8")).hexdigest()[:24]
+
+    if out_path.is_file():
+        try:
+            for line in out_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                key = _pair_key(row)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    existing.append(row)
+        except OSError:
+            pass
+
+    merged = list(existing)
+    for rec in tool_recs:
+        if not isinstance(rec, dict):
+            continue
+        chosen = str(rec.get("chosen") or rec.get("verified_fix") or "").strip()
+        rejected = str(rec.get("rejected") or rec.get("failed_code") or "").strip()
+        if not chosen or not rejected or chosen == rejected:
+            continue
+        dpo_row = {
+            "task_id": str(rec.get("task_id") or ""),
+            "pair_id": str(rec.get("task_id") or hashlib.sha256(f"{chosen}\0{rejected}".encode("utf-8")).hexdigest()[:16]),
+            "source": "trainloop_tool_recovery_chain",
+            "harvest_kind": str(rec.get("bucket") or "tool_recovery"),
+            "outcome_kind": str(rec.get("outcome_kind") or "tool_error_to_success"),
+            "split": str(rec.get("split") or "train"),
+            "prompt": str(rec.get("prompt") or ""),
+            "chosen": chosen,
+            "rejected": rejected,
+            "verified_fix": chosen,
+            "failed_code": rejected,
+            "verified": bool(rec.get("verified", True)),
+            "wrong_accepted": bool(rec.get("wrong_accepted", False)),
+            "hard_outcome_verified": bool(rec.get("hard_outcome_verified", False)),
+            "source_session_id": str(rec.get("source_session_id") or ""),
+        }
+        key = _pair_key(dpo_row)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(dpo_row)
+
+    if not merged:
+        return 0
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(f".jsonl.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as fh:
+        for row in merged:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    os.replace(tmp, out_path)
+    return len(merged)
+
+
 def harvest_trainloop_to_cortex(
     capture_dir: Path = DEFAULT_CAPTURE_DIR,
     out_dir: Path = Path("/var/lib/axon-forge/trainloop-intake"),
@@ -422,6 +503,9 @@ def harvest_trainloop_to_cortex(
         for row in combined:
             f.write(json.dumps(row, sort_keys=True) + "\n")
 
+    fr_dpo_path = out_dir / "failure_recovery_dpo.jsonl"
+    fr_dpo_count = export_failure_recovery_dpo_pairs(tool_recs, fr_dpo_path)
+
     mined = mine_realtime_primitives_from_traffic(forge_bin, tool_freq, out_dir / "mined_primitives")
     eval_gate = inspect_trainloop_golden_evals(trainloop_repo)
 
@@ -432,6 +516,8 @@ def harvest_trainloop_to_cortex(
         "hard_outcome_verified_passes": sum(1 for v in outcomes.values() if v["verified_pass"]),
         "resolved_preference_pairs_harvested": len(pref_pairs),
         "tool_recovery_chains_harvested": len(tool_recs),
+        "failure_recovery_dpo_exported": fr_dpo_count,
+        "failure_recovery_dpo_path": str(fr_dpo_path),
         "exported_trajectories_count": len(combined),
         "exported_trajectories_path": str(traj_path),
         "secrets_redacted": secrets_redacted,

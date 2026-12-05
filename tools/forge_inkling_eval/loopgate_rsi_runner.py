@@ -43,6 +43,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -73,6 +74,11 @@ try:
 except Exception:
     _rsi_ledger = None
 
+try:
+    import review_council_rsi as _review_council  # type: ignore
+except Exception:
+    _review_council = None
+
 
 SCHEMA_CYCLE = "loopgate.rsi.cycle/1"
 SCHEMA_STATE = "loopgate.rsi.state/1"
@@ -98,6 +104,12 @@ NIGHTLY_BLACKOUT_END = (10, 0)
 
 DEFAULT_LORA_OUTCOME_WATERMARK = 50
 DEFAULT_GPU_UTIL_LIMIT_PCT = 70.0
+DEFAULT_GPU_QUEUE_SCRIPT = Path("/home/cklaus/projects/aicoding/cere/ai-cere/scripts/live/gpu_queue.py")
+DEFAULT_GPU0_DEV_LOCK = Path("/home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock")
+DEFAULT_GPU_QUEUE_SHORT_BOUND_S = 600
+GPU_QUEUE_SHORT_MAX_S = 600
+DEFAULT_INKLING_STATUS_PATH = Path("/run/cere-inkling-dev/status.json")
+DEFAULT_COUNCIL_DIR = Path("/var/lib/axon-forge/council")
 
 
 @dataclasses.dataclass
@@ -132,6 +144,20 @@ class RunnerConfig:
     consolidation_watermark: int = 0
     daily_force_hour_et: int | None = None
     gpu0_busy_vram_mib: float = 24000.0
+    gpu_queue_preempt: bool = False
+    gpu_queue_script: Path = DEFAULT_GPU_QUEUE_SCRIPT
+    gpu_queue_lock: Path = DEFAULT_GPU0_DEV_LOCK
+    gpu_queue_short_bound_s: int = DEFAULT_GPU_QUEUE_SHORT_BOUND_S
+    inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH
+    council_dir: Path | None = None
+
+    @property
+    def resolved_council_dir(self) -> Path:
+        if self.council_dir is not None:
+            return self.council_dir
+        if self.intake_dir == DEFAULT_INTAKE_DIR:
+            return DEFAULT_COUNCIL_DIR
+        return self.intake_dir.parent / "council"
 
     @property
     def ledger_path(self) -> Path:
@@ -187,17 +213,190 @@ def is_in_nightly_blackout(now_utc: dt.datetime) -> bool:
     return NIGHTLY_BLACKOUT_START <= hm < NIGHTLY_BLACKOUT_END
 
 
+def validate_gpu0_queue_lock(lock_path: Path | str) -> Path:
+    """Ensure the GPU queue lock strictly targets GPU 0 and NEVER live prod GPU 1."""
+    p = Path(lock_path)
+    low = str(p).lower()
+    if any(tok in low for tok in ("gpu1", "-g1.lock", "prod-t4", "cere-t4")):
+        raise ValueError(f"Refusing GPU 1 lock path {p}: live prod GPU 1 must never be preempted")
+    return p
+
+
+def build_gpu_queue_cmd(
+    gpu_queue_script: Path | str,
+    lock_path: Path | str,
+    bound_s: int,
+    inner_cmd: list[str],
+    *,
+    python_exe: str | None = None,
+) -> list[str]:
+    """Build a bounded `gpu_queue.py` preemption command strictly for GPU 0.
+
+    `gpu_queue.py` enforces `SHORT_MAX_S = 600` for `--class short`; bounds <= 600s
+    use `--class short --short-bound <N>`, while larger bounds automatically use
+    `--class long --cap <N>` so `gpu_queue.py` never rejects with exit code 2.
+    """
+    safe_lock = validate_gpu0_queue_lock(lock_path)
+    py = python_exe or sys.executable
+    b = max(60, int(bound_s))
+    if b <= GPU_QUEUE_SHORT_MAX_S:
+        cls_args = ["--class", "short", "--short-bound", str(b)]
+    else:
+        cls_args = ["--class", "long", "--cap", str(b)]
+    return [
+        py,
+        str(gpu_queue_script),
+        "--lock",
+        str(safe_lock),
+        *cls_args,
+        "--",
+        *inner_cmd,
+    ]
+
+
+def run_gpu_train_stage_file(payload_path: Path) -> int:
+    """Execute a single bounded GPU 0 LoRA training HTTP call while holding `gpu0-dev.lock`."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+    spec = json.loads(Path(payload_path).read_text(encoding="utf-8"))
+    url = str(spec["weightlab_url"]).rstrip("/") + "/train_rlcd_lora"
+    payload = spec["lora_payload"]
+    timeout_s = float(spec.get("http_timeout_s") or 180.0)
+    status_code, body = default_http_json("POST", url, payload, timeout_s=timeout_s)
+    print(json.dumps({"status_code": int(status_code), "body": body}, sort_keys=True))
+    return 0 if int(status_code) == 200 and isinstance(body, dict) and body.get("status", "ok") == "ok" else 1
+
+
+def run_lora_train_via_gpu_queue(
+    cfg: RunnerConfig,
+    lora_payload: dict[str, Any],
+    *,
+    cmd_fn: Callable[..., dict[str, Any]] | None = None,
+    runner_script: Path | None = None,
+) -> tuple[int, dict[str, Any], dict[str, Any]]:
+    """Run LoRA consolidation under `gpu_queue.py` on GPU 0 so `cere-inkling-dev` cleanly yields."""
+    script = runner_script or Path(__file__).resolve()
+    bound_s = max(60, int(cfg.gpu_queue_short_bound_s))
+    meta: dict[str, Any] = {
+        "lock": str(validate_gpu0_queue_lock(cfg.gpu_queue_lock)),
+        "bound_s": bound_s,
+        "gpu_queue_script": str(cfg.gpu_queue_script),
+    }
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="loopgate-gpu-train-",
+            suffix=".json",
+            delete=False,
+            encoding="utf-8",
+        ) as tf:
+            json.dump(
+                {
+                    "weightlab_url": cfg.weightlab_url,
+                    "lora_payload": lora_payload,
+                    "http_timeout_s": cfg.http_timeout_s,
+                },
+                tf,
+                sort_keys=True,
+            )
+            tmp_path = Path(tf.name)
+        inner_cmd = [sys.executable, str(script), "--gpu-train-stage", str(tmp_path)]
+        q_cmd = build_gpu_queue_cmd(cfg.gpu_queue_script, cfg.gpu_queue_lock, bound_s, inner_cmd)
+        meta["cmd"] = q_cmd[:10]
+        timeout_s = max(float(cfg.http_timeout_s) + 180.0, float(bound_s) + 120.0)
+        res = (cmd_fn or default_run_cmd)(q_cmd, timeout_s=timeout_s)
+        rc = int(res.get("returncode", 1))
+        meta["returncode"] = rc
+        parsed = _extract_last_json_object(str(res.get("stdout") or ""))
+        if isinstance(parsed, dict) and "status_code" in parsed:
+            st = int(parsed.get("status_code") or 0)
+            body = parsed.get("body") if isinstance(parsed.get("body"), dict) else {}
+            return st, body, meta
+        err_msg = (str(res.get("stderr") or "") or str(res.get("stdout") or "") or f"gpu_queue rc={rc}")[:240]
+        return (503 if rc in (2, 3) else 500), {"error": f"gpu_queue_preempt failed (rc={rc}): {err_msg}"}, meta
+    except Exception as exc:
+        return 500, {"error": f"gpu_queue_preempt exception: {str(exc)[:200]}"}, meta
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def is_gpu0_only_preemptible_inkling_dev(
+    cmd_fn: Callable[..., dict[str, Any]],
+    *,
+    inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH,
+    heavy_other_mib: float = 4096.0,
+) -> bool:
+    """Return True iff GPU 0 VRAM is held by preemptible `cere-inkling-dev` (no other heavy owner)."""
+    inkling_active = False
+    backend_pid: int | None = None
+    if inkling_status_path.is_file():
+        try:
+            doc = json.loads(inkling_status_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and str(doc.get("state") or "").lower() == "serving":
+                inkling_active = True
+                backend_pid = _safe_int(doc.get("backend_pid"))
+        except (OSError, ValueError):
+            pass
+    if not inkling_active:
+        try:
+            st = cmd_fn(["systemctl", "is-active", "cere-inkling-dev.service"], timeout_s=5.0)
+            if int(st.get("returncode", 1)) == 0 and str(st.get("stdout", "")).strip() == "active":
+                inkling_active = True
+        except Exception:
+            pass
+    if not inkling_active:
+        return False
+
+    # Confirm no other non-inkling heavy compute process (> heavy_other_mib) owns GPU 0.
+    try:
+        apps = cmd_fn(
+            [
+                "nvidia-smi",
+                "-i",
+                "0",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout_s=5.0,
+        )
+        if int(apps.get("returncode", 1)) == 0:
+            for line in str(apps.get("stdout") or "").splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 3:
+                    continue
+                pid = _safe_int(parts[0])
+                pname = parts[1].lower()
+                used = _safe_float(parts[2]) or 0.0
+                if used <= heavy_other_mib:
+                    continue
+                is_inkling = (backend_pid is not None and pid == backend_pid) or ("cered" in pname)
+                if not is_inkling:
+                    return False
+    except Exception:
+        pass
+    return True
+
+
 def check_gpu0_busy(
     cmd_fn: Callable[..., dict[str, Any]],
     gpu_info: dict[str, Any],
     *,
     max_used_mib: float = 24000.0,
     max_util_pct: float = 60.0,
+    allow_preempt_inkling_dev: bool = False,
+    inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH,
 ) -> tuple[bool, str]:
     """Dynamic GPU 0 contention guard (replaces hardcoded clock blackouts for local GPU 0 RSI).
 
     Returns `(True, reason)` if `cere-nightly-gpu.service` is active or GPU 0 VRAM/util indicates
-    another heavy workload owns the card; `(False, "idle")` otherwise.
+    another heavy workload owns the card; `(False, "idle")` otherwise. When
+    `allow_preempt_inkling_dev=True` and GPU 0 is only occupied by idle preemptible
+    `cere-inkling-dev` (`util < max_util_pct`), returns `(False, "preemptible_cere_inkling_dev")`
+    so bounded consolidation can acquire a `gpu_queue.py` preemption slot cleanly.
     """
     try:
         st = cmd_fn(["systemctl", "is-active", "cere-nightly-gpu.service"], timeout_s=5.0)
@@ -205,12 +404,16 @@ def check_gpu0_busy(
             return True, "cere_nightly_gpu_active"
     except Exception:
         pass
-    mem_mb = _safe_float(gpu_info.get("gpu_mem_mb"))
-    if mem_mb is not None and mem_mb > max_used_mib:
-        return True, f"gpu0_vram_busy ({mem_mb:.0f} MiB > {max_used_mib:.0f} MiB)"
     util = _safe_float(gpu_info.get("gpu_util_pct"))
     if util is not None and util >= max_util_pct:
         return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
+    mem_mb = _safe_float(gpu_info.get("gpu_mem_mb"))
+    if mem_mb is not None and mem_mb > max_used_mib:
+        if allow_preempt_inkling_dev and is_gpu0_only_preemptible_inkling_dev(
+            cmd_fn, inkling_status_path=inkling_status_path
+        ):
+            return False, "preemptible_cere_inkling_dev"
+        return True, f"gpu0_vram_busy ({mem_mb:.0f} MiB > {max_used_mib:.0f} MiB)"
     return False, "idle"
 
 
@@ -1438,6 +1641,36 @@ def _extract_mined_count(stdout: str) -> int:
     return 0
 
 
+def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not path.is_file():
+        return rows
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    except OSError:
+        pass
+    return rows
+
+
+def _dpo_row_dedup_key(row: dict[str, Any]) -> str:
+    for k in ("pair_id", "task_id"):
+        v = str(row.get(k) or "").strip()
+        if v:
+            return f"{k}:{v}"
+    ch = str(row.get("chosen") or row.get("verified_fix") or row.get("preferred_output") or "").strip()
+    rj = str(row.get("rejected") or row.get("failed_code") or row.get("rejected_output") or "").strip()
+    return "sha:" + hashlib.sha256(f"{ch}\0{rj}".encode("utf-8")).hexdigest()[:24]
+
+
 def mine_failure_recovery_dpo(
     trainloop_root: Path | str,
     data_dir: Path | str,
@@ -1447,35 +1680,81 @@ def mine_failure_recovery_dpo(
     *,
     run_cmd_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Mine failure->recovery DPO pairs via trainloop `wave5-data-ops.js` (fail-soft)."""
+    """Mine failure->recovery DPO pairs via trainloop `wave5-data-ops.js` (fail-soft).
+
+    Preserves existing pairs (never clobbering `failure_recovery_dpo.jsonl` to 0 bytes on
+    UTC day rollover) and folds in verified `tool_error_to_success` chains from
+    `trainloop_verified_trajectories.jsonl` when present alongside `out_path`.
+    """
+    out_p = Path(out_path)
+    prior_rows = _read_jsonl_dicts(out_p)
     cmd = [
         "node",
-        "--max-old-space-size=8192",
         str(Path(trainloop_root) / "tools" / "wave5-data-ops.js"),
         "mine",
         "--in", str(data_dir),
         "--since", str(since_day or "all"),
-        "--out", str(out_path),
+        "--out", str(out_p),
         "--limit", str(int(limit)),
     ]
     try:
         res = (run_cmd_fn or default_run_cmd)(cmd, timeout_s=120.0)
     except Exception as exc:
-        return {"ok": False, "mined": 0, "out_path": str(out_path), "cmd": cmd,
+        return {"ok": False, "mined": 0, "out_path": str(out_p), "cmd": cmd,
                 "error": str(exc)[:200]}
     res = res if isinstance(res, dict) else {}
     rc = int(res.get("returncode", res.get("rc", -1)))
     if rc != 0:
-        return {"ok": False, "mined": 0, "out_path": str(out_path), "cmd": cmd,
+        return {"ok": False, "mined": 0, "out_path": str(out_p), "cmd": cmd,
                 "error": (res.get("stderr") or res.get("stdout") or f"rc={rc}")[:200]}
-    mined = _extract_mined_count(res.get("stdout") or "")
-    if not mined:
-        try:
-            with Path(out_path).open("r", encoding="utf-8", errors="replace") as fh:
-                mined = sum(1 for line in fh if line.strip())
-        except OSError:
-            mined = 0
-    return {"ok": True, "mined": mined, "out_path": str(out_path), "cmd": cmd, "error": None}
+    stdout_mined = _extract_mined_count(res.get("stdout") or "")
+    new_rows = _read_jsonl_dicts(out_p)
+    # Also harvest tool_error_to_success recovery chains from sibling verified trajectories
+    traj_rows: list[dict[str, Any]] = []
+    sibling_traj = out_p.parent / "trainloop_verified_trajectories.jsonl"
+    if sibling_traj.is_file():
+        for t in _read_jsonl_dicts(sibling_traj):
+            if str(t.get("outcome_kind") or "") != "tool_error_to_success":
+                continue
+            ch = str(t.get("chosen") or t.get("verified_fix") or "").strip()
+            rj = str(t.get("rejected") or t.get("failed_code") or "").strip()
+            if not ch or not rj or ch == rj:
+                continue
+            traj_rows.append({
+                "task_id": str(t.get("task_id") or ""),
+                "pair_id": str(t.get("task_id") or hashlib.sha256(f"{ch}\0{rj}".encode("utf-8")).hexdigest()[:16]),
+                "source": "trainloop_tool_recovery_chain",
+                "harvest_kind": str(t.get("bucket") or "tool_recovery"),
+                "outcome_kind": "tool_error_to_success",
+                "split": str(t.get("split") or "train"),
+                "prompt": str(t.get("prompt") or ""),
+                "chosen": ch,
+                "rejected": rj,
+                "verified_fix": ch,
+                "failed_code": rj,
+                "verified": bool(t.get("verified", True)),
+                "wrong_accepted": bool(t.get("wrong_accepted", False)),
+                "hard_outcome_verified": bool(t.get("hard_outcome_verified", False)),
+                "source_session_id": str(t.get("source_session_id") or ""),
+            })
+    # Merge & deduplicate (new_rows + prior_rows + traj_rows) so 0-pair rollover never clobbers!
+    if prior_rows or traj_rows:
+        merged: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for row in (*new_rows, *prior_rows, *traj_rows):
+            key = _dpo_row_dedup_key(row)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                merged.append(row)
+        if merged and out_p.parent.is_dir():
+            tmp = out_p.with_suffix(f".jsonl.tmp.{os.getpid()}")
+            with tmp.open("w", encoding="utf-8") as fh:
+                for row in merged:
+                    fh.write(json.dumps(row, sort_keys=True) + "\n")
+            os.replace(tmp, out_p)
+            new_rows = merged
+    mined = stdout_mined if stdout_mined else len(new_rows)
+    return {"ok": True, "mined": mined, "total_rows": len(new_rows), "out_path": str(out_p), "cmd": cmd, "error": None}
 
 
 def build_kl_woud_train_cmd(
@@ -2283,6 +2562,7 @@ class LoopgateRSIRunner:
         )
 
         # ── GPU 0 Guard: dynamic contention check (3h mode) OR legacy clock blackout ──
+        gpu_guard_reason = "none"
         if self.cfg.dynamic_gpu0_guard:
             gpu_probe = self.gpu_fn()
             gpu_busy, busy_reason = check_gpu0_busy(
@@ -2290,7 +2570,18 @@ class LoopgateRSIRunner:
                 gpu_probe,
                 max_used_mib=self.cfg.gpu0_busy_vram_mib,
                 max_util_pct=self.cfg.gpu_util_limit_pct,
+                allow_preempt_inkling_dev=self.cfg.gpu_queue_preempt,
+                inkling_status_path=self.cfg.inkling_status_path,
             )
+            gpu_guard_reason = busy_reason
+            if self.cfg.gpu_queue_preempt:
+                rec["gpu_queue_preempt"] = {
+                    "enabled": True,
+                    "used": False,
+                    "gpu0_guard_reason": busy_reason,
+                    "lock": str(self.cfg.gpu_queue_lock),
+                    "bound_s": int(self.cfg.gpu_queue_short_bound_s),
+                }
             if mode == "nightly" and gpu_busy:
                 rec["status"] = "deferred_gpu0_busy"
                 rec["skip_gpu"] = True
@@ -2586,12 +2877,25 @@ class LoopgateRSIRunner:
                     "trace_id": trace_id,
                 }
             t0 = time.perf_counter()
-            l_status, l_body = self.http_fn(
-                "POST",
-                f"{self.cfg.weightlab_url.rstrip('/')}/train_rlcd_lora",
-                lora_payload,
-                timeout_s=self.cfg.http_timeout_s,
-            )
+            if self.cfg.gpu_queue_preempt and mode == "nightly" and not dry_run:
+                l_status, l_body, q_meta = run_lora_train_via_gpu_queue(
+                    self.cfg,
+                    lora_payload,
+                    cmd_fn=self.cmd_fn,
+                )
+                rec["gpu_queue_preempt"] = {
+                    "enabled": True,
+                    "used": True,
+                    "gpu0_guard_reason": gpu_guard_reason,
+                    **q_meta,
+                }
+            else:
+                l_status, l_body = self.http_fn(
+                    "POST",
+                    f"{self.cfg.weightlab_url.rstrip('/')}/train_rlcd_lora",
+                    lora_payload,
+                    timeout_s=self.cfg.http_timeout_s,
+                )
             timings["lora_train_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
             gpu_work_ms += timings["lora_train_ms"]
             if l_status == 200 and l_body.get("status", "ok") == "ok":
@@ -2716,9 +3020,21 @@ class LoopgateRSIRunner:
             # Advance outcome watermark so we wait for fresh outcomes before retrying LoRA
             state["last_lora_outcome_count"] = total_verified_outcomes
 
-        # ── Stage 9: KL-anchored conciseness DPO over all 5 DPO sources ─────
-        if mode != "report":
+        # ── Stage 9: KL-anchored conciseness DPO over all 6 DPO sources ─────
+        if mode != "report" and not dry_run:
             t0 = time.perf_counter()
+            # Ingest fresh council outcomes & red-team outputs into council_dpo_pairs.jsonl
+            council_ingest: dict[str, Any] = {"ok": True, "appended": 0}
+            if _review_council is not None and hasattr(_review_council, "ingest_council_dir_to_dpo"):
+                try:
+                    council_ingest = _review_council.ingest_council_dir_to_dpo(
+                        self.cfg.resolved_council_dir,
+                        Path(self.cfg.intake_dir) / "council_dpo_pairs.jsonl",
+                        dry_run=dry_run,
+                    )
+                except Exception as exc:  # fail-soft: council ingestion must never break a cycle
+                    council_ingest = {"ok": False, "appended": 0, "error": str(exc)[:200]}
+            learning["council_dpo_ingested"] = int(council_ingest.get("appended") or 0)
             try:
                 mine_res = mine_failure_recovery_dpo(
                     self.cfg.trainloop_tools_dir.parent,
@@ -2953,11 +3269,64 @@ class LoopgateRSIRunner:
 # ── CLI Entrypoint ──────────────────────────────────────────────────────────
 
 
+def run_self_test() -> dict[str, Any]:
+    """Offline invariants for loopgate_rsi_runner (never touches live GPUs or prod state)."""
+    checks: dict[str, bool] = {}
+    # 1. GPU1 lock refusal
+    try:
+        validate_gpu0_queue_lock("/home/cklaus/projects/aicoding/cere/wt/gpu1-dev.lock")
+        checks["gpu1_lock_refused"] = False
+    except ValueError:
+        checks["gpu1_lock_refused"] = True
+    # 2. GPU0 queue command shape (short <= 600, long > 600)
+    cmd_short = build_gpu_queue_cmd(DEFAULT_GPU_QUEUE_SCRIPT, DEFAULT_GPU0_DEV_LOCK, 600, ["echo", "ok"])
+    checks["gpu0_queue_short"] = (
+        "--class" in cmd_short
+        and cmd_short[cmd_short.index("--class") + 1] == "short"
+        and cmd_short[cmd_short.index("--short-bound") + 1] == "600"
+    )
+    cmd_long = build_gpu_queue_cmd(DEFAULT_GPU_QUEUE_SCRIPT, DEFAULT_GPU0_DEV_LOCK, 900, ["echo", "ok"])
+    checks["gpu0_queue_long_gt_600"] = (
+        "--class" in cmd_long
+        and cmd_long[cmd_long.index("--class") + 1] == "long"
+        and cmd_long[cmd_long.index("--cap") + 1] == "900"
+    )
+    # 3. check_gpu0_busy allows preemptible idle cere-inkling-dev when allow_preempt_inkling_dev=True
+    def fake_cmd(cmd: list[str], **_: Any) -> dict[str, Any]:
+        if "cere-nightly-gpu.service" in cmd:
+            return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+        if "cere-inkling-dev.service" in cmd:
+            return {"returncode": 0, "stdout": "active\n", "stderr": ""}
+        if "nvidia-smi" in cmd:
+            return {"returncode": 0, "stdout": "258433, /opt/cere/bin/cered, 84552\n", "stderr": ""}
+        return {"returncode": 0, "stdout": "", "stderr": ""}
+
+    missing_status = Path("/nonexistent/cere-inkling-dev/status.json")
+    busy_no_preempt, _ = check_gpu0_busy(
+        fake_cmd, {"gpu_mem_mb": 85417.0, "gpu_util_pct": 1.0},
+        allow_preempt_inkling_dev=False, inkling_status_path=missing_status,
+    )
+    busy_preempt, reason_preempt = check_gpu0_busy(
+        fake_cmd, {"gpu_mem_mb": 85417.0, "gpu_util_pct": 1.0},
+        allow_preempt_inkling_dev=True, inkling_status_path=missing_status,
+    )
+    busy_high_util, _ = check_gpu0_busy(
+        fake_cmd, {"gpu_mem_mb": 85417.0, "gpu_util_pct": 85.0},
+        allow_preempt_inkling_dev=True, inkling_status_path=missing_status,
+    )
+    checks["gpu0_busy_without_preempt"] = busy_no_preempt is True
+    checks["gpu0_preemptible_inkling_idle"] = (busy_preempt is False and reason_preempt == "preemptible_cere_inkling_dev")
+    checks["gpu0_high_util_still_defers"] = busy_high_util is True
+    return {"ok": all(checks.values()), "checks": checks}
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Two-Speed Loopgate RSI Orchestrator, Metrics Ledger & Scorecard"
     )
-    ap.add_argument("--mode", required=True, choices=["fast", "nightly", "report"])
+    ap.add_argument("--mode", default=None, choices=["fast", "nightly", "report"])
+    ap.add_argument("--self-test", action="store_true", help="Run offline safety & preemption invariants")
+    ap.add_argument("--gpu-train-stage", type=Path, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--since", default=None, help="Override window start date (YYYY-MM-DD)")
     ap.add_argument("--force-lora", action="store_true", help="Force micro-LoRA even if new_outcomes < 50")
     ap.add_argument("--dry-run", action="store_true", help="Preview curation without mutating GPU/state")
@@ -2966,6 +3335,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--intake-dir", type=Path, default=DEFAULT_INTAKE_DIR)
     ap.add_argument("--adapters-dir", type=Path, default=DEFAULT_ADAPTERS_DIR)
     ap.add_argument("--capture-dir", type=Path, default=DEFAULT_CAPTURE_DIR)
+    ap.add_argument("--council-dir", type=Path, default=None)
     ap.add_argument("--weightlab-url", default=DEFAULT_WEIGHTLAB_URL)
     ap.add_argument(
         "--enable-looped-v3-rsi",
@@ -2986,6 +3356,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use dynamic GPU 0 busy/VRAM check (cere-nightly-gpu + nvidia-smi) instead of hardcoded clock blackout",
     )
     ap.add_argument(
+        "--gpu-queue-preempt",
+        action="store_true",
+        default=False,
+        help="Acquire bounded GPU 0 preemption slot via gpu_queue.py when only idle cere-inkling-dev occupies GPU 0",
+    )
+    ap.add_argument(
+        "--gpu-queue-script",
+        type=Path,
+        default=DEFAULT_GPU_QUEUE_SCRIPT,
+        help="Path to ai-cere scripts/live/gpu_queue.py",
+    )
+    ap.add_argument(
+        "--gpu-queue-lock",
+        type=Path,
+        default=DEFAULT_GPU0_DEV_LOCK,
+        help="Path to GPU 0 dev lock (NEVER GPU 1)",
+    )
+    ap.add_argument(
+        "--gpu-queue-short-bound",
+        type=int,
+        default=DEFAULT_GPU_QUEUE_SHORT_BOUND_S,
+        help="Bounded GPU 0 preemption duration in seconds (<=600 uses --class short; >600 uses --class long --cap)",
+    )
+    ap.add_argument(
         "--consolidation-watermark",
         type=int,
         default=0,
@@ -3001,16 +3395,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["ok"] else 1
+    if args.gpu_train_stage is not None:
+        return run_gpu_train_stage_file(args.gpu_train_stage)
+    if not args.mode:
+        ap.error("--mode is required unless --self-test or --gpu-train-stage is set")
     cfg = RunnerConfig(
         telemetry_dir=args.telemetry_dir,
         intake_dir=args.intake_dir,
         adapters_dir=args.adapters_dir,
         capture_dir=args.capture_dir,
+        council_dir=args.council_dir,
         weightlab_url=args.weightlab_url,
         enable_looped_v3_rsi=bool(args.enable_looped_v3_rsi),
         enable_looped_v4_rsi=bool(args.enable_looped_v4_rsi),
         dynamic_gpu0_guard=bool(args.dynamic_gpu0_guard),
+        gpu_queue_preempt=bool(args.gpu_queue_preempt),
+        gpu_queue_script=args.gpu_queue_script,
+        gpu_queue_lock=args.gpu_queue_lock,
+        gpu_queue_short_bound_s=int(args.gpu_queue_short_bound),
         consolidation_watermark=int(args.consolidation_watermark),
         daily_force_hour_et=args.daily_force_hour_et,
     )

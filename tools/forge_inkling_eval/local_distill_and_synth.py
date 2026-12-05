@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 SCHEMA = "forge.local_distill/1"
 DEFAULT_OUT = Path("/var/lib/axon-forge/trainloop-intake/local_distill_dpo.jsonl")
+DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEACHER = {"url": "http://127.0.0.1:18307/v1/chat/completions", "model": "Qwen3.8-Flash-Next"}
 STUDENT = {"url": "http://127.0.0.1:18485/v1/chat/completions", "model": "Inkling-2-Mini"}
@@ -84,9 +85,27 @@ def default_run_cmd(cmd: list[str], timeout_s: float = CHECK_TIMEOUT_S, cwd: str
         return {"returncode": 127, "stdout": "", "stderr": str(exc)[:300], "elapsed_ms": 0.0}
 
 
+def load_student_auth_headers(
+    url: str,
+    *,
+    token_file: Path = DEFAULT_GPU0_TOKEN_FILE,
+) -> dict[str, str]:
+    """Attach GPU 0 Inkling-dev-front Bearer token strictly for loopback :18485."""
+    if not (url.startswith("http://127.0.0.1:18485/") or url.startswith("http://localhost:18485/")):
+        return {}
+    tok = (os.environ.get("CERE_INKLING_CLIENT_TOKEN") or "").strip()
+    if not tok and token_file.is_file():
+        try:
+            tok = token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            tok = ""
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
 def default_http_json(url: str, payload: dict[str, Any], timeout_s: float = 120.0) -> dict[str, Any]:
+    headers = {"Content-Type": "application/json", **load_student_auth_headers(url)}
     req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(), method="POST", headers={"Content-Type": "application/json"}
+        url, data=json.dumps(payload).encode(), method="POST", headers=headers
     )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - fixed loopback endpoints
         return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -181,11 +200,40 @@ def _mut_wrong_return_literal(lang: str, text: str) -> tuple[str, int] | None:
     return None
 
 
+def _mut_unclosed_paren(lang: str, text: str) -> tuple[str, int] | None:
+    """Drop a closing parenthesis in a function header or call expression."""
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        if lang == "ax" and re.match(r"\s*fn\s+\w+\([^)]+\)", ln) and ")" in ln:
+            idx = ln.find(")")
+            lines[i] = ln[:idx] + ln[idx + 1:]
+            return "\n".join(lines), i + 1
+        if lang == "py" and re.match(r"\s*def\s+\w+\([^)]+\)\s*:", ln) and ")" in ln:
+            idx = ln.find(")")
+            lines[i] = ln[:idx] + ln[idx + 1:]
+            return "\n".join(lines), i + 1
+    return None
+
+
+def _mut_unclosed_brace(lang: str, text: str) -> tuple[str, int] | None:
+    """Drop a closing brace on a standalone block line in Axon."""
+    if lang != "ax":
+        return None
+    lines = text.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if re.match(r"^\s*\}\s*$", lines[i]):
+            lines[i] = ""
+            return "\n".join(lines), i + 1
+    return None
+
+
 MUTATIONS: tuple[tuple[str, Callable[[str, str], tuple[str, int] | None]], ...] = (
     ("missing_colon", _mut_missing_colon),
     ("type_mismatch", _mut_type_mismatch),
     ("undefined_identifier", _mut_undefined_ident),
     ("wrong_return_literal", _mut_wrong_return_literal),
+    ("unclosed_paren", _mut_unclosed_paren),
+    ("unclosed_brace", _mut_unclosed_brace),
 )
 
 
@@ -278,14 +326,23 @@ def extract_code(text: str) -> str:
     return body.strip("\n") + "\n" if body.strip() else ""
 
 
-def ask_model(endpoint: dict[str, str], prompt: str, http_fn: HttpFn, timeout_s: float = 120.0) -> str | None:
+def ask_model(
+    endpoint: dict[str, str],
+    prompt: str,
+    http_fn: HttpFn,
+    timeout_s: float = 120.0,
+    *,
+    err_out: list[str] | None = None,
+) -> str | None:
     """Model reply text, or None on transport failure (a dead endpoint is not a wrong answer)."""
     payload = {"model": endpoint["model"], "temperature": 0.0, "max_tokens": 2048,
                "messages": [{"role": "user", "content": prompt}]}
     try:
         body = http_fn(endpoint["url"], payload, timeout_s)
         return str(body["choices"][0]["message"]["content"])
-    except Exception:
+    except Exception as exc:
+        if err_out is not None:
+            err_out.append(f"{endpoint['model']}: {type(exc).__name__}: {str(exc)[:140]}")
         return None
 
 
@@ -297,32 +354,62 @@ def distill_pairs(
     max_pairs: int,
     teacher: dict[str, str] = TEACHER,
     student: dict[str, str] = STUDENT,
+    max_attempts: int | None = None,
+    stats: dict[str, Any] | None = None,
+    attempted_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """DPO pair when the GPU 1 teacher verifies and the GPU 0 student fails (rejected = student output)."""
     out: list[dict[str, Any]] = []
+    st = stats if stats is not None else {}
+    st.setdefault("candidates", len(tasks))
+    st.setdefault("attempted", 0)
+    st.setdefault("teacher_ok", 0)
+    st.setdefault("teacher_err", 0)
+    st.setdefault("teacher_unverified", 0)
+    st.setdefault("student_ok", 0)
+    st.setdefault("student_err", 0)
+    st.setdefault("student_agreed", 0)
+    st.setdefault("pairs_emitted", 0)
+    st.setdefault("last_error", None)
+    errs: list[str] = []
     for t in tasks:
         if len(out) >= max_pairs:
             break
+        if max_attempts is not None and st["attempted"] >= max_attempts:
+            break
+        st["attempted"] += 1
         lang = t.get("lang", "ax")
-        t_raw = ask_model(teacher, t["prompt"], http_fn)
+        dtid = "distill-" + str(t["task_id"]).removeprefix("synth-")
+        t_raw = ask_model(teacher, t["prompt"], http_fn, err_out=errs)
         if t_raw is None:
+            st["teacher_err"] += 1
+            st["last_error"] = errs[-1] if errs else "teacher_transport_error"
             continue
+        st["teacher_ok"] += 1
         t_code = extract_code(t_raw)
         if not verifier(lang, t_code):
+            st["teacher_unverified"] += 1
             continue
-        s_raw = ask_model(student, t["prompt"], http_fn)
+        s_raw = ask_model(student, t["prompt"], http_fn, err_out=errs)
         if s_raw is None:
+            st["student_err"] += 1
+            st["last_error"] = errs[-1] if errs else "student_transport_error"
             continue
+        st["student_ok"] += 1
+        if attempted_ids is not None:
+            attempted_ids.append(dtid)
         s_code = extract_code(s_raw)
         if s_code.strip() == t_code.strip() or verifier(lang, s_code):
+            st["student_agreed"] += 1
             continue  # student agrees / also verified -> no preference signal
         out.append({
             "schema": SCHEMA, "source": "local_distill_gpu1_to_gpu0",
-            "task_id": "distill-" + str(t["task_id"]).removeprefix("synth-"),
+            "task_id": dtid,
             "prompt": t["prompt"], "rejected": s_code, "verified_fix": t_code,
             "diagnostic": t.get("diagnostic", ""), "verified": True, "wrong_accepted": False,
             "split": "train", "lang": lang, "teacher": teacher["model"], "student": student["model"],
         })
+    st["pairs_emitted"] = len(out)
     return out
 
 
@@ -342,6 +429,60 @@ def load_seen(path: Path) -> set[str]:
     except OSError:
         pass
     return seen
+
+
+def load_existing_synth_tasks(path: Path, exclude_distill_ids: set[str]) -> list[dict[str, Any]]:
+    """Load persisted `synth-*` tasks from `path` not yet distilled/attempted."""
+    tasks: list[dict[str, Any]] = []
+    seen_tids: set[str] = set()
+    try:
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            tid = str(row.get("task_id") or "")
+            if not tid.startswith("synth-") or tid in seen_tids:
+                continue
+            dtid = "distill-" + tid.removeprefix("synth-")
+            if dtid in exclude_distill_ids:
+                continue
+            if row.get("prompt"):
+                seen_tids.add(tid)
+                tasks.append(row)
+    except OSError:
+        pass
+    return tasks
+
+
+def _attempted_state_path(out: Path) -> Path:
+    return out.with_name(out.name + ".attempted.json")
+
+
+def _load_attempted_ids(out: Path) -> set[str]:
+    p = _attempted_state_path(out)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {str(x) for x in raw if x}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def _save_attempted_ids(out: Path, ids: set[str]) -> None:
+    if not ids:
+        return
+    p = _attempted_state_path(out)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(sorted(ids), indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
 
 
 def append_records(path: Path, records: list[dict[str, Any]]) -> None:
@@ -370,36 +511,136 @@ def run(
     axon_bin = axon_bin or resolve_axon_bin()
     src_dirs = src_dirs if src_dirs is not None else [REPO_ROOT / "examples" / "asi", REPO_ROOT / "examples"]
     seen = load_seen(out)
-    summary: dict[str, Any] = {"schema": SCHEMA, "mode": mode, "dry_run": dry_run, "synth": 0, "distill": 0,
-                               "out": str(out), "skipped": []}
+    attempted_before = _load_attempted_ids(out)
+    summary: dict[str, Any] = {
+        "schema": SCHEMA, "mode": mode, "dry_run": dry_run, "synth": 0, "distill": 0,
+        "out": str(out), "skipped": [], "reason": None, "distill_stats": {},
+    }
     records: list[dict[str, Any]] = []
     synth: list[dict[str, Any]] = []
+    sources = discover_sources(src_dirs)
     if mode in ("synth", "all", "distill"):
         # distill reuses synth tasks as prompts; only synth/all persist them
         synth = generate_synth_records(
-            discover_sources(src_dirs), max_pairs=max_pairs, axon_bin=axon_bin, cmd_fn=cmd_fn,
+            sources, max_pairs=max_pairs, axon_bin=axon_bin, cmd_fn=cmd_fn,
             root=REPO_ROOT, seen=set() if mode == "distill" else set(seen),
         )
     if mode in ("synth", "all"):
         records += synth
         summary["synth"] = len(synth)
     if mode in ("distill", "all"):
+        # Combine newly generated synth tasks with persisted undistilled synth-* tasks so
+        # distillation keeps making progress even after synth mutations are exhausted.
+        exclude_distill = seen | attempted_before
+        distill_candidates: list[dict[str, Any]] = []
+        cand_tids: set[str] = set()
+        for s in synth + load_existing_synth_tasks(out, exclude_distill):
+            tid = str(s.get("task_id") or "")
+            dtid = "distill-" + tid.removeprefix("synth-")
+            if not tid or tid in cand_tids or dtid in exclude_distill:
+                continue
+            cand_tids.add(tid)
+            distill_candidates.append(s)
+        summary["distill_candidates"] = len(distill_candidates)
         if in_blackout(now):
             summary["skipped"].append("distill_blackout_07:00Z-10:00Z")
         elif dry_run:
             summary["skipped"].append("distill_dry_run")
         else:
+            d_stats: dict[str, Any] = {}
+            newly_attempted: list[str] = []
             pairs = distill_pairs(
-                [s for s in synth], http_fn=http_fn, verifier=verifier or make_verifier(axon_bin, cmd_fn),
+                distill_candidates,
+                http_fn=http_fn,
+                verifier=verifier or make_verifier(axon_bin, cmd_fn),
                 max_pairs=max_pairs,
+                max_attempts=max(max_pairs * 3, 12),
+                stats=d_stats,
+                attempted_ids=newly_attempted,
             )
             pairs = [p for p in pairs if p["task_id"] not in seen]
             records += pairs
             summary["distill"] = len(pairs)
+            summary["distill_stats"] = d_stats
+            if newly_attempted:
+                _save_attempted_ids(out, attempted_before | set(newly_attempted))
     if not dry_run:
         append_records(out, records)
     summary["written"] = 0 if dry_run else len(records)
+    if summary["written"] == 0:
+        if dry_run:
+            summary["reason"] = (
+                f"dry_run (synth_ready={summary['synth']}, distill_candidates={summary.get('distill_candidates', 0)})"
+            )
+        elif summary["skipped"]:
+            summary["reason"] = ",".join(summary["skipped"])
+        else:
+            ds = summary.get("distill_stats") or {}
+            if ds.get("student_err"):
+                summary["reason"] = f"student_endpoint_error: {ds.get('last_error')}"
+            elif ds.get("teacher_err"):
+                summary["reason"] = f"teacher_endpoint_error: {ds.get('last_error')}"
+            elif ds.get("attempted", 0) > 0 and ds.get("student_agreed", 0) > 0:
+                summary["reason"] = f"student_matched_teacher_on_{ds['student_agreed']}_of_{ds['attempted']}_attempts"
+            elif ds.get("attempted", 0) > 0 and ds.get("teacher_unverified", 0) == ds.get("attempted", 0):
+                summary["reason"] = "teacher_outputs_failed_local_verifier"
+            elif not sources:
+                summary["reason"] = "no_standalone_sources_discovered"
+            else:
+                summary["reason"] = "all_synth_and_distill_tasks_already_processed"
     return summary
+
+
+def run_self_test() -> dict[str, Any]:
+    """Offline invariants covering Bearer auth header injection, distill backfill, and diagnostic reasons."""
+    checks: dict[str, bool] = {}
+    with tempfile.TemporaryDirectory(prefix="lds-selftest-") as td:
+        tmp = Path(td)
+        tok = tmp / "client.token"
+        tok.write_text("test-secret-token\n", encoding="utf-8")
+        hdrs_student = load_student_auth_headers(STUDENT["url"], token_file=tok)
+        hdrs_teacher = load_student_auth_headers(TEACHER["url"], token_file=tok)
+        checks["student_auth_attached"] = hdrs_student.get("Authorization") == "Bearer test-secret-token"
+        checks["teacher_no_auth_leak"] = hdrs_teacher == {}
+
+        src = tmp / "src"
+        src.mkdir()
+        good_py = "def add(a, b):\n    return a + b\n"
+        (src / "g.py").write_text(good_py, encoding="utf-8")
+        out = tmp / "dpo.jsonl"
+        r_synth = run(mode="synth", max_pairs=5, out=out, now=dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc), src_dirs=[src])
+        checks["synth_wrote_initial"] = r_synth["written"] >= 1
+
+        # Second run in mode='all': synth is exhausted, MUST still distill from persisted synth-* tasks!
+        def fake_http(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+            txt = good_py if ":18307" in url else "def add(:\n"
+            return {"choices": [{"message": {"content": txt}}]}
+
+        r_backfill = run(
+            mode="all", max_pairs=2, out=out,
+            now=dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc),
+            src_dirs=[src], http_fn=fake_http,
+        )
+        checks["distill_backfilled_after_synth_exhausted"] = (
+            r_backfill["synth"] == 0 and r_backfill["distill"] >= 1 and r_backfill["written"] >= 1
+        )
+
+        # Third run when student errors: must emit clear diagnostic reason instead of silent 0.
+        out2 = tmp / "dpo2.jsonl"
+        def err_http(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+            if ":18485" in url:
+                raise RuntimeError("HTTP Error 401: Unauthorized")
+            return {"choices": [{"message": {"content": good_py}}]}
+
+        r_err = run(
+            mode="distill", max_pairs=1, out=out2,
+            now=dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc),
+            src_dirs=[src], http_fn=err_http,
+        )
+        checks["diagnostic_reason_on_student_err"] = (
+            r_err["written"] == 0 and "student_endpoint_error" in str(r_err.get("reason") or "")
+        )
+    return {"ok": all(checks.values()), "checks": checks}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -409,7 +650,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--src-dir", type=Path, action="append", default=None, help="extra/injected source dir (repeatable)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, sort_keys=True))
+        return 0 if res["ok"] else 1
     res = run(mode=args.mode, max_pairs=args.max_pairs, out=args.out, dry_run=args.dry_run, src_dirs=args.src_dir)
     print(json.dumps(res, sort_keys=True))
     return 0
