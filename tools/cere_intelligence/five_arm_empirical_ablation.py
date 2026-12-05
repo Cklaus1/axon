@@ -331,7 +331,7 @@ def discover_dev_tokens(ready_json: Path = DEFAULT_READY_JSON_PATH) -> tuple[str
     operator = os.environ.get("INKLING_DEV_OPERATOR_TOKEN") or os.environ.get("CERE_OPERATOR_TOKEN")
     data = _read_json_optional(ready_json)
     if data:
-        bearer = bearer or data.get("bearer_token") or data.get("api_key")
+        bearer = bearer or data.get("bearer_token") or data.get("token") or data.get("api_key")
         operator = operator or data.get("operator_token") or data.get("admin_token")
     return (
         str(bearer).strip() if bearer else None,
