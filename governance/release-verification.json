@@ -473,6 +473,63 @@
       "verified_by": "No test runs the linux-microvm-protected backend: the adapter refuses the operator-suite argv (`check:<id>`) that profile serves, so every run in the tests is on the backend without hardware isolation. The rule that states a run hardware-isolated (the request required it and the receipt names an isolated Fabric backend) is tested on receipts of that backend with the profile name replaced, not on an isolated run.",
       "gate_compiles": true,
       "gate_tests": true
+    },
+    "axon-loopgate-tee": {
+      "class": "B",
+      "why": "Zero-overhead Rust HTTP/1.1 + SSE reverse proxy and asynchronous trajectory tee on :18308. It holds no promotion authority, but sits on the live request path and captures SSE streams and model attribution for Loopgate RSI; a stream corruption or blocking tee would degrade live serving or poison telemetry.",
+      "surfaces": [
+        "HTTP/1.1 streaming proxy and failover",
+        "non-blocking bounded trajectory tap (JSONL / UnixDgram)",
+        "SSE reassembly and model/upstream_model attribution"
+      ],
+      "required": [
+        "cargo test --locked -p axon-loopgate-tee"
+      ],
+      "gate_compiles": true,
+      "gate_tests": true
+    },
+    "axon-meta-exec": {
+      "class": "B",
+      "why": "Capability-gated compile-time meta-execution sandbox (`forge.meta.execute`) with deterministic fuel/memory bounds, phase monotonicity, transactional filesystem/IR rollback, and SHA-256 execution receipts. A capability escape or non-deterministic cache hit would undermine compile-time safety.",
+      "surfaces": [
+        "MetaExecutionPolicy capability enforcement and path escape guards",
+        "deterministic VM fuel/memory bounds and transactional rollback",
+        "SHA-256 ExecutionReceipt verification and disk cache"
+      ],
+      "required": [
+        "cargo test --locked -p axon-meta-exec"
+      ],
+      "gate_compiles": true,
+      "gate_tests": true
+    },
+    "axon-polyglot": {
+      "class": "B",
+      "why": "Zero-FFI polyglot meta-compiler (Python, TypeScript, C, Rust, SemanticModule IR) with LLVM 21 Full/Thin LTO, PGO, direct NVPTX GPU PTX emission, standalone Tier-3C-1 RAII superopt, and isolated whole-crate in-place Rust superoptimization (`WrongAcc == 0` fail-closed).",
+      "surfaces": [
+        "Python/TypeScript/C/Rust frontends and PolyIR LLVM emitter",
+        "cross-language LTO + flat slice zero-call inlining + Cargo-free builds",
+        "NVPTX sm_120 PTX emitter and static verifier",
+        "Tier-3C-1 RAII and isolated whole-crate superopt verifiers"
+      ],
+      "required": [
+        "cargo test --locked -p axon-polyglot"
+      ],
+      "gate_compiles": true,
+      "gate_tests": true
+    },
+    "axon-superopt": {
+      "class": "B",
+      "why": "Fail-closed native C / LLVM-IR / GPU superoptimization engine enforcing zero-tolerance differential equivalence (`WrongAcc == 0`), interleaved ABBA microbenchmarking, content-addressed `superopt.lock.json`, and DAPO pair export.",
+      "surfaces": [
+        "differential equivalence verifier (`WrongAcc == 0` hard gate)",
+        "paired ABBA native benchmark harness and lockfile integrity",
+        "pure-CPU GPU PTX synthesis/verification and DAPO exporter"
+      ],
+      "required": [
+        "cargo test --locked -p axon-superopt"
+      ],
+      "gate_compiles": true,
+      "gate_tests": true
     }
   },
   "inventory_note": "gate_compiles: the strict gate builds this crate (clippy --all-targets builds its tests too). gate_tests: the strict gate RUNS its required commands. The distinction is the point \u2014 before 2026-09-22 the gate compiled 20 of 22 crates and ran the tests of 5, and nothing recorded the gap."

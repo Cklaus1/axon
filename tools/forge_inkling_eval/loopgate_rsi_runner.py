@@ -394,7 +394,7 @@ def run_lora_train_via_gpu_queue(
         inner_cmd = [sys.executable, str(script), "--gpu-train-stage", str(tmp_path)]
         q_cmd = build_gpu_queue_cmd(cfg.gpu_queue_script, cfg.gpu_queue_lock, bound_s, inner_cmd)
         meta["cmd"] = q_cmd[:10]
-        timeout_s = max(lora_timeout_s + 180.0, float(bound_s) + 120.0)
+        timeout_s = max(lora_timeout_s + 420.0, float(bound_s) + 360.0)
         res = (cmd_fn or default_run_cmd)(q_cmd, timeout_s=timeout_s)
         rc = int(res.get("returncode", 1))
         meta["returncode"] = rc

@@ -1360,11 +1360,77 @@ def invoke_tier3c1_superopt_run(
     }
 
 
+def _extract_rust_code_block(text: str) -> str:
+    m = re.search(r"```(?:rust|rs)?\s*\n(.*?)```", text, re.S | re.I)
+    return (m.group(1) if m else text).strip()
+
+
+def propose_llm_crate_rust_candidates(
+    *,
+    fn_name: str,
+    c_signature: str,
+    baseline_src: str,
+    llm_endpoint: str,
+    timeout_sec: int = 45,
+) -> list[dict[str, str]]:
+    """Request a semantics-preserving Rust optimization rewrite from a validated non-18307 LLM endpoint."""
+    import urllib.request
+
+    validated = validate_llm_endpoint(llm_endpoint)
+    if not validated:
+        return []
+    url = validated.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = url + "/chat/completions"
+
+    prompt = (
+        f"Optimize this Rust method `{fn_name}` (`{c_signature}`) for maximum CPU throughput "
+        f"while preserving 100% exact observable behavior (WrongAcc == 0; all crate unit tests must pass). "
+        f"Preserve the exact function signature and indentation. Return ONLY one ```rust``` block with the "
+        f"replacement function.\n\n```rust\n{baseline_src}\n```"
+    )
+    payload = json.dumps(
+        {
+            "model": "auto",
+            "temperature": 0.2,
+            "max_tokens": 2048,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are an expert Rust performance engineer. Emit only one valid ```rust``` code block.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "axon-crate-superopt/1"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = json.loads(resp.read(262144).decode("utf-8", "replace"))
+        choices = body.get("choices") or []
+        if not choices:
+            return []
+        content = str(((choices[0] or {}).get("message") or {}).get("content") or "")
+        code = _extract_rust_code_block(content)
+        if code and f"fn {fn_name}" in code and code.strip() != baseline_src.strip():
+            return [{"strategy": "LlmCrateRewrite", "source": code}]
+    except Exception:
+        return []
+    return []
+
+
 def invoke_crate_superopt_run(
     superopt_ticket: dict[str, Any],
     *,
     axon_polyglot_bin: Path,
     lockfile_path: Path,
+    mode: str = "gear1",
+    llm_endpoint: str | None = None,
     timeout_sec: int = 180,
 ) -> dict[str, Any]:
     """Run `axon-polyglot crate-superopt` on a crate-internal Rust method in an isolated overlay.
@@ -1401,6 +1467,17 @@ def invoke_crate_superopt_run(
             "--min-speedup",
             f"{min_speedup:.6f}",
         ]
+        if mode == "auto" and llm_endpoint:
+            llm_cands = propose_llm_crate_rust_candidates(
+                fn_name=fn_name,
+                c_signature=c_sig,
+                baseline_src=baseline_src,
+                llm_endpoint=llm_endpoint,
+            )
+            if llm_cands:
+                extra_path = Path(td) / "extra_candidates.json"
+                extra_path.write_text(json.dumps(llm_cands), encoding="utf-8")
+                cmd.extend(["--extra-candidates", str(extra_path)])
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -2097,6 +2174,8 @@ def run_worker_cycle(
                     superopt_ticket,
                     axon_polyglot_bin=axon_polyglot_bin,
                     lockfile_path=lockfile_path,
+                    mode=mode,
+                    llm_endpoint=validated_endpoint,
                 )
             else:
                 outcome = execute_fn(

@@ -371,6 +371,10 @@ fn build_crate_release_test_bins(
             "--release",
             "--no-run",
             "--message-format=json",
+            "--config",
+            "profile.release.lto=\"thin\"",
+            "--config",
+            "profile.release.codegen-units=16",
             "-p",
             crate_name,
         ])
@@ -504,6 +508,32 @@ pub fn optimize_crate_function_inplace(
     min_speedup: f64,
     abba_rounds: usize,
 ) -> Result<CrateSuperoptOutcome> {
+    optimize_crate_function_inplace_with_extra(
+        workspace_root,
+        crate_name,
+        source_file,
+        fn_name,
+        baseline_code,
+        min_speedup,
+        abba_rounds,
+        &[],
+    )
+}
+
+/// Whole-Crate In-Place Superoptimization supporting both deterministic Rust templates AND
+/// optional external/LLM-proposed candidate rewrites (`extra_candidates`, verified fail-closed
+/// through the crate's real test suite `WrongAcc == 0` + interleaved ABBA timing).
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_crate_function_inplace_with_extra(
+    workspace_root: &Path,
+    crate_name: &str,
+    source_file: &Path,
+    fn_name: &str,
+    baseline_code: &str,
+    min_speedup: f64,
+    abba_rounds: usize,
+    extra_candidates: &[(String, String)],
+) -> Result<CrateSuperoptOutcome> {
     let crate_root = find_crate_root(source_file).ok_or_else(|| {
         PolyglotError::LinkError(format!(
             "cannot find Cargo.toml enclosing {}",
@@ -518,7 +548,15 @@ pub fn optimize_crate_function_inplace(
         )));
     }
 
-    let candidates = synthesize_crate_rust_candidates(baseline_code);
+    let mut candidates = synthesize_crate_rust_candidates(baseline_code);
+    let mut seen_src: std::collections::BTreeSet<String> =
+        candidates.iter().map(|(_, s)| s.clone()).collect();
+    for (name, src) in extra_candidates {
+        let trimmed = src.trim();
+        if !trimmed.is_empty() && trimmed != baseline_code.trim() && seen_src.insert(src.clone()) {
+            candidates.push((name.clone(), src.clone()));
+        }
+    }
     if candidates.is_empty() {
         return Ok(CrateSuperoptOutcome {
             crate_name: crate_name.to_string(),

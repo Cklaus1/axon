@@ -587,6 +587,8 @@ class WarmWeightLabState:
         use_prefix_cache = bool(body.get("use_prefix_cache", True))
 
         with self.lock:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             t0 = time.perf_counter()
             prefix_hit = False
             with self.ledger.span(trace_id, "fusen_decision", f"decide_{kind}") as sp:
@@ -648,6 +650,8 @@ class WarmWeightLabState:
             max_in = max(max_in, min(2048, spec[4]))
 
         with self.lock:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             t0 = time.perf_counter()
             orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
             try:
@@ -766,6 +770,8 @@ class WarmWeightLabState:
             self._multihead_prefix_cache = {}
 
         with self.lock:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             t0 = time.perf_counter()
             orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
             shared_prefix_used = False
@@ -1021,6 +1027,8 @@ class WarmWeightLabState:
             return brier, ece, probs
 
         with self.lock:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             t0 = time.perf_counter()
             brier_before, ece_before, _ = _eval_model(raw_base)
 
@@ -1177,6 +1185,8 @@ class WarmWeightLabState:
         from peft import PeftModel
 
         with self.lock:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             t0 = time.perf_counter()
             raw_base = getattr(self, "_uncompiled_base_model", self.base_model)
             peft_model = PeftModel.from_pretrained(raw_base, str(adapter_dir))
@@ -1337,6 +1347,8 @@ class WarmWeightLabState:
         rows, dataset_digest = trainer.load_and_validate_trajectories(traj, objective)
 
         with self.lock:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             t0 = time.perf_counter()
             with self.ledger.span(
                 trace_id,

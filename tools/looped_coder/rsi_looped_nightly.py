@@ -608,6 +608,53 @@ def _mine_from_superopt_wins(superopt_dapo_path: Path, max_rows: int = 2000) -> 
     return out
 
 
+def _mine_from_superopt_counterexamples(
+    counterexamples_path: Path, max_rows: int = 1000
+) -> list[dict[str, Any]]:
+    """Mine quarantined `WrongAcc > 0` counterexample -> verified `WrongAcc == 0` fix pairs.
+
+    Directly targets `repair_val pref_acc` by teaching Looped-Qwen3.8-Coder-v5 to repair real
+    superopt equivalence bugs given the exact failing counterexample and rejection reason.
+    """
+    if not counterexamples_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for r in _read_jsonl(counterexamples_path, max_rows=max_rows):
+        good_code = str(r.get("verified_source") or "").strip()
+        if len(good_code) < 12:
+            continue
+        fn_name = str(r.get("fn_name") or "kernel").strip()
+        c_sig = str(r.get("c_signature") or "").strip()
+        strat = str(r.get("strategy") or "candidate").strip()
+        reason = str(r.get("rejection_reason") or "WrongAcc > 0 equivalence mismatch").strip()
+        cx = r.get("counterexample")
+        cx_line = f"\nFailing counterexample: {json.dumps(cx, sort_keys=True)}" if isinstance(cx, dict) else ""
+        bad_code = str(r.get("candidate_source") or "").strip()
+        if len(bad_code) < 12:
+            bad_code = f"/* Rejected {strat} candidate for `{fn_name}` ({c_sig}): {reason} */"
+        if bad_code == good_code:
+            continue
+        prompt = (
+            f"Repair the buggy `{strat}` optimization of `{fn_name}` (`{c_sig}`) so it passes zero-tolerance "
+            f"differential equivalence (WrongAcc == 0).\n"
+            f"Diagnostic failure: {reason}{cx_line}\n\n"
+            f"Buggy candidate:\n```\n{bad_code}\n```"
+        )
+        out.append(
+            {
+                "source": "superopt_counterexample_repair",
+                "bucket": "superopt_wrong_acc_repair",
+                "prompt": prompt,
+                "chosen_raw": good_code,
+                "rejected_raw": bad_code,
+                "rejected_truncated": False,
+                "verified": True,
+                "verifier_backed": True,
+            }
+        )
+    return out
+
+
 def _is_poisoned_wrong_acc(row: dict[str, Any]) -> bool:
     """Return True if a row carries non-zero `wrong_acc` or `wrong_accepted=True`."""
     if bool(row.get("wrong_accepted", False)):
@@ -1017,6 +1064,7 @@ def mine_coding_failure_recoveries(
         "harnessbench": 0,
         "benchmarks": 0,
         "superopt_wins": 0,
+        "superopt_counterexample_repair": 0,
         "superopt_gpu_wins": 0,
         "compiler_curriculum_opt": 0,
         "cere_math_rlvr": 0,
@@ -1082,6 +1130,15 @@ def mine_coding_failure_recoveries(
         it["verifier_backed"] = True
     by_source_counts["superopt_wins"] = len(m_superopt)
     raw_items.extend(m_superopt)
+
+    cx_candidates = [
+        resolved_superopt.parent / "superopt_counterexamples.jsonl",
+        Path("/var/lib/axon-forge/telemetry/superopt_counterexamples.jsonl"),
+    ]
+    resolved_cx = next((p for p in cx_candidates if p.is_file()), cx_candidates[0])
+    m_superopt_cx = _mine_from_superopt_counterexamples(resolved_cx)
+    by_source_counts["superopt_counterexample_repair"] = len(m_superopt_cx)
+    raw_items.extend(m_superopt_cx)
 
     m_superopt_gpu = _mine_from_superopt_wins(resolved_superopt_gpu)
     for it in m_superopt_gpu:

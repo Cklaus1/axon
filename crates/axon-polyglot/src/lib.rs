@@ -20,7 +20,8 @@ pub mod tier3c4_dyn_runtime;
 
 pub use crate_superopt::{
     find_crate_root, find_workspace_root, optimize_crate_function_inplace,
-    synthesize_crate_rust_candidates, CrateCandidateReport, CrateSuperoptOutcome,
+    optimize_crate_function_inplace_with_extra, synthesize_crate_rust_candidates,
+    CrateCandidateReport, CrateSuperoptOutcome,
 };
 pub use error::{PolyglotError, Result};
 pub use frontend_c::{compile_c_to_bitcode, parse_c_signatures};

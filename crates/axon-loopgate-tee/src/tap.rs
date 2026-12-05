@@ -58,6 +58,8 @@ pub struct TrajectoryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sse: Option<ReassembledSse>,
@@ -187,6 +189,15 @@ pub fn build_trajectory_record(event: TapEvent, parse_sse_async: bool) -> Trajec
         (None, val)
     };
 
+    let upstream_model = model.clone().or_else(|| {
+        let u = event.upstream.trim();
+        if u.is_empty() {
+            None
+        } else {
+            Some(u.to_string())
+        }
+    });
+
     TrajectoryRecord {
         ts_ms: event.ts_ms,
         method: event.method,
@@ -203,6 +214,7 @@ pub fn build_trajectory_record(event: TapEvent, parse_sse_async: bool) -> Trajec
         resp_truncated: event.resp_truncated,
         stream_complete: event.stream_complete,
         model,
+        upstream_model,
         request,
         response_sse,
         response,

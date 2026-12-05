@@ -6,9 +6,9 @@ use clap::{Parser, Subcommand};
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
     compile_module_to_ptx, emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
-    optimize_crate_function_inplace, optimize_tier3c1_auto, verify_ptx_with_ptxas, BuildUnitSpec,
-    LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule,
-    PolyglotError, SourceUnit,
+    optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto, verify_ptx_with_ptxas,
+    BuildUnitSpec, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep,
+    PolyModule, PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -205,6 +205,10 @@ enum Commands {
         /// Number of interleaved ABBA native timing rounds
         #[arg(long, default_value_t = 5)]
         abba_rounds: usize,
+
+        /// Optional JSON file of extra/LLM candidate rewrites: `[{"strategy": "...", "source": "..."}]`
+        #[arg(long)]
+        extra_candidates: Option<PathBuf>,
     },
 
     /// `#6` Compile `@gpu_kernel` Python / TS / PolyIR directly to NVIDIA SM120 PTX assembly (`nvptx64`)
@@ -543,6 +547,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             workspace,
             min_speedup,
             abba_rounds,
+            extra_candidates,
         } => {
             let baseline_src = fs::read_to_string(&baseline_file)?;
             let ws_root = match workspace {
@@ -554,7 +559,24 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     ))
                 })?,
             };
-            let outcome = optimize_crate_function_inplace(
+            let mut extra_vec: Vec<(String, String)> = Vec::new();
+            if let Some(ep) = extra_candidates {
+                let raw = fs::read_to_string(&ep)?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+                if let Some(arr) = parsed.as_array() {
+                    for (i, item) in arr.iter().enumerate() {
+                        if let Some(src) = item.get("source").and_then(|v| v.as_str()) {
+                            let strat = item
+                                .get("strategy")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("LlmCrateRewrite_{i}"));
+                            extra_vec.push((strat, src.to_string()));
+                        }
+                    }
+                }
+            }
+            let outcome = optimize_crate_function_inplace_with_extra(
                 &ws_root,
                 &crate_name,
                 &file,
@@ -562,6 +584,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 &baseline_src,
                 min_speedup,
                 abba_rounds,
+                &extra_vec,
             )?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }

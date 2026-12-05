@@ -841,7 +841,7 @@ def record_auto_upgrade_run(
         for comp in comps:
             if not isinstance(comp, dict):
                 continue
-            name = str(comp.get("name") or "unknown")
+            name = str(comp.get("component") or comp.get("name") or "unknown")
             status = str(comp.get("status") or "")
             head = str(comp.get("head") or "")
             detail = str(comp.get("detail") or "").strip()

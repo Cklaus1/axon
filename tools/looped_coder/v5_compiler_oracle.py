@@ -27,13 +27,17 @@ import json
 import math
 import os
 import re
+import struct
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import numpy as np
-import torch
+try:
+    import torch  # type: ignore
+except ImportError:  # pragma: no cover - host Python without torch uses pure-NumPy safetensors path
+    torch = None  # type: ignore
 
 NUM_DIAG_CODES = 64
 DEFAULT_REPO_MEM_MAX_SYMBOLS = 512
@@ -1592,8 +1596,16 @@ def build_repo_symbol_memory(
         keys_np[idx] = k
         vals_np[idx] = v
 
-    keys_t = torch.from_numpy(keys_np).contiguous().to(torch.float32)
-    vals_t = torch.from_numpy(vals_np).contiguous().to(torch.float32)
+    keys_t = (
+        torch.from_numpy(keys_np).contiguous().to(torch.float32)
+        if torch is not None
+        else keys_np
+    )
+    vals_t = (
+        torch.from_numpy(vals_np).contiguous().to(torch.float32)
+        if torch is not None
+        else vals_np
+    )
 
     h = hashlib.sha256()
     h.update(keys_np.tobytes())
@@ -1606,6 +1618,8 @@ def build_repo_symbol_memory(
     return {
         "keys": keys_t,
         "vals": vals_t,
+        "keys_np": keys_np,
+        "vals_np": vals_np,
         "symbols": [s.to_dict() for s in deduped],
         "num_symbols": m,
         "dim": int(dim),
@@ -1616,7 +1630,7 @@ def build_repo_symbol_memory(
 
 def query_repo_symbol_memory(
     query_text: str,
-    keys: torch.Tensor,
+    keys: Any,
     symbols: Sequence[dict[str, Any]],
     *,
     top_k: int = 5,
@@ -1624,18 +1638,55 @@ def query_repo_symbol_memory(
     """Pure-CPU helper to retrieve top-k matching repo symbols for inspection/testing."""
     dim = int(keys.shape[1])
     q_np = _hash_embed_features(_tokenize_symbol_features(query_text, include_char_ngrams=True), dim=dim, salt="axon_v5_repo_key")
-    q_t = torch.from_numpy(q_np)
-    scores = torch.matmul(keys.float(), q_t)
-    k = min(int(top_k), int(keys.shape[0]))
-    vals, idxs = torch.topk(scores, k=k)
+    if torch is not None and isinstance(keys, torch.Tensor):
+        q_t = torch.from_numpy(q_np)
+        scores = torch.matmul(keys.float(), q_t)
+        k = min(int(top_k), int(keys.shape[0]))
+        vals, idxs = torch.topk(scores, k=k)
+        return [
+            {
+                "rank": r + 1,
+                "score": round(float(vals[r].item()), 5),
+                **symbols[int(idxs[r].item())],
+            }
+            for r in range(k)
+        ]
+    keys_np = np.asarray(keys, dtype=np.float32)
+    scores_np = keys_np @ q_np.astype(np.float32)
+    k = min(int(top_k), int(keys_np.shape[0]))
+    order = np.argsort(-scores_np)[:k]
     return [
         {
             "rank": r + 1,
-            "score": round(float(vals[r].item()), 5),
-            **symbols[int(idxs[r].item())],
+            "score": round(float(scores_np[int(idx)]), 5),
+            **symbols[int(idx)],
         }
-        for r in range(k)
+        for r, idx in enumerate(order)
     ]
+
+
+def _save_safetensors_numpy(tensors: dict[str, np.ndarray], out_path: Path) -> None:
+    """Write a spec-compliant v1 `.safetensors` file using pure stdlib + NumPy (zero torch needed)."""
+    header: dict[str, Any] = {}
+    payload_parts: list[bytes] = []
+    offset = 0
+    for name in sorted(tensors.keys()):
+        arr = np.ascontiguousarray(tensors[name], dtype="<f4")
+        raw = arr.tobytes()
+        end = offset + len(raw)
+        header[name] = {
+            "dtype": "F32",
+            "shape": list(arr.shape),
+            "data_offsets": [offset, end],
+        }
+        payload_parts.append(raw)
+        offset = end
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    with out_path.open("wb") as fh:
+        fh.write(struct.pack("<Q", len(header_bytes)))
+        fh.write(header_bytes)
+        for part in payload_parts:
+            fh.write(part)
 
 
 def export_repo_mem_bank(
@@ -1652,9 +1703,8 @@ def export_repo_mem_bank(
     Compatible with CERE's `CERE_LOOP_REPO_MEM_BANK` sidecar override, containing exact FP32 tensors:
       - `repo_mem.keys`: `[M, dim]` (`M <= max_symbols`, contiguous FP32)
       - `repo_mem.vals`: `[M, dim]` (`M <= max_symbols`, contiguous FP32)
+    Works both with `torch`/`safetensors` AND natively on host Python without `torch`.
     """
-    from safetensors.torch import save_file
-
     mem = build_repo_symbol_memory(
         repo_roots,
         max_symbols=max_symbols,
@@ -1667,12 +1717,30 @@ def export_repo_mem_bank(
         out_st = out_st.with_suffix(".safetensors")
     out_st.parent.mkdir(parents=True, exist_ok=True)
 
-    tensors = {
-        "repo_mem.keys": mem["keys"].detach().cpu().contiguous().to(torch.float32),
-        "repo_mem.vals": mem["vals"].detach().cpu().contiguous().to(torch.float32),
-    }
     tmp_st = out_st.parent / f".{out_st.name}.tmp"
-    save_file(tensors, str(tmp_st))
+    used_pure_numpy = False
+    if torch is not None:
+        try:
+            from safetensors.torch import save_file
+
+            tensors = {
+                "repo_mem.keys": mem["keys"].detach().cpu().contiguous().to(torch.float32),
+                "repo_mem.vals": mem["vals"].detach().cpu().contiguous().to(torch.float32),
+            }
+            save_file(tensors, str(tmp_st))
+        except ImportError:
+            used_pure_numpy = True
+    else:
+        used_pure_numpy = True
+
+    if used_pure_numpy:
+        _save_safetensors_numpy(
+            {
+                "repo_mem.keys": mem["keys_np"],
+                "repo_mem.vals": mem["vals_np"],
+            },
+            tmp_st,
+        )
     tmp_st.replace(out_st)
 
     out_json = out_st.with_suffix(".json")

@@ -1084,15 +1084,31 @@ class AutoUpgrader:
                                  f"{tst}: {res['stderr'][-160:]}", t0)
                     return
         for rname in affected_rust:
-            _crate_dir, pkg, _unit, _url = RUST_AXON_DAEMONS[rname]
-            rtst = self.runner(["cargo", "test", "--release", "-p", pkg],
-                               cwd=comp.repo, timeout=1800)
+            crate_dir, pkg, _unit, _url = RUST_AXON_DAEMONS[rname]
+            # Support both workspace member crates (`-p <pkg>`) and standalone crates
+            # excluded from root `Cargo.toml` (e.g. `crates/axon-fusen-fast`) via `--manifest-path`.
+            root_toml = Path(comp.repo) / "Cargo.toml"
+            crate_toml = Path(comp.repo) / crate_dir / "Cargo.toml"
+            is_standalone = False
+            if crate_toml.is_file() and root_toml.is_file():
+                try:
+                    root_txt = root_toml.read_text(encoding="utf-8", errors="replace")
+                    if f'"{crate_dir}"' not in root_txt and f"'{crate_dir}'" not in root_txt:
+                        is_standalone = True
+                except OSError:
+                    is_standalone = False
+            if is_standalone:
+                test_cmd = ["cargo", "test", "--release", "--manifest-path", str(crate_toml)]
+                build_cmd = ["cargo", "build", "--release", "--manifest-path", str(crate_toml)]
+            else:
+                test_cmd = ["cargo", "test", "--release", "-p", pkg]
+                build_cmd = ["cargo", "build", "--release", "-p", pkg]
+            rtst = self.runner(test_cmd, cwd=comp.repo, timeout=1800)
             if not rtst["ok"]:
                 self._record(comp.name, "failed_test", head,
                              f"{pkg}: {rtst['stderr'][-160:]}", t0)
                 return
-            rbld = self.runner(["cargo", "build", "--release", "-p", pkg],
-                               cwd=comp.repo, timeout=1800)
+            rbld = self.runner(build_cmd, cwd=comp.repo, timeout=1800)
             if not rbld["ok"]:
                 self._record(comp.name, "failed_build", head,
                              f"{pkg}: {rbld['stderr'][-160:]}", t0)
