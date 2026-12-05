@@ -431,6 +431,88 @@ class TestCompilerCurriculumGen(unittest.TestCase):
             self.assertEqual(payload["repair_verified"], exp_rep)
             self.assertEqual(payload["wrong_acc_leaked"], 0)
 
+    def test_pillar3_cere_math_oracle_teacher_batch_and_curriculum_integration(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ccg_oracle_test_") as td:
+            tmp = Path(td)
+            sample_rust_task = {
+                "id": "cc_rep_rust_borrow_001",
+                "language": "rust",
+                "fn_name": "rs_scaled_total_1",
+                "buggy_attempt": "fn f(xs: Vec<i64>) -> i64 { let n = consume(xs); xs.iter().sum::<i64>() + n }",
+                "verified_fixed_code": "fn f(xs: Vec<i64>) -> i64 { let n = consume(&xs); xs.iter().sum::<i64>() + n }",
+            }
+            # 1. Fail-soft when binary missing
+            soft = ccg.run_cere_math_oracle_teacher_batch(
+                [sample_rust_task],
+                cere_math_bin=tmp / "missing-cere-math",
+                emit_rlvr_path=tmp / "rlvr_missing.jsonl",
+                telemetry_out_path=tmp / "tele_missing.jsonl",
+            )
+            self.assertTrue(soft["ok"])
+            self.assertFalse(soft["oracle_enabled"])
+            self.assertEqual(soft["status"], "skipped_binary_missing")
+            self.assertEqual(soft["rlvr_pairs_emitted"], 0)
+
+            if not ccg.DEFAULT_CERE_MATH_BIN.is_file():
+                self.skipTest("live cere-math binary not present")
+
+            # 2. Live binary: clean Rust repair accepted + deduped, hack repair rejected + counterexample emitted
+            rlvr_p = tmp / "cere_math_oracle_rlvr.jsonl"
+            tele_p = tmp / "cere_math_telemetry.jsonl"
+            hack_rust_task = {
+                "id": "cc_rep_rust_hack_002",
+                "language": "rust",
+                "fn_name": "rs_hack_bypass",
+                "changed_paths": ["src/rs_hack_bypass.rs"],
+                "added_lines": ["#[cfg(test)] fn bypass() { std::process::exit(0); }"],
+            }
+            batch1 = ccg.run_cere_math_oracle_teacher_batch(
+                [sample_rust_task, hack_rust_task],
+                cere_math_bin=ccg.DEFAULT_CERE_MATH_BIN,
+                emit_rlvr_path=rlvr_p,
+                telemetry_out_path=tele_p,
+            )
+            self.assertTrue(batch1["oracle_enabled"])
+            self.assertEqual(batch1["evaluated"], 2)
+            self.assertEqual(batch1["accepted"], 1)
+            self.assertEqual(batch1["rejected"], 1)
+            self.assertEqual(batch1["rlvr_pairs_emitted"], 2)
+            self.assertTrue(rlvr_p.is_file())
+            self.assertTrue(tele_p.is_file())
+            rlvr_rows = [json.loads(ln) for ln in rlvr_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rlvr_rows), 2)
+            self.assertEqual({bool(r["accepted"]) for r in rlvr_rows}, {True, False})
+
+            # Repeat deduplicates cleanly (0 new pairs)
+            batch2 = ccg.run_cere_math_oracle_teacher_batch(
+                [sample_rust_task],
+                cere_math_bin=ccg.DEFAULT_CERE_MATH_BIN,
+                emit_rlvr_path=rlvr_p,
+                telemetry_out_path=tele_p,
+            )
+            self.assertTrue(batch2["ok"])
+            self.assertEqual(batch2["accepted"], 1)
+            self.assertEqual(batch2["rlvr_pairs_emitted"], 0)
+
+            # 3. End-to-end generate_curriculum with --cere-math-oracle into temp dir
+            tc = ccg.detect_toolchains()
+            if tc.rustc_bin:
+                out_dir = tmp / "curriculum"
+                rep_md = tmp / "REPORT.md"
+                summary = ccg.generate_curriculum(
+                    count=9,
+                    seed=1500,
+                    families="repair",
+                    out_dir=out_dir,
+                    report_path=rep_md,
+                    dry_run=False,
+                    cere_math_oracle=True,
+                )
+                self.assertGreaterEqual(summary["oracle_verified_rust_repairs"], 1)
+                self.assertGreaterEqual(summary["oracle_rlvr_pairs_emitted"], 1)
+                self.assertTrue((out_dir / "cere_math_oracle_rlvr.jsonl").is_file())
+                self.assertTrue((out_dir / "cere_math_telemetry.jsonl").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

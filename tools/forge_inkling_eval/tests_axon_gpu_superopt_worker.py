@@ -160,6 +160,121 @@ class TestAxonGpuSuperoptWorker(unittest.TestCase):
             self.assertFalse(rows[0]["cere_math_gate_ok"])
             self.assertIn("cere_math_gate_ms", rows[0])
 
+    def test_pillar1_superopt_gate_accepts_with_cross_model_replay_and_ledger(self) -> None:
+        if not gsw.DEFAULT_CERE_MATH_BIN.is_file():
+            self.skipTest("live cere-math binary not present")
+
+        gpu_calls: list[list[str]] = []
+
+        def fake_gpu_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+            gpu_calls.append(cmd)
+            return {"ok": True, "returncode": 0, "stdout": "ok", "stderr": "", "elapsed_s": 0.05}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cap_ledger = tmp / "cere_math_capability_ledger.jsonl"
+            tele_out = tmp / "cere_math_telemetry.jsonl"
+            res = gsw.run_worker(
+                dry_run=False,
+                now_et="2026-12-04T22:30:00-05:00",
+                queue_path=tmp / "missing_q.jsonl",
+                hot_loop_tickets_path=tmp / "missing_t.jsonl",
+                dapo_out_path=tmp / "dapo.jsonl",
+                mirror_dapo_path=None,
+                ledger_path=tmp / "ledger.jsonl",
+                report_path=tmp / "report.md",
+                max_candidates=2,
+                kernels_override="rmsnorm,swiglu",
+                executor=fake_gpu_exec,
+                capability_ledger_path=cap_ledger,
+                replay_models_dir=gsw.DEFAULT_REPLAY_MODELS_DIR,
+                cere_math_telemetry_path=tele_out,
+            )
+            self.assertEqual(res["status"], "completed_queued_gpu0")
+            self.assertTrue(res["superopt_gate_ok"])
+            self.assertIsInstance(res["superopt_gate_ms"], float)
+            self.assertIn("qwen38-flash-next", res["replay_targets"])
+            self.assertIn("dice-8b", res["replay_targets"])
+            self.assertIsInstance(res["capability_ledger_entry"], dict)
+            self.assertTrue(str(res["capability_ledger_entry"]["asset_id"]).startswith("sha256:"))
+            self.assertEqual(len(gpu_calls), 1)
+            # Durable capability ledger & telemetry written inside tmp only
+            cap_rows = gsw.read_jsonl(cap_ledger)
+            self.assertEqual(len(cap_rows), 2)
+            self.assertTrue(tele_out.is_file() and len(gsw.read_jsonl(tele_out)) >= 2)
+
+    def test_pillar1_superopt_gate_rejects_bad_candidate_skips_gpu0(self) -> None:
+        if not gsw.DEFAULT_CERE_MATH_BIN.is_file():
+            self.skipTest("live cere-math binary not present")
+
+        gpu_calls: list[list[str]] = []
+
+        def forbid_gpu_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+            gpu_calls.append(cmd)
+            raise AssertionError("GPU 0 queue must NOT be acquired when superopt-gate rejects!")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bad_q = tmp / "gpu_superopt_queue.jsonl"
+            bad_q.write_text(
+                json.dumps(
+                    {
+                        "candidate_id": "bad-abi-tap-sorry-k0",
+                        "kernel_group": "rmsnorm",
+                        "fn_name": "bad_rmsnorm_sm120",
+                        "priority_score": 999.0,
+                        "preserves_taps": False,
+                        "preserves_abi_v5": False,
+                        "axiom_class": "unsound",
+                        "status": "ready",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cap_ledger = tmp / "cere_math_capability_ledger.jsonl"
+            tele_out = tmp / "cere_math_telemetry.jsonl"
+            res = gsw.run_worker(
+                dry_run=False,
+                now_et="2026-12-04T22:30:00-05:00",
+                queue_path=bad_q,
+                hot_loop_tickets_path=tmp / "missing_t.jsonl",
+                dapo_out_path=tmp / "dapo.jsonl",
+                mirror_dapo_path=None,
+                ledger_path=tmp / "ledger.jsonl",
+                report_path=tmp / "report.md",
+                max_candidates=1,
+                kernels_override="rmsnorm",
+                executor=forbid_gpu_exec,
+                capability_ledger_path=cap_ledger,
+                replay_models_dir=gsw.DEFAULT_REPLAY_MODELS_DIR,
+                cere_math_telemetry_path=tele_out,
+            )
+            self.assertEqual(res["status"], "failed_cere_math_superopt_gate")
+            self.assertFalse(res["superopt_gate_ok"])
+            self.assertFalse(res["gpu_claimed"])
+            self.assertIsNone(res["capability_ledger_entry"])
+            self.assertEqual(gpu_calls, [])
+            self.assertGreaterEqual(len(res["cere_math_superopt_gate"]["rejection_reasons"]), 2)
+            rows = gsw.read_jsonl(tmp / "ledger.jsonl")
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]["superopt_gate_ok"])
+            self.assertIn("superopt_gate_ms", rows[0])
+            self.assertFalse(cap_ledger.exists())
+
+    def test_pillar1_superopt_gate_fail_soft_missing_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            res = gsw.run_cere_math_superopt_gate(
+                [dict(gsw.BUILTIN_GPU_CANDIDATES[0])],
+                cere_math_bin=tmp / "nonexistent-cere-math",
+                capability_ledger_path=tmp / "cap.jsonl",
+                telemetry_out_path=tmp / "tele.jsonl",
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["superopt_gate_ok"])
+            self.assertEqual(res["status"], "skipped_binary_missing")
+
 
 if __name__ == "__main__":
     unittest.main()

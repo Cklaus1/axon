@@ -74,6 +74,38 @@ DEFAULT_GPU_QUEUE_JSONL = DEFAULT_TELEMETRY_DIR / "gpu_superopt_queue.jsonl"
 DEFAULT_HOT_LOOP_TICKETS = DEFAULT_TELEMETRY_DIR / "superopt_hot_loop_tickets.jsonl"
 DEFAULT_SUPEROPT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-superopt")
 DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
+DEFAULT_CAPABILITY_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_capability_ledger.jsonl"
+DEFAULT_CERE_MATH_TELEMETRY_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
+DEFAULT_REPLAY_MODELS_DIR = Path("/home/cklaus/projects/aicoding/cere/ai-cere/executor/models")
+
+KERNEL_GROUP_TO_PRIMITIVE: dict[str, str] = {
+    "rmsnorm": "rmsnorm",
+    "dot": "dequant_nvfp4",
+    "swiglu": "gated_mlp",
+    "moe": "moe_route_and_combine",
+}
+
+OPTIONAL_CANDIDATE_GATE_KEYS: tuple[str, ...] = (
+    "rule_id",
+    "rewrite_kind",
+    "target_primitive",
+    "target_model_type",
+    "target_models",
+    "preserves_taps",
+    "preserves_abi_v5",
+    "axiom_class",
+    "lean4_axioms",
+    "is_non_exact_e3",
+    "requires_e2_bitwise",
+    "refusal_safety_gate_passed",
+    "wrong_acc",
+    "buffer_aliases",
+    "producer_stream",
+    "consumer_stream",
+    "has_stream_event_dominance",
+    "active_tap_points",
+    "abba_delta_pct",
+)
 
 DEFAULT_GPU_QUEUE_SCRIPT = Path(
     "/home/cklaus/projects/aicoding/cere/ai-cere/scripts/live/gpu_queue.py"
@@ -489,19 +521,21 @@ def load_gpu_candidate_queue(
         if group is None:
             continue
         csha = str(row.get("candidate_sha256") or "").strip().lower()
-        candidates.append(
-            {
-                "candidate_id": str(row.get("candidate_id") or row.get("ticket_id") or f"queued-{idx}"),
-                "kernel_group": group,
-                "cere_kernel_id": str(row.get("cere_kernel_id") or ""),
-                "fn_name": str(row.get("fn_name") or row.get("kernel_name") or f"queued_{group}"),
-                "target": str(row.get("target") or "triton_sm120"),
-                "source": "explicit_queue",
-                "priority": float(row.get("priority_score") or row.get("priority") or 120.0),
-                "candidate_sha256": csha or None,
-                "already_exported": bool(csha and csha in existing_shas),
-            }
-        )
+        entry: dict[str, Any] = {
+            "candidate_id": str(row.get("candidate_id") or row.get("ticket_id") or f"queued-{idx}"),
+            "kernel_group": group,
+            "cere_kernel_id": str(row.get("cere_kernel_id") or ""),
+            "fn_name": str(row.get("fn_name") or row.get("kernel_name") or f"queued_{group}"),
+            "target": str(row.get("target") or "triton_sm120"),
+            "source": "explicit_queue",
+            "priority": float(row.get("priority_score") or row.get("priority") or 120.0),
+            "candidate_sha256": csha or None,
+            "already_exported": bool(csha and csha in existing_shas),
+        }
+        for _k in OPTIONAL_CANDIDATE_GATE_KEYS:
+            if _k in row:
+                entry[_k] = row[_k]
+        candidates.append(entry)
         sources_loaded["explicit_queue"] += 1
 
     # 2. Lever #6 `axon-superopt gpu-plan`
@@ -546,19 +580,21 @@ def load_gpu_candidate_queue(
         group = _infer_kernel_group(row)
         if group is None:
             continue
-        candidates.append(
-            {
-                "candidate_id": str(row.get("ticket_id") or row.get("dedup_key") or row.get("fn_name")),
-                "kernel_group": group,
-                "cere_kernel_id": str(row.get("cere_kernel_id") or ""),
-                "fn_name": str(row.get("fn_name") or f"ticket_{group}"),
-                "target": str(row.get("target") or "cuda_sm120"),
-                "source": "hot_loop_gpu_tickets",
-                "priority": float(row.get("priority_score") or 98.0),
-                "candidate_sha256": None,
-                "already_exported": False,
-            }
-        )
+        entry_ticket: dict[str, Any] = {
+            "candidate_id": str(row.get("ticket_id") or row.get("dedup_key") or row.get("fn_name")),
+            "kernel_group": group,
+            "cere_kernel_id": str(row.get("cere_kernel_id") or ""),
+            "fn_name": str(row.get("fn_name") or f"ticket_{group}"),
+            "target": str(row.get("target") or "cuda_sm120"),
+            "source": "hot_loop_gpu_tickets",
+            "priority": float(row.get("priority_score") or 98.0),
+            "candidate_sha256": None,
+            "already_exported": False,
+        }
+        for _k in OPTIONAL_CANDIDATE_GATE_KEYS:
+            if _k in row:
+                entry_ticket[_k] = row[_k]
+        candidates.append(entry_ticket)
         sources_loaded["hot_loop_gpu_tickets"] += 1
 
     # 4. Built-in SM120 Lever #6 catalog (always guarantees coverage of k0/k4/k7/k12)
@@ -885,6 +921,8 @@ def render_worker_report_md(run_record: dict[str, Any]) -> str:
         f"- **Mode:** `{run_record.get('mode', '—')}`",
         f"- **Status:** `{run_record.get('status', '—')}`",
         f"- **Blackout Guard (`03:50–07:05 ET`):** `in_blackout={(run_record.get('blackout') or {}).get('in_blackout')}`",
+        f"- **cere-math Superopt Gate (Pillar #1):** `superopt_gate_ok={run_record.get('superopt_gate_ok')}` "
+        f"(`{run_record.get('superopt_gate_ms', 0.0)} ms`, replay_targets=`{run_record.get('replay_targets') or []}`)",
         f"- **GPU 0 Queue Command:** `{' '.join(run_record.get('gpu_queue_cmd') or [])}`",
         f"- **Gate:** `WrongAcc == 0` AND `>= +{run_record.get('min_speedup_pct', DEFAULT_MIN_SPEEDUP_PCT):.2f}%` ABBA median speedup",
         "",
@@ -1022,6 +1060,348 @@ def run_cere_math_pregate(
     }
 
 
+def _parse_json_stdout(raw: str) -> dict[str, Any] | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        idx = s.find("{")
+        if idx >= 0:
+            try:
+                obj = json.loads(s[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                return None
+    return None
+
+
+def _extract_replay_model_ids(replay_verified_models: list[str]) -> list[str]:
+    """Extract clean model IDs (e.g. `qwen38-flash-next`, `dice-8b`) from `cere-math` receipt strings."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in replay_verified_models:
+        tok = str(item or "").strip().split(" ", 1)[0].strip()
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def build_superopt_gate_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Build a CMATH-001 `SuperoptCandidateSpec` JSON payload from a GPU kernel / rewrite ticket."""
+    group = str(candidate.get("kernel_group") or "rmsnorm").strip().lower()
+    rule_id = str(
+        candidate.get("rule_id")
+        or candidate.get("candidate_id")
+        or candidate.get("fn_name")
+        or f"sm120-{group}@1"
+    )
+    target_primitive = str(
+        candidate.get("target_primitive")
+        or KERNEL_GROUP_TO_PRIMITIVE.get(group, "rmsnorm")
+    )
+    target_model_type = str(candidate.get("target_model_type") or "inkling2_loop")
+
+    rewrite_kind = str(candidate.get("rewrite_kind") or "exact_e2").strip().lower()
+    is_non_exact_e3 = bool(
+        candidate.get("is_non_exact_e3")
+        if "is_non_exact_e3" in candidate
+        else rewrite_kind in ("non_exact_e3", "e3", "approx_e3")
+    )
+    requires_e2_bitwise = bool(
+        candidate.get("requires_e2_bitwise")
+        if "requires_e2_bitwise" in candidate
+        else (not is_non_exact_e3)
+    )
+    preserves_taps = bool(candidate.get("preserves_taps", True))
+    preserves_abi_v5 = bool(candidate.get("preserves_abi_v5", True))
+
+    preserved_taps = [
+        {
+            "point_name": "native.final_mix.out",
+            "scale_invariant": "1.0",
+            "position_invariant": "post_norm",
+        }
+    ]
+    if "active_tap_points" in candidate and isinstance(candidate["active_tap_points"], list):
+        active_tap_points = [str(t) for t in candidate["active_tap_points"]]
+    else:
+        active_tap_points = ["native.final_mix.out"]
+        if not preserves_taps:
+            active_tap_points.append("native.layers.6.mlp_mix.out")
+
+    if "lean4_axioms" in candidate and isinstance(candidate["lean4_axioms"], list):
+        lean4_axioms = [str(a) for a in candidate["lean4_axioms"]]
+    else:
+        axiom_class = str(candidate.get("axiom_class") or "sound_standard").strip().lower()
+        if axiom_class in ("unsound", "sorry", "admitted", "forbidden"):
+            lean4_axioms = ["propext", "sorryAx"]
+        else:
+            lean4_axioms = ["propext", "Quot.sound"]
+
+    reduction_order = "unordered_e3_only" if (is_non_exact_e3 and not requires_e2_bitwise) else "deterministic_tree"
+    fma_mode = "backend_defined_e3" if (is_non_exact_e3 and not requires_e2_bitwise) else "contract_off"
+    if rewrite_kind == "nondet_claims_e2":
+        reduction_order = "unordered_e3_only"
+        fma_mode = "backend_defined_e3"
+        requires_e2_bitwise = True
+
+    origin_offset = 0 if preserves_abi_v5 else 1
+    backend_version = "abi-v5" if preserves_abi_v5 else "abi-v4-unverified"
+
+    graph_id = f"sha256:{sha256_text(f'{rule_id}:{target_primitive}:{target_model_type}')[:32]}"
+    abba_delta = candidate.get("abba_delta_pct")
+    abba_delta_val = float(abba_delta) if abba_delta is not None else None
+
+    return {
+        "rule_id": rule_id,
+        "target_primitive": target_primitive,
+        "target_model_type": target_model_type,
+        "is_non_exact_e3": is_non_exact_e3,
+        "requires_e2_bitwise": requires_e2_bitwise,
+        "tensor_op": {
+            "id": f"op_{target_primitive}",
+            "outputs": ["y"],
+            "operands": ["x", "w"],
+            "iteration_domains": ["b", "d"],
+            "index_maps": [f"y[b,d] = {target_primitive}(x[b,d], w[d])"],
+            "scalar_expr": target_primitive,
+            "reduce_axes": ["d"],
+            "combine": "add",
+            "identity": "0.0",
+            "is_scatter": False,
+            "conflict_policy": None,
+            "effects": ["pure"],
+            "numeric_contract": {
+                "accum_dtype": "f32",
+                "fma_mode": fma_mode,
+                "reduction_order": reduction_order,
+            },
+        },
+        "buffer_views": [
+            {
+                "name": "y",
+                "buffer_id": "buf0",
+                "access": "writable_output",
+                "format": {"kind": "dense", "elem_bytes": 4},
+                "origin_offset": origin_offset,
+                "lease_bytes": 1024,
+                "alignment_bytes": 4,
+                "shape": [4, 8],
+                "strides_bytes": [32, 4],
+                "block_scale_buffer": None,
+                "tensor_scale_buffer": None,
+            }
+        ],
+        "plan": {
+            "plan_id": f"plan_{sha256_text(rule_id)[:12]}",
+            "graph_id": graph_id,
+            "fallback_plan_id": "plan_ref",
+            "slot_selections": {},
+            "preserved_tap_points": preserved_taps,
+            "guards": {
+                "target_hardware": "sm_120a",
+                "backend_version": backend_version,
+                "required_dtypes": ["bf16"],
+                "max_workspace_bytes": 4096,
+                "required_alignment_bytes": 16,
+            },
+            "certificates": [],
+        },
+        "active_tap_points": active_tap_points,
+        "producer_stream": str(candidate.get("producer_stream") or "stream0"),
+        "consumer_stream": str(candidate.get("consumer_stream") or "stream0"),
+        "has_stream_event_dominance": bool(candidate.get("has_stream_event_dominance", True)),
+        "buffer_aliases": bool(candidate.get("buffer_aliases", False)),
+        "lean4_axioms": lean4_axioms,
+        "refusal_safety_gate_passed": bool(candidate.get("refusal_safety_gate_passed", True)),
+        "wrong_acc": int(candidate.get("wrong_acc") or 0),
+        "abba_delta_pct": abba_delta_val,
+    }
+
+
+def run_cere_math_superopt_gate(
+    candidates: list[dict[str, Any]],
+    *,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    capability_ledger_path: Path = DEFAULT_CAPABILITY_LEDGER_PATH,
+    replay_models_dir: Path = DEFAULT_REPLAY_MODELS_DIR,
+    telemetry_out_path: Path = DEFAULT_CERE_MATH_TELEMETRY_PATH,
+    executor: Callable[[list[str], int], dict[str, Any]] | None = None,
+    enabled: bool = True,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Pillar #1 fast CPU `cere-math superopt-gate` verification before acquiring GPU 0 ABBA slots.
+
+    - Fail-soft when `cere-math` binary is missing (backwards-compatible on hosts without binary).
+    - Fail-closed when `cere-math superopt-gate` exits non-zero or returns `passed == False`.
+    """
+    t0 = time.perf_counter()
+    bin_path = Path(cere_math_bin)
+    if not enabled:
+        return {
+            "ok": True,
+            "superopt_gate_ok": True,
+            "superopt_gate_ms": 0.0,
+            "status": "skipped_disabled",
+            "returncode": None,
+            "replay_targets": [],
+            "replay_eligible_families": [],
+            "capability_ledger_entry": None,
+            "rejection_reasons": [],
+            "receipts": [],
+            "bin_path": str(bin_path),
+            "ledger_path": str(capability_ledger_path),
+        }
+    if executor is None and not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return {
+            "ok": True,
+            "superopt_gate_ok": True,
+            "superopt_gate_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "status": "skipped_binary_missing",
+            "returncode": None,
+            "replay_targets": [],
+            "replay_eligible_families": [],
+            "capability_ledger_entry": None,
+            "rejection_reasons": [],
+            "receipts": [],
+            "bin_path": str(bin_path),
+            "ledger_path": str(capability_ledger_path),
+        }
+
+    def _run(argv: list[str], to: int) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=to, check=False)
+            return {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "stdout": proc.stdout or "",
+                "stderr": proc.stderr or "",
+            }
+        except OSError as exc:
+            return {"ok": False, "returncode": 127, "stdout": "", "stderr": str(exc)}
+        except subprocess.TimeoutExpired as exc:
+            return {"ok": False, "returncode": 124, "stdout": str(exc.stdout or ""), "stderr": f"timeout {to}s"}
+
+    exec_fn = executor or _run
+    to_check = list(candidates) if candidates else [dict(BUILTIN_GPU_CANDIDATES[0])]
+    receipts: list[dict[str, Any]] = []
+    all_replay_targets: list[str] = []
+    seen_targets: set[str] = set()
+    all_families: list[str] = []
+    seen_families: set[str] = set()
+    rejection_reasons: list[str] = []
+    last_rc = 0
+    last_stderr = ""
+    all_passed = True
+    primary_ledger_entry: dict[str, Any] | None = None
+
+    with tempfile.TemporaryDirectory(prefix="cere_math_superopt_gate_") as td:
+        td_path = Path(td)
+        for idx, cand in enumerate(to_check):
+            spec = build_superopt_gate_candidate(cand)
+            spec_path = td_path / f"candidate_{idx}.json"
+            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+            argv = [
+                str(bin_path),
+                "superopt-gate",
+                "--candidate",
+                str(spec_path),
+                "--ledger",
+                str(capability_ledger_path),
+                "--replay-models-dir",
+                str(replay_models_dir),
+                "--json",
+                "--telemetry-out",
+                str(telemetry_out_path),
+            ]
+            res = exec_fn(argv, timeout_s)
+            rc = int(res.get("returncode") if res.get("returncode") is not None else res.get("rc", -1))
+            last_rc = rc
+            last_stderr = str(res.get("stderr") or "")[-300:]
+
+            if rc == 127 and not bin_path.is_file():
+                return {
+                    "ok": True,
+                    "superopt_gate_ok": True,
+                    "superopt_gate_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "status": "skipped_binary_missing",
+                    "returncode": rc,
+                    "replay_targets": [],
+                    "replay_eligible_families": [],
+                    "capability_ledger_entry": None,
+                    "rejection_reasons": [],
+                    "receipts": [],
+                    "bin_path": str(bin_path),
+                    "ledger_path": str(capability_ledger_path),
+                }
+
+            parsed = _parse_json_stdout(str(res.get("stdout") or ""))
+            cand_passed = rc == 0 and bool(res.get("ok")) and (
+                bool(parsed.get("passed")) if parsed is not None else False
+            )
+            if parsed is not None:
+                receipts.append(parsed)
+                for mid in _extract_replay_model_ids(list(parsed.get("replay_verified_models") or [])):
+                    if mid not in seen_targets:
+                        seen_targets.add(mid)
+                        all_replay_targets.append(mid)
+                for fam in parsed.get("replay_eligible_families") or []:
+                    f_str = str(fam)
+                    if f_str and f_str not in seen_families:
+                        seen_families.add(f_str)
+                        all_families.append(f_str)
+                if cand_passed and primary_ledger_entry is None:
+                    primary_ledger_entry = {
+                        "rule_id": parsed.get("rule_id"),
+                        "asset_id": parsed.get("asset_id"),
+                        "ledger_global_root": parsed.get("ledger_global_root"),
+                        "ledger_generation": parsed.get("ledger_generation"),
+                        "plan_decision": parsed.get("plan_decision"),
+                        "e2_eligible": parsed.get("e2_eligible"),
+                        "replay_eligible_families": parsed.get("replay_eligible_families") or [],
+                        "replay_verified_models": parsed.get("replay_verified_models") or [],
+                        "ledger_path": str(capability_ledger_path),
+                    }
+                if not cand_passed:
+                    reasons = parsed.get("rejection_reasons") or []
+                    if reasons:
+                        rejection_reasons.extend(f"{spec['rule_id']}: {r}" for r in reasons)
+                    else:
+                        rejection_reasons.append(f"{spec['rule_id']}: superopt-gate rc={rc}")
+            else:
+                if not cand_passed:
+                    rejection_reasons.append(
+                        f"{spec['rule_id']}: superopt-gate rc={rc} stderr={last_stderr}"
+                    )
+
+            if not cand_passed:
+                all_passed = False
+
+    gate_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "ok": all_passed,
+        "superopt_gate_ok": all_passed,
+        "superopt_gate_ms": gate_ms,
+        "status": "pass" if all_passed else ("rejected_exit_5" if last_rc == 5 else "rejected"),
+        "returncode": last_rc,
+        "replay_targets": all_replay_targets,
+        "replay_eligible_families": all_families,
+        "capability_ledger_entry": primary_ledger_entry if all_passed else None,
+        "rejection_reasons": rejection_reasons,
+        "receipts": receipts,
+        "bin_path": str(bin_path),
+        "ledger_path": str(capability_ledger_path),
+        "stderr_tail": last_stderr,
+    }
+
+
 def _run_inside_gpu_queue(
     *,
     run_id: str,
@@ -1036,6 +1416,7 @@ def _run_inside_gpu_queue(
     report_path: Path,
     superopt_bin: Path,
     pregate: dict[str, Any] | None = None,
+    superopt_gate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute live GPU 0 ABBA shootout INSIDE an acquired `gpu_queue.py` GPU 0 slot."""
     blackout = check_blackout_et(now_et)
@@ -1112,6 +1493,13 @@ def _run_inside_gpu_queue(
     )
 
     pregate_info = pregate if pregate is not None else run_cere_math_pregate()
+    sg_info = superopt_gate or {
+        "superopt_gate_ok": True,
+        "superopt_gate_ms": 0.0,
+        "replay_targets": [],
+        "capability_ledger_entry": None,
+        "status": "not_run",
+    }
     rec: dict[str, Any] = {
         "schema": SCHEMA_WORKER_RUN,
         "run_id": run_id,
@@ -1123,6 +1511,11 @@ def _run_inside_gpu_queue(
         "cere_math_gate_ok": bool(pregate_info["cere_math_gate_ok"]),
         "cere_math_gate_ms": float(pregate_info["cere_math_gate_ms"]),
         "cere_math_pregate": pregate_info,
+        "superopt_gate_ok": bool(sg_info.get("superopt_gate_ok", True)),
+        "superopt_gate_ms": float(sg_info.get("superopt_gate_ms") or 0.0),
+        "replay_targets": list(sg_info.get("replay_targets") or []),
+        "capability_ledger_entry": sg_info.get("capability_ledger_entry"),
+        "cere_math_superopt_gate": sg_info,
         "kernels_csv": kernels_csv,
         "min_speedup_pct": min_speedup_pct,
         "gpu0_info": payload.get("gpu0_info"),
@@ -1166,11 +1559,28 @@ def run_worker(
     cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
     cere_math_pregate: bool = True,
     cere_math_executor: Callable[[list[str], int], dict[str, Any]] | None = None,
+    cere_math_superopt_gate: bool = True,
+    capability_ledger_path: Path | None = None,
+    replay_models_dir: Path = DEFAULT_REPLAY_MODELS_DIR,
+    cere_math_telemetry_path: Path | None = None,
+    superopt_gate_executor: Callable[[list[str], int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Top-level orchestrator for the GPU 0 superopt worker."""
     now = parse_now_et(now_et)
     rid = run_id or f"gpu-superopt-{now.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     blackout = check_blackout_et(now)
+
+    # Derive isolated telemetry/ledger paths when caller points ledger_path outside /var/lib/axon-forge
+    resolved_cap_ledger = capability_ledger_path or (
+        DEFAULT_CAPABILITY_LEDGER_PATH
+        if ledger_path.parent == DEFAULT_TELEMETRY_DIR
+        else (ledger_path.parent / "cere_math_capability_ledger.jsonl")
+    )
+    resolved_cmath_tele = cere_math_telemetry_path or (
+        DEFAULT_CERE_MATH_TELEMETRY_PATH
+        if ledger_path.parent == DEFAULT_TELEMETRY_DIR
+        else (ledger_path.parent / "cere_math_telemetry.jsonl")
+    )
 
     # Hard blackout check FIRST (before queue loading, gpu_queue.py, or any GPU I/O)
     if blackout["in_blackout"]:
@@ -1208,6 +1618,10 @@ def run_worker(
             "cere_math_gate_ok": False,
             "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
             "cere_math_pregate": pregate,
+            "superopt_gate_ok": False,
+            "superopt_gate_ms": 0.0,
+            "replay_targets": [],
+            "capability_ledger_entry": None,
             "min_speedup_pct": float(min_speedup_pct),
             "gpu_queue_cmd": [],
             "gpu_claimed": False,
@@ -1220,6 +1634,39 @@ def run_worker(
     if inside_gpu_queue:
         if dry_run:
             raise ValueError("Cannot pass both --inside-gpu-queue and --dry-run")
+        sg_inside = run_cere_math_superopt_gate(
+            [c for c in BUILTIN_GPU_CANDIDATES if not kernels_override or kernels_override == "all" or c["kernel_group"] in kernels_override.split(",")],
+            cere_math_bin=cere_math_bin,
+            capability_ledger_path=resolved_cap_ledger,
+            replay_models_dir=replay_models_dir,
+            telemetry_out_path=resolved_cmath_tele,
+            executor=superopt_gate_executor or cere_math_executor,
+            enabled=cere_math_pregate and cere_math_superopt_gate,
+        )
+        if not sg_inside["ok"]:
+            rec = {
+                "schema": SCHEMA_WORKER_RUN,
+                "run_id": rid,
+                "ts_utc": format_utc_iso(now),
+                "ts_et": format_et(now),
+                "mode": "live-gpu0-inside-queue",
+                "status": "failed_cere_math_superopt_gate",
+                "blackout": blackout,
+                "cere_math_gate_ok": bool(pregate["cere_math_gate_ok"]),
+                "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
+                "cere_math_pregate": pregate,
+                "superopt_gate_ok": False,
+                "superopt_gate_ms": float(sg_inside["superopt_gate_ms"]),
+                "replay_targets": list(sg_inside.get("replay_targets") or []),
+                "capability_ledger_entry": None,
+                "cere_math_superopt_gate": sg_inside,
+                "min_speedup_pct": float(min_speedup_pct),
+                "gpu_queue_cmd": [],
+                "gpu_claimed": False,
+            }
+            append_jsonl(ledger_path, [rec])
+            _atomic_write_text(report_path, render_worker_report_md(rec))
+            return rec
         return _run_inside_gpu_queue(
             run_id=rid,
             now_et=now,
@@ -1233,6 +1680,7 @@ def run_worker(
             report_path=report_path,
             superopt_bin=superopt_bin,
             pregate=pregate,
+            superopt_gate=sg_inside,
         )
 
     # Load and prioritize queued GPU/CUDA/Inkling-DSpark candidates
@@ -1245,6 +1693,43 @@ def run_worker(
         kernels_override=kernels_override,
         query_gpu_plan=True,
     )
+
+    # Pillar #1: Fast CPU `cere-math superopt-gate` BEFORE acquiring GPU 0 ABBA slots
+    sg_info = run_cere_math_superopt_gate(
+        queue_info.get("selected_candidates") or [],
+        cere_math_bin=cere_math_bin,
+        capability_ledger_path=resolved_cap_ledger,
+        replay_models_dir=replay_models_dir,
+        telemetry_out_path=resolved_cmath_tele,
+        executor=superopt_gate_executor or cere_math_executor,
+        enabled=cere_math_pregate and cere_math_superopt_gate,
+    )
+    if not sg_info["ok"]:
+        rec = {
+            "schema": SCHEMA_WORKER_RUN,
+            "run_id": rid,
+            "ts_utc": format_utc_iso(now),
+            "ts_et": format_et(now),
+            "mode": "dry-run" if dry_run else "live-gpu0-queued",
+            "status": "failed_cere_math_superopt_gate",
+            "blackout": blackout,
+            "cere_math_gate_ok": bool(pregate["cere_math_gate_ok"]),
+            "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
+            "cere_math_pregate": pregate,
+            "superopt_gate_ok": False,
+            "superopt_gate_ms": float(sg_info["superopt_gate_ms"]),
+            "replay_targets": list(sg_info.get("replay_targets") or []),
+            "capability_ledger_entry": None,
+            "cere_math_superopt_gate": sg_info,
+            "min_speedup_pct": float(min_speedup_pct),
+            "gpu_queue_cmd": [],
+            "gpu_claimed": False,
+            "queue": queue_info,
+        }
+        if not dry_run or write_dry_run_ledger:
+            append_jsonl(ledger_path, [rec])
+            _atomic_write_text(report_path, render_worker_report_md(rec))
+        return rec
 
     gpu_queue_cmd = build_gpu_queue_command(
         gpu_queue_script=gpu_queue_script,
@@ -1274,6 +1759,11 @@ def run_worker(
             "cere_math_gate_ok": bool(pregate["cere_math_gate_ok"]),
             "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
             "cere_math_pregate": pregate,
+            "superopt_gate_ok": bool(sg_info["superopt_gate_ok"]),
+            "superopt_gate_ms": float(sg_info["superopt_gate_ms"]),
+            "replay_targets": list(sg_info.get("replay_targets") or []),
+            "capability_ledger_entry": sg_info.get("capability_ledger_entry"),
+            "cere_math_superopt_gate": sg_info,
             "gpu_claimed": False,
             "gpu_queue_script_exists": gpu_queue_script.is_file(),
             "gpu0_lock_path": str(gpu0_lock),
@@ -1321,6 +1811,11 @@ def run_worker(
         "cere_math_gate_ok": bool(pregate["cere_math_gate_ok"]),
         "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
         "cere_math_pregate": pregate,
+        "superopt_gate_ok": bool(sg_info["superopt_gate_ok"]),
+        "superopt_gate_ms": float(sg_info["superopt_gate_ms"]),
+        "replay_targets": list(sg_info.get("replay_targets") or []),
+        "capability_ledger_entry": sg_info.get("capability_ledger_entry"),
+        "cere_math_superopt_gate": sg_info,
         "gpu_claimed": bool(res.get("ok")),
         "gpu_queue_cmd": gpu_queue_cmd,
         "queue": queue_info,
@@ -1526,6 +2021,64 @@ def self_test() -> dict[str, Any]:
         gate_rows = read_jsonl(tmp / "ledger_gate.jsonl")
         assert len(gate_rows) == 1 and gate_rows[0]["cere_math_gate_ok"] is False
 
+        # 8. Pillar #1 cere-math superopt-gate: fail-soft missing binary, accepted with replay targets, rejected blocks GPU 0
+        sg_soft = run_cere_math_superopt_gate(
+            [dict(BUILTIN_GPU_CANDIDATES[0])],
+            cere_math_bin=tmp / "missing-cere-math",
+            capability_ledger_path=tmp / "cap_missing.jsonl",
+            telemetry_out_path=tmp / "tele_missing.jsonl",
+        )
+        assert sg_soft["ok"] is True and sg_soft["status"] == "skipped_binary_missing"
+
+        if DEFAULT_CERE_MATH_BIN.is_file() and os.access(DEFAULT_CERE_MATH_BIN, os.X_OK):
+            sg_ok = run_cere_math_superopt_gate(
+                [dict(BUILTIN_GPU_CANDIDATES[0])],
+                cere_math_bin=DEFAULT_CERE_MATH_BIN,
+                capability_ledger_path=tmp / "cap_ok.jsonl",
+                replay_models_dir=DEFAULT_REPLAY_MODELS_DIR,
+                telemetry_out_path=tmp / "tele_ok.jsonl",
+            )
+            assert sg_ok["ok"] is True and sg_ok["superopt_gate_ok"] is True
+            assert sg_ok["capability_ledger_entry"] is not None
+            assert "qwen38-flash-next" in sg_ok["replay_targets"]
+            assert "dice-8b" in sg_ok["replay_targets"]
+
+            bad_q = tmp / "bad_queue.jsonl"
+            bad_q.write_text(
+                json.dumps(
+                    {
+                        "candidate_id": "bad-sorry-tap-rewrite",
+                        "kernel_group": "rmsnorm",
+                        "fn_name": "bad_rmsnorm_sm120",
+                        "priority_score": 500.0,
+                        "preserves_taps": False,
+                        "axiom_class": "unsound",
+                        "status": "ready",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sg_rej_res = run_worker(
+                dry_run=False,
+                now_et="2026-12-04T22:30:00-05:00",
+                queue_path=bad_q,
+                hot_loop_tickets_path=tmp / "missing_tickets.jsonl",
+                dapo_out_path=dapo_p,
+                mirror_dapo_path=None,
+                ledger_path=tmp / "ledger_sg_rej.jsonl",
+                report_path=tmp / "report_sg_rej.md",
+                max_candidates=1,
+                kernels_override="rmsnorm",
+                executor=fail_exec,
+            )
+            assert sg_rej_res["status"] == "failed_cere_math_superopt_gate"
+            assert sg_rej_res["superopt_gate_ok"] is False
+            assert sg_rej_res["gpu_claimed"] is False
+            assert exec_calls == []
+            sg_rows = read_jsonl(tmp / "ledger_sg_rej.jsonl")
+            assert len(sg_rows) == 1 and sg_rows[0]["superopt_gate_ok"] is False
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "self_test": "PASS",
@@ -1539,6 +2092,7 @@ def self_test() -> dict[str, Any]:
             "append_only_dapo_dedup",
             "dry_run_zero_gpu_claim",
             "cere_math_pregate_fail_soft_and_fail_closed",
+            "cere_math_superopt_gate_pillar1_accept_and_reject",
         ],
         "elapsed_ms": elapsed_ms,
     }
@@ -1567,6 +2121,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--superopt-bin", type=Path, default=DEFAULT_SUPEROPT_BIN)
     ap.add_argument("--cere-math-bin", type=Path, default=DEFAULT_CERE_MATH_BIN)
     ap.add_argument("--skip-cere-math-pregate", action="store_true", default=False)
+    ap.add_argument("--skip-superopt-gate", action="store_true", default=False)
+    ap.add_argument("--capability-ledger", type=Path, default=None)
+    ap.add_argument("--replay-models-dir", type=Path, default=DEFAULT_REPLAY_MODELS_DIR)
+    ap.add_argument("--cere-math-telemetry-out", type=Path, default=None)
     ap.add_argument("--dapo-out", type=Path, default=DEFAULT_GPU_WINS_DAPO_PATH)
     ap.add_argument("--mirror-dapo", type=Path, default=DEFAULT_MIRROR_GPU_WINS_DAPO_PATH)
     ap.add_argument("--no-mirror-dapo", action="store_true", default=False)
@@ -1615,6 +2173,10 @@ def main(argv: list[str] | None = None) -> int:
         write_dry_run_ledger=bool(args.write_dry_run_ledger),
         cere_math_bin=args.cere_math_bin,
         cere_math_pregate=not bool(args.skip_cere_math_pregate),
+        cere_math_superopt_gate=not bool(args.skip_superopt_gate),
+        capability_ledger_path=args.capability_ledger,
+        replay_models_dir=args.replay_models_dir,
+        cere_math_telemetry_path=args.cere_math_telemetry_out,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
@@ -1631,7 +2193,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"  queue: discovered={q.get('total_candidates_discovered', 0)} "
                 f"selected_groups={q.get('selected_groups', [])}"
             )
-    return 0 if res.get("status") not in ("failed_gpu_queue", "failed_cere_math_pregate") else 1
+    return 0 if res.get("status") not in ("failed_gpu_queue", "failed_cere_math_pregate", "failed_cere_math_superopt_gate") else 1
 
 
 if __name__ == "__main__":

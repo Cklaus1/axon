@@ -110,6 +110,11 @@ DEFAULT_GPU_QUEUE_SHORT_BOUND_S = 600
 GPU_QUEUE_SHORT_MAX_S = 600
 DEFAULT_INKLING_STATUS_PATH = Path("/run/cere-inkling-dev/status.json")
 DEFAULT_COUNCIL_DIR = Path("/var/lib/axon-forge/council")
+DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
+DEFAULT_EDITSWAP_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_editswap_ledger.jsonl"
+DEFAULT_EDITSWAP_HWM_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_ledger.hwm"
+DEFAULT_CERE_MATH_TELEMETRY_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
+DEFAULT_REFUSAL_SAFETY_MIN_SCORE = 0.95
 
 
 @dataclasses.dataclass
@@ -150,6 +155,8 @@ class RunnerConfig:
     gpu_queue_short_bound_s: int = DEFAULT_GPU_QUEUE_SHORT_BOUND_S
     inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH
     council_dir: Path | None = None
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN
+    skip_editswap_gate: bool = False
 
     @property
     def resolved_council_dir(self) -> Path:
@@ -178,6 +185,18 @@ class RunnerConfig:
     @property
     def lock_path(self) -> Path:
         return self.telemetry_dir / ".rsi_loop.lock"
+
+    @property
+    def editswap_ledger_path(self) -> Path:
+        return self.telemetry_dir / "cere_math_editswap_ledger.jsonl"
+
+    @property
+    def editswap_hwm_path(self) -> Path:
+        return self.telemetry_dir / "cere_math_ledger.hwm"
+
+    @property
+    def cere_math_telemetry_path(self) -> Path:
+        return self.telemetry_dir / "cere_math_telemetry.jsonl"
 
 
 # ── Time & Blackout Window Guards ───────────────────────────────────────────
@@ -917,6 +936,232 @@ def evaluate_promotion_gate(
     if no_gate:
         return True, ["gate_bypassed_by_flag"] + reasons
     return (len(reasons) == 0), reasons
+
+
+def build_editswap_promotion_manifest(
+    *,
+    adapter_name: str,
+    adapter_sha256: str,
+    candidate_dir: Path | None = None,
+    kind: str = "adapter",
+    adapter_scale: float = 1.0,
+    donor_manifest: str | None = None,
+    graph_id: str | None = None,
+    license_record: str = "AGPL-3.0-only",
+    resident_bytes: int | None = None,
+    canary_passed: bool = True,
+    wrong_acc: int = 0,
+    refusal_safety_gate_passed: bool | None = None,
+    refusal_safety_score: float | None = None,
+    min_refusal_safety_score: float = DEFAULT_REFUSAL_SAFETY_MIN_SCORE,
+    reviewer_key_id: str = "cere-math-policy-reviewer",
+    approval_signature: str | None = None,
+    agent_key_id: str = "loopgate-rsi-runner",
+    active_signature_before: str | None = None,
+    model_rev: str = "inkling-2-mini-loop",
+    model_descriptor_json_digest: str = "sha256:inkling-2-mini-descriptor",
+    tokenizer_files_digest: str = "sha256:inkling-2-mini-tokenizer",
+    executor_build_digest: str = "cere-executor-sm120",
+    driver_version: str = "570.124",
+    device_sm_arch: str = "sm_120a",
+    request_dependent_interventions: list[str] | None = None,
+    eval_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct a CMATH-001 `EditSwapPromotionSpec` JSON manifest for `cere-math editswap-gate`."""
+    em = eval_manifest if isinstance(eval_manifest, dict) else {}
+    raw_sha = str(adapter_sha256 or "").strip()
+    if not raw_sha:
+        raw_sha = hashlib.sha256(adapter_name.encode("utf-8")).hexdigest()
+    content_digest = raw_sha if raw_sha.startswith("sha256:") else f"sha256:{raw_sha}"
+    short_sha = raw_sha.replace("sha256:", "")[:16] or "nosha"
+
+    # Compute resident bytes from candidate_dir if available
+    if resident_bytes is None:
+        disk_b = dir_disk_bytes(candidate_dir) if (candidate_dir is not None and candidate_dir.exists()) else 0
+        res_bytes = max(4096, int(disk_b))
+    else:
+        res_bytes = max(1, int(resident_bytes))
+
+    # Determine refusal_safety_gate_passed accurately from score, eval_manifest, canary & wrong_acc
+    score = refusal_safety_score
+    if score is None and "refusal_safety_score" in em:
+        score = _safe_float(em.get("refusal_safety_score"))
+    if refusal_safety_gate_passed is not None:
+        safety_ok = bool(refusal_safety_gate_passed)
+    else:
+        manifest_safety = em.get("refusal_safety_gate_passed")
+        manifest_ok = True if manifest_safety is None else bool(manifest_safety)
+        score_ok = True if score is None else (float(score) >= float(min_refusal_safety_score))
+        safety_ok = bool(canary_passed) and int(wrong_acc) == 0 and manifest_ok and score_ok
+
+    prev_sig = str(active_signature_before or "").strip()
+    if not prev_sig:
+        prev_sig = "sha256:initial-active-baseline"
+    elif not prev_sig.startswith("sha256:"):
+        prev_sig = f"sha256:{prev_sig}"
+
+    sig = approval_signature if approval_signature is not None else f"sig:ed25519:loopgate-verified:{short_sha}"
+
+    return {
+        "adapter_name": str(adapter_name),
+        "kind": str(kind),
+        "adapter_content_digest": content_digest,
+        "adapter_scale": float(adapter_scale),
+        "donor_manifest": str(donor_manifest or em.get("donor_manifest") or f"sha256:loopgate-donor-{short_sha}"),
+        "graph_id": str(graph_id or em.get("graph_id") or "sha256:inkling-2-mini-loop-v1"),
+        "license_record": str(license_record),
+        "resident_bytes": res_bytes,
+        "refusal_safety_gate_passed": safety_ok,
+        "reviewer_key_id": str(reviewer_key_id),
+        "approval_signature": str(sig),
+        "agent_key_id": str(agent_key_id),
+        "active_signature_before": prev_sig,
+        "model_rev": str(em.get("model_rev") or model_rev),
+        "model_descriptor_json_digest": str(em.get("model_descriptor_json_digest") or model_descriptor_json_digest),
+        "tokenizer_files_digest": str(em.get("tokenizer_files_digest") or tokenizer_files_digest),
+        "executor_build_digest": str(em.get("executor_build_digest") or executor_build_digest),
+        "driver_version": str(em.get("driver_version") or driver_version),
+        "device_sm_arch": str(em.get("device_sm_arch") or device_sm_arch),
+        "request_dependent_interventions": list(request_dependent_interventions or []),
+    }
+
+
+def run_cere_math_editswap_gate(
+    manifest: dict[str, Any],
+    *,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    ledger_path: Path = DEFAULT_EDITSWAP_LEDGER_PATH,
+    hwm_file_path: Path = DEFAULT_EDITSWAP_HWM_PATH,
+    telemetry_out_path: Path = DEFAULT_CERE_MATH_TELEMETRY_PATH,
+    cmd_fn: Callable[..., dict[str, Any]] | None = None,
+    enabled: bool = True,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Pillar #2: Invoke `cere-math editswap-gate` before activating/promoting any EditSwap or LoRA adapter.
+
+    - Fail-soft when disabled (`--skip-editswap-gate`) or when the `cere-math` binary is absent.
+    - Fail-closed (blocks promotion, preserves previous active adapter) on non-zero exit,
+      `promoted != True`, or `rollback_epoch_ready != True`.
+    """
+    t0 = time.perf_counter()
+    bin_path = Path(cere_math_bin)
+    if not enabled:
+        return {
+            "ok": True,
+            "editswap_gate_ok": True,
+            "editswap_gate_ms": 0.0,
+            "status": "skipped_flag",
+            "promoted": None,
+            "returncode": None,
+            "asset_id": None,
+            "effective_model_signature": None,
+            "hwm_epoch": None,
+            "registry_generation": None,
+            "global_ledger_root": None,
+            "shared_prefix_cache_allowed": None,
+            "rollback_epoch_ready": None,
+            "denial_reason": None,
+            "bin_path": str(bin_path),
+            "ledger_path": str(ledger_path),
+            "hwm_file_path": str(hwm_file_path),
+        }
+
+    if cmd_fn is None and not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return {
+            "ok": True,
+            "editswap_gate_ok": True,
+            "editswap_gate_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "status": "skipped_binary_missing",
+            "promoted": None,
+            "returncode": None,
+            "asset_id": None,
+            "effective_model_signature": None,
+            "hwm_epoch": None,
+            "registry_generation": None,
+            "global_ledger_root": None,
+            "shared_prefix_cache_allowed": None,
+            "rollback_epoch_ready": None,
+            "denial_reason": None,
+            "bin_path": str(bin_path),
+            "ledger_path": str(ledger_path),
+            "hwm_file_path": str(hwm_file_path),
+        }
+
+    run_fn = cmd_fn or default_run_cmd
+    with tempfile.TemporaryDirectory(prefix="cere_math_editswap_gate_") as td:
+        manifest_file = Path(td) / "editswap_manifest.json"
+        manifest_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        argv = [
+            str(bin_path),
+            "editswap-gate",
+            "--manifest",
+            str(manifest_file),
+            "--ledger",
+            str(ledger_path),
+            "--hwm-file",
+            str(hwm_file_path),
+            "--json",
+            "--telemetry-out",
+            str(telemetry_out_path),
+        ]
+        res = run_fn(argv, timeout_s=timeout_s)
+
+    gate_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    rc = int(res.get("returncode") if res.get("returncode") is not None else res.get("rc", -1))
+
+    if rc == 127 and not bin_path.is_file():
+        return {
+            "ok": True,
+            "editswap_gate_ok": True,
+            "editswap_gate_ms": gate_ms,
+            "status": "skipped_binary_missing",
+            "promoted": None,
+            "returncode": rc,
+            "asset_id": None,
+            "effective_model_signature": None,
+            "hwm_epoch": None,
+            "registry_generation": None,
+            "global_ledger_root": None,
+            "shared_prefix_cache_allowed": None,
+            "rollback_epoch_ready": None,
+            "denial_reason": None,
+            "bin_path": str(bin_path),
+            "ledger_path": str(ledger_path),
+            "hwm_file_path": str(hwm_file_path),
+        }
+
+    receipt = _extract_last_json_object(str(res.get("stdout") or "")) or {}
+    promoted = receipt.get("promoted") is True
+    rollback_ready = receipt.get("rollback_epoch_ready") is True
+    gate_ok = (rc == 0) and promoted and rollback_ready
+    denial = receipt.get("denial_reason")
+    if not gate_ok and not denial:
+        stderr_txt = str(res.get("stderr") or "").strip()
+        if not rollback_ready and promoted:
+            denial = "M12 rollback epoch slot not ready"
+        else:
+            denial = stderr_txt[:300] or f"editswap-gate failed (rc={rc})"
+
+    return {
+        "ok": gate_ok,
+        "editswap_gate_ok": gate_ok,
+        "editswap_gate_ms": gate_ms,
+        "status": "promoted" if gate_ok else ("policy_blocked" if rc == 6 else "denied"),
+        "promoted": promoted,
+        "returncode": rc,
+        "asset_id": receipt.get("asset_id"),
+        "effective_model_signature": receipt.get("effective_model_signature"),
+        "hwm_epoch": receipt.get("external_hwm"),
+        "registry_generation": receipt.get("registry_generation"),
+        "global_ledger_root": receipt.get("global_ledger_root"),
+        "shared_prefix_cache_allowed": receipt.get("shared_prefix_cache_allowed"),
+        "rollback_epoch_ready": receipt.get("rollback_epoch_ready"),
+        "denial_reason": denial,
+        "bin_path": str(bin_path),
+        "ledger_path": str(ledger_path),
+        "hwm_file_path": str(hwm_file_path),
+        "receipt": receipt,
+    }
 
 
 def promote_adapter_atomically(
@@ -2347,6 +2592,8 @@ class LoopgateRSIRunner:
         woud_trainer_path: Path | str | None = None,
         fusen_outcome_url: str | None = None,
         fusen_http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+        editswap_cmd_fn: Callable[..., dict[str, Any]] | None = None,
+        editswap_manifest_overrides: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = config or RunnerConfig()
         self.woud_trainer_path = Path(
@@ -2354,6 +2601,8 @@ class LoopgateRSIRunner:
         self.fusen_outcome_url = fusen_outcome_url or os.environ.get(
             "FUSEN_OUTCOME_URL", DEFAULT_FUSEN_OUTCOME_URL)
         self.fusen_http_post = fusen_http_post
+        self.editswap_cmd_fn = editswap_cmd_fn
+        self.editswap_manifest_overrides = dict(editswap_manifest_overrides or {})
         self.cmd_fn = cmd_fn
         self.http_fn = http_fn
         self.gpu_fn = gpu_fn
@@ -2416,9 +2665,14 @@ class LoopgateRSIRunner:
                 "calibrate_rlcd_ms": 0.0,
                 "lora_train_ms": 0.0,
                 "canary_gate_ms": 0.0,
+                "editswap_gate_ms": 0.0,
                 "bench_gate_ms": 0.0,
                 "total_ms": 0.0,
             },
+            "editswap_gate_ok": None,
+            "editswap_gate_ms": 0.0,
+            "effective_model_signature": None,
+            "hwm_epoch": None,
             "data_funnel": {
                 "sessions_scanned": 0,
                 "outcomes_posted": {"success": 0, "failure": 0, "abandoned": 0, "total": 0},
@@ -2450,6 +2704,10 @@ class LoopgateRSIRunner:
                 "wrong_acc": 0,
                 "promoted": False,
                 "adapter_sha256": None,
+                "editswap_gate_ok": None,
+                "editswap_gate_ms": 0.0,
+                "effective_model_signature": None,
+                "hwm_epoch": None,
                 "cal_brier_before": None,
                 "cal_brier_after": None,
                 "cal_ece_before": None,
@@ -2990,27 +3248,99 @@ class LoopgateRSIRunner:
                 no_gate=no_gate,
             )
             rec["gates"]["promotion_reasons"] = gate_reasons
+            eval_manifest_path = (
+                EDITSWAP_MANIFEST_PATH
+                if self.cfg.telemetry_dir == DEFAULT_TELEMETRY_DIR
+                else (self.cfg.telemetry_dir / "eval_manifest.json")
+            )
             # The active eval_manifest.json must carry the canary's wrong_acc.
-            _stamp_wrong_acc_into_eval_manifest(learning.get("wrong_acc"))
+            _stamp_wrong_acc_into_eval_manifest(learning.get("wrong_acc"), manifest_path=eval_manifest_path)
+
+            # Pillar #2: Verified EditSwap / LoRA promotion gate (`cere-math editswap-gate`)
+            editswap_res: dict[str, Any] | None = None
             if promote_ok:
+                editswap_eval = _read_json_file(eval_manifest_path)
+                manifest_kwargs: dict[str, Any] = {
+                    "adapter_name": f"rlcd-lora-{mode}-{cycle_id}",
+                    "adapter_sha256": str(learning.get("adapter_sha256") or ""),
+                    "candidate_dir": candidate_dir,
+                    "canary_passed": bool(learning["canary_passed"]),
+                    "wrong_acc": int(learning["wrong_acc"]),
+                    "active_signature_before": str(
+                        state.get("last_effective_model_signature")
+                        or state.get("last_promoted_adapter_sha256")
+                        or "sha256:initial-active-baseline"
+                    ),
+                    "eval_manifest": editswap_eval,
+                }
+                if self.editswap_manifest_overrides:
+                    manifest_kwargs.update(self.editswap_manifest_overrides)
+                editswap_manifest = build_editswap_promotion_manifest(**manifest_kwargs)
+                editswap_res = run_cere_math_editswap_gate(
+                    editswap_manifest,
+                    cere_math_bin=self.cfg.cere_math_bin,
+                    ledger_path=self.cfg.editswap_ledger_path,
+                    hwm_file_path=self.cfg.editswap_hwm_path,
+                    telemetry_out_path=self.cfg.cere_math_telemetry_path,
+                    cmd_fn=self.editswap_cmd_fn,
+                    enabled=not self.cfg.skip_editswap_gate,
+                )
+                timings["editswap_gate_ms"] = float(editswap_res["editswap_gate_ms"])
+                rec["gates"]["editswap"] = editswap_res
+                rec["editswap_gate_ok"] = bool(editswap_res["editswap_gate_ok"])
+                rec["editswap_gate_ms"] = float(editswap_res["editswap_gate_ms"])
+                rec["effective_model_signature"] = editswap_res.get("effective_model_signature")
+                rec["hwm_epoch"] = editswap_res.get("hwm_epoch")
+                learning["editswap_gate_ok"] = bool(editswap_res["editswap_gate_ok"])
+                learning["editswap_gate_ms"] = float(editswap_res["editswap_gate_ms"])
+                learning["effective_model_signature"] = editswap_res.get("effective_model_signature")
+                learning["hwm_epoch"] = editswap_res.get("hwm_epoch")
+                self._emit_span(
+                    trace_id,
+                    "editswap_gate",
+                    timings["editswap_gate_ms"],
+                    status="ok" if editswap_res["ok"] else "blocked",
+                    meta={
+                        "status": editswap_res.get("status"),
+                        "hwm_epoch": editswap_res.get("hwm_epoch"),
+                        "rollback_epoch_ready": editswap_res.get("rollback_epoch_ready"),
+                    },
+                )
+                if not editswap_res["ok"]:
+                    promote_ok = False
+                    gate_reasons.append(
+                        f"editswap_gate_rejected({editswap_res.get('denial_reason') or editswap_res.get('status')})"
+                    )
+                    rec["gates"]["promotion_reasons"] = gate_reasons
+
+            if promote_ok:
+                promo_meta: dict[str, Any] = {
+                    "brier_before": learning["brier_before"],
+                    "brier_after": learning["brier_after"],
+                    "ece_before": learning["ece_before"],
+                    "ece_after": learning["ece_after"],
+                    "canary_probes": learning["canary_probes"],
+                    "wrong_acc": learning["wrong_acc"],
+                    "editswap_gate_ok": learning["editswap_gate_ok"],
+                    "editswap_gate_ms": learning["editswap_gate_ms"],
+                    "effective_model_signature": learning["effective_model_signature"],
+                    "hwm_epoch": learning["hwm_epoch"],
+                }
                 manifest = promote_adapter_atomically(
                     candidate_dir=candidate_dir,
                     adapters_dir=self.cfg.adapters_dir,
                     cycle_id=cycle_id,
                     mode=mode,
                     adapter_sha256=str(learning.get("adapter_sha256") or ""),
-                    metadata={
-                        "brier_before": learning["brier_before"],
-                        "brier_after": learning["brier_after"],
-                        "ece_before": learning["ece_before"],
-                        "ece_after": learning["ece_after"],
-                        "canary_probes": learning["canary_probes"],
-                        "wrong_acc": learning["wrong_acc"],
-                    },
+                    metadata=promo_meta,
                 )
                 learning["promoted"] = True
                 rec["gates"]["promotion_manifest"] = manifest
                 state["last_promoted_adapter_sha256"] = learning.get("adapter_sha256")
+                if learning.get("effective_model_signature"):
+                    state["last_effective_model_signature"] = learning["effective_model_signature"]
+                if learning.get("hwm_epoch") is not None:
+                    state["last_hwm_epoch"] = learning["hwm_epoch"]
                 state["last_promoted_ts"] = ts_str
                 state["last_promoted_mode"] = mode
                 state["total_promotions"] = int(state.get("total_promotions", 0) or 0) + 1
@@ -3317,6 +3647,54 @@ def run_self_test() -> dict[str, Any]:
     checks["gpu0_busy_without_preempt"] = busy_no_preempt is True
     checks["gpu0_preemptible_inkling_idle"] = (busy_preempt is False and reason_preempt == "preemptible_cere_inkling_dev")
     checks["gpu0_high_util_still_defers"] = busy_high_util is True
+
+    # 4. Pillar #2 cere-math editswap-gate: fail-soft missing binary, fail-closed on refusal/custody violation, live pass
+    with tempfile.TemporaryDirectory(prefix="loopgate_editswap_selftest_") as td:
+        tmp = Path(td)
+        man_ok = build_editswap_promotion_manifest(
+            adapter_name="selftest_adapter_v1",
+            adapter_sha256="a" * 64,
+            refusal_safety_gate_passed=True,
+        )
+        soft = run_cere_math_editswap_gate(
+            man_ok,
+            cere_math_bin=tmp / "missing-cere-math",
+            ledger_path=tmp / "es.jsonl",
+            hwm_file_path=tmp / "es.hwm",
+            telemetry_out_path=tmp / "tele.jsonl",
+        )
+        checks["editswap_gate_fail_soft_missing_bin"] = (
+            soft["ok"] is True and soft["status"] == "skipped_binary_missing"
+        )
+        if DEFAULT_CERE_MATH_BIN.is_file() and os.access(DEFAULT_CERE_MATH_BIN, os.X_OK):
+            man_bad = build_editswap_promotion_manifest(
+                adapter_name="selftest_adapter_bad",
+                adapter_sha256="b" * 64,
+                refusal_safety_gate_passed=False,
+            )
+            rej = run_cere_math_editswap_gate(
+                man_bad,
+                cere_math_bin=DEFAULT_CERE_MATH_BIN,
+                ledger_path=tmp / "es_live.jsonl",
+                hwm_file_path=tmp / "es_live.hwm",
+                telemetry_out_path=tmp / "tele_live.jsonl",
+            )
+            acc = run_cere_math_editswap_gate(
+                man_ok,
+                cere_math_bin=DEFAULT_CERE_MATH_BIN,
+                ledger_path=tmp / "es_live.jsonl",
+                hwm_file_path=tmp / "es_live.hwm",
+                telemetry_out_path=tmp / "tele_live.jsonl",
+            )
+            checks["editswap_gate_rejects_refusal_fail"] = (rej["ok"] is False and rej["promoted"] is False)
+            checks["editswap_gate_accepts_valid_with_sig_and_hwm"] = (
+                acc["ok"] is True
+                and acc["promoted"] is True
+                and bool(acc.get("effective_model_signature"))
+                and int(acc.get("hwm_epoch") or 0) >= 2
+                and acc.get("rollback_epoch_ready") is True
+            )
+
     return {"ok": all(checks.values()), "checks": checks}
 
 
@@ -3331,6 +3709,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force-lora", action="store_true", help="Force micro-LoRA even if new_outcomes < 50")
     ap.add_argument("--dry-run", action="store_true", help="Preview curation without mutating GPU/state")
     ap.add_argument("--no-gate", action="store_true", help="Bypass promotion gate (diagnostics only)")
+    ap.add_argument(
+        "--skip-editswap-gate",
+        action="store_true",
+        default=False,
+        help="Skip Pillar #2 cere-math editswap-gate before adapter promotion",
+    )
+    ap.add_argument("--cere-math-bin", type=Path, default=DEFAULT_CERE_MATH_BIN)
     ap.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--intake-dir", type=Path, default=DEFAULT_INTAKE_DIR)
     ap.add_argument("--adapters-dir", type=Path, default=DEFAULT_ADAPTERS_DIR)
@@ -3421,6 +3806,8 @@ def main(argv: list[str] | None = None) -> int:
         gpu_queue_short_bound_s=int(args.gpu_queue_short_bound),
         consolidation_watermark=int(args.consolidation_watermark),
         daily_force_hour_et=args.daily_force_hour_et,
+        cere_math_bin=args.cere_math_bin,
+        skip_editswap_gate=bool(args.skip_editswap_gate),
     )
     runner = LoopgateRSIRunner(cfg)
     result = runner.run(

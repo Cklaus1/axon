@@ -11,6 +11,7 @@ Unit tests for:
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import fcntl
 import json
@@ -774,6 +775,173 @@ class TestTrainloopBridgeV4OutcomesAndWaitFilter(unittest.TestCase):
             # Gap #3: failure_recovery_dpo.jsonl must NOT be 0 bytes after wave5-data-ops wrote 0 pairs!
             fr_path = cfg.intake_dir / "failure_recovery_dpo.jsonl"
             self.assertTrue(fr_path.is_file() and fr_path.stat().st_size > 0)
+
+    def test_pillar2_editswap_gate_promotes_and_blocks_preserving_previous_adapter(self) -> None:
+        if not rsi.DEFAULT_CERE_MATH_BIN.is_file():
+            self.skipTest("live cere-math binary not present")
+
+        # 1. CLI flag --skip-editswap-gate parsing
+        ap = rsi.build_arg_parser()
+        ns_default = ap.parse_args(["--mode", "fast"])
+        self.assertFalse(ns_default.skip_editswap_gate)
+        ns_skip = ap.parse_args(["--mode", "fast", "--skip-editswap-gate"])
+        self.assertTrue(ns_skip.skip_editswap_gate)
+
+        # 2. Fail-soft when binary missing
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man = rsi.build_editswap_promotion_manifest(
+                adapter_name="test_missing_bin",
+                adapter_sha256="1" * 64,
+                refusal_safety_gate_passed=True,
+            )
+            soft = rsi.run_cere_math_editswap_gate(
+                man,
+                cere_math_bin=root / "nonexistent-cere-math",
+                ledger_path=root / "es.jsonl",
+                hwm_file_path=root / "es.hwm",
+                telemetry_out_path=root / "tele.jsonl",
+            )
+            self.assertTrue(soft["ok"])
+            self.assertTrue(soft["editswap_gate_ok"])
+            self.assertEqual(soft["status"], "skipped_binary_missing")
+
+            # 3. Full end-to-end promotion through LoopgateRSIRunner with live cere-math binary
+            cfg = rsi.RunnerConfig(
+                telemetry_dir=root / "tele",
+                intake_dir=root / "intake",
+                adapters_dir=root / "adapters",
+                capture_dir=root / "cap",
+                council_dir=root / "council",
+                lora_outcome_watermark=5,
+            )
+            cfg.intake_dir.mkdir(parents=True)
+            cfg.capture_dir.mkdir(parents=True)
+            (cfg.intake_dir / "trainloop_verified_trajectories.jsonl").write_text(
+                json.dumps({"task_id": "t1", "prompt": "p", "chosen": "c", "rejected": "r", "verified": True}) + "\n",
+                encoding="utf-8",
+            )
+            # Pre-seed candidate adapter dir so resident_bytes > 0
+            cand_dir = cfg.adapters_dir / "rlcd-lora-candidate"
+            cand_dir.mkdir(parents=True)
+            (cand_dir / "adapter.bin").write_bytes(b"v1-weights" * 512)
+
+            sha_box = {"sha": "a" * 64}
+
+            def mock_cmd(cmd: list[str], **_: Any) -> dict[str, Any]:
+                joined = " ".join(cmd)
+                if "auto-outcomes.js" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({"sessions_scanned": 2, "posted_success": 2, "posted_failure": 0, "posted_abandoned": 0}), "stderr": ""}
+                if "curate.js" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({"curated_examples": 20, "outcome_backed_examples": 20, "outcome_backed_pct": 100.0, "positive_examples": 15, "negative_examples": 5, "outcomes_loaded": 20}), "stderr": ""}
+                if "trainloop_bridge.py" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({"tool_recovery_chains_harvested": 1, "resolved_preference_pairs_harvested": 1, "exported_trajectories_count": 2}), "stderr": ""}
+                return {"returncode": 0, "stdout": "{}", "stderr": ""}
+
+            def mock_http(method: str, url: str, payload: Any = None, **_: Any):
+                if "calibrate_rlcd" in url:
+                    return 200, {"brier_before": 0.24, "brier_after": 0.20, "ece_before": 0.12, "ece_after": 0.09}
+                if "train_rlcd_lora" in url:
+                    return 200, {
+                        "status": "ok",
+                        "brier_before": 0.22,
+                        "brier_after": 0.15,
+                        "ece_before": 0.10,
+                        "ece_after": 0.06,
+                        "adapter_sha256": sha_box["sha"],
+                        "samples": 20,
+                    }
+                return 200, {"status": "ok"}
+
+            # Cycle 1: valid manifest -> promoted, active_manifest updated, HWM written
+            runner_ok = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=mock_cmd,
+                http_fn=mock_http,
+                gpu_fn=lambda: {"power_w": 80.0, "gpu_mem_mb": 4000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: dt.datetime(2026, 12, 5, 14, 0, tzinfo=dt.timezone.utc),
+            )
+            res1 = runner_ok.run(mode="fast", force_lora=True)
+            self.assertTrue(res1["learning"]["promoted"])
+            self.assertTrue(res1["editswap_gate_ok"])
+            self.assertIsInstance(res1["editswap_gate_ms"], float)
+            self.assertTrue(str(res1["effective_model_signature"]).startswith("sha256:"))
+            self.assertGreaterEqual(int(res1["hwm_epoch"]), 2)
+            self.assertTrue(cfg.editswap_ledger_path.is_file())
+            self.assertTrue(cfg.editswap_hwm_path.is_file())
+            self.assertTrue(cfg.cere_math_telemetry_path.is_file())
+            active_manifest_path = cfg.adapters_dir / "active_manifest.json"
+            prev_active = json.loads(active_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(prev_active["adapter_sha256"], "a" * 64)
+            prev_hwm = int(res1["hwm_epoch"])
+
+            # Cycle 2: refusal_safety_gate_passed=False -> fail-closed! Blocks promotion & preserves previous active adapter!
+            sha_box["sha"] = "b" * 64
+            runner_bad_safety = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=mock_cmd,
+                http_fn=mock_http,
+                gpu_fn=lambda: {"power_w": 80.0, "gpu_mem_mb": 4000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: dt.datetime(2026, 12, 5, 15, 0, tzinfo=dt.timezone.utc),
+                editswap_manifest_overrides={"refusal_safety_gate_passed": False},
+            )
+            res2 = runner_bad_safety.run(mode="fast", force_lora=True)
+            self.assertFalse(res2["learning"]["promoted"])
+            self.assertFalse(res2["editswap_gate_ok"])
+            self.assertFalse(res2["gates"]["editswap"]["promoted"])
+            self.assertEqual(int(res2["hwm_epoch"]), prev_hwm)
+            # Active adapter MUST remain v1 ("a" * 64)!
+            still_active = json.loads(active_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(still_active["adapter_sha256"], "a" * 64)
+
+            # Cycle 3: custody violation (reviewer_key_id == agent_key_id) -> fail-closed!
+            sha_box["sha"] = "c" * 64
+            runner_bad_custody = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=mock_cmd,
+                http_fn=mock_http,
+                gpu_fn=lambda: {"power_w": 80.0, "gpu_mem_mb": 4000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: dt.datetime(2026, 12, 5, 16, 0, tzinfo=dt.timezone.utc),
+                editswap_manifest_overrides={
+                    "reviewer_key_id": "loopgate-rsi-runner",
+                    "agent_key_id": "loopgate-rsi-runner",
+                },
+            )
+            res3 = runner_bad_custody.run(mode="fast", force_lora=True)
+            self.assertFalse(res3["learning"]["promoted"])
+            self.assertFalse(res3["editswap_gate_ok"])
+            still_active_2 = json.loads(active_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(still_active_2["adapter_sha256"], "a" * 64)
+
+            # Cycle 4: valid v2 adapter -> promoted & HWM advances strictly > prev_hwm!
+            sha_box["sha"] = "d" * 64
+            runner_ok2 = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=mock_cmd,
+                http_fn=mock_http,
+                gpu_fn=lambda: {"power_w": 80.0, "gpu_mem_mb": 4000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: dt.datetime(2026, 12, 5, 17, 0, tzinfo=dt.timezone.utc),
+            )
+            res4 = runner_ok2.run(mode="fast", force_lora=True)
+            self.assertTrue(res4["learning"]["promoted"])
+            self.assertTrue(res4["editswap_gate_ok"])
+            self.assertGreater(int(res4["hwm_epoch"]), prev_hwm)
+            new_active = json.loads(active_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(new_active["adapter_sha256"], "d" * 64)
+
+            # Cycle 5: skip_editswap_gate=True bypasses gate cleanly
+            cfg_skip = dataclasses.replace(cfg, skip_editswap_gate=True)
+            sha_box["sha"] = "e" * 64
+            runner_skip = rsi.LoopgateRSIRunner(
+                cfg_skip,
+                cmd_fn=mock_cmd,
+                http_fn=mock_http,
+                gpu_fn=lambda: {"power_w": 80.0, "gpu_mem_mb": 4000.0, "gpu_util_pct": 5.0},
+                now_fn=lambda: dt.datetime(2026, 12, 5, 18, 0, tzinfo=dt.timezone.utc),
+            )
+            res5 = runner_skip.run(mode="fast", force_lora=True)
+            self.assertTrue(res5["learning"]["promoted"])
+            self.assertEqual(res5["gates"]["editswap"]["status"], "skipped_flag")
 
 
 if __name__ == "__main__":

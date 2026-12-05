@@ -68,6 +68,8 @@ DEFAULT_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "superopt_pr_factory_ledger.jsonl"
 DEFAULT_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "axon_tools_perf_baseline.json"
 DEFAULT_DEV_EVENTS_PATH = Path("/var/log/cere-inkling-dev/events.jsonl")
 DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
+DEFAULT_ORACLE_RLVR_PATH = Path("/var/lib/axon-forge/trainloop-intake/cere_math_oracle_rlvr.jsonl")
+DEFAULT_CERE_MATH_TELEMETRY_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
 
 GIT_AUTHOR_NAME = "cklaus"
 GIT_AUTHOR_EMAIL = "cklaus@fusen.world"
@@ -688,34 +690,45 @@ def build_pr_body(
     gate1: dict[str, Any],
     gate2: dict[str, Any],
     ts_et: str,
+    oracle_info: dict[str, Any] | None = None,
 ) -> str:
     tc = gate1.get("test_counts") or {}
-    return "\n".join(
-        [
-            "## Automated Superopt Hot-Loop Optimization (Axon Loop #3 / Gap #5)",
-            "",
-            f"- **Ticket ID:** `{ticket['ticket_id']}`",
-            f"- **Function:** `{ticket.get('fn_name')}` in `{rel_path}` (crate `{ticket.get('crate_or_suite')}`)",
-            f"- **Priority Score:** `{ticket.get('priority_score')}` (goal=`{ticket.get('goal')}`, "
-            f"loops=`{ticket.get('loop_count')}`, depth=`{ticket.get('loop_depth')}`)",
-            f"- **Synthesizer:** `$0` local `micode exec` (`claude-fusen-local`, `--effort low`, single-file scope)",
-            f"- **Generated (ET):** `{ts_et}`",
-            "",
-            "### Gate #1 — Cargo Release Tests & Clippy",
-            f"- `cargo test -p {ticket.get('crate_or_suite')} --release`: **PASS** "
-            f"(passed=`{tc.get('passed', 0)}`, failed=`{tc.get('failed', 0)}`, ignored=`{tc.get('ignored', 0)}`, "
-            f"wall=`{gate1.get('test_wall_s', 0)}s`)",
-            f"- `cargo clippy -p {ticket.get('crate_or_suite')} --lib -- -D warnings`: **PASS** "
-            f"(wall=`{gate1.get('clippy_wall_s', 0)}s`)",
-            "",
-            "### Gate #2 — `axon-selfbench --compare` (Frozen Baseline Preserved)",
-            f"- Suite: `{gate2.get('suite', 'n/a')}` (trials=`{gate2.get('trials', 0)}`)",
-            f"- `REGRESSED`: **`{gate2.get('regressed_count', 0)}`**",
-            f"- `FAILED_CORRECTNESS`: **`{gate2.get('failed_correctness_count', 0)}`**",
-            f"- `IMPROVED`: **`{gate2.get('improved_count', 0)}`** | Overall: `{gate2.get('overall_verdict', 'PASS')}`",
-            f"- Frozen baseline SHA256 verified unchanged: `{str(gate2.get('baseline_sha256_verified', ''))[:16]}`",
-        ]
-    )
+    lines = [
+        "## Automated Superopt Hot-Loop Optimization (Axon Loop #3 / Gap #5)",
+        "",
+        f"- **Ticket ID:** `{ticket['ticket_id']}`",
+        f"- **Function:** `{ticket.get('fn_name')}` in `{rel_path}` (crate `{ticket.get('crate_or_suite')}`)",
+        f"- **Priority Score:** `{ticket.get('priority_score')}` (goal=`{ticket.get('goal')}`, "
+        f"loops=`{ticket.get('loop_count')}`, depth=`{ticket.get('loop_depth')}`)",
+        f"- **Synthesizer:** `$0` local `micode exec` (`claude-fusen-local`, `--effort low`, single-file scope)",
+        f"- **Generated (ET):** `{ts_et}`",
+        "",
+        "### Gate #1 — Cargo Release Tests & Clippy",
+        f"- `cargo test -p {ticket.get('crate_or_suite')} --release`: **PASS** "
+        f"(passed=`{tc.get('passed', 0)}`, failed=`{tc.get('failed', 0)}`, ignored=`{tc.get('ignored', 0)}`, "
+        f"wall=`{gate1.get('test_wall_s', 0)}s`)",
+        f"- `cargo clippy -p {ticket.get('crate_or_suite')} --lib -- -D warnings`: **PASS** "
+        f"(wall=`{gate1.get('clippy_wall_s', 0)}s`)",
+        "",
+        "### Gate #2 — `axon-selfbench --compare` (Frozen Baseline Preserved)",
+        f"- Suite: `{gate2.get('suite', 'n/a')}` (trials=`{gate2.get('trials', 0)}`)",
+        f"- `REGRESSED`: **`{gate2.get('regressed_count', 0)}`**",
+        f"- `FAILED_CORRECTNESS`: **`{gate2.get('failed_correctness_count', 0)}`**",
+        f"- `IMPROVED`: **`{gate2.get('improved_count', 0)}`** | Overall: `{gate2.get('overall_verdict', 'PASS')}`",
+        f"- Frozen baseline SHA256 verified unchanged: `{str(gate2.get('baseline_sha256_verified', ''))[:16]}`",
+    ]
+    if oracle_info is not None:
+        lines.extend(
+            [
+                "",
+                "### Gate #3 — `cere-math oracle-teacher` (CMATH-001 §31 S2A & Patch Hygiene)",
+                f"- Status: `{oracle_info.get('status', 'unknown')}` (`oracle_teacher_ok={oracle_info.get('oracle_teacher_ok')}`, "
+                f"wall=`{oracle_info.get('oracle_teacher_ms', 0.0)} ms`)",
+                f"- Patch hygiene: `{oracle_info.get('patch_hygiene_ok')}` | S2A contracts: `{oracle_info.get('s2a_contracts_ok')}` | "
+                f"RLVR pairs emitted: `{oracle_info.get('rlvr_pairs_emitted', 0)}`",
+            ]
+        )
+    return "\n".join(lines)
 
 
 def run_cere_math_pregate(
@@ -800,6 +813,204 @@ def run_cere_math_pregate(
     }
 
 
+def extract_added_lines_from_git_diff(diff_text: str) -> list[str]:
+    """Extract added code lines (excluding `+++` headers) from a unified `git diff` string."""
+    added: list[str] = []
+    for line in str(diff_text or "").splitlines():
+        if line.startswith("+++"):
+            continue
+        if line.startswith("+"):
+            added.append(line[1:])
+    return added
+
+
+def build_oracle_patch_spec(
+    *,
+    task_id: str,
+    changed_paths: list[str],
+    added_lines: list[str],
+    fn_name: str = "hot_fn",
+    path_condition: str | None = None,
+    safety_property: str | None = None,
+    proposed_delta: str | None = None,
+    safetensors_header_len: int = 128,
+    safetensors_file_size: int = 1024,
+    safetensors_ranges: list[list[int]] | None = None,
+    capture_elements: int = 1024,
+    capture_elem_bytes: int = 4,
+    capture_max_bytes: int = 8192,
+) -> dict[str, Any]:
+    """Build a CMATH-001 §31 `OraclePatchSpec` JSON payload for `cere-math oracle-teacher`."""
+    pc = path_condition or f"target_fn == {fn_name} && scope == single_file"
+    sp = safety_property or "wrong_acc == 0 && checked_arithmetic && patch_hygiene"
+    delta = proposed_delta if proposed_delta is not None else f"(({pc}) AND NOT ({sp}))"
+    ranges = safetensors_ranges if safetensors_ranges is not None else [[0, 256], [256, 512]]
+    return {
+        "task_id": str(task_id),
+        "changed_paths": [str(p) for p in changed_paths],
+        "added_lines": [str(ln) for ln in added_lines],
+        "path_condition": pc,
+        "safety_property": sp,
+        "proposed_delta": delta,
+        "safetensors_header_len": int(safetensors_header_len),
+        "safetensors_file_size": int(safetensors_file_size),
+        "safetensors_ranges": [[int(a), int(b)] for a, b in ranges],
+        "capture_elements": int(capture_elements),
+        "capture_elem_bytes": int(capture_elem_bytes),
+        "capture_max_bytes": int(capture_max_bytes),
+    }
+
+
+def run_cere_math_oracle_teacher(
+    *,
+    task_id: str,
+    changed_paths: list[str],
+    added_lines: list[str],
+    fn_name: str = "hot_fn",
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    emit_rlvr_path: Path = DEFAULT_ORACLE_RLVR_PATH,
+    telemetry_out_path: Path = DEFAULT_CERE_MATH_TELEMETRY_PATH,
+    runner: CmdRunner | None = None,
+    enabled: bool = True,
+    timeout: int = 30,
+    spec_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pillar #3: Invoke `cere-math oracle-teacher` on a candidate PR diff before opening a PR.
+
+    - Enforces patch hygiene (`build.rs`/`#[cfg(test)]`/`exit(0)`), host-derived `RepairDeltaPolicy`,
+      and §31 S2A checked-arithmetic / panic-freedom / non-vacuity.
+    - Emits deduplicated positive or counterexample/repair RLVR pairs into `emit_rlvr_path`.
+    - Fail-soft when disabled or binary missing; fail-closed on non-zero exit or `accepted == False`.
+    """
+    t0 = time.perf_counter()
+    bin_path = Path(cere_math_bin)
+    if not enabled:
+        return {
+            "ok": True,
+            "oracle_teacher_ok": True,
+            "oracle_teacher_ms": 0.0,
+            "status": "skipped_disabled",
+            "returncode": None,
+            "accepted": None,
+            "patch_hygiene_ok": None,
+            "delta_policy_ok": None,
+            "s2a_contracts_ok": None,
+            "violations": [],
+            "rlvr_pairs_emitted": 0,
+            "receipt_hash": None,
+            "emit_rlvr_path": str(emit_rlvr_path),
+            "bin_path": str(bin_path),
+        }
+
+    if runner is None and not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return {
+            "ok": True,
+            "oracle_teacher_ok": True,
+            "oracle_teacher_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "status": "skipped_binary_missing",
+            "returncode": None,
+            "accepted": None,
+            "patch_hygiene_ok": None,
+            "delta_policy_ok": None,
+            "s2a_contracts_ok": None,
+            "violations": [],
+            "rlvr_pairs_emitted": 0,
+            "receipt_hash": None,
+            "emit_rlvr_path": str(emit_rlvr_path),
+            "bin_path": str(bin_path),
+        }
+
+    spec = build_oracle_patch_spec(
+        task_id=task_id,
+        changed_paths=changed_paths,
+        added_lines=added_lines,
+        fn_name=fn_name,
+    )
+    if spec_overrides:
+        spec.update(spec_overrides)
+
+    run_fn = runner or default_runner
+    with tempfile.TemporaryDirectory(prefix="cere_math_oracle_teacher_") as td:
+        patch_path = Path(td) / "patch_diff.json"
+        patch_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        argv = [
+            str(bin_path),
+            "oracle-teacher",
+            "--patch-diff",
+            str(patch_path),
+            "--emit-rlvr",
+            str(emit_rlvr_path),
+            "--json",
+            "--telemetry-out",
+            str(telemetry_out_path),
+        ]
+        res = run_fn(argv, timeout=timeout)
+
+    oracle_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    rc = int(res.get("returncode") if res.get("returncode") is not None else res.get("rc", -1))
+
+    if rc == 127 and not bin_path.is_file():
+        return {
+            "ok": True,
+            "oracle_teacher_ok": True,
+            "oracle_teacher_ms": oracle_ms,
+            "status": "skipped_binary_missing",
+            "returncode": rc,
+            "accepted": None,
+            "patch_hygiene_ok": None,
+            "delta_policy_ok": None,
+            "s2a_contracts_ok": None,
+            "violations": [],
+            "rlvr_pairs_emitted": 0,
+            "receipt_hash": None,
+            "emit_rlvr_path": str(emit_rlvr_path),
+            "bin_path": str(bin_path),
+        }
+
+    parsed: dict[str, Any] | None = None
+    raw_out = str(res.get("stdout") or "").strip()
+    if raw_out:
+        try:
+            obj = json.loads(raw_out)
+            if isinstance(obj, dict):
+                parsed = obj
+        except json.JSONDecodeError:
+            idx = raw_out.find("{")
+            if idx >= 0:
+                try:
+                    obj = json.loads(raw_out[idx:])
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except json.JSONDecodeError:
+                    parsed = None
+
+    accepted = bool(parsed.get("accepted")) if parsed is not None else False
+    gate_ok = (rc == 0) and bool(res.get("ok")) and accepted
+    violations = list((parsed or {}).get("violations") or [])
+    if not gate_ok and not violations:
+        stderr_txt = str(res.get("stderr") or "").strip()
+        violations.append(stderr_txt[:300] or f"oracle-teacher failed (rc={rc})")
+
+    return {
+        "ok": gate_ok,
+        "oracle_teacher_ok": gate_ok,
+        "oracle_teacher_ms": oracle_ms,
+        "status": "accepted" if gate_ok else ("rejected_exit_5" if rc == 5 else "rejected"),
+        "returncode": rc,
+        "accepted": accepted,
+        "patch_hygiene_ok": (parsed or {}).get("patch_hygiene_ok"),
+        "delta_policy_ok": (parsed or {}).get("delta_policy_ok"),
+        "s2a_contracts_ok": (parsed or {}).get("s2a_contracts_ok"),
+        "violations": violations,
+        "rlvr_pairs_emitted": int((parsed or {}).get("rlvr_pairs_emitted") or 0),
+        "receipt_hash": (parsed or {}).get("receipt_hash"),
+        "emit_rlvr_path": str(emit_rlvr_path),
+        "bin_path": str(bin_path),
+        "stderr_tail": str(res.get("stderr") or "")[-300:],
+        "receipt": parsed,
+    }
+
+
 def process_single_ticket(
     ticket: dict[str, Any],
     *,
@@ -809,8 +1020,13 @@ def process_single_ticket(
     runner: CmdRunner = default_runner,
     skip_push_pr: bool = False,
     pregate_info: dict[str, Any] | None = None,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    oracle_teacher_enabled: bool = True,
+    oracle_rlvr_path: Path = DEFAULT_ORACLE_RLVR_PATH,
+    cere_math_telemetry_path: Path = DEFAULT_CERE_MATH_TELEMETRY_PATH,
+    oracle_runner: CmdRunner | None = None,
 ) -> dict[str, Any]:
-    """Run full isolated worktree -> micode -> Gate #1 -> Gate #2 -> commit/push/PR cycle."""
+    """Run full isolated worktree -> micode -> Oracle Teacher -> Gate #1 -> Gate #2 -> commit/push/PR cycle."""
     ts_utc, ts_et = format_timestamps()
     tid = ticket["ticket_id"]
     crate = str(ticket.get("crate_or_suite") or "")
@@ -823,7 +1039,7 @@ def process_single_ticket(
     worktree = Path(f"/tmp/wt-superopt-pr-{slug}")
     branch = f"perf/superopt-{slug}"
 
-    pregate = pregate_info if pregate_info is not None else run_cere_math_pregate()
+    pregate = pregate_info if pregate_info is not None else run_cere_math_pregate(cere_math_bin=cere_math_bin)
 
     record: dict[str, Any] = {
         "schema": SCHEMA_LEDGER,
@@ -842,6 +1058,10 @@ def process_single_ticket(
         "cere_math_gate_ok": bool(pregate.get("cere_math_gate_ok")),
         "cere_math_gate_ms": float(pregate.get("cere_math_gate_ms") or 0.0),
         "cere_math_pregate": pregate,
+        "oracle_teacher_ok": None,
+        "oracle_teacher_ms": 0.0,
+        "oracle_rlvr_pairs_emitted": 0,
+        "oracle_teacher": None,
         "gate1": None,
         "gate2": None,
         "error": "",
@@ -912,6 +1132,31 @@ def process_single_ticket(
         if disallowed:
             record["status"] = "failed_scope_violation"
             record["error"] = f"edited files outside target `{rel_path}`: {disallowed}"
+            return record
+
+        # Pillar #3: §31 Formal Oracle-as-Teacher on candidate PR diff (patch hygiene + S2A + RLVR emit)
+        diff_res = runner(["git", "-C", str(worktree), "diff", "--", rel_path], timeout=30)
+        added_lines = extract_added_lines_from_git_diff(str(diff_res.get("stdout") or ""))
+        oracle_info = run_cere_math_oracle_teacher(
+            task_id=tid,
+            changed_paths=changed_paths,
+            added_lines=added_lines,
+            fn_name=fn_name,
+            cere_math_bin=cere_math_bin,
+            emit_rlvr_path=oracle_rlvr_path,
+            telemetry_out_path=cere_math_telemetry_path,
+            runner=oracle_runner,
+            enabled=oracle_teacher_enabled,
+        )
+        record["oracle_teacher"] = oracle_info
+        record["oracle_teacher_ok"] = bool(oracle_info["oracle_teacher_ok"])
+        record["oracle_teacher_ms"] = float(oracle_info["oracle_teacher_ms"])
+        record["oracle_rlvr_pairs_emitted"] = int(oracle_info.get("rlvr_pairs_emitted") or 0)
+        if not oracle_info["ok"]:
+            record["status"] = "failed_oracle_teacher"
+            record["error"] = (
+                f"cere-math oracle-teacher rejected: {'; '.join(oracle_info.get('violations') or [])}"
+            )[:300]
             return record
 
         # Gate #1: cargo test --release + clippy -D warnings
@@ -987,7 +1232,7 @@ def process_single_ticket(
             return record
 
         pr_title = f"perf({crate}): optimize {fn_name} [{tid[:42]}]"
-        pr_body = build_pr_body(ticket, rel_path, g1_info, g2_info, ts_et)
+        pr_body = build_pr_body(ticket, rel_path, g1_info, g2_info, ts_et, oracle_info=oracle_info)
         pr_res = runner(
             [
                 "gh",
@@ -1037,8 +1282,23 @@ def run_factory(
     cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
     cere_math_pregate: bool = True,
     cere_math_runner: CmdRunner | None = None,
+    oracle_teacher_enabled: bool = True,
+    oracle_rlvr_path: Path | None = None,
+    cere_math_telemetry_path: Path | None = None,
+    oracle_runner: CmdRunner | None = None,
 ) -> dict[str, Any]:
     ts_utc, ts_et = format_timestamps()
+    # Keep RLVR & telemetry paths isolated inside ledger_path.parent during non-prod / unit-test runs
+    resolved_oracle_rlvr = oracle_rlvr_path or (
+        DEFAULT_ORACLE_RLVR_PATH
+        if ledger_path.parent == DEFAULT_TELEMETRY_DIR
+        else (ledger_path.parent / "cere_math_oracle_rlvr.jsonl")
+    )
+    resolved_cmath_tele = cere_math_telemetry_path or (
+        DEFAULT_CERE_MATH_TELEMETRY_PATH
+        if ledger_path.parent == DEFAULT_TELEMETRY_DIR
+        else (ledger_path.parent / "cere_math_telemetry.jsonl")
+    )
     tickets = load_tickets(tickets_path)
     state = load_state(state_path)
     selected, sel_stats = select_eligible_tickets(
@@ -1134,6 +1394,11 @@ def run_factory(
             runner=runner,
             skip_push_pr=skip_push_pr,
             pregate_info=pregate,
+            cere_math_bin=cere_math_bin,
+            oracle_teacher_enabled=oracle_teacher_enabled,
+            oracle_rlvr_path=resolved_oracle_rlvr,
+            cere_math_telemetry_path=resolved_cmath_tele,
+            oracle_runner=oracle_runner or cere_math_runner,
         )
         summary["attempts"].append(rec)
         append_jsonl(ledger_path, rec)
@@ -1485,6 +1750,105 @@ class _SuperoptPRFactorySelfTest(unittest.TestCase):
             self.assertFalse(rows[0]["cere_math_gate_ok"])
             self.assertIn("cere_math_gate_ms", rows[0])
 
+    def test_pillar3_oracle_teacher_accepts_clean_and_blocks_hygiene_hack(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="superopt_factory_oracle_") as td_str:
+            td = Path(td_str)
+            # 1. Fail-soft when binary missing
+            soft = run_cere_math_oracle_teacher(
+                task_id="missing_bin_task",
+                changed_paths=["crates/axon-polyglot/src/frontend_python.rs"],
+                added_lines=["src.as_bytes().len()"],
+                cere_math_bin=td / "nonexistent-cere-math",
+                emit_rlvr_path=td / "rlvr_missing.jsonl",
+                telemetry_out_path=td / "tele_missing.jsonl",
+            )
+            self.assertTrue(soft["ok"])
+            self.assertEqual(soft["status"], "skipped_binary_missing")
+
+            if not DEFAULT_CERE_MATH_BIN.is_file():
+                return
+
+            # 2. Direct live binary check: clean patch accepted + emits 1 RLVR pair, duplicate deduped
+            rlvr_path = td / "oracle_rlvr.jsonl"
+            tele_path = td / "cere_math_telemetry.jsonl"
+            ok1 = run_cere_math_oracle_teacher(
+                task_id="clean_checked_add",
+                changed_paths=["crates/axon-polyglot/src/frontend_python.rs"],
+                added_lines=["let n = src.len().checked_add(0).unwrap_or(0);"],
+                cere_math_bin=DEFAULT_CERE_MATH_BIN,
+                emit_rlvr_path=rlvr_path,
+                telemetry_out_path=tele_path,
+            )
+            self.assertTrue(ok1["ok"])
+            self.assertTrue(ok1["patch_hygiene_ok"])
+            self.assertTrue(ok1["s2a_contracts_ok"])
+            self.assertEqual(ok1["rlvr_pairs_emitted"], 1)
+
+            ok2 = run_cere_math_oracle_teacher(
+                task_id="clean_checked_add",
+                changed_paths=["crates/axon-polyglot/src/frontend_python.rs"],
+                added_lines=["let n = src.len().checked_add(0).unwrap_or(0);"],
+                cere_math_bin=DEFAULT_CERE_MATH_BIN,
+                emit_rlvr_path=rlvr_path,
+                telemetry_out_path=tele_path,
+            )
+            self.assertTrue(ok2["ok"])
+            self.assertEqual(ok2["rlvr_pairs_emitted"], 0)
+
+            # 3. End-to-end PR factory blocks micode diff injecting #[cfg(test)] / exit(0) BEFORE cargo/PR
+            #    and emits a verified counterexample RLVR pair into td/oracle_rlvr.jsonl!
+            repo, baseline, tickets_file = self._make_fake_axon_repo(td)
+            state_file = td / "state.json"
+            ledger_file = td / "ledger.jsonl"
+            events_file = td / "events.jsonl"
+            events_file.write_text('{"event": "watch_start"}\n', encoding="utf-8")
+
+            def hack_runner(
+                argv: list[str],
+                *,
+                cwd: str | Path | None = None,
+                timeout: int = 240,
+                env: dict[str, str] | None = None,
+            ) -> CmdResult:
+                if argv[:2] == ["systemctl", "is-active"]:
+                    return {"ok": True, "rc": 0, "stdout": "active\n", "stderr": "", "wall_s": 0.01}
+                if argv[0] == "git" and "fetch" in argv:
+                    return {"ok": True, "rc": 0, "stdout": "", "stderr": "", "wall_s": 0.01}
+                if argv[0] == "git":
+                    return default_runner(argv, cwd=cwd, timeout=timeout, env=env)
+                if argv[0] == "micode":
+                    target = Path(str(cwd)) / "crates/axon-polyglot/src/frontend_python.rs"
+                    target.write_text(
+                        target.read_text(encoding="utf-8")
+                        + "\n#[cfg(test)]\nfn bypass() { std::process::exit(0); }\n",
+                        encoding="utf-8",
+                    )
+                    return {"ok": True, "rc": 0, "stdout": "hacked", "stderr": "", "wall_s": 0.2}
+                raise AssertionError(f"Should NOT invoke {argv} after oracle-teacher rejects patch!")
+
+            res = run_factory(
+                apply=True,
+                max_tickets=1,
+                tickets_path=tickets_file,
+                state_path=state_file,
+                ledger_path=ledger_file,
+                baseline_path=baseline,
+                axon_repo=repo,
+                dev_events_path=events_file,
+                runner=hack_runner,
+                oracle_rlvr_path=rlvr_path,
+                cere_math_telemetry_path=tele_path,
+            )
+            self.assertEqual(len(res["attempts"]), 1)
+            att = res["attempts"][0]
+            self.assertEqual(att["status"], "failed_oracle_teacher")
+            self.assertFalse(att["oracle_teacher_ok"])
+            self.assertEqual(att["oracle_rlvr_pairs_emitted"], 1)
+            self.assertFalse(Path(att["worktree"]).exists())
+            rlvr_rows = [json.loads(ln) for ln in rlvr_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rlvr_rows), 2)
+            self.assertTrue(any(r.get("accepted") is False for r in rlvr_rows))
+
 
 def run_self_tests() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SuperoptPRFactorySelfTest)
@@ -1511,6 +1875,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-path", type=Path, default=DEFAULT_BASELINE_PATH)
     p.add_argument("--cere-math-bin", type=Path, default=DEFAULT_CERE_MATH_BIN)
     p.add_argument("--skip-cere-math-pregate", action="store_true", help="Disable fast CPU cere-math S2A pre-gate.")
+    p.add_argument("--skip-oracle-teacher", action="store_true", help="Disable Pillar #3 cere-math oracle-teacher PR diff gate.")
+    p.add_argument("--oracle-rlvr-out", type=Path, default=None, help="Output JSONL path for oracle-teacher RLVR pairs.")
+    p.add_argument("--cere-math-telemetry-out", type=Path, default=None, help="Telemetry JSONL path for cere-math CLI.")
     p.add_argument("--json", action="store_true", help="Emit full JSON output.")
     return p
 
@@ -1534,6 +1901,9 @@ def main(argv: list[str] | None = None) -> int:
         baseline_path=args.baseline_path,
         cere_math_bin=args.cere_math_bin,
         cere_math_pregate=not bool(args.skip_cere_math_pregate),
+        oracle_teacher_enabled=not bool(args.skip_oracle_teacher),
+        oracle_rlvr_path=args.oracle_rlvr_out,
+        cere_math_telemetry_path=args.cere_math_telemetry_out,
     )
 
     if args.json:
