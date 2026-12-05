@@ -5,9 +5,10 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, emit_llvm_ir, gc_cache, inspect_cache, optimize_tier3c1_auto,
-    verify_ptx_with_ptxas, BuildUnitSpec, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver,
-    MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError, SourceUnit,
+    compile_module_to_ptx, emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
+    optimize_crate_function_inplace, optimize_tier3c1_auto, verify_ptx_with_ptxas, BuildUnitSpec,
+    LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule,
+    PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -172,6 +173,37 @@ enum Commands {
 
         /// Number of interleaved ABBA rounds
         #[arg(long, default_value_t = 8)]
+        abba_rounds: usize,
+    },
+
+    /// Whole-crate in-place Rust superoptimization (`&self` / crate-type methods) in an isolated overlay
+    CrateSuperopt {
+        /// Cargo package name (`-p <crate_name>`)
+        #[arg(long = "crate")]
+        crate_name: String,
+
+        /// Path to the Rust `.rs` source file inside the crate
+        #[arg(long)]
+        file: PathBuf,
+
+        /// Target function/method name inside `--file`
+        #[arg(long)]
+        fn_name: String,
+
+        /// Path to file containing the exact verbatim baseline function source code
+        #[arg(long)]
+        baseline_file: PathBuf,
+
+        /// Optional workspace root override (auto-detected from `--file` if omitted)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Minimum ABBA speedup ratio required for promotion
+        #[arg(long, default_value_t = 1.15)]
+        min_speedup: f64,
+
+        /// Number of interleaved ABBA native timing rounds
+        #[arg(long, default_value_t = 5)]
         abba_rounds: usize,
     },
 
@@ -499,6 +531,36 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 &src,
                 min_speedup,
                 fuzz_cases,
+                abba_rounds,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        Commands::CrateSuperopt {
+            crate_name,
+            file,
+            fn_name,
+            baseline_file,
+            workspace,
+            min_speedup,
+            abba_rounds,
+        } => {
+            let baseline_src = fs::read_to_string(&baseline_file)?;
+            let ws_root = match workspace {
+                Some(w) => w,
+                None => find_workspace_root(&file).ok_or_else(|| {
+                    PolyglotError::LinkError(format!(
+                        "could not locate Cargo workspace root for {}",
+                        file.display()
+                    ))
+                })?,
+            };
+            let outcome = optimize_crate_function_inplace(
+                &ws_root,
+                &crate_name,
+                &file,
+                &fn_name,
+                &baseline_src,
+                min_speedup,
                 abba_rounds,
             )?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);

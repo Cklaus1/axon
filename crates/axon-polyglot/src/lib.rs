@@ -1,3 +1,4 @@
+pub mod crate_superopt;
 pub mod error;
 pub mod frontend_c;
 pub mod frontend_python;
@@ -17,6 +18,10 @@ pub mod tier3c2_protocol_fastpath;
 pub mod tier3c3_async_sm;
 pub mod tier3c4_dyn_runtime;
 
+pub use crate_superopt::{
+    find_crate_root, find_workspace_root, optimize_crate_function_inplace,
+    synthesize_crate_rust_candidates, CrateCandidateReport, CrateSuperoptOutcome,
+};
 pub use error::{PolyglotError, Result};
 pub use frontend_c::{compile_c_to_bitcode, parse_c_signatures};
 pub use frontend_python::parse_python;

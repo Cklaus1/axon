@@ -782,6 +782,27 @@ def is_live_tier3c1_vec_f32_ticket(ticket: dict[str, Any]) -> bool:
     return f"fn {fn_name}" in src
 
 
+def is_live_crate_superopt_ticket(ticket: dict[str, Any]) -> bool:
+    """True when a Rust crate-internal method ticket (`&self`, `&str`, crate types) has an on-disk
+    `source_file` containing `source_code` verbatim, eligible for isolated Whole-Crate In-Place Superopt."""
+    fam = classify_tier3c1_rust_family(ticket)
+    if fam is None:
+        return False
+    crate_name = str(ticket.get("crate_or_suite") or "").strip()
+    fn_name = str(ticket.get("fn_name") or "").strip()
+    src = str(ticket.get("source_code") or "")
+    sf = str(ticket.get("source_file") or "").strip()
+    if not crate_name or not fn_name or not src.strip() or not sf:
+        return False
+    p = Path(sf)
+    if not p.is_file():
+        return False
+    try:
+        return src in p.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+
+
 def _classify_non_c_rust_reason(ticket: dict[str, Any]) -> str:
     t3c1 = classify_tier3c1_rust_family(ticket)
     if t3c1 is not None:
@@ -906,6 +927,36 @@ def classify_ticket(ticket: dict[str, Any], *, min_speedup: float = 1.5) -> dict
                     "PreSizedVecSliceWrite",
                     "PreSizedBytesSliceWrite",
                     "IterMutBoundsFree",
+                ],
+            }
+        if is_live_crate_superopt_ticket(ticket):
+            eff_min_speedup = max(float(min_speedup), float(ticket.get("min_speedup") or 0.0))
+            fam_reason = classify_tier3c1_rust_family(ticket) or "tier3c1_method_self_raii"
+            st_crate: dict[str, Any] = {
+                "kind": str(ticket.get("kind") or "request_optimization_experiment"),
+                "ticket_id": str(ticket.get("ticket_id") or f"crate-{fn_name}-{sha256_text(src)[:8]}"),
+                "crate_or_suite": str(ticket.get("crate_or_suite") or ""),
+                "source_file": str(ticket.get("source_file") or ""),
+                "fn_name": fn_name,
+                "source_lang": "rust",
+                "executor": "crate_superopt",
+                "ir_sha256": sha256_text(src),
+                "source_code": src,
+                "c_signature": sig,
+                "goal": str(ticket.get("goal") or "minimize_latency"),
+                "min_speedup": eff_min_speedup,
+            }
+            return {
+                "executable": True,
+                "tier": 1,
+                "abi_class": "CrateInPlaceRust",
+                "reason": f"crate_inplace_{fam_reason}",
+                "superopt_ticket": st_crate,
+                "recommended_strategies": [
+                    "CratePreAllocVecCapacity",
+                    "CratePreAllocStringCapacity",
+                    "CratePreSizedVecSliceWrite",
+                    "CrateInlineAlways",
                 ],
             }
         return {
@@ -1287,6 +1338,135 @@ def invoke_tier3c1_superopt_run(
             "timestamp": utc_now_iso(),
         }
         # Persist verified WrongAcc == 0 win into lockfile atomically
+        lf_obj: dict[str, Any] = {"schema": "axon.superopt.lockfile/1", "entries": {}}
+        if lockfile_path.is_file():
+            try:
+                loaded = json.loads(lockfile_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
+                    lf_obj = loaded
+            except Exception:
+                pass
+        lf_obj["entries"][in_sha] = winner
+        atomic_write_json(lockfile_path, lf_obj)
+
+    return {
+        "fn_name": fn_name,
+        "input_sha256": in_sha,
+        "promoted": winner is not None,
+        "from_lockfile": False,
+        "wrong_acc": wrong_acc,
+        "winner": winner,
+        "candidates_evaluated": candidates_eval,
+    }
+
+
+def invoke_crate_superopt_run(
+    superopt_ticket: dict[str, Any],
+    *,
+    axon_polyglot_bin: Path,
+    lockfile_path: Path,
+    timeout_sec: int = 180,
+) -> dict[str, Any]:
+    """Run `axon-polyglot crate-superopt` on a crate-internal Rust method in an isolated overlay.
+
+    Enforces `WrongAcc == 0` (100% crate test suite pass) and writes verified wins into
+    `superopt.lock.json` so `export_verified_dapo_wins` exports them to DAPO seamlessly.
+    """
+    if not axon_polyglot_bin.is_file():
+        raise FileNotFoundError(f"axon-polyglot binary not found: {axon_polyglot_bin}")
+
+    crate_name = str(superopt_ticket.get("crate_or_suite") or "").strip()
+    source_file = str(superopt_ticket.get("source_file") or "").strip()
+    fn_name = str(superopt_ticket.get("fn_name") or "").strip()
+    baseline_src = str(superopt_ticket.get("source_code") or "")
+    c_sig = str(superopt_ticket.get("c_signature") or "")
+    min_speedup = float(superopt_ticket.get("min_speedup") or 1.15)
+    in_sha = sha256_text(baseline_src)
+    lockfile_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="axon-crate-superopt-") as td:
+        base_path = Path(td) / f"{fn_name}.rs"
+        base_path.write_text(baseline_src, encoding="utf-8")
+        cmd = [
+            str(axon_polyglot_bin),
+            "crate-superopt",
+            "--crate",
+            crate_name,
+            "--file",
+            source_file,
+            "--fn-name",
+            fn_name,
+            "--baseline-file",
+            str(base_path),
+            "--min-speedup",
+            f"{min_speedup:.6f}",
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"axon-polyglot crate-superopt failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        raw = json.loads(proc.stdout)
+
+    promoted = bool(raw.get("promoted", False))
+    wrong_acc = int(raw.get("wrong_acc", 1))
+    speedup = float(raw.get("best_speedup") or 0.0)
+    cand_src = str(raw.get("best_candidate_source") or "")
+    cand_sha = sha256_text(cand_src) if cand_src else ""
+    strategy = str(raw.get("best_strategy") or "CrateInPlace")
+    base_ns = 0.0
+    cand_ns = 0.0
+    tests_passed = int(raw.get("baseline_tests_passed") or 0)
+    candidates_eval: list[dict[str, Any]] = []
+
+    for rep in raw.get("reports") or []:
+        if not isinstance(rep, dict):
+            continue
+        r_strat = str(rep.get("strategy") or "")
+        if r_strat == strategy:
+            base_ns = float(rep.get("baseline_median_ns") or base_ns)
+            cand_ns = float(rep.get("candidate_median_ns") or cand_ns)
+            tests_passed = int(rep.get("candidate_tests_passed") or tests_passed)
+        if int(rep.get("wrong_acc") or 0) > 0 and bool(rep.get("compiled", False)):
+            candidates_eval.append(
+                {
+                    "strategy": r_strat,
+                    "candidate_sha256": "",
+                    "candidate_source": "",
+                    "verification": {
+                        "passed": False,
+                        "wrong_acc": int(rep.get("wrong_acc") or 1),
+                        "counterexample": {"case_name": "crate_test_regression", "case_index": 0},
+                    },
+                    "rejection_reason": str(rep.get("rejection_reason") or "crate test failed"),
+                }
+            )
+
+    winner: dict[str, Any] | None = None
+    if promoted and wrong_acc == 0 and cand_src and speedup >= min_speedup:
+        winner = {
+            "fn_name": fn_name,
+            "c_signature": c_sig,
+            "source_lang": "rust",
+            "strategy": strategy,
+            "input_sha256": in_sha,
+            "candidate_sha256": cand_sha,
+            "baseline_source": baseline_src,
+            "candidate_source": cand_src,
+            "speedup_ratio": speedup,
+            "baseline_median_ns": base_ns,
+            "candidate_median_ns": cand_ns,
+            "fuzz_cases_passed": tests_passed,
+            "wrong_acc": 0,
+            "timestamp": utc_now_iso(),
+        }
         lf_obj: dict[str, Any] = {"schema": "axon.superopt.lockfile/1", "entries": {}}
         if lockfile_path.is_file():
             try:
@@ -1908,6 +2088,12 @@ def run_worker_cycle(
         try:
             if superopt_ticket.get("executor") == "tier3c1_raii" and runner_fn is None:
                 outcome = invoke_tier3c1_superopt_run(
+                    superopt_ticket,
+                    axon_polyglot_bin=axon_polyglot_bin,
+                    lockfile_path=lockfile_path,
+                )
+            elif superopt_ticket.get("executor") == "crate_superopt" and runner_fn is None:
+                outcome = invoke_crate_superopt_run(
                     superopt_ticket,
                     axon_polyglot_bin=axon_polyglot_bin,
                     lockfile_path=lockfile_path,
