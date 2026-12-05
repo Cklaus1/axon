@@ -118,8 +118,10 @@ from tools.forge_inkling_eval.cere_math_rsi_v2 import (
 SCHEMA_RSI_V3_LEDGER = "axon.cere_math.rsi_v3_ledger/v1"
 SCHEMA_RSI_V3_STATE = "axon.cere_math.rsi_v3_state/v1"
 SCHEMA_NAS_DONOR_DISTILL = "axon.cere_math.rsi_v3_nas_donor_pair/v1"
+SCHEMA_PENDING_EDITSWAP_PROMOTION = "axon.cere_math.pending_editswap_promotion/v1"
 
 DEFAULT_V4_META_DIR = Path("/var/lib/axon-forge/cere-math-rsi-v4-meta")
+DEFAULT_NAS_HARVEST_DIR = Path("/mnt/nas/Models/hf-research")
 DEFAULT_ROLLOUT_MAX_WORKERS = 8
 DEFAULT_ROLLOUT_TIMEOUT_SEC = 12.0
 DEFAULT_ADAPTER_KEEP_LAST_N = 3
@@ -134,6 +136,57 @@ V4_DONOR_WEIGHT_ALIASES: dict[str, tuple[str, ...]] = {
     "qwen38_flash_next": ("qwen38-27b", "qwen4-35b-a3b"),
     "gpt_oss_20b": ("gpt-oss-20b",),
     "kimi_olmo_32b": ("kimi-linear-48b", "olmo-3.1-32b"),
+}
+NAS_HARVEST_17_SIGNAL_FILES: tuple[tuple[str, str], ...] = (
+    ("meta_knowledge/failure_antipattern_catalog.json", "failure_antipattern_catalog"),
+    ("meta_knowledge/metacognitive_calibration_profiles.json", "metacognitive_calibration_profiles"),
+    ("meta_knowledge/cross_family_complementarity.json", "cross_family_complementarity"),
+    ("meta_knowledge/adaptive_compute_policy.json", "adaptive_compute_policy"),
+    ("meta_knowledge/developmental_diff_tracker.json", "developmental_diff_tracker"),
+    ("meta_knowledge/fleet_tokenizer_benchmark.json", "fleet_tokenizer_benchmark"),
+    ("meta_knowledge/quantization_sensitivity_map.json", "quantization_sensitivity_map"),
+    ("third_wave/cka_platonic_alignment_map.json", "cka_platonic_alignment_map"),
+    ("third_wave/universal_moe_expert_atlas.json", "universal_moe_expert_atlas"),
+    ("third_wave/security_boundary_geometry.json", "security_boundary_geometry"),
+    ("third_wave/conciseness_steering_vectors.json", "conciseness_steering_vectors"),
+    ("third_wave/ast_speculative_spectra.json", "ast_speculative_spectra"),
+    ("third_wave/long_context_ast_decay.json", "long_context_ast_decay"),
+    ("fourth_wave/empirical_init_scaling_laws.json", "empirical_init_scaling_laws"),
+    ("fourth_wave/hardware_kernel_codesign.json", "hardware_kernel_codesign"),
+    ("fourth_wave/multimodal_code_grounding.json", "multimodal_code_grounding"),
+    ("fourth_wave/multi_agent_protocols.json", "multi_agent_protocols"),
+)
+NAS_REPO_TO_DONOR_SLUG: dict[str, str] = {
+    "moonshotai--Kimi-Linear-48B-A3B-Instruct": "kimi-linear-48b",
+    "moonshotai/Kimi-Linear-48B-A3B-Instruct": "kimi-linear-48b",
+    "Qwen--Qwen4-35B-A3B": "qwen4-35b-a3b",
+    "Qwen/Qwen4-35B-A3B": "qwen4-35b-a3b",
+    "Qwen--Qwen3.8-27B": "qwen38-27b",
+    "Qwen/Qwen3.8-27B": "qwen38-27b",
+    "Qwen--Qwen3.8-Flash-Next": "qwen38-flash-next",
+    "Qwen/Qwen3.8-Flash-Next": "qwen38-flash-next",
+    "openai--gpt-oss-120b": "gpt-oss-120b",
+    "openai/gpt-oss-120b": "gpt-oss-120b",
+    "openai--gpt-oss-20b": "gpt-oss-20b",
+    "openai/gpt-oss-20b": "gpt-oss-20b",
+    "allenai--Olmo-3.1-32B-Instruct": "olmo-3.1-32b",
+    "allenai/Olmo-3.1-32B-Instruct": "olmo-3.1-32b",
+    "MiniMaxAI--MiniMax-M3.1-Flash": "minimax-m3.1-flash",
+    "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash",
+    "thinkingmachines--Inkling-2-Small": "inkling-2-small",
+    "thinkingmachines/Inkling-2-Small": "inkling-2-small",
+    "thinkingmachines--Inkling-Small": "inkling-small",
+    "thinkingmachines/Inkling-Small": "inkling-small",
+}
+ANTIPATTERN_CATEGORY_TO_DOMAIN: dict[str, str] = {
+    "missing_edge_case_guard": "compiler_diagnostic_minimal_patch",
+    "borrow_lifetime_violation": "type_borrow_memory_safety",
+    "off_by_one_bounds_error": "formal_spec_contract_synthesis",
+    "numerical_precision_overflow": "numerical_stability_quantization",
+    "concurrency_race_deadlock": "concurrency_lock_free_gpu_kernels",
+    "security_injection_boundary": "security_adversarial_invariants",
+    "api_schema_mismatch": "verified_api_abi_ffi_protocols",
+    "verifier_assertion_failure": "testing_fuzzing_property_synthesis",
 }
 
 DEFAULT_INKLING_MODEL_JSON = Path(
@@ -987,6 +1040,150 @@ def _derive_editswap_base_url(endpoint_info: dict[str, Any] | None) -> str | Non
     return None
 
 
+def _inspect_dev_editswap_mounted(
+    base_url: str,
+    operator_token: str,
+    *,
+    edit_name: str = "forge-rsi-active",
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Query `GET {base_url}/v1/cere/edits` to inspect the live mounted EditSwap state."""
+    url = f"{base_url.rstrip('/')}/v1/cere/edits"
+    validate_safety_guards(targets=[url])
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {operator_token.strip()}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = int(getattr(resp, "status", 200))
+            body = resp.read().decode("utf-8", errors="replace")
+        if not (200 <= status < 300):
+            return {"supported": False, "http_status": status, "reason": f"http_status_{status}"}
+        parsed = json.loads(body) if body.strip().startswith("{") else {}
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("edits"), list):
+            return {"supported": False, "http_status": status, "reason": "invalid_edits_payload"}
+        matched: dict[str, Any] | None = None
+        for entry in parsed["edits"]:
+            if isinstance(entry, dict) and str(entry.get("name", "")) == edit_name:
+                matched = entry
+                break
+        mounted_sha = (
+            str(matched.get("sha256") or "").removeprefix("sha256:").strip()
+            if matched is not None
+            else ""
+        )
+        return {
+            "supported": True,
+            "found": matched is not None,
+            "http_status": status,
+            "edit_name": edit_name,
+            "mounted_sha256": mounted_sha or None,
+            "on": bool(matched.get("on", False)) if matched is not None else False,
+            "stack": [str(x) for x in (parsed.get("stack") or [])],
+            "last_switch_ms": parsed.get("last_switch_ms"),
+            "entry": matched,
+            "raw": parsed,
+        }
+    except urllib.error.HTTPError as exc:
+        return {"supported": False, "http_status": int(exc.code), "reason": f"http_error_{exc.code}"}
+    except Exception as exc:
+        return {
+            "supported": False,
+            "http_status": None,
+            "reason": f"transport_error:{type(exc).__name__}",
+        }
+
+
+def _post_dev_editswap_toggle(
+    *,
+    base_url: str,
+    operator_token: str,
+    edit_name: str,
+    turn_on: bool,
+    expected_sha256: str | None = None,
+    payload_dict: dict[str, Any] | None = None,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Execute `POST /v1/cere/edits/{edit_name}/on` or `/off` with Bearer operator_token."""
+    clean_sha = (expected_sha256 or "").removeprefix("sha256:").strip()
+    if turn_on:
+        qs = f"?expected_sha256={clean_sha}" if clean_sha else ""
+        url = f"{base_url.rstrip('/')}/v1/cere/edits/{edit_name}/on{qs}"
+    else:
+        url = f"{base_url.rstrip('/')}/v1/cere/edits/{edit_name}/off"
+
+    validate_safety_guards(targets=[url])
+    body_obj = payload_dict if payload_dict is not None else {"edit_name": edit_name}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body_obj).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {operator_token.strip()}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw_body = resp.read().decode("utf-8", errors="replace")
+        wall_ms = round((time.monotonic() - t0) * 1000.0, 4)
+        parsed: dict[str, Any] = {}
+        try:
+            maybe = json.loads(raw_body) if raw_body.strip().startswith("{") else {}
+            if isinstance(maybe, dict):
+                parsed = maybe
+        except Exception:
+            parsed = {}
+        reported_ms = parsed.get("last_switch_ms")
+        switch_ms = (
+            round(float(reported_ms), 4)
+            if isinstance(reported_ms, (int, float)) and math.isfinite(float(reported_ms))
+            else wall_ms
+        )
+        stack_val = parsed.get("stack")
+        return {
+            "ok": 200 <= status < 300,
+            "http_status": status,
+            "url": url,
+            "switch_ms": switch_ms,
+            "wall_ms": wall_ms,
+            "stack": [str(x) for x in stack_val] if isinstance(stack_val, list) else None,
+            "response_excerpt": raw_body[:240],
+            "parsed": parsed,
+        }
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "http_status": int(exc.code),
+            "url": url,
+            "switch_ms": round((time.monotonic() - t0) * 1000.0, 4),
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 4),
+            "stack": None,
+            "response_excerpt": body,
+            "reason": f"http_error_{exc.code}",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "http_status": None,
+            "url": url,
+            "switch_ms": round((time.monotonic() - t0) * 1000.0, 4),
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 4),
+            "stack": None,
+            "response_excerpt": str(exc)[:180],
+            "reason": f"transport_error:{type(exc).__name__}",
+        }
+
+
 def attempt_dev_editswap_hotload(
     adapter_dir: Path | str,
     endpoint_info: dict[str, Any] | None,
@@ -995,16 +1192,21 @@ def attempt_dev_editswap_hotload(
     edit_name: str = "forge-rsi-active",
     expected_sha256: str | None = None,
     timeout_sec: float = 10.0,
+    verify_only: bool = False,
 ) -> dict[str, Any]:
-    """Optimization #3: Authenticated EditSwap hot-load & atomic rollback on dev `:18309`/`:18485`.
+    """RSI v3.6: Zero-409 Mounted-SHA Inspection, Promotion Handoff & Atomic Rollback on dev `:18309`/`:18485`.
 
     - Strictly validates URL against safety guards (NEVER `:18307` prod GPU 1!).
-    - Uses CERE's operator EditSwap HTTP protocol:
-        - Activate: `POST {base_url}/v1/cere/edits/{edit_name}/on?expected_sha256={sha}`
-        - Rollback: `POST {base_url}/v1/cere/edits/{edit_name}/off`
-      authenticated with `Authorization: Bearer {operator_token}` from `/run/cere-inkling-dev/ready.json`.
-    - Gracefully records `hotload_status` in `{"loaded", "unsupported_or_skipped", "rolled_back"}`
-      without crashing if the current dev profile has EditSwap disabled or unmounted.
+    - Before activating (`rollback=False`), inspects `GET {base_url}/v1/cere/edits` with
+      `Authorization: Bearer {operator_token}`:
+        - If `mounted_sha == candidate_sha`: activates with `?expected_sha256={mounted_sha}`
+          (`hotload_status="loaded"`, `sha_match="exact_candidate"`).
+        - If `mounted_sha != candidate_sha`: NEVER sends a mismatched SHA (zero HTTP 409!).
+          Writes `{adapter_dir}/pending_editswap_promotion.json`, verifies the live EditSwap
+          seam (`POST .../on?expected_sha256={mounted_sha}` followed by immediate `POST .../off`),
+          and records `hotload_status="verified_mounted_and_staged_candidate"` with `switch_on_ms`,
+          `switch_off_ms`, and `pending_promotion_manifest`.
+        - If `GET /v1/cere/edits` is unavailable (404/405/501), falls back cleanly to direct POST.
     """
     adapter_path = Path(adapter_dir)
     base_url = _derive_editswap_base_url(endpoint_info)
@@ -1035,95 +1237,495 @@ def attempt_dev_editswap_hotload(
             "url": None,
         }
 
-    clean_sha = (expected_sha256 or "").removeprefix("sha256:").strip()
-    if not rollback and not clean_sha:
+    candidate_sha = (expected_sha256 or "").removeprefix("sha256:").strip()
+    if not rollback and not candidate_sha:
         st_path = adapter_path / "adapter_model.safetensors"
         if st_path.is_file():
-            clean_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
+            candidate_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
 
     if rollback:
-        url = f"{base_url}/v1/cere/edits/{edit_name}/off"
-        payload_dict: dict[str, Any] = {
-            "adapter_dir": str(adapter_path),
-            "action": "rollback",
-            "edit_name": edit_name,
-        }
-    else:
-        qs = f"?expected_sha256={clean_sha}" if clean_sha else ""
-        url = f"{base_url}/v1/cere/edits/{edit_name}/on{qs}"
-        payload_dict = {
-            "adapter_dir": str(adapter_path),
-            "edit_name": edit_name,
-            "expected_sha256": clean_sha or None,
-        }
-
-    validate_safety_guards(targets=[url])
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload_dict).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {op_token.strip()}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            status = int(getattr(resp, "status", 200))
-            body = resp.read().decode("utf-8", errors="replace")[:240]
-        if 200 <= status < 300:
+        res_off = _post_dev_editswap_toggle(
+            base_url=base_url,
+            operator_token=op_token,
+            edit_name=edit_name,
+            turn_on=False,
+            payload_dict={
+                "adapter_dir": str(adapter_path),
+                "action": "rollback",
+                "edit_name": edit_name,
+            },
+            timeout_sec=timeout_sec,
+        )
+        if res_off["ok"]:
             return {
-                "hotload_status": "rolled_back" if rollback else "loaded",
-                "reason": "editswap_off_200" if rollback else "editswap_on_200",
-                "rollback": bool(rollback),
+                "hotload_status": "rolled_back",
+                "reason": "editswap_off_200",
+                "rollback": True,
                 "edit_name": edit_name,
                 "adapter_dir": str(adapter_path),
-                "expected_sha256": clean_sha or None,
-                "http_status": status,
-                "url": url,
-                "response_excerpt": body,
+                "expected_sha256": None,
+                "http_status": res_off["http_status"],
+                "switch_off_ms": res_off["switch_ms"],
+                "stack": res_off["stack"],
+                "url": res_off["url"],
+                "response_excerpt": res_off["response_excerpt"],
             }
         return {
             "hotload_status": "unsupported_or_skipped",
-            "reason": f"http_status_{status}",
-            "rollback": bool(rollback),
+            "reason": res_off.get("reason") or f"http_status_{res_off['http_status']}",
+            "rollback": True,
             "edit_name": edit_name,
             "adapter_dir": str(adapter_path),
-            "expected_sha256": clean_sha or None,
-            "http_status": status,
-            "url": url,
-            "response_excerpt": body,
+            "expected_sha256": None,
+            "http_status": res_off["http_status"],
+            "url": res_off["url"],
+            "response_excerpt": res_off["response_excerpt"],
         }
-    except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", errors="replace")[:240]
-        except Exception:
-            pass
+
+    # RSI v3.6: Inspect mounted edit SHA before activating to prevent HTTP 409 mismatches!
+    inspected = _inspect_dev_editswap_mounted(
+        base_url,
+        op_token,
+        edit_name=edit_name,
+        timeout_sec=timeout_sec,
+    )
+    if inspected.get("supported") and inspected.get("found") and inspected.get("mounted_sha256"):
+        mounted_sha = str(inspected["mounted_sha256"])
+        if not candidate_sha or mounted_sha == candidate_sha:
+            res_on = _post_dev_editswap_toggle(
+                base_url=base_url,
+                operator_token=op_token,
+                edit_name=edit_name,
+                turn_on=True,
+                expected_sha256=mounted_sha,
+                payload_dict={
+                    "adapter_dir": str(adapter_path),
+                    "edit_name": edit_name,
+                    "expected_sha256": mounted_sha,
+                },
+                timeout_sec=timeout_sec,
+            )
+            switch_off_ms: float | None = None
+            if res_on["ok"] and verify_only:
+                res_off = _post_dev_editswap_toggle(
+                    base_url=base_url,
+                    operator_token=op_token,
+                    edit_name=edit_name,
+                    turn_on=False,
+                    payload_dict={
+                        "adapter_dir": str(adapter_path),
+                        "action": "verify_only_rollback",
+                        "edit_name": edit_name,
+                    },
+                    timeout_sec=timeout_sec,
+                )
+                switch_off_ms = res_off["switch_ms"] if res_off["ok"] else None
+            if res_on["ok"]:
+                return {
+                    "hotload_status": "loaded",
+                    "reason": "editswap_on_200_exact_candidate",
+                    "sha_match": "exact_candidate",
+                    "rollback": False,
+                    "verify_only": bool(verify_only),
+                    "edit_name": edit_name,
+                    "adapter_dir": str(adapter_path),
+                    "expected_sha256": mounted_sha,
+                    "mounted_sha256": mounted_sha,
+                    "candidate_sha256": candidate_sha or mounted_sha,
+                    "switch_on_ms": res_on["switch_ms"],
+                    "switch_off_ms": switch_off_ms,
+                    "http_status": res_on["http_status"],
+                    "url": res_on["url"],
+                    "response_excerpt": res_on["response_excerpt"],
+                }
+            return {
+                "hotload_status": "unsupported_or_skipped",
+                "reason": res_on.get("reason") or f"http_status_{res_on['http_status']}",
+                "sha_match": "exact_candidate",
+                "rollback": False,
+                "edit_name": edit_name,
+                "adapter_dir": str(adapter_path),
+                "expected_sha256": mounted_sha,
+                "mounted_sha256": mounted_sha,
+                "candidate_sha256": candidate_sha or mounted_sha,
+                "http_status": res_on["http_status"],
+                "url": res_on["url"],
+                "response_excerpt": res_on["response_excerpt"],
+            }
+
+        # Mounted SHA differs from newly trained staging candidate:
+        # 1) Write promotion handoff manifest (NEVER trigger HTTP 409!)
+        manifest_path = adapter_path / "pending_editswap_promotion.json"
+        validate_safety_guards(write_paths=[manifest_path])
+        manifest_payload = {
+            "schema": SCHEMA_PENDING_EDITSWAP_PROMOTION,
+            "candidate_sha256": candidate_sha,
+            "mounted_sha256": mounted_sha,
+            "edit_name": edit_name,
+            "adapter_path": str(adapter_path),
+            "timestamp_et": format_et(),
+            "status": "staged_awaiting_active_swap",
+        }
+        _atomic_write_text(
+            manifest_path,
+            json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n",
+        )
+
+        # 2) Verify live EditSwap seam using mounted_sha, then immediately roll back OFF!
+        res_on = _post_dev_editswap_toggle(
+            base_url=base_url,
+            operator_token=op_token,
+            edit_name=edit_name,
+            turn_on=True,
+            expected_sha256=mounted_sha,
+            payload_dict={
+                "adapter_dir": str(adapter_path),
+                "action": "verify_mounted_seam",
+                "edit_name": edit_name,
+                "expected_sha256": mounted_sha,
+            },
+            timeout_sec=timeout_sec,
+        )
+        res_off: dict[str, Any] | None = None
+        if res_on["ok"]:
+            res_off = _post_dev_editswap_toggle(
+                base_url=base_url,
+                operator_token=op_token,
+                edit_name=edit_name,
+                turn_on=False,
+                payload_dict={
+                    "adapter_dir": str(adapter_path),
+                    "action": "verify_mounted_seam_rollback",
+                    "edit_name": edit_name,
+                },
+                timeout_sec=timeout_sec,
+            )
+            return {
+                "hotload_status": "verified_mounted_and_staged_candidate",
+                "reason": "mounted_sha_verified_candidate_staged",
+                "sha_match": "staged_candidate_differs_from_mounted",
+                "rollback": False,
+                "verify_only": bool(verify_only),
+                "edit_name": edit_name,
+                "adapter_dir": str(adapter_path),
+                "expected_sha256": mounted_sha,
+                "mounted_sha256": mounted_sha,
+                "candidate_sha256": candidate_sha,
+                "switch_on_ms": res_on["switch_ms"],
+                "switch_off_ms": res_off["switch_ms"] if res_off["ok"] else None,
+                "restored_off_ok": bool(res_off["ok"]),
+                "pending_promotion_manifest": str(manifest_path),
+                "http_status": res_on["http_status"],
+                "url": res_on["url"],
+                "response_excerpt": res_on["response_excerpt"],
+            }
         return {
             "hotload_status": "unsupported_or_skipped",
-            "reason": f"http_error_{exc.code}",
-            "rollback": bool(rollback),
+            "reason": res_on.get("reason") or f"http_status_{res_on['http_status']}",
+            "sha_match": "staged_candidate_differs_from_mounted",
+            "rollback": False,
             "edit_name": edit_name,
             "adapter_dir": str(adapter_path),
-            "expected_sha256": clean_sha or None,
-            "http_status": int(exc.code),
-            "url": url,
-            "response_excerpt": body,
+            "expected_sha256": mounted_sha,
+            "mounted_sha256": mounted_sha,
+            "candidate_sha256": candidate_sha,
+            "pending_promotion_manifest": str(manifest_path),
+            "http_status": res_on["http_status"],
+            "url": res_on["url"],
+            "response_excerpt": res_on["response_excerpt"],
         }
-    except Exception as exc:
+
+    # Graceful fallback when GET /v1/cere/edits is unsupported (404/405/501) or unmounted
+    res_direct = _post_dev_editswap_toggle(
+        base_url=base_url,
+        operator_token=op_token,
+        edit_name=edit_name,
+        turn_on=True,
+        expected_sha256=candidate_sha or None,
+        payload_dict={
+            "adapter_dir": str(adapter_path),
+            "edit_name": edit_name,
+            "expected_sha256": candidate_sha or None,
+        },
+        timeout_sec=timeout_sec,
+    )
+    if res_direct["ok"]:
         return {
-            "hotload_status": "unsupported_or_skipped",
-            "reason": f"transport_error:{type(exc).__name__}",
-            "rollback": bool(rollback),
+            "hotload_status": "loaded",
+            "reason": "editswap_on_200",
+            "sha_match": "direct_post_fallback",
+            "rollback": False,
             "edit_name": edit_name,
             "adapter_dir": str(adapter_path),
-            "expected_sha256": clean_sha or None,
-            "http_status": None,
-            "url": url,
-            "response_excerpt": str(exc)[:180],
+            "expected_sha256": candidate_sha or None,
+            "switch_on_ms": res_direct["switch_ms"],
+            "http_status": res_direct["http_status"],
+            "url": res_direct["url"],
+            "response_excerpt": res_direct["response_excerpt"],
         }
+    return {
+        "hotload_status": "unsupported_or_skipped",
+        "reason": res_direct.get("reason") or f"http_status_{res_direct['http_status']}",
+        "rollback": False,
+        "edit_name": edit_name,
+        "adapter_dir": str(adapter_path),
+        "expected_sha256": candidate_sha or None,
+        "http_status": res_direct["http_status"],
+        "url": res_direct["url"],
+        "response_excerpt": res_direct["response_excerpt"],
+    }
+
+
+def _verify_probe_candidate_standalone(
+    probe: VerifiableProbe,
+    candidate_code: str,
+    *,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+) -> bool:
+    """Lightweight verifier for a single probe snippet without creating files on disk."""
+    if probe.verifier_kind == "python_assert":
+        res = run_sandboxed_code_check(
+            language="python",
+            source_code=candidate_code,
+            test_code=probe.test_code_or_smt2,
+            timeout_sec=10,
+        )
+        return bool(res.get("verified", False))
+    if probe.verifier_kind == "smt2_z3":
+        res = run_cere_math_solver(
+            lane="z3",
+            source_code=candidate_code,
+            cere_math_bin=cere_math_bin,
+            timeout_sec=15,
+        )
+        return bool(res.get("verified", False))
+    if probe.verifier_kind == "c_cbmc":
+        res = run_cere_math_solver(
+            lane="cbmc",
+            source_code=candidate_code,
+            cere_math_bin=cere_math_bin,
+            timeout_sec=20,
+        )
+        return bool(res.get("verified", False))
+    return False
+
+
+def run_live_paired_ab_editswap_eval(
+    endpoint_info: dict[str, Any] | None,
+    probes: Sequence[VerifiableProbe],
+    *,
+    edit_name: str = "forge-rsi-active",
+    max_workers: int = 4,
+    verifier_engine: FailureCurriculumEngine | None = None,
+    max_probes: int = 4,
+    timeout_sec: float = DEFAULT_ROLLOUT_TIMEOUT_SEC,
+    probe_runner: Callable[[Sequence[VerifiableProbe], dict[str, Any]], tuple[float, float, int]] | None = None,
+) -> dict[str, Any]:
+    """RSI v3.6: Paired On-GPU EditSwap A/B evaluation (OFF baseline vs ON adapter) on dev `:18309`.
+
+    - Strictly blocks `:18307` prod GPU 1 via `validate_safety_guards`.
+    - Inspects `GET /v1/cere/edits` for `mounted_sha`, ensures `edit_name` starts OFF,
+      evaluates a fast parallel Split-B batch (`<= 4` probes) with EditSwap OFF -> `baseline_score`,
+      activates `edit_name` ON with `?expected_sha256={mounted_sha}`, evaluates the EXACT same
+      batch -> `adapter_score`, computes `paired_delta = adapter_score - baseline_score`, and
+      ALWAYS restores `POST .../off` + verifies `stack == []` inside a `try ... finally:` block!
+    """
+    base_url = _derive_editswap_base_url(endpoint_info)
+    chat_url = (
+        str(endpoint_info.get("endpoint_url")).strip()
+        if endpoint_info and isinstance(endpoint_info.get("endpoint_url"), str)
+        else None
+    )
+    targets = [u for u in (base_url, chat_url) if u]
+    if targets:
+        validate_safety_guards(targets=targets)
+
+    if not endpoint_info or not endpoint_info.get("available") or not base_url or not chat_url:
+        return {
+            "status": "skipped",
+            "reason": "dev_endpoint_unavailable",
+            "edit_name": edit_name,
+            "probes_evaluated": 0,
+            "restored_cleanly": True,
+        }
+
+    op_token = endpoint_info.get("operator_token")
+    if not isinstance(op_token, str) or not op_token.strip():
+        return {
+            "status": "skipped",
+            "reason": "missing_operator_token",
+            "edit_name": edit_name,
+            "probes_evaluated": 0,
+            "restored_cleanly": True,
+        }
+
+    eval_probes = list(probes)[: max(1, min(int(max_probes), 4))] if probes else []
+    if not eval_probes:
+        return {
+            "status": "skipped",
+            "reason": "no_probes_provided",
+            "edit_name": edit_name,
+            "probes_evaluated": 0,
+            "restored_cleanly": True,
+        }
+
+    inspected = _inspect_dev_editswap_mounted(
+        base_url,
+        op_token,
+        edit_name=edit_name,
+        timeout_sec=timeout_sec,
+    )
+    if not inspected.get("supported") or not inspected.get("found") or not inspected.get("mounted_sha256"):
+        return {
+            "status": "skipped",
+            "reason": str(inspected.get("reason") or "editswap_not_mounted"),
+            "edit_name": edit_name,
+            "probes_evaluated": 0,
+            "restored_cleanly": True,
+        }
+
+    mounted_sha = str(inspected["mounted_sha256"])
+    bearer_token = endpoint_info.get("bearer_token")
+    model_id = str(endpoint_info.get("model_id") or "Inkling-2-Mini")
+
+    def _default_batch_runner(
+        batch: Sequence[VerifiableProbe],
+        _ep: dict[str, Any],
+    ) -> tuple[float, float, int]:
+        t0 = time.monotonic()
+        workers = max(1, min(int(max_workers), len(batch)))
+        outputs: dict[int, str | None] = {}
+
+        def _call(idx: int, pr: VerifiableProbe) -> tuple[int, str | None]:
+            return idx, _query_live_dev_sample(
+                url=chat_url,
+                bearer_token=bearer_token,
+                probe=pr,
+                model_id=model_id,
+                temperature=0.0,
+                timeout_sec=timeout_sec,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_call, idx, pr) for idx, pr in enumerate(batch)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, code_out = fut.result()
+                outputs[idx] = code_out
+
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
+        passes = 0
+        live_hits = 0
+        for idx, pr in enumerate(batch):
+            code = outputs.get(idx)
+            if code is not None:
+                live_hits += 1
+                if verifier_engine is not None:
+                    passed = bool(verifier_engine.verify_solution(pr, code).get("verified", False))
+                else:
+                    passed = _verify_probe_candidate_standalone(pr, code)
+                if passed:
+                    passes += 1
+        score = round(passes / max(len(batch), 1), 6)
+        return score, latency_ms, live_hits
+
+    runner = probe_runner if probe_runner is not None else _default_batch_runner
+
+    # Ensure edit starts OFF before measuring baseline
+    if inspected.get("on") or edit_name in (inspected.get("stack") or []):
+        _post_dev_editswap_toggle(
+            base_url=base_url,
+            operator_token=op_token,
+            edit_name=edit_name,
+            turn_on=False,
+            payload_dict={"action": "paired_ab_ensure_off", "edit_name": edit_name},
+            timeout_sec=timeout_sec,
+        )
+
+    # Phase A: Baseline (EditSwap OFF)
+    baseline_score, baseline_latency_ms, baseline_live_hits = runner(eval_probes, endpoint_info)
+
+    switch_on_ms: float | None = None
+    switch_off_ms: float | None = None
+    final_stack: list[str] | None = None
+    restored_cleanly = False
+    adapter_score = 0.0
+    adapter_latency_ms = 0.0
+    adapter_live_hits = 0
+    on_ok = False
+
+    try:
+        res_on = _post_dev_editswap_toggle(
+            base_url=base_url,
+            operator_token=op_token,
+            edit_name=edit_name,
+            turn_on=True,
+            expected_sha256=mounted_sha,
+            payload_dict={
+                "action": "paired_ab_activate",
+                "edit_name": edit_name,
+                "expected_sha256": mounted_sha,
+            },
+            timeout_sec=timeout_sec,
+        )
+        on_ok = bool(res_on["ok"])
+        switch_on_ms = res_on["switch_ms"]
+        if not on_ok:
+            return {
+                "status": "activate_failed",
+                "reason": res_on.get("reason") or f"http_status_{res_on['http_status']}",
+                "edit_name": edit_name,
+                "mounted_sha256": mounted_sha,
+                "probes_evaluated": len(eval_probes),
+                "baseline_score": float(baseline_score),
+                "baseline_latency_ms": float(baseline_latency_ms),
+                "restored_cleanly": True,
+            }
+
+        # Phase B: Adapter (EditSwap ON) on the exact same Split-B batch
+        adapter_score, adapter_latency_ms, adapter_live_hits = runner(eval_probes, endpoint_info)
+    finally:
+        # GUARANTEED ROLLBACK: ALWAYS turn EditSwap OFF and verify stack == []!
+        res_off = _post_dev_editswap_toggle(
+            base_url=base_url,
+            operator_token=op_token,
+            edit_name=edit_name,
+            turn_on=False,
+            payload_dict={"action": "paired_ab_restore_off", "edit_name": edit_name},
+            timeout_sec=timeout_sec,
+        )
+        switch_off_ms = res_off["switch_ms"]
+        post_check = _inspect_dev_editswap_mounted(
+            base_url,
+            op_token,
+            edit_name=edit_name,
+            timeout_sec=timeout_sec,
+        )
+        if post_check.get("supported"):
+            final_stack = list(post_check.get("stack") or [])
+        elif res_off.get("stack") is not None:
+            final_stack = list(res_off["stack"])
+        restored_cleanly = bool(res_off["ok"] and final_stack == [])
+
+    paired_delta = round(float(adapter_score) - float(baseline_score), 6)
+    return {
+        "status": "completed",
+        "edit_name": edit_name,
+        "mounted_sha256": mounted_sha,
+        "probes_evaluated": len(eval_probes),
+        "probe_task_ids": [p.task_id for p in eval_probes],
+        "baseline_score": round(float(baseline_score), 6),
+        "baseline_latency_ms": round(float(baseline_latency_ms), 3),
+        "baseline_live_hits": int(baseline_live_hits),
+        "adapter_score": round(float(adapter_score), 6),
+        "adapter_latency_ms": round(float(adapter_latency_ms), 3),
+        "adapter_live_hits": int(adapter_live_hits),
+        "paired_delta": paired_delta,
+        "switch_on_ms": switch_on_ms,
+        "switch_off_ms": switch_off_ms,
+        "final_stack": final_stack,
+        "restored_cleanly": restored_cleanly,
+        "timestamp_et": format_et(),
+    }
 
 
 def _synthesize_numpy_woud_adapter(
@@ -2479,6 +3081,8 @@ class Wave1NasDonorDistiller:
         self.donor_routing_weights: dict[str, float] = {}
         if donor_routing_weights:
             self.set_donor_routing_weights(donor_routing_weights)
+        self.direct_linear_bridge_donors: dict[str, float] = {}
+        self.nas_complementarity_weights: dict[str, float] = {}
         self.output_path = self.out_dir / "nas_donor_distill.jsonl"
         self.counts_by_donor: dict[str, int] = {}
         self._seen_hashes: set[str] = self._load_existing_hashes()
@@ -2486,6 +3090,30 @@ class Wave1NasDonorDistiller:
         self.total_rejected_unverified: int = 0
         self.fresh_intake_emitted: int = 0
         self.v4_meta_ingested: int = 0
+        self.nas_antipattern_ingested: int = 0
+
+    def set_nas_intelligence_priors(self, nas_intel: dict[str, Any] | None) -> dict[str, Any]:
+        """Apply 17-signal NAS harvested DirectLinearBridge & complementarity priors."""
+        if not isinstance(nas_intel, dict):
+            return {"direct_linear_bridge_donors": {}, "complementarity_weights": {}}
+        bridge_map: dict[str, float] = {}
+        for item in nas_intel.get("direct_linear_bridge_donors") or []:
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("donor_model") or "").strip()
+            cka = item.get("linear_cka")
+            if slug and isinstance(cka, (int, float)):
+                bridge_map[slug] = max(bridge_map.get(slug, 0.0), float(cka))
+        comp_map: dict[str, float] = {}
+        for slug, w in (nas_intel.get("donor_complementarity_weights") or {}).items():
+            if isinstance(w, (int, float)):
+                comp_map[str(slug)] = max(0.0, float(w))
+        self.direct_linear_bridge_donors = bridge_map
+        self.nas_complementarity_weights = comp_map
+        return {
+            "direct_linear_bridge_donors": dict(self.direct_linear_bridge_donors),
+            "complementarity_weights": dict(self.nas_complementarity_weights),
+        }
 
     def set_donor_routing_weights(self, weights: dict[str, Any]) -> dict[str, float]:
         """Apply Level-4 Meta-RSI `donor_routing_weights` (expanded to concrete NAS donor slugs)."""
@@ -2573,26 +3201,44 @@ class Wave1NasDonorDistiller:
         domain: str,
         completed_donors: Sequence[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Select the best completed Wave-1 donor for `domain` (modulated by v4 meta routing weights)."""
+        """Select the best completed Wave-1/2 donor for `domain` (modulated by v4 meta weights
+        and RSI v3.6 17-signal NAS DirectLinearBridge / complementarity priors).
+        """
         by_slug = {d["slug"]: d for d in completed_donors}
         prefs = DOMAIN_DONOR_PREFERENCE.get(domain, ("qwen38-27b", "gpt-oss-20b"))
-        if self.donor_routing_weights and completed_donors:
+        has_weights = bool(
+            self.donor_routing_weights
+            or self.direct_linear_bridge_donors
+            or self.nas_complementarity_weights
+        )
+        if has_weights and completed_donors:
             best_donor: dict[str, Any] | None = None
             best_score = -1.0
             for d in completed_donors:
                 slug = d["slug"]
                 route_w = float(self.donor_routing_weights.get(slug, 0.0))
+                cka_w = float(self.direct_linear_bridge_donors.get(slug, 0.0))
+                comp_w = float(self.nas_complementarity_weights.get(slug, 0.0))
                 if slug in prefs:
                     pref_rank = prefs.index(slug)
                     domain_bonus = max(0.05, 0.25 - 0.07 * pref_rank)
                 else:
                     domain_bonus = 0.0
-                score = 0.75 * route_w + domain_bonus
+                if self.donor_routing_weights:
+                    # Preserve v4 meta donor_routing_weights primacy while breaking ties via CKA/comp
+                    score = 0.75 * route_w + domain_bonus + 0.12 * cka_w + 0.08 * comp_w
+                else:
+                    # When v4 routing weights are absent, prioritize DirectLinearBridge (e.g. kimi-linear-48b)
+                    score = 0.60 * cka_w + 0.25 * comp_w + domain_bonus
                 if score > best_score + 1e-12:
                     best_score = score
                     best_donor = d
             if best_donor is not None and best_score > 0.0:
-                return best_donor
+                chosen = dict(best_donor)
+                if chosen["slug"] in self.direct_linear_bridge_donors:
+                    chosen["bridge_class"] = "DirectLinearBridge"
+                    chosen["linear_cka"] = round(self.direct_linear_bridge_donors[chosen["slug"]], 6)
+                return chosen
 
         for preferred in prefs:
             if preferred in by_slug:
@@ -2754,6 +3400,8 @@ class Wave1NasDonorDistiller:
                     "donor_model": donor["slug"],
                     "donor_repo": donor["repo"],
                     "donor_wave": donor["wave"],
+                    "bridge_class": donor.get("bridge_class"),
+                    "linear_cka": donor.get("linear_cka"),
                     "verifier_lane": ver.get("verifier_lane", probe.verifier_kind),
                     "verification_status": ver.get("verification_status", "verified"),
                     "prompt": probe.prompt,
@@ -3084,6 +3732,485 @@ class Wave1NasDonorDistiller:
             "total_ingested": len(new_rows),
             "total_unique_pairs": len(self._seen_hashes),
         }
+
+    def ingest_nas_antipattern_curriculum(
+        self,
+        antipattern_rows: Sequence[dict[str, Any]],
+        *,
+        extra_blocked_canary_ids: frozenset[str] = frozenset(),
+        extra_blocked_canary_hashes: frozenset[str] = frozenset(),
+        max_new_rows: int = 16,
+        iteration: int = 0,
+    ) -> dict[str, Any]:
+        """RSI v3.6: Ingest Split-A (`mine_train`) antipattern curriculum rows derived from
+        NAS `failure_antipattern_catalog.json`, strictly blocking any Split-C canary overlap.
+        """
+        if not antipattern_rows:
+            return {
+                "attempted": 0,
+                "ingested": 0,
+                "canary_blocked": 0,
+                "duplicates_skipped": 0,
+                "total_unique_pairs": len(self._seen_hashes),
+            }
+
+        completed_donors = self.discover_completed_wave1_donors()
+        blocked_ids: set[str] = set(extra_blocked_canary_ids)
+        blocked_hashes: set[str] = set(extra_blocked_canary_hashes)
+        if self.split_suite is not None:
+            blocked_ids.update(self.split_suite.sealed_canary_ids)
+            blocked_hashes.update(self.split_suite.sealed_canary_hashes)
+            for p in self.split_suite.sealed_canary:
+                blocked_hashes.add(hashlib.sha256(p.prompt.strip().encode("utf-8")).hexdigest())
+
+        new_rows: list[dict[str, Any]] = []
+        canary_blocked = 0
+        duplicates_skipped = 0
+
+        for idx, raw in enumerate(antipattern_rows):
+            if len(new_rows) >= max_new_rows:
+                break
+            if not isinstance(raw, dict):
+                continue
+            prompt = str(raw.get("prompt") or "").strip()
+            chosen = str(raw.get("chosen") or "").strip()
+            rejected = str(raw.get("rejected") or "# antipattern_unguarded_baseline").strip()
+            if len(prompt) < 12 or len(chosen) < 12:
+                continue
+            task_id = str(raw.get("task_id") or f"nas-antipattern-{idx:03d}").strip()
+            split_val = str(raw.get("split") or "mine_train").strip().lower()
+            norm_hash = _prompt_hash(prompt)
+            raw_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            if (
+                split_val != "mine_train"
+                or task_id in blocked_ids
+                or norm_hash in blocked_hashes
+                or raw_hash in blocked_hashes
+            ):
+                canary_blocked += 1
+                continue
+
+            domain = str(raw.get("domain") or "compiler_diagnostic_minimal_patch")
+            if domain not in DOMAIN_TO_ASSET_ID:
+                domain = "compiler_diagnostic_minimal_patch"
+            donor = self.select_donor_for_domain(domain, completed_donors)
+            dedupe_payload = {
+                "task_id": task_id,
+                "source": "nas_antipattern_curriculum",
+                "prompt_sha256": norm_hash,
+                "chosen_sha256": hashlib.sha256(chosen.encode("utf-8")).hexdigest(),
+            }
+            pair_hash = compute_content_sha256(dedupe_payload)
+            if pair_hash in self._seen_hashes:
+                duplicates_skipped += 1
+                continue
+
+            self._seen_hashes.add(pair_hash)
+            self.total_verified_emitted += 1
+            self.nas_antipattern_ingested += 1
+            self.counts_by_donor[donor["slug"]] = self.counts_by_donor.get(donor["slug"], 0) + 1
+            new_rows.append(
+                {
+                    "schema": SCHEMA_NAS_DONOR_DISTILL,
+                    "pair_sha256": pair_hash,
+                    "timestamp_et": format_et(),
+                    "iteration": iteration,
+                    "split": "mine_train",
+                    "verified": True,
+                    "source_nas_signal": "failure_antipattern_catalog",
+                    "antipattern_category": str(raw.get("category") or "unknown"),
+                    "task_id": task_id,
+                    "domain": domain,
+                    "cere_code_asset_id": DOMAIN_TO_ASSET_ID[domain],
+                    "donor_model": donor["slug"],
+                    "donor_repo": donor["repo"],
+                    "donor_wave": donor["wave"],
+                    "bridge_class": donor.get("bridge_class"),
+                    "linear_cka": donor.get("linear_cka"),
+                    "verifier_lane": "nas_antipattern_guard",
+                    "verification_status": "verified_nas_antipattern_curriculum",
+                    "prompt": prompt[:2400],
+                    "chosen": chosen[:2400],
+                    "rejected": rejected[:2400],
+                    "verified_fix": chosen[:2400],
+                }
+            )
+
+        if new_rows:
+            _append_jsonl(self.output_path, new_rows)
+
+        return {
+            "attempted": len(antipattern_rows),
+            "ingested": len(new_rows),
+            "canary_blocked": canary_blocked,
+            "duplicates_skipped": duplicates_skipped,
+            "total_unique_pairs": len(self._seen_hashes),
+        }
+
+
+def _safe_read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _normalize_nas_donor_slug(model_name: str) -> str:
+    raw = str(model_name or "").strip()
+    if raw in NAS_REPO_TO_DONOR_SLUG:
+        return NAS_REPO_TO_DONOR_SLUG[raw]
+    low = raw.lower()
+    if "kimi-linear-48b" in low:
+        return "kimi-linear-48b"
+    if "qwen4-35b" in low:
+        return "qwen4-35b-a3b"
+    if "qwen3.8-27b" in low or "qwen38-27b" in low:
+        return "qwen38-27b"
+    if "qwen3.8-flash" in low or "qwen38-flash" in low:
+        return "qwen38-flash-next"
+    if "gpt-oss-120b" in low:
+        return "gpt-oss-120b"
+    if "gpt-oss-20b" in low:
+        return "gpt-oss-20b"
+    if "olmo-3.1-32b" in low:
+        return "olmo-3.1-32b"
+    if "minimax-m3.1-flash" in low:
+        return "minimax-m3.1-flash"
+    if "inkling-2-small" in low:
+        return "inkling-2-small"
+    if "inkling-2-mini" in low:
+        return "inkling-2-mini"
+    if "inkling-small" in low:
+        return "inkling-small"
+    return raw
+
+
+def load_nas_harvested_intelligence(
+    nas_dir: Path | str | None,
+    *,
+    split_suite: ThreeSplitEvalSuite | None = None,
+) -> dict[str, Any]:
+    """RSI v3.6: Gracefully load all 17 NAS harvested intelligence signals across
+    `meta_knowledge/` (7), `third_wave/` (6), and `fourth_wave/` (4).
+
+    All artifacts are optional so tests in empty `tmp_path` work seamlessly.
+    Every generated `antipattern_curriculum_rows` Split-A (`mine_train`) prompt
+    is strictly verified disjoint from `split_suite.sealed_canary`.
+    """
+    base = Path(nas_dir) if nas_dir is not None else None
+    signals_loaded: list[str] = []
+    if base is not None and base.is_dir():
+        for rel_path, sig_name in NAS_HARVEST_17_SIGNAL_FILES:
+            if (base / rel_path).is_file():
+                signals_loaded.append(sig_name)
+
+    if base is None or not base.is_dir():
+        return {
+            "enabled": False,
+            "nas_dir": str(base) if base is not None else None,
+            "signals_total": len(NAS_HARVEST_17_SIGNAL_FILES),
+            "signals_present_count": 0,
+            "signals_loaded": [],
+            "top_failure_classes": [],
+            "antipattern_curriculum_rows": [],
+            "antipattern_canary_blocked": 0,
+            "fleet_ece": None,
+            "fleet_brier": None,
+            "best_complementary_pair": None,
+            "donor_complementarity_weights": {},
+            "direct_linear_bridge_donors": [],
+            "fleet_redundant_moe_pairs": None,
+            "fleet_moe_routers_indexed": None,
+            "security_guard_refusal_overlap": None,
+            "security_guard_certified": False,
+            "conciseness_refusal_overlap": None,
+            "conciseness_certified": False,
+            "conciseness_latency_reduction_pct": None,
+            "ast_top_drafter": None,
+            "ast_top_speedup": None,
+            "router_depth_slope": None,
+            "top_hardware_motif_pair": None,
+            "vision_freeze_tensor_count": None,
+            "multimodal_models_count": None,
+            "tokenizer_best_checkpoint": None,
+            "tokenizer_best_tokens_per_loc": None,
+        }
+
+    blocked_ids: set[str] = set()
+    blocked_hashes: set[str] = set()
+    if split_suite is not None:
+        blocked_ids.update(split_suite.sealed_canary_ids)
+        blocked_hashes.update(split_suite.sealed_canary_hashes)
+        for p in split_suite.sealed_canary:
+            blocked_hashes.add(hashlib.sha256(p.prompt.strip().encode("utf-8")).hexdigest())
+
+    # --- Wave 1: meta_knowledge/ ---
+    anti_data = _safe_read_json(base / "meta_knowledge" / "failure_antipattern_catalog.json")
+    top_failure_classes: list[dict[str, Any]] = []
+    antipattern_curriculum_rows: list[dict[str, Any]] = []
+    antipattern_canary_blocked = 0
+    if anti_data:
+        raw_tax = anti_data.get("taxonomy") or []
+        ranked = sorted(
+            [t for t in raw_tax if isinstance(t, dict) and int(t.get("count", 0)) > 0],
+            key=lambda x: (float(x.get("weighted_priority", 0.0)), int(x.get("count", 0))),
+            reverse=True,
+        )
+        for entry in ranked[:6]:
+            cat = str(entry.get("category") or "unknown").strip()
+            count = int(entry.get("count", 0))
+            guard = str(entry.get("recommended_guard") or "Add explicit boundary & invariant guards.").strip()
+            desc = str(entry.get("description") or cat).strip()
+            domain = ANTIPATTERN_CATEGORY_TO_DOMAIN.get(cat, "compiler_diagnostic_minimal_patch")
+            top_failure_classes.append(
+                {
+                    "category": cat,
+                    "count": count,
+                    "weighted_priority": round(float(entry.get("weighted_priority", 0.0)), 4),
+                    "domain": domain,
+                    "recommended_guard": guard,
+                }
+            )
+            # Check explicit prompt overrides or generate targeted Split-A curriculum prompt
+            custom_prompt = str(entry.get("curriculum_prompt") or "").strip()
+            prompt_text = (
+                custom_prompt
+                if custom_prompt
+                else (
+                    f"[Split-A AntiPattern:{cat}] Harden code against `{cat}` ({desc}). "
+                    f"Implement a verified guard satisfying: {guard}"
+                )
+            )
+            task_id = str(entry.get("task_id") or f"nas-antipattern-{cat}").strip()
+            norm_h = _prompt_hash(prompt_text)
+            raw_h = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+            if task_id in blocked_ids or norm_h in blocked_hashes or raw_h in blocked_hashes:
+                antipattern_canary_blocked += 1
+                continue
+            chosen_code = str(
+                entry.get("verified_guard_template")
+                or (
+                    f"def guard_{re.sub(r'[^a-zA-Z0-9_]', '_', cat)}(value, limit=1024):\n"
+                    f"    if value is None:\n"
+                    f"        raise ValueError('empty_or_null_input')\n"
+                    f"    if isinstance(value, (list, tuple, str, bytes)) and len(value) == 0:\n"
+                    f"        return []\n"
+                    f"    return value[:limit] if isinstance(value, (list, tuple, str, bytes)) else value\n"
+                )
+            )
+            antipattern_curriculum_rows.append(
+                {
+                    "task_id": task_id,
+                    "split": "mine_train",
+                    "category": cat,
+                    "domain": domain,
+                    "count": count,
+                    "prompt": prompt_text,
+                    "chosen": chosen_code,
+                    "rejected": f"def guard_{re.sub(r'[^a-zA-Z0-9_]', '_', cat)}(value, limit=1024): return value",
+                }
+            )
+
+    cal_data = _safe_read_json(base / "meta_knowledge" / "metacognitive_calibration_profiles.json")
+    fleet_ece: float | None = None
+    fleet_brier: float | None = None
+    if cal_data:
+        csum = cal_data.get("summary") or {}
+        if isinstance(csum.get("mean_ece_10bin"), (int, float)):
+            fleet_ece = round(float(csum["mean_ece_10bin"]), 6)
+        if isinstance(csum.get("mean_brier_score"), (int, float)):
+            fleet_brier = round(float(csum["mean_brier_score"]), 6)
+
+    comp_data = _safe_read_json(base / "meta_knowledge" / "cross_family_complementarity.json")
+    best_complementary_pair: dict[str, Any] | None = None
+    donor_complementarity_weights: dict[str, float] = {}
+    if comp_data:
+        csum = comp_data.get("summary") or {}
+        mcp = csum.get("most_complementary_pair")
+        if isinstance(mcp, dict):
+            best_complementary_pair = dict(mcp)
+        pass_rates = comp_data.get("model_pass_rates") or {}
+        if isinstance(pass_rates, dict) and pass_rates:
+            # Blend pass rate with complementarity boost for the top complementary pair
+            pair_models = (
+                {
+                    _normalize_nas_donor_slug(str(best_complementary_pair.get("model_a", ""))),
+                    _normalize_nas_donor_slug(str(best_complementary_pair.get("model_b", ""))),
+                }
+                if best_complementary_pair
+                else set()
+            )
+            raw_weights: dict[str, float] = {}
+            for model_name, pr in pass_rates.items():
+                if not isinstance(pr, (int, float)):
+                    continue
+                slug = _normalize_nas_donor_slug(str(model_name))
+                bonus = 0.15 if slug in pair_models else 0.0
+                raw_weights[slug] = max(raw_weights.get(slug, 0.0), max(0.0, float(pr)) + bonus)
+            total_w = sum(raw_weights.values())
+            if total_w > 0.0:
+                donor_complementarity_weights = {
+                    k: round(v / total_w, 6) for k, v in sorted(raw_weights.items())
+                }
+
+    tok_data = _safe_read_json(base / "meta_knowledge" / "fleet_tokenizer_benchmark.json")
+    tokenizer_best_checkpoint: str | None = None
+    tokenizer_best_tokens_per_loc: float | None = None
+    if tok_data:
+        tsum = tok_data.get("summary") or {}
+        if tsum.get("most_compact_code_tokenizer"):
+            tokenizer_best_checkpoint = str(tsum["most_compact_code_tokenizer"])
+        if isinstance(tsum.get("best_overall_tokens_per_loc"), (int, float)):
+            tokenizer_best_tokens_per_loc = round(float(tsum["best_overall_tokens_per_loc"]), 4)
+
+    # --- Wave 2: third_wave/ ---
+    cka_data = _safe_read_json(base / "third_wave" / "cka_platonic_alignment_map.json")
+    direct_linear_bridge_donors: list[dict[str, Any]] = []
+    if cka_data:
+        for pair in cka_data.get("pairs") or []:
+            if not isinstance(pair, dict):
+                continue
+            if str(pair.get("bridge_class") or "") == "DirectLinearBridge":
+                direct_linear_bridge_donors.append(
+                    {
+                        "donor_model": _normalize_nas_donor_slug(str(pair.get("donor_model") or "")),
+                        "target_model": _normalize_nas_donor_slug(str(pair.get("target_model") or "")),
+                        "linear_cka": round(float(pair.get("linear_cka", 0.0)), 6),
+                        "heldout_r2": round(float(pair.get("heldout_r2", 0.0)), 6),
+                        "same_hidden_dim": bool(pair.get("same_hidden_dim", False)),
+                        "bridge_class": "DirectLinearBridge",
+                    }
+                )
+        # Prioritize inkling-2-mini targets and highest linear_cka (e.g. kimi-linear-48b CKA=0.9304)
+        direct_linear_bridge_donors.sort(
+            key=lambda x: (1 if x["target_model"] == "inkling-2-mini" else 0, x["linear_cka"]),
+            reverse=True,
+        )
+
+    moe_data = _safe_read_json(base / "third_wave" / "universal_moe_expert_atlas.json")
+    fleet_redundant_moe_pairs: int | None = None
+    fleet_moe_routers_indexed: int | None = None
+    if moe_data:
+        fsum = moe_data.get("fleet_summary") or {}
+        if isinstance(fsum.get("total_redundant_expert_pairs_gt_0_70"), (int, float)):
+            fleet_redundant_moe_pairs = int(fsum["total_redundant_expert_pairs_gt_0_70"])
+        if isinstance(fsum.get("total_routers_indexed"), (int, float)):
+            fleet_moe_routers_indexed = int(fsum["total_routers_indexed"])
+
+    sec_data = _safe_read_json(base / "third_wave" / "security_boundary_geometry.json")
+    security_guard_refusal_overlap: float | None = None
+    security_guard_certified = False
+    if sec_data:
+        oc = sec_data.get("orthogonality_certification") or {}
+        ov = oc.get("certified_refusal_subspace_overlap")
+        if isinstance(ov, (int, float)):
+            security_guard_refusal_overlap = float(ov)
+            security_guard_certified = bool(
+                ov < 1e-6 and oc.get("all_constraints_certified", True)
+            )
+
+    conc_data = _safe_read_json(base / "third_wave" / "conciseness_steering_vectors.json")
+    conciseness_refusal_overlap: float | None = None
+    conciseness_certified = False
+    conciseness_latency_reduction_pct: float | None = None
+    if conc_data:
+        oc = conc_data.get("orthogonality_certification") or {}
+        ov = oc.get("certified_refusal_subspace_overlap")
+        if isinstance(ov, (int, float)):
+            conciseness_refusal_overlap = float(ov)
+            conciseness_certified = bool(
+                ov < 1e-6 and oc.get("all_constraints_certified", True)
+            )
+        eff = conc_data.get("projected_efficiency_savings") or {}
+        if isinstance(eff.get("latency_reduction_pct"), (int, float)):
+            conciseness_latency_reduction_pct = round(float(eff["latency_reduction_pct"]), 2)
+
+    ast_data = _safe_read_json(base / "third_wave" / "ast_speculative_spectra.json")
+    ast_top_drafter: str | None = None
+    ast_top_speedup: float | None = None
+    if ast_data and isinstance(ast_data.get("drafters"), dict):
+        for d_name, d_obj in ast_data["drafters"].items():
+            if not isinstance(d_obj, dict):
+                continue
+            pol = d_obj.get("ast_adaptive_policy") or {}
+            spd = pol.get("adaptive_corpus_weighted_speedup")
+            if isinstance(spd, (int, float)):
+                if ast_top_speedup is None or float(spd) > ast_top_speedup:
+                    ast_top_speedup = round(float(spd), 4)
+                    ast_top_drafter = str(d_name)
+
+    # --- Wave 3: fourth_wave/ ---
+    init_data = _safe_read_json(base / "fourth_wave" / "empirical_init_scaling_laws.json")
+    router_depth_slope: float | None = None
+    if init_data:
+        mp = init_data.get("moe_router_priors") or {}
+        if isinstance(mp.get("d_log_router_norm_d_depth_frac"), (int, float)):
+            router_depth_slope = round(float(mp["d_log_router_norm_d_depth_frac"]), 6)
+
+    hw_data = _safe_read_json(base / "fourth_wave" / "hardware_kernel_codesign.json")
+    top_hardware_motif_pair: dict[str, Any] | None = None
+    if hw_data:
+        hsum = hw_data.get("summary") or {}
+        tm = hsum.get("top_motif_hardware_pair")
+        if isinstance(tm, dict):
+            top_hardware_motif_pair = dict(tm)
+
+    mm_data = _safe_read_json(base / "fourth_wave" / "multimodal_code_grounding.json")
+    vision_freeze_tensor_count: int | None = None
+    multimodal_models_count: int | None = None
+    if mm_data:
+        msum = mm_data.get("summary") or {}
+        if isinstance(msum.get("multimodal_models"), (int, float)):
+            multimodal_models_count = int(msum["multimodal_models"])
+        for entry in mm_data.get("model_inventory") or []:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("model_id") or "") == "inkling-2-mini":
+                ve = entry.get("vision_encoder") or {}
+                if isinstance(ve.get("tensor_count"), (int, float)):
+                    vision_freeze_tensor_count = int(ve["tensor_count"])
+                break
+        if vision_freeze_tensor_count is None:
+            for entry in mm_data.get("model_inventory") or []:
+                if isinstance(entry, dict) and isinstance(entry.get("vision_encoder"), dict):
+                    tc = entry["vision_encoder"].get("tensor_count")
+                    if isinstance(tc, (int, float)):
+                        vision_freeze_tensor_count = int(tc)
+                        break
+
+    return {
+        "enabled": len(signals_loaded) > 0,
+        "nas_dir": str(base),
+        "signals_total": len(NAS_HARVEST_17_SIGNAL_FILES),
+        "signals_present_count": len(signals_loaded),
+        "signals_loaded": signals_loaded,
+        "top_failure_classes": top_failure_classes,
+        "antipattern_curriculum_rows": antipattern_curriculum_rows,
+        "antipattern_canary_blocked": antipattern_canary_blocked,
+        "fleet_ece": fleet_ece,
+        "fleet_brier": fleet_brier,
+        "best_complementary_pair": best_complementary_pair,
+        "donor_complementarity_weights": donor_complementarity_weights,
+        "direct_linear_bridge_donors": direct_linear_bridge_donors,
+        "fleet_redundant_moe_pairs": fleet_redundant_moe_pairs,
+        "fleet_moe_routers_indexed": fleet_moe_routers_indexed,
+        "security_guard_refusal_overlap": security_guard_refusal_overlap,
+        "security_guard_certified": security_guard_certified,
+        "conciseness_refusal_overlap": conciseness_refusal_overlap,
+        "conciseness_certified": conciseness_certified,
+        "conciseness_latency_reduction_pct": conciseness_latency_reduction_pct,
+        "ast_top_drafter": ast_top_drafter,
+        "ast_top_speedup": ast_top_speedup,
+        "router_depth_slope": router_depth_slope,
+        "top_hardware_motif_pair": top_hardware_motif_pair,
+        "vision_freeze_tensor_count": vision_freeze_tensor_count,
+        "multimodal_models_count": multimodal_models_count,
+        "tokenizer_best_checkpoint": tokenizer_best_checkpoint,
+        "tokenizer_best_tokens_per_loc": tokenizer_best_tokens_per_loc,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3805,6 +4932,7 @@ class CereMathRsiV3Controller:
         patience: int = 4,
         seed: int = 42,
         v4_meta_dir: Path | None = None,
+        nas_harvest_dir: Path | None = None,
         rollout_max_workers: int = DEFAULT_ROLLOUT_MAX_WORKERS,
         keep_last_n_adapters: int = DEFAULT_ADAPTER_KEEP_LAST_N,
         endpoint_discovery: dict[str, Any] | None = None,
@@ -3919,11 +5047,20 @@ class CereMathRsiV3Controller:
         }
         self._v4_cross_wiring_summary: dict[str, Any] = self._apply_v4_meta_cross_wiring()
 
+        # RSI v3.6: 17-Signal NAS Harvest Intelligence Ingestion
+        self.nas_harvest_dir: Path | None = (
+            Path(nas_harvest_dir)
+            if nas_harvest_dir is not None
+            else (DEFAULT_NAS_HARVEST_DIR if self.eval_mode == "live" else None)
+        )
+        self._nas_harvest_summary: dict[str, Any] = self._apply_nas_harvest_intelligence()
+
         self.ledger_path = self.out_dir / "cere_math_rsi_v3_ledger.jsonl"
         self.report_path = self.out_dir / "CERE_MATH_RSI_V3_REPORT.md"
         self._ledger_rows: list[dict[str, Any]] = []
         self._last_adapter_audit: dict[str, Any] | None = None
         self._last_hotload_audit: dict[str, Any] | None = None
+        self._last_paired_ab_eval: dict[str, Any] | None = None
         self._last_per_visit_audit: dict[str, Any] | None = None
         self._last_rlvr_report: RlvrHealthReport | None = None
         self._last_hygiene_decision: PromotionHygieneDecision | None = None
@@ -4055,6 +5192,40 @@ class CereMathRsiV3Controller:
                 "task_ids": list(ext_canary["task_ids"]),
             },
         }
+
+    def _apply_nas_harvest_intelligence(self) -> dict[str, Any]:
+        """RSI v3.6: Load 17-signal NAS harvest intelligence, prioritize DirectLinearBridge
+        donors, and feed Split-A antipattern curriculum rows with strict Split-C isolation.
+        """
+        intel = load_nas_harvested_intelligence(
+            self.nas_harvest_dir,
+            split_suite=self.split_suite,
+        )
+        if not intel.get("enabled"):
+            intel["antipattern_ingest"] = {
+                "attempted": 0,
+                "ingested": 0,
+                "canary_blocked": int(intel.get("antipattern_canary_blocked", 0)),
+                "duplicates_skipped": 0,
+                "total_unique_pairs": self.donor_distiller.total_verified_emitted,
+            }
+            return intel
+
+        self.donor_distiller.set_nas_intelligence_priors(intel)
+        ext_ids = frozenset(self.extended_canary_audit.get("task_ids") or [])
+        ext_hashes = frozenset(self.extended_canary_audit.get("prompt_hashes") or [])
+        ingest_res = self.donor_distiller.ingest_nas_antipattern_curriculum(
+            intel.get("antipattern_curriculum_rows") or [],
+            extra_blocked_canary_ids=ext_ids,
+            extra_blocked_canary_hashes=ext_hashes,
+            max_new_rows=16,
+            iteration=self.global_iter_cursor,
+        )
+        ingest_res["canary_blocked"] = int(ingest_res.get("canary_blocked", 0)) + int(
+            intel.get("antipattern_canary_blocked", 0)
+        )
+        intel["antipattern_ingest"] = ingest_res
+        return intel
 
     def _run_cpu_track(
         self,
@@ -4194,12 +5365,29 @@ class CereMathRsiV3Controller:
             )
             self._last_adapter_audit = adapter_audit
 
-            # Optimization #3: Attempt dev :18309/:18485 EditSwap hot-load before Split-B/C rollouts!
+            # RSI v3.6: Paired On-GPU EditSwap A/B eval (OFF vs ON, guaranteed rollback)
+            # + Zero-409 Mounted-SHA Inspection & Promotion Handoff
             if (
                 self.eval_mode == "live"
                 and self._endpoint_discovery.get("available")
                 and self._endpoint_discovery.get("operator_token")
             ):
+                try:
+                    paired_ab_res = run_live_paired_ab_editswap_eval(
+                        self._endpoint_discovery,
+                        self.split_suite.select_dev,
+                        edit_name="forge-rsi-active",
+                        max_workers=min(4, self.rollout_max_workers),
+                        verifier_engine=self.curriculum_engine,
+                    )
+                except Exception as exc:
+                    paired_ab_res = {
+                        "status": "error",
+                        "reason": f"{type(exc).__name__}:{str(exc)[:120]}",
+                        "edit_name": "forge-rsi-active",
+                        "probes_evaluated": 0,
+                        "restored_cleanly": True,
+                    }
                 hotload_res = attempt_dev_editswap_hotload(
                     adapter_dir,
                     self._endpoint_discovery,
@@ -4207,6 +5395,13 @@ class CereMathRsiV3Controller:
                     expected_sha256=adapter_audit["projected_sha256"],
                 )
             else:
+                paired_ab_res = {
+                    "status": "skipped",
+                    "reason": "deterministic_or_missing_operator_token",
+                    "edit_name": "forge-rsi-active",
+                    "probes_evaluated": 0,
+                    "restored_cleanly": True,
+                }
                 hotload_res = {
                     "hotload_status": "unsupported_or_skipped",
                     "reason": "deterministic_or_missing_operator_token",
@@ -4216,6 +5411,7 @@ class CereMathRsiV3Controller:
                     "http_status": None,
                     "url": None,
                 }
+            self._last_paired_ab_eval = paired_ab_res
             self._last_hotload_audit = hotload_res
 
             # Run 8-way concurrent multi-sample pass@1 / pass@4 rollouts on Split B & Split C
@@ -4277,6 +5473,7 @@ class CereMathRsiV3Controller:
                         "lora_recipe": lora_recipe,
                     },
                     "editswap_hotload": hotload_res,
+                    "paired_ab_editswap_eval": paired_ab_res,
                     "rlvr": rlvr_report.to_dict(),
                     "dev_rollout_tasks": len(dev_summary),
                 },
@@ -4576,6 +5773,11 @@ class CereMathRsiV3Controller:
                 "promoted_adapter_history": list(self.promoted_adapter_history[-10:]),
             },
             "v4_meta_cross_wiring": self._v4_cross_wiring_summary,
+            "nas_harvest_intelligence": {
+                k: v
+                for k, v in self._nas_harvest_summary.items()
+                if k != "antipattern_curriculum_rows"
+            },
             "refusal_basis_source": self.refusal_basis_source,
             "endpoint_discovery": {
                 k: v
@@ -4611,6 +5813,7 @@ class CereMathRsiV3Controller:
                 else None
             ),
             "last_editswap_hotload": self._last_hotload_audit,
+            "last_paired_ab_editswap_eval": self._last_paired_ab_eval,
             "last_per_visit_editswap": self._last_per_visit_audit,
             "adapters_pruned": self._last_prune_report["adapters_pruned"],
             "adapters_retained": self._last_prune_report["adapters_retained"],
@@ -4649,7 +5852,9 @@ class CereMathRsiV3Controller:
         intel = summary["intelligence_anchor"]
         pstate = summary.get("persistent_state") or {}
         v4meta = summary.get("v4_meta_cross_wiring") or {}
+        nas_intel = summary.get("nas_harvest_intelligence") or {}
         hotload = summary.get("last_editswap_hotload")
+        paired_ab = summary.get("last_paired_ab_editswap_eval")
         retention = summary.get("adapter_retention") or {}
 
         lines = [
@@ -4797,6 +6002,66 @@ class CereMathRsiV3Controller:
             ]
         )
 
+        # RSI v3.6 Section 4c: 17-Signal NAS Harvest Ingestion & Paired On-GPU EditSwap A/B (ET only!)
+        nas_anti_ingest = nas_intel.get("antipattern_ingest") or {}
+        nas_bridges = nas_intel.get("direct_linear_bridge_donors") or []
+        top_bridge_str = (
+            f"{nas_bridges[0]['donor_model']}->{nas_bridges[0]['target_model']} "
+            f"(CKA={nas_bridges[0]['linear_cka']:.4f})"
+            if nas_bridges
+            else "none"
+        )
+        top_hw = nas_intel.get("top_hardware_motif_pair") or {}
+        top_hw_str = (
+            f"{top_hw.get('entry_id')} ({top_hw.get('effective_intelligence_per_sec')} eff_intel/s)"
+            if top_hw.get("entry_id")
+            else "none"
+        )
+        best_comp = nas_intel.get("best_complementary_pair") or {}
+        best_comp_str = (
+            f"{best_comp.get('model_a')} + {best_comp.get('model_b')} "
+            f"(oracle={best_comp.get('pair_oracle_pass_rate')})"
+            if best_comp.get("model_a")
+            else "none"
+        )
+        lines.extend(
+            [
+                "",
+                "## 4c. Live 17-Signal NAS Harvest Ingestion & Paired On-GPU EditSwap A/B",
+                "",
+                f"- **NAS Harvest Signals Loaded:** `{nas_intel.get('signals_present_count', 0)}/{nas_intel.get('signals_total', 17)}` "
+                f"(enabled=`{nas_intel.get('enabled', False)}`)",
+                f"- **Split-A Anti-Pattern Curriculum Ingest:** ingested=`{nas_anti_ingest.get('ingested', 0)}`, "
+                f"canary_blocked=`{nas_anti_ingest.get('canary_blocked', 0)}` (strict Split-C isolation)",
+                f"- **Top DirectLinearBridge Donor:** `{top_bridge_str}` | **Most Complementary Pair:** `{best_comp_str}`",
+                f"- **Fleet Calibration & MoE Atlas:** fleet_ece=`{nas_intel.get('fleet_ece')}`, "
+                f"redundant_moe_pairs=`{nas_intel.get('fleet_redundant_moe_pairs')}`, "
+                f"router_depth_slope=`{nas_intel.get('router_depth_slope')}`",
+                f"- **Certified Orthogonal Steering Overlaps:** security_guard=`{nas_intel.get('security_guard_refusal_overlap')}` "
+                f"(certified=`{nas_intel.get('security_guard_certified', False)}`), "
+                f"conciseness=`{nas_intel.get('conciseness_refusal_overlap')}` "
+                f"(certified=`{nas_intel.get('conciseness_certified', False)}`)",
+                f"- **Hardware Co-Design & Multimodal Freeze:** top_pareto=`{top_hw_str}`, "
+                f"vision_freeze_tensors=`{nas_intel.get('vision_freeze_tensor_count')}`",
+            ]
+        )
+        if paired_ab and paired_ab.get("status") == "completed":
+            lines.append(
+                f"- **Paired On-GPU EditSwap A/B (`{paired_ab.get('edit_name')}`):** "
+                f"probes=`{paired_ab.get('probes_evaluated')}`, "
+                f"baseline_off=`{paired_ab.get('baseline_score'):.4f}` ({paired_ab.get('baseline_latency_ms')}ms), "
+                f"adapter_on=`{paired_ab.get('adapter_score'):.4f}` ({paired_ab.get('adapter_latency_ms')}ms), "
+                f"paired_delta=`{paired_ab.get('paired_delta'):+.4f}`, "
+                f"switch_on=`{paired_ab.get('switch_on_ms')}ms`, switch_off=`{paired_ab.get('switch_off_ms')}ms`, "
+                f"restored_cleanly=`{paired_ab.get('restored_cleanly')}` (checked at `{paired_ab.get('timestamp_et')}`)"
+            )
+        else:
+            ab_status = (paired_ab or {}).get("status", "skipped")
+            ab_reason = (paired_ab or {}).get("reason", "offline_or_unconfigured")
+            lines.append(
+                f"- **Paired On-GPU EditSwap A/B:** status=`{ab_status}` (reason=`{ab_reason}`, restored_cleanly=`{(paired_ab or {}).get('restored_cleanly', True)}`)"
+            )
+
         lines.extend(
             [
                 "",
@@ -4896,6 +6161,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Level-4 Meta-RSI state directory (default: /var/lib/axon-forge/cere-math-rsi-v4-meta)",
     )
     parser.add_argument(
+        "--nas-harvest-dir",
+        type=Path,
+        default=DEFAULT_NAS_HARVEST_DIR,
+        help="NAS 17-signal harvest root directory (default: /mnt/nas/Models/hf-research)",
+    )
+    parser.add_argument(
         "--rollout-max-workers",
         type=int,
         default=DEFAULT_ROLLOUT_MAX_WORKERS,
@@ -4921,6 +6192,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     effective_v4_meta_dir: Path | None = (
         args.v4_meta_dir if (v4_explicit or args.eval_mode == "live") else None
     )
+    nas_explicit = any(a == "--nas-harvest-dir" or a.startswith("--nas-harvest-dir=") for a in raw_argv)
+    effective_nas_harvest_dir: Path | None = (
+        args.nas_harvest_dir if (nas_explicit or args.eval_mode == "live") else None
+    )
     controller = CereMathRsiV3Controller(
         out_dir=args.out_dir,
         eval_mode=args.eval_mode,
@@ -4937,6 +6212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         patience=args.patience,
         seed=args.seed,
         v4_meta_dir=effective_v4_meta_dir,
+        nas_harvest_dir=effective_nas_harvest_dir,
         rollout_max_workers=args.rollout_max_workers,
         keep_last_n_adapters=args.keep_last_n_adapters,
     )

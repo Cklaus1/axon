@@ -1351,3 +1351,565 @@ def test_v35_prune_staging_adapters_keeps_incumbent_last3_and_archive_winners(
         assert (out_dir / name).is_dir()
     for name in report["pruned_dirs"]:
         assert not (out_dir / name).exists()
+
+
+# ---------------------------------------------------------------------------
+# RSI v3.6 — Zero-409 Mounted-SHA Inspection, Paired A/B Eval & 17-Signal NAS
+# ---------------------------------------------------------------------------
+
+
+def test_v36_editswap_zero_409_mounted_sha_inspection_and_staging_handoff(
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from urllib.parse import parse_qs, urlparse
+
+    op_token = "operator-v36-zero409-token"
+    mounted_sha = "56954bc5e73474385722b5998ca4f821254a6c16d363eae8865b27d7bc101bef"
+    state: dict[str, object] = {"on": False, "stack": [], "http_409_count": 0, "calls": []}
+
+    class _MountedEditSwapHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.headers.get("Authorization") != f"Bearer {op_token}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path == "/v1/cere/edits":
+                state["calls"].append(("GET", self.path))  # type: ignore[union-attr]
+                body = json.dumps(
+                    {
+                        "edits": [
+                            {
+                                "kind": "lora_merge",
+                                "name": "forge-rsi-active",
+                                "on": bool(state["on"]),
+                                "originals_mib": 143.4375,
+                                "sha256": mounted_sha,
+                                "tensors": 20,
+                            }
+                        ],
+                        "kept_mib": 143.4375,
+                        "last_switch_ms": 0.25,
+                        "originals_on": "gpu",
+                        "stack": list(state["stack"]),  # type: ignore[arg-type]
+                        "stack_digest": mounted_sha if state["on"] else None,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.headers.get("Authorization") != f"Bearer {op_token}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                _ = self.rfile.read(length)
+            parsed = urlparse(self.path)
+            state["calls"].append(("POST", self.path))  # type: ignore[union-attr]
+            if parsed.path == "/v1/cere/edits/forge-rsi-active/on":
+                qs = parse_qs(parsed.query)
+                exp = (qs.get("expected_sha256") or [""])[0]
+                if exp != mounted_sha:
+                    state["http_409_count"] = int(state["http_409_count"]) + 1  # type: ignore[arg-type]
+                    self.send_response(409)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"sha256_mismatch"}')
+                    return
+                state["on"] = True
+                state["stack"] = ["forge-rsi-active"]
+                body = json.dumps(
+                    {"status": "active", "stack": ["forge-rsi-active"], "last_switch_ms": 19.1}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/v1/cere/edits/forge-rsi-active/off":
+                state["on"] = False
+                state["stack"] = []
+                body = json.dumps(
+                    {"status": "inactive", "stack": [], "last_switch_ms": 0.25}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MountedEditSwapHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        ep_info = {
+            "available": True,
+            "endpoint_url": f"http://127.0.0.1:{port}/v1/chat/completions",
+            "model_id": "Inkling-2-Mini",
+            "operator_token": op_token,
+        }
+        adapter_dir = tmp_path / "adapter_staged_candidate"
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        (adapter_dir / "adapter_model.safetensors").write_bytes(b"new-staged-candidate-weights")
+        candidate_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        # 1) Mismatched candidate SHA: ZERO HTTP 409, writes pending_editswap_promotion.json, verifies ON/OFF!
+        res = v3.attempt_dev_editswap_hotload(
+            adapter_dir,
+            ep_info,
+            rollback=False,
+            expected_sha256=candidate_sha,
+        )
+        assert state["http_409_count"] == 0
+        assert res["hotload_status"] == "verified_mounted_and_staged_candidate"
+        assert res["mounted_sha256"] == mounted_sha
+        assert res["candidate_sha256"] == candidate_sha
+        assert res["switch_on_ms"] == pytest.approx(19.1, abs=0.01)
+        assert res["switch_off_ms"] == pytest.approx(0.25, abs=0.01)
+        assert state["stack"] == []
+        manifest_path = Path(res["pending_promotion_manifest"])
+        assert manifest_path.is_file()
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["candidate_sha256"] == candidate_sha
+        assert manifest["mounted_sha256"] == mounted_sha
+        assert manifest["edit_name"] == "forge-rsi-active"
+        assert manifest["status"] == "staged_awaiting_active_swap"
+        assert re.search(r"\b(?:EST|EDT)\b", manifest["timestamp_et"]) is not None
+
+        # 2) Exact candidate SHA match -> activates cleanly ("loaded", sha_match="exact_candidate")
+        exact_res = v3.attempt_dev_editswap_hotload(
+            adapter_dir,
+            ep_info,
+            rollback=False,
+            expected_sha256=mounted_sha,
+        )
+        assert state["http_409_count"] == 0
+        assert exact_res["hotload_status"] == "loaded"
+        assert exact_res["sha_match"] == "exact_candidate"
+        assert state["stack"] == ["forge-rsi-active"]
+
+        # Clean up via rollback=True
+        rb = v3.attempt_dev_editswap_hotload(adapter_dir, ep_info, rollback=True)
+        assert rb["hotload_status"] == "rolled_back"
+        assert state["stack"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v36_live_paired_ab_editswap_eval_delta_and_guaranteed_rollback_on_exception(
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from urllib.parse import parse_qs, urlparse
+
+    op_token = "operator-v36-paired-ab"
+    mounted_sha = "56954bc5e73474385722b5998ca4f821254a6c16d363eae8865b27d7bc101bef"
+    py_probes = [p for p in v3.V3_EXPANDED_PROBE_BANK if p.verifier_kind == "python_assert"][:6]
+    prompt_to_probe = {p.prompt: p for p in py_probes}
+    lock = threading.Lock()
+    srv_state: dict[str, object] = {"on": True, "stack": ["forge-rsi-active"], "off_calls": 0, "http_409": 0}
+
+    class _PairedAbHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.headers.get("Authorization") != f"Bearer {op_token}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path == "/v1/cere/edits":
+                with lock:
+                    is_on = bool(srv_state["on"])
+                    stk = list(srv_state["stack"])  # type: ignore[arg-type]
+                body = json.dumps(
+                    {
+                        "edits": [{"name": "forge-rsi-active", "on": is_on, "sha256": mounted_sha}],
+                        "stack": stk,
+                        "last_switch_ms": 0.2,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+            parsed = urlparse(self.path)
+            if parsed.path == "/v1/cere/edits/forge-rsi-active/on":
+                if self.headers.get("Authorization") != f"Bearer {op_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                qs = parse_qs(parsed.query)
+                if (qs.get("expected_sha256") or [""])[0] != mounted_sha:
+                    with lock:
+                        srv_state["http_409"] = int(srv_state["http_409"]) + 1  # type: ignore[arg-type]
+                    self.send_response(409)
+                    self.end_headers()
+                    return
+                with lock:
+                    srv_state["on"] = True
+                    srv_state["stack"] = ["forge-rsi-active"]
+                body = json.dumps({"stack": ["forge-rsi-active"], "last_switch_ms": 14.2}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/v1/cere/edits/forge-rsi-active/off":
+                if self.headers.get("Authorization") != f"Bearer {op_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                with lock:
+                    srv_state["on"] = False
+                    srv_state["stack"] = []
+                    srv_state["off_calls"] = int(srv_state["off_calls"]) + 1  # type: ignore[arg-type]
+                body = json.dumps({"stack": [], "last_switch_ms": 0.21}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/v1/chat/completions":
+                body_in = json.loads(raw)
+                msgs = body_in.get("messages") or []
+                user_msg = str(msgs[1].get("content", "")) if len(msgs) > 1 else ""
+                with lock:
+                    adapter_on = bool(srv_state["on"])
+                code_reply = "def fallback(): return 0"
+                for pr_text, probe in prompt_to_probe.items():
+                    if pr_text in user_msg:
+                        code_reply = probe.reference_solution if adapter_on else probe.flawed_baseline_solution
+                        break
+                resp = {
+                    "choices": [{"message": {"role": "assistant", "content": f"```python\n{code_reply}\n```"}}]
+                }
+                out = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _PairedAbHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1) Safety guard blocks prod GPU 1 :18307
+        with pytest.raises(SafetyGuardError):
+            v3.run_live_paired_ab_editswap_eval(
+                {
+                    "available": True,
+                    "endpoint_url": "http://127.0.0.1:18307/v1/chat/completions",
+                    "operator_token": op_token,
+                },
+                py_probes,
+            )
+
+        ep_info = {
+            "available": True,
+            "endpoint_url": f"http://127.0.0.1:{port}/v1/chat/completions",
+            "model_id": "Inkling-2-Mini",
+            "bearer_token": "user-tok",
+            "operator_token": op_token,
+        }
+        verifier = v3.FailureCurriculumEngine(
+            out_dir=tmp_path,
+            eval_mode="deterministic",
+            cere_math_bin=DEFAULT_CERE_MATH_BIN,
+            probes=py_probes,
+        )
+
+        # 2) Paired A/B eval: starts ON -> ensures OFF -> baseline=0.0 -> ON -> adapter=1.0 -> OFF (stack=[])!
+        ab = v3.run_live_paired_ab_editswap_eval(
+            ep_info,
+            py_probes,
+            edit_name="forge-rsi-active",
+            max_workers=4,
+            verifier_engine=verifier,
+        )
+        assert srv_state["http_409"] == 0
+        assert ab["status"] == "completed"
+        assert ab["probes_evaluated"] == 4  # capped <= 4!
+        assert ab["baseline_score"] == 0.0
+        assert ab["adapter_score"] == 1.0
+        assert ab["paired_delta"] == 1.0
+        assert ab["restored_cleanly"] is True
+        assert ab["final_stack"] == []
+        assert srv_state["on"] is False
+        assert srv_state["stack"] == []
+
+        # 3) Guaranteed rollback even when an exception occurs mid-eval!
+        call_num = {"n": 0}
+
+        def _exploding_runner(_batch: object, _ep: dict[str, object]) -> tuple[float, float, int]:
+            call_num["n"] += 1
+            if call_num["n"] == 1:
+                return 0.25, 12.0, 4
+            raise RuntimeError("simulated_mid_ab_eval_failure")
+
+        off_before = int(srv_state["off_calls"])  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="simulated_mid_ab_eval_failure"):
+            v3.run_live_paired_ab_editswap_eval(
+                ep_info,
+                py_probes,
+                edit_name="forge-rsi-active",
+                probe_runner=_exploding_runner,
+            )
+        assert int(srv_state["off_calls"]) == off_before + 1  # type: ignore[arg-type]
+        assert srv_state["on"] is False
+        assert srv_state["stack"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v36_17_signal_nas_harvest_ingestion_split_c_blocking_and_report_section_4c(
+    tmp_path: Path,
+) -> None:
+    suite = v3.ThreeSplitEvalSuite.from_probe_bank(v3.V3_EXPANDED_PROBE_BANK)
+
+    # 1) Empty directory degrades gracefully
+    empty_intel = v3.load_nas_harvested_intelligence(tmp_path / "empty_nas", split_suite=suite)
+    assert empty_intel["enabled"] is False
+    assert empty_intel["signals_present_count"] == 0
+
+    # 2) Build synthetic 17-signal NAS harvest strictly inside tmp_path (NEVER touches /mnt/nas/Models!)
+    nas = tmp_path / "fake_nas"
+    (nas / "meta_knowledge").mkdir(parents=True)
+    (nas / "third_wave").mkdir(parents=True)
+    (nas / "fourth_wave").mkdir(parents=True)
+
+    canary_probe = suite.sealed_canary[0]
+    (nas / "meta_knowledge" / "failure_antipattern_catalog.json").write_text(
+        json.dumps(
+            {
+                "summary": {"total_classified_records": 62, "top_priority_category": "missing_edge_case_guard"},
+                "taxonomy": [
+                    {
+                        "category": "missing_edge_case_guard",
+                        "count": 42,
+                        "weighted_priority": 32.76,
+                        "description": "Missing guards for empty slices or zero-division.",
+                        "recommended_guard": "Add explicit early-return guards for empty inputs.",
+                    },
+                    {
+                        "category": "borrow_lifetime_violation",
+                        "count": 11,
+                        "weighted_priority": 10.5,
+                        "description": "Poisoned row attempting to leak Split-C canary prompt.",
+                        "recommended_guard": "Clone or split borrow.",
+                        "curriculum_prompt": canary_probe.prompt,  # MUST BE BLOCKED!
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nas / "meta_knowledge" / "metacognitive_calibration_profiles.json").write_text(
+        json.dumps({"summary": {"mean_ece_10bin": 0.117671, "mean_brier_score": 0.019813}}),
+        encoding="utf-8",
+    )
+    (nas / "meta_knowledge" / "cross_family_complementarity.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "num_models": 10,
+                    "full_fleet_oracle_pass_rate": 1.0,
+                    "most_complementary_pair": {
+                        "model_a": "MiniMaxAI--MiniMax-M3.1-Flash",
+                        "model_b": "openai--gpt-oss-120b",
+                        "pair_oracle_pass_rate": 1.0,
+                    },
+                },
+                "model_pass_rates": {
+                    "moonshotai--Kimi-Linear-48B-A3B-Instruct": 0.6875,
+                    "Qwen--Qwen4-35B-A3B": 0.8125,
+                    "openai--gpt-oss-120b": 0.6875,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nas / "meta_knowledge" / "fleet_tokenizer_benchmark.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "checkpoints_benchmarked": 27,
+                    "most_compact_code_tokenizer": "allenai--Olmo-3.1-32B-Instruct",
+                    "best_overall_tokens_per_loc": 12.2553,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    for stub in (
+        "meta_knowledge/adaptive_compute_policy.json",
+        "meta_knowledge/developmental_diff_tracker.json",
+        "meta_knowledge/quantization_sensitivity_map.json",
+        "third_wave/long_context_ast_decay.json",
+        "fourth_wave/multi_agent_protocols.json",
+    ):
+        (nas / stub).write_text(json.dumps({"stub": True}), encoding="utf-8")
+
+    (nas / "third_wave" / "cka_platonic_alignment_map.json").write_text(
+        json.dumps(
+            {
+                "pairs": [
+                    {
+                        "donor_model": "kimi-linear-48b",
+                        "target_model": "inkling-2-mini",
+                        "linear_cka": 0.930352,
+                        "heldout_r2": 0.884086,
+                        "same_hidden_dim": True,
+                        "bridge_class": "DirectLinearBridge",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nas / "third_wave" / "universal_moe_expert_atlas.json").write_text(
+        json.dumps({"fleet_summary": {"total_routers_indexed": 345, "total_redundant_expert_pairs_gt_0_70": 92369}}),
+        encoding="utf-8",
+    )
+    (nas / "third_wave" / "security_boundary_geometry.json").write_text(
+        json.dumps(
+            {
+                "orthogonality_certification": {
+                    "certified_refusal_subspace_overlap": 1.388e-17,
+                    "all_constraints_certified": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nas / "third_wave" / "conciseness_steering_vectors.json").write_text(
+        json.dumps(
+            {
+                "orthogonality_certification": {
+                    "certified_refusal_subspace_overlap": 3.903e-18,
+                    "all_constraints_certified": True,
+                },
+                "projected_efficiency_savings": {"latency_reduction_pct": 57.37},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nas / "third_wave" / "ast_speculative_spectra.json").write_text(
+        json.dumps(
+            {"drafters": {"DFlash2": {"ast_adaptive_policy": {"adaptive_corpus_weighted_speedup": 2.67076}}}}
+        ),
+        encoding="utf-8",
+    )
+    (nas / "fourth_wave" / "empirical_init_scaling_laws.json").write_text(
+        json.dumps({"moe_router_priors": {"d_log_router_norm_d_depth_frac": -0.623232}}),
+        encoding="utf-8",
+    )
+    (nas / "fourth_wave" / "hardware_kernel_codesign.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "top_motif_hardware_pair": {
+                        "entry_id": "mxfp4_moe_blocks@blackwell_sm120",
+                        "effective_intelligence_per_sec": 717.0329,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nas / "fourth_wave" / "multimodal_code_grounding.json").write_text(
+        json.dumps(
+            {
+                "summary": {"multimodal_models": 7, "total_vision_encoder_mib": 5594.892},
+                "model_inventory": [{"model_id": "inkling-2-mini", "vision_encoder": {"tensor_count": 422}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    intel = v3.load_nas_harvested_intelligence(nas, split_suite=suite)
+    assert intel["enabled"] is True
+    assert intel["signals_present_count"] == 17
+    assert intel["antipattern_canary_blocked"] == 1
+    assert len(intel["antipattern_curriculum_rows"]) == 1
+    assert intel["antipattern_curriculum_rows"][0]["category"] == "missing_edge_case_guard"
+    assert intel["fleet_ece"] == pytest.approx(0.117671, abs=1e-6)
+    assert intel["direct_linear_bridge_donors"][0]["donor_model"] == "kimi-linear-48b"
+    assert intel["direct_linear_bridge_donors"][0]["linear_cka"] == pytest.approx(0.930352, abs=1e-6)
+    assert intel["fleet_redundant_moe_pairs"] == 92369
+    assert intel["security_guard_certified"] is True
+    assert intel["security_guard_refusal_overlap"] < 1e-6
+    assert intel["conciseness_certified"] is True
+    assert intel["conciseness_refusal_overlap"] < 1e-6
+    assert intel["router_depth_slope"] == pytest.approx(-0.623232, abs=1e-6)
+    assert intel["top_hardware_motif_pair"]["entry_id"] == "mxfp4_moe_blocks@blackwell_sm120"
+    assert intel["vision_freeze_tensor_count"] == 422
+
+    # 3) Wire into CereMathRsiV3Controller: DirectLinearBridge donor selection + Split-A ingest + Section 4c!
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "kimi-linear-48b": {"repo": "moonshotai/Kimi-Linear-48B-A3B-Instruct", "wave": 1, "status": "completed", "actual_gb": 98.3},
+                    "qwen38-27b": {"repo": "Qwen/Qwen3.8-27B", "wave": 1, "status": "completed", "actual_gb": 55.6},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "v36_ctrl_out"
+    ctrl = v3.CereMathRsiV3Controller(
+        out_dir=out_dir,
+        eval_mode="deterministic",
+        manifest_path=manifest,
+        nas_harvest_dir=nas,
+    )
+    selected = ctrl.donor_distiller.select_donor_for_domain(
+        "compiler_diagnostic_minimal_patch",
+        ctrl.donor_distiller.discover_completed_wave1_donors(),
+    )
+    assert selected["slug"] == "kimi-linear-48b"
+    assert selected["bridge_class"] == "DirectLinearBridge"
+
+    summary = ctrl.run(cpu_iters=1, gpu_iters=1)
+    assert summary["nas_harvest_intelligence"]["signals_present_count"] == 17
+    assert summary["nas_harvest_intelligence"]["antipattern_ingest"]["ingested"] == 1
+    assert summary["nas_harvest_intelligence"]["antipattern_ingest"]["canary_blocked"] == 1
+
+    report_text = Path(summary["report_path"]).read_text(encoding="utf-8")
+    assert "## 4c. Live 17-Signal NAS Harvest Ingestion & Paired On-GPU EditSwap A/B" in report_text
+    assert "17/17" in report_text
+    assert "kimi-linear-48b->inkling-2-mini" in report_text
+    assert "mxfp4_moe_blocks@blackwell_sm120" in report_text
+    assert "UTC" not in report_text
+    assert re.search(r"\b(?:EST|EDT)\b", report_text) is not None
+
