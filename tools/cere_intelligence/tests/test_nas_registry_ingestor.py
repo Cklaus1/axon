@@ -380,3 +380,70 @@ def test_empty_nas_dir_and_missing_binary_fail_closed_cleanly(tmp_path: Path) ->
     assert rep_fail["records_built"] == 9
     assert rep_fail["failed"] == 9
     assert not (reg_dir / "index.json").exists()
+
+
+def test_extraction_level_snake_case_and_backfill_from_l4_default(tmp_path: Path) -> None:
+    nas_dir = tmp_path / "nas_harvest"
+    reg_dir = tmp_path / "registry"
+    _populate_synthetic_nas_harvest(nas_dir)
+    mock_bin = _create_mock_cere_math_bin(tmp_path)
+
+    # 1) All 9 records emit canonical snake_case extraction_level expected by cere-math registry.rs
+    recs = nri.build_nas_capability_records(nas_dir)
+    assert len(recs) == 9
+    expected_levels = {
+        "nas_eval_antipattern_calibration_complementarity": "l2_reasoning_strategy",
+        "nas_neur_kimi_to_inkling_direct_linear_bridge_cka": "l5_internal_conceptual_feature",
+        "nas_neur_universal_moe_expert_atlas": "l6_expert_group",
+        "nas_safe_orthogonal_tool_boundary_security_guard": "l5_internal_conceptual_feature",
+        "nas_cog_orthogonal_conciseness_steering_vector": "l5_internal_conceptual_feature",
+        "nas_opt_empirical_init_depth_scaling_laws": "l4_learned_behavior",
+        "nas_exec_hw_motif_pareto_and_ast_speculative_codesign": "l3_mathematical_algorithm",
+        "nas_know_fleet_tokenizer_efficiency_benchmark": "l1_factual_knowledge",
+        "nas_arch_multimodal_encoder_freeze_contract": "l6_expert_group",
+    }
+    assert {r["name"]: r["extraction_level"] for r in recs} == expected_levels
+
+    # 2) Initial live registration populates registry
+    rep1 = nri.ingest_nas_records(
+        nas_dir=nas_dir,
+        registry_dir=reg_dir,
+        cere_math_bin=mock_bin,
+        dry_run=False,
+    )
+    assert rep1["registered"] == 9
+    assert rep1["failed"] == 0
+
+    # 3) Simulate legacy RSI v3.6 Run 2 bug where all 9 assets defaulted to l4_learned_behavior
+    index_path = reg_dir / "index.json"
+    idx = json.loads(index_path.read_text(encoding="utf-8"))
+    for asset_id, asset in idx["assets"].items():
+        asset["extraction_level"] = "l4_learned_behavior"
+        (reg_dir / "assets" / f"{asset_id}.json").write_text(json.dumps(asset, indent=2), encoding="utf-8")
+    index_path.write_text(json.dumps(idx, indent=2), encoding="utf-8")
+
+    # 4) Re-running ingestor MUST update the 8 non-L4 assets in-place and skip only the true L4 asset!
+    rep_fix = nri.ingest_nas_records(
+        nas_dir=nas_dir,
+        registry_dir=reg_dir,
+        cere_math_bin=mock_bin,
+        dry_run=False,
+    )
+    assert rep_fix["registered"] == 0
+    assert rep_fix["updated"] == 8
+    assert rep_fix["skipped_idempotent"] == 1
+    assert rep_fix["failed"] == 0
+
+    fixed_idx = json.loads(index_path.read_text(encoding="utf-8"))
+    assert fixed_idx["asset_count"] == 9
+    assert {a["name"]: a["extraction_level"] for a in fixed_idx["assets"].values()} == expected_levels
+
+    # 5) Subsequent run skips all 9 idempotently
+    rep_idem = nri.ingest_nas_records(
+        nas_dir=nas_dir,
+        registry_dir=reg_dir,
+        cere_math_bin=mock_bin,
+        dry_run=False,
+    )
+    assert rep_idem["updated"] == 0
+    assert rep_idem["skipped_idempotent"] == 9

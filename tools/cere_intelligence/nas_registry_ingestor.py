@@ -69,6 +69,16 @@ TRANSFER_LEVEL_NAMES: dict[str, str] = {
     "L7": "full_architecture_synthesis",
 }
 
+TRANSFER_LEVEL_TO_EXTRACTION_LEVEL: dict[str, str] = {
+    "L1": "l1_factual_knowledge",
+    "L2": "l2_reasoning_strategy",
+    "L3": "l3_mathematical_algorithm",
+    "L4": "l4_learned_behavior",
+    "L5": "l5_internal_conceptual_feature",
+    "L6": "l6_expert_group",
+    "L7": "l7_complete_reasoning_circuit",
+}
+
 
 def format_et(ts: dt.datetime | None = None) -> str:
     cur = ts.astimezone(ET_TZ) if ts is not None else dt.datetime.now(ET_TZ)
@@ -165,6 +175,7 @@ def _make_record(
     return {
         "id": "",
         "library": NINE_PILLAR_TO_LIBRARY[pillar],
+        "extraction_level": TRANSFER_LEVEL_TO_EXTRACTION_LEVEL[transfer_level],
         "pillar": pillar,
         "transfer_level": transfer_level,
         "name": name,
@@ -799,7 +810,10 @@ def ingest_nas_records(
                 else ""
             )
             cand_sha = str((rec.get("source") or {}).get("revision_sha256") or "")
-            if existing and existing_sha == cand_sha and not force_update:
+            existing_level = str(existing.get("extraction_level") or "") if existing else ""
+            cand_level = str(rec.get("extraction_level") or "")
+            level_changed = bool(existing and existing_level != cand_level)
+            if existing and existing_sha == cand_sha and not level_changed and not force_update:
                 planned_action = "would_skip_idempotent"
             elif existing:
                 planned_action = "would_update"
@@ -818,6 +832,7 @@ def ingest_nas_records(
                     "name": name,
                     "pillar": rec["pillar"],
                     "library": rec["library"],
+                    "extraction_level": cand_level,
                     "transfer_level": rec["transfer_level"],
                     "action": planned_action,
                     "existing_id": existing.get("id") if existing else None,
@@ -854,14 +869,18 @@ def ingest_nas_records(
                 else ""
             )
             cand_sha = str((rec.get("source") or {}).get("revision_sha256") or "")
+            existing_level = str(existing.get("extraction_level") or "") if existing else ""
+            cand_level = str(rec.get("extraction_level") or "")
+            level_changed = bool(existing and existing_level != cand_level)
 
-            if existing and existing_sha == cand_sha and not force_update:
+            if existing and existing_sha == cand_sha and not level_changed and not force_update:
                 skipped_count += 1
                 results.append(
                     {
                         "name": name,
                         "pillar": rec["pillar"],
                         "library": rec["library"],
+                        "extraction_level": cand_level,
                         "transfer_level": rec["transfer_level"],
                         "action": "skipped_idempotent",
                         "asset_id": existing.get("id"),
@@ -961,6 +980,7 @@ def ingest_nas_records(
                     "name": name,
                     "pillar": rec["pillar"],
                     "library": rec["library"],
+                    "extraction_level": cand_level,
                     "transfer_level": rec["transfer_level"],
                     "action": act,
                     "asset_id": returned_id,
