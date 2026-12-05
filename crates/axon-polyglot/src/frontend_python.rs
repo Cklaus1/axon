@@ -969,10 +969,11 @@ impl<'a> PyParser<'a> {
                 continue;
             }
 
-            // Parse optional decorators (@pure, @noalias, @fastmath, @extern)
+            // Parse optional decorators (@pure, @noalias, @fastmath, @gpu_kernel, @extern)
             let mut pure = false;
             let mut noalias = true;
             let mut fast_math = false;
+            let mut gpu_kernel = false;
             let mut is_extern = false;
 
             while self.eat(&PyTokKind::At) {
@@ -994,6 +995,7 @@ impl<'a> PyParser<'a> {
                     "noalias" => noalias = true,
                     "alias" => noalias = false,
                     "fastmath" | "fast_math" => fast_math = true,
+                    "gpu_kernel" | "cuda_kernel" | "ptx_kernel" => gpu_kernel = true,
                     "extern" => is_extern = true,
                     _ => {}
                 }
@@ -1001,7 +1003,8 @@ impl<'a> PyParser<'a> {
             }
 
             if self.check(&PyTokKind::Def) {
-                let (func, stub_extern) = self.parse_def(pure, noalias, fast_math, is_extern)?;
+                let (func, stub_extern) =
+                    self.parse_def(pure, noalias, fast_math, gpu_kernel, is_extern)?;
                 if let Some(ext) = stub_extern {
                     module.add_extern(ext);
                 } else if let Some(f) = func {
@@ -1033,6 +1036,7 @@ impl<'a> PyParser<'a> {
         pure: bool,
         noalias: bool,
         fast_math: bool,
+        gpu_kernel: bool,
         is_extern: bool,
     ) -> Result<(Option<PolyFunction>, Option<ExternDecl>)> {
         self.expect(&PyTokKind::Def, "'def'")?;
@@ -1103,6 +1107,7 @@ impl<'a> PyParser<'a> {
                 noalias,
                 pure,
                 fast_math,
+                gpu_kernel,
                 body,
             }),
             None,

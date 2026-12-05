@@ -27,6 +27,8 @@ pub enum SourceLang {
     C,
     #[serde(alias = "ll", alias = "llvm", alias = "LLVM", alias = "llvm-ir")]
     LlvmIr,
+    #[serde(alias = "rs", alias = "Rust")]
+    Rust,
 }
 
 impl SourceLang {
@@ -34,6 +36,7 @@ impl SourceLang {
         match self {
             SourceLang::C => "c",
             SourceLang::LlvmIr => "ll",
+            SourceLang::Rust => "rs",
         }
     }
 }

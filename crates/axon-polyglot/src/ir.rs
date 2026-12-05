@@ -650,6 +650,9 @@ pub struct PolyFunction {
     /// Optional fast-math flag for floating-point kernels.
     #[serde(default)]
     pub fast_math: bool,
+    /// `#6` When true, emit as an `nvptx64` `ptx_kernel` entry point for GPU PTX compilation.
+    #[serde(default)]
+    pub gpu_kernel: bool,
     pub body: Vec<Stmt>,
 }
 

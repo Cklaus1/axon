@@ -53,6 +53,10 @@ fn test_tier1_f32_slices_str_pod_structs_and_rust_auto_trampoline() {
 
     // 1. Idiomatic Rust using `&[f32]` and `&str` (NO manual `extern "C"` boilerplate!)
     let rust_src = r#"
+pub fn rust_bias_f32(x: f32) -> f32 {
+    x * 1.0 + 0.0
+}
+
 pub fn rust_f32_energy(xs: &[f32]) -> f32 {
     let mut acc: f32 = 0.0;
     for &v in xs {
@@ -76,6 +80,9 @@ pub fn rust_count_braces(s: &str) -> i64 {
     //    AND mutating a Tier-1 `@dataclass` POD struct!
     let py_src = r#"
 @extern
+def rust_bias_f32_cabi(x: f32) -> f32: ...
+
+@extern
 def rust_f32_energy_cabi(xs: Slice[f32]) -> f32: ...
 
 @extern
@@ -88,7 +95,7 @@ class PodPoint:
     weight: i32
 
 def py_tier1_pipeline(xs: Slice[f32], text: str, pt: ptr[PodPoint]) -> f64:
-    e: f32 = rust_f32_energy_cabi(xs)
+    e: f32 = rust_bias_f32_cabi(rust_f32_energy_cabi(xs))
     braces: i64 = rust_count_braces_cabi(text)
     pt.weight = i32(int(pt.weight) + braces)
     return float(e) + pt.x + float(pt.y) + float(len(xs)) + float(len(text))
@@ -136,6 +143,26 @@ export function ts_slice_weighted_sum(xs: SliceF32, pt: Ptr<PodPoint>): f64 {
     assert_eq!(
         artifact.merged_ir.classify_tier(),
         CapabilityTier::Tier1SlicesStructsF32
+    );
+    // Verify #1: rustc LLVM 23 -> LLVM 21 sanitizer ingested the slice-using `.rs` unit directly
+    // into Full LTO bitcode (zero `@plt` interposition on slice calls AND 100% zero-call inlining
+    // of `rust_bias_f32_cabi` from the same Rust bitcode unit into Python!).
+    assert!(
+        artifact
+            .inline_report
+            .is_inlined("py_tier1_pipeline", "rust_bias_f32_cabi"),
+        "expected rust_bias_f32_cabi to be LTO-inlined into py_tier1_pipeline; remaining={:?}",
+        artifact.inline_report.remaining_calls
+    );
+    let py_calls = artifact
+        .inline_report
+        .remaining_calls
+        .get("py_tier1_pipeline")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !py_calls.iter().any(|c| c.ends_with("@plt")),
+        "expected zero @plt calls after LLVM 23->21 LTO bitcode sanitization; got {py_calls:?}"
     );
 
     let lib = NativeLibrary::load(&artifact.so_path).expect("dlopen failed");

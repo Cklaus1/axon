@@ -882,6 +882,7 @@ export function double_sum(n: i64): i64 {
         noalias: true,
         pure: true,
         fast_math: false,
+        gpu_kernel: false,
         body: vec![Stmt::Return {
             value: Some(Expr::bin(
                 BinOp::Div,

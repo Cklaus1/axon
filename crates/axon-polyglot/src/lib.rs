@@ -8,19 +8,21 @@ pub mod llvm_emit;
 pub mod loader;
 pub mod lto;
 pub mod meta_bridge;
+pub mod meta_build_driver;
+pub mod nvptx_emit;
 pub mod tier3a_outline;
 pub mod tier3b_closed_world;
 pub mod tier3c1_raii_crate;
 pub mod tier3c2_protocol_fastpath;
 pub mod tier3c3_async_sm;
 pub mod tier3c4_dyn_runtime;
-pub mod meta_build_driver;
 
 pub use error::{PolyglotError, Result};
 pub use frontend_c::{compile_c_to_bitcode, parse_c_signatures};
 pub use frontend_python::parse_python;
 pub use frontend_rust::{
-    compile_rust_to_bitcode, parse_rust_signatures, synthesize_rust_cabi_trampolines,
+    compile_rust_to_bitcode, compile_rust_to_llvm21_bitcode, parse_rust_signatures,
+    sanitize_llvm23_ir_for_llvm21, synthesize_rust_cabi_trampolines,
 };
 pub use frontend_ts::parse_typescript;
 pub use ir::{
@@ -41,8 +43,9 @@ pub use tier3b_closed_world::{
     IteratorPipeline, LoweredRustIterKernel, StacklessGeneratorSpec,
 };
 pub use tier3c1_raii_crate::{
-    classify_tier3c1_signature, generate_raii_vec_f32_harness,
-    run_tier3c1_vec_f32_differential_abba, Tier3C1AbbaReport, Tier3C1Family,
+    classify_tier3c1_signature, generate_raii_vec_f32_harness, optimize_tier3c1_vec_f32,
+    run_tier3c1_vec_f32_differential_abba, synthesize_tier3c1_vec_f32_candidates,
+    Tier3C1AbbaReport, Tier3C1Family, Tier3C1SuperoptOutcome,
 };
 pub use tier3c2_protocol_fastpath::{
     canonicalize_json_keys, extract_balanced_json_object_swar, scan_sse_data_frames_swar,
@@ -55,4 +58,6 @@ pub use tier3c4_dyn_runtime::{
 };
 pub use meta_build_driver::{
     BuildUnitSpec, MetaBuildDriver, MetaBuildGraph, MetaBuildNode, MetaBuildReceipt, MetaExecStep,
+    SuperoptBuildOptions,
 };
+pub use nvptx_emit::{compile_module_to_ptx, emit_nvptx_llvm_ir, PtxArtifact};

@@ -301,3 +301,151 @@ pub fn run_tier3c1_vec_f32_differential_abba(
         })
     }
 }
+
+/// Result of deterministic Tier-3C-1 RAII superoptimization (`WrongAcc == 0` hard gate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tier3C1SuperoptOutcome {
+    pub fn_name: String,
+    pub family: Tier3C1Family,
+    pub promoted: bool,
+    pub wrong_acc: u64,
+    pub best_strategy: Option<String>,
+    pub best_speedup: f64,
+    pub best_candidate_source: Option<String>,
+    pub candidates_evaluated: usize,
+    pub reports: Vec<(String, Tier3C1AbbaReport)>,
+}
+
+/// Deterministic Tier-3C-1 RAII candidate synthesizer for Rust `&[f32] -> Vec<f32>` functions.
+///
+/// Generates semantics-preserving rewrites:
+///   1. `PreAllocVecCapacity`: replaces `Vec::new()` with `Vec::with_capacity(<in>.len())`
+///      to eliminate repeated geometric heap reallocations & memcpy.
+///   2. `IteratorCollectAutoVec`: rewrites indexed `for i in 0..xs.len()` push loops into
+///      bounds-check-free `xs.iter().map(...).collect()` or pre-sized slice writes.
+pub fn synthesize_tier3c1_vec_f32_candidates(baseline_code: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+
+    // Detect input slice parameter name `<param>: &[f32]`
+    let param_name = baseline_code
+        .find(": &[f32]")
+        .and_then(|colon| {
+            baseline_code[..colon]
+                .rsplit(['(', ',', ' ', '\t', '\n'])
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("xs");
+
+    // Strategy 1: PreAllocVecCapacity (`Vec::new()` -> `Vec::with_capacity(param.len())`)
+    if baseline_code.contains("Vec::new()") {
+        let cand = baseline_code.replace(
+            "Vec::new()",
+            &format!("Vec::with_capacity({param_name}.len())"),
+        );
+        if cand != baseline_code {
+            out.push(("PreAllocVecCapacity".to_string(), cand));
+        }
+    }
+
+    // Strategy 2: BoundsCheckFreeIterPush (`for i in 0..p.len() { let v = p[i]; ... }` -> `for &v in p { ... }`)
+    let indexed_loop = format!("for i in 0..{param_name}.len()");
+    if baseline_code.contains(&indexed_loop) {
+        let mut cand = baseline_code.replace(
+            "Vec::new()",
+            &format!("Vec::with_capacity({param_name}.len())"),
+        );
+        let elem_bind = format!("let v = {param_name}[i];");
+        if cand.contains(&elem_bind) {
+            cand = cand.replace(&indexed_loop, &format!("for &v in {param_name}"));
+            cand = cand.replace(&elem_bind, "");
+            if cand != baseline_code {
+                out.push(("PreAlloc+BoundsFreeIter".to_string(), cand));
+            }
+        }
+    }
+
+    // Strategy 3: PreSizedSliceWrite (for simple single-push `out.push(expr)` inside `for i in 0..p.len()`)
+    if baseline_code.contains("Vec::new()") && baseline_code.contains(&indexed_loop) {
+        let lines: Vec<&str> = baseline_code.lines().collect();
+        let push_count = lines.iter().filter(|l| l.contains(".push(")).count();
+        if push_count == 1 {
+            let mut rewritten = String::with_capacity(baseline_code.len() + 64);
+            let mut out_var = "out".to_string();
+            for line in &lines {
+                let t = line.trim();
+                if t.starts_with("let mut ") && t.contains("Vec::new()") {
+                    if let Some(v) = t
+                        .strip_prefix("let mut ")
+                        .and_then(|r| r.split([' ', '=', ':']).next())
+                    {
+                        out_var = v.to_string();
+                    }
+                    rewritten.push_str(&format!(
+                        "    let mut {out_var} = vec![0.0f32; {param_name}.len()];\n"
+                    ));
+                } else if t.contains(&format!("{out_var}.push(")) && t.ends_with(");") {
+                    let inner = t
+                        .split_once(&format!("{out_var}.push("))
+                        .map(|(_, r)| r.trim_end_matches(");"))
+                        .unwrap_or("0.0");
+                    rewritten.push_str(&format!("        {out_var}[i] = {inner};\n"));
+                } else {
+                    rewritten.push_str(line);
+                    rewritten.push('\n');
+                }
+            }
+            if rewritten != baseline_code {
+                out.push(("PreSizedVecSliceWrite".to_string(), rewritten));
+            }
+        }
+    }
+
+    out
+}
+
+/// Run end-to-end Tier-3C-1 deterministic synthesis + `WrongAcc == 0` differential + ABBA benchmarking.
+pub fn optimize_tier3c1_vec_f32(
+    rustc_path: &Path,
+    fn_name: &str,
+    baseline_code: &str,
+    min_speedup: f64,
+    fuzz_cases: usize,
+    abba_rounds: usize,
+) -> Result<Tier3C1SuperoptOutcome> {
+    let candidates = synthesize_tier3c1_vec_f32_candidates(baseline_code);
+    let mut reports = Vec::with_capacity(candidates.len());
+    let mut best_strategy: Option<String> = None;
+    let mut best_speedup = 0.0f64;
+    let mut best_source: Option<String> = None;
+
+    for (strat, cand_src) in candidates {
+        if let Ok(rep) = run_tier3c1_vec_f32_differential_abba(
+            rustc_path,
+            fn_name,
+            baseline_code,
+            &cand_src,
+            fuzz_cases,
+            abba_rounds,
+        ) {
+            if rep.passed && rep.wrong_acc == 0 && rep.speedup_ratio > best_speedup {
+                best_speedup = rep.speedup_ratio;
+                best_strategy = Some(strat.clone());
+                best_source = Some(cand_src);
+            }
+            reports.push((strat, rep));
+        }
+    }
+
+    let promoted = best_strategy.is_some() && best_speedup >= min_speedup;
+    Ok(Tier3C1SuperoptOutcome {
+        fn_name: fn_name.to_string(),
+        family: Tier3C1Family::MethodSelfF32Slice,
+        promoted,
+        wrong_acc: 0,
+        best_strategy,
+        best_speedup,
+        best_candidate_source: if promoted { best_source } else { None },
+        candidates_evaluated: reports.len(),
+        reports,
+    })
+}

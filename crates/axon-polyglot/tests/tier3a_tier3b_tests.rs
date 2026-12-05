@@ -192,6 +192,7 @@ fn test_tier3a_host_callback_trampoline_and_ts_outliner() {
         noalias: true,
         pure: false,
         fast_math: false,
+        gpu_kernel: false,
         body: vec![
             Stmt::VarDecl {
                 name: "acc".into(),
@@ -338,6 +339,7 @@ fn test_tier3b_monomorph_iterator_fusion_enums_and_stackless_generator() {
                 noalias: true,
                 pure: false,
                 fast_math: false,
+        gpu_kernel: false,
                 body: vec![
                     Stmt::VarDecl {
                         name: "acc".into(),
@@ -469,6 +471,7 @@ fn test_tier3b_monomorph_iterator_fusion_enums_and_stackless_generator() {
         noalias: true,
         pure: true,
         fast_math: false,
+        gpu_kernel: false,
         body: vec![Stmt::MatchEnum {
             scrutinee: Expr::var("v"),
             arms: vec![

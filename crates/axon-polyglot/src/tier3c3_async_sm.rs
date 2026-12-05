@@ -98,6 +98,7 @@ pub fn lower_async_task_to_poll_sm(
         noalias: true,
         pure: false,
         fast_math: false,
+        gpu_kernel: false,
         body: init_body,
     });
 
@@ -221,6 +222,7 @@ pub fn lower_async_task_to_poll_sm(
         noalias: true,
         pure: false,
         fast_math: false,
+        gpu_kernel: false,
         body: vec![
             Stmt::While {
                 cond: Expr::bin(

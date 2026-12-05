@@ -117,6 +117,7 @@ pub fn wrap_function_with_deopt_guards(
         noalias: func.noalias,
         pure: func.pure,
         fast_math: func.fast_math,
+        gpu_kernel: false,
         body: new_body,
     })
 }

@@ -5,8 +5,9 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    emit_llvm_ir, BuildUnitSpec, LtoConfig, LtoPipeline, MetaBuildDriver, MetaBuildGraph,
-    MetaExecStep, PolyModule, PolyglotError, SourceUnit,
+    compile_module_to_ptx, emit_llvm_ir, optimize_tier3c1_vec_f32, BuildUnitSpec, LtoConfig,
+    LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError,
+    SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -111,9 +112,66 @@ enum Commands {
         #[arg(short = 'O', long, default_value_t = 3)]
         opt_level: u8,
 
+        /// Build portable x86-64 binary (disables default `-march=native` / AVX2+FMA+AVX-512)
+        #[arg(long)]
+        portable: bool,
+
+        /// Optional LLVM PGO `.profdata` profile for profile-guided optimization
+        #[arg(long)]
+        pgo_profile: Option<PathBuf>,
+
+        /// `#2` Enable `axon-superopt` lockfile replay (`WrongAcc == 0` verified winners)
+        #[arg(long)]
+        superopt: bool,
+
+        /// Override `superopt.lock.json` path (default `/var/lib/axon-forge/telemetry/superopt.lock.json`)
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+
+        /// Emit uncached C kernels as Signal #6 superopt tickets to this JSONL path
+        #[arg(long)]
+        emit_tickets: Option<PathBuf>,
+
         /// Print full JSON build + meta-exec attestation receipt
         #[arg(long)]
         json: bool,
+    },
+
+    /// `#3` Run live Tier-3C-1 RAII Rust superoptimization (`&[f32] -> Vec<f32>`) with `WrongAcc == 0` + ABBA
+    Tier3c1Superopt {
+        /// Path to Rust source file containing the target function
+        input: PathBuf,
+
+        /// Target function name inside the Rust file
+        #[arg(long)]
+        fn_name: String,
+
+        /// Minimum ABBA speedup ratio for promotion
+        #[arg(long, default_value_t = 1.15)]
+        min_speedup: f64,
+
+        /// Number of deterministic differential fuzz cases
+        #[arg(long, default_value_t = 64)]
+        fuzz_cases: usize,
+
+        /// Number of interleaved ABBA rounds
+        #[arg(long, default_value_t = 8)]
+        abba_rounds: usize,
+    },
+
+    /// `#6` Compile `@gpu_kernel` Python / TS / PolyIR directly to NVIDIA SM120 PTX assembly (`nvptx64`)
+    EmitPtx {
+        /// Input source files (.py, .ts, .json)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Target NVIDIA SM architecture (default `sm_120`, auto-fallback to `sm_89`)
+        #[arg(long, default_value = "sm_120")]
+        sm: String,
+
+        /// Optional path to write PTX assembly (prints to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 
     /// Inspect an existing compiled .so for exported symbols and cross-language LTO inlining
@@ -255,6 +313,11 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             output,
             cache_dir,
             opt_level,
+            portable,
+            pgo_profile,
+            superopt,
+            lockfile,
+            emit_tickets,
             json,
         } => {
             let graph_name = output
@@ -323,21 +386,82 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 .unwrap_or_else(|| std::env::temp_dir().join("axon_polyglot_meta_cache"));
             let mut driver = MetaBuildDriver::new(cdir);
             driver.lto_config.opt_level = opt_level;
+            driver.lto_config.march_native = !portable;
+            driver.lto_config.pgo_profile = pgo_profile;
+            if superopt || lockfile.is_some() {
+                driver.superopt.lockfile_path = Some(lockfile.unwrap_or_else(|| {
+                    PathBuf::from("/var/lib/axon-forge/telemetry/superopt.lock.json")
+                }));
+            }
+            driver.superopt.emit_tickets_path = emit_tickets;
 
             let receipt = driver.build_with_options(&graph, &meta_steps, bin, output.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
                 println!(
-                    "Built {} ({}) -> {} [tier={}, cache_hit={}, meta_receipts={}, wall={:.2}ms]",
+                    "Built {} ({}) -> {} [tier={}, cache_hit={}, unit_hits={}, superopt_hits={}, meta_receipts={}, wall={:.2}ms]",
                     receipt.graph_name,
                     if receipt.emit_executable { "bin" } else { "so" },
                     receipt.so_path.display(),
                     receipt.highest_tier.as_str(),
                     receipt.cache_hit,
+                    receipt.unit_cache_hits,
+                    receipt.superopt_lock_hits,
                     receipt.meta_exec_receipt_digests.len(),
                     receipt.wall_ms
                 );
+            }
+        }
+        Commands::Tier3c1Superopt {
+            input,
+            fn_name,
+            min_speedup,
+            fuzz_cases,
+            abba_rounds,
+        } => {
+            let src = fs::read_to_string(&input)?;
+            let cfg = LtoConfig::default();
+            let outcome = optimize_tier3c1_vec_f32(
+                &cfg.rustc_path,
+                &fn_name,
+                &src,
+                min_speedup,
+                fuzz_cases,
+                abba_rounds,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        Commands::EmitPtx { inputs, sm, output } => {
+            let mut merged = PolyModule::new("axon_gpu_ptx");
+            for p in &inputs {
+                match SourceUnit::from_file(p)? {
+                    SourceUnit::Python { name, source } => {
+                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
+                    }
+                    SourceUnit::TypeScript { name, source } => {
+                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::PolyIr(m) => merged.merge(m),
+                    other => {
+                        return Err(PolyglotError::LinkError(format!(
+                            "emit-ptx supports .py/.ts/.json inputs, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            let art = compile_module_to_ptx(&merged, &sm)?;
+            if let Some(out) = output {
+                fs::write(&out, &art.ptx_source)?;
+                println!(
+                    "Compiled {} GPU kernel(s) ({}) -> {} ({} bytes)",
+                    art.kernel_names.len(),
+                    art.sm_arch,
+                    out.display(),
+                    art.ptx_source.len()
+                );
+            } else {
+                println!("{}", art.ptx_source);
             }
         }
         Commands::Inspect { so_path } => {

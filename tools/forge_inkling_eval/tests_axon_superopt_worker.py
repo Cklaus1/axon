@@ -561,6 +561,49 @@ class TestAxonSuperoptWorker(unittest.TestCase):
         self.assertEqual(s2["dapo_exported_total"], 2)
         self.assertEqual(len(worker.read_jsonl(self.dapo_out)), 2)
 
+    def test_tier3c1_standalone_rust_vec_f32_classification_and_live_dispatch(self) -> None:
+        rust_raii_src = (
+            "pub fn audio_gain_f32(samples: &[f32]) -> Vec<f32> {\n"
+            "    let mut out: Vec<f32> = Vec::new();\n"
+            "    for i in 0..samples.len() {\n"
+            "        out.push(samples[i] * 1.5 + 0.25);\n"
+            "    }\n"
+            "    out\n"
+            "}\n"
+        )
+        ticket = {
+            "ticket_id": "t3c1-rust-audio-gain",
+            "crate_or_suite": "axon-audio-mel",
+            "fn_name": "audio_gain_f32",
+            "source_lang": "rust",
+            "c_signature": "pub fn audio_gain_f32(samples: &[f32]) -> Vec<f32>",
+            "source_code": rust_raii_src,
+            "goal": "minimize_latency",
+            "min_speedup": 1.05,
+            "priority_score": 210.0,
+            "status": "ready",
+        }
+        cls = worker.classify_ticket(ticket, min_speedup=1.05)
+        self.assertTrue(cls["executable"])
+        self.assertEqual(cls["tier"], 1)
+        self.assertEqual(cls["abi_class"], "Tier3C1VecF32")
+        self.assertEqual(cls["reason"], "tier3c1_standalone_f32_vec")
+        self.assertEqual(cls["superopt_ticket"]["executor"], "tier3c1_raii")
+
+        # Also verify live execution against the real axon-polyglot binary when built
+        polyglot_bin = worker.DEFAULT_AXON_POLYGLOT_BIN
+        if not polyglot_bin.is_file():
+            self.skipTest(f"axon-polyglot release binary not built at {polyglot_bin}")
+        _write_jsonl(self.tickets_path, [ticket])
+        summary = self._run(max_tickets=2, min_speedup=1.05, axon_polyglot_bin=polyglot_bin)
+        self.assertEqual(summary["new_processed"], 1)
+        self.assertEqual(summary["errors"], 0)
+        self.assertEqual(summary["wrong_acc_violations_exported"], 0)
+        self.assertGreaterEqual(summary["verified_wins"], 1)
+        self.assertGreaterEqual(summary["dapo_exported_total"], 1)
+        dapo_rows = worker.read_jsonl(self.dapo_out)
+        self.assertTrue(any(r["fn_name"] == "audio_gain_f32" and r["wrong_acc"] == 0 for r in dapo_rows))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

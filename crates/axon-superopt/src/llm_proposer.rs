@@ -350,6 +350,7 @@ fn build_superopt_prompt(
     let lang = match ticket.source_lang {
         SourceLang::C => "C",
         SourceLang::LlvmIr => "LLVM IR",
+        SourceLang::Rust => "Rust",
     };
     let mut prompt = format!(
         "Superoptimize the following {lang} function for `{goal}` (target speedup >= {min_sp:.2}x over clang -O3).\n\

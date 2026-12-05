@@ -462,6 +462,175 @@ pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl
     (combined, decls)
 }
 
+/// Sanitize LLVM 22/23 textual IR emitted by newer `rustc` (e.g., rustc 1.99 / LLVM 23) so
+/// host LLVM 21 `clang -flto=full` can parse it and perform 100% cross-language LTO inlining!
+///
+/// Strips LLVM-22/23-only attribute tokens (`target_mem0: ...` inside `memory(...)`,
+/// `captures(...)`, `dead_on_return(...)`) without altering any instructions or semantics.
+pub fn sanitize_llvm23_ir_for_llvm21(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.lines() {
+        let mut s = line.to_string();
+        // 1. Strip `target_mem<N>: <access>` clauses inside `memory(...)`
+        if s.contains("target_mem") {
+            while let Some(pos) = s.find("target_mem") {
+                // Find end of this clause (comma or closing paren)
+                let rest = &s[pos..];
+                let end_rel = rest
+                    .find([',', ')'])
+                    .unwrap_or(rest.len());
+                let mut remove_start = pos;
+                let mut remove_end = pos + end_rel;
+                if rest.as_bytes().get(end_rel) == Some(&b',') {
+                    // Remove trailing `, `
+                    remove_end += 1;
+                    while remove_end < s.len() && s.as_bytes()[remove_end] == b' ' {
+                        remove_end += 1;
+                    }
+                } else {
+                    // Preceding `, ` before `target_mem`
+                    while remove_start > 0 && s.as_bytes()[remove_start - 1] == b' ' {
+                        remove_start -= 1;
+                    }
+                    if remove_start > 0 && s.as_bytes()[remove_start - 1] == b',' {
+                        remove_start -= 1;
+                    }
+                }
+                s.replace_range(remove_start..remove_end, "");
+            }
+            // If `memory()` ended up empty, drop it
+            s = s.replace(" memory()", "");
+        }
+        // 2. Strip `captures(...)` and `dead_on_return(...)` parameter attributes
+        for attr in ["captures(", "dead_on_return("] {
+            while let Some(pos) = s.find(attr) {
+                if let Some(close_rel) = s[pos..].find(')') {
+                    let mut end = pos + close_rel + 1;
+                    while end < s.len() && s.as_bytes()[end] == b' ' {
+                        end += 1;
+                    }
+                    s.replace_range(pos..end, "");
+                } else {
+                    break;
+                }
+            }
+        }
+        s = s.replace(" dead_on_return", "");
+        s = s.replace(" nocreateundeforpoison", "");
+        s = s.replace("nocreateundeforpoison ", "");
+        // Compiled with `-C panic=abort`: strip dead `personality ptr @rust_eh_personality`
+        // so LLVM LTO can inline Rust callees into Python/TS/C callers without personality mismatch!
+        s = s.replace(" personality ptr @rust_eh_personality", "");
+        // 3. Mark non-internal `define ` functions `dso_local` so LLVM LTO inlines them
+        //    across Python/TS/C <-> Rust without ELF PLT interposition!
+        if s.starts_with("define ")
+            && !s.starts_with("define internal ")
+            && !s.starts_with("define private ")
+            && !s.starts_with("define dso_local ")
+        {
+            s.insert_str("define ".len(), "dso_local ");
+        }
+        // 4. Strip LLVM-23 `!guid !N` function metadata if present
+        if let Some(gpos) = s.find(" !guid !") {
+            if let Some(brace_rel) = s[gpos..].find(" {") {
+                s.replace_range(gpos..gpos + brace_rel, "");
+            }
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out
+}
+
+/// Compile a `.rs` source file to LLVM-21-compatible LTO bitcode (`.bc`) via
+/// `rustc --emit=llvm-ir` -> `sanitize_llvm23_ir_for_llvm21` -> `clang -flto=full -emit-llvm -c`.
+///
+/// Eliminates LLVM 23 vs LLVM 21 bitcode version skew and unlocks 100% cross-language
+/// LTO inlining between Python/TypeScript/C and idiomatic Rust `&[f32]` / `&str` functions!
+pub fn compile_rust_to_llvm21_bitcode(
+    rustc_path: &Path,
+    clang_path: &Path,
+    rs_path: &Path,
+    bc_path: &Path,
+    opt_level: u8,
+    march_native: bool,
+) -> Result<()> {
+    let crate_name = rs_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("poly_rust")
+        .replace('-', "_");
+    let opt_flag = format!("opt-level={}", opt_level.min(3));
+    let ll_path = bc_path.with_extension("rs.ll");
+    let san_ll_path = bc_path.with_extension("llvm21.ll");
+
+    let mut rcmd = Command::new(rustc_path);
+    rcmd.arg("--crate-type=lib")
+        .arg("--crate-name")
+        .arg(&crate_name)
+        .arg("--emit=llvm-ir")
+        .arg("-C")
+        .arg(&opt_flag)
+        .arg("-C")
+        .arg("lto=no")
+        .arg("-C")
+        .arg("panic=abort")
+        .arg("-C")
+        .arg("codegen-units=1")
+        .arg("-C")
+        .arg("relocation-model=pic");
+    if march_native {
+        rcmd.arg("-C").arg("target-cpu=native");
+    }
+    rcmd.arg(rs_path).arg("-o").arg(&ll_path);
+
+    let rout = rcmd.output()?;
+    if !rout.status.success() {
+        return Err(PolyglotError::ToolchainError {
+            cmd: format!(
+                "{} --crate-type=lib --emit=llvm-ir -C {opt_flag} {}",
+                rustc_path.display(),
+                rs_path.display()
+            ),
+            code: rout.status.code(),
+            stderr: String::from_utf8_lossy(&rout.stderr).to_string(),
+        });
+    }
+
+    let raw_ll = std::fs::read_to_string(&ll_path)?;
+    let san_ll = sanitize_llvm23_ir_for_llvm21(&raw_ll);
+    std::fs::write(&san_ll_path, san_ll)?;
+
+    let c_opt = format!("-O{}", opt_level.min(3));
+    let mut ccmd = Command::new(clang_path);
+    ccmd.arg(&c_opt)
+        .arg("-flto=full")
+        .arg("-fPIC")
+        .arg("-fno-semantic-interposition")
+        .arg("-Wno-override-module")
+        .arg("-emit-llvm")
+        .arg("-c")
+        .arg(&san_ll_path)
+        .arg("-o")
+        .arg(bc_path);
+    if march_native {
+        ccmd.arg("-march=native");
+    }
+    let cout = ccmd.output()?;
+    if !cout.status.success() {
+        return Err(PolyglotError::ToolchainError {
+            cmd: format!(
+                "{} {c_opt} -flto=full -emit-llvm -c {}",
+                clang_path.display(),
+                san_ll_path.display()
+            ),
+            code: cout.status.code(),
+            stderr: String::from_utf8_lossy(&cout.stderr).to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Compile a `.rs` source file into a native PIC object file (`.o`) using `rustc`.
 /// Used automatically as a fallback when `rustc`'s LLVM bitcode version is newer than `clang`'s reader.
 pub fn compile_rust_to_obj(

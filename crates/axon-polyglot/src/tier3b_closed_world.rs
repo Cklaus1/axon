@@ -401,6 +401,7 @@ pub fn fuse_iterator_pipeline(pipe: &IteratorPipeline) -> Result<PolyFunction> {
         noalias: true,
         pure: false,
         fast_math: false,
+        gpu_kernel: false,
         body: pre_stmts,
     })
 }
@@ -466,6 +467,7 @@ pub fn lower_stackless_generator(
         noalias: true,
         pure: false,
         fast_math: false,
+        gpu_kernel: false,
         body: vec![
             Stmt::FieldAssign {
                 target: "st".into(),
@@ -580,6 +582,7 @@ pub fn lower_stackless_generator(
         noalias: true,
         pure: false,
         fast_math: false,
+        gpu_kernel: false,
         body: vec![Stmt::MatchEnum {
             scrutinee: Expr::Field {
                 base: Box::new(Expr::var("st")),

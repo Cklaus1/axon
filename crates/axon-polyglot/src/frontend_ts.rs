@@ -880,6 +880,7 @@ impl<'a> TsParser<'a> {
                     noalias: true,
                     pure: false,
                     fast_math: false,
+                    gpu_kernel: false,
                     body,
                 });
             }

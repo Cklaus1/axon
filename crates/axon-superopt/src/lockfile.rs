@@ -183,6 +183,7 @@ impl SuperoptLockfile {
             let lang_label = match entry.source_lang {
                 SourceLang::C => "C",
                 SourceLang::LlvmIr => "LLVM IR",
+                SourceLang::Rust => "Rust",
             };
             let baseline_code = entry
                 .baseline_source

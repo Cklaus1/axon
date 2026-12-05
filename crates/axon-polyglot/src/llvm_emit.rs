@@ -613,6 +613,7 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 "sqrt" | "floor" | "trunc" | "__py_pow" => PolyType::F64,
+                "thread_id_x" | "block_id_x" | "block_dim_x" | "global_id_x" => PolyType::I64,
                 _ => self
                     .sigs
                     .get(callee)
@@ -2267,6 +2268,50 @@ impl<'a> FnEmitter<'a> {
                     "{r} = call double @llvm.pow.f64(double {a}, double {b})"
                 ));
                 return Ok((r, PolyType::F64));
+            }
+            "thread_id_x" | "block_id_x" | "block_dim_x" if args.is_empty() => {
+                let (decl, name) = match callee {
+                    "thread_id_x" => (
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()",
+                        "@llvm.nvvm.read.ptx.sreg.tid.x",
+                    ),
+                    "block_id_x" => (
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()",
+                        "@llvm.nvvm.read.ptx.sreg.ctaid.x",
+                    ),
+                    "block_dim_x" => (
+                        "declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()",
+                        "@llvm.nvvm.read.ptx.sreg.ntid.x",
+                    ),
+                    _ => unreachable!(),
+                };
+                self.used_intrinsics.insert(decl);
+                let raw32 = self.fresh_reg();
+                let r = self.fresh_reg();
+                self.emit_line(&format!("{raw32} = call i32 {name}()"));
+                self.emit_line(&format!("{r} = zext i32 {raw32} to i64"));
+                return Ok((r, PolyType::I64));
+            }
+            "global_id_x" if args.is_empty() => {
+                self.used_intrinsics
+                    .insert("declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()");
+                self.used_intrinsics
+                    .insert("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()");
+                self.used_intrinsics
+                    .insert("declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()");
+                let tid = self.fresh_reg();
+                let bid = self.fresh_reg();
+                let bdim = self.fresh_reg();
+                let prod = self.fresh_reg();
+                let gid32 = self.fresh_reg();
+                let gid64 = self.fresh_reg();
+                self.emit_line(&format!("{tid} = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()"));
+                self.emit_line(&format!("{bid} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()"));
+                self.emit_line(&format!("{bdim} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()"));
+                self.emit_line(&format!("{prod} = mul i32 {bid}, {bdim}"));
+                self.emit_line(&format!("{gid32} = add i32 {prod}, {tid}"));
+                self.emit_line(&format!("{gid64} = zext i32 {gid32} to i64"));
+                return Ok((gid64, PolyType::I64));
             }
             _ => {}
         }

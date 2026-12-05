@@ -58,6 +58,7 @@ DEFAULT_COUNTEREXAMPLES_OUT = DEFAULT_TELEMETRY_DIR / "superopt_counterexamples.
 DEFAULT_LEDGER_OUT = DEFAULT_TELEMETRY_DIR / "superopt_worker_ledger.jsonl"
 DEFAULT_REPORT_OUT = DEFAULT_TELEMETRY_DIR / "SUPEROPT_WORKER_REPORT.md"
 DEFAULT_AXON_SUPEROPT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-superopt")
+DEFAULT_AXON_POLYGLOT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-polyglot")
 
 FORBIDDEN_LLM_PORTS = frozenset({18307})
 ACTIVE_TICKET_STATUSES = frozenset({"", "ready", "pending", "open"})
@@ -740,6 +741,8 @@ def classify_tier3c1_rust_family(ticket: dict[str, Any]) -> str | None:
     fn = str(ticket.get("fn_name") or "").strip()
     if not sig or sig.endswith("()") or fn.startswith(("test_", "bench_", "r20_")):
         return None
+    if "&self" not in sig and "&mut self" not in sig and "&[f32]" in sig and "-> Vec<f32>" in sig:
+        return "tier3c1_standalone_f32_vec"
     if "&self" in sig or "&mut self" in sig:
         if "f32" in sig and ("[f32]" in sig or "Vec<f32>" in sig):
             return "tier3c1_method_self_f32_slice"
@@ -754,6 +757,19 @@ def classify_tier3c1_rust_family(ticket: dict[str, Any]) -> str | None:
     if "&[u8]" in sig and any(t in sig for t in ("Result<", "Vec<", "String")):
         return "tier3c1_bytes_to_owned_result"
     return None
+
+
+def is_live_tier3c1_vec_f32_ticket(ticket: dict[str, Any]) -> bool:
+    """True when a Rust ticket is a standalone `(&[f32]) -> Vec<f32>` kernel eligible for live Tier-3C-1 RAII superopt."""
+    if classify_tier3c1_rust_family(ticket) != "tier3c1_standalone_f32_vec":
+        return False
+    fn_name = str(ticket.get("fn_name") or "").strip()
+    src = str(ticket.get("source_code") or "").strip()
+    if not fn_name or not src:
+        return False
+    if "self" in str(ticket.get("c_signature") or ""):
+        return False
+    return f"fn {fn_name}" in src
 
 
 def _classify_non_c_rust_reason(ticket: dict[str, Any]) -> str:
@@ -847,6 +863,29 @@ def classify_ticket(ticket: dict[str, Any], *, min_speedup: float = 1.5) -> dict
                 "reason": f"rust_lowered_to_c_{lowered.get('abi_class')}",
                 "superopt_ticket": {k: v for k, v in lowered.items() if k not in ("abi_class", "lowered_from")},
                 "recommended_strategies": recs,
+            }
+        if is_live_tier3c1_vec_f32_ticket(ticket):
+            eff_min_speedup = max(float(min_speedup), float(ticket.get("min_speedup") or 0.0))
+            st_t3c1: dict[str, Any] = {
+                "kind": str(ticket.get("kind") or "request_optimization_experiment"),
+                "ticket_id": str(ticket.get("ticket_id") or f"rust-t3c1-{fn_name}-{sha256_text(src)[:8]}"),
+                "fn_name": fn_name,
+                "source_lang": "rust",
+                "executor": "tier3c1_raii",
+                "ir_sha256": sha256_text(src),
+                "source_code": src,
+                "c_signature": sig,
+                "goal": str(ticket.get("goal") or "minimize_latency"),
+                "min_speedup": eff_min_speedup,
+                "max_fuzz_cases": max(256, int(ticket.get("max_fuzz_cases") or 256)),
+            }
+            return {
+                "executable": True,
+                "tier": 1,
+                "abi_class": "Tier3C1VecF32",
+                "reason": "tier3c1_standalone_f32_vec",
+                "superopt_ticket": st_t3c1,
+                "recommended_strategies": ["PreAllocVecCapacity", "PreAlloc+BoundsFreeIter", "PreSizedVecSliceWrite"],
             }
         return {
             "executable": False,
@@ -1126,6 +1165,129 @@ def invoke_axon_superopt_run(
         return parsed[0]
 
 
+def invoke_tier3c1_superopt_run(
+    superopt_ticket: dict[str, Any],
+    *,
+    axon_polyglot_bin: Path,
+    lockfile_path: Path,
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    """Run `axon-polyglot tier3c1-superopt` on a standalone Rust `(&[f32]) -> Vec<f32>` ticket.
+
+    Enforces `WrongAcc == 0` fail-closed and writes promoted wins into `superopt.lock.json` so
+    `export_verified_dapo_wins` and `axon-polyglot build --superopt` consume them seamlessly.
+    """
+    if not axon_polyglot_bin.is_file():
+        raise FileNotFoundError(f"axon-polyglot binary not found: {axon_polyglot_bin}")
+
+    fn_name = str(superopt_ticket.get("fn_name") or "").strip()
+    baseline_src = str(superopt_ticket.get("source_code") or "")
+    c_sig = str(superopt_ticket.get("c_signature") or "")
+    min_speedup = float(superopt_ticket.get("min_speedup") or 1.15)
+    in_sha = sha256_text(baseline_src)
+    lockfile_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="axon-tier3c1-worker-") as td:
+        rs_path = Path(td) / f"{fn_name}.rs"
+        rs_path.write_text(baseline_src, encoding="utf-8")
+        cmd = [
+            str(axon_polyglot_bin),
+            "tier3c1-superopt",
+            str(rs_path),
+            "--fn-name",
+            fn_name,
+            "--min-speedup",
+            f"{min_speedup:.6f}",
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"axon-polyglot tier3c1-superopt failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        raw = json.loads(proc.stdout)
+
+    promoted = bool(raw.get("promoted", False))
+    wrong_acc = int(raw.get("wrong_acc", 1))
+    speedup = float(raw.get("best_speedup") or raw.get("speedup_ratio") or 0.0)
+    cand_src = str(raw.get("best_candidate_source") or "")
+    cand_sha = sha256_text(cand_src) if cand_src else ""
+    strategy = str(raw.get("best_strategy") or "Tier3C1Raii")
+    base_ns = float(raw.get("baseline_median_ns") or 0.0)
+    cand_ns = float(raw.get("candidate_median_ns") or 0.0)
+    fuzz_passed = int(raw.get("fuzz_cases_passed") or 0)
+    for rep_item in raw.get("reports") or []:
+        if isinstance(rep_item, list) and len(rep_item) == 2 and isinstance(rep_item[1], dict):
+            rep_strat, rep = str(rep_item[0]), rep_item[1]
+            if rep_strat == strategy:
+                base_ns = float(rep.get("baseline_median_ns") or base_ns)
+                cand_ns = float(rep.get("candidate_median_ns") or cand_ns)
+                fuzz_passed = int(rep.get("cases_verified") or fuzz_passed)
+                break
+
+    candidates_eval: list[dict[str, Any]] = []
+    if wrong_acc > 0:
+        candidates_eval.append(
+            {
+                "strategy": strategy,
+                "candidate_sha256": cand_sha,
+                "candidate_source": cand_src,
+                "verification": {
+                    "passed": False,
+                    "wrong_acc": wrong_acc,
+                    "counterexample": {"case_name": "tier3c1_raii_mismatch", "case_index": 0},
+                },
+                "rejection_reason": f"Tier-3C-1 RAII differential check failed (WrongAcc={wrong_acc})",
+            }
+        )
+
+    winner: dict[str, Any] | None = None
+    if promoted and wrong_acc == 0 and cand_src and speedup >= min_speedup:
+        winner = {
+            "fn_name": fn_name,
+            "c_signature": c_sig,
+            "source_lang": "rust",
+            "strategy": strategy,
+            "input_sha256": in_sha,
+            "candidate_sha256": cand_sha,
+            "baseline_source": baseline_src,
+            "candidate_source": cand_src,
+            "speedup_ratio": speedup,
+            "baseline_median_ns": base_ns,
+            "candidate_median_ns": cand_ns,
+            "fuzz_cases_passed": fuzz_passed,
+            "wrong_acc": 0,
+            "timestamp": utc_now_iso(),
+        }
+        # Persist verified WrongAcc == 0 win into lockfile atomically
+        lf_obj: dict[str, Any] = {"schema": "axon.superopt.lockfile/1", "entries": {}}
+        if lockfile_path.is_file():
+            try:
+                loaded = json.loads(lockfile_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
+                    lf_obj = loaded
+            except Exception:
+                pass
+        lf_obj["entries"][in_sha] = winner
+        atomic_write_json(lockfile_path, lf_obj)
+
+    return {
+        "fn_name": fn_name,
+        "input_sha256": in_sha,
+        "promoted": winner is not None,
+        "from_lockfile": False,
+        "wrong_acc": wrong_acc,
+        "winner": winner,
+        "candidates_evaluated": candidates_eval,
+    }
+
+
 def quarantine_counterexamples(
     counterexamples_out: Path,
     new_rows: list[dict[str, Any]],
@@ -1178,8 +1340,12 @@ def _export_dapo_from_lockfile_python(lockfile_path: Path, min_speedup: float) -
         if sha256_text(str(entry.get("candidate_source") or "")) != str(entry.get("candidate_sha256") or ""):
             continue
         lang = str(entry.get("source_lang") or "c")
-        ext = "ll" if lang == "llvm_ir" else "c"
-        lang_label = "LLVM IR" if lang == "llvm_ir" else "C"
+        if lang == "llvm_ir":
+            ext, lang_label = "ll", "LLVM IR"
+        elif lang == "rust":
+            ext, lang_label = "rs", "Rust"
+        else:
+            ext, lang_label = "c", "C"
         base_src = str(entry.get("baseline_source") or "").strip()
         if not base_src:
             base_src = f"/* baseline kernel input_sha256={entry.get('input_sha256', '')} */\n{entry.get('c_signature', '')};"
@@ -1605,6 +1771,7 @@ def run_worker_cycle(
     ledger_out: Path = DEFAULT_LEDGER_OUT,
     report_out: Path = DEFAULT_REPORT_OUT,
     axon_superopt_bin: Path = DEFAULT_AXON_SUPEROPT_BIN,
+    axon_polyglot_bin: Path = DEFAULT_AXON_POLYGLOT_BIN,
     max_tickets: int = 5,
     min_speedup: float = 1.5,
     mode: str = "gear1",
@@ -1718,14 +1885,21 @@ def run_worker_cycle(
             continue
 
         try:
-            outcome = execute_fn(
-                superopt_ticket,
-                axon_superopt_bin=axon_superopt_bin,
-                lockfile_path=lockfile_path,
-                mode=mode,
-                llm_endpoint=validated_endpoint,
-                force=force,
-            )
+            if superopt_ticket.get("executor") == "tier3c1_raii" and runner_fn is None:
+                outcome = invoke_tier3c1_superopt_run(
+                    superopt_ticket,
+                    axon_polyglot_bin=axon_polyglot_bin,
+                    lockfile_path=lockfile_path,
+                )
+            else:
+                outcome = execute_fn(
+                    superopt_ticket,
+                    axon_superopt_bin=axon_superopt_bin,
+                    lockfile_path=lockfile_path,
+                    mode=mode,
+                    llm_endpoint=validated_endpoint,
+                    force=force,
+                )
             in_sha = str(outcome.get("input_sha256") or superopt_ticket.get("ir_sha256") or "").lower()
             if in_sha:
                 input_sha_map[in_sha] = tid
@@ -1983,6 +2157,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ledger-out", type=Path, default=DEFAULT_LEDGER_OUT)
     ap.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_OUT)
     ap.add_argument("--axon-superopt-bin", type=Path, default=DEFAULT_AXON_SUPEROPT_BIN)
+    ap.add_argument("--axon-polyglot-bin", type=Path, default=DEFAULT_AXON_POLYGLOT_BIN)
     ap.add_argument("--max-tickets", type=int, default=5, help="Max new tickets to process per run (default: 5)")
     ap.add_argument("--min-speedup", type=float, default=1.5, help="Minimum verified ABBA speedup (default: 1.5)")
     ap.add_argument(
@@ -2022,6 +2197,7 @@ def main(argv: list[str] | None = None) -> int:
         ledger_out=args.ledger_out,
         report_out=args.report_out,
         axon_superopt_bin=args.axon_superopt_bin,
+        axon_polyglot_bin=args.axon_polyglot_bin,
         max_tickets=args.max_tickets,
         min_speedup=args.min_speedup,
         mode=args.mode,

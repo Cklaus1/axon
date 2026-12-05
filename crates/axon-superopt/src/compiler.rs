@@ -96,7 +96,7 @@ impl CompiledKernel {
 
         let prepared_source = match lang {
             SourceLang::C => ensure_c_headers(source),
-            SourceLang::LlvmIr => source.to_string(),
+            SourceLang::LlvmIr | SourceLang::Rust => source.to_string(),
         };
         fs::write(&src_path, prepared_source)?;
 

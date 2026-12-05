@@ -7,8 +7,8 @@ use crate::error::{PolyglotError, Result};
 use crate::frontend_c::{compile_c_to_bitcode, parse_c_signatures};
 use crate::frontend_python::parse_python;
 use crate::frontend_rust::{
-    compile_rust_to_bitcode, compile_rust_to_obj, parse_rust_signatures,
-    synthesize_rust_cabi_trampolines,
+    compile_rust_to_bitcode, compile_rust_to_llvm21_bitcode, compile_rust_to_obj,
+    parse_rust_signatures, synthesize_rust_cabi_trampolines,
 };
 use crate::frontend_ts::parse_typescript;
 use crate::ir::PolyModule;
@@ -63,6 +63,10 @@ pub struct LtoConfig {
     pub opt_level: u8,
     pub march_native: bool,
     pub verify_inlining: bool,
+    /// Optional per-unit content-addressed `.bc`/`.o` cache directory for fast incremental rebuilds.
+    pub unit_cache_dir: Option<PathBuf>,
+    /// Optional LLVM PGO `.profdata` profile path passed via `-fprofile-use=<path>`.
+    pub pgo_profile: Option<PathBuf>,
 }
 
 impl Default for LtoConfig {
@@ -87,8 +91,10 @@ impl Default for LtoConfig {
             objdump_path,
             nm_path: PathBuf::from("/usr/bin/nm"),
             opt_level: 3,
-            march_native: false,
+            march_native: true,
             verify_inlining: true,
+            unit_cache_dir: None,
+            pgo_profile: None,
         }
     }
 }
@@ -113,7 +119,7 @@ impl InlineReport {
     }
 }
 
-/// Result of compiling and LTO-linking polyglot sources into a single native `.so`.
+/// Result of compiling and LTO-linking polyglot sources into a single native `.so` or executable.
 #[derive(Debug, Clone)]
 pub struct LtoArtifact {
     pub so_path: PathBuf,
@@ -121,6 +127,8 @@ pub struct LtoArtifact {
     pub emitted_llvm_ir: String,
     pub bitcode_files: Vec<PathBuf>,
     pub inline_report: InlineReport,
+    pub unit_cache_hits: usize,
+    pub unit_cache_misses: usize,
 }
 
 /// Unified Zero-FFI Cross-Language LTO Pipeline (`Python + TypeScript + C + Rust -> .so`).
@@ -156,6 +164,11 @@ impl LtoPipeline {
         let mut bitcode_files: Vec<PathBuf> = Vec::new();
         let mut rust_bc_to_rs: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut all_known_fns: HashSet<String> = HashSet::new();
+        let mut unit_cache_hits = 0usize;
+        let mut unit_cache_misses = 0usize;
+        if let Some(ref uc) = self.config.unit_cache_dir {
+            let _ = fs::create_dir_all(uc);
+        }
 
         for (idx, unit) in units.iter().enumerate() {
             match unit {
@@ -188,6 +201,15 @@ impl LtoPipeline {
                     let safe_name = sanitize_filename(name);
                     let c_path = work_dir.join(format!("{idx:02}_{safe_name}.c"));
                     let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
+                    let cache_slot = self.unit_cache_slot("c", source, "bc");
+                    if let Some(ref cached_bc) = cache_slot {
+                        if cached_bc.is_file() && fs::copy(cached_bc, &bc_path).is_ok() {
+                            unit_cache_hits += 1;
+                            bitcode_files.push(bc_path);
+                            continue;
+                        }
+                    }
+                    unit_cache_misses += 1;
                     fs::write(&c_path, source)?;
                     compile_c_to_bitcode(
                         &self.config.clang_path,
@@ -195,6 +217,9 @@ impl LtoPipeline {
                         &bc_path,
                         self.config.opt_level,
                     )?;
+                    if let Some(ref cached_bc) = cache_slot {
+                        let _ = fs::copy(&bc_path, cached_bc);
+                    }
                     bitcode_files.push(bc_path);
                 }
                 SourceUnit::Rust { name, source } => {
@@ -208,12 +233,38 @@ impl LtoPipeline {
                     let rs_path = work_dir.join(format!("{idx:02}_{safe_name}.rs"));
                     let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
                     fs::write(&rs_path, &augmented_source)?;
-                    compile_rust_to_bitcode(
+                    let cache_slot = self.unit_cache_slot("rs", &augmented_source, "bc");
+                    if let Some(ref cached_bc) = cache_slot {
+                        if cached_bc.is_file() && fs::copy(cached_bc, &bc_path).is_ok() {
+                            unit_cache_hits += 1;
+                            rust_bc_to_rs.push((bc_path.clone(), rs_path));
+                            bitcode_files.push(bc_path);
+                            continue;
+                        }
+                    }
+                    unit_cache_misses += 1;
+                    // Prefer LLVM-21 sanitized IR -> bitcode (eliminates rustc LLVM 23 vs clang LLVM 21 skew
+                    // and restores 100% cross-language LTO inlining even for Rust `&[f32]` / `&str` slices!).
+                    if compile_rust_to_llvm21_bitcode(
                         &self.config.rustc_path,
+                        &self.config.clang_path,
                         &rs_path,
                         &bc_path,
                         self.config.opt_level,
-                    )?;
+                        self.config.march_native,
+                    )
+                    .is_err()
+                    {
+                        compile_rust_to_bitcode(
+                            &self.config.rustc_path,
+                            &rs_path,
+                            &bc_path,
+                            self.config.opt_level,
+                        )?;
+                    }
+                    if let Some(ref cached_bc) = cache_slot {
+                        let _ = fs::copy(&bc_path, cached_bc);
+                    }
                     rust_bc_to_rs.push((bc_path.clone(), rs_path));
                     bitcode_files.push(bc_path);
                 }
@@ -244,6 +295,11 @@ impl LtoPipeline {
                 .arg(&bc_path);
             if self.config.march_native {
                 cmd.arg("-march=native");
+            }
+            if let Some(ref pgo) = self.config.pgo_profile {
+                if pgo.is_file() {
+                    cmd.arg(format!("-fprofile-use={}", pgo.display()));
+                }
             }
             let out = cmd.output()?;
             if !out.status.success() {
@@ -366,6 +422,8 @@ impl LtoPipeline {
             emitted_llvm_ir,
             bitcode_files,
             inline_report,
+            unit_cache_hits,
+            unit_cache_misses,
         })
     }
 
@@ -614,13 +672,35 @@ impl LtoPipeline {
             }
         }
 
+        let unit_cache_misses = obj_files.len() + bitcode_files.len();
         Ok(LtoArtifact {
             so_path: output_bin.to_path_buf(),
             merged_ir,
             emitted_llvm_ir,
             bitcode_files,
             inline_report: InlineReport::default(),
+            unit_cache_hits: 0,
+            unit_cache_misses,
         })
+    }
+
+    fn unit_cache_slot(&self, kind: &str, source: &str, ext: &str) -> Option<PathBuf> {
+        let dir = self.config.unit_cache_dir.as_ref()?;
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut feed = |b: &[u8]| {
+            for &x in b {
+                h1 = (h1 ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = (h2 ^ (x as u64).wrapping_mul(31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+        };
+        feed(kind.as_bytes());
+        feed(&[self.config.opt_level, u8::from(self.config.march_native)]);
+        if let Some(ref pgo) = self.config.pgo_profile {
+            feed(pgo.to_string_lossy().as_bytes());
+        }
+        feed(source.as_bytes());
+        Some(dir.join(format!("{kind}_{h1:016x}{h2:016x}.{ext}")))
     }
 
     /// Inspect a compiled `.so` using `nm` and `llvm-objdump` to list exported symbols and

@@ -22,8 +22,10 @@ use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_meta_exec::vm::MetaProgram;
 use axon_meta_exec::{forge_meta_execute, MetaContext};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{PolyglotError, Result};
+use crate::frontend_c::parse_c_signatures;
 use crate::ir::CapabilityTier;
 use crate::lto::{LtoConfig, LtoPipeline, SourceUnit};
 use crate::meta_bridge::lower_semantic_module_json;
@@ -165,6 +167,48 @@ pub struct MetaExecStep {
     pub workspace_root: PathBuf,
 }
 
+/// Options for `#2` automatic `axon-superopt` lockfile replay & ticket emission inside `MetaBuildDriver`.
+#[derive(Debug, Clone, Default)]
+pub struct SuperoptBuildOptions {
+    /// Path to `superopt.lock.json` (e.g. `/var/lib/axon-forge/telemetry/superopt.lock.json`).
+    pub lockfile_path: Option<PathBuf>,
+    /// Optional JSONL ticket queue where uncached C kernels are emitted for background superoptimization.
+    pub emit_tickets_path: Option<PathBuf>,
+    /// Minimum locked ABBA speedup required to auto-substitute a verified (`wrong_acc == 0`) winner.
+    pub min_locked_speedup: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SuperoptLockEntryWire {
+    fn_name: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    c_signature: String,
+    candidate_source: String,
+    speedup_ratio: f64,
+    wrong_acc: u64,
+    #[serde(default)]
+    strategy: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SuperoptLockfileWire {
+    #[serde(default)]
+    entries: BTreeMap<String, SuperoptLockEntryWire>,
+}
+
+fn sha256_hex_str(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    let dig = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in dig {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetaBuildReceipt {
     pub graph_name: String,
@@ -176,6 +220,16 @@ pub struct MetaBuildReceipt {
     pub so_path: PathBuf,
     pub exported_symbols_count: usize,
     #[serde(default)]
+    pub unit_cache_hits: usize,
+    #[serde(default)]
+    pub unit_cache_misses: usize,
+    #[serde(default)]
+    pub superopt_lock_hits: usize,
+    #[serde(default)]
+    pub superopt_substituted_fns: Vec<String>,
+    #[serde(default)]
+    pub superopt_tickets_emitted: usize,
+    #[serde(default)]
     pub meta_exec_receipt_digests: Vec<String>,
     #[serde(default)]
     pub meta_exec_cache_hits: usize,
@@ -186,13 +240,22 @@ pub struct MetaBuildReceipt {
 pub struct MetaBuildDriver {
     pub cache_dir: PathBuf,
     pub lto_config: LtoConfig,
+    pub superopt: SuperoptBuildOptions,
 }
 
 impl MetaBuildDriver {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        let cache_dir = cache_dir.into();
+        let mut lto_config = LtoConfig::default();
+        lto_config.unit_cache_dir = Some(cache_dir.join("unit_bc_cache"));
         Self {
-            cache_dir: cache_dir.into(),
-            lto_config: LtoConfig::default(),
+            cache_dir,
+            lto_config,
+            superopt: SuperoptBuildOptions {
+                lockfile_path: None,
+                emit_tickets_path: None,
+                min_locked_speedup: 1.10,
+            },
         }
     }
 
@@ -275,8 +338,100 @@ impl MetaBuildDriver {
             }
         }
 
+        let mut superopt_lock_hits = 0usize;
+        let mut superopt_substituted_fns: Vec<String> = Vec::new();
+        let mut superopt_tickets_emitted = 0usize;
+
+        // 1b. `#2` Superopt lockfile replay (`WrongAcc == 0` verified winners) & ticket emission!
+        if self.superopt.lockfile_path.is_some() || self.superopt.emit_tickets_path.is_some() {
+            let mut by_sha: BTreeMap<String, SuperoptLockEntryWire> = BTreeMap::new();
+            let mut by_fn: BTreeMap<String, SuperoptLockEntryWire> = BTreeMap::new();
+            if let Some(ref lp) = self.superopt.lockfile_path {
+                if let Ok(raw) = fs::read_to_string(lp) {
+                    if let Ok(lf) = serde_json::from_str::<SuperoptLockfileWire>(&raw) {
+                        for (k, entry) in lf.entries {
+                            if entry.wrong_acc == 0
+                                && entry.speedup_ratio >= self.superopt.min_locked_speedup
+                                && !entry.candidate_source.trim().is_empty()
+                            {
+                                by_fn.insert(entry.fn_name.clone(), entry.clone());
+                                by_sha.insert(k, entry);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut existing_ticket_shas: BTreeSet<String> = BTreeSet::new();
+            if let Some(ref tp) = self.superopt.emit_tickets_path {
+                if let Ok(raw) = fs::read_to_string(tp) {
+                    for line in raw.lines() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                            if let Some(s) = v.get("ir_sha256").and_then(|x| x.as_str()) {
+                                existing_ticket_shas.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for node in graph.nodes.values_mut() {
+                if let BuildUnitSpec::C { ref mut source } = node.unit {
+                    let src_sha = sha256_hex_str(source);
+                    let mut matched: Option<SuperoptLockEntryWire> = by_sha.get(&src_sha).cloned();
+                    if matched.is_none() {
+                        if let Ok(decls) = parse_c_signatures(source) {
+                            if decls.len() == 1 {
+                                matched = by_fn.get(&decls[0].name).cloned();
+                            }
+                        }
+                    }
+
+                    if let Some(entry) = matched {
+                        *source = entry.candidate_source.clone();
+                        superopt_lock_hits += 1;
+                        superopt_substituted_fns.push(format!(
+                            "{}({:.2}x:{})",
+                            entry.fn_name, entry.speedup_ratio, entry.strategy
+                        ));
+                    } else if let Some(ref tp) = self.superopt.emit_tickets_path {
+                        if !existing_ticket_shas.contains(&src_sha) {
+                            if let Ok(decls) = parse_c_signatures(source) {
+                                if let Some(d) = decls.first() {
+                                    let ticket = serde_json::json!({
+                                        "kind": "request_optimization_experiment",
+                                        "ticket_id": format!("polybuild-{}-{}", d.name, &src_sha[..8]),
+                                        "fn_name": d.name,
+                                        "source_lang": "c",
+                                        "ir_sha256": src_sha,
+                                        "source_code": source,
+                                        "goal": "minimize_latency",
+                                        "min_speedup": 1.15
+                                    });
+                                    if let Some(p) = tp.parent() {
+                                        let _ = fs::create_dir_all(p);
+                                    }
+                                    use std::io::Write;
+                                    if let Ok(mut fh) = fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(tp)
+                                    {
+                                        let _ = writeln!(fh, "{ticket}");
+                                        existing_ticket_shas.insert(src_sha);
+                                        superopt_tickets_emitted += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let order = graph.topo_sort()?;
-        let mode_salt = if emit_executable { 128u8 } else { 0u8 };
+        let mode_salt = (if emit_executable { 128u8 } else { 0u8 })
+            ^ (if self.lto_config.march_native { 64u8 } else { 0u8 });
         let digest = graph.content_digest(&order, self.lto_config.opt_level.wrapping_add(mode_salt));
 
         fs::create_dir_all(&self.cache_dir)?;
@@ -347,7 +502,11 @@ impl MetaBuildDriver {
         }
 
         let work_dir = entry_dir.join("work");
-        let pipeline = LtoPipeline::new(self.lto_config.clone());
+        let mut lto_cfg = self.lto_config.clone();
+        if lto_cfg.unit_cache_dir.is_none() {
+            lto_cfg.unit_cache_dir = Some(self.cache_dir.join("unit_bc_cache"));
+        }
+        let pipeline = LtoPipeline::new(lto_cfg);
         let artifact = if emit_executable {
             pipeline.compile_and_link_executable(&units, &work_dir, &cached_artifact)?
         } else {
@@ -382,6 +541,11 @@ impl MetaBuildDriver {
             highest_tier: tier,
             so_path: final_out,
             exported_symbols_count: artifact.inline_report.exported_text_symbols.len(),
+            unit_cache_hits: artifact.unit_cache_hits,
+            unit_cache_misses: artifact.unit_cache_misses,
+            superopt_lock_hits,
+            superopt_substituted_fns,
+            superopt_tickets_emitted,
             meta_exec_receipt_digests: meta_receipt_digests,
             meta_exec_cache_hits: meta_cache_hits,
             wall_ms: (t0.elapsed().as_micros() as f64) / 1000.0,
