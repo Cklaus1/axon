@@ -244,7 +244,14 @@ pub fn verify_ptx_with_ptxas(ptx_source: &str, sm_arch: &str) -> Result<PtxVerif
             if let (Some(lb), Some(rb)) = (t.find('['), t.find(']')) {
                 if rb > lb + 1 {
                     if let Ok(n) = t[lb + 1..rb].parse::<u64>() {
-                        shared_mem_bytes += n * 4;
+                        let elem_bytes = if t.contains(".b8") || t.contains(".u8") || t.contains(".s8") {
+                            1
+                        } else if t.contains(".b64") || t.contains(".f64") || t.contains(".u64") {
+                            8
+                        } else {
+                            4
+                        };
+                        shared_mem_bytes += n * elem_bytes;
                     }
                 }
             }

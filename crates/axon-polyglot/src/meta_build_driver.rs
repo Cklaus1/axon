@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{PolyglotError, Result};
 use crate::frontend_c::parse_c_signatures;
 use crate::frontend_python::parse_python;
+use crate::frontend_ts::parse_typescript;
 use crate::ir::CapabilityTier;
 use crate::llvm_emit::emit_llvm_ir;
 use crate::lto::{default_llvm_profdata_path, LtoConfig, LtoPipeline, SourceUnit};
@@ -600,6 +601,68 @@ impl MetaBuildDriver {
                             ));
                         }
                     }
+                    BuildUnitSpec::TypeScript { source } => {
+                        let src_sha = sha256_hex_str(source);
+                        let parsed = parse_typescript(&node.id, source).ok();
+                        let mut replacement_c: Option<(SuperoptLockEntryWire, String)> = None;
+                        if let Some(ref m) = parsed {
+                            if m.functions.len() == 1 {
+                                let fname = &m.functions[0].name;
+                                let hit = by_sha
+                                    .get(&src_sha)
+                                    .filter(|e| e.source_lang.is_empty() || e.source_lang.eq_ignore_ascii_case("c"))
+                                    .or_else(|| by_lang_fn.get(&("c".to_string(), fname.clone())))
+                                    .cloned();
+                                if let Some(entry) = hit {
+                                    let cand = entry.candidate_source.clone();
+                                    replacement_c = Some((entry, cand));
+                                } else if let Some(ref tp) = self.superopt.emit_tickets_path {
+                                    if !existing_ticket_shas.contains(&src_sha) {
+                                        if let Ok(ll) = emit_llvm_ir(m) {
+                                            let f = &m.functions[0];
+                                            let params_sig: Vec<String> = f
+                                                .params
+                                                .iter()
+                                                .map(|p| format!("{} {}", poly_type_to_c_sig(p.ty), p.name))
+                                                .collect();
+                                            let c_sig = format!(
+                                                "{} {}({})",
+                                                poly_type_to_c_sig(f.ret_type),
+                                                f.name,
+                                                params_sig.join(", ")
+                                            );
+                                            let ticket = serde_json::json!({
+                                                "kind": "request_optimization_experiment",
+                                                "ticket_id": format!("polybuild-ts-{}-{}", f.name, &src_sha[..8]),
+                                                "fn_name": f.name,
+                                                "source_lang": "llvm_ir",
+                                                "c_signature": c_sig,
+                                                "ir_sha256": src_sha,
+                                                "source_code": ll,
+                                                "goal": "minimize_latency",
+                                                "min_speedup": 1.15
+                                            });
+                                            append_ticket_jsonl(
+                                                tp,
+                                                &ticket,
+                                                src_sha,
+                                                &mut existing_ticket_shas,
+                                                &mut superopt_tickets_emitted,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((entry, cand_c)) = replacement_c {
+                            node.unit = BuildUnitSpec::C { source: cand_c };
+                            superopt_lock_hits += 1;
+                            superopt_substituted_fns.push(format!(
+                                "{}({:.2}x:{})",
+                                entry.fn_name, entry.speedup_ratio, entry.strategy
+                            ));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -845,4 +908,156 @@ impl MetaBuildDriver {
         )?;
         Ok((final_receipt, merged_profdata))
     }
+}
+
+/// Disk usage breakdown for an `axon-polyglot` content-addressed build cache.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub cache_dir: PathBuf,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub unit_cache_files: usize,
+    pub unit_cache_bytes: u64,
+    pub graph_entries: usize,
+}
+
+/// Result of LRU cache garbage collection (`axon-polyglot cache gc --max-mb <N>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheGcReport {
+    pub cache_dir: PathBuf,
+    pub max_bytes: u64,
+    pub before_bytes: u64,
+    pub freed_bytes: u64,
+    pub removed_entries: usize,
+    pub remaining_bytes: u64,
+}
+
+fn dir_size_and_files(path: &Path) -> (u64, usize) {
+    if path.is_file() {
+        let sz = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        return (sz, 1);
+    }
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    if let Ok(rd) = fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let (b, f) = dir_size_and_files(&entry.path());
+            bytes += b;
+            files += f;
+        }
+    }
+    (bytes, files)
+}
+
+/// Inspect cache directory usage across `unit_bc_cache`, `meta_exec_cache`, and graph build directories.
+pub fn inspect_cache(cache_dir: &Path) -> CacheStats {
+    if !cache_dir.exists() {
+        return CacheStats {
+            cache_dir: cache_dir.to_path_buf(),
+            total_files: 0,
+            total_bytes: 0,
+            unit_cache_files: 0,
+            unit_cache_bytes: 0,
+            graph_entries: 0,
+        };
+    }
+    let (total_bytes, total_files) = dir_size_and_files(cache_dir);
+    let unit_dir = cache_dir.join("unit_bc_cache");
+    let (unit_cache_bytes, unit_cache_files) = if unit_dir.exists() {
+        dir_size_and_files(&unit_dir)
+    } else {
+        (0, 0)
+    };
+    let mut graph_entries = 0usize;
+    if let Ok(rd) = fs::read_dir(cache_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("receipt.json").is_file() {
+                graph_entries += 1;
+            }
+        }
+    }
+    CacheStats {
+        cache_dir: cache_dir.to_path_buf(),
+        total_files,
+        total_bytes,
+        unit_cache_files,
+        unit_cache_bytes,
+        graph_entries,
+    }
+}
+
+/// Evict oldest cached graph directories and `unit_bc_cache` files until total cache size <= `max_bytes`.
+pub fn gc_cache(cache_dir: &Path, max_bytes: u64) -> Result<CacheGcReport> {
+    let before = inspect_cache(cache_dir);
+    if before.total_bytes <= max_bytes || !cache_dir.exists() {
+        return Ok(CacheGcReport {
+            cache_dir: cache_dir.to_path_buf(),
+            max_bytes,
+            before_bytes: before.total_bytes,
+            freed_bytes: 0,
+            removed_entries: 0,
+            remaining_bytes: before.total_bytes,
+        });
+    }
+
+    // Collect evictable items (whole-graph entry dirs + individual unit_bc_cache files) sorted oldest-first
+    let mut items: Vec<(std::time::SystemTime, u64, PathBuf, bool)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(cache_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "unit_bc_cache" {
+                if let Ok(urd) = fs::read_dir(&p) {
+                    for u in urd.flatten() {
+                        let up = u.path();
+                        if up.is_file() {
+                            let meta = u.metadata().ok();
+                            let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                            let mt = meta
+                                .and_then(|m| m.modified().ok())
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                            items.push((mt, sz, up, false));
+                        }
+                    }
+                }
+            } else if p.is_dir() && name != "meta_exec_cache" {
+                let (sz, _) = dir_size_and_files(&p);
+                let mt = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                items.push((mt, sz, p, true));
+            }
+        }
+    }
+    items.sort_by_key(|(mt, _, _, _)| *mt);
+
+    let mut cur = before.total_bytes;
+    let mut freed = 0u64;
+    let mut removed = 0usize;
+    for (_, sz, path, is_dir) in items {
+        if cur <= max_bytes {
+            break;
+        }
+        let ok = if is_dir {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            cur = cur.saturating_sub(sz);
+            freed += sz;
+            removed += 1;
+        }
+    }
+
+    Ok(CacheGcReport {
+        cache_dir: cache_dir.to_path_buf(),
+        max_bytes,
+        before_bytes: before.total_bytes,
+        freed_bytes: freed,
+        removed_entries: removed,
+        remaining_bytes: cur,
+    })
 }

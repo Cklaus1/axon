@@ -32,8 +32,8 @@ pub use ir::{
 pub use llvm_emit::emit_llvm_ir;
 pub use loader::NativeLibrary;
 pub use lto::{
-    default_llvm_profdata_path, InlineReport, LtoArtifact, LtoConfig, LtoMode, LtoPipeline,
-    SourceUnit,
+    default_llvm_profdata_path, discover_rlibs_in_dir, InlineReport, LtoArtifact, LtoConfig,
+    LtoMode, LtoPipeline, SourceUnit,
 };
 pub use meta_bridge::lower_semantic_module_json;
 pub use tier3a_outline::{
@@ -62,8 +62,8 @@ pub use tier3c4_dyn_runtime::{
     DYN_TAG_FLOAT, DYN_TAG_INT, DYN_TAG_LIST, DYN_TAG_NULL,
 };
 pub use meta_build_driver::{
-    BuildUnitSpec, MetaBuildDriver, MetaBuildGraph, MetaBuildNode, MetaBuildReceipt, MetaExecStep,
-    SuperoptBuildOptions,
+    gc_cache, inspect_cache, BuildUnitSpec, CacheGcReport, CacheStats, MetaBuildDriver,
+    MetaBuildGraph, MetaBuildNode, MetaBuildReceipt, MetaExecStep, SuperoptBuildOptions,
 };
 pub use nvptx_emit::{
     compile_module_to_ptx, emit_nvptx_llvm_ir, verify_ptx_with_ptxas, PtxArtifact,

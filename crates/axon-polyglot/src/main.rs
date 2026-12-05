@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, emit_llvm_ir, optimize_tier3c1_auto, verify_ptx_with_ptxas,
-    BuildUnitSpec, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep,
-    PolyModule, PolyglotError, SourceUnit,
+    compile_module_to_ptx, emit_llvm_ir, gc_cache, inspect_cache, optimize_tier3c1_auto,
+    verify_ptx_with_ptxas, BuildUnitSpec, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver,
+    MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -128,6 +128,14 @@ enum Commands {
         #[arg(long)]
         pgo_auto: Option<String>,
 
+        /// Explicit Rust external crate mapping (`NAME=PATH_TO_RLIB`) for Cargo-free dependency linking
+        #[arg(long = "extern", value_name = "NAME=PATH")]
+        rust_externs: Vec<String>,
+
+        /// Shared prebuilt `.rlib` pool directory for automatic Cargo-free Rust crate resolution
+        #[arg(long = "rlib-dir", value_name = "DIR")]
+        rlib_dirs: Vec<PathBuf>,
+
         /// `#2` Enable `axon-superopt` lockfile replay (`WrongAcc == 0` verified winners)
         #[arg(long)]
         superopt: bool,
@@ -184,6 +192,21 @@ enum Commands {
         /// Run pure-CPU static PTX / `ptxas -v` verification and print resource stats JSON
         #[arg(long)]
         verify_ptx: bool,
+    },
+
+    /// Inspect or garbage-collect `axon-polyglot` content-addressed build caches (`stats` or `gc`)
+    Cache {
+        /// Action: `stats` (report cache usage) or `gc` (evict oldest entries above `--max-mb`)
+        #[arg(default_value = "stats")]
+        action: String,
+
+        /// Cache directory to inspect/prune (default: `$TMPDIR/axon_polyglot_meta_cache`)
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+
+        /// Maximum cache size in MiB when running `gc` (default: 512)
+        #[arg(long, default_value_t = 512)]
+        max_mb: u64,
     },
 
     /// Inspect an existing compiled .so for exported symbols and cross-language LTO inlining
@@ -329,6 +352,8 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             pgo_profile,
             lto,
             pgo_auto,
+            rust_externs,
+            rlib_dirs,
             superopt,
             lockfile,
             emit_tickets,
@@ -411,6 +436,18 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             };
             driver.lto_config.march_native = !portable;
             driver.lto_config.pgo_profile = pgo_profile;
+            driver.lto_config.rust_rlib_dirs = rlib_dirs;
+            for ext in &rust_externs {
+                let Some((cname, cpath)) = ext.split_once('=') else {
+                    return Err(PolyglotError::LinkError(format!(
+                        "invalid --extern '{ext}' (expected NAME=PATH)"
+                    )));
+                };
+                driver
+                    .lto_config
+                    .rust_externs
+                    .push((cname.trim().to_string(), PathBuf::from(cpath.trim())));
+            }
             if superopt || lockfile.is_some() {
                 driver.superopt.lockfile_path = Some(lockfile.unwrap_or_else(|| {
                     PathBuf::from("/var/lib/axon-forge/telemetry/superopt.lock.json")
@@ -507,6 +544,29 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             if verify_ptx {
                 let stats = verify_ptx_with_ptxas(&art.ptx_source, &art.sm_arch)?;
                 println!("{}", serde_json::to_string_pretty(&stats)?);
+            }
+        }
+        Commands::Cache {
+            action,
+            cache_dir,
+            max_mb,
+        } => {
+            let cdir = cache_dir
+                .unwrap_or_else(|| std::env::temp_dir().join("axon_polyglot_meta_cache"));
+            match action.to_ascii_lowercase().as_str() {
+                "stats" | "status" => {
+                    let st = inspect_cache(&cdir);
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "gc" | "prune" => {
+                    let rep = gc_cache(&cdir, max_mb.saturating_mul(1024 * 1024))?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                }
+                other => {
+                    return Err(PolyglotError::LinkError(format!(
+                        "unknown cache action '{other}' (expected 'stats' or 'gc')"
+                    )));
+                }
             }
         }
         Commands::Inspect { so_path } => {

@@ -2337,6 +2337,63 @@ impl<'a> FnEmitter<'a> {
                 self.emit_line("call void @llvm.nvvm.barrier0()");
                 return Ok(("0".to_string(), PolyType::Void));
             }
+            "shared_f32_load" if args.len() == 1 => {
+                let (iv, it) = self.emit_expr(&args[0])?;
+                let idx = self.coerce(iv, it, PolyType::I64)?;
+                self.used_intrinsics.insert(
+                    "@__axon_smem_f32 = internal addrspace(3) global [1024 x float] undef, align 16",
+                );
+                let gep = self.fresh_reg();
+                let r = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{gep} = getelementptr inbounds [1024 x float], ptr addrspace(3) @__axon_smem_f32, i64 0, i64 {idx}"
+                ));
+                self.emit_line(&format!("{r} = load float, ptr addrspace(3) {gep}, align 4"));
+                return Ok((r, PolyType::F32));
+            }
+            "shared_f32_store" if args.len() == 2 => {
+                let (iv, it) = self.emit_expr(&args[0])?;
+                let (vv, vt) = self.emit_expr(&args[1])?;
+                let idx = self.coerce(iv, it, PolyType::I64)?;
+                let val = self.coerce(vv, vt, PolyType::F32)?;
+                self.used_intrinsics.insert(
+                    "@__axon_smem_f32 = internal addrspace(3) global [1024 x float] undef, align 16",
+                );
+                let gep = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{gep} = getelementptr inbounds [1024 x float], ptr addrspace(3) @__axon_smem_f32, i64 0, i64 {idx}"
+                ));
+                self.emit_line(&format!("store float {val}, ptr addrspace(3) {gep}, align 4"));
+                return Ok(("0".to_string(), PolyType::Void));
+            }
+            "warp_shfl_down_f32" if args.len() == 2 => {
+                let (vv, vt) = self.emit_expr(&args[0])?;
+                let (dv, dt) = self.emit_expr(&args[1])?;
+                let val = self.coerce(vv, vt, PolyType::F32)?;
+                let delta = self.coerce(dv, dt, PolyType::I32)?;
+                self.used_intrinsics.insert(
+                    "declare float @llvm.nvvm.shfl.sync.down.f32(i32, float, i32, i32)",
+                );
+                let r = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{r} = call float @llvm.nvvm.shfl.sync.down.f32(i32 -1, float {val}, i32 {delta}, i32 31)"
+                ));
+                return Ok((r, PolyType::F32));
+            }
+            "warp_shfl_down_i32" if args.len() == 2 => {
+                let (vv, vt) = self.emit_expr(&args[0])?;
+                let (dv, dt) = self.emit_expr(&args[1])?;
+                let val = self.coerce(vv, vt, PolyType::I32)?;
+                let delta = self.coerce(dv, dt, PolyType::I32)?;
+                self.used_intrinsics.insert(
+                    "declare i32 @llvm.nvvm.shfl.sync.down.i32(i32, i32, i32, i32)",
+                );
+                let r = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{r} = call i32 @llvm.nvvm.shfl.sync.down.i32(i32 -1, i32 {val}, i32 {delta}, i32 31)"
+                ));
+                return Ok((r, PolyType::I32));
+            }
             "fma_f32" if args.len() == 3 => {
                 let (av, at) = self.emit_expr(&args[0])?;
                 let (bv, bt) = self.emit_expr(&args[1])?;

@@ -108,6 +108,52 @@ pub struct LtoConfig {
     pub pgo_profile: Option<PathBuf>,
     /// Optional LLVM PGO instrumentation directory passed via `-fprofile-generate=<dir>`.
     pub pgo_generate_dir: Option<PathBuf>,
+    /// Explicit Rust `--extern <crate>=<rlib_path>` mappings for Cargo-free external crate linking.
+    pub rust_externs: Vec<(String, PathBuf)>,
+    /// Shared `.rlib` pool directories scanned for `lib<crate>[-<hash>].rlib` (`-L dependency=<dir>`).
+    pub rust_rlib_dirs: Vec<PathBuf>,
+}
+
+/// Discover prebuilt `.rlib` files in `dir` (`lib<name>-<hash>.rlib` or `lib<name>.rlib`),
+/// selecting the most recently modified `.rlib` per crate name.
+pub fn discover_rlibs_in_dir(dir: &Path) -> BTreeMap<String, PathBuf> {
+    let mut best: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("rlib") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(rest) = stem.strip_prefix("lib") else {
+            continue;
+        };
+        let crate_name = match rest.rfind('-') {
+            Some(dash) if rest[dash + 1..].len() >= 8 && rest[dash + 1..].chars().all(|c| c.is_ascii_hexdigit()) => {
+                &rest[..dash]
+            }
+            _ => rest,
+        };
+        if crate_name.is_empty() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let replace = match best.get(crate_name) {
+            Some((prev_t, _)) => mtime >= *prev_t,
+            None => true,
+        };
+        if replace {
+            best.insert(crate_name.to_string(), (mtime, p));
+        }
+    }
+    best.into_iter().map(|(k, (_, p))| (k, p)).collect()
 }
 
 impl Default for LtoConfig {
@@ -138,6 +184,8 @@ impl Default for LtoConfig {
             unit_cache_dir: None,
             pgo_profile: None,
             pgo_generate_dir: None,
+            rust_externs: Vec::new(),
+            rust_rlib_dirs: Vec::new(),
         }
     }
 }
@@ -818,11 +866,42 @@ impl LtoPipeline {
         if let Some(rs_main) = rust_entry_path {
             let mut rustc_cmd = Command::new(&self.config.rustc_path);
             rustc_cmd
+                .arg("--edition=2021")
                 .arg("--crate-type=bin")
                 .arg("-C")
                 .arg(format!("opt-level={}", self.config.opt_level.min(3)));
             if self.config.march_native {
                 rustc_cmd.arg("-C").arg("target-cpu=native");
+            }
+            // `#2` Cargo-free external crate resolution from `--rlib-dir` pools & explicit `--extern`
+            let mut resolved_externs: BTreeMap<String, PathBuf> = BTreeMap::new();
+            for dir in &self.config.rust_rlib_dirs {
+                rustc_cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+                for (cname, rlib) in discover_rlibs_in_dir(dir) {
+                    resolved_externs.insert(cname, rlib);
+                }
+            }
+            for (cname, rlib) in &self.config.rust_externs {
+                if let Some(parent) = rlib.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        rustc_cmd.arg("-L").arg(format!("dependency={}", parent.display()));
+                    }
+                }
+                resolved_externs.insert(cname.clone(), rlib.clone());
+            }
+            let main_src = fs::read_to_string(&rs_main).unwrap_or_default();
+            for (cname, rlib) in &resolved_externs {
+                // Only pass `--extern` for crates explicitly requested or referenced in source
+                // to keep rustc invocation fast and avoid pulling unrelated deps.
+                let explicit = self.config.rust_externs.iter().any(|(n, _)| n == cname);
+                let mentioned = main_src.contains(&format!("{cname}::"))
+                    || main_src.contains(&format!("use {cname}"))
+                    || main_src.contains(&format!("extern crate {cname}"));
+                if explicit || mentioned {
+                    rustc_cmd
+                        .arg("--extern")
+                        .arg(format!("{cname}={}", rlib.display()));
+                }
             }
             rustc_cmd.arg(&rs_main).arg("-o").arg(output_bin);
 
