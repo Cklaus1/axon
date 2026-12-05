@@ -13,7 +13,7 @@ Per-reviewer errors/timeouts are captured, never raised. Sinks:
   review_council_outcomes.jsonl (durable record appended every run).
 """
 from __future__ import annotations
-import argparse, datetime as dt, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, datetime as dt, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -436,6 +436,267 @@ def route_council_to_rsi_sinks(record, out_dir):
     result["sinks"]["review_council_outcomes"] = {"path": str(outcome_path), "written": 1}
     return result
 
+DEFAULT_COUNCIL_DIR = Path("/var/lib/axon-forge/council")
+DEFAULT_COUNCIL_DPO_OUT = Path("/var/lib/axon-forge/trainloop-intake/council_dpo_pairs.jsonl")
+HIGH_SIGNAL_SEVERITIES = frozenset({"critical", "high"})
+
+
+def _dpo_content_digest(chosen: str, rejected: str) -> str:
+    return hashlib.sha256(f"{chosen.strip()}\0{rejected.strip()}".encode("utf-8")).hexdigest()[:24]
+
+
+def _finding_to_dpo_pair(
+    finding: dict[str, Any],
+    *,
+    topic: str,
+    source_file: str,
+    reviewer: str,
+    ts: str,
+) -> dict[str, Any] | None:
+    """Convert a high-signal critical/high red-team finding into a clean DPO preference pair."""
+    sev = str(finding.get("severity") or "").lower().strip()
+    if sev not in HIGH_SIGNAL_SEVERITIES:
+        return None
+    title = str(finding.get("title") or finding.get("headline") or "").strip()
+    desc = str(finding.get("description") or finding.get("detail") or "").strip()
+    if not title or len(desc) < 40:
+        return None
+    cat = _normalize_category(finding.get("category"))
+    section = str(finding.get("section") or "").strip()
+    loc = f" ({section})" if section else ""
+    # Split description into problem vs fix if an explicit remediation clause exists
+    fix_match = re.search(r"(?:^|\.\s+)(Fix:|Remediation:|Mitigation:|Before signing|The host must|Must\s)", desc)
+    if fix_match and fix_match.start() >= 25:
+        problem = desc[:fix_match.start()].strip()
+        remediation = desc[fix_match.start():].lstrip(". ").strip()
+    else:
+        problem = f"Ship {topic}{loc} without addressing [{cat}/{sev}]: {title}"
+        remediation = desc
+    prompt = f"Review council red-team finding ({topic}{loc}, category={cat}, severity={sev}): {title}. Provide the hardened design/fix."
+    rejected = f"Unpatched design ({topic}{loc}): {problem[:1200]}"
+    chosen = f"Hardened design for [{cat}/{sev}] {title}: {remediation[:1600]}"
+    if chosen.strip() == rejected.strip():
+        return None
+    dedup_id = hashlib.sha256(f"{topic}|{_normalize_title(title)}|{cat}".encode("utf-8")).hexdigest()[:20]
+    return {
+        "verified": True,
+        "wrong_accepted": False,
+        "split": "train",
+        "source": "review_council_redteam",
+        "dedup_id": f"council-rt-{dedup_id}",
+        "topic": topic,
+        "reviewer": reviewer,
+        "category": cat,
+        "severity": sev,
+        "title": title,
+        "prompt": prompt,
+        "chosen": chosen,
+        "rejected": rejected,
+        "source_file": source_file,
+        "timestamp": ts,
+    }
+
+
+def _extract_findings_from_json_doc(doc: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Return list of `(reviewer, finding)` tuples from any council/redteam JSON artifact."""
+    extracted: list[tuple[str, dict[str, Any]]] = []
+    if not isinstance(doc, dict):
+        return extracted
+    # Pattern 1: {"reviewer": "...", "findings": [...], "text": "..."} or {"pass": "...", "findings": [...]}
+    if isinstance(doc.get("findings"), list):
+        rev = str(doc.get("reviewer") or doc.get("pass") or "council")
+        items = _normalize_finding_items(doc["findings"])
+        if not items and isinstance(doc.get("text"), str) and doc["text"].strip():
+            items = parse_reviewer_findings(doc["text"])
+        for f in items:
+            extracted.append((rev, f))
+    elif isinstance(doc.get("text"), str) and doc.get("reviewer"):
+        rev = str(doc.get("reviewer"))
+        for f in parse_reviewer_findings(doc["text"]):
+            extracted.append((rev, f))
+    # Pattern 2: {"critiques": [{"reviewer": ..., "findings": [...]}, ...]}
+    if isinstance(doc.get("critiques"), list):
+        for crit in doc["critiques"]:
+            if isinstance(crit, dict):
+                extracted.extend(_extract_findings_from_json_doc(crit))
+    # Pattern 3: {"astra": {...}, "neon": {...}, "fable": {...}} (combined.json)
+    for k in ("neon", "astra", "fable"):
+        sub = doc.get(k)
+        if isinstance(sub, dict):
+            extracted.extend(_extract_findings_from_json_doc(sub))
+    return extracted
+
+
+def ingest_council_dir_to_dpo(
+    council_dir: Path | str = DEFAULT_COUNCIL_DIR,
+    out_path: Path | str = DEFAULT_COUNCIL_DPO_OUT,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Scan `council_dir` (`review_council_outcomes.jsonl`, nested `council_dpo_pairs.jsonl`,
+    and `*.json` red-team/council outputs) and append deduplicated high-signal preference
+    pairs into `out_path` (`council_dpo_pairs.jsonl`).
+    """
+    cdir = Path(council_dir)
+    out = Path(out_path)
+    out_resolved = out.resolve() if out.exists() else out
+    seen_digests: set[str] = set()
+    seen_dedup_ids: set[str] = set()
+    existing_count = 0
+    if out.is_file():
+        try:
+            for ln in out.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                existing_count += 1
+                ch, rj = str(row.get("chosen") or ""), str(row.get("rejected") or "")
+                if ch and rj:
+                    seen_digests.add(_dpo_content_digest(ch, rj))
+                did = str(row.get("dedup_id") or "").strip()
+                if did:
+                    seen_dedup_ids.add(did)
+        except OSError:
+            pass
+
+    if not cdir.is_dir():
+        return {
+            "ok": True,
+            "council_dir": str(cdir),
+            "out_path": str(out),
+            "files_scanned": 0,
+            "existing_count": existing_count,
+            "appended": 0,
+            "total_count": existing_count,
+            "reason": "council_dir_missing",
+        }
+
+    new_rows: list[dict[str, Any]] = []
+    files_scanned = 0
+
+    def _try_add(row: dict[str, Any]) -> None:
+        ch = str(row.get("chosen") or "").strip()
+        rj = str(row.get("rejected") or "").strip()
+        if not ch or not rj or ch == rj or row.get("verified") is not True:
+            return
+        dig = _dpo_content_digest(ch, rj)
+        did = str(row.get("dedup_id") or "").strip()
+        if dig in seen_digests or (did and did in seen_dedup_ids):
+            return
+        seen_digests.add(dig)
+        if did:
+            seen_dedup_ids.add(did)
+        new_rows.append(row)
+
+    # 1. Nested council_dpo_pairs.jsonl
+    for fp in sorted(cdir.rglob("council_dpo_pairs.jsonl")):
+        if fp.resolve() == out_resolved:
+            continue
+        files_scanned += 1
+        try:
+            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    row = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    _try_add(row)
+        except OSError:
+            continue
+
+    # 2. Nested review_council_outcomes.jsonl
+    for fp in sorted(cdir.rglob("review_council_outcomes.jsonl")):
+        files_scanned += 1
+        rel = str(fp.relative_to(cdir))
+        try:
+            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    row = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                before, after = row.get("patch_before"), row.get("patch_after")
+                if row.get("tests_passed") is True and before and after and str(before).strip() != str(after).strip():
+                    titles = [c.get("title") for c in (row.get("consensus") or []) if isinstance(c, dict) and c.get("title")]
+                    _try_add({
+                        "verified": True,
+                        "wrong_accepted": False,
+                        "split": "train",
+                        "source": "review_council_outcome",
+                        "topic": str(row.get("topic") or rel),
+                        "chosen": str(after),
+                        "rejected": str(before),
+                        "consensus_titles": titles,
+                        "source_file": rel,
+                        "timestamp": str(row.get("timestamp") or _utc_now()),
+                    })
+        except OSError:
+            continue
+
+    # 3. Nested *.json council/red-team output files
+    for fp in sorted(cdir.rglob("*.json")):
+        if fp.name in ("summary.json", "live_3challenge_comparison.json"):
+            continue
+        files_scanned += 1
+        rel = str(fp.relative_to(cdir))
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        try:
+            mtime_ts = dt.datetime.fromtimestamp(fp.stat().st_mtime, tz=dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        except OSError:
+            mtime_ts = _utc_now()
+        # Direct patch_before/patch_after in result JSON
+        before, after = doc.get("patch_before"), doc.get("patch_after")
+        if doc.get("tests_passed") is True and before and after and str(before).strip() != str(after).strip():
+            _try_add({
+                "verified": True,
+                "wrong_accepted": False,
+                "split": "train",
+                "source": "review_council_result",
+                "topic": str(doc.get("topic") or rel),
+                "chosen": str(after),
+                "rejected": str(before),
+                "source_file": rel,
+                "timestamp": str(doc.get("timestamp") or mtime_ts),
+            })
+        # High-signal red-team findings -> DPO pairs
+        topic = str(doc.get("topic") or doc.get("pass") or fp.parent.name or fp.stem)
+        for rev, finding in _extract_findings_from_json_doc(doc):
+            pair = _finding_to_dpo_pair(finding, topic=topic, source_file=rel, reviewer=rev, ts=mtime_ts)
+            if pair is not None:
+                _try_add(pair)
+
+    if new_rows and not dry_run:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        _append_jsonl(out, new_rows)
+    return {
+        "ok": True,
+        "council_dir": str(cdir),
+        "out_path": str(out),
+        "files_scanned": files_scanned,
+        "existing_count": existing_count,
+        "appended": len(new_rows) if not dry_run else 0,
+        "would_append": len(new_rows),
+        "total_count": existing_count + (len(new_rows) if not dry_run else 0),
+        "dry_run": dry_run,
+    }
+
+
 def _self_test():
     with tempfile.TemporaryDirectory() as tmp:
         record = {"topic": "self-test", "patch_before": "before:swallow", "patch_after": "after:propagate",
@@ -452,12 +713,35 @@ def _self_test():
         assert result["sinks"]["review_council_outcomes"]["written"] == 1
         rows = (Path(tmp) / "review_council_outcomes.jsonl").read_text().strip().splitlines()
         assert len(rows) == 1
-        print("self-test PASS: 3 sinks written, council record appended")
+        # Also verify council_dir ingestion + deduplication
+        rt_dir = Path(tmp) / "redteam"
+        rt_dir.mkdir()
+        (rt_dir / "neon.json").write_text(json.dumps({
+            "pass": "p1",
+            "findings": [{
+                "title": "Signing key inside untrusted worker enables forgery",
+                "category": "security",
+                "severity": "critical",
+                "description": "Worker executes untrusted tactics with signing key reachable. Fix: move signing key out of worker into host.",
+            }],
+        }), encoding="utf-8")
+        out_dpo = Path(tmp) / "merged_council_dpo.jsonl"
+        ing1 = ingest_council_dir_to_dpo(tmp, out_dpo)
+        assert ing1["appended"] >= 2, ing1
+        ing2 = ingest_council_dir_to_dpo(tmp, out_dpo)
+        assert ing2["appended"] == 0, ing2
+        print("self-test PASS: 3 sinks written, council record appended, council_dir ingest + dedup verified")
     return 0
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="3-way review council -> 3 compounding RSI sinks")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--ingest-council-dir", type=Path, default=None,
+                    help="Scan a council output dir and append deduplicated DPO pairs to --out-dpo")
+    ap.add_argument("--out-dpo", type=Path, default=DEFAULT_COUNCIL_DPO_OUT,
+                    help="Destination JSONL for --ingest-council-dir")
+    ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--topic", default="review council topic")
     ap.add_argument("--patch-before", default="before")
     ap.add_argument("--patch-after", default="after")
@@ -470,6 +754,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.self_test:
         return _self_test()
+    if args.ingest_council_dir is not None:
+        res = ingest_council_dir_to_dpo(args.ingest_council_dir, args.out_dpo, dry_run=args.dry_run)
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res.get("ok") else 1
     callers = default_live_callers(args.timeout) if args.live else default_mock_callers()
     record = run_council(args.topic, args.patch_before, args.patch_after, args.tests_passed,
                          callers=callers, timeout_s=args.timeout)

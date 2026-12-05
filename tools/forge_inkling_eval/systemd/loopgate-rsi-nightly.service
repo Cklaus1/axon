@@ -1,5 +1,5 @@
 [Unit]
-Description=Loopgate Two-Speed RSI Orchestrator — Nightly Off-Peak Consolidation Cycle
+Description=Loopgate Two-Speed RSI Orchestrator — 3-Hour Watermark-Gated Consolidation Cycle
 After=network-online.target axon-forge-warm-weightlab.service
 Wants=axon-forge-warm-weightlab.service
 
@@ -7,7 +7,7 @@ Wants=axon-forge-warm-weightlab.service
 Type=oneshot
 WorkingDirectory=/home/cklaus/projects/axon
 Environment="CUDA_VISIBLE_DEVICES=0"
-ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/loopgate_rsi_runner.py --mode nightly
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/loopgate_rsi_runner.py --mode nightly --dynamic-gpu0-guard --gpu-queue-preempt --consolidation-watermark 25 --daily-force-hour-et 0
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

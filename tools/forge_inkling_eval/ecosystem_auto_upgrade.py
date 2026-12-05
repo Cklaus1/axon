@@ -126,8 +126,15 @@ AXON_DAEMONS: dict[str, tuple[int, str, str | None]] = {
     "axon-agy-neon-bridge": (18498, "agy_neon_bridge.py",
                              "tests_agy_neon_bridge.py"),
 }
+# rust daemon crate -> (crate_dir, cargo_pkg, systemd_unit_or_None, health_url_or_None)
+RUST_AXON_DAEMONS: dict[str, tuple[str, str, str | None, str | None]] = {
+    "axon-loopgate-tee": ("crates/axon-loopgate-tee", "axon-loopgate-tee",
+                          "axon-loopgate-tee", "http://127.0.0.1:18308/healthz"),
+    "axon-fusen-fast": ("crates/axon-fusen-fast", "axon-fusen-fast", None, None),
+    "axon-fusen-router": ("crates/axon-fusen-router", "axon-fusen-router", None, None),
+}
 BUSY_GATED = frozenset({"cere-inkling-dev", "cere-inkling-dev-front", "cere-t4",
-                        "axon-fusen-router"})
+                        "axon-fusen-router", "axon-loopgate-tee"})
 
 Runner = Callable[..., dict[str, Any]]
 Clock = Callable[[], datetime]
@@ -753,9 +760,15 @@ COMPONENTS: list[Component] = [
     Component("loopgate", "/home/cklaus/projects/trainloop", "cere-t4",
               ["gateway", "lib", "bin"]),
     Component("micode", "/home/cklaus/projects/aicoding/micode", "main", ["crates"]),
-    Component("axon_daemons", AXON_REPO, "main", ["tools/forge_inkling_eval"],
-              services=list(AXON_DAEMONS)),
-    Component("axon_compiler", AXON_REPO, "main", ["crates/axon-core"]),
+    Component("axon_daemons", AXON_REPO, "main",
+              ["tools/forge_inkling_eval", "crates/axon-loopgate-tee",
+               "crates/axon-fusen-fast", "crates/axon-fusen-router"],
+              services=list(AXON_DAEMONS) + ["axon-loopgate-tee"]),
+    Component("axon_compiler", AXON_REPO, "main",
+              ["crates/axon-core", "crates/axon-polyglot", "crates/axon-codegen",
+               "crates/axon-superopt", "crates/axon-vm", "crates/axon-cli",
+               "crates/axon-rt", "crates/axon-rt-ai", "crates/axon-canonical",
+               "crates/axon-wasm"]),
     Component("gpu0_inkling_front", CERE_REPO, "main", ["deploy/inkling-dev-front"],
               gpu_serving=True, services=["cere-inkling-dev-front"]),
     Component("gpu0_inkling_serve", CERE_REPO, "main",
@@ -1044,11 +1057,18 @@ class AutoUpgrader:
         names = {f[len(DAEMON_DIR):] for f in files if f.startswith(DAEMON_DIR)}
         affected = [svc for svc, (_, src, tst) in AXON_DAEMONS.items()
                     if src in names or (tst and tst in names)]
-        if not affected:
+        affected_rust = [
+            name for name, (crate_dir, _pkg, _unit, _url) in RUST_AXON_DAEMONS.items()
+            if watch_hit(files, [crate_dir])
+        ]
+        if not affected and not affected_rust:
             self._done(comp, head, "no daemon source changed; nothing restarted", t0)
             return
-        if any(s in BUSY_GATED for s in affected) and \
-                self._busy(comp, head, t0, f"would restart {affected}"):
+        busy_targets = list(affected) + [
+            RUST_AXON_DAEMONS[n][2] for n in affected_rust if RUST_AXON_DAEMONS[n][2]
+        ]
+        if any(s in BUSY_GATED for s in busy_targets) and \
+                self._busy(comp, head, t0, f"would restart {busy_targets}"):
             return
         for svc in affected:
             tst = AXON_DAEMONS[svc][2]
@@ -1059,7 +1079,22 @@ class AutoUpgrader:
                     self._record(comp.name, "failed_test", head,
                                  f"{tst}: {res['stderr'][-160:]}", t0)
                     return
+        for rname in affected_rust:
+            _crate_dir, pkg, _unit, _url = RUST_AXON_DAEMONS[rname]
+            rtst = self.runner(["cargo", "test", "--release", "-p", pkg],
+                               cwd=comp.repo, timeout=1800)
+            if not rtst["ok"]:
+                self._record(comp.name, "failed_test", head,
+                             f"{pkg}: {rtst['stderr'][-160:]}", t0)
+                return
+            rbld = self.runner(["cargo", "build", "--release", "-p", pkg],
+                               cwd=comp.repo, timeout=1800)
+            if not rbld["ok"]:
+                self._record(comp.name, "failed_build", head,
+                             f"{pkg}: {rbld['stderr'][-160:]}", t0)
+                return
         restarted: list[str] = []
+        built_only: list[str] = []
         for svc in affected:
             rs = self.runner(["systemctl", "restart", svc], timeout=120)
             if not rs["ok"]:
@@ -1072,7 +1107,29 @@ class AutoUpgrader:
                 self._record(comp.name, "failed_health", head,
                              f"{svc} /healthz: {why}", t0, restarted=restarted)
                 return
-        self._done(comp, head, f"restarted {restarted}", t0)
+        for rname in affected_rust:
+            _crate_dir, pkg, unit, health_url = RUST_AXON_DAEMONS[rname]
+            if not unit:
+                built_only.append(pkg)
+                continue
+            rs = self.runner(["systemctl", "restart", unit], timeout=120)
+            if not rs["ok"]:
+                self._record(comp.name, "failed_restart", head,
+                             f"{unit}: {rs['stderr'][-160:]}", t0, restarted=restarted)
+                return
+            restarted.append(unit)
+            if health_url:
+                ok, why = self.probe(health_url)
+                if not ok:
+                    self._record(comp.name, "failed_health", head,
+                                 f"{unit} {health_url}: {why}", t0, restarted=restarted)
+                    return
+        detail_parts = []
+        if restarted:
+            detail_parts.append(f"restarted {restarted}")
+        if built_only:
+            detail_parts.append(f"rebuilt {built_only}")
+        self._done(comp, head, "; ".join(detail_parts) or "up_to_date", t0)
 
     # -------------------------------------------------------- axon_compiler
     def deploy_axon_compiler(self, comp: Component, head: str, files: list[str],
@@ -1258,22 +1315,69 @@ class AutoUpgrader:
         return bool(re.search(r": OK\s*$", text, re.M))
 
     # ---------------------------------------------------- cere shared helpers
-    def _pinned_vs_built(self, comp: Component, config_rel: str,
-                         library: Path) -> tuple[bool, str]:
-        """library_sha256 pinned at HEAD must equal the built library's sha256."""
+    def _build_cache_libraries(self, comp: Component) -> list[Path]:
+        """Return build-cache `libcere_executor.so` paths sorted newest-mtime first."""
+        cands: list[Path] = []
+        seen: set[Path] = set()
+        repo_p = Path(comp.repo)
+        for cache_root in (repo_p.parent / "wt" / "build-cache", repo_p / "wt" / "build-cache"):
+            if not cache_root.is_dir():
+                continue
+            for p in cache_root.glob("*/build/libcere_executor.so"):
+                if p.is_file() and p not in seen:
+                    seen.add(p)
+                    cands.append(p)
+        cands.sort(key=lambda p: p.stat().st_mtime if p.is_file() else 0.0, reverse=True)
+        return cands
+
+    def _resolve_pinned_library(
+        self,
+        comp: Component,
+        config_rel: str,
+        primary_lib: Path,
+        *,
+        search_build_cache: bool = False,
+    ) -> tuple[bool, Path | None, str]:
+        """Find the library whose sha256 matches `library_sha256` pinned at HEAD.
+
+        Checks `primary_lib` first; when `search_build_cache=True` and `primary_lib` is
+        missing or stale, scans `../wt/build-cache/*/build/libcere_executor.so` for an
+        exact sha256 match.
+        """
         cfg = self._git(comp.repo, "show", f"HEAD:{config_rel}")
         pinned = pinned_library_sha(cfg["stdout"]) if cfg["ok"] else None
         if not pinned:
-            return False, f"no library_sha256 pinned in {config_rel}"
-        if not library.is_file() and not self.runner(
-                ["test", "-f", str(library)], timeout=10)["ok"]:
-            return False, f"{library} not built yet"
-        h = self.runner(["sha256sum", str(library)], timeout=120)
-        actual = h["stdout"].split()[0] if h["ok"] and h["stdout"].split() else ""
-        if actual != pinned:
-            return False, (f"library_sha256 mismatch: built {actual[:12] or '?'} "
-                           f"!= pinned {pinned[:12]}")
-        return True, pinned
+            return False, None, f"no library_sha256 pinned in {config_rel}"
+        primary_exists = primary_lib.is_file() or self.runner(
+            ["test", "-f", str(primary_lib)], timeout=10)["ok"]
+        actual = ""
+        if primary_exists:
+            h = self.runner(["sha256sum", str(primary_lib)], timeout=120)
+            actual = h["stdout"].split()[0] if h["ok"] and h["stdout"].split() else ""
+            if actual == pinned:
+                return True, primary_lib, pinned
+        scanned = 0
+        if search_build_cache:
+            for cand in self._build_cache_libraries(comp):
+                if cand == primary_lib:
+                    continue
+                scanned += 1
+                hc = self.runner(["sha256sum", str(cand)], timeout=120)
+                c_sha = hc["stdout"].split()[0] if hc["ok"] and hc["stdout"].split() else ""
+                if c_sha == pinned:
+                    return True, cand, pinned
+        if not primary_exists and scanned == 0:
+            return False, None, f"{primary_lib} not built yet"
+        suffix = f" (scanned {scanned} build-cache entries)" if search_build_cache else ""
+        return False, None, (f"library_sha256 mismatch: built {actual[:12] or '?'} "
+                             f"!= pinned {pinned[:12]}{suffix}")
+
+    def _pinned_vs_built(self, comp: Component, config_rel: str,
+                         library: Path) -> tuple[bool, str]:
+        """library_sha256 pinned at HEAD must equal the built library's sha256."""
+        ok, _resolved, info = self._resolve_pinned_library(
+            comp, config_rel, library, search_build_cache=False)
+        return ok, info
 
     def _readlink(self, link: Path) -> str:
         res = self.runner(["readlink", "-f", str(link)], timeout=10)
@@ -1353,13 +1457,18 @@ class AutoUpgrader:
     # --------------------------------------------------- gpu0 inkling serve
     def deploy_gpu0_serve(self, comp: Component, head: str, files: list[str],
                           t0: float) -> None:
-        lib = Path(comp.repo) / "build" / "native" / "libcere_executor.so"
-        pack = Path(comp.repo) / "wt" / "arms" / head
-        ok, info = self._pinned_vs_built(
-            comp, "configs/runtime/native-g0-inkling-fast.toml", lib)
-        if not ok:
+        primary_lib = Path(comp.repo) / "build" / "native" / "libcere_executor.so"
+        ok, resolved_lib, info = self._resolve_pinned_library(
+            comp, "configs/runtime/native-g0-inkling-fast.toml", primary_lib,
+            search_build_cache=True)
+        if not ok or resolved_lib is None:
             self._record(comp.name, "skipped_not_built", head, info, t0)
             return
+        pack_candidates = [
+            Path(comp.repo) / "wt" / "arms" / head,
+            Path(comp.repo).parent / "wt" / "arms" / head,
+        ]
+        pack = next((p for p in pack_candidates if p.is_dir()), pack_candidates[0])
         if not pack.is_dir():
             self._record(comp.name, "skipped_not_built", head,
                          f"arm-pack {pack} not built yet", t0)
@@ -1374,11 +1483,11 @@ class AutoUpgrader:
                              "", res.get("why", ""), t0)
         self._cere_cycle(
             comp, head, t0,
-            install=["deploy/install-inkling-dev.sh", "--library", str(lib),
+            install=["deploy/install-inkling-dev.sh", "--library", str(resolved_lib),
                      "--arm-pack", str(pack), head],
             link=Path("/opt/cere-inkling-dev/serve"), unit="cere-inkling-dev",
             url=FRONT_URL, ok_codes=(200, 401),
-            detail="library_sha256 verified, installer ok, cere-inkling-dev healthy")
+            detail=f"library_sha256 verified ({resolved_lib.parent.parent.name[:12]}), installer ok, cere-inkling-dev healthy")
 
     # ------------------------------------------------------- gpu1 prod t4
     def deploy_gpu1_prod_t4(self, comp: Component, head: str, files: list[str],
@@ -1603,6 +1712,7 @@ def run_self_test() -> dict[str, Any]:
     """Offline invariants; never touches the network, repos or systemd."""
     def at(h: int, m: int) -> datetime:
         return datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)  # EST (UTC-5)
+    comp_map = {c.name: c for c in COMPONENTS}
     checks = {
         "blackout_0850": in_blackout(at(8, 50)), "blackout_0950": in_blackout(at(9, 50)),
         "blackout_1204": in_blackout(at(12, 4)),
@@ -1611,6 +1721,14 @@ def run_self_test() -> dict[str, Any]:
         "watch_dir": watch_hit(["crates/a/b.rs"], ["crates"]),
         "watch_miss": not watch_hit(["docs/a.md"], ["crates"]),
         "watch_no_prefix_bleed": not watch_hit(["cered2/x"], ["cered"]),
+        "watch_axon_daemons_loopgate_tee": watch_hit(
+            ["crates/axon-loopgate-tee/src/sse.rs"], comp_map["axon_daemons"].watch_paths),
+        "watch_axon_daemons_fusen_fast": watch_hit(
+            ["crates/axon-fusen-fast/src/proxy.rs"], comp_map["axon_daemons"].watch_paths),
+        "watch_axon_compiler_polyglot": watch_hit(
+            ["crates/axon-polyglot/src/frontend_ts.rs"], comp_map["axon_compiler"].watch_paths),
+        "watch_axon_compiler_superopt": watch_hit(
+            ["crates/axon-superopt/src/lib.rs"], comp_map["axon_compiler"].watch_paths),
         "components": len(COMPONENT_NAMES) == 9,
         "gpu_gated": all(c.gpu_serving for c in COMPONENTS if c.name.startswith(
             ("gpu", "evo"))),

@@ -663,6 +663,118 @@ class TestTrainloopBridgeV4OutcomesAndWaitFilter(unittest.TestCase):
             self.assertTrue(by_sess["sess-auto-pass"]["hard_outcome_verified"])
             self.assertFalse(by_sess["sess-fail"]["hard_outcome_verified"])
 
+            # Gap #3: verify failure_recovery_dpo.jsonl export from harvested recovery chains
+            out_fr = Path(td) / "failure_recovery_dpo.jsonl"
+            exported = tlb.export_failure_recovery_dpo_pairs(recs, out_fr)
+            self.assertEqual(exported, 2)
+            self.assertTrue(out_fr.is_file() and out_fr.stat().st_size > 0)
+            # Re-exporting is idempotent (deduplicated)
+            self.assertEqual(tlb.export_failure_recovery_dpo_pairs(recs, out_fr), 2)
+
+    def test_gap1_gpu_queue_preempt_and_non_clobber_dpo(self) -> None:
+        # 1. GPU1 lock must always be rejected
+        with self.assertRaises(ValueError):
+            rsi.validate_gpu0_queue_lock("/home/cklaus/projects/aicoding/cere/wt/gpu1-dev.lock")
+
+        # 2. check_gpu0_busy allows idle cere-inkling-dev when allow_preempt_inkling_dev=True
+        def fake_cmd(cmd: list[str], **_: Any) -> dict[str, Any]:
+            if "cere-nightly-gpu.service" in cmd:
+                return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+            if "cere-inkling-dev.service" in cmd:
+                return {"returncode": 0, "stdout": "active\n", "stderr": ""}
+            if "nvidia-smi" in cmd:
+                return {"returncode": 0, "stdout": "258433, /opt/cere/bin/cered, 84552\n", "stderr": ""}
+            return {"returncode": 0, "stdout": "", "stderr": ""}
+
+        missing = Path("/nonexistent/cere-inkling-dev/status.json")
+        busy, reason = rsi.check_gpu0_busy(
+            fake_cmd, {"gpu_mem_mb": 85417.0, "gpu_util_pct": 1.0},
+            allow_preempt_inkling_dev=True, inkling_status_path=missing,
+        )
+        self.assertFalse(busy)
+        self.assertEqual(reason, "preemptible_cere_inkling_dev")
+
+        # 3. Nightly consolidation with --gpu-queue-preempt invokes gpu_queue.py on GPU 0 lock
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = rsi.RunnerConfig(
+                telemetry_dir=root / "tele",
+                intake_dir=root / "intake",
+                adapters_dir=root / "adapters",
+                capture_dir=root / "cap",
+                dynamic_gpu0_guard=True,
+                gpu_queue_preempt=True,
+                gpu_queue_short_bound_s=600,
+                consolidation_watermark=25,
+                inkling_status_path=missing,
+                council_dir=root / "council",
+            )
+            cfg.intake_dir.mkdir(parents=True)
+            cfg.capture_dir.mkdir(parents=True)
+            (cfg.intake_dir / "trainloop_verified_trajectories.jsonl").write_text(
+                json.dumps({
+                    "task_id": "tl-tool-1",
+                    "prompt": "fix",
+                    "chosen": "ok",
+                    "rejected": "err",
+                    "outcome_kind": "tool_error_to_success",
+                    "verified": True,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            seen_cmds: list[list[str]] = []
+
+            def runner_cmd(cmd: list[str], **kw: Any) -> dict[str, Any]:
+                seen_cmds.append(cmd)
+                joined = " ".join(cmd)
+                if "cere-nightly-gpu.service" in joined:
+                    return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+                if "cere-inkling-dev.service" in joined:
+                    return {"returncode": 0, "stdout": "active\n", "stderr": ""}
+                if "nvidia-smi" in joined:
+                    return {"returncode": 0, "stdout": "258433, /opt/cere/bin/cered, 84552\n", "stderr": ""}
+                if "auto-outcomes.js" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({"sessions_scanned": 5, "posted_success": 3, "posted_failure": 1, "posted_abandoned": 0}), "stderr": ""}
+                if "curate.js" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({"curated_examples": 40, "outcome_backed_examples": 40, "outcome_backed_pct": 100.0, "positive_examples": 30, "negative_examples": 10, "outcomes_loaded": 40}), "stderr": ""}
+                if "trainloop_bridge.py" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({"tool_recovery_chains_harvested": 1, "resolved_preference_pairs_harvested": 0, "exported_trajectories_count": 1}), "stderr": ""}
+                if "gpu_queue.py" in joined:
+                    return {"returncode": 0, "stdout": json.dumps({
+                        "status_code": 200,
+                        "body": {"status": "ok", "brier_before": 0.20, "brier_after": 0.14, "ece_before": 0.10, "ece_after": 0.06, "adapter_sha256": "a" * 64, "samples": 40},
+                    }), "stderr": ""}
+                if "wave5-data-ops.js" in joined:
+                    # Simulate UTC rollover: wave5-data-ops writes 0 bytes!
+                    out_f = Path(cmd[cmd.index("--out") + 1])
+                    out_f.write_text("", encoding="utf-8")
+                    return {"returncode": 0, "stdout": '[mine] {"pairs": 0}', "stderr": ""}
+                return {"returncode": 0, "stdout": "{}", "stderr": ""}
+
+            def fake_http(method: str, url: str, payload: Any = None, **kw: Any):
+                if "calibrate_rlcd" in url:
+                    return 200, {"brier_before": 0.21, "brier_after": 0.18, "ece_before": 0.11, "ece_after": 0.09}
+                return 200, {"status": "ok"}
+
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=runner_cmd,
+                http_fn=fake_http,
+                gpu_fn=lambda: {"power_w": 90.0, "gpu_mem_mb": 85417.0, "gpu_util_pct": 1.0},
+                now_fn=lambda: dt.datetime(2026, 12, 5, 1, 0, tzinfo=dt.timezone.utc),
+            )
+            res = runner.run(mode="nightly")
+            self.assertNotEqual(res["status"], "deferred_gpu0_busy")
+            self.assertTrue(res["lora_triggered"])
+            self.assertTrue(res["gpu_queue_preempt"]["used"])
+            q_cmds = [c for c in seen_cmds if any("gpu_queue.py" in w for w in c)]
+            self.assertEqual(len(q_cmds), 1)
+            self.assertIn(str(rsi.DEFAULT_GPU0_DEV_LOCK), q_cmds[0])
+            self.assertIn("--class", q_cmds[0])
+            # Gap #3: failure_recovery_dpo.jsonl must NOT be 0 bytes after wave5-data-ops wrote 0 pairs!
+            fr_path = cfg.intake_dir / "failure_recovery_dpo.jsonl"
+            self.assertTrue(fr_path.is_file() and fr_path.stat().st_size > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

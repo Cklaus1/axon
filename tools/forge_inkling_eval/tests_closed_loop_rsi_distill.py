@@ -426,6 +426,40 @@ class SynthAndDistill(unittest.TestCase):
             sources = {json.loads(x)["source"] for x in out.read_text(encoding="utf-8").splitlines()}
             self.assertEqual(sources, {"synth_compiler_fix", "local_distill_gpu1_to_gpu0"})
 
+    def test_run_all_backfills_distill_after_synth_exhausted_and_reports_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "src"
+            src.mkdir()
+            (src / "g.py").write_text(GOOD_PY, encoding="utf-8")
+            out = tmp / "o.jsonl"
+            # Exhaust synth first
+            r1 = lds.run(mode="synth", max_pairs=10, out=out, now=_utc(12, 0), src_dirs=[src])
+            self.assertGreaterEqual(r1["written"], 1)
+
+            # Now run mode=all: synth=0, but distill MUST backfill from persisted synth-* tasks!
+            def http(url: str, payload: dict[str, Any], t: float) -> dict[str, Any]:
+                txt = GOOD_PY if ":18307" in url else "def add(:\n"
+                return {"choices": [{"message": {"content": txt}}]}
+
+            r2 = lds.run(mode="all", max_pairs=2, out=out, now=_utc(12, 0), src_dirs=[src], http_fn=http)
+            self.assertEqual(r2["synth"], 0)
+            self.assertGreaterEqual(r2["distill"], 1)
+            self.assertGreaterEqual(r2["written"], 1)
+            self.assertIsNone(r2["reason"])
+
+            # Student auth error must surface diagnostic reason instead of silent written=0
+            out2 = tmp / "err.jsonl"
+
+            def err_http(url: str, payload: dict[str, Any], t: float) -> dict[str, Any]:
+                if ":18485" in url:
+                    raise RuntimeError("HTTP Error 401: Unauthorized")
+                return {"choices": [{"message": {"content": GOOD_PY}}]}
+
+            r3 = lds.run(mode="distill", max_pairs=1, out=out2, now=_utc(12, 0), src_dirs=[src], http_fn=err_http)
+            self.assertEqual(r3["written"], 0)
+            self.assertIn("student_endpoint_error", str(r3.get("reason") or ""))
+
 
 class SystemdUnits(unittest.TestCase):
     def test_timer(self) -> None:

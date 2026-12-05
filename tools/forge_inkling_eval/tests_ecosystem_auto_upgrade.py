@@ -756,7 +756,91 @@ class TestSelfTestAndUnits(unittest.TestCase):
     def test_self_test_function(self):
         res = eau.run_self_test()
         self.assertTrue(res["ok"])
-        self.assertEqual(len(res["checks"]), 12)
+        self.assertGreaterEqual(len(res["checks"]), 16)
+        self.assertTrue(res["checks"]["watch_axon_daemons_loopgate_tee"])
+        self.assertTrue(res["checks"]["watch_axon_compiler_polyglot"])
+
+    def test_watch_paths_cover_loopgate_tee_and_polyglot(self):
+        daemons = get("axon_daemons")
+        compiler = get("axon_compiler")
+        self.assertTrue(eau.watch_hit(["crates/axon-loopgate-tee/src/sse.rs"], daemons.watch_paths))
+        self.assertTrue(eau.watch_hit(["crates/axon-loopgate-tee/src/proxy.rs"], daemons.watch_paths))
+        self.assertTrue(eau.watch_hit(["crates/axon-fusen-fast/src/proxy.rs"], daemons.watch_paths))
+        self.assertTrue(eau.watch_hit(["crates/axon-polyglot/src/frontend_ts.rs"], compiler.watch_paths))
+        self.assertTrue(eau.watch_hit(["crates/axon-superopt/src/lib.rs"], compiler.watch_paths))
+        self.assertTrue(eau.watch_hit(["crates/axon-vm/src/lib.rs"], compiler.watch_paths))
+
+    def test_deploy_axon_daemons_rebuilds_and_restarts_rust_loopgate_tee(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = eau.Paths(state_dir=Path(td))
+            paths.last_shas.write_text(json.dumps({"axon_daemons": OLD}), encoding="utf-8")
+            r = FakeRunner(files=["crates/axon-loopgate-tee/src/sse.rs"])
+            probed: list[str] = []
+            up = eau.AutoUpgrader(
+                apply=True, runner=r, clock=lambda: at(14, 0),
+                http_probe=lambda u: probed.append(u) or (200, {}),
+                busy_checker=lambda: False, sleep=lambda _: None,
+                paths=paths, components=[get("axon_daemons")],
+            )
+            rec = up.run()
+            comp_rec = [c for c in rec["components"] if c["component"] == "axon_daemons"][0]
+            self.assertEqual(comp_rec["status"], "deployed")
+            self.assertIn("axon-loopgate-tee", comp_rec["detail"])
+            self.assertIn("http://127.0.0.1:18308/healthz", probed)
+            self.assertTrue(any(c[:4] == ["cargo", "test", "--release", "-p"] and "axon-loopgate-tee" in c for c in r.calls))
+            self.assertTrue(any(c[:4] == ["cargo", "build", "--release", "-p"] and "axon-loopgate-tee" in c for c in r.calls))
+
+    def test_deploy_gpu0_serve_resolves_pinned_library_from_build_cache(self):
+        pinned = "3a3d2d65f9b7" + "0" * 52
+        stale = "1692359572c2" + "f" * 52
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "ai-cere"
+            (repo / "build" / "native").mkdir(parents=True)
+            primary_lib = repo / "build" / "native" / "libcere_executor.so"
+            primary_lib.write_bytes(b"stale-lib")
+            cache_lib = root / "wt" / "build-cache" / "abc123" / "build" / "libcere_executor.so"
+            cache_lib.parent.mkdir(parents=True)
+            cache_lib.write_bytes(b"pinned-lib")
+            arm_pack = root / "wt" / "arms" / NEW
+            arm_pack.mkdir(parents=True)
+            paths = eau.Paths(state_dir=root / "tele")
+            paths.state_dir.mkdir(parents=True)
+            paths.last_shas.write_text(json.dumps({"gpu0_inkling_serve": OLD}), encoding="utf-8")
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kw):
+                seen_cmds.append(cmd)
+                joined = " ".join(cmd)
+                if "rev-parse HEAD" in joined:
+                    return {"ok": True, "rc": 0, "stdout": NEW, "stderr": ""}
+                if "--abbrev-ref HEAD" in joined:
+                    return {"ok": True, "rc": 0, "stdout": "main", "stderr": ""}
+                if "diff --name-only" in joined:
+                    return {"ok": True, "rc": 0, "stdout": "configs/runtime/native-g0-inkling-fast.toml\n", "stderr": ""}
+                if "show HEAD:configs/runtime/native-g0-inkling-fast.toml" in joined:
+                    return {"ok": True, "rc": 0, "stdout": f'library_sha256 = "{pinned}"\n', "stderr": ""}
+                if cmd[0] == "sha256sum":
+                    sha = pinned if str(cache_lib) in cmd[1] else stale
+                    return {"ok": True, "rc": 0, "stdout": f"{sha}  {cmd[1]}\n", "stderr": ""}
+                if cmd[0] == "readlink":
+                    return {"ok": True, "rc": 0, "stdout": "/opt/cere-inkling-dev/prev", "stderr": ""}
+                return {"ok": True, "rc": 0, "stdout": "", "stderr": ""}
+
+            comp = get("gpu0_inkling_serve", repo=str(repo))
+            up = eau.AutoUpgrader(
+                apply=True, runner=fake_run, clock=lambda: at(14, 0),
+                http_probe=lambda _u: (200, {}), busy_checker=lambda: False,
+                sleep=lambda _: None, paths=paths, components=[comp],
+            )
+            rec = up.run()
+            comp_rec = [c for c in rec["components"] if c["component"] == "gpu0_inkling_serve"][0]
+            self.assertEqual(comp_rec["status"], "deployed")
+            install_cmds = [c for c in seen_cmds if c and c[0] == "deploy/install-inkling-dev.sh"]
+            self.assertEqual(len(install_cmds), 1)
+            self.assertEqual(install_cmds[0][install_cmds[0].index("--library") + 1], str(cache_lib))
+            self.assertEqual(install_cmds[0][install_cmds[0].index("--arm-pack") + 1], str(arm_pack))
 
     def test_self_test_cli_in_process(self):
         out = io.StringIO()
