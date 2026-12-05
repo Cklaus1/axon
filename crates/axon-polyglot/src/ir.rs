@@ -92,6 +92,12 @@ pub enum PolyType {
     ArenaVecF64,
     ArenaVecF32,
     ArenaVecU8,
+    // Tier 3A: Speculative deopt envelopes & typed host-callback function pointers
+    DeoptI64,
+    DeoptF64,
+    FnPtr,
+    // Tier 3B: Closed-world tagged union / algebraic enum (`{ i32 tag, i64 payload }`)
+    Enum(u32),
 }
 
 impl PolyType {
@@ -105,6 +111,7 @@ impl PolyType {
                 | PolyType::PtrF32
                 | PolyType::PtrStruct(_)
                 | PolyType::PtrArena
+                | PolyType::FnPtr
         )
     }
 
@@ -182,6 +189,10 @@ impl PolyType {
             | PolyType::ArenaVecF64
             | PolyType::ArenaVecF32
             | PolyType::ArenaVecU8 => CapabilityTier::Tier2ArenaAndStructured,
+            PolyType::DeoptI64 | PolyType::DeoptF64 | PolyType::FnPtr => {
+                CapabilityTier::Tier3AHybridOutlining
+            }
+            PolyType::Enum(_) => CapabilityTier::Tier3BClosedWorld,
         }
     }
 
@@ -230,7 +241,8 @@ impl PolyType {
             | PolyType::PtrI32
             | PolyType::PtrF32
             | PolyType::PtrStruct(_)
-            | PolyType::PtrArena => "ptr",
+            | PolyType::PtrArena
+            | PolyType::FnPtr => "ptr",
             PolyType::SliceI64
             | PolyType::SliceF64
             | PolyType::SliceF32
@@ -245,6 +257,9 @@ impl PolyType {
             | PolyType::ArenaVecF64
             | PolyType::ArenaVecF32
             | PolyType::ArenaVecU8 => "%axon.vec",
+            PolyType::DeoptI64 => "%axon.deopt.i64",
+            PolyType::DeoptF64 => "%axon.deopt.f64",
+            PolyType::Enum(_) => "%axon.enum",
         }
     }
 
@@ -287,6 +302,22 @@ pub struct StructField {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<StructField>,
+}
+
+/// Variant inside a Tier-3B closed-world algebraic enum (`{ i32 tag, i64 payload }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariant {
+    pub name: String,
+    pub tag: i32,
+    #[serde(default)]
+    pub payload_ty: Option<PolyType>,
+}
+
+/// Tier-3B closed-world tagged union / algebraic enum definition (zero-heap, O(1) LLVM switch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +465,29 @@ pub enum Expr {
         initial_cap: Box<Expr>,
         vec_ty: PolyType,
     },
+    // Tier 3A: Speculative deopt ok-envelope & indirect typed host-callback trampoline
+    DeoptOk {
+        value: Box<Expr>,
+        deopt_ty: PolyType,
+    },
+    HostCallback {
+        fn_ptr: Box<Expr>,
+        args: Vec<Expr>,
+        ret_ty: PolyType,
+    },
+    // Tier 3B: Closed-world tagged union / algebraic enum operations
+    EnumMake {
+        enum_id: u32,
+        variant_tag: i32,
+        payload: Option<Box<Expr>>,
+    },
+    EnumTag {
+        expr: Box<Expr>,
+    },
+    EnumPayload {
+        expr: Box<Expr>,
+        payload_ty: PolyType,
+    },
 }
 
 impl Expr {
@@ -467,6 +521,15 @@ impl Expr {
             expr: Box::new(expr),
         }
     }
+}
+
+/// One match arm inside a Tier-3B `Stmt::MatchEnum` (compiles to O(1) LLVM `switch`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchArm {
+    pub tag: i32,
+    #[serde(default)]
+    pub binding: Option<(String, PolyType)>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -519,6 +582,18 @@ pub enum Stmt {
     },
     ExprStmt {
         expr: Expr,
+    },
+    /// Tier 3A: Speculative guard — if `!cond`, immediately returns `{ deopted: true, value: 0, reason_id }`.
+    DeoptGuard {
+        cond: Expr,
+        reason_id: i32,
+    },
+    /// Tier 3B: O(1) LLVM `switch` dispatch on a closed-world tagged enum (or integer state ID).
+    MatchEnum {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        #[serde(default)]
+        default_body: Vec<Stmt>,
     },
     Break,
     Continue,
@@ -576,7 +651,7 @@ fn default_true() -> bool {
     true
 }
 
-/// A polyglot compilation unit containing IR functions, Tier-1 POD struct definitions, and externs.
+/// A polyglot compilation unit containing IR functions, Tier-1 POD structs, Tier-3B enums, and externs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolyModule {
     pub name: String,
@@ -585,6 +660,8 @@ pub struct PolyModule {
     pub externs: Vec<ExternDecl>,
     #[serde(default)]
     pub structs: Vec<StructDef>,
+    #[serde(default)]
+    pub enums: Vec<EnumDef>,
 }
 
 impl PolyModule {
@@ -594,7 +671,26 @@ impl PolyModule {
             functions: Vec::new(),
             externs: Vec::new(),
             structs: Vec::new(),
+            enums: Vec::new(),
         }
+    }
+
+    /// Register or fetch a Tier-3B closed-world algebraic enum definition and return its `u32` ID.
+    pub fn add_enum(&mut self, def: EnumDef) -> u32 {
+        if let Some(idx) = self.enums.iter().position(|e| e.name == def.name) {
+            self.enums[idx] = def;
+            return idx as u32;
+        }
+        let id = self.enums.len() as u32;
+        self.enums.push(def);
+        id
+    }
+
+    pub fn find_enum_id(&self, name: &str) -> Option<u32> {
+        self.enums
+            .iter()
+            .position(|e| e.name == name)
+            .map(|i| i as u32)
     }
 
     /// Register or fetch a POD `#[repr(C)]` struct definition and return its stable `u32` ID.
@@ -620,6 +716,9 @@ impl PolyModule {
         let mut tier = CapabilityTier::Tier0RawKernels;
         if !self.structs.is_empty() {
             tier = tier.max(CapabilityTier::Tier1SlicesStructsF32);
+        }
+        if !self.enums.is_empty() {
+            tier = tier.max(CapabilityTier::Tier3BClosedWorld);
         }
         for ext in &self.externs {
             tier = tier.max(ext.ret_type.tier());
@@ -689,6 +788,9 @@ impl PolyModule {
         for (old_idx, sdef) in other.structs.into_iter().enumerate() {
             let new_id = self.add_struct(sdef);
             struct_remap.insert(old_idx as u32, new_id);
+        }
+        for edef in other.enums {
+            self.add_enum(edef);
         }
         for mut f in other.functions {
             if !struct_remap.is_empty() {
@@ -797,6 +899,24 @@ fn classify_stmts_tier(stmts: &[Stmt]) -> CapabilityTier {
                 }
             }
             Stmt::ExprStmt { expr } => tier = tier.max(classify_expr_tier(expr)),
+            Stmt::DeoptGuard { cond, .. } => {
+                tier = tier
+                    .max(CapabilityTier::Tier3AHybridOutlining)
+                    .max(classify_expr_tier(cond));
+            }
+            Stmt::MatchEnum {
+                scrutinee,
+                arms,
+                default_body,
+            } => {
+                tier = tier
+                    .max(CapabilityTier::Tier3BClosedWorld)
+                    .max(classify_expr_tier(scrutinee))
+                    .max(classify_stmts_tier(default_body));
+                for arm in arms {
+                    tier = tier.max(classify_stmts_tier(&arm.body));
+                }
+            }
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -864,6 +984,35 @@ fn classify_expr_tier(expr: &Expr) -> CapabilityTier {
             .max(vec_ty.tier())
             .max(classify_expr_tier(arena))
             .max(classify_expr_tier(initial_cap)),
+        Expr::DeoptOk { value, deopt_ty } => CapabilityTier::Tier3AHybridOutlining
+            .max(deopt_ty.tier())
+            .max(classify_expr_tier(value)),
+        Expr::HostCallback {
+            fn_ptr,
+            args,
+            ret_ty,
+        } => {
+            let mut t = CapabilityTier::Tier3AHybridOutlining
+                .max(ret_ty.tier())
+                .max(classify_expr_tier(fn_ptr));
+            for a in args {
+                t = t.max(classify_expr_tier(a));
+            }
+            t
+        }
+        Expr::EnumMake { payload, .. } => {
+            let mut t = CapabilityTier::Tier3BClosedWorld;
+            if let Some(p) = payload {
+                t = t.max(classify_expr_tier(p));
+            }
+            t
+        }
+        Expr::EnumTag { expr } => {
+            CapabilityTier::Tier3BClosedWorld.max(classify_expr_tier(expr))
+        }
+        Expr::EnumPayload { expr, payload_ty } => CapabilityTier::Tier3BClosedWorld
+            .max(payload_ty.tier())
+            .max(classify_expr_tier(expr)),
     }
 }
 
@@ -935,6 +1084,21 @@ fn remap_stmts_structs(stmts: &mut [Stmt], remap: &HashMap<u32, u32>) {
                 }
             }
             Stmt::ExprStmt { expr } => remap_expr_structs(expr, remap),
+            Stmt::DeoptGuard { cond, .. } => remap_expr_structs(cond, remap),
+            Stmt::MatchEnum {
+                scrutinee,
+                arms,
+                default_body,
+            } => {
+                remap_expr_structs(scrutinee, remap);
+                for arm in arms {
+                    if let Some((_, ty)) = &mut arm.binding {
+                        remap_type_structs(ty, remap);
+                    }
+                    remap_stmts_structs(&mut arm.body, remap);
+                }
+                remap_stmts_structs(default_body, remap);
+            }
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -998,6 +1162,28 @@ fn remap_expr_structs(expr: &mut Expr, remap: &HashMap<u32, u32>) {
         } => {
             remap_expr_structs(arena, remap);
             remap_expr_structs(initial_cap, remap);
+        }
+        Expr::DeoptOk { value, .. } => remap_expr_structs(value, remap),
+        Expr::HostCallback {
+            fn_ptr,
+            args,
+            ret_ty,
+        } => {
+            remap_expr_structs(fn_ptr, remap);
+            for a in args {
+                remap_expr_structs(a, remap);
+            }
+            remap_type_structs(ret_ty, remap);
+        }
+        Expr::EnumMake { payload, .. } => {
+            if let Some(p) = payload {
+                remap_expr_structs(p, remap);
+            }
+        }
+        Expr::EnumTag { expr } => remap_expr_structs(expr, remap),
+        Expr::EnumPayload { expr, payload_ty } => {
+            remap_expr_structs(expr, remap);
+            remap_type_structs(payload_ty, remap);
         }
     }
 }

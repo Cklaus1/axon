@@ -42,13 +42,16 @@ pub fn emit_llvm_ir(module: &PolyModule) -> Result<String> {
     writeln!(out, "target triple = \"x86_64-pc-linux-gnu\"").unwrap();
     writeln!(out).unwrap();
 
-    // Tier 1 + Tier 2 standard ABI struct layouts
+    // Tier 1 + Tier 2 + Tier 3A/3B standard ABI struct layouts
     writeln!(out, "%axon.slice = type {{ ptr, i64 }}").unwrap();
     writeln!(out, "%axon.opt.i64 = type {{ i1, i64 }}").unwrap();
     writeln!(out, "%axon.opt.f64 = type {{ i1, double }}").unwrap();
     writeln!(out, "%axon.res.i64 = type {{ i1, i64, i64 }}").unwrap();
     writeln!(out, "%axon.arena = type {{ ptr, i64, i64 }}").unwrap();
     writeln!(out, "%axon.vec = type {{ ptr, i64, i64 }}").unwrap();
+    writeln!(out, "%axon.deopt.i64 = type {{ i64, i64 }}").unwrap();
+    writeln!(out, "%axon.deopt.f64 = type {{ i64, double }}").unwrap();
+    writeln!(out, "%axon.enum = type {{ i32, i64 }}").unwrap();
     for sdef in &module.structs {
         let fields_llvm: Vec<String> = sdef
             .fields
@@ -150,7 +153,8 @@ fn zero_literal_for_type(ty: PolyType) -> &'static str {
         | PolyType::PtrI32
         | PolyType::PtrF32
         | PolyType::PtrStruct(_)
-        | PolyType::PtrArena => "null",
+        | PolyType::PtrArena
+        | PolyType::FnPtr => "null",
         PolyType::SliceI64
         | PolyType::SliceF64
         | PolyType::SliceF32
@@ -164,7 +168,10 @@ fn zero_literal_for_type(ty: PolyType) -> &'static str {
         | PolyType::ArenaVecI64
         | PolyType::ArenaVecF64
         | PolyType::ArenaVecF32
-        | PolyType::ArenaVecU8 => "zeroinitializer",
+        | PolyType::ArenaVecU8
+        | PolyType::DeoptI64
+        | PolyType::DeoptF64
+        | PolyType::Enum(_) => "zeroinitializer",
         PolyType::Void => "0",
     }
 }
@@ -212,6 +219,76 @@ impl<'a> FnEmitter<'a> {
 
     fn llvm_ty(&self, ty: PolyType) -> String {
         ty.llvm_type_in_module(self.structs)
+    }
+
+    fn encode_enum_payload(&mut self, val: String, ty: PolyType) -> Result<String> {
+        let r = self.fresh_reg();
+        match ty {
+            PolyType::I64 => Ok(val),
+            PolyType::I32 => {
+                self.emit_line(&format!("{r} = sext i32 {val} to i64"));
+                Ok(r)
+            }
+            PolyType::U32 => {
+                self.emit_line(&format!("{r} = zext i32 {val} to i64"));
+                Ok(r)
+            }
+            PolyType::Bool => {
+                self.emit_line(&format!("{r} = zext i1 {val} to i64"));
+                Ok(r)
+            }
+            PolyType::F64 => {
+                self.emit_line(&format!("{r} = bitcast double {val} to i64"));
+                Ok(r)
+            }
+            PolyType::F32 => {
+                let bits = self.fresh_reg();
+                self.emit_line(&format!("{bits} = bitcast float {val} to i32"));
+                self.emit_line(&format!("{r} = zext i32 {bits} to i64"));
+                Ok(r)
+            }
+            t if t.is_ptr() => {
+                self.emit_line(&format!("{r} = ptrtoint ptr {val} to i64"));
+                Ok(r)
+            }
+            other => Err(PolyglotError::TypeError {
+                function: self.func.name.clone(),
+                msg: format!("unsupported enum payload type {other:?}"),
+            }),
+        }
+    }
+
+    fn decode_enum_payload(&mut self, raw_i64: &str, ty: PolyType) -> Result<String> {
+        let r = self.fresh_reg();
+        match ty {
+            PolyType::I64 => Ok(raw_i64.to_string()),
+            PolyType::I32 | PolyType::U32 => {
+                self.emit_line(&format!("{r} = trunc i64 {raw_i64} to i32"));
+                Ok(r)
+            }
+            PolyType::Bool => {
+                self.emit_line(&format!("{r} = icmp ne i64 {raw_i64}, 0"));
+                Ok(r)
+            }
+            PolyType::F64 => {
+                self.emit_line(&format!("{r} = bitcast i64 {raw_i64} to double"));
+                Ok(r)
+            }
+            PolyType::F32 => {
+                let bits = self.fresh_reg();
+                self.emit_line(&format!("{bits} = trunc i64 {raw_i64} to i32"));
+                self.emit_line(&format!("{r} = bitcast i32 {bits} to float"));
+                Ok(r)
+            }
+            t if t.is_ptr() => {
+                self.emit_line(&format!("{r} = inttoptr i64 {raw_i64} to ptr"));
+                Ok(r)
+            }
+            other => Err(PolyglotError::TypeError {
+                function: self.func.name.clone(),
+                msg: format!("unsupported enum payload decode type {other:?}"),
+            }),
+        }
     }
 
     fn resolve_struct_field(&self, struct_id: u32, field: &str) -> Result<(usize, String, PolyType)> {
@@ -410,9 +487,26 @@ impl<'a> FnEmitter<'a> {
                 Stmt::While { body, .. } => {
                     self.collect_vars(body, changed);
                 }
+                Stmt::MatchEnum {
+                    arms,
+                    default_body,
+                    ..
+                } => {
+                    for arm in arms {
+                        if let Some((bname, bty)) = &arm.binding {
+                            if self.var_types.get(bname) != Some(bty) {
+                                self.var_types.insert(bname.clone(), *bty);
+                                *changed = true;
+                            }
+                        }
+                        self.collect_vars(&arm.body, changed);
+                    }
+                    self.collect_vars(default_body, changed);
+                }
                 Stmt::IndexAssign { .. }
                 | Stmt::FieldAssign { .. }
                 | Stmt::VecPush { .. }
+                | Stmt::DeoptGuard { .. }
                 | Stmt::Return { .. }
                 | Stmt::ExprStmt { .. }
                 | Stmt::Break
@@ -501,6 +595,11 @@ impl<'a> FnEmitter<'a> {
                 _ => self.infer_expr_type(default),
             },
             Expr::ArenaVecNew { vec_ty, .. } => *vec_ty,
+            Expr::DeoptOk { deopt_ty, .. } => *deopt_ty,
+            Expr::HostCallback { ret_ty, .. } => *ret_ty,
+            Expr::EnumMake { enum_id, .. } => PolyType::Enum(*enum_id),
+            Expr::EnumTag { .. } => PolyType::I32,
+            Expr::EnumPayload { payload_ty, .. } => *payload_ty,
             Expr::Call { callee, args } => match callee.as_str() {
                 "abs" => args
                     .first()
@@ -1167,6 +1266,139 @@ impl<'a> FnEmitter<'a> {
             Stmt::ExprStmt { expr } => {
                 let _ = self.emit_expr(expr)?;
             }
+            Stmt::DeoptGuard { cond, reason_id } => {
+                let (cv, ct) = self.emit_expr(cond)?;
+                let cb = self.coerce(cv, ct, PolyType::Bool)?;
+                let ok_lbl = self.fresh_lbl("deopt.ok");
+                let fail_lbl = self.fresh_lbl("deopt.bail");
+                self.emit_line(&format!(
+                    "br i1 {cb}, label %{ok_lbl}, label %{fail_lbl}"
+                ));
+                self.terminated = true;
+
+                self.start_block(&fail_lbl);
+                match self.func.ret_type {
+                    PolyType::DeoptI64 => {
+                        let r_code = (*reason_id).max(1) as i64;
+                        let d0 = self.fresh_reg();
+                        let d1 = self.fresh_reg();
+                        self.emit_line(&format!(
+                            "{d0} = insertvalue %axon.deopt.i64 undef, i64 {r_code}, 0"
+                        ));
+                        self.emit_line(&format!(
+                            "{d1} = insertvalue %axon.deopt.i64 {d0}, i64 0, 1"
+                        ));
+                        self.emit_line(&format!("ret %axon.deopt.i64 {d1}"));
+                    }
+                    PolyType::DeoptF64 => {
+                        let r_code = (*reason_id).max(1) as i64;
+                        let d0 = self.fresh_reg();
+                        let d1 = self.fresh_reg();
+                        self.emit_line(&format!(
+                            "{d0} = insertvalue %axon.deopt.f64 undef, i64 {r_code}, 0"
+                        ));
+                        self.emit_line(&format!(
+                            "{d1} = insertvalue %axon.deopt.f64 {d0}, double 0.0, 1"
+                        ));
+                        self.emit_line(&format!("ret %axon.deopt.f64 {d1}"));
+                    }
+                    other => {
+                        return Err(PolyglotError::TypeError {
+                            function: self.func.name.clone(),
+                            msg: format!(
+                                "DeoptGuard requires function return type DeoptI64 or DeoptF64, got {other:?}"
+                            ),
+                        });
+                    }
+                }
+                self.terminated = true;
+
+                self.start_block(&ok_lbl);
+            }
+            Stmt::MatchEnum {
+                scrutinee,
+                arms,
+                default_body,
+            } => {
+                let (sv, st) = self.emit_expr(scrutinee)?;
+                let (tag_i32, raw_payload_i64) = match st {
+                    PolyType::Enum(_) => {
+                        let tag = self.fresh_reg();
+                        let pay = self.fresh_reg();
+                        self.emit_line(&format!("{tag} = extractvalue %axon.enum {sv}, 0"));
+                        self.emit_line(&format!("{pay} = extractvalue %axon.enum {sv}, 1"));
+                        (tag, Some(pay))
+                    }
+                    PolyType::I32 | PolyType::U32 => (sv, None),
+                    PolyType::I64 => {
+                        let tag = self.fresh_reg();
+                        self.emit_line(&format!("{tag} = trunc i64 {sv} to i32"));
+                        (tag, None)
+                    }
+                    other => {
+                        return Err(PolyglotError::TypeError {
+                            function: self.func.name.clone(),
+                            msg: format!("MatchEnum scrutinee must be Enum or integer, got {other:?}"),
+                        });
+                    }
+                };
+
+                let def_lbl = self.fresh_lbl("match.default");
+                let end_lbl = self.fresh_lbl("match.end");
+                let mut arm_lbls = Vec::with_capacity(arms.len());
+                for idx in 0..arms.len() {
+                    arm_lbls.push(self.fresh_lbl(&format!("match.arm{idx}")));
+                }
+
+                let mut switch_cases = String::new();
+                for (arm, lbl) in arms.iter().zip(arm_lbls.iter()) {
+                    switch_cases.push_str(&format!("\n    i32 {}, label %{lbl}", arm.tag));
+                }
+                self.emit_line(&format!(
+                    "switch i32 {tag_i32}, label %{def_lbl} [{switch_cases}\n  ]"
+                ));
+                self.terminated = true;
+
+                let mut any_falls_through = false;
+                for (arm, lbl) in arms.iter().zip(arm_lbls.iter()) {
+                    self.start_block(lbl);
+                    if let (Some((bname, bty)), Some(ref pay_reg)) = (&arm.binding, &raw_payload_i64)
+                    {
+                        let decoded = self.decode_enum_payload(pay_reg, *bty)?;
+                        let bptr = self.var_ptrs[bname].clone();
+                        let blty = self.llvm_ty(*bty);
+                        self.emit_line(&format!("store {blty} {decoded}, ptr {bptr}"));
+                    }
+                    for s in &arm.body {
+                        if self.terminated {
+                            break;
+                        }
+                        self.emit_stmt(s)?;
+                    }
+                    if !self.terminated {
+                        self.emit_line(&format!("br label %{end_lbl}"));
+                        self.terminated = true;
+                        any_falls_through = true;
+                    }
+                }
+
+                self.start_block(&def_lbl);
+                for s in default_body {
+                    if self.terminated {
+                        break;
+                    }
+                    self.emit_stmt(s)?;
+                }
+                if !self.terminated {
+                    self.emit_line(&format!("br label %{end_lbl}"));
+                    self.terminated = true;
+                    any_falls_through = true;
+                }
+
+                if any_falls_through {
+                    self.start_block(&end_lbl);
+                }
+            }
             Stmt::Break => {
                 let (_, brk) = self.loop_stack.last().cloned().ok_or_else(|| {
                     PolyglotError::CodegenError(format!(
@@ -1555,6 +1787,91 @@ impl<'a> FnEmitter<'a> {
                 self.emit_line(&format!("{v1} = insertvalue %axon.vec {v0}, i64 0, 1"));
                 self.emit_line(&format!("{v2} = insertvalue %axon.vec {v1}, i64 {cap_i64}, 2"));
                 Ok((v2, *vec_ty))
+            }
+            Expr::DeoptOk { value, deopt_ty } => {
+                let (vv, vt) = self.emit_expr(value)?;
+                match deopt_ty {
+                    PolyType::DeoptF64 => {
+                        let vf = self.coerce(vv, vt, PolyType::F64)?;
+                        let d0 = self.fresh_reg();
+                        let d1 = self.fresh_reg();
+                        self.emit_line(&format!(
+                            "{d0} = insertvalue %axon.deopt.f64 undef, i64 0, 0"
+                        ));
+                        self.emit_line(&format!(
+                            "{d1} = insertvalue %axon.deopt.f64 {d0}, double {vf}, 1"
+                        ));
+                        Ok((d1, PolyType::DeoptF64))
+                    }
+                    _ => {
+                        let vi = self.coerce(vv, vt, PolyType::I64)?;
+                        let d0 = self.fresh_reg();
+                        let d1 = self.fresh_reg();
+                        self.emit_line(&format!(
+                            "{d0} = insertvalue %axon.deopt.i64 undef, i64 0, 0"
+                        ));
+                        self.emit_line(&format!(
+                            "{d1} = insertvalue %axon.deopt.i64 {d0}, i64 {vi}, 1"
+                        ));
+                        Ok((d1, PolyType::DeoptI64))
+                    }
+                }
+            }
+            Expr::HostCallback {
+                fn_ptr,
+                args,
+                ret_ty,
+            } => {
+                let (fp, _) = self.emit_expr(fn_ptr)?;
+                let mut llvm_args = Vec::with_capacity(args.len());
+                for a in args {
+                    let (av, at) = self.emit_expr(a)?;
+                    let alty = self.llvm_ty(at);
+                    llvm_args.push(format!("{alty} {av}"));
+                }
+                if *ret_ty == PolyType::Void {
+                    self.emit_line(&format!("call void {fp}({})", llvm_args.join(", ")));
+                    Ok(("0".to_string(), PolyType::Void))
+                } else {
+                    let r = self.fresh_reg();
+                    let rlty = self.llvm_ty(*ret_ty);
+                    self.emit_line(&format!("{r} = call {rlty} {fp}({})", llvm_args.join(", ")));
+                    Ok((r, *ret_ty))
+                }
+            }
+            Expr::EnumMake {
+                enum_id,
+                variant_tag,
+                payload,
+            } => {
+                let payload_i64 = if let Some(p_expr) = payload {
+                    let (pv, pt) = self.emit_expr(p_expr)?;
+                    self.encode_enum_payload(pv, pt)?
+                } else {
+                    "0".to_string()
+                };
+                let e0 = self.fresh_reg();
+                let e1 = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{e0} = insertvalue %axon.enum undef, i32 {variant_tag}, 0"
+                ));
+                self.emit_line(&format!(
+                    "{e1} = insertvalue %axon.enum {e0}, i64 {payload_i64}, 1"
+                ));
+                Ok((e1, PolyType::Enum(*enum_id)))
+            }
+            Expr::EnumTag { expr } => {
+                let (v, _) = self.emit_expr(expr)?;
+                let r = self.fresh_reg();
+                self.emit_line(&format!("{r} = extractvalue %axon.enum {v}, 0"));
+                Ok((r, PolyType::I32))
+            }
+            Expr::EnumPayload { expr, payload_ty } => {
+                let (v, _) = self.emit_expr(expr)?;
+                let raw = self.fresh_reg();
+                self.emit_line(&format!("{raw} = extractvalue %axon.enum {v}, 1"));
+                let decoded = self.decode_enum_payload(&raw, *payload_ty)?;
+                Ok((decoded, *payload_ty))
             }
             Expr::Select {
                 cond,

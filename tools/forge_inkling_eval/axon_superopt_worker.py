@@ -494,6 +494,94 @@ def _translate_rust_numeric_body_to_c(
     return "\n".join(lines_out)
 
 
+def _split_balanced_paren_py(s: str) -> tuple[str, str] | None:
+    depth = 1
+    for i, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return s[:i], s[i + 1 :]
+    return None
+
+
+def _try_lower_rust_tier3b_iterator_body(
+    body: str,
+    *,
+    param_name: str,
+    abi_class: str,
+    ret_c_type: str,
+) -> str | None:
+    """Tier-3B fusion lowerer for idiomatic Rust `.iter().copied().filter().map().sum()/count()`."""
+    elem_ty_map = {
+        "ArrayI64Reduce": ("int64_t", "0"),
+        "ArrayF64Reduce": ("double", "0.0"),
+        "ArrayF32Reduce": ("float", "0.0f"),
+        "ArrayI32Reduce": ("int32_t", "0"),
+        "BytesScanI64": ("uint8_t", "0"),
+    }
+    if abi_class not in elem_ty_map:
+        return None
+    c_elem_ty, zero_lit = elem_ty_map[abi_class]
+    b = re.sub(r"\s+", " ", body.strip()).rstrip(";").strip()
+    prefix = f"{param_name}.iter()"
+    if not b.startswith(prefix):
+        return None
+    rest = b[len(prefix) :].strip()
+    cur_expr = f"({c_elem_ty}){param_name}[i]"
+    filters: list[str] = []
+    terminal: str | None = None
+
+    while rest:
+        rest = rest.lstrip()
+        if rest.startswith(".copied()"):
+            rest = rest[len(".copied()") :]
+        elif rest.startswith(".cloned()"):
+            rest = rest[len(".cloned()") :]
+        elif rest.startswith(".filter("):
+            sp = _split_balanced_paren_py(rest[len(".filter(") :])
+            if sp is None:
+                return None
+            inner, rest = sp
+            m_cl = re.match(r"^\|\s*&*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*(.+)$", inner.strip())
+            if not m_cl:
+                return None
+            v, expr = m_cl.group(1), m_cl.group(2).strip()
+            filters.append(re.sub(rf"\b{re.escape(v)}\b", cur_expr, expr))
+        elif rest.startswith(".map("):
+            sp = _split_balanced_paren_py(rest[len(".map(") :])
+            if sp is None:
+                return None
+            inner, rest = sp
+            m_cl = re.match(r"^\|\s*&*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*(.+)$", inner.strip())
+            if not m_cl:
+                return None
+            v, expr = m_cl.group(1), m_cl.group(2).strip()
+            cur_expr = "(" + re.sub(rf"\b{re.escape(v)}\b", cur_expr, expr) + ")"
+        elif re.match(r"^\.sum(?:::<[^>]+>)?\(\)", rest):
+            terminal = "sum"
+            break
+        elif rest.startswith(".count()"):
+            terminal = "count"
+            break
+        else:
+            return None
+
+    if terminal is None:
+        return None
+    inner_stmt = f"acc += ({ret_c_type})({cur_expr});" if terminal == "sum" else "acc += 1;"
+    if filters:
+        inner_stmt = f"if ({' && '.join(filters)}) {{ {inner_stmt} }}"
+    return (
+        f"    {ret_c_type} acc = {zero_lit};\n"
+        f"    for (int64_t i = 0; i < n; i++) {{\n"
+        f"        {inner_stmt}\n"
+        f"    }}\n"
+        f"    return acc;"
+    )
+
+
 def try_lower_rust_to_c_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
     """Attempt deterministic, semantics-preserving lowering of a pure numeric Rust function to C ABI."""
     src = str(ticket.get("source_code") or "").strip()
@@ -599,7 +687,16 @@ def try_lower_rust_to_c_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
     else:
         return None
 
-    c_body = _translate_rust_numeric_body_to_c(body, ret_c_type=ret_c_type, len_ident_map=len_ident_map)
+    c_body: str | None = None
+    if len(parsed_params) == 1 and abi_class is not None:
+        c_body = _try_lower_rust_tier3b_iterator_body(
+            body,
+            param_name=parsed_params[0][0],
+            abi_class=abi_class,
+            ret_c_type=ret_c_type,
+        )
+    if c_body is None:
+        c_body = _translate_rust_numeric_body_to_c(body, ret_c_type=ret_c_type, len_ident_map=len_ident_map)
     if c_body is None:
         return None
 
