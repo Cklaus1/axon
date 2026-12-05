@@ -1,0 +1,10 @@
+[Unit]
+Description=Run CERE Master RSI Orchestrator twice daily at 01:40 and 13:40 ET (outside 03:50-07:05 ET evo blackout, staggered off v3 every-3h and v4-meta 02:40)
+
+[Timer]
+OnCalendar=*-*-* 01,13:40:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
