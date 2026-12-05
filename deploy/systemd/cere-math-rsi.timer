@@ -1,0 +1,10 @@
+[Unit]
+Description=Run CERE Math RSI Runner every 3 hours at :10 ET (pure CPU, staggered off :00/:15/:30/:45)
+
+[Timer]
+OnCalendar=*-*-* 00/3:10:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

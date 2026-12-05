@@ -1,0 +1,16 @@
+[Unit]
+Description=CERE Math Formal Verification & Perf RSI Runner (Pure CPU — verify-all + bench + RLVR/DPO export)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/cere_math_rsi_runner.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/cere_math_rsi_runner.py
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=1G
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal

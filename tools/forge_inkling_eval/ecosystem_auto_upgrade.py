@@ -9,6 +9,7 @@ Components:
   axon_daemons        axon-fusen-router :18496, axon-forge-warm-weightlab :18495,
                       axon-venus-delegate :18497, axon-agy-neon-bridge :18498
   axon_compiler       compilebench axon-target release + toolchains.toml ref
+  cere_math           target/release/cere-math               (ai-cere, CPU)
   gpu0_inkling_front  cere-inkling-dev-front :18485          (ai-cere, GPU 0)
   gpu0_inkling_serve  cere-inkling-dev :18309                (ai-cere, GPU 0)
   gpu1_prod_t4        cere-t4 :18307                         (ai-cere, GPU 1 prod)
@@ -769,6 +770,9 @@ COMPONENTS: list[Component] = [
                "crates/axon-superopt", "crates/axon-vm", "crates/axon-cli",
                "crates/axon-rt", "crates/axon-rt-ai", "crates/axon-canonical",
                "crates/axon-wasm"]),
+    Component("cere_math", CERE_REPO, "main",
+              ["crates/cere-math", "crates/cere-compiler/src/safetensors.rs",
+               "executor/models"]),
     Component("gpu0_inkling_front", CERE_REPO, "main", ["deploy/inkling-dev-front"],
               gpu_serving=True, services=["cere-inkling-dev-front"]),
     Component("gpu0_inkling_serve", CERE_REPO, "main",
@@ -1314,6 +1318,45 @@ class AutoUpgrader:
             return False
         return bool(re.search(r": OK\s*$", text, re.M))
 
+    # ------------------------------------------------------------ cere_math
+    def deploy_cere_math(self, comp: Component, head: str, files: list[str],
+                         t0: float) -> None:
+        test = self.runner(
+            ["cargo", "test", "-p", "cere-math", "--release"],
+            cwd=comp.repo, timeout=1800,
+        )
+        if not test["ok"]:
+            self._record(comp.name, "failed_test", head,
+                         "cargo test -p cere-math --release: " + test["stderr"][-160:], t0)
+            return
+        build = self.runner(
+            ["cargo", "build", "--release", "-p", "cere-math", "--bin", "cere-math"],
+            cwd=comp.repo, timeout=1800,
+        )
+        if not build["ok"]:
+            self._record(comp.name, "failed_build", head,
+                         "cargo build cere-math: " + build["stderr"][-160:], t0)
+            return
+        bin_path = Path(comp.repo) / "target" / "release" / "cere-math"
+        smoke = self.runner([str(bin_path), "doctor", "--json"], cwd=comp.repo, timeout=60)
+        if not smoke["ok"]:
+            self._record(comp.name, "failed_health", head,
+                         "cere-math doctor --json: " + (smoke["stderr"] or smoke["stdout"])[-160:], t0)
+            return
+        raw_out = str(smoke.get("stdout") or "").strip()
+        if raw_out:
+            try:
+                doc = json.loads(raw_out)
+                if isinstance(doc, dict) and str(doc.get("status", "ok")).lower() != "ok":
+                    self._record(comp.name, "failed_health", head,
+                                 f"cere-math doctor status={doc.get('status')!r}", t0)
+                    return
+            except json.JSONDecodeError:
+                self._record(comp.name, "failed_health", head,
+                             "cere-math doctor --json returned non-JSON output", t0)
+                return
+        self._done(comp, head, "cargo test --release ok, release binary built, doctor --json ok", t0)
+
     # ---------------------------------------------------- cere shared helpers
     def _build_cache_libraries(self, comp: Component) -> list[Path]:
         """Return build-cache `libcere_executor.so` paths sorted newest-mtime first."""
@@ -1664,6 +1707,7 @@ class AutoUpgrader:
             "loopgate": self.deploy_loopgate, "micode": self.deploy_micode,
             "axon_daemons": self.deploy_axon_daemons,
             "axon_compiler": self.deploy_axon_compiler,
+            "cere_math": self.deploy_cere_math,
             "gpu0_inkling_front": self.deploy_gpu0_front,
             "gpu0_inkling_serve": self.deploy_gpu0_serve,
             "gpu1_prod_t4": self.deploy_gpu1_prod_t4,
@@ -1729,7 +1773,14 @@ def run_self_test() -> dict[str, Any]:
             ["crates/axon-polyglot/src/frontend_ts.rs"], comp_map["axon_compiler"].watch_paths),
         "watch_axon_compiler_superopt": watch_hit(
             ["crates/axon-superopt/src/lib.rs"], comp_map["axon_compiler"].watch_paths),
-        "components": len(COMPONENT_NAMES) == 9,
+        "watch_cere_math_crate": watch_hit(
+            ["crates/cere-math/src/software.rs"], comp_map["cere_math"].watch_paths),
+        "watch_cere_math_safetensors": watch_hit(
+            ["crates/cere-compiler/src/safetensors.rs"], comp_map["cere_math"].watch_paths),
+        "watch_cere_math_models": watch_hit(
+            ["executor/models/inkling-2-mini.json"], comp_map["cere_math"].watch_paths),
+        "cere_math_not_gpu_gated": not comp_map["cere_math"].gpu_serving,
+        "components": len(COMPONENT_NAMES) == 10,
         "gpu_gated": all(c.gpu_serving for c in COMPONENTS if c.name.startswith(
             ("gpu", "evo"))),
         "pin_parse": pinned_library_sha('library_sha256 = "' + "a" * 64 + '"\n') == "a" * 64,

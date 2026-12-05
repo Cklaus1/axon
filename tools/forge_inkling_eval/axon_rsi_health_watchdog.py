@@ -73,6 +73,7 @@ DEFAULT_SINK_SLA_HOURS: dict[str, float] = {
     "telemetry/fleet_rsi_sync_ledger.jsonl": 6.0,
     "telemetry/pipeline_spans.jsonl": 6.0,
     "telemetry/daily_trend.jsonl": 30.0,
+    "telemetry/cere_math_telemetry.jsonl": 6.0,
 }
 
 # Expected non-empty DPO / telemetry sinks that MUST NOT be 0 bytes.
@@ -187,6 +188,13 @@ MONITORED_LOOPS: tuple[dict[str, Any], ...] = (
         "sink": None,
         "sla_hours": 30.0,
         "zero_output_patterns": [],
+    },
+    {
+        "service": "cere-math-rsi.service",
+        "timer": "cere-math-rsi.timer",
+        "sink": "telemetry/cere_math_telemetry.jsonl",
+        "sla_hours": 6.0,
+        "zero_output_patterns": [r'"all_pass"\s*:\s*false\b', r'"verify_all_pass"\s*:\s*false\b'],
     },
 )
 
@@ -936,6 +944,114 @@ def check_superopt_lockfile(
     }
 
 
+def check_cere_math_perf_regressions(
+    forge_dir: Path, findings: list[Finding]
+) -> dict[str, Any]:
+    """Check `telemetry/cere_math_rsi_ledger.jsonl` for `cere_math_perf_regression` or verify failures."""
+    ledger_path = forge_dir / "telemetry" / "cere_math_rsi_ledger.jsonl"
+    if not ledger_path.is_file():
+        return {
+            "present": False,
+            "rows_inspected": 0,
+            "cere_math_perf_regression": False,
+            "regressed_benchmarks": [],
+            "latest_status": None,
+        }
+
+    rows = parse_jsonl_tail(ledger_path, 50)
+    if not rows:
+        return {
+            "present": True,
+            "rows_inspected": 0,
+            "cere_math_perf_regression": False,
+            "regressed_benchmarks": [],
+            "latest_status": "empty",
+        }
+
+    latest = rows[-1]
+    regressed: list[dict[str, Any]] = []
+    raw_reg = latest.get("regressed_benchmarks")
+    if isinstance(raw_reg, list):
+        regressed = [r for r in raw_reg if isinstance(r, dict)]
+    if not regressed:
+        cmp_info = latest.get("bench_comparison")
+        if isinstance(cmp_info, dict) and isinstance(cmp_info.get("rows"), list):
+            regressed = [
+                r
+                for r in cmp_info["rows"]
+                if isinstance(r, dict) and str(r.get("verdict") or "").upper() == "REGRESSED"
+            ]
+
+    is_regressed = bool(
+        latest.get("cere_math_perf_regression")
+        or str(latest.get("status") or "").lower() == "regressed"
+        or str(latest.get("bench_overall_verdict") or "").upper() == "REGRESSED"
+        or regressed
+    )
+
+    if is_regressed:
+        names = [str(r.get("name") or "unknown") for r in regressed]
+        detail_bits = [
+            f"{r.get('name', '?')} ({r.get('delta_pct', '?')}% / +{r.get('delta_ms', '?')}ms)"
+            for r in regressed[:5]
+        ]
+        summary = (
+            f"cere-math performance regression detected in latest RSI cycle "
+            f"({len(regressed) or 1} benchmark(s): {', '.join(detail_bits) if detail_bits else 'REGRESSED'})"
+        )
+        findings.append(
+            Finding(
+                finding_id="cere-math-perf-regression",
+                category="cere_math_perf_regression",
+                severity="high",
+                unit_or_sink="telemetry/cere_math_rsi_ledger.jsonl",
+                summary=summary,
+                evidence={
+                    "cycle_id": latest.get("cycle_id"),
+                    "ts_utc": latest.get("ts_utc"),
+                    "regressed_benchmarks": regressed,
+                    "regressed_names": names,
+                },
+                recommended_action=(
+                    "Inspect `telemetry/CERE_MATH_RSI_REPORT.md` and compare recent `crates/cere-math` "
+                    "commits against `telemetry/cere_math_perf_baseline.json`."
+                ),
+            )
+        )
+
+    if latest.get("verify_all_pass") is False or latest.get("s2a_all_pass") is False:
+        findings.append(
+            Finding(
+                finding_id="cere-math-verify-failed",
+                category="cere_math_verify_failure",
+                severity="critical",
+                unit_or_sink="telemetry/cere_math_rsi_ledger.jsonl",
+                summary=(
+                    f"cere-math verification failed in latest RSI cycle "
+                    f"(verify_all_pass={latest.get('verify_all_pass')}, s2a_all_pass={latest.get('s2a_all_pass')})"
+                ),
+                evidence={
+                    "cycle_id": latest.get("cycle_id"),
+                    "ts_utc": latest.get("ts_utc"),
+                    "status": latest.get("status"),
+                },
+                recommended_action="Run `cere-math verify-all` / `cere-math software check-s2a --json` to inspect gate failure.",
+            )
+        )
+
+    return {
+        "present": True,
+        "rows_inspected": len(rows),
+        "latest_cycle_id": latest.get("cycle_id"),
+        "latest_ts_utc": latest.get("ts_utc"),
+        "latest_status": latest.get("status"),
+        "verify_all_pass": latest.get("verify_all_pass"),
+        "s2a_all_pass": latest.get("s2a_all_pass"),
+        "cere_math_perf_regression": is_regressed,
+        "regressed_benchmarks": regressed,
+    }
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render human-readable RSI_HEALTH_WATCHDOG.md with ET timestamps."""
     lines: list[str] = []
@@ -1014,6 +1130,18 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if lg.get("last_reason"):
         lines.append(f"- Last reason: `{lg['last_reason']}`")
     lines.append("")
+
+    cm = report.get("cere_math_rsi") or {}
+    if cm.get("present"):
+        lines.append("## CERE Math RSI Monitor")
+        lines.append("")
+        lines.append(
+            f"- Latest status: **`{cm.get('latest_status') or '-'}`** | "
+            f"`verify_all_pass={cm.get('verify_all_pass')}` | "
+            f"`s2a_all_pass={cm.get('s2a_all_pass')}` | "
+            f"`cere_math_perf_regression={cm.get('cere_math_perf_regression')}`"
+        )
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1091,6 +1219,10 @@ def run_watchdog(
         forge_dir=forge_dir,
         findings=findings,
     )
+    cere_math_rsi = check_cere_math_perf_regressions(
+        forge_dir=forge_dir,
+        findings=findings,
+    )
 
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.category, f.finding_id))
     sev_counts = {"critical": 0, "high": 0, "warn": 0, "info": 0}
@@ -1121,6 +1253,7 @@ def run_watchdog(
         "auto_upgrade": auto_upgrade,
         "unit_failures": unit_failures,
         "superopt_lock": superopt_lock,
+        "cere_math_rsi": cere_math_rsi,
     }
 
 
@@ -1301,6 +1434,7 @@ class _WatchdogSelfTest(unittest.TestCase):
                 "telemetry/autoresearch_axon_ledger.jsonl",
                 "telemetry/COMPILER_CURRICULUM_REPORT.md",
                 "telemetry/daily_trend.jsonl",
+                "telemetry/cere_math_telemetry.jsonl",
             ]:
                 p = forge / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -1339,6 +1473,85 @@ class _WatchdogSelfTest(unittest.TestCase):
             report = run_watchdog(forge_dir=forge, runner=healthy_runner, now_utc=now)
             self.assertEqual(report["overall_status"], "healthy", report["findings"])
             self.assertEqual(report["finding_count"], 0)
+
+    def test_detects_cere_math_perf_regression_and_stale_sink(self) -> None:
+        now = dt.datetime(2026, 12, 5, 0, 30, 0, tzinfo=UTC_TZ)
+        with tempfile.TemporaryDirectory(prefix="rsi_watchdog_cmath_") as td:
+            forge = Path(td)
+            for rel in list(EXPECTED_NONEMPTY_SINKS) + [
+                "telemetry/pipeline_spans.jsonl",
+                "telemetry/looped_rsi_ledger.jsonl",
+                "telemetry/fleet_rsi_sync_ledger.jsonl",
+                "telemetry/agy_escalations.jsonl",
+                "telemetry/autoresearch_axon_ledger.jsonl",
+                "telemetry/COMPILER_CURRICULUM_REPORT.md",
+                "telemetry/daily_trend.jsonl",
+                "telemetry/cere_math_telemetry.jsonl",
+            ]:
+                p = forge / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('{"ok": true}\n', encoding="utf-8")
+
+            # Make cere_math_telemetry.jsonl stale (> 6.0h SLA)
+            stale_ts = (now - dt.timedelta(hours=8)).timestamp()
+            os.utime(forge / "telemetry" / "cere_math_telemetry.jsonl", (stale_ts, stale_ts))
+
+            # Record a cere_math_perf_regression in cere_math_rsi_ledger.jsonl
+            (forge / "telemetry" / "cere_math_rsi_ledger.jsonl").write_text(
+                json.dumps(
+                    {
+                        "cycle_id": "cere-math-rsi-test",
+                        "ts_utc": "2026-12-05T00:10:00Z",
+                        "status": "regressed",
+                        "verify_all_pass": True,
+                        "s2a_all_pass": True,
+                        "cere_math_perf_regression": True,
+                        "bench_overall_verdict": "REGRESSED",
+                        "regressed_benchmarks": [
+                            {"name": "import_inkling-2-mini", "delta_ms": 1.2, "delta_pct": 25.0, "verdict": "REGRESSED"}
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (forge / "telemetry" / "auto_upgrade_ledger.jsonl").write_text(
+                json.dumps(
+                    {
+                        "finished_utc": "2026-12-05T00:10:00Z",
+                        "components": [
+                            {"component": "cere_math", "status": "up_to_date", "head": "abc123", "detail": "ok"}
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (forge / "telemetry" / "superopt.lock.json").write_text(
+                json.dumps({"schema_version": 1, "entries": {"k": {"fn_name": "f", "wrong_acc": 0}}}),
+                encoding="utf-8",
+            )
+
+            def runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+                _ = timeout
+                if argv[:2] == ["systemctl", "list-timers"]:
+                    return 0, "", ""
+                if argv[:2] == ["systemctl", "show"]:
+                    return (
+                        0,
+                        "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+                        "Result=success\nExecMainStatus=0\nExecMainExitTimestamp=Fri 2026-12-04 19:20:00 EST\n",
+                        "",
+                    )
+                return 0, "", ""
+
+            report = run_watchdog(forge_dir=forge, runner=runner, now_utc=now)
+            cats = {f["category"] for f in report["findings"]}
+            fids = {f["finding_id"] for f in report["findings"]}
+            self.assertIn("cere_math_perf_regression", cats)
+            self.assertIn("cere-math-perf-regression", fids)
+            self.assertIn("zombie-stale-cere-math-rsi.service", fids)
+            self.assertTrue(report["cere_math_rsi"]["cere_math_perf_regression"])
 
 
 def run_self_tests() -> int:

@@ -856,7 +856,8 @@ class TestSelfTestAndUnits(unittest.TestCase):
         self.assertTrue(json.loads(p.stdout)["ok"])
 
     def test_component_inventory(self):
-        self.assertEqual(len(eau.COMPONENT_NAMES), 9)
+        self.assertEqual(len(eau.COMPONENT_NAMES), 10)
+        self.assertIn("cere_math", eau.COMPONENT_NAMES)
         self.assertIn("editswap_active", eau.COMPONENT_NAMES)
 
     def test_service_unit(self):
@@ -873,6 +874,89 @@ class TestSelfTestAndUnits(unittest.TestCase):
         self.assertIn("RandomizedDelaySec=15", txt)
         self.assertIn("Persistent=false", txt)
         self.assertIn("Unit=axon-auto-upgrade.service", txt)
+
+
+class TestCereMath(Base):
+    def test_watch_paths_and_cpu_only_config(self):
+        comp = get("cere_math")
+        self.assertEqual(comp.repo, eau.CERE_REPO)
+        self.assertEqual(comp.branch, "main")
+        self.assertFalse(comp.gpu_serving)
+        self.assertEqual(
+            comp.watch_paths,
+            ["crates/cere-math", "crates/cere-compiler/src/safetensors.rs", "executor/models"],
+        )
+        self.assertTrue(eau.watch_hit(["crates/cere-math/src/lib.rs"], comp.watch_paths))
+        self.assertTrue(eau.watch_hit(["crates/cere-compiler/src/safetensors.rs"], comp.watch_paths))
+        self.assertTrue(eau.watch_hit(["executor/models/inkling-2-mini.json"], comp.watch_paths))
+        self.assertFalse(eau.watch_hit(["cered/server.cc"], comp.watch_paths))
+
+    def test_cere_math_deploy_test_build_and_doctor_smoke(self):
+        comp = get("cere_math")
+        self.seed(cere_math=OLD)
+        bin_path = str(Path(comp.repo) / "target" / "release" / "cere-math")
+        r = FakeRunner(
+            files=["crates/cere-math/src/software.rs"],
+            overrides=[
+                (
+                    lambda a: a == [bin_path, "doctor", "--json"],
+                    ok(json.dumps({"schema": "cere.math.doctor/v1", "status": "ok"})),
+                ),
+            ],
+        )
+        # Pure CPU: allowed even during GPU blackout hour=9!
+        up = self.upgrader(r, [comp], hour=9)
+        up.run()
+        self.assertEqual(up.results[0]["status"], "deployed")
+        self.assertEqual(up.last_shas["cere_math"], NEW)
+        self.assertEqual(
+            r.ran("cargo"),
+            [
+                ["cargo", "test", "-p", "cere-math", "--release"],
+                ["cargo", "build", "--release", "-p", "cere-math", "--bin", "cere-math"],
+            ],
+        )
+        self.assertEqual(r.ran(bin_path), [[bin_path, "doctor", "--json"]])
+
+    def test_cere_math_failed_test_aborts_before_build(self):
+        comp = get("cere_math")
+        self.seed(cere_math=OLD)
+        r = FakeRunner(
+            files=["crates/cere-compiler/src/safetensors.rs"],
+            overrides=[(lambda a: a[:2] == ["cargo", "test"], bad("s2a test failed"))],
+        )
+        up = self.upgrader(r, [comp])
+        up.run()
+        self.assertEqual(up.results[0]["status"], "failed_test")
+        self.assertEqual(up.last_shas["cere_math"], OLD)
+        self.assertEqual(r.ran("cargo", "build"), [])
+
+    def test_cere_math_failed_build_aborts_before_doctor(self):
+        comp = get("cere_math")
+        self.seed(cere_math=OLD)
+        bin_path = str(Path(comp.repo) / "target" / "release" / "cere-math")
+        r = FakeRunner(
+            files=["executor/models/inkling-2-mini.json"],
+            overrides=[(lambda a: a[:2] == ["cargo", "build"], bad("compile error"))],
+        )
+        up = self.upgrader(r, [comp])
+        up.run()
+        self.assertEqual(up.results[0]["status"], "failed_build")
+        self.assertEqual(up.last_shas["cere_math"], OLD)
+        self.assertEqual(r.ran(bin_path), [])
+
+    def test_cere_math_failed_doctor_smoke(self):
+        comp = get("cere_math")
+        self.seed(cere_math=OLD)
+        bin_path = str(Path(comp.repo) / "target" / "release" / "cere-math")
+        r = FakeRunner(
+            files=["crates/cere-math/src/bin/cere-math.rs"],
+            overrides=[(lambda a: a == [bin_path, "doctor", "--json"], bad("doctor error"))],
+        )
+        up = self.upgrader(r, [comp])
+        up.run()
+        self.assertEqual(up.results[0]["status"], "failed_health")
+        self.assertEqual(up.last_shas["cere_math"], OLD)
 
 
 if __name__ == "__main__":

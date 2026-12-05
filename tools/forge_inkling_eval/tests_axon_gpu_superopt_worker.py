@@ -125,6 +125,41 @@ class TestAxonGpuSuperoptWorker(unittest.TestCase):
             self.assertEqual(s2["appended_new"], 0)
             self.assertEqual(s2["deduped_existing"], 1)
 
+    def test_cere_math_pregate_fail_soft_and_fail_closed_exit5(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            soft = gsw.run_cere_math_pregate(cere_math_bin=tmp / "missing-cere-math")
+            self.assertTrue(soft["ok"])
+            self.assertTrue(soft["cere_math_gate_ok"])
+            self.assertEqual(soft["status"], "skipped_binary_missing")
+            self.assertIsInstance(soft["cere_math_gate_ms"], float)
+
+            gpu_calls: list[list[str]] = []
+
+            def gpu_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+                gpu_calls.append(cmd)
+                return {"ok": True, "returncode": 0, "stdout": "ok", "stderr": "", "elapsed_s": 0.1}
+
+            def cmath_fail5(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+                return {"ok": False, "returncode": 5, "stdout": json.dumps({"all_pass": False}), "stderr": "gate_failed"}
+
+            res = gsw.run_worker(
+                dry_run=False,
+                now_et="2026-12-04T22:30:00-05:00",
+                ledger_path=tmp / "ledger.jsonl",
+                report_path=tmp / "report.md",
+                executor=gpu_exec,
+                cere_math_executor=cmath_fail5,
+            )
+            self.assertEqual(res["status"], "failed_cere_math_pregate")
+            self.assertFalse(res["cere_math_gate_ok"])
+            self.assertFalse(res["gpu_claimed"])
+            self.assertEqual(gpu_calls, [])
+            rows = gsw.read_jsonl(tmp / "ledger.jsonl")
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]["cere_math_gate_ok"])
+            self.assertIn("cere_math_gate_ms", rows[0])
+
 
 if __name__ == "__main__":
     unittest.main()

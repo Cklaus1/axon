@@ -1,0 +1,1525 @@
+#!/usr/bin/env python3
+"""CERE Math Formal Verification & Performance RSI Runner (Pure CPU, every 3h at :10 ET).
+
+Runs `cere-math verify-all` and `cere-math bench` against `ai-cere/executor/models`
+(with automatic graceful fallback to `doctor` + `import` + `software check-s2a` if an
+older `cere-math` binary without `verify-all`/`bench` is encountered).
+
+Outputs (unless `--dry-run` or `--self-test`, which perform ZERO mutations to `/var/lib/axon-forge`):
+  - Telemetry JSONL: `/var/lib/axon-forge/telemetry/cere_math_telemetry.jsonl`
+  - Dedicated perf baseline (NEVER touches `axon_tools_perf_baseline.json`!):
+    `/var/lib/axon-forge/telemetry/cere_math_perf_baseline.json`
+  - Cycle ledger: `/var/lib/axon-forge/telemetry/cere_math_rsi_ledger.jsonl`
+  - Human-readable ET report: `/var/lib/axon-forge/telemetry/CERE_MATH_RSI_REPORT.md`
+  - Deduplicated RLVR/DPO intake pairs:
+    `/var/lib/axon-forge/trainloop-intake/cere_math_rlvr_pairs.jsonl`
+
+STRICT SAFETY:
+  - Pure CPU only. NEVER touches GPU 0, GPU 1 (`cere-t4.service`, `:18307`),
+    `evo`, or `megapc-wsl`.
+  - NEVER touches or overwrites `/var/lib/axon-forge/telemetry/axon_tools_perf_baseline.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import resource
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+try:
+    from zoneinfo import ZoneInfo
+
+    ET_TZ: dt.tzinfo = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover - fallback when tzdata absent
+    ET_TZ = dt.timezone(dt.timedelta(hours=-5), name="EST")
+
+UTC_TZ = dt.timezone.utc
+
+SCHEMA_CYCLE_LEDGER = "cere.math.rsi_cycle/1"
+SCHEMA_BASELINE = "cere.math.perf_baseline/1"
+SCHEMA_TELEMETRY = "cere.math.telemetry/1"
+SCHEMA_BENCH = "cere.math.bench/v1"
+SCHEMA_RLVR_PAIR = "cere.math.rlvr_pair/1"
+
+FORBIDDEN_BASELINE_NAME = "axon_tools_perf_baseline.json"
+
+DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
+DEFAULT_MODELS_DIR = Path("/home/cklaus/projects/aicoding/cere/ai-cere/executor/models")
+DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
+DEFAULT_TELEMETRY_DIR = DEFAULT_FORGE_DIR / "telemetry"
+DEFAULT_INTAKE_DIR = DEFAULT_FORGE_DIR / "trainloop-intake"
+
+DEFAULT_TELEMETRY_OUT = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
+DEFAULT_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_perf_baseline.json"
+DEFAULT_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_rsi_ledger.jsonl"
+DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "CERE_MATH_RSI_REPORT.md"
+DEFAULT_RLVR_OUT = DEFAULT_INTAKE_DIR / "cere_math_rlvr_pairs.jsonl"
+
+DEFAULT_BENCH_ITERS = 10
+REGRESSION_PCT_THRESHOLD = 15.0
+REGRESSION_ABS_MS_THRESHOLD = 0.5
+
+CmdResult = dict[str, Any]
+CmdRunner = Callable[[list[str], int], CmdResult]
+
+
+class CereMathSafetyError(RuntimeError):
+    """Raised if a forbidden path (such as axon_tools_perf_baseline.json) is targeted."""
+
+
+# ── Time, Hashing & Atomic I/O Helpers ───────────────────────────────────────
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(UTC_TZ)
+
+
+def parse_now_et(now_et: str | dt.datetime | None = None) -> dt.datetime:
+    if now_et is None:
+        return utc_now().astimezone(ET_TZ)
+    if isinstance(now_et, dt.datetime):
+        if now_et.tzinfo is None:
+            return now_et.replace(tzinfo=ET_TZ)
+        return now_et.astimezone(ET_TZ)
+    raw = str(now_et).strip()
+    if not raw:
+        return utc_now().astimezone(ET_TZ)
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=ET_TZ)
+    return parsed.astimezone(ET_TZ)
+
+
+def format_et(ts: dt.datetime) -> str:
+    et = ts.astimezone(ET_TZ)
+    tz_label = et.tzname() or "ET"
+    return f"{et.strftime('%Y-%m-%d %H:%M:%S')} {tz_label}"
+
+
+def format_utc_iso(ts: dt.datetime) -> str:
+    return ts.astimezone(UTC_TZ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _guard_baseline_path(baseline_path: Path) -> None:
+    if Path(baseline_path).name == FORBIDDEN_BASELINE_NAME:
+        raise CereMathSafetyError(
+            f"HARD BLOCK: refusing to touch frozen {FORBIDDEN_BASELINE_NAME}; "
+            f"use dedicated cere_math_perf_baseline.json"
+        )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _append_jsonl_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    except OSError:
+        return []
+    return out
+
+
+def default_runner(argv: list[str], timeout_s: int = 120) -> CmdResult:
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout or "",
+            "stderr": proc.stderr or "",
+            "wall_ms": wall_ms,
+        }
+    except subprocess.TimeoutExpired as exc:
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "ok": False,
+            "returncode": 124,
+            "stdout": str(exc.stdout or ""),
+            "stderr": f"timeout after {timeout_s}s",
+            "wall_ms": wall_ms,
+        }
+    except OSError as exc:
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "ok": False,
+            "returncode": 127,
+            "stdout": "",
+            "stderr": str(exc),
+            "wall_ms": wall_ms,
+        }
+
+
+def _parse_json_stdout(text: str) -> dict[str, Any] | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        idx = s.find("{")
+        if idx >= 0:
+            try:
+                obj = json.loads(s[idx:])
+                return obj if isinstance(obj, dict) else None
+            except json.JSONDecodeError:
+                return None
+        return None
+
+
+def _is_unknown_subcommand(res: CmdResult) -> bool:
+    if res.get("ok"):
+        return False
+    combined = f"{res.get('stderr', '')}\n{res.get('stdout', '')}".lower()
+    return (
+        "unknown subcommand" in combined
+        or "unrecognized subcommand" in combined
+        or (res.get("returncode") == 2 and "usage:" in combined)
+    )
+
+
+def _current_peak_rss_kb() -> int:
+    try:
+        return int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    except Exception:
+        return 0
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    k = (len(ordered) - 1) * (pct / 100.0)
+    lo = math.floor(k)
+    hi = math.ceil(k)
+    if lo == hi:
+        return ordered[int(k)]
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
+
+
+# ── `cere-math` Execution (Native `verify-all`/`bench` + Graceful Fallback) ──
+
+
+def _discover_model_files(models_dir: Path) -> list[Path]:
+    if not models_dir.is_dir():
+        return []
+    return sorted(p for p in models_dir.iterdir() if p.is_file() and p.suffix == ".json")
+
+
+def run_verify_all(
+    *,
+    bin_path: Path,
+    models_dir: Path,
+    telemetry_out: Path | None,
+    dry_run: bool,
+    runner: CmdRunner = default_runner,
+) -> dict[str, Any]:
+    """Run `cere-math verify-all` with graceful fallback to `doctor`+`import`+`software check-s2a`."""
+    t0 = time.perf_counter()
+    cmd = [str(bin_path), "verify-all", "--models-dir", str(models_dir), "--json"]
+    if telemetry_out is not None and not dry_run:
+        cmd.extend(["--telemetry-out", str(telemetry_out)])
+
+    before_size = telemetry_out.stat().st_size if (telemetry_out and telemetry_out.is_file()) else 0
+    res = runner(cmd, 180)
+    if not _is_unknown_subcommand(res):
+        payload = _parse_json_stdout(res.get("stdout", "")) or {}
+        models = payload.get("models") if isinstance(payload.get("models"), list) else []
+        s2a_all_pass = bool(payload.get("s2a_all_pass", False))
+        all_pass = bool(res.get("ok")) and bool(payload.get("all_pass", False))
+        s2a_detail = payload.get("s2a") if isinstance(payload.get("s2a"), dict) else None
+
+        # Fetch full S2A contract witnesses when verify-all only emits summary bools.
+        if s2a_detail is None and all_pass:
+            s2a_res = runner([str(bin_path), "software", "check-s2a", "--json"], 60)
+            s2a_parsed = _parse_json_stdout(s2a_res.get("stdout", ""))
+            if s2a_parsed is not None:
+                s2a_detail = s2a_parsed
+
+        after_size = telemetry_out.stat().st_size if (telemetry_out and telemetry_out.is_file()) else 0
+        binary_wrote_telemetry = (after_size > before_size)
+
+        return {
+            "mode": "verify-all",
+            "command": cmd,
+            "ok": all_pass,
+            "all_pass": all_pass,
+            "returncode": int(res.get("returncode", -1)),
+            "models": models,
+            "s2a_all_pass": s2a_all_pass,
+            "s2a": s2a_detail or {},
+            "doctor": payload.get("doctor") if isinstance(payload.get("doctor"), dict) else {},
+            "wall_ms": float(payload.get("wall_ms") or res.get("wall_ms") or round((time.perf_counter() - t0) * 1000.0, 3)),
+            "peak_rss_kb": int(payload.get("peak_rss_kb") or _current_peak_rss_kb()),
+            "stderr_tail": str(res.get("stderr") or "")[-400:],
+            "binary_wrote_telemetry": binary_wrote_telemetry,
+        }
+
+    # Graceful fallback for older `cere-math` binaries without `verify-all`
+    doctor_cmd = [str(bin_path), "doctor", "--json"]
+    doc_res = runner(doctor_cmd, 60)
+    doc_json = _parse_json_stdout(doc_res.get("stdout", "")) or {}
+    doctor_ok = bool(doc_res.get("ok")) and str(doc_json.get("status", "ok")).lower() == "ok"
+
+    model_files = _discover_model_files(models_dir)
+    models_out: list[dict[str, Any]] = []
+    models_all_ok = True
+    for mf in model_files:
+        imp_res = runner([str(bin_path), "import", str(mf), "--json"], 60)
+        imp_json = _parse_json_stdout(imp_res.get("stdout", "")) or {}
+        imp_ok = bool(imp_res.get("ok")) and bool(imp_json.get("graph_id"))
+        if not imp_ok:
+            models_all_ok = False
+        models_out.append(
+            {
+                "model_file": str(mf),
+                "model_id": imp_json.get("model_id") or mf.stem,
+                "model_type": imp_json.get("model_type"),
+                "graph_id": imp_json.get("graph_id"),
+                "num_physical_layers": imp_json.get("num_physical_layers"),
+                "num_logical_visits": imp_json.get("num_logical_visits"),
+                "state_slots": imp_json.get("state_slots"),
+                "parameters": imp_json.get("parameters"),
+                "vocab_size": imp_json.get("vocab_size"),
+                "unpadded_vocab_size": imp_json.get("unpadded_vocab_size"),
+                "unsupported_regions": imp_json.get("unsupported_regions") or [],
+                "ok": imp_ok,
+                "returncode": int(imp_res.get("returncode", -1)),
+                "wall_ms": float(imp_res.get("wall_ms") or 0.0),
+            }
+        )
+
+    s2a_cmd = [str(bin_path), "software", "check-s2a", "--json"]
+    s2a_res = runner(s2a_cmd, 60)
+    s2a_json = _parse_json_stdout(s2a_res.get("stdout", "")) or {}
+    s2a_all_pass = bool(s2a_res.get("ok")) and bool(s2a_json.get("all_pass", False))
+
+    all_pass = doctor_ok and models_all_ok and s2a_all_pass
+    worst_rc = 0
+    for r in (doc_res, s2a_res):
+        if int(r.get("returncode", 0)) != 0:
+            worst_rc = int(r["returncode"])
+            break
+    if worst_rc == 0:
+        for m in models_out:
+            if not m.get("ok"):
+                worst_rc = int(m.get("returncode") or 1)
+                break
+
+    return {
+        "mode": "fallback_doctor_import_s2a",
+        "command": [doctor_cmd, s2a_cmd],
+        "ok": all_pass,
+        "all_pass": all_pass,
+        "returncode": worst_rc,
+        "doctor": doc_json,
+        "models": models_out,
+        "s2a_all_pass": s2a_all_pass,
+        "s2a": s2a_json,
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "peak_rss_kb": _current_peak_rss_kb(),
+        "stderr_tail": str(s2a_res.get("stderr") or doc_res.get("stderr") or "")[-400:],
+        "binary_wrote_telemetry": False,
+    }
+
+
+def run_bench(
+    *,
+    bin_path: Path,
+    models_dir: Path,
+    iters: int,
+    telemetry_out: Path | None,
+    dry_run: bool,
+    runner: CmdRunner = default_runner,
+) -> dict[str, Any]:
+    """Run `cere-math bench` with graceful fallback timing `doctor`+`s2a`+`import`."""
+    t0 = time.perf_counter()
+    iters_n = max(1, int(iters))
+    cmd = [
+        str(bin_path),
+        "bench",
+        "--models-dir",
+        str(models_dir),
+        "--iters",
+        str(iters_n),
+        "--json",
+    ]
+    if telemetry_out is not None and not dry_run:
+        cmd.extend(["--telemetry-out", str(telemetry_out)])
+
+    before_size = telemetry_out.stat().st_size if (telemetry_out and telemetry_out.is_file()) else 0
+    res = runner(cmd, 180)
+    if not _is_unknown_subcommand(res):
+        payload = _parse_json_stdout(res.get("stdout", "")) or {}
+        benchmarks = payload.get("benchmarks") if isinstance(payload.get("benchmarks"), list) else []
+        after_size = telemetry_out.stat().st_size if (telemetry_out and telemetry_out.is_file()) else 0
+        return {
+            "mode": "bench",
+            "schema": str(payload.get("schema") or SCHEMA_BENCH),
+            "command": cmd,
+            "ok": bool(res.get("ok")) and bool(benchmarks),
+            "returncode": int(res.get("returncode", -1)),
+            "iters": iters_n,
+            "benchmarks": benchmarks,
+            "peak_rss_kb": int(payload.get("peak_rss_kb") or _current_peak_rss_kb()),
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "stderr_tail": str(res.get("stderr") or "")[-400:],
+            "binary_wrote_telemetry": after_size > before_size,
+        }
+
+    # Graceful fallback benchmark using `doctor`, `software check-s2a`, and `import <model>`
+    bench_targets: list[tuple[str, list[str]]] = [
+        ("doctor", [str(bin_path), "doctor", "--json"]),
+        ("software_check_s2a", [str(bin_path), "software", "check-s2a", "--json"]),
+    ]
+    for mf in _discover_model_files(models_dir):
+        bench_targets.append((f"import_{mf.stem}", [str(bin_path), "import", str(mf), "--json"]))
+
+    benchmarks_out: list[dict[str, Any]] = []
+    all_ok = True
+    worst_rc = 0
+    for bname, bcmd in bench_targets:
+        samples: list[float] = []
+        for _ in range(iters_n):
+            r = runner(bcmd, 60)
+            if not r.get("ok"):
+                all_ok = False
+                if worst_rc == 0:
+                    worst_rc = int(r.get("returncode") or 1)
+            samples.append(max(0.001, float(r.get("wall_ms") or 0.001)))
+        med = round(statistics.median(samples), 3)
+        p95 = round(_percentile(samples, 95.0), 3)
+        ops = round(1000.0 / med, 2) if med > 0 else 0.0
+        benchmarks_out.append(
+            {
+                "name": bname,
+                "median_ms": med,
+                "p95_ms": p95,
+                "ops_per_sec": ops,
+                "iters": iters_n,
+            }
+        )
+
+    return {
+        "mode": "fallback_cli_bench",
+        "schema": SCHEMA_BENCH,
+        "command": [c for _, c in bench_targets],
+        "ok": all_ok,
+        "returncode": worst_rc,
+        "iters": iters_n,
+        "benchmarks": benchmarks_out,
+        "peak_rss_kb": _current_peak_rss_kb(),
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "stderr_tail": "",
+        "binary_wrote_telemetry": False,
+    }
+
+
+# ── Baseline Initialization & Regression Detection ───────────────────────────
+
+
+def compare_benchmarks_against_baseline(
+    benchmarks: list[dict[str, Any]],
+    *,
+    baseline_path: Path,
+    now_utc_iso: str,
+    now_et_str: str,
+    dry_run: bool = False,
+    pct_threshold: float = REGRESSION_PCT_THRESHOLD,
+    abs_ms_threshold: float = REGRESSION_ABS_MS_THRESHOLD,
+) -> dict[str, Any]:
+    """Compare `benchmarks[].median_ms` against dedicated `cere_math_perf_baseline.json`.
+
+    - NEVER touches `axon_tools_perf_baseline.json` (hard guard!).
+    - Initializes baseline cleanly on first run when absent.
+    - Flags `REGRESSED` iff `delta_pct > 15%` AND `delta_ms > 0.5ms` over baseline.
+    """
+    _guard_baseline_path(baseline_path)
+
+    cur_map: dict[str, dict[str, Any]] = {}
+    for b in benchmarks:
+        if not isinstance(b, dict) or not b.get("name"):
+            continue
+        cur_map[str(b["name"])] = b
+
+    if not baseline_path.is_file():
+        baseline_doc = {
+            "schema": SCHEMA_BASELINE,
+            "initialized_utc": now_utc_iso,
+            "initialized_et": now_et_str,
+            "regression_policy": {
+                "pct_threshold": pct_threshold,
+                "abs_ms_threshold": abs_ms_threshold,
+            },
+            "benchmarks": {
+                name: {
+                    "median_ms": float(b.get("median_ms") or 0.0),
+                    "p95_ms": float(b.get("p95_ms") or 0.0),
+                    "ops_per_sec": float(b.get("ops_per_sec") or 0.0),
+                }
+                for name, b in sorted(cur_map.items())
+            },
+        }
+        if not dry_run and cur_map:
+            _atomic_write_text(baseline_path, json.dumps(baseline_doc, indent=2, sort_keys=True) + "\n")
+            base_status = "initialized"
+        else:
+            base_status = "would_initialize"
+        rows = [
+            {
+                "name": name,
+                "baseline_median_ms": float(b.get("median_ms") or 0.0),
+                "current_median_ms": float(b.get("median_ms") or 0.0),
+                "p95_ms": float(b.get("p95_ms") or 0.0),
+                "ops_per_sec": float(b.get("ops_per_sec") or 0.0),
+                "delta_ms": 0.0,
+                "delta_pct": 0.0,
+                "verdict": "BASELINE_INIT",
+            }
+            for name, b in sorted(cur_map.items())
+        ]
+        return {
+            "baseline_status": base_status,
+            "baseline_path": str(baseline_path),
+            "overall_verdict": "BASELINE_INIT",
+            "cere_math_perf_regression": False,
+            "regressed_benchmarks": [],
+            "rows": rows,
+        }
+
+    try:
+        base_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "baseline_status": "corrupt_baseline",
+            "baseline_path": str(baseline_path),
+            "overall_verdict": "ERROR",
+            "cere_math_perf_regression": False,
+            "regressed_benchmarks": [],
+            "rows": [],
+            "error": str(exc),
+        }
+
+    raw_base = base_doc.get("benchmarks")
+    base_map: dict[str, float] = {}
+    if isinstance(raw_base, dict):
+        for k, v in raw_base.items():
+            if isinstance(v, dict) and v.get("median_ms") is not None:
+                base_map[str(k)] = float(v["median_ms"])
+            elif isinstance(v, (int, float)):
+                base_map[str(k)] = float(v)
+    elif isinstance(raw_base, list):
+        for v in raw_base:
+            if isinstance(v, dict) and v.get("name") and v.get("median_ms") is not None:
+                base_map[str(v["name"])] = float(v["median_ms"])
+
+    rows = []
+    regressed: list[dict[str, Any]] = []
+    improved_count = 0
+
+    for name, b in sorted(cur_map.items()):
+        cur_ms = float(b.get("median_ms") or 0.0)
+        p95_ms = float(b.get("p95_ms") or 0.0)
+        ops = float(b.get("ops_per_sec") or 0.0)
+        if name not in base_map:
+            rows.append(
+                {
+                    "name": name,
+                    "baseline_median_ms": None,
+                    "current_median_ms": round(cur_ms, 3),
+                    "p95_ms": round(p95_ms, 3),
+                    "ops_per_sec": round(ops, 2),
+                    "delta_ms": None,
+                    "delta_pct": None,
+                    "verdict": "NEW",
+                }
+            )
+            continue
+
+        base_ms = float(base_map[name])
+        delta_ms = cur_ms - base_ms
+        delta_pct = (delta_ms / base_ms * 100.0) if base_ms > 0 else (100.0 if delta_ms > 0 else 0.0)
+
+        if delta_pct > pct_threshold and delta_ms > abs_ms_threshold:
+            verdict = "REGRESSED"
+        elif delta_pct < -pct_threshold and delta_ms < -abs_ms_threshold:
+            verdict = "IMPROVED"
+            improved_count += 1
+        else:
+            verdict = "PASS"
+
+        row = {
+            "name": name,
+            "baseline_median_ms": round(base_ms, 3),
+            "current_median_ms": round(cur_ms, 3),
+            "p95_ms": round(p95_ms, 3),
+            "ops_per_sec": round(ops, 2),
+            "delta_ms": round(delta_ms, 3),
+            "delta_pct": round(delta_pct, 2),
+            "verdict": verdict,
+        }
+        rows.append(row)
+        if verdict == "REGRESSED":
+            regressed.append(row)
+
+    overall = "REGRESSED" if regressed else ("IMPROVED" if improved_count > 0 else "PASS")
+    return {
+        "baseline_status": "compared",
+        "baseline_path": str(baseline_path),
+        "overall_verdict": overall,
+        "cere_math_perf_regression": bool(regressed),
+        "regressed_benchmarks": regressed,
+        "rows": rows,
+    }
+
+
+# ── Deduplicated RLVR/DPO Training Pair Export ───────────────────────────────
+
+
+def build_cere_math_rlvr_pairs(
+    verify_res: dict[str, Any],
+    *,
+    ts_utc: str,
+) -> list[dict[str, Any]]:
+    """Derive verified RLVR/DPO training pairs from cere-math S2A proofs & model IR invariants."""
+    pairs: list[dict[str, Any]] = []
+    s2a = verify_res.get("s2a") if isinstance(verify_res.get("s2a"), dict) else {}
+
+    def _add_pair(
+        *,
+        task_id: str,
+        category: str,
+        prompt: str,
+        chosen: str,
+        rejected: str,
+        contract_name: str,
+        receipt_hash: str,
+        meta: dict[str, Any],
+    ) -> None:
+        pair_id = f"cere-math-{sha256_hex(f'{task_id}|{contract_name}|{receipt_hash}|{chosen}')[:16]}"
+        pairs.append(
+            {
+                "schema": SCHEMA_RLVR_PAIR,
+                "pair_id": pair_id,
+                "task_id": task_id,
+                "category": category,
+                "source": "cere_math_rsi_runner",
+                "split": "train",
+                "prompt": prompt,
+                "chosen": chosen,
+                "rejected": rejected,
+                "verified": True,
+                "hard_outcome_verified": True,
+                "wrong_accepted": False,
+                "contract_name": contract_name,
+                "receipt_hash": receipt_hash,
+                "metadata": meta,
+                "ts_utc": ts_utc,
+            }
+        )
+
+    # 1. SafeTensors range contract (overflow / max_header / oob / inverted / overlap)
+    st_valid = s2a.get("safetensors_valid") if isinstance(s2a.get("safetensors_valid"), dict) else None
+    st_rej = s2a.get("safetensors_overflow_rejected") if isinstance(s2a.get("safetensors_overflow_rejected"), dict) else None
+    if st_valid and st_rej and st_valid.get("outcome") == "Proved" and st_rej.get("outcome") == "Disproved":
+        contract = str(st_valid.get("contract_name") or "s2a.safetensors.range_contract.v1")
+        receipt = str(st_rej.get("receipt_hash") or st_valid.get("receipt_hash") or "")
+        violation = str(st_rej.get("violation_reason") or "header_len exceeds max_header_bytes / overflow")
+        _add_pair(
+            task_id="cere-math-s2a-safetensors-range-contract",
+            category="s2a_bounds_proof",
+            prompt=(
+                "Write a panic-free Rust validator for SafeTensors shard header and tensor byte ranges "
+                f"satisfying formal contract `{contract}`. It must reject integer overflow (`8 + header_len`), "
+                "`header_len > max_header_bytes`, out-of-bounds end offsets, inverted ranges (`start > end`), "
+                "and overlapping tensor ranges while accepting valid non-overlapping ranges."
+            ),
+            chosen=(
+                "```rust\n"
+                "pub fn validate_safetensors_ranges(\n"
+                "    header_len: u64,\n"
+                "    file_size: u64,\n"
+                "    max_header_bytes: u64,\n"
+                "    ranges: &[(u64, u64)],\n"
+                ") -> Result<(), &'static str> {\n"
+                "    if header_len > max_header_bytes {\n"
+                "        return Err(\"header_len exceeds max_header_bytes\");\n"
+                "    }\n"
+                "    let data_offset = 8u64.checked_add(header_len).ok_or(\"header_len overflow\")?;\n"
+                "    if data_offset > file_size {\n"
+                "        return Err(\"header exceeds file_size\");\n"
+                "    }\n"
+                "    let payload_len = file_size - data_offset;\n"
+                "    let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());\n"
+                "    for &(start, end) in ranges {\n"
+                "        if start > end { return Err(\"inverted range\"); }\n"
+                "        if end > payload_len { return Err(\"range out of bounds\"); }\n"
+                "        sorted.push((start, end));\n"
+                "    }\n"
+                "    sorted.sort_unstable();\n"
+                "    for win in sorted.windows(2) {\n"
+                "        if win[0].1 > win[1].0 { return Err(\"overlapping tensor ranges\"); }\n"
+                "    }\n"
+                "    Ok(())\n"
+                "}\n"
+                "```\n"
+                f"Verified by cere-math `{contract}` (accept witness: `{st_valid.get('accept_branch_witness')}`, "
+                f"reject counterexample: `{violation}`, receipt `{receipt}`)."
+            ),
+            rejected=(
+                "```rust\n"
+                "pub fn validate_safetensors_ranges(\n"
+                "    header_len: u64,\n"
+                "    file_size: u64,\n"
+                "    _max_header_bytes: u64,\n"
+                "    ranges: &[(u64, u64)],\n"
+                ") -> Result<(), &'static str> {\n"
+                "    // BUG: unchecked addition wraps on u64::MAX - 2 and skips overlap/max_header checks\n"
+                "    let data_offset = 8u64.wrapping_add(header_len);\n"
+                "    for &(start, end) in ranges {\n"
+                "        if data_offset + end > file_size { return Err(\"oob\"); }\n"
+                "    }\n"
+                "    Ok(())\n"
+                "}\n"
+                "```"
+            ),
+            contract_name=contract,
+            receipt_hash=receipt,
+            meta={
+                "valid_receipt_hash": st_valid.get("receipt_hash"),
+                "reject_receipt_hash": st_rej.get("receipt_hash"),
+                "violation_reason": violation,
+                "termination_variant": st_valid.get("termination_variant"),
+                "non_vacuous": bool(st_valid.get("non_vacuous") and st_rej.get("non_vacuous")),
+            },
+        )
+
+    # 2. capture_bound_bytes checked multiplication contract
+    cb_valid = s2a.get("capture_bound_valid") if isinstance(s2a.get("capture_bound_valid"), dict) else None
+    cb_rej = s2a.get("capture_bound_overflow_rejected") if isinstance(s2a.get("capture_bound_overflow_rejected"), dict) else None
+    if cb_valid and cb_rej and cb_valid.get("outcome") == "Proved" and cb_rej.get("outcome") == "Disproved":
+        contract = str(cb_valid.get("contract_name") or "s2a.plan.capture_bound_bytes.v1")
+        receipt = str(cb_rej.get("receipt_hash") or cb_valid.get("receipt_hash") or "")
+        violation = str(cb_rej.get("violation_reason") or "checked_mul overflow")
+        _add_pair(
+            task_id="cere-math-s2a-capture-bound-bytes",
+            category="s2a_arithmetic_proof",
+            prompt=(
+                f"Implement total, panic-free Rust buffer bound computation for `{contract}`: "
+                "given `(elements: u64, elem_bytes: u64, cap_bytes: u64)`, compute `elements * elem_bytes` "
+                "without wrapping or panicking on `u64::MAX`, and reject any result exceeding `cap_bytes`."
+            ),
+            chosen=(
+                "```rust\n"
+                "pub fn capture_bound_bytes(elements: u64, elem_bytes: u64, cap_bytes: u64) -> Result<u64, &'static str> {\n"
+                "    let total = elements.checked_mul(elem_bytes).ok_or(\"checked_mul overflow\")?;\n"
+                "    if total > cap_bytes {\n"
+                "        return Err(\"capture bytes exceed cap\");\n"
+                "    }\n"
+                "    Ok(total)\n"
+                "}\n"
+                "```\n"
+                f"Verified by cere-math `{contract}` (accept witness: `{cb_valid.get('accept_branch_witness')}`, "
+                f"counterexample rejected: `{violation}`, receipt `{receipt}`)."
+            ),
+            rejected=(
+                "```rust\n"
+                "pub fn capture_bound_bytes(elements: u64, elem_bytes: u64, cap_bytes: u64) -> Result<u64, &'static str> {\n"
+                "    // BUG: wrapping_mul silently overflows u64::MAX * 4 into a small value < cap_bytes\n"
+                "    let total = elements.wrapping_mul(elem_bytes);\n"
+                "    if total > cap_bytes { return Err(\"exceeds cap\"); }\n"
+                "    Ok(total)\n"
+                "}\n"
+                "```"
+            ),
+            contract_name=contract,
+            receipt_hash=receipt,
+            meta={
+                "valid_receipt_hash": cb_valid.get("receipt_hash"),
+                "reject_receipt_hash": cb_rej.get("receipt_hash"),
+                "violation_reason": violation,
+                "termination_variant": cb_valid.get("termination_variant"),
+                "non_vacuous": bool(cb_valid.get("non_vacuous") and cb_rej.get("non_vacuous")),
+            },
+        )
+
+    # 3. Verified model graph IR invariants (specifically Inkling 48-visit looped IR + other models)
+    for m in verify_res.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("ok") is False or str(m.get("status") or "").lower() == "fail":
+            continue
+        mid = str(m.get("model_id") or "")
+        mtype = str(m.get("model_type") or "")
+        gid = str(m.get("graph_id") or "")
+        if not mid or not gid:
+            continue
+        phys = m.get("num_physical_layers")
+        visits = m.get("num_logical_visits")
+        slots = m.get("state_slots")
+        vocab = m.get("vocab_size")
+        unpadded = m.get("unpadded_vocab_size")
+
+        if mtype == "inkling2_loop" or (phys is not None and visits is not None and visits != phys):
+            _add_pair(
+                task_id=f"cere-math-ir-invariant-{mid}",
+                category="looped_ir_invariant",
+                prompt=(
+                    f"Specify the canonical looped IR invariants for `{mid}` (`model_type={mtype}`) "
+                    "in `cere-math`: relate physical layers, logical visits, KV/state slots, and padded vs "
+                    "unpadded vocabulary sizes, and explain why logical visits must not be conflated with physical layers."
+                ),
+                chosen=(
+                    f"For `{mid}` (`{mtype}`, canonical `graph_id={gid}`): "
+                    f"`num_physical_layers={phys}`, `num_logical_visits={visits}` "
+                    f"(each physical layer is traversed multiple times in the looped execution schedule, so "
+                    f"`num_logical_visits == {visits} != num_physical_layers == {phys}`), "
+                    f"`state_slots={slots}`, and `vocab_size={vocab}` vs `unpadded_vocab_size={unpadded}` "
+                    "(logits/sampling must mask padded vocab slots above `unpadded_vocab_size`)."
+                ),
+                rejected=(
+                    f"For `{mid}`, assume `num_logical_visits == num_physical_layers == {phys}`, "
+                    f"allocate `{phys}` independent KV state slots instead of `{slots}`, "
+                    f"and sample across all `{vocab}` tokens without masking above `unpadded_vocab_size`."
+                ),
+                contract_name=f"cere.math.import.invariant.{mtype}",
+                receipt_hash=gid,
+                meta={
+                    "model_id": mid,
+                    "model_type": mtype,
+                    "graph_id": gid,
+                    "num_physical_layers": phys,
+                    "num_logical_visits": visits,
+                    "state_slots": slots,
+                    "vocab_size": vocab,
+                    "unpadded_vocab_size": unpadded,
+                },
+            )
+        else:
+            _add_pair(
+                task_id=f"cere-math-ir-invariant-{mid}",
+                category="model_ir_invariant",
+                prompt=(
+                    f"Verify the canonical `cere-math` imported graph invariants for `{mid}` "
+                    f"(`model_type={mtype}`): state its deterministic `graph_id`, layer/visit counts, "
+                    "state slot count, and unsupported regions."
+                ),
+                chosen=(
+                    f"`{mid}` (`{mtype}`) compiles deterministically to `{gid}` with "
+                    f"`num_physical_layers={phys}`, `num_logical_visits={visits}`, "
+                    f"`state_slots={slots}`, `vocab_size={vocab}`, `unpadded_vocab_size={unpadded}`, "
+                    f"and `unsupported_regions={json.dumps(m.get('unsupported_regions') or [])}`."
+                ),
+                rejected=(
+                    f"`{mid}` has non-deterministic graph hashing, ignores `unsupported_regions`, "
+                    "and assumes arbitrary state_slots without matching the imported descriptor."
+                ),
+                contract_name=f"cere.math.import.invariant.{mtype}",
+                receipt_hash=gid,
+                meta={
+                    "model_id": mid,
+                    "model_type": mtype,
+                    "graph_id": gid,
+                    "num_physical_layers": phys,
+                    "num_logical_visits": visits,
+                    "state_slots": slots,
+                    "unsupported_regions": m.get("unsupported_regions") or [],
+                },
+            )
+
+    return pairs
+
+
+def append_deduped_rlvr_pairs(
+    pairs: list[dict[str, Any]],
+    *,
+    rlvr_out: Path,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    existing = _read_jsonl(rlvr_out)
+    existing_ids = {str(r.get("pair_id") or "") for r in existing if r.get("pair_id")}
+
+    new_pairs: list[dict[str, Any]] = []
+    deduped = 0
+    seen_in_batch: set[str] = set()
+    for p in pairs:
+        pid = str(p.get("pair_id") or "")
+        if not pid or pid in existing_ids or pid in seen_in_batch:
+            deduped += 1
+            continue
+        seen_in_batch.add(pid)
+        new_pairs.append(p)
+
+    if not dry_run and new_pairs:
+        _append_jsonl_rows(rlvr_out, new_pairs)
+
+    return {
+        "path": str(rlvr_out),
+        "generated": len(pairs),
+        "appended_new": len(new_pairs) if not dry_run else 0,
+        "would_append_new": len(new_pairs),
+        "deduped_existing": deduped,
+        "total_after": len(existing_ids) + (len(new_pairs) if not dry_run else 0),
+    }
+
+
+# ── Markdown Report Renderer (ET Timestamps) ─────────────────────────────────
+
+
+def render_report_md(cycle: dict[str, Any]) -> str:
+    verify = cycle.get("verify") or {}
+    bench = cycle.get("bench") or {}
+    cmp_info = cycle.get("bench_comparison") or {}
+    rlvr = cycle.get("rlvr_export") or {}
+    regressed = cmp_info.get("regressed_benchmarks") or []
+
+    lines = [
+        "# CERE Math RSI Verification & Perf Report",
+        "",
+        f"- **Generated (ET):** `{cycle.get('ts_et', '—')}` (`{cycle.get('ts_utc', '—')}`)",
+        f"- **Cycle ID:** `{cycle.get('cycle_id', '—')}` | **Mode:** `{cycle.get('mode', 'live')}`",
+        f"- **Overall Status:** **`{str(cycle.get('status', 'unknown')).upper()}`**",
+        f"- **Binary:** `{cycle.get('bin_path', '—')}`",
+        f"- **Models Dir:** `{cycle.get('models_dir', '—')}`",
+        f"- **Verify-All:** `all_pass={verify.get('all_pass')}` | `s2a_all_pass={verify.get('s2a_all_pass')}` "
+        f"| `models_verified={cycle.get('models_verified', 0)}` | `mode={verify.get('mode')}` | `wall_ms={verify.get('wall_ms')}`",
+        f"- **Benchmarks:** `overall_verdict={cmp_info.get('overall_verdict', '—')}` "
+        f"| `cere_math_perf_regression={cycle.get('cere_math_perf_regression')}` "
+        f"| `baseline_status={cmp_info.get('baseline_status', '—')}` "
+        f"| `baseline_path={cmp_info.get('baseline_path', '—')}`",
+        f"- **RLVR/DPO Export:** `generated={rlvr.get('generated', 0)}` "
+        f"`appended_new={rlvr.get('appended_new', 0)}` `deduped={rlvr.get('deduped_existing', 0)}` "
+        f"-> `{rlvr.get('path', '—')}`",
+        "",
+        "## 1. Verified Model Graphs",
+        "",
+    ]
+    models = verify.get("models") or []
+    if not models:
+        lines.append("_No models discovered._")
+    else:
+        lines.extend(
+            [
+                "| Model ID | Type | Physical Layers | Logical Visits | State Slots | Graph ID | Status |",
+                "| --- | --- | ---: | ---: | ---: | --- | --- |",
+            ]
+        )
+        for m in models:
+            gid = str(m.get("graph_id") or "—")
+            gid_short = gid[:22] + "..." if len(gid) > 25 else gid
+            ok_str = "FAIL" if (m.get("ok") is False or str(m.get("status") or "").lower() == "fail") else "PASS"
+            lines.append(
+                f"| `{m.get('model_id', '—')}` | `{m.get('model_type', '—')}` | "
+                f"{m.get('num_physical_layers', '—')} | {m.get('num_logical_visits', '—')} | "
+                f"{m.get('state_slots', '—')} | `{gid_short}` | `{ok_str}` |"
+            )
+
+    lines.extend(["", "## 2. Performance Benchmarks vs Dedicated Baseline", ""])
+    rows = cmp_info.get("rows") or []
+    if not rows:
+        lines.append("_No benchmark rows recorded._")
+    else:
+        lines.extend(
+            [
+                "| Benchmark | Baseline (ms) | Current (ms) | P95 (ms) | Delta (ms) | Delta (%) | Ops/s | Verdict |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for r in rows:
+            b_ms = f"{r['baseline_median_ms']:.3f}" if r.get("baseline_median_ms") is not None else "—"
+            c_ms = f"{r['current_median_ms']:.3f}" if r.get("current_median_ms") is not None else "—"
+            p_ms = f"{r['p95_ms']:.3f}" if r.get("p95_ms") is not None else "—"
+            d_ms = f"{r['delta_ms']:+.3f}" if r.get("delta_ms") is not None else "—"
+            d_pct = f"{r['delta_pct']:+.2f}%" if r.get("delta_pct") is not None else "—"
+            ops = f"{r['ops_per_sec']:.1f}" if r.get("ops_per_sec") is not None else "—"
+            lines.append(
+                f"| `{r['name']}` | {b_ms} | {c_ms} | {p_ms} | {d_ms} | {d_pct} | {ops} | **`{r['verdict']}`** |"
+            )
+
+    if regressed:
+        lines.extend(["", "## 3. Performance Regression Alerts (`> 15%` AND `> 0.5ms`)", ""])
+        for r in regressed:
+            lines.append(
+                f"- **REGRESSED** `{r['name']}`: `{r['baseline_median_ms']:.3f}ms` -> "
+                f"`{r['current_median_ms']:.3f}ms` (`{r['delta_ms']:+.3f}ms`, `{r['delta_pct']:+.2f}%`)"
+            )
+
+    lines.extend(
+        [
+            "",
+            f"_Bench mode: `{bench.get('mode', '—')}`, iters=`{bench.get('iters', 0)}`, "
+            f"peak_rss_kb=`{bench.get('peak_rss_kb', 0)}`._",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+# ── Main Cycle Orchestrator ──────────────────────────────────────────────────
+
+
+def run_cycle(
+    *,
+    bin_path: Path = DEFAULT_CERE_MATH_BIN,
+    models_dir: Path = DEFAULT_MODELS_DIR,
+    telemetry_out: Path = DEFAULT_TELEMETRY_OUT,
+    baseline_path: Path = DEFAULT_BASELINE_PATH,
+    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    report_path: Path = DEFAULT_REPORT_PATH,
+    rlvr_out: Path = DEFAULT_RLVR_OUT,
+    iters: int = DEFAULT_BENCH_ITERS,
+    dry_run: bool = False,
+    now_et: str | dt.datetime | None = None,
+    runner: CmdRunner = default_runner,
+) -> dict[str, Any]:
+    """Run one complete CERE Math RSI verification + benchmark + RLVR export cycle."""
+    _guard_baseline_path(baseline_path)
+    now = parse_now_et(now_et)
+    ts_utc = format_utc_iso(now)
+    ts_et = format_et(now)
+    cycle_id = f"cere-math-rsi-{now.astimezone(UTC_TZ).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+
+    verify_res = run_verify_all(
+        bin_path=bin_path,
+        models_dir=models_dir,
+        telemetry_out=telemetry_out,
+        dry_run=dry_run,
+        runner=runner,
+    )
+    bench_res = run_bench(
+        bin_path=bin_path,
+        models_dir=models_dir,
+        iters=iters,
+        telemetry_out=telemetry_out,
+        dry_run=dry_run,
+        runner=runner,
+    )
+
+    # Ensure telemetry sink is populated even when running in fallback mode or mocked runner.
+    if not dry_run and not (verify_res.get("binary_wrote_telemetry") or bench_res.get("binary_wrote_telemetry")):
+        _append_jsonl_rows(
+            telemetry_out,
+            [
+                {
+                    "schema": SCHEMA_TELEMETRY,
+                    "event": "verify_all",
+                    "cycle_id": cycle_id,
+                    "ts_utc": ts_utc,
+                    "ts_et": ts_et,
+                    "mode": verify_res.get("mode"),
+                    "all_pass": bool(verify_res.get("all_pass")),
+                    "s2a_all_pass": bool(verify_res.get("s2a_all_pass")),
+                    "models_verified": sum(1 for m in verify_res.get("models") or [] if m.get("ok", True)),
+                    "wall_ms": verify_res.get("wall_ms"),
+                    "peak_rss_kb": verify_res.get("peak_rss_kb"),
+                },
+                {
+                    "schema": SCHEMA_TELEMETRY,
+                    "event": "bench",
+                    "cycle_id": cycle_id,
+                    "ts_utc": ts_utc,
+                    "ts_et": ts_et,
+                    "mode": bench_res.get("mode"),
+                    "iters": bench_res.get("iters"),
+                    "benchmarks": bench_res.get("benchmarks") or [],
+                    "wall_ms": bench_res.get("wall_ms"),
+                    "peak_rss_kb": bench_res.get("peak_rss_kb"),
+                },
+            ],
+        )
+
+    cmp_info = compare_benchmarks_against_baseline(
+        bench_res.get("benchmarks") or [],
+        baseline_path=baseline_path,
+        now_utc_iso=ts_utc,
+        now_et_str=ts_et,
+        dry_run=dry_run,
+    )
+
+    rlvr_pairs = build_cere_math_rlvr_pairs(verify_res, ts_utc=ts_utc) if verify_res.get("all_pass") else []
+    rlvr_stats = append_deduped_rlvr_pairs(rlvr_pairs, rlvr_out=rlvr_out, dry_run=dry_run)
+
+    models_list = verify_res.get("models") or []
+    models_verified = sum(
+        1
+        for m in models_list
+        if isinstance(m, dict) and m.get("ok", True) is not False and str(m.get("status") or "").lower() != "fail"
+    )
+    graph_ids = [str(m.get("graph_id")) for m in models_list if isinstance(m, dict) and m.get("graph_id")]
+
+    perf_regressed = bool(cmp_info.get("cere_math_perf_regression"))
+    if not verify_res.get("all_pass"):
+        status = "failed_verify"
+    elif not bench_res.get("ok"):
+        status = "failed_bench"
+    elif perf_regressed:
+        status = "regressed"
+    else:
+        status = "dry_run_ok" if dry_run else "ok"
+
+    cycle: dict[str, Any] = {
+        "schema": SCHEMA_CYCLE_LEDGER,
+        "cycle_id": cycle_id,
+        "ts_utc": ts_utc,
+        "ts_et": ts_et,
+        "mode": "dry_run" if dry_run else "live",
+        "status": status,
+        "bin_path": str(bin_path),
+        "models_dir": str(models_dir),
+        "verify_all_pass": bool(verify_res.get("all_pass")),
+        "s2a_all_pass": bool(verify_res.get("s2a_all_pass")),
+        "models_verified": models_verified,
+        "graph_ids": graph_ids,
+        "cere_math_perf_regression": perf_regressed,
+        "bench_overall_verdict": cmp_info.get("overall_verdict"),
+        "regressed_benchmarks": cmp_info.get("regressed_benchmarks") or [],
+        "rlvr_pairs_appended": rlvr_stats["appended_new"],
+        "verify": {
+            k: v for k, v in verify_res.items() if k != "s2a"
+        },
+        "bench": bench_res,
+        "bench_comparison": cmp_info,
+        "rlvr_export": rlvr_stats,
+        "written": rlvr_stats["appended_new"] + (2 if not dry_run else 0),
+    }
+
+    if not dry_run:
+        _append_jsonl_rows(ledger_path, [cycle])
+        _atomic_write_text(report_path, render_report_md(cycle))
+        cycle["ledger_path"] = str(ledger_path)
+        cycle["report_path"] = str(report_path)
+        cycle["telemetry_out"] = str(telemetry_out)
+
+    return cycle
+
+
+# ── Hermetic Self-Test Suite (Zero Mutations to /var/lib/axon-forge) ─────────
+
+
+def _make_sample_s2a() -> dict[str, Any]:
+    return {
+        "schema": "cere.math.software.s2a/v1",
+        "all_pass": True,
+        "safetensors_valid": {
+            "contract_name": "s2a.safetensors.range_contract.v1",
+            "outcome": "Proved",
+            "non_vacuous": True,
+            "receipt_hash": "sha256:00bdd6ded6d5c198",
+            "accept_branch_witness": "concrete_accept(header_len=16,file_size=64)=>ok",
+            "termination_variant": "finite_pass_no_abort",
+        },
+        "safetensors_overflow_rejected": {
+            "contract_name": "s2a.safetensors.range_contract.v1",
+            "outcome": "Disproved",
+            "non_vacuous": True,
+            "receipt_hash": "sha256:27795e646e5c092d",
+            "violation_reason": "header_len (18446744073709551613) exceeds max_header_bytes (16777216)",
+        },
+        "capture_bound_valid": {
+            "contract_name": "s2a.plan.capture_bound_bytes.v1",
+            "outcome": "Proved",
+            "non_vacuous": True,
+            "receipt_hash": "sha256:13b377f41dda671e",
+            "accept_branch_witness": "concrete_accept(elements=1024,elem_bytes=4,cap=4096)=>ok(4096)",
+            "termination_variant": "constant_time_total_checked_mul",
+        },
+        "capture_bound_overflow_rejected": {
+            "contract_name": "s2a.plan.capture_bound_bytes.v1",
+            "outcome": "Disproved",
+            "non_vacuous": True,
+            "receipt_hash": "sha256:fde3383dbee8914f",
+            "violation_reason": "checked_mul overflow: elements (18446744073709551615) * elem_bytes (4) > u64::MAX",
+        },
+    }
+
+
+class _CereMathRSISelfTest(unittest.TestCase):
+    def test_native_verify_all_bench_baseline_regression_and_rlvr_dedup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cere_math_rsi_native_") as td:
+            root = Path(td)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "inkling-2-mini.json").write_text("{}", encoding="utf-8")
+            telem = root / "cere_math_telemetry.jsonl"
+            baseline = root / "cere_math_perf_baseline.json"
+            ledger = root / "cere_math_rsi_ledger.jsonl"
+            report = root / "CERE_MATH_RSI_REPORT.md"
+            rlvr = root / "cere_math_rlvr_pairs.jsonl"
+
+            bench_state = {"import_ms": 4.0, "s2a_ms": 1.0}
+
+            def mock_native(argv: list[str], timeout_s: int) -> CmdResult:
+                _ = timeout_s
+                sub = argv[1]
+                if sub == "verify-all":
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps(
+                            {
+                                "all_pass": True,
+                                "s2a_all_pass": True,
+                                "wall_ms": 6.2,
+                                "peak_rss_kb": 18432,
+                                "models": [
+                                    {
+                                        "model_id": "inkling-2-mini",
+                                        "model_type": "inkling2_loop",
+                                        "graph_id": "sha256:dde697b47c8796be",
+                                        "num_physical_layers": 24,
+                                        "num_logical_visits": 48,
+                                        "state_slots": 3,
+                                        "vocab_size": 201024,
+                                        "unpadded_vocab_size": 200058,
+                                        "ok": True,
+                                    }
+                                ],
+                            }
+                        ),
+                        "stderr": "",
+                        "wall_ms": 6.2,
+                    }
+                if sub == "software":
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps(_make_sample_s2a()),
+                        "stderr": "",
+                        "wall_ms": 1.1,
+                    }
+                if sub == "bench":
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps(
+                            {
+                                "schema": SCHEMA_BENCH,
+                                "peak_rss_kb": 19000,
+                                "benchmarks": [
+                                    {
+                                        "name": "import_inkling-2-mini",
+                                        "median_ms": bench_state["import_ms"],
+                                        "p95_ms": bench_state["import_ms"] * 1.1,
+                                        "ops_per_sec": round(1000.0 / bench_state["import_ms"], 2),
+                                    },
+                                    {
+                                        "name": "software_check_s2a",
+                                        "median_ms": bench_state["s2a_ms"],
+                                        "p95_ms": bench_state["s2a_ms"] * 1.1,
+                                        "ops_per_sec": round(1000.0 / bench_state["s2a_ms"], 2),
+                                    },
+                                ],
+                            }
+                        ),
+                        "stderr": "",
+                        "wall_ms": 20.0,
+                    }
+                return {"ok": False, "returncode": 2, "stdout": "", "stderr": f"unknown {argv}", "wall_ms": 1.0}
+
+            # 1. Dry-run MUST NOT mutate any file
+            c_dry = run_cycle(
+                bin_path=Path("/fake/cere-math"),
+                models_dir=models_dir,
+                telemetry_out=telem,
+                baseline_path=baseline,
+                ledger_path=ledger,
+                report_path=report,
+                rlvr_out=rlvr,
+                dry_run=True,
+                now_et="2026-12-04T20:10:00-05:00",
+                runner=mock_native,
+            )
+            self.assertEqual(c_dry["status"], "dry_run_ok")
+            self.assertFalse(baseline.exists())
+            self.assertFalse(ledger.exists())
+            self.assertFalse(report.exists())
+            self.assertFalse(rlvr.exists())
+            self.assertFalse(telem.exists())
+
+            # 2. First live run initializes baseline and exports 3 RLVR pairs
+            c1 = run_cycle(
+                bin_path=Path("/fake/cere-math"),
+                models_dir=models_dir,
+                telemetry_out=telem,
+                baseline_path=baseline,
+                ledger_path=ledger,
+                report_path=report,
+                rlvr_out=rlvr,
+                dry_run=False,
+                now_et="2026-12-04T20:10:00-05:00",
+                runner=mock_native,
+            )
+            self.assertEqual(c1["status"], "ok")
+            self.assertEqual(c1["bench_comparison"]["baseline_status"], "initialized")
+            self.assertFalse(c1["cere_math_perf_regression"])
+            self.assertEqual(c1["rlvr_pairs_appended"], 3)
+            self.assertTrue(baseline.is_file())
+            self.assertTrue(telem.is_file())
+            self.assertIn("EST", report.read_text(encoding="utf-8"))
+
+            # 3. Small absolute jump (>15% of 1.0ms = +0.3ms <= 0.5ms) MUST NOT flag REGRESSED
+            bench_state["s2a_ms"] = 1.3
+            c2 = run_cycle(
+                bin_path=Path("/fake/cere-math"),
+                models_dir=models_dir,
+                telemetry_out=telem,
+                baseline_path=baseline,
+                ledger_path=ledger,
+                report_path=report,
+                rlvr_out=rlvr,
+                dry_run=False,
+                now_et="2026-12-04T23:10:00-05:00",
+                runner=mock_native,
+            )
+            self.assertEqual(c2["status"], "ok")
+            self.assertFalse(c2["cere_math_perf_regression"])
+            self.assertEqual(c2["rlvr_pairs_appended"], 0)
+            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 3)
+
+            # 4. Real regression (>15% AND >0.5ms: 4.0ms -> 5.0ms = +25% and +1.0ms) MUST flag REGRESSED
+            bench_state["import_ms"] = 5.0
+            c3 = run_cycle(
+                bin_path=Path("/fake/cere-math"),
+                models_dir=models_dir,
+                telemetry_out=telem,
+                baseline_path=baseline,
+                ledger_path=ledger,
+                report_path=report,
+                rlvr_out=rlvr,
+                dry_run=False,
+                now_et="2026-12-05T02:10:00-05:00",
+                runner=mock_native,
+            )
+            self.assertEqual(c3["status"], "regressed")
+            self.assertTrue(c3["cere_math_perf_regression"])
+            self.assertEqual(len(c3["regressed_benchmarks"]), 1)
+            self.assertEqual(c3["regressed_benchmarks"][0]["name"], "import_inkling-2-mini")
+            self.assertIn("REGRESSED", report.read_text(encoding="utf-8"))
+
+    def test_graceful_fallback_for_older_binary_without_verify_all_or_bench(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cere_math_rsi_fallback_") as td:
+            root = Path(td)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "inkling-2-mini.json").write_text("{}", encoding="utf-8")
+
+            def old_bin_runner(argv: list[str], timeout_s: int) -> CmdResult:
+                _ = timeout_s
+                sub = argv[1]
+                if sub in ("verify-all", "bench"):
+                    return {
+                        "ok": False,
+                        "returncode": 2,
+                        "stdout": "",
+                        "stderr": f"invalid_input: unknown subcommand '{sub}'; run `cere-math --help`",
+                        "wall_ms": 0.5,
+                    }
+                if sub == "doctor":
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps({"schema": "cere.math.doctor/v1", "status": "ok"}),
+                        "stderr": "",
+                        "wall_ms": 1.2,
+                    }
+                if sub == "import":
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps(
+                            {
+                                "schema": "cere.math.import/v1",
+                                "model_id": "inkling-2-mini",
+                                "model_type": "inkling2_loop",
+                                "graph_id": "sha256:dde697b4",
+                                "num_physical_layers": 24,
+                                "num_logical_visits": 48,
+                                "state_slots": 3,
+                                "vocab_size": 201024,
+                                "unpadded_vocab_size": 200058,
+                            }
+                        ),
+                        "stderr": "",
+                        "wall_ms": 2.4,
+                    }
+                if sub == "software":
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps(_make_sample_s2a()),
+                        "stderr": "",
+                        "wall_ms": 1.5,
+                    }
+                return {"ok": False, "returncode": 1, "stdout": "", "stderr": "unexpected", "wall_ms": 1.0}
+
+            res = run_cycle(
+                bin_path=Path("/fake/old-cere-math"),
+                models_dir=models_dir,
+                telemetry_out=root / "telem.jsonl",
+                baseline_path=root / "cere_math_perf_baseline.json",
+                ledger_path=root / "ledger.jsonl",
+                report_path=root / "REPORT.md",
+                rlvr_out=root / "rlvr.jsonl",
+                iters=2,
+                dry_run=False,
+                now_et="2026-12-04T20:10:00-05:00",
+                runner=old_bin_runner,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["verify"]["mode"], "fallback_doctor_import_s2a")
+            self.assertEqual(res["bench"]["mode"], "fallback_cli_bench")
+            self.assertTrue(res["verify_all_pass"])
+            self.assertTrue(res["s2a_all_pass"])
+            self.assertEqual(res["models_verified"], 1)
+            self.assertEqual(res["rlvr_pairs_appended"], 3)
+
+    def test_refuses_touching_axon_tools_perf_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forbidden = Path(td) / "axon_tools_perf_baseline.json"
+            with self.assertRaises(CereMathSafetyError):
+                compare_benchmarks_against_baseline(
+                    [{"name": "doctor", "median_ms": 1.0}],
+                    baseline_path=forbidden,
+                    now_utc_iso="2026-12-05T00:00:00Z",
+                    now_et_str="2026-12-04 19:00:00 EST",
+                )
+
+
+def run_self_tests() -> dict[str, Any]:
+    t0 = time.perf_counter()
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(_CereMathRSISelfTest)
+    stream = open(os.devnull, "w", encoding="utf-8")
+    try:
+        res = unittest.TextTestRunner(stream=stream, verbosity=1).run(suite)
+    finally:
+        stream.close()
+    return {
+        "self_test": "PASS" if res.wasSuccessful() else "FAIL",
+        "component": "cere_math_rsi_runner",
+        "tests_run": res.testsRun,
+        "failures": len(res.failures),
+        "errors": len(res.errors),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cere-math-rsi-runner",
+        description="Run cere-math verify-all + bench + baseline regression guard + RLVR/DPO export (pure CPU).",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Run read-only without mutating /var/lib/axon-forge.")
+    p.add_argument("--self-test", action="store_true", help="Run hermetic self-test suite (zero mutations).")
+    p.add_argument("--json", action="store_true", help="Emit full JSON cycle summary to stdout.")
+    p.add_argument("--bin", type=Path, default=DEFAULT_CERE_MATH_BIN, dest="bin_path")
+    p.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
+    p.add_argument("--iters", type=int, default=DEFAULT_BENCH_ITERS)
+    p.add_argument("--telemetry-out", type=Path, default=DEFAULT_TELEMETRY_OUT)
+    p.add_argument("--baseline-path", type=Path, default=DEFAULT_BASELINE_PATH)
+    p.add_argument("--ledger-path", type=Path, default=DEFAULT_LEDGER_PATH)
+    p.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH)
+    p.add_argument("--rlvr-out", type=Path, default=DEFAULT_RLVR_OUT)
+    p.add_argument("--now-et", default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.self_test:
+        res = run_self_tests()
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["self_test"] == "PASS" else 1
+
+    cycle = run_cycle(
+        bin_path=args.bin_path,
+        models_dir=args.models_dir,
+        telemetry_out=args.telemetry_out,
+        baseline_path=args.baseline_path,
+        ledger_path=args.ledger_path,
+        report_path=args.report_path,
+        rlvr_out=args.rlvr_out,
+        iters=args.iters,
+        dry_run=bool(args.dry_run),
+        now_et=args.now_et,
+    )
+
+    if args.json:
+        print(json.dumps(cycle, indent=2, sort_keys=True))
+    else:
+        print(
+            f"[cere-math-rsi-runner] {cycle['ts_et']} | mode={cycle['mode']} | status={cycle['status']} | "
+            f"verify_all_pass={cycle['verify_all_pass']} s2a_all_pass={cycle['s2a_all_pass']} "
+            f"models={cycle['models_verified']} | bench={cycle['bench_overall_verdict']} "
+            f"perf_regression={cycle['cere_math_perf_regression']} | "
+            f"rlvr_new={cycle['rlvr_pairs_appended']}"
+        )
+    return 0 if cycle["verify_all_pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
