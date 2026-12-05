@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import difflib
 import hashlib
 import json
 import math
@@ -88,6 +89,9 @@ SCHEMA_STATE = "axon.compiler_curriculum.state/1"
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/looped_coder_data/compiler_curriculum")
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/COMPILER_CURRICULUM_REPORT.md")
 DEFAULT_AXON_BIN = Path("/home/cklaus/projects/axon/target/release/axon")
+DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
+DEFAULT_ORACLE_RLVR_PATH = Path("/var/lib/axon-forge/trainloop-intake/cere_math_oracle_rlvr.jsonl")
+DEFAULT_CERE_MATH_TELEMETRY_PATH = Path("/var/lib/axon-forge/telemetry/cere_math_telemetry.jsonl")
 
 OPT_FILENAME = "compiler_curriculum_opt_dapo.jsonl"
 REPAIR_FILENAME = "compiler_curriculum_repair_multiturn.jsonl"
@@ -2873,6 +2877,7 @@ def render_curriculum_report(
         "|---|---:|---:|",
         f"| Verified Optimization DAPO Pairs (`WrongAcc == 0`) | {run_opt} | {len(all_opt_rows)} |",
         f"| Verified Multi-Turn Repair Pairs (`diag_steer`) | {run_rep} | {len(all_repair_rows)} |",
+        f"| Oracle-Verified Rust RLVR Pairs (`cere-math oracle-teacher`) | {int(summary.get('oracle_rlvr_pairs_emitted') or 0)} | — |",
         f"| Mean Measured Speedup (`>= {summary['min_speedup']}x`) | {summary['mean_speedup_x']:.2f}x | {cum_mean_sp:.2f}x |",
         f"| Max Measured Speedup | {summary['max_speedup_x']:.2f}x | {cum_max_sp:.2f}x |",
         f"| Rejected Candidates (Fail-Closed Gate) | {summary['rejected_count']} | {summary['total_rejected']} |",
@@ -2932,6 +2937,258 @@ def write_report_atomic(report_path: Path, content: str) -> None:
 
 
 # ===========================================================================
+# Pillar #3: §31 Formal Oracle-as-Teacher Batch Helper (`cere-math oracle-teacher`)
+# ===========================================================================
+
+
+def _extract_added_diff_lines(before_code: str, after_code: str) -> list[str]:
+    diff_lines = difflib.unified_diff(
+        str(before_code or "").splitlines(),
+        str(after_code or "").splitlines(),
+        fromfile="before.rs",
+        tofile="after.rs",
+        lineterm="",
+    )
+    added: list[str] = []
+    for ln in diff_lines:
+        if ln.startswith("+++"):
+            continue
+        if ln.startswith("+"):
+            added.append(ln[1:])
+    if not added and after_code:
+        added = [ln for ln in str(after_code).splitlines() if ln.strip()][:8]
+    return added
+
+
+def build_oracle_patch_spec_from_repair(record: dict[str, Any]) -> dict[str, Any]:
+    """Convert a generated Rust repair task/record into a CMATH-001 §31 `OraclePatchSpec` JSON."""
+    task_id = str(
+        record.get("task_id")
+        or record.get("pair_id")
+        or record.get("id")
+        or record.get("fn_name")
+        or "rust_repair_task"
+    )
+    fn_name = str(record.get("fn_name") or task_id)
+    raw_paths = record.get("changed_paths")
+    if isinstance(raw_paths, list) and raw_paths:
+        changed_paths = [str(p) for p in raw_paths]
+    else:
+        changed_paths = [f"src/{fn_name}.rs"]
+
+    raw_added = record.get("added_lines")
+    if isinstance(raw_added, list):
+        added_lines = [str(ln) for ln in raw_added]
+    else:
+        before = str(record.get("buggy_attempt") or record.get("buggy_code") or "")
+        after = str(record.get("verified_fixed_code") or record.get("fixed_code") or "")
+        added_lines = _extract_added_diff_lines(before, after)
+
+    pc = str(record.get("path_condition") or f"rust_repair == {fn_name} && borrow_safe")
+    sp = str(record.get("safety_property") or "wrong_acc == 0 && checked_bounds && patch_hygiene")
+    delta = str(record.get("proposed_delta") or f"(({pc}) AND NOT ({sp}))")
+    st_ranges = record.get("safetensors_ranges")
+    ranges = [[int(a), int(b)] for a, b in st_ranges] if isinstance(st_ranges, list) else [[0, 256], [256, 512]]
+
+    return {
+        "task_id": task_id,
+        "changed_paths": changed_paths,
+        "added_lines": added_lines,
+        "path_condition": pc,
+        "safety_property": sp,
+        "proposed_delta": delta,
+        "safetensors_header_len": int(record.get("safetensors_header_len", 128)),
+        "safetensors_file_size": int(record.get("safetensors_file_size", 1024)),
+        "safetensors_ranges": ranges,
+        "capture_elements": int(record.get("capture_elements", 1024)),
+        "capture_elem_bytes": int(record.get("capture_elem_bytes", 4)),
+        "capture_max_bytes": int(record.get("capture_max_bytes", 8192)),
+    }
+
+
+def _parse_oracle_json(stdout: str) -> dict[str, Any] | None:
+    s = str(stdout or "").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        idx = s.find("{")
+        if idx >= 0:
+            try:
+                obj = json.loads(s[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                return None
+    return None
+
+
+def run_cere_math_oracle_teacher_batch(
+    repair_records: list[dict[str, Any]],
+    *,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    emit_rlvr_path: Path | None = DEFAULT_ORACLE_RLVR_PATH,
+    telemetry_out_path: Path | None = DEFAULT_CERE_MATH_TELEMETRY_PATH,
+    rust_only: bool = True,
+    executor: Callable[[list[str], int], dict[str, Any]] | None = None,
+    enabled: bool = True,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Feed generated Rust repair tasks/diffs through `cere-math oracle-teacher --emit-rlvr ...`.
+
+    - Fail-soft when disabled or `cere-math` binary is missing (clean offline tests).
+    - Records oracle-verified accepted/rejected counts and emitted RLVR pair counts.
+    """
+    t0 = time.perf_counter()
+    bin_path = Path(cere_math_bin)
+    if not enabled:
+        return {
+            "ok": True,
+            "oracle_enabled": False,
+            "status": "skipped_disabled",
+            "evaluated": 0,
+            "accepted": 0,
+            "rejected": 0,
+            "rlvr_pairs_emitted": 0,
+            "wall_ms": 0.0,
+            "emit_rlvr_path": str(emit_rlvr_path) if emit_rlvr_path else None,
+            "bin_path": str(bin_path),
+            "receipts": [],
+        }
+
+    if executor is None and not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return {
+            "ok": True,
+            "oracle_enabled": False,
+            "status": "skipped_binary_missing",
+            "evaluated": 0,
+            "accepted": 0,
+            "rejected": 0,
+            "rlvr_pairs_emitted": 0,
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "emit_rlvr_path": str(emit_rlvr_path) if emit_rlvr_path else None,
+            "bin_path": str(bin_path),
+            "receipts": [],
+        }
+
+    eligible: list[dict[str, Any]] = []
+    for rec in repair_records:
+        if not isinstance(rec, dict):
+            continue
+        if rust_only:
+            lang = str(rec.get("language") or "").strip().lower()
+            paths = rec.get("changed_paths") or []
+            has_rs_path = isinstance(paths, list) and any(str(p).endswith(".rs") for p in paths)
+            if lang != "rust" and not has_rs_path:
+                continue
+        eligible.append(rec)
+
+    if not eligible:
+        return {
+            "ok": True,
+            "oracle_enabled": True,
+            "status": "no_rust_repair_tasks",
+            "evaluated": 0,
+            "accepted": 0,
+            "rejected": 0,
+            "rlvr_pairs_emitted": 0,
+            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "emit_rlvr_path": str(emit_rlvr_path) if emit_rlvr_path else None,
+            "bin_path": str(bin_path),
+            "receipts": [],
+        }
+
+    def _run(argv: list[str], to: int) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=to, check=False)
+            return {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "stdout": proc.stdout or "",
+                "stderr": proc.stderr or "",
+            }
+        except OSError as exc:
+            return {"ok": False, "returncode": 127, "stdout": "", "stderr": str(exc)}
+        except subprocess.TimeoutExpired as exc:
+            return {"ok": False, "returncode": 124, "stdout": str(exc.stdout or ""), "stderr": f"timeout {to}s"}
+
+    exec_fn = executor or _run
+    accepted = 0
+    rejected = 0
+    rlvr_emitted = 0
+    receipts: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="ccg_cere_math_oracle_") as td:
+        td_path = Path(td)
+        for idx, rec in enumerate(eligible):
+            spec = build_oracle_patch_spec_from_repair(rec)
+            patch_file = td_path / f"repair_{idx}.json"
+            patch_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+            argv = [str(bin_path), "oracle-teacher", "--patch-diff", str(patch_file)]
+            if emit_rlvr_path is not None:
+                argv.extend(["--emit-rlvr", str(emit_rlvr_path)])
+            argv.append("--json")
+            if telemetry_out_path is not None:
+                argv.extend(["--telemetry-out", str(telemetry_out_path)])
+
+            res = exec_fn(argv, timeout_s)
+            rc = int(res.get("returncode") if res.get("returncode") is not None else res.get("rc", -1))
+            if rc == 127 and not bin_path.is_file():
+                return {
+                    "ok": True,
+                    "oracle_enabled": False,
+                    "status": "skipped_binary_missing",
+                    "evaluated": len(receipts),
+                    "accepted": accepted,
+                    "rejected": rejected,
+                    "rlvr_pairs_emitted": rlvr_emitted,
+                    "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "emit_rlvr_path": str(emit_rlvr_path) if emit_rlvr_path else None,
+                    "bin_path": str(bin_path),
+                    "receipts": receipts,
+                }
+
+            parsed = _parse_oracle_json(str(res.get("stdout") or ""))
+            is_acc = (rc == 0) and bool(res.get("ok")) and (bool(parsed.get("accepted")) if parsed is not None else False)
+            if is_acc:
+                accepted += 1
+            else:
+                rejected += 1
+            emitted_n = int((parsed or {}).get("rlvr_pairs_emitted") or 0)
+            rlvr_emitted += emitted_n
+            receipts.append(
+                parsed
+                if parsed is not None
+                else {
+                    "task_id": spec["task_id"],
+                    "accepted": False,
+                    "returncode": rc,
+                    "violations": [str(res.get("stderr") or f"rc={rc}")[:240]],
+                    "rlvr_pairs_emitted": 0,
+                }
+            )
+
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "ok": rejected == 0,
+        "oracle_enabled": True,
+        "status": "ok" if rejected == 0 else "partial_or_rejected",
+        "evaluated": len(eligible),
+        "accepted": accepted,
+        "rejected": rejected,
+        "rlvr_pairs_emitted": rlvr_emitted,
+        "wall_ms": wall_ms,
+        "emit_rlvr_path": str(emit_rlvr_path) if emit_rlvr_path else None,
+        "bin_path": str(bin_path),
+        "receipts": receipts,
+    }
+
+
+# ===========================================================================
 # Main Curriculum Generator Orchestrator
 # ===========================================================================
 
@@ -2947,6 +3204,10 @@ def generate_curriculum(
     axon_bin: Path | str | None = None,
     dry_run: bool = False,
     min_fuzz_cases: int = MIN_FUZZ_CASES,
+    cere_math_oracle: bool | None = None,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    oracle_rlvr_path: Path | None = None,
+    cere_math_telemetry_path: Path | None = None,
 ) -> dict[str, Any]:
     """Generate, mathematically verify, deduplicate, and persist fresh curriculum pairs."""
     t0 = time.perf_counter()
@@ -3083,6 +3344,35 @@ def generate_curriculum(
     opt_path = out_dir / OPT_FILENAME
     rep_path = out_dir / REPAIR_FILENAME
 
+    # Pillar #3: Optional §31 Formal Oracle-as-Teacher batch over generated Rust repair tasks
+    oracle_should_run = (
+        bool(cere_math_oracle)
+        if cere_math_oracle is not None
+        else (Path(cere_math_bin).is_file() and os.access(cere_math_bin, os.X_OK))
+    )
+    if dry_run:
+        resolved_oracle_rlvr: Path | None = None
+        resolved_oracle_tele: Path | None = None
+    else:
+        resolved_oracle_rlvr = oracle_rlvr_path or (
+            DEFAULT_ORACLE_RLVR_PATH
+            if out_dir == DEFAULT_OUT_DIR
+            else (out_dir / "cere_math_oracle_rlvr.jsonl")
+        )
+        resolved_oracle_tele = cere_math_telemetry_path or (
+            DEFAULT_CERE_MATH_TELEMETRY_PATH
+            if out_dir == DEFAULT_OUT_DIR
+            else (out_dir / "cere_math_telemetry.jsonl")
+        )
+    oracle_summary = run_cere_math_oracle_teacher_batch(
+        repair_records,
+        cere_math_bin=cere_math_bin,
+        emit_rlvr_path=resolved_oracle_rlvr,
+        telemetry_out_path=resolved_oracle_tele,
+        rust_only=True,
+        enabled=oracle_should_run,
+    )
+
     if not dry_run:
         append_jsonl_rows(opt_path, opt_records)
         append_jsonl_rows(rep_path, repair_records)
@@ -3116,6 +3406,9 @@ def generate_curriculum(
         "opt_verified": len(opt_records),
         "repair_verified": len(repair_records),
         "total_verified_this_run": len(opt_records) + len(repair_records),
+        "oracle_verified_rust_repairs": int(oracle_summary.get("accepted") or 0),
+        "oracle_rlvr_pairs_emitted": int(oracle_summary.get("rlvr_pairs_emitted") or 0),
+        "cere_math_oracle": oracle_summary,
         "wrong_acc_leaked": 0,
         "rejected_count": len(rejected_details),
         "total_rejected": total_rejected,
@@ -3154,6 +3447,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for JSONL & state")
     ap.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH, help="ET Markdown telemetry report path")
     ap.add_argument("--axon-bin", type=Path, default=None, help="Optional path to `axon` compiler binary")
+    ap.add_argument(
+        "--cere-math-oracle",
+        action="store_true",
+        default=None,
+        help="Run Pillar #3 cere-math oracle-teacher over generated Rust repairs (auto-enabled when binary exists)",
+    )
+    ap.add_argument(
+        "--no-cere-math-oracle",
+        action="store_true",
+        default=False,
+        help="Disable Pillar #3 cere-math oracle-teacher batch",
+    )
+    ap.add_argument("--cere-math-bin", type=Path, default=DEFAULT_CERE_MATH_BIN, help="Path to cere-math binary")
+    ap.add_argument("--oracle-rlvr-out", type=Path, default=None, help="Output JSONL path for oracle-teacher RLVR pairs")
     ap.add_argument("--dry-run", action="store_true", help="Run full CPU verification without writing output files")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON summary to stdout")
     return ap
@@ -3161,6 +3468,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    oracle_flag: bool | None = False if args.no_cere_math_oracle else args.cere_math_oracle
     summary = generate_curriculum(
         count=max(1, int(args.count)),
         seed=args.seed,
@@ -3170,6 +3478,9 @@ def main(argv: list[str] | None = None) -> int:
         report_path=args.report_path,
         axon_bin=args.axon_bin,
         dry_run=bool(args.dry_run),
+        cere_math_oracle=oracle_flag,
+        cere_math_bin=args.cere_math_bin,
+        oracle_rlvr_path=args.oracle_rlvr_out,
     )
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
