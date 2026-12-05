@@ -1069,6 +1069,7 @@ def mine_coding_failure_recoveries(
         "compiler_curriculum_opt": 0,
         "cere_math_rlvr": 0,
         "agy_frontier": 0,
+        "agy_frontier_repair": 0,
     }
 
     if superopt_dapo_path is None:
@@ -1154,12 +1155,45 @@ def mine_coding_failure_recoveries(
     raw_items.extend(m_curr_opt)
 
     m_cere_math = _mine_from_cere_math_rlvr(resolved_cere_math)
+    for it in m_cere_math:
+        if it.get("verified", True):
+            it["verifier_backed"] = True
     by_source_counts["cere_math_rlvr"] = len(m_cere_math)
     raw_items.extend(m_cere_math)
 
     m_agy = _mine_from_agy_frontier_dapo(resolved_agy_dapo)
+    for it in m_agy:
+        if it.get("verified", True):
+            it["verifier_backed"] = True
     by_source_counts["agy_frontier"] = len(m_agy)
     raw_items.extend(m_agy)
+
+    agy_repair_path = resolved_agy_dapo.parent / "agy_frontier_repair_pairs.jsonl"
+    if not agy_repair_path.is_file() and intake_dir == DEFAULT_INTAKE_DIR:
+        agy_repair_path = DEFAULT_AGY_REPAIR_PATH
+    m_agy_rep: list[dict[str, Any]] = []
+    if agy_repair_path.is_file():
+        for r in _read_jsonl(agy_repair_path, max_rows=2000):
+            if _is_poisoned_wrong_acc(r):
+                continue
+            prompt = str(r.get("prompt") or "").strip()
+            cho = str(r.get("chosen") or r.get("fixed_code") or "").strip()
+            rej = str(r.get("rejected") or r.get("failing_code") or "").strip()
+            if len(prompt) >= 16 and len(cho) >= 12 and len(rej) >= 8 and cho != rej:
+                m_agy_rep.append(
+                    {
+                        "source": "agy_frontier_repair",
+                        "bucket": str(r.get("bucket") or "agy_frontier_repair"),
+                        "prompt": prompt,
+                        "chosen_raw": cho,
+                        "rejected_raw": rej,
+                        "rejected_truncated": False,
+                        "verified": True,
+                        "verifier_backed": True,
+                    }
+                )
+    by_source_counts["agy_frontier_repair"] = len(m_agy_rep)
+    raw_items.extend(m_agy_rep)
 
     m_intake = _mine_from_intake(intake_dir)
     by_source_counts["intake"] = len(m_intake)
@@ -1169,11 +1203,21 @@ def mine_coding_failure_recoveries(
     by_source_counts["loopgate_tee"] = len(m_tee)
     raw_items.extend(m_tee)
 
-    m_cb = _mine_from_bench_dir(compilebench_dir, "compilebench")
+    resolved_cb = (
+        compilebench_dir
+        if compilebench_dir.is_dir()
+        else Path("/home/cklaus/projects/aicoding/compilebench/results")
+    )
+    m_cb = _mine_from_bench_dir(resolved_cb, "compilebench")
     by_source_counts["compilebench"] = len(m_cb)
     raw_items.extend(m_cb)
 
-    m_hb = _mine_from_bench_dir(harnessbench_dir, "harnessbench")
+    resolved_hb = (
+        harnessbench_dir
+        if harnessbench_dir.is_dir()
+        else Path("/home/cklaus/projects/aicoding/harnessbench/results")
+    )
+    m_hb = _mine_from_bench_dir(resolved_hb, "harnessbench")
     by_source_counts["harnessbench"] = len(m_hb)
     raw_items.extend(m_hb)
 

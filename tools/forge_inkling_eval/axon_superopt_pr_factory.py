@@ -111,6 +111,10 @@ def ensure_cargo_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
         if b not in parts and Path(b).is_dir():
             parts.insert(0, b)
     env["PATH"] = ":".join(parts)
+    # Route $0 local `micode exec --model claude-fusen-local` through Loopgate gateway (:3456)
+    # instead of direct Anthropic cloud API (which rejects local alias with HTTP 404).
+    if not env.get("ANTHROPIC_BASE_URL"):
+        env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:3456"
     if extra_env:
         env.update(extra_env)
     return env

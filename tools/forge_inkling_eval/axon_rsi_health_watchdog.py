@@ -171,7 +171,7 @@ MONITORED_LOOPS: tuple[dict[str, Any], ...] = (
     {
         "service": "axon-agy-harvester.service",
         "timer": "axon-agy-harvester.timer",
-        "sink": "telemetry/agy_escalations.jsonl",
+        "sink": "looped_coder_data/agy_frontier/agy_frontier_dapo_pairs.jsonl",
         "sla_hours": 12.0,
         "zero_output_patterns": [],
     },
@@ -866,6 +866,26 @@ def check_cere_nightly_and_unit_failures(
             "active_state": active,
             "last_exit": info.get("ExecMainExitTimestamp", ""),
         }
+        nightly_detail = ""
+        if is_cere_nightly:
+            nightly_dir = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/nightly")
+            if nightly_dir.is_dir():
+                jsons = sorted(nightly_dir.glob("20*.json"))
+                if jsons:
+                    try:
+                        nd = json.loads(jsons[-1].read_text(encoding="utf-8"))
+                        suites = nd.get("suites") if isinstance(nd, dict) else (nd if isinstance(nd, list) else [])
+                        if isinstance(suites, list):
+                            n_pass = sum(1 for s in suites if isinstance(s, dict) and s.get("rc") == 0)
+                            failed_names = [str(s.get("suite") or s.get("name")) for s in suites if isinstance(s, dict) and s.get("rc") == 1]
+                            refused_names = [str(s.get("suite") or s.get("name")) for s in suites if isinstance(s, dict) and s.get("rc") == 3]
+                            entry["nightly_report"] = str(jsons[-1])
+                            entry["nightly_pass"] = n_pass
+                            entry["nightly_failed_suites"] = failed_names[:10]
+                            entry["nightly_refused_suites"] = refused_names[:10]
+                            nightly_detail = f" [pass={n_pass}, fail={failed_names[:5]}, refused={len(refused_names)}]"
+                    except Exception:
+                        pass
         failures.append(entry)
         findings.append(
             Finding(
@@ -876,11 +896,14 @@ def check_cere_nightly_and_unit_failures(
                 summary=(
                     f"{unit} last exited with non-zero status rc={rc_val} "
                     f"(Result={result or 'unknown'}, ActiveState={active}, "
-                    f"exit={info.get('ExecMainExitTimestamp', 'unknown')})"
+                    f"exit={info.get('ExecMainExitTimestamp', 'unknown')}){nightly_detail}"
                 ),
                 evidence=entry,
                 recommended_action=(
-                    f"Run `journalctl -u {unit} -n 60 --no-pager` to diagnose failure."
+                    f"Inspect failing suite logs in /home/cklaus/projects/aicoding/cere/wt/tmp/nightly/ "
+                    f"or run `journalctl -u {unit} -n 60 --no-pager`."
+                    if is_cere_nightly
+                    else f"Run `journalctl -u {unit} -n 60 --no-pager` to diagnose failure."
                 ),
             )
         )
@@ -1454,7 +1477,7 @@ class _WatchdogSelfTest(unittest.TestCase):
                 "telemetry/pipeline_spans.jsonl",
                 "telemetry/looped_rsi_ledger.jsonl",
                 "telemetry/fleet_rsi_sync_ledger.jsonl",
-                "telemetry/agy_escalations.jsonl",
+                "looped_coder_data/agy_frontier/agy_frontier_dapo_pairs.jsonl",
                 "telemetry/autoresearch_axon_ledger.jsonl",
                 "telemetry/COMPILER_CURRICULUM_REPORT.md",
                 "telemetry/daily_trend.jsonl",
@@ -1508,7 +1531,7 @@ class _WatchdogSelfTest(unittest.TestCase):
                 "telemetry/pipeline_spans.jsonl",
                 "telemetry/looped_rsi_ledger.jsonl",
                 "telemetry/fleet_rsi_sync_ledger.jsonl",
-                "telemetry/agy_escalations.jsonl",
+                "looped_coder_data/agy_frontier/agy_frontier_dapo_pairs.jsonl",
                 "telemetry/autoresearch_axon_ledger.jsonl",
                 "telemetry/COMPILER_CURRICULUM_REPORT.md",
                 "telemetry/daily_trend.jsonl",
