@@ -227,8 +227,15 @@ def latest_compilebench_run(compilebench_dir: Path) -> Path | None:
 
 
 _USE_IMPORT_RE = re.compile(r"^\s*use\s+", re.MULTILINE)
-# Multi-file harness fixtures / deliberate-failure demos: never standalone-checkable.
-NON_STANDALONE_AXON_MODULES = frozenset({"contained_violation.ax"})
+# Multi-file harness fixtures / deliberate-failure security demos: never standalone-positive checkable.
+NON_STANDALONE_AXON_MODULES = frozenset({
+    "contained_violation.ax",
+    "agent_task_evil.ax",
+    "agent_task_subtle.ax",
+    "agent_task_llm_generated.ax",
+})
+_NEGATIVE_AXON_PATH_PARTS = frozenset({".archive", "fixtures", "cve", "target", ".git"})
+_NEGATIVE_AXON_NAME_FRAGMENTS = ("bad_", "_fail", "fail_", "_error", "errors", "violation", "invalid")
 
 
 def resolve_axon_bin(axon_root: Path, compilebench_dir: Path | None = None) -> Path | None:
@@ -245,8 +252,13 @@ def resolve_axon_bin(axon_root: Path, compilebench_dir: Path | None = None) -> P
 
 
 def is_standalone_axon_module(path: Path) -> bool:
-    """True when the `.ax` file needs no sibling module (`use ...`) and is not a known fixture."""
+    """True when the `.ax` file needs no sibling module (`use ...`) and is not a known negative fixture."""
+    name_low = path.name.lower()
     if path.name in NON_STANDALONE_AXON_MODULES:
+        return False
+    if any(part in _NEGATIVE_AXON_PATH_PARTS for part in path.parts):
+        return False
+    if any(frag in name_low for frag in _NEGATIVE_AXON_NAME_FRAGMENTS):
         return False
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -261,13 +273,16 @@ def select_standalone_axon_modules(
     *,
     include_subdirs: bool = False,
 ) -> list[Path]:
-    """Up to `limit` sorted standalone `.ax` files (a multi-file example must not cause a false revert)."""
+    """Up to `limit` sorted standalone positive `.ax` files (excluding deliberate negative/archive fixtures)."""
     picked: list[Path] = []
     seen: set[Path] = set()
     root = Path(examples_dir)
     candidates = sorted(root.glob("*.ax"))
-    if include_subdirs and root.parent.is_dir():
-        candidates.extend(sorted(root.parent.rglob("*.ax")))
+    if include_subdirs:
+        candidates.extend(sorted(root.rglob("*.ax")))
+        bench_dir = root.parent / "benchmarks"
+        if bench_dir.is_dir():
+            candidates.extend(sorted(bench_dir.rglob("*.ax")))
     for p in candidates:
         rp = p.resolve()
         if rp in seen:

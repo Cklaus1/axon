@@ -521,11 +521,154 @@ def _mine_from_loopgate_tee(tee_path: Path, max_rows: int = 5000) -> list[dict[s
     return out
 
 
+def _mine_from_compilebench_benchmarks(bench_dir: Path) -> list[dict[str, Any]]:
+    """Mine golden-verified cross-language benchmark pairs from CompileBench (`benchmarks/<name>/{python,c,rust,axon}`)."""
+    # Accept either `compilebench/`, `compilebench/results`, or `compilebench/benchmarks`
+    candidates = [
+        bench_dir / "benchmarks",
+        bench_dir.parent / "benchmarks",
+        bench_dir,
+    ]
+    broot = next((c for c in candidates if c.is_dir() and any((c / d / "axon").is_dir() for d in ("arr-sum", "hello", "sieve", "collatz"))), None)
+    if broot is None:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for task_dir in sorted(broot.iterdir()):
+        if not task_dir.is_dir() or task_dir.name.startswith("_"):
+            continue
+        ax_path = task_dir / "axon" / "main.ax"
+        py_path = task_dir / "python" / "main.py"
+        rs_path = task_dir / "rust" / "main.rs"
+        c_path = task_dir / "c" / "main.c"
+        if not ax_path.is_file():
+            continue
+        ax_src = ax_path.read_text(encoding="utf-8", errors="replace").strip()
+        if len(ax_src) < 20:
+            continue
+        golden_path = task_dir / "golden" / "stdout.txt"
+        golden_snip = (
+            golden_path.read_text(encoding="utf-8", errors="replace").strip()[:160]
+            if golden_path.is_file()
+            else ""
+        )
+        golden_note = f"\nExpected golden stdout: `{golden_snip}`" if golden_snip else ""
+
+        if py_path.is_file():
+            py_src = py_path.read_text(encoding="utf-8", errors="replace").strip()
+            if len(py_src) >= 16 and py_src != ax_src:
+                out.append(
+                    {
+                        "source": f"compilebench:{task_dir.name}:py_to_axon",
+                        "bucket": "compilebench_verified_axon",
+                        "prompt": (
+                            f"Translate this verified Python CompileBench benchmark `{task_dir.name}` into "
+                            f"idiomatic, native-compiled Axon (`main.ax`) with exact output equivalence.{golden_note}\n\n"
+                            f"```python\n{py_src}\n```"
+                        ),
+                        "chosen_raw": f"```axon\n{ax_src}\n```",
+                        "rejected_raw": f"```python\n{py_src}\n```",
+                        "rejected_truncated": False,
+                        "verified": True,
+                        "verifier_backed": True,
+                    }
+                )
+        if rs_path.is_file() and c_path.is_file():
+            rs_src = rs_path.read_text(encoding="utf-8", errors="replace").strip()
+            c_src = c_path.read_text(encoding="utf-8", errors="replace").strip()
+            if len(rs_src) >= 20 and len(c_src) >= 20 and rs_src != ax_src:
+                out.append(
+                    {
+                        "source": f"compilebench:{task_dir.name}:c_to_rust",
+                        "bucket": "compilebench_verified_systems",
+                        "prompt": (
+                            f"Translate this verified C CompileBench benchmark `{task_dir.name}` into "
+                            f"safe, zero-overhead Rust (`main.rs`) with exact output equivalence.{golden_note}\n\n"
+                            f"```c\n{c_src}\n```"
+                        ),
+                        "chosen_raw": f"```rust\n{rs_src}\n```",
+                        "rejected_raw": f"```c\n{c_src}\n```",
+                        "rejected_truncated": False,
+                        "verified": True,
+                        "verifier_backed": True,
+                    }
+                )
+    return out
+
+
+def _mine_from_harnessbench_runs(bench_dir: Path, max_pairs: int = 200) -> list[dict[str, Any]]:
+    """Mine failure->pass criteria recovery summaries from HarnessBench `runs-*.jsonl`."""
+    if not bench_dir.is_dir():
+        return []
+    by_task: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for path in sorted(bench_dir.glob("runs-*.jsonl")):
+        for r in _read_jsonl(path, max_rows=2000):
+            tname = str(r.get("taskName") or "").strip()
+            if not tname:
+                continue
+            bucket = by_task.setdefault(tname, {"pass": [], "fail": []})
+            st = str(r.get("status") or "").lower()
+            score = float(r.get("overallScore") or 0.0)
+            if st == "success" and score >= 0.99:
+                bucket["pass"].append(r)
+            elif st != "success" or score < 0.99:
+                bucket["fail"].append(r)
+
+    out: list[dict[str, Any]] = []
+    for tname, grp in sorted(by_task.items()):
+        if not grp["pass"] or not grp["fail"]:
+            continue
+        best_pass = min(grp["pass"], key=lambda x: (int(x.get("toolErrorCount") or 0), int(x.get("numTurns") or 999)))
+        for fail_r in grp["fail"][:3]:
+            if len(out) >= max_pairs:
+                return out
+            failed_crit = [
+                c.get("name") or c.get("id") or str(c)[:60]
+                for c in (fail_r.get("criteriaResults") or [])
+                if isinstance(c, dict) and not c.get("passed", True)
+            ]
+            passed_crit = [
+                c.get("name") or c.get("id") or str(c)[:60]
+                for c in (best_pass.get("criteriaResults") or [])
+                if isinstance(c, dict) and c.get("passed", False)
+            ]
+            err_cat = str(fail_r.get("errorCategory") or "criteria_mismatch")
+            rej_summary = (
+                f"Failed HarnessBench `{tname}` (harness={fail_r.get('harness')}, score={fail_r.get('overallScore')}, "
+                f"error={err_cat}, failed_criteria={failed_crit[:5]}, tool_errors={fail_r.get('toolErrorCount')})."
+            )
+            cho_summary = (
+                f"Verified passing HarnessBench `{tname}` execution (harness={best_pass.get('harness')}, "
+                f"score=1.0, turns={best_pass.get('numTurns')}, tool_errors={best_pass.get('toolErrorCount')}, "
+                f"passed_criteria={passed_crit[:8]})."
+            )
+            out.append(
+                {
+                    "source": f"harnessbench:{tname}",
+                    "bucket": "harnessbench_criteria_recovery",
+                    "prompt": (
+                        f"Diagnose and recover from HarnessBench task `{tname}` failure "
+                        f"(errorCategory={err_cat}, failed_criteria={failed_crit[:5]}) to satisfy all verification criteria."
+                    ),
+                    "chosen_raw": cho_summary,
+                    "rejected_raw": rej_summary,
+                    "rejected_truncated": False,
+                    "verified": True,
+                    "verifier_backed": True,
+                }
+            )
+    return out
+
+
 def _mine_from_bench_dir(bench_dir: Path, label: str) -> list[dict[str, Any]]:
     """Mine attempt-1-fail -> retry-pass pairs from CompileBench / HarnessBench / benchmarks."""
     if not bench_dir.is_dir():
         return []
     out: list[dict[str, Any]] = []
+    if label == "compilebench":
+        out.extend(_mine_from_compilebench_benchmarks(bench_dir))
+    elif label == "harnessbench":
+        out.extend(_mine_from_harnessbench_runs(bench_dir))
     for path in sorted(bench_dir.glob("*.jsonl")):
         for r in _read_jsonl(path, max_rows=2000):
             if bool(r.get("wrong_accepted", False)):
