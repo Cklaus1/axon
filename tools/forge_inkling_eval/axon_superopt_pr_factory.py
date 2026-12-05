@@ -67,6 +67,7 @@ DEFAULT_STATE_PATH = DEFAULT_TELEMETRY_DIR / "superopt_pr_factory_state.json"
 DEFAULT_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "superopt_pr_factory_ledger.jsonl"
 DEFAULT_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "axon_tools_perf_baseline.json"
 DEFAULT_DEV_EVENTS_PATH = Path("/var/log/cere-inkling-dev/events.jsonl")
+DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
 
 GIT_AUTHOR_NAME = "cklaus"
 GIT_AUTHOR_EMAIL = "cklaus@fusen.world"
@@ -717,6 +718,88 @@ def build_pr_body(
     )
 
 
+def run_cere_math_pregate(
+    *,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    runner: CmdRunner | None = None,
+    enabled: bool = True,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Optional fast CPU `cere-math software check-s2a --json` pre-gate.
+
+    - Fail-soft when binary is absent (e.g. unit-test mock mode or host without cere-math).
+    - Fail-closed when binary executes and returns non-zero (e.g. exit 5 GateFailed) or `all_pass == False`.
+    """
+    t0 = time.perf_counter()
+    bin_path = Path(cere_math_bin)
+    if not enabled:
+        return {
+            "ok": True,
+            "cere_math_gate_ok": True,
+            "cere_math_gate_ms": 0.0,
+            "status": "skipped_disabled",
+            "returncode": None,
+            "s2a_all_pass": None,
+            "bin_path": str(bin_path),
+        }
+    if runner is None and not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return {
+            "ok": True,
+            "cere_math_gate_ok": True,
+            "cere_math_gate_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "status": "skipped_binary_missing",
+            "returncode": None,
+            "s2a_all_pass": None,
+            "bin_path": str(bin_path),
+        }
+
+    run_fn = runner or default_runner
+    res = run_fn([str(bin_path), "software", "check-s2a", "--json"], timeout=timeout)
+    gate_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    rc = int(res.get("returncode") if res.get("returncode") is not None else res.get("rc", -1))
+
+    if rc == 127 and not bin_path.is_file():
+        return {
+            "ok": True,
+            "cere_math_gate_ok": True,
+            "cere_math_gate_ms": gate_ms,
+            "status": "skipped_binary_missing",
+            "returncode": rc,
+            "s2a_all_pass": None,
+            "bin_path": str(bin_path),
+        }
+
+    parsed: dict[str, Any] | None = None
+    raw_out = str(res.get("stdout") or "").strip()
+    if raw_out:
+        try:
+            obj = json.loads(raw_out)
+            if isinstance(obj, dict):
+                parsed = obj
+        except json.JSONDecodeError:
+            idx = raw_out.find("{")
+            if idx >= 0:
+                try:
+                    obj = json.loads(raw_out[idx:])
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except json.JSONDecodeError:
+                    parsed = None
+
+    s2a_all_pass = bool(parsed.get("all_pass")) if parsed is not None else (rc == 0 and bool(res.get("ok")))
+    gate_ok = rc == 0 and bool(res.get("ok")) and s2a_all_pass
+    return {
+        "ok": gate_ok,
+        "cere_math_gate_ok": gate_ok,
+        "cere_math_gate_ms": gate_ms,
+        "status": "pass" if gate_ok else ("failed_gate_exit_5" if rc == 5 else "failed_gate"),
+        "returncode": rc,
+        "s2a_all_pass": s2a_all_pass,
+        "bin_path": str(bin_path),
+        "stderr_tail": str(res.get("stderr") or "")[-300:],
+    }
+
+
 def process_single_ticket(
     ticket: dict[str, Any],
     *,
@@ -725,6 +808,7 @@ def process_single_ticket(
     selfbench_trials: int = 2,
     runner: CmdRunner = default_runner,
     skip_push_pr: bool = False,
+    pregate_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run full isolated worktree -> micode -> Gate #1 -> Gate #2 -> commit/push/PR cycle."""
     ts_utc, ts_et = format_timestamps()
@@ -738,6 +822,8 @@ def process_single_ticket(
     slug = sanitize_slug(tid)
     worktree = Path(f"/tmp/wt-superopt-pr-{slug}")
     branch = f"perf/superopt-{slug}"
+
+    pregate = pregate_info if pregate_info is not None else run_cere_math_pregate()
 
     record: dict[str, Any] = {
         "schema": SCHEMA_LEDGER,
@@ -753,10 +839,20 @@ def process_single_ticket(
         "worktree": str(worktree),
         "status": "failed_unknown",
         "pr_url": "",
+        "cere_math_gate_ok": bool(pregate.get("cere_math_gate_ok")),
+        "cere_math_gate_ms": float(pregate.get("cere_math_gate_ms") or 0.0),
+        "cere_math_pregate": pregate,
         "gate1": None,
         "gate2": None,
         "error": "",
     }
+    if not pregate.get("ok"):
+        record["status"] = "failed_cere_math_pregate"
+        record["error"] = (
+            f"cere-math S2A pre-gate failed (rc={pregate.get('returncode')}, "
+            f"status={pregate.get('status')}): {pregate.get('stderr_tail', '')}"
+        )[:300]
+        return record
 
     try:
         # Prepare clean worktree off origin/main (fallback to HEAD if origin/main missing in test repos).
@@ -938,6 +1034,9 @@ def run_factory(
     dev_events_path: Path = DEFAULT_DEV_EVENTS_PATH,
     runner: CmdRunner = default_runner,
     skip_push_pr: bool = False,
+    cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
+    cere_math_pregate: bool = True,
+    cere_math_runner: CmdRunner | None = None,
 ) -> dict[str, Any]:
     ts_utc, ts_et = format_timestamps()
     tickets = load_tickets(tickets_path)
@@ -952,6 +1051,11 @@ def run_factory(
         micode_repo=micode_repo,
     )
     gpu0_ok, gpu0_detail = check_gpu0_dev_health(runner=runner, events_path=dev_events_path)
+    pregate = run_cere_math_pregate(
+        cere_math_bin=cere_math_bin,
+        runner=cere_math_runner,
+        enabled=cere_math_pregate,
+    )
 
     summary: dict[str, Any] = {
         "schema": SCHEMA_LEDGER,
@@ -960,6 +1064,9 @@ def run_factory(
         "mode": "apply" if apply else "dry_run",
         "selection_stats": sel_stats,
         "gpu0_dev_health": gpu0_detail,
+        "cere_math_gate_ok": bool(pregate["cere_math_gate_ok"]),
+        "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
+        "cere_math_pregate": pregate,
         "selected_tickets": [
             {
                 "ticket_id": t["ticket_id"],
@@ -979,6 +1086,8 @@ def run_factory(
     }
 
     if not apply:
+        if not pregate["ok"]:
+            summary["status"] = "failed_cere_math_pregate"
         return summary
 
     if not gpu0_ok:
@@ -991,6 +1100,25 @@ def run_factory(
                 "ts_et": ts_et,
                 "status": "deferred_gpu0_dev_unhealthy",
                 "gpu0_dev_health": gpu0_detail,
+                "cere_math_gate_ok": bool(pregate["cere_math_gate_ok"]),
+                "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
+                "selected_count": len(selected),
+            },
+        )
+        return summary
+
+    if not pregate["ok"]:
+        summary["status"] = "failed_cere_math_pregate"
+        append_jsonl(
+            ledger_path,
+            {
+                "schema": SCHEMA_LEDGER,
+                "ts_utc": ts_utc,
+                "ts_et": ts_et,
+                "status": "failed_cere_math_pregate",
+                "cere_math_gate_ok": False,
+                "cere_math_gate_ms": float(pregate["cere_math_gate_ms"]),
+                "cere_math_pregate": pregate,
                 "selected_count": len(selected),
             },
         )
@@ -1005,6 +1133,7 @@ def run_factory(
             selfbench_trials=selfbench_trials,
             runner=runner,
             skip_push_pr=skip_push_pr,
+            pregate_info=pregate,
         )
         summary["attempts"].append(rec)
         append_jsonl(ledger_path, rec)
@@ -1302,6 +1431,60 @@ class _SuperoptPRFactorySelfTest(unittest.TestCase):
             self.assertEqual(res["status"], "deferred_gpu0_dev_unhealthy")
             self.assertEqual(len(res["attempts"]), 0)
 
+    def test_cere_math_pregate_fail_soft_missing_and_fail_closed_exit5(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="superopt_factory_cmath_") as td_str:
+            td = Path(td_str)
+            repo, baseline, tickets_file = self._make_fake_axon_repo(td)
+            state_file = td / "state.json"
+            ledger_file = td / "ledger.jsonl"
+            events_file = td / "events.jsonl"
+            events_file.write_text('{"event": "watch_start"}\n', encoding="utf-8")
+
+            # 1. Missing binary -> fail-soft
+            soft = run_cere_math_pregate(cere_math_bin=td / "nonexistent-cere-math")
+            self.assertTrue(soft["ok"])
+            self.assertTrue(soft["cere_math_gate_ok"])
+            self.assertEqual(soft["status"], "skipped_binary_missing")
+            self.assertIsInstance(soft["cere_math_gate_ms"], float)
+
+            # 2. Binary returns exit 5 (GateFailed) -> fail-closed before micode, recorded in ledger
+            def exit5_runner(argv: list[str], **kwargs: Any) -> CmdResult:
+                _ = kwargs
+                return {
+                    "ok": False,
+                    "rc": 5,
+                    "returncode": 5,
+                    "stdout": json.dumps({"all_pass": False}),
+                    "stderr": "gate_failed: S2A violation",
+                    "wall_s": 0.004,
+                }
+
+            def active_only_runner(argv: list[str], **kwargs: Any) -> CmdResult:
+                _ = kwargs
+                if argv[:2] == ["systemctl", "is-active"]:
+                    return {"ok": True, "rc": 0, "stdout": "active\n", "stderr": "", "wall_s": 0.01}
+                raise AssertionError(f"Should not execute {argv} when cere-math pre-gate fails!")
+
+            res = run_factory(
+                apply=True,
+                tickets_path=tickets_file,
+                state_path=state_file,
+                ledger_path=ledger_file,
+                baseline_path=baseline,
+                axon_repo=repo,
+                dev_events_path=events_file,
+                runner=active_only_runner,
+                cere_math_runner=exit5_runner,
+            )
+            self.assertEqual(res["status"], "failed_cere_math_pregate")
+            self.assertFalse(res["cere_math_gate_ok"])
+            self.assertIsInstance(res["cere_math_gate_ms"], float)
+            self.assertEqual(len(res["attempts"]), 0)
+            rows = [json.loads(ln) for ln in ledger_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]["cere_math_gate_ok"])
+            self.assertIn("cere_math_gate_ms", rows[0])
+
 
 def run_self_tests() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SuperoptPRFactorySelfTest)
@@ -1326,6 +1509,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-path", type=Path, default=DEFAULT_STATE_PATH)
     p.add_argument("--ledger-path", type=Path, default=DEFAULT_LEDGER_PATH)
     p.add_argument("--baseline-path", type=Path, default=DEFAULT_BASELINE_PATH)
+    p.add_argument("--cere-math-bin", type=Path, default=DEFAULT_CERE_MATH_BIN)
+    p.add_argument("--skip-cere-math-pregate", action="store_true", help="Disable fast CPU cere-math S2A pre-gate.")
     p.add_argument("--json", action="store_true", help="Emit full JSON output.")
     return p
 
@@ -1347,6 +1532,8 @@ def main(argv: list[str] | None = None) -> int:
         state_path=args.state_path,
         ledger_path=args.ledger_path,
         baseline_path=args.baseline_path,
+        cere_math_bin=args.cere_math_bin,
+        cere_math_pregate=not bool(args.skip_cere_math_pregate),
     )
 
     if args.json:

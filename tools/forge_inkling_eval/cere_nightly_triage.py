@@ -470,13 +470,43 @@ def classify_nightly_item(
 # ── `cere-math` Proof Verifier Hook ──────────────────────────────────────────
 
 
+def _parse_json_output(raw: str) -> dict[str, Any] | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        idx = s.find("{")
+        if idx >= 0:
+            try:
+                obj = json.loads(s[idx:])
+                return obj if isinstance(obj, dict) else None
+            except json.JSONDecodeError:
+                return None
+        return None
+
+
+def _is_unknown_cere_math_subcommand(res: dict[str, Any]) -> bool:
+    if res.get("ok"):
+        return False
+    combined = f"{res.get('stderr') or ''}\n{res.get('stdout') or ''}".lower()
+    return (
+        "unknown subcommand" in combined
+        or "unrecognized subcommand" in combined
+        or (res.get("returncode") == 2 and "usage:" in combined)
+    )
+
+
 def check_cere_math_proofs(
     ai_cere_dir: Path = DEFAULT_AI_CERE_DIR,
     *,
     executor: Callable[[list[str], int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Check if `crates/cere-math` exists in `ai-cere`; report `ready_pending_m1` until M1 lands,
-    and run `cere-math proof verify` once present."""
+    """Check `crates/cere-math` in `ai-cere`: report `ready_pending_m1` if absent; otherwise invoke
+    `cere-math verify-all --models-dir <ai-cere>/executor/models --json` (with graceful fallback
+    to `doctor` + `import` + `software check-s2a` for older binaries)."""
     crate_dir = ai_cere_dir / "crates" / "cere-math"
     if not crate_dir.is_dir():
         return {
@@ -484,10 +514,13 @@ def check_cere_math_proofs(
             "exists": False,
             "crate_path": str(crate_dir),
             "command": None,
+            "verified_model_count": 0,
+            "graph_ids": [],
+            "s2a_all_pass": False,
             "detail": "crates/cere-math not yet present in ai-cere; proof verification hook ready pending M1.",
         }
 
-    # Prefer compiled binary if present, else `cargo run --manifest-path ... -- proof verify`
+    # Prefer compiled release/debug binary if present, else `cargo run --release -p cere-math --bin cere-math --`
     candidates = [
         ai_cere_dir / "target" / "release" / "cere-math",
         ai_cere_dir / "target" / "debug" / "cere-math",
@@ -499,43 +532,158 @@ def check_cere_math_proofs(
             bin_path = Path(which_bin)
 
     if bin_path is not None:
-        cmd = [str(bin_path), "proof", "verify"]
+        cmd_prefix = [str(bin_path)]
     else:
-        cmd = ["cargo", "run", "--quiet", "--manifest-path", str(crate_dir / "Cargo.toml"), "--", "proof", "verify"]
+        workspace_manifest = ai_cere_dir / "Cargo.toml"
+        manifest = workspace_manifest if workspace_manifest.is_file() else (crate_dir / "Cargo.toml")
+        cmd_prefix = [
+            "cargo",
+            "run",
+            "--release",
+            "--manifest-path",
+            str(manifest),
+            "-p",
+            "cere-math",
+            "--bin",
+            "cere-math",
+            "--",
+        ]
+
+    models_dir = ai_cere_dir / "executor" / "models"
+    verify_cmd = [*cmd_prefix, "verify-all", "--models-dir", str(models_dir), "--json"]
 
     def _default_exec(argv: list[str], timeout_s: int) -> dict[str, Any]:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
         return {
             "ok": proc.returncode == 0,
             "returncode": proc.returncode,
-            "stdout": (proc.stdout or "")[-2000:],
-            "stderr": (proc.stderr or "")[-2000:],
+            "stdout": (proc.stdout or "")[-65536:],
+            "stderr": (proc.stderr or "")[-4000:],
         }
 
     exec_fn = executor or _default_exec
     try:
-        res = exec_fn(cmd, 300)
+        res = exec_fn(verify_cmd, 300)
     except Exception as exc:  # noqa: BLE001
         return {
-            "status": "failed",
+            "status": "fail",
             "exists": True,
             "crate_path": str(crate_dir),
-            "command": cmd,
-            "detail": f"cere-math proof verify exception: {exc}",
+            "command": verify_cmd,
+            "verified_model_count": 0,
+            "graph_ids": [],
+            "s2a_all_pass": False,
+            "detail": f"cere-math verify-all exception: {exc}",
         }
 
+    # Native `verify-all` path
+    if not _is_unknown_cere_math_subcommand(res):
+        payload = _parse_json_output(str(res.get("stdout") or "")) or {}
+        rc = int(res.get("returncode") if res.get("returncode") is not None else (0 if res.get("ok") else 1))
+        raw_models = payload.get("models") if isinstance(payload.get("models"), list) else []
+        verified_models = [
+            m for m in raw_models
+            if isinstance(m, dict)
+            and m.get("ok", True) is not False
+            and str(m.get("status") or "").lower() != "fail"
+            and m.get("graph_id")
+        ]
+        graph_ids = [str(m["graph_id"]) for m in verified_models]
+        s2a_all_pass = bool(payload.get("s2a_all_pass", False))
+        all_pass_flag = payload.get("all_pass")
+        passed = (
+            rc == 0
+            and bool(res.get("ok"))
+            and (all_pass_flag is True if all_pass_flag is not None else True)
+            and s2a_all_pass
+        )
+        return {
+            "status": "pass" if passed else "fail",
+            "exists": True,
+            "mode": "verify-all",
+            "crate_path": str(crate_dir),
+            "models_dir": str(models_dir),
+            "command": verify_cmd,
+            "returncode": rc,
+            "verified_model_count": len(verified_models),
+            "graph_ids": graph_ids,
+            "s2a_all_pass": s2a_all_pass,
+            "wall_ms": payload.get("wall_ms"),
+            "peak_rss_kb": payload.get("peak_rss_kb"),
+            "stdout_tail": (res.get("stdout") or "")[-500:],
+            "stderr_tail": (res.get("stderr") or "")[-500:],
+            "detail": (
+                f"cere-math verify-all passed: {len(verified_models)} model(s) verified, s2a_all_pass={s2a_all_pass}."
+                if passed
+                else f"cere-math verify-all failed (rc={rc}, s2a_all_pass={s2a_all_pass}, models={len(verified_models)})."
+            ),
+        }
+
+    # Graceful fallback for older binaries: `doctor --json` + `import <model.json> --json` + `software check-s2a --json`
+    doc_cmd = [*cmd_prefix, "doctor", "--json"]
+    s2a_cmd = [*cmd_prefix, "software", "check-s2a", "--json"]
+    try:
+        doc_res = exec_fn(doc_cmd, 120)
+        doc_json = _parse_json_output(str(doc_res.get("stdout") or "")) or {}
+        doc_ok = bool(doc_res.get("ok")) and int(doc_res.get("returncode", 0)) == 0 and str(doc_json.get("status", "ok")).lower() == "ok"
+
+        graph_ids: list[str] = []
+        models_ok = True
+        model_rc = 0
+        if models_dir.is_dir():
+            for mf in sorted(p for p in models_dir.iterdir() if p.is_file() and p.suffix == ".json"):
+                imp_res = exec_fn([*cmd_prefix, "import", str(mf), "--json"], 120)
+                imp_json = _parse_json_output(str(imp_res.get("stdout") or "")) or {}
+                if bool(imp_res.get("ok")) and int(imp_res.get("returncode", 0)) == 0 and imp_json.get("graph_id"):
+                    graph_ids.append(str(imp_json["graph_id"]))
+                else:
+                    models_ok = False
+                    if model_rc == 0:
+                        model_rc = int(imp_res.get("returncode") or 1)
+
+        s2a_res = exec_fn(s2a_cmd, 120)
+        s2a_json = _parse_json_output(str(s2a_res.get("stdout") or "")) or {}
+        s2a_all_pass = bool(s2a_res.get("ok")) and int(s2a_res.get("returncode", 0)) == 0 and bool(s2a_json.get("all_pass", False))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "fail",
+            "exists": True,
+            "mode": "fallback_doctor_s2a",
+            "crate_path": str(crate_dir),
+            "models_dir": str(models_dir),
+            "command": [doc_cmd, s2a_cmd],
+            "verified_model_count": 0,
+            "graph_ids": [],
+            "s2a_all_pass": False,
+            "detail": f"cere-math fallback exception: {exc}",
+        }
+
+    passed = doc_ok and models_ok and s2a_all_pass
+    worst_rc = 0
+    for cand_rc in (int(doc_res.get("returncode") or 0), model_rc, int(s2a_res.get("returncode") or 0)):
+        if cand_rc != 0:
+            worst_rc = cand_rc
+            break
+    if not passed and worst_rc == 0:
+        worst_rc = 1
+
     return {
-        "status": "verified" if res.get("ok") else "failed",
+        "status": "pass" if passed else "fail",
         "exists": True,
+        "mode": "fallback_doctor_s2a",
         "crate_path": str(crate_dir),
-        "command": cmd,
-        "returncode": res.get("returncode"),
-        "stdout_tail": (res.get("stdout") or "")[-500:],
-        "stderr_tail": (res.get("stderr") or "")[-500:],
+        "models_dir": str(models_dir),
+        "command": [doc_cmd, s2a_cmd],
+        "returncode": worst_rc,
+        "verified_model_count": len(graph_ids),
+        "graph_ids": graph_ids,
+        "s2a_all_pass": s2a_all_pass,
+        "stdout_tail": (s2a_res.get("stdout") or "")[-500:],
+        "stderr_tail": (s2a_res.get("stderr") or doc_res.get("stderr") or "")[-500:],
         "detail": (
-            "cere-math proof verify succeeded."
-            if res.get("ok")
-            else f"cere-math proof verify failed (rc={res.get('returncode')})."
+            f"cere-math fallback (doctor+import+s2a) passed: {len(graph_ids)} model(s) verified, s2a_all_pass={s2a_all_pass}."
+            if passed
+            else f"cere-math fallback failed (rc={worst_rc}, doc_ok={doc_ok}, models_ok={models_ok}, s2a_all_pass={s2a_all_pass})."
         ),
     }
 
@@ -665,13 +813,16 @@ def render_triage_report_md(record: dict[str, Any]) -> str:
 
     # cere-math proof hook
     if math_hook is not None:
+        gids = math_hook.get("graph_ids") or []
         lines.extend(
             [
                 "",
                 "## `cere-math` Proof Verifier Hook (`--check-cere-math-proofs`)",
                 "",
-                f"- **Status:** `{math_hook.get('status')}` (`exists={math_hook.get('exists')}`)",
+                f"- **Status:** `{math_hook.get('status')}` (`exists={math_hook.get('exists')}`, `mode={math_hook.get('mode', '—')}`)",
                 f"- **Crate Path:** `{math_hook.get('crate_path')}`",
+                f"- **Verified Models:** `{math_hook.get('verified_model_count', 0)}` | **S2A All Pass:** `{math_hook.get('s2a_all_pass')}`",
+                f"- **Graph IDs:** `{', '.join(gids) if gids else '—'}`",
                 f"- **Detail:** {math_hook.get('detail')}",
             ]
         )
@@ -912,17 +1063,47 @@ def self_test() -> dict[str, Any]:
         assert ticket_names == {"graph", "k10"}, ticket_names
         assert rec["cere_math_proofs"]["status"] == "ready_pending_m1"
 
-        # Verify cere-math hook invokes `cere-math proof verify` once crate directory exists
+        # Verify cere-math hook invokes `verify-all --models-dir ... --json` once crate directory exists
         (fake_cere / "crates" / "cere-math").mkdir(parents=True)
+        (fake_cere / "executor" / "models").mkdir(parents=True)
         seen_cmds: list[list[str]] = []
 
         def fake_math_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
             seen_cmds.append(cmd)
-            return {"ok": True, "returncode": 0, "stdout": "all proofs verified", "stderr": ""}
+            return {
+                "ok": True,
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "all_pass": True,
+                        "s2a_all_pass": True,
+                        "models": [
+                            {"model_id": "inkling-2-mini", "graph_id": "sha256:dde697b4", "ok": True},
+                            {"model_id": "dice-8b", "graph_id": "sha256:d5943aae", "ok": True},
+                        ],
+                    }
+                ),
+                "stderr": "",
+            }
 
         m_res = check_cere_math_proofs(fake_cere, executor=fake_math_exec)
-        assert m_res["status"] == "verified"
-        assert "proof" in seen_cmds[0] and "verify" in seen_cmds[0]
+        assert m_res["status"] == "pass", m_res
+        assert m_res["verified_model_count"] == 2, m_res
+        assert m_res["graph_ids"] == ["sha256:dde697b4", "sha256:d5943aae"], m_res
+        assert m_res["s2a_all_pass"] is True
+        assert "verify-all" in seen_cmds[0] and "--models-dir" in seen_cmds[0] and "--json" in seen_cmds[0]
+
+        # Verify fail-closed when exit != 0
+        def fake_math_fail(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "returncode": 5,
+                "stdout": json.dumps({"all_pass": False, "s2a_all_pass": False, "models": []}),
+                "stderr": "gate_failed",
+            }
+
+        m_fail = check_cere_math_proofs(fake_cere, executor=fake_math_fail)
+        assert m_fail["status"] == "fail", m_fail
 
         md = (tmp / "CERE_NIGHTLY_TRIAGE_REPORT.md").read_text(encoding="utf-8")
         assert "2026-12-04 05:30:00 EST" in md

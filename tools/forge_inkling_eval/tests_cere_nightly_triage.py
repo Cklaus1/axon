@@ -88,6 +88,8 @@ class TestCereNightlyTriage(unittest.TestCase):
         self.assertTrue(any("returned status -3" in l for l in res["offending_lines"]))
 
     def test_cere_math_proofs_hook_ready_pending_m1_and_exec(self) -> None:
+        import json
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             r1 = cnt.check_cere_math_proofs(root)
@@ -95,16 +97,103 @@ class TestCereNightlyTriage(unittest.TestCase):
             self.assertFalse(r1["exists"])
 
             (root / "crates" / "cere-math").mkdir(parents=True)
+            (root / "executor" / "models").mkdir(parents=True)
             cmds = []
 
             def fake_exec(cmd, timeout_s):
                 cmds.append(cmd)
-                return {"ok": True, "returncode": 0, "stdout": "verified 12 proofs", "stderr": ""}
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {
+                            "all_pass": True,
+                            "s2a_all_pass": True,
+                            "models": [
+                                {"model_id": "inkling-2-mini", "graph_id": "sha256:dde697b4", "ok": True},
+                                {"model_id": "dice-8b", "graph_id": "sha256:d5943aae", "ok": True},
+                            ],
+                        }
+                    ),
+                    "stderr": "",
+                }
 
             r2 = cnt.check_cere_math_proofs(root, executor=fake_exec)
-            self.assertEqual(r2["status"], "verified")
+            self.assertEqual(r2["status"], "pass")
             self.assertTrue(r2["exists"])
-            self.assertEqual(cmds[0][-2:], ["proof", "verify"])
+            self.assertEqual(r2["mode"], "verify-all")
+            self.assertEqual(r2["verified_model_count"], 2)
+            self.assertEqual(r2["graph_ids"], ["sha256:dde697b4", "sha256:d5943aae"])
+            self.assertTrue(r2["s2a_all_pass"])
+            self.assertIn("verify-all", cmds[0])
+            self.assertIn("--models-dir", cmds[0])
+            self.assertIn("--json", cmds[0])
+
+    def test_cere_math_proofs_mocked_fail_and_fallback(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "crates" / "cere-math").mkdir(parents=True)
+            models_dir = root / "executor" / "models"
+            models_dir.mkdir(parents=True)
+            (models_dir / "inkling-2-mini.json").write_text("{}", encoding="utf-8")
+
+            # 1. Fail when exit != 0 (e.g. exit 5 GateFailed)
+            def fail_exec(cmd, timeout_s):
+                return {
+                    "ok": False,
+                    "returncode": 5,
+                    "stdout": json.dumps({"all_pass": False, "s2a_all_pass": False, "models": []}),
+                    "stderr": "gate_failed: S2A check failed",
+                }
+
+            rf = cnt.check_cere_math_proofs(root, executor=fail_exec)
+            self.assertEqual(rf["status"], "fail")
+            self.assertEqual(rf["returncode"], 5)
+            self.assertFalse(rf["s2a_all_pass"])
+
+            # 2. Fallback when older binary lacks `verify-all`
+            def fallback_exec(cmd, timeout_s):
+                if "verify-all" in cmd:
+                    return {
+                        "ok": False,
+                        "returncode": 2,
+                        "stdout": "",
+                        "stderr": "invalid_input: unknown subcommand 'verify-all'",
+                    }
+                if "doctor" in cmd:
+                    return {"ok": True, "returncode": 0, "stdout": json.dumps({"status": "ok"}), "stderr": ""}
+                if "import" in cmd:
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps({"model_id": "inkling-2-mini", "graph_id": "sha256:dde697b4"}),
+                        "stderr": "",
+                    }
+                if "check-s2a" in cmd:
+                    return {"ok": True, "returncode": 0, "stdout": json.dumps({"all_pass": True}), "stderr": ""}
+                return {"ok": False, "returncode": 1, "stdout": "", "stderr": "unexpected"}
+
+            rb = cnt.check_cere_math_proofs(root, executor=fallback_exec)
+            self.assertEqual(rb["status"], "pass")
+            self.assertEqual(rb["mode"], "fallback_doctor_s2a")
+            self.assertEqual(rb["verified_model_count"], 1)
+            self.assertEqual(rb["graph_ids"], ["sha256:dde697b4"])
+            self.assertTrue(rb["s2a_all_pass"])
+
+    def test_cere_math_proofs_live_binary_if_present(self) -> None:
+        import os
+
+        bin_path = cnt.DEFAULT_AI_CERE_DIR / "target" / "release" / "cere-math"
+        if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+            self.skipTest("live cere-math binary not present")
+        res = cnt.check_cere_math_proofs(cnt.DEFAULT_AI_CERE_DIR)
+        self.assertEqual(res["status"], "pass", res)
+        self.assertTrue(res["exists"])
+        self.assertTrue(res["s2a_all_pass"])
+        self.assertGreaterEqual(res["verified_model_count"], 3)
+        self.assertEqual(len(res["graph_ids"]), res["verified_model_count"])
 
 
 if __name__ == "__main__":
