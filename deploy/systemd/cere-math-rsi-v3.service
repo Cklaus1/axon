@@ -1,0 +1,17 @@
+[Unit]
+Description=CERE-Math RSI v3 Decoupled CPU/GPU-0 Engine (3-Split Sealed Canary, RLVR & EditSwap Gates)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/cere_math_rsi_v3.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment=PYTHONPATH=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/cere_math_rsi_v3.py --out-dir /var/lib/axon-forge/cere-math-rsi-v3 --cpu-iters 6 --gpu-iters 2 --eval-mode deterministic
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=2G
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
