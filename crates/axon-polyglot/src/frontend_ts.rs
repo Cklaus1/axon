@@ -152,6 +152,66 @@ struct TsTok<'a> {
     col: usize,
 }
 
+#[inline(always)]
+fn swar_find_byte(bytes: &[u8], start: usize, needle: u8) -> usize {
+    let len = bytes.len();
+    if start >= len { return len; }
+    let mut pos = start;
+    while pos + 8 <= len {
+        let w = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let x = w ^ u64::from_le_bytes([needle; 8]);
+        let mask = ((x.wrapping_sub(0x0101010101010101)) & !x & 0x8080808080808080) >> 7;
+        if mask != 0 {
+            let m = mask.trailing_zeros();
+            return pos + (m / 8) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        if bytes[pos] == needle { return pos; }
+        pos += 1;
+    }
+    len
+}
+
+#[inline(always)]
+fn swar_find_either2(bytes: &[u8], start: usize, a: u8, b: u8) -> usize {
+    let len = bytes.len();
+    if start >= len { return len; }
+    let mut pos = start;
+    while pos + 8 <= len {
+        let w = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let x = w ^ u64::from_le_bytes([a; 8]);
+        let mask_a = ((x.wrapping_sub(0x0101010101010101)) & !x & 0x8080808080808080) >> 7;
+        let y = w ^ u64::from_le_bytes([b; 8]);
+        let mask_b = ((y.wrapping_sub(0x0101010101010101)) & !y & 0x8080808080808080) >> 7;
+        let mask = mask_a | mask_b;
+        if mask != 0 {
+            let m = mask.trailing_zeros();
+            return pos + (m / 8) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let c = bytes[pos];
+        if c == a || c == b { return pos; }
+        pos += 1;
+    }
+    len
+}
+
+#[inline(always)]
+fn swar_skip_spaces(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut pos = start;
+    while pos + 8 <= len {
+        let w = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        if w == 0x2020202020202020u64 { pos += 8; } else { break; }
+    }
+    while pos < len && bytes[pos] == b' ' { pos += 1; }
+    pos
+}
+
 fn lex_ts<'a>(src: &'a str) -> Result<Vec<TsTok<'a>>> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -167,8 +227,16 @@ fn lex_ts<'a>(src: &'a str) -> Result<Vec<TsTok<'a>>> {
         // Horizontal whitespace
         if (cls & TS_WS) != 0 {
             pos += 1;
-            while pos < len && (TS_LUT[bytes[pos] as usize] & TS_WS) != 0 {
-                pos += 1;
+            if pos < len && (TS_LUT[bytes[pos] as usize] & TS_WS) != 0
+               && pos + 8 <= len && bytes[pos] == b' ' {
+                pos = swar_skip_spaces(bytes, pos);
+                while pos < len && (TS_LUT[bytes[pos] as usize] & TS_WS) != 0 {
+                    pos += 1;
+                }
+            } else {
+                while pos < len && (TS_LUT[bytes[pos] as usize] & TS_WS) != 0 {
+                    pos += 1;
+                }
             }
             continue;
         }
@@ -183,26 +251,33 @@ fn lex_ts<'a>(src: &'a str) -> Result<Vec<TsTok<'a>>> {
         if b == b'/' && pos + 1 < len {
             let b1 = bytes[pos + 1];
             if b1 == b'/' {
-                pos += 2;
-                while pos < len && bytes[pos] != b'\n' {
-                    pos += 1;
-                }
+                pos = swar_find_byte(bytes, pos + 2, b'\n');
                 continue;
             }
             if b1 == b'*' {
                 pos += 2;
                 let mut closed = false;
                 while pos + 1 < len {
-                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
-                        pos += 2;
+                    let next = swar_find_either2(bytes, pos, b'*', b'\n');
+                    if next == len {
+                        break;
+                    }
+                    let c = bytes[next];
+                    if c == b'\n' {
+                        // skip the newline byte and continue while scanning for more newlines/stars
+                        pos = next + 1;
+                        line += 1;
+                        line_start = pos;
+                        continue;
+                    }
+                    // c == b'*'
+                    if next + 1 < len && bytes[next + 1] == b'/' {
+                        pos = next + 2;
                         closed = true;
                         break;
                     }
-                    if bytes[pos] == b'\n' {
-                        line += 1;
-                        line_start = pos + 1;
-                    }
-                    pos += 1;
+                    // '*' not followed by '/'; advance past it and continue
+                    pos = next + 1;
                 }
                 if !closed {
                     return Err(PolyglotError::LexError {
@@ -226,24 +301,45 @@ fn lex_ts<'a>(src: &'a str) -> Result<Vec<TsTok<'a>>> {
                 pos += 1;
             }
             let ident = &src[start..pos];
-            let kind = match ident {
-                "export" => TsTokKind::Export,
-                "declare" => TsTokKind::Declare,
-                "function" => TsTokKind::Function,
-                "type" => TsTokKind::TypeKw,
-                "let" => TsTokKind::Let,
-                "const" => TsTokKind::Const,
-                "var" => TsTokKind::Var,
-                "return" => TsTokKind::Return,
-                "if" => TsTokKind::If,
-                "else" => TsTokKind::Else,
-                "for" => TsTokKind::For,
-                "while" => TsTokKind::While,
-                "break" => TsTokKind::Break,
-                "continue" => TsTokKind::Continue,
-                "true" => TsTokKind::True,
-                "false" => TsTokKind::False,
-                "as" => TsTokKind::As,
+            let kind = match ident.len() {
+                2 => match ident {
+                    "if" => TsTokKind::If,
+                    "as" => TsTokKind::As,
+                    _ => TsTokKind::Ident(ident),
+                },
+                3 => match ident {
+                    "let" => TsTokKind::Let,
+                    "var" => TsTokKind::Var,
+                    "for" => TsTokKind::For,
+                    _ => TsTokKind::Ident(ident),
+                },
+                4 => match ident {
+                    "type" => TsTokKind::TypeKw,
+                    "else" => TsTokKind::Else,
+                    "true" => TsTokKind::True,
+                    _ => TsTokKind::Ident(ident),
+                },
+                5 => match ident {
+                    "const" => TsTokKind::Const,
+                    "while" => TsTokKind::While,
+                    "break" => TsTokKind::Break,
+                    "false" => TsTokKind::False,
+                    _ => TsTokKind::Ident(ident),
+                },
+                6 => match ident {
+                    "export" => TsTokKind::Export,
+                    "return" => TsTokKind::Return,
+                    _ => TsTokKind::Ident(ident),
+                },
+                7 => match ident {
+                    "declare" => TsTokKind::Declare,
+                    _ => TsTokKind::Ident(ident),
+                },
+                8 => match ident {
+                    "function" => TsTokKind::Function,
+                    "continue" => TsTokKind::Continue,
+                    _ => TsTokKind::Ident(ident),
+                },
                 _ => TsTokKind::Ident(ident),
             };
             tokens.push(TsTok {
@@ -1485,5 +1581,55 @@ export function sieve_mix(buf: Int64Array, n: i64): f64 {\n\
             total_toks += lex_ts(&big).unwrap().len();
         }
         assert!(total_toks > 0 && t0.elapsed().as_secs_f64() < 5.0);
+    }
+
+    #[test]
+    fn swar_lex_ts_edge_cases_bit_exact() {
+        // Unaligned pads 0..7 for spaces
+        for pad in 0..8usize {
+            let src = format!("{}type  x   :  i64;   // tail\nvar y = 1;", " ".repeat(pad));
+            let toks = lex_ts(&src).unwrap();
+            assert!(!toks.is_empty());
+        }
+        // // comments
+        for pad in 0..8usize {
+            let src = format!("{}// a comment with * and \n inside
+let a = 1;", " ".repeat(pad));
+            // note: interior \n line break must not be in the // comment
+            let toks = lex_ts(&src).unwrap();
+            assert!(toks.iter().any(|t| t.kind == TsTokKind::Let));
+        }
+        // multi-line block comment with internal * and newlines
+        let src = "/* line1\n* not star-slash\nline3 */ let z = 2;";
+        let toks = lex_ts(src).unwrap();
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Let));
+        // keywords
+        let src = "export declare function type let const var return if else for while break continue true false as";
+        let toks = lex_ts(src).unwrap();
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Export));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Declare));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Function));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::TypeKw));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Let));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Const));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Var));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Return));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::If));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Else));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::For));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::While));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Break));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::Continue));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::True));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::False));
+        assert!(toks.iter().any(|t| t.kind == TsTokKind::As));
+        // identifiers
+        let src = "my_function myIdent x99";
+        let toks = lex_ts(src).unwrap();
+        let idents: Vec<_> = toks.iter().filter(|t| !matches!(t.kind, TsTokKind::Eof)).collect();
+        assert_eq!(idents.len(), 3);
+        // unterminated block comment error
+        let src = "/* never closed";
+        assert!(lex_ts(src).is_err());
     }
 }

@@ -25,6 +25,7 @@ use crate::tee_body::{InFlightGuard, ProxyRespBody, ResponseTapCapture, TeeBody,
 use crate::upstream::{spawn_health_checker, UpstreamPool};
 
 const HEADER_LOOPGATE_UPSTREAM: &str = "x-loopgate-upstream";
+pub const HEADER_LOOPGATE_INNER_HOP: &str = "x-loopgate-inner-hop";
 
 type HttpClient = Client<HttpConnector, UpstreamReqBody>;
 
@@ -295,6 +296,27 @@ pub fn should_tap_request(method: &http::Method, path: &str) -> bool {
     method == http::Method::POST && path.starts_with("/v1/")
 }
 
+#[inline]
+pub fn is_inner_hop_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(HEADER_LOOPGATE_INNER_HOP)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let t = s.trim().to_ascii_lowercase();
+            t == "1" || t == "true"
+        })
+        .unwrap_or(false)
+}
+
+#[inline]
+pub fn should_tap_request_with_headers(
+    method: &http::Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> bool {
+    should_tap_request(method, path) && !is_inner_hop_request(headers)
+}
+
 async fn prepare_request_body(
     mut incoming: Incoming,
     content_length: Option<u64>,
@@ -442,7 +464,7 @@ async fn proxy_request(
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
-    let tap_this_req = state.tap_sender.is_some() && should_tap_request(&method, &path_str);
+    let tap_this_req = state.tap_sender.is_some() && should_tap_request_with_headers(&method, &path_str, &parts.headers);
 
     let prepared = match prepare_request_body(incoming_body, content_length, &state, tap_this_req).await {
         Ok(p) => p,
@@ -526,6 +548,12 @@ async fn proxy_request(
         let mut up_req_builder = Request::builder().method(method.clone()).uri(up_uri);
         if let Some(hdrs) = up_req_builder.headers_mut() {
             copy_headers_strip_hop_by_hop(&parts.headers, hdrs, true);
+            if tap_this_req && !hdrs.contains_key(HEADER_LOOPGATE_INNER_HOP) {
+                hdrs.insert(
+                    HeaderName::from_static(HEADER_LOOPGATE_INNER_HOP),
+                    HeaderValue::from_static("1"),
+                );
+            }
             if let Ok(host_val) = HeaderValue::from_str(upstream.authority.as_str()) {
                 hdrs.insert(HOST, host_val);
             }
@@ -721,4 +749,51 @@ fn is_hop_by_hop(name_lower: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+#[cfg(test)]
+mod inner_hop_tests {
+    use super::*;
+
+    fn headers_with(value: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(v) = value {
+            h.insert(
+                HeaderName::from_static(HEADER_LOOPGATE_INNER_HOP),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn is_inner_hop_request_matches_only_truthy() {
+        assert!(!is_inner_hop_request(&headers_with(None)));
+        assert!(!is_inner_hop_request(&headers_with(Some("0"))));
+        assert!(!is_inner_hop_request(&headers_with(Some("false"))));
+        assert!(is_inner_hop_request(&headers_with(Some("1"))));
+        assert!(is_inner_hop_request(&headers_with(Some(" 1 "))));
+        assert!(is_inner_hop_request(&headers_with(Some("true"))));
+        assert!(is_inner_hop_request(&headers_with(Some("TRUE"))));
+    }
+
+    #[test]
+    fn tap_skipped_for_inner_hop_post_v1() {
+        let path = "/v1/chat/completions";
+        assert!(!should_tap_request_with_headers(
+            &http::Method::POST,
+            path,
+            &headers_with(Some("1"))
+        ));
+        assert!(should_tap_request_with_headers(
+            &http::Method::POST,
+            path,
+            &headers_with(None)
+        ));
+        assert!(should_tap_request_with_headers(
+            &http::Method::POST,
+            path,
+            &headers_with(Some("0"))
+        ));
+    }
 }

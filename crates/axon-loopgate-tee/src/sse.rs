@@ -45,7 +45,7 @@ fn is_zero(v: &usize) -> bool {
 /// header or leading payload bytes. Only called on the background tap worker.
 pub fn looks_like_sse(content_type: Option<&str>, chunks: &[Bytes]) -> bool {
     if let Some(ct) = content_type {
-        if ct.to_ascii_lowercase().contains("text/event-stream") {
+        if ct.as_bytes().windows(17).any(|w| w.eq_ignore_ascii_case(b"text/event-stream")) {
             return true;
         }
     }
@@ -65,6 +65,41 @@ pub fn looks_like_sse(content_type: Option<&str>, chunks: &[Bytes]) -> bool {
     false
 }
 
+/// Find the next '\n' byte at or after `start` using a 64-bit SWAR compare.
+/// Returns usize::MAX if none found. Byte-exact; no allocation.
+#[inline(always)]
+fn swar_find_nl(bytes: &[u8], start: usize) -> usize {
+    let end = bytes.len();
+    let mut i = start;
+    const TARGET: u64 = 0x0A0A0A0A0A0A0A0A;
+    const ONE: u64 = 0x0101010101010101;
+    const HIGH: u64 = 0x8080808080808080;
+    while i + 8 <= end {
+        let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let t = v ^ TARGET;
+        let m = (t.wrapping_sub(ONE)) & !t & HIGH;
+        if m != 0 {
+            let mut k = 0usize;
+            let mut msk = m;
+            while msk != 0 {
+                if msk & 0x80 != 0 {
+                    return i + k;
+                }
+                msk >>= 8;
+                k += 1;
+            }
+        }
+        i += 8;
+    }
+    while i < end {
+        if bytes[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
 /// Reassembles SSE `Bytes` chunks into a single structured summary.
 /// Executed strictly asynchronously on the background tap worker — NEVER on the hot path.
 pub fn reassemble_sse_chunks(chunks: &[Bytes]) -> ReassembledSse {
@@ -73,39 +108,70 @@ pub fn reassemble_sse_chunks(chunks: &[Bytes]) -> ReassembledSse {
 
     // Concatenate into a single buffer on the background worker so multi-byte UTF-8
     // sequences or JSON lines split across arbitrary TCP chunk boundaries parse losslessly.
-    let total_len: usize = chunks.iter().map(|c| c.len()).sum();
-    let mut buf = Vec::with_capacity(total_len);
-    for c in chunks {
-        buf.extend_from_slice(c);
+    // Fast path: single chunk — avoid concatenating a fresh Vec then lossy-converting.
+    let owned;
+    let text: std::borrow::Cow<'_, str> = if chunks.len() == 1 {
+        match std::str::from_utf8(&chunks[0]) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => {
+                owned = String::from_utf8_lossy(&chunks[0]).into_owned();
+                std::borrow::Cow::Owned(owned)
+            }
+        }
+    } else {
+        let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+        let mut buf = Vec::with_capacity(total_len);
+        for c in chunks {
+            buf.extend_from_slice(c);
+        }
+        owned = String::from_utf8_lossy(&buf).into_owned();
+        std::borrow::Cow::Owned(owned)
+    };
+
+    // Pre-size hot output buffers when the stream is large; cheap heuristic, never
+    // exceeds what would be allocated anyway.
+    if text.len() >= 1024 {
+        out.content.reserve(text.len() / 2);
+        out.reasoning_content.reserve(text.len() / 4);
     }
 
-    let text = String::from_utf8_lossy(&buf);
     let mut event_data_lines: Vec<&str> = Vec::new();
 
-    for raw_line in text.split('\n') {
+    let mut start = 0usize;
+    loop {
+        let nl = swar_find_nl(text.as_bytes(), start);
+        let raw_line = if nl == usize::MAX { &text[start..] } else { &text[start..nl] };
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() {
             if !event_data_lines.is_empty() {
-                let payload = event_data_lines.join("\n");
+                if event_data_lines.len() == 1 {
+                    process_sse_data(event_data_lines[0], &mut out, &mut tool_calls_map);
+                } else {
+                    let payload = event_data_lines.join("\n");
+                    process_sse_data(&payload, &mut out, &mut tool_calls_map);
+                }
                 event_data_lines.clear();
-                process_sse_data(&payload, &mut out, &mut tool_calls_map);
             }
-            continue;
+        } else if !line.starts_with(':') {
+            if let Some(rest) = line.strip_prefix("data:") {
+                let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
+                event_data_lines.push(trimmed);
+            }
         }
-        if line.starts_with(':') {
-            // SSE comment / keep-alive ping
-            continue;
+        if nl == usize::MAX {
+            break;
         }
-        if let Some(rest) = line.strip_prefix("data:") {
-            let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
-            event_data_lines.push(trimmed);
-        }
+        start = nl + 1;
     }
 
     // Flush trailing event if stream ended without final blank line
     if !event_data_lines.is_empty() {
-        let payload = event_data_lines.join("\n");
-        process_sse_data(&payload, &mut out, &mut tool_calls_map);
+        if event_data_lines.len() == 1 {
+            process_sse_data(event_data_lines[0], &mut out, &mut tool_calls_map);
+        } else {
+            let payload = event_data_lines.join("\n");
+            process_sse_data(&payload, &mut out, &mut tool_calls_map);
+        }
     }
 
     out.tool_calls = tool_calls_map.into_values().collect();
@@ -237,6 +303,55 @@ fn process_sse_data(
                 out.sse_done = true;
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = concat!(
+        "data: {\"id\":\"id-1\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step1 \",\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"id\":\"id-1\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo 🌍\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"id-1\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}\n\n",
+        "data: [DONE]\n\n",
+        ": comment\n",
+        "data: multi1\n",
+        "data: multi2\n\n",
+        "data: one\r\n\r\n"
+    );
+
+    fn split_chunks(bytes: &[u8], size: usize) -> Vec<Bytes> {
+        bytes.chunks(size).map(Bytes::copy_from_slice).collect()
+    }
+
+    #[test]
+    fn sse_fast_path_matches_multi_chunk_bit_exact() {
+        let raw = SAMPLE.as_bytes();
+        // include CRLF multi-line data event too (already in sample)
+        let single = reassemble_sse_chunks(&[Bytes::copy_from_slice(raw)]);
+        for size in 1..=13 {
+            let multi = reassemble_sse_chunks(&split_chunks(raw, size));
+            assert_eq!(single, multi, "split size {} mismatch", size);
+        }
+        // also explicit split at mid-UTF-8 boundary
+        let mid = raw.len() / 2;
+        let two = reassemble_sse_chunks(&[Bytes::copy_from_slice(&raw[..mid]), Bytes::copy_from_slice(&raw[mid..])]);
+        assert_eq!(single, two);
+        // empty input
+        assert_eq!(reassemble_sse_chunks(&[]), ReassembledSse::default());
+        assert_eq!(reassemble_sse_chunks(&[Bytes::new()]), ReassembledSse::default());
+    }
+
+    #[test]
+    fn swar_find_nl_matches_naive() {
+        let s = b"no newline at all";
+        assert_eq!(swar_find_nl(s, 0), usize::MAX);
+        let s = b"a\nb\nc\nd";
+        for i in 0..s.len() {
+            let naive = s[i..].iter().position(|&b| b == b'\n').map(|p| i + p).unwrap_or(usize::MAX);
+            assert_eq!(swar_find_nl(s, i), naive, "start {}", i);
         }
     }
 }
