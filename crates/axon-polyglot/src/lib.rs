@@ -10,6 +10,11 @@ pub mod lto;
 pub mod meta_bridge;
 pub mod tier3a_outline;
 pub mod tier3b_closed_world;
+pub mod tier3c1_raii_crate;
+pub mod tier3c2_protocol_fastpath;
+pub mod tier3c3_async_sm;
+pub mod tier3c4_dyn_runtime;
+pub mod meta_build_driver;
 
 pub use error::{PolyglotError, Result};
 pub use frontend_c::{compile_c_to_bitcode, parse_c_signatures};
@@ -34,4 +39,20 @@ pub use tier3b_closed_world::{
     fuse_iterator_pipeline, lower_rust_iterator_fn_to_c, lower_stackless_generator,
     monomorphize_template, GenericFnTemplate, IterSource, IterStage, IterTerminal,
     IteratorPipeline, LoweredRustIterKernel, StacklessGeneratorSpec,
+};
+pub use tier3c1_raii_crate::{
+    classify_tier3c1_signature, generate_raii_vec_f32_harness,
+    run_tier3c1_vec_f32_differential_abba, Tier3C1AbbaReport, Tier3C1Family,
+};
+pub use tier3c2_protocol_fastpath::{
+    canonicalize_json_keys, extract_balanced_json_object_swar, scan_sse_data_frames_swar,
+    swar_find_any2, swar_find_any3, swar_find_byte, AsciiClassLut,
+};
+pub use tier3c3_async_sm::{lower_async_task_to_poll_sm, AsyncStep, AsyncTaskSpec};
+pub use tier3c4_dyn_runtime::{
+    emit_tier3c4_dyn_runtime_c, AxonDynVal, DYN_TAG_BOOL, DYN_TAG_DICT, DYN_TAG_ERR,
+    DYN_TAG_FLOAT, DYN_TAG_INT, DYN_TAG_LIST, DYN_TAG_NULL,
+};
+pub use meta_build_driver::{
+    BuildUnitSpec, MetaBuildDriver, MetaBuildGraph, MetaBuildNode, MetaBuildReceipt,
 };

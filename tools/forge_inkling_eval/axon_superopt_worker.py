@@ -734,17 +734,36 @@ def _recommend_gear1_strategies(ticket: dict[str, Any]) -> list[str]:
     return recs
 
 
+def classify_tier3c1_rust_family(ticket: dict[str, Any]) -> str | None:
+    """Classify non-C-ABI Rust tickets into concrete Tier-3C-1 RAII crate-harness families."""
+    sig = str(ticket.get("c_signature") or "").strip()
+    fn = str(ticket.get("fn_name") or "").strip()
+    if not sig or sig.endswith("()") or fn.startswith(("test_", "bench_", "r20_")):
+        return None
+    if "&self" in sig or "&mut self" in sig:
+        if "f32" in sig and ("[f32]" in sig or "Vec<f32>" in sig):
+            return "tier3c1_method_self_f32_slice"
+        return "tier3c1_method_self_raii"
+    if "&mut [" in sig or "&mut Vec<" in sig:
+        return "tier3c1_multi_slice_mut"
+    if "&str" in sig:
+        if "Option<" in sig:
+            return "tier3c1_str_to_option"
+        if any(t in sig for t in ("Vec<", "Result<", "String")):
+            return "tier3c1_str_to_vec_or_result"
+    if "&[u8]" in sig and any(t in sig for t in ("Result<", "Vec<", "String")):
+        return "tier3c1_bytes_to_owned_result"
+    return None
+
+
 def _classify_non_c_rust_reason(ticket: dict[str, Any]) -> str:
+    t3c1 = classify_tier3c1_rust_family(ticket)
+    if t3c1 is not None:
+        return t3c1
     sig = str(ticket.get("c_signature") or "")
     fn = str(ticket.get("fn_name") or "")
     if sig.endswith("()") or fn.startswith(("test_", "bench_", "r20_")):
         return "rust_test_or_zero_arg_not_c_abi"
-    if "&self" in sig or "&mut self" in sig:
-        if "f32" in sig:
-            return "rust_method_self_f32_slice_needs_llvm_ir_lowering"
-        return "rust_method_self_abi_needs_llvm_ir_lowering"
-    if any(tok in sig for tok in ("&str", "String", "Vec<", "HashMap", "Result<", "Option<", "&[u8]")):
-        return "rust_str_or_collection_abi_not_in_c_abi"
     return "rust_non_c_abi_needs_llvm_ir_lowering"
 
 

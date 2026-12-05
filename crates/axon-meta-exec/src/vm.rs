@@ -852,6 +852,51 @@ enum Token<'a> {
     Eof,
 }
 
+#[inline(always)]
+fn vm_swar_eq(word: u64, byte: u8) -> u64 {
+    let splat = (byte as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let x = word ^ splat;
+    x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64
+}
+
+/// Tier 3C-2 8-byte SWAR scan for `a` or `b` inside string literals.
+#[inline]
+fn vm_swar_find_any2(bytes: &[u8], mut pos: usize, a: u8, b: u8) -> usize {
+    let len = bytes.len();
+    let end8 = len & !7usize;
+    while pos + 8 <= end8 {
+        let word = u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(pos) as *const [u8; 8]) });
+        let mask = vm_swar_eq(word, a) | vm_swar_eq(word, b);
+        if mask != 0 {
+            return pos + (mask.trailing_zeros() >> 3) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len && bytes[pos] != a && bytes[pos] != b {
+        pos += 1;
+    }
+    pos
+}
+
+/// Tier 3C-2 8-byte SWAR scan for a single delimiter (e.g. `\n` in line comments).
+#[inline]
+fn vm_swar_find_byte(bytes: &[u8], mut pos: usize, needle: u8) -> usize {
+    let len = bytes.len();
+    let end8 = len & !7usize;
+    while pos + 8 <= end8 {
+        let word = u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(pos) as *const [u8; 8]) });
+        let mask = vm_swar_eq(word, needle);
+        if mask != 0 {
+            return pos + (mask.trailing_zeros() >> 3) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len && bytes[pos] != needle {
+        pos += 1;
+    }
+    pos
+}
+
 fn tokenize<'a>(src: &'a str) -> MetaResult<Vec<Token<'a>>> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -933,14 +978,11 @@ fn tokenize<'a>(src: &'a str) -> MetaResult<Vec<Token<'a>>> {
             continue;
         }
 
-        // String literal (zero-copy borrow when unescaped; chunked memcpy when escaped)
+        // String literal (Tier 3C-2 8-byte SWAR scan + zero-copy borrow when unescaped)
         if b == b'"' {
             i += 1;
             let body_start = i;
-            // Fast scan until `"` or `\` (UTF-8 continuation bytes are >= 0x80 so safe to scan bytewise).
-            while i < len && bytes[i] != b'"' && bytes[i] != b'\\' {
-                i += 1;
-            }
+            i = vm_swar_find_any2(bytes, i, b'"', b'\\');
             if i < len && bytes[i] == b'"' {
                 let slice = &src[body_start..i];
                 i += 1;
@@ -977,10 +1019,7 @@ fn tokenize<'a>(src: &'a str) -> MetaResult<Vec<Token<'a>>> {
                     i += 1;
                 } else {
                     let seg_start = i;
-                    i += 1;
-                    while i < len && bytes[i] != b'"' && bytes[i] != b'\\' {
-                        i += 1;
-                    }
+                    i = vm_swar_find_any2(bytes, i + 1, b'"', b'\\');
                     s.push_str(&src[seg_start..i]);
                 }
             }
@@ -995,10 +1034,7 @@ fn tokenize<'a>(src: &'a str) -> MetaResult<Vec<Token<'a>>> {
         let next = if i + 1 < len { bytes[i + 1] } else { 0 };
         match b {
             b'/' if next == b'/' => {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = vm_swar_find_byte(bytes, i + 2, b'\n');
                 continue;
             }
             b'/' if next == b'*' => {

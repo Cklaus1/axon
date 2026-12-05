@@ -233,48 +233,153 @@ impl<'a> PrimitiveRouter<'a> {
     }
 }
 
+#[inline(always)]
+fn swar_eq_mask(word: u64, byte: u8) -> u64 {
+    let splat = (byte as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let x = word ^ splat;
+    x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64
+}
+
+#[inline]
+fn swar_find_byte(bytes: &[u8], mut pos: usize, needle: u8) -> usize {
+    let len = bytes.len();
+    let end8 = len & !7usize;
+    while pos + 8 <= end8 {
+        let word = u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(pos) as *const [u8; 8]) });
+        let mask = swar_eq_mask(word, needle);
+        if mask != 0 {
+            return pos + (mask.trailing_zeros() >> 3) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        if bytes[pos] == needle {
+            return pos;
+        }
+        pos += 1;
+    }
+    len
+}
+
+#[inline]
+fn swar_find_any2(bytes: &[u8], mut pos: usize, a: u8, b: u8) -> usize {
+    let len = bytes.len();
+    let end8 = len & !7usize;
+    while pos + 8 <= end8 {
+        let word = u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(pos) as *const [u8; 8]) });
+        let mask = swar_eq_mask(word, a) | swar_eq_mask(word, b);
+        if mask != 0 {
+            return pos + (mask.trailing_zeros() >> 3) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let ch = bytes[pos];
+        if ch == a || ch == b {
+            return pos;
+        }
+        pos += 1;
+    }
+    len
+}
+
+#[inline]
+fn swar_find_any4(bytes: &[u8], mut pos: usize, a: u8, b: u8, c: u8, d: u8) -> usize {
+    let len = bytes.len();
+    let end8 = len & !7usize;
+    while pos + 8 <= end8 {
+        let word = u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(pos) as *const [u8; 8]) });
+        let mask = swar_eq_mask(word, a)
+            | swar_eq_mask(word, b)
+            | swar_eq_mask(word, c)
+            | swar_eq_mask(word, d);
+        if mask != 0 {
+            return pos + (mask.trailing_zeros() >> 3) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let ch = bytes[pos];
+        if ch == a || ch == b || ch == c || ch == d {
+            return pos;
+        }
+        pos += 1;
+    }
+    len
+}
+
+/// Tier 3C-2 8-byte SWAR balanced JSON object extractor (bit-exact vs char-by-char reference).
 fn extract_balanced_json_objects(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            let mut depth = 0usize;
-            let mut in_str = false;
-            let mut esc = false;
-            let mut j = i;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if b == b'\\' {
-                        esc = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                    }
-                } else {
-                    match b {
-                        b'"' => in_str = true,
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                let slice = &text[i..=j];
-                                if slice.contains('"') && slice.contains(':') {
-                                    out.push(slice.to_string());
-                                }
-                                i = j;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let open = swar_find_byte(bytes, i, b'{');
+        if open >= len {
+            break;
+        }
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut saw_quote = false;
+        let mut saw_colon = false;
+        let mut j = open + 1;
+        let mut matched_end: Option<usize> = None;
+
+        while j < len {
+            if in_str {
+                j = swar_find_any2(bytes, j, b'"', b'\\');
+                if j >= len {
+                    break;
                 }
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                in_str = false;
                 j += 1;
+            } else {
+                j = swar_find_any4(bytes, j, b'{', b'}', b'"', b':');
+                if j >= len {
+                    break;
+                }
+                match bytes[j] {
+                    b'"' => {
+                        saw_quote = true;
+                        in_str = true;
+                        j += 1;
+                    }
+                    b':' => {
+                        saw_colon = true;
+                        j += 1;
+                    }
+                    b'{' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            matched_end = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
             }
         }
-        i += 1;
+
+        if let Some(end_idx) = matched_end {
+            let slice = &text[open..=end_idx];
+            if saw_quote && (saw_colon || slice.as_bytes().contains(&b':')) {
+                out.push(slice.to_string());
+            }
+            i = end_idx + 1;
+        } else {
+            i = open + 1;
+        }
     }
     out
 }

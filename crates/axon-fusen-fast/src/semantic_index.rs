@@ -49,6 +49,24 @@ impl Vec128 {
     }
 }
 
+/// Tier 3C-2 L1-resident 256-byte branchless ASCII lowercase+alnum LUT (0 = non-alnum separator).
+const LOWER_ALNUM_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = if b >= b'A' && b <= b'Z' {
+            b + 32
+        } else if (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') {
+            b
+        } else {
+            0
+        };
+        i += 1;
+    }
+    t
+};
+
 /// Fast signed feature-hashed n-gram + word embedding into 128 L2-normalized dims.
 ///
 /// Combines:
@@ -61,16 +79,15 @@ impl Vec128 {
 pub fn embed_text(text: &str) -> Vec128 {
     let mut vec = Vec128::zero();
 
-    // Normalize ASCII lowercase into a stack buffer for typical prompts to avoid
-    // heap allocation on the hot path.
+    // Normalize ASCII lowercase via Tier 3C-2 256-byte L1 LUT into a stack buffer for typical prompts.
     let mut stack_buf = [0u8; 512];
     let mut heap_buf: Vec<u8>;
     let norm_bytes: &[u8] = if text.len() <= stack_buf.len() {
         let mut len = 0usize;
         let mut prev_ws = true;
         for &b in text.as_bytes() {
-            let c = b.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() {
+            let c = LOWER_ALNUM_LUT[b as usize];
+            if c != 0 {
                 stack_buf[len] = c;
                 len += 1;
                 prev_ws = false;
@@ -80,7 +97,7 @@ pub fn embed_text(text: &str) -> Vec128 {
                 prev_ws = true;
             }
         }
-        while len > 0 && stack_buf[len - 1] == b' ' {
+        if len > 0 && stack_buf[len - 1] == b' ' {
             len -= 1;
         }
         &stack_buf[..len]
@@ -88,8 +105,8 @@ pub fn embed_text(text: &str) -> Vec128 {
         heap_buf = Vec::with_capacity(text.len());
         let mut prev_ws = true;
         for &b in text.as_bytes() {
-            let c = b.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() {
+            let c = LOWER_ALNUM_LUT[b as usize];
+            if c != 0 {
                 heap_buf.push(c);
                 prev_ws = false;
             } else if !prev_ws {
@@ -97,7 +114,7 @@ pub fn embed_text(text: &str) -> Vec128 {
                 prev_ws = true;
             }
         }
-        while heap_buf.last() == Some(&b' ') {
+        if heap_buf.last() == Some(&b' ') {
             heap_buf.pop();
         }
         &heap_buf
@@ -107,11 +124,17 @@ pub fn embed_text(text: &str) -> Vec128 {
         return vec;
     }
 
-    // 1. Character 3-grams (captures morphological & typo similarity)
-    if norm_bytes.len() >= 3 {
-        for win in norm_bytes.windows(3) {
-            let h = hash_bytes(0x9e37_79b9_7f4a_7c15, win);
+    // 1. Character 3-grams (unrolled 3-byte FNV1a + mix64; zero inner loop overhead, bit-exact)
+    let nlen = norm_bytes.len();
+    if nlen >= 3 {
+        let mut i = 0usize;
+        while i + 3 <= nlen {
+            let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (norm_bytes[i] as u64);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3) ^ (norm_bytes[i + 1] as u64);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3) ^ (norm_bytes[i + 2] as u64);
+            h = mix64(h.wrapping_mul(0x0000_0100_0000_01b3));
             accumulate_signed(&mut vec.0, h, 1.0);
+            i += 1;
         }
     } else {
         let h = hash_bytes(0x9e37_79b9_7f4a_7c15, norm_bytes);

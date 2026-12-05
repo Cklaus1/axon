@@ -38,9 +38,13 @@ pub enum CapabilityTier {
     Tier2ArenaAndStructured,
     /// Hybrid hot-region outlining with host callbacks / deopt guards (future Tier 3A).
     Tier3AHybridOutlining,
-    /// Closed-world monomorphized closures, generics, and state-machine iterators (future Tier 3B).
+    /// Closed-world monomorphized closures, generics, tagged enums, and stackless iterators (Tier 3B).
     Tier3BClosedWorld,
-    /// General tracing GC / dynamic reflection / eval (explicitly delegated to host runtime; Tier 3C).
+    /// Owned RAII containers (`Vec`/`String`/`Result`) & `&self` crate-level differential superopt (Tier 3C-1).
+    Tier3C1RaiiCrate,
+    /// Schema-specialized SWAR/SIMD protocol & serialization fast-paths (JSON, SSE, LUT DFA; Tier 3C-2).
+    Tier3C2ProtocolFastPath,
+    /// General tracing GC / dynamic reflection / eval (explicitly delegated to host runtime; Tier 3C-4).
     Tier3CDynamicHostOnly,
 }
 
@@ -52,6 +56,8 @@ impl CapabilityTier {
             CapabilityTier::Tier2ArenaAndStructured => "tier2_arena_and_structured",
             CapabilityTier::Tier3AHybridOutlining => "tier3a_hybrid_outlining",
             CapabilityTier::Tier3BClosedWorld => "tier3b_closed_world",
+            CapabilityTier::Tier3C1RaiiCrate => "tier3c1_raii_crate",
+            CapabilityTier::Tier3C2ProtocolFastPath => "tier3c2_protocol_fastpath",
             CapabilityTier::Tier3CDynamicHostOnly => "tier3c_dynamic_host_only",
         }
     }

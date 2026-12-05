@@ -76,12 +76,24 @@ impl WindowedSincResampler {
         }
     }
 
-    /// Downmix interleaved stereo `[L0, R0, L1, R1, ...]` to mono `0.5 * (L + R)`.
+    /// Downmix interleaved stereo `[L0, R0, L1, R1, ...]` to mono `0.5 * (L + R)`
+    /// (Tier 3C-1 pre-sized RAII `Vec<f32>` + 4-way unrolled SIMD-friendly loop).
     pub fn stereo_to_mono(interleaved: &[f32]) -> Vec<f32> {
         let frames = interleaved.len() / 2;
-        let mut mono = Vec::with_capacity(frames);
-        for pair in interleaved.chunks_exact(2) {
-            mono.push(0.5 * (pair[0] + pair[1]));
+        let mut mono = vec![0.0f32; frames];
+        let mut i = 0usize;
+        while i + 4 <= frames {
+            let j = i * 2;
+            mono[i] = 0.5 * (interleaved[j] + interleaved[j + 1]);
+            mono[i + 1] = 0.5 * (interleaved[j + 2] + interleaved[j + 3]);
+            mono[i + 2] = 0.5 * (interleaved[j + 4] + interleaved[j + 5]);
+            mono[i + 3] = 0.5 * (interleaved[j + 6] + interleaved[j + 7]);
+            i += 4;
+        }
+        while i < frames {
+            let j = i * 2;
+            mono[i] = 0.5 * (interleaved[j] + interleaved[j + 1]);
+            i += 1;
         }
         mono
     }
