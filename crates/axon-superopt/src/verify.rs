@@ -116,6 +116,13 @@ pub fn verify_kernels(
         KernelSignature::ArrayI64Reduce => verify_array_i64_reduce(original, candidate, cfg),
         KernelSignature::ArrayF64Reduce => verify_array_f64_reduce(original, candidate, cfg),
         KernelSignature::ArrayI64Transform => verify_array_i64_transform(original, candidate, cfg),
+        KernelSignature::ArrayF32Reduce => verify_array_f32_reduce(original, candidate, cfg),
+        KernelSignature::ArrayF32Transform => verify_array_f32_transform(original, candidate, cfg),
+        KernelSignature::BytesScanI64 => verify_bytes_scan_i64(original, candidate, cfg),
+        KernelSignature::ArrayI32Reduce => verify_array_i32_reduce(original, candidate, cfg),
+        KernelSignature::ArenaBytesTransform => {
+            verify_arena_bytes_transform(original, candidate, cfg)
+        }
     }
 }
 
@@ -761,4 +768,463 @@ fn format_f64_slice(arr: &[f64]) -> String {
     } else {
         format!("len={} {:?}...", arr.len(), &arr[..PREVIEW])
     }
+}
+
+fn f32_matches(expected: f32, actual: f32, max_ulp: u64) -> bool {
+    if expected.is_nan() && actual.is_nan() {
+        return true;
+    }
+    if expected.is_nan() || actual.is_nan() {
+        return false;
+    }
+    if expected == actual {
+        return true;
+    }
+    if expected.is_infinite() || actual.is_infinite() {
+        return false;
+    }
+    let abs_diff = (expected - actual).abs() as f64;
+    let scale = (expected.abs().max(actual.abs()) as f64).max(1.0);
+    if abs_diff <= scale * (max_ulp.max(1) as f64) * (f32::EPSILON as f64) {
+        return true;
+    }
+    let eb = expected.to_bits() as i32;
+    let ab = actual.to_bits() as i32;
+    let eo = if eb < 0 { i32::MIN - eb } else { eb };
+    let ao = if ab < 0 { i32::MIN - ab } else { ab };
+    (eo as i64 - ao as i64).unsigned_abs() <= max_ulp
+}
+
+fn build_f32_boundary_arrays(seed: u64) -> Vec<(&'static str, Vec<f32>)> {
+    let mut rng = SplitMix64::new(seed ^ 0xF320_BEEF_1234_5678);
+    let mut large = Vec::with_capacity(1024);
+    for _ in 0..1024 {
+        let u = (rng.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+        large.push((u * 20.0) - 10.0);
+    }
+    vec![
+        ("empty", vec![]),
+        ("len1_zero", vec![0.0]),
+        ("len1_pos", vec![2.5]),
+        ("len1_neg", vec![-3.25]),
+        ("len3_mixed", vec![-1.5, 0.0, 4.75]),
+        ("len4_exact", vec![1.0, -2.0, 3.0, -4.0]),
+        ("len7_odd", vec![0.5, -0.25, 1.25, -2.5, 3.0, -0.125, 7.5]),
+        ("len15_tail", (0..15).map(|i| (i as f32) * 0.5 - 3.5).collect()),
+        ("len16_simd", (0..16).map(|i| (i as f32) - 8.0).collect()),
+        ("len17_tail", (0..17).map(|i| ((i % 5) as f32) - 2.0).collect()),
+        ("len64_alt", (0..64).map(|i| if i % 2 == 0 { 1.5 } else { -1.25 }).collect()),
+        ("len1024_rand", large),
+    ]
+}
+
+fn verify_array_f32_reduce(
+    orig: &CompiledKernel,
+    cand: &CompiledKernel,
+    cfg: &VerifyConfig,
+) -> VerificationReport {
+    let boundary = build_f32_boundary_arrays(cfg.seed);
+    let mut passed = 0usize;
+    let mut b_run = 0usize;
+    let max_ulp = cfg.max_ulp.max(128);
+    for (name, arr) in &boundary {
+        b_run += 1;
+        let expected = orig.call_array_f32_reduce(arr);
+        let actual = cand.call_array_f32_reduce(arr);
+        if !f32_matches(expected, actual, max_ulp) {
+            return VerificationReport::fail(
+                b_run,
+                0,
+                passed,
+                Counterexample {
+                    case_name: format!("boundary:{name}"),
+                    case_index: b_run - 1,
+                    input_summary: format!("len={} {:?}", arr.len(), &arr[..arr.len().min(8)]),
+                    expected_output: format!("{expected:?}"),
+                    actual_output: format!("{actual:?}"),
+                },
+            );
+        }
+        passed += 1;
+    }
+
+    let mut rng = SplitMix64::new(cfg.seed ^ 0xF321);
+    let mut f_run = 0usize;
+    let max_len = cfg.max_fuzz_array_len.max(64);
+    let mut buf = Vec::with_capacity(max_len);
+    for i in 0..cfg.fuzz_cases {
+        f_run += 1;
+        let len = (rng.next_u64() as usize) % (max_len + 1);
+        buf.clear();
+        for _ in 0..len {
+            let u = (rng.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+            buf.push((u * 20.0) - 10.0);
+        }
+        let expected = orig.call_array_f32_reduce(&buf);
+        let actual = cand.call_array_f32_reduce(&buf);
+        if !f32_matches(expected, actual, max_ulp) {
+            return VerificationReport::fail(
+                b_run,
+                f_run,
+                passed,
+                Counterexample {
+                    case_name: format!("fuzz:{i}"),
+                    case_index: b_run + i,
+                    input_summary: format!("len={} {:?}", buf.len(), &buf[..buf.len().min(8)]),
+                    expected_output: format!("{expected:?}"),
+                    actual_output: format!("{actual:?}"),
+                },
+            );
+        }
+        passed += 1;
+    }
+    VerificationReport::pass(b_run, f_run)
+}
+
+fn verify_array_f32_transform(
+    orig: &CompiledKernel,
+    cand: &CompiledKernel,
+    cfg: &VerifyConfig,
+) -> VerificationReport {
+    let boundary = build_f32_boundary_arrays(cfg.seed);
+    let mut passed = 0usize;
+    let mut b_run = 0usize;
+    let sentinel = f32::from_bits(0x5A5A_5A5A);
+
+    for (name, arr) in &boundary {
+        b_run += 1;
+        let mut out_orig = vec![sentinel; arr.len()];
+        let mut out_cand = vec![sentinel; arr.len()];
+        orig.call_array_f32_transform(arr, &mut out_orig);
+        cand.call_array_f32_transform(arr, &mut out_cand);
+        if let Some((idx, (&e, &a))) = out_orig
+            .iter()
+            .zip(out_cand.iter())
+            .enumerate()
+            .find(|(_, (&e, &a))| !f32_matches(e, a, cfg.max_ulp))
+        {
+            return VerificationReport::fail(
+                b_run,
+                0,
+                passed,
+                Counterexample {
+                    case_name: format!("boundary:{name}"),
+                    case_index: b_run - 1,
+                    input_summary: format!("len={} mismatch at {idx}", arr.len()),
+                    expected_output: format!("out[{idx}] = {e:?}"),
+                    actual_output: format!("out[{idx}] = {a:?}"),
+                },
+            );
+        }
+        passed += 1;
+    }
+
+    let mut rng = SplitMix64::new(cfg.seed ^ 0xF322);
+    let mut f_run = 0usize;
+    let max_len = cfg.max_fuzz_array_len.max(64);
+    let mut input = Vec::with_capacity(max_len);
+    let mut out_orig = Vec::with_capacity(max_len);
+    let mut out_cand = Vec::with_capacity(max_len);
+    for i in 0..cfg.fuzz_cases {
+        f_run += 1;
+        let len = (rng.next_u64() as usize) % (max_len + 1);
+        input.clear();
+        for _ in 0..len {
+            let u = (rng.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+            input.push((u * 20.0) - 10.0);
+        }
+        out_orig.clear();
+        out_orig.resize(len, sentinel);
+        out_cand.clear();
+        out_cand.resize(len, sentinel);
+        orig.call_array_f32_transform(&input, &mut out_orig);
+        cand.call_array_f32_transform(&input, &mut out_cand);
+        if let Some((idx, (&e, &a))) = out_orig
+            .iter()
+            .zip(out_cand.iter())
+            .enumerate()
+            .find(|(_, (&e, &a))| !f32_matches(e, a, cfg.max_ulp))
+        {
+            return VerificationReport::fail(
+                b_run,
+                f_run,
+                passed,
+                Counterexample {
+                    case_name: format!("fuzz:{i}"),
+                    case_index: b_run + i,
+                    input_summary: format!("len={} mismatch at {idx}", input.len()),
+                    expected_output: format!("out[{idx}] = {e:?}"),
+                    actual_output: format!("out[{idx}] = {a:?}"),
+                },
+            );
+        }
+        passed += 1;
+    }
+    VerificationReport::pass(b_run, f_run)
+}
+
+fn build_bytes_boundary_inputs() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("empty", vec![]),
+        ("single_zero", vec![0]),
+        ("single_brace", b"{".to_vec()),
+        ("single_space", b" ".to_vec()),
+        ("ascii_digits", b"0123456789".to_vec()),
+        ("json_object", b"{\"a\":1,\"b\":[true,\"x\\\"y\"],\"c\":{}}".to_vec()),
+        ("python_line", b"def foo(x: int) -> int:\n    return x + 1 # cmt\n".to_vec()),
+        ("all_256_bytes", (0u8..=255u8).collect()),
+        ("newlines_tabs", b"\r\n\t   \n\t\r\n{{}}\"\"''".to_vec()),
+        ("len1024_json", b"{\"k\":\"val\",\"n\":42,\"arr\":[1,2,3]}\n".repeat(32)),
+    ]
+}
+
+fn verify_bytes_scan_i64(
+    orig: &CompiledKernel,
+    cand: &CompiledKernel,
+    cfg: &VerifyConfig,
+) -> VerificationReport {
+    let boundary = build_bytes_boundary_inputs();
+    let mut passed = 0usize;
+    let mut b_run = 0usize;
+    for (name, buf) in &boundary {
+        b_run += 1;
+        let expected = orig.call_bytes_scan_i64(buf);
+        let actual = cand.call_bytes_scan_i64(buf);
+        if expected != actual {
+            return VerificationReport::fail(
+                b_run,
+                0,
+                passed,
+                Counterexample {
+                    case_name: format!("boundary:{name}"),
+                    case_index: b_run - 1,
+                    input_summary: format!("len={} {:?}", buf.len(), &buf[..buf.len().min(16)]),
+                    expected_output: expected.to_string(),
+                    actual_output: actual.to_string(),
+                },
+            );
+        }
+        passed += 1;
+    }
+
+    let mut rng = SplitMix64::new(cfg.seed ^ 0xB7E5);
+    let mut f_run = 0usize;
+    let max_len = cfg.max_fuzz_array_len.max(64);
+    let mut buf = Vec::with_capacity(max_len);
+    for i in 0..cfg.fuzz_cases {
+        f_run += 1;
+        let len = (rng.next_u64() as usize) % (max_len + 1);
+        buf.clear();
+        for _ in 0..len {
+            let b = if (i & 1) == 0 {
+                (rng.next_u64() & 0x7F) as u8
+            } else {
+                (rng.next_u64() & 0xFF) as u8
+            };
+            buf.push(b);
+        }
+        let expected = orig.call_bytes_scan_i64(&buf);
+        let actual = cand.call_bytes_scan_i64(&buf);
+        if expected != actual {
+            return VerificationReport::fail(
+                b_run,
+                f_run,
+                passed,
+                Counterexample {
+                    case_name: format!("fuzz:{i}"),
+                    case_index: b_run + i,
+                    input_summary: format!("len={} {:?}", buf.len(), &buf[..buf.len().min(16)]),
+                    expected_output: expected.to_string(),
+                    actual_output: actual.to_string(),
+                },
+            );
+        }
+        passed += 1;
+    }
+    VerificationReport::pass(b_run, f_run)
+}
+
+fn verify_array_i32_reduce(
+    orig: &CompiledKernel,
+    cand: &CompiledKernel,
+    cfg: &VerifyConfig,
+) -> VerificationReport {
+    let boundary: Vec<(&'static str, Vec<i32>)> = vec![
+        ("empty", vec![]),
+        ("len1_zero", vec![0]),
+        ("len1_min", vec![i32::MIN]),
+        ("len1_max", vec![i32::MAX]),
+        ("len4_mixed", vec![-100, 0, 50, 200]),
+        ("len15_tail", (-7..8).collect()),
+        ("len64_alt", (0..64).map(|i| if i % 2 == 0 { i * 17 } else { -i * 13 }).collect()),
+    ];
+    let mut passed = 0usize;
+    let mut b_run = 0usize;
+    for (name, arr) in &boundary {
+        b_run += 1;
+        let expected = orig.call_array_i32_reduce(arr);
+        let actual = cand.call_array_i32_reduce(arr);
+        if expected != actual {
+            return VerificationReport::fail(
+                b_run,
+                0,
+                passed,
+                Counterexample {
+                    case_name: format!("boundary:{name}"),
+                    case_index: b_run - 1,
+                    input_summary: format!("len={} {:?}", arr.len(), &arr[..arr.len().min(12)]),
+                    expected_output: expected.to_string(),
+                    actual_output: actual.to_string(),
+                },
+            );
+        }
+        passed += 1;
+    }
+
+    let mut rng = SplitMix64::new(cfg.seed ^ 0x1320);
+    let mut f_run = 0usize;
+    let max_len = cfg.max_fuzz_array_len.max(64);
+    let mut buf = Vec::with_capacity(max_len);
+    for i in 0..cfg.fuzz_cases {
+        f_run += 1;
+        let len = (rng.next_u64() as usize) % (max_len + 1);
+        buf.clear();
+        for _ in 0..len {
+            buf.push(((rng.next_i64() % 200_001) - 100_000) as i32);
+        }
+        let expected = orig.call_array_i32_reduce(&buf);
+        let actual = cand.call_array_i32_reduce(&buf);
+        if expected != actual {
+            return VerificationReport::fail(
+                b_run,
+                f_run,
+                passed,
+                Counterexample {
+                    case_name: format!("fuzz:{i}"),
+                    case_index: b_run + i,
+                    input_summary: format!("len={} {:?}", buf.len(), &buf[..buf.len().min(12)]),
+                    expected_output: expected.to_string(),
+                    actual_output: actual.to_string(),
+                },
+            );
+        }
+        passed += 1;
+    }
+    VerificationReport::pass(b_run, f_run)
+}
+
+fn verify_arena_bytes_transform(
+    orig: &CompiledKernel,
+    cand: &CompiledKernel,
+    cfg: &VerifyConfig,
+) -> VerificationReport {
+    const SENTINEL: u8 = 0xA5;
+    let boundary = build_bytes_boundary_inputs();
+    let mut passed = 0usize;
+    let mut b_run = 0usize;
+
+    // Test every boundary input under 3 capacity regimes: generous, exact-fit, and tight overflow!
+    for (name, buf) in &boundary {
+        for (cap_tag, cap) in [
+            ("generous", buf.len() * 2 + 16),
+            ("exact", buf.len()),
+            ("tight", buf.len() / 2),
+        ] {
+            b_run += 1;
+            // Extra 16 trailing canary bytes catch any out-of-bounds write past `cap`!
+            let mut out_orig = vec![SENTINEL; cap + 16];
+            let mut out_cand = vec![SENTINEL; cap + 16];
+            let r_orig = orig.call_arena_bytes_transform(buf, &mut out_orig[..cap]);
+            let r_cand = cand.call_arena_bytes_transform(buf, &mut out_cand[..cap]);
+
+            if r_orig != r_cand {
+                return VerificationReport::fail(
+                    b_run,
+                    0,
+                    passed,
+                    Counterexample {
+                        case_name: format!("boundary:{name}:{cap_tag}"),
+                        case_index: b_run - 1,
+                        input_summary: format!("in_len={} cap={cap}", buf.len()),
+                        expected_output: format!("ret={r_orig}"),
+                        actual_output: format!("ret={r_cand}"),
+                    },
+                );
+            }
+            if out_cand[cap..].iter().any(|&b| b != SENTINEL) {
+                return VerificationReport::fail(
+                    b_run,
+                    0,
+                    passed,
+                    Counterexample {
+                        case_name: format!("boundary:{name}:{cap_tag}:oob_canary"),
+                        case_index: b_run - 1,
+                        input_summary: format!("in_len={} cap={cap}", buf.len()),
+                        expected_output: "canary_intact".into(),
+                        actual_output: "buffer_overrun_past_cap".into(),
+                    },
+                );
+            }
+            if r_orig > 0 {
+                let n = (r_orig as usize).min(cap);
+                if out_orig[..n] != out_cand[..n] {
+                    return VerificationReport::fail(
+                        b_run,
+                        0,
+                        passed,
+                        Counterexample {
+                            case_name: format!("boundary:{name}:{cap_tag}:content"),
+                            case_index: b_run - 1,
+                            input_summary: format!("in_len={} cap={cap} written={n}", buf.len()),
+                            expected_output: format!("{:?}", &out_orig[..n.min(16)]),
+                            actual_output: format!("{:?}", &out_cand[..n.min(16)]),
+                        },
+                    );
+                }
+            }
+            passed += 1;
+        }
+    }
+
+    let mut rng = SplitMix64::new(cfg.seed ^ 0xA2EA);
+    let mut f_run = 0usize;
+    let max_len = cfg.max_fuzz_array_len.max(64);
+    let mut input = Vec::with_capacity(max_len);
+    for i in 0..cfg.fuzz_cases {
+        f_run += 1;
+        let len = (rng.next_u64() as usize) % (max_len + 1);
+        input.clear();
+        for _ in 0..len {
+            input.push((rng.next_u64() & 0x7F) as u8);
+        }
+        let cap = if i % 7 == 0 { len / 2 } else { len * 2 + 8 };
+        let mut out_orig = vec![SENTINEL; cap + 16];
+        let mut out_cand = vec![SENTINEL; cap + 16];
+        let r_orig = orig.call_arena_bytes_transform(&input, &mut out_orig[..cap]);
+        let r_cand = cand.call_arena_bytes_transform(&input, &mut out_cand[..cap]);
+        let ok_ret = r_orig == r_cand;
+        let ok_canary = out_cand[cap..].iter().all(|&b| b == SENTINEL);
+        let ok_bytes = if r_orig > 0 {
+            let n = (r_orig as usize).min(cap);
+            out_orig[..n] == out_cand[..n]
+        } else {
+            true
+        };
+        if !(ok_ret && ok_canary && ok_bytes) {
+            return VerificationReport::fail(
+                b_run,
+                f_run,
+                passed,
+                Counterexample {
+                    case_name: format!("fuzz:{i}"),
+                    case_index: b_run + i,
+                    input_summary: format!("in_len={len} cap={cap}"),
+                    expected_output: format!("ret={r_orig}"),
+                    actual_output: format!("ret={r_cand} canary_ok={ok_canary}"),
+                },
+            );
+        }
+        passed += 1;
+    }
+    VerificationReport::pass(b_run, f_run)
 }

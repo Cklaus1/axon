@@ -42,6 +42,11 @@ pub type FnBinaryI64 = unsafe extern "C" fn(i64, i64) -> i64;
 pub type FnArrayI64Reduce = unsafe extern "C" fn(*const i64, i64) -> i64;
 pub type FnArrayF64Reduce = unsafe extern "C" fn(*const f64, i64) -> f64;
 pub type FnArrayI64Transform = unsafe extern "C" fn(*const i64, *mut i64, i64);
+pub type FnArrayF32Reduce = unsafe extern "C" fn(*const f32, i64) -> f32;
+pub type FnArrayF32Transform = unsafe extern "C" fn(*const f32, *mut f32, i64);
+pub type FnBytesScanI64 = unsafe extern "C" fn(*const u8, i64) -> i64;
+pub type FnArrayI32Reduce = unsafe extern "C" fn(*const i32, i64) -> i64;
+pub type FnArenaBytesTransform = unsafe extern "C" fn(*const u8, i64, *mut u8, i64) -> i64;
 
 /// Isolated, dynamically loaded native `.so` kernel compiled via `/usr/bin/clang -O3 -shared -fPIC`.
 ///
@@ -197,6 +202,36 @@ impl CompiledKernel {
     }
 
     #[inline]
+    pub fn as_array_f32_reduce(&self) -> FnArrayF32Reduce {
+        debug_assert_eq!(self.signature, KernelSignature::ArrayF32Reduce);
+        unsafe { std::mem::transmute::<*mut libc::c_void, FnArrayF32Reduce>(self.symbol) }
+    }
+
+    #[inline]
+    pub fn as_array_f32_transform(&self) -> FnArrayF32Transform {
+        debug_assert_eq!(self.signature, KernelSignature::ArrayF32Transform);
+        unsafe { std::mem::transmute::<*mut libc::c_void, FnArrayF32Transform>(self.symbol) }
+    }
+
+    #[inline]
+    pub fn as_bytes_scan_i64(&self) -> FnBytesScanI64 {
+        debug_assert_eq!(self.signature, KernelSignature::BytesScanI64);
+        unsafe { std::mem::transmute::<*mut libc::c_void, FnBytesScanI64>(self.symbol) }
+    }
+
+    #[inline]
+    pub fn as_array_i32_reduce(&self) -> FnArrayI32Reduce {
+        debug_assert_eq!(self.signature, KernelSignature::ArrayI32Reduce);
+        unsafe { std::mem::transmute::<*mut libc::c_void, FnArrayI32Reduce>(self.symbol) }
+    }
+
+    #[inline]
+    pub fn as_arena_bytes_transform(&self) -> FnArenaBytesTransform {
+        debug_assert_eq!(self.signature, KernelSignature::ArenaBytesTransform);
+        unsafe { std::mem::transmute::<*mut libc::c_void, FnArenaBytesTransform>(self.symbol) }
+    }
+
+    #[inline]
     pub fn call_scalar_i64(&self, x: i64) -> i64 {
         let f = self.as_scalar_i64();
         unsafe { f(x) }
@@ -225,6 +260,44 @@ impl CompiledKernel {
         assert_eq!(input.len(), output.len());
         let f = self.as_array_i64_transform();
         unsafe { f(input.as_ptr(), output.as_mut_ptr(), input.len() as i64) }
+    }
+
+    #[inline]
+    pub fn call_array_f32_reduce(&self, data: &[f32]) -> f32 {
+        let f = self.as_array_f32_reduce();
+        unsafe { f(data.as_ptr(), data.len() as i64) }
+    }
+
+    #[inline]
+    pub fn call_array_f32_transform(&self, input: &[f32], output: &mut [f32]) {
+        assert_eq!(input.len(), output.len());
+        let f = self.as_array_f32_transform();
+        unsafe { f(input.as_ptr(), output.as_mut_ptr(), input.len() as i64) }
+    }
+
+    #[inline]
+    pub fn call_bytes_scan_i64(&self, data: &[u8]) -> i64 {
+        let f = self.as_bytes_scan_i64();
+        unsafe { f(data.as_ptr(), data.len() as i64) }
+    }
+
+    #[inline]
+    pub fn call_array_i32_reduce(&self, data: &[i32]) -> i64 {
+        let f = self.as_array_i32_reduce();
+        unsafe { f(data.as_ptr(), data.len() as i64) }
+    }
+
+    #[inline]
+    pub fn call_arena_bytes_transform(&self, input: &[u8], output: &mut [u8]) -> i64 {
+        let f = self.as_arena_bytes_transform();
+        unsafe {
+            f(
+                input.as_ptr(),
+                input.len() as i64,
+                output.as_mut_ptr(),
+                output.len() as i64,
+            )
+        }
     }
 }
 

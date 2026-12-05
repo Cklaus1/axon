@@ -2,9 +2,32 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
 use crate::error::{PolyglotError, Result};
-use crate::ir::{BinOp, Expr, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp};
+use crate::ir::{
+    BinOp, Expr, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, StructDef, UnaryOp,
+};
 
-/// Emit valid, mem2reg-friendly LLVM 21 IR (`.ll`) for a `PolyModule`.
+const AXON_ARENA_ALLOC_HELPER: &str = r#"define internal ptr @__axon_arena_alloc(ptr %arena, i64 %bytes) #0 {
+entry:
+  %aligned_tmp = add i64 %bytes, 7
+  %aligned = and i64 %aligned_tmp, -8
+  %base_gep = getelementptr inbounds %axon.arena, ptr %arena, i32 0, i32 0
+  %off_gep = getelementptr inbounds %axon.arena, ptr %arena, i32 0, i32 1
+  %cap_gep = getelementptr inbounds %axon.arena, ptr %arena, i32 0, i32 2
+  %base = load ptr, ptr %base_gep
+  %off = load i64, ptr %off_gep
+  %cap = load i64, ptr %cap_gep
+  %new_off = add i64 %off, %aligned
+  %ok = icmp ule i64 %new_off, %cap
+  br i1 %ok, label %alloc.ok, label %alloc.oom
+alloc.ok:
+  store i64 %new_off, ptr %off_gep
+  %out = getelementptr inbounds i8, ptr %base, i64 %off
+  ret ptr %out
+alloc.oom:
+  ret ptr null
+}"#;
+
+/// Emit valid, mem2reg-friendly LLVM 21 IR (`.ll`) for a `PolyModule` (Tier 0 + Tier 1 + Tier 2).
 pub fn emit_llvm_ir(module: &PolyModule) -> Result<String> {
     let sigs = module.signature_map();
     let mut out = String::with_capacity(4096);
@@ -19,23 +42,47 @@ pub fn emit_llvm_ir(module: &PolyModule) -> Result<String> {
     writeln!(out, "target triple = \"x86_64-pc-linux-gnu\"").unwrap();
     writeln!(out).unwrap();
 
+    // Tier 1 + Tier 2 standard ABI struct layouts
+    writeln!(out, "%axon.slice = type {{ ptr, i64 }}").unwrap();
+    writeln!(out, "%axon.opt.i64 = type {{ i1, i64 }}").unwrap();
+    writeln!(out, "%axon.opt.f64 = type {{ i1, double }}").unwrap();
+    writeln!(out, "%axon.res.i64 = type {{ i1, i64, i64 }}").unwrap();
+    writeln!(out, "%axon.arena = type {{ ptr, i64, i64 }}").unwrap();
+    writeln!(out, "%axon.vec = type {{ ptr, i64, i64 }}").unwrap();
+    for sdef in &module.structs {
+        let fields_llvm: Vec<String> = sdef
+            .fields
+            .iter()
+            .map(|f| f.ty.llvm_type_in_module(&module.structs))
+            .collect();
+        writeln!(
+            out,
+            "%struct.{} = type {{ {} }}",
+            sdef.name,
+            fields_llvm.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(out).unwrap();
+
     // Emit external declarations (C, Rust, or other polyglot units)
     for ext in &module.externs {
         let params_str: Vec<String> = ext
             .params
             .iter()
             .map(|p| {
+                let ty_str = p.ty.llvm_type_in_module(&module.structs);
                 if p.ty.is_ptr() && p.noalias {
-                    format!("{} noalias", p.ty.llvm_type())
+                    format!("{ty_str} noalias")
                 } else {
-                    p.ty.llvm_type().to_string()
+                    ty_str
                 }
             })
             .collect();
         writeln!(
             out,
             "declare dso_local {} @{}({}) #0",
-            ext.ret_type.llvm_type(),
+            ext.ret_type.llvm_type_in_module(&module.structs),
             ext.name,
             params_str.join(", ")
         )
@@ -46,12 +93,24 @@ pub fn emit_llvm_ir(module: &PolyModule) -> Result<String> {
     }
 
     let mut used_intrinsics: BTreeSet<&'static str> = BTreeSet::new();
+    let mut needs_arena_helper = false;
 
     for func in &module.functions {
-        let mut emitter = FnEmitter::new(func, &sigs, &mut used_intrinsics);
+        let mut emitter = FnEmitter::new(
+            func,
+            &sigs,
+            &module.structs,
+            &mut used_intrinsics,
+            &mut needs_arena_helper,
+        );
         let ir = emitter.emit()?;
         out.push_str(&ir);
         out.push('\n');
+    }
+
+    if needs_arena_helper {
+        writeln!(out, "{AXON_ARENA_ALLOC_HELPER}").unwrap();
+        writeln!(out).unwrap();
     }
 
     // Emit LLVM intrinsics used by any function in the module
@@ -80,10 +139,42 @@ fn format_llvm_f64(v: f64) -> String {
     format!("0x{:016X}", v.to_bits())
 }
 
+fn zero_literal_for_type(ty: PolyType) -> &'static str {
+    match ty {
+        PolyType::I64 | PolyType::I32 | PolyType::U32 => "0",
+        PolyType::F64 | PolyType::F32 => "0.0",
+        PolyType::Bool => "false",
+        PolyType::PtrI64
+        | PolyType::PtrF64
+        | PolyType::PtrU8
+        | PolyType::PtrI32
+        | PolyType::PtrF32
+        | PolyType::PtrStruct(_)
+        | PolyType::PtrArena => "null",
+        PolyType::SliceI64
+        | PolyType::SliceF64
+        | PolyType::SliceF32
+        | PolyType::SliceI32
+        | PolyType::SliceU8
+        | PolyType::StrSlice
+        | PolyType::Struct(_)
+        | PolyType::OptionI64
+        | PolyType::OptionF64
+        | PolyType::ResultI64
+        | PolyType::ArenaVecI64
+        | PolyType::ArenaVecF64
+        | PolyType::ArenaVecF32
+        | PolyType::ArenaVecU8 => "zeroinitializer",
+        PolyType::Void => "0",
+    }
+}
+
 struct FnEmitter<'a> {
     func: &'a PolyFunction,
     sigs: &'a HashMap<String, (Vec<PolyType>, PolyType)>,
+    structs: &'a [StructDef],
     used_intrinsics: &'a mut BTreeSet<&'static str>,
+    needs_arena_helper: &'a mut bool,
     var_types: BTreeMap<String, PolyType>,
     var_ptrs: HashMap<String, String>,
     reg_counter: usize,
@@ -98,12 +189,16 @@ impl<'a> FnEmitter<'a> {
     fn new(
         func: &'a PolyFunction,
         sigs: &'a HashMap<String, (Vec<PolyType>, PolyType)>,
+        structs: &'a [StructDef],
         used_intrinsics: &'a mut BTreeSet<&'static str>,
+        needs_arena_helper: &'a mut bool,
     ) -> Self {
         Self {
             func,
             sigs,
+            structs,
             used_intrinsics,
+            needs_arena_helper,
             var_types: BTreeMap::new(),
             var_ptrs: HashMap::new(),
             reg_counter: 0,
@@ -113,6 +208,29 @@ impl<'a> FnEmitter<'a> {
             body: String::with_capacity(1024),
             loop_stack: Vec::new(),
         }
+    }
+
+    fn llvm_ty(&self, ty: PolyType) -> String {
+        ty.llvm_type_in_module(self.structs)
+    }
+
+    fn resolve_struct_field(&self, struct_id: u32, field: &str) -> Result<(usize, String, PolyType)> {
+        let sdef = self
+            .structs
+            .get(struct_id as usize)
+            .ok_or_else(|| PolyglotError::TypeError {
+                function: self.func.name.clone(),
+                msg: format!("unknown struct id {struct_id}"),
+            })?;
+        for (idx, f) in sdef.fields.iter().enumerate() {
+            if f.name == field {
+                return Ok((idx, format!("%struct.{}", sdef.name), f.ty));
+            }
+        }
+        Err(PolyglotError::TypeError {
+            function: self.func.name.clone(),
+            msg: format!("struct '{}' has no field '{}'", sdef.name, field),
+        })
     }
 
     fn fresh_reg(&mut self) -> String {
@@ -172,12 +290,16 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     ""
                 };
-                format!("{}{} %arg.{}", p.ty.llvm_type(), noalias, p.name)
+                format!("{}{} %arg.{}", self.llvm_ty(p.ty), noalias, p.name)
             })
             .collect();
 
-        let has_ptr_param = self.func.params.iter().any(|p| p.ty.is_ptr());
-        let attr_idx = if self.func.pure && !has_ptr_param {
+        let has_mem_param = self
+            .func
+            .params
+            .iter()
+            .any(|p| p.ty.is_ptr() || p.ty.is_slice() || p.ty.is_arena_vec());
+        let attr_idx = if self.func.pure && !has_mem_param {
             1
         } else {
             0
@@ -186,7 +308,7 @@ impl<'a> FnEmitter<'a> {
         writeln!(
             header,
             "define dso_local {} @{}({}) #{} {{",
-            self.func.ret_type.llvm_type(),
+            self.llvm_ty(self.func.ret_type),
             self.func.name,
             params_llvm.join(", "),
             attr_idx
@@ -206,27 +328,25 @@ impl<'a> FnEmitter<'a> {
             self.var_types.iter().map(|(k, v)| (k.clone(), *v)).collect();
 
         for (name, ty) in &all_vars {
+            if *ty == PolyType::Void {
+                continue;
+            }
             let ptr = format!("%var.{name}");
             self.var_ptrs.insert(name.clone(), ptr.clone());
-            self.emit_line(&format!("{ptr} = alloca {}", ty.llvm_type()));
+            self.emit_line(&format!("{ptr} = alloca {}", self.llvm_ty(*ty)));
         }
 
         for (name, ty) in &all_vars {
+            if *ty == PolyType::Void {
+                continue;
+            }
             let ptr = self.var_ptrs[name].clone();
+            let lty = self.llvm_ty(*ty);
             if param_names.contains_key(name) {
-                self.emit_line(&format!(
-                    "store {} %arg.{name}, ptr {ptr}",
-                    ty.llvm_type()
-                ));
+                self.emit_line(&format!("store {lty} %arg.{name}, ptr {ptr}"));
             } else {
-                let zero = match ty {
-                    PolyType::I64 => "0",
-                    PolyType::F64 => "0.0",
-                    PolyType::Bool => "false",
-                    PolyType::PtrI64 | PolyType::PtrF64 | PolyType::PtrU8 => "null",
-                    PolyType::Void => continue,
-                };
-                self.emit_line(&format!("store {} {zero}, ptr {ptr}", ty.llvm_type()));
+                let zero = zero_literal_for_type(*ty);
+                self.emit_line(&format!("store {lty} {zero}, ptr {ptr}"));
             }
         }
 
@@ -240,14 +360,12 @@ impl<'a> FnEmitter<'a> {
 
         // 6. Implicit fallthrough return if block is not terminated
         if !self.terminated {
-            match self.func.ret_type {
-                PolyType::Void => self.emit_line("ret void"),
-                PolyType::I64 => self.emit_line("ret i64 0"),
-                PolyType::F64 => self.emit_line("ret double 0.0"),
-                PolyType::Bool => self.emit_line("ret i1 false"),
-                PolyType::PtrI64 | PolyType::PtrF64 | PolyType::PtrU8 => {
-                    self.emit_line("ret ptr null")
-                }
+            if self.func.ret_type == PolyType::Void {
+                self.emit_line("ret void");
+            } else {
+                let lty = self.llvm_ty(self.func.ret_type);
+                let zero = zero_literal_for_type(self.func.ret_type);
+                self.emit_line(&format!("ret {lty} {zero}"));
             }
             self.terminated = true;
         }
@@ -293,6 +411,8 @@ impl<'a> FnEmitter<'a> {
                     self.collect_vars(body, changed);
                 }
                 Stmt::IndexAssign { .. }
+                | Stmt::FieldAssign { .. }
+                | Stmt::VecPush { .. }
                 | Stmt::Return { .. }
                 | Stmt::ExprStmt { .. }
                 | Stmt::Break
@@ -331,6 +451,12 @@ impl<'a> FnEmitter<'a> {
                 }
                 if lt == PolyType::F64 || rt == PolyType::F64 {
                     PolyType::F64
+                } else if lt == PolyType::F32 || rt == PolyType::F32 {
+                    PolyType::F32
+                } else if lt == PolyType::I32 && rt == PolyType::I32 {
+                    PolyType::I32
+                } else if lt == PolyType::U32 && rt == PolyType::U32 {
+                    PolyType::U32
                 } else {
                     PolyType::I64
                 }
@@ -344,10 +470,37 @@ impl<'a> FnEmitter<'a> {
                 let et = self.infer_expr_type(else_expr);
                 if tt == PolyType::F64 || et == PolyType::F64 {
                     PolyType::F64
+                } else if tt == PolyType::F32 || et == PolyType::F32 {
+                    PolyType::F32
                 } else {
                     tt
                 }
             }
+            Expr::Len { .. } => PolyType::I64,
+            Expr::Field { base, field } => {
+                let bt = self.infer_expr_type(base);
+                match bt {
+                    PolyType::Struct(id) | PolyType::PtrStruct(id) => self
+                        .structs
+                        .get(id as usize)
+                        .and_then(|s| s.fields.iter().find(|f| f.name == *field))
+                        .map(|f| f.ty)
+                        .unwrap_or(PolyType::I64),
+                    _ if field == "len" || field == "length" => PolyType::I64,
+                    _ => PolyType::I64,
+                }
+            }
+            Expr::SliceMake { slice_ty, .. } => *slice_ty,
+            Expr::SliceSub { base, .. } => self.infer_expr_type(base),
+            Expr::OptionSome { opt_ty, .. } | Expr::OptionNone { opt_ty } => *opt_ty,
+            Expr::ResultOk { .. } | Expr::ResultErr { .. } => PolyType::ResultI64,
+            Expr::IsSome { .. } => PolyType::Bool,
+            Expr::UnwrapOr { expr, default } => match self.infer_expr_type(expr) {
+                PolyType::OptionI64 | PolyType::ResultI64 => PolyType::I64,
+                PolyType::OptionF64 => PolyType::F64,
+                _ => self.infer_expr_type(default),
+            },
+            Expr::ArenaVecNew { vec_ty, .. } => *vec_ty,
             Expr::Call { callee, args } => match callee.as_str() {
                 "abs" => args
                     .first()
@@ -380,24 +533,123 @@ impl<'a> FnEmitter<'a> {
                 self.emit_line(&format!("{r} = sitofp i64 {val} to double"));
                 Ok(r)
             }
+            (PolyType::I64, PolyType::F32) => {
+                self.emit_line(&format!("{r} = sitofp i64 {val} to float"));
+                Ok(r)
+            }
+            (PolyType::I64, PolyType::I32) | (PolyType::I64, PolyType::U32) => {
+                self.emit_line(&format!("{r} = trunc i64 {val} to i32"));
+                Ok(r)
+            }
+            (PolyType::I32, PolyType::I64) => {
+                self.emit_line(&format!("{r} = sext i32 {val} to i64"));
+                Ok(r)
+            }
+            (PolyType::U32, PolyType::I64) => {
+                self.emit_line(&format!("{r} = zext i32 {val} to i64"));
+                Ok(r)
+            }
+            (PolyType::I32, PolyType::U32) | (PolyType::U32, PolyType::I32) => Ok(val),
+            (PolyType::I32, PolyType::F32) => {
+                self.emit_line(&format!("{r} = sitofp i32 {val} to float"));
+                Ok(r)
+            }
+            (PolyType::U32, PolyType::F32) => {
+                self.emit_line(&format!("{r} = uitofp i32 {val} to float"));
+                Ok(r)
+            }
+            (PolyType::I32, PolyType::F64) => {
+                self.emit_line(&format!("{r} = sitofp i32 {val} to double"));
+                Ok(r)
+            }
+            (PolyType::U32, PolyType::F64) => {
+                self.emit_line(&format!("{r} = uitofp i32 {val} to double"));
+                Ok(r)
+            }
+            (PolyType::F32, PolyType::F64) => {
+                self.emit_line(&format!("{r} = fpext float {val} to double"));
+                Ok(r)
+            }
+            (PolyType::F64, PolyType::F32) => {
+                self.emit_line(&format!("{r} = fptrunc double {val} to float"));
+                Ok(r)
+            }
+            (PolyType::F32, PolyType::I64) => {
+                self.emit_line(&format!("{r} = fptosi float {val} to i64"));
+                Ok(r)
+            }
+            (PolyType::F32, PolyType::I32) => {
+                self.emit_line(&format!("{r} = fptosi float {val} to i32"));
+                Ok(r)
+            }
+            (PolyType::F32, PolyType::U32) => {
+                self.emit_line(&format!("{r} = fptoui float {val} to i32"));
+                Ok(r)
+            }
             (PolyType::F64, PolyType::I64) => {
                 self.emit_line(&format!("{r} = fptosi double {val} to i64"));
+                Ok(r)
+            }
+            (PolyType::F64, PolyType::I32) => {
+                self.emit_line(&format!("{r} = fptosi double {val} to i32"));
+                Ok(r)
+            }
+            (PolyType::F64, PolyType::U32) => {
+                self.emit_line(&format!("{r} = fptoui double {val} to i32"));
                 Ok(r)
             }
             (PolyType::Bool, PolyType::I64) => {
                 self.emit_line(&format!("{r} = zext i1 {val} to i64"));
                 Ok(r)
             }
+            (PolyType::Bool, PolyType::I32) | (PolyType::Bool, PolyType::U32) => {
+                self.emit_line(&format!("{r} = zext i1 {val} to i32"));
+                Ok(r)
+            }
             (PolyType::Bool, PolyType::F64) => {
                 self.emit_line(&format!("{r} = uitofp i1 {val} to double"));
+                Ok(r)
+            }
+            (PolyType::Bool, PolyType::F32) => {
+                self.emit_line(&format!("{r} = uitofp i1 {val} to float"));
                 Ok(r)
             }
             (PolyType::I64, PolyType::Bool) => {
                 self.emit_line(&format!("{r} = icmp ne i64 {val}, 0"));
                 Ok(r)
             }
+            (PolyType::I32, PolyType::Bool) | (PolyType::U32, PolyType::Bool) => {
+                self.emit_line(&format!("{r} = icmp ne i32 {val}, 0"));
+                Ok(r)
+            }
             (PolyType::F64, PolyType::Bool) => {
                 self.emit_line(&format!("{r} = fcmp one double {val}, 0.0"));
+                Ok(r)
+            }
+            (PolyType::F32, PolyType::Bool) => {
+                self.emit_line(&format!("{r} = fcmp one float {val}, 0.0"));
+                Ok(r)
+            }
+            (PolyType::OptionI64, PolyType::Bool) => {
+                self.emit_line(&format!("{r} = extractvalue %axon.opt.i64 {val}, 0"));
+                Ok(r)
+            }
+            (PolyType::OptionF64, PolyType::Bool) => {
+                self.emit_line(&format!("{r} = extractvalue %axon.opt.f64 {val}, 0"));
+                Ok(r)
+            }
+            (PolyType::ResultI64, PolyType::Bool) => {
+                self.emit_line(&format!("{r} = extractvalue %axon.res.i64 {val}, 0"));
+                Ok(r)
+            }
+            // Allow SliceU8 <-> StrSlice zero-cost view conversion
+            (PolyType::SliceU8, PolyType::StrSlice) | (PolyType::StrSlice, PolyType::SliceU8) => {
+                Ok(val)
+            }
+            // Extract raw data pointer from Slice/ArenaVec if passed to raw C pointer extern
+            (f, t) if (f.is_slice() || f.is_arena_vec()) && t.is_ptr() => {
+                let agg_ty = if f.is_slice() { "%axon.slice" } else { "%axon.vec" };
+                self.emit_line(&format!("{r} = extractvalue {agg_ty} {val}, 0"));
                 Ok(r)
             }
             _ => Err(PolyglotError::TypeError {
@@ -414,13 +666,15 @@ impl<'a> FnEmitter<'a> {
         match stmt {
             Stmt::VarDecl { name, init, .. } => {
                 let target_ty = self.var_types[name];
+                if target_ty == PolyType::Void {
+                    let _ = self.emit_expr(init)?;
+                    return Ok(());
+                }
                 let (val, val_ty) = self.emit_expr(init)?;
                 let coerced = self.coerce(val, val_ty, target_ty)?;
                 let ptr = self.var_ptrs[name].clone();
-                self.emit_line(&format!(
-                    "store {} {coerced}, ptr {ptr}",
-                    target_ty.llvm_type()
-                ));
+                let lty = self.llvm_ty(target_ty);
+                self.emit_line(&format!("store {lty} {coerced}, ptr {ptr}"));
             }
             Stmt::Assign { name, value } => {
                 let target_ty = *self.var_types.get(name).ok_or_else(|| {
@@ -432,10 +686,8 @@ impl<'a> FnEmitter<'a> {
                 let (val, val_ty) = self.emit_expr(value)?;
                 let coerced = self.coerce(val, val_ty, target_ty)?;
                 let ptr = self.var_ptrs[name].clone();
-                self.emit_line(&format!(
-                    "store {} {coerced}, ptr {ptr}",
-                    target_ty.llvm_type()
-                ));
+                let lty = self.llvm_ty(target_ty);
+                self.emit_line(&format!("store {lty} {coerced}, ptr {ptr}"));
             }
             Stmt::IndexAssign {
                 array,
@@ -451,14 +703,29 @@ impl<'a> FnEmitter<'a> {
                 let pointee = arr_ty.llvm_pointee_type().ok_or_else(|| {
                     PolyglotError::TypeError {
                         function: self.func.name.clone(),
-                        msg: format!("cannot index into non-pointer '{array}' of type {arr_ty:?}"),
+                        msg: format!("cannot index into non-indexable '{array}' of type {arr_ty:?}"),
                     }
                 })?;
                 let elem_ty = arr_ty.elem_type().unwrap();
 
                 let arr_ptr_slot = self.var_ptrs[array].clone();
-                let base_ptr = self.fresh_reg();
-                self.emit_line(&format!("{base_ptr} = load ptr, ptr {arr_ptr_slot}"));
+                let base_ptr = if arr_ty.is_slice() {
+                    let s = self.fresh_reg();
+                    let p = self.fresh_reg();
+                    self.emit_line(&format!("{s} = load %axon.slice, ptr {arr_ptr_slot}"));
+                    self.emit_line(&format!("{p} = extractvalue %axon.slice {s}, 0"));
+                    p
+                } else if arr_ty.is_arena_vec() {
+                    let v = self.fresh_reg();
+                    let p = self.fresh_reg();
+                    self.emit_line(&format!("{v} = load %axon.vec, ptr {arr_ptr_slot}"));
+                    self.emit_line(&format!("{p} = extractvalue %axon.vec {v}, 0"));
+                    p
+                } else {
+                    let p = self.fresh_reg();
+                    self.emit_line(&format!("{p} = load ptr, ptr {arr_ptr_slot}"));
+                    p
+                };
 
                 let (idx_val, idx_ty) = self.emit_expr(index)?;
                 let idx_i64 = self.coerce(idx_val, idx_ty, PolyType::I64)?;
@@ -471,13 +738,191 @@ impl<'a> FnEmitter<'a> {
                     "{gep} = getelementptr inbounds {pointee}, ptr {base_ptr}, i64 {idx_i64}"
                 ));
 
-                if arr_ty == PolyType::PtrU8 {
+                if arr_ty.is_byte_indexed() {
                     let trunc = self.fresh_reg();
                     self.emit_line(&format!("{trunc} = trunc i64 {rhs_coerced} to i8"));
                     self.emit_line(&format!("store i8 {trunc}, ptr {gep}"));
                 } else {
                     self.emit_line(&format!("store {pointee} {rhs_coerced}, ptr {gep}"));
                 }
+            }
+            Stmt::FieldAssign {
+                target,
+                field,
+                value,
+            } => {
+                let target_ty = *self.var_types.get(target).ok_or_else(|| {
+                    PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("undeclared struct variable '{target}'"),
+                    }
+                })?;
+                let (struct_id, struct_ptr) = match target_ty {
+                    PolyType::Struct(id) => (id, self.var_ptrs[target].clone()),
+                    PolyType::PtrStruct(id) => {
+                        let slot = self.var_ptrs[target].clone();
+                        let p = self.fresh_reg();
+                        self.emit_line(&format!("{p} = load ptr, ptr {slot}"));
+                        (id, p)
+                    }
+                    _ => {
+                        return Err(PolyglotError::TypeError {
+                            function: self.func.name.clone(),
+                            msg: format!(
+                                "cannot assign field '{field}' on non-struct '{target}' ({target_ty:?})"
+                            ),
+                        });
+                    }
+                };
+                let (field_idx, struct_llvm, field_ty) =
+                    self.resolve_struct_field(struct_id, field)?;
+                let (rhs_v, rhs_t) = self.emit_expr(value)?;
+                let coerced = self.coerce(rhs_v, rhs_t, field_ty)?;
+                let gep = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{gep} = getelementptr inbounds {struct_llvm}, ptr {struct_ptr}, i32 0, i32 {field_idx}"
+                ));
+                let flty = self.llvm_ty(field_ty);
+                self.emit_line(&format!("store {flty} {coerced}, ptr {gep}"));
+            }
+            Stmt::VecPush { vec, arena, value } => {
+                *self.needs_arena_helper = true;
+                self.used_intrinsics.insert(
+                    "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)",
+                );
+                let vec_ty = *self.var_types.get(vec).ok_or_else(|| {
+                    PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("undeclared ArenaVec '{vec}'"),
+                    }
+                })?;
+                if !vec_ty.is_arena_vec() {
+                    return Err(PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("VecPush target '{vec}' is not an ArenaVec ({vec_ty:?})"),
+                    });
+                }
+                let pointee = vec_ty.llvm_pointee_type().unwrap();
+                let elem_ty = vec_ty.elem_type().unwrap();
+                let elem_bytes = vec_ty.elem_byte_size().unwrap();
+                let vec_slot = self.var_ptrs[vec].clone();
+                let arena_slot = self.var_ptrs.get(arena).cloned().ok_or_else(|| {
+                    PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("undeclared arena '{arena}' in VecPush"),
+                    }
+                })?;
+
+                let (val_v, val_t) = self.emit_expr(value)?;
+                let val_coerced = self.coerce(val_v, val_t, elem_ty)?;
+
+                let cur_vec = self.fresh_reg();
+                let cur_ptr = self.fresh_reg();
+                let cur_len = self.fresh_reg();
+                let cur_cap = self.fresh_reg();
+                self.emit_line(&format!("{cur_vec} = load %axon.vec, ptr {vec_slot}"));
+                self.emit_line(&format!("{cur_ptr} = extractvalue %axon.vec {cur_vec}, 0"));
+                self.emit_line(&format!("{cur_len} = extractvalue %axon.vec {cur_vec}, 1"));
+                self.emit_line(&format!("{cur_cap} = extractvalue %axon.vec {cur_vec}, 2"));
+
+                let need_grow = self.fresh_reg();
+                self.emit_line(&format!("{need_grow} = icmp sge i64 {cur_len}, {cur_cap}"));
+                let grow_lbl = self.fresh_lbl("vec.grow");
+                let store_lbl = self.fresh_lbl("vec.store");
+                let entry_lbl = self.cur_label.clone();
+                self.emit_line(&format!(
+                    "br i1 {need_grow}, label %{grow_lbl}, label %{store_lbl}"
+                ));
+                self.terminated = true;
+
+                // Grow path: double cap (min 8), allocate from arena, memcpy existing items
+                self.start_block(&grow_lbl);
+                let is_zero_cap = self.fresh_reg();
+                let doubled = self.fresh_reg();
+                let new_cap = self.fresh_reg();
+                let alloc_bytes = self.fresh_reg();
+                let arena_ptr = self.fresh_reg();
+                let new_ptr = self.fresh_reg();
+                let old_bytes = self.fresh_reg();
+                self.emit_line(&format!("{is_zero_cap} = icmp sle i64 {cur_cap}, 0"));
+                self.emit_line(&format!("{doubled} = shl i64 {cur_cap}, 1"));
+                self.emit_line(&format!(
+                    "{new_cap} = select i1 {is_zero_cap}, i64 8, i64 {doubled}"
+                ));
+                self.emit_line(&format!("{alloc_bytes} = mul i64 {new_cap}, {elem_bytes}"));
+                self.emit_line(&format!("{arena_ptr} = load ptr, ptr {arena_slot}"));
+                self.emit_line(&format!(
+                    "{new_ptr} = call ptr @__axon_arena_alloc(ptr {arena_ptr}, i64 {alloc_bytes})"
+                ));
+                self.emit_line(&format!("{old_bytes} = mul i64 {cur_len}, {elem_bytes}"));
+                let has_old = self.fresh_reg();
+                let non_null = self.fresh_reg();
+                let do_copy = self.fresh_reg();
+                let copy_lbl = self.fresh_lbl("vec.copy");
+                let grow_done_lbl = self.fresh_lbl("vec.grow.done");
+                self.emit_line(&format!("{has_old} = icmp sgt i64 {old_bytes}, 0"));
+                self.emit_line(&format!("{non_null} = icmp ne ptr {new_ptr}, null"));
+                self.emit_line(&format!("{do_copy} = and i1 {has_old}, {non_null}"));
+                self.emit_line(&format!(
+                    "br i1 {do_copy}, label %{copy_lbl}, label %{grow_done_lbl}"
+                ));
+                self.terminated = true;
+
+                self.start_block(&copy_lbl);
+                self.emit_line(&format!(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr {new_ptr}, ptr {cur_ptr}, i64 {old_bytes}, i1 false)"
+                ));
+                self.emit_line(&format!("br label %{grow_done_lbl}"));
+                self.terminated = true;
+
+                self.start_block(&grow_done_lbl);
+                self.emit_line(&format!("br label %{store_lbl}"));
+                self.terminated = true;
+
+                // Store path
+                self.start_block(&store_lbl);
+                let eff_ptr = self.fresh_reg();
+                let eff_cap = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{eff_ptr} = phi ptr [ {cur_ptr}, %{entry_lbl} ], [ {new_ptr}, %{grow_done_lbl} ]"
+                ));
+                self.emit_line(&format!(
+                    "{eff_cap} = phi i64 [ {cur_cap}, %{entry_lbl} ], [ {new_cap}, %{grow_done_lbl} ]"
+                ));
+                let ptr_ok = self.fresh_reg();
+                let write_lbl = self.fresh_lbl("vec.write");
+                let end_lbl = self.fresh_lbl("vec.end");
+                self.emit_line(&format!("{ptr_ok} = icmp ne ptr {eff_ptr}, null"));
+                self.emit_line(&format!(
+                    "br i1 {ptr_ok}, label %{write_lbl}, label %{end_lbl}"
+                ));
+                self.terminated = true;
+
+                self.start_block(&write_lbl);
+                let gep = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{gep} = getelementptr inbounds {pointee}, ptr {eff_ptr}, i64 {cur_len}"
+                ));
+                if vec_ty.is_byte_indexed() {
+                    let b = self.fresh_reg();
+                    self.emit_line(&format!("{b} = trunc i64 {val_coerced} to i8"));
+                    self.emit_line(&format!("store i8 {b}, ptr {gep}"));
+                } else {
+                    self.emit_line(&format!("store {pointee} {val_coerced}, ptr {gep}"));
+                }
+                let next_len = self.fresh_reg();
+                let v0 = self.fresh_reg();
+                let v1 = self.fresh_reg();
+                let v2 = self.fresh_reg();
+                self.emit_line(&format!("{next_len} = add i64 {cur_len}, 1"));
+                self.emit_line(&format!("{v0} = insertvalue %axon.vec undef, ptr {eff_ptr}, 0"));
+                self.emit_line(&format!("{v1} = insertvalue %axon.vec {v0}, i64 {next_len}, 1"));
+                self.emit_line(&format!("{v2} = insertvalue %axon.vec {v1}, i64 {eff_cap}, 2"));
+                self.emit_line(&format!("store %axon.vec {v2}, ptr {vec_slot}"));
+                self.emit_line(&format!("br label %{end_lbl}"));
+                self.terminated = true;
+
+                self.start_block(&end_lbl);
             }
             Stmt::If {
                 cond,
@@ -708,16 +1153,13 @@ impl<'a> FnEmitter<'a> {
                     (Some(expr), ret_ty) => {
                         let (val, val_ty) = self.emit_expr(expr)?;
                         let coerced = self.coerce(val, val_ty, ret_ty)?;
-                        self.emit_line(&format!("ret {} {coerced}", ret_ty.llvm_type()));
+                        let lty = self.llvm_ty(ret_ty);
+                        self.emit_line(&format!("ret {lty} {coerced}"));
                     }
                     (None, ret_ty) => {
-                        let zero = match ret_ty {
-                            PolyType::I64 => "0",
-                            PolyType::F64 => "0.0",
-                            PolyType::Bool => "false",
-                            _ => "null",
-                        };
-                        self.emit_line(&format!("ret {} {zero}", ret_ty.llvm_type()));
+                        let lty = self.llvm_ty(ret_ty);
+                        let zero = zero_literal_for_type(ret_ty);
+                        self.emit_line(&format!("ret {lty} {zero}"));
                     }
                 }
                 self.terminated = true;
@@ -766,7 +1208,8 @@ impl<'a> FnEmitter<'a> {
                 })?;
                 let ptr = self.var_ptrs[name].clone();
                 let r = self.fresh_reg();
-                self.emit_line(&format!("{r} = load {}, ptr {ptr}", ty.llvm_type()));
+                let lty = self.llvm_ty(ty);
+                self.emit_line(&format!("{r} = load {lty}, ptr {ptr}"));
                 Ok((r, ty))
             }
             Expr::Cast { expr, target } => {
@@ -782,6 +1225,12 @@ impl<'a> FnEmitter<'a> {
                         if ty == PolyType::F64 {
                             self.emit_line(&format!("{r} = fneg {}double {v}", self.fmf()));
                             Ok((r, PolyType::F64))
+                        } else if ty == PolyType::F32 {
+                            self.emit_line(&format!("{r} = fneg {}float {v}", self.fmf()));
+                            Ok((r, PolyType::F32))
+                        } else if ty == PolyType::I32 {
+                            self.emit_line(&format!("{r} = sub i32 0, {v}"));
+                            Ok((r, PolyType::I32))
                         } else {
                             let vi = self.coerce(v, ty, PolyType::I64)?;
                             self.emit_line(&format!("{r} = sub i64 0, {vi}"));
@@ -803,14 +1252,26 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Expr::Index { base, index } => {
-                let (base_ptr, base_ty) = self.emit_expr(base)?;
+                let (base_val, base_ty) = self.emit_expr(base)?;
                 let pointee = base_ty.llvm_pointee_type().ok_or_else(|| {
                     PolyglotError::TypeError {
                         function: self.func.name.clone(),
-                        msg: format!("cannot index into non-pointer type {base_ty:?}"),
+                        msg: format!("cannot index into non-indexable type {base_ty:?}"),
                     }
                 })?;
                 let elem_ty = base_ty.elem_type().unwrap();
+
+                let base_ptr = if base_ty.is_slice() {
+                    let p = self.fresh_reg();
+                    self.emit_line(&format!("{p} = extractvalue %axon.slice {base_val}, 0"));
+                    p
+                } else if base_ty.is_arena_vec() {
+                    let p = self.fresh_reg();
+                    self.emit_line(&format!("{p} = extractvalue %axon.vec {base_val}, 0"));
+                    p
+                } else {
+                    base_val
+                };
 
                 let (idx_v, idx_ty) = self.emit_expr(index)?;
                 let idx_i64 = self.coerce(idx_v, idx_ty, PolyType::I64)?;
@@ -820,7 +1281,7 @@ impl<'a> FnEmitter<'a> {
                     "{gep} = getelementptr inbounds {pointee}, ptr {base_ptr}, i64 {idx_i64}"
                 ));
 
-                if base_ty == PolyType::PtrU8 {
+                if base_ty.is_byte_indexed() {
                     let b = self.fresh_reg();
                     let w = self.fresh_reg();
                     self.emit_line(&format!("{b} = load i8, ptr {gep}"));
@@ -831,6 +1292,269 @@ impl<'a> FnEmitter<'a> {
                     self.emit_line(&format!("{r} = load {pointee}, ptr {gep}"));
                     Ok((r, elem_ty))
                 }
+            }
+            Expr::Len { expr } => {
+                let (val, ty) = self.emit_expr(expr)?;
+                let r = self.fresh_reg();
+                if ty.is_slice() {
+                    self.emit_line(&format!("{r} = extractvalue %axon.slice {val}, 1"));
+                    Ok((r, PolyType::I64))
+                } else if ty.is_arena_vec() {
+                    self.emit_line(&format!("{r} = extractvalue %axon.vec {val}, 1"));
+                    Ok((r, PolyType::I64))
+                } else {
+                    Err(PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("len() requires Slice/StrSlice/ArenaVec, got {ty:?}"),
+                    })
+                }
+            }
+            Expr::Field { base, field } => {
+                // Allow `.len` / `.length` on slices & arena vecs seamlessly
+                let base_ty_inferred = self.infer_expr_type(base);
+                if (field == "len" || field == "length")
+                    && (base_ty_inferred.is_slice() || base_ty_inferred.is_arena_vec())
+                {
+                    return self.emit_expr(&Expr::Len { expr: base.clone() });
+                }
+                let (bval, bty) = self.emit_expr(base)?;
+                match bty {
+                    PolyType::Struct(id) => {
+                        let (field_idx, struct_llvm, field_ty) =
+                            self.resolve_struct_field(id, field)?;
+                        let r = self.fresh_reg();
+                        self.emit_line(&format!(
+                            "{r} = extractvalue {struct_llvm} {bval}, {field_idx}"
+                        ));
+                        Ok((r, field_ty))
+                    }
+                    PolyType::PtrStruct(id) => {
+                        let (field_idx, struct_llvm, field_ty) =
+                            self.resolve_struct_field(id, field)?;
+                        let gep = self.fresh_reg();
+                        let r = self.fresh_reg();
+                        let flty = self.llvm_ty(field_ty);
+                        self.emit_line(&format!(
+                            "{gep} = getelementptr inbounds {struct_llvm}, ptr {bval}, i32 0, i32 {field_idx}"
+                        ));
+                        self.emit_line(&format!("{r} = load {flty}, ptr {gep}"));
+                        Ok((r, field_ty))
+                    }
+                    other => Err(PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("cannot access field '.{field}' on non-struct type {other:?}"),
+                    }),
+                }
+            }
+            Expr::SliceMake {
+                ptr,
+                len,
+                slice_ty,
+            } => {
+                let (pv, pt) = self.emit_expr(ptr)?;
+                let raw_ptr = if pt.is_slice() {
+                    let r = self.fresh_reg();
+                    self.emit_line(&format!("{r} = extractvalue %axon.slice {pv}, 0"));
+                    r
+                } else if pt.is_arena_vec() {
+                    let r = self.fresh_reg();
+                    self.emit_line(&format!("{r} = extractvalue %axon.vec {pv}, 0"));
+                    r
+                } else {
+                    pv
+                };
+                let (lv, lt) = self.emit_expr(len)?;
+                let li = self.coerce(lv, lt, PolyType::I64)?;
+                let s0 = self.fresh_reg();
+                let s1 = self.fresh_reg();
+                self.emit_line(&format!("{s0} = insertvalue %axon.slice undef, ptr {raw_ptr}, 0"));
+                self.emit_line(&format!("{s1} = insertvalue %axon.slice {s0}, i64 {li}, 1"));
+                Ok((s1, *slice_ty))
+            }
+            Expr::SliceSub { base, start, end } => {
+                let (bv, bt) = self.emit_expr(base)?;
+                let pointee = bt.llvm_pointee_type().ok_or_else(|| {
+                    PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("cannot sub-slice non-slice type {bt:?}"),
+                    }
+                })?;
+                let base_ptr = if bt.is_slice() {
+                    let r = self.fresh_reg();
+                    self.emit_line(&format!("{r} = extractvalue %axon.slice {bv}, 0"));
+                    r
+                } else if bt.is_arena_vec() {
+                    let r = self.fresh_reg();
+                    self.emit_line(&format!("{r} = extractvalue %axon.vec {bv}, 0"));
+                    r
+                } else {
+                    bv
+                };
+                let (sv, st) = self.emit_expr(start)?;
+                let si = self.coerce(sv, st, PolyType::I64)?;
+                let (ev, et) = self.emit_expr(end)?;
+                let ei = self.coerce(ev, et, PolyType::I64)?;
+                let new_ptr = self.fresh_reg();
+                let raw_len = self.fresh_reg();
+                let non_neg = self.fresh_reg();
+                let clamped_len = self.fresh_reg();
+                let s0 = self.fresh_reg();
+                let s1 = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{new_ptr} = getelementptr inbounds {pointee}, ptr {base_ptr}, i64 {si}"
+                ));
+                self.emit_line(&format!("{raw_len} = sub i64 {ei}, {si}"));
+                self.emit_line(&format!("{non_neg} = icmp sgt i64 {raw_len}, 0"));
+                self.emit_line(&format!(
+                    "{clamped_len} = select i1 {non_neg}, i64 {raw_len}, i64 0"
+                ));
+                self.emit_line(&format!("{s0} = insertvalue %axon.slice undef, ptr {new_ptr}, 0"));
+                self.emit_line(&format!(
+                    "{s1} = insertvalue %axon.slice {s0}, i64 {clamped_len}, 1"
+                ));
+                let out_ty = match bt {
+                    PolyType::ArenaVecI64 => PolyType::SliceI64,
+                    PolyType::ArenaVecF64 => PolyType::SliceF64,
+                    PolyType::ArenaVecF32 => PolyType::SliceF32,
+                    PolyType::ArenaVecU8 => PolyType::SliceU8,
+                    other => other,
+                };
+                Ok((s1, out_ty))
+            }
+            Expr::OptionSome { value, opt_ty } => {
+                let (vv, vt) = self.emit_expr(value)?;
+                match opt_ty {
+                    PolyType::OptionF64 => {
+                        let vf = self.coerce(vv, vt, PolyType::F64)?;
+                        let o0 = self.fresh_reg();
+                        let o1 = self.fresh_reg();
+                        self.emit_line(&format!("{o0} = insertvalue %axon.opt.f64 undef, i1 true, 0"));
+                        self.emit_line(&format!(
+                            "{o1} = insertvalue %axon.opt.f64 {o0}, double {vf}, 1"
+                        ));
+                        Ok((o1, PolyType::OptionF64))
+                    }
+                    _ => {
+                        let vi = self.coerce(vv, vt, PolyType::I64)?;
+                        let o0 = self.fresh_reg();
+                        let o1 = self.fresh_reg();
+                        self.emit_line(&format!("{o0} = insertvalue %axon.opt.i64 undef, i1 true, 0"));
+                        self.emit_line(&format!(
+                            "{o1} = insertvalue %axon.opt.i64 {o0}, i64 {vi}, 1"
+                        ));
+                        Ok((o1, PolyType::OptionI64))
+                    }
+                }
+            }
+            Expr::OptionNone { opt_ty } => {
+                let lty = self.llvm_ty(*opt_ty);
+                let o0 = self.fresh_reg();
+                self.emit_line(&format!("{o0} = insertvalue {lty} zeroinitializer, i1 false, 0"));
+                Ok((o0, *opt_ty))
+            }
+            Expr::ResultOk { value } => {
+                let (vv, vt) = self.emit_expr(value)?;
+                let vi = self.coerce(vv, vt, PolyType::I64)?;
+                let r0 = self.fresh_reg();
+                let r1 = self.fresh_reg();
+                let r2 = self.fresh_reg();
+                self.emit_line(&format!("{r0} = insertvalue %axon.res.i64 undef, i1 true, 0"));
+                self.emit_line(&format!("{r1} = insertvalue %axon.res.i64 {r0}, i64 {vi}, 1"));
+                self.emit_line(&format!("{r2} = insertvalue %axon.res.i64 {r1}, i64 0, 2"));
+                Ok((r2, PolyType::ResultI64))
+            }
+            Expr::ResultErr { code } => {
+                let (cv, ct) = self.emit_expr(code)?;
+                let ci = self.coerce(cv, ct, PolyType::I64)?;
+                let r0 = self.fresh_reg();
+                let r1 = self.fresh_reg();
+                let r2 = self.fresh_reg();
+                self.emit_line(&format!("{r0} = insertvalue %axon.res.i64 undef, i1 false, 0"));
+                self.emit_line(&format!("{r1} = insertvalue %axon.res.i64 {r0}, i64 0, 1"));
+                self.emit_line(&format!("{r2} = insertvalue %axon.res.i64 {r1}, i64 {ci}, 2"));
+                Ok((r2, PolyType::ResultI64))
+            }
+            Expr::IsSome { expr } => {
+                let (v, ty) = self.emit_expr(expr)?;
+                let r = self.fresh_reg();
+                let agg = match ty {
+                    PolyType::OptionI64 => "%axon.opt.i64",
+                    PolyType::OptionF64 => "%axon.opt.f64",
+                    PolyType::ResultI64 => "%axon.res.i64",
+                    other => {
+                        return Err(PolyglotError::TypeError {
+                            function: self.func.name.clone(),
+                            msg: format!("is_some/is_ok requires Option/Result, got {other:?}"),
+                        });
+                    }
+                };
+                self.emit_line(&format!("{r} = extractvalue {agg} {v}, 0"));
+                Ok((r, PolyType::Bool))
+            }
+            Expr::UnwrapOr { expr, default } => {
+                let (v, ty) = self.emit_expr(expr)?;
+                let (dv, dt) = self.emit_expr(default)?;
+                let tag = self.fresh_reg();
+                let payload = self.fresh_reg();
+                let r = self.fresh_reg();
+                match ty {
+                    PolyType::OptionF64 => {
+                        let df = self.coerce(dv, dt, PolyType::F64)?;
+                        self.emit_line(&format!("{tag} = extractvalue %axon.opt.f64 {v}, 0"));
+                        self.emit_line(&format!("{payload} = extractvalue %axon.opt.f64 {v}, 1"));
+                        self.emit_line(&format!(
+                            "{r} = select i1 {tag}, double {payload}, double {df}"
+                        ));
+                        Ok((r, PolyType::F64))
+                    }
+                    PolyType::OptionI64 => {
+                        let di = self.coerce(dv, dt, PolyType::I64)?;
+                        self.emit_line(&format!("{tag} = extractvalue %axon.opt.i64 {v}, 0"));
+                        self.emit_line(&format!("{payload} = extractvalue %axon.opt.i64 {v}, 1"));
+                        self.emit_line(&format!("{r} = select i1 {tag}, i64 {payload}, i64 {di}"));
+                        Ok((r, PolyType::I64))
+                    }
+                    PolyType::ResultI64 => {
+                        let di = self.coerce(dv, dt, PolyType::I64)?;
+                        self.emit_line(&format!("{tag} = extractvalue %axon.res.i64 {v}, 0"));
+                        self.emit_line(&format!("{payload} = extractvalue %axon.res.i64 {v}, 1"));
+                        self.emit_line(&format!("{r} = select i1 {tag}, i64 {payload}, i64 {di}"));
+                        Ok((r, PolyType::I64))
+                    }
+                    other => Err(PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("unwrap_or requires Option/Result, got {other:?}"),
+                    }),
+                }
+            }
+            Expr::ArenaVecNew {
+                arena,
+                initial_cap,
+                vec_ty,
+            } => {
+                *self.needs_arena_helper = true;
+                let elem_bytes = vec_ty.elem_byte_size().ok_or_else(|| {
+                    PolyglotError::TypeError {
+                        function: self.func.name.clone(),
+                        msg: format!("ArenaVecNew requires ArenaVec type, got {vec_ty:?}"),
+                    }
+                })?;
+                let (av, _) = self.emit_expr(arena)?;
+                let (cv, ct) = self.emit_expr(initial_cap)?;
+                let cap_i64 = self.coerce(cv, ct, PolyType::I64)?;
+                let alloc_bytes = self.fresh_reg();
+                let raw_ptr = self.fresh_reg();
+                let v0 = self.fresh_reg();
+                let v1 = self.fresh_reg();
+                let v2 = self.fresh_reg();
+                self.emit_line(&format!("{alloc_bytes} = mul i64 {cap_i64}, {elem_bytes}"));
+                self.emit_line(&format!(
+                    "{raw_ptr} = call ptr @__axon_arena_alloc(ptr {av}, i64 {alloc_bytes})"
+                ));
+                self.emit_line(&format!("{v0} = insertvalue %axon.vec undef, ptr {raw_ptr}, 0"));
+                self.emit_line(&format!("{v1} = insertvalue %axon.vec {v0}, i64 0, 1"));
+                self.emit_line(&format!("{v2} = insertvalue %axon.vec {v1}, i64 {cap_i64}, 2"));
+                Ok((v2, *vec_ty))
             }
             Expr::Select {
                 cond,
@@ -1026,6 +1750,19 @@ impl<'a> FnEmitter<'a> {
                     _ => unreachable!(),
                 };
                 self.emit_line(&format!("{res} = fcmp {}{pred} double {l}, {r}", self.fmf()));
+            } else if lt == PolyType::F32 || rt == PolyType::F32 {
+                let l = self.coerce(lv, lt, PolyType::F32)?;
+                let r = self.coerce(rv, rt, PolyType::F32)?;
+                let pred = match op {
+                    BinOp::Eq => "oeq",
+                    BinOp::Ne => "une",
+                    BinOp::Lt => "olt",
+                    BinOp::Le => "ole",
+                    BinOp::Gt => "ogt",
+                    BinOp::Ge => "oge",
+                    _ => unreachable!(),
+                };
+                self.emit_line(&format!("{res} = fcmp {}{pred} float {l}, {r}", self.fmf()));
             } else if lt == PolyType::Bool && rt == PolyType::Bool {
                 let pred = match op {
                     BinOp::Eq => "eq",
@@ -1037,6 +1774,17 @@ impl<'a> FnEmitter<'a> {
                     _ => unreachable!(),
                 };
                 self.emit_line(&format!("{res} = icmp {pred} i1 {lv}, {rv}"));
+            } else if lt == PolyType::U32 && rt == PolyType::U32 {
+                let pred = match op {
+                    BinOp::Eq => "eq",
+                    BinOp::Ne => "ne",
+                    BinOp::Lt => "ult",
+                    BinOp::Le => "ule",
+                    BinOp::Gt => "ugt",
+                    BinOp::Ge => "uge",
+                    _ => unreachable!(),
+                };
+                self.emit_line(&format!("{res} = icmp {pred} i32 {lv}, {rv}"));
             } else {
                 let l = self.coerce(lv, lt, PolyType::I64)?;
                 let r = self.coerce(rv, rt, PolyType::I64)?;
@@ -1055,12 +1803,18 @@ impl<'a> FnEmitter<'a> {
         }
 
         // Arithmetic (+, -, *, /, %)
-        let use_float = lt == PolyType::F64
+        let use_f64 = lt == PolyType::F64
             || rt == PolyType::F64
-            || (op == BinOp::Div && self.func.source_lang == SourceLang::Python);
+            || (op == BinOp::Div
+                && self.func.source_lang == SourceLang::Python
+                && lt != PolyType::F32
+                && rt != PolyType::F32);
+        let use_f32 = !use_f64 && (lt == PolyType::F32 || rt == PolyType::F32);
+        let use_i32 = !use_f64 && !use_f32 && lt == PolyType::I32 && rt == PolyType::I32;
+        let use_u32 = !use_f64 && !use_f32 && lt == PolyType::U32 && rt == PolyType::U32;
 
         let res = self.fresh_reg();
-        if use_float {
+        if use_f64 {
             let l = self.coerce(lv, lt, PolyType::F64)?;
             let r = self.coerce(rv, rt, PolyType::F64)?;
             let fmf = self.fmf();
@@ -1074,6 +1828,31 @@ impl<'a> FnEmitter<'a> {
             };
             self.emit_line(&format!("{res} = {inst} {fmf}double {l}, {r}"));
             Ok((res, PolyType::F64))
+        } else if use_f32 {
+            let l = self.coerce(lv, lt, PolyType::F32)?;
+            let r = self.coerce(rv, rt, PolyType::F32)?;
+            let fmf = self.fmf();
+            let inst = match op {
+                BinOp::Add => "fadd",
+                BinOp::Sub => "fsub",
+                BinOp::Mul => "fmul",
+                BinOp::Div => "fdiv",
+                BinOp::Mod => "frem",
+                _ => unreachable!(),
+            };
+            self.emit_line(&format!("{res} = {inst} {fmf}float {l}, {r}"));
+            Ok((res, PolyType::F32))
+        } else if use_i32 || use_u32 {
+            let inst = match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "sub",
+                BinOp::Mul => "mul",
+                BinOp::Div => if use_u32 { "udiv" } else { "sdiv" },
+                BinOp::Mod => if use_u32 { "urem" } else { "srem" },
+                _ => unreachable!(),
+            };
+            self.emit_line(&format!("{res} = {inst} i32 {lv}, {rv}"));
+            Ok((res, if use_u32 { PolyType::U32 } else { PolyType::I32 }))
         } else {
             let l = self.coerce(lv, lt, PolyType::I64)?;
             let r = self.coerce(rv, rt, PolyType::I64)?;
@@ -1200,7 +1979,8 @@ impl<'a> FnEmitter<'a> {
         for (arg_expr, expected_ty) in args.iter().zip(param_tys.iter()) {
             let (av, at) = self.emit_expr(arg_expr)?;
             let coerced = self.coerce(av, at, *expected_ty)?;
-            llvm_args.push(format!("{} {coerced}", expected_ty.llvm_type()));
+            let elty = self.llvm_ty(*expected_ty);
+            llvm_args.push(format!("{elty} {coerced}"));
         }
 
         if ret_ty == PolyType::Void {
@@ -1208,9 +1988,9 @@ impl<'a> FnEmitter<'a> {
             Ok(("0".to_string(), PolyType::Void))
         } else {
             let r = self.fresh_reg();
+            let rlty = self.llvm_ty(ret_ty);
             self.emit_line(&format!(
-                "{r} = call {} @{callee}({})",
-                ret_ty.llvm_type(),
+                "{r} = call {rlty} @{callee}({})",
                 llvm_args.join(", ")
             ));
             Ok((r, ret_ty))

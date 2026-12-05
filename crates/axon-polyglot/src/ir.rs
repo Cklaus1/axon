@@ -26,10 +26,42 @@ impl SourceLang {
     }
 }
 
-/// Strongly typed Axon Polyglot IR value & pointer types.
+/// Capability tier of a function or module across the Axon Meta-Compiler stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityTier {
+    /// Raw i64/f64/bool scalars and flat raw pointers (`*i64`, `*f64`, `*u8`).
+    Tier0RawKernels,
+    /// `f32`/`i32`/`u32` numerics, fat `Slice<T>`/`StrSlice` (`{ptr, len}`), POD `#[repr(C)]` structs, and `&self` trampolines.
+    Tier1SlicesStructsF32,
+    /// Zero-GC arena-allocated `ArenaVec<T>`, `Option`/`Result` tagged values, and `axon-meta-exec` SemanticModule lowering.
+    Tier2ArenaAndStructured,
+    /// Hybrid hot-region outlining with host callbacks / deopt guards (future Tier 3A).
+    Tier3AHybridOutlining,
+    /// Closed-world monomorphized closures, generics, and state-machine iterators (future Tier 3B).
+    Tier3BClosedWorld,
+    /// General tracing GC / dynamic reflection / eval (explicitly delegated to host runtime; Tier 3C).
+    Tier3CDynamicHostOnly,
+}
+
+impl CapabilityTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CapabilityTier::Tier0RawKernels => "tier0_raw_kernels",
+            CapabilityTier::Tier1SlicesStructsF32 => "tier1_slices_structs_f32",
+            CapabilityTier::Tier2ArenaAndStructured => "tier2_arena_and_structured",
+            CapabilityTier::Tier3AHybridOutlining => "tier3a_hybrid_outlining",
+            CapabilityTier::Tier3BClosedWorld => "tier3b_closed_world",
+            CapabilityTier::Tier3CDynamicHostOnly => "tier3c_dynamic_host_only",
+        }
+    }
+}
+
+/// Strongly typed Axon Polyglot IR value, slice, struct, option/result & arena-vector types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolyType {
+    // Tier 0: Raw scalars & flat pointers
     I64,
     F64,
     Bool,
@@ -37,25 +69,148 @@ pub enum PolyType {
     PtrI64,
     PtrF64,
     PtrU8,
+    // Tier 1: Compact numerics, fat slices (`{ ptr, i64 }`), UTF-8 `StrSlice`, and POD `#[repr(C)]` structs
+    I32,
+    U32,
+    F32,
+    PtrI32,
+    PtrF32,
+    SliceI64,
+    SliceF64,
+    SliceF32,
+    SliceI32,
+    SliceU8,
+    StrSlice,
+    Struct(u32),
+    PtrStruct(u32),
+    // Tier 2: Tagged Option/Result & zero-GC bump-arena vectors
+    OptionI64,
+    OptionF64,
+    ResultI64,
+    PtrArena,
+    ArenaVecI64,
+    ArenaVecF64,
+    ArenaVecF32,
+    ArenaVecU8,
 }
 
 impl PolyType {
     pub fn is_ptr(self) -> bool {
-        matches!(self, PolyType::PtrI64 | PolyType::PtrF64 | PolyType::PtrU8)
+        matches!(
+            self,
+            PolyType::PtrI64
+                | PolyType::PtrF64
+                | PolyType::PtrU8
+                | PolyType::PtrI32
+                | PolyType::PtrF32
+                | PolyType::PtrStruct(_)
+                | PolyType::PtrArena
+        )
+    }
+
+    pub fn is_slice(self) -> bool {
+        matches!(
+            self,
+            PolyType::SliceI64
+                | PolyType::SliceF64
+                | PolyType::SliceF32
+                | PolyType::SliceI32
+                | PolyType::SliceU8
+                | PolyType::StrSlice
+        )
+    }
+
+    pub fn is_arena_vec(self) -> bool {
+        matches!(
+            self,
+            PolyType::ArenaVecI64
+                | PolyType::ArenaVecF64
+                | PolyType::ArenaVecF32
+                | PolyType::ArenaVecU8
+        )
+    }
+
+    pub fn is_byte_indexed(self) -> bool {
+        matches!(
+            self,
+            PolyType::PtrU8 | PolyType::SliceU8 | PolyType::StrSlice | PolyType::ArenaVecU8
+        )
     }
 
     pub fn is_numeric(self) -> bool {
-        matches!(self, PolyType::I64 | PolyType::F64)
+        matches!(
+            self,
+            PolyType::I64 | PolyType::I32 | PolyType::U32 | PolyType::F64 | PolyType::F32
+        )
     }
 
-    /// Element type produced when indexing into a pointer type.
+    pub fn is_int(self) -> bool {
+        matches!(self, PolyType::I64 | PolyType::I32 | PolyType::U32)
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, PolyType::F64 | PolyType::F32)
+    }
+
+    pub fn tier(self) -> CapabilityTier {
+        match self {
+            PolyType::I64
+            | PolyType::F64
+            | PolyType::Bool
+            | PolyType::Void
+            | PolyType::PtrI64
+            | PolyType::PtrF64
+            | PolyType::PtrU8 => CapabilityTier::Tier0RawKernels,
+            PolyType::I32
+            | PolyType::U32
+            | PolyType::F32
+            | PolyType::PtrI32
+            | PolyType::PtrF32
+            | PolyType::SliceI64
+            | PolyType::SliceF64
+            | PolyType::SliceF32
+            | PolyType::SliceI32
+            | PolyType::SliceU8
+            | PolyType::StrSlice
+            | PolyType::Struct(_)
+            | PolyType::PtrStruct(_) => CapabilityTier::Tier1SlicesStructsF32,
+            PolyType::OptionI64
+            | PolyType::OptionF64
+            | PolyType::ResultI64
+            | PolyType::PtrArena
+            | PolyType::ArenaVecI64
+            | PolyType::ArenaVecF64
+            | PolyType::ArenaVecF32
+            | PolyType::ArenaVecU8 => CapabilityTier::Tier2ArenaAndStructured,
+        }
+    }
+
+    /// Element type produced when indexing into a pointer, fat slice, or arena vector.
     pub fn elem_type(self) -> Option<PolyType> {
         match self {
-            PolyType::PtrI64 => Some(PolyType::I64),
-            PolyType::PtrF64 => Some(PolyType::F64),
+            PolyType::PtrI64 | PolyType::SliceI64 | PolyType::ArenaVecI64 => Some(PolyType::I64),
+            PolyType::PtrF64 | PolyType::SliceF64 | PolyType::ArenaVecF64 => Some(PolyType::F64),
+            PolyType::PtrF32 | PolyType::SliceF32 | PolyType::ArenaVecF32 => Some(PolyType::F32),
+            PolyType::PtrI32 | PolyType::SliceI32 => Some(PolyType::I32),
             // Bytes are widened to I64 for arithmetic in Python/TS expressions,
             // while loads/stores use LLVM `i8`.
-            PolyType::PtrU8 => Some(PolyType::I64),
+            PolyType::PtrU8 | PolyType::SliceU8 | PolyType::StrSlice | PolyType::ArenaVecU8 => {
+                Some(PolyType::I64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Byte size of an element for arena allocation / memcpy growth.
+    pub fn elem_byte_size(self) -> Option<i64> {
+        match self {
+            PolyType::PtrI64 | PolyType::SliceI64 | PolyType::ArenaVecI64 => Some(8),
+            PolyType::PtrF64 | PolyType::SliceF64 | PolyType::ArenaVecF64 => Some(8),
+            PolyType::PtrF32 | PolyType::SliceF32 | PolyType::ArenaVecF32 => Some(4),
+            PolyType::PtrI32 | PolyType::SliceI32 => Some(4),
+            PolyType::PtrU8 | PolyType::SliceU8 | PolyType::StrSlice | PolyType::ArenaVecU8 => {
+                Some(1)
+            }
             _ => None,
         }
     }
@@ -64,22 +219,74 @@ impl PolyType {
     pub fn llvm_type(self) -> &'static str {
         match self {
             PolyType::I64 => "i64",
+            PolyType::I32 | PolyType::U32 => "i32",
             PolyType::F64 => "double",
+            PolyType::F32 => "float",
             PolyType::Bool => "i1",
             PolyType::Void => "void",
-            PolyType::PtrI64 | PolyType::PtrF64 | PolyType::PtrU8 => "ptr",
+            PolyType::PtrI64
+            | PolyType::PtrF64
+            | PolyType::PtrU8
+            | PolyType::PtrI32
+            | PolyType::PtrF32
+            | PolyType::PtrStruct(_)
+            | PolyType::PtrArena => "ptr",
+            PolyType::SliceI64
+            | PolyType::SliceF64
+            | PolyType::SliceF32
+            | PolyType::SliceI32
+            | PolyType::SliceU8
+            | PolyType::StrSlice => "%axon.slice",
+            PolyType::Struct(_) => "ptr", // Struct values use resolved `%struct.<name>` via `llvm_type_in_module`
+            PolyType::OptionI64 => "%axon.opt.i64",
+            PolyType::OptionF64 => "%axon.opt.f64",
+            PolyType::ResultI64 => "%axon.res.i64",
+            PolyType::ArenaVecI64
+            | PolyType::ArenaVecF64
+            | PolyType::ArenaVecF32
+            | PolyType::ArenaVecU8 => "%axon.vec",
         }
     }
 
-    /// LLVM element type for GEP/load/store on pointer types.
+    /// Resolve LLVM type name with module struct definitions for `PolyType::Struct(id)`.
+    pub fn llvm_type_in_module(self, structs: &[StructDef]) -> String {
+        match self {
+            PolyType::Struct(id) => structs
+                .get(id as usize)
+                .map(|s| format!("%struct.{}", s.name))
+                .unwrap_or_else(|| format!("%struct.anon_{id}")),
+            other => other.llvm_type().to_string(),
+        }
+    }
+
+    /// LLVM element type for GEP/load/store on pointer, slice, or arena vector types.
     pub fn llvm_pointee_type(self) -> Option<&'static str> {
         match self {
-            PolyType::PtrI64 => Some("i64"),
-            PolyType::PtrF64 => Some("double"),
-            PolyType::PtrU8 => Some("i8"),
+            PolyType::PtrI64 | PolyType::SliceI64 | PolyType::ArenaVecI64 => Some("i64"),
+            PolyType::PtrF64 | PolyType::SliceF64 | PolyType::ArenaVecF64 => Some("double"),
+            PolyType::PtrF32 | PolyType::SliceF32 | PolyType::ArenaVecF32 => Some("float"),
+            PolyType::PtrI32 | PolyType::SliceI32 => Some("i32"),
+            PolyType::PtrU8 | PolyType::SliceU8 | PolyType::StrSlice | PolyType::ArenaVecU8 => {
+                Some("i8")
+            }
+            PolyType::PtrArena => Some("%axon.arena"),
             _ => None,
         }
     }
+}
+
+/// Field in a Tier-1 POD `#[repr(C)]` struct definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: PolyType,
+}
+
+/// Tier-1 POD `#[repr(C)]` struct layout shared across Python, TypeScript, C, Rust, and `axon-meta-exec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<StructField>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +390,50 @@ pub enum Expr {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
+    // Tier 1: Slice/Str/ArenaVec length, zero-copy sub-slicing, and POD struct field access
+    Len {
+        expr: Box<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+    },
+    SliceMake {
+        ptr: Box<Expr>,
+        len: Box<Expr>,
+        slice_ty: PolyType,
+    },
+    SliceSub {
+        base: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    // Tier 2: Option/Result value constructors & guards + Arena-backed vector construction
+    OptionSome {
+        value: Box<Expr>,
+        opt_ty: PolyType,
+    },
+    OptionNone {
+        opt_ty: PolyType,
+    },
+    ResultOk {
+        value: Box<Expr>,
+    },
+    ResultErr {
+        code: Box<Expr>,
+    },
+    IsSome {
+        expr: Box<Expr>,
+    },
+    UnwrapOr {
+        expr: Box<Expr>,
+        default: Box<Expr>,
+    },
+    ArenaVecNew {
+        arena: Box<Expr>,
+        initial_cap: Box<Expr>,
+        vec_ty: PolyType,
+    },
 }
 
 impl Expr {
@@ -233,6 +484,18 @@ pub enum Stmt {
     IndexAssign {
         array: String,
         index: Expr,
+        value: Expr,
+    },
+    /// Tier 1: Mutate a field on a POD `#[repr(C)]` struct pointer or local struct value.
+    FieldAssign {
+        target: String,
+        field: String,
+        value: Expr,
+    },
+    /// Tier 2: Push an element onto an `ArenaVec<T>`, growing via bump-arena reallocation if needed.
+    VecPush {
+        vec: String,
+        arena: String,
         value: Expr,
     },
     If {
@@ -313,13 +576,15 @@ fn default_true() -> bool {
     true
 }
 
-/// A polyglot compilation unit containing IR functions and external cross-language declarations.
+/// A polyglot compilation unit containing IR functions, Tier-1 POD struct definitions, and externs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolyModule {
     pub name: String,
     pub functions: Vec<PolyFunction>,
     #[serde(default)]
     pub externs: Vec<ExternDecl>,
+    #[serde(default)]
+    pub structs: Vec<StructDef>,
 }
 
 impl PolyModule {
@@ -328,7 +593,48 @@ impl PolyModule {
             name: name.into(),
             functions: Vec::new(),
             externs: Vec::new(),
+            structs: Vec::new(),
         }
+    }
+
+    /// Register or fetch a POD `#[repr(C)]` struct definition and return its stable `u32` ID.
+    pub fn add_struct(&mut self, def: StructDef) -> u32 {
+        if let Some(idx) = self.structs.iter().position(|s| s.name == def.name) {
+            self.structs[idx] = def;
+            return idx as u32;
+        }
+        let id = self.structs.len() as u32;
+        self.structs.push(def);
+        id
+    }
+
+    pub fn find_struct_id(&self, name: &str) -> Option<u32> {
+        self.structs
+            .iter()
+            .position(|s| s.name == name)
+            .map(|i| i as u32)
+    }
+
+    /// Classify the highest capability tier used by any type/struct/expression in this module.
+    pub fn classify_tier(&self) -> CapabilityTier {
+        let mut tier = CapabilityTier::Tier0RawKernels;
+        if !self.structs.is_empty() {
+            tier = tier.max(CapabilityTier::Tier1SlicesStructsF32);
+        }
+        for ext in &self.externs {
+            tier = tier.max(ext.ret_type.tier());
+            for p in &ext.params {
+                tier = tier.max(p.ty.tier());
+            }
+        }
+        for f in &self.functions {
+            tier = tier.max(f.ret_type.tier());
+            for p in &f.params {
+                tier = tier.max(p.ty.tier());
+            }
+            tier = tier.max(classify_stmts_tier(&f.body));
+        }
+        tier
     }
 
     pub fn to_json(&self) -> Result<String> {
@@ -377,16 +683,30 @@ impl PolyModule {
         self.externs.push(ext);
     }
 
-    /// Merge another `PolyModule` into `self`, resolving any cross-module externs that are now defined locally.
+    /// Merge another `PolyModule` into `self`, remapping struct IDs and resolving cross-module externs.
     pub fn merge(&mut self, other: PolyModule) {
-        for f in other.functions {
+        let mut struct_remap: HashMap<u32, u32> = HashMap::new();
+        for (old_idx, sdef) in other.structs.into_iter().enumerate() {
+            let new_id = self.add_struct(sdef);
+            struct_remap.insert(old_idx as u32, new_id);
+        }
+        for mut f in other.functions {
+            if !struct_remap.is_empty() {
+                remap_function_structs(&mut f, &struct_remap);
+            }
             if let Some(slot) = self.functions.iter_mut().find(|x| x.name == f.name) {
                 *slot = f;
             } else {
                 self.functions.push(f);
             }
         }
-        for e in other.externs {
+        for mut e in other.externs {
+            if !struct_remap.is_empty() {
+                remap_type_structs(&mut e.ret_type, &struct_remap);
+                for p in &mut e.params {
+                    remap_type_structs(&mut p.ty, &struct_remap);
+                }
+            }
             self.add_extern(e);
         }
         self.prune_defined_externs();
@@ -414,5 +734,270 @@ impl PolyModule {
             );
         }
         map
+    }
+}
+
+fn classify_stmts_tier(stmts: &[Stmt]) -> CapabilityTier {
+    let mut tier = CapabilityTier::Tier0RawKernels;
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { ty, init, .. } => {
+                if let Some(t) = ty {
+                    tier = tier.max(t.tier());
+                }
+                tier = tier.max(classify_expr_tier(init));
+            }
+            Stmt::Assign { value, .. } => tier = tier.max(classify_expr_tier(value)),
+            Stmt::IndexAssign { index, value, .. } => {
+                tier = tier.max(classify_expr_tier(index)).max(classify_expr_tier(value));
+            }
+            Stmt::FieldAssign { value, .. } => {
+                tier = tier
+                    .max(CapabilityTier::Tier1SlicesStructsF32)
+                    .max(classify_expr_tier(value));
+            }
+            Stmt::VecPush { value, .. } => {
+                tier = tier
+                    .max(CapabilityTier::Tier2ArenaAndStructured)
+                    .max(classify_expr_tier(value));
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                tier = tier
+                    .max(classify_expr_tier(cond))
+                    .max(classify_stmts_tier(then_body))
+                    .max(classify_stmts_tier(else_body));
+            }
+            Stmt::While { cond, body } => {
+                tier = tier
+                    .max(classify_expr_tier(cond))
+                    .max(classify_stmts_tier(body));
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                tier = tier
+                    .max(classify_expr_tier(start))
+                    .max(classify_expr_tier(end))
+                    .max(classify_stmts_tier(body));
+                if let Some(st) = step {
+                    tier = tier.max(classify_expr_tier(st));
+                }
+            }
+            Stmt::Return { value } => {
+                if let Some(v) = value {
+                    tier = tier.max(classify_expr_tier(v));
+                }
+            }
+            Stmt::ExprStmt { expr } => tier = tier.max(classify_expr_tier(expr)),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    tier
+}
+
+fn classify_expr_tier(expr: &Expr) -> CapabilityTier {
+    match expr {
+        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => {
+            CapabilityTier::Tier0RawKernels
+        }
+        Expr::BinOp { lhs, rhs, .. } => classify_expr_tier(lhs).max(classify_expr_tier(rhs)),
+        Expr::UnaryOp { expr, .. } => classify_expr_tier(expr),
+        Expr::Call { args, .. } => args
+            .iter()
+            .fold(CapabilityTier::Tier0RawKernels, |acc, a| {
+                acc.max(classify_expr_tier(a))
+            }),
+        Expr::Index { base, index } => classify_expr_tier(base).max(classify_expr_tier(index)),
+        Expr::Cast { expr, target } => classify_expr_tier(expr).max(target.tier()),
+        Expr::Select {
+            cond,
+            then_expr,
+            else_expr,
+        } => classify_expr_tier(cond)
+            .max(classify_expr_tier(then_expr))
+            .max(classify_expr_tier(else_expr)),
+        Expr::Len { expr } => CapabilityTier::Tier1SlicesStructsF32.max(classify_expr_tier(expr)),
+        Expr::Field { base, .. } => {
+            CapabilityTier::Tier1SlicesStructsF32.max(classify_expr_tier(base))
+        }
+        Expr::SliceMake {
+            ptr,
+            len,
+            slice_ty,
+        } => CapabilityTier::Tier1SlicesStructsF32
+            .max(slice_ty.tier())
+            .max(classify_expr_tier(ptr))
+            .max(classify_expr_tier(len)),
+        Expr::SliceSub { base, start, end } => CapabilityTier::Tier1SlicesStructsF32
+            .max(classify_expr_tier(base))
+            .max(classify_expr_tier(start))
+            .max(classify_expr_tier(end)),
+        Expr::OptionSome { value, opt_ty } => CapabilityTier::Tier2ArenaAndStructured
+            .max(opt_ty.tier())
+            .max(classify_expr_tier(value)),
+        Expr::OptionNone { opt_ty } => CapabilityTier::Tier2ArenaAndStructured.max(opt_ty.tier()),
+        Expr::ResultOk { value } => {
+            CapabilityTier::Tier2ArenaAndStructured.max(classify_expr_tier(value))
+        }
+        Expr::ResultErr { code } => {
+            CapabilityTier::Tier2ArenaAndStructured.max(classify_expr_tier(code))
+        }
+        Expr::IsSome { expr } => {
+            CapabilityTier::Tier2ArenaAndStructured.max(classify_expr_tier(expr))
+        }
+        Expr::UnwrapOr { expr, default } => CapabilityTier::Tier2ArenaAndStructured
+            .max(classify_expr_tier(expr))
+            .max(classify_expr_tier(default)),
+        Expr::ArenaVecNew {
+            arena,
+            initial_cap,
+            vec_ty,
+        } => CapabilityTier::Tier2ArenaAndStructured
+            .max(vec_ty.tier())
+            .max(classify_expr_tier(arena))
+            .max(classify_expr_tier(initial_cap)),
+    }
+}
+
+fn remap_type_structs(ty: &mut PolyType, remap: &HashMap<u32, u32>) {
+    match ty {
+        PolyType::Struct(id) | PolyType::PtrStruct(id) => {
+            if let Some(&new_id) = remap.get(id) {
+                *id = new_id;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remap_function_structs(f: &mut PolyFunction, remap: &HashMap<u32, u32>) {
+    remap_type_structs(&mut f.ret_type, remap);
+    for p in &mut f.params {
+        remap_type_structs(&mut p.ty, remap);
+    }
+    remap_stmts_structs(&mut f.body, remap);
+}
+
+fn remap_stmts_structs(stmts: &mut [Stmt], remap: &HashMap<u32, u32>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { ty, init, .. } => {
+                if let Some(t) = ty {
+                    remap_type_structs(t, remap);
+                }
+                remap_expr_structs(init, remap);
+            }
+            Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::VecPush { value, .. } => remap_expr_structs(value, remap),
+            Stmt::IndexAssign { index, value, .. } => {
+                remap_expr_structs(index, remap);
+                remap_expr_structs(value, remap);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                remap_expr_structs(cond, remap);
+                remap_stmts_structs(then_body, remap);
+                remap_stmts_structs(else_body, remap);
+            }
+            Stmt::While { cond, body } => {
+                remap_expr_structs(cond, remap);
+                remap_stmts_structs(body, remap);
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                remap_expr_structs(start, remap);
+                remap_expr_structs(end, remap);
+                if let Some(st) = step {
+                    remap_expr_structs(st, remap);
+                }
+                remap_stmts_structs(body, remap);
+            }
+            Stmt::Return { value } => {
+                if let Some(v) = value {
+                    remap_expr_structs(v, remap);
+                }
+            }
+            Stmt::ExprStmt { expr } => remap_expr_structs(expr, remap),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn remap_expr_structs(expr: &mut Expr, remap: &HashMap<u32, u32>) {
+    match expr {
+        Expr::IntLit { .. }
+        | Expr::FloatLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::Var { .. }
+        | Expr::OptionNone { .. } => {}
+        Expr::BinOp { lhs, rhs, .. } => {
+            remap_expr_structs(lhs, remap);
+            remap_expr_structs(rhs, remap);
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Len { expr }
+        | Expr::Field { base: expr, .. }
+        | Expr::OptionSome { value: expr, .. }
+        | Expr::ResultOk { value: expr }
+        | Expr::ResultErr { code: expr }
+        | Expr::IsSome { expr } => remap_expr_structs(expr, remap),
+        Expr::Call { args, .. } => {
+            for a in args {
+                remap_expr_structs(a, remap);
+            }
+        }
+        Expr::Index { base, index } => {
+            remap_expr_structs(base, remap);
+            remap_expr_structs(index, remap);
+        }
+        Expr::Cast { expr, target } => {
+            remap_expr_structs(expr, remap);
+            remap_type_structs(target, remap);
+        }
+        Expr::Select {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            remap_expr_structs(cond, remap);
+            remap_expr_structs(then_expr, remap);
+            remap_expr_structs(else_expr, remap);
+        }
+        Expr::SliceMake { ptr, len, .. } => {
+            remap_expr_structs(ptr, remap);
+            remap_expr_structs(len, remap);
+        }
+        Expr::SliceSub { base, start, end } => {
+            remap_expr_structs(base, remap);
+            remap_expr_structs(start, remap);
+            remap_expr_structs(end, remap);
+        }
+        Expr::UnwrapOr { expr, default } => {
+            remap_expr_structs(expr, remap);
+            remap_expr_structs(default, remap);
+        }
+        Expr::ArenaVecNew {
+            arena, initial_cap, ..
+        } => {
+            remap_expr_structs(arena, remap);
+            remap_expr_structs(initial_cap, remap);
+        }
     }
 }

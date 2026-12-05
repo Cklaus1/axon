@@ -6,7 +6,10 @@ use std::process::Command;
 use crate::error::{PolyglotError, Result};
 use crate::frontend_c::{compile_c_to_bitcode, parse_c_signatures};
 use crate::frontend_python::parse_python;
-use crate::frontend_rust::{compile_rust_to_bitcode, parse_rust_signatures};
+use crate::frontend_rust::{
+    compile_rust_to_bitcode, compile_rust_to_obj, parse_rust_signatures,
+    synthesize_rust_cabi_trampolines,
+};
 use crate::frontend_ts::parse_typescript;
 use crate::ir::PolyModule;
 use crate::llvm_emit::emit_llvm_ir;
@@ -151,6 +154,7 @@ impl LtoPipeline {
 
         let mut merged_ir = PolyModule::new("axon_polyglot_unified");
         let mut bitcode_files: Vec<PathBuf> = Vec::new();
+        let mut rust_bc_to_rs: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut all_known_fns: HashSet<String> = HashSet::new();
 
         for (idx, unit) in units.iter().enumerate() {
@@ -194,21 +198,23 @@ impl LtoPipeline {
                     bitcode_files.push(bc_path);
                 }
                 SourceUnit::Rust { name, source } => {
+                    let (augmented_source, tramp_sigs) = synthesize_rust_cabi_trampolines(source);
                     let sigs = parse_rust_signatures(source)?;
-                    for s in sigs {
+                    for s in sigs.into_iter().chain(tramp_sigs.into_iter()) {
                         all_known_fns.insert(s.name.clone());
                         merged_ir.add_extern(s);
                     }
                     let safe_name = sanitize_filename(name);
                     let rs_path = work_dir.join(format!("{idx:02}_{safe_name}.rs"));
                     let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
-                    fs::write(&rs_path, source)?;
+                    fs::write(&rs_path, &augmented_source)?;
                     compile_rust_to_bitcode(
                         &self.config.rustc_path,
                         &rs_path,
                         &bc_path,
                         self.config.opt_level,
                     )?;
+                    rust_bc_to_rs.push((bc_path.clone(), rs_path));
                     bitcode_files.push(bc_path);
                 }
             }
@@ -284,15 +290,68 @@ impl LtoPipeline {
 
         let link_out = link_cmd.output()?;
         if !link_out.status.success() {
-            return Err(PolyglotError::ToolchainError {
-                cmd: format!(
-                    "{} {opt_flag} -flto=full -fuse-ld=lld -shared -fPIC ... -o {}",
-                    self.config.clang_path.display(),
-                    output_so.display()
-                ),
-                code: link_out.status.code(),
-                stderr: String::from_utf8_lossy(&link_out.stderr).to_string(),
-            });
+            let stderr = String::from_utf8_lossy(&link_out.stderr).to_string();
+            // Graceful fallback for LLVM bitcode version skew (e.g. rustc LLVM 23 vs clang LLVM 21):
+            // recompile Rust units to native `-O3` PIC `.o` while keeping full LTO across Python/TS/C/PolyIR!
+            if !rust_bc_to_rs.is_empty()
+                && (stderr.contains("Unknown attribute kind")
+                    || stderr.contains("Invalid record")
+                    || stderr.contains("Unknown value"))
+            {
+                let mut fallback_inputs = bitcode_files.clone();
+                for (bc_path, rs_path) in &rust_bc_to_rs {
+                    let obj_path = bc_path.with_extension("o");
+                    compile_rust_to_obj(
+                        &self.config.rustc_path,
+                        rs_path,
+                        &obj_path,
+                        self.config.opt_level,
+                    )?;
+                    for slot in &mut fallback_inputs {
+                        if slot == bc_path {
+                            *slot = obj_path.clone();
+                        }
+                    }
+                }
+                let mut retry_cmd = Command::new(&self.config.clang_path);
+                retry_cmd
+                    .arg(&opt_flag)
+                    .arg("-flto=full")
+                    .arg("-fuse-ld=lld")
+                    .arg("-shared")
+                    .arg("-fPIC")
+                    .arg("-fno-semantic-interposition")
+                    .arg("-Wno-override-module");
+                if self.config.march_native {
+                    retry_cmd.arg("-march=native");
+                }
+                for inp in &fallback_inputs {
+                    retry_cmd.arg(inp);
+                }
+                retry_cmd.arg("-o").arg(output_so).arg("-lm");
+                let retry_out = retry_cmd.output()?;
+                if !retry_out.status.success() {
+                    return Err(PolyglotError::ToolchainError {
+                        cmd: format!(
+                            "{} {opt_flag} -flto=full -fuse-ld=lld -shared -fPIC (rust-obj fallback) ... -o {}",
+                            self.config.clang_path.display(),
+                            output_so.display()
+                        ),
+                        code: retry_out.status.code(),
+                        stderr: String::from_utf8_lossy(&retry_out.stderr).to_string(),
+                    });
+                }
+            } else {
+                return Err(PolyglotError::ToolchainError {
+                    cmd: format!(
+                        "{} {opt_flag} -flto=full -fuse-ld=lld -shared -fPIC ... -o {}",
+                        self.config.clang_path.display(),
+                        output_so.display()
+                    ),
+                    code: link_out.status.code(),
+                    stderr,
+                });
+            }
         }
 
         let inline_report = if self.config.verify_inlining {

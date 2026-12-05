@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use crate::error::{PolyglotError, Result};
 use crate::ir::{
-    BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp,
+    BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt,
+    StructDef, StructField, UnaryOp,
 };
 
 const PY_DIGIT: u8 = 1 << 0;
@@ -843,11 +844,23 @@ fn lex_python<'a>(src: &'a str) -> Result<Vec<PyTok<'a>>> {
 struct PyParser<'a> {
     tokens: Vec<PyTok<'a>>,
     pos: usize,
+    structs: Vec<StructDef>,
 }
 
 impl<'a> PyParser<'a> {
     fn new(tokens: Vec<PyTok<'a>>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            structs: Vec::new(),
+        }
+    }
+
+    fn find_struct_id(&self, name: &str) -> Option<u32> {
+        self.structs
+            .iter()
+            .position(|s| s.name == name)
+            .map(|i| i as u32)
     }
 
     #[inline]
@@ -994,6 +1007,10 @@ impl<'a> PyParser<'a> {
                 } else if let Some(f) = func {
                     module.functions.push(f);
                 }
+            } else if matches!(self.peek().kind, PyTokKind::Ident("class")) {
+                let sdef = self.parse_dataclass()?;
+                self.structs.push(sdef.clone());
+                module.add_struct(sdef);
             } else {
                 let t = self.peek();
                 return Err(PolyglotError::ParseError {
@@ -1092,16 +1109,105 @@ impl<'a> PyParser<'a> {
         ))
     }
 
+    fn parse_dataclass(&mut self) -> Result<StructDef> {
+        self.advance(); // 'class'
+        let name = self.expect_ident()?;
+        self.expect(&PyTokKind::Colon, "':'")?;
+        self.skip_newlines();
+        self.expect(&PyTokKind::Indent, "indented class body")?;
+        let mut fields = Vec::new();
+        while !self.check(&PyTokKind::Dedent) && !self.check(&PyTokKind::Eof) {
+            if self.eat(&PyTokKind::Pass) || matches!(self.peek().kind, PyTokKind::Str(_)) {
+                if !self.check(&PyTokKind::Newline) {
+                    self.bump();
+                }
+                self.skip_newlines();
+                continue;
+            }
+            let fname = self.expect_ident()?;
+            self.expect(&PyTokKind::Colon, "':'")?;
+            let fty = self.parse_type()?;
+            fields.push(StructField {
+                name: fname,
+                ty: fty,
+            });
+            self.skip_newlines();
+        }
+        self.expect(&PyTokKind::Dedent, "dedent")?;
+        Ok(StructDef { name, fields })
+    }
+
     fn parse_type(&mut self) -> Result<PolyType> {
         let t = self.advance();
         match t.kind {
             PyTokKind::NoneKw => Ok(PolyType::Void),
             PyTokKind::Ident(s) => match s {
                 "int" | "i64" => Ok(PolyType::I64),
+                "i32" | "int32" => Ok(PolyType::I32),
+                "u32" | "uint32" => Ok(PolyType::U32),
                 "float" | "f64" => Ok(PolyType::F64),
+                "f32" | "float32" => Ok(PolyType::F32),
                 "bool" => Ok(PolyType::Bool),
                 "void" => Ok(PolyType::Void),
+                "str" | "StrSlice" => Ok(PolyType::StrSlice),
                 "bytes" | "bytearray" => Ok(PolyType::PtrU8),
+                "Arena" => Ok(PolyType::PtrArena),
+                "Slice" => {
+                    self.expect(&PyTokKind::LBracket, "'['")?;
+                    let inner = self.expect_ident_str()?;
+                    self.expect(&PyTokKind::RBracket, "']'")?;
+                    match inner {
+                        "int" | "i64" => Ok(PolyType::SliceI64),
+                        "float" | "f64" => Ok(PolyType::SliceF64),
+                        "f32" | "float32" => Ok(PolyType::SliceF32),
+                        "i32" | "int32" => Ok(PolyType::SliceI32),
+                        "u8" | "byte" => Ok(PolyType::SliceU8),
+                        other => Err(PolyglotError::ParseError {
+                            lang: "python".into(),
+                            line: t.line,
+                            col: t.col,
+                            msg: format!("unsupported Slice element type '{other}'"),
+                        }),
+                    }
+                }
+                "Optional" => {
+                    self.expect(&PyTokKind::LBracket, "'['")?;
+                    let inner = self.expect_ident_str()?;
+                    self.expect(&PyTokKind::RBracket, "']'")?;
+                    match inner {
+                        "int" | "i64" => Ok(PolyType::OptionI64),
+                        "float" | "f64" => Ok(PolyType::OptionF64),
+                        other => Err(PolyglotError::ParseError {
+                            lang: "python".into(),
+                            line: t.line,
+                            col: t.col,
+                            msg: format!("unsupported Optional inner type '{other}'"),
+                        }),
+                    }
+                }
+                "Result" => {
+                    self.expect(&PyTokKind::LBracket, "'['")?;
+                    let _inner = self.expect_ident_str()?;
+                    self.expect(&PyTokKind::RBracket, "']'")?;
+                    Ok(PolyType::ResultI64)
+                }
+                "ArenaVec" => {
+                    self.expect(&PyTokKind::LBracket, "'['")?;
+                    let inner = self.expect_ident_str()?;
+                    self.expect(&PyTokKind::RBracket, "']'")?;
+                    match inner {
+                        "int" | "i64" => Ok(PolyType::ArenaVecI64),
+                        "float" | "f64" => Ok(PolyType::ArenaVecF64),
+                        "f32" | "float32" => Ok(PolyType::ArenaVecF32),
+                        "u8" | "byte" => Ok(PolyType::ArenaVecU8),
+                        other => Err(PolyglotError::ParseError {
+                            lang: "python".into(),
+                            line: t.line,
+                            col: t.col,
+                            msg: format!("unsupported ArenaVec element type '{other}'"),
+                        }),
+                    }
+                }
                 "list" | "List" | "ptr" | "Ptr" | "Sequence" | "MutableSequence" => {
                     self.expect(&PyTokKind::LBracket, "'['")?;
                     let inner = self.expect_ident_str()?;
@@ -1109,21 +1215,37 @@ impl<'a> PyParser<'a> {
                     match inner {
                         "int" | "i64" => Ok(PolyType::PtrI64),
                         "float" | "f64" => Ok(PolyType::PtrF64),
+                        "f32" | "float32" => Ok(PolyType::PtrF32),
+                        "i32" | "int32" => Ok(PolyType::PtrI32),
                         "u8" | "byte" => Ok(PolyType::PtrU8),
-                        other => Err(PolyglotError::ParseError {
+                        other => {
+                            if let Some(id) = self.find_struct_id(other) {
+                                Ok(PolyType::PtrStruct(id))
+                            } else {
+                                Err(PolyglotError::ParseError {
+                                    lang: "python".into(),
+                                    line: t.line,
+                                    col: t.col,
+                                    msg: format!(
+                                        "unsupported element type '{other}' in {s}[{other}]"
+                                    ),
+                                })
+                            }
+                        }
+                    }
+                }
+                other => {
+                    if let Some(id) = self.find_struct_id(other) {
+                        Ok(PolyType::Struct(id))
+                    } else {
+                        Err(PolyglotError::ParseError {
                             lang: "python".into(),
                             line: t.line,
                             col: t.col,
-                            msg: format!("unsupported element type '{other}' in {s}[{other}]"),
-                        }),
+                            msg: format!("unsupported Python type annotation '{other}'"),
+                        })
                     }
                 }
-                other => Err(PolyglotError::ParseError {
-                    lang: "python".into(),
-                    line: t.line,
-                    col: t.col,
-                    msg: format!("unsupported Python type annotation '{other}'"),
-                }),
             },
             other => Err(PolyglotError::ParseError {
                 lang: "python".into(),
@@ -1281,6 +1403,38 @@ impl<'a> PyParser<'a> {
                                 value,
                             }));
                         }
+                        Expr::Field { base, field } => {
+                            let target_name = match *base {
+                                Expr::Var { name } => name,
+                                other => {
+                                    let t = self.peek();
+                                    return Err(PolyglotError::ParseError {
+                                        lang: "python".into(),
+                                        line: t.line,
+                                        col: t.col,
+                                        msg: format!(
+                                            "field assignment requires variable base, found {other:?}"
+                                        ),
+                                    });
+                                }
+                            };
+                            let value = match aug {
+                                None => rhs,
+                                Some(op) => Expr::bin(
+                                    op,
+                                    Expr::Field {
+                                        base: Box::new(Expr::var(target_name.clone())),
+                                        field: field.clone(),
+                                    },
+                                    rhs,
+                                ),
+                            };
+                            return Ok(Some(Stmt::FieldAssign {
+                                target: target_name,
+                                field,
+                                value,
+                            }));
+                        }
                         other => {
                             let t = self.peek();
                             return Err(PolyglotError::ParseError {
@@ -1293,6 +1447,23 @@ impl<'a> PyParser<'a> {
                     }
                 }
                 self.skip_newlines();
+                if let Expr::Call {
+                    ref callee,
+                    ref args,
+                } = expr
+                {
+                    if callee == "vec_push" && args.len() == 3 {
+                        if let (Expr::Var { name: vec }, Expr::Var { name: arena }) =
+                            (&args[0], &args[1])
+                        {
+                            return Ok(Some(Stmt::VecPush {
+                                vec: vec.clone(),
+                                arena: arena.clone(),
+                                value: args[2].clone(),
+                            }));
+                        }
+                    }
+                }
                 Ok(Some(Stmt::ExprStmt { expr }))
             }
             _ => {
@@ -1634,21 +1805,119 @@ impl<'a> PyParser<'a> {
                 }
                 self.expect(&PyTokKind::RParen, "')'")?;
 
-                // Lower builtin casts & intrinsics directly
+                // Lower builtin casts, Tier-1 slice/len ops & Tier-2 Option/Result/ArenaVec ops
                 expr = match (callee.as_str(), args.len()) {
-                    ("int", 1) => Expr::Cast {
+                    ("int" | "i64", 1) => Expr::Cast {
                         expr: Box::new(args.remove(0)),
                         target: PolyType::I64,
                     },
-                    ("float", 1) => Expr::Cast {
+                    ("i32", 1) => Expr::Cast {
+                        expr: Box::new(args.remove(0)),
+                        target: PolyType::I32,
+                    },
+                    ("u32", 1) => Expr::Cast {
+                        expr: Box::new(args.remove(0)),
+                        target: PolyType::U32,
+                    },
+                    ("float" | "f64", 1) => Expr::Cast {
                         expr: Box::new(args.remove(0)),
                         target: PolyType::F64,
+                    },
+                    ("f32", 1) => Expr::Cast {
+                        expr: Box::new(args.remove(0)),
+                        target: PolyType::F32,
                     },
                     ("bool", 1) => Expr::Cast {
                         expr: Box::new(args.remove(0)),
                         target: PolyType::Bool,
                     },
+                    ("len", 1) => Expr::Len {
+                        expr: Box::new(args.remove(0)),
+                    },
+                    ("slice_sub", 3) => {
+                        let base = args.remove(0);
+                        let start = args.remove(0);
+                        let end = args.remove(0);
+                        Expr::SliceSub {
+                            base: Box::new(base),
+                            start: Box::new(start),
+                            end: Box::new(end),
+                        }
+                    }
+                    ("Some" | "some_i64", 1) => Expr::OptionSome {
+                        value: Box::new(args.remove(0)),
+                        opt_ty: PolyType::OptionI64,
+                    },
+                    ("some_f64", 1) => Expr::OptionSome {
+                        value: Box::new(args.remove(0)),
+                        opt_ty: PolyType::OptionF64,
+                    },
+                    ("none_i64", 0) => Expr::OptionNone {
+                        opt_ty: PolyType::OptionI64,
+                    },
+                    ("none_f64", 0) => Expr::OptionNone {
+                        opt_ty: PolyType::OptionF64,
+                    },
+                    ("Ok" | "ok_i64", 1) => Expr::ResultOk {
+                        value: Box::new(args.remove(0)),
+                    },
+                    ("Err" | "err_i64", 1) => Expr::ResultErr {
+                        code: Box::new(args.remove(0)),
+                    },
+                    ("is_some" | "is_ok", 1) => Expr::IsSome {
+                        expr: Box::new(args.remove(0)),
+                    },
+                    ("unwrap_or", 2) => {
+                        let opt = args.remove(0);
+                        let def = args.remove(0);
+                        Expr::UnwrapOr {
+                            expr: Box::new(opt),
+                            default: Box::new(def),
+                        }
+                    }
+                    ("arena_vec_i64", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecI64,
+                        }
+                    }
+                    ("arena_vec_f64", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecF64,
+                        }
+                    }
+                    ("arena_vec_f32", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecF32,
+                        }
+                    }
+                    ("arena_vec_u8", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecU8,
+                        }
+                    }
                     _ => Expr::Call { callee, args },
+                };
+            } else if self.eat(&PyTokKind::Dot) {
+                let field = self.expect_ident()?;
+                expr = Expr::Field {
+                    base: Box::new(expr),
+                    field,
                 };
             } else if self.eat(&PyTokKind::LBracket) {
                 let index = self.parse_expr()?;

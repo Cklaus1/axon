@@ -79,13 +79,38 @@ fn map_c_type(raw: &str) -> Option<(PolyType, bool)> {
     let base_str = base.join(" ");
 
     let ty = match (base_str.as_str(), has_ptr) {
-        ("int64_t" | "long" | "long long" | "int64" | "int" | "size_t" | "uint64_t" | "unsigned long" | "unsigned long long", false) => PolyType::I64,
+        (
+            "int64_t" | "long" | "long long" | "int64" | "size_t" | "uint64_t" | "unsigned long"
+            | "unsigned long long",
+            false,
+        ) => PolyType::I64,
+        ("int32_t" | "int" | "signed int" | "signed", false) => PolyType::I32,
+        ("uint32_t" | "unsigned" | "unsigned int", false) => PolyType::U32,
         ("int64_t" | "long" | "long long" | "uint64_t", true) => PolyType::PtrI64,
-        ("double" | "float", false) => PolyType::F64,
+        ("int32_t" | "int" | "uint32_t", true) => PolyType::PtrI32,
+        ("double", false) => PolyType::F64,
+        ("float", false) => PolyType::F32,
         ("double", true) => PolyType::PtrF64,
+        ("float", true) => PolyType::PtrF32,
         ("uint8_t" | "unsigned char" | "char" | "int8_t" | "void", true) => PolyType::PtrU8,
         ("bool" | "_Bool", false) => PolyType::Bool,
         ("void", false) => PolyType::Void,
+        // Tier 1 fat slices & UTF-8 string slice
+        ("axon_slice_i64" | "struct axon_slice_i64", false) => PolyType::SliceI64,
+        ("axon_slice_f64" | "struct axon_slice_f64", false) => PolyType::SliceF64,
+        ("axon_slice_f32" | "struct axon_slice_f32", false) => PolyType::SliceF32,
+        ("axon_slice_i32" | "struct axon_slice_i32", false) => PolyType::SliceI32,
+        ("axon_slice_u8" | "struct axon_slice_u8", false) => PolyType::SliceU8,
+        ("axon_str_t" | "struct axon_str_t", false) => PolyType::StrSlice,
+        // Tier 2 Option / Result / Arena / ArenaVec
+        ("axon_opt_i64" | "struct axon_opt_i64", false) => PolyType::OptionI64,
+        ("axon_opt_f64" | "struct axon_opt_f64", false) => PolyType::OptionF64,
+        ("axon_res_i64" | "struct axon_res_i64", false) => PolyType::ResultI64,
+        ("axon_arena_t" | "struct axon_arena_t", true) => PolyType::PtrArena,
+        ("axon_vec_i64" | "struct axon_vec_i64", false) => PolyType::ArenaVecI64,
+        ("axon_vec_f64" | "struct axon_vec_f64", false) => PolyType::ArenaVecF64,
+        ("axon_vec_f32" | "struct axon_vec_f32", false) => PolyType::ArenaVecF32,
+        ("axon_vec_u8" | "struct axon_vec_u8", false) => PolyType::ArenaVecU8,
         _ => return None,
     };
 

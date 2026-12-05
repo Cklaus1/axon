@@ -75,9 +75,18 @@ _TYPE_KEYWORDS = frozenset(
         "float",
         "int64_t",
         "i64",
+        "int32_t",
+        "i32",
+        "uint32_t",
+        "u32",
+        "uint8_t",
+        "u8",
         "f64",
+        "f32",
         "size_t",
         "ssize_t",
+        "usize",
+        "isize",
         "const",
         "__restrict__",
         "restrict",
@@ -217,10 +226,19 @@ def _normalize_c_type(raw: str) -> str:
         "signed long",
         "signed long long",
         "ssize_t",
+        "size_t",
+        "usize",
+        "isize",
     ):
         canonical_base = "i64"
+    elif base_joined in ("int32_t", "i32", "int", "signed int"):
+        canonical_base = "i32"
+    elif base_joined in ("uint8_t", "u8", "unsigned char", "char"):
+        canonical_base = "u8"
     elif base_joined in ("double", "f64"):
         canonical_base = "f64"
+    elif base_joined in ("float", "f32"):
+        canonical_base = "f32"
     elif base_joined == "void":
         canonical_base = "void"
     else:
@@ -261,7 +279,7 @@ def _extract_c_return_type(before_paren: str) -> str:
 
 
 def parse_c_abi_signature(sig: str) -> str | None:
-    """Return one of axon-superopt's 5 supported C ABI classes, or None if unsupported."""
+    """Return one of axon-superopt's 10 supported Tier 0/1/2 C ABI classes, or None if unsupported."""
     trimmed = (sig or "").strip()
     if not trimmed:
         return None
@@ -291,6 +309,21 @@ def parse_c_abi_signature(sig: str) -> str | None:
         return "ArrayF64Reduce"
     if ret == "void" and t_args in (("const i64*", "i64*", "i64"), ("i64*", "i64*", "i64")):
         return "ArrayI64Transform"
+    # Tier 1: f32 DSP/ML, &[u8]/&str byte scan, i32 reductions
+    if ret == "f32" and t_args in (("const f32*", "i64"), ("f32*", "i64")):
+        return "ArrayF32Reduce"
+    if ret == "void" and t_args in (("const f32*", "f32*", "i64"), ("f32*", "f32*", "i64")):
+        return "ArrayF32Transform"
+    if ret == "i64" and t_args in (("const u8*", "i64"), ("u8*", "i64")):
+        return "BytesScanI64"
+    if ret == "i64" and t_args in (("const i32*", "i64"), ("i32*", "i64")):
+        return "ArrayI32Reduce"
+    # Tier 2: Arena/scratchpad-scoped byte/string transforms
+    if ret == "i64" and t_args in (
+        ("const u8*", "i64", "u8*", "i64"),
+        ("u8*", "i64", "u8*", "i64"),
+    ):
+        return "ArenaBytesTransform"
     return None
 
 
@@ -533,6 +566,36 @@ def try_lower_rust_to_c_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
         ret_c_type = "void"
         len_ident_map[p0] = "n"
         len_ident_map[p1] = "n"
+    elif len(parsed_params) == 1 and parsed_params[0][1] == "&[f32]" and ret_raw == "f32":
+        p0 = parsed_params[0][0]
+        c_sig = f"float {fn_name}(const float *{p0}, int64_t n)"
+        abi_class = "ArrayF32Reduce"
+        ret_c_type = "float"
+        len_ident_map[p0] = "n"
+    elif (
+        len(parsed_params) == 2
+        and parsed_params[0][1] == "&[f32]"
+        and parsed_params[1][1] == "&mut [f32]"
+        and ret_raw in ("", "()")
+    ):
+        p0, p1 = parsed_params[0][0], parsed_params[1][0]
+        c_sig = f"void {fn_name}(const float *{p0}, float *{p1}, int64_t n)"
+        abi_class = "ArrayF32Transform"
+        ret_c_type = "void"
+        len_ident_map[p0] = "n"
+        len_ident_map[p1] = "n"
+    elif len(parsed_params) == 1 and parsed_params[0][1] in ("&[u8]", "&str") and ret_raw in ("i64", "usize", "isize"):
+        p0 = parsed_params[0][0]
+        c_sig = f"int64_t {fn_name}(const uint8_t *{p0}, int64_t n)"
+        abi_class = "BytesScanI64"
+        ret_c_type = "int64_t"
+        len_ident_map[p0] = "n"
+    elif len(parsed_params) == 1 and parsed_params[0][1] == "&[i32]" and ret_raw in ("i64", "isize"):
+        p0 = parsed_params[0][0]
+        c_sig = f"int64_t {fn_name}(const int32_t *{p0}, int64_t n)"
+        abi_class = "ArrayI32Reduce"
+        ret_c_type = "int64_t"
+        len_ident_map[p0] = "n"
     else:
         return None
 
@@ -553,7 +616,7 @@ def try_lower_rust_to_c_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
         "goal": str(ticket.get("goal") or "minimize_latency"),
         "min_speedup": float(ticket.get("min_speedup") or 1.5),
         "max_fuzz_cases": max(1024, int(ticket.get("max_fuzz_cases") or 1024)),
-        "max_ulp": 64 if abi_class == "ArrayF64Reduce" else ticket.get("max_ulp"),
+        "max_ulp": 64 if abi_class in ("ArrayF64Reduce", "ArrayF32Reduce") else ticket.get("max_ulp"),
         "lowered_from": "rust",
     }
 
@@ -638,7 +701,7 @@ def classify_ticket(ticket: dict[str, Any], *, min_speedup: float = 1.5) -> dict
             }
             if ticket.get("max_ulp") is not None:
                 st["max_ulp"] = int(ticket["max_ulp"])
-            elif abi_class == "ArrayF64Reduce":
+            elif abi_class in ("ArrayF64Reduce", "ArrayF32Reduce"):
                 st["max_ulp"] = 64
             return {
                 "executable": True,

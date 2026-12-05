@@ -38,10 +38,11 @@ impl SourceLang {
     }
 }
 
-/// Supported native C ABI kernel signatures for differential verification and ABBA benchmarking.
+/// Supported native C ABI kernel signatures (Tier 0 + Tier 1 + Tier 2) for differential verification and ABBA benchmarking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelSignature {
+    // Tier 0 (raw i64/f64)
     /// `int64_t fn(int64_t)`
     ScalarI64,
     /// `int64_t fn(int64_t, int64_t)`
@@ -52,6 +53,18 @@ pub enum KernelSignature {
     ArrayF64Reduce,
     /// `void fn(const int64_t*, int64_t*, int64_t)`
     ArrayI64Transform,
+    // Tier 1 (f32 DSP/ML, i32 token/index, &[u8]/&str byte scanners)
+    /// `float fn(const float*, int64_t)`
+    ArrayF32Reduce,
+    /// `void fn(const float*, float*, int64_t)`
+    ArrayF32Transform,
+    /// `int64_t fn(const uint8_t*, int64_t)`
+    BytesScanI64,
+    /// `int64_t fn(const int32_t*, int64_t)`
+    ArrayI32Reduce,
+    // Tier 2 (arena/scratchpad-scoped byte/string transforms returning written len or -1 on error)
+    /// `int64_t fn(const uint8_t*, int64_t, uint8_t*, int64_t)`
+    ArenaBytesTransform,
 }
 
 impl KernelSignature {
@@ -111,6 +124,36 @@ impl KernelSignature {
             KernelSignature::ArrayI64Transform => {
                 format!("void {fn_name}(const int64_t *in, int64_t *out, int64_t n)")
             }
+            KernelSignature::ArrayF32Reduce => {
+                format!("float {fn_name}(const float *a, int64_t n)")
+            }
+            KernelSignature::ArrayF32Transform => {
+                format!("void {fn_name}(const float *in, float *out, int64_t n)")
+            }
+            KernelSignature::BytesScanI64 => {
+                format!("int64_t {fn_name}(const uint8_t *buf, int64_t n)")
+            }
+            KernelSignature::ArrayI32Reduce => {
+                format!("int64_t {fn_name}(const int32_t *a, int64_t n)")
+            }
+            KernelSignature::ArenaBytesTransform => {
+                format!("int64_t {fn_name}(const uint8_t *in_buf, int64_t in_len, uint8_t *out_buf, int64_t out_cap)")
+            }
+        }
+    }
+
+    pub fn capability_tier(&self) -> u8 {
+        match self {
+            KernelSignature::ScalarI64
+            | KernelSignature::BinaryI64
+            | KernelSignature::ArrayI64Reduce
+            | KernelSignature::ArrayF64Reduce
+            | KernelSignature::ArrayI64Transform => 0,
+            KernelSignature::ArrayF32Reduce
+            | KernelSignature::ArrayF32Transform
+            | KernelSignature::BytesScanI64
+            | KernelSignature::ArrayI32Reduce => 1,
+            KernelSignature::ArenaBytesTransform => 2,
         }
     }
 }
@@ -150,9 +193,18 @@ fn is_type_keyword(tok: &str) -> bool {
             | "float"
             | "int64_t"
             | "i64"
+            | "int32_t"
+            | "i32"
+            | "uint32_t"
+            | "u32"
+            | "uint8_t"
+            | "u8"
             | "f64"
+            | "f32"
             | "size_t"
             | "ssize_t"
+            | "usize"
+            | "isize"
             | "const"
             | "__restrict__"
             | "restrict"
@@ -211,8 +263,11 @@ fn normalize_type(raw: &str) -> String {
     let base_joined = base_tokens.join(" ");
     let canonical_base = match base_joined.as_str() {
         "int64_t" | "i64" | "long" | "long long" | "long int" | "long long int" | "signed long"
-        | "signed long long" | "ssize_t" => "i64",
+        | "signed long long" | "ssize_t" | "size_t" | "usize" | "isize" => "i64",
+        "int32_t" | "i32" | "int" | "signed int" => "i32",
+        "uint8_t" | "u8" | "unsigned char" | "char" => "u8",
         "double" | "f64" => "f64",
+        "float" | "f32" => "f32",
         "void" => "void",
         other => other,
     };
@@ -245,6 +300,21 @@ fn classify_signature(
         }
         ("void", ["const i64*", "i64*", "i64"]) | ("void", ["i64*", "i64*", "i64"]) => {
             Ok(KernelSignature::ArrayI64Transform)
+        }
+        ("f32", ["const f32*", "i64"]) | ("f32", ["f32*", "i64"]) => {
+            Ok(KernelSignature::ArrayF32Reduce)
+        }
+        ("void", ["const f32*", "f32*", "i64"]) | ("void", ["f32*", "f32*", "i64"]) => {
+            Ok(KernelSignature::ArrayF32Transform)
+        }
+        ("i64", ["const u8*", "i64"]) | ("i64", ["u8*", "i64"]) => {
+            Ok(KernelSignature::BytesScanI64)
+        }
+        ("i64", ["const i32*", "i64"]) | ("i64", ["i32*", "i64"]) => {
+            Ok(KernelSignature::ArrayI32Reduce)
+        }
+        ("i64", ["const u8*", "i64", "u8*", "i64"]) | ("i64", ["u8*", "i64", "u8*", "i64"]) => {
+            Ok(KernelSignature::ArenaBytesTransform)
         }
         _ => Err(TicketError::InvalidSignature(original.to_string())),
     }

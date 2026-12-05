@@ -96,13 +96,34 @@ fn strip_rust_comments(src: &str) -> Cow<'_, str> {
 #[inline]
 fn map_rust_type_exact(s: &str) -> Option<PolyType> {
     match s {
-        "i64" | "u64" | "isize" | "usize" | "i32" | "u32" => Some(PolyType::I64),
-        "f64" | "f32" => Some(PolyType::F64),
+        "i64" | "u64" | "isize" | "usize" => Some(PolyType::I64),
+        "i32" => Some(PolyType::I32),
+        "u32" => Some(PolyType::U32),
+        "f64" => Some(PolyType::F64),
+        "f32" => Some(PolyType::F32),
         "bool" => Some(PolyType::Bool),
         "()" | "" => Some(PolyType::Void),
         "*const i64" | "*mut i64" | "*const u64" | "*mut u64" => Some(PolyType::PtrI64),
         "*const f64" | "*mut f64" => Some(PolyType::PtrF64),
+        "*const f32" | "*mut f32" => Some(PolyType::PtrF32),
+        "*const i32" | "*mut i32" | "*const u32" | "*mut u32" => Some(PolyType::PtrI32),
         "*const u8" | "*mut u8" | "*const i8" | "*mut i8" => Some(PolyType::PtrU8),
+        // Tier 1 fat slices & UTF-8 string slice
+        "&[i64]" | "AxonSliceI64" => Some(PolyType::SliceI64),
+        "&[f64]" | "AxonSliceF64" => Some(PolyType::SliceF64),
+        "&[f32]" | "AxonSliceF32" => Some(PolyType::SliceF32),
+        "&[i32]" | "AxonSliceI32" => Some(PolyType::SliceI32),
+        "&[u8]" | "AxonSliceU8" => Some(PolyType::SliceU8),
+        "&str" | "AxonStr" => Some(PolyType::StrSlice),
+        // Tier 2 Option / Result / Arena / ArenaVec
+        "Option<i64>" | "AxonOptI64" => Some(PolyType::OptionI64),
+        "Option<f64>" | "AxonOptF64" => Some(PolyType::OptionF64),
+        "Result<i64, i64>" | "AxonResI64" => Some(PolyType::ResultI64),
+        "*mut AxonArena" | "*const AxonArena" => Some(PolyType::PtrArena),
+        "AxonVecI64" => Some(PolyType::ArenaVecI64),
+        "AxonVecF64" => Some(PolyType::ArenaVecF64),
+        "AxonVecF32" => Some(PolyType::ArenaVecF32),
+        "AxonVecU8" => Some(PolyType::ArenaVecU8),
         _ => None,
     }
 }
@@ -215,6 +236,277 @@ pub fn parse_rust_signatures(source: &str) -> Result<Vec<ExternDecl>> {
     }
 
     Ok(decls)
+}
+
+/// Tier-1 automatic `extern "C"` trampoline synthesizer for idiomatic Rust functions
+/// using slices (`&[f32]`, `&[f64]`, `&[i64]`, `&[i32]`, `&[u8]`, `&str`) or Tier-2 `Option`/`Result`.
+///
+/// For any `pub fn <name>(...)` not already marked `extern "C"` whose signature fits Tier 1/2,
+/// appends an ABI-stable `#[no_mangle] pub extern "C" fn <name>_cabi(...)` trampoline using
+/// `#[repr(C)] struct AxonSlice<T> { ptr: *const T, len: i64 }` so Python/TS/C can call & LTO-inline it!
+pub fn synthesize_rust_cabi_trampolines(source: &str) -> (String, Vec<ExternDecl>) {
+    let cleaned = strip_rust_comments(source);
+    let cleaned_str: &str = &cleaned;
+    let mut extra_code = String::new();
+    let mut decls = Vec::new();
+    let mut need_slice_defs = false;
+    let mut need_opt_defs = false;
+
+    const PUB_FN: &str = "pub fn ";
+    let mut search_pos = 0usize;
+    while let Some(rel) = cleaned_str[search_pos..].find(PUB_FN) {
+        let start = search_pos + rel + PUB_FN.len();
+        let rest = &cleaned_str[start..];
+        let Some(lparen) = rest.find('(') else {
+            break;
+        };
+        let fn_name = rest[..lparen].trim();
+        let Some(rparen) = rest[lparen + 1..].find(')').map(|p| lparen + 1 + p) else {
+            break;
+        };
+        let params_str = rest[lparen + 1..rparen].trim();
+        let after_rparen = &rest[rparen + 1..];
+        let Some(brace_pos) = after_rparen.find('{') else {
+            search_pos = start + rparen + 1;
+            continue;
+        };
+        search_pos = start + rparen + 1 + brace_pos + 1;
+
+        if !is_rust_ident(fn_name) || params_str.contains("self") {
+            continue;
+        }
+        let ret_part = after_rparen[..brace_pos].trim();
+        let (ret_type, ret_is_opt_i64, ret_is_opt_f64, ret_is_res_i64) =
+            if let Some(arrow) = ret_part.find("->") {
+                let raw = ret_part[arrow + 2..].trim();
+                match map_rust_type(raw) {
+                    Some(t) => (
+                        t,
+                        raw == "Option<i64>",
+                        raw == "Option<f64>",
+                        raw == "Result<i64, i64>",
+                    ),
+                    None => continue,
+                }
+            } else {
+                (PolyType::Void, false, false, false)
+            };
+
+        let mut parsed_params: Vec<(String, PolyType, String)> = Vec::new();
+        let mut valid = true;
+        if !params_str.is_empty() {
+            for raw_param in params_str.split(',') {
+                let p = raw_param.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let Some(colon) = p.find(':') else {
+                    valid = false;
+                    break;
+                };
+                let pname = p[..colon].trim().trim_start_matches("mut ").trim();
+                let ptype_raw = p[colon + 1..].trim();
+                let Some(ty) = map_rust_type(ptype_raw) else {
+                    valid = false;
+                    break;
+                };
+                if !is_rust_ident(pname) {
+                    valid = false;
+                    break;
+                }
+                parsed_params.push((pname.to_string(), ty, ptype_raw.to_string()));
+            }
+        }
+        if !valid {
+            continue;
+        }
+
+        // Synthesize ABI-stable trampoline `<fn_name>_cabi`
+        let mut abi_params = Vec::new();
+        let mut call_args = Vec::new();
+        let mut decl_params = Vec::new();
+        for (pname, ty, raw_ty) in &parsed_params {
+            decl_params.push(Param {
+                name: pname.clone(),
+                ty: *ty,
+                noalias: ty.is_ptr(),
+            });
+            match (ty, raw_ty.as_str()) {
+                (PolyType::SliceF32, "&[f32]") => {
+                    need_slice_defs = true;
+                    abi_params.push(format!("{pname}: __AxonSliceF32"));
+                    call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
+                    ));
+                }
+                (PolyType::SliceF64, "&[f64]") => {
+                    need_slice_defs = true;
+                    abi_params.push(format!("{pname}: __AxonSliceF64"));
+                    call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
+                    ));
+                }
+                (PolyType::SliceI64, "&[i64]") => {
+                    need_slice_defs = true;
+                    abi_params.push(format!("{pname}: __AxonSliceI64"));
+                    call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
+                    ));
+                }
+                (PolyType::SliceI32, "&[i32]") => {
+                    need_slice_defs = true;
+                    abi_params.push(format!("{pname}: __AxonSliceI32"));
+                    call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
+                    ));
+                }
+                (PolyType::SliceU8, "&[u8]") => {
+                    need_slice_defs = true;
+                    abi_params.push(format!("{pname}: __AxonSliceU8"));
+                    call_args.push(format!(
+                        "unsafe {{ core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize) }}"
+                    ));
+                }
+                (PolyType::StrSlice, "&str") => {
+                    need_slice_defs = true;
+                    abi_params.push(format!("{pname}: __AxonSliceU8"));
+                    call_args.push(format!(
+                        "unsafe {{ core::str::from_utf8_unchecked(core::slice::from_raw_parts({pname}.ptr, {pname}.len.max(0) as usize)) }}"
+                    ));
+                }
+                _ => {
+                    abi_params.push(format!("{pname}: {raw_ty}"));
+                    call_args.push(pname.clone());
+                }
+            }
+        }
+
+        let (abi_ret, body_expr) = if ret_is_opt_i64 {
+            need_opt_defs = true;
+            (
+                "__AxonOptI64".to_string(),
+                format!(
+                    "match {fn_name}({}) {{ Some(v) => __AxonOptI64 {{ is_some: true, val: v }}, None => __AxonOptI64 {{ is_some: false, val: 0 }} }}",
+                    call_args.join(", ")
+                ),
+            )
+        } else if ret_is_opt_f64 {
+            need_opt_defs = true;
+            (
+                "__AxonOptF64".to_string(),
+                format!(
+                    "match {fn_name}({}) {{ Some(v) => __AxonOptF64 {{ is_some: true, val: v }}, None => __AxonOptF64 {{ is_some: false, val: 0.0 }} }}",
+                    call_args.join(", ")
+                ),
+            )
+        } else if ret_is_res_i64 {
+            need_opt_defs = true;
+            (
+                "__AxonResI64".to_string(),
+                format!(
+                    "match {fn_name}({}) {{ Ok(v) => __AxonResI64 {{ is_ok: true, ok: v, err: 0 }}, Err(e) => __AxonResI64 {{ is_ok: false, ok: 0, err: e }} }}",
+                    call_args.join(", ")
+                ),
+            )
+        } else {
+            let ret_s = match ret_type {
+                PolyType::I64 => "i64",
+                PolyType::I32 => "i32",
+                PolyType::U32 => "u32",
+                PolyType::F64 => "f64",
+                PolyType::F32 => "f32",
+                PolyType::Bool => "bool",
+                PolyType::Void => "()",
+                _ => continue,
+            };
+            (ret_s.to_string(), format!("{fn_name}({})", call_args.join(", ")))
+        };
+
+        let tramp_name = format!("{fn_name}_cabi");
+        extra_code.push_str(&format!(
+            "\n#[no_mangle]\npub extern \"C\" fn {tramp_name}({}) -> {abi_ret} {{\n    {body_expr}\n}}\n",
+            abi_params.join(", ")
+        ));
+        decls.push(ExternDecl {
+            name: tramp_name,
+            source_lang: SourceLang::Rust,
+            params: decl_params,
+            ret_type,
+            pure: false,
+        });
+    }
+
+    if decls.is_empty() {
+        return (source.to_string(), decls);
+    }
+
+    let mut prelude = String::new();
+    if need_slice_defs {
+        prelude.push_str(
+            "\n#[repr(C)] #[derive(Copy, Clone)] pub struct __AxonSliceI64 { pub ptr: *const i64, pub len: i64 }\n\
+             #[repr(C)] #[derive(Copy, Clone)] pub struct __AxonSliceF64 { pub ptr: *const f64, pub len: i64 }\n\
+             #[repr(C)] #[derive(Copy, Clone)] pub struct __AxonSliceF32 { pub ptr: *const f32, pub len: i64 }\n\
+             #[repr(C)] #[derive(Copy, Clone)] pub struct __AxonSliceI32 { pub ptr: *const i32, pub len: i64 }\n\
+             #[repr(C)] #[derive(Copy, Clone)] pub struct __AxonSliceU8  { pub ptr: *const u8,  pub len: i64 }\n",
+        );
+    }
+    if need_opt_defs {
+        prelude.push_str(
+            "\n#[repr(C)] #[derive(Copy, Clone)] pub struct __AxonOptI64 { pub is_some: bool, pub val: i64 }\n\
+             #[repr(C)] #[derive(Copy, Clone)] pub struct __AxonOptF64 { pub is_some: bool, pub val: f64 }\n\
+             #[repr(C)] #[derive(Copy, Clone)] pub struct __AxonResI64 { pub is_ok: bool, pub ok: i64, pub err: i64 }\n",
+        );
+    }
+
+    let combined = format!("{source}\n{prelude}{extra_code}");
+    (combined, decls)
+}
+
+/// Compile a `.rs` source file into a native PIC object file (`.o`) using `rustc`.
+/// Used automatically as a fallback when `rustc`'s LLVM bitcode version is newer than `clang`'s reader.
+pub fn compile_rust_to_obj(
+    rustc_path: &Path,
+    rs_path: &Path,
+    obj_path: &Path,
+    opt_level: u8,
+) -> Result<()> {
+    let crate_name = rs_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("poly_rust")
+        .replace('-', "_");
+    let opt_flag = format!("opt-level={}", opt_level.min(3));
+
+    let output = Command::new(rustc_path)
+        .arg("--crate-type=lib")
+        .arg("--crate-name")
+        .arg(&crate_name)
+        .arg("--emit=obj")
+        .arg("-C")
+        .arg(&opt_flag)
+        .arg("-C")
+        .arg("panic=abort")
+        .arg("-C")
+        .arg("codegen-units=1")
+        .arg("-C")
+        .arg("relocation-model=pic")
+        .arg(rs_path)
+        .arg("-o")
+        .arg(obj_path)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(PolyglotError::ToolchainError {
+            cmd: format!(
+                "{} --crate-type=lib --emit=obj -C {opt_flag} {}",
+                rustc_path.display(),
+                rs_path.display()
+            ),
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Compile a `.rs` source file into LLVM bitcode (`.bc`) using `rustc`.

@@ -96,7 +96,10 @@ impl DeterministicSynthesizer {
             "4-way independent accumulator / lane unrolling to break loop-carried latency chains",
         );
 
-        if sig == KernelSignature::ArrayF64Reduce {
+        if matches!(
+            sig,
+            KernelSignature::ArrayF64Reduce | KernelSignature::ArrayF32Reduce
+        ) {
             let unroll8 = apply_unroll_and_accumulate(original, sig, 8);
             push_if_new(
                 "UnrollAndAccumulate8",
@@ -121,7 +124,10 @@ impl DeterministicSynthesizer {
                 composed,
                 "Combined __restrict__/SIMD hints with 4-way independent accumulator unrolling",
             );
-            if sig == KernelSignature::ArrayF64Reduce {
+            if matches!(
+                sig,
+                KernelSignature::ArrayF64Reduce | KernelSignature::ArrayF32Reduce
+            ) {
                 let composed8 = apply_unroll_and_accumulate(sr, sig, 8);
                 push_if_new(
                     "SimdRestrictHint+UnrollAndAccumulate8",
@@ -563,16 +569,24 @@ pub fn apply_unroll_and_accumulate(
     let (replace_start, loop_pragma) = extract_preceding_clang_loop_pragma(source, loop_span.for_start);
 
     match sig {
-        KernelSignature::ArrayI64Reduce | KernelSignature::ArrayF64Reduce => {
-            let acc_type = if sig == KernelSignature::ArrayF64Reduce {
-                "double"
-            } else {
-                "int64_t"
+        KernelSignature::ArrayI64Reduce
+        | KernelSignature::ArrayF64Reduce
+        | KernelSignature::ArrayF32Reduce
+        | KernelSignature::BytesScanI64
+        | KernelSignature::ArrayI32Reduce => {
+            let is_fp = matches!(
+                sig,
+                KernelSignature::ArrayF64Reduce | KernelSignature::ArrayF32Reduce
+            );
+            let acc_type = match sig {
+                KernelSignature::ArrayF64Reduce => "double",
+                KernelSignature::ArrayF32Reduce => "float",
+                _ => "int64_t",
             };
-            let zero_lit = if sig == KernelSignature::ArrayF64Reduce {
-                "0.0"
-            } else {
-                "0"
+            let zero_lit = match sig {
+                KernelSignature::ArrayF64Reduce => "0.0",
+                KernelSignature::ArrayF32Reduce => "0.0f",
+                _ => "0",
             };
             let acc_var = detect_reduction_accumulator(source, loop_span.for_start, body)?;
 
@@ -594,8 +608,8 @@ pub fn apply_unroll_and_accumulate(
             }
 
             // Tree-reduction merge for minimal latency & balanced FP rounding.
-            let merge_expr = build_tree_sum(factor, sig == KernelSignature::ArrayI64Reduce);
-            let merge_stmt = if sig == KernelSignature::ArrayI64Reduce {
+            let merge_expr = build_tree_sum(factor, !is_fp);
+            let merge_stmt = if !is_fp {
                 format!(
                     "    {acc_var} = (int64_t)((uint64_t)({acc_var}) + ({merge_expr}));\n"
                 )
@@ -627,7 +641,7 @@ pub fn apply_unroll_and_accumulate(
             out.push_str(&source[loop_span.body_outer_end..]);
             Some(out)
         }
-        KernelSignature::ArrayI64Transform => {
+        KernelSignature::ArrayI64Transform | KernelSignature::ArrayF32Transform => {
             let mut unrolled_lanes = String::new();
             for lane in 0..factor {
                 let idx_expr = if lane == 0 {

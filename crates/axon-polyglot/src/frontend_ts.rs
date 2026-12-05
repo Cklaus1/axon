@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use crate::error::{PolyglotError, Result};
 use crate::ir::{
-    BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp,
+    BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt,
+    StructDef, StructField, UnaryOp,
 };
 
 const TS_DIGIT: u8 = 1 << 0;
@@ -710,11 +711,23 @@ fn lex_ts<'a>(src: &'a str) -> Result<Vec<TsTok<'a>>> {
 struct TsParser<'a> {
     tokens: Vec<TsTok<'a>>,
     pos: usize,
+    structs: Vec<StructDef>,
 }
 
 impl<'a> TsParser<'a> {
     fn new(tokens: Vec<TsTok<'a>>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            structs: Vec::new(),
+        }
+    }
+
+    fn find_struct_id(&self, name: &str) -> Option<u32> {
+        self.structs
+            .iter()
+            .position(|s| s.name == name)
+            .map(|i| i as u32)
     }
 
     #[inline]
@@ -810,6 +823,14 @@ impl<'a> TsParser<'a> {
                 continue;
             }
 
+            // Tier-1 POD struct via TypeScript `interface Foo { x: f64; y: f32; }`
+            if matches!(self.peek().kind, TsTokKind::Ident("interface")) {
+                let sdef = self.parse_interface()?;
+                self.structs.push(sdef.clone());
+                module.add_struct(sdef);
+                continue;
+            }
+
             let is_declare = self.eat(&TsTokKind::Declare);
             self.expect(&TsTokKind::Function, "'function'")?;
             let name = self.expect_ident()?;
@@ -867,24 +888,84 @@ impl<'a> TsParser<'a> {
         Ok(module)
     }
 
+    fn parse_interface(&mut self) -> Result<StructDef> {
+        self.advance(); // 'interface'
+        let name = self.expect_ident()?;
+        self.expect(&TsTokKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !self.check(&TsTokKind::RBrace) && !self.check(&TsTokKind::Eof) {
+            if self.eat(&TsTokKind::Semi) || self.eat(&TsTokKind::Comma) {
+                continue;
+            }
+            let fname = self.expect_ident()?;
+            self.expect(&TsTokKind::Colon, "':'")?;
+            let fty = self.parse_type()?;
+            fields.push(StructField {
+                name: fname,
+                ty: fty,
+            });
+            let _ = self.eat(&TsTokKind::Semi) || self.eat(&TsTokKind::Comma);
+        }
+        self.expect(&TsTokKind::RBrace, "'}'")?;
+        Ok(StructDef { name, fields })
+    }
+
     fn parse_type(&mut self) -> Result<PolyType> {
         let t = self.advance();
         let base = match t.kind {
             TsTokKind::Ident(s) => match s {
                 "i64" | "int" | "int64" | "bigint" => PolyType::I64,
+                "i32" | "int32" => PolyType::I32,
+                "u32" | "uint32" => PolyType::U32,
                 "f64" | "float" | "number" => PolyType::F64,
+                "f32" | "float32" => PolyType::F32,
                 "boolean" | "bool" => PolyType::Bool,
                 "void" => PolyType::Void,
+                "string" | "StrSlice" => PolyType::StrSlice,
                 "Int64Array" | "BigInt64Array" => PolyType::PtrI64,
                 "Float64Array" => PolyType::PtrF64,
+                "Float32Array" => PolyType::PtrF32,
+                "Int32Array" | "Uint32Array" => PolyType::PtrI32,
                 "Uint8Array" => PolyType::PtrU8,
+                "SliceI64" => PolyType::SliceI64,
+                "SliceF64" => PolyType::SliceF64,
+                "SliceF32" => PolyType::SliceF32,
+                "SliceI32" => PolyType::SliceI32,
+                "SliceU8" => PolyType::SliceU8,
+                "OptionI64" => PolyType::OptionI64,
+                "OptionF64" => PolyType::OptionF64,
+                "ResultI64" => PolyType::ResultI64,
+                "Arena" => PolyType::PtrArena,
+                "ArenaVecI64" => PolyType::ArenaVecI64,
+                "ArenaVecF64" => PolyType::ArenaVecF64,
+                "ArenaVecF32" => PolyType::ArenaVecF32,
+                "ArenaVecU8" => PolyType::ArenaVecU8,
+                "Ptr" => {
+                    self.expect(&TsTokKind::Lt, "'<'")?;
+                    let inner = self.expect_ident_str()?;
+                    self.expect(&TsTokKind::Gt, "'>'")?;
+                    if let Some(id) = self.find_struct_id(inner) {
+                        PolyType::PtrStruct(id)
+                    } else {
+                        return Err(PolyglotError::ParseError {
+                            lang: "typescript".into(),
+                            line: t.line,
+                            col: t.col,
+                            msg: format!("unknown struct '{inner}' in Ptr<{inner}>"),
+                        });
+                    }
+                }
                 other => {
-                    return Err(PolyglotError::ParseError {
-                        lang: "typescript".into(),
-                        line: t.line,
-                        col: t.col,
-                        msg: format!("unsupported TypeScript type '{other}'"),
-                    });
+                    if let Some(id) = self.find_struct_id(other) {
+                        PolyType::Struct(id)
+                    } else {
+                        return Err(PolyglotError::ParseError {
+                            lang: "typescript".into(),
+                            line: t.line,
+                            col: t.col,
+                            msg: format!("unsupported TypeScript type '{other}'"),
+                        });
+                    }
                 }
             },
             other => {
@@ -897,12 +978,15 @@ impl<'a> TsParser<'a> {
             }
         };
 
-        // Support array suffix `i64[]`, `number[]`, `f64[]`
+        // Support array suffix `i64[]`, `number[]`, `f64[]`, `f32[]`, `i32[]`, `Struct[]`
         if self.eat(&TsTokKind::LBracket) {
             self.expect(&TsTokKind::RBracket, "']'")?;
             return match base {
                 PolyType::I64 => Ok(PolyType::PtrI64),
                 PolyType::F64 => Ok(PolyType::PtrF64),
+                PolyType::F32 => Ok(PolyType::PtrF32),
+                PolyType::I32 | PolyType::U32 => Ok(PolyType::PtrI32),
+                PolyType::Struct(id) => Ok(PolyType::PtrStruct(id)),
                 other => Err(PolyglotError::ParseError {
                     lang: "typescript".into(),
                     line: t.line,
@@ -1200,6 +1284,38 @@ impl<'a> TsParser<'a> {
                         value,
                     });
                 }
+                Expr::Field { base, field } => {
+                    let target_name = match *base {
+                        Expr::Var { name } => name,
+                        other => {
+                            let t = self.peek();
+                            return Err(PolyglotError::ParseError {
+                                lang: "typescript".into(),
+                                line: t.line,
+                                col: t.col,
+                                msg: format!(
+                                    "field assignment requires variable base, found {other:?}"
+                                ),
+                            });
+                        }
+                    };
+                    let value = match aug {
+                        None => rhs,
+                        Some(op) => Expr::bin(
+                            op,
+                            Expr::Field {
+                                base: Box::new(Expr::var(target_name.clone())),
+                                field: field.clone(),
+                            },
+                            rhs,
+                        ),
+                    };
+                    return Ok(Stmt::FieldAssign {
+                        target: target_name,
+                        field,
+                        value,
+                    });
+                }
                 other => {
                     let t = self.peek();
                     return Err(PolyglotError::ParseError {
@@ -1207,6 +1323,21 @@ impl<'a> TsParser<'a> {
                         line: t.line,
                         col: t.col,
                         msg: format!("invalid assignment target {other:?}"),
+                    });
+                }
+            }
+        }
+        if let Expr::Call {
+            ref callee,
+            ref args,
+        } = expr
+        {
+            if callee == "vec_push" && args.len() == 3 {
+                if let (Expr::Var { name: vec }, Expr::Var { name: arena }) = (&args[0], &args[1]) {
+                    return Ok(Stmt::VecPush {
+                        vec: vec.clone(),
+                        arena: arena.clone(),
+                        value: args[2].clone(),
                     });
                 }
             }
@@ -1405,13 +1536,16 @@ impl<'a> TsParser<'a> {
                         continue;
                     }
                 }
-                let t = self.peek();
-                return Err(PolyglotError::ParseError {
-                    lang: "typescript".into(),
-                    line: t.line,
-                    col: t.col,
-                    msg: format!("unsupported member access '.{member}' on {expr:?}"),
-                });
+                if member == "length" || member == "len" {
+                    expr = Expr::Len {
+                        expr: Box::new(expr),
+                    };
+                } else {
+                    expr = Expr::Field {
+                        base: Box::new(expr),
+                        field: member.to_string(),
+                    };
+                }
             } else if self.eat(&TsTokKind::LParen) {
                 let callee = match expr {
                     Expr::Var { name } => name,
@@ -1439,14 +1573,103 @@ impl<'a> TsParser<'a> {
                         expr: Box::new(args.remove(0)),
                         target: PolyType::I64,
                     },
+                    ("i32", 1) => Expr::Cast {
+                        expr: Box::new(args.remove(0)),
+                        target: PolyType::I32,
+                    },
+                    ("u32", 1) => Expr::Cast {
+                        expr: Box::new(args.remove(0)),
+                        target: PolyType::U32,
+                    },
                     ("f64" | "Number", 1) => Expr::Cast {
                         expr: Box::new(args.remove(0)),
                         target: PolyType::F64,
+                    },
+                    ("f32", 1) => Expr::Cast {
+                        expr: Box::new(args.remove(0)),
+                        target: PolyType::F32,
                     },
                     ("Boolean", 1) => Expr::Cast {
                         expr: Box::new(args.remove(0)),
                         target: PolyType::Bool,
                     },
+                    ("slice_sub", 3) => {
+                        let base = args.remove(0);
+                        let start = args.remove(0);
+                        let end = args.remove(0);
+                        Expr::SliceSub {
+                            base: Box::new(base),
+                            start: Box::new(start),
+                            end: Box::new(end),
+                        }
+                    }
+                    ("some_i64", 1) => Expr::OptionSome {
+                        value: Box::new(args.remove(0)),
+                        opt_ty: PolyType::OptionI64,
+                    },
+                    ("some_f64", 1) => Expr::OptionSome {
+                        value: Box::new(args.remove(0)),
+                        opt_ty: PolyType::OptionF64,
+                    },
+                    ("none_i64", 0) => Expr::OptionNone {
+                        opt_ty: PolyType::OptionI64,
+                    },
+                    ("none_f64", 0) => Expr::OptionNone {
+                        opt_ty: PolyType::OptionF64,
+                    },
+                    ("ok_i64", 1) => Expr::ResultOk {
+                        value: Box::new(args.remove(0)),
+                    },
+                    ("err_i64", 1) => Expr::ResultErr {
+                        code: Box::new(args.remove(0)),
+                    },
+                    ("is_some" | "is_ok", 1) => Expr::IsSome {
+                        expr: Box::new(args.remove(0)),
+                    },
+                    ("unwrap_or", 2) => {
+                        let opt = args.remove(0);
+                        let def = args.remove(0);
+                        Expr::UnwrapOr {
+                            expr: Box::new(opt),
+                            default: Box::new(def),
+                        }
+                    }
+                    ("arena_vec_i64", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecI64,
+                        }
+                    }
+                    ("arena_vec_f64", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecF64,
+                        }
+                    }
+                    ("arena_vec_f32", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecF32,
+                        }
+                    }
+                    ("arena_vec_u8", 2) => {
+                        let arena = args.remove(0);
+                        let cap = args.remove(0);
+                        Expr::ArenaVecNew {
+                            arena: Box::new(arena),
+                            initial_cap: Box::new(cap),
+                            vec_ty: PolyType::ArenaVecU8,
+                        }
+                    }
                     ("__math_abs", 1) => Expr::Call {
                         callee: "abs".into(),
                         args,

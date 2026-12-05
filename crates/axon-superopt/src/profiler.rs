@@ -79,6 +79,11 @@ pub struct BenchWorkload {
     i64_in: Vec<i64>,
     i64_out: Vec<i64>,
     f64_in: Vec<f64>,
+    f32_in: Vec<f32>,
+    f32_out: Vec<f32>,
+    i32_in: Vec<i32>,
+    u8_in: Vec<u8>,
+    u8_out: Vec<u8>,
 }
 
 impl BenchWorkload {
@@ -107,6 +112,21 @@ impl BenchWorkload {
             f64_in.push((u * 200.0) - 100.0);
         }
 
+        let f32_in: Vec<f32> = f64_in.iter().map(|&v| v as f32).collect();
+        let f32_out = vec![0.0f32; cfg.array_len];
+        let i32_in: Vec<i32> = i64_in.iter().map(|&v| v as i32).collect();
+        let mut u8_in = Vec::with_capacity(cfg.array_len);
+        let alphabet = b"{\"key\":12345, \"val\":[true,false], \n\t  \"msg\":\"hello_axon\"}";
+        for i in 0..cfg.array_len {
+            let b = if (rng.next_u64() & 3) == 0 {
+                (rng.next_u64() & 0x7F) as u8
+            } else {
+                alphabet[(i + (rng.next_u64() as usize)) % alphabet.len()]
+            };
+            u8_in.push(b);
+        }
+        let u8_out = vec![0u8; cfg.array_len * 2];
+
         Self {
             signature,
             scalar_n: cfg.scalar_workload_n,
@@ -114,6 +134,11 @@ impl BenchWorkload {
             i64_in,
             i64_out,
             f64_in,
+            f32_in,
+            f32_out,
+            i32_in,
+            u8_in,
+            u8_out,
         }
     }
 
@@ -155,6 +180,44 @@ impl BenchWorkload {
                 let len = black_box(self.i64_in.len() as i64);
                 unsafe { f(in_ptr, out_ptr, len) };
                 black_box(self.i64_out.first().copied().unwrap_or(0));
+            }
+            KernelSignature::ArrayF32Reduce => {
+                let f = kernel.as_array_f32_reduce();
+                let ptr = black_box(self.f32_in.as_ptr());
+                let len = black_box(self.f32_in.len() as i64);
+                let r = unsafe { f(ptr, len) };
+                black_box(r);
+            }
+            KernelSignature::ArrayF32Transform => {
+                let f = kernel.as_array_f32_transform();
+                let in_ptr = black_box(self.f32_in.as_ptr());
+                let out_ptr = black_box(self.f32_out.as_mut_ptr());
+                let len = black_box(self.f32_in.len() as i64);
+                unsafe { f(in_ptr, out_ptr, len) };
+                black_box(self.f32_out.first().copied().unwrap_or(0.0));
+            }
+            KernelSignature::BytesScanI64 => {
+                let f = kernel.as_bytes_scan_i64();
+                let ptr = black_box(self.u8_in.as_ptr());
+                let len = black_box(self.u8_in.len() as i64);
+                let r = unsafe { f(ptr, len) };
+                black_box(r);
+            }
+            KernelSignature::ArrayI32Reduce => {
+                let f = kernel.as_array_i32_reduce();
+                let ptr = black_box(self.i32_in.as_ptr());
+                let len = black_box(self.i32_in.len() as i64);
+                let r = unsafe { f(ptr, len) };
+                black_box(r);
+            }
+            KernelSignature::ArenaBytesTransform => {
+                let f = kernel.as_arena_bytes_transform();
+                let in_ptr = black_box(self.u8_in.as_ptr());
+                let in_len = black_box(self.u8_in.len() as i64);
+                let out_ptr = black_box(self.u8_out.as_mut_ptr());
+                let out_cap = black_box(self.u8_out.len() as i64);
+                let written = unsafe { f(in_ptr, in_len, out_ptr, out_cap) };
+                black_box(written);
             }
         }
     }
