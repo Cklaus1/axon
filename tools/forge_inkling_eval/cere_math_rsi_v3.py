@@ -123,7 +123,8 @@ SCHEMA_PENDING_EDITSWAP_PROMOTION = "axon.cere_math.pending_editswap_promotion/v
 DEFAULT_V4_META_DIR = Path("/var/lib/axon-forge/cere-math-rsi-v4-meta")
 DEFAULT_NAS_HARVEST_DIR = Path("/mnt/nas/Models/hf-research")
 DEFAULT_ROLLOUT_MAX_WORKERS = 8
-DEFAULT_ROLLOUT_TIMEOUT_SEC = 12.0
+DEFAULT_ROLLOUT_TIMEOUT_SEC = 45.0
+DEFAULT_ROLLOUT_MAX_TOKENS = 1536
 DEFAULT_ADAPTER_KEEP_LAST_N = 3
 SHARED_ROLLOUT_SYSTEM_PROMPT = (
     "You are CERE-Math, a verified code and formal proof synthesis engine. "
@@ -1519,6 +1520,7 @@ def run_live_paired_ab_editswap_eval(
     verifier_engine: FailureCurriculumEngine | None = None,
     max_probes: int = 4,
     timeout_sec: float = DEFAULT_ROLLOUT_TIMEOUT_SEC,
+    max_tokens: int = DEFAULT_ROLLOUT_MAX_TOKENS,
     probe_runner: Callable[[Sequence[VerifiableProbe], dict[str, Any]], tuple[float, float, int]] | None = None,
 ) -> dict[str, Any]:
     """RSI v3.6: Paired On-GPU EditSwap A/B evaluation (OFF baseline vs ON adapter) on dev `:18309`.
@@ -1604,6 +1606,7 @@ def run_live_paired_ab_editswap_eval(
                 model_id=model_id,
                 temperature=0.0,
                 timeout_sec=timeout_sec,
+                max_tokens=max_tokens,
             )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2927,6 +2930,132 @@ def generate_multisample_rollouts(
     return samples, probe_summaries
 
 
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+_LANG_FENCE_ALIASES: dict[str, tuple[str, ...]] = {
+    "python": ("python", "py", "python3"),
+    "rust": ("rust", "rs"),
+    "smt2": ("smt2", "smt", "lisp", "z3"),
+    "c": ("c", "cpp", "cc", "h"),
+}
+
+
+def _strip_thinking_trace(text: str) -> tuple[str, str]:
+    """Strip `<think>...</think>` blocks (and orphaned/unclosed think tags).
+
+    Returns `(cleaned_content, extracted_thinking_trace)`.
+    """
+    if not text:
+        return "", ""
+    thought_parts: list[str] = []
+
+    def _capture(match: re.Match[str]) -> str:
+        inner = match.group(0)
+        inner = re.sub(r"^<think>", "", inner, flags=re.IGNORECASE)
+        inner = re.sub(r"</think>$", "", inner, flags=re.IGNORECASE)
+        if inner.strip():
+            thought_parts.append(inner.strip())
+        return ""
+
+    cleaned = _THINK_CLOSED_RE.sub(_capture, text)
+
+    # Handle orphaned `</think>` when the chat template injected `<think>` in the prompt prefix
+    close_matches = list(_THINK_CLOSE_RE.finditer(cleaned))
+    if close_matches:
+        last_close = close_matches[-1]
+        prefix_thought = cleaned[: last_close.start()].strip()
+        if prefix_thought:
+            thought_parts.append(prefix_thought)
+        cleaned = cleaned[last_close.end() :]
+
+    # Handle unclosed `<think>...` when max_tokens truncated mid-reasoning
+    open_match = _THINK_OPEN_RE.search(cleaned)
+    if open_match:
+        dangling_thought = cleaned[open_match.end() :].strip()
+        if dangling_thought:
+            thought_parts.append(dangling_thought)
+        cleaned = cleaned[: open_match.start()]
+
+    return cleaned.strip(), "\n\n".join(thought_parts).strip()
+
+
+def _extract_fenced_or_code_snippet(text: str, language: str, *, require_fence_or_code: bool = False) -> str | None:
+    """Extract the final fenced code block (or clean code body) for `language`."""
+    if not text or not text.strip():
+        return None
+    lang_norm = language.strip().lower()
+    aliases = _LANG_FENCE_ALIASES.get(lang_norm, (lang_norm,))
+    alias_alt = "|".join(re.escape(a) for a in aliases if a)
+
+    # 1) Prefer the LAST complete fenced code block tagged with the target language
+    if alias_alt:
+        lang_pat = re.compile(
+            rf"```(?:{alias_alt})\s*\n(.*?)```",
+            re.DOTALL | re.IGNORECASE,
+        )
+        lang_matches = [m.group(1).strip() for m in lang_pat.finditer(text) if m.group(1).strip()]
+        if lang_matches:
+            return lang_matches[-1]
+
+    # 2) Otherwise prefer the LAST complete fenced code block of any tag
+    any_pat = re.compile(r"```[A-Za-z0-9_+-]*\s*\n(.*?)```", re.DOTALL)
+    any_matches = [m.group(1).strip() for m in any_pat.finditer(text) if m.group(1).strip()]
+    if any_matches:
+        return any_matches[-1]
+
+    # 3) Handle a truncated (unclosed) fenced code block at the end of the response
+    unclosed_pat = re.compile(r"```[A-Za-z0-9_+-]*\s*\n(.*)$", re.DOTALL)
+    unclosed = unclosed_pat.search(text)
+    if unclosed and unclosed.group(1).strip():
+        return unclosed.group(1).strip()
+
+    # 4) Fallback to raw stripped text (or code-start heuristic when extracting from reasoning)
+    stripped = text.strip()
+    if not require_fence_or_code:
+        extracted = _extract_code_block(stripped, language)
+        return extracted if extracted else None
+
+    code_markers = {
+        "python": ("def ", "class ", "import ", "from "),
+        "rust": ("pub fn ", "fn ", "use ", "struct ", "impl "),
+        "smt2": ("(set-logic", "(declare-", "(assert"),
+        "c": ("#include", "int ", "void ", "static ", "uint"),
+    }.get(lang_norm, ("def ", "fn ", "(set-logic", "#include"))
+    for marker in code_markers:
+        idx = stripped.rfind(marker)
+        if idx >= 0:
+            return stripped[idx:].strip()
+    return None
+
+
+def _parse_live_dev_message(message: dict[str, Any] | str | None, language: str) -> str | None:
+    """Parse OpenAI-compatible assistant message with `<think>` stripping & `reasoning_content` fallback."""
+    if message is None:
+        return None
+    if isinstance(message, str):
+        raw_content = message
+        raw_reasoning = ""
+    elif isinstance(message, dict):
+        raw_content = str(message.get("content") or "")
+        raw_reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "")
+    else:
+        return None
+
+    cleaned_content, inline_thinking = _strip_thinking_trace(raw_content)
+    if cleaned_content:
+        extracted = _extract_fenced_or_code_snippet(cleaned_content, language, require_fence_or_code=False)
+        if extracted:
+            return extracted
+
+    # Fallback: recover code block from `reasoning_content` or inline `<think>` if `content` was empty/truncated
+    fallback_reasoning = "\n\n".join(p for p in (raw_reasoning.strip(), inline_thinking) if p).strip()
+    if fallback_reasoning:
+        return _extract_fenced_or_code_snippet(fallback_reasoning, language, require_fence_or_code=True)
+    return None
+
+
 def _query_live_dev_sample(
     *,
     url: str,
@@ -2935,6 +3064,7 @@ def _query_live_dev_sample(
     model_id: str = "Inkling-2-Mini",
     temperature: float = 0.0,
     timeout_sec: float = DEFAULT_ROLLOUT_TIMEOUT_SEC,
+    max_tokens: int = DEFAULT_ROLLOUT_MAX_TOKENS,
 ) -> str | None:
     validate_safety_guards(targets=[url])
     # Static, byte-identical system prompt prefix across all probes & samples
@@ -2942,7 +3072,7 @@ def _query_live_dev_sample(
     payload = {
         "model": model_id,
         "temperature": float(temperature),
-        "max_tokens": 512,
+        "max_tokens": int(max_tokens),
         "messages": [
             {
                 "role": "system",
@@ -2971,8 +3101,8 @@ def _query_live_dev_sample(
         choices = data.get("choices") or []
         if not choices:
             return None
-        content = str((choices[0].get("message") or {}).get("content") or "").strip()
-        return _extract_code_block(content, probe.language) if content else None
+        msg = choices[0].get("message") or {}
+        return _parse_live_dev_message(msg, probe.language)
     except Exception:
         return None
 

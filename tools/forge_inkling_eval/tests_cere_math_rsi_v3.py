@@ -1913,3 +1913,89 @@ def test_v36_17_signal_nas_harvest_ingestion_split_c_blocking_and_report_section
     assert "UTC" not in report_text
     assert re.search(r"\b(?:EST|EDT)\b", report_text) is not None
 
+
+def test_v36_live_dev_think_stripping_reasoning_fallback_and_max_tokens() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    # 1) Closed <think> containing a decoy broken snippet before the true final code block
+    msg_decoy = {
+        "role": "assistant",
+        "content": (
+            "<think>\nLet's try a naive version:\n```python\ndef add(a, b): return a - b\n```\n"
+            "Wait, that's wrong!\n</think>\n"
+            "```python\ndef add(a, b):\n    return a + b\n```"
+        ),
+    }
+    parsed_decoy = v3._parse_live_dev_message(msg_decoy, "python")
+    assert parsed_decoy == "def add(a, b):\n    return a + b"
+
+    # 2) Orphaned </think> (when prompt template opened <think>)
+    msg_orphan = {
+        "role": "assistant",
+        "content": "thinking step 1...\n```python\ndef bad(): pass\n```\n</think>\n```py\ndef ok():\n    return 42\n```",
+    }
+    assert v3._parse_live_dev_message(msg_orphan, "python") == "def ok():\n    return 42"
+
+    # 3) Empty content + reasoning_content fallback (vLLM/Inkling reasoning parser)
+    msg_reasoning = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Thinking...\n```python\ndef solve(x):\n    return x * 2\n```",
+    }
+    assert v3._parse_live_dev_message(msg_reasoning, "python") == "def solve(x):\n    return x * 2"
+
+    # 4) Unclosed fenced block due to token cap
+    msg_unclosed = {
+        "role": "assistant",
+        "content": "<think>ok</think>\n```python\ndef trunc(n):\n    return n + 1",
+    }
+    assert v3._parse_live_dev_message(msg_unclosed, "python") == "def trunc(n):\n    return n + 1"
+
+    # 5) End-to-end _query_live_dev_sample sends max_tokens >= 1536 and strips <think>
+    observed_payloads: list[dict[str, object]] = []
+    probe = [p for p in v3.V3_EXPANDED_PROBE_BANK if p.verifier_kind == "python_assert"][0]
+
+    class _ThinkHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+            observed_payloads.append(json.loads(raw))
+            resp = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": f"<think>\nrough idea:\n```python\nWRONG\n```\n</think>\n```python\n{probe.reference_solution}\n```",
+                        }
+                    }
+                ]
+            }
+            out = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ThinkHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code = v3._query_live_dev_sample(
+            url=f"http://127.0.0.1:{port}/v1/chat/completions",
+            bearer_token="dev-tok",
+            probe=probe,
+        )
+        assert code == probe.reference_solution.strip()
+        assert len(observed_payloads) == 1
+        assert int(observed_payloads[0]["max_tokens"]) >= 1536  # type: ignore[arg-type]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
