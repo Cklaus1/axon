@@ -36,6 +36,15 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+try:
+    import eval_graduation as _eval_grad  # type: ignore
+except Exception:
+    _eval_grad = None
+
 SCHEMA_AXON = "autoresearch.axon/1"
 SCHEMA_MICODE = "autoresearch.micode/1"
 
@@ -43,6 +52,7 @@ DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_AXON_ROOT = Path("/home/cklaus/projects/axon")
 DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
 DEFAULT_HARNESSBENCH_DIR = Path("/home/cklaus/projects/aicoding/harnessbench")
+DEFAULT_HARD_TASKS_JSONL = Path("/var/lib/axon-forge/looped_coder_data/auto_graduated_hard_tasks.jsonl")
 
 # EVO blackout window: 03:50-07:05 America/New_York (evals own the box).
 # Compared against UTC datetimes via the ET offset (DST-safe).
@@ -51,10 +61,14 @@ BLACKOUT_START = (3, 50)
 BLACKOUT_END = (7, 5)
 
 AXON_CHECK_MODULES = 25
+AXON_GRADUATED_MODULES_STEP = 20
+AXON_GRADUATED_MODULES_MAX = 125
+AXON_CEILING_SCORE = 0.98
+AXON_CEILING_RUNS = 3
 AXON_CHECK_TIMEOUT_S = 60.0
 SLOW_CHECK_MS = 5000.0
 MICODE_MIN_SUCCESS = 0.80
-MICODE_CEILING_SCORE = 0.99
+MICODE_CEILING_SCORE = 0.98
 MICODE_CEILING_RUNS = 3
 MICODE_CEILING_HARD_TIERS = [
     "05-boundary-bug-sweep",
@@ -241,15 +255,48 @@ def is_standalone_axon_module(path: Path) -> bool:
     return _USE_IMPORT_RE.search(text) is None
 
 
-def select_standalone_axon_modules(examples_dir: Path, limit: int = AXON_CHECK_MODULES) -> list[Path]:
+def select_standalone_axon_modules(
+    examples_dir: Path,
+    limit: int = AXON_CHECK_MODULES,
+    *,
+    include_subdirs: bool = False,
+) -> list[Path]:
     """Up to `limit` sorted standalone `.ax` files (a multi-file example must not cause a false revert)."""
     picked: list[Path] = []
-    for p in sorted(Path(examples_dir).glob("*.ax")):
+    seen: set[Path] = set()
+    root = Path(examples_dir)
+    candidates = sorted(root.glob("*.ax"))
+    if include_subdirs and root.parent.is_dir():
+        candidates.extend(sorted(root.parent.rglob("*.ax")))
+    for p in candidates:
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
         if is_standalone_axon_module(p):
             picked.append(p)
             if len(picked) >= limit:
                 break
     return picked
+
+
+def axon_check_saturated(
+    prior_rows: list[dict[str, Any]],
+    *,
+    threshold: float = AXON_CEILING_SCORE,
+    needed: int = AXON_CEILING_RUNS,
+) -> tuple[bool, int]:
+    """Return `(saturated, streak)` when `passed / modules >= threshold` for `needed` recent runs."""
+    streak = 0
+    for r in reversed(prior_rows):
+        chk = ((r.get("performance") or {}).get("check")) or {}
+        mods = int(chk.get("modules") or 0)
+        passed = int(chk.get("passed") or 0)
+        if mods > 0 and (passed / mods) >= threshold:
+            streak += 1
+        else:
+            break
+    return (streak >= needed), streak
 
 
 def run_axon_cycle(
@@ -260,9 +307,40 @@ def run_axon_cycle(
     axon_root: Path = DEFAULT_AXON_ROOT,
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
     cmd_fn: Callable[..., dict[str, Any]] = default_run_cmd,
+    hard_tasks_path: Path | None = None,
 ) -> dict[str, Any]:
     ledger = out_dir / "autoresearch_axon_ledger.jsonl"
-    prev = (read_jsonl(ledger, 50) or [None])[-1]
+    prior_rows = read_jsonl(ledger, 50)
+    prev = (prior_rows or [None])[-1]
+
+    # Signal #9 auto-graduation check: widen module check pool when saturated (>=0.98 x3)
+    local_sat, sat_streak = axon_check_saturated(prior_rows)
+    sig9_sat = False
+    sig9_hard_tasks: list[dict[str, Any]] = []
+    ceiling_path = out_dir / "eval_ceiling_and_graduates.jsonl"
+    resolved_hard_tasks = (
+        hard_tasks_path
+        if hard_tasks_path is not None
+        else (DEFAULT_HARD_TASKS_JSONL if out_dir == DEFAULT_OUT_DIR else out_dir / "auto_graduated_hard_tasks.jsonl")
+    )
+    if _eval_grad is not None:
+        if ceiling_path.is_file():
+            sig9_sat, _ = _eval_grad.is_suite_saturated(
+                ("autoresearch_axon:",),
+                ceiling_path=ceiling_path,
+                threshold=AXON_CEILING_SCORE,
+                min_consecutive=AXON_CEILING_RUNS,
+            )
+        if resolved_hard_tasks.is_file():
+            sig9_hard_tasks = _eval_grad.load_signal9_hard_tasks(resolved_hard_tasks, max_tasks=64)
+
+    graduated_active = local_sat or sig9_sat
+    prev_limit = int((((prev or {}).get("performance") or {}).get("check") or {}).get("modules") or AXON_CHECK_MODULES)
+    module_limit = (
+        min(AXON_GRADUATED_MODULES_MAX, max(AXON_CHECK_MODULES, prev_limit) + AXON_GRADUATED_MODULES_STEP)
+        if graduated_active
+        else AXON_CHECK_MODULES
+    )
 
     run_dir = latest_compilebench_run(compilebench_dir)
     cb = summarize_compilebench_run(run_dir) if run_dir else None
@@ -270,14 +348,25 @@ def run_axon_cycle(
     check: dict[str, Any] | None = None
     if not dry_run:
         axon_bin = resolve_axon_bin(axon_root, compilebench_dir)
-        modules = select_standalone_axon_modules(axon_root / "examples" / "asi")
+        modules = select_standalone_axon_modules(
+            axon_root / "examples" / "asi",
+            limit=module_limit,
+            include_subdirs=graduated_active,
+        )
         if axon_bin is not None and modules:
             passed, total_ms = 0, 0.0
             for m in modules:
                 res = cmd_fn([str(axon_bin), "check", str(m)], timeout_s=AXON_CHECK_TIMEOUT_S, cwd=axon_root)
                 total_ms += float(res.get("elapsed_ms") or 0.0)
                 passed += 1 if int(res.get("returncode", 1)) == 0 else 0
-            check = {"modules": len(modules), "passed": passed, "total_ms": round(total_ms, 2)}
+            check = {
+                "modules": len(modules),
+                "passed": passed,
+                "total_ms": round(total_ms, 2),
+            }
+            if graduated_active:
+                check["auto_graduated"] = True
+                check["module_limit"] = module_limit
         else:
             check = {"modules": 0, "passed": 0, "total_ms": 0.0, "skipped": "axon_binary_or_modules_missing"}
 
@@ -341,6 +430,11 @@ def run_axon_cycle(
         "next_experiments": next_experiments,
         "keep_or_revert": decide_keep_or_revert(issues, regressions),
     }
+    if graduated_active:
+        row["auto_graduated"] = True
+        row["graduated_module_limit"] = module_limit
+        row["saturation_streak"] = sat_streak
+        row["signal9_hard_tasks_available"] = len(sig9_hard_tasks)
     if not dry_run:
         append_jsonl(ledger, row)
     return row
@@ -410,9 +504,11 @@ def run_micode_cycle(
     harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR,
     cmd_fn: Callable[..., dict[str, Any]] = default_run_cmd,
     probe_cmd: list[str] | None = None,
+    hard_tasks_path: Path | None = None,
 ) -> dict[str, Any]:
     ledger = out_dir / "autoresearch_micode_ledger.jsonl"
-    prev = (read_jsonl(ledger, 50) or [None])[-1]
+    prior_micode = read_jsonl(ledger, 50)
+    prev = (prior_micode or [None])[-1]
 
     src = latest_harnessbench_runs(harnessbench_dir)
     summary = summarize_harnessbench_rows(read_jsonl(src)) if src else None
@@ -454,11 +550,42 @@ def run_micode_cycle(
         next_experiments.append("Inspect tool-call errors per harness; tighten tool schemas for the top offender")
     ceiling = ceiling_saturated(
         summary["mean_score"] if summary else None,
-        read_jsonl(ledger, 50),
+        prior_micode,
     )
+    sig9_ceiling_path = out_dir / "eval_ceiling_and_graduates.jsonl"
+    if not ceiling and _eval_grad is not None and sig9_ceiling_path.is_file():
+        ceiling, _ = _eval_grad.is_suite_saturated(
+            ("autoresearch_micode:",),
+            ceiling_path=sig9_ceiling_path,
+            threshold=MICODE_CEILING_SCORE,
+            min_consecutive=MICODE_CEILING_RUNS,
+        )
+    graduated_sig9_ids: list[str] = []
+    graduated_manifest_path: str | None = None
     if ceiling:
         issues.append("ceiling_saturated")
         next_experiments.append(MICODE_CEILING_NEXT_EXPERIMENT)
+        resolved_ht = (
+            hard_tasks_path
+            if hard_tasks_path is not None
+            else (DEFAULT_HARD_TASKS_JSONL if out_dir == DEFAULT_OUT_DIR else out_dir / "auto_graduated_hard_tasks.jsonl")
+        )
+        if _eval_grad is not None and resolved_ht.is_file():
+            sig9_tasks = _eval_grad.load_signal9_hard_tasks(resolved_ht, max_tasks=64)
+            graduated_sig9_ids = [str(t.get("task_id") or "") for t in sig9_tasks if t.get("task_id")]
+        if not dry_run and _eval_grad is not None:
+            m_path = _eval_grad.write_graduation_manifest(
+                out_dir / "micode_graduated_hard_tier.json",
+                {
+                    "suite": "autoresearch_micode:micode",
+                    "ceiling_threshold": MICODE_CEILING_SCORE,
+                    "ceiling_runs": MICODE_CEILING_RUNS,
+                    "recommended_hard_tier": list(MICODE_CEILING_HARD_TIERS),
+                    "signal9_hard_task_count": len(graduated_sig9_ids),
+                    "signal9_hard_task_ids": graduated_sig9_ids,
+                },
+            )
+            graduated_manifest_path = str(m_path)
 
     row = {
         "schema": SCHEMA_MICODE,
@@ -478,6 +605,12 @@ def run_micode_cycle(
     if ceiling:
         row["ceiling_saturated"] = True
         row["recommended_hard_tier"] = list(MICODE_CEILING_HARD_TIERS)
+        row["auto_graduated"] = True
+        row["signal9_hard_task_count"] = len(graduated_sig9_ids)
+        if graduated_sig9_ids:
+            row["signal9_hard_task_ids"] = graduated_sig9_ids[:15]
+        if graduated_manifest_path:
+            row["graduated_manifest_path"] = graduated_manifest_path
     if not dry_run:
         append_jsonl(ledger, row)
     return row
@@ -525,6 +658,13 @@ def render_report(out_dir: Path, now: dt.datetime) -> str:
             lines.append(f"  {i}. {exp}")
         if row.get("recommended_hard_tier"):
             lines.append(f"- Recommended hard tier: `{', '.join(row['recommended_hard_tier'])}`")
+        if row.get("auto_graduated"):
+            lines.append(
+                f"- Auto-graduation: **ACTIVE** (`signal9_hard_tasks={row.get('signal9_hard_task_count', row.get('signal9_hard_tasks_available', 0))}`"
+                + (f", `module_limit={row.get('graduated_module_limit')}`" if row.get("graduated_module_limit") else "")
+                + (f", manifest=`{row.get('graduated_manifest_path')}`" if row.get("graduated_manifest_path") else "")
+                + ")"
+            )
     lines.append("")
     return "\n".join(lines)
 

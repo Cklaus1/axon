@@ -1007,6 +1007,20 @@ def promote_inkling_editswap_atomically(
         shutil.rmtree(next_dir)
     shutil.copytree(staging_dir, next_dir)
 
+    # Rewrite editswap_snippet.toml path from ephemeral staging_dir to permanent active_dir
+    snippet_p = next_dir / "editswap_snippet.toml"
+    if snippet_p.is_file():
+        active_adapter_path = str(active_dir / "adapter_model.safetensors")
+        snippet_txt = snippet_p.read_text(encoding="utf-8")
+        rewritten = re.sub(
+            r'^(path\s*=\s*)"[^"]*"',
+            rf'\1"{active_adapter_path}"',
+            snippet_txt,
+            flags=re.MULTILINE,
+        )
+        if rewritten != snippet_txt:
+            _atomic_write_text(snippet_p, rewritten)
+
     old_swap = active_dir.parent / f".active-old-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     try:
         if active_dir.exists():

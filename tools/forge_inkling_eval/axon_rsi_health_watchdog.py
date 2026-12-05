@@ -70,6 +70,8 @@ DEFAULT_SINK_SLA_HOURS: dict[str, float] = {
     "telemetry/hourly_metrics_ledger.jsonl": 3.0,
     "telemetry/looped_rsi_ledger.jsonl": 6.0,
     "telemetry/superopt_wins_dapo.jsonl": 12.0,
+    "telemetry/superopt_worker_ledger.jsonl": 12.0,
+    "telemetry/superopt_pr_factory_ledger.jsonl": 12.0,
     "telemetry/fleet_rsi_sync_ledger.jsonl": 6.0,
     "telemetry/pipeline_spans.jsonl": 6.0,
     "telemetry/daily_trend.jsonl": 30.0,
@@ -96,7 +98,11 @@ MONITORED_LOOPS: tuple[dict[str, Any], ...] = (
         "timer": "axon-local-distill.timer",
         "sink": "trainloop-intake/local_distill_dpo.jsonl",
         "sla_hours": 6.0,
-        "zero_output_patterns": [r'"written"\s*:\s*0\b', r"\bwritten[=:]\s*0\b"],
+        "zero_output_patterns": [
+            r'"written"\s*:\s*0\b',
+            r"\bwritten[=:]\s*0\b",
+            r'"distill"\s*:\s*0\b.*"student_err"\s*:\s*[1-9]\d*\b',
+        ],
     },
     {
         "service": "loopgate-rsi-fast.service",
@@ -115,9 +121,17 @@ MONITORED_LOOPS: tuple[dict[str, Any], ...] = (
     {
         "service": "axon-superopt-worker.service",
         "timer": "axon-superopt-worker.timer",
-        "sink": "telemetry/superopt_wins_dapo.jsonl",
+        "sink": "telemetry/superopt_worker_ledger.jsonl",
         "sla_hours": 12.0,
         "zero_output_patterns": [r"\bwins=0\b", r'"written"\s*:\s*0\b'],
+        "ignore_patterns": [r"\bdeferred_non_c=[1-9]\d*\b"],
+    },
+    {
+        "service": "axon-superopt-pr-factory.service",
+        "timer": "axon-superopt-pr-factory.timer",
+        "sink": "telemetry/superopt_pr_factory_ledger.jsonl",
+        "sla_hours": 12.0,
+        "zero_output_patterns": [r"\bstatus=failed_micode\b", r"\bstatus=failed_worktree\b"],
     },
     {
         "service": "axon-rsi-telemetry-capture.service",
@@ -392,7 +406,11 @@ def parse_jsonl_tail(path: Path, max_lines: int = 200) -> list[dict[str, Any]]:
     return out
 
 
-def count_trailing_matches(lines: list[str], patterns: list[str]) -> tuple[int, list[str]]:
+def count_trailing_matches(
+    lines: list[str],
+    patterns: list[str],
+    ignore_patterns: list[str] | None = None,
+) -> tuple[int, list[str]]:
     """Count consecutive matching output events from the tail of a unit journal.
 
     Filters out systemd lifecycle boilerplate (`Starting ...`, `Finished ...`,
@@ -401,6 +419,7 @@ def count_trailing_matches(lines: list[str], patterns: list[str]) -> tuple[int, 
     if not patterns or not lines:
         return 0, []
     compiled = [re.compile(p) for p in patterns]
+    compiled_ignore = [re.compile(p) for p in (ignore_patterns or [])]
     payload_lines = [
         ln
         for ln in lines
@@ -420,11 +439,15 @@ def count_trailing_matches(lines: list[str], patterns: list[str]) -> tuple[int, 
     # each payload line is one run. For multi-line JSON (like loopgate-rsi-nightly),
     # look specifically at `"status":` lines if present.
     matched_runs: list[str] = []
-    status_lines = [ln for ln in payload_lines if '"status"' in ln or '"written"' in ln or "wins=" in ln]
+    status_lines = [
+        ln
+        for ln in payload_lines
+        if '"status"' in ln or '"written"' in ln or "wins=" in ln or "status=" in ln
+    ]
     candidates = status_lines if status_lines else payload_lines
     consecutive = 0
     for ln in reversed(candidates):
-        if any(rx.search(ln) for rx in compiled):
+        if any(rx.search(ln) for rx in compiled) and not any(rx.search(ln) for rx in compiled_ignore):
             consecutive += 1
             matched_runs.append(ln[-180:])
         else:
@@ -461,7 +484,8 @@ def check_green_exit0_zombies(
 
         jlines = journals.get(svc, [])
         patterns = list(cfg.get("zero_output_patterns") or [])
-        consec_zero, sample_lines = count_trailing_matches(jlines, patterns)
+        ignore_patterns = list(cfg.get("ignore_patterns") or [])
+        consec_zero, sample_lines = count_trailing_matches(jlines, patterns, ignore_patterns)
 
         status = "healthy"
         if not is_green_exit0:
@@ -1435,6 +1459,8 @@ class _WatchdogSelfTest(unittest.TestCase):
                 "telemetry/COMPILER_CURRICULUM_REPORT.md",
                 "telemetry/daily_trend.jsonl",
                 "telemetry/cere_math_telemetry.jsonl",
+                "telemetry/superopt_worker_ledger.jsonl",
+                "telemetry/superopt_pr_factory_ledger.jsonl",
             ]:
                 p = forge / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -1487,6 +1513,8 @@ class _WatchdogSelfTest(unittest.TestCase):
                 "telemetry/COMPILER_CURRICULUM_REPORT.md",
                 "telemetry/daily_trend.jsonl",
                 "telemetry/cere_math_telemetry.jsonl",
+                "telemetry/superopt_worker_ledger.jsonl",
+                "telemetry/superopt_pr_factory_ledger.jsonl",
             ]:
                 p = forge / rel
                 p.parent.mkdir(parents=True, exist_ok=True)

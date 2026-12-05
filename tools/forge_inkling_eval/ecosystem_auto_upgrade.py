@@ -1500,6 +1500,28 @@ class AutoUpgrader:
     # --------------------------------------------------- gpu0 inkling serve
     def deploy_gpu0_serve(self, comp: Component, head: str, files: list[str],
                           t0: float) -> None:
+        # Reconcile against live /opt/cere-inkling-dev/serve symlink in case an
+        # out-of-band install-inkling-dev.sh already deployed all watch-path changes.
+        live_link = Path("/opt/cere-inkling-dev/serve")
+        live_target = self._readlink(live_link)
+        live_sha = Path(live_target).name if live_target else ""
+        if re.fullmatch(r"[0-9a-f]{40}", live_sha):
+            if live_sha == head:
+                self.last_shas[comp.name] = head
+                self._record(comp.name, "up_to_date", head,
+                             f"live symlink {live_sha[:12]} == HEAD", t0)
+                return
+            live_diff = self._changed(comp.repo, live_sha, head)
+            if live_diff is not None and not watch_hit(live_diff, comp.watch_paths):
+                self.last_shas[comp.name] = head
+                self._record(
+                    comp.name,
+                    "up_to_date",
+                    head,
+                    f"live symlink {live_sha[:12]} covers all watch-path changes ({len(live_diff)} non-watched files to HEAD)",
+                    t0,
+                )
+                return
         primary_lib = Path(comp.repo) / "build" / "native" / "libcere_executor.so"
         ok, resolved_lib, info = self._resolve_pinned_library(
             comp, "configs/runtime/native-g0-inkling-fast.toml", primary_lib,

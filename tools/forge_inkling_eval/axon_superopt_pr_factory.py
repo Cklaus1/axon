@@ -102,6 +102,8 @@ def format_timestamps(now_utc: dt.datetime | None = None) -> tuple[str, str]:
 
 def ensure_cargo_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    if not env.get("HOME"):
+        env["HOME"] = "/root" if (hasattr(os, "geteuid") and os.geteuid() == 0) else str(Path.home())
     cargo_bins = ["/root/.cargo/bin", "/home/cklaus/.cargo/bin", "/usr/local/bin"]
     cur_path = env.get("PATH", "")
     parts = [p for p in cur_path.split(":") if p]
@@ -1928,6 +1930,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"  -> attempt {att['ticket_id']}: status={att['status']} "
                 f"pr={att.get('pr_url') or '-'} err={att.get('error', '')[:120]}"
             )
+    if apply_mode and result.get("attempts"):
+        infra_fail_statuses = {"failed_micode", "failed_worktree", "failed_cere_math_pregate"}
+        if all(str(att.get("status") or "") in infra_fail_statuses for att in result["attempts"]):
+            return 1
     return 0
 
 

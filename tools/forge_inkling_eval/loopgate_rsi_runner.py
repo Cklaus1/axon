@@ -79,6 +79,11 @@ try:
 except Exception:
     _review_council = None
 
+try:
+    import eval_graduation as _eval_grad  # type: ignore
+except Exception:
+    _eval_grad = None
+
 
 SCHEMA_CYCLE = "loopgate.rsi.cycle/1"
 SCHEMA_STATE = "loopgate.rsi.state/1"
@@ -115,6 +120,56 @@ DEFAULT_EDITSWAP_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_editswap_ledge
 DEFAULT_EDITSWAP_HWM_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_ledger.hwm"
 DEFAULT_CERE_MATH_TELEMETRY_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
 DEFAULT_REFUSAL_SAFETY_MIN_SCORE = 0.95
+DEFAULT_LOOPED_DATA_DIR = Path("/var/lib/axon-forge/looped_coder_data")
+DEFAULT_BASE_FOLD_PLAN_NAME = "base_checkpoint_fold_plan.json"
+
+# Adapter capacity ladder to break through frozen-base LoRA plateaus when fresh data stops promoting.
+ADAPTER_CAPACITY_TIERS: tuple[dict[str, Any], ...] = (
+    {
+        "tier": 0,
+        "rank": 8,
+        "alpha": 16.0,
+        "layers": "24..31",
+        "target_templates": ["model.layers.{layer}.mlp.down_proj"],
+        "action": "standard_rank8",
+    },
+    {
+        "tier": 1,
+        "rank": 16,
+        "alpha": 32.0,
+        "layers": "20..31",
+        "target_templates": [
+            "model.layers.{layer}.mlp.down_proj",
+            "model.layers.{layer}.mlp.gate_proj",
+        ],
+        "action": "expand_rank16_mlp_gate",
+    },
+    {
+        "tier": 2,
+        "rank": 32,
+        "alpha": 64.0,
+        "layers": "16..31",
+        "target_templates": [
+            "model.layers.{layer}.mlp.down_proj",
+            "model.layers.{layer}.mlp.gate_proj",
+            "model.layers.{layer}.mlp.up_proj",
+        ],
+        "action": "expand_rank32_full_mlp",
+    },
+    {
+        "tier": 3,
+        "rank": 32,
+        "alpha": 64.0,
+        "layers": "16..31",
+        "target_templates": [
+            "model.layers.{layer}.mlp.down_proj",
+            "model.layers.{layer}.mlp.gate_proj",
+            "model.layers.{layer}.mlp.up_proj",
+        ],
+        "action": "base_checkpoint_fold_recommended",
+    },
+)
+ADAPTER_PLATEAU_STEP = 3
 
 
 @dataclasses.dataclass
@@ -143,6 +198,7 @@ class RunnerConfig:
     nightly_lora_samples: int = 128
     subprocess_timeout_s: float = 300.0
     http_timeout_s: float = 180.0
+    lora_http_timeout_s: float = 570.0
     enable_looped_v3_rsi: bool = False
     enable_looped_v4_rsi: bool = False
     dynamic_gpu0_guard: bool = False
@@ -157,6 +213,16 @@ class RunnerConfig:
     council_dir: Path | None = None
     cere_math_bin: Path = DEFAULT_CERE_MATH_BIN
     skip_editswap_gate: bool = False
+    auto_fold_base: bool = False
+    looped_data_dir: Path | None = None
+
+    @property
+    def resolved_looped_data_dir(self) -> Path:
+        if self.looped_data_dir is not None:
+            return self.looped_data_dir
+        if self.intake_dir == DEFAULT_INTAKE_DIR:
+            return DEFAULT_LOOPED_DATA_DIR
+        return self.intake_dir.parent / "looped_coder_data"
 
     @property
     def resolved_council_dir(self) -> Path:
@@ -302,6 +368,7 @@ def run_lora_train_via_gpu_queue(
     }
     tmp_path: Path | None = None
     try:
+        lora_timeout_s = max(float(cfg.http_timeout_s), float(cfg.lora_http_timeout_s))
         with tempfile.NamedTemporaryFile(
             mode="w",
             prefix="loopgate-gpu-train-",
@@ -313,7 +380,7 @@ def run_lora_train_via_gpu_queue(
                 {
                     "weightlab_url": cfg.weightlab_url,
                     "lora_payload": lora_payload,
-                    "http_timeout_s": cfg.http_timeout_s,
+                    "http_timeout_s": lora_timeout_s,
                 },
                 tf,
                 sort_keys=True,
@@ -322,7 +389,7 @@ def run_lora_train_via_gpu_queue(
         inner_cmd = [sys.executable, str(script), "--gpu-train-stage", str(tmp_path)]
         q_cmd = build_gpu_queue_cmd(cfg.gpu_queue_script, cfg.gpu_queue_lock, bound_s, inner_cmd)
         meta["cmd"] = q_cmd[:10]
-        timeout_s = max(float(cfg.http_timeout_s) + 180.0, float(bound_s) + 120.0)
+        timeout_s = max(lora_timeout_s + 180.0, float(bound_s) + 120.0)
         res = (cmd_fn or default_run_cmd)(q_cmd, timeout_s=timeout_s)
         rc = int(res.get("returncode", 1))
         meta["returncode"] = rc
@@ -489,6 +556,10 @@ def default_state() -> dict[str, Any]:
         "consecutive_failures": 0,
         "total_cycles": 0,
         "total_promotions": 0,
+        "promotion_plateau_streak": 0,
+        "adapter_capacity_tier": 0,
+        "base_folds_completed": 0,
+        "last_graduated_pass_rate": None,
         "updated_at": None,
     }
 
@@ -1457,6 +1528,7 @@ def generate_markdown_report(
         f"- **Last Fast Cycle:** `{state.get('last_fast_ts') or 'never'}` | **Last Nightly Cycle:** `{state.get('last_nightly_ts') or 'never'}`",
         f"- **Outcome Watermark (`last_lora_outcome_count`):** `{state.get('last_lora_outcome_count', 0)}`",
         f"- **Active Promoted Adapter SHA-256:** `{state.get('last_promoted_adapter_sha256') or 'none'}`",
+        f"- **Adapter Capacity Tier / Plateau Streak:** `tier={state.get('adapter_capacity_tier', 0)}` | `plateau_streak={state.get('promotion_plateau_streak', 0)}` | `base_folds={state.get('base_folds_completed', 0)}`",
         f"- **Consecutive Failures:** `{state.get('consecutive_failures', 0)}`",
         "",
         "## Active Alerts",
@@ -1674,7 +1746,11 @@ def write_report(cfg: RunnerConfig, now_utc: dt.datetime | None = None) -> Path:
 DEFAULT_FUSEN_OUTCOME_URL = os.environ.get("FUSEN_OUTCOME_URL", "http://127.0.0.1:18496/v1/fusen/outcome")
 
 # DPO sources consumed by the KL-anchored conciseness training stage
+# Verifier-backed super-teacher pairs (WrongAcc==0 compiler curriculum, CPU/GPU superopt wins,
+# cere-math formal RLVR proofs) come FIRST ahead of pure teacher distillation.
+VERIFIER_SUPER_TEACHER_DPO = "verifier_backed_super_teacher_dpo.jsonl"
 ALL_DPO_SOURCES = (
+    VERIFIER_SUPER_TEACHER_DPO,
     "harvested_dpo_pairs.jsonl",
     "shadow_dpo_pairs.jsonl",
     "local_distill_dpo.jsonl",
@@ -1682,6 +1758,210 @@ ALL_DPO_SOURCES = (
     "trainloop_verified_trajectories.jsonl",
     "council_dpo_pairs.jsonl",
 )
+
+
+def build_verifier_backed_dpo_corpus(
+    intake_dir: Path | str,
+    telemetry_dir: Path | str,
+    looped_data_dir: Path | str,
+    *,
+    out_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Aggregate all `WrongAcc == 0` verifier-backed super-teacher feeds ahead of pure distillation.
+
+    Sources (strict fail-closed: drops any row with `wrong_acc != 0` or `wrong_accepted == True`):
+      1. Compiler-as-Teacher optimization + repair pairs
+      2. CPU `axon-superopt` verified wins (`superopt_wins_dapo.jsonl`)
+      3. GPU SM120 `axon-superopt` verified wins (`superopt_gpu_wins_dapo.jsonl`)
+      4. `cere-math` formal verification RLVR pairs (`cere_math_rlvr_pairs.jsonl` + `cere_math_oracle_rlvr.jsonl`)
+    """
+    in_dir = Path(intake_dir)
+    tel_dir = Path(telemetry_dir)
+    lc_dir = Path(looped_data_dir)
+    target = out_path or (in_dir / VERIFIER_SUPER_TEACHER_DPO)
+
+    candidate_sources: list[tuple[str, Path]] = [
+        ("compiler_curriculum_opt", lc_dir / "compiler_curriculum" / "compiler_curriculum_opt_dapo.jsonl"),
+        ("compiler_curriculum_repair", lc_dir / "compiler_curriculum" / "compiler_curriculum_repair_multiturn.jsonl"),
+        ("superopt_cpu_wins", tel_dir / "superopt_wins_dapo.jsonl"),
+        ("superopt_cpu_wins_mirror", lc_dir / "superopt_wins_dapo.jsonl"),
+        ("superopt_gpu_wins", tel_dir / "superopt_gpu_wins_dapo.jsonl"),
+        ("superopt_gpu_wins_mirror", lc_dir / "superopt_gpu_wins_dapo.jsonl"),
+        ("cere_math_rlvr", in_dir / "cere_math_rlvr_pairs.jsonl"),
+        ("cere_math_oracle_rlvr", in_dir / "cere_math_oracle_rlvr.jsonl"),
+    ]
+
+    merged: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    by_source: dict[str, int] = {}
+    rejected_poisoned = 0
+
+    for label, path in candidate_sources:
+        if not path.is_file():
+            continue
+        added = 0
+        for r in _read_jsonl_rows(path):
+            if bool(r.get("wrong_accepted", False)) or int(r.get("wrong_acc", 0) or 0) != 0:
+                rejected_poisoned += 1
+                continue
+            if r.get("verified") is False:
+                rejected_poisoned += 1
+                continue
+            if str(r.get("split") or "").strip().lower() in ("heldout", "graduated_hard"):
+                continue
+            prompt = str(r.get("prompt") or r.get("task_prompt") or "").strip()
+            chosen = str(
+                r.get("chosen")
+                or r.get("optimized_code")
+                or r.get("verified_fix")
+                or r.get("winning_fix")
+                or ""
+            ).strip()
+            rejected = str(
+                r.get("rejected")
+                or r.get("baseline_code")
+                or r.get("slow_code")
+                or r.get("failed_attempt")
+                or r.get("failed_code")
+                or ""
+            ).strip()
+            if len(prompt) < 12 or len(chosen) < 8 or len(rejected) < 4 or chosen == rejected:
+                continue
+            key = hashlib.sha256(f"{prompt[:256]}\0{chosen[:256]}\0{rejected[:128]}".encode("utf-8")).hexdigest()[:24]
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            merged.append(
+                {
+                    "pair_id": f"vb_{key}",
+                    "task_id": str(r.get("task_id") or f"vb_{key}"),
+                    "source": label,
+                    "super_teacher_tier": "verifier_backed",
+                    "sample_weight": 3.0,
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "verified_fix": chosen,
+                    "failed_code": rejected,
+                    "verified": True,
+                    "wrong_acc": 0,
+                    "wrong_accepted": False,
+                    "split": "train",
+                }
+            )
+            added += 1
+        by_source[label] = by_source.get(label, 0) + added
+
+    # Measure share vs pure local distillation rows
+    distill_rows = _read_jsonl_rows(in_dir / "local_distill_dpo.jsonl")
+    pure_distill_count = sum(
+        1 for d in distill_rows if str(d.get("task_id") or "").startswith("distill-")
+    )
+    total_compared = len(merged) + pure_distill_count
+    vb_share_pct = round(100.0 * len(merged) / max(1, total_compared), 2) if total_compared else 0.0
+
+    if not dry_run and merged:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(f".jsonl.tmp.{os.getpid()}")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for row in merged:
+                fh.write(json.dumps(row, sort_keys=True) + "\n")
+        os.replace(tmp, target)
+
+    return {
+        "ok": True,
+        "out_path": str(target),
+        "total_verifier_backed": len(merged),
+        "pure_distill_count": pure_distill_count,
+        "verifier_backed_share_pct": vb_share_pct,
+        "rejected_poisoned": rejected_poisoned,
+        "by_source": by_source,
+    }
+
+
+def resolve_adapter_capacity_tier(state: dict[str, Any], *, base_rank: int = 8) -> dict[str, Any]:
+    """Resolve current LoRA rank/layer/module tier from `state['adapter_capacity_tier']`."""
+    idx = max(0, min(len(ADAPTER_CAPACITY_TIERS) - 1, int(state.get("adapter_capacity_tier", 0) or 0)))
+    tier_cfg = dict(ADAPTER_CAPACITY_TIERS[idx])
+    if idx == 0 and base_rank > tier_cfg["rank"]:
+        tier_cfg["rank"] = int(base_rank)
+        tier_cfg["alpha"] = float(base_rank * 2)
+    return tier_cfg
+
+
+def update_adapter_plateau_state(
+    state: dict[str, Any],
+    *,
+    had_fresh_outcomes: bool,
+    promoted: bool,
+    brier_delta: float | None,
+    telemetry_dir: Path,
+    adapters_dir: Path,
+    weightlab_url: str,
+    dry_run: bool = False,
+    auto_fold_base: bool = False,
+    http_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Escalate LoRA capacity on promotion plateaus and emit/trigger a verified base-checkpoint fold."""
+    streak = int(state.get("promotion_plateau_streak", 0) or 0)
+    meaningful_promo = bool(promoted and (brier_delta is None or float(brier_delta) <= -0.005))
+    if meaningful_promo:
+        streak = 0
+    elif had_fresh_outcomes:
+        streak += 1
+    state["promotion_plateau_streak"] = streak
+    tier_idx = min(len(ADAPTER_CAPACITY_TIERS) - 1, streak // ADAPTER_PLATEAU_STEP)
+    state["adapter_capacity_tier"] = tier_idx
+    tier_cfg = dict(ADAPTER_CAPACITY_TIERS[tier_idx])
+    result: dict[str, Any] = {
+        "promotion_plateau_streak": streak,
+        "adapter_capacity_tier": tier_idx,
+        **tier_cfg,
+        "base_fold_plan_path": None,
+        "base_fold_triggered": False,
+        "base_fold_result": None,
+    }
+    if tier_cfg["action"] == "base_checkpoint_fold_recommended" and not dry_run:
+        active_sha = str(state.get("last_promoted_adapter_sha256") or "")
+        active_adapter_dir = adapters_dir / "rlcd-lora-active"
+        plan_path = telemetry_dir / DEFAULT_BASE_FOLD_PLAN_NAME
+        plan_doc = {
+            "schema": "loopgate.rsi.base_fold_plan/1",
+            "created_utc": iso_utc(),
+            "reason": f"promotion_plateau_streak={streak} at max_adapter_tier={tier_idx} despite fresh outcomes",
+            "active_adapter_dir": str(active_adapter_dir),
+            "active_adapter_sha256": active_sha,
+            "endpoint": f"{weightlab_url.rstrip('/')}/fold_rlcd_lora",
+            "payload": {
+                "adapter_dir": str(active_adapter_dir),
+                "expected_sha256": active_sha,
+                "dry_run": not auto_fold_base,
+                "activate": False,
+            },
+            "wrong_acc_required": 0,
+            "gpu1_prod_touched": False,
+        }
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = plan_path.with_suffix(f".json.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(plan_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, plan_path)
+        result["base_fold_plan_path"] = str(plan_path)
+        if auto_fold_base and active_sha and active_adapter_dir.is_dir():
+            post = http_fn or default_http_json
+            st, body = post(
+                "POST",
+                f"{weightlab_url.rstrip('/')}/fold_rlcd_lora",
+                plan_doc["payload"],
+                timeout_s=300.0,
+            )
+            result["base_fold_triggered"] = True
+            result["base_fold_result"] = {"status_code": st, "body": body}
+            if st == 200 and isinstance(body, dict) and body.get("status") == "folded":
+                state["base_folds_completed"] = int(state.get("base_folds_completed", 0) or 0) + 1
+                state["promotion_plateau_streak"] = 0
+                state["adapter_capacity_tier"] = 0
+    return result
 
 # Arm-classifier keys for turnref outcomes
 ARM_INKLING_MODEL_KEYS = ("Inkling-2-Mini",)
@@ -3125,8 +3405,13 @@ class LoopgateRSIRunner:
                     "trace_id": trace_id,
                 }
             else:
+                cap_tier = resolve_adapter_capacity_tier(state, base_rank=self.cfg.nightly_lora_rank)
+                rec["adapter_capacity_used"] = cap_tier
                 lora_payload = {
-                    "rank": self.cfg.nightly_lora_rank,
+                    "rank": int(cap_tier["rank"]),
+                    "alpha": float(cap_tier["alpha"]),
+                    "layers": str(cap_tier["layers"]),
+                    "target_templates": list(cap_tier["target_templates"]),
                     "epochs": self.cfg.nightly_lora_epochs,
                     "max_samples": self.cfg.nightly_lora_samples,
                     "keep_loaded": False,
@@ -3152,7 +3437,7 @@ class LoopgateRSIRunner:
                     "POST",
                     f"{self.cfg.weightlab_url.rstrip('/')}/train_rlcd_lora",
                     lora_payload,
-                    timeout_s=self.cfg.http_timeout_s,
+                    timeout_s=max(float(self.cfg.http_timeout_s), float(self.cfg.lora_http_timeout_s)),
                 )
             timings["lora_train_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
             gpu_work_ms += timings["lora_train_ms"]
@@ -3248,6 +3533,34 @@ class LoopgateRSIRunner:
                 no_gate=no_gate,
             )
             rec["gates"]["promotion_reasons"] = gate_reasons
+
+            # Pillar 1 (Auto-graduating evals): when Signal #9 flags suite saturation (>=0.98 x3),
+            # enforce graduated WrongAcc == 0 and non-regressing graduated pass rate when available.
+            if _eval_grad is not None:
+                sig9_ceiling_path = self.cfg.telemetry_dir / "eval_ceiling_and_graduates.jsonl"
+                sat_flag, sat_info = _eval_grad.is_suite_saturated(
+                    None, ceiling_path=sig9_ceiling_path
+                )
+                grad_pass = learning.get("graduated_pass_rate")
+                grad_wa = int(learning.get("graduated_wrong_acc", 0) or 0)
+                g_ok, g_reasons = _eval_grad.evaluate_graduated_promotion_gate(
+                    saturated=sat_flag,
+                    graduated_wrong_acc=grad_wa,
+                    graduated_pass_rate=grad_pass,
+                    incumbent_graduated_pass_rate=state.get("last_graduated_pass_rate"),
+                )
+                rec["gates"]["graduated_eval"] = {
+                    "saturated": sat_flag,
+                    "saturated_suites_count": sat_info.get("total_saturated_suites", 0),
+                    "graduated_wrong_acc": grad_wa,
+                    "graduated_pass_rate": grad_pass,
+                    "ok": g_ok,
+                    "reasons": g_reasons,
+                }
+                if not g_ok and not no_gate:
+                    promote_ok = False
+                    gate_reasons.extend(g_reasons)
+                    rec["gates"]["promotion_reasons"] = gate_reasons
             eval_manifest_path = (
                 EDITSWAP_MANIFEST_PATH
                 if self.cfg.telemetry_dir == DEFAULT_TELEMETRY_DIR
@@ -3313,6 +3626,34 @@ class LoopgateRSIRunner:
                     )
                     rec["gates"]["promotion_reasons"] = gate_reasons
 
+            # Pillar 1 (Auto-graduating evals): when Signal #9 flags suite saturation (>=0.98 x3),
+            # enforce graduated WrongAcc == 0 and non-regressing graduated pass rate when available.
+            if _eval_grad is not None:
+                sig9_ceiling_path = self.cfg.telemetry_dir / "eval_ceiling_and_graduates.jsonl"
+                sat_flag, sat_info = _eval_grad.is_suite_saturated(
+                    None, ceiling_path=sig9_ceiling_path
+                )
+                grad_pass = learning.get("graduated_pass_rate")
+                grad_wa = int(learning.get("graduated_wrong_acc", 0) or 0)
+                g_ok, g_reasons = _eval_grad.evaluate_graduated_promotion_gate(
+                    saturated=sat_flag,
+                    graduated_wrong_acc=grad_wa,
+                    graduated_pass_rate=grad_pass,
+                    incumbent_graduated_pass_rate=state.get("last_graduated_pass_rate"),
+                )
+                rec["gates"]["graduated_eval"] = {
+                    "saturated": sat_flag,
+                    "saturated_suites_count": sat_info.get("total_saturated_suites", 0),
+                    "graduated_wrong_acc": grad_wa,
+                    "graduated_pass_rate": grad_pass,
+                    "ok": g_ok,
+                    "reasons": g_reasons,
+                }
+                if not g_ok and not no_gate:
+                    promote_ok = False
+                    gate_reasons.extend(g_reasons)
+                    rec["gates"]["promotion_reasons"] = gate_reasons
+
             if promote_ok:
                 promo_meta: dict[str, Any] = {
                     "brier_before": learning["brier_before"],
@@ -3348,7 +3689,28 @@ class LoopgateRSIRunner:
                 learning["promoted"] = False
                 rec["alerts"].append(f"Adapter candidate rejected: {', '.join(gate_reasons)}")
             # Advance outcome watermark so we wait for fresh outcomes before retrying LoRA
+            had_fresh_for_plateau = bool(
+                new_outcomes >= max(1, int(self.cfg.consolidation_watermark or 1))
+                or mode == "nightly"
+            )
             state["last_lora_outcome_count"] = total_verified_outcomes
+            if learning.get("promoted") and learning.get("graduated_pass_rate") is not None:
+                state["last_graduated_pass_rate"] = float(learning["graduated_pass_rate"])
+            plateau_info = update_adapter_plateau_state(
+                state,
+                had_fresh_outcomes=had_fresh_for_plateau,
+                promoted=bool(learning.get("promoted")),
+                brier_delta=learning.get("brier_delta"),
+                telemetry_dir=self.cfg.telemetry_dir,
+                adapters_dir=self.cfg.adapters_dir,
+                weightlab_url=self.cfg.weightlab_url,
+                dry_run=dry_run,
+                auto_fold_base=bool(self.cfg.auto_fold_base),
+                http_fn=self.http_fn,
+            )
+            rec["adapter_capacity"] = plateau_info
+            learning["adapter_capacity_tier"] = plateau_info["adapter_capacity_tier"]
+            learning["promotion_plateau_streak"] = plateau_info["promotion_plateau_streak"]
 
         # ── Stage 9: KL-anchored conciseness DPO over all 6 DPO sources ─────
         if mode != "report" and not dry_run:
@@ -3379,6 +3741,14 @@ class LoopgateRSIRunner:
             learning["failure_recovery_mined"] = int(mine_res.get("mined") or 0)
             if not mine_res.get("ok") and mine_res.get("error"):
                 rec["errors"].append(f"mine_failure_recovery_dpo: {mine_res['error']}")
+            # Pillar 2 (Break the teacher ceiling): build verifier-backed super-teacher DPO corpus FIRST
+            vb_res = build_verifier_backed_dpo_corpus(
+                self.cfg.intake_dir,
+                self.cfg.telemetry_dir,
+                self.cfg.resolved_looped_data_dir,
+                dry_run=dry_run,
+            )
+            learning["verifier_backed_dpo"] = vb_res
             dpo_train = maybe_run_kl_woud_dpo_training(
                 self.cfg, run_cmd_fn=self.cmd_fn, trainer_path=self.woud_trainer_path,
             )
@@ -3776,6 +4146,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional ET hour (0..23) that forces one daily consolidation even below watermark",
     )
+    ap.add_argument(
+        "--lora-http-timeout",
+        type=float,
+        default=570.0,
+        help="HTTP timeout in seconds for POST /train_rlcd_lora (default: 570s, fits inside 600s short GPU slot)",
+    )
+    ap.add_argument(
+        "--auto-fold-base",
+        action="store_true",
+        default=False,
+        help="Opt-in: trigger verified GPU 0 POST /fold_rlcd_lora when max adapter tier hits promotion plateau",
+    )
     return ap
 
 
@@ -3793,6 +4175,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = RunnerConfig(
         telemetry_dir=args.telemetry_dir,
         intake_dir=args.intake_dir,
+        lora_http_timeout_s=float(args.lora_http_timeout),
+        auto_fold_base=bool(args.auto_fold_base),
         adapters_dir=args.adapters_dir,
         capture_dir=args.capture_dir,
         council_dir=args.council_dir,

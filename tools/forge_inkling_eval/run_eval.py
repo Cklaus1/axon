@@ -1526,7 +1526,7 @@ def export_editswap_trajectories(
     rows: list[dict[str, Any]] = []
     for o in arm_outcomes:
         t = tasks_by_id[o.task_id]
-        if t.get("split") == "heldout":
+        if t.get("split") in ("heldout", "graduated_hard"):
             continue
         direct = direct_by_id[o.task_id]
         if not (o.passed_hidden and not direct.passed_hidden and not o.wrong_accepted):
@@ -1759,7 +1759,26 @@ def main() -> None:
     ap.add_argument("--axon-loop", type=Path, default=DEFAULT_AXON_LOOP)
     ap.add_argument("--check-corpus", action="store_true", help="Verify all reference solutions & Forge Primitives and exit")
     ap.add_argument("--mode", choices=["mock", "live"], default="mock")
-    ap.add_argument("--split", choices=["dev", "heldout", "stress", "all"], default="dev")
+    ap.add_argument("--split", choices=["dev", "heldout", "stress", "graduated_hard", "all"], default="dev")
+    ap.add_argument(
+        "--auto-graduate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Automatically append Signal #9 graduated hard tasks when a suite hits >=0.98 for >=3 runs",
+    )
+    ap.add_argument(
+        "--ceiling-jsonl",
+        type=Path,
+        default=Path("/var/lib/axon-forge/telemetry/eval_ceiling_and_graduates.jsonl"),
+        help="Signal #9 ceiling saturation JSONL path",
+    )
+    ap.add_argument(
+        "--hard-tasks-jsonl",
+        type=Path,
+        default=Path("/var/lib/axon-forge/looped_coder_data/auto_graduated_hard_tasks.jsonl"),
+        help="Signal #9 auto-graduated hard tasks JSONL path",
+    )
+    ap.add_argument("--max-graduated-tasks", type=int, default=4, help="Max Signal #9 hard tasks injected per run")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="inkling-2-mini")
     ap.add_argument("--token", default=os.environ.get("CERE_TOKEN"))
@@ -1801,6 +1820,37 @@ def main() -> None:
         return
 
     tasks = [t for t in all_tasks if args.split == "all" or t["split"] == args.split]
+
+    # Signal #9 auto-graduating evals: inject verified executable hard tasks when saturated (>=0.98 x3)
+    graduated_info: dict[str, Any] = {
+        "enabled": bool(args.auto_graduate),
+        "saturated": False,
+        "injected_count": 0,
+        "injected_task_ids": [],
+        "signal9_total_rows": 0,
+    }
+    try:
+        import eval_graduation as _eval_grad  # type: ignore
+    except Exception:
+        _eval_grad = None
+    if _eval_grad is not None and (args.split == "graduated_hard" or args.auto_graduate):
+        sat_flag, sat_details = _eval_grad.is_suite_saturated(
+            None, ceiling_path=args.ceiling_jsonl
+        )
+        graduated_info["saturated"] = bool(sat_flag)
+        graduated_info["saturated_suites"] = sat_details.get("matched_suites", [])
+        if args.split == "graduated_hard" or sat_flag:
+            grad_tasks, grad_meta = _eval_grad.build_executable_graduated_tasks(
+                hard_tasks_path=args.hard_tasks_jsonl,
+                max_tasks=max(1, int(args.max_graduated_tasks)),
+            )
+            existing_ids = {t["task_id"] for t in tasks}
+            added = [gt for gt in grad_tasks if gt["task_id"] not in existing_ids]
+            tasks.extend(added)
+            graduated_info["injected_count"] = len(added)
+            graduated_info["injected_task_ids"] = [t["task_id"] for t in added]
+            graduated_info["signal9_total_rows"] = int(grad_meta.get("signal9_total_rows") or 0)
+
     if not tasks:
         raise SystemExit(f"No tasks selected for split={args.split}")
 
@@ -1971,12 +2021,29 @@ def main() -> None:
             json.dumps(cx33_intake, indent=2), encoding="utf-8"
         )
 
+    grad_ids = set(graduated_info.get("injected_task_ids") or [])
+    grad_arm_metrics: dict[str, Any] = {}
+    if grad_ids:
+        for arm_name, outs in arms.items():
+            g_outs = [o for o in outs if o.task_id in grad_ids]
+            if g_outs:
+                g_pass = sum(1 for o in g_outs if o.passed_hidden)
+                g_wa = sum(1 for o in g_outs if o.wrong_accepted)
+                grad_arm_metrics[arm_name] = {
+                    "passed": g_pass,
+                    "total": len(g_outs),
+                    "pass_rate": round(g_pass / len(g_outs), 4),
+                    "wrong_acc": g_wa,
+                }
+    graduated_info["arm_metrics"] = grad_arm_metrics
+
     summary = {
         "mode": args.mode,
         "split": args.split,
         "model": args.model,
         "elapsed_s": round(elapsed, 2),
         "editswap_trajectories_count": len(trajectories),
+        "graduated_eval": graduated_info,
         "arms": {
             k: [o.__dict__ for o in v]
             for k, v in arms.items()

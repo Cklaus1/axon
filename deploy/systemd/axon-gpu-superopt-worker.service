@@ -6,7 +6,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/home/cklaus/projects/axon
-ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_gpu_superopt_worker.py --short-bound 600 --min-speedup-pct 0.5
+ExecStart=/home/cklaus/.venvs/weightlab-cuda/bin/python /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_gpu_superopt_worker.py --short-bound 600 --min-speedup-pct 0.5
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

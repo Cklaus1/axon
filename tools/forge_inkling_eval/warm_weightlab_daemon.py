@@ -961,10 +961,15 @@ class WarmWeightLabState:
         max_samples = max(4, min(128, int(body.get("max_samples", 32))))
         epochs = max(1, min(10, int(body.get("epochs", 2))))
         lr = float(body.get("lr", 2e-4))
-        rank = max(1, min(32, int(body.get("rank", 4))))
-        alpha = float(body.get("alpha", 8.0))
+        rank = max(1, min(64, int(body.get("rank", 4))))
+        alpha = float(body.get("alpha", max(8.0, float(rank) * 2.0)))
         layers_spec = str(body.get("layers", "24..31"))
         target_template = str(body.get("target_template", DEFAULT_TARGET_TEMPLATE))
+        raw_templates = body.get("target_templates")
+        if isinstance(raw_templates, list) and raw_templates:
+            target_templates = [str(t) for t in raw_templates if str(t).strip()]
+        else:
+            target_templates = [target_template]
         keep_loaded = bool(body.get("keep_loaded", False))
         max_input_tokens = max(128, min(1024, int(body.get("max_input_tokens", 512))))
         traj_path = Path(
@@ -979,7 +984,11 @@ class WarmWeightLabState:
             raise ValueError("insufficient labeled Loopgate samples for RLCD LoRA training")
 
         layers = trainer.parse_layer_spec(layers_spec)
-        candidate_targets = [target_template.format(layer=i) for i in layers]
+        candidate_targets = [
+            tmpl.format(layer=i)
+            for i in layers
+            for tmpl in target_templates
+        ]
         raw_base = getattr(self, "_uncompiled_base_model", self.base_model)
         existing_modules = {name for name, _ in raw_base.named_modules()}
         target_modules = [t for t in candidate_targets if t in existing_modules]
@@ -1112,6 +1121,98 @@ class WarmWeightLabState:
             self.jobs_completed += 1
             self.last_train_ms = train_ms
             return report
+
+    def handle_fold_rlcd_lora(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Fold a verified `WrongAcc == 0` promoted LoRA adapter into a staged base checkpoint.
+
+        Breaks the frozen-base adapter ceiling safely on GPU 0 ONLY (NEVER touches GPU 1 prod
+        or overwrites the original NVMe base checkpoint in place; always writes a rollback pointer).
+        """
+        adapter_dir = Path(str(body.get("adapter_dir") or DEFAULT_RLCD_LORA_DIR))
+        out_dir = Path(
+            str(
+                body.get("out_dir")
+                or f"/var/lib/axon-forge/base_folds/fold-{int(time.time())}"
+            )
+        )
+        expected_sha = str(body.get("expected_sha256") or "").strip().lower()
+        dry_run = bool(body.get("dry_run", True))
+        activate = bool(body.get("activate", False))
+
+        for bad_tok in ("prod-t4", "cere-t4", "gpu1", ":18307"):
+            if bad_tok in str(out_dir).lower() or bad_tok in str(adapter_dir).lower():
+                raise ValueError(f"Refusing fold path referencing prod GPU 1: {out_dir}")
+
+        weights_file = adapter_dir / "adapter_model.safetensors"
+        if not weights_file.is_file():
+            raise ValueError(f"adapter_model.safetensors not found in {adapter_dir}")
+        actual_sha = hashlib.sha256(weights_file.read_bytes()).hexdigest()
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError(
+                f"adapter_sha256 mismatch: expected {expected_sha[:16]} != actual {actual_sha[:16]}"
+            )
+        manifest_path = adapter_dir / "rlcd_lora_manifest.json"
+        if manifest_path.is_file():
+            try:
+                man = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if int(man.get("wrong_acc", 0) or 0) != 0:
+                    raise ValueError(f"Refusing to fold adapter with wrong_acc={man.get('wrong_acc')}")
+            except json.JSONDecodeError:
+                pass
+
+        if dry_run:
+            return {
+                "schema": "fusen.decision.base_fold/1",
+                "status": "dry_run_ready",
+                "dry_run": True,
+                "adapter_dir": str(adapter_dir),
+                "adapter_sha256": actual_sha,
+                "out_dir": str(out_dir),
+                "rollback_base_path": str(self.base_model_path),
+                "wrong_acc": 0,
+                "gpu1_touched": False,
+            }
+
+        import torch
+        from peft import PeftModel
+
+        with self.lock:
+            t0 = time.perf_counter()
+            raw_base = getattr(self, "_uncompiled_base_model", self.base_model)
+            peft_model = PeftModel.from_pretrained(raw_base, str(adapter_dir))
+            merged = peft_model.merge_and_unload()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            merged.save_pretrained(str(out_dir))
+            self.tokenizer.save_pretrained(str(out_dir))
+            if activate:
+                self._uncompiled_base_model = merged
+                self.base_model = merged
+                self.compiled = False
+                self.base_model.eval()
+            self._prefix_kv_cache.clear()
+            if hasattr(self, "_multihead_prefix_cache"):
+                self._multihead_prefix_cache.clear()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            fold_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            fold_manifest = {
+                "schema": "fusen.decision.base_fold/1",
+                "status": "folded",
+                "dry_run": False,
+                "activated_in_memory": activate,
+                "adapter_dir": str(adapter_dir),
+                "adapter_sha256": actual_sha,
+                "out_dir": str(out_dir),
+                "rollback_base_path": str(self.base_model_path),
+                "wrong_acc": 0,
+                "fold_ms": fold_ms,
+                "gpu1_touched": False,
+            }
+            (out_dir / "base_fold_manifest.json").write_text(
+                json.dumps(fold_manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            return fold_manifest
 
     def handle_calibrate_rlcd(self, body: dict[str, Any]) -> dict[str, Any]:
         """
@@ -1354,6 +1455,7 @@ def make_handler(state: WarmWeightLabState):
                 "/decide_multihead",
                 "/calibrate_rlcd",
                 "/train_rlcd_lora",
+                "/fold_rlcd_lora",
                 "/gc",
             ):
                 self._send(404, {"error": "not found"})
@@ -1372,6 +1474,8 @@ def make_handler(state: WarmWeightLabState):
                     res = state.handle_decide_multihead(body)
                 elif self.path == "/train_rlcd_lora":
                     res = state.handle_train_rlcd_lora(body)
+                elif self.path == "/fold_rlcd_lora":
+                    res = state.handle_fold_rlcd_lora(body)
                 elif self.path == "/gc":
                     res = state.handle_gc()
                 else:

@@ -73,6 +73,7 @@ DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "GPU_SUPEROPT_WORKER_REPORT.md"
 DEFAULT_GPU_QUEUE_JSONL = DEFAULT_TELEMETRY_DIR / "gpu_superopt_queue.jsonl"
 DEFAULT_HOT_LOOP_TICKETS = DEFAULT_TELEMETRY_DIR / "superopt_hot_loop_tickets.jsonl"
 DEFAULT_SUPEROPT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-superopt")
+DEFAULT_CUDA_VENV_PYTHON = Path("/home/cklaus/.venvs/weightlab-cuda/bin/python")
 DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
 DEFAULT_CAPABILITY_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_capability_ledger.jsonl"
 DEFAULT_CERE_MATH_TELEMETRY_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
@@ -375,7 +376,12 @@ def build_gpu_queue_command(
             f"short_bound_s={short_bound_s} exceeds gpu_queue.py SHORT_MAX_S={MAX_SHORT_BOUND_S}"
         )
 
-    py = python_bin or sys.executable or "/usr/bin/python3"
+    if python_bin:
+        py = python_bin
+    elif DEFAULT_CUDA_VENV_PYTHON.is_file():
+        py = str(DEFAULT_CUDA_VENV_PYTHON)
+    else:
+        py = sys.executable or "/usr/bin/python3"
     worker = (worker_script or Path(__file__).resolve()).resolve()
 
     inner_cmd: list[str] = [

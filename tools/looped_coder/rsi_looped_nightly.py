@@ -49,6 +49,11 @@ try:
 except Exception:
     _rsi_ledger = None
 
+try:
+    import eval_graduation as _eval_grad  # type: ignore
+except Exception:
+    _eval_grad = None
+
 from v3_rollout_and_compress import (  # noqa: E402
     DEFAULT_CONCISE_MIN_CHARS,
     DEFAULT_MAX_THINK_CHARS,
@@ -76,7 +81,19 @@ DEFAULT_V5_REPO_BANK_OUT = Path("/root/models/edits/looped-qwen38-coder-v5-roi/a
 DEFAULT_V5_REPO_MEM_COS_TAU = 0.45
 DEFAULT_DATA_DIR = Path("/var/lib/axon-forge/looped_coder_data")
 DEFAULT_SUPEROPT_DAPO_PATH = DEFAULT_DATA_DIR / "superopt_wins_dapo.jsonl"
+DEFAULT_SUPEROPT_GPU_DAPO_PATH = DEFAULT_DATA_DIR / "superopt_gpu_wins_dapo.jsonl"
+DEFAULT_CERE_MATH_RLVR_PATH = DEFAULT_INTAKE_DIR / "cere_math_rlvr_pairs.jsonl"
+DEFAULT_CERE_MATH_ORACLE_RLVR_PATH = DEFAULT_INTAKE_DIR / "cere_math_oracle_rlvr.jsonl"
+DEFAULT_LOOPED_BASE_FOLD_PLAN = DEFAULT_TELEMETRY_DIR / "looped_v5_base_fold_plan.json"
 DEFAULT_COMPILER_CURRICULUM_DIR = DEFAULT_DATA_DIR / "compiler_curriculum"
+
+LOOPED_ADAPTER_CAPACITY_TIERS: tuple[dict[str, Any], ...] = (
+    {"tier": 0, "lora_rank": 8, "locked_moe_experts": 2, "unfrozen_loop_blocks": 1, "action": "standard_adapter"},
+    {"tier": 1, "lora_rank": 16, "locked_moe_experts": 4, "unfrozen_loop_blocks": 2, "action": "expand_rank_and_experts"},
+    {"tier": 2, "lora_rank": 32, "locked_moe_experts": 6, "unfrozen_loop_blocks": 4, "action": "expand_rank_and_blocks"},
+    {"tier": 3, "lora_rank": 32, "locked_moe_experts": 6, "unfrozen_loop_blocks": 4, "action": "base_checkpoint_fold_recommended"},
+)
+LOOPED_PLATEAU_STEP = 3
 DEFAULT_CURRICULUM_OPT_DAPO_PATH = DEFAULT_COMPILER_CURRICULUM_DIR / "compiler_curriculum_opt_dapo.jsonl"
 DEFAULT_CURRICULUM_REPAIR_PATH = DEFAULT_COMPILER_CURRICULUM_DIR / "compiler_curriculum_repair_multiturn.jsonl"
 DEFAULT_AGY_FRONTIER_DIR = DEFAULT_DATA_DIR / "agy_frontier"
@@ -892,6 +909,89 @@ def merge_multiturn_repair_curriculum(
     }
 
 
+def _mine_from_cere_math_rlvr(rlvr_paths: list[Path], max_rows: int = 1000) -> list[dict[str, Any]]:
+    """Mine formal verification `WrongAcc == 0` RLVR pairs from `cere-math`."""
+    out: list[dict[str, Any]] = []
+    for path in rlvr_paths:
+        if not path.is_file():
+            continue
+        for r in _read_jsonl(path, max_rows=max_rows):
+            if bool(r.get("wrong_accepted", False)) or int(r.get("wrong_acc", 0) or 0) != 0:
+                continue
+            prompt = str(r.get("prompt") or "").strip()
+            chosen = str(r.get("chosen") or "").strip()
+            rejected = str(r.get("rejected") or "").strip()
+            if len(prompt) < 16 or len(chosen) < 12 or len(rejected) < 8 or chosen == rejected:
+                continue
+            out.append(
+                {
+                    "source": f"cere_math_rlvr:{path.name}",
+                    "bucket": str(r.get("category") or "cere_math_formal_rlvr"),
+                    "prompt": prompt,
+                    "chosen_raw": chosen,
+                    "rejected_raw": rejected,
+                    "rejected_truncated": False,
+                    "verified": True,
+                    "verifier_backed": True,
+                    "task_fingerprint": str(r.get("pair_id") or r.get("task_id") or ""),
+                }
+            )
+    return out
+
+
+def update_looped_adapter_plateau_state(
+    state: dict[str, Any],
+    *,
+    had_fresh_data: bool,
+    promoted: bool,
+    active_dir: Path,
+    fold_plan_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Track looped-v5 promotion plateau and escalate capacity / emit base-fold plan."""
+    streak = int(state.get("promotion_plateau_streak", 0) or 0)
+    if promoted:
+        streak = 0
+    elif had_fresh_data:
+        streak += 1
+    state["promotion_plateau_streak"] = streak
+    tier_idx = min(len(LOOPED_ADAPTER_CAPACITY_TIERS) - 1, streak // LOOPED_PLATEAU_STEP)
+    tier_cfg = dict(LOOPED_ADAPTER_CAPACITY_TIERS[tier_idx])
+    state["adapter_capacity_tier"] = tier_idx
+    info: dict[str, Any] = {
+        "promotion_plateau_streak": streak,
+        "adapter_capacity_tier": tier_idx,
+        **tier_cfg,
+        "base_fold_plan_path": None,
+    }
+    if tier_cfg["action"] == "base_checkpoint_fold_recommended" and not dry_run:
+        target_plan = fold_plan_path or DEFAULT_LOOPED_BASE_FOLD_PLAN
+        active_ckpt = active_dir / "ckpt.safetensors"
+        ckpt_sha = ""
+        if active_ckpt.is_file():
+            try:
+                ckpt_sha = hashlib.sha256(active_ckpt.read_bytes()).hexdigest()
+            except OSError:
+                ckpt_sha = ""
+        plan_doc = {
+            "schema": "looped_coder.base_fold_plan/1",
+            "created_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "reason": f"promotion_plateau_streak={streak} at max_adapter_tier={tier_idx} despite fresh verified data",
+            "active_ckpt": str(active_ckpt),
+            "active_ckpt_sha256": ckpt_sha,
+            "rollback_ckpt": str(active_dir / "prev_ckpt.safetensors"),
+            "recommended_action": "fold_looped_v5_into_candidate_base_on_gpu0_never_gpu1",
+            "wrong_acc_required": 0,
+            "gpu1_prod_touched": False,
+        }
+        target_plan.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_plan.with_suffix(f".json.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(plan_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, target_plan)
+        info["base_fold_plan_path"] = str(target_plan)
+    return info
+
+
 def mine_coding_failure_recoveries(
     *,
     intake_dir: Path = DEFAULT_INTAKE_DIR,
@@ -900,8 +1000,10 @@ def mine_coding_failure_recoveries(
     harnessbench_dir: Path = DEFAULT_HARNESSBENCH_DIR,
     benchmarks_dir: Path = DEFAULT_BENCHMARKS_DIR,
     superopt_dapo_path: Path | None = None,
+    superopt_gpu_dapo_path: Path | None = None,
     curriculum_opt_path: Path | None = None,
     agy_dapo_path: Path | None = None,
+    cere_math_rlvr_paths: list[Path] | None = None,
     max_pairs: int = 1000,
     min_think_chars: int = DEFAULT_MIN_THINK_CHARS,
     max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
@@ -915,7 +1017,9 @@ def mine_coding_failure_recoveries(
         "harnessbench": 0,
         "benchmarks": 0,
         "superopt_wins": 0,
+        "superopt_gpu_wins": 0,
         "compiler_curriculum_opt": 0,
+        "cere_math_rlvr": 0,
         "agy_frontier": 0,
     }
 
@@ -949,15 +1053,52 @@ def mine_coding_failure_recoveries(
     else:
         resolved_agy_dapo = agy_dapo_path
 
-    # Prioritize verified 3x-6x superopt wins, Lever #5 compiler curriculum opt pairs, and
-    # verified AGY frontier transcript repair pairs first so they are never truncated by max_pairs.
+    if superopt_gpu_dapo_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_superopt_gpu = DEFAULT_SUPEROPT_GPU_DAPO_PATH
+        else:
+            cand_gp = intake_dir.parent / "superopt_gpu_wins_dapo.jsonl"
+            cand_gc = intake_dir / "superopt_gpu_wins_dapo.jsonl"
+            resolved_superopt_gpu = cand_gp if cand_gp.is_file() else cand_gc
+    else:
+        resolved_superopt_gpu = superopt_gpu_dapo_path
+
+    if cere_math_rlvr_paths is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_cere_math = [DEFAULT_CERE_MATH_RLVR_PATH, DEFAULT_CERE_MATH_ORACLE_RLVR_PATH]
+        else:
+            resolved_cere_math = [
+                intake_dir / "cere_math_rlvr_pairs.jsonl",
+                intake_dir / "cere_math_oracle_rlvr.jsonl",
+            ]
+    else:
+        resolved_cere_math = list(cere_math_rlvr_paths)
+
+    # Break the teacher ceiling: prioritize verifier-backed super-teacher search
+    # (CPU/GPU WrongAcc==0 superopt wins, Compiler-as-Teacher RLVR, cere-math formal proofs)
+    # and AGY frontier trajectories ahead of pure local teacher distillation.
     m_superopt = _mine_from_superopt_wins(resolved_superopt)
+    for it in m_superopt:
+        it["verifier_backed"] = True
     by_source_counts["superopt_wins"] = len(m_superopt)
     raw_items.extend(m_superopt)
 
+    m_superopt_gpu = _mine_from_superopt_wins(resolved_superopt_gpu)
+    for it in m_superopt_gpu:
+        it["source"] = f"superopt_gpu:{resolved_superopt_gpu.name}"
+        it["verifier_backed"] = True
+    by_source_counts["superopt_gpu_wins"] = len(m_superopt_gpu)
+    raw_items.extend(m_superopt_gpu)
+
     m_curr_opt = _mine_from_compiler_curriculum_opt(resolved_curriculum_opt)
+    for it in m_curr_opt:
+        it["verifier_backed"] = True
     by_source_counts["compiler_curriculum_opt"] = len(m_curr_opt)
     raw_items.extend(m_curr_opt)
+
+    m_cere_math = _mine_from_cere_math_rlvr(resolved_cere_math)
+    by_source_counts["cere_math_rlvr"] = len(m_cere_math)
+    raw_items.extend(m_cere_math)
 
     m_agy = _mine_from_agy_frontier_dapo(resolved_agy_dapo)
     by_source_counts["agy_frontier"] = len(m_agy)
@@ -1024,7 +1165,12 @@ def mine_coding_failure_recoveries(
             concise_min_chars=DEFAULT_CONCISE_MIN_CHARS,
             concise_max_chars=max_think_chars,
         )
-        margin = round(chosen_rw["reward"] - rejected_rw["reward"], 4)
+        is_verifier_backed = bool(item.get("verifier_backed", False)) or any(
+            str(item.get("source") or "").startswith(p)
+            for p in ("superopt", "compiler_curriculum", "cere_math_rlvr")
+        )
+        margin = round(chosen_rw["reward"] - rejected_rw["reward"] + (0.35 if is_verifier_backed else 0.0), 4)
+        max_w = 2.5 if is_verifier_backed else 1.5
         curated_row: dict[str, Any] = {
             "pair_id": f"rsi_{key}",
             "source": item["source"],
@@ -1035,7 +1181,8 @@ def mine_coding_failure_recoveries(
             "chosen_reward": chosen_rw["reward"],
             "rejected_reward": rejected_rw["reward"],
             "reward_margin": margin,
-            "reward_weight": round(max(0.25, min(2.0, margin)), 4),
+            "reward_weight": round(max(0.25, min(max_w, margin)), 4),
+            "super_teacher_tier": "verifier_backed" if is_verifier_backed else "standard",
             "verified": bool(item.get("verified", True)),
             "wrong_acc": 0,
             "wrong_accepted": False,
@@ -1048,10 +1195,13 @@ def mine_coding_failure_recoveries(
         if len(curated) >= max_pairs:
             break
 
+    vb_count = sum(1 for p in curated if p.get("super_teacher_tier") == "verifier_backed")
     summary = {
         "raw_mined_total": len(raw_items),
         "deduped_curated_pairs": len(curated),
         "sources": by_source_counts,
+        "verifier_backed_count": vb_count,
+        "verifier_backed_share_pct": round(100.0 * vb_count / max(1, len(curated)), 2),
         "mean_reward_margin": round(
             sum(p["reward_margin"] for p in curated) / max(1, len(curated)), 4
         ),
@@ -1451,6 +1601,15 @@ def run_nightly_cycle(
         )
         promoted = True
 
+    adapter_capacity = update_looped_adapter_plateau_state(
+        state,
+        had_fresh_data=bool(new_pairs_delta >= max(1, min_new_pairs) and candidate_ckpt is not None),
+        promoted=promoted,
+        active_dir=active_dir,
+        fold_plan_path=(ledger_path.parent / "looped_v5_base_fold_plan.json"),
+        dry_run=dry_run,
+    )
+
     record: dict[str, Any] = {
         "schema": SCHEMA_LOOPED_RSI,
         "event": "cycle",
@@ -1463,6 +1622,7 @@ def run_nightly_cycle(
         "repo_bank": repo_bank_info,
         "base_weights_frozen": True,
         "adapter_target": "looped-qwen38-coder-v5-roi" if v5_roi_mode else "looped-qwen38-coder-268mb",
+        "adapter_capacity": adapter_capacity,
         "mining": mine_summary,
         "curriculum_repair_merge": repair_merge_summary,
         "eval_metrics": eval_metrics,
@@ -1499,20 +1659,39 @@ def evaluate_v5_e2e_promotion_gate(
     min_direct_parity: float = DEFAULT_V5_GATE_THRESHOLDS["direct_parity"],
     min_suite_c_acc: float = DEFAULT_V5_GATE_THRESHOLDS["suite_c_acc_min"],
     min_suite_a_pass: float = DEFAULT_V5_GATE_THRESHOLDS["suite_a_pass_min"],
+    graduated_saturated: bool = False,
+    graduated_wrong_acc: int = 0,
+    graduated_pass_rate: float | None = None,
+    incumbent_graduated_pass_rate: float | None = None,
+    min_graduated_pass_rate: float = 0.50,
 ) -> tuple[bool, list[str]]:
-    """Strict Frozen Suite A+B+C+D Promotion Gate for End-to-End v5 RSI.
+    """Strict Frozen Suite A+B+C+D + Signal #9 Auto-Graduated Promotion Gate for E2E v5 RSI.
 
     Hard invariants:
       1. `wrong_acc == 0`
       2. `direct_parity == 1.0` (`>= min_direct_parity`)
       3. `suite_c_acc >= 0.6939` (held-out Loopgate real bugs floor)
       4. `suite_a_pass >= 0.70` (frozen Suite A executable pass@1 floor)
+      5. When Signal #9 flags suite saturation (`>= 0.98` x3), require `graduated_wrong_acc == 0`
+         and non-regressing `graduated_pass_rate >= min_graduated_pass_rate`.
     """
     reasons: list[str] = []
     if int(wrong_acc) != 0:
         reasons.append(f"wrong_acc_nonzero({wrong_acc})")
     if float(direct_parity) < float(min_direct_parity) - 1e-9:
         reasons.append(f"direct_parity_below_floor({direct_parity:.4f}<{min_direct_parity:.4f})")
+    if _eval_grad is not None:
+        g_ok, g_reasons = _eval_grad.evaluate_graduated_promotion_gate(
+            saturated=graduated_saturated,
+            graduated_wrong_acc=graduated_wrong_acc,
+            graduated_pass_rate=graduated_pass_rate,
+            incumbent_graduated_pass_rate=incumbent_graduated_pass_rate,
+            min_graduated_pass_rate=min_graduated_pass_rate,
+        )
+        if not g_ok:
+            reasons.extend(g_reasons)
+    elif int(graduated_wrong_acc or 0) != 0:
+        reasons.append(f"graduated_wrong_acc={graduated_wrong_acc}!=0")
     if float(suite_c_acc) < float(min_suite_c_acc) - 1e-9:
         reasons.append(f"suite_c_acc_below_floor({suite_c_acc:.4f}<{min_suite_c_acc:.4f})")
     if float(suite_a_pass) < float(min_suite_a_pass) - 1e-9:

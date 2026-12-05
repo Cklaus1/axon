@@ -526,6 +526,9 @@ def run(
             root=REPO_ROOT, seen=set() if mode == "distill" else set(seen),
         )
     if mode in ("synth", "all"):
+        for r in synth:
+            r.setdefault("super_teacher_tier", "verifier_backed_synth")
+            r.setdefault("sample_weight", 2.0)
         records += synth
         summary["synth"] = len(synth)
     if mode in ("distill", "all"):
@@ -559,9 +562,36 @@ def run(
                 attempted_ids=newly_attempted,
             )
             pairs = [p for p in pairs if p["task_id"] not in seen]
+            for p in pairs:
+                p.setdefault("super_teacher_tier", "teacher_distill")
+                p.setdefault("sample_weight", 1.0)
             records += pairs
             summary["distill"] = len(pairs)
             summary["distill_stats"] = d_stats
+            # Teacher-ceiling detection: when student already agrees with teacher >= 85%,
+            # shift bonus budget to verifier-backed compiler-fix synthesis (which can exceed teacher).
+            st_ok = int(d_stats.get("student_ok") or 0)
+            st_agreed = int(d_stats.get("student_agreed") or 0)
+            agreement_rate = round(st_agreed / st_ok, 4) if st_ok > 0 else 0.0
+            summary["teacher_agreement_rate"] = agreement_rate
+            teacher_ceiling = (st_ok >= 10 and agreement_rate >= 0.85)
+            summary["teacher_ceiling_reached"] = teacher_ceiling
+            if teacher_ceiling and mode == "all":
+                bonus_seen = set(seen) | {str(r.get("task_id") or "") for r in records}
+                bonus_synth = generate_synth_records(
+                    sources,
+                    max_pairs=max(1, max_pairs // 2),
+                    axon_bin=axon_bin,
+                    cmd_fn=cmd_fn,
+                    root=REPO_ROOT,
+                    seen=bonus_seen,
+                )
+                for r in bonus_synth:
+                    r["super_teacher_tier"] = "verifier_backed_synth_ceiling_shift"
+                    r["sample_weight"] = 2.5
+                records += bonus_synth
+                summary["synth"] += len(bonus_synth)
+                summary["bonus_verifier_synth"] = len(bonus_synth)
             if newly_attempted:
                 _save_attempted_ids(out, attempted_before | set(newly_attempted))
     if not dry_run:

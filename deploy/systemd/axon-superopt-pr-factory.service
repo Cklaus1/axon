@@ -6,6 +6,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/home/cklaus/projects/axon
+Environment="HOME=/root"
 Environment="PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_superopt_pr_factory.py --apply --max-tickets 2
 Nice=15
