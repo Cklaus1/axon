@@ -1,0 +1,17 @@
+[Unit]
+Description=CERE-Math Level-4 Meta-RSI Engine (Atomic Epoch CAS/ABBA, S2->S1 Distill, Adversarial Frontier, SVD Consolidation, Bounded Meta-RSI)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/cere_math_rsi_v4_meta.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment=PYTHONPATH=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/cere_math_rsi_v4_meta.py --out-dir /var/lib/axon-forge/cere-math-rsi-v4-meta
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=2G
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal
