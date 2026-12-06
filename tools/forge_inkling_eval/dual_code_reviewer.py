@@ -27,6 +27,7 @@ import hashlib
 import json
 import re
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -112,6 +113,77 @@ def run_static_diff_checks(diff_text: str) -> dict[str, Any]:
     }
 
 
+_VERIFY_FORBIDDEN = ("cere-t4", ":18307", "prod-t4", "gpu1")
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_MD_BOLDED_VERDICT_RE = re.compile(r"\*\*\s*VERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED|WARN)\s*\*\*", re.IGNORECASE)
+
+
+def _extract_verdict_clean(text: str) -> str:
+    """Extract verdict from reviewer text: strip <think> blocks, then honor markdown-bolded
+    **VERDICT: APPROVE** / **VERDICT: CHANGES_REQUESTED** lines; fall back to ndv.extract_verdict."""
+    t = _THINK_RE.sub("", str(text or ""))
+    matches = _MD_BOLDED_VERDICT_RE.findall(t)
+    if matches:
+        return matches[-1].upper()
+    return ndv.extract_verdict({"response": t})
+
+
+def run_verification_commands(
+    verify_cmds: list[str],
+    cwd: Path | None = None,
+    timeout_s: int = 180,
+) -> dict[str, Any]:
+    """Run executable verification commands BEFORE the dual-review model calls.
+
+    Refuses any command mentioning cere-t4, :18307, prod-t4, or gpu1 (GPU 1 safety invariant).
+    Each command runs via subprocess.run(shell=True); TimeoutExpired is recorded as rc=124.
+    Returns {ok: all-ok, count, failed_count, results: [{cmd, rc, ok, latency_ms, output_tail}]}.
+    """
+    if not verify_cmds:
+        return {"ok": True, "count": 0, "failed_count": 0, "results": []}
+    for cmd in verify_cmds:
+        low = str(cmd).lower()
+        if any(tok in low for tok in _VERIFY_FORBIDDEN):
+            raise ValueError(f"Refusing forbidden verify command (mentions cere-t4/:18307/prod-t4/gpu1): {cmd!r}")
+    results: list[dict[str, Any]] = []
+    for cmd in verify_cmds:
+        t0 = time.perf_counter()
+        rc: int | None = None
+        output_tail = ""
+        try:
+            proc = subprocess.run(
+                str(cmd),
+                shell=True,
+                cwd=str(cwd) if cwd is not None else None,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            rc = proc.returncode
+            output_tail = ((proc.stdout or "") + (proc.stderr or ""))[-500:]
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            out_raw = exc.stdout or ""
+            err_raw = exc.stderr or ""
+            if isinstance(out_raw, bytes):
+                out_raw = out_raw.decode("utf-8", errors="replace")
+            if isinstance(err_raw, bytes):
+                err_raw = err_raw.decode("utf-8", errors="replace")
+            output_tail = (out_raw + err_raw)[-500:]
+        ok = rc == 0
+        results.append({
+            "cmd": str(cmd),
+            "rc": rc,
+            "ok": ok,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "output_tail": output_tail,
+        })
+    failed = sum(1 for r in results if not r["ok"])
+    return {"ok": failed == 0, "count": len(results), "failed_count": failed, "results": results}
+
+
+
 def _call_local_fusen_reviewer(
     diff_text: str,
     summary: str,
@@ -124,9 +196,9 @@ def _call_local_fusen_reviewer(
     if "18307" in endpoint or "cere-t4" in endpoint.lower():
         raise ValueError(f"Refusing GPU 1 endpoint for local reviewer: {endpoint}")
     t0 = time.perf_counter()
-    # Keep local review prompt safely within 32K Fusen context ceiling
-    clipped_diff = diff_text[:28000]
-    static_note = json.dumps(static_report.get("findings") or [])[:1200]
+    # Keep local review prompt concise so Fusen never exhausts thinking tokens before emitting VERDICT
+    clipped_diff = diff_text[:8000]
+    static_note = json.dumps(static_report.get("findings") or [])[:1000]
     user_content = (
         f"{REVIEW_RUBRIC}\n\n"
         f"static pre-check findings: {static_note}\n"
@@ -136,10 +208,10 @@ def _call_local_fusen_reviewer(
     payload = {
         "model": model,
         "temperature": 0,
-        "max_tokens": 2048,
+        "max_tokens": 4096,
         "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
-            {"role": "system", "content": "You are a precise code reviewer. Always end with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."},
+            {"role": "system", "content": "Be brief (<=6 lines, minimal reasoning). Always end with standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."},
             {"role": "user", "content": user_content},
         ],
     }
@@ -153,8 +225,9 @@ def _call_local_fusen_reviewer(
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             doc = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = ((doc.get("choices") or [{}])[0].get("message") or {})
-        text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
-        verdict = ndv.extract_verdict({"response": text})
+        raw_text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+        text = _THINK_RE.sub("", raw_text).strip()
+        verdict = _extract_verdict_clean(text)
         return {
             "ok": True,
             "verdict": verdict,
@@ -225,8 +298,11 @@ def _harvest_disagreement(
     """Write a zero-contamination DPO/RLVR pair (chosen=Neon, rejected=Local) when reviewers disagree."""
     neon_txt = str(neon_res.get("response_text") or "").strip()
     local_txt = str(local_res.get("response_text") or "").strip()
-    if not neon_txt or not local_txt:
+    # Even when local_txt is empty/truncated (causing WARN), substitute marker so ALL disagreements are harvested
+    if not neon_txt:
         return False
+    if not local_txt:
+        local_txt = "[LOCAL_EMPTY_OR_TRUNCATED_WARN]"
     if _is_contaminated(diff_text, summary, neon_txt, local_txt):
         return False
     prompt = f"{REVIEW_RUBRIC}\n\ntest summary: {summary}\n\ngit diff:\n{diff_text[:24000]}"
@@ -234,11 +310,14 @@ def _harvest_disagreement(
     if dedup in _load_existing_distill_hashes(distill_path):
         return False
     distill_path.parent.mkdir(parents=True, exist_ok=True)
+    # Determine priority: critical_false_approve for false approve, parse_warn_gap for WARN vs anything, else false_reject
+    local_verdict = local_res.get("verdict")
+    priority = "critical_false_approve" if false_approve else ("parse_warn_gap" if local_verdict == "WARN" else "false_reject")
     row = {
         "schema": "axon.dual_review.distill_rlvr/1",
         "ts_et": _now_et(),
         "dedup_sha256": dedup,
-        "priority": "critical_false_approve" if false_approve else "false_reject",
+        "priority": priority,
         "false_approve": false_approve,
         "neon_verdict": neon_res.get("verdict"),
         "local_verdict": local_res.get("verdict"),
@@ -320,6 +399,8 @@ def run_dual_review(
     history_path: Path = DEFAULT_HISTORY_PATH,
     distill_path: Path = DEFAULT_DISTILL_PATH,
     summary_json_path: Path = DEFAULT_SUMMARY_JSON,
+    verify_cmds: list[str] | None = None,
+    verify_cwd: Path | None = None,
     local_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     neon_fn: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -327,15 +408,35 @@ def run_dual_review(
     t0 = time.perf_counter()
     static_report = run_static_diff_checks(diff_text)
 
+    # Run verification commands BEFORE reviewers (fail-closed gate)
+    verify_report: dict[str, Any] | None = None
+    if verify_cmds is not None and len(verify_cmds) > 0:
+        verify_report = run_verification_commands(verify_cmds, cwd=verify_cwd, timeout_s=180)
+        # Build verification block for summary (append to BOTH reviewers' view)
+        _ver_lines: list[str] = ["\n[VERIFICATION BLOCK]"]
+        _ver_lines.append(f"VERIFY_OK={str(verify_report['ok']).upper()}")
+        _ver_lines.append(f"count={verify_report['count']} failed_count={verify_report['failed_count']}")
+        for r in verify_report.get("results", []):
+            _ver_lines.append(f"- {r['cmd'][:80]}: rc={r['rc']} ok={r['ok']} latency_ms={r['latency_ms']}")
+            tail = (r.get('output_tail') or "")[:200]
+            if tail:
+                _ver_lines.append(f"  tail: {tail}")
+        verify_block = "\n".join(_ver_lines)
+    else:
+        verify_report = None
+        verify_block = ""
+
+    effective_summary = f"{summary}{verify_block}" if verify_block else summary
+
     def _run_local() -> dict[str, Any]:
         if local_fn is not None:
-            return local_fn(diff_text, summary, static_report)
-        return _call_local_fusen_reviewer(diff_text, summary, static_report, endpoint=fusen_endpoint, model=fusen_model)
+            return local_fn(diff_text, effective_summary, static_report)
+        return _call_local_fusen_reviewer(diff_text, effective_summary, static_report, endpoint=fusen_endpoint, model=fusen_model)
 
     def _run_neon() -> dict[str, Any]:
         if neon_fn is not None:
-            return neon_fn(diff_text, summary)
-        return _call_neon_reviewer(diff_text, summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
+            return neon_fn(diff_text, effective_summary)
+        return _call_neon_reviewer(diff_text, effective_summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fut_local = pool.submit(_run_local)
@@ -349,8 +450,10 @@ def run_dual_review(
     false_approve = bool(lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_reject = bool(lv == ndv.VERDICT_CHANGES_REQUESTED and nv == ndv.VERDICT_APPROVE)
 
-    # Fail-closed final verdict: static blockers override, otherwise Neon is authoritative until graduation
+    # Fail-closed final verdict: static blockers override, verify failures override, otherwise Neon is authoritative until graduation
     if not static_report["ok"]:
+        final_verdict = ndv.VERDICT_CHANGES_REQUESTED
+    elif verify_report is not None and not verify_report.get("ok"):
         final_verdict = ndv.VERDICT_CHANGES_REQUESTED
     else:
         final_verdict = nv
@@ -376,6 +479,8 @@ def run_dual_review(
         "local_ok": bool(local_res.get("ok")),
         "local_verdict": lv,
         "local_latency_ms": local_res.get("latency_ms"),
+        "verify_ok": verify_report["ok"] if verify_report else None,
+        "verify_results": verify_report.get("results", []) if verify_report else None,
         "neon_ok": bool(neon_res.get("ok")),
         "neon_verdict": nv,
         "neon_latency_ms": neon_res.get("latency_ms"),
@@ -456,6 +561,50 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(out2["stats"]["distill_pairs_harvested"], 1)
             self.assertFalse(out2["stats"]["ready_for_local_graduation"])
 
+            # 4. run_verification_commands: passing + failing command -> fail-closed CHANGES_REQUESTED even when both LLMs say APPROVE
+            out3 = run_dual_review(
+                "+++ b/tools/ok.py\n@@ -1 +1 @@\n+x = 1\n",
+                "1/1 test",
+                history_path=hist,
+                distill_path=distill,
+                summary_json_path=summ_p,
+                verify_cmds=["echo ok", "exit 1"],  # second command fails
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 1100.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 21000.0},
+            )
+            self.assertFalse(out3["receipt"]["verify_ok"])
+            self.assertEqual(out3["receipt"]["final_verdict"], "CHANGES_REQUESTED")
+
+            # 5. _extract_verdict_clean with <think>...</think> and **VERDICT: APPROVE**
+            from dual_code_reviewer import _extract_verdict_clean
+            text_with_think = "<think>Let me analyze this diff...\n</think>\n\n**VERDICT: APPROVE**"
+            self.assertEqual(_extract_verdict_clean(text_with_think), "APPROVE")
+            text_with_think_changes = "<think>Thinking about edge cases...\n</think>\n\n**VERDICT: CHANGES_REQUESTED**"
+            self.assertEqual(_extract_verdict_clean(text_with_think_changes), "CHANGES_REQUESTED")
+
+            # 6. WARN disagreement still harvesting a distill pair (parse_warn_gap priority)
+            out4 = run_dual_review(
+                "+++ b/tools/ok.py\n@@ -1 +1 @@\n+x = 1\n",
+                "1/1 test",
+                history_path=hist,
+                distill_path=distill,
+                summary_json_path=summ_p,
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "WARN", "response_text": "", "latency_ms": 100.0},  # empty response -> WARN
+                neon_fn=lambda d, s: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 21000.0},
+            )
+            self.assertTrue(out4["receipt"]["distill_harvested"])
+            # Check that the distill file has the WARN disagreement with parse_warn_gap priority
+            rows = distill.read_text(encoding="utf-8").strip().split("\n")
+            warn_row = None
+            for r in rows:
+                if r.strip():
+                    obj = json.loads(r)
+                    if obj.get("local_verdict") == "WARN":
+                        warn_row = obj
+                        break
+            self.assertIsNotNone(warn_row)
+            self.assertEqual(warn_row.get("priority"), "parse_warn_gap")
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -467,6 +616,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--neon-endpoint", default=ndv.DEFAULT_ENDPOINT)
     ap.add_argument("--neon-effort", default="medium")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--verify-cmd", action="append", default=[], help="Verification command to run before reviewers (repeatable)")
+    ap.add_argument("--verify-cwd", type=Path, default=None, help="Working directory for verification commands")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -480,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
         fusen_model=args.fusen_model,
         neon_endpoint=args.neon_endpoint,
         neon_effort=args.neon_effort,
+        verify_cmds=args.verify_cmd if args.verify_cmd else None,
+        verify_cwd=args.verify_cwd,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
@@ -487,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
         r = res["receipt"]
         s = res["stats"]
         print(
-            f"dual-review: final={r['final_verdict']} | local={r['local_verdict']} ({r['local_latency_ms']}ms) "
+            f"dual-review: final={r['final_verdict']} | verify_ok={r.get('verify_ok')} | local={r['local_verdict']} ({r['local_latency_ms']}ms) "
             f"| neon={r['neon_verdict']} ({r['neon_latency_ms']}ms) | agreed={r['agreed']} "
             f"| false_approve={r['false_approve']} | distill_harvested={r['distill_harvested']} "
             f"| rolling_agree={s['agreement_rate_pct']}% ({s['window_reviews']} reviews, grad={s['ready_for_local_graduation']})"

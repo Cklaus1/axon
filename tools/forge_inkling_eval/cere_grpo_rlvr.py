@@ -31,6 +31,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
+import urllib.request
+import urllib.error
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/cere_grpo_online_rlvr.jsonl")
@@ -55,12 +57,58 @@ def is_holdout_contaminated(*texts: str) -> bool:
     return any(tok in joined for tok in HOLDOUT_FORBIDDEN)
 
 
-def compute_group_advantages(rewards: list[float], eps: float = 1e-8) -> tuple[list[float], bool]:
-    """Compute GRPO group-relative advantages; returns `(advantages, has_signal)`.
+def compute_dr_grpo_advantages(
+    rewards: list[float],
+    token_lengths: list[int] | None = None,
+    *,
+    filter_zero_var: bool = True,
+    eps_low: float = 0.20,
+    eps_high: float = 0.28,
+) -> dict[str, Any]:
+    """Compute Dr. GRPO / DAPO length-debiased advantages (mean-centered WITHOUT std division).
 
-    When all rollouts in a group have identical reward (`std < 1e-8`), `has_signal` is False
-    so degenerate all-0 / all-1 groups are skipped without noisy gradients.
+    - Mean-centers rewards to remove difficulty bias (no std division).
+    - Optional length normalization via L^p scaling when token_lengths provided.
+    - Flags zero_variance=True when max(rewards) - min(rewards) < 1e-8 (DAPO dynamic sampling skip).
+    - Returns {advantages, mean_reward, std_reward, zero_variance, skip_group, clip_range}.
     """
+    if len(rewards) < 2:
+        return {
+            "advantages": [0.0 for _ in rewards],
+            "mean_reward": statistics.mean(rewards) if rewards else 0.0,
+            "std_reward": 0.0,
+            "zero_variance": True,
+            "skip_group": filter_zero_var,
+            "clip_range": [1.0 - eps_low, 1.0 + eps_high],
+        }
+
+    mu = statistics.mean(rewards)
+    var = sum((r - mu) ** 2 for r in rewards) / len(rewards)
+    sd = math.sqrt(var)
+    zero_var = sd < 1e-8 or (max(rewards) - min(rewards)) < 1e-8
+
+    # Mean-centered advantages (no std division) to remove difficulty bias
+    centered = [round(r - mu, 6) for r in rewards]
+
+    # Optional length normalization (Dr. GRPO / DAPO style)
+    if token_lengths and len(token_lengths) == len(rewards):
+        lengths = [max(1, l) for l in token_lengths]
+        max_len = max(lengths)
+        norm_factors = [l / max_len for l in lengths]
+        centered = [round(c * nf, 6) for c, nf in zip(centered, norm_factors)]
+
+    return {
+        "advantages": centered,
+        "mean_reward": round(mu, 6),
+        "std_reward": round(sd, 6),
+        "zero_variance": zero_var,
+        "skip_group": filter_zero_var and zero_var,
+        "clip_range": [1.0 - eps_low, 1.0 + eps_high],
+    }
+
+
+def compute_group_advantages(rewards: list[float], eps: float = 1e-8) -> tuple[list[float], bool]:
+    """Legacy GRPO group-relative advantages; returns `(advantages, has_signal)`."""
     if len(rewards) < 2:
         return [0.0 for _ in rewards], False
     mu = statistics.mean(rewards)
@@ -69,6 +117,56 @@ def compute_group_advantages(rewards: list[float], eps: float = 1e-8) -> tuple[l
     if sd < 1e-8:
         return [0.0 for _ in rewards], False
     return [round((r - mu) / (sd + eps), 6) for r in rewards], True
+
+
+def hot_sync_lora_to_cered(
+    adapter_dir: Path,
+    *,
+    endpoint: str = "http://127.0.0.1:18309/v1/load_lora_adapter",
+    adapter_name: str = "axon-grpo-live",
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Hot-sync LoRA adapter to cered-v50 on GPU 0 (strictly refuses GPU 1).
+
+    - Refuses GPU 1 endpoints (:18307 / cere-t4 / prod-t4 / gpu1) with ValueError.
+    - POSTs {lora_name, lora_path} to cered-v50 on GPU 0.
+    - Handles both JSON and plain-text HTTP 200 responses.
+    - Measures latency_ms and returns status dict.
+    """
+    low = endpoint.lower()
+    for bad in FORBIDDEN_GPU1_TOKENS:
+        if bad in low:
+            raise ValueError(f"hot_sync_lora_to_cered unconditionally refuses GPU 1 endpoint: {endpoint}")
+
+    if not adapter_dir.is_dir():
+        return {"status": "error", "error": f"adapter_dir not found: {adapter_dir}", "latency_ms": 0.0}
+
+    payload = {"lora_name": adapter_name, "lora_path": str(adapter_dir.resolve())}
+    json_data = json.dumps(payload).encode("utf-8")
+
+    start_ms = datetime.now(ET).timestamp() * 1000
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            data=json_data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8")
+            latency_ms = datetime.now(ET).timestamp() * 1000 - start_ms
+            try:
+                result = json.loads(raw)
+            except json.JSONDecodeError:
+                result = {"status": "ok", "message": raw.strip()}
+            result["latency_ms"] = round(latency_ms, 2)
+            return result
+    except urllib.error.HTTPError as e:
+        latency_ms = datetime.now(ET).timestamp() * 1000 - start_ms
+        return {"status": "error", "http_code": e.code, "reason": str(e), "latency_ms": round(latency_ms, 2)}
+    except Exception as e:
+        latency_ms = datetime.now(ET).timestamp() * 1000 - start_ms
+        return {"status": "error", "exception": str(e), "latency_ms": round(latency_ms, 2)}
 
 
 def grpo_surrogate_loss(
@@ -261,7 +359,7 @@ class _SelfTest(unittest.TestCase):
             advantages=[1.0, -1.0],
         )
         self.assertGreaterEqual(ls["kl_penalty"], 0.0)
-        self.assertLess(ls["policy_loss"], 0.0)  # moving toward positive-adv rollout lowers loss
+        self.assertLess(ls["policy_loss"], 0.0)
 
         # 4. Full batch with holdout rejection + degenerate group skip + clean export
         with tempfile.TemporaryDirectory() as td:
@@ -292,16 +390,61 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(res["skipped_zero_variance"], 1)
             self.assertEqual(res["blocked_holdout"], 1)
 
+    def test_dr_grpo_advantages_and_hot_sync_gpu1_refusal(self) -> None:
+        # 1. Dr. GRPO zero-variance filtering
+        dr_result = compute_dr_grpo_advantages([0.5, 0.5, 0.5, 0.5])
+        self.assertTrue(dr_result["zero_variance"])
+        self.assertTrue(dr_result["skip_group"])
+        self.assertEqual(dr_result["mean_reward"], 0.5)
+        self.assertEqual(dr_result["std_reward"], 0.0)
+
+        # 2. Dr. GRPO non-zero variance with mean-centered advantages (no std division)
+        dr_result = compute_dr_grpo_advantages([1.0, 0.8, 0.6, 0.4])
+        self.assertFalse(dr_result["zero_variance"])
+        self.assertFalse(dr_result["skip_group"])
+        # Mean is 0.7, so centered: [0.3, 0.1, -0.1, -0.3]
+        self.assertEqual(dr_result["advantages"], [0.3, 0.1, -0.1, -0.3])
+
+        # 3. Clip-higher bounds [0.80, 1.28] with default eps_low=0.20, eps_high=0.28
+        dr_result = compute_dr_grpo_advantages([1.0, 0.0], eps_low=0.20, eps_high=0.28)
+        self.assertEqual(dr_result["clip_range"], [0.80, 1.28])
+
+        # 4. hot_sync_lora_to_cered GPU 1 refusal (hermetic, no live HTTP)
+        with self.assertRaises(ValueError):
+            hot_sync_lora_to_cered(Path("/tmp/fake"), endpoint="http://127.0.0.1:18307/v1/load_lora_adapter")
+        with self.assertRaises(ValueError):
+            hot_sync_lora_to_cered(Path("/tmp/fake"), endpoint="http://127.0.0.1:18309/v1/load_lora_adapter?gpu=gpu1")
+
+        # 5. hot_sync_lora_to_cered valid GPU 0 endpoint (hermetic, returns error for non-existent dir)
+        result = hot_sync_lora_to_cered(Path("/nonexistent/path"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("adapter_dir not found", result.get("error", ""))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--dr-grpo", action=argparse.BooleanOptionalAction, default=True, help="Use Dr. GRPO length-debiased advantages (default: True)")
+    ap.add_argument("--hot-sync-adapter", type=str, default=None, help="Path to LoRA adapter directory for hot-sync to cered-v50 GPU 0")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
-    print(json.dumps({"status": "ready", "default_out": str(DEFAULT_OUT_JSONL)}, indent=2))
+
+    # Handle hot-sync adapter if provided
+    if args.hot_sync_adapter:
+        try:
+            result = hot_sync_lora_to_cered(Path(args.hot_sync_adapter))
+            print(json.dumps(result, indent=2))
+            if result.get("status") == "error":
+                return 1
+        except ValueError as e:
+            print(json.dumps({"status": "error", "error": str(e)}, indent=2))
+            return 1
+        return 0
+
+    print(json.dumps({"status": "ready", "default_out": str(DEFAULT_OUT_JSONL), "dr_grpo_enabled": args.dr_grpo}, indent=2))
     return 0
 
 

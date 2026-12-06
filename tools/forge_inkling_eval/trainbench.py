@@ -390,12 +390,11 @@ def run_track_b_scratch_benchmark(
         (2.300652019954817 / 1.01, -1.6689039845747493 / 1.01**3, 0.4188073119525673 / 1.01**5),
     )
 
-    def _polar_express_ns5(G: torch.Tensor) -> torch.Tensor:
+    def _polar_express_ns5_eager(G: torch.Tensor) -> torch.Tensor:
         """Polar Express 5-step orthogonalization (a, b, c quintic coefficients per step)."""
         # Reference: The Polar Express, ICLR 2026 (arXiv:2505.16932v5); quintic coefficients for
         # unit target spectrum, \ell = 1e-3 composition (see _POLAR_EXPRESS_COEFFS above).
-
-        X = G.float()
+        X = G.bfloat16() if G.device.type == "cuda" else G.float()
         tr = X.shape[0] > X.shape[1]
         if tr:
             X = X.T
@@ -405,6 +404,14 @@ def run_track_b_scratch_benchmark(
             B = b * A + c * (A @ A)
             X = a * X + B @ X
         return (X.T if tr else X).to(G.dtype)
+
+    if dev.type == "cuda":
+        try:
+            _polar_express_ns5 = torch.compile(_polar_express_ns5_eager, dynamic=True)
+        except Exception:
+            _polar_express_ns5 = _polar_express_ns5_eager
+    else:
+        _polar_express_ns5 = _polar_express_ns5_eager
 
     # Back-compat alias kept so any external callers still resolve.
     _zeropower_ns5 = _polar_express_ns5

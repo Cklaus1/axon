@@ -2127,7 +2127,7 @@ def run_worker_cycle(
     state = load_worker_state(state_path)
     # Auto-clear stale error cooldowns whenever the installed axon-polyglot binary changes
     try:
-        bin_p = Path(polyglot_bin)
+        bin_p = Path(axon_polyglot_bin)
         if bin_p.is_file():
             cur_bin_sha = hashlib.sha256(bin_p.read_bytes()).hexdigest()[:16]
             prev_bin_sha = str(state.get("last_polyglot_sha256") or "")

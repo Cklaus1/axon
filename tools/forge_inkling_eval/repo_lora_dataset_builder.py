@@ -433,12 +433,49 @@ def _tokenize_example(
     return ids, mask
 
 
+
+
+def pad_packed_sequence_to_bucket(
+    input_ids: list[int],
+    labels: list[int],
+    pad_token_id: int,
+    buckets: tuple[int, ...] = (1024, 2048, 3072, 4096),
+) -> tuple[list[int], list[int], bool]:
+    """Pad input_ids and labels to the smallest bucket >= len(input_ids).
+
+    Returns (padded_ids, padded_labels, pad_added) where pad_added is True if padding was needed.
+    Labels are padded with -100 on tail tokens; loss_mask tokens are left untouched.
+    If len(input_ids) > max(buckets), no-op is performed.
+    """
+    if not input_ids:
+        return list(input_ids), list(labels), False
+
+    seq_len = len(input_ids)
+    max_bucket = max(buckets) if buckets else 0
+
+    # No-op if sequence exceeds max bucket
+    if seq_len > max_bucket:
+        return list(input_ids), list(labels), False
+
+    # Find smallest bucket >= seq_len
+    target_len = next((b for b in sorted(buckets) if b >= seq_len), None)
+    if target_len is None or target_len == seq_len:
+        return list(input_ids), list(labels), False
+
+    pad_len = target_len - seq_len
+    padded_ids = list(input_ids) + [pad_token_id] * pad_len
+    # Labels padded with -100 on tail tokens (loss tokens untouched)
+    padded_labels = list(labels) + [-100] * pad_len
+    return padded_ids, padded_labels, True
+
 def pack_tokenized_examples(
     tokenized: list[tuple[str, list[int], list[int]]],
     *,
     pack_tokens: int = 4096,
     seed: int = 42,
     strategy: str = "ffd",
+    pad_buckets: tuple[int, ...] = (),
+    pad_token_id: int = 0,
 ) -> list[dict[str, Any]]:
     """Pack short tokenized Q&As into `<= pack_tokens` sequences preserving exact per-turn loss_mask.
 
@@ -488,41 +525,54 @@ def pack_tokenized_examples(
             else:
                 bins.append((list(ids), list(mask), [ex_id]))
         rng.shuffle(bins)
-        return [
-            {"id": f"pack/{idx:04d}", "ids": b_ids, "mask": b_mask, "n_packed": len(b_mem), "members": b_mem}
+        packed = [
+            {"id": f"pack/{idx:04d}", "ids": b_ids, "mask": b_mask, "n_packed": len(b_mem), "members": b_mem, "pad_added": 0}
             for idx, (b_ids, b_mask, b_mem) in enumerate(bins)
         ]
+    else:
+        # Greedy sequential packing
+        items = list(clean)
+        rng.shuffle(items)
+        packed = []
+        cur_ids: list[int] = []
+        cur_mask: list[int] = []
+        cur_members: list[str] = []
+        chunk_idx = 0
 
-    # Greedy sequential packing
-    items = list(clean)
-    rng.shuffle(items)
-    packed: list[dict[str, Any]] = []
-    cur_ids: list[int] = []
-    cur_mask: list[int] = []
-    cur_members: list[str] = []
-    chunk_idx = 0
+        def _flush() -> None:
+            nonlocal chunk_idx, cur_ids, cur_mask, cur_members
+            if not cur_ids:
+                return
+            packed.append({
+                "id": f"pack/{chunk_idx:04d}",
+                "ids": cur_ids,
+                "mask": cur_mask,
+                "n_packed": len(cur_members),
+                "members": cur_members,
+                "pad_added": 0,
+            })
+            chunk_idx += 1
+            cur_ids, cur_mask, cur_members = [], [], []
 
-    def _flush() -> None:
-        nonlocal chunk_idx, cur_ids, cur_mask, cur_members
-        if not cur_ids:
-            return
-        packed.append({
-            "id": f"pack/{chunk_idx:04d}",
-            "ids": cur_ids,
-            "mask": cur_mask,
-            "n_packed": len(cur_members),
-            "members": cur_members,
-        })
-        chunk_idx += 1
-        cur_ids, cur_mask, cur_members = [], [], []
+        for ex_id, ids, mask in items:
+            if cur_ids and len(cur_ids) + len(ids) > pack_tokens:
+                _flush()
+            cur_ids.extend(ids)
+            cur_mask.extend(mask)
+            cur_members.append(ex_id)
+        _flush()
 
-    for ex_id, ids, mask in items:
-        if cur_ids and len(cur_ids) + len(ids) > pack_tokens:
-            _flush()
-        cur_ids.extend(ids)
-        cur_mask.extend(mask)
-        cur_members.append(ex_id)
-    _flush()
+    # Apply fixed-length bucket padding AFTER packing so GPU training hits a small fixed set of shapes
+    if pad_buckets:
+        sorted_buckets = tuple(sorted(b for b in pad_buckets if b > 0))
+        for item in packed:
+            cur_len = len(item["ids"])
+            target = next((b for b in sorted_buckets if b >= cur_len), None)
+            if target is not None and target > cur_len:
+                pad_n = target - cur_len
+                item["ids"] = item["ids"] + [pad_token_id] * pad_n
+                item["mask"] = item["mask"] + [0] * pad_n
+                item["pad_added"] = pad_n
     return packed
 
 
@@ -557,6 +607,7 @@ def write_agent_lora_encoded_dir(
     offset = 0
     total_tokens = 0
     total_loss_tokens = 0
+    total_pad_bucket_tokens = 0
     index_rows: list[str] = []
 
     with tok_path.open("wb") as ft:
@@ -588,6 +639,7 @@ def write_agent_lora_encoded_dir(
             offset += n
             total_tokens += n
             total_loss_tokens += lt
+            total_pad_bucket_tokens += int(item.get("pad_added", 0))
 
     idx_text = "\n".join(index_rows) + ("\n" if index_rows else "")
     idx_path.write_text(idx_text, encoding="utf-8")
@@ -603,6 +655,7 @@ def write_agent_lora_encoded_dir(
         "pack_fill_pct": round((total_tokens / max(1, len(index_rows) * length_cap)) * 100.0, 2) if index_rows else 0.0,
         "tokens_sha256": tok_sha,
         "index_sha256": idx_sha,
+        "pad_bucket_tokens": total_pad_bucket_tokens,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
@@ -633,6 +686,7 @@ def build_repo_lora_dataset(
     changed_files: list[str] | None = None,
     base_jsonl: Path | None = None,
     seed: int = 42,
+    pad_buckets: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     _assert_safe_out_dir(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -721,8 +775,14 @@ def build_repo_lora_dataset(
         enc = encode_fn if encode_fn is not None else _load_hf_encoder(tokenizer_dir)
         train_tok = [(ex["id"], *_tokenize_example(ex, enc)) for ex in train_raw]
         val_tok = [(ex["id"], *_tokenize_example(ex, enc)) for ex in val_raw]
-        train_packed = pack_tokenized_examples(train_tok, pack_tokens=pack_tokens, seed=seed, strategy=pack_strategy)
-        val_packed = pack_tokenized_examples(val_tok, pack_tokens=pack_tokens, seed=seed + 1, strategy=pack_strategy)
+        train_packed = pack_tokenized_examples(
+            train_tok, pack_tokens=pack_tokens, seed=seed, strategy=pack_strategy,
+            pad_buckets=pad_buckets, pad_token_id=248046,
+        )
+        val_packed = pack_tokenized_examples(
+            val_tok, pack_tokens=pack_tokens, seed=seed + 1, strategy=pack_strategy,
+            pad_buckets=pad_buckets, pad_token_id=248046,
+        )
         encoded_train_manifest = write_agent_lora_encoded_dir(
             train_packed, out_dir / "encoded_train", repo_root=repo_root, length_cap=max(4096, pack_tokens)
         )
@@ -876,6 +936,43 @@ class _SelfTest(unittest.TestCase):
             self.assertGreater(sc["arm_b_vs_a_turn_speedup"], 5.0)
             self.assertTrue(sc["promote_repo_lora"])
 
+    def test_pad_packed_sequence_to_bucket(self) -> None:
+        """Verify pad_packed_sequence_to_bucket pads 3864 -> 4096 with labels=-100 on all 232 padded tokens."""
+        input_ids = list(range(3864))
+        labels = list(range(3864))
+        pad_token_id = 0
+
+        padded_ids, padded_labels, pad_added = pad_packed_sequence_to_bucket(
+            input_ids, labels, pad_token_id, buckets=(1024, 2048, 3072, 4096)
+        )
+
+        # Should pad to 4096
+        self.assertEqual(len(padded_ids), 4096)
+        self.assertEqual(len(padded_labels), 4096)
+        self.assertTrue(pad_added)
+
+        # Original tokens preserved
+        self.assertEqual(padded_ids[:3864], input_ids)
+        self.assertEqual(padded_labels[:3864], labels)
+
+        # Padded tail: pad_token_id for ids, -100 for labels
+        self.assertEqual(padded_ids[3864:], [pad_token_id] * 232)
+        self.assertEqual(padded_labels[3864:], [-100] * 232)
+
+        # No-op when sequence exceeds max bucket
+        oversized = list(range(5000))
+        o_labels = list(range(5000))
+        o_ids, o_labels_out, o_added = pad_packed_sequence_to_bucket(oversized, o_labels, pad_token_id)
+        self.assertFalse(o_added)
+        self.assertEqual(len(o_ids), 5000)
+
+        # No-op when already at bucket boundary
+        exact = list(range(2048))
+        e_labels = list(range(2048))
+        e_ids, e_labels_out, e_added = pad_packed_sequence_to_bucket(exact, e_labels, pad_token_id, buckets=(1024, 2048, 3072))
+        self.assertFalse(e_added)
+        self.assertEqual(len(e_ids), 2048)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -892,12 +989,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--changed-files", default=None, help="Comma-separated repo-relative files for incremental delta")
     ap.add_argument("--base-jsonl", type=Path, default=None, help="Existing repo_lora_train.jsonl for incremental delta")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument(
+        "--pad-buckets",
+        type=str,
+        default="",
+        help="Comma-separated bucket sizes (e.g., '1024,2048,3072,4096') for fixed-length padding; empty string disables",
+    )
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
     changed = [c.strip() for c in args.changed_files.split(",") if c.strip()] if args.changed_files else None
+    # Parse pad-buckets CLI flag
+    pad_buckets: tuple[int, ...] = ()
+    if args.pad_buckets:
+        pad_buckets = tuple(int(b.strip()) for b in args.pad_buckets.split(",") if b.strip())
+
     manifest = build_repo_lora_dataset(
         repo_root=args.repo,
         out_dir=args.out_dir,
@@ -911,6 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
         changed_files=changed,
         base_jsonl=args.base_jsonl,
         seed=args.seed,
+        pad_buckets=pad_buckets,
     )
     print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0

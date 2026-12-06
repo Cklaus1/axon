@@ -41,6 +41,9 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("dual_code_reviewer_selftest", [sys.executable, "dual_code_reviewer.py", "--self-test"]),
     ("best_of_n_verifier_selftest", [sys.executable, "best_of_n_verifier.py", "--self-test"]),
     ("polyglot_hotloop_rsi_selftest", [sys.executable, "polyglot_hotloop_rsi_runner.py", "--self-test"]),
+    ("superopt_worker_dryrun", [sys.executable, "axon_superopt_worker.py", "--dry-run", "--max-tickets", "1"]),
+    ("live_failure_harvester_selftest", [sys.executable, "live_failure_to_rlvr_harvester.py", "--self-test"]),
+    ("rsi_artifact_gc_selftest", [sys.executable, "rsi_artifact_gc.py", "--self-test"]),
 ]
 
 

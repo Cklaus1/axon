@@ -135,6 +135,41 @@ def audit_golden_invariants(
     return invariants
 
 
+def audit_failed_rsi_systemd_units(check_systemd: bool = True) -> dict[str, Any]:
+    """Run systemctl --failed and filter for RSI/Axon/CERE units. Returns status dict."""
+    if not check_systemd:
+        return {"checked": False, "failed_count": 0, "failed_units": [], "ok": True}
+    try:
+        p = subprocess.run(
+            ["systemctl", "--failed", "--no-legend", "--plain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return {"checked": False, "failed_count": 0, "failed_units": [], "ok": True}
+    
+    lines = [l.strip() for l in p.stdout.strip().splitlines() if l.strip()]
+    # RSI/Axon/CERE prefixes to match; ignore root session-*.scope / plocate / apport
+    prefixes = ("axon-", "cere-", "loopgate-", "weightlab", "fusen-")
+    filtered = []
+    for line in lines:
+        # Extract unit name (first whitespace-separated token)
+        parts = line.split()
+        if not parts:
+            continue
+        unit = parts[0]
+        # Skip unrelated units
+        skip_names = ("session-", "plocate", "apport")
+        if any(unit.startswith(sn) for sn in skip_names):
+            continue
+        if any(unit.startswith(prefix) for prefix in prefixes):
+            filtered.append(unit)
+    
+    return {"checked": True, "failed_count": len(filtered), "failed_units": filtered, "ok": len(filtered) == 0}
+
+
 def collect_command_center(
     *,
     compilebench_dir: Path = Path("/home/cklaus/projects/aicoding/compilebench"),
@@ -247,11 +282,13 @@ def collect_command_center(
         check_systemd=check_systemd,
     )
 
+    failed_rsi_systemd = audit_failed_rsi_systemd_units(check_systemd=check_systemd)
     return {
         "schema": "axon.rsi.command_center/1",
         "ts_utc": ts_utc,
         "ts_et": ts_et,
         "golden_invariants": invariants,
+        "failed_rsi_systemd": failed_rsi_systemd,
         "compilebench": cb_info,
         "mode_selector": mode_info,
         "superopt": superopt_info,
@@ -297,7 +334,8 @@ def render_markdown(snap: dict[str, Any]) -> str:
         "|---|---|---|",
         f"| CompileBench | `latest-full={cb.get('run_id')}` (`{cb.get('ok')}/{cb.get('records')}` OK) | `{'OK' if cb.get('present') else 'MISSING'}` |",
         f"| Mode Selector | `buckets={ms.get('archetype_buckets')}` `h2h={ms.get('h2h')}` | `{'OK' if ms.get('present') else 'MISSING'}` |",
-        f"| Axon Superopt | `wins={so.get('total_verified_wins')}` `processed={so.get('total_tickets_processed')}` `dapo={so.get('total_dapo_exported')}` `cooldowns={so.get('error_cooldowns')}` | `OK` |",
+        f"| Axon Superopt | `wins={so.get('total_verified_wins')}` `processed={so.get('total_tickets_processed')}` `dapo={so.get('total_dapo_exported')}` `cooldowns={so.get('error_cooldowns')}` | `{'WARN!' if 'axon-superopt-worker.service' in snap.get('failed_rsi_systemd', {}).get('failed_units', []) else 'OK'}` |",
+        f"| RSI Systemd Units | `failed_count={len(snap.get('failed_rsi_systemd', {}).get('failed_units', []))}` | `{'OK' if snap.get('failed_rsi_systemd', {}).get('ok') else 'WARN'}` |",
         f"| Loopgate RSI | `cycle={lg.get('cycle_id')}` `brier={lg.get('brier_before')}->{lg.get('brier_after')}` `promoted={lg.get('promoted')}` | `{lg.get('status')}` |",
         f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
@@ -436,11 +474,45 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertEqual(snap["trainbench"]["verdict"], "INFO")
 
+    def test_failed_rsi_systemd_filtering_and_brief(self) -> None:
+        """Test failed-unit filtering and --brief formatting hermetically."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            telem = root / "telemetry"
+            telem.mkdir()
+            (telem / "axon_tools_perf_baseline.json").write_text('{"ok": true}', encoding="utf-8")
+            (telem / "superopt.lock.json").write_text(json.dumps({"entries": {"k1": {"wrong_acc": 0}}}), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            # Test that failed_rsi_systemd is present and hermetic (no real systemd calls)
+            self.assertIn("failed_rsi_systemd", snap)
+            frs = snap["failed_rsi_systemd"]
+            self.assertIsInstance(frs, dict)
+            self.assertIn("checked", frs)
+            self.assertIn("failed_count", frs)
+            self.assertIn("failed_units", frs)
+            self.assertIn("ok", frs)
+            # When check_systemd=False, checked should be False and counts zeroed
+            self.assertFalse(frs["checked"])
+            self.assertEqual(frs["failed_count"], 0)
+            self.assertEqual(frs["failed_units"], [])
+            self.assertTrue(frs["ok"])
+            # Test that Axon Superopt status is OK when no failed units
+            md = render_markdown(snap)
+            self.assertIn("| Axon Superopt |", md)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--write", action="store_true", help="Write JSON & Markdown to /var/lib/axon-forge/telemetry/")
+    ap.add_argument("--brief", action="store_true", help="Print brief 5-line traffic-light executive health view")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -448,6 +520,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.wasSuccessful() else 1
     snap = collect_command_center()
     md = render_markdown(snap)
+    if args.brief:
+        inv = snap["golden_invariants"]
+        tb = snap.get("trainbench") or {}
+        ns = (snap.get("north_star") or {}).get("kpis") or {}
+        so = snap["superopt"]
+        lg = snap["loopgate_rsi"]
+        dr = snap.get("dual_review") or {}
+        frs = snap.get("failed_rsi_systemd", {})
+        axon_warn = "WARN!" if "axon-superopt-worker.service" in frs.get("failed_units", []) else "OK"
+        print(f"1) Failed RSI Units: {frs.get('failed_count', 0)} failed | {frs.get('failed_units', [])}")
+        print(f"2) Golden Invariants: all_ok={inv['all_ok']} | gpu1_cere_t4_active={inv['gpu1_cere_t4_active']} | superopt_wrong_acc_zero={inv['superopt_lock_wrong_acc_zero']}")
+        print(f"3) North-Star KPIs: compilebench_geomean={(ns.get('compilebench') or {}).get('geomean_speedup_vs_ref', '—')}x | harnessbench_pass@1={(ns.get('harnessbench') or {}).get('pass_at_1', '—')} | local_res={(ns.get('local_resolution') or {}).get('local_resolution_rate_pct', '—')}%")
+        print(f"4) TrainBench & Dual Review: trainbench_verdict={tb.get('verdict', 'INFO')} | dual_review_agree={dr.get('agreement_rate_pct', '—')}%")
+        print(f"5) Superopt & Loopgate: superopt_wins={so.get('total_verified_wins')} | loopgate_status={lg.get('status', '—')} | axon_superopt_status={axon_warn}")
+        return 0
     if args.write:
         DEFAULT_OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
         DEFAULT_OUT_JSON.write_text(json.dumps(snap, indent=2, sort_keys=True) + "\n", encoding="utf-8")

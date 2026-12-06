@@ -178,6 +178,10 @@ def build_gpu0_train_command(
     fused_kernels: bool = True,
     async_save: bool = True,
     sac: bool = True,
+    expert_chunk: int = 16,
+    head_chunk: int = 512,
+    loraplus_ratio: float = 8.0,
+    use_rslora: bool = False,
     resume_dir: Path | None = None,
     init_adapter_dir: Path | None = None,
 ) -> list[str]:
@@ -245,6 +249,14 @@ def build_gpu0_train_command(
         cmd.append("--async-save")
     if sac:
         cmd.append("--sac")
+    if expert_chunk > 0:
+        cmd.extend(["--expert-chunk", str(expert_chunk)])
+    if head_chunk > 0:
+        cmd.extend(["--head-chunk", str(head_chunk)])
+    if loraplus_ratio > 1.0:
+        cmd.extend(["--loraplus-ratio", str(loraplus_ratio)])
+    if use_rslora:
+        cmd.append("--rslora")
     if resume_dir is not None:
         cmd.extend(["--resume", str(resume_dir)])
     elif init_adapter_dir is not None:
@@ -476,6 +488,11 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("--val-data", cmd_str)
             self.assertIn("--init-adapter", cmd_str)
             self.assertIn("gpu0-dev.lock", cmd_str)
+            # Check v5 flags emitted with defaults
+            self.assertIn("--expert-chunk 16", cmd_str)
+            self.assertIn("--head-chunk 512", cmd_str)
+            self.assertIn("--loraplus-ratio 8.0", cmd_str)
+            self.assertNotIn("--rslora", cmd_str)
 
 
 def main(argv: list[str] | None = None) -> int:
