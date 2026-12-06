@@ -4876,15 +4876,50 @@ class FusenRouterEngine:
         return str(model_path or os.environ.get("FUSEN_MODE_SELECTOR_PATH") or DEFAULT_MODE_SELECTOR_PATH)
 
     def recommend_micode_mode(self, task_features: dict[str, Any], model_path: str | None = None) -> dict[str, Any]:
-        """Recommend a MiCode mode (shell/codemode/build) for a task archetype.
+        """Recommend a MiCode mode (plan/shell/codemode/build) for a task prompt or archetype.
 
-        Loads the saved ModeSelectorModel when present (else archetype defaults), dispatches via
-        the epsilon-greedy dispatcher; shadow exploration only when ``task_features['explore']``.
+        Accepts either explicit ``archetype`` or raw ``prompt`` (automatically inferring
+        ``archetype``, ``needs_git_cli``, and ``expected_files_touched`` plus enforcing
+        explicit ``plan`` and multimodal ``build`` guards), then dispatches via the trained
+        ``ModeSelectorModel`` + ``EpsilonGreedyModeDispatcher``.
         """
-        if EpsilonGreedyModeDispatcher is None:
-            return {"ok": False, "error": "wave6 mode dispatcher unavailable", "model_loaded": False}
         if not isinstance(task_features, dict):
             return {"ok": False, "error": "task_features must be a JSON object", "model_loaded": False}
+
+        features = dict(task_features)
+        raw_prompt = str(features.get("prompt") or "").strip()
+        if raw_prompt and not features.get("archetype"):
+            p_low = raw_prompt.lower()
+            if any(w in p_low for w in ("plan ", "design ", "propose ", "outline ")) or p_low.startswith("plan"):
+                return {
+                    "ok": True,
+                    "mode": "plan",
+                    "confidence": 0.99,
+                    "reason": "explicit planning/design prompt guard",
+                    "source": "prompt_plan_guard",
+                    "model_loaded": True,
+                    "cli_flags": ["--mode", "plan"],
+                }
+            if any(w in p_low for w in ("screenshot", "view image", "mermaid", "diagram", "mcp ")):
+                return {
+                    "ok": True,
+                    "mode": "build",
+                    "confidence": 0.95,
+                    "reason": "multimodal/MCP structured-tool prompt guard",
+                    "source": "prompt_multimodal_guard",
+                    "model_loaded": True,
+                    "cli_flags": ["--mode", "build"],
+                }
+            try:
+                from mode_ab_bench_and_selector import infer_archetype_from_prompt
+                inferred = infer_archetype_from_prompt(raw_prompt)
+            except Exception:
+                inferred = {"archetype": "single_file_surgical", "needs_git_cli": False, "expected_files_touched": 1}
+            for k, v in inferred.items():
+                features.setdefault(k, v)
+
+        if EpsilonGreedyModeDispatcher is None:
+            return {"ok": False, "error": "wave6 mode dispatcher unavailable", "model_loaded": False}
         path = self._mode_selector_path(model_path)
         model: Any = None
         if ModeSelectorModel is not None and Path(path).is_file():
@@ -4892,13 +4927,13 @@ class FusenRouterEngine:
                 model = ModeSelectorModel.load(path)
             except Exception:
                 model = None
-        explore = bool(task_features.get("explore", False))
+        explore = bool(features.get("explore", False))
         try:
             disp = EpsilonGreedyModeDispatcher(model=model, epsilon=WAVE6_EXPLORE_EPSILON if explore else 0.0)
-            decision = disp.dispatch(task_features)
+            decision = disp.dispatch(features)
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:200], "model_loaded": model is not None}
-        return {"ok": True, "model_loaded": model is not None, **decision}
+        return {"ok": True, "model_loaded": model is not None, "inferred_archetype": features.get("archetype"), **decision}
 
     def wave6_status(self) -> dict[str, Any]:
         """Additive Wave 6 status block for /v1/fusen/stats; never raises."""

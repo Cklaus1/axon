@@ -1135,6 +1135,94 @@ def _self_test() -> int:
     return 0
 
 
+def infer_archetype_from_prompt(prompt: str) -> dict:
+    """Infer ModeSelectorModel task_features (`archetype`, `needs_git_cli`, `expected_files_touched`) from a raw prompt."""
+    t = (prompt or '').strip().lower()
+    needs_git = any(k in t for k in ('git ', 'commit', 'branch', 'rebase', 'log-report', 'log report', 'audit', 'diff', 'status', 'ls ', 'grep '))
+    multi_file = any(k in t for k in (
+        'multi-file', 'multi file', 'refactor', 'sweep', 'all files', 'every file',
+        'across the', 'across files', 'codebase-wide', 'rename everywhere', 'boundary bug',
+        'deprecated-call', 'migration',
+    ))
+    test_debug = any(k in t for k in (
+        'debug', 'failing test', 'regression', 'triage', 'recover', 'marathon',
+        'stack trace', 'traceback', 'panic', 'crash', 'cargo test', 'pytest',
+    ))
+    if needs_git and not multi_file:
+        archetype = 'git_ops_cli'
+    elif multi_file:
+        archetype = 'multi_file_bugfix'
+    elif test_debug:
+        archetype = 'large_repo_test_debug'
+    else:
+        archetype = 'single_file_surgical'
+    return {
+        'archetype': archetype,
+        'needs_git_cli': needs_git,
+        'expected_files_touched': 4 if multi_file else 1,
+    }
+
+
+def load_harnessbench_mode_records(results_dir: str) -> 'list[dict]':
+    """Convert HarnessBench `results/runs-*.jsonl` MiCode mode rows into ModeSelectorModel training records."""
+    root = Path(results_dir)
+    if (root / 'results').is_dir():
+        root = root / 'results'
+    if not root.is_dir():
+        return []
+    task_archetype = {
+        'reverse-string': 'single_file_surgical',
+        'slugify': 'single_file_surgical',
+        'multi-file-refactor': 'multi_file_bugfix',
+        'boundary-bug-sweep': 'multi_file_bugfix',
+        'deprecated-call-sweep': 'multi_file_bugfix',
+        'debug-fix': 'large_repo_test_debug',
+        'recover-after-error': 'large_repo_test_debug',
+        'context-marathon': 'large_repo_test_debug',
+        'context-marathon-ledger': 'large_repo_test_debug',
+        'rust-borrow-perf-fix': 'large_repo_test_debug',
+        'python-polyglot-bugfix': 'large_repo_test_debug',
+        'multi-file-regression-triage': 'large_repo_test_debug',
+        'log-report': 'git_ops_cli',
+        'delegation-audit': 'git_ops_cli',
+        'delegation-forced': 'git_ops_cli',
+    }
+    records: list[dict] = []
+    for idx, p in enumerate(sorted(root.glob('runs-*.jsonl'))):
+        for r in _read_jsonl(str(p)):
+            h = str(r.get('harness') or '').strip()
+            v = str(r.get('harnessVariant') or '').strip()
+            mode = None
+            if h == 'micode-shell' or (h == 'micode' and v.startswith('shell')):
+                mode = 'shell'
+            elif h in ('micode-codemode', 'micode-rlm') or (h == 'micode' and v in ('codemode', 'rlm')):
+                mode = 'codemode'
+            elif h == 'micode-build' or (h == 'micode' and v in ('build', '')):
+                mode = 'build'
+            if mode not in MODES:
+                continue
+            tname = str(r.get('taskName') or '').strip()
+            if not tname:
+                continue
+            archetype = task_archetype.get(tname) or infer_archetype_from_prompt(tname)['archetype']
+            score = float(r.get('overallScore') or 0.0)
+            passed = (str(r.get('status') or '').lower() == 'success') and (score >= 0.99)
+            wall_s = float(r.get('durationMs') or 0.0) / 1000.0
+            turns = int(r.get('numTurns') or r.get('toolCallCount') or 1)
+            tool_errors = int(r.get('toolErrorCount') or 0)
+            records.append({
+                'archetype': archetype,
+                'mode': mode,
+                'task_id': tname,
+                'round_idx': idx,
+                'passed': passed,
+                'wall_s': wall_s,
+                'turns': turns,
+                'tool_errors': tool_errors,
+            })
+    return records
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--duration-min', type=float, default=60)
@@ -1146,6 +1234,8 @@ def main(argv=None) -> int:
     ap.add_argument('--model-out', default=DEFAULT_MODEL_OUT)
     ap.add_argument('--report-out', default=DEFAULT_REPORT_OUT)
     ap.add_argument('--fit-only', action='store_true')
+    ap.add_argument('--fit-harnessbench', default=None,
+                    help='Path to HarnessBench repo or results/ dir to fit ModeSelectorModel from live runs-*.jsonl')
     ap.add_argument('--predict', default=None,
                     help='JSON task_features, e.g. {"archetype":"git_ops_cli"}')
     ap.add_argument('--self-test', action='store_true')
@@ -1158,6 +1248,18 @@ def main(argv=None) -> int:
         model = (ModeSelectorModel.load(args.model_out)
                  if Path(args.model_out).is_file() else ModeSelectorModel())
         print(json.dumps(model.predict_best_mode(feats), indent=2, sort_keys=True))
+        return 0
+    if args.fit_harnessbench is not None:
+        records = load_harnessbench_mode_records(args.fit_harnessbench)
+        if not records:
+            print('no MiCode mode records found under %s' % args.fit_harnessbench, file=sys.stderr)
+            return 1
+        fitted = ModeSelectorModel.fit(records)
+        fitted.save(args.model_out)
+        Path(args.report_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report_out).write_text(
+            render_markdown_report(records, fitted), encoding='utf-8')
+        print('fit %d harnessbench records -> %s' % (len(records), args.model_out))
         return 0
     if args.fit_only:
         records = _read_jsonl(args.out_jsonl)

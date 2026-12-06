@@ -345,6 +345,16 @@ class Wave6LiveWiringTests(unittest.TestCase):
         self.assertEqual(body["mode"], "shell")
         self.assertIn("--no-mcp", body["cli_flags"])
 
+        hp, sentp = self._fake_handler("/v1/fusen/mode-recommend", b'{"prompt":"Plan the new database schema"}')
+        hp.do_POST()
+        self.assertEqual(sentp.get("code"), 200)
+        self.assertEqual(json.loads(hp.wfile.getvalue())["mode"], "plan")
+
+        hs, sents = self._fake_handler("/v1/fusen/mode-recommend", b'{"prompt":"Fix the bug in reverse.js and run tests"}')
+        hs.do_POST()
+        self.assertEqual(sents.get("code"), 200)
+        self.assertIn(json.loads(hs.wfile.getvalue())["mode"], ("shell", "codemode", "build"))
+
         h2, sent2 = self._fake_handler("/v1/fusen/stats")
         h2.do_GET()
         body2 = json.loads(h2.wfile.getvalue())
