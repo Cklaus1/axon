@@ -89,3 +89,44 @@ This document captures every concrete failure, root cause, verified fix, measure
   - `compilebench`: `136/136` unit tests + live `32/32 OK` `--suite compute` (`results/latest-full`).
   - `harnessbench`: `340/340` vitest tests + `tsc --noEmit` 0 errors + all 3 new tasks verified fail->pass.
   - `axon`: `axon-polyglot` lib + wave3 + wave4 tests passing, `axon-core` release binary built & verified (`270.1×` `matmul` speedup), `axon_superopt_pr_factory` / `ecosystem_auto_upgrade` / `axon_gpu_superopt_worker` self-tests all passing.
+
+---
+
+## 4. Evening RSI & Performance Waves (2026-12-05 19:50–20:45 EST)
+
+### L9. Unblocked `axon-superopt-pr-factory` Gate #1 Clippy Blocker (18 Errors -> 0 Warnings)
+- **Failure & Root Cause:** `axon-superopt-pr-factory.service` Gate #1 ran `cargo clippy -p axon-polyglot --lib -- -D warnings`, which failed on 18 pre-existing clippy errors in `axon-meta-exec` (`host.rs`, `sandbox.rs`) and `axon-polyglot` (`frontend_c.rs`, `lto.rs`, `meta_build_driver.rs`, `tier3c1_raii_crate.rs`), plus missing `--no-deps` so transitive dependency lints could fail valid crate PRs.
+- **Fix & Impact:** Resolved all 18 clippy errors cleanly and added `--no-deps` to `axon_superopt_pr_factory.py` Gate #1 (`--self-test` 5/5 PASS; `cargo clippy -p axon-polyglot --lib -- -D warnings` now passes with **0 warnings in 0.66s**).
+
+### L10. Broke `axon-superopt-worker` Head-of-Line Poison Queue & >19× `crate-superopt` Speedup
+- **Failure & Root Cause:** Three compounding issues kept `axon-superopt-worker.service` at `processed=0, err=5/5, rem=66` for 4 consecutive runs:
+  1. `crate_superopt.rs` invoked `cargo test --release --no-run -p <crate>` WITHOUT `--lib`, compiling huge integration test binaries (`cli_run.rs`, etc.) and timing out at 180s.
+  2. Errored tickets were intentionally excluded from `state["processed"]`, causing the same 5 failing tickets (including 3 duplicate `emit_call` entries) to poison the top of the queue forever.
+  3. `synthesize_crate_rust_candidates` missed `vec![]`, `HashMap::new()`, `HashSet::new()`, and functions with leading `///` doc comments, while `axon_superopt_worker.py` only recorded failing candidates in `candidates_eval` (hiding evaluated counts).
+- **Fix & Impact:** Added `--lib` in `crate_superopt.rs` (`emit_call` dropped **`>180s` -> `9.36s`**, **`>19×`** speedup; `dpll` ran 3 candidates in `16.4s`), expanded Rust candidate templates, fixed `candidates_eval` reporting, and added per-function `(crate, file, fn_name)` dedup + 12h `error_cooldowns` in `axon_superopt_worker.py` (`tests_axon_superopt_worker.py` 9/9 PASS; live queue advanced `rem=66 -> 57`).
+
+### L11. Fixed All 5/5 `fusen-local` HarnessBench Compatibility Blockers
+- **Failure & Root Cause:** HarnessBench `fusen-local` shootout had 5/10 failures across coding harnesses:
+  1. `claude-code`: `400 output_config.effort "high" is not supported (m212 D13)` on local GPU 0 Inkling-2-Mini.
+  2. `deepseek-harness`: `thinking.budget_tokens is required` when `thinking.type == "enabled"`.
+  3. `oh-my-pi`: missing `"apiKey"` in generated `models.json` Anthropic provider (`harnessbench/src/fusen-backend.ts`).
+  4. `open-claude-code`: defaulted to `opengateway` provider without `--provider anthropic`.
+  5. `codex`: Loopgate `gateway/gateway.js` `dispatchOpenAIResponses` (and `dispatchOpenAIChat`) only checked `isClaudeModel(model)` and omitted `modelRoutes.match(model, body, req.headers)`, forwarding `fusen-local` on `/v1/responses` to `chatgpt.com` instead of bridging to `/v1/messages` -> Fusen `:18496`!
+- **Fix & Impact:** Fixed #1–#2 in `fusen_router.py` (restarted `axon-fusen-router.service`), #3–#4 in `harnessbench` (`664b7f4`), and #5 in `loopgate/gateway/gateway.js` (zero-downtime `trainloop upgrade` `:3460 -> :3459`). Verified live **HTTP 200** on `/v1/messages`, `/v1/chat/completions`, and streaming `/v1/responses` (`OK_RESPONSES`) with `model: "fusen-local"`.
+
+### L12. Fixed `axon-local-distill`, `axon-repo-selfplay`, and Activated Unwired Pillar #3 (`axon-on-policy-rlvr`)
+- **Failure & Root Cause:**
+  1. `local_distill_and_synth.py` exhausted its small `examples/` pool (`3` consecutive `written: 0` runs).
+  2. `repo_selfplay_proposer.py` yielded `0` new tasks (`45` vacuous rejections, `9.1s`) because `synthesize_rust_selfplay_tasks` ignored `existing_fps`, re-scanned the same 4 alphabetical `micode` `.rs` files every run, omitted `axon/crates`, and had only 3 narrow Python AST mutators.
+  3. `on_policy_rlvr_rollout.py` (Pillar #3) had NEVER been scheduled (`axon-on-policy-rlvr.{service,timer}` didn't exist), had a token-path typo (`/etc/cere-inkling-dev-front/client.token` vs `/etc/cere-inkling-dev/client.token`), and never loaded `goldilocks_rlvr_tasks.jsonl` — leaving all 26 self-play tasks `untested` and `on_policy_rlvr` at `0` runs in `rsi_roi_meta_scheduler`!
+- **Fix & Impact:**
+  - Expanded `local_distill_and_synth.py` `src_dirs` (`axon-forge-intel/tests/corpus/references` + `compilebench/benchmarks`): immediately produced **+5 verified pairs** (`reason: null`), and live `axon-local-distill.service` resumed active distill+synth generation.
+  - Fixed `repo_selfplay_proposer.py` (added `axon/crates`, `existing_fps` + shuffled Rust mining, 5 Python AST mutators): live run jumped **`0 -> 10` new verified tasks (`6` Python + `4` Rust) in `112ms`** (`81×` faster, `1` vacuous rejection vs `45`).
+  - Fixed `on_policy_rlvr_rollout.py` token path + `select_goldilocks_tasks` (`untested`/`goldilocks` prioritization) + `max_tokens=2048`; verified live on GPU 0 `:18485` (**`3/6` passed, `pass_rate=0.50`, `wrong_acc=0`, `goldilocks: 0 -> 2`**); installed & enabled `/etc/systemd/system/axon-on-policy-rlvr.{service,timer}` (every 3h, GPU 0 only).
+
+### Remaining Diminishing-Returns Frontier (Explicitly Tracked)
+- `cere-nightly-gpu.service` (`prefill_isolation`, `model_k14`, `model_k15`) — GPU-1-adjacent nightly suite; deferred to dedicated GPU 0 dev triage.
+- `axon-gpu-superopt-worker.service` — `torch` venv fix already deployed; next scheduled timer fires at `22:30 EST`.
+- `axon-superopt-worker.service` — now draining queue cleanly in `gear1`; next step is optionally enabling `--mode auto --llm-endpoint http://127.0.0.1:3456` for LLM-guided crate Rust rewrites beyond heuristic templates.
+- `axon-core` native codegen — `arr_repeat` for `f32`/`i32`/`str` and bounds-check hoisting (`nbody` `4.25ms` already beats `c-clang` `4.43ms`!).
+

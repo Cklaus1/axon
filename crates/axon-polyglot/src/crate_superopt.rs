@@ -132,15 +132,29 @@ pub fn synthesize_crate_rust_candidates(baseline_code: &str) -> Vec<(String, Str
 
     let primary_param = detect_primary_slice_or_str_param(baseline_code);
 
-    // 1. PreAllocVecCapacity: eliminate geometric Vec reallocations & memcpy
-    if baseline_code.contains("Vec::new()") {
+    // 1. PreAllocVecCapacity: eliminate geometric Vec reallocations & memcpy (Vec::new() or vec![])
+    if baseline_code.contains("Vec::new()") || baseline_code.contains("vec![]") {
         let cap_expr = match primary_param {
             Some((pname, true)) => format!("({pname}.len() / 4).max(16)"),
             Some((pname, false)) => format!("{pname}.len()"),
             None => "64".to_string(),
         };
-        let cand = baseline_code.replace("Vec::new()", &format!("Vec::with_capacity({cap_expr})"));
+        let cand = baseline_code
+            .replace("Vec::new()", &format!("Vec::with_capacity({cap_expr})"))
+            .replace("vec![]", &format!("Vec::with_capacity({cap_expr})"));
         push_unique("CratePreAllocVecCapacity", cand);
+    }
+
+    // 1b. PreAllocMapSetCapacity: avoid initial HashMap/HashSet rehash churn
+    if baseline_code.contains("HashMap::new()") || baseline_code.contains("HashSet::new()") {
+        let cap_expr = match primary_param {
+            Some((pname, false)) => format!("{pname}.len().max(16)"),
+            _ => "64".to_string(),
+        };
+        let cand = baseline_code
+            .replace("HashMap::new()", &format!("HashMap::with_capacity({cap_expr})"))
+            .replace("HashSet::new()", &format!("HashSet::with_capacity({cap_expr})"));
+        push_unique("CratePreAllocMapSetCapacity", cand);
     }
 
     // 2. PreAllocStringCapacity: eliminate String buffer reallocations
@@ -211,24 +225,48 @@ pub fn synthesize_crate_rust_candidates(baseline_code: &str) -> Vec<(String, Str
     }
 
     // 4. InlineAlwaysHotMethod: enable cross-call specialization of `&self` fields in hot callers
-    let first_non_empty = baseline_code.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    if !baseline_code.contains("#[inline") && (first_non_empty.contains("fn ")) {
-        let indent = &first_non_empty[..first_non_empty.len() - first_non_empty.trim_start().len()];
-        let cand = format!("{indent}#[inline(always)]\n{baseline_code}");
-        push_unique("CrateInlineAlways", cand);
+    // Insert right before the actual `fn ` line (handles leading `///` doc comments & attributes).
+    let fn_line_idx = baseline_code.lines().position(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with("//") && !t.starts_with('#') && t.contains("fn ")
+    });
+    if !baseline_code.contains("#[inline") {
+        if let Some(idx) = fn_line_idx {
+            let mut lines: Vec<String> = baseline_code.lines().map(str::to_string).collect();
+            let indent_len = lines[idx].len() - lines[idx].trim_start().len();
+            let indent = lines[idx][..indent_len].to_string();
+            lines.insert(idx, format!("{indent}#[inline(always)]"));
+            let mut cand = lines.join("\n");
+            if baseline_code.ends_with('\n') {
+                cand.push('\n');
+            }
+            push_unique("CrateInlineAlways", cand);
+        }
     }
 
     // 5. Composed PreAlloc + InlineAlways
-    if baseline_code.contains("Vec::new()") && !baseline_code.contains("#[inline") {
-        let cap_expr = match primary_param {
-            Some((pname, true)) => format!("({pname}.len() / 4).max(16)"),
-            Some((pname, false)) => format!("{pname}.len()"),
-            None => "64".to_string(),
-        };
-        let indent = &first_non_empty[..first_non_empty.len() - first_non_empty.trim_start().len()];
-        let pre = baseline_code.replace("Vec::new()", &format!("Vec::with_capacity({cap_expr})"));
-        let cand = format!("{indent}#[inline(always)]\n{pre}");
-        push_unique("CratePreAlloc+InlineAlways", cand);
+    if (baseline_code.contains("Vec::new()") || baseline_code.contains("vec![]"))
+        && !baseline_code.contains("#[inline")
+    {
+        if let Some(idx) = fn_line_idx {
+            let cap_expr = match primary_param {
+                Some((pname, true)) => format!("({pname}.len() / 4).max(16)"),
+                Some((pname, false)) => format!("{pname}.len()"),
+                None => "64".to_string(),
+            };
+            let pre = baseline_code
+                .replace("Vec::new()", &format!("Vec::with_capacity({cap_expr})"))
+                .replace("vec![]", &format!("Vec::with_capacity({cap_expr})"));
+            let mut lines: Vec<String> = pre.lines().map(str::to_string).collect();
+            let indent_len = lines[idx].len() - lines[idx].trim_start().len();
+            let indent = lines[idx][..indent_len].to_string();
+            lines.insert(idx, format!("{indent}#[inline(always)]"));
+            let mut cand = lines.join("\n");
+            if baseline_code.ends_with('\n') {
+                cand.push('\n');
+            }
+            push_unique("CratePreAlloc+InlineAlways", cand);
+        }
     }
 
     out
@@ -386,6 +424,7 @@ fn build_crate_release_test_bins(
         .args([
             "test",
             "--release",
+            "--lib",
             "--no-run",
             "--message-format=json",
             "--config",

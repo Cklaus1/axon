@@ -54,7 +54,7 @@ UTC_TZ = dt.timezone.utc
 
 DEFAULT_STUDENT_URL = "http://127.0.0.1:18485/v1/chat/completions"
 DEFAULT_STUDENT_MODEL = "Inkling-2-Mini"
-DEFAULT_CLIENT_TOKEN_FILE = Path("/etc/cere-inkling-dev-front/client.token")
+DEFAULT_CLIENT_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
 DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/on_policy_rlvr_dapo.jsonl")
 DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/on_policy_rlvr_ledger.jsonl")
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/ON_POLICY_RLVR_REPORT.md")
@@ -244,6 +244,61 @@ def compute_grpo_dapo_group_advantages(rollouts: list[dict[str, Any]]) -> dict[s
     }
 
 
+def select_goldilocks_tasks(
+    *,
+    selfplay_dir: Path,
+    max_tasks: int,
+) -> list[dict[str, Any]]:
+    """Load executable Python tasks from `goldilocks_rlvr_tasks.jsonl` + `BUILTIN_GRADUATED_HARD_TASKS`.
+
+    Prioritizes `untested` and `goldilocks` bands from `frontier_state.json`, deferring
+    `saturated_easy` and `too_hard_parked` tasks so rollout compute focuses on maximum gradient.
+    """
+    f_state = _selfplay.load_frontier_state(selfplay_dir / "frontier_state.json")
+    t_state = f_state.get("tasks") if isinstance(f_state.get("tasks"), dict) else {}
+
+    pool: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    sp_path = selfplay_dir / "goldilocks_rlvr_tasks.jsonl"
+    if sp_path.is_file():
+        for ln in sp_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                row = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("lang") != "python":
+                continue
+            if not (row.get("visible_tests") and row.get("hidden_tests")):
+                continue
+            tid = str(row.get("task_id") or "").strip()
+            if not tid or tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            pool.append(row)
+
+    for bt in _eval_grad.BUILTIN_GRADUATED_HARD_TASKS:
+        tid = str(bt.get("task_id") or "").strip()
+        if tid and tid not in seen_ids:
+            seen_ids.add(tid)
+            pool.append(dict(bt))
+
+    def _priority(task: dict[str, Any]) -> tuple[int, int, str]:
+        tid = str(task.get("task_id") or "")
+        st = t_state.get(tid) if isinstance(t_state.get(tid), dict) else {}
+        band = str(st.get("band") or "untested")
+        trials = int(st.get("trials") or 0)
+        rank = {"untested": 0, "goldilocks": 1, "too_hard_parked": 2, "saturated_easy": 3}.get(band, 1)
+        return (rank, trials, tid)
+
+    pool.sort(key=_priority)
+    return pool[:max_tasks]
+
+
 def run_on_policy_rollout_cycle(
     *,
     tasks: list[dict[str, Any]] | None = None,
@@ -265,8 +320,11 @@ def run_on_policy_rollout_cycle(
     t0 = time.perf_counter()
     ts_utc, ts_et = now_timestamps()
 
-    selected = list(tasks) if tasks is not None else [dict(t) for t in _eval_grad.BUILTIN_GRADUATED_HARD_TASKS[:max_tasks]]
-    selected = selected[:max_tasks]
+    selected = (
+        list(tasks)[:max_tasks]
+        if tasks is not None
+        else select_goldilocks_tasks(selfplay_dir=selfplay_dir, max_tasks=max_tasks)
+    )
 
     if dry_run:
         return {
@@ -315,7 +373,7 @@ def run_on_policy_rollout_cycle(
                             "model": student_model,
                             "messages": messages,
                             "temperature": temp,
-                            "max_tokens": 1024,
+                            "max_tokens": 2048,
                         },
                     )
                     content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")

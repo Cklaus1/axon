@@ -93,7 +93,8 @@ pub struct Tier3C1AbbaReport {
 /// Generate a standalone zero-dependency Rust source file that runs:
 ///   1. Structured boundary + deterministic SplitMix64 fuzz differential checks (`WrongAcc == 0`)
 ///   2. Paired interleaved ABBA microbenchmarking (baseline vs candidate)
-/// on owned RAII Rust functions (`&[f32] -> Vec<f32>` or `&str -> Vec<i64>` or `&mut [f32], &mut [f32]`).
+///
+/// Runs on owned RAII Rust functions (`&[f32] -> Vec<f32>` or `&str -> Vec<i64>` or `&mut [f32], &mut [f32]`).
 pub fn generate_raii_vec_f32_harness(
     baseline_fn_code: &str,
     candidate_fn_code: &str,

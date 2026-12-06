@@ -70,8 +70,8 @@ fn map_c_type(raw: &str) -> Option<(PolyType, bool)> {
         .replace("__restrict", " restrict ");
 
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    let has_ptr = tokens.iter().any(|&t| t == "*");
-    let has_restrict = tokens.iter().any(|&t| t == "restrict");
+    let has_ptr = tokens.contains(&"*");
+    let has_restrict = tokens.contains(&"restrict");
     let base: Vec<&str> = tokens
         .into_iter()
         .filter(|&t| t != "*" && t != "restrict")

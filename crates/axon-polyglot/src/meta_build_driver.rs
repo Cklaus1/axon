@@ -308,8 +308,10 @@ pub struct MetaBuildDriver {
 impl MetaBuildDriver {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         let cache_dir = cache_dir.into();
-        let mut lto_config = LtoConfig::default();
-        lto_config.unit_cache_dir = Some(cache_dir.join("unit_bc_cache"));
+        let lto_config = LtoConfig {
+            unit_cache_dir: Some(cache_dir.join("unit_bc_cache")),
+            ..LtoConfig::default()
+        };
         Self {
             cache_dir,
             lto_config,

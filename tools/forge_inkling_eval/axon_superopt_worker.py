@@ -995,6 +995,7 @@ def load_worker_state(state_path: Path) -> dict[str, Any]:
         "total_counterexamples_quarantined": 0,
         "total_deferred_non_c_abi": 0,
         "processed": {},
+        "error_cooldowns": {},
         "input_sha_to_ticket_id": {},
         "dapo_exported_keys": [],
         "counterexample_keys": [],
@@ -1045,11 +1046,14 @@ def select_pending_tickets(
 ) -> dict[str, Any]:
     """Deduplicate against cursor state, prioritize executable & high-score tickets, and cap batch."""
     processed_map: dict[str, Any] = state.get("processed") or {}
+    cooldowns_map: dict[str, Any] = state.get("error_cooldowns") or {}
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     filter_set = set(ticket_ids) if ticket_ids else None
 
     skipped_already_processed = 0
     skipped_inactive_status = 0
     pending: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    seen_fn_keys: set[tuple[str, str, str]] = set()
 
     for ticket in tickets:
         tid = str(ticket["ticket_id"])
@@ -1066,7 +1070,30 @@ def select_pending_tickets(
             skipped_already_processed += 1
             continue
 
+        # Skip tickets currently in error cooldown so persistent timeouts/failures
+        # never head-of-line block the remaining backlog.
+        cd = cooldowns_map.get(tid)
+        if (
+            not force
+            and filter_set is None
+            and isinstance(cd, dict)
+            and cd.get("source_sha256") == src_sha
+            and str(cd.get("cooldown_until_utc") or "") > now_iso
+        ):
+            skipped_already_processed += 1
+            continue
+
         cls = classify_ticket(ticket, min_speedup=min_speedup)
+        # Deduplicate identical (crate, source_file, fn_name) within a single batch so
+        # duplicate tickets (e.g. 3x emit_call) cannot monopolize all batch slots.
+        fn_key = (
+            str(ticket.get("crate_or_suite") or ""),
+            str(ticket.get("source_file") or ""),
+            str(ticket.get("fn_name") or ""),
+        )
+        if filter_set is None and fn_key != ("", "", "") and fn_key in seen_fn_keys:
+            continue
+        seen_fn_keys.add(fn_key)
         pending.append((ticket, cls))
 
     # Prioritize: Tier 0 (native C/LLVM-IR) -> Tier 1 (lowered Rust numeric) -> Tier 2 (Rust triage),
@@ -1511,20 +1538,26 @@ def invoke_crate_superopt_run(
             base_ns = float(rep.get("baseline_median_ns") or base_ns)
             cand_ns = float(rep.get("candidate_median_ns") or cand_ns)
             tests_passed = int(rep.get("candidate_tests_passed") or tests_passed)
-        if int(rep.get("wrong_acc") or 0) > 0 and bool(rep.get("compiled", False)):
-            candidates_eval.append(
-                {
-                    "strategy": r_strat,
-                    "candidate_sha256": "",
-                    "candidate_source": "",
-                    "verification": {
-                        "passed": False,
-                        "wrong_acc": int(rep.get("wrong_acc") or 1),
-                        "counterexample": {"case_name": "crate_test_regression", "case_index": 0},
-                    },
-                    "rejection_reason": str(rep.get("rejection_reason") or "crate test failed"),
-                }
-            )
+        r_wa = int(rep.get("wrong_acc") or 0)
+        r_passed = bool(rep.get("passed", False)) and r_wa == 0
+        candidates_eval.append(
+            {
+                "strategy": r_strat,
+                "candidate_sha256": "",
+                "candidate_source": "",
+                "speedup_ratio": float(rep.get("speedup_ratio") or 0.0),
+                "verification": {
+                    "passed": r_passed,
+                    "wrong_acc": r_wa,
+                    "counterexample": (
+                        {"case_name": "crate_test_regression", "case_index": 0}
+                        if (r_wa > 0 and bool(rep.get("compiled", False)))
+                        else None
+                    ),
+                },
+                "rejection_reason": str(rep.get("rejection_reason") or ("crate test failed" if r_wa > 0 else "")),
+            }
+        )
 
     winner: dict[str, Any] | None = None
     if promoted and wrong_acc == 0 and cand_src and speedup >= min_speedup:
@@ -2285,6 +2318,8 @@ def run_worker_cycle(
                 }
             run_outcomes.append(rec)
             state["processed"][tid] = rec
+            if isinstance(state.get("error_cooldowns"), dict):
+                state["error_cooldowns"].pop(tid, None)
         except Exception as exc:
             errors += 1
             rec = {
@@ -2305,8 +2340,23 @@ def run_worker_cycle(
                 "processed_et": ts_et,
             }
             run_outcomes.append(rec)
-            # Do NOT poison cursor on transient subprocess error unless you want retries;
-            # keep out of state["processed"] so the next run can retry.
+            # Track consecutive errors with a 12h cooldown after 2 failures/timeouts so
+            # a stuck/unbuildable ticket cannot head-of-line block the remaining backlog.
+            cd_map = state.setdefault("error_cooldowns", {})
+            prev_cd = cd_map.get(tid) if isinstance(cd_map.get(tid), dict) else {}
+            attempts = int(prev_cd.get("attempts") or 0) + 1
+            is_timeout = isinstance(exc, subprocess.TimeoutExpired)
+            cooldown_h = 12 if (attempts >= 2 or is_timeout) else 0
+            until = (
+                dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=cooldown_h)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ") if cooldown_h > 0 else ""
+            cd_map[tid] = {
+                "attempts": attempts,
+                "source_sha256": src_sha,
+                "last_error": str(exc)[:240],
+                "cooldown_until_utc": until,
+                "updated_utc": ts_utc,
+            }
 
     # Quarantine any WrongAcc > 0 counterexamples (deduplicated)
     cx_new, cx_total, cx_keys = quarantine_counterexamples(cx_path, quarantined_batch, dry_run=dry_run)

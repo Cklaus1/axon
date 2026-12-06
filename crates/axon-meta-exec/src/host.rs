@@ -139,6 +139,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 6. `forge.meta.replace_ir(fn_name, new_ir)`
+    ///
     /// Transactional: validates types, SSA single-assignment, arities, and cross-function callers
     /// before committing. Rolls back cleanly without mutating the module on invalid IR.
     pub fn replace_ir(&mut self, fn_name: &str, mut new_ir: FunctionIr) -> MetaResult<String> {
@@ -158,12 +159,10 @@ impl<'a> MetaHost<'a> {
         let mut candidate = snapshot.clone();
         candidate.insert(fn_name.to_string(), new_ir.clone());
 
-        // Validate replaced function AND all functions in module (catches caller arity/type breakage)
+        // Validate replaced function AND all functions in module (catches caller arity/type breakage).
+        // Rollback is automatic because `self.module.functions` is not mutated until after validation.
         for func in candidate.values() {
-            if let Err(err) = validate_function_ir(&candidate, func) {
-                // Rollback is automatic because `self.module.functions` was never mutated!
-                return Err(err);
-            }
+            validate_function_ir(&candidate, func)?;
         }
 
         let hash = new_ir.content_hash()?;
@@ -172,6 +171,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 7. `forge.meta.specialize_function(fn_name, const_args)`
+    ///
     /// Partial evaluation & constant propagation creating a validated specialized clone.
     pub fn specialize_function(
         &mut self,
@@ -207,6 +207,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 9. `forge.meta.run_tests(tests)`
+    ///
     /// Executes compile-time test assertions inside the deterministic IR evaluator.
     pub fn run_tests(&mut self, tests: Vec<CompileTimeTest>) -> MetaResult<Vec<CompileTimeTestResult>> {
         self.check_phase_and_fuel(MetaOp::RunTests, 15)?;
@@ -264,6 +265,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 10. `forge.meta.generate_bindings(target_lang, write_path?)`
+    ///
     /// Supports `"c"`, `"python"`, `"typescript"`, `"rust"`.
     pub fn generate_bindings(
         &mut self,
@@ -301,6 +303,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 11. `forge.meta.process_assets(glob, transform, output_dir)`
+    ///
     /// Respects both `filesystem_read` and `filesystem_write` capability allowlists!
     pub fn process_assets(
         &mut self,
@@ -359,6 +362,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 12. `forge.meta.construct_build_graph(nodes, edges)`
+    ///
     /// Transactional DAG construction with strict cycle detection (`E_CYCLE_DETECTED`).
     pub fn construct_build_graph(
         &mut self,
@@ -384,6 +388,7 @@ impl<'a> MetaHost<'a> {
     }
 
     /// 13. `forge.meta.request_optimization_experiment(fn_name, goal, constraints)`
+    ///
     /// Emits a content-hashed deterministic ticket to `.axon/meta/experiments.jsonl`
     /// WITHOUT breaking `deterministic: true`, AND replays pinned verified rewrites
     /// from `superopt.lock.json` if present!

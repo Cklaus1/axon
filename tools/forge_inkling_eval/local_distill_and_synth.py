@@ -509,7 +509,16 @@ def run(
 ) -> dict[str, Any]:
     now = now or utc_now()
     axon_bin = axon_bin or resolve_axon_bin()
-    src_dirs = src_dirs if src_dirs is not None else [REPO_ROOT / "examples" / "asi", REPO_ROOT / "examples"]
+    src_dirs = (
+        src_dirs
+        if src_dirs is not None
+        else [
+            REPO_ROOT / "examples" / "asi",
+            REPO_ROOT / "examples",
+            REPO_ROOT / "crates" / "axon-forge-intel" / "tests" / "corpus" / "references",
+            Path("/home/cklaus/projects/aicoding/compilebench/benchmarks"),
+        ]
+    )
     seen = load_seen(out)
     attempted_before = _load_attempted_ids(out)
     summary: dict[str, Any] = {

@@ -3518,6 +3518,26 @@ class FusenRouterEngine:
             clean_body = {**clean_body, "max_tokens": int(plan["adaptive_max_tokens"])}
             with self._lock:
                 self.stats["max_tokens_clamped"] += 1
+        # Normalize local-upstream incompatible request fields before forwarding:
+        # 1. Local Inkling/Cere servers reject output_config.effort="high"|"xhigh"|"max"
+        #    with HTTP 400 (m212 D13), breaking claude-code default high-effort turns.
+        # 2. Anthropic-wire validators require thinking.budget_tokens when thinking.type=="enabled",
+        #    breaking deepseek-harness when it sends {"type":"enabled"} without budget_tokens.
+        if (
+            not plan.get("allow_cloud")
+            or plan.get("upstream") in ("gpu0_inkling", "gpu1_cere_t4", "megapc_5090_vllm", "megapc_5090", "evo_vllm")
+        ):
+            oc = clean_body.get("output_config")
+            if isinstance(oc, dict) and str(oc.get("effort") or "").strip().lower() in ("high", "xhigh", "max"):
+                clean_body = {**clean_body, "output_config": {**oc, "effort": "medium"}}
+        th = clean_body.get("thinking")
+        if (
+            isinstance(th, dict)
+            and str(th.get("type") or "").strip().lower() == "enabled"
+            and th.get("budget_tokens") is None
+        ):
+            default_budget = int(os.environ.get("FUSEN_DEFAULT_THINKING_BUDGET", "4096"))
+            clean_body = {**clean_body, "thinking": {**th, "budget_tokens": default_budget}}
         endpoint_suffix = "/v1/messages" if api_shape == "anthropic" else "/v1/chat/completions"
         trace_hdrs = {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Upstream": "1", "X-Fusen-Requested-Model": requested_model}
 

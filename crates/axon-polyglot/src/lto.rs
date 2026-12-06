@@ -319,7 +319,7 @@ impl LtoPipeline {
                 SourceUnit::Rust { name, source } => {
                     let (augmented_source, tramp_sigs) = synthesize_rust_cabi_trampolines(source);
                     let sigs = parse_rust_signatures(source)?;
-                    for s in sigs.into_iter().chain(tramp_sigs.into_iter()) {
+                    for s in sigs.into_iter().chain(tramp_sigs) {
                         all_known_fns.insert(s.name.clone());
                         merged_ir.add_extern(s);
                     }
@@ -680,7 +680,7 @@ impl LtoPipeline {
                     let (augmented, tramp_sigs) = synthesize_rust_cabi_trampolines(source);
                     for s in parse_rust_signatures(source)?
                         .into_iter()
-                        .chain(tramp_sigs.into_iter())
+                        .chain(tramp_sigs)
                     {
                         merged_ir.add_extern(s);
                     }

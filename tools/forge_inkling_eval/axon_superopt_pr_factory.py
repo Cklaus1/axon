@@ -499,7 +499,7 @@ def run_gate1_cargo(
         }
 
     clippy_res = runner(
-        ["cargo", "clippy", "-p", crate, "--lib", "--", "-D", "warnings"],
+        ["cargo", "clippy", "--no-deps", "-p", crate, "--lib", "--", "-D", "warnings"],
         cwd=worktree,
         timeout=timeout,
     )

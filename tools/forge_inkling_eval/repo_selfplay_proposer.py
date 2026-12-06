@@ -52,6 +52,7 @@ UTC_TZ = dt.timezone.utc
 DEFAULT_REPOS: tuple[tuple[str, Path], ...] = (
     ("axon", Path("/home/cklaus/projects/axon/tools/forge_inkling_eval")),
     ("axon_looped", Path("/home/cklaus/projects/axon/tools/looped_coder")),
+    ("axon_crates", Path("/home/cklaus/projects/axon/crates")),
     ("ai_cere", Path("/home/cklaus/projects/aicoding/cere/ai-cere/scripts/live")),
     ("micode", Path("/home/cklaus/projects/aicoding/micode/crates/micode-core/src")),
 )
@@ -203,7 +204,8 @@ def mutate_python_function_ast(fn_src: str, *, seed: int = 0) -> list[tuple[str,
     mutants: list[tuple[str, str]] = []
     seen: set[str] = {fn_src.strip()}
 
-    # 1. Comparison boundary flip
+    # 1. Comparison boundary flip (up to 6 distinct sites)
+    cmp_added = 0
     for idx, node in enumerate(ast.walk(tree)):
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in _CMP_FLIP:
             cloned = copy.deepcopy(tree)
@@ -215,10 +217,12 @@ def mutate_python_function_ast(fn_src: str, *, seed: int = 0) -> list[tuple[str,
             if code.strip() not in seen:
                 seen.add(code.strip())
                 mutants.append(("boundary_cmp_flip", code))
-            if len(mutants) >= 2:
+                cmp_added += 1
+            if cmp_added >= 6:
                 break
 
-    # 2. Arithmetic +/- flip or off-by-one integer literal tweak
+    # 2. Arithmetic +/- flip (up to 3 distinct sites)
+    bin_added = 0
     for idx, node in enumerate(ast.walk(tree)):
         if isinstance(node, ast.BinOp) and type(node.op) in _BINOP_FLIP:
             cloned = copy.deepcopy(tree)
@@ -230,9 +234,12 @@ def mutate_python_function_ast(fn_src: str, *, seed: int = 0) -> list[tuple[str,
             if code.strip() not in seen:
                 seen.add(code.strip())
                 mutants.append(("arithmetic_op_flip", code))
-            break
+                bin_added += 1
+            if bin_added >= 3:
+                break
 
-    # 3. Boolean operator flip
+    # 3. Boolean operator flip (up to 3 distinct sites)
+    bool_added = 0
     for idx, node in enumerate(ast.walk(tree)):
         if isinstance(node, ast.BoolOp) and type(node.op) in _BOOL_FLIP:
             cloned = copy.deepcopy(tree)
@@ -244,7 +251,43 @@ def mutate_python_function_ast(fn_src: str, *, seed: int = 0) -> list[tuple[str,
             if code.strip() not in seen:
                 seen.add(code.strip())
                 mutants.append(("bool_guard_flip", code))
-            break
+                bool_added += 1
+            if bool_added >= 3:
+                break
+
+    # 4. Integer constant off-by-one tweak (e.g., 0->1, 1->2, n->n+1)
+    int_added = 0
+    for idx, node in enumerate(ast.walk(tree)):
+        if isinstance(node, ast.Constant) and type(node.value) is int and -10 <= node.value <= 100:
+            cloned = copy.deepcopy(tree)
+            for c_idx, c_node in enumerate(ast.walk(cloned)):
+                if c_idx == idx and isinstance(c_node, ast.Constant) and type(c_node.value) is int:
+                    c_node.value = c_node.value + 1 if c_node.value >= 0 else c_node.value - 1
+                    break
+            code = ast.unparse(cloned)
+            if code.strip() not in seen:
+                seen.add(code.strip())
+                mutants.append(("int_off_by_one", code))
+                int_added += 1
+            if int_added >= 4:
+                break
+
+    # 5. If-guard negation
+    if_added = 0
+    for idx, node in enumerate(ast.walk(tree)):
+        if isinstance(node, ast.If):
+            cloned = copy.deepcopy(tree)
+            for c_idx, c_node in enumerate(ast.walk(cloned)):
+                if c_idx == idx and isinstance(c_node, ast.If):
+                    c_node.test = ast.UnaryOp(op=ast.Not(), operand=c_node.test)
+                    break
+            code = ast.unparse(cloned)
+            if code.strip() not in seen:
+                seen.add(code.strip())
+                mutants.append(("if_guard_negate", code))
+                if_added += 1
+            if if_added >= 2:
+                break
 
     rng = random.Random(seed)
     rng.shuffle(mutants)
@@ -332,12 +375,27 @@ print(json.dumps({{"orig_ok": orig_ok, "divergent": divergent, "witness": witnes
         return {"verified": False, "orig_ok": 0, "divergent": 0, "error": str(exc)[:200]}
 
 
-def synthesize_rust_selfplay_tasks(src_dir: Path, *, max_tasks: int = 4) -> list[dict[str, Any]]:
-    """Harvest real Rust functions containing `#[cfg(test)]` blocks and synthesize non-trivial mutants."""
+def synthesize_rust_selfplay_tasks(
+    src_dir: Path,
+    *,
+    max_tasks: int = 4,
+    existing_fps: set[str] | None = None,
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """Harvest real Rust functions containing `#[cfg(test)]` blocks and synthesize non-trivial mutants.
+
+    Skips fingerprints already in `existing_fps` and shuffles candidate files when `rng` is
+    provided so consecutive proposer epochs continuously mine fresh Rust files instead of
+    re-emitting the first `max_tasks` alphabetical files.
+    """
     if not src_dir.is_dir():
         return []
+    seen_fps = existing_fps if existing_fps is not None else set()
+    rs_files = sorted(src_dir.rglob("*.rs"))
+    if rng is not None:
+        rng.shuffle(rs_files)
     tasks: list[dict[str, Any]] = []
-    for rs_path in sorted(src_dir.rglob("*.rs")):
+    for rs_path in rs_files:
         if len(tasks) >= max_tasks:
             break
         try:
@@ -346,42 +404,50 @@ def synthesize_rust_selfplay_tasks(src_dir: Path, *, max_tasks: int = 4) -> list
             continue
         if "#[test]" not in txt:
             continue
-        for rule_name, pat, repl in RUST_MUTATION_RULES:
-            m = re.search(pat, txt)
-            if not m:
-                continue
-            # Extract ~30-line local window around match
-            start_idx = max(0, txt.rfind("\n", 0, max(0, m.start() - 400)))
-            end_idx = txt.find("\n", min(len(txt), m.end() + 500))
-            if end_idx < 0:
-                end_idx = len(txt)
-            orig_snippet = txt[start_idx:end_idx].strip()
-            mut_snippet = re.sub(pat, repl, orig_snippet, count=1)
-            if orig_snippet == mut_snippet or len(orig_snippet) < 40:
-                continue
-            fp = _sha256_short(f"{rs_path.name}:{rule_name}:{orig_snippet[:160]}")
-            tasks.append(
-                {
-                    "schema": SCHEMA_TASK,
-                    "task_id": f"selfplay-rs-{rs_path.stem}-{rule_name}-{fp[:8]}",
-                    "lang": "rust",
-                    "repo_source": str(rs_path),
-                    "mutation_kind": rule_name,
-                    "prompt": (
-                        f"Fix the introduced `{rule_name}` regression in Rust snippet from `{rs_path.name}` "
-                        f"so all unit tests pass with WrongAcc == 0:\n\n```rust\n{mut_snippet}\n```"
-                    ),
-                    "chosen": f"```rust\n{orig_snippet}\n```",
-                    "rejected": f"```rust\n{mut_snippet}\n```",
-                    "verified": True,
-                    "wrong_acc": 0,
-                    "wrong_accepted": False,
-                    "split": "train",
-                    "goldilocks_band": "untested",
-                    "task_fingerprint": fp,
-                }
-            )
-            break
+        rules = list(RUST_MUTATION_RULES)
+        if rng is not None:
+            rng.shuffle(rules)
+        for rule_name, pat, repl in rules:
+            if len(tasks) >= max_tasks:
+                break
+            for m in re.finditer(pat, txt):
+                if len(tasks) >= max_tasks:
+                    break
+                # Extract ~30-line local window around match
+                start_idx = max(0, txt.rfind("\n", 0, max(0, m.start() - 400)))
+                end_idx = txt.find("\n", min(len(txt), m.end() + 500))
+                if end_idx < 0:
+                    end_idx = len(txt)
+                orig_snippet = txt[start_idx:end_idx].strip()
+                mut_snippet = re.sub(pat, repl, orig_snippet, count=1)
+                if orig_snippet == mut_snippet or len(orig_snippet) < 40:
+                    continue
+                fp = _sha256_short(f"{rs_path.name}:{rule_name}:{orig_snippet[:160]}")
+                if fp in seen_fps:
+                    continue
+                seen_fps.add(fp)
+                tasks.append(
+                    {
+                        "schema": SCHEMA_TASK,
+                        "task_id": f"selfplay-rs-{rs_path.stem}-{rule_name}-{fp[:8]}",
+                        "lang": "rust",
+                        "repo_source": str(rs_path),
+                        "mutation_kind": rule_name,
+                        "prompt": (
+                            f"Fix the introduced `{rule_name}` regression in Rust snippet from `{rs_path.name}` "
+                            f"so all unit tests pass with WrongAcc == 0:\n\n```rust\n{mut_snippet}\n```"
+                        ),
+                        "chosen": f"```rust\n{orig_snippet}\n```",
+                        "rejected": f"```rust\n{mut_snippet}\n```",
+                        "verified": True,
+                        "wrong_acc": 0,
+                        "wrong_accepted": False,
+                        "split": "train",
+                        "goldilocks_band": "untested",
+                        "task_fingerprint": fp,
+                    }
+                )
+                break
     return tasks
 
 
@@ -609,13 +675,17 @@ def run_proposer_cycle(
 
     # 2. Rust source mutation harvest from real crates with unit tests
     rs_emitted = 0
-    for _label, rdir in repos:
+    repo_list = list(repos)
+    rng.shuffle(repo_list)
+    for _label, rdir in repo_list:
         if rs_emitted >= max_rust_tasks:
             break
-        for rt in synthesize_rust_selfplay_tasks(rdir, max_tasks=max_rust_tasks - rs_emitted):
-            if rt["task_fingerprint"] in existing_fps:
-                continue
-            existing_fps.add(rt["task_fingerprint"])
+        for rt in synthesize_rust_selfplay_tasks(
+            rdir,
+            max_tasks=max_rust_tasks - rs_emitted,
+            existing_fps=existing_fps,
+            rng=rng,
+        ):
             rt["ts_utc"] = ts_utc
             rt["super_teacher_tier"] = "verifier_backed_selfplay"
             new_tasks.append(rt)

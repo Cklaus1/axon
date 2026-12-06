@@ -155,7 +155,7 @@ impl Sandbox {
             )));
         }
         // Check wall clock periodically to avoid syscall overhead on every single step
-        if self.fuel_used % 256 == 0 || units >= 256 {
+        if self.fuel_used.is_multiple_of(256) || units >= 256 {
             let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
             if elapsed_ms > self.policy.max_cpu_ms {
                 return Err(MetaError::BudgetCpu(format!(
