@@ -159,6 +159,11 @@ NAS_TELEMETRY_SUBDIRS: tuple[str, ...] = (
 )
 
 KNOWN_CERE_INTELLIGENCE_ENGINES: tuple[str, ...] = (
+    "autonomous_arch_coevolution.py",
+    "autonomous_capability_synthesizer.py",
+    "reasoning_ir_compiler.py",
+    "unseen_capability_t7_and_router.py",
+    "temporal_knowledge_graph.py",
     "level5_scientific_proposer_voi.py",
     "causal_active_mining_engine.py",
     "level5_eap_circuit_and_thresholdout.py",
@@ -1033,6 +1038,211 @@ def _extract_rsi_v3_metrics(rsi_dir: Path, nas_dir: Path | None = None) -> dict[
     return out
 
 
+def _first_nested_int(
+    docs: Sequence[Mapping[str, Any] | None],
+    keys: Sequence[str],
+    default: int = 0,
+) -> int:
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        for key in keys:
+            val = doc.get(key)
+            if val is None or isinstance(val, bool):
+                continue
+            if isinstance(val, (list, tuple, set, dict)):
+                return len(val)
+            parsed = _safe_optional_float(val)
+            if parsed is not None:
+                return int(parsed)
+    return default
+
+
+def _first_nested_float(
+    docs: Sequence[Mapping[str, Any] | None],
+    keys: Sequence[str],
+) -> float | None:
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        for key in keys:
+            parsed = _safe_optional_float(doc.get(key))
+            if parsed is not None:
+                return round(parsed, 6)
+    return None
+
+
+def _extract_keystones_and_frontier_telemetry(nas_path: Path) -> dict[str, Any]:
+    """Gracefully ingest optional Keystone #1, Keystone #2, RISA IR, T7, and Temporal KG summaries."""
+    # Keystone #1: Autonomous Capability Synthesis
+    k1_dir = nas_path / "autonomous_capability_synthesis"
+    k1_doc = safe_read_json(k1_dir / "autonomous_synthesis_summary.json")
+    k1_mcp_doc = safe_read_json(k1_dir / "synthesized_mcp_tools.json")
+    k1_sum = k1_doc.get("summary") if isinstance(k1_doc, dict) and isinstance(k1_doc.get("summary"), dict) else None
+    k1_docs = (k1_doc, k1_sum)
+    k1_verified = _first_nested_int(
+        k1_docs,
+        ("verified_tools_count", "verified_tools", "verified_count", "tools_verified"),
+    )
+    k1_mcp_added = _first_nested_int(
+        (k1_doc, k1_sum, k1_mcp_doc),
+        (
+            "mcp_tools_added",
+            "mcp_tools_registered",
+            "synthesized_mcp_tools_count",
+            "tools_added",
+            "mcp_tools",
+            "tool_count",
+            "tools",
+        ),
+        default=k1_verified,
+    )
+    keystone1 = {
+        "present": bool(k1_doc or k1_mcp_doc),
+        "synthesized_capabilities_count": _first_nested_int(
+            k1_docs,
+            (
+                "synthesized_capabilities_count",
+                "synthesized_count",
+                "total_synthesized",
+                "capabilities_synthesized",
+                "synthesized_capabilities",
+                "clusters_analyzed",
+                "verified_count",
+            ),
+        ),
+        "verified_tools_count": k1_verified,
+        "mcp_tools_added": k1_mcp_added,
+        "falsified_synthesis_count": _first_nested_int(
+            k1_docs,
+            (
+                "falsified_synthesis_count",
+                "falsified_count",
+                "rejected_count",
+                "failed_verification_count",
+                "ledger_total_falsified",
+                "falsified",
+            ),
+        ),
+    }
+
+    # Keystone #2: Autonomous Architecture & Memory Co-Evolution
+    k2_doc = safe_read_json(
+        nas_path / "autonomous_arch_coevolution" / "arch_coevolution_summary.json"
+    )
+    k2_sum = k2_doc.get("summary") if isinstance(k2_doc, dict) and isinstance(k2_doc.get("summary"), dict) else None
+    k2_stage_a = k2_doc.get("stage_a") if isinstance(k2_doc, dict) and isinstance(k2_doc.get("stage_a"), dict) else None
+    k2_stage_b = k2_doc.get("stage_b") if isinstance(k2_doc, dict) and isinstance(k2_doc.get("stage_b"), dict) else None
+    k2_queue = (
+        k2_doc.get("system2_to_system1_queue")
+        if isinstance(k2_doc, dict) and isinstance(k2_doc.get("system2_to_system1_queue"), dict)
+        else None
+    )
+    k2_incumbent: dict[str, Any] = {}
+    if isinstance(k2_doc, dict):
+        for ik in ("incumbent_genome", "incumbent_after", "current_incumbent"):
+            if isinstance(k2_doc.get(ik), dict):
+                k2_incumbent = dict(k2_doc[ik])
+                break
+    k2_sig: str | None = None
+    for doc in (k2_doc, k2_sum):
+        if isinstance(doc, dict):
+            for sk in ("incumbent_signature_sha256", "incumbent_after_signature_sha256"):
+                if doc.get(sk):
+                    k2_sig = str(doc[sk])
+                    break
+        if k2_sig:
+            break
+    keystone2 = {
+        "present": bool(k2_doc),
+        "incumbent_genome": k2_incumbent,
+        "incumbent_signature_sha256": k2_sig,
+        "incumbent_updated": bool(
+            (k2_doc or {}).get("incumbent_updated", (k2_sum or {}).get("incumbent_updated", False))
+        ),
+        "stage_a_pruned_count": _first_nested_int(
+            (k2_doc, k2_stage_a, k2_sum),
+            ("stage_a_pruned_count", "pruned_count"),
+        ),
+        "stage_b_promoted_count": _first_nested_int(
+            (k2_doc, k2_stage_b, k2_sum),
+            ("stage_b_promoted_count", "promoted_count"),
+        ),
+        "falsified_ledger_size": _first_nested_int(
+            (k2_doc, k2_sum),
+            ("falsified_ledger_size", "ledger_size", "falsification_ledger_size", "total_falsified"),
+        ),
+        "s2_to_s1_queue_size": _first_nested_int(
+            (k2_queue, k2_doc, k2_sum),
+            ("queued_targets_count", "s2_to_s1_queue_size"),
+        ),
+    }
+
+    # Optional Companion #1: RISA Reasoning IR Compiler
+    rir_doc = safe_read_json(nas_path / "reasoning_ir" / "reasoning_compiler_summary.json")
+    rir_sum = rir_doc.get("summary") if isinstance(rir_doc, dict) and isinstance(rir_doc.get("summary"), dict) else None
+    rir_met = rir_doc.get("metrics") if isinstance(rir_doc, dict) and isinstance(rir_doc.get("metrics"), dict) else None
+    rir_docs = (rir_doc, rir_sum, rir_met)
+    reasoning_ir = {
+        "present": bool(rir_doc),
+        "compiled_graphs": _first_nested_int(
+            rir_docs,
+            ("compiled_graphs", "total_compiled_graphs", "graphs_compiled", "compiled_node_count"),
+        ),
+        "token_compression_ratio": _first_nested_float(
+            rir_docs,
+            ("token_compression_ratio", "mean_token_compression_ratio", "aggregate_compression_ratio"),
+        ),
+        "fused_verification_pass_rate": _first_nested_float(
+            rir_docs,
+            ("fused_verification_pass_rate", "verification_pass_rate", "pass_rate"),
+        ),
+        "donor_fusion_gain": _first_nested_float(rir_docs, ("donor_fusion_gain",)),
+    }
+
+    # Optional Companion #2: T7 Unseen Capability Benchmark
+    t7_doc = safe_read_json(nas_path / "t7_unseen_cap" / "t7_unseen_capability_results.json")
+    t7_sum = t7_doc.get("summary") if isinstance(t7_doc, dict) and isinstance(t7_doc.get("summary"), dict) else None
+    t7_docs = (t7_doc, t7_sum)
+    t7_unseen = {
+        "present": bool(t7_doc),
+        "capability_selection_accuracy": _first_nested_float(
+            t7_docs, ("capability_selection_accuracy", "selection_accuracy")
+        ),
+        "seen_end_to_end_pass_rate": _first_nested_float(
+            t7_docs, ("seen_end_to_end_pass_rate", "seen_pass_rate")
+        ),
+        "unseen_end_to_end_pass_rate": _first_nested_float(
+            t7_docs, ("unseen_end_to_end_pass_rate", "unseen_pass_rate")
+        ),
+        "schema_compliance_rate": _first_nested_float(t7_docs, ("schema_compliance_rate",)),
+    }
+
+    # Optional Companion #3: Temporal Knowledge Graph Contradiction Audit
+    kg_doc = safe_read_json(nas_path / "temporal_kg" / "contradiction_audit.json")
+    kg_sum = kg_doc.get("summary") if isinstance(kg_doc, dict) and isinstance(kg_doc.get("summary"), dict) else None
+    kg_docs = (kg_sum, kg_doc)
+    temporal_kg = {
+        "present": bool(kg_doc),
+        "total_contradictions_detected": _first_nested_int(
+            kg_docs, ("total_contradictions_detected", "contradictions_detected", "contradictions")
+        ),
+        "cross_family_contradictions": _first_nested_int(kg_docs, ("cross_family_contradictions",)),
+        "resolved_by_independent_verification": _first_nested_int(
+            kg_docs, ("resolved_by_independent_verification", "resolved_contradictions")
+        ),
+        "unresolved_contradictions": _first_nested_int(kg_docs, ("unresolved_contradictions",)),
+    }
+
+    return {
+        "autonomous_capability_synthesis": keystone1,
+        "autonomous_arch_coevolution": keystone2,
+        "reasoning_ir": reasoning_ir,
+        "t7_unseen_cap": t7_unseen,
+        "temporal_kg": temporal_kg,
+    }
+
+
 def synthesize_knowledge_and_transfer(
     *,
     nas_dir: Path,
@@ -1253,6 +1463,7 @@ def synthesize_knowledge_and_transfer(
     rsi_v3 = _extract_rsi_v3_metrics(rsi_path, nas_dir=nas_path)
     registry_assets = load_registry_assets(reg_path)
     registry_summary = summarize_registry(registry_assets)
+    keystones_frontier = _extract_keystones_and_frontier_telemetry(nas_path)
 
     # Also detect if L7 EAP discovery passed even if not yet registered
     if eap_summary.get("l7_circuit_passed") is True and registry_summary["highest_extraction_rank"] < LEVEL_RANK["L7"]:
@@ -1279,6 +1490,11 @@ def synthesize_knowledge_and_transfer(
         "microlab": microlab_summary,
         "level5_eap_thresholdout": eap_summary,
         "level5_scientific_voi": scientific_summary,
+        "autonomous_capability_synthesis": keystones_frontier["autonomous_capability_synthesis"],
+        "autonomous_arch_coevolution": keystones_frontier["autonomous_arch_coevolution"],
+        "reasoning_ir": keystones_frontier["reasoning_ir"],
+        "t7_unseen_cap": keystones_frontier["t7_unseen_cap"],
+        "temporal_kg": keystones_frontier["temporal_kg"],
         "rsi_v3": rsi_v3,
         "registry": registry_summary,
         "registry_assets": registry_assets,
@@ -1967,6 +2183,21 @@ def render_master_executive_report(state: Mapping[str, Any]) -> str:
             )
 
     th_state = eap.get("thresholdout_state") or {}
+    k1 = synth.get("autonomous_capability_synthesis") or {}
+    k2 = synth.get("autonomous_arch_coevolution") or {}
+    rir = synth.get("reasoning_ir") or {}
+    t7 = synth.get("t7_unseen_cap") or {}
+    tkg = synth.get("temporal_kg") or {}
+
+    k2_inc = k2.get("incumbent_genome") or {}
+    k2_sig = str(k2.get("incumbent_signature_sha256") or "")[:12] or "n/a"
+    k2_inc_label = (
+        f"{k2_inc.get('attention_motif', 'unknown')}/qk_norm={k2_inc.get('qk_norm', 'n/a')}/"
+        f"looped={k2_inc.get('looped_passes', 'n/a')}/init={k2_inc.get('init_regime', 'n/a')}"
+        if k2_inc
+        else "n/a"
+    )
+
     lines.extend(
         [
             "",
@@ -1978,6 +2209,28 @@ def render_master_executive_report(state: Mapping[str, Any]) -> str:
             f"- **Canonical ActCache / Transfer-Init SAE:** present=`{sae.get('present', False)}`, stitching_pairs=`{sae.get('stitching_pairs', 0)}`, mean_stitch_cka=`{sae.get('mean_stitch_cka')}`",
             f"- **L7 EAP-IG Circuit Discovery:** passed=`{eap.get('l7_circuit_passed')}`, faithfulness=`{eap.get('faithfulness_recovered')}`, sparsity=`{eap.get('edge_sparsity')}`",
             f"- **Thresholdout Canary State:** budget_remaining=`{th_state.get('budget_remaining', 'n/a')}`, status=`{th_state.get('status', 'OK')}`",
+            "",
+            "## 7b. Keystones #1 & #2 — Autonomous Capability Synthesis & Arch Co-Evolution",
+            "",
+            f"- **Keystone #1 (Autonomous Capability Synthesis):** present=`{k1.get('present', False)}`, synthesized_capabilities=`{k1.get('synthesized_capabilities_count', 0)}`, verified_tools=`{k1.get('verified_tools_count', 0)}`, mcp_tools_added=`{k1.get('mcp_tools_added', 0)}`, falsified_synthesis=`{k1.get('falsified_synthesis_count', 0)}`",
+            f"- **Keystone #2 (Autonomous Arch & Memory Co-Evolution):** present=`{k2.get('present', False)}`, incumbent=`{k2_inc_label}` (sig=`{k2_sig}`), stage_a_pruned=`{k2.get('stage_a_pruned_count', 0)}`, stage_b_promoted=`{k2.get('stage_b_promoted_count', 0)}`, falsified_ledger_size=`{k2.get('falsified_ledger_size', 0)}`, s2_to_s1_queue=`{k2.get('s2_to_s1_queue_size', 0)}`",
+        ]
+    )
+    if rir.get("present"):
+        lines.append(
+            f"- **RISA Reasoning IR Compiler (`reasoning_ir`):** compiled_graphs=`{rir.get('compiled_graphs', 0)}`, token_compression_ratio=`{rir.get('token_compression_ratio')}`, fused_pass_rate=`{rir.get('fused_verification_pass_rate')}`"
+        )
+    if t7.get("present"):
+        lines.append(
+            f"- **T7 Unseen Capability Benchmark (`t7_unseen_cap`):** selection_acc=`{t7.get('capability_selection_accuracy')}`, seen_pass=`{t7.get('seen_end_to_end_pass_rate')}`, unseen_pass=`{t7.get('unseen_end_to_end_pass_rate')}`"
+        )
+    if tkg.get("present"):
+        lines.append(
+            f"- **Temporal KG Contradiction Audit (`temporal_kg`):** detected=`{tkg.get('total_contradictions_detected', 0)}`, cross_family=`{tkg.get('cross_family_contradictions', 0)}`, resolved=`{tkg.get('resolved_by_independent_verification', 0)}`, unresolved=`{tkg.get('unresolved_contradictions', 0)}`"
+        )
+
+    lines.extend(
+        [
             "",
             "## 8. Cross-Cycle Momentum History",
             "",

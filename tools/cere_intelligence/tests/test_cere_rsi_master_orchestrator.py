@@ -889,3 +889,126 @@ def test_live_schema_metric_extraction_citb_l5_l6_stitching_and_ablation(tmp_pat
     assert f"stitching_pairs=`6`, mean_stitch_cka=`{round(expected_stitch_cka, 6)}`" in report_md
     assert "mean_cka=`None`" not in report_md
     assert "mean_stitch_cka=`None`" not in report_md
+
+
+def test_keystones_1_and_2_and_frontier_companions_ingested_into_section_7b(tmp_path: Path) -> None:
+    """Verify optional ingestion of Keystones #1 & #2 plus RISA/T7/Temporal-KG into Section 7b."""
+    nas_dir, rsi_dir, reg_dir = _populate_synthetic_workspace(tmp_path)
+    out_dir = tmp_path / "out_keystones"
+
+    # Keystone #1: Autonomous Capability Synthesis
+    _write_json(
+        nas_dir / "autonomous_capability_synthesis" / "autonomous_synthesis_summary.json",
+        {
+            "schema": "cere.autonomous_capability_synthesis.summary/v1",
+            "synthesized_capabilities_count": 14,
+            "verified_tools_count": 11,
+            "mcp_tools_added": 7,
+            "falsified_synthesis_count": 3,
+        },
+    )
+
+    # Keystone #2: Autonomous Architecture & Memory Co-Evolution
+    _write_json(
+        nas_dir / "autonomous_arch_coevolution" / "arch_coevolution_summary.json",
+        {
+            "schema": "cere.arch_coevolution.summary/v1",
+            "incumbent_genome": {
+                "qk_norm": True,
+                "engram_layers": [],
+                "engram_buckets": 0,
+                "engram_dropout": 0.0,
+                "engram_conv": False,
+                "looped_passes": 2,
+                "attention_motif": "kda",
+                "emo_doc_routing": False,
+                "init_regime": "xavier",
+                "resid_scale": 1.0,
+            },
+            "incumbent_signature_sha256": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+            "incumbent_updated": True,
+            "stage_a_pruned_count": 6,
+            "stage_b_promoted_count": 2,
+            "falsified_ledger_size": 9,
+            "system2_to_system1_queue": {"queued_targets_count": 4},
+        },
+    )
+
+    # Optional Frontier Companions: RISA IR, T7 Unseen Cap, Temporal KG
+    _write_json(
+        nas_dir / "reasoning_ir" / "reasoning_compiler_summary.json",
+        {
+            "summary": {
+                "compiled_graphs": 5,
+                "token_compression_ratio": 3.42,
+                "fused_verification_pass_rate": 0.95,
+                "donor_fusion_gain": 0.12,
+            }
+        },
+    )
+    _write_json(
+        nas_dir / "t7_unseen_cap" / "t7_unseen_capability_results.json",
+        {
+            "capability_selection_accuracy": 0.91,
+            "seen_end_to_end_pass_rate": 0.88,
+            "unseen_end_to_end_pass_rate": 0.79,
+            "schema_compliance_rate": 1.0,
+        },
+    )
+    _write_json(
+        nas_dir / "temporal_kg" / "contradiction_audit.json",
+        {
+            "summary": {
+                "total_contradictions_detected": 4,
+                "cross_family_contradictions": 2,
+                "resolved_by_independent_verification": 3,
+                "unresolved_contradictions": 1,
+            }
+        },
+    )
+
+    orch = CereRsiMasterOrchestrator(
+        out_dir=out_dir,
+        nas_dir=nas_dir,
+        rsi_dir=rsi_dir,
+        registry_dir=reg_dir,
+    )
+    state = orch.run_cycle(cycle_id="cycle-keystones-7b")
+    synth = state["knowledge_synthesis"]
+
+    k1 = synth["autonomous_capability_synthesis"]
+    assert k1["present"] is True
+    assert k1["synthesized_capabilities_count"] == 14
+    assert k1["verified_tools_count"] == 11
+    assert k1["mcp_tools_added"] == 7
+    assert k1["falsified_synthesis_count"] == 3
+
+    k2 = synth["autonomous_arch_coevolution"]
+    assert k2["present"] is True
+    assert k2["incumbent_genome"]["attention_motif"] == "kda"
+    assert k2["incumbent_genome"]["looped_passes"] == 2
+    assert k2["stage_a_pruned_count"] == 6
+    assert k2["stage_b_promoted_count"] == 2
+    assert k2["falsified_ledger_size"] == 9
+    assert k2["s2_to_s1_queue_size"] == 4
+
+    assert synth["reasoning_ir"]["present"] is True
+    assert synth["reasoning_ir"]["compiled_graphs"] == 5
+    assert synth["reasoning_ir"]["token_compression_ratio"] == pytest.approx(3.42)
+
+    assert synth["t7_unseen_cap"]["present"] is True
+    assert synth["t7_unseen_cap"]["unseen_end_to_end_pass_rate"] == pytest.approx(0.79)
+
+    assert synth["temporal_kg"]["present"] is True
+    assert synth["temporal_kg"]["total_contradictions_detected"] == 4
+    assert synth["temporal_kg"]["unresolved_contradictions"] == 1
+
+    report_md = (out_dir / REPORT_FILENAME).read_text(encoding="utf-8")
+    assert "UTC" not in report_md
+    assert "## 7b. Keystones #1 & #2 — Autonomous Capability Synthesis & Arch Co-Evolution" in report_md
+    assert "synthesized_capabilities=`14`, verified_tools=`11`, mcp_tools_added=`7`, falsified_synthesis=`3`" in report_md
+    assert "incumbent=`kda/qk_norm=True/looped=2/init=xavier` (sig=`abcdef123456`)" in report_md
+    assert "stage_a_pruned=`6`, stage_b_promoted=`2`, falsified_ledger_size=`9`" in report_md
+    assert "RISA Reasoning IR Compiler" in report_md
+    assert "T7 Unseen Capability Benchmark" in report_md
+    assert "Temporal KG Contradiction Audit" in report_md
