@@ -244,7 +244,7 @@ _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$"
 # normalized before hitting local servers.
 TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
     "tier_1_gpu0_inkling": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
-    "tier_2_qwen_local": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
+    "tier_2_qwen_local": {"supports_tools": True, "max_ctx_tokens": 32768, "supports_effort_high": False},
     "tier_2_megapc_5090_vllm": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
     "tier_2_megapc_5090_vllm_hedged": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
     "tier_2_megapc_5090": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},

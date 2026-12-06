@@ -247,8 +247,13 @@ def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True)
 
     if dispatch_total > 0:
         rate = round((local_ok / dispatch_total) * 100.0, 2)
-    elif fusen_total > 0:
-        rate = round((max(0, fusen_total - neon_escalations) / fusen_total) * 100.0, 2)
+    elif fusen_total + neon_escalations > 0:
+        if fusen_total > 0:
+            rate = round((fusen_total / (fusen_total + neon_escalations)) * 100.0, 2)
+        else:
+            # Fresh daemon restart: fusen counter is 0 (e.g. after restart), so a
+            # 0.0% rate would be misleading. Report None instead.
+            rate = None
     else:
         rate = None
     return {
@@ -339,6 +344,69 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
 
 
 class _SelfTest(unittest.TestCase):
+    def test_zero_fusen_zero_dispatch_returns_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td)
+            (forge / "telemetry").mkdir(parents=True)
+            card = _compute_local_resolution_kpi(forge, check_live_http=False)
+            self.assertIsNone(card["local_resolution_rate_pct"])
+            self.assertEqual(card["fusen_requests_total"], 0)
+            self.assertEqual(card["neon_escalations_total"], 0)
+
+    def test_zero_fusen_after_restart_returns_none(self) -> None:
+        import io
+        import urllib.request
+        from unittest import mock
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(url, timeout=None):
+            if "18496" in url:
+                return _Resp(json.dumps({"stats": {"total_requests": 0}}).encode("utf-8"))
+            if "18498" in url:
+                return _Resp(json.dumps({"stats": {"total_escalations": 5}}).encode("utf-8"))
+            raise OSError("unexpected url " + url)
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td)
+            (forge / "telemetry").mkdir(parents=True)
+            with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+                card = _compute_local_resolution_kpi(forge, check_live_http=True)
+            self.assertIsNone(card["local_resolution_rate_pct"])
+            self.assertEqual(card["fusen_requests_total"], 0)
+            self.assertEqual(card["neon_escalations_total"], 5)
+
+    def test_zero_dispatch_uses_fusen_over_escalations(self) -> None:
+        import io
+        import urllib.request
+        from unittest import mock
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(url, timeout=None):
+            if "18496" in url:
+                return _Resp(json.dumps({"stats": {"total_requests": 3}}).encode("utf-8"))
+            if "18498" in url:
+                return _Resp(json.dumps({"stats": {"total_escalations": 1}}).encode("utf-8"))
+            raise OSError("unexpected url " + url)
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td)
+            (forge / "telemetry").mkdir(parents=True)
+            with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+                card = _compute_local_resolution_kpi(forge, check_live_http=True)
+            self.assertEqual(card["local_resolution_rate_pct"], 75.0)
+
     def test_hermetic_north_star_scorecard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
