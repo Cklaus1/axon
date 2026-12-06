@@ -1,0 +1,17 @@
+[Unit]
+Description=CERE Unified Closed-Loop Master RSI Orchestrator & Diminishing-Returns Monitor
+Documentation=file:///var/lib/axon-forge/cere-math-rsi-runtime/tools/cere_intelligence/cere_rsi_master_orchestrator.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/lib/axon-forge/cere-math-rsi-runtime
+Environment=PYTHONPATH=/var/lib/axon-forge/cere-math-rsi-runtime
+ExecStart=/usr/bin/python3 /var/lib/axon-forge/cere-math-rsi-runtime/tools/cere_intelligence/cere_rsi_master_orchestrator.py --out-dir /mnt/nas/Models/hf-research/master_rsi_executive --nas-dir /mnt/nas/Models/hf-research --rsi-dir /var/lib/axon-forge/cere-math-rsi-v3 --registry-dir /mnt/nas/Models/hf-research/registry
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=2G
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal

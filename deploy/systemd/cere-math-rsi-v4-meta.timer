@@ -1,0 +1,10 @@
+[Unit]
+Description=Run CERE-Math Level-4 Meta-RSI Engine daily at 02:40 ET (outside 03:50-07:05 ET evo blackout)
+
+[Timer]
+OnCalendar=*-*-* 02:40:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
