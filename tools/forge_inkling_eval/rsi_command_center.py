@@ -213,9 +213,10 @@ def collect_command_center(
     repo_lora = _read_json(forge_dir / "repo_lora_datasets" / "axon_v1" / "manifest.json") or {}
     canary_gate = _read_json(forge_dir / "telemetry" / "lora_canary_gate_latest.json") or {}
 
-    # 5e. TrainBench telemetry (GPU 0 LoRA & Scratch)
+    # 5e. TrainBench telemetry (GPU 0 LoRA & Scratch) & Dual Code Review (Fusen vs Neon)
     trainbench_report = _read_json(forge_dir / "telemetry" / "TRAINBENCH_REPORT.json")
     trainbench_info = _parse_trainbench_report(trainbench_report)
+    dual_review_info = _read_json(forge_dir / "telemetry" / "dual_review_summary.json") or {"present": False}
 
     # 6. Fusen Router tool-canary & WeightLab /metrics (read-only, GPU 0 only)
     router_info: dict[str, Any] = {"checked": False}
@@ -264,12 +265,14 @@ def collect_command_center(
         "repo_lora": repo_lora,
         "lora_canary_gate": canary_gate,
         "trainbench": trainbench_info,
+        "dual_review": dual_review_info,
     }
 
 
 def render_markdown(snap: dict[str, Any]) -> str:
     inv = snap["golden_invariants"]
     tb = snap.get("trainbench") or {}
+    dr = snap.get("dual_review") or {}
     cb = snap["compilebench"]
     ms = snap["mode_selector"]
     so = snap["superopt"]
@@ -303,6 +306,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",
         f"| North-Star KPIs | `cb_geomean={(ns.get('compilebench') or {}).get('geomean_speedup_vs_ref')}x` `pass@1={(ns.get('harnessbench') or {}).get('pass_at_1')}` `local_res={(ns.get('local_resolution') or {}).get('local_resolution_rate_pct')}%` | `{'OK' if ns else 'MISSING'}` |",
         f"| TrainBench (GPU 0 LoRA & Scratch) | `median_tokens_per_s={tb.get('median_tokens_per_s')}` `speedup_vs_baseline={tb.get('speedup_vs_baseline')}x` `best_val_loss={tb.get('best_val_loss')}` `track_b_gain={tb.get('speedrun_val_loss_gain')}` | `{tb.get('verdict', 'INFO') if tb.get('present') else 'INFO'}` |",
+        f"| Dual Code Review (Fusen vs Neon) | `reviews={dr.get('total_reviews', 0)}` `agree={dr.get('agreement_rate_pct')}%` `false_approve={dr.get('false_approve_count', 0)}` `distill={dr.get('distill_pairs_harvested', 0)}` `grad={dr.get('ready_for_local_graduation', False)}` | `{'WARN' if (dr.get('false_approve_count') or 0) > 0 else ('OK' if dr.get('present') else 'INFO')}` |",
         f"| Repo-LoRA & Canary | `repo_lora_ex={rlo.get('example_count', '—')}` `canary={cg.get('decision', '—')}` | `{'ALERT' if (cg and cg.get('decision') != 'PROMOTE') else ('OK' if rlo else 'MISSING')}` |",
         "",
         f"- **RLVR Contamination & Causal Dispatch:** `clean={rl.get('clean')}` | `hits={rl.get('contamination_hits')}` | `causal_dispatched={cd.get('dispatched_count', cd.get('dispatched', '—'))}`",

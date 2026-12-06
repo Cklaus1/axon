@@ -31,6 +31,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import best_of_n_verifier as bon  # noqa: E402
+import dual_code_reviewer as dcr  # noqa: E402
 import neon_diff_verifier as ndv  # noqa: E402
 import neon_review_rlvr_harvester as nrh  # noqa: E402
 
@@ -106,6 +108,8 @@ def run_rsi_dispatch(
     micode_model: str = "claude-fusen-local",
     neon_endpoint: str = ndv.DEFAULT_ENDPOINT,
     neon_timeout_s: int = 240,
+    dual_review: bool = False,
+    best_of_n: int = 1,
     history_path: Path | None = DEFAULT_HISTORY_PATH,
     auto_commit: bool = False,
     commit_message: str | None = None,
@@ -123,8 +127,26 @@ def run_rsi_dispatch(
     t0 = time.perf_counter()
     anchored_prompt = build_anchored_prompt(task, resolved_targets, test_cmds)
 
-    # 1. Execute via MiCode (or injected exec_fn for hermetic self-tests)
-    if exec_fn is not None:
+    # 1. Execute via MiCode (single shot OR Parallel Best-of-N Verifier-Guided Search)
+    bon_report: dict[str, Any] | None = None
+    if best_of_n > 1:
+        bon_exec = (lambda p, d, _i: exec_fn(p, d)) if exec_fn is not None else None
+        bon_report = bon.run_best_of_n(
+            repo_dir=repo_dir,
+            task=task,
+            anchored_prompt=anchored_prompt,
+            target_files=resolved_targets,
+            test_cmds=test_cmds,
+            n=best_of_n,
+            micode_bin=micode_bin,
+            micode_model=micode_model,
+            exec_fn=bon_exec,
+            apply_winner=True,
+            harvest_grpo=True,
+        )
+        micode_rc = 0 if bon_report.get("pass_at_n") else 1
+        micode_out = f"best_of_n={best_of_n} passing={bon_report.get('passing_count')} winner={bon_report.get('winner_idx')}"
+    elif exec_fn is not None:
         micode_rc, micode_out = exec_fn(anchored_prompt, repo_dir)
     else:
         env = dict(os.environ)
@@ -173,14 +195,29 @@ def run_rsi_dispatch(
     )
     diff_text = diff_proc.stdout or ""
     neon_res: dict[str, Any] = {"skipped": True, "verdict": "SKIPPED"}
+    dual_res: dict[str, Any] | None = None
     if tests_ok and diff_text.strip():
         summary = (
             f"RSI Dispatch task: {task[:200]} | micode_rc={micode_rc} | "
             f"tests={sum(1 for t in test_results if t['ok'])}/{len(test_results)} PASS. "
             "End your review with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
         )
-        payload = ndv.build_payload(diff_text, summary, timeout_s=neon_timeout_s)
-        neon_res = ndv.submit_escalate(payload, endpoint=neon_endpoint, timeout_s=neon_timeout_s)
+        if dual_review:
+            dual_res = dcr.run_dual_review(
+                diff_text,
+                summary,
+                neon_endpoint=neon_endpoint,
+                neon_timeout_s=neon_timeout_s,
+            )
+            dr = dual_res["receipt"]
+            neon_res = {
+                "ok": dr["neon_ok"],
+                "verdict": dr["final_verdict"],
+                "response": {"response": dual_res.get("neon_response", "")},
+            }
+        else:
+            payload = ndv.build_payload(diff_text, summary, timeout_s=neon_timeout_s)
+            neon_res = ndv.submit_escalate(payload, endpoint=neon_endpoint, timeout_s=neon_timeout_s)
 
     approved = bool(tests_ok and neon_res.get("verdict") == ndv.VERDICT_APPROVE)
     neon_harvest: dict[str, Any] | None = None
@@ -233,6 +270,8 @@ def run_rsi_dispatch(
         "diff_bytes": len(diff_text.encode("utf-8")),
         "neon_verdict": neon_res.get("verdict"),
         "neon_ok": bool(neon_res.get("ok", False)),
+        "dual_review": dual_res["receipt"] if dual_res is not None else None,
+        "best_of_n": bon_report,
         "approved": approved,
         "neon_rlvr_harvest": neon_harvest,
         "committed": committed,
@@ -311,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--file", dest="files", action="append", type=Path, default=[])
     ap.add_argument("--test-cmd", dest="test_cmds", action="append", default=[])
     ap.add_argument("--neon-endpoint", default=ndv.DEFAULT_ENDPOINT)
+    ap.add_argument("--no-dual-review", action="store_true", help="Disable parallel Local Fusen + Neon dual review")
+    ap.add_argument("--best-of-n", type=int, default=1, help="Parallel Best-of-N isolated worktree candidates (1..8)")
     ap.add_argument("--auto-commit", action="store_true")
     ap.add_argument("--commit-message", default=None)
     args = ap.parse_args(argv)
@@ -326,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         target_files=args.files,
         test_cmds=args.test_cmds,
         neon_endpoint=args.neon_endpoint,
+        dual_review=not args.no_dual_review,
+        best_of_n=args.best_of_n,
         auto_commit=args.auto_commit,
         commit_message=args.commit_message,
     )
