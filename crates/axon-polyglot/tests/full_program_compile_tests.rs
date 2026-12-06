@@ -351,3 +351,140 @@ if __name__ == "__main__":
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_full_cpp20_multifile_project_with_stl() {
+    let tmp = fresh_tmp_dir("cpp20_proj");
+    let proj = tmp.join("cpp_app");
+    fs::create_dir_all(proj.join("include")).unwrap();
+    fs::create_dir_all(proj.join("src")).unwrap();
+
+    fs::write(
+        proj.join("include/math_vec.hpp"),
+        r#"#pragma once
+#include <cstdint>
+#include <vector>
+
+int64_t dot_plus_offset(const std::vector<int64_t>& a, const std::vector<int64_t>& b, int64_t offset);
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proj.join("src/math_vec.cpp"),
+        r#"#include "math_vec.hpp"
+#include <numeric>
+
+int64_t dot_plus_offset(const std::vector<int64_t>& a, const std::vector<int64_t>& b, int64_t offset) {
+    int64_t s = offset;
+    for (size_t i = 0; i < a.size(); ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proj.join("src/main.cpp"),
+        r#"#include "math_vec.hpp"
+#include <iostream>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    int64_t off = argc > 1 ? std::stoll(argv[1]) : 0;
+    std::vector<int64_t> a{1, 2, 3, 4};
+    std::vector<int64_t> b{10, 20, 30, 40};
+    std::cout << "cpp20_ok:" << dot_plus_offset(a, b, off) << "\n";
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let (files, inc_dirs) = discover_c_project_in_dir(&proj).expect("discover C++ files");
+    assert_eq!(files.len(), 2);
+
+    let out_bin = tmp.join("cpp_app_bin");
+    let mut opts = FullProgramOptions::default();
+    opts.cache_dir = tmp.join("cache");
+    opts.c_include_dirs = inc_dirs;
+    opts.lto_mode = LtoMode::Thin;
+
+    let rec = compile_c_program(&files, Some(&out_bin), &opts).expect("compile C++20 project");
+    assert!(out_bin.is_file());
+    assert!(rec.artifact_bytes > 0);
+
+    // 1*10 + 2*20 + 3*30 + 4*40 + 7 = 307
+    let run = Command::new(&out_bin).arg("7").output().expect("run cpp_app_bin");
+    assert!(run.status.success(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "cpp20_ok:307");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_untyped_python_hot_loop_auto_outlined_and_failclosed_fallback() {
+    let tmp = fresh_tmp_dir("py_untyped_hot");
+    let py_file = tmp.join("untyped_hot.py");
+    fs::write(
+        &py_file,
+        r#"import json
+
+def sum_sq(n):
+    acc = 0
+    for i in range(1, n + 1):
+        acc += i * i
+    return acc
+
+def collatz_steps(n):
+    steps = 0
+    while n != 1:
+        if n % 2 == 0:
+            n = n // 2
+        else:
+            n = 3 * n + 1
+        steps += 1
+    return steps
+
+def main():
+    print(json.dumps({
+        "sum_sq": sum_sq(100),
+        "collatz": collatz_steps(27),
+        "sum_sq_native": bool(getattr(sum_sq, "_axon_native", False)),
+        "collatz_native": bool(getattr(collatz_steps, "_axon_native", False)),
+    }, sort_keys=True))
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+
+    let out_bin = tmp.join("untyped_hot_bin");
+    let mut opts = FullProgramOptions::default();
+    opts.cache_dir = tmp.join("cache");
+
+    let rec = compile_python_program(&py_file, Some(&out_bin), &opts).expect("compile untyped python");
+    assert!(
+        rec.outlined_native_functions.contains(&"sum_sq".to_string()),
+        "expected untyped sum_sq outlined: {:?}",
+        rec.outlined_native_functions
+    );
+    assert!(
+        rec.outlined_native_functions.contains(&"collatz_steps".to_string()),
+        "expected untyped collatz_steps outlined: {:?}",
+        rec.outlined_native_functions
+    );
+
+    let run = Command::new(&out_bin).output().expect("run untyped_hot_bin");
+    assert!(run.status.success(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        r#"{"collatz": 111, "collatz_native": true, "sum_sq": 338350, "sum_sq_native": true}"#
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

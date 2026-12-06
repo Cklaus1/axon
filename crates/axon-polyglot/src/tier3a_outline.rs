@@ -181,6 +181,178 @@ fn rewrite_returns_to_deopt_ok(stmt: &Stmt, deopt_ty: PolyType) -> Stmt {
     }
 }
 
+/// Conservatively infer scalar numeric (`int` / `float`) annotations for untyped Python
+/// hot-loop / recursive functions (e.g. `def sum_sq(n): ...`) so Tier-3A can outline them
+/// into native LLVM without requiring manual type hints.
+///
+/// Strictly fail-closed (`WrongAcc == 0`):
+/// - Only triggers on functions with a loop (`for`/`while`) or recursive self-call.
+/// - Rejects strings, containers (`[]`/`{}`), attribute access, tuple returns, default/`*args`.
+/// - Runtime `ctypes` wrapper still validates every argument and falls back to CPython on any
+///   type mismatch or 64-bit overflow.
+fn try_infer_untyped_python_hot_fn(fn_name: &str, block: &str) -> Option<String> {
+    let mut lines = block.lines();
+    let header = lines.next()?.trim_end();
+    if !header.starts_with("def ") || !header.ends_with(':') {
+        return None;
+    }
+    let body_lines: Vec<&str> = lines.collect();
+    if body_lines.is_empty() {
+        return None;
+    }
+    let body = body_lines.join("\n");
+
+    // Must actually be a hot loop or recursive function (avoid touching trivial duck-typed helpers).
+    let is_hot = body.contains("for ")
+        || body.contains("while ")
+        || body.contains(&format!("{fn_name}("));
+    if !is_hot {
+        return None;
+    }
+
+    // Must return a single value (not bare return or tuple return).
+    let mut has_value_return = false;
+    for bl in &body_lines {
+        let t = bl.trim();
+        if let Some(rest) = t.strip_prefix("return ") {
+            if rest.trim().is_empty() || rest.contains(',') || rest.trim() == "None" {
+                return None;
+            }
+            has_value_return = true;
+        } else if t == "return" {
+            return None;
+        }
+    }
+    if !has_value_return {
+        return None;
+    }
+
+    // Reject dynamic / container / string / attribute constructs fail-closed.
+    for forbidden in [
+        "\"", "'", "[", "]", "{", "}", "import ", "lambda ", "global ", "nonlocal ", "None",
+        "class ", "with ",
+    ] {
+        if body.contains(forbidden) {
+            return None;
+        }
+    }
+
+    // Reject any `.` that is NOT a decimal point inside a float literal (`digit.digit`).
+    let bbytes = body.as_bytes();
+    let mut has_float_lit = false;
+    for (idx, &ch) in bbytes.iter().enumerate() {
+        if ch == b'.' {
+            let prev_digit = idx > 0 && bbytes[idx - 1].is_ascii_digit();
+            let next_digit = idx + 1 < bbytes.len() && bbytes[idx + 1].is_ascii_digit();
+            if prev_digit && next_digit {
+                has_float_lit = true;
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // Detect single `/` (Python float true-division) vs `//` (integer floor-division).
+    let mut has_true_div = false;
+    let mut i = 0usize;
+    while i < bbytes.len() {
+        if bbytes[i] == b'/' {
+            if i + 1 < bbytes.len() && bbytes[i + 1] == b'/' {
+                i += 2;
+                continue;
+            }
+            has_true_div = true;
+        }
+        i += 1;
+    }
+
+    // Parse `def fn_name(params)[ -> ret]:`
+    let lp = header.find('(')?;
+    let rp = header.rfind(')')?;
+    if rp < lp {
+        return None;
+    }
+    let params_raw = header[lp + 1..rp].trim();
+    let after_rp = header[rp + 1..header.len() - 1].trim();
+    let explicit_ret = after_rp.strip_prefix("->").map(|s| s.trim().to_string());
+    if let Some(ref r) = explicit_ret {
+        if !matches!(r.as_str(), "int" | "float" | "bool") {
+            return None;
+        }
+    }
+
+    if params_raw.contains('*') || params_raw.contains('=') || params_raw.contains('/') {
+        return None;
+    }
+
+    let mut is_float_fn = has_float_lit
+        || has_true_div
+        || explicit_ret.as_deref() == Some("float");
+
+    let mut parsed_params: Vec<(String, Option<String>)> = Vec::new();
+    if !params_raw.is_empty() {
+        for part in params_raw.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((pname, pty)) = p.split_once(':') {
+                let pname = pname.trim();
+                let pty = pty.trim();
+                if pname == "self" || pname == "cls" || !matches!(pty, "int" | "float" | "bool") {
+                    return None;
+                }
+                if pty == "float" {
+                    is_float_fn = true;
+                }
+                parsed_params.push((pname.to_string(), Some(pty.to_string())));
+            } else {
+                if p == "self"
+                    || p == "cls"
+                    || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return None;
+                }
+                parsed_params.push((p.to_string(), None));
+            }
+        }
+    }
+
+    // Only rewrite if at least one parameter or return type was missing.
+    if explicit_ret.is_some() && parsed_params.iter().all(|(_, ty)| ty.is_some()) {
+        return None;
+    }
+
+    let mut annotated_params = Vec::with_capacity(parsed_params.len());
+    for (pname, existing_ty) in parsed_params {
+        let ty = if let Some(t) = existing_ty {
+            t
+        } else {
+            let used_in_range = body.contains(&format!("range({pname})"))
+                || body.contains(&format!("range(0, {pname})"))
+                || body.contains(&format!("range(1, {pname}"))
+                || body.contains(&format!(", {pname})"))
+                || body.contains(&format!(", {pname} +"));
+            if used_in_range || !is_float_fn {
+                "int".to_string()
+            } else {
+                "float".to_string()
+            }
+        };
+        annotated_params.push(format!("{pname}: {ty}"));
+    }
+    let ret_ty = explicit_ret.unwrap_or_else(|| {
+        if is_float_fn {
+            "float".to_string()
+        } else {
+            "int".to_string()
+        }
+    });
+
+    let new_header = format!("def {fn_name}({}) -> {ret_ty}:", annotated_params.join(", "));
+    Some(format!("{new_header}\n{body}"))
+}
+
 /// Split a dynamic Python module into top-level function blocks `(name, raw_source)`.
 fn extract_python_top_level_defs(source: &str) -> Vec<(String, String)> {
     let lines: Vec<&str> = source.lines().collect();
@@ -257,7 +429,10 @@ pub fn outline_python_hot_regions(
             continue;
         }
 
-        match parse_python(&name, &block) {
+        let candidate_block = try_infer_untyped_python_hot_fn(&name, &block)
+            .unwrap_or_else(|| block.clone());
+
+        match parse_python(&name, &candidate_block) {
             Ok(parsed) if !parsed.functions.is_empty() => {
                 let f = parsed.functions[0].clone();
                 let mut tier = parsed.classify_tier();

@@ -20,12 +20,13 @@ pub enum SourceUnit {
     Python { name: String, source: String },
     TypeScript { name: String, source: String },
     C { name: String, source: String },
+    Cpp { name: String, source: String },
     Rust { name: String, source: String },
     PolyIr(PolyModule),
 }
 
 impl SourceUnit {
-    /// Load a `SourceUnit` from disk based on file extension (`.py`, `.ts`, `.c`, `.rs`, `.json`).
+    /// Load a `SourceUnit` from disk based on file extension (`.py`, `.ts`, `.c`, `.cpp`, `.cc`, `.cxx`, `.rs`, `.json`).
     pub fn from_file(path: &Path) -> Result<Self> {
         let source = fs::read_to_string(path)?;
         let name = path
@@ -43,6 +44,7 @@ impl SourceUnit {
             "py" => Ok(SourceUnit::Python { name, source }),
             "ts" | "mts" | "js" => Ok(SourceUnit::TypeScript { name, source }),
             "c" => Ok(SourceUnit::C { name, source }),
+            "cpp" | "cc" | "cxx" => Ok(SourceUnit::Cpp { name, source }),
             "rs" => Ok(SourceUnit::Rust { name, source }),
             "json" => Ok(SourceUnit::PolyIr(PolyModule::from_json(&source)?)),
             other => Err(PolyglotError::LinkError(format!(
@@ -107,6 +109,7 @@ pub fn default_llvm_profdata_path() -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct LtoConfig {
     pub clang_path: PathBuf,
+    pub clangxx_path: PathBuf,
     pub rustc_path: PathBuf,
     pub objdump_path: PathBuf,
     pub nm_path: PathBuf,
@@ -192,6 +195,7 @@ impl Default for LtoConfig {
 
         Self {
             clang_path: PathBuf::from("/usr/bin/clang"),
+            clangxx_path: PathBuf::from("/usr/bin/clang++"),
             rustc_path,
             objdump_path,
             nm_path: PathBuf::from("/usr/bin/nm"),
@@ -282,8 +286,14 @@ impl LtoPipeline {
             let _ = fs::create_dir_all(uc);
         }
 
+        let has_cpp = units.iter().any(|u| matches!(u, SourceUnit::Cpp { .. }));
         enum NativeJob {
             C {
+                idx: usize,
+                safe_name: String,
+                source: String,
+            },
+            Cpp {
                 idx: usize,
                 safe_name: String,
                 source: String,
@@ -319,12 +329,26 @@ impl LtoPipeline {
                     merged_ir.merge(m.clone());
                 }
                 SourceUnit::C { name, source } => {
-                    let sigs = parse_c_signatures(source)?;
-                    for s in sigs {
-                        all_known_fns.insert(s.name.clone());
-                        merged_ir.add_extern(s);
+                    if let Ok(sigs) = parse_c_signatures(source) {
+                        for s in sigs {
+                            all_known_fns.insert(s.name.clone());
+                            merged_ir.add_extern(s);
+                        }
                     }
                     native_jobs.push(NativeJob::C {
+                        idx,
+                        safe_name: sanitize_filename(name),
+                        source: source.clone(),
+                    });
+                }
+                SourceUnit::Cpp { name, source } => {
+                    if let Ok(sigs) = parse_c_signatures(source) {
+                        for s in sigs {
+                            all_known_fns.insert(s.name.clone());
+                            merged_ir.add_extern(s);
+                        }
+                    }
+                    native_jobs.push(NativeJob::Cpp {
                         idx,
                         safe_name: sanitize_filename(name),
                         source: source.clone(),
@@ -371,6 +395,28 @@ impl LtoPipeline {
                                     }
                                     fs::write(&c_path, source)?;
                                     self.compile_c_unit_bc(&c_path, &bc_path)?;
+                                    if let Some(ref cached_bc) = cache_slot {
+                                        let _ = fs::copy(&bc_path, cached_bc);
+                                    }
+                                    Ok((bc_path, None, false))
+                                }
+                                NativeJob::Cpp {
+                                    idx,
+                                    safe_name,
+                                    source,
+                                } => {
+                                    let cpp_path = work_dir.join(format!("{idx:02}_{safe_name}.cpp"));
+                                    let bc_path = work_dir.join(format!("{idx:02}_{safe_name}.bc"));
+                                    let cache_slot = self.unit_cache_slot("cpp", source, "bc");
+                                    if let Some(ref cached_bc) = cache_slot {
+                                        if cached_bc.is_file()
+                                            && fs::copy(cached_bc, &bc_path).is_ok()
+                                        {
+                                            return Ok((bc_path, None, true));
+                                        }
+                                    }
+                                    fs::write(&cpp_path, source)?;
+                                    self.compile_cpp_unit_bc(&cpp_path, &bc_path)?;
                                     if let Some(ref cached_bc) = cache_slot {
                                         let _ = fs::copy(&bc_path, cached_bc);
                                     }
@@ -496,9 +542,14 @@ impl LtoPipeline {
             ));
         }
 
-        // Link all bitcode modules (Python + TS + C + Rust) into ONE native `.so` with LTO + LLD
+        // Link all bitcode modules (Python + TS + C + C++ + Rust) into ONE native `.so` with LTO + LLD
         let opt_flag = format!("-O{}", self.config.opt_level.min(3));
-        let mut link_cmd = Command::new(&self.config.clang_path);
+        let linker_bin = if has_cpp {
+            &self.config.clangxx_path
+        } else {
+            &self.config.clang_path
+        };
+        let mut link_cmd = Command::new(linker_bin);
         link_cmd
             .arg(&opt_flag)
             .arg(lto_flag)
@@ -641,9 +692,12 @@ impl LtoPipeline {
             let _ = fs::create_dir_all(uc);
         }
 
+        let has_cpp = units.iter().any(|u| matches!(u, SourceUnit::Cpp { .. }));
         enum BinJob {
             CObj { idx: usize, safe: String, source: String },
             CBc { idx: usize, safe: String, source: String },
+            CppObj { idx: usize, safe: String, source: String },
+            CppBc { idx: usize, safe: String, source: String },
             RustObj { idx: usize, safe: String, augmented: String },
         }
         let mut bin_jobs: Vec<BinJob> = Vec::new();
@@ -686,6 +740,27 @@ impl LtoPipeline {
                         });
                     } else {
                         bin_jobs.push(BinJob::CBc {
+                            idx,
+                            safe,
+                            source: source.clone(),
+                        });
+                    }
+                }
+                SourceUnit::Cpp { name, source } => {
+                    if let Ok(sigs) = parse_c_signatures(source) {
+                        for s in sigs {
+                            merged_ir.add_extern(s);
+                        }
+                    }
+                    let safe = sanitize_filename(name);
+                    if rust_main_idx.is_some() || self.config.lto_mode == LtoMode::None {
+                        bin_jobs.push(BinJob::CppObj {
+                            idx,
+                            safe,
+                            source: source.clone(),
+                        });
+                    } else {
+                        bin_jobs.push(BinJob::CppBc {
                             idx,
                             safe,
                             source: source.clone(),
@@ -771,6 +846,65 @@ impl LtoPipeline {
                                 }
                                 fs::write(&c_path, source)?;
                                 self.compile_c_unit_bc(&c_path, &bc_path)?;
+                                if let Some(ref cached) = slot {
+                                    let _ = fs::copy(&bc_path, cached);
+                                }
+                                Ok((bc_path, true, false))
+                            }
+                            BinJob::CppObj { idx, safe, source } => {
+                                let cpp_path = work_dir.join(format!("{idx:02}_{safe}.cpp"));
+                                let o_path = work_dir.join(format!("{idx:02}_{safe}.o"));
+                                let slot = self.unit_cache_slot("cpp_obj", source, "o");
+                                if let Some(ref cached) = slot {
+                                    if cached.is_file() && fs::copy(cached, &o_path).is_ok() {
+                                        return Ok((o_path, false, true));
+                                    }
+                                }
+                                fs::write(&cpp_path, source)?;
+                                let mut cmd = Command::new(&self.config.clangxx_path);
+                                cmd.arg("-std=c++20")
+                                    .arg(&opt_flag)
+                                    .arg("-fPIC")
+                                    .arg("-c")
+                                    .arg(&cpp_path)
+                                    .arg("-o")
+                                    .arg(&o_path);
+                                for inc in &self.config.c_include_dirs {
+                                    cmd.arg("-I").arg(inc);
+                                }
+                                for flag in &self.config.c_extra_flags {
+                                    if !flag.starts_with("-L") && !flag.starts_with("-l") {
+                                        cmd.arg(flag);
+                                    }
+                                }
+                                if self.config.march_native {
+                                    cmd.arg("-march=native");
+                                }
+                                self.apply_pgo_flags(&mut cmd);
+                                let out = cmd.output()?;
+                                if !out.status.success() {
+                                    return Err(PolyglotError::ToolchainError {
+                                        cmd: format!("clang++ -std=c++20 {opt_flag} -c {}", cpp_path.display()),
+                                        code: out.status.code(),
+                                        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                                    });
+                                }
+                                if let Some(ref cached) = slot {
+                                    let _ = fs::copy(&o_path, cached);
+                                }
+                                Ok((o_path, false, false))
+                            }
+                            BinJob::CppBc { idx, safe, source } => {
+                                let cpp_path = work_dir.join(format!("{idx:02}_{safe}.cpp"));
+                                let bc_path = work_dir.join(format!("{idx:02}_{safe}.bc"));
+                                let slot = self.unit_cache_slot("cpp_bin", source, "bc");
+                                if let Some(ref cached) = slot {
+                                    if cached.is_file() && fs::copy(cached, &bc_path).is_ok() {
+                                        return Ok((bc_path, true, true));
+                                    }
+                                }
+                                fs::write(&cpp_path, source)?;
+                                self.compile_cpp_unit_bc(&cpp_path, &bc_path)?;
                                 if let Some(ref cached) = slot {
                                     let _ = fs::copy(&bc_path, cached);
                                 }
@@ -958,6 +1092,9 @@ impl LtoPipeline {
                     .arg(format!("native={}", work_dir.display()))
                     .arg("-l")
                     .arg("static=axon_poly_units");
+                if has_cpp {
+                    rustc_cmd.arg("-l").arg("dylib=stdc++");
+                }
             }
 
             let out = rustc_cmd.output()?;
@@ -974,7 +1111,12 @@ impl LtoPipeline {
                 });
             }
         } else {
-            let mut link_cmd = Command::new(&self.config.clang_path);
+            let linker_bin = if has_cpp {
+                &self.config.clangxx_path
+            } else {
+                &self.config.clang_path
+            };
+            let mut link_cmd = Command::new(linker_bin);
             link_cmd.arg(&opt_flag);
             if !lto_flag.is_empty() {
                 link_cmd.arg(lto_flag);
@@ -1096,6 +1238,48 @@ impl LtoPipeline {
                     "{} {opt_flag} {lto_flag} -emit-llvm -c {}",
                     self.config.clang_path.display(),
                     c_path.display()
+                ),
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn compile_cpp_unit_bc(&self, cpp_path: &Path, bc_path: &Path) -> Result<()> {
+        let opt_flag = format!("-O{}", self.config.opt_level.min(3));
+        let lto_flag = self.config.lto_mode.as_clang_flag();
+        let mut cmd = Command::new(&self.config.clangxx_path);
+        cmd.arg("-std=c++20").arg(&opt_flag);
+        if !lto_flag.is_empty() {
+            cmd.arg(lto_flag);
+        }
+        cmd.arg("-fPIC")
+            .arg("-fno-semantic-interposition")
+            .arg("-emit-llvm")
+            .arg("-c")
+            .arg(cpp_path)
+            .arg("-o")
+            .arg(bc_path);
+        for inc in &self.config.c_include_dirs {
+            cmd.arg("-I").arg(inc);
+        }
+        for flag in &self.config.c_extra_flags {
+            if !flag.starts_with("-L") && !flag.starts_with("-l") {
+                cmd.arg(flag);
+            }
+        }
+        if self.config.march_native {
+            cmd.arg("-march=native");
+        }
+        self.apply_pgo_flags(&mut cmd);
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(PolyglotError::ToolchainError {
+                cmd: format!(
+                    "{} -std=c++20 {opt_flag} {lto_flag} -emit-llvm -c {}",
+                    self.config.clangxx_path.display(),
+                    cpp_path.display()
                 ),
                 code: out.status.code(),
                 stderr: String::from_utf8_lossy(&out.stderr).to_string(),

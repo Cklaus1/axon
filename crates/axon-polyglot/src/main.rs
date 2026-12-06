@@ -354,9 +354,11 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
                     }
                     SourceUnit::PolyIr(m) => merged.merge(m),
-                    SourceUnit::C { source, .. } => {
-                        for s in axon_polyglot::parse_c_signatures(&source)? {
-                            merged.add_extern(s);
+                    SourceUnit::C { source, .. } | SourceUnit::Cpp { source, .. } => {
+                        if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
+                            for s in sigs {
+                                merged.add_extern(s);
+                            }
                         }
                     }
                     SourceUnit::Rust { source, .. } => {
@@ -384,9 +386,11 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
                     }
                     SourceUnit::PolyIr(m) => merged.merge(m),
-                    SourceUnit::C { source, .. } => {
-                        for s in axon_polyglot::parse_c_signatures(&source)? {
-                            merged.add_extern(s);
+                    SourceUnit::C { source, .. } | SourceUnit::Cpp { source, .. } => {
+                        if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
+                            for s in sigs {
+                                merged.add_extern(s);
+                            }
                         }
                     }
                     SourceUnit::Rust { source, .. } => {
@@ -564,6 +568,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     "py" => BuildUnitSpec::Python { source: raw },
                     "ts" | "mts" | "js" => BuildUnitSpec::TypeScript { source: raw },
                     "c" => BuildUnitSpec::C { source: raw },
+                    "cpp" | "cc" | "cxx" => BuildUnitSpec::Cpp { source: raw },
                     "rs" => BuildUnitSpec::Rust { source: raw },
                     "json" => BuildUnitSpec::SemanticModuleJson { json: raw },
                     other => {
@@ -605,7 +610,11 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             driver.lto_config.c_link_libs = link_libs;
             driver.lto_config.c_extra_flags = c_flags;
             for p in &expanded_inputs {
-                if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("c")).unwrap_or(false) {
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| matches!(s.to_ascii_lowercase().as_str(), "c" | "cpp" | "cc" | "cxx"))
+                    .unwrap_or(false)
+                {
                     if let Some(parent) = p.parent() {
                         let inc = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent.to_path_buf() };
                         if !driver.lto_config.c_include_dirs.contains(&inc) {

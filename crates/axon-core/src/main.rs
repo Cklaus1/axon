@@ -460,6 +460,10 @@ enum Command {
         )]
         seal: Vec<PathBuf>,
 
+        /// Cargo package name when running `axon test` on a Rust Cargo workspace.
+        #[arg(short = 'p', long = "package", value_name = "PKG")]
+        package: Option<String>,
+
         /// Emit results as newline-delimited JSON (NDJSON).
         #[arg(long, help = "Machine-readable NDJSON output")]
         json: bool,
@@ -1465,8 +1469,17 @@ fn dispatch(command: Command) {
             completion_key_stdin,
             exact,
             seal,
+            package,
             ceiling,
         } => {
+            if !completion_key_stdin
+                && seal.is_empty()
+                && ceiling.is_none()
+                && files.iter().any(|f| is_polyglot_target(f) || is_python_test_dir(f))
+            {
+                delegate_polyglot_test(&files, filter.as_deref(), package.as_deref(), exact);
+                return;
+            }
             apply_ceiling(ceiling, false);
             axon_core::resolver::set_sealed_module_dirs(&seal);
             cmd_test(files, filter, jobs, json, completion_key_stdin, exact)
@@ -9459,7 +9472,12 @@ fn is_polyglot_target(path: &Path) -> bool {
                         let p = e.path();
                         p.extension()
                             .and_then(|s| s.to_str())
-                            .map(|s| s.eq_ignore_ascii_case("c"))
+                            .map(|s| {
+                                matches!(
+                                    s.to_ascii_lowercase().as_str(),
+                                    "c" | "cpp" | "cc" | "cxx"
+                                )
+                            })
                             .unwrap_or(false)
                             || (p.is_dir()
                                 && matches!(
@@ -9478,8 +9496,197 @@ fn is_polyglot_target(path: &Path) -> bool {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("rs" | "py" | "c" | "ts" | "mts" | "js")
+        Some("rs" | "py" | "c" | "cpp" | "cc" | "cxx" | "ts" | "mts" | "js")
     )
+}
+
+fn is_python_test_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    path.join("pyproject.toml").is_file()
+        || path.join("pytest.ini").is_file()
+        || std::fs::read_dir(path)
+            .ok()
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    let p = e.path();
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("py"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+}
+
+fn delegate_polyglot_test(
+    files: &[PathBuf],
+    filter: Option<&str>,
+    package: Option<&str>,
+    exact: bool,
+) {
+    let first = &files[0];
+
+    // 1. Rust Cargo workspace (`Cargo.toml` or directory containing `Cargo.toml`)
+    let cargo_manifest = if first.is_file()
+        && first.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml")
+    {
+        Some(first.clone())
+    } else if first.is_dir() && first.join("Cargo.toml").is_file() {
+        Some(first.join("Cargo.toml"))
+    } else {
+        None
+    };
+    if let Some(manifest) = cargo_manifest {
+        let cargo = if Path::new("/root/.cargo/bin/cargo").is_file() {
+            PathBuf::from("/root/.cargo/bin/cargo")
+        } else {
+            PathBuf::from("cargo")
+        };
+        let mut cmd = process::Command::new(&cargo);
+        cmd.arg("test").arg("--manifest-path").arg(&manifest);
+        if let Some(pkg) = package {
+            cmd.arg("-p").arg(pkg);
+        }
+        if let Some(flt) = filter {
+            cmd.arg(flt);
+            if exact {
+                cmd.arg("--").arg("--exact");
+            }
+        }
+        let status = cmd.status().unwrap_or_else(|e| {
+            eprintln!("error: failed to launch cargo test: {e}");
+            process::exit(1);
+        });
+        process::exit(status.code().unwrap_or(1));
+    }
+
+    // 2. Standalone Rust `.rs` file (`rustc --test`)
+    let first_ext = first
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if first_ext == "rs" && files.len() == 1 {
+        let rustc = if Path::new("/root/.cargo/bin/rustc").is_file() {
+            PathBuf::from("/root/.cargo/bin/rustc")
+        } else {
+            PathBuf::from("rustc")
+        };
+        let run_dir = std::env::temp_dir().join("axon_polyglot_test_cache");
+        let _ = std::fs::create_dir_all(&run_dir);
+        let stem = first
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rs_test");
+        let test_bin = run_dir.join(format!("{stem}_test_{}", process::id()));
+        let build = process::Command::new(&rustc)
+            .args(["--edition=2021", "--test", "-O"])
+            .arg(first)
+            .arg("-o")
+            .arg(&test_bin)
+            .status()
+            .unwrap_or_else(|e| {
+                eprintln!("error: failed to launch rustc --test: {e}");
+                process::exit(1);
+            });
+        if !build.success() {
+            process::exit(build.code().unwrap_or(1));
+        }
+        let mut run = process::Command::new(&test_bin);
+        if let Some(flt) = filter {
+            run.arg(flt);
+            if exact {
+                run.arg("--exact");
+            }
+        }
+        let status = run.status().unwrap_or_else(|e| {
+            let _ = std::fs::remove_file(&test_bin);
+            eprintln!("error: failed to run rust test binary: {e}");
+            process::exit(1);
+        });
+        let _ = std::fs::remove_file(&test_bin);
+        process::exit(status.code().unwrap_or(1));
+    }
+
+    // 3. Python test file or directory (`pytest`, falling back to `unittest`)
+    if first_ext == "py" || is_python_test_dir(first) {
+        let has_pytest = process::Command::new("python3")
+            .args(["-c", "import pytest"])
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let mut cmd = process::Command::new("python3");
+        if has_pytest {
+            cmd.args(["-m", "pytest"]);
+            for f in files {
+                cmd.arg(f);
+            }
+            if let Some(flt) = filter {
+                cmd.arg("-k").arg(flt);
+            }
+        } else if first.is_dir() {
+            cmd.args(["-m", "unittest", "discover", "-s"]).arg(first);
+            if let Some(flt) = filter {
+                cmd.arg("-k").arg(flt);
+            }
+        } else {
+            let parent = first
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let pattern = first
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("test*.py");
+            cmd.args(["-m", "unittest", "discover", "-s"])
+                .arg(parent)
+                .arg("-p")
+                .arg(pattern);
+            if let Some(flt) = filter {
+                cmd.arg("-k").arg(flt);
+            }
+        }
+        let status = cmd.status().unwrap_or_else(|e| {
+            eprintln!("error: failed to launch python3 test runner: {e}");
+            process::exit(1);
+        });
+        process::exit(status.code().unwrap_or(1));
+    }
+
+    // 4. C / C++ test harness (`axon-polyglot build --bin` + execute)
+    let run_dir = std::env::temp_dir().join("axon_polyglot_test_cache");
+    let _ = std::fs::create_dir_all(&run_dir);
+    let stem = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("c_test");
+    let test_bin = run_dir.join(format!("{stem}_test_{}", process::id()));
+    let poly = locate_axon_polyglot();
+    let mut bcmd = process::Command::new(&poly);
+    bcmd.arg("build").arg("--bin").arg("-O2");
+    for f in files {
+        bcmd.arg(f);
+    }
+    bcmd.arg("-o").arg(&test_bin);
+    let build_out = bcmd.output().unwrap_or_else(|e| {
+        eprintln!("error: failed to launch axon-polyglot ({}): {e}", poly.display());
+        process::exit(1);
+    });
+    if !build_out.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&build_out.stderr));
+        process::exit(build_out.status.code().unwrap_or(1));
+    }
+    let status = process::Command::new(&test_bin).status().unwrap_or_else(|e| {
+        let _ = std::fs::remove_file(&test_bin);
+        eprintln!("error: failed to execute C/C++ test binary: {e}");
+        process::exit(1);
+    });
+    let _ = std::fs::remove_file(&test_bin);
+    process::exit(status.code().unwrap_or(1));
 }
 
 fn locate_axon_polyglot() -> PathBuf {

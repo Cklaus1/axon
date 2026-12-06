@@ -477,7 +477,12 @@ pub fn discover_c_project_in_dir(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBu
             }
             if p.is_dir() {
                 walk(&p, out)?;
-            } else if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("c")).unwrap_or(false) {
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "c" | "cpp" | "cc" | "cxx"))
+                .unwrap_or(false)
+            {
                 out.push(p);
             }
         }

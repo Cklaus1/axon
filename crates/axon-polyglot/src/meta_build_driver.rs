@@ -39,6 +39,7 @@ pub enum BuildUnitSpec {
     Python { source: String },
     TypeScript { source: String },
     C { source: String },
+    Cpp { source: String },
     Rust { source: String },
     SemanticModuleJson { json: String },
     IncludeTier3C4DynRuntime,
@@ -141,6 +142,10 @@ impl MetaBuildGraph {
                 }
                 BuildUnitSpec::C { source } => {
                     feed(b":c:");
+                    feed(source.as_bytes());
+                }
+                BuildUnitSpec::Cpp { source } => {
+                    feed(b":cpp:");
                     feed(source.as_bytes());
                 }
                 BuildUnitSpec::Rust { source } => {
@@ -396,6 +401,8 @@ impl MetaBuildDriver {
                     graph.add_node(node_id, BuildUnitSpec::TypeScript { source: gsrc.clone() }, vec![]);
                 } else if low.ends_with(".c") {
                     graph.add_node(node_id, BuildUnitSpec::C { source: gsrc.clone() }, vec![]);
+                } else if low.ends_with(".cpp") || low.ends_with(".cc") || low.ends_with(".cxx") {
+                    graph.add_node(node_id, BuildUnitSpec::Cpp { source: gsrc.clone() }, vec![]);
                 } else if low.ends_with(".rs") {
                     graph.add_node(node_id, BuildUnitSpec::Rust { source: gsrc.clone() }, vec![]);
                 }
@@ -733,6 +740,10 @@ impl MetaBuildDriver {
                     source: source.clone(),
                 }),
                 BuildUnitSpec::C { source } => units.push(SourceUnit::C {
+                    name: id.clone(),
+                    source: source.clone(),
+                }),
+                BuildUnitSpec::Cpp { source } => units.push(SourceUnit::Cpp {
                     name: id.clone(),
                     source: source.clone(),
                 }),
