@@ -180,7 +180,9 @@ def build_gpu0_train_command(
     sac: bool = True,
     expert_chunk: int = 16,
     head_chunk: int = 512,
-    loraplus_ratio: float = 8.0,
+    moe: str = "grouped-mm",
+    dense: str = "scaled-mm",
+    loraplus_ratio: float = 1.0,
     use_rslora: bool = False,
     resume_dir: Path | None = None,
     init_adapter_dir: Path | None = None,
@@ -253,6 +255,10 @@ def build_gpu0_train_command(
         cmd.extend(["--expert-chunk", str(expert_chunk)])
     if head_chunk > 0:
         cmd.extend(["--head-chunk", str(head_chunk)])
+    if moe:
+        cmd.extend(["--moe", str(moe)])
+    if dense:
+        cmd.extend(["--dense", str(dense)])
     if loraplus_ratio > 1.0:
         cmd.extend(["--loraplus-ratio", str(loraplus_ratio)])
     if use_rslora:
@@ -488,10 +494,12 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("--val-data", cmd_str)
             self.assertIn("--init-adapter", cmd_str)
             self.assertIn("gpu0-dev.lock", cmd_str)
-            # Check v5 flags emitted with defaults
+            # Check v6 stable Blackwell speed flags emitted with defaults (no aggressive loraplus/rslora)
             self.assertIn("--expert-chunk 16", cmd_str)
             self.assertIn("--head-chunk 512", cmd_str)
-            self.assertIn("--loraplus-ratio 8.0", cmd_str)
+            self.assertIn("--moe grouped-mm", cmd_str)
+            self.assertIn("--dense scaled-mm", cmd_str)
+            self.assertNotIn("--loraplus-ratio", cmd_str)
             self.assertNotIn("--rslora", cmd_str)
 
 

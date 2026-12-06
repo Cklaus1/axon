@@ -11,8 +11,7 @@ Architecture & Optimizer Recipe (designed to beat both Vanilla GPT-2 & modded-na
   - QK-Norm (RMSNorm on Q and K before attention)
   - Compact Shared Low-Rank Value Embedding (`vocab -> ve_rank -> n_embd`, ~10x fewer params than full VE)
   - U-Net Encoder -> Decoder mirrored skip connections with learnable weights
-  - ReLU^2 MLP activation + Zero-Initialized residual output projections
-  - Tied Input/Output Embeddings (`lm_head.weight = wte.weight`)
+  - ReLU^2 MLP activation + Zero-Initialized residual output projections & untied `lm_head` (optional `tie_embeddings=True`)
   - Logit Soft-Capping (`cap * tanh(logits / cap)`) + Zero-Materialization Chunked Cross-Entropy
     (never materializes full `[B*T, V]` logits during training steps)
   - Batched `torch.bmm` Polar Express 5-step NorMuon (ICLR 2026 quintic orthogonalization in BF16,
@@ -137,6 +136,10 @@ class AxonSmallModelConfig:
     use_zero_init_out: bool = True
     chunk_ce_size: int = 512
     rope_base: float = 10000.0
+    tokenizer_path: str | None = None
+    arch_version: int = 2
+    num_decision_classes: int = 0
+    decision_labels: tuple[str, ...] = ()
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> "AxonSmallModelConfig":
@@ -176,34 +179,38 @@ class AxonSmallModelConfig:
         return feats
 
 
-def build_axon_smallmodel(cfg: AxonSmallModelConfig):
-    """Build the Blackwell-optimized AxonSmallModel PyTorch module."""
+_AXON_MODEL_CLASS = None
+
+
+def _get_axon_model_class():
+    """Return cached top-level AxonSmallModel class (avoids <locals> type churn in torch._dynamo)."""
+    global _AXON_MODEL_CLASS
+    if _AXON_MODEL_CLASS is not None:
+        return _AXON_MODEL_CLASS
+
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-
-    if cfg.n_embd % cfg.n_head != 0:
-        raise ValueError(f"n_embd ({cfg.n_embd}) must be divisible by n_head ({cfg.n_head})")
-    head_dim = cfg.n_embd // cfg.n_head
-    if head_dim % 2 != 0:
-        raise ValueError(f"head_dim ({head_dim}) must be even for RoPE")
 
     def _rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
 
     def _apply_rope_cached(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        # x: [B, H, T, D], cos/sin: [1, 1, T, D//2]
         half = x.shape[-1] // 2
         x1, x2 = x[..., :half], x[..., half:]
         return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
     class CausalSelfAttn(nn.Module):
-        def __init__(self, has_ve: bool) -> None:
+        def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool) -> None:
             super().__init__()
+            self.n_head = cfg.n_head
+            self.head_dim = cfg.n_embd // cfg.n_head
+            self.use_qk_norm = cfg.use_qk_norm
             self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
             self.o_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
             if cfg.use_zero_init_out:
                 nn.init.zeros_(self.o_proj.weight)
+            self.ve_up = nn.Linear(cfg.ve_rank, cfg.n_embd, bias=False) if has_ve else None
             self.ve_lambda = nn.Parameter(torch.tensor(0.5)) if has_ve else None
 
         def forward(
@@ -211,29 +218,30 @@ def build_axon_smallmodel(cfg: AxonSmallModelConfig):
             x: torch.Tensor,
             cos: torch.Tensor,
             sin: torch.Tensor,
-            ve: torch.Tensor | None = None,
+            ve_low: torch.Tensor | None = None,
         ) -> torch.Tensor:
             B, T, C = x.shape
             q, k, v = self.qkv(x).chunk(3, dim=-1)
-            q = q.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
-            k = k.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
-            v = v.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
-            if ve is not None and self.ve_lambda is not None:
-                ve_h = ve.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
+            q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+            k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+            v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+            if ve_low is not None and self.ve_up is not None and self.ve_lambda is not None:
+                # RMSNorm-matched per-layer low-rank VE projection so VE matches v scale cleanly
+                ve_h = _rms_norm(self.ve_up(ve_low)).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
                 lam = torch.sigmoid(self.ve_lambda).to(v.dtype)
                 v = (1.0 - lam) * v + lam * ve_h
-            if cfg.use_qk_norm:
+            if self.use_qk_norm:
                 q, k = _rms_norm(q), _rms_norm(k)
             q = _apply_rope_cached(q, cos, sin)
             k = _apply_rope_cached(k, cos, sin)
-            # Always FlashAttention-2/3 eligible (is_causal=True, no dense bool mask)
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             y = y.transpose(1, 2).contiguous().view(B, T, C)
             return self.o_proj(y)
 
     class MLP(nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
+            self.use_relu_squared = cfg.use_relu_squared
             self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
             self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
             if cfg.use_zero_init_out:
@@ -241,44 +249,38 @@ def build_axon_smallmodel(cfg: AxonSmallModelConfig):
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = self.fc(x)
-            h = F.relu(h).square() if cfg.use_relu_squared else F.gelu(h)
+            h = F.relu(h).square() if self.use_relu_squared else F.gelu(h)
             return self.proj(h)
 
     class Block(nn.Module):
-        def __init__(self, has_ve: bool) -> None:
+        def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool) -> None:
             super().__init__()
-            self.attn = CausalSelfAttn(has_ve=has_ve)
-            self.mlp = MLP()
+            self.attn = CausalSelfAttn(cfg, has_ve=has_ve)
+            self.mlp = MLP(cfg)
 
         def forward(
             self,
             x: torch.Tensor,
             cos: torch.Tensor,
             sin: torch.Tensor,
-            ve: torch.Tensor | None = None,
+            ve_low: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            x = x + self.attn(_rms_norm(x), cos, sin, ve=ve)
+            x = x + self.attn(_rms_norm(x), cos, sin, ve_low=ve_low)
             x = x + self.mlp(_rms_norm(x))
             return x
 
     class AxonSmallModel(nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
             self.cfg = cfg
+            head_dim = cfg.n_embd // cfg.n_head
             self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
-            nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
 
             self.half = cfg.n_layer // 2
             self.n_ve_layers = min(3, max(1, self.half)) if cfg.use_value_embeds else 0
-            if cfg.use_value_embeds:
-                self.ve_emb = nn.Embedding(cfg.vocab_size, cfg.ve_rank)
-                nn.init.normal_(self.ve_emb.weight, mean=0.0, std=0.02)
-                self.ve_up = nn.Linear(cfg.ve_rank, cfg.n_embd, bias=False)
-            else:
-                self.ve_emb = None
-                self.ve_up = None
+            self.ve_emb = nn.Embedding(cfg.vocab_size, cfg.ve_rank) if cfg.use_value_embeds else None
 
-            self.blocks = nn.ModuleList([Block(has_ve=self._layer_uses_ve(i)) for i in range(cfg.n_layer)])
+            self.blocks = nn.ModuleList([Block(cfg, has_ve=self._layer_uses_ve(i)) for i in range(cfg.n_layer)])
             self.skip_weights = (
                 nn.Parameter(torch.ones(self.half)) if (cfg.use_unet_skips and self.half > 0) else None
             )
@@ -288,19 +290,49 @@ def build_axon_smallmodel(cfg: AxonSmallModelConfig):
                 self.lm_head.weight = self.wte.weight
             elif cfg.use_zero_init_out:
                 nn.init.zeros_(self.lm_head.weight)
+            self.decision_head = (
+                nn.Linear(cfg.n_embd, cfg.num_decision_classes) if cfg.num_decision_classes > 0 else None
+            )
 
-            # Precomputed RoPE cos/sin caches (non-persistent so checkpoints stay lean & seq-len flexible)
             half_d = head_dim // 2
             inv_freq = 1.0 / (cfg.rope_base ** (torch.arange(0, half_d, dtype=torch.float32) / max(half_d, 1)))
             pos = torch.arange(cfg.max_seq_len, dtype=torch.float32)
-            ang = torch.outer(pos, inv_freq)  # [max_seq_len, half_d]
+            ang = torch.outer(pos, inv_freq)
             self.register_buffer("rope_cos", ang.cos()[None, None, :, :], persistent=False)
             self.register_buffer("rope_sin", ang.sin()[None, None, :, :], persistent=False)
 
         def _layer_uses_ve(self, idx: int) -> bool:
-            if not cfg.use_value_embeds or self.n_ve_layers <= 0:
+            if not self.cfg.use_value_embeds or self.n_ve_layers <= 0:
                 return False
-            return idx < self.n_ve_layers or (cfg.n_layer - 1 - idx) < self.n_ve_layers
+            return idx < self.n_ve_layers or (self.cfg.n_layer - 1 - idx) < self.n_ve_layers
+
+        def forward_hidden(self, ids: torch.Tensor) -> torch.Tensor:
+            """Run transformer backbone only -> final RMSNorm hidden states `[B, T, C]` (skips `lm_head`)."""
+            B, T = ids.shape
+            if T > self.rope_cos.shape[2]:
+                raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
+            x = _rms_norm(self.wte(ids))
+            cos = self.rope_cos[:, :, :T, :].to(dtype=x.dtype)
+            sin = self.rope_sin[:, :, :T, :].to(dtype=x.dtype)
+            ve_low = self.ve_emb(ids) if self.ve_emb is not None else None
+
+            skips: list[torch.Tensor] = []
+            for idx, blk in enumerate(self.blocks):
+                if self.skip_weights is not None and idx >= self.half and skips:
+                    x = x + self.skip_weights[idx - self.half].to(x.dtype) * skips.pop()
+                ve_in = ve_low if self._layer_uses_ve(idx) else None
+                x = blk(x, cos, sin, ve_low=ve_in)
+                if self.skip_weights is not None and idx < self.half:
+                    skips.append(x)
+            return _rms_norm(x)
+
+        def forward_decision(self, ids: torch.Tensor) -> torch.Tensor:
+            """JEPA/latent-head single-pass decision `[B, num_decision_classes]` (0 tokens, skips `lm_head`)."""
+            if self.decision_head is None:
+                raise ValueError("Model has no decision_head (num_decision_classes == 0)")
+            h = self.forward_hidden(ids)
+            pooled = h.mean(dim=1)
+            return self.decision_head(pooled)
 
         def forward(
             self,
@@ -309,24 +341,7 @@ def build_axon_smallmodel(cfg: AxonSmallModelConfig):
             *,
             return_logits: bool = False,
         ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-            B, T = ids.shape
-            if T > self.rope_cos.shape[2]:
-                raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
-            x = _rms_norm(self.wte(ids))
-            cos = self.rope_cos[:, :, :T, :].to(dtype=x.dtype)
-            sin = self.rope_sin[:, :, :T, :].to(dtype=x.dtype)
-            ve_shared = self.ve_up(self.ve_emb(ids)) if (self.ve_emb is not None and self.ve_up is not None) else None
-
-            skips: list[torch.Tensor] = []
-            for idx, blk in enumerate(self.blocks):
-                if self.skip_weights is not None and idx >= self.half and skips:
-                    x = x + self.skip_weights[idx - self.half].to(x.dtype) * skips.pop()
-                ve_in = ve_shared if self._layer_uses_ve(idx) else None
-                x = blk(x, cos, sin, ve=ve_in)
-                if self.skip_weights is not None and idx < self.half:
-                    skips.append(x)
-
-            x_norm = _rms_norm(x)
+            x_norm = self.forward_hidden(ids)
 
             if targets is not None and not return_logits:
                 flat_x = x_norm.reshape(-1, x_norm.shape[-1])
@@ -354,7 +369,19 @@ def build_axon_smallmodel(cfg: AxonSmallModelConfig):
                 loss = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), targets.reshape(-1))
             return logits, loss
 
-    return AxonSmallModel()
+    _AXON_MODEL_CLASS = AxonSmallModel
+    return _AXON_MODEL_CLASS
+
+
+def build_axon_smallmodel(cfg: AxonSmallModelConfig):
+    """Build the Blackwell-optimized AxonSmallModel PyTorch module."""
+    if cfg.n_embd % cfg.n_head != 0:
+        raise ValueError(f"n_embd ({cfg.n_embd}) must be divisible by n_head ({cfg.n_head})")
+    head_dim = cfg.n_embd // cfg.n_head
+    if head_dim % 2 != 0:
+        raise ValueError(f"head_dim ({head_dim}) must be even for RoPE")
+    cls = _get_axon_model_class()
+    return cls(cfg)
 
 
 def load_byte_corpus(data_path: Path | None = None, repo_root: Path = DEFAULT_AXON_REPO, max_bytes: int = 400_000) -> bytes:
@@ -457,7 +484,10 @@ def load_smallmodel_checkpoint(save_dir: Path, device: str = "cpu"):
 
     assert_gpu0_only(device)
     cfg_doc = json.loads((save_dir / "config.json").read_text(encoding="utf-8"))
-    cfg = AxonSmallModelConfig(**cfg_doc)
+    if isinstance(cfg_doc.get("decision_labels"), list):
+        cfg_doc["decision_labels"] = tuple(cfg_doc["decision_labels"])
+    valid_fields = {f.name for f in dataclasses.fields(AxonSmallModelConfig)}
+    cfg = AxonSmallModelConfig(**{k: v for k, v in cfg_doc.items() if k in valid_fields})
     model = build_axon_smallmodel(cfg)
 
     st_path = save_dir / "model.safetensors"
@@ -470,6 +500,14 @@ def load_smallmodel_checkpoint(save_dir: Path, device: str = "cpu"):
         tensors = torch.load(str(pt_path), map_location=device, weights_only=True)
     else:
         raise FileNotFoundError(f"No model.safetensors or model.pt found in {save_dir}")
+
+    # Backward-compatible migration: v1 shared `ve_up.weight` -> v2 per-layer `blocks.{i}.attn.ve_up.weight`
+    if "ve_up.weight" in tensors:
+        shared_ve_up = tensors.pop("ve_up.weight")
+        for i in range(cfg.n_layer):
+            key = f"blocks.{i}.attn.ve_up.weight"
+            if key in model.state_dict() and key not in tensors:
+                tensors[key] = shared_ve_up.clone()
 
     if cfg.tie_embeddings and "wte.weight" in tensors and "lm_head.weight" not in tensors:
         tensors["lm_head.weight"] = tensors["wte.weight"]
@@ -494,6 +532,7 @@ def train_axon_smallmodel(
     seed: int = 1337,
     data_path: Path | None = None,
     raw_bytes: bytes | None = None,
+    tokenizer_path: Path | None = None,
     repo_root: Path = DEFAULT_AXON_REPO,
     save_dir: Path | None = None,
     trace_path: Path | None = None,
@@ -520,6 +559,7 @@ def train_axon_smallmodel(
         n_head=int(n_head if n_head is not None else prof["n_head"]),
         n_embd=int(n_embd if n_embd is not None else prof["n_embd"]),
         max_seq_len=seq_i,
+        tokenizer_path=str(tokenizer_path) if tokenizer_path is not None else None,
     )
 
     dev = torch.device(device)
@@ -527,9 +567,19 @@ def train_axon_smallmodel(
         raise ValueError(f"axon_train_smallmodel strictly allows GPU 0 only, got {device!r}")
 
     raw = raw_bytes if raw_bytes is not None else load_byte_corpus(data_path=data_path, repo_root=repo_root)
-    split = int(len(raw) * 0.90)
-    train_t = torch.tensor([b % cfg.vocab_size for b in raw[:split]], dtype=torch.long, device=dev)
-    val_t = torch.tensor([b % cfg.vocab_size for b in raw[split:]], dtype=torch.long, device=dev)
+    tok_ids: list[int] | None = None
+    if tokenizer_path is not None and tokenizer_path.is_file():
+        try:
+            from tokenizers import Tokenizer  # type: ignore
+
+            tok = Tokenizer.from_file(str(tokenizer_path))
+            tok_ids = [int(i) % cfg.vocab_size for i in tok.encode(raw.decode("utf-8", errors="replace")).ids]
+        except Exception:
+            tok_ids = None
+    stream = tok_ids if (tok_ids is not None and len(tok_ids) >= 64) else [b % cfg.vocab_size for b in raw]
+    split = int(len(stream) * 0.90)
+    train_t = torch.tensor(stream[:split], dtype=torch.long, device=dev)
+    val_t = torch.tensor(stream[split:], dtype=torch.long, device=dev)
     if train_t.numel() < 2 or val_t.numel() < 2:
         raise ValueError(f"Corpus too small for train/val split: train={train_t.numel()}, val={val_t.numel()}")
     eff_seq = min(seq_i, max(1, min(train_t.numel(), val_t.numel()) - 1))
@@ -624,10 +674,11 @@ def train_axon_smallmodel(
 
     def _eval_val() -> float:
         model.eval()
+        g_eval = torch.Generator(device="cpu").manual_seed(seed + 999)
         losses: list[float] = []
         with torch.no_grad():
             for _ in range(4):
-                vx, vy = _batch(val_t, g_va)
+                vx, vy = _batch(val_t, g_eval)
                 with amp_ctx():
                     _, vl = model(vx, vy)
                 losses.append(float(vl.detach()))
@@ -843,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target-val-loss", type=float, default=None)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--data-path", type=Path, default=None)
+    ap.add_argument("--tokenizer-path", type=Path, default=None)
     ap.add_argument("--save-dir", type=Path, default=None)
     ap.add_argument("--trace-path", type=Path, default=None)
     ap.add_argument("--no-compile", action="store_true")
@@ -868,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
         target_val_loss=args.target_val_loss,
         seed=args.seed,
         data_path=args.data_path,
+        tokenizer_path=args.tokenizer_path,
         save_dir=args.save_dir,
         trace_path=args.trace_path,
         use_compile=not args.no_compile,

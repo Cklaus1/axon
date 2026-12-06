@@ -1398,6 +1398,21 @@ def _extract_rust_code_block(text: str) -> str:
     return (m.group(1) if m else text).strip()
 
 
+def rank_candidates_with_smallmodel(context: str, candidates: list[str], *, device: str = "cpu") -> list[str]:
+    """Pre-rank superopt candidates using served `axon-small-superopt` (graceful no-op if unavailable)."""
+    if len(candidates) <= 1:
+        return list(candidates)
+    try:
+        import axon_smallmodel_infer as _sm_infer
+
+        res = _sm_infer.rank_superopt_candidates(context, candidates, device=device)
+        if res.get("available") and res.get("ranked"):
+            return [str(r["candidate"]) for r in res["ranked"]]
+    except Exception:
+        pass
+    return list(candidates)
+
+
 def propose_llm_crate_rust_candidates(
     *,
     fn_name: str,

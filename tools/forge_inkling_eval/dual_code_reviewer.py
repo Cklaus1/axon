@@ -41,6 +41,10 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import neon_diff_verifier as ndv  # noqa: E402
+try:
+    import axon_smallmodel_infer as _sm_infer  # noqa: E402
+except Exception:
+    _sm_infer = None
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_FUSEN_ENDPOINT = "http://127.0.0.1:3456/v1/chat/completions"
@@ -199,46 +203,65 @@ def _call_local_fusen_reviewer(
     # Keep local review prompt concise so Fusen never exhausts thinking tokens before emitting VERDICT
     clipped_diff = diff_text[:8000]
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
-    user_content = (
-        f"{REVIEW_RUBRIC}\n\n"
-        f"static pre-check findings: {static_note}\n"
-        f"test summary: {summary}\n\n"
-        f"git diff:\n{clipped_diff}"
-    )
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "max_tokens": 4096,
-        "chat_template_kwargs": {"enable_thinking": False},
-        "messages": [
-            {"role": "system", "content": "Be brief (<=6 lines, minimal reasoning). Always end with standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."},
-            {"role": "user", "content": user_content},
-        ],
-    }
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": "Bearer any-key",
-            "x-trainloop-think": "off",
-        },
-    )
-    try:
+    def _invoke(diff_slice: str, sys_msg: str, max_tok: int) -> tuple[str, str, str]:
+        user_content = (
+            f"{REVIEW_RUBRIC}\n\n"
+            f"static pre-check findings: {static_note}\n"
+            f"test summary: {summary}\n\n"
+            f"git diff:\n{diff_slice}"
+        )
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": max_tok,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": "Bearer any-key",
+                "x-trainloop-think": "off",
+            },
+        )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             doc = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = ((doc.get("choices") or [{}])[0].get("message") or {})
-        raw_text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
-        text = _THINK_RE.sub("", raw_text).strip()
-        verdict = _extract_verdict_clean(text)
+        raw_content = str(msg.get("content") or "").strip()
+        raw_reason = str(msg.get("reasoning_content") or "").strip()
+        raw_text = raw_content or raw_reason
+        cleaned = _THINK_RE.sub("", raw_text).strip()
+        final_text = cleaned or raw_text
+        return final_text, _extract_verdict_clean(final_text), str(doc.get("model") or model)
+
+    try:
+        text, verdict, used_model = _invoke(
+            clipped_diff,
+            "Be brief (<=6 lines, no chain-of-thought). Always end with standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
+            512,
+        )
+        if not text or verdict == ndv.VERDICT_WARN:
+            # 1 fast concise retry on tighter diff slice to recover from empty/truncated local replies
+            retry_text, retry_verdict, retry_model = _invoke(
+                diff_text[:3500],
+                "Output 2 concise lines then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
+                256,
+            )
+            if retry_text and (retry_verdict != ndv.VERDICT_WARN or not text):
+                text, verdict, used_model = retry_text, retry_verdict, retry_model
         return {
             "ok": True,
             "verdict": verdict,
             "response_text": text,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "model": doc.get("model") or model,
+            "model": used_model,
         }
     except Exception as exc:
         return {
@@ -474,6 +497,13 @@ def run_dual_review(
             distill_path=distill_path,
         )
 
+    smallmodel_shadow: dict[str, Any] | None = None
+    if local_fn is None and _sm_infer is not None:
+        try:
+            smallmodel_shadow = _sm_infer.shadow_prescreen_diff(diff_text, summary)
+        except Exception:
+            smallmodel_shadow = None
+
     receipt = {
         "schema": "axon.dual_review.receipt/1",
         "ts_et": _now_et(),
@@ -481,6 +511,7 @@ def run_dual_review(
         "diff_bytes": len(diff_text.encode("utf-8")),
         "static_ok": static_report["ok"],
         "static_findings": static_report["findings"],
+        "smallmodel_shadow": smallmodel_shadow,
         "local_ok": bool(local_res.get("ok")),
         "local_verdict": lv,
         "local_latency_ms": local_res.get("latency_ms"),

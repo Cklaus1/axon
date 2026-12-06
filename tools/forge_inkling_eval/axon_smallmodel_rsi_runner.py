@@ -196,6 +196,7 @@ def decide_smallmodel_action(
     max_stalled_updates: int = 2,
     max_val_loss_regression: float = 0.02,
     force_scratch: bool = False,
+    served_dir_exists: bool = True,
 ) -> dict[str, Any]:
     """Deterministic 4-rule fail-closed gate: `skip` vs `incremental_lora`/`incremental_ft` vs `scratch_retrain`."""
     now_s = float(time.time() if now_epoch_s is None else now_epoch_s)
@@ -203,6 +204,8 @@ def decide_smallmodel_action(
         return {"action": "scratch_retrain", "reason": "forced_scratch"}
     if not entry or not entry.get("promoted_run_dir"):
         return {"action": "scratch_retrain", "reason": "no_served_base"}
+    if not served_dir_exists:
+        return {"action": "scratch_retrain", "reason": "served_base_missing_on_disk"}
     if str(entry.get("arch_hash") or "") != current_arch_hash:
         return {"action": "scratch_retrain", "reason": "architecture_changed"}
 
@@ -328,10 +331,11 @@ def run_incremental_update(
 
     def _eval_val() -> float:
         model.eval()
+        g_eval = torch.Generator(device="cpu").manual_seed(seed + 999)
         losses: list[float] = []
         with torch.no_grad():
             for _ in range(4):
-                vx, vy = _batch(val_t, g_va)
+                vx, vy = _batch(val_t, g_eval)
                 with amp_ctx():
                     _, vl = model(vx, vy)
                 losses.append(float(vl.detach()))
@@ -468,6 +472,7 @@ def run_smallmodel_rsi_cycle(
         corpus_sha = hashlib.sha256(raw).hexdigest()[:16]
         entry = models_reg.get(mtype)
 
+        served_ok = bool(entry and entry.get("promoted_run_dir") and Path(str(entry["promoted_run_dir"])).is_dir())
         gate = decide_smallmodel_action(
             entry,
             update_mode=spec.update_mode,
@@ -476,6 +481,7 @@ def run_smallmodel_rsi_cycle(
             current_arch_hash=arch_hash,
             now_epoch_s=now_s,
             force_scratch=force_scratch,
+            served_dir_exists=served_ok,
         )
         action = gate["action"]
         rec: dict[str, Any] = {

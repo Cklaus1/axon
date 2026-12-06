@@ -337,6 +337,18 @@ def p1_multihead_decide(prompt: str, context: dict[str, Any] | None = None) -> d
     return cli.decide(prompt, context)
 
 
+def smallmodel_shadow_route(prompt: str, *, force: bool = False) -> dict[str, Any] | None:
+    """Opt-in sub-5ms `axon-small-router` shadow route hint (enabled via FUSEN_SMALLMODEL_SHADOW=1)."""
+    if not force and os.environ.get("FUSEN_SMALLMODEL_SHADOW", "0") != "1":
+        return None
+    try:
+        import axon_smallmodel_infer as _sm_infer
+
+        return _sm_infer.shadow_route_hint(prompt)
+    except Exception:
+        return None
+
+
 def _parse_fusen_mode_py(model_id: str) -> str:
     """Map `(claude-)?fusen(-fast|-max|-local)?` or `(claude-)?gemini-*` -> routing mode."""
     mg = _GEMINI_MODEL_RE.match((model_id or "").strip())
