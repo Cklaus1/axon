@@ -2540,13 +2540,24 @@ impl<'ctx> Codegen<'ctx> {
                     // dict_keys→[str], arr_chunk→[[i64]], …) are single-sourced in
                     // `fixed_collection_return_type` — registering one is a match
                     // arm there, not a new branch in this 160-line heuristic.
-                    // `arr_repeat(true, n)` is a `[bool]` (1-byte elements) and
-                    // `arr_repeat(0.0, n)` is a `[f64]` (8-byte float elements), not
-                    // the `[i64]` the constant table would claim.
+                    // `arr_repeat(v, n)` inherits `v`'s scalar element type
+                    // (`[bool]`, `[u8]`, `[i8]`, `[u16]`, `[i16]`, `[u32]`,
+                    // `[i32]`, `[u64]`, `[f32]`, `[f64]`) instead of the
+                    // fallback `[i64]` in `fixed_collection_return_type`.
                     if name == "arr_repeat" && args.len() == 2 {
                         match self.infer_expr_sem_type(&args[0]) {
-                            Some(Type::Bool) => return Some(Type::Slice(Box::new(Type::Bool))),
-                            Some(Type::F64) => return Some(Type::Slice(Box::new(Type::F64))),
+                            Some(
+                                t @ (Type::Bool
+                                | Type::U8
+                                | Type::I8
+                                | Type::U16
+                                | Type::I16
+                                | Type::U32
+                                | Type::I32
+                                | Type::U64
+                                | Type::F32
+                                | Type::F64),
+                            ) => return Some(Type::Slice(Box::new(t))),
                             _ => {}
                         }
                     }

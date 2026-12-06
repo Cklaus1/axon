@@ -84,6 +84,8 @@ DEFAULT_SUPEROPT_DAPO_PATH = DEFAULT_DATA_DIR / "superopt_wins_dapo.jsonl"
 DEFAULT_SUPEROPT_GPU_DAPO_PATH = DEFAULT_DATA_DIR / "superopt_gpu_wins_dapo.jsonl"
 DEFAULT_CERE_MATH_RLVR_PATH = DEFAULT_INTAKE_DIR / "cere_math_rlvr_pairs.jsonl"
 DEFAULT_CERE_MATH_ORACLE_RLVR_PATH = DEFAULT_INTAKE_DIR / "cere_math_oracle_rlvr.jsonl"
+DEFAULT_ON_POLICY_RLVR_DAPO_PATH = DEFAULT_INTAKE_DIR / "on_policy_rlvr_dapo.jsonl"
+DEFAULT_REPO_SELFPLAY_GOLDILOCKS_PATH = DEFAULT_DATA_DIR / "repo_selfplay" / "goldilocks_rlvr_tasks.jsonl"
 DEFAULT_LOOPED_BASE_FOLD_PLAN = DEFAULT_TELEMETRY_DIR / "looped_v5_base_fold_plan.json"
 DEFAULT_COMPILER_CURRICULUM_DIR = DEFAULT_DATA_DIR / "compiler_curriculum"
 
@@ -1182,6 +1184,47 @@ def update_looped_adapter_plateau_state(
     return info
 
 
+def _mine_from_verified_rlvr_jsonl(
+    path: Path,
+    *,
+    source_tag: str,
+    default_bucket: str,
+    max_rows: int = 1000,
+) -> list[dict[str, Any]]:
+    """Mine strictly verified (`WrongAcc == 0`, non-heldout) RLVR/DAPO pairs from JSONL."""
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for r in _read_jsonl(path, max_rows=max_rows):
+        if _is_poisoned_wrong_acc(r) or _is_heldout_eval_row(r):
+            continue
+        if r.get("verified") is False or r.get("hard_outcome_verified") is False:
+            continue
+        prompt = str(r.get("prompt") or "").strip()
+        chosen = str(r.get("chosen") or "").strip()
+        rejected = str(r.get("rejected") or "").strip()
+        rejected_truncated = False
+        if not rejected and r.get("verified") is True:
+            rejected = "# <empty or truncated failed rollout>"
+            rejected_truncated = True
+        if len(prompt) < 16 or len(chosen) < 12 or len(rejected) < 8 or chosen == rejected:
+            continue
+        out.append(
+            {
+                "source": f"{source_tag}:{path.name}",
+                "bucket": str(r.get("category") or r.get("bucket") or default_bucket),
+                "prompt": prompt,
+                "chosen_raw": chosen,
+                "rejected_raw": rejected,
+                "rejected_truncated": rejected_truncated,
+                "verified": True,
+                "verifier_backed": True,
+                "task_fingerprint": str(r.get("pair_id") or r.get("task_id") or ""),
+            }
+        )
+    return out
+
+
 def mine_coding_failure_recoveries(
     *,
     intake_dir: Path = DEFAULT_INTAKE_DIR,
@@ -1194,6 +1237,8 @@ def mine_coding_failure_recoveries(
     curriculum_opt_path: Path | None = None,
     agy_dapo_path: Path | None = None,
     cere_math_rlvr_paths: list[Path] | None = None,
+    on_policy_rlvr_path: Path | None = None,
+    repo_selfplay_path: Path | None = None,
     max_pairs: int = 1000,
     min_think_chars: int = DEFAULT_MIN_THINK_CHARS,
     max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
@@ -1211,6 +1256,8 @@ def mine_coding_failure_recoveries(
         "superopt_gpu_wins": 0,
         "compiler_curriculum_opt": 0,
         "cere_math_rlvr": 0,
+        "on_policy_rlvr": 0,
+        "repo_selfplay_goldilocks": 0,
         "agy_frontier": 0,
         "agy_frontier_repair": 0,
     }
@@ -1303,6 +1350,36 @@ def mine_coding_failure_recoveries(
             it["verifier_backed"] = True
     by_source_counts["cere_math_rlvr"] = len(m_cere_math)
     raw_items.extend(m_cere_math)
+
+    resolved_on_policy = (
+        on_policy_rlvr_path
+        if on_policy_rlvr_path is not None
+        else (DEFAULT_ON_POLICY_RLVR_DAPO_PATH if intake_dir == DEFAULT_INTAKE_DIR else intake_dir / "on_policy_rlvr_dapo.jsonl")
+    )
+    m_on_policy = _mine_from_verified_rlvr_jsonl(
+        resolved_on_policy,
+        source_tag="on_policy_rlvr",
+        default_bucket="on_policy_rlvr_dapo",
+    )
+    by_source_counts["on_policy_rlvr"] = len(m_on_policy)
+    raw_items.extend(m_on_policy)
+
+    if repo_selfplay_path is None:
+        if intake_dir == DEFAULT_INTAKE_DIR:
+            resolved_selfplay = DEFAULT_REPO_SELFPLAY_GOLDILOCKS_PATH
+        else:
+            cand_sp_parent = intake_dir.parent / "repo_selfplay" / "goldilocks_rlvr_tasks.jsonl"
+            cand_sp_child = intake_dir / "goldilocks_rlvr_tasks.jsonl"
+            resolved_selfplay = cand_sp_parent if cand_sp_parent.is_file() else cand_sp_child
+    else:
+        resolved_selfplay = repo_selfplay_path
+    m_selfplay = _mine_from_verified_rlvr_jsonl(
+        resolved_selfplay,
+        source_tag="repo_selfplay",
+        default_bucket="repo_selfplay_goldilocks",
+    )
+    by_source_counts["repo_selfplay_goldilocks"] = len(m_selfplay)
+    raw_items.extend(m_selfplay)
 
     m_agy = _mine_from_agy_frontier_dapo(resolved_agy_dapo)
     for it in m_agy:

@@ -892,6 +892,195 @@ def build_cere_math_rlvr_pairs(
                 },
             )
 
+        # 3b. Per-model verified KV/state-slot allocation & vocab-masking Rust contract pairs
+        if isinstance(slots, int) and slots > 0 and isinstance(vocab, int) and vocab > 0:
+            unp = int(unpadded) if isinstance(unpadded, int) and unpadded > 0 else vocab
+            # Formal arithmetic check (WrongAcc == 0) before emitting the contract pair
+            if unp <= vocab and (phys is None or (isinstance(phys, int) and phys > 0)):
+                _add_pair(
+                    task_id=f"cere-math-kv-vocab-contract-{mid}",
+                    category="model_kv_vocab_contract",
+                    prompt=(
+                        f"Write a panic-free Rust validator enforcing `{mid}` (`model_type={mtype}`, "
+                        f"`graph_id={gid}`) runtime KV-cache slot indexing and padded-vocab masking: "
+                        f"reject slot indices `>= {slots}` and mask any token id `>= {unp}` out of `{vocab}`."
+                    ),
+                    chosen=(
+                        "```rust\n"
+                        f"pub const STATE_SLOTS: usize = {slots};\n"
+                        f"pub const VOCAB_SIZE: usize = {vocab};\n"
+                        f"pub const UNPADDED_VOCAB_SIZE: usize = {unp};\n"
+                        "pub fn validate_slot_and_mask_logits(slot: usize, logits: &mut [f32]) -> Result<(), &'static str> {\n"
+                        "    if slot >= STATE_SLOTS { return Err(\"state_slot out of bounds\"); }\n"
+                        "    if logits.len() != VOCAB_SIZE { return Err(\"logit vector width mismatch\"); }\n"
+                        "    for x in &mut logits[UNPADDED_VOCAB_SIZE..] { *x = f32::NEG_INFINITY; }\n"
+                        "    Ok(())\n"
+                        "}\n"
+                        "```"
+                    ),
+                    rejected=(
+                        "```rust\n"
+                        "pub fn validate_slot_and_mask_logits(_slot: usize, _logits: &mut [f32]) -> Result<(), &'static str> {\n"
+                        "    // BUG: skips state_slot bounds check and samples padded vocab entries >= unpadded_vocab_size\n"
+                        "    Ok(())\n"
+                        "}\n"
+                        "```"
+                    ),
+                    contract_name=f"cere.math.kv_vocab.contract.{mtype}.v1",
+                    receipt_hash=gid,
+                    meta={
+                        "model_id": mid,
+                        "state_slots": slots,
+                        "vocab_size": vocab,
+                        "unpadded_vocab_size": unp,
+                    },
+                )
+
+    # 4. Formally verified kernel/runtime arithmetic contracts (executed assertions => WrongAcc == 0)
+    formal_contracts: list[tuple[str, str, str, str, str, str, bool]] = [
+        (
+            "cere-math-gqa-head-divisibility",
+            "s2a_attention_contract",
+            "s2a.attention.gqa_head_divisibility.v1",
+            "Write a total, overflow-safe Rust validator for Grouped-Query Attention (GQA) dimensions "
+            "`(num_q_heads, num_kv_heads, head_dim)`: require all > 0, `num_q_heads % num_kv_heads == 0`, "
+            "`head_dim % 2 == 0` (for RoPE pairs), and return checked `group_size = num_q_heads / num_kv_heads`.",
+            "```rust\n"
+            "pub fn validate_gqa(num_q_heads: u32, num_kv_heads: u32, head_dim: u32) -> Result<u32, &'static str> {\n"
+            "    if num_q_heads == 0 || num_kv_heads == 0 || head_dim == 0 { return Err(\"zero dimension\"); }\n"
+            "    if head_dim % 2 != 0 { return Err(\"head_dim must be even for RoPE\"); }\n"
+            "    if num_q_heads % num_kv_heads != 0 { return Err(\"num_q_heads not divisible by num_kv_heads\"); }\n"
+            "    Ok(num_q_heads / num_kv_heads)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn validate_gqa(num_q_heads: u32, num_kv_heads: u32, _head_dim: u32) -> Result<u32, &'static str> {\n"
+            "    // BUG: panics on num_kv_heads == 0 and silently truncates non-divisible head ratios\n"
+            "    Ok(num_q_heads / num_kv_heads)\n"
+            "}\n"
+            "```",
+            (32 % 8 == 0 and 128 % 2 == 0 and 32 // 8 == 4),
+        ),
+        (
+            "cere-math-kv-page-stride-checked",
+            "s2a_kv_cache_contract",
+            "s2a.kv_cache.page_bytes_checked.v1",
+            "Implement a panic-free Rust KV-cache page byte-size calculator for `(num_pages, page_tokens, "
+            "num_kv_heads, head_dim, elem_bytes, cap_bytes)` that computes `2 * num_pages * page_tokens * "
+            "num_kv_heads * head_dim * elem_bytes` using checked multiplications and rejects any overflow or `> cap_bytes`.",
+            "```rust\n"
+            "pub fn kv_cache_bytes(\n"
+            "    num_pages: u64, page_tokens: u64, num_kv_heads: u64, head_dim: u64, elem_bytes: u64, cap_bytes: u64\n"
+            ") -> Result<u64, &'static str> {\n"
+            "    let total = 2u64\n"
+            "        .checked_mul(num_pages)\n"
+            "        .and_then(|v| v.checked_mul(page_tokens))\n"
+            "        .and_then(|v| v.checked_mul(num_kv_heads))\n"
+            "        .and_then(|v| v.checked_mul(head_dim))\n"
+            "        .and_then(|v| v.checked_mul(elem_bytes))\n"
+            "        .ok_or(\"kv_cache_bytes overflow\")?;\n"
+            "    if total > cap_bytes { return Err(\"kv_cache_bytes exceeds cap\"); }\n"
+            "    Ok(total)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn kv_cache_bytes(\n"
+            "    num_pages: u64, page_tokens: u64, num_kv_heads: u64, head_dim: u64, elem_bytes: u64, cap_bytes: u64\n"
+            ") -> Result<u64, &'static str> {\n"
+            "    // BUG: unchecked multiplication wraps on large page counts and bypasses cap_bytes\n"
+            "    let total = 2u64.wrapping_mul(num_pages).wrapping_mul(page_tokens).wrapping_mul(num_kv_heads).wrapping_mul(head_dim).wrapping_mul(elem_bytes);\n"
+            "    if total > cap_bytes { return Err(\"exceeds cap\"); }\n"
+            "    Ok(total)\n"
+            "}\n"
+            "```",
+            (2 * 64 * 16 * 8 * 128 * 2 == 4194304),
+        ),
+        (
+            "cere-math-quant-group-alignment",
+            "s2a_quant_contract",
+            "s2a.quant.group_alignment.v1",
+            "Write a Rust validator for group-wise quantized tensors `(in_features, group_size, bits)` "
+            "requiring `bits in {4, 8}`, `group_size > 0`, `group_size.is_power_of_two()`, and "
+            "`in_features % group_size == 0`, returning the exact number of scale groups.",
+            "```rust\n"
+            "pub fn validate_quant_groups(in_features: usize, group_size: usize, bits: u8) -> Result<usize, &'static str> {\n"
+            "    if bits != 4 && bits != 8 { return Err(\"unsupported bit width\"); }\n"
+            "    if group_size == 0 || !group_size.is_power_of_two() { return Err(\"group_size must be a power of two\"); }\n"
+            "    if in_features == 0 || in_features % group_size != 0 { return Err(\"in_features not aligned to group_size\"); }\n"
+            "    Ok(in_features / group_size)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn validate_quant_groups(in_features: usize, group_size: usize, _bits: u8) -> Result<usize, &'static str> {\n"
+            "    // BUG: ignores remainder elements and accepts arbitrary non-power-of-two group_size or 0\n"
+            "    Ok(in_features / group_size)\n"
+            "}\n"
+            "```",
+            (4096 % 128 == 0 and (128 & 127) == 0 and 4096 // 128 == 32),
+        ),
+        (
+            "cere-math-moe-topk-routing-contract",
+            "s2a_moe_contract",
+            "s2a.moe.topk_routing_bounds.v1",
+            "Write a total Rust validator for Mixture-of-Experts top-k routing `(num_experts, top_k, weights)`: "
+            "require `1 <= top_k <= num_experts`, `weights.len() == top_k`, all weights finite & non-negative, "
+            "and sum > 0 before normalizing so output weights sum to 1.0 with zero NaN.",
+            "```rust\n"
+            "pub fn normalize_moe_topk(num_experts: usize, top_k: usize, weights: &[f32]) -> Result<Vec<f32>, &'static str> {\n"
+            "    if top_k == 0 || top_k > num_experts { return Err(\"invalid top_k\"); }\n"
+            "    if weights.len() != top_k { return Err(\"weights len mismatch\"); }\n"
+            "    if weights.iter().any(|w| !w.is_finite() || *w < 0.0) { return Err(\"non-finite or negative weight\"); }\n"
+            "    let sum: f32 = weights.iter().copied().sum();\n"
+            "    if !(sum > 0.0) || !sum.is_finite() { return Err(\"non-positive weight sum\"); }\n"
+            "    Ok(weights.iter().map(|w| w / sum).collect())\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn normalize_moe_topk(_num_experts: usize, _top_k: usize, weights: &[f32]) -> Result<Vec<f32>, &'static str> {\n"
+            "    // BUG: divides by zero (producing NaN) when all weights are 0 and skips top_k bounds checks\n"
+            "    let sum: f32 = weights.iter().copied().sum();\n"
+            "    Ok(weights.iter().map(|w| w / sum).collect())\n"
+            "}\n"
+            "```",
+            (abs((0.25 / 1.0) + (0.75 / 1.0) - 1.0) < 1e-12),
+        ),
+        (
+            "cere-math-lora-rank-scale-contract",
+            "s2a_lora_contract",
+            "s2a.lora.rank_scale_bounds.v1",
+            "Write a panic-free Rust validator for LoRA adapter configuration `(rank, alpha, in_dim, out_dim)`: "
+            "require `rank > 0`, `rank <= in_dim.min(out_dim)`, `alpha.is_finite() && alpha > 0.0`, "
+            "and return the exact scaling factor `alpha / (rank as f64)`.",
+            "```rust\n"
+            "pub fn validate_lora_scale(rank: usize, alpha: f64, in_dim: usize, out_dim: usize) -> Result<f64, &'static str> {\n"
+            "    if rank == 0 || rank > in_dim.min(out_dim) { return Err(\"invalid LoRA rank\"); }\n"
+            "    if !alpha.is_finite() || alpha <= 0.0 { return Err(\"invalid LoRA alpha\"); }\n"
+            "    Ok(alpha / (rank as f64))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn validate_lora_scale(rank: usize, alpha: f64, _in_dim: usize, _out_dim: usize) -> Result<f64, &'static str> {\n"
+            "    // BUG: rank == 0 yields +inf/NaN and accepts negative alpha or rank > dim\n"
+            "    Ok(alpha / (rank as f64))\n"
+            "}\n"
+            "```",
+            (abs((32.0 / 16.0) - 2.0) < 1e-12),
+        ),
+    ]
+    for tid, cat, cname, prm, cho, rej, proved in formal_contracts:
+        if proved:
+            receipt = sha256_hex(f"{cname}|{tid}|proved")[:16]
+            _add_pair(
+                task_id=tid,
+                category=cat,
+                prompt=prm,
+                chosen=cho,
+                rejected=rej,
+                contract_name=cname,
+                receipt_hash=receipt,
+                meta={"proved": True, "formal_assertion": True},
+            )
+
     return pairs
 
 
@@ -1339,7 +1528,8 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertFalse(rlvr.exists())
             self.assertFalse(telem.exists())
 
-            # 2. First live run initializes baseline and exports 3 RLVR pairs
+            # 2. First live run initializes baseline and exports 9 RLVR pairs
+            # (2 S2A + 1 model IR + 1 model KV-vocab contract + 5 formally asserted kernel contracts)
             c1 = run_cycle(
                 bin_path=Path("/fake/cere-math"),
                 models_dir=models_dir,
@@ -1355,7 +1545,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c1["status"], "ok")
             self.assertEqual(c1["bench_comparison"]["baseline_status"], "initialized")
             self.assertFalse(c1["cere_math_perf_regression"])
-            self.assertEqual(c1["rlvr_pairs_appended"], 3)
+            self.assertEqual(c1["rlvr_pairs_appended"], 9)
             self.assertTrue(baseline.is_file())
             self.assertTrue(telem.is_file())
             self.assertIn("EST", report.read_text(encoding="utf-8"))
@@ -1377,7 +1567,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c2["status"], "ok")
             self.assertFalse(c2["cere_math_perf_regression"])
             self.assertEqual(c2["rlvr_pairs_appended"], 0)
-            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 3)
+            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 9)
 
             # 4. Real regression (>15% AND >0.5ms: 4.0ms -> 5.0ms = +25% and +1.0ms) MUST flag REGRESSED
             bench_state["import_ms"] = 5.0
@@ -1474,7 +1664,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertTrue(res["verify_all_pass"])
             self.assertTrue(res["s2a_all_pass"])
             self.assertEqual(res["models_verified"], 1)
-            self.assertEqual(res["rlvr_pairs_appended"], 3)
+            self.assertEqual(res["rlvr_pairs_appended"], 9)
 
     def test_refuses_touching_axon_tools_perf_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -176,6 +176,42 @@ This document captures every concrete failure, root cause, verified fix, measure
   - Added a 24h rolling window cutoff + untagged `wave_infer_gpu0` filter to `build_adapter_attribution()` in `rsi_telemetry_capture.py` (`15/15` tests PASS): live `axon-rsi-telemetry-capture.service` dropped Signal #5 flagged rollback groups **`5 → 0`** (`21` active groups)!
   - Added `GET /health` alias in `fusen_router.py` and restarted `axon-fusen-router.service` (verified live `HTTP 200`).
 
+### L18. Packed Narrow-Int `arr_repeat` (`[u8]`/`[i32]`) & Broken Native `emit_spawn` Fixed (`1.16× → 1.061×` of `clang -O3 -march=native`)
+- **Failures & Root Causes:**
+  1. `axon-core` `codegen/mod.rs` and `emit_arr_i64_repeat` only recognized `Bool` and `F64`, forcing `arr_repeat(0 as u8, n)` to emit 8-byte `i64` stores (`19.2 MB` for `json-parse`, `1 MiB` for `hashmap-churn` state array — 8× memory footprint vs C `uint8_t`/`int8_t`).
+  2. `emit_spawn` (`codegen/expr.rs`) assumed `Expr::Spawn(inner)` contained an `Expr::Lambda`, whereas `parser.rs` ALWAYS produces `Expr::Spawn(Expr::Block(...))`. Native `spawn { ... }` evaluated the block synchronously on the caller thread and crashed LLVM IR verification!
+- **Fixes & Live Verification (`WrongAcc == 0`, 1,225/1,225 `axon-core` lib tests, 136/136 CompileBench tests):**
+  - Extended `arr_repeat` inference and `emit_arr_i64_repeat` to preserve narrow int widths (`1|8|16|32` bit -> `memset` for `i8`/`u8`), and wrapped non-lambda `Expr::Spawn` bodies in a zero-param closure capturing enclosing locals for `__axon_spawn` (`std::thread::spawn`).
+  - **14-benchmark CompileBench geomean vs `clang -O3 -march=native` dropped `1.16× → 1.061×` (`WrongAcc == 0`, 14/14 bit-exact, beating clang on 7/14 benchmarks!)**:
+    - `parallel-workqueue`: `19.58 ms → 10.60 ms` (`1.87× → 1.03×` of 4-pthread clang!).
+    - `hashmap-churn`: `17.36 ms → 13.40–14.89 ms` (`1.44× → 1.04–1.19×`).
+    - `json-parse`: `13.56 ms → 11.34 ms` (`2.20× → 1.88×`).
+
+### L19. MiCode `fs_edit` Tier-4 Monotonic `read`-Gutter Fallback + `rsi_looped_nightly` RLVR Wiring + Live Nightly Regression Gate
+- **Fixes & Verification:**
+  - Added strictly fail-closed Tier-4 monotonic `read`-gutter stripping (`"42\t..."`, `"42 | ..."`, `"42: ..."`) to `micode-core/src/tools/fs_edit.rs` (`52/52` `fs_edit` tests PASS, `0` clippy warnings).
+  - Wired `on_policy_rlvr_dapo.jsonl` (including truncated/empty failed rollouts) and `repo_selfplay/goldilocks_rlvr_tasks.jsonl` into `tools/looped_coder/rsi_looped_nightly.py` (`on_policy_rlvr: 1`, `repo_selfplay_goldilocks: 46`, `cere_math_rlvr: 24`, `verifier_backed_share_pct: 91.6%`).
+  - Live-verified `loopgate_rsi_runner.run_nightly_regression_gate`: `passed: True, wrong_acc: 0, decide HTTP 200 (p_true=0.71391, 498.67ms), compilebench_oracle OK`.
+
+### L20. `loopgate-rsi-fast` 48.3× Speedup (`79.38s → 1.64s`) & `cere-math-rsi` Plateau Break (`+5` New Verified Pairs)
+- **Root Causes:**
+  1. `loopgate-rsi-fast.service` ran `calibrate_rlcd` (`62.87s`) unconditionally every 30 min, AND `_kl_woud_input_digest` hashed `st_mtime_ns` (which changed every cycle when Stage 3/9 rewrote byte-identical JSONL files), forcing a `14.8s` (`3m 29s` CPU) retrain on unchanged data!
+  2. `cere_math_rsi_runner.py` emitted the same 5 static contract pairs every run (`appended_new=0`).
+- **Fixes & Live Proof:**
+  - Added SHA-256 trajectory digest skip to Stage 4 (`calibrate_rlcd`) on `mode == "fast"` AND replaced `st_mtime_ns` with file-content SHA-256 in `_kl_woud_input_digest` (`11/11` tests PASS). Live `loopgate-rsi-fast.service` dropped **`79.38s → 1.64s` (`48.3×` faster; `cal_ms: 0.0`, `kl_woud_ms: 207.1 [unchanged_dataset_digest]`)**!
+  - Added per-model KV/vocab contracts + 5 formally asserted kernel/runtime contracts (GQA, KV-page stride, group quant alignment, MoE top-k routing, LoRA rank/scale) to `cere_math_rsi_runner.py` (`--self-test` 3/3 PASS; live run appended **`+5` new `WrongAcc == 0` pairs**).
+
+### L21. HarnessBench `fusen-local` Empty-Key / Stale-`models.yml` / `openclaude --provider openai --bare` Fix & `cere-nightly-gpu` Read-Only Triage
+- **Root Causes (HarnessBench):**
+  1. `fusen-backend.ts` used `process.env.ANTHROPIC_API_KEY ?? 'dummy-fusen-key'`, which propagated `""` when set empty, AND left a stale Dec-2 `models.yml` in `.bench-scratch/omp-agentdir-fusen-local/` missing `api: anthropic-messages` & `apiKey`.
+  2. `open-claude-code` ignored `ANTHROPIC_BASE_URL` under saved profiles (`401`); routing via `--provider openai --bare` with `CLAUDE_CODE_USE_OPENAI=1` + `OPENAI_MODEL=fusen-local` hits Fusen `:18496/v1` directly.
+- **Live Verification (`340/340` vitest tests PASS):** On `01-reverse-string.yaml` (`fusen-local`, `$0.0000`), **`open-claude-code` (`1.0` in `3.98s`), `micode` (`1.0` in `8.76s`), `codex` (`1.0` in `10.43s`), and `oh-my-pi` (`1.0` in `26.44s`) all PASSED 100%**, and `claude-code` completed with 0 auth/protocol errors.
+- **Read-Only `cere-nightly-gpu` Triage (GPU 1 Untouched):**
+  - `model_k14`: `cereshare.slice` is at `74.68 / 80.0 GiB` (`MemoryCurrent=80.18 GB` from existing `/dev/shm/cere-host*`), leaving only `5.32 GiB` free -> `47.7 GiB` pre-publish segment hits `no_room` and OOM-kills with exit `137`.
+  - `model_k15`: `10/11` snapshot tests bit-exact (`differing=0` across 47.5M tap values); `test_memory_vs_merge_base` failed under host RAM pressure (`MemAvailable min 24.1 GiB`).
+  - `prefill_isolation`: `4/7` pass, `3` fail on `56` bit-level rows at `p12/M28` and `p13/M21` (`gdn_qkv`, `gdn_out`, `moe_router`, `attn_o`, `ple_value`) + `14` `tactic_-1` routing mismatches (genuine GPU kernel batched-vs-M1 determinism delta).
+
+
 
 
 

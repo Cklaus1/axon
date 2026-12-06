@@ -5044,8 +5044,29 @@ impl<'ctx> super::Codegen<'ctx> {
         inner: &ast::Expr,
         fn_val: FunctionValue<'ctx>,
     ) -> Option<BasicValueEnum<'ctx>> {
-        // inner must be a lambda expression. Compile it to get the fat ptr.
-        let fat = self.emit_expr(inner, fn_val)?;
+        // `spawn { ... }` parses as `Expr::Spawn(Expr::Block(...))`, not an explicit
+        // `Expr::Lambda`. Wrap any non-lambda body in a zero-parameter closure capturing
+        // all enclosing locals referenced inside `inner` so `__axon_spawn` receives a
+        // real `{ fn_ptr, env_ptr }` thunk to run on an OS thread instead of evaluating
+        // `inner` synchronously on the caller thread.
+        let fat = match inner {
+            ast::Expr::Lambda { .. } => self.emit_expr(inner, fn_val)?,
+            _ => {
+                let mut seen = std::collections::HashSet::new();
+                let mut captures: Vec<(String, Option<crate::types::Type>)> = Vec::new();
+                ast::walk_expr(inner, &mut |e| {
+                    if let ast::Expr::Ident(name) = e {
+                        if self.locals.contains_key(name.as_str()) && seen.insert(name.clone()) {
+                            captures.push((
+                                name.clone(),
+                                self.local_types.get(name.as_str()).cloned(),
+                            ));
+                        }
+                    }
+                });
+                self.emit_lambda(&[], inner, &captures, fn_val)?
+            }
+        };
         let ptr_ty = self.ir.context.ptr_type(AddressSpace::default());
 
         // If we got a struct back, extract fn_ptr and env_ptr.
@@ -8897,18 +8918,19 @@ impl<'ctx> super::Codegen<'ctx> {
             .build_select(pos, n, i64_ty.const_zero(), "rp_cnt")
             .unwrap()
             .into_int_value();
-        // A bool value (i1) builds a `[bool]` (1-byte stride, matching the
-        // `Slice(Bool)` that inference reports); everything else keeps the
-        // 8-byte i64 layout.
-        let elem_ty: BasicTypeEnum<'ctx> = if v.get_type().get_bit_width() == 1 {
-            v.get_type().into()
-        } else {
-            i64_ty.into()
+        // Preserve narrow integer element layouts (`bool` = i1, `u8`/`i8` = i8,
+        // `u16`/`i16` = i16, `u32`/`i32` = i32) so `arr_repeat(0 as u8, n)` builds
+        // a packed 1-byte `[u8]` matching `infer_expr_sem_type`; everything else
+        // keeps the 8-byte i64 layout.
+        let elem_ty: BasicTypeEnum<'ctx> = match v.get_type().get_bit_width() {
+            1 | 8 | 16 | 32 => v.get_type().into(),
+            _ => i64_ty.into(),
         };
         // A bool is stored as the byte it occupies: LLVM turns a loop of
         // `i8` stores of one value into `memset`, but not a loop of `i1`
         // stores (their bit width is not their store size), and sieve's
         // `arr_repeat(true, n)` then filled byte by byte (AX-76).
+        // `i8` (`u8`/`i8`) already stores a byte, so LLVM turns it into `memset`.
         let stored: BasicValueEnum<'ctx> = if v.get_type().get_bit_width() == 1 {
             build_wrappers::w_int_z_extend(
                 &self.ir.builder,
@@ -13988,5 +14010,35 @@ mod checked_arith_ir_tests {
                 "{name}: an unproven bump lost its check:\n{f}"
             );
         }
+    }
+
+    #[test]
+    fn arr_repeat_u8_uses_byte_stride() {
+        let ir = module_ir(
+            "fn f(n: i64) -> i64 {\n  let buf = arr_repeat(0 as u8, n)\n  buf[0] = 65 as u8\n  as_i64(buf[0])\n}\n\
+             fn main() -> i64 { f(16) }\n",
+        );
+        let f = fn_ir(&ir, "f");
+        assert!(
+            f.contains("getelementptr i8,") || f.contains("getelementptr inbounds i8,"),
+            "arr_repeat(0 as u8, n) must emit 1-byte i8 GEP, not 8-byte i64:\n{f}"
+        );
+        assert!(
+            f.contains("store i8 "),
+            "arr_repeat(0 as u8, n) must emit 1-byte i8 stores:\n{f}"
+        );
+    }
+
+    #[test]
+    fn spawn_block_emits_closure_for_axon_spawn() {
+        let ir = module_ir(
+            "fn work(x: i64, ch: chan<i64>) -> i64 { ch.send(x + 1)\n 0 }\n\
+             fn main() -> i64 {\n  let c = chan<i64>()\n  let x = 41\n  spawn { work(x, c) }\n  c.recv()\n}\n",
+        );
+        let m = fn_ir(&ir, "main");
+        assert!(
+            m.contains("@__lambda_") && m.contains("call void @__axon_spawn(ptr "),
+            "spawn block must pass generated lambda fn_ptr to __axon_spawn:\n{m}"
+        );
     }
 }

@@ -2344,11 +2344,18 @@ def _kl_woud_input_digest(
     sources: list[Path],
     extra_args: list[str] | None,
 ) -> str:
+    """Content-hash every input file so re-emitting byte-identical DPO/trajectory
+    files (which bumps `st_mtime_ns`) does not trigger a redundant 15 s CPU retrain."""
     h = hashlib.sha256()
     for p in [trajectories, *sources]:
         try:
-            st = p.stat()
-            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+            fh_hash = hashlib.sha256()
+            size = 0
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    size += len(chunk)
+                    fh_hash.update(chunk)
+            h.update(f"{p.name}:{size}:{fh_hash.hexdigest()}\n".encode("utf-8"))
         except OSError:
             h.update(f"{p.name}:missing\n".encode("utf-8"))
     for a in (extra_args or []):
@@ -3550,10 +3557,51 @@ class LoopgateRSIRunner:
         funnel["total_verified_outcomes"] = total_verified_outcomes
         funnel["new_outcomes_since_last_lora"] = new_outcomes
 
-        # ── Stage 4: GPU 0 RLCD Calibration (skipped in blackout or dry_run) ─
+        # ── Stage 4: GPU 0 RLCD Calibration (skipped in blackout, dry_run, or unchanged fast digest) ─
         gpu_work_ms = 0.0
         traj_path = self.cfg.intake_dir / "trainloop_verified_trajectories.jsonl"
-        if not rec["skip_gpu"] and not dry_run:
+        traj_sha256 = ""
+        if traj_path.is_file():
+            try:
+                h_cal = hashlib.sha256()
+                with traj_path.open("rb") as fh_cal:
+                    for chunk_cal in iter(lambda: fh_cal.read(65536), b""):
+                        h_cal.update(chunk_cal)
+                traj_sha256 = h_cal.hexdigest()
+            except OSError:
+                traj_sha256 = ""
+        force_cal = os.environ.get("RSI_FORCE_CALIBRATE_RLCD", "0").strip() == "1"
+        cached_cal = state.get("last_cal_metrics") if isinstance(state.get("last_cal_metrics"), dict) else None
+        if (
+            not rec["skip_gpu"]
+            and not dry_run
+            and mode == "fast"
+            and not force_lora
+            and not force_cal
+            and traj_sha256
+            and state.get("last_cal_traj_sha256") == traj_sha256
+            and cached_cal
+        ):
+            timings["calibrate_rlcd_ms"] = 0.0
+            rec["calibrate_rlcd_skipped"] = "unchanged_trajectories_digest"
+            cb_b = _safe_float(cached_cal.get("cal_brier_before"))
+            cb_a = _safe_float(cached_cal.get("cal_brier_after"))
+            ce_b = _safe_float(cached_cal.get("cal_ece_before"))
+            ce_a = _safe_float(cached_cal.get("cal_ece_after"))
+            learning["cal_brier_before"] = cb_b
+            learning["cal_brier_after"] = cb_a
+            learning["cal_ece_before"] = ce_b
+            learning["cal_ece_after"] = ce_a
+            learning["cal_temperature"] = _safe_float(cached_cal.get("cal_temperature"))
+            learning["cal_bias"] = _safe_float(cached_cal.get("cal_bias"))
+            learning["brier_before"] = cb_b
+            learning["brier_after"] = cb_a
+            learning["brier_delta"] = round(cb_a - cb_b, 6) if (cb_b is not None and cb_a is not None) else None
+            learning["ece_before"] = ce_b
+            learning["ece_after"] = ce_a
+            learning["ece_delta"] = round(ce_a - ce_b, 6) if (ce_b is not None and ce_a is not None) else None
+            self._emit_span(trace_id, "calibrate_rlcd", 0.0, status="skipped", meta={"reason": "unchanged_trajectories_digest"})
+        elif not rec["skip_gpu"] and not dry_run:
             cal_samples = self.cfg.fast_calibrate_samples if mode == "fast" else self.cfg.nightly_calibrate_samples
             t0 = time.perf_counter()
             cal_status, cal_body = self.http_fn(
@@ -3582,6 +3630,16 @@ class LoopgateRSIRunner:
                 learning["ece_before"] = ce_b
                 learning["ece_after"] = ce_a
                 learning["ece_delta"] = round(ce_a - ce_b, 6) if (ce_b is not None and ce_a is not None) else None
+                if traj_sha256:
+                    state["last_cal_traj_sha256"] = traj_sha256
+                    state["last_cal_metrics"] = {
+                        "cal_brier_before": cb_b,
+                        "cal_brier_after": cb_a,
+                        "cal_ece_before": ce_b,
+                        "cal_ece_after": ce_a,
+                        "cal_temperature": learning["cal_temperature"],
+                        "cal_bias": learning["cal_bias"],
+                    }
                 self._emit_span(trace_id, "calibrate_rlcd", timings["calibrate_rlcd_ms"], meta={"samples": cal_samples})
             else:
                 errors.append(f"calibrate_rlcd HTTP {cal_status}: {str(cal_body.get('error', ''))[:200]}")
