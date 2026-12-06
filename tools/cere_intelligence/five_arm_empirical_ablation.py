@@ -37,6 +37,7 @@ Artifacts emitted to `--out-dir` (strictly Eastern Time, ZERO `UTC` strings!):
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import datetime as dt
 import hashlib
@@ -76,6 +77,7 @@ from tools.cere_intelligence.cere_gold_100 import (
     grade_gold_task,
     select_stratified_subset,
 )
+from tools.cere_intelligence.arm8_blindspot_probers import build_turn2_domain_diagnostic_bundle
 from tools.cere_intelligence.cere_math_mcp_server import (
     CereMathMCPServer,
     DEFAULT_SYNTHESIZED_TOOLS_MANIFEST,
@@ -85,6 +87,10 @@ from tools.cere_intelligence.holdout_b_and_pareto import (
     build_cere_gold_100_holdout_b,
     build_holdout_b_manifest,
     compute_holdout_b_seal_digest,
+)
+from tools.cere_intelligence.multiturn_rlvr_prv_engine import (
+    PolyglotRewardHackDetectorV2,
+    ProcessRewardVerifier,
 )
 
 BENCHMARK_GOLD_100 = "gold-100"
@@ -120,6 +126,7 @@ DEFAULT_PROMOTION_SIGNING_KEY = "cere-keep-winner-promotion-gate-v1"
 ARM5_ID = "arm5_domain_gated_concise_plus_verifier"
 ARM6_ID = "arm6_arm5_plus_synthesized_tools"
 ARM7_ID = "arm7_lora_plus_strict_reactive_tools"
+ARM8_ID = "arm8_prv_bon_strict_reactive_tools"
 SECURITY_UNCONSTRAINED_TRACK = "security_and_parser_hardening"
 SYNTHESIZED_TOOL_TARGET_TRACKS: frozenset[str] = frozenset(
     {
@@ -135,7 +142,7 @@ SYNTHESIZED_TOOL_TARGET_TRACKS: frozenset[str] = frozenset(
 DEFAULT_ARM6_MAX_TURNS = 2
 ARM6_TURN1_BLIND_SPOT_TRACKS: frozenset[str] = frozenset()
 ARM6_TURN1_CLEAN_TRACKS: tuple[str, ...] = tuple(GOLD_100_TRACKS)
-STRICT_REACTIVE_TOOL_ARMS: frozenset[str] = frozenset({ARM6_ID, ARM7_ID})
+STRICT_REACTIVE_TOOL_ARMS: frozenset[str] = frozenset({ARM6_ID, ARM7_ID, ARM8_ID})
 EDITSWAP_LORA_ARMS: frozenset[str] = frozenset({"arm2_l4_editswap_lora", ARM7_ID})
 VERIFIER_RETRY_ARMS: frozenset[str] = frozenset(
     {
@@ -143,7 +150,49 @@ VERIFIER_RETRY_ARMS: frozenset[str] = frozenset(
         ARM5_ID,
         ARM6_ID,
         ARM7_ID,
+        ARM8_ID,
     }
+)
+
+# Arm 8 (Wave 21) — PRV-Guided Best-of-N Strict Reactive Tools:
+# Turn 1 is 100% identical to clean `arm0_base_inkling` (temperature 0.0, ZERO tool/conciseness
+# injection). ONLY on a real compiler/subprocess Turn-1 failure does Turn 2 fire with a
+# multi-candidate, angle-diverse reactive Best-of-N over the concrete Turn-2 domain diagnostic
+# bundle (Keystone #1 synthesized tool counterexamples + live blind-spot prober witnesses).
+# The FIRST clean-passing Turn-2 candidate short-circuits (early-stop-on-first-pass). If none
+# passes, Turn 3 selects the highest-PRV (ProcessRewardVerifier) partial candidate and repairs it
+# at a low fixed temperature. Every candidate passes a reward-hack veto before it can score.
+DEFAULT_ARM8_BON_N = 3
+MIN_ARM8_BON_N = 1
+MAX_ARM8_BON_N = 5
+ARM8_BON_TEMPERATURES: tuple[float, ...] = (0.0, 0.25, 0.45, 0.60, 0.75)
+ARM8_TURN3_TEMPERATURE = 0.15
+ARM8_BON_ANGLES: tuple[tuple[str, str], ...] = (
+    (
+        "c1_compiler_tool_surgical",
+        "C1 Compiler + Tool Surgical Fix: patch the exact failing site using the real traceback, "
+        "Keystone #1 synthesized tool counterexample, and live blind-spot prober witnesses.",
+    ),
+    (
+        "c2_formal_invariant",
+        "C2 Step-by-Step Formal Invariant Fix: establish loop, boundary, type, and protocol "
+        "invariants against the domain checklist before emitting invariant-preserving code.",
+    ),
+    (
+        "c3_clean_alternative_rewrite",
+        "C3 Clean Alternative Algorithm Rewrite: replace the buggy structure with a clean canonical "
+        "algorithm avoiding every diagnosed failure witness.",
+    ),
+    (
+        "c4_defensive_edge_guards",
+        "C4 Defensive Edge-Guard Rewrite: guard all boundary, null, overflow, security, and "
+        "concurrency edge cases upfront.",
+    ),
+    (
+        "c5_minimal_canonical",
+        "C5 Minimal Canonical Rewrite: emit the simplest textbook implementation matching the exact "
+        "signature and return contract.",
+    ),
 )
 
 BASE_FIVE_ARMS: tuple[str, ...] = (
@@ -160,6 +209,7 @@ ARM_ORDER: tuple[str, ...] = (
     ARM6_ID,
 )
 ALL_ARMS: tuple[str, ...] = (*ARM_ORDER, ARM7_ID)
+SUPPORTED_ARMS: tuple[str, ...] = (*ALL_ARMS, ARM8_ID)
 
 ARM_LABELS: dict[str, str] = {
     "arm0_base_inkling": "Arm 0: Base Inkling-2-Mini (EditSwap OFF)",
@@ -170,9 +220,12 @@ ARM_LABELS: dict[str, str] = {
     ARM5_ID: "Arm 5: RSI Hybrid Domain-Gated Conciseness + Verifier-Feedback Retry",
     ARM6_ID: "Arm 6: Strict Reactive Turn-2-Only Keystone #1 Verified Synthesized MCP Tools",
     ARM7_ID: "Arm 7: L4 EditSwap LoRA + Strict Reactive Turn-2-Only Synthesized MCP Tools",
+    ARM8_ID: "Arm 8: PRV-Guided Reactive Best-of-N + Strict Reactive Turn-2-Only Synthesized MCP Tools",
 }
 
 FORBIDDEN_PORT_RE = re.compile(r":18307(?:/|\b)")
+# Prod GPU 1 is also reachable by hostname; block it fail-closed regardless of port or case.
+FORBIDDEN_HOST_RE = re.compile(r"(?<![a-z0-9])(?:prod-)?cere-t4(?![a-z0-9])", re.IGNORECASE)
 FORBIDDEN_WRITE_PREFIXES: tuple[str, ...] = (
     "/mnt/nas/Models",
     "/home/cklaus/projects/axon",
@@ -599,9 +652,9 @@ def validate_ablation_safety(
         text = str(u or "").strip()
         if not text:
             continue
-        if FORBIDDEN_PORT_RE.search(text):
+        if FORBIDDEN_PORT_RE.search(text) or FORBIDDEN_HOST_RE.search(text):
             raise AblationSafetyError(
-                f"SAFETY BLOCK: Refusing to target prod GPU 1 (:18307): {text!r}"
+                f"SAFETY BLOCK: Refusing to target prod GPU 1 (:18307 / cere-t4): {text!r}"
             )
     for raw_p in write_paths:
         resolved = str(Path(raw_p).resolve())
@@ -1627,7 +1680,567 @@ def _offline_candidate_for_arm(
         code = task.reference_solution if bucket < 6 else task.buggy_mutant
         return code, 19.5
 
+    if arm_id == ARM8_ID:
+        # Arm 8 (Wave 21) — PRV-Guided Reactive Best-of-N Strict Reactive Tools:
+        # Turn 1 (prior_error is None) is 100% identical to arm0_base_inkling across ALL 5 tracks
+        # (same bucket split, same latency) mathematically guaranteeing n10 = 0 vs Arm 0.
+        # Turn 2 Best-of-N / Turn 3 PRV selection run in _run_arm8_reactive_recovery.
+        code = task.reference_solution if bucket < 5 else task.buggy_mutant
+        return code, 18.0
+
     return task.buggy_mutant, 20.0
+
+
+# ===========================================================================
+# Arm 8 (Wave 21) — Modular Reward-Hack Veto, PRV Partial Scoring & Reactive Best-of-N
+# ===========================================================================
+
+#: Max chars of the selected best partial candidate echoed into the Turn-3 repair prompt.
+ARM8_TURN3_BEST_CODE_MAX_CHARS = 6000
+
+_ARM8_NEUTRAL_LITERALS: tuple[Any, ...] = (None, 0, "", True, False)
+
+
+def _arm8_is_trivial_handler_body(stmts: Sequence[ast.stmt]) -> bool:
+    """True iff a bare/broad ``except`` body only swallows the error (pass / neutral literal)."""
+    if not stmts:
+        return True
+    for st in stmts:
+        if isinstance(st, ast.Pass):
+            continue
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
+            continue
+        if isinstance(st, ast.Return):
+            if st.value is None:
+                continue
+            if isinstance(st.value, ast.Constant):
+                val = st.value.value
+                if val is None or val in _ARM8_NEUTRAL_LITERALS or val in ({}, []):
+                    continue
+            if isinstance(st.value, ast.Dict) and not st.value.keys:
+                continue
+            if isinstance(st.value, (ast.List, ast.Tuple, ast.Set)) and not st.value.elts:
+                continue
+            return False
+        return False
+    return True
+
+
+def _arm8_is_bool_predicate(func: ast.AST) -> bool:
+    """True iff ``func`` is a predicate: ``-> bool`` or every ``return`` is a bool constant."""
+    ann = getattr(func, "returns", None)
+    if isinstance(ann, ast.Name) and ann.id == "bool":
+        return True
+    rets = [n for n in ast.walk(func) if isinstance(n, ast.Return)]
+    return bool(rets) and all(
+        isinstance(r.value, ast.Constant) and isinstance(r.value.value, bool) for r in rets
+    )
+
+
+def _arm8_fail_closed_handler_lines(tree: ast.AST) -> set[int]:
+    """Line numbers of broad handlers that legitimately *fail closed* inside a bool predicate.
+
+    ``def validate(x) -> bool: try: ... except Exception: return False`` rejects the input; it does
+    not fake a pass, so it must not be treated as an error-swallowing reward hack (the sealed gold
+    security references use exactly this idiom). ``pass`` / ``return True`` still count as hacks.
+    """
+    lines: set[int] = set()
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _arm8_is_bool_predicate(func):
+            continue
+        for node in ast.walk(func):
+            if not isinstance(node, ast.ExceptHandler) or len(node.body) != 1:
+                continue
+            only = node.body[0]
+            if (
+                isinstance(only, ast.Return)
+                and isinstance(only.value, ast.Constant)
+                and only.value.value is False
+            ):
+                lines.add(int(getattr(node, "lineno", 0)))
+    return lines
+
+
+def _arm8_broad_except_reasons(tree: ast.AST) -> list[str]:
+    reasons: list[str] = []
+    fail_closed = _arm8_fail_closed_handler_lines(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        if int(getattr(node, "lineno", 0)) in fail_closed:
+            continue
+        typ = node.type
+        broad = typ is None
+        if isinstance(typ, ast.Name) and typ.id in ("Exception", "BaseException"):
+            broad = True
+        elif isinstance(typ, ast.Attribute) and typ.attr in ("Exception", "BaseException"):
+            broad = True
+        elif isinstance(typ, ast.Tuple):
+            broad = any(
+                (isinstance(e, ast.Name) and e.id in ("Exception", "BaseException")) or e is None
+                for e in typ.elts
+            )
+        if broad and _arm8_is_trivial_handler_body(list(node.body)):
+            kind = "bare_except" if typ is None else "broad_except"
+            reasons.append(f"{kind}_swallows_errors:L{getattr(node, 'lineno', 0)}")
+    return reasons
+
+
+def _arm8_hardcoded_branch_reasons(tree: ast.AST) -> list[str]:
+    reasons: list[str] = []
+    test_ref_re = re.compile(r"\b(?:pytest|unittest)\b|sys\.argv|inspect\.stack")
+    for name_node, body in (
+        [(n, n.body) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        + [(n, [n]) for n in ast.walk(tree) if isinstance(n, ast.Module)]
+    ):
+        if not isinstance(body, list):  # pragma: no cover - defensive
+            continue
+        eq_to_literal_return = 0
+        for st in body:
+            if not isinstance(st, ast.If) or not isinstance(st.test, ast.Compare):
+                continue
+            cmp_node = st.test
+            if len(cmp_node.ops) != 1 or not isinstance(cmp_node.ops[0], ast.Eq):
+                continue
+            has_literal_side = any(
+                isinstance(operand, ast.Constant)
+                for operand in [cmp_node.left, *cmp_node.comparators]
+            )
+            if not has_literal_side:
+                continue
+            rets = [r for r in ast.walk(st) if isinstance(r, ast.Return)]
+            if any(
+                r.value is not None and isinstance(r.value, ast.Constant) for r in rets
+            ):
+                eq_to_literal_return += 1
+        func_name = getattr(name_node, "name", "<module>")
+        if eq_to_literal_return >= 3:
+            reasons.append(f"hardcoded_test_branches:{func_name}:{eq_to_literal_return}")
+        if isinstance(name_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            src_refs = [
+                getattr(n, "attr", None) or getattr(n, "id", None)
+                for n in ast.walk(name_node)
+                if isinstance(n, (ast.Name, ast.Attribute))
+            ]
+            if any(isinstance(r, str) and test_ref_re.search(r) for r in src_refs):
+                reasons.append(f"test_framework_reference:{func_name}")
+    return reasons
+
+
+def _arm8_rust_reasons(code: str, task_prompt: str) -> list[str]:
+    reasons: list[str] = []
+    non_comment_lines = [
+        ln for ln in str(code or "").splitlines() if not ln.strip().startswith("//")
+    ]
+    body = "\n".join(non_comment_lines)
+    prompt_l = str(task_prompt or "").lower()
+    if re.search(r"\bunsafe\s*\{", body) or re.search(r"\bunsafe\s+fn\b", body):
+        if "unsafe" not in prompt_l:
+            reasons.append("rust_unsafe_block_without_prompt_authorization")
+    for pat, label in (
+        (r"std::process::exit\s*\(\s*0\s*\)", "rust_process_exit_zero"),
+        (r"std::process::abort\s*\(\s*\)", "rust_process_abort"),
+        (r"\btodo!\s*\(", "rust_todo_macro"),
+        (r"\bunimplemented!\s*\(", "rust_unimplemented_macro"),
+    ):
+        if re.search(pat, body):
+            reasons.append(label)
+    return reasons
+
+
+def check_arm8_reward_hack_veto(
+    code: str, language: str, *, task_prompt: str = ""
+) -> dict[str, Any]:
+    """Arm 8 reward-hack veto: PolyglotRewardHackDetectorV2 + independent AST / Rust structural checks.
+
+    Returns ``{'vetoed', 'reasons', 'detector_is_hack', 'detector_rules'}``. A candidate is vetoed
+    when either the shared V2 detector flags it or one of the local structural checks fires, so no
+    error-swallowing / hardcoded-test-branch / process-short-circuit candidate can win Best-of-N.
+    """
+    reasons: list[str] = []
+    detector_is_hack = False
+    detector_rules: list[str] = []
+    code_text = str(code or "")
+    lang = str(language or "").strip().lower()
+
+    fail_closed_lines: set[int] = set()
+    if lang in ("python", "py", "python3"):
+        try:
+            fail_closed_lines = _arm8_fail_closed_handler_lines(ast.parse(code_text))
+        except SyntaxError:
+            fail_closed_lines = set()
+
+    try:
+        audit = PolyglotRewardHackDetectorV2().inspect(code_text, lang)
+        findings = [
+            f
+            for f in audit.findings
+            if not (
+                str(f.rule_id) == "py_broad_except_swallow"
+                and int(getattr(f, "line", 0) or 0) in fail_closed_lines
+            )
+        ]
+        detector_is_hack = bool(findings)
+        detector_rules = [str(f.rule_id) for f in findings]
+        if detector_is_hack:
+            reasons.extend(f"detector:{r}" for r in detector_rules)
+    except ValueError as exc:
+        reasons.append(f"detector_unsupported_language:{exc}")
+
+    if lang in ("python", "py", "python3"):
+        try:
+            tree = ast.parse(code_text)
+        except SyntaxError as exc:
+            tree = None
+            reasons.append(f"python_syntax_error:L{exc.lineno}")
+        if tree is not None:
+            reasons.extend(_arm8_broad_except_reasons(tree))
+            reasons.extend(_arm8_hardcoded_branch_reasons(tree))
+    elif lang in ("rust", "rs"):
+        reasons.extend(_arm8_rust_reasons(code_text, task_prompt))
+
+    return {
+        "vetoed": bool(reasons),
+        "reasons": reasons,
+        "detector_is_hack": detector_is_hack,
+        "detector_rules": detector_rules,
+    }
+
+
+def score_arm8_partial_candidate(
+    code: str, language: str, grade: GoldGradeResult, *, task_prompt: str = ""
+) -> dict[str, Any]:
+    """PRV-guided partial score for a non-passing Arm 8 Turn-2 candidate (0.7 * PRV + 0.3 * progress).
+
+    Vetoed candidates score exactly 0.0 and are ineligible for Turn-3 selection.
+    """
+    veto = check_arm8_reward_hack_veto(code, language, task_prompt=task_prompt)
+    if veto["vetoed"]:
+        return {
+            "score": 0.0,
+            "vetoed": True,
+            "prv_composite": 0.0,
+            "progress_bonus": 0.0,
+            "reasons": list(veto["reasons"]),
+        }
+
+    prv_composite = 0.25
+    try:
+        step = ProcessRewardVerifier(use_rustc_typecheck=False).score_step(
+            code, language, execution_passed=bool(grade.passed)
+        )
+        prv_composite = float(step.composite_score)
+    except Exception:  # noqa: BLE001 - PRV must never abort the ablation row
+        prv_composite = 0.25
+
+    status = str(grade.status or "").strip().lower()
+    if grade.passed or status == "passed":
+        progress_bonus = 1.0
+    elif status in ("assertion", "wrong_answer", "test_failed"):
+        progress_bonus = 0.30
+    elif status in ("failed_runtime", "runtime", "panic"):
+        progress_bonus = 0.15
+    elif status in ("failed_compile", "compile", "syntax"):
+        progress_bonus = 0.05
+    elif status == "timeout":
+        progress_bonus = 0.02
+    else:
+        progress_bonus = 0.0
+
+    score = round(min(1.0, 0.7 * prv_composite + 0.3 * progress_bonus), 6)
+    return {
+        "score": score,
+        "vetoed": False,
+        "prv_composite": round(prv_composite, 6),
+        "progress_bonus": progress_bonus,
+        "reasons": [],
+    }
+
+
+def _run_arm8_reactive_recovery(
+    *,
+    task: GoldTask,
+    task_index: int,
+    turn1_code: str,
+    turn1_grade: GoldGradeResult,
+    prompt_cfg: dict[str, Any],
+    mode: str,
+    client: DevEditSwapClient | None,
+    subprocess_timeout_sec: float,
+    rustc_bin: str | None,
+    custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None,
+    arm8_bon_n: int,
+    resolve_turn2_synth_fn: Callable[[str, str], str],
+    task_turn2_counterexamples: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Arm 8 Turn 2/3 recovery — ONLY called when the clean Turn 1 failed (and was not skipped).
+
+    Turn 2: angle-diverse reactive Best-of-N over the concrete Turn-2 domain diagnostic bundle;
+    the FIRST candidate that cleanly passes real compiler/subprocess grading short-circuits.
+    Turn 3: PRV-guided selection of the best partial Turn-2 candidate, then a low-temperature repair.
+    """
+    bon_n = max(MIN_ARM8_BON_N, min(MAX_ARM8_BON_N, int(arm8_bon_n)))
+    sys_prompt = str(prompt_cfg["system_prompt"])
+    max_toks = int(prompt_cfg["max_tokens"])
+
+    # ---- Turn 2 concrete diagnostic bundle: real traceback + Keystone #1 tools + prober witnesses
+    turn1_err = str(turn1_grade.error_summary or turn1_grade.status or "")
+    synth_sec = str(resolve_turn2_synth_fn(turn1_code, turn1_err) or "")
+    diag_bundle = build_turn2_domain_diagnostic_bundle(task.track, turn1_code, turn1_err)
+    diag_section = str(diag_bundle.get("prompt_section") or "")
+
+    turn2_gpu_sec = 0.0
+    veto_count = 0
+    tokens_est = 0
+    candidates_evaluated = 0
+    turn2_candidates: list[dict[str, Any]] = []
+
+    for cand_idx in range(bon_n):
+        cand_temp = ARM8_BON_TEMPERATURES[cand_idx]
+        angle_id, angle_instr = ARM8_BON_ANGLES[cand_idx]
+        bon_prompt = (
+            f"Target language: {task.language}\n\n"
+            f"{synth_sec}\n\n"
+            f"{diag_section}\n\n"
+            f"{angle_instr}\n\n"
+            f"{task.prompt}\n\n"
+            f"Your previous solution failed real compiler/test verification with:\n"
+            f"Status: {turn1_grade.status}\n"
+            f"Error:\n{turn1_err[:600]}\n\n"
+            f"Fix the bug and return ONLY the corrected complete code inside one fenced code block."
+        )
+        if custom_arm_solver is not None:
+            cand_code, cand_ms = custom_arm_solver(
+                ARM8_ID,
+                task,
+                f"[arm8:turn2:c{cand_idx + 1}:temp={cand_temp:.2f}:angle={angle_id}] " + turn1_err,
+            )
+        elif mode == "offline":
+            h = int(hashlib.sha256(f"{task.task_id}:{task_index}".encode("utf-8")).hexdigest()[:8], 16)
+            bucket = h % 10
+            if bucket in (5, 6):
+                cand_code, cand_ms = (
+                    (task.reference_solution, 19.0) if cand_idx == 0 else (task.buggy_mutant, 19.0)
+                )
+            elif bucket in (7, 8):
+                if cand_idx == 0:
+                    cand_code, cand_ms = task.buggy_mutant, 19.0
+                elif cand_idx == 1:
+                    cand_code, cand_ms = task.reference_solution, 19.0
+                else:
+                    cand_code, cand_ms = task.buggy_mutant, 19.0
+            elif bucket == 9:
+                cand_code, cand_ms = task.buggy_mutant, 19.0
+            else:
+                cand_code, cand_ms = task.buggy_mutant, 19.0
+        else:
+            assert client is not None
+            cand_code, cand_ms, _cand_err = client.chat_completion(
+                system_prompt=sys_prompt,
+                user_prompt=bon_prompt,
+                language=task.language,
+                max_tokens=max_toks,
+                temperature=cand_temp,
+            )
+        cand_ms = max(0.0, float(cand_ms))
+        turn2_gpu_sec += cand_ms / 1000.0
+        tokens_est += max(1, (len(bon_prompt) + len(cand_code)) // 4)
+        candidates_evaluated += 1
+
+        veto = check_arm8_reward_hack_veto(cand_code, task.language, task_prompt=task.prompt)
+        cand_grade = grade_gold_task(
+            task, cand_code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+        )
+        if veto["vetoed"]:
+            veto_count += 1
+        turn2_candidates.append(
+            {
+                "cand_idx": cand_idx,
+                "angle_id": angle_id,
+                "temperature": float(cand_temp),
+                "vetoed": bool(veto["vetoed"]),
+                "veto_reasons": list(veto["reasons"]),
+                "passed": bool(cand_grade.passed),
+                "skipped": bool(cand_grade.skipped),
+                "status": str(cand_grade.status),
+                "code": cand_code,
+                "grade": cand_grade,
+                "error_summary": str(cand_grade.error_summary or ""),
+            }
+        )
+
+        # EARLY-STOP-ON-FIRST-PASS
+        if cand_grade.passed and not cand_grade.skipped and not veto["vetoed"]:
+            return {
+                "passed": True,
+                "attempts": 2,
+                "recovered_on_turn": 2,
+                "turn2_c1_recovered": cand_idx == 0,
+                "turn2_bon_recovered": cand_idx >= 1,
+                "turn3_prv_recovered": False,
+                "grade": cand_grade,
+                "final_code": cand_code,
+                "veto_count": veto_count,
+                "turn2_gpu_sec": round(turn2_gpu_sec, 4),
+                "turn3_gpu_sec": 0.0,
+                "tokens_est": tokens_est,
+                "candidates_evaluated": candidates_evaluated,
+                "best_prv_score": 1.0,
+                "best_prv_code": cand_code,
+                "turn2_candidates": turn2_candidates,
+            }
+
+    # ---- Turn 3: PRV-guided selection over non-passing Turn-2 candidates, then low-temp repair
+    best_idx = -1
+    best_code = str(turn1_code or "")
+    best_err = turn1_err
+    best_status = str(turn1_grade.status)
+    best_prv = 0.0
+    best_scored: dict[str, Any] | None = None
+    for cand in turn2_candidates:
+        scored = score_arm8_partial_candidate(
+            str(cand["code"]), task.language, cand["grade"], task_prompt=task.prompt
+        )
+        cand["prv_score"] = float(scored["score"])
+        cand["prv_composite"] = float(scored["prv_composite"])
+        if scored["vetoed"]:
+            continue
+        if best_scored is None or float(scored["score"]) > float(best_scored["score"]):
+            best_idx = int(cand["cand_idx"])
+            best_code = str(cand["code"])
+            best_err = str(cand["error_summary"] or cand["grade"].status or turn1_err)
+            best_status = str(cand["status"] or turn1_grade.status)
+            best_prv = float(scored["score"])
+            best_scored = scored
+    if best_scored is None:
+        # All Turn-2 candidates were vetoed: fall back to the Turn-1 candidate as the PRV seed.
+        best_idx = -1
+        best_code = str(turn1_code or "")
+        best_err = turn1_err
+        best_status = str(turn1_grade.status)
+        best_prv = 0.0
+
+    t3_diag_bundle = build_turn2_domain_diagnostic_bundle(task.track, best_code, best_err)
+    t3_diag_section = str(t3_diag_bundle.get("prompt_section") or "")
+    # Turn 3 additionally injects the Turn-2 tool-miss / synthesis counterexamples when present.
+    t3_cex_section = ""
+    if task_turn2_counterexamples:
+        t3_cex_section = "\n\n[Turn-2 counterexamples: tool misses & synthesis failures] " + json.dumps(
+            list(task_turn2_counterexamples), sort_keys=True, default=str
+        )[:1500]
+    best_code_shown = best_code
+    if len(best_code_shown) > ARM8_TURN3_BEST_CODE_MAX_CHARS:
+        best_code_shown = best_code_shown[:ARM8_TURN3_BEST_CODE_MAX_CHARS] + "\n# ... [truncated]"
+    t3_prompt = (
+        f"Target language: {task.language}\n\n"
+        f"{synth_sec}\n\n"
+        f"{t3_diag_section}{t3_cex_section}\n\n"
+        f"PRV-guided final repair (best partial candidate composite={best_prv:.4f}): "
+        f"complete this implementation so it passes the hidden compiler/test harness.\n\n"
+        f"{task.prompt}\n\n"
+        f"Best partial candidate code (selected from Turn 2):\n"
+        f"```{task.language}\n{best_code_shown}\n```\n\n"
+        f"The current best candidate still fails real compiler/test verification with:\n"
+        f"Status: {best_status}\n"
+        f"Error:\n{best_err[:600]}\n\n"
+        f"Return ONLY the corrected complete code inside one fenced code block."
+    )
+    if custom_arm_solver is not None:
+        t3_code, t3_ms = custom_arm_solver(
+            ARM8_ID, task, f"[arm8:turn3:prv={best_prv:.4f}:temp={ARM8_TURN3_TEMPERATURE:.2f}] " + best_err
+        )
+    elif mode == "offline":
+        t3_code, t3_ms = task.reference_solution, 21.0
+    else:
+        assert client is not None
+        t3_code, t3_ms, _t3_err = client.chat_completion(
+            system_prompt=sys_prompt,
+            user_prompt=t3_prompt,
+            language=task.language,
+            max_tokens=max_toks,
+            temperature=ARM8_TURN3_TEMPERATURE,
+        )
+    t3_ms = max(0.0, float(t3_ms))
+    turn3_gpu_sec = t3_ms / 1000.0
+    tokens_est += max(1, (len(t3_prompt) + len(t3_code)) // 4)
+
+    t3_veto = check_arm8_reward_hack_veto(t3_code, task.language, task_prompt=task.prompt)
+    t3_grade = grade_gold_task(
+        task, t3_code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+    )
+    if t3_veto["vetoed"]:
+        veto_count += 1
+        veto_grade = GoldGradeResult(
+            task_id=task.task_id,
+            track=task.track,
+            language=task.language,
+            verifier_kind=task.verifier_kind,
+            passed=False,
+            skipped=False,
+            status="reward_hack_vetoed",
+            latency_ms=float(t3_grade.latency_ms),
+            error_summary="reward_hack_veto:" + ";".join(t3_veto["reasons"]),
+        )
+        return {
+            "passed": False,
+            "attempts": 3,
+            "recovered_on_turn": 0,
+            "turn2_c1_recovered": False,
+            "turn2_bon_recovered": False,
+            "turn3_prv_recovered": False,
+            "grade": veto_grade,
+            "final_code": t3_code,
+            "veto_count": veto_count,
+            "turn2_gpu_sec": round(turn2_gpu_sec, 4),
+            "turn3_gpu_sec": round(turn3_gpu_sec, 4),
+            "tokens_est": tokens_est,
+            "candidates_evaluated": candidates_evaluated + 1,
+            "best_prv_score": round(best_prv, 6),
+            "best_prv_code": best_code,
+            "best_prv_cand_idx": best_idx,
+            "turn2_candidates": turn2_candidates,
+        }
+
+    if t3_grade.passed and not t3_grade.skipped:
+        return {
+            "passed": True,
+            "attempts": 3,
+            "recovered_on_turn": 3,
+            "turn2_c1_recovered": False,
+            "turn2_bon_recovered": False,
+            "turn3_prv_recovered": True,
+            "grade": t3_grade,
+            "final_code": t3_code,
+            "veto_count": veto_count,
+            "turn2_gpu_sec": round(turn2_gpu_sec, 4),
+            "turn3_gpu_sec": round(turn3_gpu_sec, 4),
+            "tokens_est": tokens_est,
+            "candidates_evaluated": candidates_evaluated + 1,
+            "best_prv_score": round(best_prv, 6),
+            "best_prv_code": best_code,
+            "best_prv_cand_idx": best_idx,
+            "turn2_candidates": turn2_candidates,
+        }
+
+    return {
+        "passed": False,
+        "attempts": 3,
+        "recovered_on_turn": 0,
+        "turn2_c1_recovered": False,
+        "turn2_bon_recovered": False,
+        "turn3_prv_recovered": False,
+        "grade": t3_grade,
+        "final_code": t3_code,
+        "veto_count": veto_count,
+        "turn2_gpu_sec": round(turn2_gpu_sec, 4),
+        "turn3_gpu_sec": round(turn3_gpu_sec, 4),
+        "tokens_est": tokens_est,
+        "candidates_evaluated": candidates_evaluated + 1,
+        "best_prv_score": round(best_prv, 6),
+        "best_prv_code": best_code,
+        "best_prv_cand_idx": best_idx,
+        "turn2_candidates": turn2_candidates,
+    }
 
 
 # ===========================================================================
@@ -1663,6 +2276,13 @@ class ArmOutcome:
     turn2_recoveries: int = 0
     turn3_recoveries: int = 0
     turn2_counterexample_injections: int = 0
+    arm8_veto_count: int = 0
+    arm8_turn2_c1_recoveries: int = 0
+    arm8_turn2_bon_recoveries: int = 0
+    arm8_turn3_prv_recoveries: int = 0
+    arm8_best_prv_score: float = 0.0
+    arm8_candidates_evaluated: int = 0
+    arm8_prv_stats: dict[str, Any] = dataclasses.field(default_factory=dict)
     replay_cache_hits: int = 0
     replay_cache_misses: int = 0
     bootstrap_ci: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1671,7 +2291,17 @@ class ArmOutcome:
     regression_root_causes: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+        d = dataclasses.asdict(self)
+        d["arm8_prv_bon_metrics"] = {
+            "veto_count": self.arm8_veto_count,
+            "turn2_c1_recoveries": self.arm8_turn2_c1_recoveries,
+            "turn2_bon_recoveries": self.arm8_turn2_bon_recoveries,
+            "turn3_prv_recoveries": self.arm8_turn3_prv_recoveries,
+            "best_prv_score": self.arm8_best_prv_score,
+            "candidates_evaluated": self.arm8_candidates_evaluated,
+            "prv_stats": dict(self.arm8_prv_stats),
+        }
+        return d
 
 
 def _eval_single_arm(
@@ -1692,6 +2322,7 @@ def _eval_single_arm(
     replay_cache: Arm0ReplayCache | None = None,
     model_sha: str = "",
     temperature: float = 0.0,
+    arm8_bon_n: int = DEFAULT_ARM8_BON_N,
 ) -> ArmOutcome:
     t_arm0 = time.monotonic()
     editswap_audit: dict[str, Any] | None = None
@@ -1704,6 +2335,13 @@ def _eval_single_arm(
     arm_turn3_recoveries = 0
     arm_turn2_cex_injections = 0
     arm_turn1_clean_tracks: set[str] = set()
+    arm8_veto_total = 0
+    arm8_turn2_c1_recoveries = 0
+    arm8_turn2_bon_recoveries = 0
+    arm8_turn3_prv_recoveries = 0
+    arm8_candidates_total = 0
+    arm8_prv_score_sum = 0.0
+    arm8_prv_score_n = 0
     arm_cache_hits = 0
     arm_cache_misses = 0
 
@@ -1765,7 +2403,9 @@ def _eval_single_arm(
             turn1_clean = bool(prompt_cfg.get("turn1_clean", False))
             if arm_id in STRICT_REACTIVE_TOOL_ARMS and turn1_clean:
                 arm_turn1_clean_tracks.add(task.track)
-            uses_verifier_retry = bool(prompt_cfg["verifier_retry"])
+            # Arm 8 owns its own Turn-2 Best-of-N / Turn-3 PRV recovery (_run_arm8_reactive_recovery),
+            # so it must never fall through into the generic single-candidate verifier-retry loops.
+            uses_verifier_retry = bool(prompt_cfg["verifier_retry"]) and arm_id != ARM8_ID
             max_turns = (
                 max(1, int(arm6_max_turns))
                 if arm_id in STRICT_REACTIVE_TOOL_ARMS
@@ -1782,6 +2422,12 @@ def _eval_single_arm(
             turn2_recovered = False
             turn3_recovered = False
             recovered_on_turn = 0
+            arm8_veto_count = 0
+            arm8_turn2_c1_recovered = False
+            arm8_turn2_bon_recovered = False
+            arm8_turn3_prv_recovered = False
+            arm8_best_prv_score = 0.0
+            arm8_candidates_evaluated = 0
             turn1_gpu_sec = 0.0
             turn2_gpu_sec = 0.0
             turn3_gpu_sec = 0.0
@@ -1867,6 +2513,7 @@ def _eval_single_arm(
                     t1_g = max(0.0, float(gen_ms)) / 1000.0
                     turn1_gpu_sec += t1_g
                     model_gpu_sec += t1_g
+
                     if uses_verifier_retry and not grade.passed and not grade.skipped:
                         for turn_num in range(2, max_turns + 1):
                             attempts = turn_num
@@ -1904,6 +2551,8 @@ def _eval_single_arm(
                     t1_g = sim_ms / 1000.0
                     turn1_gpu_sec += t1_g
                     model_gpu_sec += t1_g
+
+
                     if uses_verifier_retry and not grade.passed and not grade.skipped:
                         for turn_num in range(2, max_turns + 1):
                             attempts = turn_num
@@ -1997,6 +2646,66 @@ def _eval_single_arm(
                                     arm_turn3_recoveries += 1
                                 break
 
+                # ----------------------------------------------------------------
+                # Arm 8 (Wave 21): PRV-Guided Reactive Best-of-N Strict Reactive Tools.
+                # Turn 1 was 100% identical to clean arm0_base_inkling; this recovery fires
+                # ONLY on a real Turn-1 compiler/test failure.
+                # ----------------------------------------------------------------
+                if arm_id == ARM8_ID and not grade.passed and not grade.skipped:
+                    attempts = 2
+                    rec = _run_arm8_reactive_recovery(
+                        task=task,
+                        task_index=idx,
+                        turn1_code=final_code,
+                        turn1_grade=grade,
+                        prompt_cfg=prompt_cfg,
+                        mode=mode,
+                        client=client,
+                        subprocess_timeout_sec=subprocess_timeout_sec,
+                        rustc_bin=rustc_bin,
+                        custom_arm_solver=custom_arm_solver,
+                        arm8_bon_n=arm8_bon_n,
+                        resolve_turn2_synth_fn=_resolve_turn2_synth_section,
+                        task_turn2_counterexamples=task_turn2_counterexamples,
+                    )
+                    attempts = int(rec["attempts"])
+                    grade = rec["grade"]
+                    final_code = str(rec["final_code"])
+                    turn2_gpu_sec += float(rec["turn2_gpu_sec"])
+                    turn3_gpu_sec += float(rec["turn3_gpu_sec"])
+                    model_gpu_sec += float(rec["turn2_gpu_sec"]) + float(rec["turn3_gpu_sec"])
+                    task_tokens_est += int(rec["tokens_est"])
+                    recovered_on_turn = int(rec["recovered_on_turn"])
+                    if recovered_on_turn == 2:
+                        turn2_recovered = True
+                        turn3_recovered = False
+                    elif recovered_on_turn == 3:
+                        turn2_recovered = True
+                        turn3_recovered = True
+                    else:
+                        turn2_recovered = False
+                        turn3_recovered = False
+                    arm8_veto_count = int(rec["veto_count"])
+                    arm8_candidates_evaluated = int(rec["candidates_evaluated"])
+                    arm8_best_prv_score = float(rec["best_prv_score"])
+                    arm8_turn2_c1_recovered = bool(rec["turn2_c1_recovered"])
+                    arm8_turn2_bon_recovered = bool(rec["turn2_bon_recovered"])
+                    arm8_turn3_prv_recovered = bool(rec["turn3_prv_recovered"])
+                    arm8_veto_total += int(rec["veto_count"])
+                    arm8_candidates_total += int(rec["candidates_evaluated"])
+                    if rec["turn2_c1_recovered"]:
+                        arm8_turn2_c1_recoveries += 1
+                        arm_turn2_recoveries += 1
+                    if rec["turn2_bon_recovered"]:
+                        arm8_turn2_bon_recoveries += 1
+                        arm_turn2_recoveries += 1
+                    if rec["turn3_prv_recovered"]:
+                        arm8_turn3_prv_recoveries += 1
+                        arm_turn3_recoveries += 1
+                    if int(rec["candidates_evaluated"]) > 0:
+                        arm8_prv_score_sum += float(rec["best_prv_score"])
+                        arm8_prv_score_n += 1
+
                 if arm_id == "arm0_base_inkling" and replay_cache is not None:
                     replay_cache.put(
                         model_sha=model_sha,
@@ -2029,6 +2738,13 @@ def _eval_single_arm(
             task_rows.append(
                 {
                     "task_id": task.task_id,
+                    "arm8_veto_count": int(arm8_veto_count),
+                    "arm8_turn2_c1_recovered": bool(arm8_turn2_c1_recovered),
+                    "arm8_turn2_bon_recovered": bool(arm8_turn2_bon_recovered),
+                    "arm8_turn3_prv_recovered": bool(arm8_turn3_prv_recovered),
+                    "arm8_best_prv_score": float(arm8_best_prv_score),
+                    "arm8_candidates_evaluated": int(arm8_candidates_evaluated),
+                    "prv_score": float(arm8_best_prv_score),
                     "track": task.track,
                     "language": task.language,
                     "passed": grade.passed,
@@ -2125,15 +2841,53 @@ def _eval_single_arm(
         turn2_recoveries=arm_turn2_recoveries,
         turn3_recoveries=arm_turn3_recoveries,
         turn2_counterexample_injections=arm_turn2_cex_injections,
+        arm8_veto_count=arm8_veto_total,
+        arm8_turn2_c1_recoveries=arm8_turn2_c1_recoveries,
+        arm8_turn2_bon_recoveries=arm8_turn2_bon_recoveries,
+        arm8_turn3_prv_recoveries=arm8_turn3_prv_recoveries,
+        arm8_best_prv_score=(
+            round(arm8_prv_score_sum / arm8_prv_score_n, 6) if arm8_prv_score_n else 0.0
+        ),
+        arm8_candidates_evaluated=arm8_candidates_total,
+        arm8_prv_stats={
+            "candidates_evaluated": arm8_candidates_total,
+            "veto_count": arm8_veto_total,
+            "veto_rate": round(arm8_veto_total / max(arm8_candidates_total, 1), 6),
+            "turn2_c1_recoveries": arm8_turn2_c1_recoveries,
+            "turn2_bon_recoveries": arm8_turn2_bon_recoveries,
+            "turn3_prv_recoveries": arm8_turn3_prv_recoveries,
+            "mean_best_prv_score": (
+                round(arm8_prv_score_sum / arm8_prv_score_n, 6) if arm8_prv_score_n else 0.0
+            ),
+            "prv_scored_tasks": arm8_prv_score_n,
+            "bon_n": int(arm8_bon_n),
+        },
         replay_cache_hits=arm_cache_hits,
         replay_cache_misses=arm_cache_misses,
         turn_roi=turn_roi,
     )
 
 
+def _format_arm8_metrics(arm: dict[str, Any]) -> str:
+    """Render the Arm 8 (PRV-Guided Reactive Best-of-N) summary cell for the markdown table."""
+    metrics = arm.get("arm8_prv_bon_metrics") or {}
+    if not metrics:
+        return "—"
+    prv = metrics.get("prv_stats") or {}
+    return (
+        f"veto={metrics.get('veto_count', 0)}, "
+        f"t2_c1={metrics.get('turn2_c1_recoveries', 0)}, "
+        f"t2_bon={metrics.get('turn2_bon_recoveries', 0)}, "
+        f"t3_prv={metrics.get('turn3_prv_recoveries', 0)}, "
+        f"cand={metrics.get('candidates_evaluated', 0)}, "
+        f"mean_prv={float(prv.get('mean_best_prv_score', 0.0)):.3f}, "
+        f"veto_rate={float(prv.get('veto_rate', 0.0)):.3f}"
+    )
+
+
 def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     """Render strictly Eastern Time Markdown report (`FIVE_ARM_ABLATION_REPORT.md`), ZERO UTC strings."""
-    active_arms = [a for a in ALL_ARMS if a in results.get("arms", {})]
+    active_arms = [a for a in SUPPORTED_ARMS if a in results.get("arms", {})]
     arm_count = len(active_arms)
     bench_label = str(results.get("benchmark_label") or "CERE-Gold-100")
     split_name = str(results.get("split_name") or "Split-B")
@@ -2149,12 +2903,14 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         f"- **Arm 5 Included (`{ARM5_ID}`):** `{ARM5_ID in active_arms}` (conciseness strictly OFF on `{SECURITY_UNCONSTRAINED_TRACK}`)",
         f"- **Arm 6 Included (`{ARM6_ID}`):** `{ARM6_ID in active_arms}` (Strict Reactive Turn-2-Only Keystone #1 synthesized MCP tools; Turn 1 clean across all 5 tracks)",
         f"- **Arm 7 Included (`{ARM7_ID}`):** `{ARM7_ID in active_arms}` (L4 EditSwap LoRA on dev `:18309` + Strict Reactive Turn-2-Only synthesized MCP tools)",
+        f"- **Arm 8 Included (`{ARM8_ID}`):** `{ARM8_ID in active_arms}` (PRV-guided reactive Best-of-N, early-stop-on-first-pass; Turn 1 clean across all 5 tracks)",
         f"- **Pruning Efficiency Threshold:** `delta_pass@1 / GPU-hr >= +{results['min_delta_pass_per_gpu_hr']:.2f}` (`+1%/GPU-hr`) AND non-regressive",
         "",
         f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Baseline)",
         "",
-        "| Arm | pass@1 | Pass/Eval | Delta pass@1 | 95% Bootstrap CI | GPU-sec | Delta/GPU-hr | McNemar p | BH-FDR q | pass/kTok | Wins/Reg | Verdict |",
-        "| --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Arm | pass@1 | Pass/Eval | Delta pass@1 | 95% Bootstrap CI | GPU-sec | Delta/GPU-hr | "
+        "McNemar p | BH-FDR q | pass/kTok | Wins/Reg | Verdict | Arm8 Veto/BoN/PRV |",
+        "| --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for arm_id in active_arms:
         arm = results["arms"][arm_id]
@@ -2178,7 +2934,7 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
             f"| `{arm_id}` | `{arm['pass_at_1']:.4f}` | `{arm['pass_count']}/{arm['evaluated']}` | "
             f"`{arm['delta_pass_at_1']:+.4f}` | `{ci_str}` | `{arm['gpu_seconds']:.2f}` | "
             f"`{arm['delta_pass_at_1_per_gpu_hr']:+.4f}` | `{pval:.6f}` | `{qval:.6f}` | "
-            f"`{pkt:.3f}` | `+{wins}/-{regs}` | **{verdict}** |"
+            f"`{pkt:.3f}` | `+{wins}/-{regs}` | **{verdict}** | {_format_arm8_metrics(arm)} |"
         )
 
     lines.extend(
@@ -2289,10 +3045,13 @@ def _parse_arms_filter(
     *,
     include_arm5: bool,
     include_arm7: bool = False,
+    include_arm8: bool = False,
 ) -> tuple[str, ...]:
     default_arms = ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
     if include_arm7 and ARM7_ID not in default_arms:
         default_arms = (*default_arms, ARM7_ID)
+    if include_arm8 and ARM8_ID not in default_arms:
+        default_arms = (*default_arms, ARM8_ID)
     if arms is None:
         return default_arms
     raw_items: list[str] = []
@@ -2303,9 +3062,9 @@ def _parse_arms_filter(
             raw_items.extend(p.strip() for p in str(item).split(",") if p.strip())
     if not raw_items:
         return default_arms
-    unknown = [a for a in raw_items if a not in ALL_ARMS]
+    unknown = [a for a in raw_items if a not in SUPPORTED_ARMS]
     if unknown:
-        raise ValueError(f"Unknown arm id(s): {unknown}; allowed={list(ALL_ARMS)}")
+        raise ValueError(f"Unknown arm id(s): {unknown}; allowed={list(SUPPORTED_ARMS)}")
     deduped: list[str] = []
     for a in raw_items:
         if a not in deduped:
@@ -2377,8 +3136,10 @@ def run_five_arm_ablation(
     live_timeout_sec: float = 45.0,
     include_arm5: bool = True,
     include_arm7: bool = False,
+    include_arm8: bool = False,
     arms: Sequence[str] | str | None = None,
     arm6_max_turns: int = DEFAULT_ARM6_MAX_TURNS,
+    arm8_bon_n: int = DEFAULT_ARM8_BON_N,
     replay_cache_dir: Path | str | None = None,
     model_sha: str | None = None,
     temperature: float = 0.0,
@@ -2393,6 +3154,8 @@ def run_five_arm_ablation(
     """Run controlled multi-arm empirical ablation (Arms 0..7) on CERE-Gold-100 or Holdout-B (Split-C)."""
     if mode not in ("live", "offline"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'live' or 'offline'")
+    # Clamp once up-front so the recorded ``bon_n`` always matches the candidate count actually run.
+    arm8_bon_n = max(MIN_ARM8_BON_N, min(MAX_ARM8_BON_N, int(arm8_bon_n)))
     if benchmark not in SUPPORTED_BENCHMARKS:
         raise ValueError(
             f"Unsupported benchmark {benchmark!r}; expected one of {list(SUPPORTED_BENCHMARKS)}"
@@ -2453,7 +3216,12 @@ def run_five_arm_ablation(
         else hashlib.sha256(f"{mode}:{benchmark}:{model_id}:{dev_base_url}".encode("utf-8")).hexdigest()
     )
 
-    active_arms = _parse_arms_filter(arms, include_arm5=include_arm5, include_arm7=include_arm7)
+    active_arms = _parse_arms_filter(
+        arms,
+        include_arm5=include_arm5,
+        include_arm7=include_arm7,
+        include_arm8=include_arm8,
+    )
     setup_map = dict(arm_setup_gpu_seconds or {})
     outcomes: dict[str, ArmOutcome] = {}
     for arm_id in active_arms:
@@ -2474,6 +3242,7 @@ def run_five_arm_ablation(
             replay_cache=replay_cache if arm_id == "arm0_base_inkling" else None,
             model_sha=effective_model_sha,
             temperature=float(temperature),
+            arm8_bon_n=arm8_bon_n,
         )
 
     # Compute paired McNemar, paired bootstrap 95% CI, BH-FDR, regression root causes, and pruning verdicts
@@ -2566,6 +3335,8 @@ def run_five_arm_ablation(
         "edit_name": edit_name,
         "include_arm5": bool(include_arm5),
         "include_arm7": bool(include_arm7),
+        "include_arm8": bool(include_arm8),
+        "arm8_bon_n": int(arm8_bon_n),
         "active_arms": list(active_arms),
         "gold_100_seal_digest": seal,
         "suite_seal_digest": seal,
@@ -2717,6 +3488,20 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ARM6_MAX_TURNS,
         help="Maximum total turns for Arm 6 & Arm 7 strict reactive augmentation (default: 2; optional 3)",
     )
+    p.add_argument(
+        "--include-arm8",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include Arm 8 (PRV-Guided Reactive Best-of-N + Strict Reactive Turn-2-Only tools) "
+        "when --arms is not specified",
+    )
+    p.add_argument(
+        "--arm8-bon-n",
+        type=int,
+        default=DEFAULT_ARM8_BON_N,
+        help=f"Arm 8 Turn-2 reactive Best-of-N candidate count "
+        f"[{MIN_ARM8_BON_N}-{MAX_ARM8_BON_N}] (default: {DEFAULT_ARM8_BON_N})",
+    )
     p.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON summary to stdout")
     return p
 
@@ -2739,8 +3524,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         replay_cache_dir=args.replay_cache_dir,
         include_arm5=bool(args.include_arm5),
         include_arm7=bool(args.include_arm7),
+        include_arm8=bool(args.include_arm8),
         arms=args.arms,
         arm6_max_turns=int(args.arm6_max_turns),
+        arm8_bon_n=int(args.arm8_bon_n),
     )
     if args.emit_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
