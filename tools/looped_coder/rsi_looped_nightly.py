@@ -1488,10 +1488,25 @@ def mine_coding_failure_recoveries(
     by_source_counts["benchmarks"] = len(m_bm)
     raw_items.extend(m_bm)
 
+    try:
+        import rlvr_contamination_guard as _rcg
+        _eval_fps = _rcg.load_eval_fingerprints()
+        _eval_shas = {e["sha256"]: e["eval_id"] for e in _eval_fps}
+    except Exception:
+        _rcg = None
+        _eval_fps = []
+        _eval_shas = {}
+
     seen: set[str] = set()
     seen_fps: set[str] = set()
+    contaminated_dropped = 0
     curated: list[dict[str, Any]] = []
     for item in raw_items:
+        if _rcg is not None and _eval_fps and _rcg.is_prompt_contaminated(
+            str(item.get("prompt") or ""), _eval_fps, _eval_shas
+        ) is not None:
+            contaminated_dropped += 1
+            continue
         key = _stable_hash(item["prompt"][:256] + "||" + item["chosen_raw"][:200])
         fp = str(item.get("task_fingerprint") or "").strip()
         if key in seen or (fp and fp in seen_fps):
