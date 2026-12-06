@@ -40,6 +40,7 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("cere_grpo_rlvr_selftest", [sys.executable, "cere_grpo_rlvr.py", "--self-test"]),
     ("dual_code_reviewer_selftest", [sys.executable, "dual_code_reviewer.py", "--self-test"]),
     ("best_of_n_verifier_selftest", [sys.executable, "best_of_n_verifier.py", "--self-test"]),
+    ("polyglot_hotloop_rsi_selftest", [sys.executable, "polyglot_hotloop_rsi_runner.py", "--self-test"]),
 ]
 
 
