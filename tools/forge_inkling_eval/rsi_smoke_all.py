@@ -23,6 +23,8 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("cere_math_rsi_selftest", [sys.executable, "cere_math_rsi_runner.py", "--self-test"]),
     ("watchdog_selftest", [sys.executable, "axon_rsi_health_watchdog.py", "--self-test"]),
     ("command_center_selftest", [sys.executable, "rsi_command_center.py", "--self-test"]),
+    ("causal_worker_selftest", [sys.executable, str(THIS_DIR.parent / "cere_intelligence" / "causal_verification_worker.py"), "--self-test"]),
+    ("rlvr_contamination_selftest", [sys.executable, str(THIS_DIR.parent / "looped_coder" / "rlvr_contamination_guard.py"), "--self-test"]),
 ]
 
 

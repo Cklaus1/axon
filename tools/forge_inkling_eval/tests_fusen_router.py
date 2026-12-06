@@ -494,6 +494,20 @@ class OpenAIToolTranslationTests(unittest.TestCase):
         self.assertFalse(fr.tier_supports_effort_high("tier_1_gpu0_inkling"))
         self.assertTrue(fr.tier_supports_effort_high("tier_3_frontier"))
 
+    def test_per_tier_30s_circuit_breaker(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = fr.FusenRouterEngine(
+                routing_log=Path(td) / "r.jsonl",
+                memo_db=Path(td) / "m.sqlite",
+            )
+            self.assertFalse(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
+            self.assertFalse(eng._record_tier_failure("tier_2_megapc_5090_vllm"))
+            self.assertFalse(eng._record_tier_failure("tier_2_megapc_5090_vllm"))
+            self.assertTrue(eng._record_tier_failure("tier_2_megapc_5090_vllm"))
+            self.assertTrue(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
+            eng._record_tier_success("tier_2_megapc_5090_vllm")
+            self.assertFalse(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
+
 
 if __name__ == "__main__":
     unittest.main()

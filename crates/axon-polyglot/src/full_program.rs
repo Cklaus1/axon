@@ -1068,6 +1068,14 @@ pub fn compile_python_program(
         })
         .collect();
 
+    // 1b. Also check if `def main()` itself is a pure integer compute loop ending in `print(a[, b])`
+    let mut main_compute_arity: Option<usize> = None;
+    if let Some((mut main_fn, arity)) = crate::tier3a_outline::try_extract_python_main_compute(&source) {
+        main_fn.name = "__axon_main_compute".to_string();
+        candidate_fns.push(main_fn);
+        main_compute_arity = Some(arity);
+    }
+
     // Iteratively keep only functions whose internal calls stay closed inside `candidate_fns`
     // (or known LLVM math builtins) so `clang -c` / final link never has unresolved symbols.
     let known_builtins: BTreeSet<&str> = [
@@ -1120,13 +1128,26 @@ pub fn compile_python_program(
                 rewrite_callees_stmt(st, &renamed_set, prefix);
             }
             native_mod.functions.push(f);
-            outlined_names.push(orig_name.clone());
-            outlined_specs_json.push(serde_json::json!({
-                "name": orig_name,
-                "sym": sym_name,
-                "argtypes": argtypes,
-                "restype": restype,
-            }));
+            if orig_name == "__axon_main_compute" {
+                if let Some(arity) = main_compute_arity {
+                    outlined_names.push("main".to_string());
+                    outlined_specs_json.push(serde_json::json!({
+                        "name": "main",
+                        "sym": sym_name,
+                        "argtypes": [],
+                        "restype": "ctypes.c_int64",
+                        "main_print_arity": arity,
+                    }));
+                }
+            } else {
+                outlined_names.push(orig_name.clone());
+                outlined_specs_json.push(serde_json::json!({
+                    "name": orig_name,
+                    "sym": sym_name,
+                    "argtypes": argtypes,
+                    "restype": restype,
+                }));
+            }
         }
 
         if !native_mod.functions.is_empty() {
@@ -1205,6 +1226,21 @@ def _axon_make_native_wrapper(orig_fn, spec):
     def _wrapped(*args, **kwargs):
         if kwargs:
             return orig_fn(*args, **kwargs)
+        arity = spec.get("main_print_arity")
+        if arity is not None:
+            if args:
+                return orig_fn(*args)
+            try:
+                val = cfn()
+            except Exception:
+                return orig_fn()
+            if arity == 1:
+                print(val)
+                return None
+            if arity == 2 and val >= 0:
+                print(val >> 32, val & 0xFFFFFFFF)
+                return None
+            return orig_fn()
         try:
             return cfn(*args)
         except (ctypes.ArgumentError, TypeError, OverflowError):

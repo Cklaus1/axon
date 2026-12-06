@@ -1208,6 +1208,11 @@ class AutoUpgrader:
                 self._record(comp.name, "failed_health", head,
                              f"{svc} /healthz: {why}", t0, restarted=restarted)
                 return
+        # Auto-sync detached cere-math-rsi-runtime worktree whenever tools/cere_intelligence/ changes
+        if any(f.startswith("tools/cere_intelligence/") for f in files):
+            rt_wt = Path("/var/lib/axon-forge/cere-math-rsi-runtime")
+            if (rt_wt / ".git").exists():
+                self.runner(["git", "-C", str(rt_wt), "checkout", "--detach", head], timeout=30)
         for rname in affected_rust:
             _crate_dir, pkg, unit, health_url = RUST_AXON_DAEMONS[rname]
             if not unit:

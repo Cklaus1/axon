@@ -551,6 +551,99 @@ fn inject_referenced_module_constants(
     out.join("\n")
 }
 
+/// Attempt to extract a pure integer compute kernel from `def main() [-> None]:`
+/// whose final statement is `print(v1)` or `print(v1, v2)` (with zero other I/O or
+/// Tier-3C markers), returning `(PolyFunction, print_arity)` where `print_arity` is `1`
+/// (direct `int64_t`) or `2` (fail-closed 31-bit packed `(v1 << 32) | v2`, returning `-1`
+/// on overflow so the host falls back to CPython with `WrongAcc == 0`).
+pub fn try_extract_python_main_compute(
+    dynamic_python_src: &str,
+) -> Option<(PolyFunction, usize)> {
+    let module_consts = extract_python_module_scalar_constants(dynamic_python_src);
+    let defs = extract_python_top_level_defs(dynamic_python_src);
+    let (_, main_block) = defs.into_iter().find(|(n, _)| n == "main")?;
+
+    let lines: Vec<&str> = main_block.lines().collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    let header = lines[0].trim();
+    // Must be zero-arg `def main():` or `def main() -> None:`
+    if header != "def main():" && header != "def main() -> None:" {
+        return None;
+    }
+
+    // Find last non-empty, non-comment statement in main body
+    let mut last_idx = lines.len() - 1;
+    while last_idx > 0 && (lines[last_idx].trim().is_empty() || lines[last_idx].trim().starts_with('#')) {
+        last_idx -= 1;
+    }
+    if last_idx < 2 {
+        return None;
+    }
+    let last_line = lines[last_idx].trim();
+    let print_inner = last_line.strip_prefix("print(")?.strip_suffix(')')?.trim();
+    if print_inner.is_empty() || print_inner.contains('=') || print_inner.contains('(') || print_inner.contains('"') || print_inner.contains('\'') {
+        return None;
+    }
+    let vars: Vec<&str> = print_inner.split(',').map(|s| s.trim()).collect();
+    if vars.is_empty() || vars.len() > 2 {
+        return None;
+    }
+    for v in &vars {
+        if v.is_empty()
+            || !(v.as_bytes()[0].is_ascii_alphabetic() || v.as_bytes()[0] == b'_')
+            || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+    }
+
+    let compute_body_lines = &lines[1..last_idx];
+    let compute_body = compute_body_lines.join("\n");
+    // Must actually contain a hot loop and ZERO Tier-3C markers or other prints/returns
+    if !(compute_body.contains("for ") || compute_body.contains("while ")) {
+        return None;
+    }
+    if PY_TIER3C_MARKERS.iter().any(|(pat, _)| compute_body.contains(pat)) {
+        return None;
+    }
+    if compute_body.contains("return") {
+        return None;
+    }
+
+    let indent = compute_body_lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| &l[..l.len() - l.trim_start().len()])
+        .unwrap_or("    ");
+
+    let mut synth = String::new();
+    synth.push_str("def __axon_main_compute() -> int:\n");
+    for l in compute_body_lines {
+        synth.push_str(l);
+        synth.push('\n');
+    }
+    if vars.len() == 1 {
+        synth.push_str(&format!("{indent}return {}\n", vars[0]));
+    } else {
+        let (v0, v1) = (vars[0], vars[1]);
+        synth.push_str(&format!(
+            "{indent}if {v0} >= 0 and {v0} < 2147483648 and {v1} >= 0 and {v1} < 2147483648:\n"
+        ));
+        synth.push_str(&format!("{indent}    return ({v0} << 32) | {v1}\n"));
+        synth.push_str(&format!("{indent}return -1\n"));
+    }
+
+    let with_consts = inject_referenced_module_constants(&synth, &module_consts);
+    let parsed = parse_python("__axon_main_compute", &with_consts).ok()?;
+    let func = parsed.functions.into_iter().next()?;
+    if func.ret_type != PolyType::I64 || !func.params.is_empty() {
+        return None;
+    }
+    Some((func, vars.len()))
+}
+
 /// Analyze a real dynamic Python source file, outline all Tier 0–2 hot functions into a
 /// native `PolyModule` (with optional speculative Tier-3A deopt guards), delegate Tier-3C
 /// functions cleanly to CPython, and synthesize a runnable `ctypes` fallback host wrapper.

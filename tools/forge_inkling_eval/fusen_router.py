@@ -2106,6 +2106,10 @@ class FusenRouterEngine:
         self.span_flusher = _AsyncJsonlFlusher(self.ledger.path, flush_interval_s=0.5, batch_size=32)
         self._lock = threading.Lock()
         self.total_saved_usd: float = 0.0
+        self._cb_failures: dict[str, int] = {}
+        self._cb_open_until: dict[str, float] = {}
+        self._cb_threshold: int = 3
+        self._cb_cooldown_s: float = 30.0
         self.stats: dict[str, Any] = {
             "total_requests": 0,
             "tier0_memo_hits": 0,
@@ -4875,6 +4879,44 @@ class FusenRouterEngine:
     def _mode_selector_path(model_path: str | None = None) -> str:
         return str(model_path or os.environ.get("FUSEN_MODE_SELECTOR_PATH") or DEFAULT_MODE_SELECTOR_PATH)
 
+    def _record_tier_failure(self, tier: str) -> bool:
+        """Increment consecutive failure counter; opens 30s circuit breaker at threshold."""
+        now = time.monotonic()
+        with self._lock:
+            cnt = self._cb_failures.get(tier, 0) + 1
+            self._cb_failures[tier] = cnt
+            if cnt >= self._cb_threshold:
+                self._cb_open_until[tier] = now + self._cb_cooldown_s
+                return True
+            return False
+
+    def _record_tier_success(self, tier: str) -> None:
+        with self._lock:
+            self._cb_failures[tier] = 0
+            self._cb_open_until.pop(tier, None)
+
+    def _is_tier_circuit_open(self, tier: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            until = self._cb_open_until.get(tier, 0.0)
+            if until > now:
+                return True
+            if until > 0.0:
+                self._cb_open_until.pop(tier, None)
+                self._cb_failures[tier] = 0
+            return False
+
+    def circuit_breaker_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            return {
+                t: {
+                    "consecutive_failures": self._cb_failures.get(t, 0),
+                    "open_remaining_s": round(max(0.0, self._cb_open_until.get(t, 0.0) - now), 2),
+                }
+                for t in set(self._cb_failures) | set(self._cb_open_until)
+            }
+
     def _load_mode_selector_cached(self, path: str) -> Any:
         """Hot-reload ModeSelectorModel only when file mtime changes (avoids per-request disk I/O)."""
         if ModeSelectorModel is None or not Path(path).is_file():
@@ -5199,6 +5241,7 @@ def make_handler(engine: FusenRouterEngine):
                         },
                         "total_saved_usd": round(engine.total_saved_usd, 6),
                         "http_pool": engine.http_pool.stats(),
+                        "circuit_breakers": engine.circuit_breaker_snapshot(),
                         "wave6": engine.wave6_status(),
                     },
                     indent=2,

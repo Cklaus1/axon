@@ -1,0 +1,8 @@
+[Unit]
+Description=Axon & CERE Unified RSI Command Center & Golden Invariant Audit (Pure CPU)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/rsi_command_center.py --write
+Nice=10

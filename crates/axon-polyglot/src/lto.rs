@@ -193,9 +193,20 @@ impl Default for LtoConfig {
             PathBuf::from("rustc")
         };
 
+        let clang_path = if Path::new("/usr/bin/clang-21").exists() {
+            PathBuf::from("/usr/bin/clang-21")
+        } else {
+            PathBuf::from("/usr/bin/clang")
+        };
+        let clangxx_path = if Path::new("/usr/bin/clang++-21").exists() {
+            PathBuf::from("/usr/bin/clang++-21")
+        } else {
+            PathBuf::from("/usr/bin/clang++")
+        };
+
         Self {
-            clang_path: PathBuf::from("/usr/bin/clang"),
-            clangxx_path: PathBuf::from("/usr/bin/clang++"),
+            clang_path,
+            clangxx_path,
             rustc_path,
             objdump_path,
             nm_path: PathBuf::from("/usr/bin/nm"),

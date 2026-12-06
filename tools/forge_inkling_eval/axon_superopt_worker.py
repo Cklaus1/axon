@@ -2118,6 +2118,18 @@ def run_worker_cycle(
         knowledge_ledger_dir = DEFAULT_TELEMETRY_DIR
 
     state = load_worker_state(state_path)
+    # Auto-clear stale error cooldowns whenever the installed axon-polyglot binary changes
+    try:
+        bin_p = Path(polyglot_bin)
+        if bin_p.is_file():
+            cur_bin_sha = hashlib.sha256(bin_p.read_bytes()).hexdigest()[:16]
+            prev_bin_sha = str(state.get("last_polyglot_sha256") or "")
+            if prev_bin_sha and prev_bin_sha != cur_bin_sha and state.get("error_cooldowns"):
+                state["error_cooldowns"] = {}
+                state["last_cooldown_auto_reset_ts"] = ts_utc
+            state["last_polyglot_sha256"] = cur_bin_sha
+    except OSError:
+        pass
     tickets = load_unique_tickets(tickets_path)
     sel_info = select_pending_tickets(
         tickets,
