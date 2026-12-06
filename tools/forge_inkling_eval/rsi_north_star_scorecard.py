@@ -57,44 +57,79 @@ def _geomean(values: list[float]) -> float | None:
 def _compute_compilebench_kpi(compilebench_dir: Path) -> dict[str, Any]:
     latest = compilebench_dir / "results" / "latest"
     summary_p = latest / "summary.json"
-    if not summary_p.is_file():
-        return {"present": False, "geomean_speedup_vs_ref": None, "by_language": {}}
-    data = _read_json(summary_p)
-    if not isinstance(data, dict):
-        return {"present": False, "geomean_speedup_vs_ref": None, "by_language": {}}
-    rows = data.get("results") or data.get("benchmarks") or []
-    # Build per-benchmark runtime lookup by toolchain
+    # Also check results/latest-full/records/*.json for non-hermetic tests
+    records_dir = compilebench_dir / "results" / "latest-full" / "records"
     by_bench: dict[str, dict[str, float]] = {}
-    if isinstance(rows, list):
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            if str(r.get("status") or "ok").lower() not in ("ok", "pass", "passed"):
-                continue
-            b = str(r.get("benchmark") or r.get("name") or "")
-            tc = str(r.get("toolchain") or "")
-            ms = r.get("run_ms") or r.get("median_run_ms") or r.get("median_ms")
-            if b and tc and isinstance(ms, (int, float)) and ms > 0:
-                by_bench.setdefault(b, {})[tc] = float(ms)
 
-    pairs = [
-        ("rust", "axon-rust", "rustc"),
-        ("cpp", "axon-polyglot-cpp", "clang++"),
-        ("python", "axon-polyglot-python", "cpython"),
+    def _parse_summary(data: dict[str, Any]) -> None:
+        rows = data.get("results") or data.get("benchmarks") or []
+        if isinstance(rows, list):
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                if str(r.get("status") or "ok").lower() not in ("ok", "pass", "passed"):
+                    continue
+                b = str(r.get("benchmark") or r.get("name") or "")
+                tc = str(r.get("toolchain") or "")
+                ms = r.get("run_ms") or r.get("median_run_ms") or r.get("median_ms")
+                if b and tc and isinstance(ms, (int, float)) and ms > 0:
+                    by_bench.setdefault(b, {})[tc] = float(ms)
+
+    def _parse_record(d: dict[str, Any]) -> None:
+        if d.get("status") != "OK":
+            return
+        b = str(d.get("bench") or "")
+        tc = str(d.get("row") or "")
+        runtime = d.get("runtime") or {}
+        wall_s = runtime.get("wall_s") or {}
+        median_ms = float(wall_s.get("median", 0) * 1000.0) if isinstance(wall_s, dict) else 0.0
+        if b and tc and median_ms > 0:
+            by_bench.setdefault(b, {})[tc] = median_ms
+
+    # Try summary.json first (hermetic tests)
+    if summary_p.is_file():
+        data = _read_json(summary_p)
+        if isinstance(data, dict):
+            _parse_summary(data)
+
+    # Also parse records/*.json (non-hermetic tests)
+    if records_dir.is_dir():
+        for rec_p in records_dir.glob("*.json"):
+            data = _read_json(rec_p)
+            if isinstance(data, dict):
+                _parse_record(data)
+
+    if not by_bench:
+        return {
+            "present": False,
+            "geomean_speedup_vs_ref": None,
+            "benchmarks_parsed": 0,
+            "by_language": {},
+        }
+
+    pairs: list[tuple[str, str, tuple[str, ...]]] = [
+        ("rust", "axon-polyglot-rust", ("rust", "rustc")),
+        ("rust_legacy", "axon-rust", ("rustc", "rust")),
+        ("cpp", "axon-polyglot-cpp", ("clang++", "c-clang", "clang")),
+        ("c", "axon-polyglot-c", ("c-clang", "clang")),
+        ("python", "axon-polyglot-python", ("python", "cpython")),
     ]
     by_lang: dict[str, Any] = {}
     all_ratios: list[float] = []
-    for lang, axon_tc, ref_tc in pairs:
+    for lang, axon_tc, ref_candidates in pairs:
         ratios: list[float] = []
         for _b, tcs in by_bench.items():
             a_ms = tcs.get(axon_tc)
-            r_ms = tcs.get(ref_tc) or (tcs.get("clang") if ref_tc == "clang++" else None)
+            r_ms = next((tcs[rc] for rc in ref_candidates if rc in tcs and tcs[rc] > 0), None)
             if a_ms and r_ms and a_ms > 0:
                 ratios.append(r_ms / a_ms)
         gm = _geomean(ratios)
-        by_lang[lang] = {"benchmarks": len(ratios), "geomean_speedup": gm}
-        if gm is not None:
-            all_ratios.extend(ratios)
+        if ratios or not lang.endswith("_legacy"):
+            clean_lang = lang.replace("_legacy", "")
+            if clean_lang not in by_lang or by_lang[clean_lang]["benchmarks"] == 0:
+                by_lang[clean_lang] = {"benchmarks": len(ratios), "geomean_speedup": gm}
+                if gm is not None:
+                    all_ratios.extend(ratios)
     return {
         "present": True,
         "geomean_speedup_vs_ref": _geomean(all_ratios),
@@ -106,32 +141,72 @@ def _compute_compilebench_kpi(compilebench_dir: Path) -> dict[str, Any]:
 def _compute_harnessbench_kpi(forge_dir: Path) -> dict[str, Any]:
     model = _read_json(forge_dir / "mode_selector_model.json")
     if not isinstance(model, dict):
-        return {"present": False, "pass_at_1": None, "tokens_per_pass": None, "modes": {}}
+        return {
+            "present": False,
+            "pass_at_1": None,
+            "tokens_per_pass": None,
+            "mean_turns": None,
+            "archetype_buckets": 0,
+            "modes": {},
+        }
     modes = model.get("mode_summary") or model.get("modes") or {}
-    # Extract aggregate pass rate and tokens/pass from buckets or mode_summary
     buckets = model.get("buckets") or {}
     shell_passes: list[float] = []
     shell_toks: list[float] = []
+    shell_turns: list[float] = []
+
+    def _extract_from_bucket(binfo: dict[str, Any]) -> tuple[list[float], list[float]]:
+        sp: list[float] = []
+        st: list[float] = []
+        for mname in ("shell", "micode-shell", "micode-auto"):
+            m = binfo.get(mname)
+            if isinstance(m, dict):
+                pr = m.get("pass_rate")
+                if isinstance(pr, (int, float)):
+                    sp.append(float(pr))
+                tp = m.get("tokens_per_pass") or m.get("avg_tokens")
+                if isinstance(tp, (int, float)) and tp > 0:
+                    st.append(float(tp))
+        return sp, st
+
     if isinstance(buckets, dict):
         for binfo in buckets.values():
             if not isinstance(binfo, dict):
                 continue
-            for mname in ("shell", "micode-shell", "micode-auto"):
-                m = binfo.get(mname)
-                if isinstance(m, dict):
-                    pr = m.get("pass_rate")
-                    if isinstance(pr, (int, float)):
-                        shell_passes.append(float(pr))
-                    tp = m.get("tokens_per_pass") or m.get("avg_tokens")
-                    if isinstance(tp, (int, float)) and tp > 0:
-                        shell_toks.append(float(tp))
+            sp, st = _extract_from_bucket(binfo)
+            shell_passes.extend(sp)
+            shell_toks.extend(st)
+
+    # Parse mode_selector_model.json['stats'] keys '<archetype>|<mode>' keeping units strictly separate
+    stats = model.get("stats") or {}
+    stat_archetypes: set[str] = set()
+    if isinstance(stats, dict):
+        for key, val in stats.items():
+            if isinstance(key, str) and "|" in key:
+                stat_archetypes.add(key.split("|", 1)[0])
+            if not isinstance(val, dict):
+                continue
+            if "pass_rate" in val:
+                pr = val.get("pass_rate")
+                if isinstance(pr, (int, float)):
+                    shell_passes.append(float(pr))
+                tp = val.get("tokens_per_pass") or val.get("avg_tokens")
+                if isinstance(tp, (int, float)) and tp > 0:
+                    shell_toks.append(float(tp))
+                mt = val.get("mean_turns")
+                if isinstance(mt, (int, float)) and mt > 0:
+                    shell_turns.append(float(mt))
+
     pass_at_1 = round(sum(shell_passes) / len(shell_passes), 4) if shell_passes else None
     toks_per_pass = round(sum(shell_toks) / len(shell_toks), 1) if shell_toks else None
+    mean_turns = round(sum(shell_turns) / len(shell_turns), 2) if shell_turns else None
+    bucket_count = len(buckets) if isinstance(buckets, dict) and buckets else len(stat_archetypes)
     return {
         "present": True,
         "pass_at_1": pass_at_1,
         "tokens_per_pass": toks_per_pass,
-        "archetype_buckets": len(buckets) if isinstance(buckets, dict) else 0,
+        "mean_turns": mean_turns,
+        "archetype_buckets": bucket_count,
         "modes": modes if isinstance(modes, dict) else {},
     }
 
@@ -158,7 +233,9 @@ def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True)
         try:
             with urllib.request.urlopen("http://127.0.0.1:18496/v1/fusen/stats", timeout=2.0) as r:
                 st = json.loads(r.read().decode("utf-8"))
-                fusen_total = int((st.get("stats") or st).get("requests_total", 0) or 0)
+                stats_obj = st.get("stats") or st
+                # Check both total_requests and requests_total for Fusen /v1/fusen/stats
+                fusen_total = int(stats_obj.get("total_requests") or stats_obj.get("requests_total", 0) or 0)
         except Exception:
             pass
         try:
@@ -253,7 +330,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         "| North-Star KPI | Current Value | Detail |",
         "|---|---|---|",
         f"| 1. CompileBench Geomean Speedup | `{cb.get('geomean_speedup_vs_ref')}`x | `by_lang={cb.get('by_language')}` |",
-        f"| 2. HarnessBench Pass@1 & Tokens/Pass | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` | `buckets={hb.get('archetype_buckets')}` |",
+        f"| 2. HarnessBench Pass@1 & Efficiency | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` / `turns={hb.get('mean_turns')}` | `buckets={hb.get('archetype_buckets')}` |",
         f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
         f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
         "",

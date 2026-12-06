@@ -1139,10 +1139,14 @@ def _extract_counterexamples_from_outcome(
     in_sha = str(outcome.get("input_sha256") or superopt_ticket.get("ir_sha256") or "")
 
     winner = outcome.get("winner") if isinstance(outcome.get("winner"), dict) else None
+    baseline_src = str(
+        superopt_ticket.get("source_code") or superopt_ticket.get("baseline_source") or ""
+    ).strip()
+    winner_wa = winner.get("wrong_acc") if winner else None
     verified_src = (
-        str(winner.get("candidate_source") or "").strip()
-        if (winner and int(winner.get("wrong_acc", 1)) == 0)
-        else str(superopt_ticket.get("source_code") or "").strip()
+        (str(winner.get("candidate_source") or "").strip() or baseline_src)
+        if (winner and winner_wa is not None and int(winner_wa) == 0)
+        else baseline_src
     )
 
     for ev in outcome.get("candidates_evaluated") or []:
@@ -1177,6 +1181,7 @@ def _extract_counterexamples_from_outcome(
                 "candidate_source": str(
                     ev.get("candidate_source") or ev.get("failed_code") or ev.get("rejected_source") or ""
                 ),
+                "baseline_source": baseline_src,
                 "verified_source": verified_src,
                 "rejection_reason": str(ev.get("rejection_reason") or f"WrongAcc={wa}"),
                 "ts_utc": ts_utc,
@@ -1202,7 +1207,8 @@ def _extract_counterexamples_from_outcome(
                 "wrong_acc": wa,
                 "counterexample": None,
                 "candidate_source": str(winner.get("candidate_source") or ""),
-                "verified_source": str(superopt_ticket.get("source_code") or "").strip(),
+                "baseline_source": baseline_src,
+                "verified_source": baseline_src,
                 "rejection_reason": f"HARD GATE VIOLATION: winner had wrong_acc={wa}",
                 "ts_utc": ts_utc,
                 "ts_et": ts_et,
@@ -2083,6 +2089,7 @@ def run_worker_cycle(
     lockfile_path: Path = DEFAULT_LOCKFILE_PATH,
     dapo_out: Path = DEFAULT_DAPO_OUT,
     counterexamples_out: Path | None = None,
+    counterexample_rlvr_out: Path | None = None,
     ledger_out: Path = DEFAULT_LEDGER_OUT,
     report_out: Path = DEFAULT_REPORT_OUT,
     axon_superopt_bin: Path = DEFAULT_AXON_SUPEROPT_BIN,
@@ -2377,6 +2384,59 @@ def run_worker_cycle(
     # Quarantine any WrongAcc > 0 counterexamples (deduplicated)
     cx_new, cx_total, cx_keys = quarantine_counterexamples(cx_path, quarantined_batch, dry_run=dry_run)
 
+    # Format and export RLVR pairs for counterexamples when requested (honors dry_run + SHA-256 dedup).
+    # Strictly use cx["baseline_source"] (the exact C/IR source passed to axon-superopt, never raw Rust).
+    counterexample_rlvr_new = 0
+    if counterexample_rlvr_out is not None and quarantined_batch:
+        tickets_by_id = {str(t.get("ticket_id") or ""): t for t in tickets if isinstance(t, dict)}
+        rlvr_rows: list[tuple[str, dict[str, Any]]] = []
+        seen_batch: set[str] = set()
+        for cx in quarantined_batch:
+            wrong_acc = int(cx.get("wrong_acc") or 0)
+            if wrong_acc <= 0:
+                continue
+            cx_tid = str(cx.get("ticket_id") or "")
+            cx_ticket = tickets_by_id.get(cx_tid, {"ticket_id": cx_tid})
+            base_src = str(cx.get("baseline_source") or "").strip()
+            cand_src = str(cx.get("candidate_source") or cx.get("rejected_source") or "").strip()
+            if not base_src or not cand_src:
+                continue
+            try:
+                rlvr_pair = format_counterexample_rlvr_pair(
+                    {**cx_ticket, "baseline_source": base_src},
+                    cx,
+                )
+                sha_key = hashlib.sha256(
+                    json.dumps(rlvr_pair, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                if sha_key not in seen_batch:
+                    seen_batch.add(sha_key)
+                    rlvr_rows.append((sha_key, rlvr_pair))
+            except ValueError:
+                continue
+        if rlvr_rows and not dry_run:
+            existing_keys: set[str] = set()
+            if counterexample_rlvr_out.is_file():
+                for ln in counterexample_rlvr_out.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        existing_keys.add(
+                            hashlib.sha256(
+                                json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                            ).hexdigest()
+                        )
+                    except Exception:
+                        continue
+            to_add = [pair for sha_key, pair in rlvr_rows if sha_key not in existing_keys]
+            if to_add:
+                counterexample_rlvr_out.parent.mkdir(parents=True, exist_ok=True)
+                with counterexample_rlvr_out.open("a", encoding="utf-8") as fh:
+                    for pair in to_add:
+                        fh.write(json.dumps(pair, sort_keys=True, ensure_ascii=False) + "\n")
+                counterexample_rlvr_new = len(to_add)
+
     # Export verified WrongAcc == 0 >= min_speedup wins to DAPO JSONL (deduplicated)
     dapo_res = export_verified_dapo_wins(
         lockfile_path=lockfile_path,
@@ -2425,6 +2485,7 @@ def run_worker_cycle(
         "wrong_acc_violations_exported": 0,
         "counterexamples_new": cx_new,
         "counterexamples_total": cx_total,
+        "counterexample_rlvr_new": counterexample_rlvr_new,
         "dapo_exported_new": int(dapo_res["new_exported"]),
         "dapo_exported_total": int(dapo_res["total_dapo_rows"]),
         "used_cli_export": bool(dapo_res["used_cli_export"]),
@@ -2438,6 +2499,7 @@ def run_worker_cycle(
             "lockfile": str(lockfile_path),
             "dapo_out": str(dapo_out),
             "counterexamples_out": str(cx_path),
+            "counterexample_rlvr_out": str(counterexample_rlvr_out) if counterexample_rlvr_out is not None else None,
             "ledger_out": str(ledger_out),
             "report_out": str(report_out),
         },
@@ -2546,6 +2608,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lockfile", type=Path, default=DEFAULT_LOCKFILE_PATH)
     ap.add_argument("--dapo-out", type=Path, default=DEFAULT_DAPO_OUT)
     ap.add_argument("--counterexamples-out", type=Path, default=None)
+    ap.add_argument("--counterexample-rlvr-out", type=Path, default=None)
     ap.add_argument("--ledger-out", type=Path, default=DEFAULT_LEDGER_OUT)
     ap.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_OUT)
     ap.add_argument("--axon-superopt-bin", type=Path, default=DEFAULT_AXON_SUPEROPT_BIN)
@@ -2586,6 +2649,7 @@ def main(argv: list[str] | None = None) -> int:
         lockfile_path=args.lockfile,
         dapo_out=args.dapo_out,
         counterexamples_out=args.counterexamples_out,
+        counterexample_rlvr_out=args.counterexample_rlvr_out,
         ledger_out=args.ledger_out,
         report_out=args.report_out,
         axon_superopt_bin=args.axon_superopt_bin,

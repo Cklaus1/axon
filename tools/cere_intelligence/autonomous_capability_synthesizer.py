@@ -10796,6 +10796,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum prioritized failure clusters to synthesize (default: 4; pass 12 for Wave-2 or 24 for full Wave-14 catalog)",
     )
     parser.add_argument(
+        "--usage-telemetry-path",
+        type=Path,
+        default=None,
+        help="Optional input JSON path of tool usage telemetry for idle synthesized tool pruning (default: None)",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="emit_json",
@@ -10823,6 +10829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gemini_thinking_level=args.gemini_thinking_level,
         gemini_env_file=args.gemini_env_file,
         gemini_max_output_tokens=args.gemini_max_output_tokens,
+        usage_telemetry_path=args.usage_telemetry_path,
     )
     if args.emit_json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))

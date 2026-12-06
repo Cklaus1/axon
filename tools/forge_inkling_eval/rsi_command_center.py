@@ -172,6 +172,11 @@ def collect_command_center(
     # 5c. Causal verification dispatch (read-only, graceful)
     causal_dispatch = _read_json(forge_dir / "telemetry" / "causal_verification_dispatch.json") or {}
 
+    # 5d. North-Star Scorecard, Repo-LoRA dataset & LoRA Canary Gate (read-only, graceful)
+    north_star = _read_json(forge_dir / "telemetry" / "RSI_NORTH_STAR_SCORECARD.json") or {}
+    repo_lora = _read_json(forge_dir / "repo_lora_datasets" / "axon_v1" / "manifest.json") or {}
+    canary_gate = _read_json(forge_dir / "telemetry" / "lora_canary_gate_latest.json") or {}
+
     # 6. Fusen Router tool-canary (read-only)
     router_info: dict[str, Any] = {"checked": False}
     if check_live_http:
@@ -201,6 +206,9 @@ def collect_command_center(
         "fusen_router": router_info,
         "rlvr_contamination": rlvr_contamination,
         "causal_dispatch": causal_dispatch,
+        "north_star": north_star,
+        "repo_lora": repo_lora,
+        "lora_canary_gate": canary_gate,
     }
 
 
@@ -214,6 +222,9 @@ def render_markdown(snap: dict[str, Any]) -> str:
     rt = snap["fusen_router"]
     rl = snap.get("rlvr_contamination") or {}
     cd = snap.get("causal_dispatch") or {}
+    ns = (snap.get("north_star") or {}).get("kpis") or {}
+    rlo = snap.get("repo_lora") or {}
+    cg = (snap.get("lora_canary_gate") or {}).get("verdict") or {}
     rl_clean_ok = bool(rl.get("clean") is True and int(rl.get("contamination_hits") or 0) == 0)
     rl_badge = "OK" if rl_clean_ok else ("MISSING" if not rl else "ALERT")
     lines = [
@@ -232,6 +243,8 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",
+        f"| North-Star KPIs | `cb_geomean={(ns.get('compilebench') or {}).get('geomean_speedup_vs_ref')}x` `pass@1={(ns.get('harnessbench') or {}).get('pass_at_1')}` `local_res={(ns.get('local_resolution') or {}).get('local_resolution_rate_pct')}%` | `{'OK' if ns else 'MISSING'}` |",
+        f"| Repo-LoRA & Canary | `repo_lora_ex={rlo.get('example_count', '—')}` `canary={cg.get('decision', '—')}` | `{'ALERT' if (cg and cg.get('decision') != 'PROMOTE') else ('OK' if rlo else 'MISSING')}` |",
         "",
         f"- **RLVR Contamination & Causal Dispatch:** `clean={rl.get('clean')}` | `hits={rl.get('contamination_hits')}` | `causal_dispatched={cd.get('dispatched_count', cd.get('dispatched', '—'))}`",
         "",

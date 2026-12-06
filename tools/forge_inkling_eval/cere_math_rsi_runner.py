@@ -1746,6 +1746,200 @@ def build_cere_math_rlvr_pairs(
             "```",
             (2 * 3 * 5 == 30),
         ),
+        (
+            "cere-math-checked-div-u64-contract",
+            "s2a_arith_contract",
+            "s2a.arith.checked_div_u64.v1",
+            "Write a panic-free Rust helper `checked_div_u64(a, b)` returning `Result<u64, &'static str>` that rejects division by zero.",
+            "```rust\n"
+            "pub fn checked_div_u64(a: u64, b: u64) -> Result<u64, &'static str> {\n"
+            "    a.checked_div(b).ok_or(\"div by zero\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_div_u64(a: u64, b: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: panics on b == 0\n"
+            "    Ok(a / b)\n"
+            "}\n"
+            "```",
+            (10 // 2 == 5),
+        ),
+        (
+            "cere-math-saturating-percentile-idx-contract",
+            "s2a_stats_contract",
+            "s2a.stats.saturating_percentile_idx.v1",
+            "Write a panic-free Rust helper `saturating_percentile_idx(len, pct)` returning `Option<usize>` (None for empty or NaN/out-of-range pct outside [0.0, 1.0]) and clamping index to `len - 1`.",
+            "```rust\n"
+            "pub fn saturating_percentile_idx(len: usize, pct: f64) -> Option<usize> {\n"
+            "    if len == 0 || !pct.is_finite() || !(0.0..=1.0).contains(&pct) { return None; }\n"
+            "    let idx = ((len - 1) as f64 * pct).round() as usize;\n"
+            "    Some(idx.min(len - 1))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn saturating_percentile_idx(len: usize, pct: f64) -> Option<usize> {\n"
+            "    // BUG: underflows len - 1 when len == 0 and allows pct > 1.0 OOB\n"
+            "    Some(((len - 1) as f64 * pct) as usize)\n"
+            "}\n"
+            "```",
+            (int(9 * 0.5 + 0.5) == 5),
+        ),
+        (
+            "cere-math-checked-mul-add-u64-contract",
+            "s2a_arith_contract",
+            "s2a.arith.checked_mul_add_u64.v1",
+            "Write a panic-free Rust helper `checked_mul_add_u64(a, b, c)` computing `a * b + c` with checked arithmetic and returning `Err` on overflow.",
+            "```rust\n"
+            "pub fn checked_mul_add_u64(a: u64, b: u64, c: u64) -> Result<u64, &'static str> {\n"
+            "    a.checked_mul(b).and_then(|p| p.checked_add(c)).ok_or(\"mul_add overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_mul_add_u64(a: u64, b: u64, c: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: wraps silently on overflow\n"
+            "    Ok(a.wrapping_mul(b).wrapping_add(c))\n"
+            "}\n"
+            "```",
+            (3 * 4 + 5 == 17),
+        ),
+        (
+            "cere-math-is-power-of-two-nonzero-contract",
+            "s2a_memory_contract",
+            "s2a.memory.is_power_of_two_nonzero.v1",
+            "Write a panic-free Rust helper `is_power_of_two_nonzero(n)` returning true iff `n > 0` and `(n & (n - 1)) == 0`.",
+            "```rust\n"
+            "pub fn is_power_of_two_nonzero(n: u64) -> bool {\n"
+            "    n.is_power_of_two()\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn is_power_of_two_nonzero(n: u64) -> bool {\n"
+            "    // BUG: returns true for n == 0 and underflows in debug\n"
+            "    (n & n.wrapping_sub(1)) == 0\n"
+            "}\n"
+            "```",
+            ((8 & 7) == 0 and (6 & 5) != 0),
+        ),
+        (
+            "cere-math-bounded-backoff-ms-contract",
+            "s2a_runtime_contract",
+            "s2a.runtime.bounded_backoff_ms.v1",
+            "Write a panic-free Rust helper `bounded_backoff_ms(base_ms, attempt, cap_ms)` computing exponential backoff `base_ms * 2^attempt` capped at `cap_ms` without shift or multiplication overflow.",
+            "```rust\n"
+            "pub fn bounded_backoff_ms(base_ms: u64, attempt: u32, cap_ms: u64) -> u64 {\n"
+            "    if base_ms == 0 || cap_ms == 0 { return 0; }\n"
+            "    let mult = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);\n"
+            "    base_ms.saturating_mul(mult).min(cap_ms)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn bounded_backoff_ms(base_ms: u64, attempt: u32, cap_ms: u64) -> u64 {\n"
+            "    // BUG: 1u64 << attempt panics for attempt >= 64\n"
+            "    (base_ms * (1u64 << attempt)).min(cap_ms)\n"
+            "}\n"
+            "```",
+            (min(100 * (1 << 3), 500) == 500),
+        ),
+        (
+            "cere-math-monotonic-timestamp-delta-contract",
+            "s2a_metrics_contract",
+            "s2a.metrics.monotonic_timestamp_delta.v1",
+            "Write a panic-free Rust helper `monotonic_timestamp_delta(start_ms, end_ms)` returning `Result<u64, &'static str>` that rejects backwards clocks (`end_ms < start_ms`).",
+            "```rust\n"
+            "pub fn monotonic_timestamp_delta(start_ms: u64, end_ms: u64) -> Result<u64, &'static str> {\n"
+            "    end_ms.checked_sub(start_ms).ok_or(\"clock moved backwards\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn monotonic_timestamp_delta(start_ms: u64, end_ms: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: underflows / wraps on backwards clock\n"
+            "    Ok(end_ms.wrapping_sub(start_ms))\n"
+            "}\n"
+            "```",
+            (250 - 100 == 150),
+        ),
+        (
+            "cere-math-checked-slice-window-contract",
+            "s2a_memory_contract",
+            "s2a.memory.checked_slice_window.v1",
+            "Write a panic-free Rust helper `checked_slice_window(data, offset, len)` returning `Option<&[u8]>` without `offset + len` overflow or out-of-bounds panic.",
+            "```rust\n"
+            "pub fn checked_slice_window(data: &[u8], offset: usize, len: usize) -> Option<&[u8]> {\n"
+            "    let end = offset.checked_add(len)?;\n"
+            "    data.get(offset..end)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_slice_window(data: &[u8], offset: usize, len: usize) -> Option<&[u8]> {\n"
+            "    // BUG: panics on OOB or offset + len overflow\n"
+            "    Some(&data[offset..offset + len])\n"
+            "}\n"
+            "```",
+            (b"abcdef"[2:5] == b"cde"),
+        ),
+        (
+            "cere-math-safe-json-depth-guard-contract",
+            "s2a_protocol_contract",
+            "s2a.protocol.safe_json_depth_guard.v1",
+            "Write a panic-free Rust helper `safe_json_depth_guard(depth, max_depth)` rejecting recursion depth >= max_depth and overflowing increments.",
+            "```rust\n"
+            "pub fn safe_json_depth_guard(depth: usize, max_depth: usize) -> Result<usize, &'static str> {\n"
+            "    if depth >= max_depth { return Err(\"max depth exceeded\"); }\n"
+            "    depth.checked_add(1).ok_or(\"depth overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn safe_json_depth_guard(depth: usize, max_depth: usize) -> Result<usize, &'static str> {\n"
+            "    // BUG: off-by-one allows max_depth + 1 and ignores overflow\n"
+            "    if depth > max_depth { return Err(\"too deep\"); }\n"
+            "    Ok(depth + 1)\n"
+            "}\n"
+            "```",
+            (3 < 64 and 3 + 1 == 4),
+        ),
+        (
+            "cere-math-normalize-l1-weights-contract",
+            "s2a_calibration_contract",
+            "s2a.calibration.normalize_l1_weights.v1",
+            "Write a panic-free Rust helper `normalize_l1_weights(weights)` rejecting empty, negative, non-finite, or zero-sum slices and returning L1-normalized weights summing to 1.0.",
+            "```rust\n"
+            "pub fn normalize_l1_weights(weights: &[f64]) -> Result<Vec<f64>, &'static str> {\n"
+            "    if weights.is_empty() || weights.iter().any(|w| !w.is_finite() || *w < 0.0) {\n"
+            "        return Err(\"invalid weights\");\n"
+            "    }\n"
+            "    let total: f64 = weights.iter().sum();\n"
+            "    if !total.is_finite() || total <= 0.0 { return Err(\"non-positive sum\"); }\n"
+            "    Ok(weights.iter().map(|w| w / total).collect())\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn normalize_l1_weights(weights: &[f64]) -> Result<Vec<f64>, &'static str> {\n"
+            "    // BUG: divides by zero on all-zero slice and allows negative/NaN weights\n"
+            "    let total: f64 = weights.iter().sum();\n"
+            "    Ok(weights.iter().map(|w| w / total).collect())\n"
+            "}\n"
+            "```",
+            (abs((1.0 / 4.0) + (3.0 / 4.0) - 1.0) < 1e-12),
+        ),
+        (
+            "cere-math-checked-ring-len-contract",
+            "s2a_runtime_contract",
+            "s2a.runtime.checked_ring_len.v1",
+            "Write a panic-free Rust helper `checked_ring_len(head, tail, cap)` returning `Result<usize, &'static str>` for a circular buffer with `cap > 0`, `head < cap`, and `tail < cap`.",
+            "```rust\n"
+            "pub fn checked_ring_len(head: usize, tail: usize, cap: usize) -> Result<usize, &'static str> {\n"
+            "    if cap == 0 || head >= cap || tail >= cap { return Err(\"invalid ring indices\"); }\n"
+            "    Ok(if tail >= head { tail - head } else { cap - head + tail })\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_ring_len(head: usize, tail: usize, cap: usize) -> Result<usize, &'static str> {\n"
+            "    // BUG: panics when tail < head due to unsigned underflow\n"
+            "    Ok(tail - head)\n"
+            "}\n"
+            "```",
+            ((8 - 6 + 2) == 4),
+        ),
     ]
     for tid, cat, cname, prm, cho, rej, proved in formal_contracts:
         if proved:
@@ -2225,7 +2419,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c1["status"], "ok")
             self.assertEqual(c1["bench_comparison"]["baseline_status"], "initialized")
             self.assertFalse(c1["cere_math_perf_regression"])
-            self.assertEqual(c1["rlvr_pairs_appended"], 40)
+            self.assertEqual(c1["rlvr_pairs_appended"], 50)
             self.assertTrue(baseline.is_file())
             self.assertTrue(telem.is_file())
             self.assertIn("EST", report.read_text(encoding="utf-8"))
@@ -2247,7 +2441,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c2["status"], "ok")
             self.assertFalse(c2["cere_math_perf_regression"])
             self.assertEqual(c2["rlvr_pairs_appended"], 0)
-            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 40)
+            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 50)
 
             # 4. Real regression (>15% AND >0.5ms: 4.0ms -> 5.0ms = +25% and +1.0ms) MUST flag REGRESSED
             bench_state["import_ms"] = 5.0
@@ -2344,7 +2538,61 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertTrue(res["verify_all_pass"])
             self.assertTrue(res["s2a_all_pass"])
             self.assertEqual(res["models_verified"], 1)
-            self.assertEqual(res["rlvr_pairs_appended"], 40)
+            self.assertEqual(res["rlvr_pairs_appended"], 50)
+
+    def test_rustc_compile_wave4_wave5_contracts(self) -> None:
+        """Compile all 20 Wave 4+5 Rust chosen blocks together with rustc --crate-type lib."""
+        import re as std_re
+        import shutil
+
+        rustc_bin = shutil.which("rustc") or (
+            "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else None
+        )
+        if not rustc_bin:
+            self.skipTest("rustc not available")
+
+        pairs = build_cere_math_rlvr_pairs({"contracts": {}, "models": []}, ts_utc="2026-01-01T00:00:00Z")
+        wave45_ids = {
+            "cere-math-checked-add-u64-contract",
+            "cere-math-checked-sub-u64-contract",
+            "cere-math-aligned-up-pow2-contract",
+            "cere-math-clamped-ratio-0-1-contract",
+            "cere-math-ring-buffer-index-contract",
+            "cere-math-non-empty-slice-mean-contract",
+            "cere-math-checked-shl-u64-contract",
+            "cere-math-finite-ema-update-contract",
+            "cere-math-safe-utf8-prefix-contract",
+            "cere-math-checked-stride-offset-contract",
+            "cere-math-checked-div-u64-contract",
+            "cere-math-saturating-percentile-idx-contract",
+            "cere-math-checked-mul-add-u64-contract",
+            "cere-math-is-power-of-two-nonzero-contract",
+            "cere-math-bounded-backoff-ms-contract",
+            "cere-math-monotonic-timestamp-delta-contract",
+            "cere-math-checked-slice-window-contract",
+            "cere-math-safe-json-depth-guard-contract",
+            "cere-math-normalize-l1-weights-contract",
+            "cere-math-checked-ring-len-contract",
+        }
+        blocks: list[str] = []
+        for pair in pairs:
+            if pair.get("task_id") in wave45_ids:
+                m = std_re.search(r"```rust\n(.*?)\n```", str(pair.get("chosen") or ""), std_re.DOTALL)
+                self.assertIsNotNone(m, f"missing rust block for {pair.get('task_id')}")
+                assert m is not None
+                blocks.append(m.group(1))
+        self.assertEqual(len(blocks), 20)
+        with tempfile.TemporaryDirectory(prefix="rustc_w45_") as td:
+            src_p = Path(td) / "contracts_w45.rs"
+            out_p = Path(td) / "libcontracts_w45.rlib"
+            src_p.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [rustc_bin, "--crate-type", "lib", "--edition", "2021", "-D", "warnings", str(src_p), "-o", str(out_p)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"rustc failed:\n{proc.stderr}")
 
     def test_refuses_touching_axon_tools_perf_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:

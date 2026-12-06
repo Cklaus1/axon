@@ -1373,7 +1373,14 @@ def check_rlvr_contamination_audit(
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
-        return {"skipped": False, "status": "alert", "severity": "critical", "error": str(exc)[:160], "path": str(path)}
+        return {
+            "skipped": False,
+            "status": "alert",
+            "severity": "critical",
+            "error": str(exc)[:160],
+            "path": str(path),
+            "evidence": {"error_type": type(exc).__name__, "error_msg": str(exc)[:200]},
+        }
     if not isinstance(data, dict):
         return {
             "skipped": False,
@@ -1381,6 +1388,7 @@ def check_rlvr_contamination_audit(
             "severity": "critical",
             "error": f"expected JSON object, got {type(data).__name__}",
             "path": str(path),
+            "evidence": {"raw_type": type(data).__name__, "data_sample": str(data)[:100]},
         }
     clean = data.get("clean")
     try:
@@ -2012,6 +2020,64 @@ class _WatchdogSelfTest(unittest.TestCase):
             self.assertIn("compilebench-latest-full-missing", fids)
             self.assertEqual(len(hb_res["conflicted"]), 1)
             self.assertFalse(cb_res["exists"])
+
+
+    def test_check_rlvr_contamination_audit_handles_corrupt_json(self) -> None:
+        """Wave 5 RSI #2: Test check_rlvr_contamination_audit with corrupt/invalid JSON inputs."""
+        now = dt.datetime(2026, 12, 5, 0, 30, 0, tzinfo=UTC_TZ)
+
+        with tempfile.TemporaryDirectory(prefix="rsi_watchdog_test_") as td:
+            forge = Path(td)
+            telem = forge / "telemetry"
+            telem.mkdir(parents=True)
+
+            # Test case (a): non-dict JSON ('[]')
+            audit_path = telem / "rlvr_contamination_audit.json"
+            audit_path.write_text('[]', encoding="utf-8")
+            result = check_rlvr_contamination_audit(forge)
+            self.assertEqual(result["status"], "alert")
+            self.assertEqual(result["severity"], "critical")
+            self.assertIn("expected JSON object, got list", result["error"])
+            self.assertIn("evidence", result)
+
+            # Test case (b): missing 'clean' field with contamination_hits=3
+            audit_path.write_text('{"contamination_hits": 3}', encoding="utf-8")
+            result = check_rlvr_contamination_audit(forge)
+            self.assertEqual(result["status"], "alert")
+            self.assertEqual(result["severity"], "critical")
+            self.assertEqual(result["clean"], None)
+            self.assertEqual(result["contamination_hits"], 3)
+            self.assertIn("evidence", result)
+
+            # Test case (c): invalid JSON
+            audit_path.write_text('{invalid json}', encoding="utf-8")
+            result = check_rlvr_contamination_audit(forge)
+            self.assertEqual(result["status"], "alert")
+            self.assertEqual(result["severity"], "critical")
+            self.assertTrue(bool(result.get("error")), f"Expected parse error, got: {result}")
+            self.assertIn("evidence", result)
+
+            # Verify that run_watchdog emits critical Finding with summary/evidence for corrupt JSON
+            def fake_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+                _ = timeout
+                return (0, "", "")
+
+            report = run_watchdog(forge_dir=forge, runner=fake_runner, now_utc=now)
+            critical_findings = [f for f in report["findings"] if f["severity"] == "critical"]
+            self.assertGreater(len(critical_findings), 0, "Should have at least one critical finding")
+
+            contamination_findings = [f for f in critical_findings if "contamination" in f["category"].lower()]
+            self.assertGreater(len(contamination_findings), 0, "Should have contamination-related critical finding")
+
+            # Verify Finding.summary and Finding.evidence include error info
+            for finding in contamination_findings:
+                summary = finding.get("summary", "")
+                evidence = finding.get("evidence", {})
+                self.assertTrue(
+                    any(x in summary.lower() or str(x).lower() in str(evidence).lower() 
+                        for x in ["alert", "critical", "contamination", "clean", "error"]),
+                    f"Finding {finding['category']} should have relevant summary/evidence"
+                )
 
 
 def run_self_tests() -> int:

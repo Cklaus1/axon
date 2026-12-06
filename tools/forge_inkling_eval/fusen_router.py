@@ -3928,14 +3928,23 @@ class FusenRouterEngine:
                 }
 
             if plan["upstream"] == "megapc_5090_vllm":
-                code, ctype, raw = self._dispatch_megapc_vllm(
-                    api_shape=api_shape,
-                    clean_body=clean_body,
-                    requested_model=requested_model,
-                    trace_id=trace_id,
-                    tier=plan["tier"],
-                    is_stream=is_stream,
-                )
+                if self._is_tier_circuit_open("tier_2_megapc_5090_vllm"):
+                    self._record_failover_reason("megapc_vllm_circuit_open")
+                    raise RuntimeError("tier_2_megapc_5090_vllm circuit breaker open")
+                try:
+                    code, ctype, raw = self._dispatch_megapc_vllm(
+                        api_shape=api_shape,
+                        clean_body=clean_body,
+                        requested_model=requested_model,
+                        trace_id=trace_id,
+                        tier=plan["tier"],
+                        is_stream=is_stream,
+                    )
+                    self._record_tier_success("tier_2_megapc_5090_vllm")
+                except Exception:
+                    self._record_tier_failure("tier_2_megapc_5090_vllm")
+                    self._record_failover_reason("megapc_vllm_primary_err")
+                    raise
                 with self._lock:
                     self.stats["tier2_megapc_5090_vllm"] += 1
                 self._record_done(trace_id, requested_model, plan["tier"], f"megapc-5090-vllm/{self.megapc_vllm_model}", t0)
@@ -4881,6 +4890,7 @@ class FusenRouterEngine:
             "schema": "fusen.fleet.status/1",
             "ts_utc": utc_now(),
             "stats": stats_snap,
+            "circuit_breakers": self.circuit_breaker_snapshot(),
             "load_balancer": self.load_balancer.snapshot(),
             "nodes": nodes,
         }
@@ -4923,6 +4933,7 @@ class FusenRouterEngine:
             return False
 
     def circuit_breaker_snapshot(self) -> dict[str, Any]:
+        """Locked snapshot of circuit breakers for all tiers."""
         now = time.monotonic()
         with self._lock:
             return {

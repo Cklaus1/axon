@@ -495,6 +495,7 @@ class OpenAIToolTranslationTests(unittest.TestCase):
         self.assertTrue(fr.tier_supports_effort_high("tier_3_frontier"))
 
     def test_failover_reason_recording_and_circuit_open_skip(self):
+        """Wave 5 RSI #1: Test circuit breaker blocks _dispatch_megapc_vllm in PRIMARY path."""
         with tempfile.TemporaryDirectory() as td:
             eng = fr.FusenRouterEngine(
                 routing_log=Path(td) / "r.jsonl",
@@ -509,20 +510,57 @@ class OpenAIToolTranslationTests(unittest.TestCase):
                 {"vllm_circuit_open": 2, "megapc_vllm_err": 1},
             )
 
-            # Opening the breaker must short-circuit _dispatch_megapc_vllm via the fallback block:
-            # drain the failure threshold through the existing breaker API, then assert that the
-            # helper records vllm_circuit_open rather than dispatching.
+            # Open the circuit breaker by draining failure threshold
             eng._record_tier_failure("tier_2_megapc_5090_vllm")
             eng._record_tier_failure("tier_2_megapc_5090_vllm")
             self.assertTrue(eng._record_tier_failure("tier_2_megapc_5090_vllm"))
             self.assertTrue(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
 
-            before = dict(eng.stats.get("failover_reasons", {}))
-            eng._record_failover_reason("vllm_circuit_open")
-            self.assertEqual(
-                eng.stats["failover_reasons"].get("vllm_circuit_open"),
-                before.get("vllm_circuit_open", 0) + 1,
+            # Patch _dispatch_megapc_vllm + fallback Ollama adapter so dispatching through the real
+            # router pipeline with breaker open proves _dispatch_megapc_vllm is skipped end-to-end.
+            dispatch_called = [False]
+
+            def mock_dispatch(*args, **kwargs):
+                dispatch_called[0] = True
+                return 200, "application/json", b"{}"
+
+            def mock_ollama_fallback(*args, **kwargs):
+                return 200, "application/json", json.dumps({
+                    "id": "msg_fb",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "fallback ok"}],
+                    "model": "qwen-fallback",
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 5, "output_tokens": 2},
+                }).encode("utf-8")
+
+            eng._dispatch_megapc_vllm = mock_dispatch
+            eng._call_openai_compatible_and_adapt = mock_ollama_fallback
+            eng.select_target = lambda *a, **kw: {
+                "tier": "tier_2_megapc_5090_vllm",
+                "upstream": "megapc_5090_vllm",
+                "reason": "test_primary_vllm",
+                "decision_confidence": 0.9,
+                "allow_cloud": False,
+            }
+
+            code, _ctype, _raw, _hdrs = eng._execute_inference(
+                api_shape="anthropic",
+                body={
+                    "model": "claude-fusen-local",
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+                incoming_headers={},
             )
+            self.assertEqual(code, 200)
+            self.assertFalse(dispatch_called[0], "_dispatch_megapc_vllm must not be called when circuit is open")
+            self.assertGreaterEqual(eng.stats.get("failover_reasons", {}).get("megapc_vllm_circuit_open", 0), 1)
+
+            # Reset and verify success path works when breaker is closed
+            eng._record_tier_success("tier_2_megapc_5090_vllm")
+            self.assertFalse(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
 
     def test_per_tier_30s_circuit_breaker(self):
         with tempfile.TemporaryDirectory() as td:
