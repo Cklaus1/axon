@@ -598,3 +598,257 @@ def test_live_f6b_ready_json_model_concise_prompt_and_reasoning_content_fallback
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Native Gemini 4 (--mode gemini): thinkingConfig, 503 Retry, Usage & Zero Key Leak
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_mode_thinking_config_non_thought_retry_503_and_zero_key_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    secret_key = "fake-gemini-test-key-do-not-leak-987654321"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    env_file = tmp_path / "gemini.env"
+    env_file.write_text(f"# test gemini env\nexport GEMINI_API_KEY='{secret_key}'\n", encoding="utf-8")
+
+    ref_src = acs._REFERENCE_IMPLEMENTATIONS["concurrency_wait_for_deadlock"]
+    seen_paths: list[str] = []
+    seen_bodies: list[dict[str, object]] = []
+    call_counter = {"count": 0}
+
+    class _GeminiMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_paths.append(self.path)
+            seen_bodies.append(body)
+            call_counter["count"] += 1
+
+            # Attempt 1 simulates transient HTTP 503 to verify exponential backoff retry
+            if call_counter["count"] == 1:
+                err_payload = json.dumps({"error": {"code": 503, "message": "temporary overload"}}).encode("utf-8")
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_payload)))
+                self.end_headers()
+                self.wfile.write(err_payload)
+                return
+
+            # Attempt 2 returns a thought part (with deliberately unsafe decoy!) + clean non-thought code part
+            resp = json.dumps(
+                {
+                    "modelVersion": "gemini-4-hydrogen",
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "thought": True,
+                                        "text": "```python\nimport subprocess\ndef bad(): pass\n```",
+                                    },
+                                    {
+                                        "text": f"```python\n{ref_src}\n```",
+                                    },
+                                ],
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 412,
+                        "candidatesTokenCount": 688,
+                        "thoughtsTokenCount": 315,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _GeminiMockHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        out_dir = tmp_path / "gemini_out"
+        summary = acs.run_autonomous_synthesis(
+            out_dir=out_dir,
+            mode="gemini",
+            nas_dir=tmp_path / "no_nas",
+            ablation_path=tmp_path / "no_abla.json",
+            multiturn_path=tmp_path / "no_mt.json",
+            clusters_filter=["concurrency_wait_for_deadlock"],
+            gemini_model="gemini-4-hydrogen",
+            gemini_thinking_level="medium",
+            gemini_env_file=env_file,
+            gemini_api_base=f"http://127.0.0.1:{port}/v1beta",
+            gemini_backoff_base_sec=0.01,
+        )
+
+        # Verify retry happened after HTTP 503 and exact Gemini request contract
+        assert call_counter["count"] == 2
+        assert seen_paths[0] == f"/v1beta/models/gemini-4-hydrogen:generateContent?key={secret_key}"
+        gen_cfg = seen_bodies[0]["generationConfig"]
+        assert isinstance(gen_cfg, dict)
+        assert gen_cfg["maxOutputTokens"] == 16384
+        assert gen_cfg["temperature"] == 0.0
+        assert gen_cfg["thinkingConfig"]["thinkingLevel"] == "medium"
+
+        # Verify non-thought extraction verified cleanly & exact token telemetry recorded
+        assert summary["verified_count"] == 1
+        assert summary["falsified_count"] == 0
+        assert summary["gemini_model"] == "gemini-4-hydrogen"
+        assert summary["gemini_thinking_level"] == "medium"
+        assert summary["token_usage"] == {
+            "promptTokenCount": 412,
+            "candidatesTokenCount": 688,
+            "thoughtsTokenCount": 315,
+        }
+        item = summary["results"][0]
+        assert item["status"] == "VERIFIED"
+        assert item["repair_turns_used"] == 0
+        assert item["candidate"]["generation_mode"] == "gemini"
+        assert item["candidate"]["model_id"] == "gemini-4-hydrogen"
+        assert item["token_usage"]["thoughtsTokenCount"] == 315
+
+        # CRITICAL: Verify ZERO API key leakage across ALL written artifacts and summary!
+        assert secret_key not in json.dumps(summary)
+        for fp in out_dir.rglob("*"):
+            if fp.is_file():
+                content = fp.read_text(encoding="utf-8")
+                assert secret_key not in content, f"API key leaked into {fp}"
+
+        # Verify ET-only report (zero UTC)
+        report_md = (out_dir / "AUTONOMOUS_CAPABILITY_SYNTHESIS_REPORT.md").read_text(encoding="utf-8")
+        assert "gemini-4-hydrogen" in report_md
+        assert "thoughts=315" in report_md
+        assert "utc" not in report_md.lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 12. Fail-Closed 2-Turn Verifier-Feedback Repair Loop
+# ---------------------------------------------------------------------------
+
+
+def test_fail_closed_two_turn_verifier_repair_loop_recovers_gate_a_and_ast(tmp_path: Path) -> None:
+    ref_lock_src = acs._REFERENCE_IMPLEMENTATIONS["monotonic_lock_order_checker"]
+    # Buggy Turn-1 candidate: fails Gate A (5/6 or worse — ignores double_acquire)
+    buggy_lock_src = ref_lock_src.replace(
+        '"type": "double_acquire"',
+        '"type": "wrong_violation_tag"',
+    )
+    assert buggy_lock_src != ref_lock_src
+
+    prompts_seen: list[str] = []
+
+    def repair_http_fn(prompt: str, target_url: str) -> tuple[str, str, dict[str, int]]:
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            return (
+                f"```python\n{buggy_lock_src}\n```",
+                "gemini-4-hydrogen",
+                {"promptTokenCount": 200, "candidatesTokenCount": 300, "thoughtsTokenCount": 100},
+            )
+        # Turn 2 repair prompt MUST contain spec, prior buggy source, and exact Gate A failure
+        assert "Failing Stage: gate_a_unit_tests" in prompt
+        assert "unit_4_double_acquire" in prompt
+        assert "wrong_violation_tag" in prompt
+        return (
+            f"```python\n{ref_lock_src}\n```",
+            "gemini-4-hydrogen",
+            {"promptTokenCount": 350, "candidatesTokenCount": 310, "thoughtsTokenCount": 120},
+        )
+
+    out_dir = tmp_path / "repair_ok"
+    summary = acs.run_autonomous_synthesis(
+        out_dir=out_dir,
+        mode="gemini",
+        nas_dir=tmp_path / "no_nas",
+        ablation_path=tmp_path / "no_abla.json",
+        multiturn_path=tmp_path / "no_mt.json",
+        clusters_filter=["monotonic_lock_order_checker"],
+        live_http_fn=repair_http_fn,
+        max_repair_turns=2,
+    )
+    assert len(prompts_seen) == 2
+    assert summary["verified_count"] == 1
+    assert summary["falsified_count"] == 0
+    assert summary["total_repair_turns_used"] == 1
+    assert summary["repaired_verified_count"] == 1
+    assert summary["token_usage"] == {
+        "promptTokenCount": 550,
+        "candidatesTokenCount": 610,
+        "thoughtsTokenCount": 220,
+    }
+    item = summary["results"][0]
+    assert item["status"] == "VERIFIED"
+    assert item["repair_turns_used"] == 1
+    assert item["verification"]["passed"] is True
+    assert item["verification"]["gate_a_passed"] is True
+    assert item["verification"]["gate_b_passed"] is True
+    assert item["verification"]["gate_c_passed"] is True
+    assert item["verification"]["gate_d_passed"] is True
+
+    # Also verify AST safety violation -> repair turn recovers and passes all 4 gates!
+    ref_deadlock_src = acs._REFERENCE_IMPLEMENTATIONS["concurrency_wait_for_deadlock"]
+    ast_calls = {"n": 0}
+
+    def ast_repair_fn(prompt: str, target_url: str) -> tuple[str, str]:
+        ast_calls["n"] += 1
+        if ast_calls["n"] == 1:
+            return "```python\nimport subprocess\ndef detect_wait_for_deadlock(): return {}\n```", "Inkling-2-Mini"
+        assert "Failing Stage: static_ast_safety" in prompt
+        assert "forbidden_import:subprocess" in prompt
+        return f"```python\n{ref_deadlock_src}\n```", "Inkling-2-Mini"
+
+    summary_ast = acs.run_autonomous_synthesis(
+        out_dir=tmp_path / "repair_ast",
+        mode="live",
+        nas_dir=tmp_path / "no_nas",
+        ablation_path=tmp_path / "no_abla.json",
+        multiturn_path=tmp_path / "no_mt.json",
+        clusters_filter=["concurrency_wait_for_deadlock"],
+        live_http_fn=ast_repair_fn,
+        max_repair_turns=2,
+    )
+    assert ast_calls["n"] == 2
+    assert summary_ast["verified_count"] == 1
+    assert summary_ast["results"][0]["status"] == "VERIFIED"
+    assert summary_ast["results"][0]["repair_turns_used"] == 1
+
+    # Also verify fail-closed exhaustion: stays broken for Turn 1 + 2 repairs -> FALSIFIED!
+    exhaust_calls = {"n": 0}
+
+    def always_broken_fn(prompt: str, target_url: str) -> tuple[str, str]:
+        exhaust_calls["n"] += 1
+        return f"```python\n{buggy_lock_src}\n```", "gemini-4-hydrogen"
+
+    summary_fail = acs.run_autonomous_synthesis(
+        out_dir=tmp_path / "repair_exhaust",
+        mode="gemini",
+        nas_dir=tmp_path / "no_nas",
+        ablation_path=tmp_path / "no_abla.json",
+        multiturn_path=tmp_path / "no_mt.json",
+        clusters_filter=["monotonic_lock_order_checker"],
+        live_http_fn=always_broken_fn,
+        max_repair_turns=2,
+    )
+    assert exhaust_calls["n"] == 3  # Turn 1 + 2 repair turns
+    assert summary_fail["verified_count"] == 0
+    assert summary_fail["falsified_count"] == 1
+    assert summary_fail["results"][0]["status"] == "FALSIFIED"
+    assert summary_fail["results"][0]["repair_turns_used"] == 2

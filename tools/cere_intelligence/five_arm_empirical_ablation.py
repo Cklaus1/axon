@@ -100,6 +100,16 @@ SYNTHESIZED_TOOL_TARGET_TRACKS: frozenset[str] = frozenset(
         "rust_ownership_and_overflow_safety",
     }
 )
+# Lesson F12 Failure-Gated Intervention: ONLY verified blind-spot domains get Turn-1 tool guidance in Arm 6
+ARM6_TURN1_BLIND_SPOT_TRACKS: frozenset[str] = frozenset(
+    {
+        "formal_invariants_and_smt_logic",
+        "concurrency_and_systems_protocols",
+    }
+)
+ARM6_TURN1_CLEAN_TRACKS: tuple[str, ...] = tuple(
+    tr for tr in GOLD_100_TRACKS if tr not in ARM6_TURN1_BLIND_SPOT_TRACKS
+)
 VERIFIER_RETRY_ARMS: frozenset[str] = frozenset(
     {
         "arm1_library_a_mcp_tools",
@@ -130,7 +140,7 @@ ARM_LABELS: dict[str, str] = {
     "arm3_l5_steering_and_conciseness": "Arm 3: L5 Orthogonal Conciseness & Security Steering",
     "arm4_l6_moe_donor_augmented": "Arm 4: L6 MoE/Donor Failure-Guided Hints",
     ARM5_ID: "Arm 5: RSI Hybrid Domain-Gated Conciseness + Verifier-Feedback Retry",
-    ARM6_ID: "Arm 6: Arm 5 + Keystone #1 Verified Synthesized MCP Tools",
+    ARM6_ID: "Arm 6: Lesson F12 Failure-Gated Intervention + Keystone #1 Verified Synthesized MCP Tools",
 }
 
 FORBIDDEN_PORT_RE = re.compile(r":18307(?:/|\b)")
@@ -169,6 +179,17 @@ def arm5_uses_conciseness_for_track(track: str) -> bool:
     full unconstrained security reasoning and prevent security regressions.
     """
     return str(track).strip() != SECURITY_UNCONSTRAINED_TRACK
+
+
+def arm6_uses_turn1_tool_guidance_for_track(track: str) -> bool:
+    """Return True iff Arm 6 injects Keystone #1 MCP tool guidance on Turn 1 for ``track``.
+
+    Implements Lesson F12 Failure-Gated Intervention: ONLY verified blind-spot domains
+    (`formal_invariants_and_smt_logic` and `concurrency_and_systems_protocols`) receive
+    Turn-1 synthesized tool specs; `python_algorithms_and_edge_guards`,
+    `rust_ownership_and_overflow_safety`, and `security_and_parser_hardening` run clean on Turn 1.
+    """
+    return str(track).strip() in ARM6_TURN1_BLIND_SPOT_TRACKS
 
 
 SYNTHESIZED_TOOL_ORACLE_PROBES: dict[str, dict[str, Any]] = {
@@ -367,6 +388,7 @@ def resolve_arm_prompt_config(
     user_prompt = f"Target language: {task.language}\n\n{task.prompt}"
     max_toks = int(base_max_tokens)
     conciseness_applied = False
+    turn1_clean = False
     verifier_retry = arm_id in VERIFIER_RETRY_ARMS
     synth_matched: list[str] = []
     synth_invoked = 0
@@ -384,7 +406,7 @@ def resolve_arm_prompt_config(
             f"Domain guidance ({l6_ctx.get('top_antipattern', 'edge_guards')}): {hint}\n\n"
             f"{task.prompt}"
         )
-    elif arm_id in (ARM5_ID, ARM6_ID):
+    elif arm_id == ARM5_ID:
         if arm5_uses_conciseness_for_track(task.track):
             sys_prompt = L5_DOMAIN_GATED_CONCISE_SYSTEM_PROMPT
             max_toks = int(l5_ctx.get("max_tokens_budget", 1024))
@@ -394,8 +416,18 @@ def resolve_arm_prompt_config(
             sys_prompt = BASE_SYSTEM_PROMPT
             max_toks = int(base_max_tokens)
             conciseness_applied = False
-
-        if arm_id == ARM6_ID:
+    elif arm_id == ARM6_ID:
+        # Lesson F12 Failure-Gated Intervention:
+        # 1. NO conciseness prompt on Turn 1 of ANY track (conciseness_applied = False).
+        # 2. Blind-Spot-Only Turn-1 Tool Guidance: inject Keystone #1 MCP tool specs ONLY on
+        #    formal_invariants_and_smt_logic & concurrency_and_systems_protocols on Turn 1.
+        # 3. Clean Turn-1 tracks (python_algorithms, rust_ownership, security) run completely clean
+        #    on Turn 1; reactive Turn-2 verifier retry (+ matching tool guidance if available) runs
+        #    ONLY if Turn 1 fails real compiler/subprocess grading.
+        sys_prompt = BASE_SYSTEM_PROMPT
+        max_toks = int(base_max_tokens)
+        conciseness_applied = False
+        if arm6_uses_turn1_tool_guidance_for_track(task.track):
             synth_info = invoke_synthesized_tools_for_task(task, synth_ctx)
             synth_matched = list(synth_info["matched_tools"])
             synth_invoked = int(synth_info["invoked"])
@@ -407,12 +439,15 @@ def resolve_arm_prompt_config(
                     f"{synth_section}\n\n"
                     f"{task.prompt}"
                 )
+        else:
+            turn1_clean = True
 
     return {
         "system_prompt": sys_prompt,
         "user_prompt": user_prompt,
         "max_tokens": max_toks,
         "conciseness_applied": conciseness_applied,
+        "turn1_clean": turn1_clean,
         "verifier_retry": verifier_retry,
         "synthesized_tools_matched": synth_matched,
         "synthesized_tools_invoked": synth_invoked,
@@ -900,22 +935,19 @@ def _offline_candidate_for_arm(
         return code, 18.0
 
     if arm_id == ARM6_ID:
-        # Arm 6: Arm 5 domain-gated conciseness + verifier retry + Keystone #1 synthesized MCP tool oracles
-        if not arm5_uses_conciseness_for_track(task.track):
-            # Strictly unconstrained security reasoning + verifier retry on security_and_parser_hardening
-            if prior_error is not None and bucket in (5, 6, 7):
-                return task.reference_solution, 22.0
-            code = task.reference_solution if bucket < 5 else task.buggy_mutant
-            return code, 18.0
-        if task.track in SYNTHESIZED_TOOL_TARGET_TRACKS:
+        # Lesson F12 Failure-Gated Intervention + Keystone #1 synthesized MCP tool oracles:
+        # - Blind-spot tracks (formal_invariants, concurrency): Turn-1 tool guidance + reactive Turn-2 retry.
+        # - Clean Turn-1 tracks (python_algorithms, rust_ownership, security): full unconstrained Turn 1 +
+        #   reactive Turn-2 verifier retry (+ matching tool guidance if available on failure).
+        if arm6_uses_turn1_tool_guidance_for_track(task.track):
             if prior_error is not None and bucket in (8, 9):
                 return task.reference_solution, 15.5
             code = task.reference_solution if bucket < 8 else task.buggy_mutant
-            return code, 13.0
-        if prior_error is not None and bucket in (7, 8):
-            return task.reference_solution, 16.0
+            return code, 13.5
+        if prior_error is not None and bucket in (7, 8, 9):
+            return task.reference_solution, 19.0
         code = task.reference_solution if bucket < 7 else task.buggy_mutant
-        return code, 12.5
+        return code, 16.5
 
     return task.buggy_mutant, 20.0
 
@@ -947,6 +979,8 @@ class ArmOutcome:
     pruning: dict[str, Any] = dataclasses.field(default_factory=dict)
     synthesized_tools_invoked: int = 0
     synthesized_tool_hits: int = 0
+    failure_gated_turn1_clean_tracks: list[str] = dataclasses.field(default_factory=list)
+    turn2_recoveries: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -974,6 +1008,8 @@ def _eval_single_arm(
     model_gpu_sec = 0.0
     arm_synth_invoked = 0
     arm_synth_hits = 0
+    arm_turn2_recoveries = 0
+    arm_turn1_clean_tracks: set[str] = set()
 
     # Arm 0 guarantees EditSwap starts OFF via POST /v1/cere/edits/reset in live mode
     if mode == "live" and client is not None and arm_id == "arm0_base_inkling":
@@ -1027,34 +1063,68 @@ def _eval_single_arm(
                 synth_ctx=synth_ctx,
             )
             conciseness_applied = bool(prompt_cfg["conciseness_applied"])
+            turn1_clean = bool(prompt_cfg.get("turn1_clean", False))
+            if arm_id == ARM6_ID and turn1_clean:
+                arm_turn1_clean_tracks.add(task.track)
             uses_verifier_retry = bool(prompt_cfg["verifier_retry"])
             task_synth_matched = list(prompt_cfg.get("synthesized_tools_matched") or [])
-            task_synth_invoked = int(prompt_cfg.get("synthesized_tools_invoked") or 0)
+            turn1_synth_invoked = int(prompt_cfg.get("synthesized_tools_invoked") or 0)
+            turn2_synth_invoked = 0
+            task_synth_invoked = turn1_synth_invoked
             task_synth_hits = int(prompt_cfg.get("synthesized_tool_hits") or 0)
             arm_synth_invoked += task_synth_invoked
             arm_synth_hits += task_synth_hits
+            turn1_passed = False
+            turn2_recovered = False
+
+            def _resolve_turn2_synth_section() -> str:
+                nonlocal turn2_synth_invoked, task_synth_invoked, task_synth_hits
+                nonlocal arm_synth_invoked, arm_synth_hits
+                sec = str(prompt_cfg.get("synthesized_prompt_section") or "")
+                if arm_id == ARM6_ID and not sec:
+                    # Lesson F12 reactive Turn-2 tool guidance ONLY on Turn-1 failure
+                    t2_info = invoke_synthesized_tools_for_task(task, synth_ctx)
+                    for m_name in t2_info.get("matched_tools") or []:
+                        if m_name not in task_synth_matched:
+                            task_synth_matched.append(m_name)
+                    t2_inv = int(t2_info.get("invoked") or 0)
+                    t2_hits = int(t2_info.get("hits") or 0)
+                    turn2_synth_invoked += t2_inv
+                    task_synth_invoked += t2_inv
+                    task_synth_hits += t2_hits
+                    arm_synth_invoked += t2_inv
+                    arm_synth_hits += t2_hits
+                    sec = str(t2_info.get("prompt_section") or "")
+                return sec
 
             if custom_arm_solver is not None:
                 code, gen_ms = custom_arm_solver(arm_id, task, None)
                 grade = grade_gold_task(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
+                turn1_passed = bool(grade.passed)
                 model_gpu_sec += max(0.0, float(gen_ms)) / 1000.0
                 if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
+                    _resolve_turn2_synth_section()
                     code2, gen_ms2 = custom_arm_solver(arm_id, task, grade.error_summary or grade.status)
                     grade = grade_gold_task(
                         task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                     )
                     model_gpu_sec += max(0.0, float(gen_ms2)) / 1000.0
+                    if grade.passed:
+                        turn2_recovered = True
+                        arm_turn2_recoveries += 1
             elif mode == "offline":
                 code, sim_ms = _offline_candidate_for_arm(arm_id, task, idx, prior_error=None)
                 grade = grade_gold_task(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
+                turn1_passed = bool(grade.passed)
                 model_gpu_sec += sim_ms / 1000.0
                 if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
+                    _resolve_turn2_synth_section()
                     code2, sim_ms2 = _offline_candidate_for_arm(
                         arm_id, task, idx, prior_error=grade.error_summary or grade.status
                     )
@@ -1062,6 +1132,9 @@ def _eval_single_arm(
                         task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                     )
                     model_gpu_sec += sim_ms2 / 1000.0
+                    if grade.passed:
+                        turn2_recovered = True
+                        arm_turn2_recoveries += 1
             else:
                 assert client is not None
                 sys_prompt = str(prompt_cfg["system_prompt"])
@@ -1078,11 +1151,12 @@ def _eval_single_arm(
                 grade = grade_gold_task(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
+                turn1_passed = bool(grade.passed)
 
                 # Arm 1, Arm 5 & Arm 6: verifier-feedback repair retry using REAL compiler/runtime stderr!
                 if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
-                    synth_section = str(prompt_cfg.get("synthesized_prompt_section") or "")
+                    synth_section = _resolve_turn2_synth_section()
                     synth_prefix = f"{synth_section}\n\n" if synth_section else ""
                     repair_prompt = (
                         f"Target language: {task.language}\n\n{synth_prefix}{task.prompt}\n\n"
@@ -1100,6 +1174,9 @@ def _eval_single_arm(
                     grade = grade_gold_task(
                         task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                     )
+                    if grade.passed:
+                        turn2_recovered = True
+                        arm_turn2_recoveries += 1
 
             wall_task_ms = round((time.monotonic() - t_task0) * 1000.0, 3)
             latencies_ms.append(wall_task_ms)
@@ -1112,8 +1189,13 @@ def _eval_single_arm(
                     "skipped": grade.skipped,
                     "status": grade.status,
                     "attempts": attempts,
+                    "turn1_passed": turn1_passed,
+                    "turn2_recovered": turn2_recovered,
+                    "turn1_clean": turn1_clean,
                     "conciseness_applied": conciseness_applied,
                     "synthesized_tools_matched": task_synth_matched,
+                    "turn1_synthesized_tools_invoked": turn1_synth_invoked,
+                    "turn2_synthesized_tools_invoked": turn2_synth_invoked,
                     "synthesized_tools_invoked": task_synth_invoked,
                     "synthesized_tool_hits": task_synth_hits,
                     "latency_ms": wall_task_ms,
@@ -1169,6 +1251,8 @@ def _eval_single_arm(
         editswap_audit=editswap_audit,
         synthesized_tools_invoked=arm_synth_invoked,
         synthesized_tool_hits=arm_synth_hits,
+        failure_gated_turn1_clean_tracks=sorted(arm_turn1_clean_tracks),
+        turn2_recoveries=arm_turn2_recoveries,
     )
 
 
@@ -1186,7 +1270,7 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         f"- **Immutable Suite Seal (SHA-256):** `{results['gold_100_seal_digest']}`",
         f"- **rustc Available:** `{results['rustc_available']}`",
         f"- **Arm 5 Included (`{ARM5_ID}`):** `{ARM5_ID in active_arms}` (conciseness strictly OFF on `{SECURITY_UNCONSTRAINED_TRACK}`)",
-        f"- **Arm 6 Included (`{ARM6_ID}`):** `{ARM6_ID in active_arms}` (Arm 5 + Keystone #1 synthesized MCP tools)",
+        f"- **Arm 6 Included (`{ARM6_ID}`):** `{ARM6_ID in active_arms}` (Lesson F12 Failure-Gated Intervention + Keystone #1 synthesized MCP tools)",
         f"- **Pruning Efficiency Threshold:** `delta_pass@1 / GPU-hr >= +{results['min_delta_pass_per_gpu_hr']:.2f}` (`+1%/GPU-hr`) AND non-regressive",
         "",
         f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Baseline)",
@@ -1259,11 +1343,18 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     if ARM6_ID in results["arms"]:
         arm6 = results["arms"][ARM6_ID]
         arm6_rows = arm6.get("task_results") or []
+        turn1_concise6 = sum(1 for r in arm6_rows if r.get("conciseness_applied"))
         sec_concise6 = sum(
             1 for r in arm6_rows if r.get("track") == SECURITY_UNCONSTRAINED_TRACK and r.get("conciseness_applied")
         )
+        clean_tracks6 = arm6.get("failure_gated_turn1_clean_tracks") or []
+        turn2_rec6 = int(arm6.get("turn2_recoveries", 0))
         lines.append(
-            f"- Arm 6 Keystone #1 synthesized tools audit: `security_concise_count={sec_concise6}` (MUST be `0`), "
+            f"- Arm 6 Lesson F12 failure-gated & Keystone #1 synthesized tools audit: "
+            f"`turn1_concise_count={turn1_concise6}` (MUST be `0`), "
+            f"`security_concise_count={sec_concise6}` (MUST be `0`), "
+            f"`failure_gated_turn1_clean_tracks={clean_tracks6}`, "
+            f"`turn2_recoveries={turn2_rec6}`, "
             f"`synthesized_tools_invoked={arm6.get('synthesized_tools_invoked', 0)}`, "
             f"`synthesized_tool_hits={arm6.get('synthesized_tool_hits', 0)}`"
         )
