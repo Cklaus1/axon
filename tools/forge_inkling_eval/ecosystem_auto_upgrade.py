@@ -1046,9 +1046,21 @@ class AutoUpgrader:
         if not test["ok"]:
             self._record(comp.name, "failed_test", head, test["stderr"][-160:], t0)
             return
-        build = self.runner(["cargo", "build", "--release", "-p", "micode"],
-                            cwd=comp.repo, timeout=3600)
-        new_bin = Path(comp.repo) / "target" / "release" / "micode"
+        existing_rf = os.environ.get("RUSTFLAGS", "").strip()
+        native_rf = (
+            existing_rf
+            if "target-cpu=" in existing_rf
+            else (f"{existing_rf} -C target-cpu=native".strip() if existing_rf else "-C target-cpu=native")
+        )
+        build = self.runner(
+            ["cargo", "build", "--profile", "dist", "-p", "micode"],
+            cwd=comp.repo,
+            env={"RUSTFLAGS": native_rf},
+            timeout=3600,
+        )
+        new_bin = Path(comp.repo) / "target" / "dist" / "micode"
+        if not new_bin.is_file():
+            new_bin = Path(comp.repo) / "target" / "release" / "micode"
         if not build["ok"] or not new_bin.is_file():
             self._record(comp.name, "failed_build", head, build["stderr"][-160:], t0)
             return
