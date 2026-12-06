@@ -973,3 +973,35 @@ def test_arm6_strict_reactive_turn2_only_live_zero_regressions_and_optional_turn
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_arm7_replay_cache_and_promotion_receipt_cli_integration(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "arm0_cli_cache"
+    out_dir = tmp_path / "arm7_cli_out"
+    rc = faa.main(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--mode",
+            "offline",
+            "--subset",
+            "10",
+            "--nas-dir",
+            str(tmp_path / "no_nas"),
+            "--replay-cache-dir",
+            str(cache_dir),
+            "--model-sha",
+            "cli-model-sha-1",
+            "--arms",
+            f"arm0_base_inkling,{faa.ARM7_ID}",
+        ]
+    )
+    assert rc == 0
+    results = json.loads((out_dir / "five_arm_ablation_results.json").read_text(encoding="utf-8"))
+    assert results["active_arms"] == ["arm0_base_inkling", faa.ARM7_ID]
+    assert results["replay_cache"]["misses"] == 10
+    promo = results["promotion_receipts"][faa.ARM7_ID]
+    assert promo["promoted"] is True
+    assert faa.verify_promotion_receipt(promo) is True
+    assert (out_dir / "keep_winner_promotion_receipts.json").is_file()
+

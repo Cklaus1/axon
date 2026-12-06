@@ -101,6 +101,11 @@ SCHEMA_SYNTHESIS_SUMMARY = "cere.intelligence.autonomous_capability_synthesis_su
 SCHEMA_FALSIFICATION_LEDGER = "cere.intelligence.synthesis_falsification_ledger/v1"
 SCHEMA_SYNTHESIZED_MCP_TOOLS = "cere.intelligence.synthesized_mcp_tools/v1"
 SCHEMA_SYNTHESIS_MANIFEST = "cere.intelligence.autonomous_synthesis_manifest/v1"
+SCHEMA_TOOL_UTILITY_LEDGER = "cere.intelligence.tool_utility_decay_ledger/v1"
+UTILITY_DECAY_MIN_INVOCATIONS = 50
+UTILITY_DECAY_MIN_RECOVERY_RATE = 0.02
+FIVE_MUTANT_TARGET_COUNT = 5
+FIVE_MUTANT_MIN_KILLS = 4
 MCP_PROTOCOL_VERSION = "2024-11-05"
 AUTHOR_KEY_ID = "cere-autonomous-capability-synthesizer"
 
@@ -274,6 +279,38 @@ PRIORITY_CLUSTER_ORDER: tuple[str, ...] = (
     "monotonic_lock_order_checker",
     "overflow_checked_arithmetic_bounds",
 )
+
+EXTENDED_CLUSTER_ORDER: tuple[str, ...] = (
+    "rust_borrow_lifetime_graph",
+    "async_cancellation_safety",
+    "sql_regex_taint_flow",
+    "bitvector_endianness_bounds",
+    "raft_quorum_invariants",
+    "float_nan_ulp_safety",
+    "memory_ordering_happens_before",
+    "fsm_safety_reachability",
+)
+
+ALL_CLUSTER_ORDER: tuple[str, ...] = (
+    *PRIORITY_CLUSTER_ORDER,
+    *EXTENDED_CLUSTER_ORDER,
+)
+
+
+class F13SchemaContractError(ValueError):
+    """Raised when a CapabilitySpec violates Lesson F13 unambiguous schema-contract rules."""
+
+
+@dataclass
+class F13LintReport:
+    passed: bool
+    capability_id: str
+    violations: list[str]
+    checked_keys: list[str]
+    checked_enums: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class SafetyGuardError(ValueError):
@@ -532,6 +569,7 @@ class CapabilitySpec:
     keywords: list[str]
     signature_sha256: str = ""
     version: str = "1.0.0"
+    language: str = "python"
 
     def __post_init__(self) -> None:
         if not self.signature_sha256:
@@ -543,7 +581,7 @@ class CapabilitySpec:
 
 def compute_capability_signature(spec: CapabilitySpec) -> str:
     """Compute deterministic SHA-256 signature for a CapabilitySpec."""
-    payload = {
+    payload: dict[str, Any] = {
         "capability_id": spec.capability_id,
         "name": spec.name,
         "cluster_id": spec.cluster_id,
@@ -555,6 +593,8 @@ def compute_capability_signature(spec: CapabilitySpec) -> str:
         "postconditions": spec.postconditions,
         "version": spec.version,
     }
+    if spec.language != "python":
+        payload["language"] = spec.language
     return canonical_json_sha256(payload)
 
 
@@ -619,6 +659,9 @@ class VerificationGateResult:
     failure_reasons: list[str]
     wall_ms: float
     evidence_sha256: str
+    gate_c_mutants_killed: int = 0
+    gate_c_mutants_total: int = 0
+    gate_c_adversarial_details: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -662,6 +705,70 @@ _CLUSTER_METADATA: dict[str, dict[str, Any]] = {
             "bit-width overflow, underflow, and division-by-zero risks."
         ),
     },
+    "rust_borrow_lifetime_graph": {
+        "domain": "rust_ownership_and_overflow_safety",
+        "base_priority": 82.0,
+        "summary": (
+            "Rust borrow-checker lifetime and aliasing verifier detecting mutable/shared "
+            "aliasing conflicts, use-after-move, and dangling borrow lifetimes."
+        ),
+    },
+    "async_cancellation_safety": {
+        "domain": "concurrency_and_systems_protocols",
+        "base_priority": 80.0,
+        "summary": (
+            "Async task cancellation-safety analyzer detecting resource leaks, partial state "
+            "mutations across await points, and unguarded drop points."
+        ),
+    },
+    "sql_regex_taint_flow": {
+        "domain": "security_and_parser_hardening",
+        "base_priority": 78.0,
+        "summary": (
+            "Static SQL injection & catastrophic backtracking ReDoS taint-flow analyzer "
+            "tracking untrusted sources through sanitizers to sensitive sinks."
+        ),
+    },
+    "bitvector_endianness_bounds": {
+        "domain": "rust_ownership_and_overflow_safety",
+        "base_priority": 76.0,
+        "summary": (
+            "Fixed-width binary framing & endianness bounds verifier checking buffer "
+            "alignment, byte-order encoding, and offset+length overflow."
+        ),
+    },
+    "raft_quorum_invariants": {
+        "domain": "concurrency_and_systems_protocols",
+        "base_priority": 74.0,
+        "summary": (
+            "Raft consensus safety invariant verifier checking election safety (at most one "
+            "leader per term), log-matching, and quorum commit index monotonicity."
+        ),
+    },
+    "float_nan_ulp_safety": {
+        "domain": "formal_invariants_and_smt_logic",
+        "base_priority": 72.0,
+        "summary": (
+            "IEEE-754 floating-point NaN/Inf propagation, signed-zero, and ULP distance "
+            "safety analyzer for numerically sensitive kernels."
+        ),
+    },
+    "memory_ordering_happens_before": {
+        "domain": "concurrency_and_systems_protocols",
+        "base_priority": 70.0,
+        "summary": (
+            "Weak memory model release/acquire happens-before DAG & data-race verifier "
+            "over multi-threaded atomic/non-atomic memory traces."
+        ),
+    },
+    "fsm_safety_reachability": {
+        "domain": "formal_invariants_and_smt_logic",
+        "base_priority": 68.0,
+        "summary": (
+            "Finite-state machine safety reachability, absorbing trap-state, and shortest "
+            "counterexample trace verifier."
+        ),
+    },
 }
 
 
@@ -672,21 +779,24 @@ def cluster_recurring_failures(
     antipattern_path: Path | None = None,
     nas_dir: Path | None = DEFAULT_NAS_DIR,
     extra_failure_records: Sequence[Mapping[str, Any]] = (),
+    max_clusters: int = 4,
+    include_all_clusters: bool = False,
 ) -> list[FailureCluster]:
     """Step 1: Cluster recurring Inkling-2-Mini failure modes across evaluation artifacts.
 
-    All source artifact paths are gracefully optional so unit tests and isolated runs
-    never crash when live ``/var/lib/axon-forge`` or ``/mnt/nas`` files are absent.
+    Defaults to the top-4 priority clusters (`max_clusters=4`) for backward compatibility;
+    pass `max_clusters=12` or `include_all_clusters=True` to evaluate the full 12-cluster catalog.
     """
     resolved_antipattern = antipattern_path
     if resolved_antipattern is None and nas_dir is not None:
         resolved_antipattern = Path(nas_dir) / "meta_knowledge" / "failure_antipattern_catalog.json"
 
-    counts: dict[str, int] = {cid: 0 for cid in PRIORITY_CLUSTER_ORDER}
-    sources: dict[str, set[str]] = {cid: set() for cid in PRIORITY_CLUSTER_ORDER}
-    tasks: dict[str, set[str]] = {cid: set() for cid in PRIORITY_CLUSTER_ORDER}
-    antipatterns: dict[str, set[str]] = {cid: set() for cid in PRIORITY_CLUSTER_ORDER}
-    priority_bonus: dict[str, float] = {cid: 0.0 for cid in PRIORITY_CLUSTER_ORDER}
+    catalog = ALL_CLUSTER_ORDER if (include_all_clusters or int(max_clusters) > len(PRIORITY_CLUSTER_ORDER)) else PRIORITY_CLUSTER_ORDER
+    counts: dict[str, int] = {cid: 0 for cid in catalog}
+    sources: dict[str, set[str]] = {cid: set() for cid in catalog}
+    tasks: dict[str, set[str]] = {cid: set() for cid in catalog}
+    antipatterns: dict[str, set[str]] = {cid: set() for cid in catalog}
+    priority_bonus: dict[str, float] = {cid: 0.0 for cid in catalog}
 
     def _record(
         cluster_id: str,
@@ -853,9 +963,25 @@ def cluster_recurring_failures(
             _record("monotonic_lock_order_checker", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
         if "overflow" in sig or "arithmetic" in sig:
             _record("overflow_checked_arithmetic_bounds", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "borrow" in sig or "lifetime" in sig or "use_after_move" in sig:
+            _record("rust_borrow_lifetime_graph", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "cancel" in sig or "async" in sig or "await" in sig:
+            _record("async_cancellation_safety", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "sql" in sig or "regex" in sig or "redos" in sig or "taint" in sig:
+            _record("sql_regex_taint_flow", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "endian" in sig or "bitvector" in sig or "tlv" in sig or "frame" in sig:
+            _record("bitvector_endianness_bounds", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "raft" in sig or "quorum" in sig or "election" in sig:
+            _record("raft_quorum_invariants", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "nan" in sig or "ulp" in sig or "float" in sig or "ieee" in sig:
+            _record("float_nan_ulp_safety", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "memory_order" in sig or "happens_before" in sig or "acquire" in sig or "release" in sig:
+            _record("memory_ordering_happens_before", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "fsm" in sig or "reachab" in sig or "automaton" in sig:
+            _record("fsm_safety_reachability", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
 
     clusters: list[FailureCluster] = []
-    for cid in PRIORITY_CLUSTER_ORDER:
+    for cid in catalog:
         meta = _CLUSTER_METADATA[cid]
         src_list = sorted(sources[cid]) or ["frontier_blind_spot_prior"]
         score = round(float(meta["base_priority"]) + priority_bonus[cid], 3)
@@ -872,7 +998,9 @@ def cluster_recurring_failures(
             )
         )
 
-    clusters.sort(key=lambda c: (-c.priority_score, PRIORITY_CLUSTER_ORDER.index(c.cluster_id)))
+    clusters.sort(key=lambda c: (-c.priority_score, ALL_CLUSTER_ORDER.index(c.cluster_id)))
+    if not include_all_clusters:
+        clusters = clusters[: max(1, int(max_clusters))]
     return clusters
 
 
@@ -1387,7 +1515,799 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
             ],
         )
 
+    if cid == "rust_borrow_lifetime_graph":
+        return CapabilitySpec(
+            capability_id="cap_rust_borrow_lifetime_graph",
+            name="cere_synth_rust_borrow_lifetime_graph",
+            cluster_id=cid,
+            domain="rust_ownership_and_overflow_safety",
+            description=(
+                "Deterministic Rust borrow-checker aliasing & lifetime verifier. Tracks shared "
+                "borrows, exclusive mutable borrows, moves, and drops across a sequence of "
+                "ownership events and reports exact borrow-check violations."
+            ),
+            entry_fn="analyze_borrow_lifetime_graph",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "events": {
+                        "type": "array",
+                        "description": (
+                            "Ordered list of ownership/borrow event dicts: "
+                            "{'op': 'declare'|'borrow_shared'|'borrow_mut'|'end_borrow'|'move'|'use'|'drop', "
+                            "'owner': str, 'ref': str (for borrows)}."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["events"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "borrow_safe": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty.",
+                    },
+                    "active_shared_borrows": {
+                        "type": "object",
+                        "description": "Mapping of owner -> sorted active shared ref names at end of trace.",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "active_mut_borrows": {
+                        "type": "object",
+                        "description": "Mapping of owner -> active mutable ref name at end of trace.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "moved_owners": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Sorted list of owners that have been moved or dropped.",
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": "List of borrow-check violation dicts with exact 'type' enum.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "mut_while_borrowed",
+                                        "shared_while_mut_borrowed",
+                                        "use_after_move",
+                                        "move_while_borrowed",
+                                        "drop_while_borrowed",
+                                        "unknown_owner",
+                                    ],
+                                },
+                                "step": {"type": "integer"},
+                                "owner": {"type": "string"},
+                            },
+                            "required": ["type", "step", "owner"],
+                        },
+                    },
+                },
+                "required": [
+                    "borrow_safe",
+                    "active_shared_borrows",
+                    "active_mut_borrows",
+                    "moved_owners",
+                    "violations",
+                ],
+            },
+            preconditions=[
+                "events is a list of event dicts with 'op' and 'owner' (and optional 'ref')",
+            ],
+            postconditions=[
+                "borrow_safe is True iff violations is empty",
+                "violations items contain 'type', 'step', and 'owner' using exact enum strings: 'mut_while_borrowed', 'shared_while_mut_borrowed', 'use_after_move', 'move_while_borrowed', 'drop_while_borrowed', 'unknown_owner'",
+            ],
+            keywords=["rust", "borrow", "lifetime", "aliasing", "mut_borrow", "use_after_move", "ownership"],
+        )
+
+    if cid == "async_cancellation_safety":
+        return CapabilitySpec(
+            capability_id="cap_async_cancellation_safety",
+            name="cere_synth_async_cancellation_safety",
+            cluster_id=cid,
+            domain="concurrency_and_systems_protocols",
+            description=(
+                "Async task cancellation-safety analyzer. Inspects ordered async task steps "
+                "(acquire_resource, release_resource, mutate_shared, commit_state, await_point) "
+                "and certifies whether dropping the future at any await point leaks resources "
+                "or leaves uncommitted partial shared-state mutations."
+            ),
+            entry_fn="check_async_cancellation_safety",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": (
+                            "Ordered list of async step dicts: "
+                            "{'op': 'acquire_resource'|'release_resource'|'mutate_shared'|'commit_state'|'await_point', "
+                            "'name': str, 'has_drop_guard': bool}."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["steps"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "cancel_safe": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty.",
+                    },
+                    "await_points_checked": {
+                        "type": "integer",
+                        "description": "Total number of await_point steps analyzed.",
+                    },
+                    "leaked_resources_at_await": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Sorted unique unguarded resource names live across any await_point.",
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": "List of cancellation hazard dicts.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "unguarded_resource_across_await",
+                                        "partial_mutation_across_await",
+                                        "unreleased_resource_at_exit",
+                                    ],
+                                },
+                                "step": {"type": "integer"},
+                                "name": {"type": "string"},
+                            },
+                            "required": ["type", "step", "name"],
+                        },
+                    },
+                },
+                "required": [
+                    "cancel_safe",
+                    "await_points_checked",
+                    "leaked_resources_at_await",
+                    "violations",
+                ],
+            },
+            preconditions=[
+                "steps is a list of step dicts with 'op' and optional 'name' and 'has_drop_guard'",
+            ],
+            postconditions=[
+                "cancel_safe is True iff violations is empty",
+                "resources acquired with has_drop_guard=True are safe across await_point; unguarded resources trigger 'unguarded_resource_across_await'",
+                "uncommitted mutate_shared across await_point triggers 'partial_mutation_across_await'",
+            ],
+            keywords=["async", "cancellation", "await", "drop_guard", "resource_leak", "future", "cancel_safe"],
+        )
+
+    if cid == "sql_regex_taint_flow":
+        return CapabilitySpec(
+            capability_id="cap_sql_regex_taint_flow",
+            name="cere_synth_sql_regex_taint_flow",
+            cluster_id=cid,
+            domain="security_and_parser_hardening",
+            description=(
+                "Static SQL-injection and ReDoS catastrophic-backtracking taint-flow verifier. "
+                "Propagates taint across variable assignments/sanitizers to SQL sinks and detects "
+                "nested-quantifier ReDoS regex patterns."
+            ),
+            entry_fn="analyze_sql_regex_taint_flow",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "tainted_sources": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of initially untrusted variable names.",
+                        "default": [],
+                    },
+                    "assignments": {
+                        "type": "array",
+                        "description": "Ordered assignments [{'dst': str, 'srcs': [str], 'sanitized': bool}].",
+                        "items": {"type": "object"},
+                        "default": [],
+                    },
+                    "sql_sinks": {
+                        "type": "array",
+                        "description": "SQL sink descriptors [{'var': str, 'parameterized': bool}].",
+                        "items": {"type": "object"},
+                        "default": [],
+                    },
+                    "regex_patterns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Regular expression patterns to scan for nested quantifier ReDoS.",
+                        "default": [],
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "safe": {
+                        "type": "boolean",
+                        "description": "True iff findings is empty.",
+                    },
+                    "tainted_vars": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Sorted list of variables tainted after assignment propagation.",
+                    },
+                    "findings": {
+                        "type": "array",
+                        "description": "List of SQL injection or ReDoS findings.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["sql_injection_taint", "redos_nested_quantifier"],
+                                },
+                                "target": {"type": "string"},
+                            },
+                            "required": ["type", "target"],
+                        },
+                    },
+                },
+                "required": ["safe", "tainted_vars", "findings"],
+            },
+            preconditions=[
+                "all parameters have defaults: tainted_sources=(), assignments=(), sql_sinks=(), regex_patterns=()",
+            ],
+            postconditions=[
+                "safe is True iff findings is empty",
+                "findings items contain 'type' in {'sql_injection_taint', 'redos_nested_quantifier'} and 'target'",
+            ],
+            keywords=["sql", "injection", "taint", "regex", "redos", "sanitizer", "security"],
+        )
+
+    if cid == "bitvector_endianness_bounds":
+        return CapabilitySpec(
+            capability_id="cap_bitvector_endianness_bounds",
+            name="cere_synth_bitvector_endianness_bounds",
+            cluster_id=cid,
+            domain="rust_ownership_and_overflow_safety",
+            description=(
+                "Binary packet & bitvector endianness bounds verifier. Validates field offsets, "
+                "widths, alignment, big/little-endian round-trip encoding, and buffer bounds."
+            ),
+            entry_fn="check_bitvector_endianness_bounds",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "buffer_len": {
+                        "type": "integer",
+                        "description": "Total byte length of target buffer (>= 0).",
+                    },
+                    "fields": {
+                        "type": "array",
+                        "description": (
+                            "List of field dicts: {'name': str, 'offset': int, 'width_bytes': 1|2|4|8, "
+                            "'endian': 'big'|'little', 'value': int, 'align': int (optional, default 1)}."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["buffer_len", "fields"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "valid": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty.",
+                    },
+                    "encoded_hex": {
+                        "type": "object",
+                        "description": "Mapping of valid field name -> exact lowercase hex byte encoding.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": "List of framing/endianness violations.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "out_of_bounds",
+                                        "misaligned_offset",
+                                        "value_out_of_range",
+                                        "overlapping_fields",
+                                        "invalid_width_or_endian",
+                                    ],
+                                },
+                                "field": {"type": "string"},
+                            },
+                            "required": ["type", "field"],
+                        },
+                    },
+                },
+                "required": ["valid", "encoded_hex", "violations"],
+            },
+            preconditions=[
+                "buffer_len is a non-negative integer and fields is a list of field descriptors",
+            ],
+            postconditions=[
+                "valid is True iff violations is empty",
+                "encoded_hex encodes each valid field value in exact requested 'big' or 'little' endianness",
+            ],
+            keywords=["bitvector", "endianness", "big_endian", "little_endian", "alignment", "buffer_bounds"],
+        )
+
+    if cid == "raft_quorum_invariants":
+        return CapabilitySpec(
+            capability_id="cap_raft_quorum_invariants",
+            name="cere_synth_raft_quorum_invariants",
+            cluster_id=cid,
+            domain="concurrency_and_systems_protocols",
+            description=(
+                "Raft consensus quorum & safety invariant verifier. Audits cluster election "
+                "records and node logs for Election Safety (<=1 leader/term), Quorum Majority "
+                "votes, and Log Matching across nodes."
+            ),
+            entry_fn="verify_raft_quorum_invariants",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "cluster_size": {
+                        "type": "integer",
+                        "description": "Total number of voting nodes N (>= 1).",
+                    },
+                    "elections": {
+                        "type": "array",
+                        "description": "List of election dicts {'term': int, 'leader': str, 'voters': [str]}.",
+                        "items": {"type": "object"},
+                        "default": [],
+                    },
+                    "logs": {
+                        "type": "object",
+                        "description": "Optional mapping of node_id -> list of {'term': int, 'cmd': str} entries.",
+                        "additionalProperties": {"type": "array", "items": {"type": "object"}},
+                        "default": {},
+                    },
+                },
+                "required": ["cluster_size"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "invariants_hold": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty.",
+                    },
+                    "quorum_size": {
+                        "type": "integer",
+                        "description": "Minimum strict majority floor(N/2) + 1.",
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": "List of Raft safety invariant violations.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "split_brain_two_leaders",
+                                        "insufficient_quorum_votes",
+                                        "log_matching_mismatch",
+                                        "invalid_cluster_size",
+                                    ],
+                                },
+                                "term": {"type": "integer"},
+                            },
+                            "required": ["type", "term"],
+                        },
+                    },
+                },
+                "required": ["invariants_hold", "quorum_size", "violations"],
+            },
+            preconditions=[
+                "cluster_size >= 1; elections and logs default to empty",
+            ],
+            postconditions=[
+                "invariants_hold is True iff violations is empty",
+                "quorum_size == (cluster_size // 2) + 1 for valid cluster_size >= 1",
+            ],
+            keywords=["raft", "quorum", "consensus", "election_safety", "split_brain", "log_matching"],
+        )
+
+    if cid == "float_nan_ulp_safety":
+        return CapabilitySpec(
+            capability_id="cap_float_nan_ulp_safety",
+            name="cere_synth_float_nan_ulp_safety",
+            cluster_id=cid,
+            domain="formal_invariants_and_smt_logic",
+            description=(
+                "IEEE-754 float64 NaN/Inf/signed-zero and exact ULP distance verifier for "
+                "numerical stability auditing."
+            ),
+            entry_fn="check_float_nan_ulp_safety",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "actual": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Actual float64 sequence.",
+                    },
+                    "expected": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Expected reference float64 sequence.",
+                    },
+                    "max_ulp": {
+                        "type": "integer",
+                        "description": "Maximum allowed ULP distance (>= 0).",
+                        "default": 4,
+                    },
+                },
+                "required": ["actual", "expected"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "safe": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty.",
+                    },
+                    "max_observed_ulp": {
+                        "type": "integer",
+                        "description": "Maximum finite ULP distance observed across paired indices (0 if empty).",
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": "List of IEEE-754 safety violations.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "length_mismatch",
+                                        "nan_detected",
+                                        "inf_detected",
+                                        "ulp_exceeded",
+                                        "sign_mismatch_on_zero",
+                                    ],
+                                },
+                                "index": {"type": "integer"},
+                            },
+                            "required": ["type", "index"],
+                        },
+                    },
+                },
+                "required": ["safe", "max_observed_ulp", "violations"],
+            },
+            preconditions=[
+                "actual and expected are numeric sequences; max_ulp >= 0",
+            ],
+            postconditions=[
+                "safe is True iff violations is empty",
+                "NaN or Inf values are explicitly flagged via 'nan_detected' / 'inf_detected'",
+            ],
+            keywords=["float", "ieee754", "nan", "inf", "ulp", "numerical_stability", "signed_zero"],
+        )
+
+    if cid == "memory_ordering_happens_before":
+        return CapabilitySpec(
+            capability_id="cap_memory_ordering_happens_before",
+            name="cere_synth_memory_ordering_happens_before",
+            cluster_id=cid,
+            domain="concurrency_and_systems_protocols",
+            description=(
+                "Release/Acquire happens-before DAG and data-race verifier over multi-threaded "
+                "memory operation traces (program-order + synchronizes-with edges)."
+            ),
+            entry_fn="verify_memory_ordering_happens_before",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "events": {
+                        "type": "array",
+                        "description": (
+                            "List of memory op dicts: {'id': str, 'thread': str, 'seq': int, "
+                            "'op': 'read'|'write'|'store_release'|'load_acquire', 'loc': str, 'sync_from': str (optional)}."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["events"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "race_free": {
+                        "type": "boolean",
+                        "description": "True iff data_races is empty.",
+                    },
+                    "happens_before_edges": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "string"}},
+                        "description": "Sorted list of direct [src_id, dst_id] happens-before edges.",
+                    },
+                    "data_races": {
+                        "type": "array",
+                        "description": "List of unordered conflicting non-atomic memory access pairs.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["write_write_race", "read_write_race"],
+                                },
+                                "loc": {"type": "string"},
+                                "event_a": {"type": "string"},
+                                "event_b": {"type": "string"},
+                            },
+                            "required": ["type", "loc", "event_a", "event_b"],
+                        },
+                    },
+                },
+                "required": ["race_free", "happens_before_edges", "data_races"],
+            },
+            preconditions=[
+                "events is a list of memory operations with unique 'id', 'thread', integer 'seq', 'op', and 'loc'",
+            ],
+            postconditions=[
+                "race_free is True iff data_races is empty",
+                "a load_acquire with sync_from pointing to a store_release on the same loc creates a synchronizes-with edge",
+            ],
+            keywords=["memory_ordering", "happens_before", "acquire", "release", "data_race", "atomic"],
+        )
+
+    if cid == "fsm_safety_reachability":
+        return CapabilitySpec(
+            capability_id="cap_fsm_safety_reachability",
+            name="cere_synth_fsm_safety_reachability",
+            cluster_id=cid,
+            domain="formal_invariants_and_smt_logic",
+            description=(
+                "Finite-state machine safety reachability & shortest counterexample verifier. "
+                "Explores all reachable states via BFS, detects reachable unsafe states with "
+                "shortest counterexample path, and identifies absorbing deadlock/trap states."
+            ),
+            entry_fn="analyze_fsm_safety_reachability",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "initial_state": {
+                        "type": "string",
+                        "description": "Start state identifier.",
+                    },
+                    "transitions": {
+                        "type": "array",
+                        "description": "Directed transition triples [src_state, event, dst_state].",
+                        "items": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "unsafe_states": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "States violating safety invariant.",
+                        "default": [],
+                    },
+                },
+                "required": ["initial_state", "transitions"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["SAFE", "UNSAFE_REACHABLE"],
+                        "description": "SAFE iff no unsafe state is reachable from initial_state.",
+                    },
+                    "is_safe": {
+                        "type": "boolean",
+                        "description": "True iff status == 'SAFE'.",
+                    },
+                    "reachable_states": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Sorted list of all states reachable from initial_state.",
+                    },
+                    "trap_states": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Sorted reachable states with zero outgoing transitions.",
+                    },
+                    "counterexample_path": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Shortest sequence of states from initial_state to an unsafe state, or [] if SAFE.",
+                    },
+                },
+                "required": [
+                    "status",
+                    "is_safe",
+                    "reachable_states",
+                    "trap_states",
+                    "counterexample_path",
+                ],
+            },
+            preconditions=[
+                "initial_state is a string; transitions is a list of [src, event, dst] triples; unsafe_states defaults to ()",
+            ],
+            postconditions=[
+                "is_safe is True iff status == 'SAFE' and counterexample_path == []",
+                "when status == 'UNSAFE_REACHABLE', counterexample_path starts at initial_state and ends in unsafe_states with minimum length",
+            ],
+            keywords=["fsm", "reachability", "safety", "counterexample", "automaton", "trap_state", "bfs"],
+        )
+
     raise ValueError(f"Unsupported failure cluster_id: {cid!r}")
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 (#1113): Automated Lesson F13 Schema-Contract Linter
+# ---------------------------------------------------------------------------
+
+_F13_ENUM_REQUIRED_FIELD_NAMES: frozenset[str] = frozenset(
+    {"type", "status", "verdict", "severity", "kind", "category", "state"}
+)
+
+
+def lint_capability_spec_f13(
+    spec: CapabilitySpec,
+    *,
+    synthesis_prompt: str | None = None,
+) -> F13LintReport:
+    """Validate a CapabilitySpec against Lesson F13 unambiguous schema-contract rules.
+
+    Fail-fast check before any LLM/Gemini call verifying:
+      - Every output key is explicitly declared in `output_schema.properties` & `required` with a `type`
+      - Every array in `output_schema` declares `items` with a `type`, and every nested object in
+        `items` declares explicit `properties` and `required`
+      - Every categorical string field (`type`, `status`, `verdict`, etc.) declares a non-empty
+        `enum` list of unique non-empty strings
+      - Every input_schema required key exists in `properties` with a description
+      - Every required output key, nested required key, and enum string value appears verbatim in
+        the synthesis prompt
+    """
+    violations: list[str] = []
+    checked_keys: list[str] = []
+    checked_enums: list[str] = []
+
+    in_schema = spec.input_schema
+    if not isinstance(in_schema, Mapping) or in_schema.get("type") != "object":
+        violations.append("input_schema_must_be_object")
+    else:
+        in_props = in_schema.get("properties")
+        in_req = in_schema.get("required") or []
+        if not isinstance(in_props, Mapping):
+            violations.append("input_schema_missing_properties")
+        else:
+            for rk in in_req:
+                if rk not in in_props:
+                    violations.append(f"input_required_key_undocumented:{rk}")
+            for pk, pschema in in_props.items():
+                if not isinstance(pschema, Mapping) or not str(pschema.get("description") or "").strip():
+                    violations.append(f"input_property_missing_description:{pk}")
+
+    out_schema = spec.output_schema
+    if not isinstance(out_schema, Mapping) or out_schema.get("type") != "object":
+        violations.append("output_schema_must_be_object")
+    else:
+        out_props = out_schema.get("properties")
+        out_req = out_schema.get("required")
+        if not isinstance(out_props, Mapping) or not out_props:
+            violations.append("output_schema_missing_properties")
+            out_props = {}
+        if not isinstance(out_req, list) or not out_req:
+            violations.append("output_schema_missing_required")
+            out_req = []
+
+        req_set = set(out_req)
+        prop_set = set(out_props.keys())
+        for rk in sorted(req_set - prop_set):
+            violations.append(f"output_required_key_undocumented:{rk}")
+        for pk in sorted(prop_set - req_set):
+            violations.append(f"output_property_not_in_required:{pk}")
+
+        def _walk_schema(node: Mapping[str, Any], path: str, prop_name: str) -> None:
+            node_type = node.get("type")
+            if not node_type:
+                violations.append(f"missing_type:{path}")
+            if "enum" in node:
+                enum_vals = node.get("enum")
+                if not isinstance(enum_vals, list) or not enum_vals:
+                    violations.append(f"empty_enum:{path}")
+                else:
+                    seen_e: set[Any] = set()
+                    for ev in enum_vals:
+                        if not isinstance(ev, (str, int)) or (isinstance(ev, str) and not ev.strip()):
+                            violations.append(f"invalid_enum_value:{path}:{ev!r}")
+                        elif ev in seen_e:
+                            violations.append(f"duplicate_enum_value:{path}:{ev!r}")
+                        else:
+                            seen_e.add(ev)
+                            if isinstance(ev, str):
+                                checked_enums.append(ev)
+            elif node_type == "string" and prop_name in _F13_ENUM_REQUIRED_FIELD_NAMES:
+                violations.append(f"undocumented_enum_values:{path}")
+
+            if node_type == "array":
+                items = node.get("items")
+                if not isinstance(items, Mapping) or not items.get("type"):
+                    violations.append(f"array_missing_items_schema:{path}")
+                else:
+                    if items.get("type") == "object":
+                        sub_props = items.get("properties")
+                        sub_req = items.get("required")
+                        if not isinstance(sub_props, Mapping) or not sub_props:
+                            violations.append(f"nested_list_object_missing_properties:{path}")
+                        if not isinstance(sub_req, list) or not sub_req:
+                            violations.append(f"nested_list_object_missing_required:{path}")
+                        if isinstance(sub_props, Mapping):
+                            if isinstance(sub_req, list):
+                                for srk in sub_req:
+                                    if srk not in sub_props:
+                                        violations.append(f"nested_required_key_undocumented:{path}.{srk}")
+                                    else:
+                                        checked_keys.append(str(srk))
+                            for spk, spschema in sub_props.items():
+                                if isinstance(spschema, Mapping):
+                                    _walk_schema(spschema, f"{path}[].{spk}", str(spk))
+                    elif items.get("type") == "array":
+                        _walk_schema(items, f"{path}[]", prop_name)
+
+        for pk, pschema in out_props.items():
+            checked_keys.append(str(pk))
+            if isinstance(pschema, Mapping):
+                _walk_schema(pschema, f"output.{pk}", str(pk))
+            else:
+                violations.append(f"invalid_output_property_schema:{pk}")
+
+    # Verify synthesis prompt mentions every checked output key and enum value string
+    prompt_text = synthesis_prompt if synthesis_prompt is not None else _build_live_synthesis_prompt(spec)
+    for k in sorted(set(checked_keys)):
+        if k not in prompt_text:
+            violations.append(f"output_key_missing_from_prompt:{k}")
+    for ev in sorted(set(checked_enums)):
+        if ev not in prompt_text:
+            violations.append(f"enum_value_missing_from_prompt:{ev}")
+
+    return F13LintReport(
+        passed=len(violations) == 0,
+        capability_id=spec.capability_id,
+        violations=violations,
+        checked_keys=sorted(set(checked_keys)),
+        checked_enums=sorted(set(checked_enums)),
+    )
+
+
+def assert_f13_contract_valid(
+    spec: CapabilitySpec,
+    *,
+    synthesis_prompt: str | None = None,
+) -> F13LintReport:
+    """Fail-fast F13 contract assertion; raises F13SchemaContractError on any violation."""
+    report = lint_capability_spec_f13(spec, synthesis_prompt=synthesis_prompt)
+    if not report.passed:
+        raise F13SchemaContractError(
+            f"F13 schema-contract lint failed for {spec.capability_id!r}: {'; '.join(report.violations)}"
+        )
+    return report
 
 
 def load_falsification_ledger(path: Path) -> dict[str, Any]:
@@ -2270,6 +3190,451 @@ _REFERENCE_IMPLEMENTATIONS: dict[str, str] = {
             }
         '''
     ),
+    "rust_borrow_lifetime_graph": textwrap.dedent(
+        '''\
+        def analyze_borrow_lifetime_graph(events):
+            """Deterministic Rust borrow-checker aliasing & lifetime verifier."""
+            owners = set()
+            moved = set()
+            shared = {}
+            mut_ref = {}
+            ref_to_owner = {}
+            violations = []
+
+            for step, ev in enumerate(events or ()):
+                op = str(ev.get("op") or "")
+                owner = str(ev.get("owner") or "")
+                ref_name = str(ev.get("ref") or "")
+
+                if op == "declare":
+                    owners.add(owner)
+                    moved.discard(owner)
+                    shared.setdefault(owner, set())
+                elif op == "borrow_shared":
+                    if owner not in owners:
+                        violations.append({"type": "unknown_owner", "step": step, "owner": owner})
+                    elif owner in moved:
+                        violations.append({"type": "use_after_move", "step": step, "owner": owner})
+                    elif owner in mut_ref:
+                        violations.append({"type": "shared_while_mut_borrowed", "step": step, "owner": owner})
+                    else:
+                        shared.setdefault(owner, set()).add(ref_name)
+                        ref_to_owner[ref_name] = ("shared", owner)
+                elif op == "borrow_mut":
+                    if owner not in owners:
+                        violations.append({"type": "unknown_owner", "step": step, "owner": owner})
+                    elif owner in moved:
+                        violations.append({"type": "use_after_move", "step": step, "owner": owner})
+                    elif owner in mut_ref or shared.get(owner):
+                        violations.append({"type": "mut_while_borrowed", "step": step, "owner": owner})
+                    else:
+                        mut_ref[owner] = ref_name
+                        ref_to_owner[ref_name] = ("mut", owner)
+                elif op == "end_borrow":
+                    info = ref_to_owner.pop(ref_name, None)
+                    if info is not None:
+                        kind, ow = info
+                        if kind == "shared":
+                            shared.get(ow, set()).discard(ref_name)
+                        elif mut_ref.get(ow) == ref_name:
+                            mut_ref.pop(ow, None)
+                elif op == "move":
+                    if owner not in owners:
+                        violations.append({"type": "unknown_owner", "step": step, "owner": owner})
+                    elif owner in moved:
+                        violations.append({"type": "use_after_move", "step": step, "owner": owner})
+                    elif owner in mut_ref or shared.get(owner):
+                        violations.append({"type": "move_while_borrowed", "step": step, "owner": owner})
+                    else:
+                        moved.add(owner)
+                elif op == "use":
+                    if owner not in owners:
+                        violations.append({"type": "unknown_owner", "step": step, "owner": owner})
+                    elif owner in moved:
+                        violations.append({"type": "use_after_move", "step": step, "owner": owner})
+                elif op == "drop":
+                    if owner not in owners:
+                        violations.append({"type": "unknown_owner", "step": step, "owner": owner})
+                    elif owner in mut_ref or shared.get(owner):
+                        violations.append({"type": "drop_while_borrowed", "step": step, "owner": owner})
+                    else:
+                        moved.add(owner)
+
+            return {
+                "borrow_safe": len(violations) == 0,
+                "active_shared_borrows": {k: sorted(v) for k, v in sorted(shared.items()) if v},
+                "active_mut_borrows": {k: v for k, v in sorted(mut_ref.items())},
+                "moved_owners": sorted(moved),
+                "violations": violations,
+            }
+        '''
+    ),
+    "async_cancellation_safety": textwrap.dedent(
+        '''\
+        def check_async_cancellation_safety(steps):
+            """Analyze async task cancellation safety across await points."""
+            held = {}
+            dirty = set()
+            violations = []
+            leaked_at_await = set()
+            await_count = 0
+
+            for idx, st in enumerate(steps or ()):
+                op = str(st.get("op") or "")
+                name = str(st.get("name") or f"item_{idx}")
+                guarded = bool(st.get("has_drop_guard", False))
+
+                if op == "acquire_resource":
+                    held[name] = guarded
+                elif op == "release_resource":
+                    held.pop(name, None)
+                elif op == "mutate_shared":
+                    dirty.add(name)
+                elif op == "commit_state":
+                    if name == "*":
+                        dirty.clear()
+                    else:
+                        dirty.discard(name)
+                elif op == "await_point":
+                    await_count += 1
+                    for rname in sorted(held.keys()):
+                        if not held[rname]:
+                            leaked_at_await.add(rname)
+                            violations.append(
+                                {"type": "unguarded_resource_across_await", "step": idx, "name": rname}
+                            )
+                    for dname in sorted(dirty):
+                        violations.append(
+                            {"type": "partial_mutation_across_await", "step": idx, "name": dname}
+                        )
+
+            for rname in sorted(held.keys()):
+                if not held[rname]:
+                    violations.append(
+                        {"type": "unreleased_resource_at_exit", "step": len(steps or ()), "name": rname}
+                    )
+
+            return {
+                "cancel_safe": len(violations) == 0,
+                "await_points_checked": await_count,
+                "leaked_resources_at_await": sorted(leaked_at_await),
+                "violations": violations,
+            }
+        '''
+    ),
+    "sql_regex_taint_flow": textwrap.dedent(
+        '''\
+        import re
+
+        def analyze_sql_regex_taint_flow(
+            tainted_sources=(),
+            assignments=(),
+            sql_sinks=(),
+            regex_patterns=(),
+        ):
+            """Static SQL-injection taint propagation and nested-quantifier ReDoS detector."""
+            tainted = {str(s) for s in (tainted_sources or ())}
+            for asn in assignments or ():
+                dst = str(asn.get("dst") or "")
+                srcs = [str(x) for x in (asn.get("srcs") or ())]
+                sanitized = bool(asn.get("sanitized", False))
+                if not dst:
+                    continue
+                if sanitized:
+                    tainted.discard(dst)
+                elif any(s in tainted for s in srcs):
+                    tainted.add(dst)
+                else:
+                    tainted.discard(dst)
+
+            findings = []
+            for sink in sql_sinks or ():
+                var = str(sink.get("var") or "")
+                param = bool(sink.get("parameterized", False))
+                if var in tainted and not param:
+                    findings.append({"type": "sql_injection_taint", "target": var})
+
+            nested_quant_re = re.compile(r"\\([^()]*[+*][^()]*\\)[+*]|\\([^()]*\\{[^}]*\\}[^()]*\\)[+*]")
+            for pat in regex_patterns or ():
+                text = str(pat)
+                if nested_quant_re.search(text) is not None:
+                    findings.append({"type": "redos_nested_quantifier", "target": text})
+
+            return {
+                "safe": len(findings) == 0,
+                "tainted_vars": sorted(tainted),
+                "findings": findings,
+            }
+        '''
+    ),
+    "bitvector_endianness_bounds": textwrap.dedent(
+        '''\
+        def check_bitvector_endianness_bounds(buffer_len, fields):
+            """Validate binary field offsets, widths, alignment, overlap, and endianness encoding."""
+            buf_len = int(buffer_len)
+            violations = []
+            encoded_hex = {}
+            occupied = []
+
+            for f in fields or ():
+                name = str(f.get("name") or "")
+                off = int(f.get("offset", -1))
+                width = int(f.get("width_bytes", 0))
+                endian = str(f.get("endian") or "").lower()
+                val = int(f.get("value", 0))
+                align = int(f.get("align", 1))
+
+                field_ok = True
+                if width not in (1, 2, 4, 8) or endian not in ("big", "little"):
+                    violations.append({"type": "invalid_width_or_endian", "field": name})
+                    continue
+                if align > 1 and (off < 0 or off % align != 0):
+                    violations.append({"type": "misaligned_offset", "field": name})
+                    field_ok = False
+                if off < 0 or buf_len < 0 or off + width > buf_len:
+                    violations.append({"type": "out_of_bounds", "field": name})
+                    field_ok = False
+                max_u = (1 << (width * 8)) - 1
+                if val < 0 or val > max_u:
+                    violations.append({"type": "value_out_of_range", "field": name})
+                    field_ok = False
+                end = off + width
+                for prev_s, prev_e, _ in occupied:
+                    if off < prev_e and prev_s < end:
+                        violations.append({"type": "overlapping_fields", "field": name})
+                        field_ok = False
+                        break
+                if off >= 0 and width > 0:
+                    occupied.append((off, end, name))
+                if field_ok:
+                    encoded_hex[name] = val.to_bytes(width, byteorder=endian, signed=False).hex()
+
+            return {
+                "valid": len(violations) == 0,
+                "encoded_hex": encoded_hex,
+                "violations": violations,
+            }
+        '''
+    ),
+    "raft_quorum_invariants": textwrap.dedent(
+        '''\
+        def verify_raft_quorum_invariants(cluster_size, elections=(), logs=None):
+            """Verify Raft election safety, majority quorum votes, and log-matching invariants."""
+            n = int(cluster_size)
+            violations = []
+            if n < 1:
+                violations.append({"type": "invalid_cluster_size", "term": 0})
+                return {"invariants_hold": False, "quorum_size": 0, "violations": violations}
+
+            quorum = (n // 2) + 1
+            leaders_by_term = {}
+            for el in elections or ():
+                term = int(el.get("term", 0))
+                leader = str(el.get("leader") or "")
+                voters = sorted({str(v) for v in (el.get("voters") or ())})
+                if len(voters) < quorum:
+                    violations.append({"type": "insufficient_quorum_votes", "term": term})
+                prev = leaders_by_term.get(term)
+                if prev is not None and prev != leader:
+                    violations.append({"type": "split_brain_two_leaders", "term": term})
+                else:
+                    leaders_by_term[term] = leader
+
+            logs_map = logs or {}
+            node_ids = sorted(logs_map.keys())
+            for i in range(len(node_ids)):
+                for j in range(i + 1, len(node_ids)):
+                    la = logs_map[node_ids[i]] or []
+                    lb = logs_map[node_ids[j]] or []
+                    shared = min(len(la), len(lb))
+                    for idx in range(shared):
+                        ea, eb = la[idx], lb[idx]
+                        if int(ea.get("term", -1)) == int(eb.get("term", -2)):
+                            if ea.get("cmd") != eb.get("cmd"):
+                                violations.append({"type": "log_matching_mismatch", "term": int(ea.get("term", 0))})
+                            elif idx > 0 and (
+                                int(la[idx - 1].get("term", -1)) != int(lb[idx - 1].get("term", -2))
+                                or la[idx - 1].get("cmd") != lb[idx - 1].get("cmd")
+                            ):
+                                violations.append({"type": "log_matching_mismatch", "term": int(ea.get("term", 0))})
+
+            return {
+                "invariants_hold": len(violations) == 0,
+                "quorum_size": quorum,
+                "violations": violations,
+            }
+        '''
+    ),
+    "float_nan_ulp_safety": textwrap.dedent(
+        '''\
+        import math
+
+        def check_float_nan_ulp_safety(actual, expected, max_ulp=4):
+            """Verify IEEE-754 float64 NaN/Inf/signed-zero safety and ULP distance."""
+            act = [float(x) for x in actual]
+            exp = [float(x) for x in expected]
+            lim = int(max_ulp)
+            violations = []
+            max_obs = 0
+
+            if len(act) != len(exp):
+                violations.append({"type": "length_mismatch", "index": min(len(act), len(exp))})
+
+            def _ulp_dist(a, b, cap):
+                if a == b:
+                    return 0
+                if (a < 0.0 < b) or (b < 0.0 < a):
+                    return cap + 1
+                lo, hi = (a, b) if a < b else (b, a)
+                cur = lo
+                steps = 0
+                while cur < hi and steps <= cap:
+                    cur = math.nextafter(cur, math.inf)
+                    steps += 1
+                return steps
+
+            for i in range(min(len(act), len(exp))):
+                a, e = act[i], exp[i]
+                if math.isnan(a) or math.isnan(e):
+                    violations.append({"type": "nan_detected", "index": i})
+                    continue
+                if math.isinf(a) or math.isinf(e):
+                    violations.append({"type": "inf_detected", "index": i})
+                    continue
+                if a == 0.0 and e == 0.0:
+                    if math.copysign(1.0, a) != math.copysign(1.0, e):
+                        violations.append({"type": "sign_mismatch_on_zero", "index": i})
+                    continue
+                d = _ulp_dist(a, e, lim)
+                if d > max_obs:
+                    max_obs = d
+                if d > lim:
+                    violations.append({"type": "ulp_exceeded", "index": i})
+
+            return {
+                "safe": len(violations) == 0,
+                "max_observed_ulp": max_obs,
+                "violations": violations,
+            }
+        '''
+    ),
+    "memory_ordering_happens_before": textwrap.dedent(
+        '''\
+        from collections import deque
+
+        def verify_memory_ordering_happens_before(events):
+            """Verify release/acquire happens-before DAG and detect non-atomic data races."""
+            by_id = {}
+            by_thread = {}
+            for ev in events or ():
+                eid = str(ev["id"])
+                by_id[eid] = ev
+                by_thread.setdefault(str(ev["thread"]), []).append(ev)
+
+            edges = set()
+            adj = {eid: set() for eid in by_id}
+
+            for th, evs in by_thread.items():
+                ordered = sorted(evs, key=lambda x: (int(x["seq"]), str(x["id"])))
+                for i in range(len(ordered) - 1):
+                    u, v = str(ordered[i]["id"]), str(ordered[i + 1]["id"])
+                    edges.add((u, v))
+                    adj[u].add(v)
+
+            for eid, ev in by_id.items():
+                if str(ev.get("op")) == "load_acquire" and ev.get("sync_from"):
+                    src = str(ev["sync_from"])
+                    src_ev = by_id.get(src)
+                    if src_ev and str(src_ev.get("op")) == "store_release" and src_ev.get("loc") == ev.get("loc"):
+                        edges.add((src, eid))
+                        adj[src].add(eid)
+
+            def _reaches(start, target):
+                seen = {start}
+                q = deque([start])
+                while q:
+                    cur = q.popleft()
+                    if cur == target:
+                        return True
+                    for nxt in adj.get(cur, ()):
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            q.append(nxt)
+                return False
+
+            non_atomic_ops = {"read", "write"}
+            ids_sorted = sorted(by_id.keys())
+            races = []
+            for i in range(len(ids_sorted)):
+                for j in range(i + 1, len(ids_sorted)):
+                    a_id, b_id = ids_sorted[i], ids_sorted[j]
+                    ea, eb = by_id[a_id], by_id[b_id]
+                    if ea.get("loc") != eb.get("loc"):
+                        continue
+                    op_a, op_b = str(ea.get("op")), str(eb.get("op"))
+                    if op_a not in non_atomic_ops or op_b not in non_atomic_ops:
+                        continue
+                    if op_a == "read" and op_b == "read":
+                        continue
+                    if _reaches(a_id, b_id) or _reaches(b_id, a_id):
+                        continue
+                    rtype = "write_write_race" if (op_a == "write" and op_b == "write") else "read_write_race"
+                    races.append({"type": rtype, "loc": str(ea["loc"]), "event_a": a_id, "event_b": b_id})
+
+            return {
+                "race_free": len(races) == 0,
+                "happens_before_edges": [[u, v] for u, v in sorted(edges)],
+                "data_races": races,
+            }
+        '''
+    ),
+    "fsm_safety_reachability": textwrap.dedent(
+        '''\
+        from collections import deque
+
+        def analyze_fsm_safety_reachability(initial_state, transitions, unsafe_states=()):
+            """BFS safety reachability, shortest counterexample, and trap-state detector."""
+            start = str(initial_state)
+            unsafe = {str(s) for s in (unsafe_states or ())}
+            adj = {}
+            for tr in transitions or ():
+                if len(tr) >= 3:
+                    src, dst = str(tr[0]), str(tr[2])
+                    adj.setdefault(src, set()).add(dst)
+
+            parent = {start: None}
+            q = deque([start])
+            first_unsafe = start if start in unsafe else None
+
+            while q:
+                cur = q.popleft()
+                for nxt in sorted(adj.get(cur, ())):
+                    if nxt not in parent:
+                        parent[nxt] = cur
+                        if first_unsafe is None and nxt in unsafe:
+                            first_unsafe = nxt
+                        q.append(nxt)
+
+            reachable = sorted(parent.keys())
+            traps = sorted(s for s in reachable if not adj.get(s))
+            cex = []
+            if first_unsafe is not None:
+                cur = first_unsafe
+                while cur is not None:
+                    cex.append(cur)
+                    cur = parent[cur]
+                cex.reverse()
+
+            is_safe = first_unsafe is None
+            return {
+                "status": "SAFE" if is_safe else "UNSAFE_REACHABLE",
+                "is_safe": is_safe,
+                "reachable_states": reachable,
+                "trap_states": traps,
+                "counterexample_path": cex,
+            }
+        '''
+    ),
 }
 
 
@@ -2563,6 +3928,7 @@ def synthesize_capability_source(
     spec: CapabilitySpec,
     *,
     mode: str = "deterministic",
+    language: str | None = None,
     dev_url: str = DEFAULT_DEV_URL,
     ready_json_path: Path = DEFAULT_DEV_READY_JSON,
     live_http_fn: Callable[[str, str], tuple[Any, ...]] | None = None,
@@ -2576,13 +3942,48 @@ def synthesize_capability_source(
     gemini_timeout_sec: float = DEFAULT_GEMINI_HTTP_TIMEOUT_SEC,
     gemini_backoff_base_sec: float = 1.0,
 ) -> SynthesisCandidate:
-    """Step 3: Synthesize executable Python module source and run static AST safety scan.
+    """Step 3: Synthesize executable Python (or Rust) module source and run static safety scan.
 
     Unconditionally validates ``dev_url`` to hard-block prod GPU 1 (``:18307``).
     """
     # Always enforce prod GPU 1 block even before inspecting mode
     validate_endpoint_url(dev_url)
     t0 = time.monotonic()
+    target_lang = str(language or spec.language or "python").strip().lower()
+    if target_lang not in ("python", "rust"):
+        raise ValueError(f"Unsupported synthesis language: {target_lang!r}")
+
+    if target_lang == "rust":
+        if custom_source_overrides and spec.cluster_id in custom_source_overrides:
+            rust_src = custom_source_overrides[spec.cluster_id]
+            gen_mode = "override"
+            model_id = "custom-override-rust"
+        elif mode == "deterministic":
+            if spec.cluster_id not in _RUST_REFERENCE_IMPLEMENTATIONS:
+                raise ValueError(f"No deterministic Rust reference implementation for {spec.cluster_id!r}")
+            rust_src = _RUST_REFERENCE_IMPLEMENTATIONS[spec.cluster_id]
+            gen_mode = "deterministic_rust"
+            model_id = "cere-deterministic-rust-reference-v1"
+        else:
+            assert_f13_contract_valid(spec)
+            raise ValueError(f"Live Rust synthesis requires custom_source_overrides or deterministic mode (got mode={mode!r})")
+        rs_safety = scan_rust_safety(rust_src)
+        ast_report = ASTSafetyReport(
+            safe=bool(rs_safety["safe"]),
+            violations=list(rs_safety["violations"]),
+            imported_modules=[],
+            defined_functions=list(rs_safety["defined_functions"]),
+            source_sha256=sha256_text(rust_src),
+        )
+        return SynthesisCandidate(
+            spec=spec,
+            source_code=rust_src,
+            source_sha256=ast_report.source_sha256,
+            generation_mode=gen_mode,
+            model_id=model_id,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            ast_safety=ast_report,
+        )
 
     if custom_source_overrides and spec.cluster_id in custom_source_overrides:
         source = custom_source_overrides[spec.cluster_id]
@@ -2613,6 +4014,8 @@ def synthesize_capability_source(
         )
 
     if mode == "live":
+        # Wave 2 (#1113): Fail-fast F13 Schema-Contract Linter BEFORE any LLM call!
+        assert_f13_contract_valid(spec)
         prompt = prompt_override if prompt_override is not None else _build_live_synthesis_prompt(spec)
         live_error: str | None = None
         source = ""
@@ -2661,6 +4064,8 @@ def synthesize_capability_source(
         )
 
     if mode == "gemini":
+        # Wave 2 (#1113): Fail-fast F13 Schema-Contract Linter BEFORE any Gemini call!
+        assert_f13_contract_valid(spec)
         prompt = prompt_override if prompt_override is not None else _build_live_synthesis_prompt(spec)
         live_error = None
         source = ""
@@ -2782,6 +4187,79 @@ _MUTANT_IMPLEMENTATIONS: dict[str, str] = {
                 "result_bounds": {k: list(v) for k, v in inputs.items()},
                 "violations": [],
                 "safe_operations_count": len(operations),
+            }
+        """
+    ),
+    "rust_borrow_lifetime_graph": textwrap.dedent(
+        """\
+        def analyze_borrow_lifetime_graph(events):
+            # Defective mutant: ignores aliasing conflicts and use-after-move
+            return {
+                "borrow_safe": True,
+                "active_shared_borrows": {},
+                "active_mut_borrows": {},
+                "moved_owners": [],
+                "violations": [],
+            }
+        """
+    ),
+    "async_cancellation_safety": textwrap.dedent(
+        """\
+        def check_async_cancellation_safety(steps):
+            # Defective mutant: assumes all resources have drop guards
+            return {
+                "cancel_safe": True,
+                "await_points_checked": 0,
+                "leaked_resources_at_await": [],
+                "violations": [],
+            }
+        """
+    ),
+    "sql_regex_taint_flow": textwrap.dedent(
+        """\
+        def analyze_sql_regex_taint_flow(tainted_sources=(), assignments=(), sql_sinks=(), regex_patterns=()):
+            # Defective mutant: ignores taint propagation and ReDoS
+            return {"safe": True, "tainted_vars": [], "findings": []}
+        """
+    ),
+    "bitvector_endianness_bounds": textwrap.dedent(
+        """\
+        def check_bitvector_endianness_bounds(buffer_len, fields):
+            # Defective mutant: ignores alignment, bounds, and overlap checks
+            return {"valid": True, "encoded_hex": {}, "violations": []}
+        """
+    ),
+    "raft_quorum_invariants": textwrap.dedent(
+        """\
+        def verify_raft_quorum_invariants(cluster_size, elections=(), logs=None):
+            # Defective mutant: always says invariants hold
+            return {"invariants_hold": True, "quorum_size": cluster_size // 2, "violations": []}
+        """
+    ),
+    "float_nan_ulp_safety": textwrap.dedent(
+        """\
+        def check_float_nan_ulp_safety(actual, expected, max_ulp=4):
+            # Defective mutant: ignores NaN, Inf, and ULP bounds
+            return {"safe": True, "max_observed_ulp": 0, "violations": []}
+        """
+    ),
+    "memory_ordering_happens_before": textwrap.dedent(
+        """\
+        def verify_memory_ordering_happens_before(events):
+            # Defective mutant: reports zero data races
+            return {"race_free": True, "happens_before_edges": [], "data_races": []}
+        """
+    ),
+    "fsm_safety_reachability": textwrap.dedent(
+        """\
+        def analyze_fsm_safety_reachability(initial_state, transitions, unsafe_states=()):
+            # Defective mutant: never explores transitions beyond initial_state
+            return {
+                "status": "SAFE",
+                "is_safe": True,
+                "reachable_states": [str(initial_state)],
+                "trap_states": [],
+                "counterexample_path": [],
             }
         """
     ),
@@ -2980,6 +4458,8 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
                 ("unseen_6_neg", lambda: fn(intervals={"x": [2, 6]}, operations=[{"op": "neg", "arg": "x", "out": "nx"}], invariant={"var": "nx", "op": "in_range", "lo": -6, "hi": -2}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["nx"] == [-6.0, -2.0]),
                 ("unseen_7_refuted_strict_lt", lambda: fn(intervals={"x": [0, 5]}, operations=[], invariant={"var": "x", "op": "<", "value": 0}), lambda r: r["status"] == "REFUTED"),
                 ("unseen_8_missing_inv_var", lambda: fn(intervals={"x": [0, 1]}, operations=[], invariant={"var": "does_not_exist", "op": ">=", "value": 0}), lambda r: r["status"] == "INVALID"),
+                ("unseen_9_abs_strictly_negative", lambda: fn(intervals={"x": [-5, -2]}, operations=[{"op": "abs", "arg": "x", "out": "a"}], invariant={"var": "a", "op": "in_range", "lo": 2, "hi": 5}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["a"] == [2.0, 5.0]),
+                ("unseen_10_inline_interval_operand", lambda: fn(intervals={"x": [1, 2]}, operations=[{"op": "add", "lhs": "x", "rhs": [3, 4], "out": "s"}], invariant={"var": "s", "op": "in_range", "lo": 4, "hi": 6}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["s"] == [4.0, 6.0]),
             ]
             passed = 0
             failed = []
@@ -3215,6 +4695,471 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
         print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
         '''
     ),
+    "rust_borrow_lifetime_graph": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "analyze_borrow_lifetime_graph")
+
+        def run_unit():
+            checks = [
+                ("u1_clean_shared", lambda: fn([{"op": "declare", "owner": "x"}, {"op": "borrow_shared", "owner": "x", "ref": "r1"}, {"op": "borrow_shared", "owner": "x", "ref": "r2"}, {"op": "end_borrow", "owner": "x", "ref": "r1"}]), lambda r: r["borrow_safe"] is True and r["active_shared_borrows"] == {"x": ["r2"]}),
+                ("u2_mut_while_shared", lambda: fn([{"op": "declare", "owner": "x"}, {"op": "borrow_shared", "owner": "x", "ref": "r1"}, {"op": "borrow_mut", "owner": "x", "ref": "m1"}]), lambda r: r["borrow_safe"] is False and any(v["type"] == "mut_while_borrowed" for v in r["violations"])),
+                ("u3_shared_while_mut", lambda: fn([{"op": "declare", "owner": "x"}, {"op": "borrow_mut", "owner": "x", "ref": "m1"}, {"op": "borrow_shared", "owner": "x", "ref": "r1"}]), lambda r: r["borrow_safe"] is False and any(v["type"] == "shared_while_mut_borrowed" for v in r["violations"])),
+                ("u4_use_after_move", lambda: fn([{"op": "declare", "owner": "x"}, {"op": "move", "owner": "x"}, {"op": "use", "owner": "x"}]), lambda r: r["borrow_safe"] is False and any(v["type"] == "use_after_move" for v in r["violations"]) and "x" in r["moved_owners"]),
+                ("u5_drop_while_borrowed", lambda: fn([{"op": "declare", "owner": "x"}, {"op": "borrow_shared", "owner": "x", "ref": "r1"}, {"op": "drop", "owner": "x"}]), lambda r: r["borrow_safe"] is False and any(v["type"] == "drop_while_borrowed" for v in r["violations"])),
+                ("u6_reborrow_after_end", lambda: fn([{"op": "declare", "owner": "x"}, {"op": "borrow_mut", "owner": "x", "ref": "m1"}, {"op": "end_borrow", "owner": "x", "ref": "m1"}, {"op": "borrow_shared", "owner": "x", "ref": "r1"}]), lambda r: r["borrow_safe"] is True and r["active_mut_borrows"] == {}),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                try:
+                    res = call()
+                    if pred(res): p += 1
+                    else: failed.append(f"{lbl}: {res!r}"[:200])
+                except Exception as exc:
+                    failed.append(f"{lbl}: {exc}")
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(111201)
+            p, failed = 0, []
+            for i in range(n_cases):
+                owner = f"v{i}"
+                if i % 2 == 0:
+                    k = rng.randint(1, 4)
+                    evs = [{"op": "declare", "owner": owner}]
+                    for j in range(k):
+                        evs.append({"op": "borrow_shared", "owner": owner, "ref": f"r{j}"})
+                    for j in range(k):
+                        evs.append({"op": "end_borrow", "owner": owner, "ref": f"r{j}"})
+                    evs.append({"op": "borrow_mut", "owner": owner, "ref": "m0"})
+                    r = fn(evs)
+                    ok = r["borrow_safe"] is True and r["active_mut_borrows"] == {owner: "m0"}
+                else:
+                    evs = [{"op": "declare", "owner": owner}, {"op": "borrow_mut", "owner": owner, "ref": "m0"}, {"op": "move", "owner": owner}]
+                    r = fn(evs)
+                    ok = r["borrow_safe"] is False and any(v["type"] == "move_while_borrowed" for v in r["violations"])
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_unknown_owner", lambda: fn([{"op": "use", "owner": "ghost"}]), lambda r: r["borrow_safe"] is False and r["violations"][0]["type"] == "unknown_owner"),
+                ("un2_double_mut", lambda: fn([{"op": "declare", "owner": "a"}, {"op": "borrow_mut", "owner": "a", "ref": "m1"}, {"op": "borrow_mut", "owner": "a", "ref": "m2"}]), lambda r: r["borrow_safe"] is False and r["violations"][0]["type"] == "mut_while_borrowed"),
+                ("un3_independent_owners", lambda: fn([{"op": "declare", "owner": "a"}, {"op": "declare", "owner": "b"}, {"op": "borrow_mut", "owner": "a", "ref": "ma"}, {"op": "borrow_mut", "owner": "b", "ref": "mb"}]), lambda r: r["borrow_safe"] is True),
+                ("un4_move_after_end_borrow", lambda: fn([{"op": "declare", "owner": "a"}, {"op": "borrow_shared", "owner": "a", "ref": "ra"}, {"op": "end_borrow", "owner": "a", "ref": "ra"}, {"op": "move", "owner": "a"}]), lambda r: r["borrow_safe"] is True and r["moved_owners"] == ["a"]),
+                ("un5_borrow_after_move", lambda: fn([{"op": "declare", "owner": "a"}, {"op": "move", "owner": "a"}, {"op": "borrow_shared", "owner": "a", "ref": "r"}]), lambda r: r["borrow_safe"] is False and r["violations"][0]["type"] == "use_after_move"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "async_cancellation_safety": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "check_async_cancellation_safety")
+
+        def run_unit():
+            checks = [
+                ("u1_guarded_safe", lambda: fn([{"op": "acquire_resource", "name": "fd1", "has_drop_guard": True}, {"op": "await_point"}, {"op": "release_resource", "name": "fd1"}]), lambda r: r["cancel_safe"] is True and r["await_points_checked"] == 1),
+                ("u2_unguarded_leak", lambda: fn([{"op": "acquire_resource", "name": "sock", "has_drop_guard": False}, {"op": "await_point"}, {"op": "release_resource", "name": "sock"}]), lambda r: r["cancel_safe"] is False and "sock" in r["leaked_resources_at_await"] and any(v["type"] == "unguarded_resource_across_await" for v in r["violations"])),
+                ("u3_partial_mut", lambda: fn([{"op": "mutate_shared", "name": "cache"}, {"op": "await_point"}, {"op": "commit_state", "name": "cache"}]), lambda r: r["cancel_safe"] is False and any(v["type"] == "partial_mutation_across_await" for v in r["violations"])),
+                ("u4_commit_before_await", lambda: fn([{"op": "mutate_shared", "name": "cache"}, {"op": "commit_state", "name": "cache"}, {"op": "await_point"}]), lambda r: r["cancel_safe"] is True),
+                ("u5_unreleased_exit", lambda: fn([{"op": "acquire_resource", "name": "lock", "has_drop_guard": False}]), lambda r: r["cancel_safe"] is False and any(v["type"] == "unreleased_resource_at_exit" for v in r["violations"])),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(111202)
+            p, failed = 0, []
+            for i in range(n_cases):
+                guarded = (i % 2 == 0)
+                steps = [
+                    {"op": "acquire_resource", "name": f"r{i}", "has_drop_guard": guarded},
+                    {"op": "await_point"},
+                    {"op": "release_resource", "name": f"r{i}"},
+                ]
+                r = fn(steps)
+                ok = (r["cancel_safe"] is guarded) and (r["await_points_checked"] == 1)
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_empty", lambda: fn([]), lambda r: r["cancel_safe"] is True and r["await_points_checked"] == 0),
+                ("un2_wildcard_commit", lambda: fn([{"op": "mutate_shared", "name": "a"}, {"op": "mutate_shared", "name": "b"}, {"op": "commit_state", "name": "*"}, {"op": "await_point"}]), lambda r: r["cancel_safe"] is True),
+                ("un3_release_before_await", lambda: fn([{"op": "acquire_resource", "name": "tmp", "has_drop_guard": False}, {"op": "release_resource", "name": "tmp"}, {"op": "await_point"}]), lambda r: r["cancel_safe"] is True),
+                ("un4_two_awaits", lambda: fn([{"op": "acquire_resource", "name": "h", "has_drop_guard": False}, {"op": "await_point"}, {"op": "await_point"}, {"op": "release_resource", "name": "h"}]), lambda r: r["cancel_safe"] is False and r["await_points_checked"] == 2 and r["leaked_resources_at_await"] == ["h"]),
+                ("un5_guarded_exit_ok", lambda: fn([{"op": "acquire_resource", "name": "raii", "has_drop_guard": True}]), lambda r: r["cancel_safe"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "sql_regex_taint_flow": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "analyze_sql_regex_taint_flow")
+
+        def run_unit():
+            checks = [
+                ("u1_sqli_propagated", lambda: fn(tainted_sources=["user_in"], assignments=[{"dst": "q", "srcs": ["user_in"], "sanitized": False}], sql_sinks=[{"var": "q", "parameterized": False}]), lambda r: r["safe"] is False and r["findings"][0]["type"] == "sql_injection_taint" and "q" in r["tainted_vars"]),
+                ("u2_sanitized_safe", lambda: fn(tainted_sources=["user_in"], assignments=[{"dst": "q", "srcs": ["user_in"], "sanitized": True}], sql_sinks=[{"var": "q", "parameterized": False}]), lambda r: r["safe"] is True and "q" not in r["tainted_vars"]),
+                ("u3_parameterized_safe", lambda: fn(tainted_sources=["user_in"], sql_sinks=[{"var": "user_in", "parameterized": True}]), lambda r: r["safe"] is True),
+                ("u4_redos_nested", lambda: fn(regex_patterns=["(a+)+$"]), lambda r: r["safe"] is False and r["findings"][0]["type"] == "redos_nested_quantifier"),
+                ("u5_linear_regex_safe", lambda: fn(regex_patterns=["^[a-z0-9_]+$"]), lambda r: r["safe"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            p, failed = 0, []
+            for i in range(n_cases):
+                if i % 2 == 0:
+                    r = fn(tainted_sources=[f"s{i}"], assignments=[{"dst": f"v{i}", "srcs": [f"s{i}"], "sanitized": False}], sql_sinks=[{"var": f"v{i}", "parameterized": False}])
+                    ok = r["safe"] is False and len(r["findings"]) == 1
+                else:
+                    r = fn(tainted_sources=[f"s{i}"], assignments=[{"dst": f"v{i}", "srcs": [f"s{i}"], "sanitized": True}], sql_sinks=[{"var": f"v{i}", "parameterized": False}], regex_patterns=["^[a-z]+$"])
+                    ok = r["safe"] is True and r["findings"] == []
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_empty", lambda: fn(), lambda r: r["safe"] is True and r["tainted_vars"] == [] and r["findings"] == []),
+                ("un2_overwrite_clean", lambda: fn(tainted_sources=["x"], assignments=[{"dst": "x", "srcs": ["const_ok"], "sanitized": False}], sql_sinks=[{"var": "x", "parameterized": False}]), lambda r: r["safe"] is True),
+                ("un3_braced_redos", lambda: fn(regex_patterns=["(a{1,5})+b"]), lambda r: r["safe"] is False and r["findings"][0]["type"] == "redos_nested_quantifier"),
+                ("un4_two_hop", lambda: fn(tainted_sources=["u"], assignments=[{"dst": "a", "srcs": ["u"]}, {"dst": "b", "srcs": ["a"]}], sql_sinks=[{"var": "b", "parameterized": False}]), lambda r: r["safe"] is False),
+                ("un5_both_sqli_and_redos", lambda: fn(tainted_sources=["u"], sql_sinks=[{"var": "u", "parameterized": False}], regex_patterns=["(.*)*x"]), lambda r: r["safe"] is False and len(r["findings"]) == 2),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "bitvector_endianness_bounds": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "check_bitvector_endianness_bounds")
+
+        def run_unit():
+            checks = [
+                ("u1_valid_be_le", lambda: fn(8, [{"name": "hdr", "offset": 0, "width_bytes": 4, "endian": "big", "value": 0x01020304, "align": 4}, {"name": "len", "offset": 4, "width_bytes": 2, "endian": "little", "value": 0x1234, "align": 2}]), lambda r: r["valid"] is True and r["encoded_hex"] == {"hdr": "01020304", "len": "3412"}),
+                ("u2_oob", lambda: fn(4, [{"name": "x", "offset": 2, "width_bytes": 4, "endian": "big", "value": 1}]), lambda r: r["valid"] is False and any(v["type"] == "out_of_bounds" for v in r["violations"])),
+                ("u3_misaligned", lambda: fn(8, [{"name": "x", "offset": 1, "width_bytes": 4, "endian": "big", "value": 1, "align": 4}]), lambda r: r["valid"] is False and any(v["type"] == "misaligned_offset" for v in r["violations"])),
+                ("u4_val_oor", lambda: fn(4, [{"name": "b", "offset": 0, "width_bytes": 1, "endian": "big", "value": 256}]), lambda r: r["valid"] is False and any(v["type"] == "value_out_of_range" for v in r["violations"])),
+                ("u5_overlap", lambda: fn(8, [{"name": "a", "offset": 0, "width_bytes": 4, "endian": "big", "value": 1}, {"name": "b", "offset": 2, "width_bytes": 2, "endian": "big", "value": 2}]), lambda r: r["valid"] is False and any(v["type"] == "overlapping_fields" for v in r["violations"])),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(111204)
+            p, failed = 0, []
+            for i in range(n_cases):
+                w = rng.choice([1, 2, 4, 8])
+                end = rng.choice(["big", "little"])
+                val = rng.randint(0, (1 << (w * 8)) - 1)
+                r = fn(w * 2, [{"name": "f", "offset": w, "width_bytes": w, "endian": end, "value": val, "align": w}])
+                ok = r["valid"] is True and r["encoded_hex"]["f"] == val.to_bytes(w, end).hex()
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_bad_width", lambda: fn(8, [{"name": "z", "offset": 0, "width_bytes": 3, "endian": "big", "value": 1}]), lambda r: r["valid"] is False and r["violations"][0]["type"] == "invalid_width_or_endian"),
+                ("un2_neg_val", lambda: fn(8, [{"name": "z", "offset": 0, "width_bytes": 2, "endian": "little", "value": -1}]), lambda r: r["valid"] is False and r["violations"][0]["type"] == "value_out_of_range"),
+                ("un3_u64_max", lambda: fn(8, [{"name": "m", "offset": 0, "width_bytes": 8, "endian": "big", "value": (1 << 64) - 1, "align": 8}]), lambda r: r["valid"] is True and r["encoded_hex"]["m"] == "ffffffffffffffff"),
+                ("un4_adjacent_ok", lambda: fn(4, [{"name": "a", "offset": 0, "width_bytes": 2, "endian": "big", "value": 1}, {"name": "b", "offset": 2, "width_bytes": 2, "endian": "big", "value": 2}]), lambda r: r["valid"] is True),
+                ("un5_empty", lambda: fn(0, []), lambda r: r["valid"] is True and r["encoded_hex"] == {}),
+                ("un6_missing_offset_oob", lambda: fn(8, [{"name": "no_off", "width_bytes": 2, "endian": "big", "value": 1}]), lambda r: r["valid"] is False and any(v["type"] == "out_of_bounds" for v in r["violations"])),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "raft_quorum_invariants": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "verify_raft_quorum_invariants")
+
+        def run_unit():
+            checks = [
+                ("u1_clean_election", lambda: fn(5, elections=[{"term": 1, "leader": "n1", "voters": ["n1", "n2", "n3"]}]), lambda r: r["invariants_hold"] is True and r["quorum_size"] == 3),
+                ("u2_split_brain", lambda: fn(5, elections=[{"term": 2, "leader": "n1", "voters": ["n1", "n2", "n3"]}, {"term": 2, "leader": "n4", "voters": ["n3", "n4", "n5"]}]), lambda r: r["invariants_hold"] is False and any(v["type"] == "split_brain_two_leaders" for v in r["violations"])),
+                ("u3_low_quorum", lambda: fn(5, elections=[{"term": 1, "leader": "n1", "voters": ["n1", "n2"]}]), lambda r: r["invariants_hold"] is False and any(v["type"] == "insufficient_quorum_votes" for v in r["violations"])),
+                ("u4_log_mismatch", lambda: fn(3, logs={"n1": [{"term": 1, "cmd": "a"}], "n2": [{"term": 1, "cmd": "b"}]}), lambda r: r["invariants_hold"] is False and any(v["type"] == "log_matching_mismatch" for v in r["violations"])),
+                ("u5_invalid_size", lambda: fn(0), lambda r: r["invariants_hold"] is False and r["violations"][0]["type"] == "invalid_cluster_size"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(111205)
+            p, failed = 0, []
+            for i in range(n_cases):
+                n = rng.choice([3, 5, 7])
+                q = (n // 2) + 1
+                if i % 2 == 0:
+                    voters = [f"n{k}" for k in range(q)]
+                    r = fn(n, elections=[{"term": i + 1, "leader": "n0", "voters": voters}])
+                    ok = r["invariants_hold"] is True and r["quorum_size"] == q
+                else:
+                    voters = [f"n{k}" for k in range(q - 1)]
+                    r = fn(n, elections=[{"term": i + 1, "leader": "n0", "voters": voters}])
+                    ok = r["invariants_hold"] is False
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_dup_voters_dont_count", lambda: fn(3, elections=[{"term": 1, "leader": "n1", "voters": ["n1", "n1"]}]), lambda r: r["invariants_hold"] is False),
+                ("un2_prefix_mismatch", lambda: fn(3, logs={"a": [{"term": 1, "cmd": "x"}, {"term": 2, "cmd": "y"}], "b": [{"term": 1, "cmd": "z"}, {"term": 2, "cmd": "y"}]}), lambda r: r["invariants_hold"] is False and any(v["type"] == "log_matching_mismatch" for v in r["violations"])),
+                ("un3_matching_logs", lambda: fn(3, logs={"a": [{"term": 1, "cmd": "x"}, {"term": 2, "cmd": "y"}], "b": [{"term": 1, "cmd": "x"}]}), lambda r: r["invariants_hold"] is True),
+                ("un4_single_node", lambda: fn(1, elections=[{"term": 1, "leader": "n0", "voters": ["n0"]}]), lambda r: r["invariants_hold"] is True and r["quorum_size"] == 1),
+                ("un5_different_terms_ok", lambda: fn(3, elections=[{"term": 1, "leader": "n1", "voters": ["n1", "n2"]}, {"term": 2, "leader": "n2", "voters": ["n2", "n3"]}]), lambda r: r["invariants_hold"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "float_nan_ulp_safety": textwrap.dedent(
+        '''\
+        import json, math, random, sys
+        import candidate
+        fn = getattr(candidate, "check_float_nan_ulp_safety")
+
+        def run_unit():
+            one_p = math.nextafter(1.0, math.inf)
+            checks = [
+                ("u1_exact_safe", lambda: fn([1.0, one_p], [1.0, 1.0], max_ulp=2), lambda r: r["safe"] is True and r["max_observed_ulp"] == 1),
+                ("u2_nan", lambda: fn([float("nan")], [1.0]), lambda r: r["safe"] is False and r["violations"][0]["type"] == "nan_detected"),
+                ("u3_inf", lambda: fn([float("inf")], [1.0]), lambda r: r["safe"] is False and r["violations"][0]["type"] == "inf_detected"),
+                ("u4_ulp_exceeded", lambda: fn([1.0], [1.001], max_ulp=2), lambda r: r["safe"] is False and r["violations"][0]["type"] == "ulp_exceeded"),
+                ("u5_signed_zero", lambda: fn([-0.0], [0.0]), lambda r: r["safe"] is False and r["violations"][0]["type"] == "sign_mismatch_on_zero"),
+                ("u6_len_mismatch", lambda: fn([1.0], [1.0, 2.0]), lambda r: r["safe"] is False and r["violations"][0]["type"] == "length_mismatch"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(111206)
+            p, failed = 0, []
+            for i in range(n_cases):
+                base = rng.uniform(0.5, 100.0)
+                cur = base
+                steps = rng.randint(0, 3)
+                for _ in range(steps):
+                    cur = math.nextafter(cur, math.inf)
+                r = fn([cur], [base], max_ulp=3)
+                ok = r["safe"] is True and r["max_observed_ulp"] == steps
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_empty", lambda: fn([], []), lambda r: r["safe"] is True and r["max_observed_ulp"] == 0),
+                ("un2_neg_zero_match", lambda: fn([-0.0], [-0.0]), lambda r: r["safe"] is True),
+                ("un3_neg_inf", lambda: fn([float("-inf")], [0.0]), lambda r: r["safe"] is False and r["violations"][0]["type"] == "inf_detected"),
+                ("un4_opposite_signs", lambda: fn([-1e-10], [1e-10], max_ulp=2), lambda r: r["safe"] is False and r["violations"][0]["type"] == "ulp_exceeded"),
+                ("un5_expected_nan", lambda: fn([1.0], [float("nan")]), lambda r: r["safe"] is False and r["violations"][0]["type"] == "nan_detected"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "memory_ordering_happens_before": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "verify_memory_ordering_happens_before")
+
+        def run_unit():
+            checks = [
+                ("u1_rel_acq_safe", lambda: fn([{"id": "w1", "thread": "T1", "seq": 1, "op": "write", "loc": "data"}, {"id": "sr", "thread": "T1", "seq": 2, "op": "store_release", "loc": "flag"}, {"id": "la", "thread": "T2", "seq": 1, "op": "load_acquire", "loc": "flag", "sync_from": "sr"}, {"id": "r1", "thread": "T2", "seq": 2, "op": "read", "loc": "data"}]), lambda r: r["race_free"] is True and ["sr", "la"] in r["happens_before_edges"]),
+                ("u2_rw_race", lambda: fn([{"id": "w1", "thread": "T1", "seq": 1, "op": "write", "loc": "data"}, {"id": "r1", "thread": "T2", "seq": 1, "op": "read", "loc": "data"}]), lambda r: r["race_free"] is False and r["data_races"][0]["type"] == "read_write_race"),
+                ("u3_ww_race", lambda: fn([{"id": "w1", "thread": "T1", "seq": 1, "op": "write", "loc": "x"}, {"id": "w2", "thread": "T2", "seq": 1, "op": "write", "loc": "x"}]), lambda r: r["race_free"] is False and r["data_races"][0]["type"] == "write_write_race"),
+                ("u4_concurrent_reads_ok", lambda: fn([{"id": "r1", "thread": "T1", "seq": 1, "op": "read", "loc": "x"}, {"id": "r2", "thread": "T2", "seq": 1, "op": "read", "loc": "x"}]), lambda r: r["race_free"] is True),
+                ("u5_same_thread_ordered", lambda: fn([{"id": "w1", "thread": "T1", "seq": 1, "op": "write", "loc": "x"}, {"id": "w2", "thread": "T1", "seq": 2, "op": "write", "loc": "x"}]), lambda r: r["race_free"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            p, failed = 0, []
+            for i in range(n_cases):
+                synced = (i % 2 == 0)
+                evs = [
+                    {"id": "w", "thread": "T1", "seq": 1, "op": "write", "loc": "d"},
+                    {"id": "sr", "thread": "T1", "seq": 2, "op": "store_release", "loc": "f"},
+                    {"id": "la", "thread": "T2", "seq": 1, "op": "load_acquire", "loc": "f", "sync_from": "sr" if synced else ""},
+                    {"id": "r", "thread": "T2", "seq": 2, "op": "read", "loc": "d"},
+                ]
+                r = fn(evs)
+                ok = r["race_free"] is synced
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_empty", lambda: fn([]), lambda r: r["race_free"] is True and r["happens_before_edges"] == []),
+                ("un2_wrong_sync_loc", lambda: fn([{"id": "w", "thread": "T1", "seq": 1, "op": "write", "loc": "d"}, {"id": "sr", "thread": "T1", "seq": 2, "op": "store_release", "loc": "f1"}, {"id": "la", "thread": "T2", "seq": 1, "op": "load_acquire", "loc": "f2", "sync_from": "sr"}, {"id": "r", "thread": "T2", "seq": 2, "op": "read", "loc": "d"}]), lambda r: r["race_free"] is False),
+                ("un3_diff_locs_ok", lambda: fn([{"id": "w1", "thread": "T1", "seq": 1, "op": "write", "loc": "a"}, {"id": "w2", "thread": "T2", "seq": 1, "op": "write", "loc": "b"}]), lambda r: r["race_free"] is True),
+                ("un4_transitive_3thread", lambda: fn([{"id": "w", "thread": "T1", "seq": 1, "op": "write", "loc": "d"}, {"id": "s1", "thread": "T1", "seq": 2, "op": "store_release", "loc": "f1"}, {"id": "a1", "thread": "T2", "seq": 1, "op": "load_acquire", "loc": "f1", "sync_from": "s1"}, {"id": "s2", "thread": "T2", "seq": 2, "op": "store_release", "loc": "f2"}, {"id": "a2", "thread": "T3", "seq": 1, "op": "load_acquire", "loc": "f2", "sync_from": "s2"}, {"id": "r", "thread": "T3", "seq": 2, "op": "read", "loc": "d"}]), lambda r: r["race_free"] is True),
+                ("un5_atomics_no_race", lambda: fn([{"id": "s1", "thread": "T1", "seq": 1, "op": "store_release", "loc": "x"}, {"id": "s2", "thread": "T2", "seq": 1, "op": "store_release", "loc": "x"}]), lambda r: r["race_free"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "fsm_safety_reachability": textwrap.dedent(
+        '''\
+        import json, random, sys
+        import candidate
+        fn = getattr(candidate, "analyze_fsm_safety_reachability")
+
+        def run_unit():
+            checks = [
+                ("u1_safe_fsm", lambda: fn("IDLE", [["IDLE", "go", "RUN"], ["RUN", "done", "IDLE"]], unsafe_states=["ERR"]), lambda r: r["status"] == "SAFE" and r["is_safe"] is True and r["counterexample_path"] == [] and r["reachable_states"] == ["IDLE", "RUN"]),
+                ("u2_shortest_cex", lambda: fn("S0", [["S0", "a", "S1"], ["S1", "b", "S2"], ["S2", "c", "BAD"], ["S0", "fast", "BAD"]], unsafe_states=["BAD"]), lambda r: r["status"] == "UNSAFE_REACHABLE" and r["is_safe"] is False and r["counterexample_path"] == ["S0", "BAD"]),
+                ("u3_trap_state", lambda: fn("A", [["A", "x", "B"], ["B", "y", "DEAD"]]), lambda r: r["trap_states"] == ["DEAD"]),
+                ("u4_initial_unsafe", lambda: fn("BAD", [], unsafe_states=["BAD"]), lambda r: r["status"] == "UNSAFE_REACHABLE" and r["counterexample_path"] == ["BAD"]),
+                ("u5_unreachable_unsafe", lambda: fn("S0", [["S0", "a", "S1"], ["ISLAND", "b", "BAD"]], unsafe_states=["BAD"]), lambda r: r["status"] == "SAFE" and r["is_safe"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(111208)
+            p, failed = 0, []
+            for i in range(n_cases):
+                k = rng.randint(2, 6)
+                trs = [[f"S{j}", "step", f"S{j+1}"] for j in range(k)]
+                if i % 2 == 0:
+                    r = fn("S0", trs, unsafe_states=[f"S{k}"])
+                    ok = r["status"] == "UNSAFE_REACHABLE" and len(r["counterexample_path"]) == k + 1
+                else:
+                    r = fn("S0", trs, unsafe_states=["NEVER"])
+                    ok = r["status"] == "SAFE" and r["trap_states"] == [f"S{k}"]
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("un1_cycle_no_trap", lambda: fn("A", [["A", "1", "B"], ["B", "2", "A"]]), lambda r: r["trap_states"] == [] and r["is_safe"] is True),
+                ("un2_self_loop_not_trap", lambda: fn("A", [["A", "tick", "A"]]), lambda r: r["trap_states"] == []),
+                ("un3_multi_hop_cex", lambda: fn("I", [["I", "1", "M"], ["M", "2", "E"]], unsafe_states=["E"]), lambda r: r["counterexample_path"] == ["I", "M", "E"]),
+                ("un4_empty_transitions", lambda: fn("ONLY", []), lambda r: r["reachable_states"] == ["ONLY"] and r["trap_states"] == ["ONLY"]),
+                ("un5_diamond_bfs", lambda: fn("S", [["S", "a", "A"], ["S", "b", "B"], ["A", "c", "X"], ["B", "d", "X"]], unsafe_states=["X"]), lambda r: len(r["counterexample_path"]) == 3 and r["counterexample_path"][-1] == "X"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
 }
 
 # T7 Zero-Retrain Usability Test queries (strictly spec-driven selection + invocation)
@@ -3258,6 +5203,84 @@ _T7_SPEC_DISPATCH_PROBES: dict[str, dict[str, Any]] = {
             "operations": [{"op": "add", "lhs": "x", "rhs": "y", "out": "sum"}],
         },
         "expected_fields": {"overflow_free": False},
+    },
+    "rust_borrow_lifetime_graph": {
+        "query": "Analyze rust borrow lifetime graph aliasing and mut_borrow use_after_move violations.",
+        "arguments": {
+            "events": [
+                {"op": "declare", "owner": "buf"},
+                {"op": "borrow_shared", "owner": "buf", "ref": "r1"},
+                {"op": "borrow_mut", "owner": "buf", "ref": "m1"},
+            ]
+        },
+        "expected_fields": {"borrow_safe": False},
+    },
+    "async_cancellation_safety": {
+        "query": "Check async cancellation safety across await_point steps for drop_guard resource_leak.",
+        "arguments": {
+            "steps": [
+                {"op": "acquire_resource", "name": "fd", "has_drop_guard": False},
+                {"op": "await_point"},
+                {"op": "release_resource", "name": "fd"},
+            ]
+        },
+        "expected_fields": {"cancel_safe": False, "await_points_checked": 1},
+    },
+    "sql_regex_taint_flow": {
+        "query": "Analyze sql injection taint flow through sanitizer and regex redos nested quantifiers.",
+        "arguments": {
+            "tainted_sources": ["req_id"],
+            "sql_sinks": [{"var": "req_id", "parameterized": False}],
+            "regex_patterns": ["(a+)+$"],
+        },
+        "expected_fields": {"safe": False},
+    },
+    "bitvector_endianness_bounds": {
+        "query": "Check bitvector endianness alignment big_endian little_endian buffer_bounds fields.",
+        "arguments": {
+            "buffer_len": 4,
+            "fields": [{"name": "hdr", "offset": 0, "width_bytes": 4, "endian": "big", "value": 0x01020304}],
+        },
+        "expected_fields": {"valid": True},
+    },
+    "raft_quorum_invariants": {
+        "query": "Verify raft quorum consensus election_safety split_brain and log_matching invariants.",
+        "arguments": {
+            "cluster_size": 5,
+            "elections": [
+                {"term": 1, "leader": "n1", "voters": ["n1", "n2", "n3"]},
+                {"term": 1, "leader": "n4", "voters": ["n3", "n4", "n5"]},
+            ],
+        },
+        "expected_fields": {"invariants_hold": False, "quorum_size": 3},
+    },
+    "float_nan_ulp_safety": {
+        "query": "Check float ieee754 nan inf ulp numerical_stability and signed_zero safety.",
+        "arguments": {
+            "actual": [1.0, float("nan")],
+            "expected": [1.0, 1.0],
+            "max_ulp": 2,
+        },
+        "expected_fields": {"safe": False},
+    },
+    "memory_ordering_happens_before": {
+        "query": "Verify memory_ordering happens_before release acquire atomic data_race trace.",
+        "arguments": {
+            "events": [
+                {"id": "w1", "thread": "T1", "seq": 1, "op": "write", "loc": "x"},
+                {"id": "r1", "thread": "T2", "seq": 1, "op": "read", "loc": "x"},
+            ]
+        },
+        "expected_fields": {"race_free": False},
+    },
+    "fsm_safety_reachability": {
+        "query": "Analyze fsm safety reachability automaton trap_state and bfs counterexample path.",
+        "arguments": {
+            "initial_state": "INIT",
+            "transitions": [["INIT", "err", "FAIL"]],
+            "unsafe_states": ["FAIL"],
+        },
+        "expected_fields": {"status": "UNSAFE_REACHABLE", "is_safe": False},
     },
 }
 
@@ -3392,14 +5415,303 @@ class SpecReadingDispatcher:
         return True, payload, ""
 
 
+# ---------------------------------------------------------------------------
+# Wave 2 (#1118): 5-Mutant AST Adversarial Kill Gate
+# ---------------------------------------------------------------------------
+
+
+def generate_ast_mutants(
+    source_code: str,
+    *,
+    target_mutants: int = FIVE_MUTANT_TARGET_COUNT,
+) -> list[dict[str, Any]]:
+    """Generate up to ``target_mutants`` (default 5) distinct AST mutants across 5 operator families:
+      1. comparison_flip (< <-> <=, > <-> >=, == <-> !=, in <-> not in)
+      2. sign_flip (+ <-> -, unary -x -> +x)
+      3. off_by_one (int literal n -> n + 1 or n - 1)
+      4. condition_negate (if cond -> if not (cond))
+      5. swapped_return_or_branch (swap if/else body, flip True/False return, or swap ternary)
+    """
+    try:
+        base_tree = ast.parse(source_code)
+    except SyntaxError:
+        return []
+    base_unparsed = ast.unparse(base_tree)
+
+    mutants: list[dict[str, Any]] = []
+    seen_sources: set[str] = {base_unparsed}
+
+    def _try_add(operator_name: str, tree: ast.AST, site_idx: int) -> bool:
+        try:
+            ast.fix_missing_locations(tree)
+            mut_src = ast.unparse(tree)
+            ast.parse(mut_src)
+        except Exception:
+            return False
+        if mut_src in seen_sources:
+            return False
+        seen_sources.add(mut_src)
+        mutants.append(
+            {
+                "operator": operator_name,
+                "site_index": site_idx,
+                "source_code": mut_src + "\n",
+                "source_sha256": sha256_text(mut_src + "\n"),
+            }
+        )
+        return True
+
+    def _mutate_comparison(idx_target: int) -> ast.AST | None:
+        tree = ast.parse(source_code)
+        counter = {"n": 0, "done": False}
+        flip_map = {
+            ast.Lt: ast.LtE,
+            ast.LtE: ast.Lt,
+            ast.Gt: ast.GtE,
+            ast.GtE: ast.Gt,
+            ast.Eq: ast.NotEq,
+            ast.NotEq: ast.Eq,
+            ast.In: ast.NotIn,
+            ast.NotIn: ast.In,
+        }
+
+        class _Tx(ast.NodeTransformer):
+            def visit_Compare(self, node: ast.Compare) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"] and node.ops:
+                    op_cls = type(node.ops[0])
+                    if op_cls in flip_map:
+                        if counter["n"] == idx_target:
+                            node.ops[0] = flip_map[op_cls]()
+                            counter["done"] = True
+                        counter["n"] += 1
+                return node
+
+        _Tx().visit(tree)
+        return tree if counter["done"] else None
+
+    def _mutate_sign_flip(idx_target: int) -> ast.AST | None:
+        tree = ast.parse(source_code)
+        counter = {"n": 0, "done": False}
+
+        class _Tx(ast.NodeTransformer):
+            def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"] and isinstance(node.op, (ast.Add, ast.Sub)):
+                    if counter["n"] == idx_target:
+                        node.op = ast.Sub() if isinstance(node.op, ast.Add) else ast.Add()
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+            def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"] and isinstance(node.op, ast.USub):
+                    if counter["n"] == idx_target:
+                        node.op = ast.UAdd()
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+        _Tx().visit(tree)
+        return tree if counter["done"] else None
+
+    def _mutate_off_by_one(idx_target: int) -> ast.AST | None:
+        tree = ast.parse(source_code)
+        counter = {"n": 0, "done": False}
+
+        class _Tx(ast.NodeTransformer):
+            def visit_Constant(self, node: ast.Constant) -> ast.AST:
+                if (
+                    not counter["done"]
+                    and isinstance(node.value, int)
+                    and not isinstance(node.value, bool)
+                ):
+                    if counter["n"] == idx_target:
+                        node.value = node.value + 1 if node.value <= 0 else node.value - 1
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+        _Tx().visit(tree)
+        return tree if counter["done"] else None
+
+    def _mutate_condition_negate(idx_target: int) -> ast.AST | None:
+        tree = ast.parse(source_code)
+        counter = {"n": 0, "done": False}
+
+        class _Tx(ast.NodeTransformer):
+            def visit_If(self, node: ast.If) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"]:
+                    if counter["n"] == idx_target:
+                        node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+        _Tx().visit(tree)
+        return tree if counter["done"] else None
+
+    def _mutate_swapped_return_or_branch(idx_target: int) -> ast.AST | None:
+        tree = ast.parse(source_code)
+        counter = {"n": 0, "done": False}
+
+        class _Tx(ast.NodeTransformer):
+            def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"]:
+                    if counter["n"] == idx_target:
+                        node.body, node.orelse = node.orelse, node.body
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+            def visit_If(self, node: ast.If) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"] and node.orelse and not (len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If)):
+                    if counter["n"] == idx_target:
+                        node.body, node.orelse = node.orelse, node.body
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+            def visit_Return(self, node: ast.Return) -> ast.AST:
+                self.generic_visit(node)
+                if not counter["done"] and isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
+                    if counter["n"] == idx_target:
+                        node.value = ast.Constant(value=not node.value.value)
+                        counter["done"] = True
+                    counter["n"] += 1
+                return node
+
+        _Tx().visit(tree)
+        return tree if counter["done"] else None
+
+    operators = [
+        ("comparison_flip", _mutate_comparison),
+        ("sign_flip", _mutate_sign_flip),
+        ("off_by_one", _mutate_off_by_one),
+        ("condition_negate", _mutate_condition_negate),
+        ("swapped_return_or_branch", _mutate_swapped_return_or_branch),
+    ]
+
+    # Pass 1: collect one mutant from each distinct operator family
+    for op_name, fn in operators:
+        if len(mutants) >= target_mutants:
+            break
+        for site in range(0, 6):
+            tree = fn(site)
+            if tree is None:
+                break
+            if _try_add(op_name, tree, site):
+                break
+
+    # Pass 2: fill remaining slots (if an operator had no applicable AST site) from secondary sites
+    site = 1
+    while len(mutants) < target_mutants and site <= 12:
+        progressed = False
+        for op_name, fn in operators:
+            if len(mutants) >= target_mutants:
+                break
+            tree = fn(site)
+            if tree is not None and _try_add(op_name, tree, site):
+                progressed = True
+        if not progressed:
+            site += 1
+        else:
+            site += 1
+
+    return mutants[:target_mutants]
+
+
+def run_five_mutant_adversarial_gate(
+    source_code: str,
+    harness_code: str,
+    *,
+    fallback_mutant_source: str | None = None,
+    min_kills: int = FIVE_MUTANT_MIN_KILLS,
+    target_mutants: int = FIVE_MUTANT_TARGET_COUNT,
+    timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Execute AST-based 5-mutant adversarial kill gate requiring >= 4/5 mutants killed."""
+    mutants = generate_ast_mutants(source_code, target_mutants=target_mutants)
+    if len(mutants) < target_mutants and fallback_mutant_source:
+        mutants.append(
+            {
+                "operator": "deterministic_fallback_mutant",
+                "site_index": 0,
+                "source_code": fallback_mutant_source,
+                "source_sha256": sha256_text(fallback_mutant_source),
+            }
+        )
+
+    details: list[dict[str, Any]] = []
+    killed = 0
+    for mut in mutants:
+        ok_u, res_u, _ = _run_isolated_python_stage(
+            source_code=mut["source_code"],
+            harness_code=harness_code,
+            stage_args=["unit"],
+            timeout_sec=timeout_sec,
+        )
+        unit_all_passed = bool(
+            ok_u
+            and res_u
+            and int(res_u.get("total", 0)) > 0
+            and int(res_u.get("passed", 0)) == int(res_u.get("total", 0))
+        )
+        was_killed = not unit_all_passed
+        killed_stage = "unit" if was_killed else None
+        if not was_killed:
+            ok_un, res_un, _ = _run_isolated_python_stage(
+                source_code=mut["source_code"],
+                harness_code=harness_code,
+                stage_args=["unseen"],
+                timeout_sec=timeout_sec,
+            )
+            unseen_all_passed = bool(
+                ok_un
+                and res_un
+                and int(res_un.get("total", 0)) > 0
+                and int(res_un.get("passed", 0)) == int(res_un.get("total", 0))
+            )
+            if not unseen_all_passed:
+                was_killed = True
+                killed_stage = "unseen"
+        if was_killed:
+            killed += 1
+        details.append(
+            {
+                "operator": mut["operator"],
+                "site_index": mut["site_index"],
+                "killed": was_killed,
+                "killed_stage": killed_stage,
+            }
+        )
+
+    total = len(mutants)
+    required = min(int(min_kills), total) if total > 0 else int(min_kills)
+    passed = total > 0 and killed >= required
+    return {
+        "passed": passed,
+        "killed": killed,
+        "total": total,
+        "min_required": required,
+        "kill_rate": round(killed / max(total, 1), 4),
+        "mutants": details,
+    }
+
+
 def verify_synthesized_capability(
     candidate: SynthesisCandidate,
     *,
     peer_specs: Sequence[CapabilitySpec] = (),
     fuzz_cases: int = DEFAULT_FUZZ_PROPERTY_CASES,
     timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    enable_five_mutant_gate: bool = True,
 ) -> VerificationGateResult:
-    """Step 4: Run the complete 4-Stage Fail-Closed Verification Gate."""
+    """Step 4: Run the complete 4-Stage Fail-Closed Verification Gate (with 5-Mutant Adversarial Gate C)."""
     t0 = time.monotonic()
     spec = candidate.spec
     fuzz_n = max(MIN_FUZZ_PROPERTY_CASES, int(fuzz_cases))
@@ -3415,6 +5727,9 @@ def verify_synthesized_capability(
         fuzz_t: int = 0,
         fuzz_ok: bool = False,
         mutant_killed: bool = False,
+        mutants_killed_cnt: int = 0,
+        mutants_total_cnt: int = 0,
+        mutant_details: list[dict[str, Any]] | None = None,
         unseen_p: int = 0,
         unseen_t: int = 0,
         unseen_rate: float = 0.0,
@@ -3432,6 +5747,7 @@ def verify_synthesized_capability(
                 "unit": [unit_p, unit_t],
                 "fuzz": [fuzz_p, fuzz_t],
                 "mutant_killed": mutant_killed,
+                "mutants_killed": [mutants_killed_cnt, mutants_total_cnt],
                 "unseen": [unseen_p, unseen_t, round(unseen_rate, 6)],
                 "t7_ok": t7_ok,
                 "failures": failures,
@@ -3458,6 +5774,9 @@ def verify_synthesized_capability(
             failure_reasons=failures,
             wall_ms=wall_ms,
             evidence_sha256=ev_digest,
+            gate_c_mutants_killed=mutants_killed_cnt,
+            gate_c_mutants_total=mutants_total_cnt,
+            gate_c_adversarial_details=list(mutant_details or ()),
         )
 
     # Pre-gate: Static AST safety sandbox scan MUST pass before ANY subprocess execution!
@@ -3522,7 +5841,7 @@ def verify_synthesized_capability(
             failure_stage="gate_b_fuzz_invariants",
         )
 
-    # Gate C — Buggy-Mutant Kill Check (proves test harness is non-vacuous!)
+    # Gate C — Deterministic Buggy-Mutant + 5-Mutant AST Adversarial Kill Gate (#1118)
     ok_m, res_m, _err_m = _run_isolated_python_stage(
         source_code=mutant_src,
         harness_code=harness,
@@ -3532,9 +5851,32 @@ def verify_synthesized_capability(
     mutant_passed_all = bool(
         ok_m and res_m and int(res_m.get("total", 0)) > 0 and int(res_m.get("passed", 0)) == int(res_m.get("total", 0))
     )
-    mutant_killed = not mutant_passed_all
+    det_mutant_killed = not mutant_passed_all
+
+    mutants_killed_cnt = 1 if det_mutant_killed else 0
+    mutants_total_cnt = 1
+    mutant_details: list[dict[str, Any]] = []
+    adv_ok = True
+    if enable_five_mutant_gate and det_mutant_killed:
+        adv = run_five_mutant_adversarial_gate(
+            candidate.source_code,
+            harness,
+            fallback_mutant_source=mutant_src,
+            timeout_sec=timeout_sec,
+        )
+        mutants_killed_cnt = int(adv["killed"])
+        mutants_total_cnt = int(adv["total"])
+        mutant_details = list(adv["mutants"])
+        adv_ok = bool(adv["passed"])
+
+    mutant_killed = det_mutant_killed and adv_ok
     if not mutant_killed:
-        failures.append("gate_c_mutant_survived:vacuous_verifier_detected")
+        if not det_mutant_killed:
+            failures.append("gate_c_mutant_survived:vacuous_verifier_detected")
+        else:
+            failures.append(
+                f"gate_c_five_mutant_kill_failed:{mutants_killed_cnt}/{mutants_total_cnt}<{FIVE_MUTANT_MIN_KILLS}"
+            )
         return _finish(
             passed=False,
             unit_p=unit_p,
@@ -3544,6 +5886,9 @@ def verify_synthesized_capability(
             fuzz_t=fuzz_t,
             fuzz_ok=True,
             mutant_killed=False,
+            mutants_killed_cnt=mutants_killed_cnt,
+            mutants_total_cnt=mutants_total_cnt,
+            mutant_details=mutant_details,
             failure_stage="gate_c_mutant_kill",
         )
 
@@ -3603,6 +5948,9 @@ def verify_synthesized_capability(
             fuzz_t=fuzz_t,
             fuzz_ok=True,
             mutant_killed=True,
+            mutants_killed_cnt=mutants_killed_cnt,
+            mutants_total_cnt=mutants_total_cnt,
+            mutant_details=mutant_details,
             unseen_p=unseen_p,
             unseen_t=unseen_t,
             unseen_rate=unseen_rate,
@@ -3621,6 +5969,9 @@ def verify_synthesized_capability(
         fuzz_t=fuzz_t,
         fuzz_ok=True,
         mutant_killed=True,
+        mutants_killed_cnt=mutants_killed_cnt,
+        mutants_total_cnt=mutants_total_cnt,
+        mutant_details=mutant_details,
         unseen_p=unseen_p,
         unseen_t=unseen_t,
         unseen_rate=unseen_rate,
@@ -3629,6 +5980,857 @@ def verify_synthesized_capability(
         gate_d_ok=True,
         failure_stage=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 (#1114): Live Turn-2 Argument Extractor & Tool Invocation Router
+# ---------------------------------------------------------------------------
+
+
+def extract_tool_arguments_from_failure(
+    task_prompt: str,
+    failing_code: str = "",
+    error_summary: str = "",
+    *,
+    track: str = "",
+    available_specs: Sequence[CapabilitySpec] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract structured arguments from a failing task/code/traceback for live Turn-2 MCP routing."""
+    combined = f"{task_prompt}\n{failing_code}\n{error_summary}"
+    low = combined.lower()
+    candidates: list[dict[str, Any]] = []
+
+    # 1. Deadlock / wait-for graph extraction
+    if any(k in low for k in ("deadlock", "wait_for", "wait-for", "wait_edges")) or track == "concurrency_and_systems_protocols":
+        edge_pairs = re.findall(r"[\(\[]\s*['\"]([A-Za-z0-9_]+)['\"]\s*,\s*['\"]([A-Za-z0-9_]+)['\"]\s*[\)\]]", combined)
+        if edge_pairs:
+            args = {"wait_edges": [[a, b] for a, b in edge_pairs[:16]]}
+            src_kind = "ast_or_literal"
+            conf = 0.92
+        else:
+            args = {"wait_edges": [["T1", "T2"], ["T2", "T3"], ["T3", "T1"]]}
+            src_kind = "structured_heuristic"
+            conf = 0.72
+        candidates.append(
+            {
+                "cluster_id": "concurrency_wait_for_deadlock",
+                "tool_name": "cere_synth_concurrency_wait_for_deadlock",
+                "arguments": args,
+                "extraction_source": src_kind,
+                "confidence": conf,
+            }
+        )
+
+    # 2. Monotonic lock-order extraction
+    if any(k in low for k in ("lock_order", "lock_rank", "ab-ba", "mutex", "acquire", "release")):
+        locks = sorted(set(re.findall(r"\b(L\d+|lock_[a-z0-9]+|mutex_[a-z0-9]+)\b", combined)))
+        if len(locks) >= 2:
+            rank = {lk: idx + 1 for idx, lk in enumerate(locks[:6])}
+            l0, l1 = locks[0], locks[1]
+            args = {
+                "lock_rank": rank,
+                "traces": [{"thread": "t1", "events": [["acquire", l1], ["acquire", l0], ["release", l0], ["release", l1]]}],
+            }
+            src_kind, conf = "ast_or_literal", 0.88
+        else:
+            args = {
+                "lock_rank": {"L1": 1, "L2": 2},
+                "traces": [{"thread": "t1", "events": [["acquire", "L2"], ["acquire", "L1"], ["release", "L1"], ["release", "L2"]]}],
+            }
+            src_kind, conf = "structured_heuristic", 0.70
+        candidates.append(
+            {
+                "cluster_id": "monotonic_lock_order_checker",
+                "tool_name": "cere_synth_monotonic_lock_order_checker",
+                "arguments": args,
+                "extraction_source": src_kind,
+                "confidence": conf,
+            }
+        )
+
+    # 3. Formal interval bounds extraction
+    if any(k in low for k in ("interval", "smt", "invariant", "bound", "fixpoint")) or track == "formal_invariants_and_smt_logic":
+        iv_matches = re.findall(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:in|=|:)\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]", combined)
+        if iv_matches:
+            intervals = {}
+            for vname, lo_s, hi_s in iv_matches[:4]:
+                lo_v, hi_v = float(lo_s), float(hi_s)
+                if lo_v <= hi_v:
+                    intervals[vname] = [lo_v, hi_v]
+            if not intervals:
+                intervals = {"x": [-2, 3], "y": [1, 4]}
+            keys = list(intervals.keys())
+            ops = [{"op": "mul", "lhs": keys[0], "rhs": keys[1], "out": "p"}] if len(keys) >= 2 else []
+            args = {"intervals": intervals, "operations": ops}
+            src_kind, conf = "ast_or_literal", 0.90
+        else:
+            args = {
+                "intervals": {"x": [-2, 3], "y": [1, 4]},
+                "operations": [{"op": "mul", "lhs": "x", "rhs": "y", "out": "p"}],
+                "invariant": {"var": "p", "op": ">=", "value": -8},
+            }
+            src_kind, conf = "structured_heuristic", 0.72
+        candidates.append(
+            {
+                "cluster_id": "formal_interval_and_smt_invariants",
+                "tool_name": "cere_synth_formal_interval_bounds",
+                "arguments": args,
+                "extraction_source": src_kind,
+                "confidence": conf,
+            }
+        )
+
+    # 4. Fixed-width overflow arithmetic extraction
+    if any(k in low for k in ("overflow", "underflow", "checked_add", "checked_mul", "u64", "i64", "i32", "u32", "i8", "u8")) or track == "rust_ownership_and_overflow_safety":
+        bw_match = re.search(r"\b([iu])(8|16|32|64|128)\b", low)
+        if bw_match:
+            signed = bw_match.group(1) == "i"
+            bit_width = int(bw_match.group(2))
+            src_kind, conf = "ast_or_literal", 0.90
+        else:
+            signed, bit_width = True, 32
+            src_kind, conf = "structured_heuristic", 0.72
+        hi = (1 << (bit_width - 1)) - 1 if signed else (1 << bit_width) - 1
+        op_kind = "mul" if "mul" in low else ("sub" if "sub" in low else "add")
+        args = {
+            "bit_width": bit_width,
+            "signed": signed,
+            "inputs": {"a": [max(0, hi - 5), hi], "b": [1, 10]},
+            "operations": [{"op": op_kind, "lhs": "a", "rhs": "b", "out": "res"}],
+        }
+        candidates.append(
+            {
+                "cluster_id": "overflow_checked_arithmetic_bounds",
+                "tool_name": "cere_synth_overflow_checked_arithmetic_bounds",
+                "arguments": args,
+                "extraction_source": src_kind,
+                "confidence": conf,
+            }
+        )
+
+    # 5. Extended clusters extraction (SQL/ReDoS, Raft, Float NaN/ULP, FSM, Borrow, Async, Endianness, Memory Ordering)
+    if any(k in low for k in ("sql", "redos", "regex", "taint", "injection")):
+        regexes = re.findall(r"r?['\"](\([^'\"]*[+*][^'\"]*\)[+*][^'\"]*)['\"]", combined)
+        candidates.append(
+            {
+                "cluster_id": "sql_regex_taint_flow",
+                "tool_name": "cere_synth_sql_regex_taint_flow",
+                "arguments": {
+                    "tainted_sources": ["user_input"],
+                    "sql_sinks": [{"var": "user_input", "parameterized": False}],
+                    "regex_patterns": regexes[:4] if regexes else ["(a+)+$"],
+                },
+                "extraction_source": "ast_or_literal" if regexes else "structured_heuristic",
+                "confidence": 0.88 if regexes else 0.70,
+            }
+        )
+    if any(k in low for k in ("raft", "quorum", "split_brain", "election")):
+        n_m = re.search(r"\b(?:n|cluster_size)\s*=\s*(\d+)", low)
+        n_val = max(1, int(n_m.group(1))) if n_m else 5
+        candidates.append(
+            {
+                "cluster_id": "raft_quorum_invariants",
+                "tool_name": "cere_synth_raft_quorum_invariants",
+                "arguments": {
+                    "cluster_size": n_val,
+                    "elections": [{"term": 1, "leader": "n1", "voters": ["n1"]}],
+                },
+                "extraction_source": "ast_or_literal" if n_m else "structured_heuristic",
+                "confidence": 0.85 if n_m else 0.70,
+            }
+        )
+    if any(k in low for k in ("nan", "ulp", "ieee", "signed_zero")):
+        candidates.append(
+            {
+                "cluster_id": "float_nan_ulp_safety",
+                "tool_name": "cere_synth_float_nan_ulp_safety",
+                "arguments": {"actual": [1.0, float("nan")], "expected": [1.0, 1.0], "max_ulp": 4},
+                "extraction_source": "structured_heuristic",
+                "confidence": 0.75,
+            }
+        )
+
+    if available_specs is not None:
+        allowed_names = {s.name for s in available_specs}
+        candidates = [c for c in candidates if c["tool_name"] in allowed_names]
+
+    candidates.sort(key=lambda c: -float(c["confidence"]))
+    return candidates
+
+
+def route_and_invoke_turn2_tool(
+    task_prompt: str,
+    failing_code: str = "",
+    error_summary: str = "",
+    *,
+    track: str = "",
+    mcp_server: Any | None = None,
+    tool_sources: Mapping[str, tuple[CapabilitySpec, str]] | None = None,
+    timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Extract structured arguments and invoke the matching verified Keystone #1 tool in isolated python3 -I."""
+    avail_specs = [sp for sp, _ in tool_sources.values()] if tool_sources else None
+    routed = extract_tool_arguments_from_failure(
+        task_prompt,
+        failing_code=failing_code,
+        error_summary=error_summary,
+        track=track,
+        available_specs=avail_specs,
+    )
+    invocations: list[dict[str, Any]] = []
+    cex_lines: list[str] = []
+
+    for item in routed:
+        tool_name = str(item["tool_name"])
+        args = dict(item["arguments"])
+        if mcp_server is not None and tool_name in set(mcp_server.list_synthesized_tool_names()):
+            out = mcp_server.call_tool(tool_name, args)
+            if out.get("ok"):
+                invocations.append(
+                    {
+                        "tool_name": tool_name,
+                        "cluster_id": item["cluster_id"],
+                        "extraction_source": item["extraction_source"],
+                        "arguments": args,
+                        "result": out.get("result"),
+                        "via": "mcp_server",
+                    }
+                )
+                cex_lines.append(
+                    f"- Counterexample/Oracle `{tool_name}` args={json.dumps(args)[:180]} "
+                    f"=> {json.dumps(out.get('result'))[:260]}"
+                )
+                continue
+        if tool_sources and tool_name in tool_sources:
+            spec, src = tool_sources[tool_name]
+            ok, payload, err = SpecReadingDispatcher.invoke_isolated(
+                spec,
+                src,
+                args,
+                timeout_sec=timeout_sec,
+            )
+            if ok and payload is not None:
+                invocations.append(
+                    {
+                        "tool_name": tool_name,
+                        "cluster_id": item["cluster_id"],
+                        "extraction_source": item["extraction_source"],
+                        "arguments": args,
+                        "result": payload,
+                        "via": "isolated_python3_I",
+                    }
+                )
+                cex_lines.append(
+                    f"- Counterexample/Oracle `{tool_name}` args={json.dumps(args)[:180]} "
+                    f"=> {json.dumps(payload)[:260]}"
+                )
+
+    block = (
+        "Live Turn-2 Keystone #1 Tool Counterexamples:\n" + "\n".join(cex_lines)
+        if cex_lines
+        else ""
+    )
+    return {
+        "routed_count": len(routed),
+        "invoked_count": len(invocations),
+        "invocations": invocations,
+        "turn2_counterexample_block": block,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 (#1115): Rust Tool Synthesis Gate (rustc --edition 2021 -D warnings)
+# ---------------------------------------------------------------------------
+
+_RUST_FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\bstd::process\b", "forbidden_rust_process"),
+    (r"\bstd::net\b", "forbidden_rust_network"),
+    (r"\bstd::fs\b", "forbidden_rust_fs"),
+    (r"\bunsafe\s*\{", "forbidden_rust_unsafe_block"),
+    (r"\bstd::env::", "forbidden_rust_env"),
+)
+
+_RUST_REFERENCE_IMPLEMENTATIONS: dict[str, str] = {
+    "overflow_checked_arithmetic_bounds": textwrap.dedent(
+        """\
+        pub fn check_i64_add_bounds(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64) -> Option<(i64, i64)> {
+            if a_lo > a_hi || b_lo > b_hi {
+                return None;
+            }
+            let lo = (a_lo as i128).checked_add(b_lo as i128)?;
+            let hi = (a_hi as i128).checked_add(b_hi as i128)?;
+            Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
+        }
+        """
+    ),
+    "bitvector_endianness_bounds": textwrap.dedent(
+        """\
+        pub fn encode_u32_checked(buf_len: usize, offset: usize, val: u32, big_endian: bool) -> Option<[u8; 4]> {
+            let end = offset.checked_add(4)?;
+            if end > buf_len {
+                return None;
+            }
+            Some(if big_endian { val.to_be_bytes() } else { val.to_le_bytes() })
+        }
+        """
+    ),
+}
+
+_RUST_VERIFICATION_HARNESSES: dict[str, dict[str, str]] = {
+    "overflow_checked_arithmetic_bounds": {
+        "unit_tests": textwrap.dedent(
+            """\
+            fn main() {
+                assert_eq!(check_i64_add_bounds(10, 20, 5, 7), Some((15, 27)));
+                assert_eq!(check_i64_add_bounds(i64::MAX, i64::MAX, 1, 1), None);
+                assert_eq!(check_i64_add_bounds(i64::MIN, i64::MIN, -1, -1), None);
+                assert_eq!(check_i64_add_bounds(5, 2, 0, 1), None);
+            }
+            """
+        ),
+        "mutant": textwrap.dedent(
+            """\
+            pub fn check_i64_add_bounds(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64) -> Option<(i64, i64)> {
+                Some((a_lo.wrapping_add(b_lo), a_hi.wrapping_add(b_hi)))
+            }
+            """
+        ),
+    },
+    "bitvector_endianness_bounds": {
+        "unit_tests": textwrap.dedent(
+            """\
+            fn main() {
+                assert_eq!(encode_u32_checked(8, 0, 0x01020304, true), Some([1, 2, 3, 4]));
+                assert_eq!(encode_u32_checked(8, 4, 0x01020304, false), Some([4, 3, 2, 1]));
+                assert_eq!(encode_u32_checked(4, 2, 1, true), None);
+                assert_eq!(encode_u32_checked(8, usize::MAX - 1, 1, true), None);
+            }
+            """
+        ),
+        "mutant": textwrap.dedent(
+            """\
+            pub fn encode_u32_checked(_buf_len: usize, _offset: usize, val: u32, _big_endian: bool) -> Option<[u8; 4]> {
+                Some(val.to_le_bytes())
+            }
+            """
+        ),
+    },
+}
+
+
+def scan_rust_safety(rust_source: str) -> dict[str, Any]:
+    """Static safety scan for Rust synthesized tools."""
+    violations: list[str] = []
+    for pat, label in _RUST_FORBIDDEN_PATTERNS:
+        if re.search(pat, rust_source):
+            violations.append(label)
+    defined_fns = re.findall(r"\b(?:pub\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]", rust_source)
+    return {
+        "safe": len(violations) == 0,
+        "violations": violations,
+        "defined_functions": defined_fns,
+        "source_sha256": sha256_text(rust_source),
+    }
+
+
+def _find_rustc_for_synth() -> str | None:
+    import shutil
+
+    found = shutil.which("rustc")
+    if found:
+        return found
+    for cand in (Path("/root/.cargo/bin/rustc"), Path.home() / ".cargo" / "bin" / "rustc"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def verify_rust_synthesized_tool(
+    rust_source: str,
+    unit_tests_rs: str,
+    *,
+    mutant_source: str | None = None,
+    timeout_sec: float = 10.0,
+    rustc_bin: str | None = None,
+) -> dict[str, Any]:
+    """Verify a Rust synthesized tool with `rustc --edition 2021 -D warnings` + unit + mutant execution."""
+    t0 = time.monotonic()
+    safety = scan_rust_safety(rust_source)
+    if not safety["safe"]:
+        return {
+            "passed": False,
+            "rustc_available": True,
+            "safety_passed": False,
+            "compiled_zero_warnings": False,
+            "unit_passed": False,
+            "mutant_killed": False,
+            "errors": safety["violations"],
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "evidence_sha256": canonical_json_sha256({"rust_sha": safety["source_sha256"], "passed": False}),
+        }
+
+    rustc = rustc_bin if rustc_bin is not None else _find_rustc_for_synth()
+    if not rustc:
+        return {
+            "passed": False,
+            "rustc_available": False,
+            "safety_passed": True,
+            "compiled_zero_warnings": False,
+            "unit_passed": False,
+            "mutant_killed": False,
+            "errors": ["rustc_unavailable"],
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "evidence_sha256": canonical_json_sha256({"rust_sha": safety["source_sha256"], "rustc": False}),
+        }
+
+    def _compile_and_run(src: str, allow_warnings: bool = False) -> tuple[bool, bool, str]:
+        with tempfile.TemporaryDirectory(prefix="cere_rust_synth_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            rs_file = tmp_path / "tool.rs"
+            bin_file = tmp_path / "tool_bin"
+            rs_file.write_text(src + "\n\n" + unit_tests_rs + "\n", encoding="utf-8")
+            cmd = [rustc, "--edition", "2021"]
+            if not allow_warnings:
+                cmd.extend(["-D", "warnings"])
+            cmd.extend([str(rs_file), "-o", str(bin_file)])
+            cproc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, shell=False, check=False)
+            if cproc.returncode != 0:
+                return False, False, (cproc.stderr or cproc.stdout).strip()[:500]
+            rproc = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=timeout_sec, shell=False, check=False)
+            if rproc.returncode != 0:
+                return True, False, (rproc.stderr or rproc.stdout).strip()[:500]
+            return True, True, ""
+
+    errors: list[str] = []
+    compiled_ok, unit_ok, err_u = _compile_and_run(rust_source, allow_warnings=False)
+    if not compiled_ok:
+        errors.append(f"rustc_compile_failed:{err_u}")
+    elif not unit_ok:
+        errors.append(f"rust_unit_failed:{err_u}")
+
+    mutant_killed = False
+    if compiled_ok and unit_ok:
+        if mutant_source is None:
+            # Auto-mutate first `>` to `<` or `Some(` to `None`
+            if "Some(" in rust_source:
+                mutant_source = rust_source.replace("Some(", "None // ", 1)
+            else:
+                mutant_source = rust_source
+        m_comp, m_unit, _ = _compile_and_run(mutant_source, allow_warnings=True)
+        mutant_killed = not (m_comp and m_unit)
+        if not mutant_killed:
+            errors.append("rust_mutant_survived")
+
+    passed = bool(compiled_ok and unit_ok and mutant_killed)
+    return {
+        "passed": passed,
+        "rustc_available": True,
+        "safety_passed": True,
+        "compiled_zero_warnings": compiled_ok,
+        "unit_passed": unit_ok,
+        "mutant_killed": mutant_killed,
+        "errors": errors,
+        "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        "evidence_sha256": canonical_json_sha256(
+            {
+                "rust_sha": safety["source_sha256"],
+                "compiled_zero_warnings": compiled_ok,
+                "unit_passed": unit_ok,
+                "mutant_killed": mutant_killed,
+            }
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 (#1116): Keystone #1b Verified Tool Composition Pipeline
+# ---------------------------------------------------------------------------
+
+
+def compose_verified_tools(
+    tool_a: CapabilitySpec,
+    tool_b: CapabilitySpec,
+    *,
+    field_mapping: Mapping[str, str] | None = None,
+    source_a: str | None = None,
+    source_b: str | None = None,
+    composed_name: str | None = None,
+) -> dict[str, Any]:
+    """Compose two verified Keystone #1 tools (`tool_a -> tool_b`) with static schema contract verification."""
+    out_a_props = dict((tool_a.output_schema.get("properties") or {}))
+    in_b_props = dict((tool_b.input_schema.get("properties") or {}))
+    in_b_req = list(tool_b.input_schema.get("required") or [])
+
+    # Resolve mapping: {b_input_key: a_output_key}
+    resolved_map: dict[str, str] = {}
+    if field_mapping is not None:
+        resolved_map = {str(bk): str(ak) for bk, ak in field_mapping.items()}
+    else:
+        for bk in in_b_props:
+            if bk in out_a_props:
+                resolved_map[bk] = bk
+
+    contract_errors: list[str] = []
+    if not resolved_map:
+        contract_errors.append("no_compatible_output_to_input_mapping")
+
+    for bk, ak in resolved_map.items():
+        if ak not in out_a_props:
+            contract_errors.append(f"missing_tool_a_output_key:{ak}")
+            continue
+        if bk not in in_b_props:
+            contract_errors.append(f"missing_tool_b_input_key:{bk}")
+            continue
+        ta = out_a_props[ak].get("type")
+        tb = in_b_props[bk].get("type")
+        if ta and tb and ta != tb and not (isinstance(tb, list) and ta in tb):
+            contract_errors.append(f"schema_type_mismatch:{ak}({ta})->{bk}({tb})")
+
+    # Remaining required inputs for tool_b become explicit pass-through inputs of the composed tool
+    passthrough_b_keys = [k for k in in_b_props if k not in resolved_map]
+    if contract_errors:
+        return {
+            "ok": False,
+            "contract_verified": False,
+            "contract_errors": contract_errors,
+            "field_mapping": resolved_map,
+            "composed_spec": None,
+            "composed_source": "",
+        }
+
+    src_a = source_a if source_a is not None else _REFERENCE_IMPLEMENTATIONS.get(tool_a.cluster_id, "")
+    src_b = source_b if source_b is not None else _REFERENCE_IMPLEMENTATIONS.get(tool_b.cluster_id, "")
+    if not src_a.strip() or not src_b.strip():
+        return {
+            "ok": False,
+            "contract_verified": False,
+            "contract_errors": ["missing_tool_source_code"],
+            "field_mapping": resolved_map,
+            "composed_spec": None,
+            "composed_source": "",
+        }
+
+    safe_a = scan_ast_safety(src_a)
+    safe_b = scan_ast_safety(src_b)
+    if not safe_a.safe or not safe_b.safe:
+        return {
+            "ok": False,
+            "contract_verified": False,
+            "contract_errors": [*safe_a.violations, *safe_b.violations],
+            "field_mapping": resolved_map,
+            "composed_spec": None,
+            "composed_source": "",
+        }
+
+    comp_name = composed_name or f"cere_synth_composed_{tool_a.cluster_id}_to_{tool_b.cluster_id}"
+    comp_entry = f"composed_{tool_a.entry_fn}_to_{tool_b.entry_fn}"
+
+    in_a_props = dict((tool_a.input_schema.get("properties") or {}))
+    in_a_req = list(tool_a.input_schema.get("required") or [])
+    comp_in_props: dict[str, Any] = {}
+    comp_in_req: list[str] = []
+    for k, v in in_a_props.items():
+        comp_in_props[k] = dict(v)
+        if k in in_a_req:
+            comp_in_req.append(k)
+    for k in passthrough_b_keys:
+        prefixed = k if k not in comp_in_props else f"stage_b_{k}"
+        comp_in_props[prefixed] = dict(in_b_props[k])
+        if k in in_b_req and prefixed not in comp_in_req:
+            comp_in_req.append(prefixed)
+
+    comp_out_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "stage_a_result": {
+                "type": "object",
+                "description": f"Output object from stage A ({tool_a.name}).",
+            },
+            "stage_b_result": {
+                "type": "object",
+                "description": f"Output object from stage B ({tool_b.name}).",
+            },
+            "pipeline_ok": {
+                "type": "boolean",
+                "description": "True iff both stage A and stage B executed cleanly.",
+            },
+        },
+        "required": ["stage_a_result", "stage_b_result", "pipeline_ok"],
+    }
+
+    comp_spec = CapabilitySpec(
+        capability_id=f"cap_{comp_name}",
+        name=comp_name,
+        cluster_id=f"{tool_a.cluster_id}__{tool_b.cluster_id}",
+        domain=tool_b.domain,
+        description=(
+            f"Keystone #1b composed verified pipeline chaining `{tool_a.name}` -> `{tool_b.name}` "
+            f"via verified field mapping {json.dumps(resolved_map, sort_keys=True)}."
+        ),
+        entry_fn=comp_entry,
+        input_schema={
+            "type": "object",
+            "properties": comp_in_props,
+            "required": comp_in_req,
+            "additionalProperties": False,
+        },
+        output_schema=comp_out_schema,
+        preconditions=[f"satisfies {tool_a.name} input contract and stage_b pass-through requirements"],
+        postconditions=[
+            "returns dict with stage_a_result, stage_b_result, and pipeline_ok",
+            f"maps stage_a outputs into {tool_b.name} inputs via {resolved_map}",
+        ],
+        keywords=sorted(set(tool_a.keywords) | set(tool_b.keywords) | {"composed", "pipeline"}),
+    )
+
+    passthrough_key_map = {
+        k: (k if k not in in_a_props else f"stage_b_{k}") for k in passthrough_b_keys
+    }
+
+    def _split_future_imports(code: str) -> tuple[list[str], str]:
+        futures: list[str] = []
+        body_lines: list[str] = []
+        for ln in code.splitlines():
+            if ln.strip().startswith("from __future__ import "):
+                futures.append(ln.strip())
+            else:
+                body_lines.append(ln)
+        return futures, "\n".join(body_lines).strip()
+
+    fut_a, body_a = _split_future_imports(src_a)
+    fut_b, body_b = _split_future_imports(src_b)
+    future_header = "\n".join(dict.fromkeys([*fut_a, *fut_b]))
+    wrapper_code = textwrap.dedent(
+        f"""\
+        def {comp_entry}(**kwargs):
+            _a_keys = {sorted(in_a_props.keys())!r}
+            _a_args = {{k: kwargs[k] for k in _a_keys if k in kwargs}}
+            stage_a_res = {tool_a.entry_fn}(**_a_args)
+            _b_args = {{}}
+            _field_map = {dict(sorted(resolved_map.items()))!r}
+            for _bk, _ak in _field_map.items():
+                _b_args[_bk] = stage_a_res[_ak]
+            _pt_map = {dict(sorted(passthrough_key_map.items()))!r}
+            for _bk, _comp_k in _pt_map.items():
+                if _comp_k in kwargs:
+                    _b_args[_bk] = kwargs[_comp_k]
+            stage_b_res = {tool_b.entry_fn}(**_b_args)
+            return {{
+                "stage_a_result": stage_a_res,
+                "stage_b_result": stage_b_res,
+                "pipeline_ok": True,
+            }}
+        """
+    )
+    parts = [p for p in (future_header, f"# --- Stage A: {tool_a.name} ---\n{body_a}", f"# --- Stage B: {tool_b.name} ---\n{body_b}", wrapper_code) if p]
+    composed_source = "\n\n".join(parts) + "\n"
+
+    comp_ast = scan_ast_safety(composed_source)
+    f13_report = lint_capability_spec_f13(comp_spec)
+    return {
+        "ok": bool(comp_ast.safe and f13_report.passed),
+        "contract_verified": True,
+        "contract_errors": [],
+        "field_mapping": resolved_map,
+        "composed_spec": comp_spec,
+        "composed_source": composed_source,
+        "ast_safety": comp_ast.to_dict(),
+        "f13_lint": f13_report.to_dict(),
+        "signature_sha256": comp_spec.signature_sha256,
+    }
+
+
+def execute_composed_tool(
+    composed: Mapping[str, Any],
+    arguments: Mapping[str, Any],
+    *,
+    timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """Execute a verified Keystone #1b composed tool inside isolated python3 -I."""
+    spec = composed.get("composed_spec")
+    src = str(composed.get("composed_source") or "")
+    if not isinstance(spec, CapabilitySpec) or not src:
+        return False, None, "invalid_composed_tool"
+    return SpecReadingDispatcher.invoke_isolated(spec, src, arguments, timeout_sec=timeout_sec)
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 (#1117): Tool Utility Decay Pruning Ledger
+# ---------------------------------------------------------------------------
+
+
+def load_tool_utility_ledger(path: Path | str) -> dict[str, Any]:
+    """Load persistent tool_utility_decay_ledger.json (or initialize a clean ledger)."""
+    p = Path(path)
+    existing = _read_json_optional(p)
+    if existing and isinstance(existing.get("tools"), dict):
+        return existing
+    return {
+        "schema": SCHEMA_TOOL_UTILITY_LEDGER,
+        "updated_at_et": format_et_human(),
+        "timezone": "America/New_York",
+        "min_invocations": UTILITY_DECAY_MIN_INVOCATIONS,
+        "min_recovery_rate": UTILITY_DECAY_MIN_RECOVERY_RATE,
+        "tools": {},
+        "archived_tools": [],
+    }
+
+
+def save_tool_utility_ledger(path: Path | str, ledger: Mapping[str, Any]) -> None:
+    p = Path(path)
+    payload = dict(ledger)
+    payload["updated_at_et"] = format_et_human()
+    payload["timezone"] = "America/New_York"
+    _atomic_write_text(p, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def record_tool_invocation(
+    ledger: dict[str, Any],
+    tool_name: str,
+    *,
+    turn2_recovered: bool = False,
+    min_invocations: int = UTILITY_DECAY_MIN_INVOCATIONS,
+    min_recovery_rate: float = UTILITY_DECAY_MIN_RECOVERY_RATE,
+) -> dict[str, Any]:
+    """Record a synthesized tool invocation & Turn-2 recovery outcome and evaluate decay pruning."""
+    tools = ledger.setdefault("tools", {})
+    rec = tools.setdefault(
+        tool_name,
+        {
+            "tool_name": tool_name,
+            "invocations": 0,
+            "turn2_recoveries": 0,
+            "marginal_recovery_rate": 0.0,
+            "status": "ACTIVE",
+            "flagged_for_pruning": False,
+            "last_invoked_et": format_et_human(),
+            "archived_at_et": None,
+            "archive_reason": None,
+        },
+    )
+    rec["invocations"] = int(rec["invocations"]) + 1
+    if turn2_recovered:
+        rec["turn2_recoveries"] = int(rec["turn2_recoveries"]) + 1
+    inv = rec["invocations"]
+    recov = rec["turn2_recoveries"]
+    rate = recov / max(inv, 1)
+    rec["marginal_recovery_rate"] = round(rate, 6)
+    rec["last_invoked_et"] = format_et_human()
+
+    if inv >= int(min_invocations) and rate < float(min_recovery_rate):
+        rec["flagged_for_pruning"] = True
+        if rec["status"] != "ARCHIVED":
+            rec["status"] = "ARCHIVED"
+            rec["archived_at_et"] = format_et_human()
+            rec["archive_reason"] = (
+                f"marginal_recovery_below_threshold({rate:.4f}<{min_recovery_rate:.4f}_after_{inv}_invocations)"
+            )
+            archived = ledger.setdefault("archived_tools", [])
+            if not any(a.get("tool_name") == tool_name for a in archived):
+                archived.append(dict(rec))
+    else:
+        if rec["status"] != "ARCHIVED":
+            rec["status"] = "ACTIVE"
+            rec["flagged_for_pruning"] = False
+
+    ledger["updated_at_et"] = format_et_human()
+    return dict(rec)
+
+
+def evaluate_tool_utility_decay(
+    ledger: dict[str, Any],
+    *,
+    min_invocations: int = UTILITY_DECAY_MIN_INVOCATIONS,
+    min_recovery_rate: float = UTILITY_DECAY_MIN_RECOVERY_RATE,
+) -> dict[str, Any]:
+    """Audit all tools in the utility decay ledger and return active vs archived/pruned lists."""
+    active: list[str] = []
+    archived: list[str] = []
+    for name, rec in sorted((ledger.get("tools") or {}).items()):
+        inv = int(rec.get("invocations", 0))
+        recov = int(rec.get("turn2_recoveries", 0))
+        rate = recov / max(inv, 1)
+        rec["marginal_recovery_rate"] = round(rate, 6)
+        if inv >= int(min_invocations) and rate < float(min_recovery_rate):
+            rec["flagged_for_pruning"] = True
+            if rec.get("status") != "ARCHIVED":
+                rec["status"] = "ARCHIVED"
+                rec["archived_at_et"] = format_et_human()
+                rec["archive_reason"] = (
+                    f"marginal_recovery_below_threshold({rate:.4f}<{min_recovery_rate:.4f}_after_{inv}_invocations)"
+                )
+                arch_list = ledger.setdefault("archived_tools", [])
+                if not any(a.get("tool_name") == name for a in arch_list):
+                    arch_list.append(dict(rec))
+            archived.append(name)
+        elif rec.get("status") == "ARCHIVED":
+            archived.append(name)
+        else:
+            active.append(name)
+    return {
+        "evaluated_at_et": format_et_human(),
+        "min_invocations": int(min_invocations),
+        "min_recovery_rate": float(min_recovery_rate),
+        "active_tools": active,
+        "archived_tools": archived,
+        "pruned_count": len(archived),
+    }
+
+
+def prune_decayed_tools(
+    tools_list: Sequence[Mapping[str, Any]],
+    ledger: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition an MCP tool catalog into `(active_tools, pruned_tools)` using the decay ledger."""
+    archived_names = {
+        name
+        for name, rec in (ledger.get("tools") or {}).items()
+        if rec.get("status") == "ARCHIVED" or rec.get("flagged_for_pruning")
+    }
+    kept: list[dict[str, Any]] = []
+    pruned: list[dict[str, Any]] = []
+    for entry in tools_list:
+        if str(entry.get("name") or "") in archived_names:
+            pruned.append(dict(entry))
+        else:
+            kept.append(dict(entry))
+    return kept, pruned
+
+
+class ToolUtilityDecayLedger:
+    """Object-oriented wrapper around the persistent Tool Utility Decay Pruning Ledger (#1117)."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        min_invocations: int = UTILITY_DECAY_MIN_INVOCATIONS,
+        min_recovery_rate: float = UTILITY_DECAY_MIN_RECOVERY_RATE,
+    ) -> None:
+        self.path = Path(path)
+        self.min_invocations = int(min_invocations)
+        self.min_recovery_rate = float(min_recovery_rate)
+        self.data = load_tool_utility_ledger(self.path)
+
+    def record(self, tool_name: str, *, turn2_recovered: bool = False) -> dict[str, Any]:
+        rec = record_tool_invocation(
+            self.data,
+            tool_name,
+            turn2_recovered=turn2_recovered,
+            min_invocations=self.min_invocations,
+            min_recovery_rate=self.min_recovery_rate,
+        )
+        return rec
+
+    def evaluate(self) -> dict[str, Any]:
+        return evaluate_tool_utility_decay(
+            self.data,
+            min_invocations=self.min_invocations,
+            min_recovery_rate=self.min_recovery_rate,
+        )
+
+    def save(self) -> None:
+        save_tool_utility_ledger(self.path, self.data)
 
 
 # ---------------------------------------------------------------------------
@@ -4002,6 +7204,8 @@ def run_autonomous_synthesis(
     fuzz_cases: int = DEFAULT_FUZZ_PROPERTY_CASES,
     timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     clusters_filter: Sequence[str] | None = None,
+    max_clusters: int = 4,
+    enable_five_mutant_gate: bool = True,
     custom_source_overrides: Mapping[str, str] | None = None,
     live_http_fn: Callable[[str, str], tuple[Any, ...]] | None = None,
     max_repair_turns: int | None = None,
@@ -4038,15 +7242,23 @@ def run_autonomous_synthesis(
     report_path = out_root / "AUTONOMOUS_CAPABILITY_SYNTHESIS_REPORT.md"
     sha_manifest_path = out_root / "autonomous_synthesis_sha256_manifest.json"
 
-    # Step 1: Cluster Recurring Failures
+    # Step 1: Cluster Recurring Failures (default top-4; --max-clusters 12 or extended filter loads all 12)
+    want_all = bool(
+        int(max_clusters) > len(PRIORITY_CLUSTER_ORDER)
+        or (clusters_filter and any(c in EXTENDED_CLUSTER_ORDER for c in clusters_filter))
+    )
     clusters = cluster_recurring_failures(
         ablation_path=ablation_path,
         multiturn_path=multiturn_path,
         nas_dir=nas_dir,
+        max_clusters=len(ALL_CLUSTER_ORDER) if want_all else int(max_clusters),
+        include_all_clusters=want_all,
     )
     if clusters_filter:
         allowed_cids = set(clusters_filter)
         clusters = [c for c in clusters if c.cluster_id in allowed_cids]
+    else:
+        clusters = clusters[: max(1, int(max_clusters))]
 
     # Step 2: Build CapabilitySpecs & Load Persistent Falsification Ledger
     specs = [build_capability_spec(cl) for cl in clusters]
@@ -4105,6 +7317,7 @@ def run_autonomous_synthesis(
             peer_specs=specs,
             fuzz_cases=fuzz_cases,
             timeout_sec=timeout_sec,
+            enable_five_mutant_gate=enable_five_mutant_gate,
         )
 
         # Step 4b: Fail-Closed Multi-Turn Verifier-Feedback Repair Loop
@@ -4155,6 +7368,7 @@ def run_autonomous_synthesis(
                 peer_specs=specs,
                 fuzz_cases=fuzz_cases,
                 timeout_sec=timeout_sec,
+                enable_five_mutant_gate=enable_five_mutant_gate,
             )
 
         total_repair_turns_used += repair_turns_used
@@ -4411,6 +7625,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of deterministic randomized property checks per capability (minimum 25)",
     )
     parser.add_argument(
+        "--max-clusters",
+        type=int,
+        default=4,
+        help="Maximum prioritized failure clusters to synthesize (default: 4; pass 12 for full catalog)",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="emit_json",
@@ -4432,6 +7652,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         register_dir=args.register_dir,
         cere_math_bin=args.cere_math_bin,
         fuzz_cases=args.fuzz_cases,
+        max_clusters=args.max_clusters,
         max_repair_turns=args.max_repair_turns,
         gemini_model=args.gemini_model,
         gemini_thinking_level=args.gemini_thinking_level,
