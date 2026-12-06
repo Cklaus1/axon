@@ -1719,6 +1719,17 @@ def build_adapter_attribution(
     total_succ_all = sum(v["successes"] for v in groups.values())
     baseline_succ = (total_succ_all / total_turns_all) if total_turns_all > 0 else 0.90
 
+    _non_inference_gears = frozenset({
+        "cycle_fast",
+        "cycle_nightly",
+        "train_rlcd_lora",
+        "bench_gate",
+        "calibrate_rlcd",
+        "auto_outcomes",
+        "curate",
+        "trainloop_bridge",
+    })
+
     for (adapter_sha, gear, diag_code, repo_fp), agg in sorted(groups.items(), key=lambda kv: kv[1]["n_turns"], reverse=True):
         n = agg["n_turns"]
         tok_per_s = round(statistics.mean(agg["tok_rates"]), 2) if agg["tok_rates"] else 0.0
@@ -1727,8 +1738,9 @@ def build_adapter_attribution(
         trunc_rate = round(agg["truncs"] / max(1, n), 4)
         edit_success_rate = round(agg["successes"] / max(1, n), 4)
 
+        is_batch_rsi_job = (repo_fp == "loopgate_rsi") or (gear in _non_inference_gears)
         reasons: List[str] = []
-        if n >= 5:
+        if n >= 5 and not is_batch_rsi_job:
             if trunc_rate > 0.25:
                 reasons.append(f"trunc_rate={trunc_rate:.2f}>0.25")
             if edit_success_rate < 0.70 and edit_success_rate < (baseline_succ - 0.15):

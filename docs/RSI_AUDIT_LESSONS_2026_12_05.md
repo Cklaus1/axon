@@ -156,4 +156,15 @@ This document captures every concrete failure, root cause, verified fix, measure
   2. `rsi_roi_meta_scheduler.py` flagged `swap_saturated = True` (throttling `max_gpu0_concurrency=1`) whenever cold Linux swap pages hit `>= 85%` even with **66 GB of free RAM** available.
 - **Fixes & Impact:** Fixed `micode-core/src/{normalizer.rs,raw_loop.rs}` (`cargo clippy -- -D warnings` 0 warnings, `29/29` normalizer tests PASS); updated `rsi_roi_meta_scheduler.py` to require `swap_used_pct >= 85% AND mem_available_gb < 16.0` (verified live `swap_saturated: False`); synced all live systemd units into `deploy/systemd/`.
 
+### L16. `ranges.rs` `place_root_top` (`0` Overflow Checks on `matmul`/`nbody`/`sieve`), Signal #5 Batch-Job Rollback Storm Fix, & `ecosystem_autoresearch` `latest-full` Fix
+- **Failures & Root Causes:**
+  1. `crates/axon-core/src/codegen/ranges.rs` line 209 ran `E::AssignTo { place, .. } => a.idents_top(place)`, forcing index variables (`i`, `j`, `n`, `c`, `slot`, `p`) inside `a[i * n + j] = ...` to `Range::Top` even though element assignment only mutates the root array `a`.
+  2. `rsi_telemetry_capture.py` Signal #5 evaluated interactive LLM TTFT (`> 15000 ms`) and edit success thresholds on non-inference batch RSI jobs (`repo_bank_fp == "loopgate_rsi"`, gears `cycle_fast`, `cycle_nightly`, `train_rlcd_lora`, `bench_gate`), causing `loopgate_rsi_runner.py` to trigger bogus live-adapter auto-rollbacks every 3 hours (and loop endlessly when no prior backup existed).
+  3. `ecosystem_autoresearch.py` `latest_compilebench_run()` sorted `results/` alphabetically, picking `latest-smoke` (1 record) over `latest-full` (32 records) for 11+ consecutive runs, and `MICODE_CEILING_HARD_TIERS` lacked the 3 new multi-language HarnessBench tasks (`13-rust-borrow-perf-fix`, `14-python-polyglot-bugfix`, `15-multi-file-regression-triage`).
+- **Fixes & Impact (`WrongAcc == 0`):**
+  - Replaced `idents_top(place)` with `place_root_top(place)` in `ranges.rs`: `matmul`, `nbody`, and `sieve` now emit **`0` bounds checks AND `0` checked overflow traps** (`bp=0, ovf=0`; `sieve` `1.01×` of `clang -O3 -march=native`; `parallel-workqueue` `20.83 -> 19.41 ms`; `json-parse` `14.57 -> 13.71 ms`).
+  - Excluded non-inference `loopgate_rsi` gears from Signal #5 rollback triggers in `rsi_telemetry_capture.py` & `loopgate_rsi_runner.py` + tracked `unrollbackable_adapter_shas`: live flagged groups dropped **`5 → 1`** (`11/11` runner tests PASS).
+  - Updated `ecosystem_autoresearch.py` to prefer `latest-full`, guard `wall_delta` by same-suite record count, and include tasks `13–15` (`57/57` tests PASS; live `--target axon` now tracks `32/32` full records with `keep_or_revert: "keep"`).
+
+
 

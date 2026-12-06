@@ -206,7 +206,7 @@ impl<'a> Analysis<'a> {
                 operand,
             } => a.idents_top(operand),
             E::MethodCall { receiver, .. } => a.idents_top(receiver),
-            E::AssignTo { place, .. } => a.idents_top(place),
+            E::AssignTo { place, .. } => a.place_root_top(place),
             _ => {}
         });
         if opaque {
@@ -257,6 +257,26 @@ impl<'a> Analysis<'a> {
                 }
             }
             ast::Pattern::Wildcard | ast::Pattern::Literal(_) | ast::Pattern::None => {}
+        }
+    }
+
+    /// Mark only the root container of a place assignment (`a[i * n + j] = v`, `s.f = v`)
+    /// as unbounded — the index expression is only READ and never mutated by the store.
+    fn place_root_top(&mut self, mut place: &'a ast::Expr) {
+        loop {
+            match place {
+                ast::Expr::Index { receiver, .. } | ast::Expr::FieldAccess { receiver, .. } => {
+                    place = receiver;
+                }
+                ast::Expr::Ident(n) => {
+                    self.force_top(n);
+                    return;
+                }
+                other => {
+                    self.idents_top(other);
+                    return;
+                }
+            }
         }
     }
 
@@ -1036,6 +1056,14 @@ mod tests {
     fn a_closure_disables_the_analysis() {
         let src = "fn f(x: i64) -> i64 {\n    let a = 5\n    let g = || a + 1\n    a * 2\n}\n";
         assert_eq!(proven(src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn assign_to_array_element_does_not_widen_index_variables() {
+        // Writing `a[i * n + j] = ...` mutates `a`, NOT `i`, `j`, or `n` — so arithmetic on
+        // `i`, `j`, `n` stays proven overflow-free.
+        let src = "fn f() -> i64 {\n    let n = 128\n    let a = arr_repeat(0, 16384)\n    for i in 0..n {\n        for j in 0..n {\n            a[i * n + j] = i + j\n        }\n    }\n    a[0]\n}\n";
+        assert_eq!(proven(src), vec!["Add", "Mul", "Add"]);
     }
 
     #[test]

@@ -2977,11 +2977,23 @@ def check_signal5_adapter_rollback(
     if not active_prefix:
         return {"checked": True, "rollback_triggered": False, "reason": "no_active_adapter_sha"}
 
+    _non_inference_gears = frozenset({
+        "cycle_fast",
+        "cycle_nightly",
+        "train_rlcd_lora",
+        "bench_gate",
+        "calibrate_rlcd",
+        "auto_outcomes",
+        "curate",
+        "trainloop_bridge",
+    })
     flagged = [
         g
         for g in groups
         if isinstance(g, dict)
         and bool(g.get("rollback_recommended"))
+        and str(g.get("repo_bank_fp") or "") != "loopgate_rsi"
+        and str(g.get("gear") or "") not in _non_inference_gears
         and str(g.get("adapter_sha") or "").strip().lower().startswith(active_prefix[:12])
     ]
     inference_gears = {
@@ -2990,15 +3002,16 @@ def check_signal5_adapter_rollback(
         if any(k in str(g.get("gear") or "").lower() for k in ("tier_", "inkling", "qwen", "fusen", "loopgate"))
     }
     already_rolled = set(state.get("rolled_back_adapter_shas") or [])
+    unrollbackable = set(state.get("unrollbackable_adapter_shas") or [])
     needs_rollback = (len(flagged) >= min_flagged_groups or bool(inference_gears)) and (
-        active_prefix not in already_rolled
+        active_prefix not in already_rolled and active_prefix not in unrollbackable
     )
     res: dict[str, Any] = {
         "checked": True,
         "active_adapter_sha": active_prefix,
         "flagged_groups_count": len(flagged),
         "flagged_gears": sorted({str(g.get("gear") or "") for g in flagged}),
-        "already_rolled_back": active_prefix in already_rolled,
+        "already_rolled_back": active_prefix in already_rolled or active_prefix in unrollbackable,
         "rollback_triggered": False,
         "adapter_rollback": None,
         "editswap_off": None,
@@ -3023,6 +3036,10 @@ def check_signal5_adapter_rollback(
             "reason": reason,
             "rolled_back_to": rb_res.get("rolled_back_to"),
         }
+    elif not rb_res.get("rolled_back") and not dry_run:
+        # No prior backup target exists for this SHA; record once so nightly cycles do not loop.
+        unrollbackable.add(active_prefix)
+        state["unrollbackable_adapter_shas"] = sorted(unrollbackable)[-32:]
     if operator_token and not dry_run:
         res["editswap_off"] = check_live_post_promotion_regression(
             {"tool_error_pct": 0.0},

@@ -76,6 +76,9 @@ MICODE_CEILING_HARD_TIERS = [
     "09-context-marathon",
     "10-context-marathon-ledger",
     "12-deprecated-call-sweep",
+    "13-rust-borrow-perf-fix",
+    "14-python-polyglot-bugfix",
+    "15-multi-file-regression-triage",
 ]
 MICODE_CEILING_NEXT_EXPERIMENT = (
     "Harness ceiling saturated (mean_score >= "
@@ -218,12 +221,31 @@ def summarize_compilebench_run(run_dir: Path) -> dict[str, Any]:
 
 
 def latest_compilebench_run(compilebench_dir: Path) -> Path | None:
+    """Return the latest full CompileBench run directory.
+
+    Prefers `results/latest-full` (resolved) so alphabetical `latest-smoke` symlinks
+    (1-record smoke runs) never shadow full multi-benchmark runs.
+    """
     root = compilebench_dir / "results"
+    latest_full = root / "latest-full"
     try:
-        runs = sorted(p for p in root.iterdir() if p.is_dir() and (p / "records").is_dir())
+        if latest_full.is_dir() and (latest_full / "records").is_dir():
+            return latest_full.resolve()
+        # Exclude symlinks (latest, latest-smoke, latest-full) so timestamps sort cleanly
+        real_runs = sorted(
+            p for p in root.iterdir()
+            if p.is_dir() and not p.is_symlink() and (p / "records").is_dir()
+        )
+        # Prefer the newest run with >= 6 records (full suite) when available
+        full_runs = [p for p in real_runs if len(list((p / "records").glob("*.json"))) >= 6]
+        if full_runs:
+            return full_runs[-1]
+        if real_runs:
+            return real_runs[-1]
+        fallback = sorted(p for p in root.iterdir() if p.is_dir() and (p / "records").is_dir())
+        return fallback[-1] if fallback else None
     except OSError:
         return None
-    return runs[-1] if runs else None
 
 
 _USE_IMPORT_RE = re.compile(r"^\s*use\s+", re.MULTILINE)
@@ -404,9 +426,17 @@ def run_axon_cycle(
         regressions.append(f"axon_check_failures={check['modules'] - check['passed']}")
     if check and check.get("modules") and check["total_ms"] / check["modules"] > SLOW_CHECK_MS:
         issues.append("axon_check_slow")
-    prev_wall = _num(((prev or {}).get("performance") or {}).get("mean_wall_s"))
+    prev_perf = (prev or {}).get("performance") or {}
+    prev_wall = _num(prev_perf.get("mean_wall_s"))
+    prev_records = int(prev_perf.get("records") or 0)
     cur_wall = cb["mean_wall_s"] if cb else None
-    wall_delta = round(cur_wall - prev_wall, 6) if cur_wall is not None and prev_wall is not None else None
+    cur_records = int(cb["records"]) if cb else 0
+    same_suite = (prev_records == 0) or (cur_records == 0) or (prev_records == cur_records)
+    wall_delta = (
+        round(cur_wall - prev_wall, 6)
+        if same_suite and cur_wall is not None and prev_wall is not None
+        else None
+    )
     if wall_delta is not None and prev_wall and wall_delta > 0.10 * prev_wall:
         regressions.append("mean_wall_s_regressed>10%")
     if tma and tma.get("dominant"):
