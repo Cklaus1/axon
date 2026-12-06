@@ -1052,13 +1052,26 @@ class AutoUpgrader:
             if "target-cpu=" in existing_rf
             else (f"{existing_rf} -C target-cpu=native".strip() if existing_rf else "-C target-cpu=native")
         )
-        build = self.runner(
-            ["cargo", "build", "--profile", "dist", "-p", "micode"],
-            cwd=comp.repo,
-            env={"RUSTFLAGS": native_rf},
-            timeout=3600,
-        )
         new_bin = Path(comp.repo) / "target" / "dist" / "micode"
+        axon_cli = Path("/usr/local/bin/axon")
+        if (
+            self.paths.micode_bin == Path("/usr/local/bin/micode")
+            and axon_cli.is_file()
+            and Path("/usr/local/bin/axon-polyglot").is_file()
+        ):
+            build = self.runner(
+                [str(axon_cli), "build", str(comp.repo), "-p", "micode", "-o", str(new_bin)],
+                cwd=comp.repo,
+                env={"RUSTFLAGS": native_rf},
+                timeout=3600,
+            )
+        else:
+            build = self.runner(
+                ["cargo", "build", "--profile", "dist", "-p", "micode"],
+                cwd=comp.repo,
+                env={"RUSTFLAGS": native_rf},
+                timeout=3600,
+            )
         if not new_bin.is_file():
             new_bin = Path(comp.repo) / "target" / "release" / "micode"
         if not build["ok"] or not new_bin.is_file():
@@ -1264,6 +1277,21 @@ class AutoUpgrader:
             shutil.copy2(built, staged)
             os.chmod(staged, 0o755)
             os.replace(staged, target)
+            if poly_bin.is_file():
+                poly_target = target.with_name("axon-polyglot")
+                poly_staged = target.with_name("axon-polyglot.new")
+                shutil.copy2(poly_bin, poly_staged)
+                os.chmod(poly_staged, 0o755)
+                os.replace(poly_staged, poly_target)
+            # Also keep system PATH `/usr/local/bin/{axon,axon-polyglot}` synced on live host.
+            if target == Path("/home/cklaus/projects/aicoding/compilebench/.toolchains/axon-target/release/axon"):
+                for name, src_b in (("axon", built), ("axon-polyglot", poly_bin)):
+                    if src_b.is_file():
+                        sys_dst = Path("/usr/local/bin") / name
+                        sys_staged = sys_dst.with_name(name + ".new")
+                        shutil.copy2(src_b, sys_staged)
+                        os.chmod(sys_staged, 0o755)
+                        os.replace(sys_staged, sys_dst)
             new_toml, n = re.subn(r'^(ref\s*=\s*)"[0-9a-f]{7,40}"',
                                   rf'\g<1>"{head}"', old_toml, count=1, flags=re.M)
             if n:

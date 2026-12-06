@@ -229,6 +229,22 @@ enum Command {
             help = "Print per-phase timings to stderr (`time: <phase> <ms>`)"
         )]
         time_passes: bool,
+
+        /// Cargo package name when compiling a Rust Cargo workspace via `axon build <dir|Cargo.toml>`.
+        #[arg(short = 'p', long = "package", value_name = "PKG")]
+        package: Option<String>,
+
+        /// Binary target name when compiling a Rust Cargo workspace with multiple binaries.
+        #[arg(long = "bin-name", value_name = "BIN")]
+        bin_name: Option<String>,
+
+        /// Extra C include search directory (`-I <DIR>`) for C/polyglot builds.
+        #[arg(short = 'I', long = "include", value_name = "DIR")]
+        include_dirs: Vec<PathBuf>,
+
+        /// Extra library to link (`-l <LIB>`) for C/polyglot builds.
+        #[arg(short = 'l', long = "link-lib", value_name = "LIB")]
+        link_libs: Vec<String>,
     },
 
     /// Start the Axon language server (JSON-RPC 2.0 on stdin/stdout).
@@ -1369,7 +1385,31 @@ fn dispatch(command: Command) {
             host,
             emit_manifest,
             time_passes,
+            package,
+            bin_name,
+            include_dirs,
+            link_libs,
         } => {
+            if files.iter().any(|f| is_polyglot_target(f)) {
+                let eff_opt = match opt_level.as_deref() {
+                    Some("0") => 0u8,
+                    Some("1") => 1u8,
+                    Some("2") => 2u8,
+                    Some(_) => 3u8,
+                    None => 3u8,
+                };
+                delegate_polyglot_build(
+                    &files,
+                    out.as_deref(),
+                    eff_opt,
+                    cache_dir.as_deref(),
+                    package.as_deref(),
+                    bin_name.as_deref(),
+                    &include_dirs,
+                    &link_libs,
+                );
+                return;
+            }
             if time_passes {
                 axon_core::time_passes::enable();
             }
@@ -6581,6 +6621,10 @@ fn render_cell_jsonl(sess: &Session, r: &CellResult) -> String {
 }
 
 fn cmd_run(file: PathBuf, args: Vec<String>, verbose: bool, source_fd: Option<i32>) {
+    if source_fd.is_none() && is_polyglot_target(&file) {
+        delegate_polyglot_run(&file, &args);
+        return;
+    }
     // Fix 5: validate .ax extension.
     validate_ax_extension(&file);
 
@@ -9405,6 +9449,171 @@ fn emit_error(msg: &str, as_json: bool) {
 
 /// Fix 5: Validate that `file` has a `.ax` extension.
 /// Exits with code 1 if the extension is wrong.
+fn is_polyglot_target(path: &Path) -> bool {
+    if path.is_dir() {
+        return path.join("Cargo.toml").is_file()
+            || std::fs::read_dir(path)
+                .ok()
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        p.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("c"))
+                            .unwrap_or(false)
+                            || (p.is_dir()
+                                && matches!(
+                                    p.file_name().and_then(|s| s.to_str()),
+                                    Some("src" | "include")
+                                ))
+                    })
+                })
+                .unwrap_or(false);
+    }
+    if path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("rs" | "py" | "c" | "ts" | "mts" | "js")
+    )
+}
+
+fn locate_axon_polyglot() -> PathBuf {
+    if let Ok(env_bin) = std::env::var("AXON_POLYGLOT_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("axon-polyglot");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        if let Ok(canon) = std::fs::canonicalize(&exe) {
+            if let Some(dir) = canon.parent() {
+                let sibling = dir.join("axon-polyglot");
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+    }
+    for cand in [
+        "/usr/local/bin/axon-polyglot",
+        "/home/cklaus/projects/axon/target/release/axon-polyglot",
+    ] {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("axon-polyglot")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delegate_polyglot_build(
+    files: &[PathBuf],
+    out: Option<&Path>,
+    opt_level: u8,
+    cache_dir: Option<&Path>,
+    package: Option<&str>,
+    bin_name: Option<&str>,
+    include_dirs: &[PathBuf],
+    link_libs: &[String],
+) {
+    let poly = locate_axon_polyglot();
+    let mut cmd = process::Command::new(&poly);
+    cmd.arg("build").arg("--bin");
+    for f in files {
+        cmd.arg(f);
+    }
+    cmd.arg(format!("-O{}", opt_level.min(3)));
+    let resolved_out: Option<PathBuf> = out.map(Path::to_path_buf).or_else(|| {
+        files.first().and_then(|f| {
+            if f.is_dir() || f.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
+                None
+            } else {
+                f.file_stem().map(PathBuf::from)
+            }
+        })
+    });
+    if let Some(ref o) = resolved_out {
+        cmd.arg("-o").arg(o);
+    }
+    if let Some(c) = cache_dir {
+        cmd.arg("--cache-dir").arg(c);
+    }
+    if let Some(p) = package {
+        cmd.arg("--package").arg(p);
+    }
+    if let Some(b) = bin_name {
+        cmd.arg("--bin-name").arg(b);
+    }
+    for inc in include_dirs {
+        cmd.arg("-I").arg(inc);
+    }
+    for lib in link_libs {
+        cmd.arg("-l").arg(lib);
+    }
+    let status = cmd.status().unwrap_or_else(|e| {
+        eprintln!(
+            "error: failed to launch axon-polyglot ({}): {e}",
+            poly.display()
+        );
+        process::exit(1);
+    });
+    if !status.success() {
+        process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn delegate_polyglot_run(file: &Path, args: &[String]) {
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("axon_run_app");
+    let run_dir = std::env::temp_dir().join("axon_polyglot_run_cache");
+    let _ = std::fs::create_dir_all(&run_dir);
+    let bin_out = run_dir.join(format!("{stem}_{}", process::id()));
+    let poly = locate_axon_polyglot();
+    let build_out = process::Command::new(&poly)
+        .arg("build")
+        .arg("--bin")
+        .arg(file)
+        .arg("-O3")
+        .arg("-o")
+        .arg(&bin_out)
+        .output()
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "error: failed to launch axon-polyglot ({}): {e}",
+                poly.display()
+            );
+            process::exit(1);
+        });
+    if !build_out.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&build_out.stderr));
+        process::exit(build_out.status.code().unwrap_or(1));
+    }
+    let status = process::Command::new(&bin_out)
+        .args(args)
+        .status()
+        .unwrap_or_else(|e| {
+            let _ = std::fs::remove_file(&bin_out);
+            eprintln!("error: failed to execute {}: {e}", bin_out.display());
+            process::exit(1);
+        });
+    let _ = std::fs::remove_file(&bin_out);
+    process::exit(status.code().unwrap_or(1));
+}
+
 fn validate_ax_extension(file: &Path) {
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     if ext != "ax" {

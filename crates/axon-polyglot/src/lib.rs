@@ -4,6 +4,7 @@ pub mod frontend_c;
 pub mod frontend_python;
 pub mod frontend_rust;
 pub mod frontend_ts;
+pub mod full_program;
 pub mod ir;
 pub mod llvm_emit;
 pub mod loader;
@@ -31,6 +32,10 @@ pub use frontend_rust::{
     sanitize_llvm23_ir_for_llvm21, synthesize_rust_cabi_trampolines,
 };
 pub use frontend_ts::parse_typescript;
+pub use full_program::{
+    compile_c_program, compile_python_program, compile_rust_workspace, discover_c_project_in_dir,
+    resolve_cargo_manifest, FullProgramOptions, FullProgramReceipt,
+};
 pub use ir::{
     BinOp, CapabilityTier, EnumDef, EnumVariant, Expr, ExternDecl, MatchArm, Param, PolyFunction,
     PolyModule, PolyType, SourceLang, Stmt, StructDef, StructField, UnaryOp,

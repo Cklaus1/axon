@@ -5,10 +5,11 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
-    optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto, verify_ptx_with_ptxas,
-    BuildUnitSpec, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep,
-    PolyModule, PolyglotError, SourceUnit,
+    compile_module_to_ptx, compile_python_program, compile_rust_workspace,
+    discover_c_project_in_dir, emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
+    optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto, resolve_cargo_manifest,
+    verify_ptx_with_ptxas, BuildUnitSpec, FullProgramOptions, LtoConfig, LtoMode, LtoPipeline,
+    MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -152,6 +153,26 @@ enum Commands {
         /// Print full JSON build + meta-exec attestation receipt
         #[arg(long)]
         json: bool,
+
+        /// Cargo package name when compiling a Rust Cargo workspace/project (`Cargo.toml` or dir)
+        #[arg(short = 'p', long = "package", value_name = "PKG")]
+        package: Option<String>,
+
+        /// Binary target name when compiling a Rust Cargo workspace with multiple `[[bin]]` targets
+        #[arg(long = "bin-name", value_name = "BIN")]
+        bin_name: Option<String>,
+
+        /// Extra C header include search directory (`-I <DIR>`)
+        #[arg(short = 'I', long = "include", value_name = "DIR")]
+        include_dirs: Vec<PathBuf>,
+
+        /// Extra library to link for C/polyglot binaries (`-l <LIB>`)
+        #[arg(short = 'l', long = "link-lib", value_name = "LIB")]
+        link_libs: Vec<String>,
+
+        /// Extra raw compiler/linker flag for C compilation (e.g. `--c-flag=-DFOO=1`)
+        #[arg(long = "c-flag", value_name = "FLAG")]
+        c_flags: Vec<String>,
     },
 
     /// `#3` Run live Tier-3C-1 RAII Rust superoptimization (`&[f32] -> Vec<f32>`) with `WrongAcc == 0` + ABBA
@@ -404,7 +425,117 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             lockfile,
             emit_tickets,
             json,
+            package,
+            bin_name,
+            include_dirs,
+            link_libs,
+            c_flags,
         } => {
+            let parsed_lto_mode = match lto.to_ascii_lowercase().as_str() {
+                "thin" => LtoMode::Thin,
+                "full" => LtoMode::Full,
+                "none" => LtoMode::None,
+                other => {
+                    return Err(PolyglotError::LinkError(format!(
+                        "unsupported --lto mode '{other}' (expected 'full', 'thin', or 'none')"
+                    )));
+                }
+            };
+            let cdir = cache_dir
+                .unwrap_or_else(|| std::env::temp_dir().join("axon_polyglot_meta_cache"));
+
+            // 1. Full Rust Cargo project/workspace dispatch (`Cargo.toml` or dir containing `Cargo.toml`)
+            if inputs.len() == 1 && resolve_cargo_manifest(&inputs[0]).is_some() {
+                let full_opts = FullProgramOptions {
+                    opt_level,
+                    lto_mode: parsed_lto_mode,
+                    march_native: !portable,
+                    package,
+                    bin_name,
+                    pgo_auto,
+                    cache_dir: cdir,
+                    c_include_dirs: include_dirs,
+                    c_link_libs: link_libs,
+                    c_extra_flags: c_flags,
+                };
+                let rec = compile_rust_workspace(&inputs[0], output.as_deref(), &full_opts)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                } else {
+                    println!(
+                        "Built {} ({}) -> {} [lang={}, profile={}, lto={}, native={}, bytes={}, wall={:.2}ms]",
+                        rec.bin_name.as_deref().unwrap_or("app"),
+                        rec.mode,
+                        rec.output_path.display(),
+                        rec.language,
+                        rec.profile.as_deref().unwrap_or("default"),
+                        rec.lto_mode,
+                        rec.march_native,
+                        rec.artifact_bytes,
+                        rec.wall_ms
+                    );
+                }
+                return Ok(());
+            }
+
+            // 2. Full standalone Python 3 program dispatch (`--bin` with a single `.py` input & no mixed units)
+            if bin
+                && inputs.len() == 1
+                && meta_programs.is_empty()
+                && !dyn_runtime
+                && inputs[0]
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("py"))
+                    .unwrap_or(false)
+            {
+                let full_opts = FullProgramOptions {
+                    opt_level,
+                    lto_mode: parsed_lto_mode,
+                    march_native: !portable,
+                    package,
+                    bin_name,
+                    pgo_auto,
+                    cache_dir: cdir,
+                    c_include_dirs: include_dirs,
+                    c_link_libs: link_libs,
+                    c_extra_flags: c_flags,
+                };
+                let rec = compile_python_program(&inputs[0], output.as_deref(), &full_opts)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                } else {
+                    println!(
+                        "Built {} ({}) -> {} [lang={}, outlined={}, bytes={}, wall={:.2}ms]",
+                        rec.bin_name.as_deref().unwrap_or("py_app"),
+                        rec.mode,
+                        rec.output_path.display(),
+                        rec.language,
+                        rec.outlined_native_functions.len(),
+                        rec.artifact_bytes,
+                        rec.wall_ms
+                    );
+                }
+                return Ok(());
+            }
+
+            // Expand any directory input containing `.c` files into its discovered `.c` sources + include dirs
+            let mut expanded_inputs: Vec<PathBuf> = Vec::new();
+            let mut extra_inc_dirs: Vec<PathBuf> = include_dirs;
+            for p in &inputs {
+                if p.is_dir() {
+                    let (c_files, inc_dirs) = discover_c_project_in_dir(p)?;
+                    expanded_inputs.extend(c_files);
+                    for d in inc_dirs {
+                        if !extra_inc_dirs.contains(&d) {
+                            extra_inc_dirs.push(d);
+                        }
+                    }
+                } else {
+                    expanded_inputs.push(p.clone());
+                }
+            }
+
             let graph_name = output
                 .as_ref()
                 .and_then(|p| p.file_stem())
@@ -417,7 +548,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             if dyn_runtime {
                 graph.add_node("tier3c4_dyn_rt", BuildUnitSpec::IncludeTier3C4DynRuntime, vec![]);
             }
-            for (idx, p) in inputs.iter().enumerate() {
+            for (idx, p) in expanded_inputs.iter().enumerate() {
                 let raw = fs::read_to_string(p)?;
                 let stem = p
                     .file_stem()
@@ -467,21 +598,13 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 });
             }
 
-            let cdir = cache_dir
-                .unwrap_or_else(|| std::env::temp_dir().join("axon_polyglot_meta_cache"));
             let mut driver = MetaBuildDriver::new(cdir);
             driver.lto_config.opt_level = opt_level;
-            driver.lto_config.lto_mode = match lto.to_ascii_lowercase().as_str() {
-                "thin" => LtoMode::Thin,
-                "full" => LtoMode::Full,
-                "none" => LtoMode::None,
-                other => {
-                    return Err(PolyglotError::LinkError(format!(
-                        "unsupported --lto mode '{other}' (expected 'full', 'thin', or 'none')"
-                    )));
-                }
-            };
-            for p in &inputs {
+            driver.lto_config.lto_mode = parsed_lto_mode;
+            driver.lto_config.c_include_dirs = extra_inc_dirs;
+            driver.lto_config.c_link_libs = link_libs;
+            driver.lto_config.c_extra_flags = c_flags;
+            for p in &expanded_inputs {
                 if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("c")).unwrap_or(false) {
                     if let Some(parent) = p.parent() {
                         let inc = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent.to_path_buf() };

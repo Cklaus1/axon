@@ -72,6 +72,14 @@ impl LtoMode {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LtoMode::Full => "full",
+            LtoMode::Thin => "thin",
+            LtoMode::None => "none",
+        }
+    }
+
     pub fn tag(self) -> u8 {
         match self {
             LtoMode::Full => 1,
@@ -118,6 +126,10 @@ pub struct LtoConfig {
     pub rust_rlib_dirs: Vec<PathBuf>,
     /// Extra `-I <dir>` include search paths for C source units (auto-populated from C input parent dirs).
     pub c_include_dirs: Vec<PathBuf>,
+    /// Extra `-l<lib>` libraries linked into C/polyglot executables (e.g. `z`, `sqlite3`).
+    pub c_link_libs: Vec<String>,
+    /// Extra raw compiler/linker flags for C units (e.g. `-DFOO=1`, `-L/path`).
+    pub c_extra_flags: Vec<String>,
 }
 
 /// Discover prebuilt `.rlib` files in `dir` (`lib<name>-<hash>.rlib` or `lib<name>.rlib`),
@@ -193,6 +205,8 @@ impl Default for LtoConfig {
             rust_externs: Vec::new(),
             rust_rlib_dirs: Vec::new(),
             c_include_dirs: Vec::new(),
+            c_link_libs: Vec::new(),
+            c_extra_flags: Vec::new(),
         }
     }
 }
@@ -658,8 +672,10 @@ impl LtoPipeline {
                     merged_ir.merge(m.clone());
                 }
                 SourceUnit::C { name, source } => {
-                    for s in parse_c_signatures(source)? {
-                        merged_ir.add_extern(s);
+                    if let Ok(sigs) = parse_c_signatures(source) {
+                        for s in sigs {
+                            merged_ir.add_extern(s);
+                        }
                     }
                     let safe = sanitize_filename(name);
                     if rust_main_idx.is_some() || self.config.lto_mode == LtoMode::None {
@@ -721,6 +737,11 @@ impl LtoPipeline {
                                     .arg(&o_path);
                                 for inc in &self.config.c_include_dirs {
                                     cmd.arg("-I").arg(inc);
+                                }
+                                for flag in &self.config.c_extra_flags {
+                                    if !flag.starts_with("-L") && !flag.starts_with("-l") {
+                                        cmd.arg(flag);
+                                    }
                                 }
                                 if self.config.march_native {
                                     cmd.arg("-march=native");
@@ -974,7 +995,15 @@ impl LtoPipeline {
             for o in &obj_files {
                 link_cmd.arg(o);
             }
-            link_cmd.arg("-o").arg(output_bin).arg("-lm");
+            link_cmd.arg("-o").arg(output_bin).arg("-lm").arg("-lpthread").arg("-ldl");
+            for flag in &self.config.c_extra_flags {
+                if flag.starts_with("-L") || flag.starts_with("-l") || flag.starts_with("-Wl,") {
+                    link_cmd.arg(flag);
+                }
+            }
+            for lib in &self.config.c_link_libs {
+                link_cmd.arg(format!("-l{lib}"));
+            }
             let out = link_cmd.output()?;
             if !out.status.success() {
                 return Err(PolyglotError::ToolchainError {
@@ -1050,6 +1079,11 @@ impl LtoPipeline {
             .arg(bc_path);
         for inc in &self.config.c_include_dirs {
             cmd.arg("-I").arg(inc);
+        }
+        for flag in &self.config.c_extra_flags {
+            if !flag.starts_with("-L") && !flag.starts_with("-l") {
+                cmd.arg(flag);
+            }
         }
         if self.config.march_native {
             cmd.arg("-march=native");
