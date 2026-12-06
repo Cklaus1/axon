@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Axon & CERE RSI North-Star Weekly Compound-Improvement Scorecard.
+
+Closes RSI Gap #5: computes and tracks the 4 North-Star KPIs over time:
+  1. CompileBench geomean speedup (Axon Rust / C++ / Python vs. rustc / clang / CPython)
+  2. HarnessBench pass@1 & tokens/pass (`micode-auto` / `shell` / `codemode` on local Fusen)
+  3. Local-resolution rate (% of coding tasks solved locally by Fusen/MiCode without escalating to Neon)
+  4. Verified RSI promotion velocity (net positive `WrongAcc == 0` verified commits/promotions per 7 days)
+
+Writes:
+  - /var/lib/axon-forge/telemetry/RSI_NORTH_STAR_SCORECARD.json
+  - /var/lib/axon-forge/telemetry/RSI_NORTH_STAR_SCORECARD.md
+  - /var/lib/axon-forge/telemetry/rsi_north_star_history.jsonl (append-only weekly/run trend)
+Read-only against GPU 1 (`cere-t4.service`) and frozen baselines.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import tempfile
+import unittest
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
+DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
+DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
+DEFAULT_OUT_JSON = DEFAULT_FORGE_DIR / "telemetry" / "RSI_NORTH_STAR_SCORECARD.json"
+DEFAULT_OUT_MD = DEFAULT_FORGE_DIR / "telemetry" / "RSI_NORTH_STAR_SCORECARD.md"
+DEFAULT_HISTORY_JSONL = DEFAULT_FORGE_DIR / "telemetry" / "rsi_north_star_history.jsonl"
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _geomean(values: list[float]) -> float | None:
+    pos = [float(v) for v in values if v is not None and float(v) > 0.0]
+    if not pos:
+        return None
+    return round(math.exp(sum(math.log(v) for v in pos) / len(pos)), 4)
+
+
+def _compute_compilebench_kpi(compilebench_dir: Path) -> dict[str, Any]:
+    latest = compilebench_dir / "results" / "latest"
+    summary_p = latest / "summary.json"
+    if not summary_p.is_file():
+        return {"present": False, "geomean_speedup_vs_ref": None, "by_language": {}}
+    data = _read_json(summary_p)
+    if not isinstance(data, dict):
+        return {"present": False, "geomean_speedup_vs_ref": None, "by_language": {}}
+    rows = data.get("results") or data.get("benchmarks") or []
+    # Build per-benchmark runtime lookup by toolchain
+    by_bench: dict[str, dict[str, float]] = {}
+    if isinstance(rows, list):
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("status") or "ok").lower() not in ("ok", "pass", "passed"):
+                continue
+            b = str(r.get("benchmark") or r.get("name") or "")
+            tc = str(r.get("toolchain") or "")
+            ms = r.get("run_ms") or r.get("median_run_ms") or r.get("median_ms")
+            if b and tc and isinstance(ms, (int, float)) and ms > 0:
+                by_bench.setdefault(b, {})[tc] = float(ms)
+
+    pairs = [
+        ("rust", "axon-rust", "rustc"),
+        ("cpp", "axon-polyglot-cpp", "clang++"),
+        ("python", "axon-polyglot-python", "cpython"),
+    ]
+    by_lang: dict[str, Any] = {}
+    all_ratios: list[float] = []
+    for lang, axon_tc, ref_tc in pairs:
+        ratios: list[float] = []
+        for _b, tcs in by_bench.items():
+            a_ms = tcs.get(axon_tc)
+            r_ms = tcs.get(ref_tc) or (tcs.get("clang") if ref_tc == "clang++" else None)
+            if a_ms and r_ms and a_ms > 0:
+                ratios.append(r_ms / a_ms)
+        gm = _geomean(ratios)
+        by_lang[lang] = {"benchmarks": len(ratios), "geomean_speedup": gm}
+        if gm is not None:
+            all_ratios.extend(ratios)
+    return {
+        "present": True,
+        "geomean_speedup_vs_ref": _geomean(all_ratios),
+        "benchmarks_parsed": len(by_bench),
+        "by_language": by_lang,
+    }
+
+
+def _compute_harnessbench_kpi(forge_dir: Path) -> dict[str, Any]:
+    model = _read_json(forge_dir / "mode_selector_model.json")
+    if not isinstance(model, dict):
+        return {"present": False, "pass_at_1": None, "tokens_per_pass": None, "modes": {}}
+    modes = model.get("mode_summary") or model.get("modes") or {}
+    # Extract aggregate pass rate and tokens/pass from buckets or mode_summary
+    buckets = model.get("buckets") or {}
+    shell_passes: list[float] = []
+    shell_toks: list[float] = []
+    if isinstance(buckets, dict):
+        for binfo in buckets.values():
+            if not isinstance(binfo, dict):
+                continue
+            for mname in ("shell", "micode-shell", "micode-auto"):
+                m = binfo.get(mname)
+                if isinstance(m, dict):
+                    pr = m.get("pass_rate")
+                    if isinstance(pr, (int, float)):
+                        shell_passes.append(float(pr))
+                    tp = m.get("tokens_per_pass") or m.get("avg_tokens")
+                    if isinstance(tp, (int, float)) and tp > 0:
+                        shell_toks.append(float(tp))
+    pass_at_1 = round(sum(shell_passes) / len(shell_passes), 4) if shell_passes else None
+    toks_per_pass = round(sum(shell_toks) / len(shell_toks), 1) if shell_toks else None
+    return {
+        "present": True,
+        "pass_at_1": pass_at_1,
+        "tokens_per_pass": toks_per_pass,
+        "archetype_buckets": len(buckets) if isinstance(buckets, dict) else 0,
+        "modes": modes if isinstance(modes, dict) else {},
+    }
+
+
+def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True) -> dict[str, Any]:
+    dispatch_p = forge_dir / "telemetry" / "rsi_dispatch_history.jsonl"
+    local_ok = 0
+    dispatch_total = 0
+    if dispatch_p.is_file():
+        for ln in dispatch_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+                dispatch_total += 1
+                if obj.get("local_resolved"):
+                    local_ok += 1
+            except Exception:
+                continue
+
+    fusen_total = 0
+    neon_escalations = 0
+    if check_live_http:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18496/v1/fusen/stats", timeout=2.0) as r:
+                st = json.loads(r.read().decode("utf-8"))
+                fusen_total = int((st.get("stats") or st).get("requests_total", 0) or 0)
+        except Exception:
+            pass
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18498/healthz", timeout=2.0) as r:
+                nh = json.loads(r.read().decode("utf-8"))
+                neon_escalations = int((nh.get("stats") or {}).get("total_escalations", 0) or 0)
+        except Exception:
+            pass
+
+    if dispatch_total > 0:
+        rate = round((local_ok / dispatch_total) * 100.0, 2)
+    elif fusen_total > 0:
+        rate = round((max(0, fusen_total - neon_escalations) / fusen_total) * 100.0, 2)
+    else:
+        rate = None
+    return {
+        "local_resolution_rate_pct": rate,
+        "dispatch_local_resolved": local_ok,
+        "dispatch_total": dispatch_total,
+        "fusen_requests_total": fusen_total,
+        "neon_escalations_total": neon_escalations,
+    }
+
+
+def _compute_promotion_velocity_kpi(axon_repo: Path, forge_dir: Path) -> dict[str, Any]:
+    commits_7d = 0
+    if (axon_repo / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(axon_repo), "rev-list", "--count", "--since=7 days ago", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                commits_7d = int(proc.stdout.strip())
+            except ValueError:
+                commits_7d = 0
+
+    lock_p = forge_dir / "telemetry" / "superopt.lock.json"
+    superopt_clean = 0
+    superopt_wrong = 0
+    lock_data = _read_json(lock_p)
+    if isinstance(lock_data, dict):
+        entries = lock_data.get("entries") or {}
+        if isinstance(entries, dict):
+            for v in entries.values():
+                if isinstance(v, dict):
+                    if int(v.get("wrong_acc", 0) or 0) == 0:
+                        superopt_clean += 1
+                    else:
+                        superopt_wrong += 1
+
+    return {
+        "axon_commits_7d": commits_7d,
+        "superopt_verified_entries": superopt_clean,
+        "superopt_wrong_acc_violations": superopt_wrong,
+        "wrong_acc_zero": superopt_wrong == 0,
+    }
+
+
+def collect_north_star_scorecard(
+    *,
+    compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
+    forge_dir: Path = DEFAULT_FORGE_DIR,
+    axon_repo: Path = DEFAULT_AXON_REPO,
+    check_live_http: bool = True,
+) -> dict[str, Any]:
+    return {
+        "schema": "axon.rsi.north_star_scorecard/1",
+        "ts_et": _now_et(),
+        "kpis": {
+            "compilebench": _compute_compilebench_kpi(compilebench_dir),
+            "harnessbench": _compute_harnessbench_kpi(forge_dir),
+            "local_resolution": _compute_local_resolution_kpi(forge_dir, check_live_http=check_live_http),
+            "promotion_velocity": _compute_promotion_velocity_kpi(axon_repo, forge_dir),
+        },
+    }
+
+
+def render_scorecard_markdown(card: dict[str, Any]) -> str:
+    k = card["kpis"]
+    cb = k["compilebench"]
+    hb = k["harnessbench"]
+    lr = k["local_resolution"]
+    pv = k["promotion_velocity"]
+    lines = [
+        "# Axon & CERE RSI North-Star Weekly Compound Scorecard",
+        "",
+        f"- **Updated (ET):** `{card['ts_et']}`",
+        "",
+        "| North-Star KPI | Current Value | Detail |",
+        "|---|---|---|",
+        f"| 1. CompileBench Geomean Speedup | `{cb.get('geomean_speedup_vs_ref')}`x | `by_lang={cb.get('by_language')}` |",
+        f"| 2. HarnessBench Pass@1 & Tokens/Pass | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` | `buckets={hb.get('archetype_buckets')}` |",
+        f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
+        f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class _SelfTest(unittest.TestCase):
+    def test_hermetic_north_star_scorecard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cb = root / "cb"
+            (cb / "results" / "latest").mkdir(parents=True)
+            (cb / "results" / "latest" / "summary.json").write_text(
+                json.dumps({
+                    "results": [
+                        {"benchmark": "collatz", "toolchain": "cpython", "run_ms": 1000.0, "status": "ok"},
+                        {"benchmark": "collatz", "toolchain": "axon-polyglot-python", "run_ms": 40.0, "status": "ok"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            (forge / "mode_selector_model.json").write_text(
+                json.dumps({"buckets": {"git_ops": {"shell": {"pass_rate": 0.9, "tokens_per_pass": 1200}}}}),
+                encoding="utf-8",
+            )
+            (forge / "telemetry" / "rsi_dispatch_history.jsonl").write_text(
+                json.dumps({"local_resolved": True}) + "\n" + json.dumps({"local_resolved": True}) + "\n",
+                encoding="utf-8",
+            )
+            (forge / "telemetry" / "superopt.lock.json").write_text(
+                json.dumps({"entries": {"k1": {"wrong_acc": 0}}}),
+                encoding="utf-8",
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=cb,
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            self.assertEqual(card["kpis"]["compilebench"]["geomean_speedup_vs_ref"], 25.0)
+            self.assertEqual(card["kpis"]["harnessbench"]["pass_at_1"], 0.9)
+            self.assertEqual(card["kpis"]["local_resolution"]["local_resolution_rate_pct"], 100.0)
+            self.assertTrue(card["kpis"]["promotion_velocity"]["wrong_acc_zero"])
+            md = render_scorecard_markdown(card)
+            self.assertIn("North-Star Weekly Compound Scorecard", md)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--write", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    card = collect_north_star_scorecard()
+    md = render_scorecard_markdown(card)
+    if args.write:
+        DEFAULT_OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
+        DEFAULT_OUT_JSON.write_text(json.dumps(card, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        DEFAULT_OUT_MD.write_text(md, encoding="utf-8")
+        with DEFAULT_HISTORY_JSONL.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(card, sort_keys=True) + "\n")
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

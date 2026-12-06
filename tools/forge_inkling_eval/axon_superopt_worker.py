@@ -2494,6 +2494,46 @@ def run_worker_cycle(
 # ---------------------------------------------------------------------------
 
 
+def format_counterexample_rlvr_pair(ticket: dict, counterexample: dict) -> dict:
+    """Format a verified wrong_acc > 0 counterexample into a negative-contrast RLVR dict."""
+    wrong_acc = int(counterexample.get("wrong_acc") or 0)
+    if wrong_acc <= 0:
+        raise ValueError(f"format_counterexample_rlvr_pair requires wrong_acc > 0, got {wrong_acc}")
+    tid = str(ticket.get("ticket_id") or counterexample.get("ticket_id") or "")
+    fn_name = str(counterexample.get("fn_name") or counterexample.get("fn") or ticket.get("fn_name") or "")
+    c_sig = str(counterexample.get("c_signature") or ticket.get("c_signature") or "")
+    base_src = str(
+        counterexample.get("baseline_source")
+        or ticket.get("baseline_source")
+        or ticket.get("source")
+        or ""
+    ).strip()
+    cand_src = str(counterexample.get("candidate_source") or counterexample.get("rejected_source") or "").strip()
+    if not base_src:
+        raise ValueError("format_counterexample_rlvr_pair requires non-empty baseline_source")
+    if not cand_src:
+        raise ValueError("format_counterexample_rlvr_pair requires non-empty candidate_source")
+    prompt = (
+        f"Superoptimize the following C function `{fn_name}` (`{c_sig}`) "
+        "for maximum speed over clang -O3 with zero-tolerance equivalence (WrongAcc == 0):\n\n"
+        f"```c\n{base_src}\n```"
+    )
+    error_summary = str(
+        counterexample.get("error_summary")
+        or counterexample.get("rejection_reason")
+        or f"WrongAcc={wrong_acc}"
+    )
+    return {
+        "schema": "axon.superopt.counterexample_rlvr/1",
+        "ticket_id": tid,
+        "prompt": prompt,
+        "chosen": base_src,
+        "rejected": cand_src,
+        "wrong_acc": wrong_acc,
+        "error_summary": error_summary,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=(

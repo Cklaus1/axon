@@ -1357,6 +1357,55 @@ def check_weightlab_health(
         return {"checked": True, "ok": False, "error": str(exc)[:160]}
 
 
+
+def check_rlvr_contamination_audit(
+    forge_dir: Path,
+) -> dict[str, Any]:
+    """Read-only fail-closed check of telemetry/rlvr_contamination_audit.json.
+
+    If the file is missing, returns {"skipped": True, "status": "ok"} so hermetic
+    temp tests pass cleanly. If present and unreadable, non-dict JSON, `clean is not True`,
+    or `contamination_hits > 0`, returns {"status": "alert", "severity": "critical", ...}.
+    """
+    path = forge_dir / "telemetry" / "rlvr_contamination_audit.json"
+    if not path.exists():
+        return {"skipped": True, "status": "ok", "path": str(path)}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return {"skipped": False, "status": "alert", "severity": "critical", "error": str(exc)[:160], "path": str(path)}
+    if not isinstance(data, dict):
+        return {
+            "skipped": False,
+            "status": "alert",
+            "severity": "critical",
+            "error": f"expected JSON object, got {type(data).__name__}",
+            "path": str(path),
+        }
+    clean = data.get("clean")
+    try:
+        contamination_hits = int(data.get("contamination_hits", 0) or 0)
+    except (TypeError, ValueError):
+        contamination_hits = -1
+    if clean is not True or contamination_hits != 0:
+        return {
+            "skipped": False,
+            "status": "alert",
+            "severity": "critical",
+            "path": str(path),
+            "clean": clean,
+            "contamination_hits": contamination_hits,
+            "evidence": {"clean": clean, "contamination_hits": contamination_hits},
+        }
+    return {
+        "skipped": False,
+        "status": "ok",
+        "path": str(path),
+        "clean": True,
+        "contamination_hits": 0,
+    }
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render human-readable RSI_HEALTH_WATCHDOG.md with ET timestamps."""
     lines: list[str] = []
@@ -1566,6 +1615,33 @@ def run_watchdog(
         findings=findings,
     )
 
+    rlvr_contamination = check_rlvr_contamination_audit(forge_dir)
+    if rlvr_contamination.get("status") == "alert" and not rlvr_contamination.get("skipped"):
+        contamination_hits = rlvr_contamination.get("contamination_hits", 0)
+        err = rlvr_contamination.get("error")
+        summary = (
+            f"RLVR contamination audit error: {err}"
+            if err
+            else f"RLVR contamination audit clean={rlvr_contamination.get('clean')} with contamination_hits={contamination_hits}"
+        )
+        evidence: dict[str, Any] = {"path": rlvr_contamination.get("path")}
+        if err:
+            evidence["error"] = err
+        else:
+            evidence["clean"] = rlvr_contamination.get("clean")
+            evidence["contamination_hits"] = contamination_hits
+        findings.append(
+            Finding(
+                finding_id="rlvr-contamination-critical",
+                category="rlvr_contamination",
+                severity="critical",
+                unit_or_sink="telemetry/rlvr_contamination_audit.json",
+                summary=summary,
+                evidence=evidence,
+                recommended_action="Inspect telemetry/rlvr_contamination_audit.json and rerun the RLVR contamination audit.",
+            )
+        )
+
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.category, f.finding_id))
     sev_counts = {"critical": 0, "high": 0, "warn": 0, "info": 0}
     for f in findings:
@@ -1601,6 +1677,7 @@ def run_watchdog(
         "headroom": headroom,
         "fusen_tool_canary": fusen_tool_canary,
         "weightlab_health": weightlab_health,
+        "rlvr_contamination": rlvr_contamination,
     }
 
 

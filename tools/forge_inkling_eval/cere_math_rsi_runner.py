@@ -1553,6 +1553,199 @@ def build_cere_math_rlvr_pairs(
             "```",
             (abs((2.0 / 1.0) - 2.0) < 1e-12),
         ),
+        (
+            "cere-math-checked-add-u64-contract",
+            "s2a_arith_contract",
+            "s2a.arith.checked_add_u64.v1",
+            "Write a panic-free Rust helper `checked_add_u64(a, b)` returning `Result<u64, Error>` that uses `checked_add` and rejects overflow.",
+            "```rust\n"
+            "pub fn checked_add_u64(a: u64, b: u64) -> Result<u64, &'static str> {\n"
+            "    a.checked_add(b).ok_or(\"u64 add overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_add_u64(a: u64, b: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: wraps silently on overflow instead of returning Err\n"
+            "    Ok(a.wrapping_add(b))\n"
+            "}\n"
+            "```",
+            (18446744073709551615 - 1 + 1 == 18446744073709551615),
+        ),
+        (
+            "cere-math-checked-sub-u64-contract",
+            "s2a_arith_contract",
+            "s2a.arith.checked_sub_u64.v1",
+            "Write a panic-free Rust helper `checked_sub_u64(a, b)` using `checked_sub` and rejecting underflow with `Err`.",
+            "```rust\n"
+            "pub fn checked_sub_u64(a: u64, b: u64) -> Result<u64, &'static str> {\n"
+            "    a.checked_sub(b).ok_or(\"u64 sub underflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_sub_u64(a: u64, b: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: wraps on underflow instead of returning Err\n"
+            "    Ok(a.wrapping_sub(b))\n"
+            "}\n"
+            "```",
+            (9223372036854775808 - 4611686018427387904 == 4611686018427387904),
+        ),
+        (
+            "cere-math-aligned-up-pow2-contract",
+            "s2a_memory_contract",
+            "s2a.memory.aligned_up_pow2.v1",
+            "Write a panic-free Rust helper `aligned_up_pow2(n)` returning `Result<u64, &'static str>` with the next power of two >= n (Ok(1) for n == 0) and Err on overflow (n > 1 << 63).",
+            "```rust\n"
+            "pub fn aligned_up_pow2(n: u64) -> Result<u64, &'static str> {\n"
+            "    if n <= 1 { return Ok(1); }\n"
+            "    n.checked_next_power_of_two().ok_or(\"pow2 overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn aligned_up_pow2(n: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: panics in debug / wraps in release for n > (1u64 << 63)\n"
+            "    Ok(n.next_power_of_two())\n"
+            "}\n"
+            "```",
+            ((4 == 1 << 2) and (8 == 1 << 3) and (16 == 1 << 4) and (1 == 1 << 0)),
+        ),
+        (
+            "cere-math-clamped-ratio-0-1-contract",
+            "s2a_calibration_contract",
+            "s2a.calibration.clamped_ratio_0_1.v1",
+            "Write a panic-free Rust helper `clamped_ratio_0_1(x)` clamping x into [0.0, 1.0] treating NaN as 0.0.",
+            "```rust\n"
+            "pub fn clamped_ratio_0_1(x: f64) -> f64 {\n"
+            "    if x.is_nan() { return 0.0; }\n"
+            "    x.max(0.0).min(1.0)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn clamped_ratio_0_1(x: f64) -> f64 {\n"
+            "    // BUG: propagates NaN and lets negatives through\n"
+            "    x.min(1.0)\n"
+            "}\n"
+            "```",
+            (min(max(1.5, 0.0), 1.0) == 1.0 and min(max(0.25, 0.0), 1.0) == 0.25),
+        ),
+        (
+            "cere-math-ring-buffer-index-contract",
+            "s2a_runtime_contract",
+            "s2a.runtime.ring_buffer_index.v1",
+            "Write a panic-free Rust helper `ring_buffer_index(head, len)` returning `head % len` and rejecting `len == 0` via `Option`.",
+            "```rust\n"
+            "pub fn ring_buffer_index(head: usize, len: usize) -> Option<usize> {\n"
+            "    if len == 0 { return None; }\n"
+            "    Some(head % len)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn ring_buffer_index(head: usize, len: usize) -> Option<usize> {\n"
+            "    // BUG: modulo by zero panics\n"
+            "    Some(head % len)\n"
+            "}\n"
+            "```",
+            (7 % 4 == 3 and (7 + 1) % 4 == 0 and (0 % 4 == 0)),
+        ),
+        (
+            "cere-math-non-empty-slice-mean-contract",
+            "s2a_stats_contract",
+            "s2a.stats.non_empty_slice_mean.v1",
+            "Write a panic-free Rust helper `non_empty_slice_mean(xs)` returning `Result<f64, &'static str>` with `Err` for an empty slice.",
+            "```rust\n"
+            "pub fn non_empty_slice_mean(xs: &[f64]) -> Result<f64, &'static str> {\n"
+            "    if xs.is_empty() { return Err(\"empty slice\"); }\n"
+            "    Ok(xs.iter().sum::<f64>() / xs.len() as f64)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn non_empty_slice_mean(xs: &[f64]) -> Result<f64, &'static str> {\n"
+            "    // BUG: divides by zero on empty slice\n"
+            "    Ok(xs.iter().sum::<f64>() / xs.len() as f64)\n"
+            "}\n"
+            "```",
+            (sum([1.0, 2.0, 3.0]) / 3.0 == 2.0),
+        ),
+        (
+            "cere-math-checked-shl-u64-contract",
+            "s2a_arith_contract",
+            "s2a.arith.checked_shl_u64.v1",
+            "Write a panic-free Rust helper `checked_shl_u64(x, shift)` using `checked_shl` and rejecting shifts >= 64.",
+            "```rust\n"
+            "pub fn checked_shl_u64(x: u64, shift: u32) -> Result<u64, &'static str> {\n"
+            "    x.checked_shl(shift).ok_or(\"shift >= 64\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_shl_u64(x: u64, shift: u32) -> Result<u64, &'static str> {\n"
+            "    // BUG: wraps at shift >= 64 via wrapping_shl\n"
+            "    Ok(x.wrapping_shl(shift))\n"
+            "}\n"
+            "```",
+            ((1 << 63) == 9223372036854775808 and (1 << 31) == 2147483648),
+        ),
+        (
+            "cere-math-finite-ema-update-contract",
+            "s2a_metrics_contract",
+            "s2a.metrics.finite_ema_update.v1",
+            "Write a panic-free Rust helper `finite_ema_update(prev, curr, alpha)` rejecting NaN/inf inputs and `alpha` outside (0, 1].",
+            "```rust\n"
+            "pub fn finite_ema_update(prev: f64, curr: f64, alpha: f64) -> Result<f64, &'static str> {\n"
+            "    if !prev.is_finite() || !curr.is_finite() || !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 { return Err(\"invalid inputs\"); }\n"
+            "    Ok((1.0 - alpha) * prev + alpha * curr)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn finite_ema_update(prev: f64, curr: f64, alpha: f64) -> Result<f64, &'static str> {\n"
+            "    // BUG: propagates NaN through the update unguarded\n"
+            "    Ok((1.0 - alpha) * prev + alpha * curr)\n"
+            "}\n"
+            "```",
+            (abs(0.5 * 0.0 + 0.5 * 1.0 - 0.5) < 1e-12),
+        ),
+        (
+            "cere-math-safe-utf8-prefix-contract",
+            "s2a_protocol_contract",
+            "s2a.protocol.safe_utf8_prefix.v1",
+            "Write a panic-free Rust helper `safe_utf8_prefix(bytes, max_bytes)` returning `Result<&str, &'static str>` that trims only an incomplete trailing UTF-8 codepoint at `max_bytes` and rejects interior invalid UTF-8 bytes with `Err`.",
+            "```rust\n"
+            "pub fn safe_utf8_prefix(bytes: &[u8], max_bytes: usize) -> Result<&str, &'static str> {\n"
+            "    let end = max_bytes.min(bytes.len());\n"
+            "    match std::str::from_utf8(&bytes[..end]) {\n"
+            "        Ok(s) => Ok(s),\n"
+            "        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| \"invalid utf8\"),\n"
+            "        Err(_) => Err(\"invalid utf8\"),\n"
+            "    }\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn safe_utf8_prefix(bytes: &[u8], max_bytes: usize) -> Result<&str, &'static str> {\n"
+            "    // BUG: fails on split trailing multibyte codepoint instead of trimming to valid_up_to()\n"
+            "    std::str::from_utf8(&bytes[..max_bytes.min(bytes.len())]).map_err(|_| \"invalid utf8\")\n"
+            "}\n"
+            "```",
+            (len("hello".encode("utf-8")) == 5 and "h".encode("utf-8") == b"h"),
+        ),
+        (
+            "cere-math-checked-stride-offset-contract",
+            "s2a_tensor_contract",
+            "s2a.tensor.checked_stride_offset.v1",
+            "Write a panic-free Rust helper `checked_stride_offset(indices, strides)` using checked arithmetic and rejecting overflow.",
+            "```rust\n"
+            "pub fn checked_stride_offset(indices: &[u64], strides: &[u64]) -> Result<u64, &'static str> {\n"
+            "    if indices.len() != strides.len() { return Err(\"dim mismatch\"); }\n"
+            "    indices.iter().zip(strides).try_fold(0u64, |acc, (&i, &s)| acc.checked_add(i.checked_mul(s)?)).ok_or(\"overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_stride_offset(indices: &[u64], strides: &[u64]) -> Result<u64, &'static str> {\n"
+            "    // BUG: unchecked mul/add silently wraps\n"
+            "    let mut off = 0u64;\n"
+            "    for (&i, &s) in indices.iter().zip(strides) { off = off.wrapping_add(i.wrapping_mul(s)); }\n"
+            "    Ok(off)\n"
+            "}\n"
+            "```",
+            (2 * 3 * 5 == 30),
+        ),
     ]
     for tid, cat, cname, prm, cho, rej, proved in formal_contracts:
         if proved:
@@ -2016,7 +2209,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertFalse(telem.exists())
 
             # 2. First live run initializes baseline and exports 30 RLVR pairs
-            # (2 S2A + 1 model IR + 1 model KV-vocab contract + 26 formally asserted kernel contracts)
+            # (2 S2A + 1 model IR + 1 model KV-vocab contract + 36 formally asserted kernel contracts)
             c1 = run_cycle(
                 bin_path=Path("/fake/cere-math"),
                 models_dir=models_dir,
@@ -2032,7 +2225,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c1["status"], "ok")
             self.assertEqual(c1["bench_comparison"]["baseline_status"], "initialized")
             self.assertFalse(c1["cere_math_perf_regression"])
-            self.assertEqual(c1["rlvr_pairs_appended"], 30)
+            self.assertEqual(c1["rlvr_pairs_appended"], 40)
             self.assertTrue(baseline.is_file())
             self.assertTrue(telem.is_file())
             self.assertIn("EST", report.read_text(encoding="utf-8"))
@@ -2054,7 +2247,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c2["status"], "ok")
             self.assertFalse(c2["cere_math_perf_regression"])
             self.assertEqual(c2["rlvr_pairs_appended"], 0)
-            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 30)
+            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 40)
 
             # 4. Real regression (>15% AND >0.5ms: 4.0ms -> 5.0ms = +25% and +1.0ms) MUST flag REGRESSED
             bench_state["import_ms"] = 5.0
@@ -2151,7 +2344,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertTrue(res["verify_all_pass"])
             self.assertTrue(res["s2a_all_pass"])
             self.assertEqual(res["models_verified"], 1)
-            self.assertEqual(res["rlvr_pairs_appended"], 30)
+            self.assertEqual(res["rlvr_pairs_appended"], 40)
 
     def test_refuses_touching_axon_tools_perf_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -10340,6 +10340,7 @@ def run_autonomous_synthesis(
     max_clusters: int = 4,
     enable_five_mutant_gate: bool = True,
     custom_source_overrides: Mapping[str, str] | None = None,
+    usage_telemetry_path: Path | None = None,
     live_http_fn: Callable[[str, str], tuple[Any, ...]] | None = None,
     max_repair_turns: int | None = None,
     gemini_model: str = DEFAULT_GEMINI_MODEL,
@@ -10599,6 +10600,27 @@ def run_autonomous_synthesis(
     emitted_files.append(ledger_path)
 
     mcp_manifest = build_synthesized_mcp_manifest(verified_entries)
+    prune_summary: dict[str, Any] | None = None
+    if usage_telemetry_path is not None and usage_telemetry_path.exists():
+        try:
+            usage_telemetry = json.loads(usage_telemetry_path.read_text(encoding="utf-8"))
+            if isinstance(usage_telemetry, dict):
+                prune_result = prune_idle_synthesized_tools(mcp_manifest, usage_telemetry)
+                mcp_manifest = prune_result["manifest"]
+                prune_summary = {
+                    "source": str(usage_telemetry_path),
+                    "kept_count": prune_result["kept_count"],
+                    "pruned_count": prune_result["pruned_count"],
+                    "pruned": prune_result["pruned"],
+                }
+        except (AttributeError, json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+            prune_summary = {
+                "source": str(usage_telemetry_path),
+                "error": str(exc)[:200],
+                "kept_count": len(mcp_manifest.get("tools") or []),
+                "pruned_count": 0,
+                "pruned": [],
+            }
     _atomic_write_text(mcp_manifest_path, json.dumps(mcp_manifest, indent=2, ensure_ascii=False) + "\n")
     emitted_files.append(mcp_manifest_path)
 
@@ -10609,6 +10631,8 @@ def run_autonomous_synthesis(
         "generated_at_iso_et": format_et_iso(),
         "timezone": "America/New_York",
         "mode": mode,
+        "usage_telemetry_path": str(usage_telemetry_path) if usage_telemetry_path is not None else None,
+        "prune_summary": prune_summary,
         "dev_url": dev_url,
         "out_dir": str(out_root),
         "max_repair_turns": resolved_max_repair_turns,

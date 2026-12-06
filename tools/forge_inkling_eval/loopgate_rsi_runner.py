@@ -3986,6 +3986,7 @@ class LoopgateRSIRunner:
                     gate_reasons.extend(ent_res.get("reasons") or ["entropy_collapse_detected"])
                     rec["gates"]["promotion_reasons"] = gate_reasons
 
+            learning["promotion_reasons"] = list(rec["gates"].get("promotion_reasons") or [])
             if promote_ok:
                 promo_meta: dict[str, Any] = {
                     "brier_before": learning["brier_before"],

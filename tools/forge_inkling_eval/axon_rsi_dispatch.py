@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Axon RSI Dispatch — End-to-End Autonomous Spec -> MiCode -> Test -> Neon Verify Pipeline.
+
+Closes RSI Gap #4: turns manual orchestration into a first-class unattended RSI runner:
+  1. Auto-Anchor Spec: extracts live symbol + line-number anchors for every target file.
+  2. MiCode Execute: invokes `/usr/local/bin/micode --model claude-fusen-local exec --mode auto`.
+  3. Local Test Gate: executes required verification commands (`WrongAcc == 0`, exit 0).
+  4. Live Neon Diff Verification: submits `git diff` + test summary to
+     `POST http://127.0.0.1:18498/v1/agy/escalate` via `neon_diff_verifier.py`.
+  5. Receipt & Optional Auto-Commit: appends structured receipt to
+     `/var/lib/axon-forge/telemetry/rsi_dispatch_history.jsonl`; only commits when
+     `--auto-commit` is passed AND both local tests AND Neon `VERDICT == APPROVE` pass.
+Never touches GPU 1 (`:18307` / `cere-t4.service`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import neon_diff_verifier as ndv  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_MICODE_BIN = "/usr/local/bin/micode"
+DEFAULT_HISTORY_PATH = Path("/var/lib/axon-forge/telemetry/rsi_dispatch_history.jsonl")
+SYMBOL_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def extract_symbol_anchors(file_path: Path, max_symbols: int = 35) -> list[str]:
+    if not file_path.is_file():
+        return []
+    anchors: list[str] = []
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for idx, line in enumerate(lines, start=1):
+        m = SYMBOL_RE.match(line)
+        if m:
+            anchors.append(f"L{idx}: {line.strip()[:96]}")
+            if len(anchors) >= max_symbols:
+                break
+    return anchors
+
+
+def build_anchored_prompt(task: str, target_files: list[Path], test_cmds: list[str]) -> str:
+    sections = [task.strip(), "", "[AUTO-ANCHOR SYMBOL MAP]"]
+    for p in target_files:
+        syms = extract_symbol_anchors(p)
+        if syms:
+            sections.append(f"File: {p} ({len(syms)} symbols indexed)")
+            sections.extend(f"  {s}" for s in syms)
+        else:
+            sections.append(f"File: {p}")
+    if test_cmds:
+        sections.append("")
+        sections.append("[REQUIRED VERIFICATION COMMANDS]")
+        sections.extend(f"- {c}" for c in test_cmds)
+    sections.append("")
+    sections.append(
+        "Constraints: Batch independent commands, jump straight to anchored lines, "
+        "do not run git commit, and NEVER touch GPU 1 (:18307 / cere-t4.service)."
+    )
+    return "\n".join(sections)
+
+
+FORBIDDEN_GPU1_TOKENS = (":18307", "cere-t4", "prod-t4", "gpu1")
+
+
+def _assert_not_gpu1(val: str | None) -> None:
+    if not val:
+        return
+    low = str(val).lower()
+    for tok in FORBIDDEN_GPU1_TOKENS:
+        if tok in low:
+            raise ValueError(f"Refusing forbidden GPU 1 reference ({tok}): {val}")
+
+
+def run_rsi_dispatch(
+    *,
+    repo_dir: Path,
+    task: str,
+    target_files: list[Path],
+    test_cmds: list[str],
+    micode_bin: str = DEFAULT_MICODE_BIN,
+    micode_model: str = "claude-fusen-local",
+    neon_endpoint: str = ndv.DEFAULT_ENDPOINT,
+    neon_timeout_s: int = 240,
+    history_path: Path | None = DEFAULT_HISTORY_PATH,
+    auto_commit: bool = False,
+    commit_message: str | None = None,
+    exec_fn: Any | None = None,
+) -> dict[str, Any]:
+    _assert_not_gpu1(neon_endpoint)
+    _assert_not_gpu1(os.environ.get("MICODE_PROVIDER_BASE_URL"))
+    if auto_commit and not test_cmds:
+        raise ValueError("auto_commit=True requires at least one non-empty verification command in test_cmds")
+
+    resolved_targets = [
+        p if p.is_absolute() else (repo_dir / p)
+        for p in target_files
+    ]
+    t0 = time.perf_counter()
+    anchored_prompt = build_anchored_prompt(task, resolved_targets, test_cmds)
+
+    # 1. Execute via MiCode (or injected exec_fn for hermetic self-tests)
+    if exec_fn is not None:
+        micode_rc, micode_out = exec_fn(anchored_prompt, repo_dir)
+    else:
+        env = dict(os.environ)
+        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:3456")
+        env.setdefault("ANTHROPIC_API_KEY", "any-key")
+        proc = subprocess.run(
+            [micode_bin, "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", anchored_prompt],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        micode_rc = proc.returncode
+        micode_out = (proc.stdout or "")[-4000:]
+
+    # 2. Run local verification test commands
+    test_results: list[dict[str, Any]] = []
+    tests_ok = micode_rc == 0
+    for cmd in test_cmds:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        ok = proc.returncode == 0
+        tests_ok = tests_ok and ok
+        test_results.append({
+            "cmd": cmd,
+            "returncode": proc.returncode,
+            "ok": ok,
+            "tail": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:],
+        })
+
+    # 3. Collect git diff against HEAD (includes both staged and unstaged changes) & submit to Neon verifier
+    diff_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "diff", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    diff_text = diff_proc.stdout or ""
+    neon_res: dict[str, Any] = {"skipped": True, "verdict": "SKIPPED"}
+    if tests_ok and diff_text.strip():
+        summary = (
+            f"RSI Dispatch task: {task[:200]} | micode_rc={micode_rc} | "
+            f"tests={sum(1 for t in test_results if t['ok'])}/{len(test_results)} PASS. "
+            "End your review with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
+        )
+        payload = ndv.build_payload(diff_text, summary, timeout_s=neon_timeout_s)
+        neon_res = ndv.submit_escalate(payload, endpoint=neon_endpoint, timeout_s=neon_timeout_s)
+
+    approved = bool(tests_ok and neon_res.get("verdict") == ndv.VERDICT_APPROVE)
+    committed = False
+    if approved and auto_commit:
+        msg = commit_message or f"rsi-dispatch: {task[:60].strip()}"
+        add_files = [str(p) for p in resolved_targets if p.exists()]
+        if add_files:
+            subprocess.run(["git", "-C", str(repo_dir), "add", "--", *add_files], check=False)
+            cproc = subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", msg], capture_output=True, text=True, check=False)
+            committed = cproc.returncode == 0
+
+    receipt = {
+        "schema": "axon.rsi_dispatch.receipt/1",
+        "ts_et": _now_et(),
+        "repo_dir": str(repo_dir),
+        "task": task[:240],
+        "target_files": [str(p) for p in resolved_targets],
+        "micode_rc": micode_rc,
+        "tests_ok": tests_ok,
+        "test_results": test_results,
+        "diff_bytes": len(diff_text.encode("utf-8")),
+        "neon_verdict": neon_res.get("verdict"),
+        "neon_ok": bool(neon_res.get("ok", False)),
+        "approved": approved,
+        "committed": committed,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "local_resolved": bool(micode_rc == 0 and tests_ok),
+    }
+    if history_path is not None:
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(receipt, sort_keys=True) + "\n")
+    return receipt
+
+
+class _SelfTest(unittest.TestCase):
+    def test_end_to_end_hermetic_dispatch_with_mock_neon(self) -> None:
+        class MockNeon(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                raw = json.dumps({"ok": True, "status": "SUCCESS", "response": "Clean diff.\nVERDICT: APPROVE"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockNeon)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+                subprocess.run(["git", "config", "user.email", "test@axon.local"], cwd=str(repo), check=True)
+                subprocess.run(["git", "config", "user.name", "Axon Test"], cwd=str(repo), check=True)
+                target = repo / "sample.py"
+                target.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+                subprocess.run(["git", "add", "sample.py"], cwd=str(repo), check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+                def fake_micode(prompt: str, rdir: Path) -> tuple[int, str]:
+                    assert "L1: def add(a, b):" in prompt
+                    (rdir / "sample.py").write_text("def add(a, b):\n    return int(a) + int(b)\n", encoding="utf-8")
+                    return 0, "ok"
+
+                hist = Path(td) / "dispatch_history.jsonl"
+                res = run_rsi_dispatch(
+                    repo_dir=repo,
+                    task="Coerce add args to int",
+                    target_files=[target],
+                    test_cmds=["python3 -c 'import sample; assert sample.add(2, 3) == 5'"],
+                    neon_endpoint=f"http://127.0.0.1:{port}/v1/agy/escalate",
+                    history_path=hist,
+                    auto_commit=True,
+                    exec_fn=fake_micode,
+                )
+                self.assertTrue(res["tests_ok"])
+                self.assertEqual(res["neon_verdict"], "APPROVE")
+                self.assertTrue(res["approved"])
+                self.assertTrue(res["committed"])
+                self.assertTrue(hist.is_file())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--repo", type=Path, default=Path("/home/cklaus/projects/axon"))
+    ap.add_argument("--task", default="")
+    ap.add_argument("--file", dest="files", action="append", type=Path, default=[])
+    ap.add_argument("--test-cmd", dest="test_cmds", action="append", default=[])
+    ap.add_argument("--neon-endpoint", default=ndv.DEFAULT_ENDPOINT)
+    ap.add_argument("--auto-commit", action="store_true")
+    ap.add_argument("--commit-message", default=None)
+    args = ap.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    if not args.task.strip():
+        ap.error("--task is required unless --self-test is passed")
+    res = run_rsi_dispatch(
+        repo_dir=args.repo,
+        task=args.task,
+        target_files=args.files,
+        test_cmds=args.test_cmds,
+        neon_endpoint=args.neon_endpoint,
+        auto_commit=args.auto_commit,
+        commit_message=args.commit_message,
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0 if res["approved"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

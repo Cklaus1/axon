@@ -166,6 +166,12 @@ def collect_command_center(
         "causal_verification_queue_total": s2.get("causal_verification_queue_total"),
     }
 
+    # 5b. RLVR contamination audit (read-only, graceful)
+    rlvr_contamination = _read_json(forge_dir / "telemetry" / "rlvr_contamination_audit.json") or {}
+
+    # 5c. Causal verification dispatch (read-only, graceful)
+    causal_dispatch = _read_json(forge_dir / "telemetry" / "causal_verification_dispatch.json") or {}
+
     # 6. Fusen Router tool-canary (read-only)
     router_info: dict[str, Any] = {"checked": False}
     if check_live_http:
@@ -193,6 +199,8 @@ def collect_command_center(
         "loopgate_rsi": loopgate_info,
         "cere_master_rsi": cere_info,
         "fusen_router": router_info,
+        "rlvr_contamination": rlvr_contamination,
+        "causal_dispatch": causal_dispatch,
     }
 
 
@@ -204,6 +212,10 @@ def render_markdown(snap: dict[str, Any]) -> str:
     lg = snap["loopgate_rsi"]
     ce = snap["cere_master_rsi"]
     rt = snap["fusen_router"]
+    rl = snap.get("rlvr_contamination") or {}
+    cd = snap.get("causal_dispatch") or {}
+    rl_clean_ok = bool(rl.get("clean") is True and int(rl.get("contamination_hits") or 0) == 0)
+    rl_badge = "OK" if rl_clean_ok else ("MISSING" if not rl else "ALERT")
     lines = [
         "# Axon & CERE RSI Command Center",
         "",
@@ -218,6 +230,10 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Loopgate RSI | `cycle={lg.get('cycle_id')}` `brier={lg.get('brier_before')}->{lg.get('brier_after')}` `promoted={lg.get('promoted')}` | `{lg.get('status')}` |",
         f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
+        f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
+        f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",
+        "",
+        f"- **RLVR Contamination & Causal Dispatch:** `clean={rl.get('clean')}` | `hits={rl.get('contamination_hits')}` | `causal_dispatched={cd.get('dispatched_count', cd.get('dispatched', '—'))}`",
         "",
     ]
     return "\n".join(lines)
@@ -257,8 +273,28 @@ def main(argv: list[str] | None = None) -> int:
     snap = collect_command_center()
     md = render_markdown(snap)
     if args.write:
+        DEFAULT_OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
         DEFAULT_OUT_JSON.write_text(json.dumps(snap, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         DEFAULT_OUT_MD.write_text(md, encoding="utf-8")
+        history_path = DEFAULT_OUT_JSON.parent / "rsi_command_center_history.jsonl"
+        history_entry = {
+            "ts_et": snap.get("ts_et"),
+            "all_ok": bool(snap["golden_invariants"]["all_ok"]),
+            "failed_checks": [
+                k for k, v in snap["golden_invariants"].items()
+                if k != "all_ok" and isinstance(v, bool) and not v
+            ],
+            "mode_rows": snap["mode_selector"].get("archetype_buckets", 0),
+            "rlvr_clean": bool(
+                (not (snap.get("rlvr_contamination") or {}))
+                or (
+                    (snap.get("rlvr_contamination") or {}).get("clean") is True
+                    and int((snap.get("rlvr_contamination") or {}).get("contamination_hits") or 0) == 0
+                )
+            ),
+        }
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(history_entry, sort_keys=True) + "\n")
     print(md)
     return 0 if snap["golden_invariants"]["all_ok"] else 2
 

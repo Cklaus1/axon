@@ -4185,28 +4185,34 @@ class FusenRouterEngine:
                     and plan["upstream"] != "megapc_5090_vllm"
                     and (not has_tools or tier_supports_tools("tier_2_megapc_5090_vllm"))
                 ):
-                    try:
-                        code, ctype, raw = self._dispatch_megapc_vllm(
-                            api_shape=api_shape,
-                            clean_body=clean_body,
-                            requested_model=requested_model,
-                            trace_id=trace_id,
-                            tier="tier_2_megapc_5090_vllm",
-                            is_stream=is_stream,
-                        )
-                        with self._lock:
-                            self.stats["tier2_megapc_5090_vllm"] += 1
-                            self.stats["fallbacks"] += 1
-                        self._record_done(trace_id, requested_model, "tier_2_megapc_5090_vllm", f"megapc-5090-vllm/{self.megapc_vllm_model}", t0)
-                        cost_hdrs = self._compute_cost_overlay("tier_2_megapc_5090_vllm", orig_in_tokens, preprocess_tokens_saved)
-                        return code, ctype, raw, {
-                            fg.TRACE_HEADER_NAME: trace_id,
-                            "X-Fusen-Tier": "tier_2_megapc_5090_vllm",
-                            "X-Fusen-Target-Model": f"megapc-5090-vllm/{self.megapc_vllm_model}",
-                            **cost_hdrs,
-                        }
-                    except Exception as exc:
-                        vllm_exc = exc
+                    if self._is_tier_circuit_open("tier_2_megapc_5090_vllm"):
+                        self._record_failover_reason("vllm_circuit_open")
+                    else:
+                        try:
+                            code, ctype, raw = self._dispatch_megapc_vllm(
+                                api_shape=api_shape,
+                                clean_body=clean_body,
+                                requested_model=requested_model,
+                                trace_id=trace_id,
+                                tier="tier_2_megapc_5090_vllm",
+                                is_stream=is_stream,
+                            )
+                            self._record_tier_success("tier_2_megapc_5090_vllm")
+                            with self._lock:
+                                self.stats["tier2_megapc_5090_vllm"] += 1
+                                self.stats["fallbacks"] += 1
+                            self._record_done(trace_id, requested_model, "tier_2_megapc_5090_vllm", f"megapc-5090-vllm/{self.megapc_vllm_model}", t0)
+                            cost_hdrs = self._compute_cost_overlay("tier_2_megapc_5090_vllm", orig_in_tokens, preprocess_tokens_saved)
+                            return code, ctype, raw, {
+                                fg.TRACE_HEADER_NAME: trace_id,
+                                "X-Fusen-Tier": "tier_2_megapc_5090_vllm",
+                                "X-Fusen-Target-Model": f"megapc-5090-vllm/{self.megapc_vllm_model}",
+                                **cost_hdrs,
+                            }
+                        except Exception as exc:
+                            self._record_tier_failure("tier_2_megapc_5090_vllm")
+                            self._record_failover_reason("megapc_vllm_err")
+                            vllm_exc = exc
                 try:
                     fb_ollama_model = self.megapc_vision_fallback_model if has_images else self.megapc_model
                     code, ctype, raw = self._call_openai_compatible_and_adapt(
@@ -4866,10 +4872,15 @@ class FusenRouterEngine:
                     nodes[name] = {"ok": 200 <= r.status < 300, "http": r.status, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "detail": info}
             except Exception as exc:
                 nodes[name] = {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "error": str(exc)[:120]}
+        with self._lock:
+            stats_snap = {
+                k: (dict(v) if isinstance(v, dict) else v)
+                for k, v in self.stats.items()
+            }
         return {
             "schema": "fusen.fleet.status/1",
             "ts_utc": utc_now(),
-            "stats": dict(self.stats),
+            "stats": stats_snap,
             "load_balancer": self.load_balancer.snapshot(),
             "nodes": nodes,
         }
@@ -4878,6 +4889,11 @@ class FusenRouterEngine:
     @staticmethod
     def _mode_selector_path(model_path: str | None = None) -> str:
         return str(model_path or os.environ.get("FUSEN_MODE_SELECTOR_PATH") or DEFAULT_MODE_SELECTOR_PATH)
+
+    def _record_failover_reason(self, reason: str) -> None:
+        with self._lock:
+            reasons = self.stats.setdefault("failover_reasons", {})
+            reasons[reason] = reasons.get(reason, 0) + 1
 
     def _record_tier_failure(self, tier: str) -> bool:
         """Increment consecutive failure counter; opens 30s circuit breaker at threshold."""

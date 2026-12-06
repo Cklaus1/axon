@@ -488,3 +488,60 @@ if __name__ == "__main__":
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_python_launcher_cache_reused_across_builds() {
+    let tmp = fresh_tmp_dir("py_launcher_cache");
+    let cache_dir = tmp.join("cache");
+
+    let py_1 = tmp.join("prog1.py");
+    fs::write(&py_1, "print(42)\n").unwrap();
+    let py_2 = tmp.join("prog2.py");
+    fs::write(&py_2, "print(99)\n").unwrap();
+
+    let out1 = tmp.join("bin1");
+    let out2 = tmp.join("bin2");
+
+    let opts = FullProgramOptions {
+        cache_dir: cache_dir.clone(),
+        ..Default::default()
+    };
+
+    let _rec1 = compile_python_program(&py_1, Some(&out1), &opts).expect("compile prog1");
+
+    let launcher_cache = cache_dir.join("py_launcher_cache");
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&launcher_cache).expect("read launcher cache dir") {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("axon_py_launcher_rt_") && name.ends_with(".o") {
+            found.push(entry.path());
+        }
+    }
+    assert_eq!(found.len(), 1, "expected exactly one launcher .o: {:?}", found);
+    let obj_path = found[0].clone();
+    let mtime1 = fs::metadata(&obj_path).expect("metadata").modified().expect("mtime");
+
+    let _rec2 = compile_python_program(&py_2, Some(&out2), &opts).expect("compile prog2");
+
+    let mut found2 = Vec::new();
+    for entry in fs::read_dir(&launcher_cache).expect("re-read launcher cache dir") {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("axon_py_launcher_rt_") && name.ends_with(".o") {
+            found2.push(entry.path());
+        }
+    }
+    assert_eq!(found2.len(), 1, "expected still one launcher .o after second build: {:?}", found2);
+    let mtime2 = fs::metadata(&obj_path).expect("metadata after second compile").modified().expect("mtime");
+    assert_eq!(mtime1, mtime2, "launcher .o should be reused, not rebuilt");
+
+    let r1 = Command::new(&out1).output().expect("run out1");
+    assert!(r1.status.success());
+    assert_eq!(String::from_utf8_lossy(&r1.stdout).trim(), "42");
+    let r2 = Command::new(&out2).output().expect("run out2");
+    assert!(r2.status.success());
+    assert_eq!(String::from_utf8_lossy(&r2.stdout).trim(), "99");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

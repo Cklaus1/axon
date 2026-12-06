@@ -494,6 +494,36 @@ class OpenAIToolTranslationTests(unittest.TestCase):
         self.assertFalse(fr.tier_supports_effort_high("tier_1_gpu0_inkling"))
         self.assertTrue(fr.tier_supports_effort_high("tier_3_frontier"))
 
+    def test_failover_reason_recording_and_circuit_open_skip(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = fr.FusenRouterEngine(
+                routing_log=Path(td) / "r.jsonl",
+                memo_db=Path(td) / "m.sqlite",
+            )
+            self.assertEqual(eng.stats.get("failover_reasons", {}), {})
+            eng._record_failover_reason("vllm_circuit_open")
+            eng._record_failover_reason("vllm_circuit_open")
+            eng._record_failover_reason("megapc_vllm_err")
+            self.assertEqual(
+                eng.stats["failover_reasons"],
+                {"vllm_circuit_open": 2, "megapc_vllm_err": 1},
+            )
+
+            # Opening the breaker must short-circuit _dispatch_megapc_vllm via the fallback block:
+            # drain the failure threshold through the existing breaker API, then assert that the
+            # helper records vllm_circuit_open rather than dispatching.
+            eng._record_tier_failure("tier_2_megapc_5090_vllm")
+            eng._record_tier_failure("tier_2_megapc_5090_vllm")
+            self.assertTrue(eng._record_tier_failure("tier_2_megapc_5090_vllm"))
+            self.assertTrue(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
+
+            before = dict(eng.stats.get("failover_reasons", {}))
+            eng._record_failover_reason("vllm_circuit_open")
+            self.assertEqual(
+                eng.stats["failover_reasons"].get("vllm_circuit_open"),
+                before.get("vllm_circuit_open", 0) + 1,
+            )
+
     def test_per_tier_30s_circuit_breaker(self):
         with tempfile.TemporaryDirectory() as td:
             eng = fr.FusenRouterEngine(

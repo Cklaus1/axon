@@ -285,6 +285,73 @@ class TestPillar38FastMicrobatchedDapo(unittest.TestCase):
         self.assertNotIn("self.device.type ==", daemon_src)
         self.assertIn('str(self.device).startswith("cuda")', daemon_src)
 
+    def test_rollback_active_stack_and_gpu1_guard(self) -> None:
+        import threading
+        import warm_weightlab_daemon as wwd
+
+        class _FakeBase:
+            def eval(self) -> None:
+                pass
+
+        class _FakePeft:
+            def __init__(self) -> None:
+                self.unloaded = False
+
+            def unload(self) -> _FakeBase:
+                self.unloaded = True
+                return _FakeBase()
+
+        st = wwd.WarmWeightLabState.__new__(wwd.WarmWeightLabState)
+        st.lock = threading.Lock()
+        st._prefix_kv_cache = {"k": "v"}
+        st._multihead_prefix_cache = {"m": "v"}
+        st.compiled = True
+        peft = _FakePeft()
+        st._uncompiled_base_model = peft
+        st.base_model = peft
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lp = root / "lineage.jsonl"
+            # Case 1: [v1, v2, RB1, v3, v4] -> rollback must target v3 with previous_head=v4 (never bad v2!)
+            recs = [
+                {"schema": "weightlab.adapter.lineage/1", "id": "v1", "wrong_acc": 0},
+                {"schema": "weightlab.adapter.lineage/1", "id": "v2", "wrong_acc": 0},
+                {"schema": "weightlab.adapter.rollback/1", "rolled_back_to": {"id": "v1"}},
+                {"schema": "weightlab.adapter.lineage/1", "id": "v3", "wrong_acc": 0},
+                {"schema": "weightlab.adapter.lineage/1", "id": "v4", "wrong_acc": 0},
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            r = st.handle_rollback_rlcd_lora({"lineage_path": str(lp)})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["rolled_back_to"]["id"], "v3")
+            self.assertEqual(r["previous_head"]["id"], "v4")
+            self.assertTrue(r["unloaded_live_peft"])
+            self.assertTrue(peft.unloaded)
+            self.assertEqual(len(st._prefix_kv_cache), 0)
+
+            # Case 2: [v1, v2, v3] -> consecutive rollbacks walk v3->v2->v1 then fail with no_earlier_lineage_entry
+            lp2 = root / "lineage2.jsonl"
+            lp2.write_text(
+                "\n".join(
+                    json.dumps({"schema": "weightlab.adapter.lineage/1", "id": vid, "wrong_acc": 0})
+                    for vid in ("v1", "v2", "v3")
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rb1 = st.handle_rollback_rlcd_lora({"lineage_path": str(lp2)})
+            self.assertTrue(rb1["ok"] and rb1["rolled_back_to"]["id"] == "v2")
+            rb2 = st.handle_rollback_rlcd_lora({"lineage_path": str(lp2)})
+            self.assertTrue(rb2["ok"] and rb2["rolled_back_to"]["id"] == "v1")
+            rb3 = st.handle_rollback_rlcd_lora({"lineage_path": str(lp2)})
+            self.assertFalse(rb3["ok"])
+            self.assertEqual(rb3["error"], "no_earlier_lineage_entry")
+
+            # Case 3: GPU 1 path unconditionally rejected
+            with self.assertRaises(ValueError):
+                st.handle_rollback_rlcd_lora({"lineage_path": "/var/lib/cere-t4/lineage.jsonl"})
+
 
 class TestPillar39CounterfactualNegatives(unittest.TestCase):
     def test_refuses_heldout_and_broken_baseline(self) -> None:

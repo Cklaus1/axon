@@ -2430,6 +2430,10 @@ class CereRsiMasterOrchestrator:
         # Prepare clean executive state (omit duplicate raw asset payload blob)
         synthesis_for_state = {k: v for k, v in synthesis.items() if k != "registry_assets"}
 
+        momentum_dict = dr_verdict.get("momentum") if isinstance(dr_verdict.get("momentum"), dict) else {}
+        ema_val = momentum_dict.get("ema_gain_per_gpu_hr")
+        if ema_val is None:
+            ema_val = dr_verdict.get("ema_gain_per_gpu_hr")
         executive_state: dict[str, Any] = {
             "schema": SCHEMA_EXECUTIVE_STATE,
             "cycle_id": resolved_cycle_id,
@@ -2447,6 +2451,10 @@ class CereRsiMasterOrchestrator:
             "promotion_audit": promotion_audit,
             "diminishing_returns": dr_verdict,
             "history_tail": self.monitor.cycles[-10:],
+            "momentum_regime": str(momentum_dict.get("regime") or dr_verdict.get("regime") or "unknown"),
+            "ema_gain_per_gpu_hr": float(0.0 if ema_val is None else ema_val),
+            "promoted_count": int((promotion_audit.get("promoted_count") if isinstance(promotion_audit, dict) else 0) or 0),
+            "blocked_count": int((promotion_audit.get("blocked_count") if isinstance(promotion_audit, dict) else 0) or 0),
         }
 
         state_path = atomic_write_json(self.out_dir / EXECUTIVE_STATE_FILENAME, executive_state)

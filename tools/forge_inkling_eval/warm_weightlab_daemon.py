@@ -47,6 +47,7 @@ DEFAULT_NVME_MODEL = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
 DEFAULT_TARGET_TEMPLATE = "model.layers.{layer}.mlp.down_proj"
 DEFAULT_RLCD_STATE = Path("/var/lib/axon-forge/telemetry/fusen_decision_rlcd.json")
 DEFAULT_RLCD_LORA_DIR = Path("/var/lib/axon-forge/rlcd-lora")
+DEFAULT_LINEAGE_PATH = DEFAULT_RLCD_LORA_DIR.parent / "lineage.jsonl"
 CHOICE_LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"]
 MAX_BATCH_DECISIONS = 32
 MAX_PREFIX_CACHE_ENTRIES = 16
@@ -1183,7 +1184,7 @@ class WarmWeightLabState:
                 )
                 # Append immutable SHA-256 adapter lineage entry for 1-command bisect/rollback
                 try:
-                    lineage_path = out_dir.parent / "lineage.jsonl"
+                    lineage_path = DEFAULT_LINEAGE_PATH if out_dir == DEFAULT_RLCD_LORA_DIR else (out_dir.parent / "lineage.jsonl")
                     with lineage_path.open("a", encoding="utf-8") as lfh:
                         lfh.write(
                             json.dumps(
@@ -1249,6 +1250,148 @@ class WarmWeightLabState:
             self.jobs_completed += 1
             self.last_train_ms = train_ms
             return report
+
+    def count_lineage_rows(self, lineage_path: "Path | None" = None) -> int:
+        p = Path(lineage_path) if lineage_path is not None else DEFAULT_LINEAGE_PATH
+        try:
+            if not p.is_file():
+                return 0
+            return sum(1 for line in p.read_text(encoding="utf-8").splitlines() if line.strip())
+        except OSError:
+            return 0
+
+    def handle_rollback_rlcd_lora(self, payload: dict[str, Any]) -> dict[str, Any]:
+        lineage_path = Path(payload.get("lineage_path") or DEFAULT_LINEAGE_PATH)
+        dry_run = bool(payload.get("dry_run", False))
+        reason = str(payload.get("reason") or "manual_or_canary_rollback")
+        for bad_tok in ("prod-t4", "cere-t4", "gpu1", ":18307"):
+            if bad_tok in str(lineage_path).lower():
+                raise ValueError(f"Refusing rollback path referencing prod GPU 1: {lineage_path}")
+
+        with self.lock:
+            all_records: list[dict[str, Any]] = []
+            try:
+                if lineage_path.is_file():
+                    for line in lineage_path.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                all_records.append(obj)
+                        except Exception:
+                            continue
+            except OSError as exc:
+                return {"ok": False, "error": f"lineage_read_error: {exc}", "lineage_rows": 0}
+
+            entries = [r for r in all_records if r.get("schema") != "weightlab.adapter.rollback/1"]
+            # Replay lineage + rollback records as an active stack so rolled-back bad adapters
+            # are popped and never restored on later rollbacks, while consecutive rollbacks still
+            # walk backward cleanly (e.g. [v1, v2, RB1, v3, v4] -> rolls back v4 -> v3).
+            active_stack: list[dict[str, Any]] = []
+            for r in all_records:
+                if r.get("schema") == "weightlab.adapter.rollback/1":
+                    if len(active_stack) > 1:
+                        active_stack.pop()
+                else:
+                    active_stack.append(r)
+
+            if len(active_stack) < 2:
+                err = "no_previous_lineage_entry" if len(entries) < 2 else "no_earlier_lineage_entry"
+                return {"ok": False, "error": err, "lineage_rows": len(entries)}
+            prev_head = active_stack[-1]
+            target = active_stack[-2]
+
+            target_dir_str = str(target.get("out_dir") or target.get("adapter_dir") or "").strip()
+            for bad_tok in ("prod-t4", "cere-t4", "gpu1", ":18307"):
+                if bad_tok in target_dir_str.lower():
+                    raise ValueError(f"Refusing rollback target referencing prod GPU 1: {target_dir_str}")
+            target_wa = int(target.get("wrong_acc", 0) or 0)
+            if target_wa != 0:
+                return {
+                    "ok": False,
+                    "error": "rollback_target_nonzero_wrong_acc",
+                    "wrong_acc": target_wa,
+                    "lineage_rows": len(entries),
+                }
+
+            # Verify target artifact & SHA-256 when an adapter path is recorded
+            verified_sha: str | None = None
+            expected_sha = str(target.get("adapter_sha256") or "").strip().lower()
+            if target_dir_str and not bool(payload.get("skip_artifact_check", False)):
+                tdir = Path(target_dir_str)
+                weights_file = tdir / "adapter_model.safetensors"
+                if not weights_file.is_file():
+                    return {
+                        "ok": False,
+                        "error": f"rollback_target_missing_weights: {weights_file}",
+                        "lineage_rows": len(entries),
+                    }
+                actual_sha = hashlib.sha256(weights_file.read_bytes()).hexdigest().lower()
+                if expected_sha and actual_sha != expected_sha:
+                    return {
+                        "ok": False,
+                        "error": f"rollback_target_sha_mismatch: expected {expected_sha[:16]} != actual {actual_sha[:16]}",
+                        "lineage_rows": len(entries),
+                    }
+                verified_sha = actual_sha
+
+            if dry_run:
+                return {
+                    "ok": True,
+                    "status": "dry_run_preview",
+                    "rolled_back_to": target,
+                    "previous_head": prev_head,
+                    "verified_sha256": verified_sha,
+                    "lineage_rows": len(entries),
+                }
+
+            # Actually unload any active PeftModel in GPU 0 VRAM back to clean base weights
+            unloaded_live_peft = False
+            raw_mod = getattr(self, "_uncompiled_base_model", None) or getattr(self, "base_model", None)
+            if raw_mod is not None and hasattr(raw_mod, "unload") and callable(getattr(raw_mod, "unload")):
+                clean_base = raw_mod.unload()
+                self._uncompiled_base_model = clean_base
+                self.base_model = clean_base
+                if hasattr(self.base_model, "eval"):
+                    self.base_model.eval()
+                self.compiled = False
+                unloaded_live_peft = True
+
+            # Invalidate warm prefix caches so no stale LoRA activations persist
+            self._prefix_kv_cache.clear()
+            if hasattr(self, "_multihead_prefix_cache") and isinstance(getattr(self, "_multihead_prefix_cache"), dict):
+                getattr(self, "_multihead_prefix_cache").clear()
+
+            # Persist atomic active rollback pointer + append rollback event to lineage.jsonl
+            from datetime import datetime, timezone
+
+            pointer_path = lineage_path.parent / "active_rollback_target.json"
+            rollback_rec = {
+                "schema": "weightlab.adapter.rollback/1",
+                "ts_utc": datetime.now(timezone.utc).isoformat(),
+                "reason": reason,
+                "rolled_back_to": target,
+                "previous_head": prev_head,
+                "verified_sha256": verified_sha,
+                "unloaded_live_peft": unloaded_live_peft,
+            }
+            tmp_ptr = pointer_path.with_suffix(".json.tmp")
+            tmp_ptr.write_text(json.dumps(rollback_rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_ptr, pointer_path)
+            with lineage_path.open("a", encoding="utf-8") as lfh:
+                lfh.write(json.dumps(rollback_rec, sort_keys=True) + "\n")
+
+            return {
+                "ok": True,
+                "status": "rolled_back",
+                "pointer_path": str(pointer_path),
+                "unloaded_live_peft": unloaded_live_peft,
+                "verified_sha256": verified_sha,
+                "rolled_back_to": target,
+                "previous_head": prev_head,
+                "lineage_rows": len(entries),
+            }
 
     def handle_fold_rlcd_lora(self, body: dict[str, Any]) -> dict[str, Any]:
         """Fold a verified `WrongAcc == 0` promoted LoRA adapter into a staged base checkpoint.
@@ -1550,7 +1693,28 @@ def make_handler(state: WarmWeightLabState):
             sys.stderr.write(f"[warm-weightlab] {self.address_string()} - {fmt % args}\n")
 
         def do_GET(self) -> None:
-            if self.path == "/healthz":
+            if self.path == "/metrics":
+                cuda_mem = state.get_cuda_memory_stats()
+                self._send(
+                    200,
+                    {
+                        "ok": True,
+                        "device": str(state.device),
+                        "requests_served": int(
+                            state.decisions_served
+                            + state.batch_decisions_served
+                            + int(getattr(state, "multihead_decisions_served", 0))
+                            + state.jobs_completed
+                        ),
+                        "jobs_completed": int(state.jobs_completed),
+                        "decisions_served": int(state.decisions_served),
+                        "vram_allocated_mb": float(cuda_mem.get("cuda_allocated_mb", cuda_mem.get("allocated_mb", 0.0))),
+                        "vram_reserved_mb": float(cuda_mem.get("cuda_reserved_mb", cuda_mem.get("reserved_mb", 0.0))),
+                        "lineage_rows": state.count_lineage_rows(),
+                        **cuda_mem,
+                    },
+                )
+            elif self.path == "/healthz":
                 cuda_mem = state.get_cuda_memory_stats()
                 self._send(
                     200,
@@ -1590,6 +1754,7 @@ def make_handler(state: WarmWeightLabState):
                 "/calibrate_rlcd",
                 "/train_rlcd_lora",
                 "/fold_rlcd_lora",
+                "/rollback_rlcd_lora",
                 "/gc",
             ):
                 self._send(404, {"error": "not found"})
@@ -1610,6 +1775,8 @@ def make_handler(state: WarmWeightLabState):
                     res = state.handle_train_rlcd_lora(body)
                 elif self.path == "/fold_rlcd_lora":
                     res = state.handle_fold_rlcd_lora(body)
+                elif self.path == "/rollback_rlcd_lora":
+                    res = state.handle_rollback_rlcd_lora(body)
                 elif self.path == "/gc":
                     res = state.handle_gc()
                 else:

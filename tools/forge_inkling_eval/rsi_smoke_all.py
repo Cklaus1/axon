@@ -25,6 +25,12 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("command_center_selftest", [sys.executable, "rsi_command_center.py", "--self-test"]),
     ("causal_worker_selftest", [sys.executable, str(THIS_DIR.parent / "cere_intelligence" / "causal_verification_worker.py"), "--self-test"]),
     ("rlvr_contamination_selftest", [sys.executable, str(THIS_DIR.parent / "looped_coder" / "rlvr_contamination_guard.py"), "--self-test"]),
+    ("neon_diff_verifier_selftest", [sys.executable, "neon_diff_verifier.py", "--self-test"]),
+    ("lora_canary_gate_selftest", [sys.executable, "lora_canary_gate.py", "--self-test"]),
+    ("micode_trace_miner_selftest", [sys.executable, "micode_trace_rlvr_miner.py", "--self-test"]),
+    ("axon_rsi_dispatch_selftest", [sys.executable, "axon_rsi_dispatch.py", "--self-test"]),
+    ("north_star_scorecard_selftest", [sys.executable, "rsi_north_star_scorecard.py", "--self-test"]),
+    ("repo_lora_builder_selftest", [sys.executable, "repo_lora_dataset_builder.py", "--self-test"]),
 ]
 
 
