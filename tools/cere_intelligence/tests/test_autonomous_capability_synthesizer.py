@@ -925,3 +925,30 @@ def test_lesson_f13_spec_and_synthesis_prompt_explicitly_document_exact_contract
     deadlock_prompt = acs._build_live_synthesis_prompt(deadlock_spec)
     for token in ("has_deadlock", "safe_execution_possible", "deadlocked_nodes", "cycles", "topological_order", "wait_for_graph"):
         assert token in deadlock_prompt
+
+
+def test_max_clusters_12_cli_and_f13_linter_all_clusters(tmp_path: Path) -> None:
+    out_dir = tmp_path / "cli_12_clusters"
+    rc = acs.main(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--mode",
+            "deterministic",
+            "--max-clusters",
+            "12",
+            "--nas-dir",
+            str(tmp_path / "no_nas"),
+            "--ablation-path",
+            str(tmp_path / "no_a.json"),
+            "--multiturn-path",
+            str(tmp_path / "no_m.json"),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "autonomous_synthesis_summary.json").read_text(encoding="utf-8"))
+    assert summary["clusters_analyzed"] == 12
+    assert summary["verified_count"] == 12
+    assert summary["falsified_count"] == 0
+    assert "UTC" not in (out_dir / "AUTONOMOUS_CAPABILITY_SYNTHESIS_REPORT.md").read_text(encoding="utf-8")
+

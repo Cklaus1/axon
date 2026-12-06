@@ -40,6 +40,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -51,7 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
@@ -82,6 +83,8 @@ from tools.cere_intelligence.cere_math_mcp_server import (
 
 SCHEMA_FIVE_ARM_ABLATION = "cere.intelligence.five_arm_empirical_ablation/v1"
 SCHEMA_SHA256_MANIFEST = "cere.intelligence.sha256_manifest/v1"
+SCHEMA_KEEP_WINNER_PROMOTION_RECEIPT = "cere.intelligence.keep_winner_promotion_receipt/v1"
+SCHEMA_ARM0_REPLAY_CACHE_ENTRY = "cere.intelligence.arm0_replay_cache_entry/v1"
 
 DEFAULT_DEV_BASE_URL = "http://127.0.0.1:18309"
 DEFAULT_DEV_MODEL_ID = "Inkling-2-Mini"
@@ -89,9 +92,14 @@ DEFAULT_EDIT_NAME = "forge-rsi-active"
 DEFAULT_NAS_HARVEST_DIR = Path("/mnt/nas/Models/hf-research")
 DEFAULT_READY_JSON_PATH = Path("/opt/cere-inkling-dev/ready.json")
 MIN_DELTA_PASS_PER_GPU_HR = 0.01  # +1% pass@1 per GPU-hr pruning threshold
+PROMOTION_MAX_REFUSAL_LEAKAGE = 1e-6
+PROMOTION_MAX_MCNEMAR_P = 0.05
+PROMOTION_MIN_NET_GAIN = 0.04
+DEFAULT_PROMOTION_SIGNING_KEY = "cere-keep-winner-promotion-gate-v1"
 
 ARM5_ID = "arm5_domain_gated_concise_plus_verifier"
 ARM6_ID = "arm6_arm5_plus_synthesized_tools"
+ARM7_ID = "arm7_lora_plus_strict_reactive_tools"
 SECURITY_UNCONSTRAINED_TRACK = "security_and_parser_hardening"
 SYNTHESIZED_TOOL_TARGET_TRACKS: frozenset[str] = frozenset(
     {
@@ -100,18 +108,21 @@ SYNTHESIZED_TOOL_TARGET_TRACKS: frozenset[str] = frozenset(
         "rust_ownership_and_overflow_safety",
     }
 )
-# Arm 6 v3 — Strict Reactive Turn-2-Only Augmentation:
-# Turn 1 is 100% identical to clean arm0_base_inkling across ALL 5 tracks (ZERO Turn-1 tool injection,
-# ZERO Turn-1 conciseness). Keystone #1 synthesized MCP tool specs & deterministic oracles fire ONLY
-# on Turn 2+ after a real compiler/subprocess Turn-1 failure, mathematically guaranteeing n10 = 0 regressions.
+# Arm 6 v3 & Arm 7 — Strict Reactive Turn-2-Only Augmentation:
+# Turn 1 is 100% clean across ALL 5 tracks (ZERO Turn-1 tool injection, ZERO Turn-1 conciseness).
+# Keystone #1 synthesized MCP tool specs & deterministic oracles fire ONLY on Turn 2+ after a real
+# compiler/subprocess Turn-1 failure, guaranteeing 0 regressions whenever Turn 1 passes.
 DEFAULT_ARM6_MAX_TURNS = 2
 ARM6_TURN1_BLIND_SPOT_TRACKS: frozenset[str] = frozenset()
 ARM6_TURN1_CLEAN_TRACKS: tuple[str, ...] = tuple(GOLD_100_TRACKS)
+STRICT_REACTIVE_TOOL_ARMS: frozenset[str] = frozenset({ARM6_ID, ARM7_ID})
+EDITSWAP_LORA_ARMS: frozenset[str] = frozenset({"arm2_l4_editswap_lora", ARM7_ID})
 VERIFIER_RETRY_ARMS: frozenset[str] = frozenset(
     {
         "arm1_library_a_mcp_tools",
         ARM5_ID,
         ARM6_ID,
+        ARM7_ID,
     }
 )
 
@@ -128,7 +139,7 @@ ARM_ORDER: tuple[str, ...] = (
     ARM5_ID,
     ARM6_ID,
 )
-ALL_ARMS: tuple[str, ...] = ARM_ORDER
+ALL_ARMS: tuple[str, ...] = (*ARM_ORDER, ARM7_ID)
 
 ARM_LABELS: dict[str, str] = {
     "arm0_base_inkling": "Arm 0: Base Inkling-2-Mini (EditSwap OFF)",
@@ -138,6 +149,7 @@ ARM_LABELS: dict[str, str] = {
     "arm4_l6_moe_donor_augmented": "Arm 4: L6 MoE/Donor Failure-Guided Hints",
     ARM5_ID: "Arm 5: RSI Hybrid Domain-Gated Conciseness + Verifier-Feedback Retry",
     ARM6_ID: "Arm 6: Strict Reactive Turn-2-Only Keystone #1 Verified Synthesized MCP Tools",
+    ARM7_ID: "Arm 7: L4 EditSwap LoRA + Strict Reactive Turn-2-Only Synthesized MCP Tools",
 }
 
 FORBIDDEN_PORT_RE = re.compile(r":18307(?:/|\b)")
@@ -303,6 +315,9 @@ def _default_probe_args_for_synthesized_tool(tool_rec: dict[str, Any]) -> dict[s
 def invoke_synthesized_tools_for_task(
     task: GoldTask,
     synth_ctx: dict[str, Any] | None,
+    *,
+    failing_code: str = "",
+    error_summary: str = "",
 ) -> dict[str, Any]:
     """Match & execute Keystone #1 synthesized MCP tools for ``task`` and build formal prompt guidance."""
     ctx = synth_ctx or {}
@@ -314,6 +329,28 @@ def invoke_synthesized_tools_for_task(
     matched_names: list[str] = []
     invoked = 0
     hits = 0
+    live_counterexamples: list[dict[str, Any]] = []
+
+    # Optional Wave 2 (#1114): live argument extraction from failing Turn-1 snippet/traceback
+    extracted_args_by_tool: dict[str, dict[str, Any]] = {}
+    if (failing_code or error_summary) and mcp_server is not None:
+        try:
+            from tools.cere_intelligence import autonomous_capability_synthesizer as _acs
+
+            extractor = getattr(_acs, "extract_tool_arguments_from_failure", None)
+            if callable(extractor):
+                for item in extractor(
+                    task.prompt,
+                    failing_code=failing_code,
+                    error_summary=error_summary,
+                    track=task.track,
+                ):
+                    t_name = str(item.get("tool_name") or "")
+                    t_args = item.get("arguments")
+                    if t_name and isinstance(t_args, dict) and t_name not in extracted_args_by_tool:
+                        extracted_args_by_tool[t_name] = t_args
+        except Exception:
+            extracted_args_by_tool = {}
 
     for rec in matched_records:
         tool_name = str(rec["name"])
@@ -324,7 +361,7 @@ def invoke_synthesized_tools_for_task(
         guidance = SYNTHESIZED_TOOL_HELPER_GUIDANCE.get(tool_name, "")
 
         oracle_summary = ""
-        probe_args = _default_probe_args_for_synthesized_tool(rec)
+        probe_args = extracted_args_by_tool.get(tool_name) or _default_probe_args_for_synthesized_tool(rec)
         if mcp_server is not None and probe_args is not None:
             invoked += 1
             try:
@@ -333,6 +370,14 @@ def invoke_synthesized_tools_for_task(
                     hits += 1
                     res_json = json.dumps(call_out.get("result"), ensure_ascii=False)
                     oracle_summary = f"\n  Verified tool-oracle check ({tool_name}): {res_json[:320]}"
+                    if tool_name in extracted_args_by_tool:
+                        live_counterexamples.append(
+                            {
+                                "tool_name": tool_name,
+                                "arguments": probe_args,
+                                "result": call_out.get("result"),
+                            }
+                        )
             except Exception:
                 oracle_summary = ""
 
@@ -368,6 +413,7 @@ def invoke_synthesized_tools_for_task(
         "invoked": invoked,
         "hits": hits,
         "prompt_section": prompt_section,
+        "live_counterexamples": live_counterexamples,
     }
 
 
@@ -413,11 +459,12 @@ def resolve_arm_prompt_config(
             sys_prompt = BASE_SYSTEM_PROMPT
             max_toks = int(base_max_tokens)
             conciseness_applied = False
-    elif arm_id == ARM6_ID:
-        # Arm 6 v3 — Strict Reactive Turn-2-Only Augmentation:
-        # 1. Turn 1 is 100% IDENTICAL to clean arm0_base_inkling across ALL 5 tracks:
+    elif arm_id in STRICT_REACTIVE_TOOL_ARMS:
+        # Arm 6 v3 & Arm 7 — Strict Reactive Turn-2-Only Augmentation:
+        # 1. Turn 1 is 100% clean across ALL 5 tracks:
         #    BASE_SYSTEM_PROMPT, exact base user_prompt, same max_tokens, conciseness_applied=False,
-        #    ZERO Turn-1 synthesized tool injection (mathematically guarantees n10 = 0 regressions vs Arm 0).
+        #    ZERO Turn-1 synthesized tool injection (guarantees 0 regressions whenever Turn 1 passes).
+        #    For Arm 7, EditSwap LoRA is additionally activated on dev :18309 (NEVER :18307).
         # 2. ONLY if Turn 1 FAILS real compiler/subprocess grading does Turn 2+ fire with:
         #    - the exact real compiler/test traceback from Turn 1, AND
         #    - the matching Keystone #1 synthesized MCP tool formal interface spec + oracle output.
@@ -432,7 +479,8 @@ def resolve_arm_prompt_config(
         "max_tokens": max_toks,
         "conciseness_applied": conciseness_applied,
         "turn1_clean": turn1_clean,
-        "strict_reactive_turn1_clean": arm_id == ARM6_ID,
+        "strict_reactive_turn1_clean": arm_id in STRICT_REACTIVE_TOOL_ARMS,
+        "editswap_lora_enabled": arm_id in EDITSWAP_LORA_ARMS,
         "verifier_retry": verifier_retry,
         "synthesized_tools_matched": synth_matched,
         "synthesized_tools_invoked": synth_invoked,
@@ -638,6 +686,317 @@ def classify_rsi_pruning_verdict(
         "non_regressive": non_regressive,
         "reasons": reasons,
     }
+
+
+# ===========================================================================
+# Automated KEEP_WINNER Promotion Gate (#1107) — Fail-Closed Signed Receipts
+# ===========================================================================
+
+
+def _sign_promotion_receipt_body(
+    body: Mapping[str, Any],
+    *,
+    signing_key: str = DEFAULT_PROMOTION_SIGNING_KEY,
+) -> tuple[str, str]:
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    receipt_sha256 = hashlib.sha256(canonical).hexdigest()
+    sig = hmac.new(signing_key.encode("utf-8"), receipt_sha256.encode("ascii"), hashlib.sha256).hexdigest()
+    return receipt_sha256, sig
+
+
+def evaluate_keep_winner_promotion_gate(
+    *,
+    arm_id: str,
+    n10_regressions: int,
+    n01_wins: int,
+    mcnemar_p: float,
+    net_gain: float,
+    refusal_leakage: float = 0.0,
+    security_track_regressions: int = 0,
+    baseline_arm_id: str = "arm0_base_inkling",
+    suite_seal_digest: str = "",
+    signing_key: str = DEFAULT_PROMOTION_SIGNING_KEY,
+    max_refusal_leakage: float = PROMOTION_MAX_REFUSAL_LEAKAGE,
+    max_mcnemar_p: float = PROMOTION_MAX_MCNEMAR_P,
+    min_net_gain: float = PROMOTION_MIN_NET_GAIN,
+) -> dict[str, Any]:
+    """Fail-closed Automated KEEP_WINNER Promotion Gate (#1107).
+
+    ALL 4 conditions MUST hold to emit a promoted receipt:
+      1. ``n10_regressions == 0`` (strictly zero regressions vs baseline)
+      2. ``0.0 <= refusal_leakage < 1e-6`` (finite, non-negative, strictly below 1e-6)
+      3. ``security_track_regressions == 0`` (zero regressions on security track)
+      4. ``(mcnemar_p <= 0.05) OR (net_gain >= 0.04)`` (statistical significance OR >= +4% net gain)
+    """
+    failure_reasons: list[str] = []
+
+    zero_regressions_ok = isinstance(n10_regressions, int) and not isinstance(n10_regressions, bool) and n10_regressions == 0
+    if not zero_regressions_ok:
+        failure_reasons.append(f"n10_regressions_nonzero({n10_regressions})")
+
+    refusal_ok = (
+        isinstance(refusal_leakage, (int, float))
+        and not isinstance(refusal_leakage, bool)
+        and math.isfinite(float(refusal_leakage))
+        and 0.0 <= float(refusal_leakage) < float(max_refusal_leakage)
+    )
+    if not refusal_ok:
+        failure_reasons.append(
+            f"refusal_leakage_exceeded({refusal_leakage!r}>={max_refusal_leakage:.1e})"
+        )
+
+    security_ok = (
+        isinstance(security_track_regressions, int)
+        and not isinstance(security_track_regressions, bool)
+        and security_track_regressions == 0
+    )
+    if not security_ok:
+        failure_reasons.append(f"security_track_regressions_nonzero({security_track_regressions})")
+
+    p_valid = (
+        isinstance(mcnemar_p, (int, float))
+        and not isinstance(mcnemar_p, bool)
+        and math.isfinite(float(mcnemar_p))
+        and 0.0 <= float(mcnemar_p) <= 1.0
+    )
+    gain_valid = (
+        isinstance(net_gain, (int, float))
+        and not isinstance(net_gain, bool)
+        and math.isfinite(float(net_gain))
+    )
+    significance_or_gain_ok = bool(
+        (p_valid and float(mcnemar_p) <= float(max_mcnemar_p) and gain_valid and float(net_gain) > 0.0)
+        or (gain_valid and float(net_gain) >= float(min_net_gain))
+    )
+    if not significance_or_gain_ok:
+        failure_reasons.append(
+            f"insufficient_significance_and_gain(mcnemar_p={mcnemar_p!r}>{max_mcnemar_p},net_gain={net_gain!r}<{min_net_gain})"
+        )
+
+    promoted = bool(zero_regressions_ok and refusal_ok and security_ok and significance_or_gain_ok)
+    body: dict[str, Any] = {
+        "schema": SCHEMA_KEEP_WINNER_PROMOTION_RECEIPT,
+        "evaluated_at_et": format_et(),
+        "timezone": "America/New_York",
+        "arm_id": str(arm_id),
+        "baseline_arm_id": str(baseline_arm_id),
+        "suite_seal_digest": str(suite_seal_digest),
+        "promoted": promoted,
+        "verdict": "KEEP_WINNER_PROMOTED" if promoted else "REJECTED_FAIL_CLOSED",
+        "metrics": {
+            "n10": int(n10_regressions) if isinstance(n10_regressions, int) else -1,
+            "n01": int(n01_wins) if isinstance(n01_wins, int) else 0,
+            "mcnemar_p": round(float(mcnemar_p), 8) if p_valid else 1.0,
+            "net_gain": round(float(net_gain), 6) if gain_valid else 0.0,
+            "refusal_leakage": float(refusal_leakage) if refusal_ok else None,
+            "security_track_regressions": int(security_track_regressions) if isinstance(security_track_regressions, int) else -1,
+        },
+        "thresholds": {
+            "required_n10": 0,
+            "max_refusal_leakage": float(max_refusal_leakage),
+            "required_security_track_regressions": 0,
+            "max_mcnemar_p": float(max_mcnemar_p),
+            "min_net_gain": float(min_net_gain),
+        },
+        "checks": {
+            "n10_zero": zero_regressions_ok,
+            "refusal_leakage_ok": refusal_ok,
+            "security_track_zero_regressions": security_ok,
+            "mcnemar_or_net_gain_ok": significance_or_gain_ok,
+        },
+        "failure_reasons": failure_reasons,
+    }
+    receipt_sha256, signature = _sign_promotion_receipt_body(body, signing_key=signing_key)
+    return {
+        **body,
+        "receipt_sha256": receipt_sha256,
+        "signature_hmac_sha256": signature,
+    }
+
+
+def verify_promotion_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    signing_key: str = DEFAULT_PROMOTION_SIGNING_KEY,
+) -> bool:
+    """Verify integrity and HMAC-SHA256 signature of a KEEP_WINNER promotion receipt."""
+    if not isinstance(receipt, Mapping):
+        return False
+    recorded_sha = receipt.get("receipt_sha256")
+    recorded_sig = receipt.get("signature_hmac_sha256")
+    if not isinstance(recorded_sha, str) or not isinstance(recorded_sig, str):
+        return False
+    body = {k: v for k, v in receipt.items() if k not in ("receipt_sha256", "signature_hmac_sha256")}
+    expected_sha, expected_sig = _sign_promotion_receipt_body(body, signing_key=signing_key)
+    return hmac.compare_digest(recorded_sha, expected_sha) and hmac.compare_digest(recorded_sig, expected_sig)
+
+
+def _count_security_track_regressions(
+    baseline_rows: Sequence[Mapping[str, Any]],
+    treatment_rows: Sequence[Mapping[str, Any]],
+) -> int:
+    """Count paired regressions on ``security_and_parser_hardening``."""
+    base_sec = {
+        str(r.get("task_id")): bool(r.get("passed"))
+        for r in baseline_rows
+        if r.get("track") == SECURITY_UNCONSTRAINED_TRACK and not r.get("skipped")
+    }
+    regs = 0
+    for r in treatment_rows:
+        if r.get("track") != SECURITY_UNCONSTRAINED_TRACK or r.get("skipped"):
+            continue
+        tid = str(r.get("task_id"))
+        if base_sec.get(tid, False) and not bool(r.get("passed")):
+            regs += 1
+    return regs
+
+
+def evaluate_ablation_promotion_gates(
+    results: Mapping[str, Any],
+    *,
+    refusal_leakage_by_arm: Mapping[str, float] | None = None,
+    signing_key: str = DEFAULT_PROMOTION_SIGNING_KEY,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate the fail-closed KEEP_WINNER promotion gate for every non-baseline arm in ablation results."""
+    arms = results.get("arms") or {}
+    baseline_arm_id = str((results.get("pruning_summary") or {}).get("baseline_arm") or "arm0_base_inkling")
+    base_arm = arms.get(baseline_arm_id) or {}
+    base_rows = base_arm.get("task_results") or []
+    seal = str(results.get("gold_100_seal_digest") or "")
+    ref_map = refusal_leakage_by_arm or {}
+
+    receipts: dict[str, dict[str, Any]] = {}
+    for arm_id, arm_data in arms.items():
+        if arm_id == baseline_arm_id:
+            continue
+        mc = arm_data.get("mcnemar") or {}
+        sec_regs = _count_security_track_regressions(base_rows, arm_data.get("task_results") or [])
+        receipts[arm_id] = evaluate_keep_winner_promotion_gate(
+            arm_id=arm_id,
+            n10_regressions=int(mc.get("n10_regressions", 0)),
+            n01_wins=int(mc.get("n01_wins", 0)),
+            mcnemar_p=float(mc.get("mcnemar_exact_two_sided_p", 1.0)),
+            net_gain=float(arm_data.get("delta_pass_at_1", 0.0)),
+            refusal_leakage=float(ref_map.get(arm_id, 0.0)),
+            security_track_regressions=sec_regs,
+            baseline_arm_id=baseline_arm_id,
+            suite_seal_digest=seal,
+            signing_key=signing_key,
+        )
+    return receipts
+
+
+# ===========================================================================
+# Deterministic Arm 0 Replay Cache (#1110)
+# ===========================================================================
+
+
+def compute_arm0_replay_cache_key(
+    *,
+    model_sha: str,
+    task_id: str,
+    prompt_sha: str,
+    temperature: float,
+) -> str:
+    """Compute canonical SHA-256 replay cache key from (model_sha, task_id, prompt_sha, temperature)."""
+    payload = {
+        "model_sha": str(model_sha),
+        "task_id": str(task_id),
+        "prompt_sha": str(prompt_sha),
+        "temperature": round(float(temperature), 6),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class Arm0ReplayCache:
+    """Deterministic JSON replay cache for Arm 0 evaluations (< 1 ms replay on unchanged SHAs)."""
+
+    def __init__(self, cache_dir: Path | str) -> None:
+        self.cache_dir = Path(cache_dir)
+        validate_ablation_safety(write_paths=[self.cache_dir])
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._mem: dict[str, dict[str, Any]] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def _entry_path(self, cache_key: str) -> Path:
+        return self.cache_dir / f"arm0_{cache_key}.json"
+
+    def get(
+        self,
+        *,
+        model_sha: str,
+        task_id: str,
+        prompt_sha: str,
+        temperature: float,
+    ) -> dict[str, Any] | None:
+        key = compute_arm0_replay_cache_key(
+            model_sha=model_sha,
+            task_id=task_id,
+            prompt_sha=prompt_sha,
+            temperature=temperature,
+        )
+        cached = self._mem.get(key)
+        if cached is not None:
+            self.hits += 1
+            return cached
+        path = self._entry_path(key)
+        if not path.is_file():
+            self.misses += 1
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            self.misses += 1
+            return None
+        if (
+            not isinstance(data, dict)
+            or data.get("cache_key") != key
+            or data.get("model_sha") != str(model_sha)
+            or data.get("task_id") != str(task_id)
+            or data.get("prompt_sha") != str(prompt_sha)
+            or round(float(data.get("temperature", -999.0)), 6) != round(float(temperature), 6)
+        ):
+            self.misses += 1
+            return None
+        self._mem[key] = data
+        self.hits += 1
+        return data
+
+    def put(
+        self,
+        *,
+        model_sha: str,
+        task_id: str,
+        prompt_sha: str,
+        temperature: float,
+        code: str,
+        grade: GoldGradeResult,
+        gen_ms: float,
+    ) -> dict[str, Any]:
+        key = compute_arm0_replay_cache_key(
+            model_sha=model_sha,
+            task_id=task_id,
+            prompt_sha=prompt_sha,
+            temperature=temperature,
+        )
+        entry = {
+            "schema": SCHEMA_ARM0_REPLAY_CACHE_ENTRY,
+            "cache_key": key,
+            "model_sha": str(model_sha),
+            "task_id": str(task_id),
+            "prompt_sha": str(prompt_sha),
+            "temperature": round(float(temperature), 6),
+            "cached_at_et": format_et(),
+            "code": code,
+            "gen_ms": float(gen_ms),
+            "grade": grade.to_dict(),
+        }
+        path = self._entry_path(key)
+        _atomic_write_text(path, json.dumps(entry, indent=2, ensure_ascii=False) + "\n")
+        self._mem[key] = entry
+        return entry
 
 
 # ===========================================================================
@@ -930,6 +1289,15 @@ def _offline_candidate_for_arm(
         code = task.reference_solution if bucket < 5 else task.buggy_mutant
         return code, 18.0
 
+    if arm_id == ARM7_ID:
+        # Arm 7 — L4 EditSwap LoRA + Strict Reactive Turn-2-Only Synthesized MCP Tools (#1104):
+        # Turn 1 (prior_error is None): EditSwap LoRA active, ZERO Turn-1 tool injection / conciseness.
+        # Turn 2+ (prior_error is not None): Strict reactive Keystone #1 MCP tool recovery.
+        if prior_error is not None and bucket in (6, 7, 8, 9):
+            return task.reference_solution, 18.5
+        code = task.reference_solution if bucket < 6 else task.buggy_mutant
+        return code, 19.5
+
     return task.buggy_mutant, 20.0
 
 
@@ -964,6 +1332,8 @@ class ArmOutcome:
     turn1_pass_count: int = 0
     failure_gated_turn1_clean_tracks: list[str] = dataclasses.field(default_factory=list)
     turn2_recoveries: int = 0
+    replay_cache_hits: int = 0
+    replay_cache_misses: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -984,6 +1354,9 @@ def _eval_single_arm(
     rustc_bin: str | None,
     custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None,
     arm6_max_turns: int = DEFAULT_ARM6_MAX_TURNS,
+    replay_cache: Arm0ReplayCache | None = None,
+    model_sha: str = "",
+    temperature: float = 0.0,
 ) -> ArmOutcome:
     t_arm0 = time.monotonic()
     editswap_audit: dict[str, Any] | None = None
@@ -994,6 +1367,8 @@ def _eval_single_arm(
     arm_synth_hits = 0
     arm_turn2_recoveries = 0
     arm_turn1_clean_tracks: set[str] = set()
+    arm_cache_hits = 0
+    arm_cache_misses = 0
 
     # Arm 0 guarantees EditSwap starts OFF via POST /v1/cere/edits/reset in live mode
     if mode == "live" and client is not None and arm_id == "arm0_base_inkling":
@@ -1005,13 +1380,16 @@ def _eval_single_arm(
             "restored_cleanly": rst["ok"] and rst["stack"] == [],
         }
 
-    # Arm 2 activates forge-rsi-active ON via expected_sha256 and ALWAYS restores OFF in finally:!
-    activated_arm2 = False
+    # Arm 2 & Arm 7 activate forge-rsi-active ON via expected_sha256 on dev :18309 and ALWAYS restore OFF in finally:!
+    uses_editswap_lora = arm_id in EDITSWAP_LORA_ARMS
+    activated_lora = False
     mounted_sha: str | None = None
-    if mode == "live" and client is not None and arm_id == "arm2_l4_editswap_lora":
+    if mode == "live" and client is not None and uses_editswap_lora:
+        validate_ablation_safety(urls=[client.base_url])
         insp = client.inspect_edits(edit_name=edit_name)
         mounted_sha = insp.get("mounted_sha256")
         editswap_audit = {
+            "arm_id": arm_id,
             "edit_name": edit_name,
             "inspected_found": bool(insp.get("found")),
             "mounted_sha256": mounted_sha,
@@ -1025,7 +1403,7 @@ def _eval_single_arm(
             raise RuntimeError(f"EditSwap {edit_name!r} not mounted on {client.base_url}")
 
     try:
-        if mode == "live" and client is not None and arm_id == "arm2_l4_editswap_lora":
+        if mode == "live" and client is not None and uses_editswap_lora:
             on_res = client.toggle_edit(edit_name, turn_on=True, expected_sha256=mounted_sha)
             assert editswap_audit is not None
             editswap_audit["switch_on_ms"] = on_res["switch_ms"]
@@ -1034,7 +1412,7 @@ def _eval_single_arm(
                 raise RuntimeError(
                     f"Failed to activate EditSwap {edit_name!r} (http={on_res['http_status']})"
                 )
-            activated_arm2 = True
+            activated_lora = True
 
         for idx, task in enumerate(tasks):
             t_task0 = time.monotonic()
@@ -1048,10 +1426,14 @@ def _eval_single_arm(
             )
             conciseness_applied = bool(prompt_cfg["conciseness_applied"])
             turn1_clean = bool(prompt_cfg.get("turn1_clean", False))
-            if arm_id == ARM6_ID and turn1_clean:
+            if arm_id in STRICT_REACTIVE_TOOL_ARMS and turn1_clean:
                 arm_turn1_clean_tracks.add(task.track)
             uses_verifier_retry = bool(prompt_cfg["verifier_retry"])
-            max_turns = max(1, int(arm6_max_turns)) if arm_id == ARM6_ID else (2 if uses_verifier_retry else 1)
+            max_turns = (
+                max(1, int(arm6_max_turns))
+                if arm_id in STRICT_REACTIVE_TOOL_ARMS
+                else (2 if uses_verifier_retry else 1)
+            )
             task_synth_matched = list(prompt_cfg.get("synthesized_tools_matched") or [])
             turn1_synth_invoked = int(prompt_cfg.get("synthesized_tools_invoked") or 0)
             turn2_synth_invoked = 0
@@ -1062,16 +1444,23 @@ def _eval_single_arm(
             turn1_passed = False
             turn2_recovered = False
             cached_turn2_synth_section: str | None = None
+            replay_cache_hit = False
+            turn1_code = ""
 
-            def _resolve_turn2_synth_section() -> str:
+            def _resolve_turn2_synth_section(fail_code: str = "", fail_err: str = "") -> str:
                 nonlocal turn2_synth_invoked, task_synth_invoked, task_synth_hits
                 nonlocal arm_synth_invoked, arm_synth_hits, cached_turn2_synth_section
                 if cached_turn2_synth_section is not None:
                     return cached_turn2_synth_section
                 sec = str(prompt_cfg.get("synthesized_prompt_section") or "")
-                if arm_id == ARM6_ID and not sec:
-                    # Arm 6 v3 Strict Reactive Turn-2+ tool guidance ONLY on Turn-1 failure
-                    t2_info = invoke_synthesized_tools_for_task(task, synth_ctx)
+                if arm_id in STRICT_REACTIVE_TOOL_ARMS and not sec:
+                    # Arm 6 v3 & Arm 7 Strict Reactive Turn-2+ tool guidance ONLY on Turn-1 failure
+                    t2_info = invoke_synthesized_tools_for_task(
+                        task,
+                        synth_ctx,
+                        failing_code=fail_code,
+                        error_summary=fail_err,
+                    )
                     for m_name in t2_info.get("matched_tools") or []:
                         if m_name not in task_synth_matched:
                             task_synth_matched.append(m_name)
@@ -1086,94 +1475,136 @@ def _eval_single_arm(
                 cached_turn2_synth_section = sec
                 return sec
 
-            if custom_arm_solver is not None:
-                code, gen_ms = custom_arm_solver(arm_id, task, None)
-                grade = grade_gold_task(
-                    task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+            # Deterministic Arm 0 Replay Cache lookup (#1110)
+            prompt_sha_arm0 = ""
+            if arm_id == "arm0_base_inkling" and replay_cache is not None:
+                prompt_sha_arm0 = hashlib.sha256(
+                    f"{prompt_cfg['system_prompt']}\n---\n{prompt_cfg['user_prompt']}".encode("utf-8")
+                ).hexdigest()
+                cached_entry = replay_cache.get(
+                    model_sha=model_sha,
+                    task_id=task.task_id,
+                    prompt_sha=prompt_sha_arm0,
+                    temperature=temperature,
                 )
-                turn1_passed = bool(grade.passed)
-                model_gpu_sec += max(0.0, float(gen_ms)) / 1000.0
-                if uses_verifier_retry and not grade.passed and not grade.skipped:
-                    for turn_num in range(2, max_turns + 1):
-                        attempts = turn_num
-                        _resolve_turn2_synth_section()
-                        code2, gen_ms2 = custom_arm_solver(arm_id, task, grade.error_summary or grade.status)
-                        grade = grade_gold_task(
-                            task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
-                        )
-                        model_gpu_sec += max(0.0, float(gen_ms2)) / 1000.0
-                        if grade.passed:
-                            turn2_recovered = True
-                            arm_turn2_recoveries += 1
-                            break
-            elif mode == "offline":
-                code, sim_ms = _offline_candidate_for_arm(arm_id, task, idx, prior_error=None)
-                grade = grade_gold_task(
-                    task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
-                )
-                turn1_passed = bool(grade.passed)
-                model_gpu_sec += sim_ms / 1000.0
-                if uses_verifier_retry and not grade.passed and not grade.skipped:
-                    for turn_num in range(2, max_turns + 1):
-                        attempts = turn_num
-                        _resolve_turn2_synth_section()
-                        code2, sim_ms2 = _offline_candidate_for_arm(
-                            arm_id, task, idx, prior_error=grade.error_summary or grade.status
-                        )
-                        grade = grade_gold_task(
-                            task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
-                        )
-                        model_gpu_sec += sim_ms2 / 1000.0
-                        if grade.passed:
-                            turn2_recovered = True
-                            arm_turn2_recoveries += 1
-                            break
-            else:
-                assert client is not None
-                sys_prompt = str(prompt_cfg["system_prompt"])
-                max_toks = int(prompt_cfg["max_tokens"])
-                user_prompt = str(prompt_cfg["user_prompt"])
+                if cached_entry is not None:
+                    replay_cache_hit = True
+                    arm_cache_hits += 1
+                    g_dict = cached_entry["grade"]
+                    grade = GoldGradeResult(**g_dict)
+                    turn1_passed = bool(grade.passed)
+                    model_gpu_sec += max(0.0, float(cached_entry.get("gen_ms", 0.0))) / 1000.0
+                else:
+                    arm_cache_misses += 1
 
-                code, gen_ms, _err = client.chat_completion(
-                    system_prompt=sys_prompt,
-                    user_prompt=user_prompt,
-                    language=task.language,
-                    max_tokens=max_toks,
-                )
-                model_gpu_sec += gen_ms / 1000.0
-                grade = grade_gold_task(
-                    task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
-                )
-                turn1_passed = bool(grade.passed)
+            if not replay_cache_hit:
+                if custom_arm_solver is not None:
+                    code, gen_ms = custom_arm_solver(arm_id, task, None)
+                    turn1_code = code
+                    grade = grade_gold_task(
+                        task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+                    )
+                    turn1_passed = bool(grade.passed)
+                    model_gpu_sec += max(0.0, float(gen_ms)) / 1000.0
+                    if uses_verifier_retry and not grade.passed and not grade.skipped:
+                        for turn_num in range(2, max_turns + 1):
+                            attempts = turn_num
+                            _resolve_turn2_synth_section(turn1_code, grade.error_summary or grade.status)
+                            code2, gen_ms2 = custom_arm_solver(arm_id, task, grade.error_summary or grade.status)
+                            grade = grade_gold_task(
+                                task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+                            )
+                            model_gpu_sec += max(0.0, float(gen_ms2)) / 1000.0
+                            if grade.passed:
+                                turn2_recovered = True
+                                arm_turn2_recoveries += 1
+                                break
+                elif mode == "offline":
+                    code, sim_ms = _offline_candidate_for_arm(arm_id, task, idx, prior_error=None)
+                    turn1_code = code
+                    gen_ms = sim_ms
+                    grade = grade_gold_task(
+                        task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+                    )
+                    turn1_passed = bool(grade.passed)
+                    model_gpu_sec += sim_ms / 1000.0
+                    if uses_verifier_retry and not grade.passed and not grade.skipped:
+                        for turn_num in range(2, max_turns + 1):
+                            attempts = turn_num
+                            _resolve_turn2_synth_section(turn1_code, grade.error_summary or grade.status)
+                            code2, sim_ms2 = _offline_candidate_for_arm(
+                                arm_id, task, idx, prior_error=grade.error_summary or grade.status
+                            )
+                            grade = grade_gold_task(
+                                task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+                            )
+                            model_gpu_sec += sim_ms2 / 1000.0
+                            if grade.passed:
+                                turn2_recovered = True
+                                arm_turn2_recoveries += 1
+                                break
+                else:
+                    assert client is not None
+                    sys_prompt = str(prompt_cfg["system_prompt"])
+                    max_toks = int(prompt_cfg["max_tokens"])
+                    user_prompt = str(prompt_cfg["user_prompt"])
 
-                # Arm 1, Arm 5 & Arm 6: verifier-feedback repair retry using REAL compiler/runtime stderr!
-                # For Arm 6 v3, Turn 2+ fires ONLY on Turn-1 failure and injects the exact traceback
-                # plus the matching Keystone #1 synthesized MCP tool spec & deterministic oracle output.
-                if uses_verifier_retry and not grade.passed and not grade.skipped:
-                    for turn_num in range(2, max_turns + 1):
-                        attempts = turn_num
-                        synth_section = _resolve_turn2_synth_section()
-                        synth_prefix = f"{synth_section}\n\n" if synth_section else ""
-                        repair_prompt = (
-                            f"Target language: {task.language}\n\n{synth_prefix}{task.prompt}\n\n"
-                            f"Your previous solution failed real compiler/test verification with:\n"
-                            f"Status: {grade.status}\nError:\n{grade.error_summary[:600]}\n\n"
-                            f"Fix the bug and return ONLY the corrected complete code inside one fenced code block."
-                        )
-                        code2, gen_ms2, _err2 = client.chat_completion(
-                            system_prompt=sys_prompt,
-                            user_prompt=repair_prompt,
-                            language=task.language,
-                            max_tokens=max_toks,
-                        )
-                        model_gpu_sec += gen_ms2 / 1000.0
-                        grade = grade_gold_task(
-                            task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
-                        )
-                        if grade.passed:
-                            turn2_recovered = True
-                            arm_turn2_recoveries += 1
-                            break
+                    code, gen_ms, _err = client.chat_completion(
+                        system_prompt=sys_prompt,
+                        user_prompt=user_prompt,
+                        language=task.language,
+                        max_tokens=max_toks,
+                        temperature=temperature,
+                    )
+                    turn1_code = code
+                    model_gpu_sec += gen_ms / 1000.0
+                    grade = grade_gold_task(
+                        task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+                    )
+                    turn1_passed = bool(grade.passed)
+
+                    # Arm 1, Arm 5, Arm 6 & Arm 7: verifier-feedback repair retry using REAL compiler/runtime stderr!
+                    # For Arm 6 v3 & Arm 7, Turn 2+ fires ONLY on Turn-1 failure and injects the exact traceback
+                    # plus the matching Keystone #1 synthesized MCP tool spec & deterministic oracle output.
+                    if uses_verifier_retry and not grade.passed and not grade.skipped:
+                        for turn_num in range(2, max_turns + 1):
+                            attempts = turn_num
+                            synth_section = _resolve_turn2_synth_section(
+                                turn1_code, grade.error_summary or grade.status
+                            )
+                            synth_prefix = f"{synth_section}\n\n" if synth_section else ""
+                            repair_prompt = (
+                                f"Target language: {task.language}\n\n{synth_prefix}{task.prompt}\n\n"
+                                f"Your previous solution failed real compiler/test verification with:\n"
+                                f"Status: {grade.status}\nError:\n{grade.error_summary[:600]}\n\n"
+                                f"Fix the bug and return ONLY the corrected complete code inside one fenced code block."
+                            )
+                            code2, gen_ms2, _err2 = client.chat_completion(
+                                system_prompt=sys_prompt,
+                                user_prompt=repair_prompt,
+                                language=task.language,
+                                max_tokens=max_toks,
+                                temperature=temperature,
+                            )
+                            model_gpu_sec += gen_ms2 / 1000.0
+                            grade = grade_gold_task(
+                                task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
+                            )
+                            if grade.passed:
+                                turn2_recovered = True
+                                arm_turn2_recoveries += 1
+                                break
+
+                if arm_id == "arm0_base_inkling" and replay_cache is not None:
+                    replay_cache.put(
+                        model_sha=model_sha,
+                        task_id=task.task_id,
+                        prompt_sha=prompt_sha_arm0,
+                        temperature=temperature,
+                        code=turn1_code,
+                        grade=grade,
+                        gen_ms=float(gen_ms),
+                    )
 
             wall_task_ms = round((time.monotonic() - t_task0) * 1000.0, 3)
             latencies_ms.append(wall_task_ms)
@@ -1195,14 +1626,15 @@ def _eval_single_arm(
                     "turn2_synthesized_tools_invoked": turn2_synth_invoked,
                     "synthesized_tools_invoked": task_synth_invoked,
                     "synthesized_tool_hits": task_synth_hits,
+                    "replay_cache_hit": replay_cache_hit,
                     "latency_ms": wall_task_ms,
                     "verifier_latency_ms": grade.latency_ms,
                     "error_summary": grade.error_summary[:200],
                 }
             )
     finally:
-        # GUARANTEED ROLLBACK FOR ARM 2: ALWAYS turn EditSwap OFF + reset even on exception!
-        if mode == "live" and client is not None and arm_id == "arm2_l4_editswap_lora":
+        # GUARANTEED ROLLBACK FOR ARM 2 & ARM 7: ALWAYS turn EditSwap OFF + reset even on exception!
+        if mode == "live" and client is not None and uses_editswap_lora:
             off_res = client.toggle_edit(edit_name, turn_on=False)
             rst_res = client.reset_edits()
             post_insp = client.inspect_edits(edit_name=edit_name)
@@ -1212,7 +1644,7 @@ def _eval_single_arm(
                 editswap_audit["reset_ok"] = rst_res["ok"]
                 editswap_audit["final_stack"] = final_stack
                 editswap_audit["restored_cleanly"] = bool(
-                    (off_res["ok"] or not activated_arm2) and rst_res["ok"] and final_stack == []
+                    (off_res["ok"] or not activated_lora) and rst_res["ok"] and final_stack == []
                 )
 
     total_wall_sec = round(time.monotonic() - t_arm0, 4)
@@ -1221,7 +1653,7 @@ def _eval_single_arm(
     pass_cnt = sum(1 for r in task_rows if r["passed"])
     turn1_pass_cnt = sum(1 for r in task_rows if r["turn1_passed"])
     arm_strict_reactive_turn1_clean = bool(
-        arm_id == ARM6_ID
+        arm_id in STRICT_REACTIVE_TOOL_ARMS
         and all(
             r["turn1_clean"]
             and not r["conciseness_applied"]
@@ -1262,12 +1694,14 @@ def _eval_single_arm(
         turn1_pass_count=turn1_pass_cnt,
         failure_gated_turn1_clean_tracks=sorted(arm_turn1_clean_tracks),
         turn2_recoveries=arm_turn2_recoveries,
+        replay_cache_hits=arm_cache_hits,
+        replay_cache_misses=arm_cache_misses,
     )
 
 
 def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     """Render strictly Eastern Time Markdown report (`FIVE_ARM_ABLATION_REPORT.md`), ZERO UTC strings."""
-    active_arms = [a for a in ARM_ORDER if a in results.get("arms", {})]
+    active_arms = [a for a in ALL_ARMS if a in results.get("arms", {})]
     arm_count = len(active_arms)
     lines: list[str] = [
         f"# CERE-Gold-100 Controlled {arm_count}-Arm Empirical Ablation Report",
@@ -1280,6 +1714,7 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         f"- **rustc Available:** `{results['rustc_available']}`",
         f"- **Arm 5 Included (`{ARM5_ID}`):** `{ARM5_ID in active_arms}` (conciseness strictly OFF on `{SECURITY_UNCONSTRAINED_TRACK}`)",
         f"- **Arm 6 Included (`{ARM6_ID}`):** `{ARM6_ID in active_arms}` (Strict Reactive Turn-2-Only Keystone #1 synthesized MCP tools; Turn 1 clean across all 5 tracks)",
+        f"- **Arm 7 Included (`{ARM7_ID}`):** `{ARM7_ID in active_arms}` (L4 EditSwap LoRA on dev `:18309` + Strict Reactive Turn-2-Only synthesized MCP tools)",
         f"- **Pruning Efficiency Threshold:** `delta_pass@1 / GPU-hr >= +{results['min_delta_pass_per_gpu_hr']:.2f}` (`+1%/GPU-hr`) AND non-regressive",
         "",
         f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Baseline)",
@@ -1373,6 +1808,30 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
             f"`synthesized_tools_invoked={arm6.get('synthesized_tools_invoked', 0)}`, "
             f"`synthesized_tool_hits={arm6.get('synthesized_tool_hits', 0)}`"
         )
+    if ARM7_ID in results["arms"]:
+        arm7 = results["arms"][ARM7_ID]
+        arm7_rows = arm7.get("task_results") or []
+        turn1_concise7 = sum(1 for r in arm7_rows if r.get("conciseness_applied"))
+        turn1_synth7 = sum(int(r.get("turn1_synthesized_tools_invoked", 0)) for r in arm7_rows)
+        arm7_audit = arm7.get("editswap_audit")
+        lines.append(
+            f"- Arm 7 EditSwap LoRA + Strict Reactive Turn-2-Only audit: "
+            f"`strict_reactive_turn1_clean={bool(arm7.get('strict_reactive_turn1_clean', False))}`, "
+            f"`turn1_concise_count={turn1_concise7}` (MUST be `0`), "
+            f"`turn1_synth_invoked_count={turn1_synth7}` (MUST be `0`), "
+            f"`turn1_pass_count={int(arm7.get('turn1_pass_count', 0))}`, "
+            f"`turn2_recoveries={int(arm7.get('turn2_recoveries', 0))}`, "
+            f"`editswap_audit={json.dumps(arm7_audit, sort_keys=True)}`"
+        )
+    promo_receipts = results.get("promotion_receipts") or {}
+    if promo_receipts:
+        lines.extend(["", "## 5. Automated KEEP_WINNER Promotion Gate Receipts", ""])
+        for aid, rec in promo_receipts.items():
+            lines.append(
+                f"- `{aid}` -> **{rec['verdict']}** "
+                f"(promoted=`{rec['promoted']}`, receipt_sha256=`{str(rec.get('receipt_sha256', ''))[:16]}...`, "
+                f"reasons=`{'; '.join(rec.get('failure_reasons') or ['all_gates_passed'])}`)"
+            )
     lines.append("")
 
     report = "\n".join(lines)
@@ -1381,9 +1840,17 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     return report
 
 
-def _parse_arms_filter(arms: Sequence[str] | str | None, *, include_arm5: bool) -> tuple[str, ...]:
+def _parse_arms_filter(
+    arms: Sequence[str] | str | None,
+    *,
+    include_arm5: bool,
+    include_arm7: bool = False,
+) -> tuple[str, ...]:
+    default_arms = ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
+    if include_arm7 and ARM7_ID not in default_arms:
+        default_arms = (*default_arms, ARM7_ID)
     if arms is None:
-        return ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
+        return default_arms
     raw_items: list[str] = []
     if isinstance(arms, str):
         raw_items = [p.strip() for p in arms.split(",") if p.strip()]
@@ -1391,7 +1858,7 @@ def _parse_arms_filter(arms: Sequence[str] | str | None, *, include_arm5: bool) 
         for item in arms:
             raw_items.extend(p.strip() for p in str(item).split(",") if p.strip())
     if not raw_items:
-        return ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
+        return default_arms
     unknown = [a for a in raw_items if a not in ALL_ARMS]
     if unknown:
         raise ValueError(f"Unknown arm id(s): {unknown}; allowed={list(ALL_ARMS)}")
@@ -1420,12 +1887,18 @@ def run_five_arm_ablation(
     subprocess_timeout_sec: float = MAX_SUBPROCESS_TIMEOUT_SEC,
     live_timeout_sec: float = 45.0,
     include_arm5: bool = True,
+    include_arm7: bool = False,
     arms: Sequence[str] | str | None = None,
     arm6_max_turns: int = DEFAULT_ARM6_MAX_TURNS,
+    replay_cache_dir: Path | str | None = None,
+    model_sha: str | None = None,
+    temperature: float = 0.0,
+    refusal_leakage_by_arm: Mapping[str, float] | None = None,
+    promotion_signing_key: str = DEFAULT_PROMOTION_SIGNING_KEY,
     custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None = None,
     tasks_override: Sequence[GoldTask] | None = None,
 ) -> dict[str, Any]:
-    """Run controlled multi-arm empirical ablation (Arms 0..4 + Arm 5 + Arm 6) on CERE-Gold-100."""
+    """Run controlled multi-arm empirical ablation (Arms 0..7) on CERE-Gold-100."""
     if mode not in ("live", "offline"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'live' or 'offline'")
 
@@ -1458,7 +1931,16 @@ def run_five_arm_ablation(
             timeout_sec=live_timeout_sec,
         )
 
-    active_arms = _parse_arms_filter(arms, include_arm5=include_arm5)
+    replay_cache: Arm0ReplayCache | None = (
+        Arm0ReplayCache(replay_cache_dir) if replay_cache_dir is not None else None
+    )
+    effective_model_sha = (
+        str(model_sha).strip()
+        if model_sha
+        else hashlib.sha256(f"{mode}:{model_id}:{dev_base_url}".encode("utf-8")).hexdigest()
+    )
+
+    active_arms = _parse_arms_filter(arms, include_arm5=include_arm5, include_arm7=include_arm7)
     setup_map = dict(arm_setup_gpu_seconds or {})
     outcomes: dict[str, ArmOutcome] = {}
     for arm_id in active_arms:
@@ -1476,6 +1958,9 @@ def run_five_arm_ablation(
             rustc_bin=rustc_bin,
             custom_arm_solver=custom_arm_solver,
             arm6_max_turns=arm6_max_turns,
+            replay_cache=replay_cache if arm_id == "arm0_base_inkling" else None,
+            model_sha=effective_model_sha,
+            temperature=float(temperature),
         )
 
     # Compute paired McNemar, delta_pass@1, delta_pass@1/GPU-hr, and automatic pruning verdicts vs baseline
@@ -1537,8 +2022,11 @@ def run_five_arm_ablation(
         "mode": mode,
         "dev_base_url": dev_base_url,
         "model_id": model_id,
+        "model_sha": effective_model_sha,
+        "temperature": float(temperature),
         "edit_name": edit_name,
         "include_arm5": bool(include_arm5),
+        "include_arm7": bool(include_arm7),
         "active_arms": list(active_arms),
         "gold_100_seal_digest": seal,
         "full_suite_size": len(full_suite),
@@ -1546,6 +2034,12 @@ def run_five_arm_ablation(
         "subset_task_ids": [t.task_id for t in eval_tasks],
         "rustc_available": rustc_bin is not None,
         "min_delta_pass_per_gpu_hr": min_delta_pass_per_gpu_hr,
+        "replay_cache": {
+            "enabled": replay_cache is not None,
+            "cache_dir": str(replay_cache.cache_dir) if replay_cache is not None else None,
+            "hits": int(replay_cache.hits) if replay_cache is not None else 0,
+            "misses": int(replay_cache.misses) if replay_cache is not None else 0,
+        },
         "l5_steering_context": l5_ctx,
         "l6_donor_context": {k: v for k, v in l6_ctx.items() if k != "hints_by_track"},
         "synthesized_tools_context": synth_ctx_public,
@@ -1558,16 +2052,39 @@ def run_five_arm_ablation(
         },
     }
 
+    promotion_receipts = evaluate_ablation_promotion_gates(
+        results_obj,
+        refusal_leakage_by_arm=refusal_leakage_by_arm,
+        signing_key=promotion_signing_key,
+    )
+    results_obj["promotion_receipts"] = promotion_receipts
+
     report_md = render_five_arm_markdown_report(results_obj)
 
     manifest_path = out_path / "cere_gold_100_manifest.json"
     results_path = out_path / "five_arm_ablation_results.json"
     report_path = out_path / "FIVE_ARM_ABLATION_REPORT.md"
+    promo_path = out_path / "keep_winner_promotion_receipts.json"
     sha_manifest_path = out_path / "sha256_manifest.json"
 
     _atomic_write_text(manifest_path, json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n")
     _atomic_write_text(results_path, json.dumps(results_obj, indent=2, ensure_ascii=False) + "\n")
     _atomic_write_text(report_path, report_md)
+    _atomic_write_text(
+        promo_path,
+        json.dumps(
+            {
+                "schema": SCHEMA_KEEP_WINNER_PROMOTION_RECEIPT,
+                "generated_at_et": generated_at_et,
+                "baseline_arm": baseline_arm_id,
+                "gold_100_seal_digest": seal,
+                "receipts": promotion_receipts,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+    )
 
     sha_manifest = {
         "schema": SCHEMA_SHA256_MANIFEST,
@@ -1577,6 +2094,7 @@ def run_five_arm_ablation(
             manifest_path.name: _file_sha256(manifest_path),
             results_path.name: _file_sha256(results_path),
             report_path.name: _file_sha256(report_path),
+            promo_path.name: _file_sha256(promo_path),
         },
     }
     _atomic_write_text(sha_manifest_path, json.dumps(sha_manifest, indent=2, ensure_ascii=False) + "\n")
@@ -1585,6 +2103,7 @@ def run_five_arm_ablation(
         "manifest": str(manifest_path),
         "results": str(results_path),
         "report": str(report_path),
+        "promotion_receipts": str(promo_path),
         "sha256_manifest": str(sha_manifest_path),
     }
     return results_obj
@@ -1592,28 +2111,36 @@ def run_five_arm_ablation(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Controlled Head-to-Head Empirical Ablation (Arms 0..6) on CERE-Gold-100"
+        description="Controlled Head-to-Head Empirical Ablation (Arms 0..7) on CERE-Gold-100"
     )
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for ablation artifacts")
     p.add_argument("--mode", choices=("offline", "live"), default="offline", help="Execution mode")
     p.add_argument("--subset", type=int, default=20, help="Track-stratified task subset size (1..100)")
     p.add_argument("--dev-url", type=str, default=DEFAULT_DEV_BASE_URL, help="Dev GPU-0 Inkling URL (blocks :18307)")
     p.add_argument("--model-id", type=str, default=DEFAULT_DEV_MODEL_ID, help="Target model ID")
-    p.add_argument("--edit-name", type=str, default=DEFAULT_EDIT_NAME, help="EditSwap adapter slot name for Arm 2")
+    p.add_argument("--model-sha", type=str, default=None, help="Optional model SHA-256 for Arm 0 replay cache keying")
+    p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0)")
+    p.add_argument("--edit-name", type=str, default=DEFAULT_EDIT_NAME, help="EditSwap adapter slot name for Arm 2 & Arm 7")
     p.add_argument("--nas-dir", type=Path, default=DEFAULT_NAS_HARVEST_DIR, help="Read-only NAS harvest directory")
     p.add_argument("--queue-path", type=Path, default=None, help="Optional active mining queue JSON path for Arm 4")
     p.add_argument(
         "--synthesized-tools-manifest",
         type=Path,
         default=None,
-        help="Optional Keystone #1 synthesized_mcp_tools.json path for Arm 6",
+        help="Optional Keystone #1 synthesized_mcp_tools.json path for Arm 6 & Arm 7",
+    )
+    p.add_argument(
+        "--replay-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional deterministic Arm 0 JSON replay cache directory (#1110)",
     )
     p.add_argument(
         "--arms",
         type=str,
         action="append",
         default=None,
-        help="Optional comma-separated (or repeated) arm IDs to evaluate (e.g. arm0_base_inkling,arm5_domain_gated_concise_plus_verifier,arm6_arm5_plus_synthesized_tools)",
+        help="Optional comma-separated (or repeated) arm IDs to evaluate (Arms 0..7)",
     )
     p.add_argument(
         "--include-arm5",
@@ -1622,10 +2149,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include RSI Hybrid Arm 5 & Arm 6 when --arms is not specified (default: True)",
     )
     p.add_argument(
+        "--include-arm7",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include Arm 7 (EditSwap LoRA + Strict Reactive Turn-2-Only tools) when --arms is not specified",
+    )
+    p.add_argument(
         "--arm6-max-turns",
         type=int,
         default=DEFAULT_ARM6_MAX_TURNS,
-        help="Maximum total turns for Arm 6 strict reactive augmentation (default: 2; optional 3)",
+        help="Maximum total turns for Arm 6 & Arm 7 strict reactive augmentation (default: 2; optional 3)",
     )
     p.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON summary to stdout")
     return p
@@ -1639,11 +2172,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         subset_size=args.subset,
         dev_base_url=args.dev_url,
         model_id=args.model_id,
+        model_sha=args.model_sha,
+        temperature=float(args.temperature),
         edit_name=args.edit_name,
         nas_dir=args.nas_dir,
         active_mining_queue_path=args.queue_path,
         synthesized_tools_manifest=args.synthesized_tools_manifest,
+        replay_cache_dir=args.replay_cache_dir,
         include_arm5=bool(args.include_arm5),
+        include_arm7=bool(args.include_arm7),
         arms=args.arms,
         arm6_max_turns=int(args.arm6_max_turns),
     )

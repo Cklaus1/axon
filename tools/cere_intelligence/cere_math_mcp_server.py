@@ -56,6 +56,9 @@ MAX_TIMEOUT_SEC = 120
 DEFAULT_TIMEOUT_SEC = 30
 SYNTHESIZED_TOOL_MAX_TIMEOUT_SEC = 4.9  # Strict < 5s timeout matching Keystone #1 sandbox
 SYNTHESIZED_TOOL_DEFAULT_TIMEOUT_SEC = 4.5
+SYNTHESIZED_TOOL_RLIMIT_AS_BYTES = 256 * 1024 * 1024  # 256 MB virtual address space cap (#1119)
+SYNTHESIZED_TOOL_MIN_RLIMIT_AS_BYTES = 32 * 1024 * 1024
+SYNTHESIZED_TOOL_RLIMIT_CPU_SEC = 2  # 2s CPU time cap (#1119)
 DEFAULT_SYNTHESIZED_TOOLS_MANIFEST = Path(
     "/mnt/nas/Models/hf-research/autonomous_capability_synthesis/synthesized_mcp_tools.json"
 )
@@ -64,8 +67,18 @@ ENV_SYNTHESIZED_MCP_TOOLS = "CERE_SYNTHESIZED_MCP_TOOLS"
 ALLOWED_SMT_LANES = frozenset({"z3", "cvc5"})
 
 _SYNTH_ISOLATED_RUNNER_CODE = (
-    "import importlib.util, json, sys\n"
+    "import importlib.util, json, resource, sys\n"
     "payload = json.loads(sys.stdin.read())\n"
+    "def _apply_rlimit(res_id, limit_val):\n"
+    "    soft_cur, hard_cur = resource.getrlimit(res_id)\n"
+    "    target = int(limit_val)\n"
+    "    if hard_cur != resource.RLIM_INFINITY and hard_cur > 0:\n"
+    "        target = min(target, int(hard_cur))\n"
+    "    resource.setrlimit(res_id, (target, target))\n"
+    "rlimit_as = int(payload.get('rlimit_as_bytes') or 268435456)\n"
+    "rlimit_cpu = int(payload.get('rlimit_cpu_sec') or 2)\n"
+    "_apply_rlimit(resource.RLIMIT_AS, rlimit_as)\n"
+    "_apply_rlimit(resource.RLIMIT_CPU, rlimit_cpu)\n"
     "mod_path = payload['module_path']\n"
     "entry_fn = payload['entry_fn']\n"
     "arguments = payload.get('arguments') or {}\n"
@@ -494,12 +507,22 @@ class CereMathMCPServer:
         registry_dir: Path = DEFAULT_REGISTRY_DIR,
         synthesized_tools_manifest: Path | str | None = None,
         synthesized_tool_timeout_sec: float = SYNTHESIZED_TOOL_DEFAULT_TIMEOUT_SEC,
+        synthesized_tool_rlimit_as_bytes: int = SYNTHESIZED_TOOL_RLIMIT_AS_BYTES,
+        synthesized_tool_rlimit_cpu_sec: int = SYNTHESIZED_TOOL_RLIMIT_CPU_SEC,
     ) -> None:
         self.cere_math_bin = Path(cere_math_bin)
         self.registry_dir = Path(registry_dir)
         self.synthesized_tool_timeout_sec = min(
             max(0.25, float(synthesized_tool_timeout_sec)),
             SYNTHESIZED_TOOL_MAX_TIMEOUT_SEC,
+        )
+        self.synthesized_tool_rlimit_as_bytes = min(
+            max(SYNTHESIZED_TOOL_MIN_RLIMIT_AS_BYTES, int(synthesized_tool_rlimit_as_bytes)),
+            SYNTHESIZED_TOOL_RLIMIT_AS_BYTES,
+        )
+        self.synthesized_tool_rlimit_cpu_sec = min(
+            max(1, int(synthesized_tool_rlimit_cpu_sec)),
+            SYNTHESIZED_TOOL_RLIMIT_CPU_SEC,
         )
 
         # Resolve Keystone #1 synthesized tools manifest:
@@ -802,11 +825,26 @@ class CereMathMCPServer:
         if not _verify_module_sha256(mod_path, tool_record.get("module_sha256")):
             raise RuntimeError(f"Synthesized tool SHA-256 verification failed for {tool_name}")
 
+        rlimit_as_bytes = min(
+            max(SYNTHESIZED_TOOL_MIN_RLIMIT_AS_BYTES, int(self.synthesized_tool_rlimit_as_bytes)),
+            SYNTHESIZED_TOOL_RLIMIT_AS_BYTES,
+        )
+        rlimit_cpu_sec = min(
+            max(1, int(self.synthesized_tool_rlimit_cpu_sec)),
+            SYNTHESIZED_TOOL_RLIMIT_CPU_SEC,
+        )
+        sandbox_limits = {
+            "rlimit_as_bytes": rlimit_as_bytes,
+            "rlimit_cpu_sec": rlimit_cpu_sec,
+            "isolated_mode": True,
+        }
         stdin_payload = json.dumps(
             {
                 "module_path": str(mod_path),
                 "entry_fn": str(tool_record["entry_fn"]),
                 "arguments": arguments,
+                "rlimit_as_bytes": rlimit_as_bytes,
+                "rlimit_cpu_sec": rlimit_cpu_sec,
             },
             ensure_ascii=False,
         )
@@ -841,6 +879,8 @@ class CereMathMCPServer:
                     "module_sha256": tool_record.get("module_sha256"),
                     "ok": False,
                     "timed_out": True,
+                    "resource_limit_exceeded": True,
+                    "sandbox_limits": sandbox_limits,
                     "returncode": -1,
                     "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
                     "error": f"synthesized tool timed out after {capped_timeout}s",
@@ -848,6 +888,11 @@ class CereMathMCPServer:
                 }
 
         if proc.returncode != 0:
+            err_text = (proc.stderr or proc.stdout).strip()[:600] or f"returncode_{proc.returncode}"
+            rlimit_hit = bool(
+                "MemoryError" in err_text
+                or proc.returncode in (-24, 152, -9, 137)
+            )
             return {
                 "tool": tool_name,
                 "synthesized": True,
@@ -857,9 +902,11 @@ class CereMathMCPServer:
                 "module_sha256": tool_record.get("module_sha256"),
                 "ok": False,
                 "timed_out": False,
+                "resource_limit_exceeded": rlimit_hit,
+                "sandbox_limits": sandbox_limits,
                 "returncode": proc.returncode,
                 "wall_ms": wall_ms,
-                "error": (proc.stderr or proc.stdout).strip()[:600] or f"returncode_{proc.returncode}",
+                "error": err_text,
                 "result": None,
             }
 
@@ -875,6 +922,8 @@ class CereMathMCPServer:
                 "module_sha256": tool_record.get("module_sha256"),
                 "ok": False,
                 "timed_out": False,
+                "resource_limit_exceeded": False,
+                "sandbox_limits": sandbox_limits,
                 "returncode": proc.returncode,
                 "wall_ms": wall_ms,
                 "error": "invalid_synthesized_tool_json_output",
@@ -890,6 +939,8 @@ class CereMathMCPServer:
             "module_sha256": tool_record.get("module_sha256"),
             "ok": True,
             "timed_out": False,
+            "resource_limit_exceeded": False,
+            "sandbox_limits": sandbox_limits,
             "returncode": 0,
             "wall_ms": wall_ms,
             "result": parsed.get("result"),
