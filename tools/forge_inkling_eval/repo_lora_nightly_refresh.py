@@ -175,6 +175,9 @@ def build_gpu0_train_command(
     schedule: str = "wsd",
     cautious_wd: bool = True,
     doc_mask_eos: str | None = "auto",
+    fused_kernels: bool = True,
+    async_save: bool = True,
+    sac: bool = True,
     resume_dir: Path | None = None,
     init_adapter_dir: Path | None = None,
 ) -> list[str]:
@@ -236,6 +239,12 @@ def build_gpu0_train_command(
         cmd.append("--cautious-wd")
     if doc_mask_eos:
         cmd.extend(["--doc-mask-eos", str(doc_mask_eos)])
+    if fused_kernels:
+        cmd.append("--fused-kernels")
+    if async_save:
+        cmd.append("--async-save")
+    if sac:
+        cmd.append("--sac")
     if resume_dir is not None:
         cmd.extend(["--resume", str(resume_dir)])
     elif init_adapter_dir is not None:

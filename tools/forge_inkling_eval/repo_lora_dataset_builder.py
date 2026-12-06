@@ -438,21 +438,65 @@ def pack_tokenized_examples(
     *,
     pack_tokens: int = 4096,
     seed: int = 42,
+    strategy: str = "ffd",
 ) -> list[dict[str, Any]]:
     """Pack short tokenized Q&As into `<= pack_tokens` sequences preserving exact per-turn loss_mask.
 
+    Strategies:
+      - `ffd` (default, Axolotl/Multipack First-Fit Decreasing): sorts descending by token length
+        and packs into tightest available bin for >98% fill efficiency, then shuffles final bins.
+      - `greedy`: shuffles first and packs sequentially.
     If `pack_tokens <= 0`, emits each example unpacked (1 example per record).
     """
-    items = list(tokenized)
     rng = random.Random(seed)
-    rng.shuffle(items)
-
-    packed: list[dict[str, Any]] = []
     if pack_tokens <= 0:
-        for ex_id, ids, mask in items:
-            packed.append({"id": ex_id, "ids": ids, "mask": mask, "n_packed": 1, "members": [ex_id]})
-        return packed
+        items = list(tokenized)
+        rng.shuffle(items)
+        return [{"id": ex_id, "ids": ids, "mask": mask, "n_packed": 1, "members": [ex_id]} for ex_id, ids, mask in items]
 
+    # Truncate any single oversized item cleanly
+    clean: list[tuple[str, list[int], list[int]]] = []
+    for ex_id, ids, mask in tokenized:
+        if len(ids) > pack_tokens:
+            ids = ids[:pack_tokens]
+            mask = mask[:pack_tokens]
+            if sum(mask) == 0:
+                continue
+        if ids and sum(mask) > 0:
+            clean.append((ex_id, ids, mask))
+
+    if strategy == "ffd":
+        # First-Fit Decreasing bin packing: place longest sequences first into best-fitting open bin
+        clean.sort(key=lambda x: (-len(x[1]), x[0]))
+        bins: list[tuple[list[int], list[int], list[str]]] = []
+        for ex_id, ids, mask in clean:
+            need = len(ids)
+            best_idx = -1
+            best_rem = pack_tokens + 1
+            for b_idx, (b_ids, _, _) in enumerate(bins):
+                rem = pack_tokens - len(b_ids)
+                if rem >= need and (rem - need) < best_rem:
+                    best_rem = rem - need
+                    best_idx = b_idx
+                    if best_rem == 0:
+                        break
+            if best_idx >= 0:
+                b_ids, b_mask, b_mem = bins[best_idx]
+                b_ids.extend(ids)
+                b_mask.extend(mask)
+                b_mem.append(ex_id)
+            else:
+                bins.append((list(ids), list(mask), [ex_id]))
+        rng.shuffle(bins)
+        return [
+            {"id": f"pack/{idx:04d}", "ids": b_ids, "mask": b_mask, "n_packed": len(b_mem), "members": b_mem}
+            for idx, (b_ids, b_mask, b_mem) in enumerate(bins)
+        ]
+
+    # Greedy sequential packing
+    items = list(clean)
+    rng.shuffle(items)
+    packed: list[dict[str, Any]] = []
     cur_ids: list[int] = []
     cur_mask: list[int] = []
     cur_members: list[str] = []
@@ -473,12 +517,6 @@ def pack_tokenized_examples(
         cur_ids, cur_mask, cur_members = [], [], []
 
     for ex_id, ids, mask in items:
-        if len(ids) > pack_tokens:
-            # Truncate single oversized example cleanly while keeping at least some assistant tokens
-            ids = ids[:pack_tokens]
-            mask = mask[:pack_tokens]
-            if sum(mask) == 0:
-                continue
         if cur_ids and len(cur_ids) + len(ids) > pack_tokens:
             _flush()
         cur_ids.extend(ids)
@@ -562,6 +600,7 @@ def write_agent_lora_encoded_dir(
         "n_examples": len(index_rows),
         "n_tokens": total_tokens,
         "loss_tokens": total_loss_tokens,
+        "pack_fill_pct": round((total_tokens / max(1, len(index_rows) * length_cap)) * 100.0, 2) if index_rows else 0.0,
         "tokens_sha256": tok_sha,
         "index_sha256": idx_sha,
     }
@@ -584,6 +623,7 @@ def build_repo_lora_dataset(
     curated_oversample: int = 5,
     val_frac: float = 0.10,
     pack_tokens: int = 4096,
+    pack_strategy: str = "ffd",
     encode: bool = False,
     tokenizer_dir: Path = DEFAULT_TOKENIZER_DIR,
     encode_fn: Callable[[str], list[int]] | None = None,
@@ -681,8 +721,8 @@ def build_repo_lora_dataset(
         enc = encode_fn if encode_fn is not None else _load_hf_encoder(tokenizer_dir)
         train_tok = [(ex["id"], *_tokenize_example(ex, enc)) for ex in train_raw]
         val_tok = [(ex["id"], *_tokenize_example(ex, enc)) for ex in val_raw]
-        train_packed = pack_tokenized_examples(train_tok, pack_tokens=pack_tokens, seed=seed)
-        val_packed = pack_tokenized_examples(val_tok, pack_tokens=pack_tokens, seed=seed + 1)
+        train_packed = pack_tokenized_examples(train_tok, pack_tokens=pack_tokens, seed=seed, strategy=pack_strategy)
+        val_packed = pack_tokenized_examples(val_tok, pack_tokens=pack_tokens, seed=seed + 1, strategy=pack_strategy)
         encoded_train_manifest = write_agent_lora_encoded_dir(
             train_packed, out_dir / "encoded_train", repo_root=repo_root, length_cap=max(4096, pack_tokens)
         )
@@ -846,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--curated-oversample", type=int, default=5)
     ap.add_argument("--val-frac", type=float, default=0.10)
     ap.add_argument("--pack-tokens", type=int, default=4096)
+    ap.add_argument("--pack-strategy", choices=("ffd", "greedy"), default="ffd")
     ap.add_argument("--encode", action="store_true", help="Encode train & val to agent-lora-dataset/1")
     ap.add_argument("--tokenizer-dir", type=Path, default=DEFAULT_TOKENIZER_DIR)
     ap.add_argument("--changed-files", default=None, help="Comma-separated repo-relative files for incremental delta")
@@ -864,6 +905,7 @@ def main(argv: list[str] | None = None) -> int:
         curated_oversample=args.curated_oversample,
         val_frac=args.val_frac,
         pack_tokens=args.pack_tokens,
+        pack_strategy=args.pack_strategy,
         encode=args.encode,
         tokenizer_dir=args.tokenizer_dir,
         changed_files=changed,

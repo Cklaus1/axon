@@ -37,6 +37,7 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("nanogpt_speedrun_arch_selftest", [sys.executable, "nanogpt_speedrun_arch.py", "--self-test"]),
     ("trainbench_selftest", [sys.executable, "trainbench.py", "--self-test"]),
     ("trainbench_telemetry_selftest", [sys.executable, "trainbench_telemetry.py", "--self-test"]),
+    ("cere_grpo_rlvr_selftest", [sys.executable, "cere_grpo_rlvr.py", "--self-test"]),
 ]
 
 

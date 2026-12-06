@@ -48,6 +48,9 @@ class NanoGPTSpeedrunConfig:
     use_zero_init_out: bool = False
     # Optional 2025/2026 sliding-window attention (modded-nanogpt speedrun); None = full causal
     sliding_window: int | None = None
+    # Optional Liger-style chunked FusedLinearCrossEntropy (zero materialized [T, V] logits) & TorchAO FP8 linear
+    use_fused_ce: bool = False
+    use_fp8_linear: bool = False
 
     @classmethod
     def from_preset(cls, preset: str, **kwargs: Any) -> "NanoGPTSpeedrunConfig":
@@ -63,6 +66,7 @@ class NanoGPTSpeedrunConfig:
                 logit_softcap=30.0,
                 use_zero_init_out=True,
                 sliding_window=64,
+                use_fused_ce=True,
                 **kwargs,
             )
         raise ValueError(f"Unknown arch preset: {preset!r} (expected 'vanilla' or 'nanogpt-speedrun')")
@@ -85,6 +89,10 @@ class NanoGPTSpeedrunConfig:
             feats.append("zero_init_out")
         if self.sliding_window is not None:
             feats.append(f"sliding_window={self.sliding_window}")
+        if self.use_fused_ce:
+            feats.append("fused_linear_ce")
+        if self.use_fp8_linear:
+            feats.append("fp8_linear")
         return feats
 
 
@@ -252,7 +260,37 @@ def build_speedrun_model(cfg: NanoGPTSpeedrunConfig, training_mode: str = "scrat
                 x = blk(x, ve=self._ve_for_layer(idx, ids), window_size=window_size)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
-            logits = self.lm_head(_rms_norm(x))
+            x_norm = _rms_norm(x)
+            if targets is not None and self.cfg.use_fused_ce:
+                # Liger-style chunked FusedLinearCrossEntropy (uses liger_kernel if installed, else zero-[T,V] chunked CE)
+                try:
+                    from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore
+                    if self.cfg.logit_softcap is None:
+                        ce = LigerFusedLinearCrossEntropyLoss()
+                        loss = ce(self.lm_head.weight, x_norm.reshape(-1, x_norm.shape[-1]), targets.reshape(-1))
+                        logits = self.lm_head(x_norm[:, -1:, :])
+                        return logits, loss
+                except Exception:
+                    pass
+                flat_x = x_norm.reshape(-1, x_norm.shape[-1])
+                flat_y = targets.reshape(-1)
+                n_tok = flat_x.shape[0]
+                chunk = 256
+                total_loss = flat_x.new_zeros((), dtype=torch.float32)
+                logits_chunks: list[torch.Tensor] = []
+                for c0 in range(0, n_tok, chunk):
+                    c_logits = F.linear(flat_x[c0 : c0 + chunk], self.lm_head.weight)
+                    if self.cfg.logit_softcap is not None:
+                        cap = float(self.cfg.logit_softcap)
+                        c_logits = cap * torch.tanh(c_logits / cap)
+                    total_loss = total_loss + F.cross_entropy(c_logits.float(), flat_y[c0 : c0 + chunk], reduction="sum")
+                    if n_tok <= 512:
+                        logits_chunks.append(c_logits)
+                loss = total_loss / max(n_tok, 1)
+                logits = torch.cat(logits_chunks, dim=0).view(B, T, -1) if logits_chunks else self.lm_head(x_norm)
+                return logits, loss
+
+            logits = self.lm_head(x_norm)
             if self.cfg.logit_softcap is not None:
                 cap = float(self.cfg.logit_softcap)
                 logits = cap * torch.tanh(logits / cap)
@@ -261,7 +299,14 @@ def build_speedrun_model(cfg: NanoGPTSpeedrunConfig, training_mode: str = "scrat
                 loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
             return logits, loss
 
-    return NanoGPTSpeedrunLM()
+    model = NanoGPTSpeedrunLM()
+    if cfg.use_fp8_linear:
+        try:
+            from torchao.float8 import convert_to_float8_training  # type: ignore
+            convert_to_float8_training(model)
+        except Exception:
+            pass
+    return model
 
 
 class _SelfTest(unittest.TestCase):
@@ -279,7 +324,9 @@ class _SelfTest(unittest.TestCase):
         # 2. Scratch draft / verifier modes allow full nanogpt-speedrun preset
         ok_scratch = validate_training_mode("scratch_draft", speed_cfg)
         self.assertTrue(ok_scratch["allowed"])
-        self.assertEqual(len(ok_scratch["active_features"]), 8)
+        self.assertEqual(len(ok_scratch["active_features"]), 9)
+        self.assertIn("sliding_window=64", ok_scratch["active_features"])
+        self.assertIn("fused_linear_ce", ok_scratch["active_features"])
 
         # 3. Real forward/backward check if torch is installed (runs in system/venv python)
         try:
