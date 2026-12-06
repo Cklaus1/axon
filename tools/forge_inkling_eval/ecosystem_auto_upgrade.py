@@ -1077,7 +1077,39 @@ class AutoUpgrader:
             self._record(comp.name, "failed_health", head,
                          f"--version failed; {rolled}", t0, rolled=rolled)
             return
-        self._done(comp, head, "tests ok, atomic install, --version ok", t0)
+        # Keep HarnessBench's `micode` pin synced to the newly deployed local HEAD binary
+        # so HarnessBench never lags local `main` between daily 03:23 AM cron runs.
+        hb_sync_note = ""
+        if live == Path("/usr/local/bin/micode"):
+            pins_path = Path("/home/cklaus/projects/aicoding/harnessbench/harness-pins.json")
+            if pins_path.is_file():
+                try:
+                    rel_dir = Path("/root/.cache/harnessbench-upgrade/micode/releases") / head
+                    rel_bin = rel_dir / "bin" / "micode"
+                    rel_bin.parent.mkdir(parents=True, exist_ok=True)
+                    staged_hb = rel_bin.with_name("micode.new")
+                    shutil.copy2(live, staged_hb)
+                    os.chmod(staged_hb, 0o755)
+                    os.replace(staged_hb, rel_bin)
+                    (rel_dir / ".harness-upgrade-ok").write_text(_iso(self.clock()) + "\n", encoding="utf-8")
+                    pins_doc = json.loads(pins_path.read_text(encoding="utf-8"))
+                    if isinstance(pins_doc, dict):
+                        prev_rel = (pins_doc.get("micode") or {}).get("release")
+                        pins_doc["micode"] = {
+                            "sha": head,
+                            "patches": 0,
+                            "entry": str(rel_bin),
+                            "release": str(rel_dir),
+                            "promotedAt": _iso(self.clock()),
+                            **({"previousRelease": prev_rel} if prev_rel and prev_rel != str(rel_dir) else {}),
+                        }
+                        tmp_pins = pins_path.with_suffix(f".json.tmp.{os.getpid()}")
+                        tmp_pins.write_text(json.dumps(pins_doc, indent=2) + "\n", encoding="utf-8")
+                        os.replace(tmp_pins, pins_path)
+                        hb_sync_note = ", harness-pins synced"
+                except (OSError, json.JSONDecodeError):
+                    pass
+        self._done(comp, head, f"tests ok, atomic install, --version ok{hb_sync_note}", t0)
 
     # --------------------------------------------------------- axon_daemons
     def deploy_axon_daemons(self, comp: Component, head: str, files: list[str],
@@ -1195,6 +1227,16 @@ class AutoUpgrader:
                     self._record(comp.name, "failed_build", head,
                                  f"axon-rt ({profile}): " + rt_build["stderr"][-160:], t0)
                     return
+        # Keep `axon-polyglot` release binary synced with `axon-core` for CompileBench polyglot rows.
+        poly_bin = Path(comp.repo) / "target" / "release" / "axon-polyglot"
+        if watch_hit(files, ["crates/axon-polyglot"]) or not poly_bin.is_file():
+            poly_build = self.runner(
+                ["cargo", "build", "--release", "-p", "axon-polyglot"],
+                cwd=comp.repo, timeout=3600)
+            if not poly_build["ok"]:
+                self._record(comp.name, "failed_build", head,
+                             "axon-polyglot: " + poly_build["stderr"][-160:], t0)
+                return
         target = self.paths.axon_target / "release" / "axon"
         toml = self.paths.toolchains_toml
         bak, toml_bak = target.with_name("axon.prev"), toml.with_name(toml.name + ".prev")

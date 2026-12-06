@@ -1099,6 +1099,142 @@ def check_cere_math_perf_regressions(
     }
 
 
+DEFAULT_HARNESSBENCH_DIR = Path("/home/cklaus/projects/aicoding/harnessbench")
+DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
+
+
+def check_harnessbench_pin_freshness(
+    *,
+    harnessbench_dir: Path | None,
+    now_utc: dt.datetime,
+    findings: list[Finding],
+    max_stale_days: float = 14.0,
+) -> dict[str, Any]:
+    """Detect HarnessBench pins stuck on patch-conflict/build-fail or stale > max_stale_days."""
+    if harnessbench_dir is None or not harnessbench_dir.is_dir():
+        return {"present": False, "stale_pins": [], "conflicted": []}
+    pins_path = harnessbench_dir / "harness-pins.json"
+    log_path = harnessbench_dir / ".bench-scratch" / "harness-upgrade.log"
+    stale_pins: list[dict[str, Any]] = []
+    conflicted: list[dict[str, Any]] = []
+
+    if pins_path.is_file():
+        try:
+            pins = json.loads(pins_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pins = {}
+        if isinstance(pins, dict):
+            for name, info in sorted(pins.items()):
+                if not isinstance(info, dict):
+                    continue
+                promoted_raw = str(info.get("promotedAt") or "").strip()
+                if not promoted_raw:
+                    continue
+                try:
+                    ts = dt.datetime.fromisoformat(promoted_raw.replace("Z", "+00:00"))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=UTC_TZ)
+                    age_days = (now_utc - ts.astimezone(UTC_TZ)).total_seconds() / 86400.0
+                except ValueError:
+                    continue
+                if age_days > max_stale_days:
+                    stale_pins.append({"harness": name, "age_days": round(age_days, 1), "sha": str(info.get("sha") or info.get("version") or "")[:12]})
+
+    if log_path.is_file():
+        try:
+            lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            lines = []
+        summary_lines = [ln for ln in lines if ln.startswith("harness-upgrade ")]
+        if summary_lines:
+            last_summary = summary_lines[-1]
+            for tok in last_summary.split()[2:]:
+                if "=" not in tok:
+                    continue
+                hname, hstatus = tok.split("=", 1)
+                if hstatus in ("patch-conflict", "build-fail"):
+                    conflicted.append({"harness": hname, "status": hstatus})
+
+    if conflicted:
+        names = ", ".join(f"{c['harness']}={c['status']}" for c in conflicted)
+        findings.append(
+            Finding(
+                finding_id="harnessbench-upgrade-conflict",
+                category="harnessbench_pin_stale",
+                severity="warn",
+                unit_or_sink="harnessbench/harness-pins.json",
+                summary=f"HarnessBench auto-upgrade blocked on {len(conflicted)} harness(es): {names}",
+                evidence={"conflicted": conflicted},
+                recommended_action="Rebase failing patches in harnessbench/patches/<harness>/ and run `bin/harness-upgrade.ts --only <harness>`.",
+            )
+        )
+    if stale_pins:
+        names = ", ".join(f"{s['harness']} ({s['age_days']}d)" for s in stale_pins)
+        findings.append(
+            Finding(
+                finding_id="harnessbench-pins-stale",
+                category="harnessbench_pin_stale",
+                severity="warn",
+                unit_or_sink="harnessbench/harness-pins.json",
+                summary=f"{len(stale_pins)} HarnessBench pin(s) older than {int(max_stale_days)}d: {names}",
+                evidence={"stale_pins": stale_pins, "max_stale_days": max_stale_days},
+                recommended_action="Run `harnessbench/bin/harness-upgrade-cron.sh` to refresh stale harness pins.",
+            )
+        )
+    return {"present": True, "stale_pins": stale_pins, "conflicted": conflicted}
+
+
+def check_compilebench_freshness(
+    *,
+    compilebench_dir: Path | None,
+    now_utc: dt.datetime,
+    findings: list[Finding],
+    max_age_hours: float = 48.0,
+    min_records: int = 16,
+) -> dict[str, Any]:
+    """Detect stale or sparse CompileBench results/latest-full baseline."""
+    if compilebench_dir is None or not compilebench_dir.is_dir():
+        return {"present": False}
+    latest_full = compilebench_dir / "results" / "latest-full"
+    if not latest_full.exists():
+        findings.append(
+            Finding(
+                finding_id="compilebench-latest-full-missing",
+                category="compilebench_stale",
+                severity="warn",
+                unit_or_sink="compilebench/results/latest-full",
+                summary="CompileBench results/latest-full symlink is missing",
+                evidence={"path": str(latest_full)},
+                recommended_action="Run `systemctl start axon-compilebench-nightly.service` to populate results/latest-full.",
+            )
+        )
+        return {"present": True, "exists": False}
+    try:
+        resolved = latest_full.resolve()
+        records = list((resolved / "records").glob("*.json")) if (resolved / "records").is_dir() else []
+        mtime = dt.datetime.fromtimestamp(resolved.stat().st_mtime, tz=UTC_TZ)
+        age_hours = (now_utc - mtime).total_seconds() / 3600.0
+    except OSError:
+        return {"present": True, "exists": False}
+    if age_hours > max_age_hours or len(records) < min_records:
+        findings.append(
+            Finding(
+                finding_id="compilebench-latest-full-stale",
+                category="compilebench_stale",
+                severity="warn",
+                unit_or_sink="compilebench/results/latest-full",
+                summary=(
+                    f"CompileBench results/latest-full ({resolved.name}) is "
+                    f"{age_hours:.1f}h old with {len(records)} records "
+                    f"(SLA: <={max_age_hours:.0f}h, >={min_records} records)"
+                ),
+                evidence={"run_dir": resolved.name, "age_hours": round(age_hours, 2), "records": len(records)},
+                recommended_action="Run `systemctl start axon-compilebench-nightly.service` to refresh results/latest-full.",
+            )
+        )
+    return {"present": True, "exists": True, "run_dir": resolved.name, "age_hours": round(age_hours, 2), "records": len(records)}
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render human-readable RSI_HEALTH_WATCHDOG.md with ET timestamps."""
     lines: list[str] = []
@@ -1206,6 +1342,8 @@ def run_watchdog(
     zero_run_threshold: int = 3,
     defer_threshold: int = 3,
     skip_threshold: int = 3,
+    harnessbench_dir: Path | None = None,
+    compilebench_dir: Path | None = None,
     runner: CmdRunner = default_cmd_runner,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -1270,6 +1408,22 @@ def run_watchdog(
         forge_dir=forge_dir,
         findings=findings,
     )
+    resolved_hb = harnessbench_dir if harnessbench_dir is not None else (
+        DEFAULT_HARNESSBENCH_DIR if forge_dir == DEFAULT_FORGE_DIR else None
+    )
+    resolved_cb = compilebench_dir if compilebench_dir is not None else (
+        DEFAULT_COMPILEBENCH_DIR if forge_dir == DEFAULT_FORGE_DIR else None
+    )
+    harnessbench_freshness = check_harnessbench_pin_freshness(
+        harnessbench_dir=resolved_hb,
+        now_utc=now,
+        findings=findings,
+    )
+    compilebench_freshness = check_compilebench_freshness(
+        compilebench_dir=resolved_cb,
+        now_utc=now,
+        findings=findings,
+    )
 
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.category, f.finding_id))
     sev_counts = {"critical": 0, "high": 0, "warn": 0, "info": 0}
@@ -1301,6 +1455,8 @@ def run_watchdog(
         "unit_failures": unit_failures,
         "superopt_lock": superopt_lock,
         "cere_math_rsi": cere_math_rsi,
+        "harnessbench_freshness": harnessbench_freshness,
+        "compilebench_freshness": compilebench_freshness,
     }
 
 
@@ -1603,6 +1759,38 @@ class _WatchdogSelfTest(unittest.TestCase):
             self.assertIn("cere-math-perf-regression", fids)
             self.assertIn("zombie-stale-cere-math-rsi.service", fids)
             self.assertTrue(report["cere_math_rsi"]["cere_math_perf_regression"])
+
+    def test_detects_harnessbench_and_compilebench_staleness(self) -> None:
+        now = dt.datetime(2026, 12, 5, 22, 0, 0, tzinfo=UTC_TZ)
+        with tempfile.TemporaryDirectory(prefix="rsi_watchdog_fresh_") as td:
+            root = Path(td)
+            hb = root / "harnessbench"
+            (hb / ".bench-scratch").mkdir(parents=True)
+            (hb / "harness-pins.json").write_text(
+                json.dumps(
+                    {
+                        "micode": {"sha": "90752b1e", "promotedAt": "2026-12-05T20:00:00Z"},
+                        "codex": {"sha": "7924f954", "promotedAt": "2026-11-14T08:00:00Z"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (hb / ".bench-scratch" / "harness-upgrade.log").write_text(
+                "harness-upgrade 2026-12-05T08:32:00Z: micode=promoted codex=patch-conflict\n",
+                encoding="utf-8",
+            )
+            cb = root / "compilebench"
+            (cb / "results").mkdir(parents=True)
+
+            findings: list[Finding] = []
+            hb_res = check_harnessbench_pin_freshness(harnessbench_dir=hb, now_utc=now, findings=findings)
+            cb_res = check_compilebench_freshness(compilebench_dir=cb, now_utc=now, findings=findings)
+            fids = {f.finding_id for f in findings}
+            self.assertIn("harnessbench-upgrade-conflict", fids)
+            self.assertIn("harnessbench-pins-stale", fids)
+            self.assertIn("compilebench-latest-full-missing", fids)
+            self.assertEqual(len(hb_res["conflicted"]), 1)
+            self.assertFalse(cb_res["exists"])
 
 
 def run_self_tests() -> int:
