@@ -27,6 +27,7 @@ UTC_TZ = dt.timezone.utc
 FROZEN_BASELINE_PATH = Path("/var/lib/axon-forge/telemetry/axon_tools_perf_baseline.json")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/rsi_command_center.json")
 DEFAULT_OUT_MD = Path("/var/lib/axon-forge/telemetry/RSI_COMMAND_CENTER.md")
+TRAINBENCH_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/TRAINBENCH_REPORT.json")
 
 
 def _read_json(path: Path) -> Any:
@@ -51,6 +52,41 @@ def _read_jsonl_tail(path: Path, n: int = 20) -> list[dict[str, Any]]:
         except Exception:
             continue
     return out
+
+
+def _parse_trainbench_report(report: dict[str, Any] | None) -> dict[str, Any]:
+    """Parse TRAINBENCH_REPORT.json and extract Track A & B metrics."""
+    if not report:
+        return {"present": False}
+    track_a = report.get("track_a_current") or {}
+    baseline = report.get("baseline", {}).get("track_a_lora") or {}
+    gate = report.get("track_a_gate") or {}
+    track_b = report.get("track_b_scratch") or {}
+    
+    # Track A metrics
+    median_tokens_per_s = track_a.get("median_tokens_per_s")
+    speedup_vs_baseline = gate.get("speedup_vs_baseline") if gate else None
+    best_val_loss = track_a.get("best_val_loss")
+    verdict_raw = str(gate.get("verdict") or "missing")
+    # Gate verdict: PASS->OK, FAIL/FAIL_REGRESSION->WARN, missing->INFO
+    if verdict_raw == "PASS":
+        verdict = "OK"
+    elif verdict_raw.startswith("FAIL"):
+        verdict = "WARN"
+    else:
+        verdict = "INFO"
+    
+    # Track B speedrun_val_loss_gain
+    speedrun_val_loss_gain = track_b.get("speedrun_val_loss_gain")
+    
+    return {
+        "present": True,
+        "median_tokens_per_s": median_tokens_per_s,
+        "speedup_vs_baseline": speedup_vs_baseline,
+        "best_val_loss": best_val_loss,
+        "verdict": verdict,
+        "speedrun_val_loss_gain": speedrun_val_loss_gain,
+    }
 
 
 def audit_golden_invariants(
@@ -177,6 +213,10 @@ def collect_command_center(
     repo_lora = _read_json(forge_dir / "repo_lora_datasets" / "axon_v1" / "manifest.json") or {}
     canary_gate = _read_json(forge_dir / "telemetry" / "lora_canary_gate_latest.json") or {}
 
+    # 5e. TrainBench telemetry (GPU 0 LoRA & Scratch)
+    trainbench_report = _read_json(forge_dir / "telemetry" / "TRAINBENCH_REPORT.json")
+    trainbench_info = _parse_trainbench_report(trainbench_report)
+
     # 6. Fusen Router tool-canary & WeightLab /metrics (read-only, GPU 0 only)
     router_info: dict[str, Any] = {"checked": False}
     weightlab_info: dict[str, Any] = {"checked": False}
@@ -223,11 +263,13 @@ def collect_command_center(
         "north_star": north_star,
         "repo_lora": repo_lora,
         "lora_canary_gate": canary_gate,
+        "trainbench": trainbench_info,
     }
 
 
 def render_markdown(snap: dict[str, Any]) -> str:
     inv = snap["golden_invariants"]
+    tb = snap.get("trainbench") or {}
     cb = snap["compilebench"]
     ms = snap["mode_selector"]
     so = snap["superopt"]
@@ -260,6 +302,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",
         f"| North-Star KPIs | `cb_geomean={(ns.get('compilebench') or {}).get('geomean_speedup_vs_ref')}x` `pass@1={(ns.get('harnessbench') or {}).get('pass_at_1')}` `local_res={(ns.get('local_resolution') or {}).get('local_resolution_rate_pct')}%` | `{'OK' if ns else 'MISSING'}` |",
+        f"| TrainBench (GPU 0 LoRA & Scratch) | `median_tokens_per_s={tb.get('median_tokens_per_s')}` `speedup_vs_baseline={tb.get('speedup_vs_baseline')}x` `best_val_loss={tb.get('best_val_loss')}` `track_b_gain={tb.get('speedrun_val_loss_gain')}` | `{tb.get('verdict', 'INFO') if tb.get('present') else 'INFO'}` |",
         f"| Repo-LoRA & Canary | `repo_lora_ex={rlo.get('example_count', '—')}` `canary={cg.get('decision', '—')}` | `{'ALERT' if (cg and cg.get('decision') != 'PROMOTE') else ('OK' if rlo else 'MISSING')}` |",
         "",
         f"- **RLVR Contamination & Causal Dispatch:** `clean={rl.get('clean')}` | `hits={rl.get('contamination_hits')}` | `causal_dispatched={cd.get('dispatched_count', cd.get('dispatched', '—'))}`",
@@ -288,6 +331,106 @@ class _SelfTest(unittest.TestCase):
             md = render_markdown(snap)
             self.assertIn("# Axon & CERE RSI Command Center", md)
             self.assertIn("all_ok=True", md)
+
+    def test_trainbench_rendering_with_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            telem = root / "telemetry"
+            telem.mkdir()
+            (telem / "axon_tools_perf_baseline.json").write_text('{"ok": true}', encoding="utf-8")
+            (telem / "superopt.lock.json").write_text(json.dumps({"entries": {"k1": {"wrong_acc": 0}}}), encoding="utf-8")
+            # Create TRAINBENCH_REPORT.json with sample data
+            trainbench_data = {
+                "baseline": {"track_a_lora": {"median_tokens_per_s": 68.75}},
+                "track_a_current": {"median_tokens_per_s": 555.95, "best_val_loss": 1.38035},
+                "track_a_gate": {"speedup_vs_baseline": 8.09, "verdict": "PASS"},
+                "track_b_scratch": {"speedrun_val_loss_gain": 0.11564},
+            }
+            (telem / "TRAINBENCH_REPORT.json").write_text(json.dumps(trainbench_data), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            self.assertTrue(snap["trainbench"]["present"])
+            self.assertEqual(snap["trainbench"]["median_tokens_per_s"], 555.95)
+            self.assertEqual(snap["trainbench"]["speedup_vs_baseline"], 8.09)
+            self.assertEqual(snap["trainbench"]["best_val_loss"], 1.38035)
+            self.assertEqual(snap["trainbench"]["verdict"], "OK")
+            self.assertEqual(snap["trainbench"]["speedrun_val_loss_gain"], 0.11564)
+            md = render_markdown(snap)
+            self.assertIn("TrainBench (GPU 0 LoRA & Scratch)", md)
+            self.assertIn("median_tokens_per_s=555.95", md)
+
+    def test_trainbench_rendering_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            telem = root / "telemetry"
+            telem.mkdir()
+            (telem / "axon_tools_perf_baseline.json").write_text('{"ok": true}', encoding="utf-8")
+            (telem / "superopt.lock.json").write_text(json.dumps({"entries": {"k1": {"wrong_acc": 0}}}), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            self.assertFalse(snap["trainbench"]["present"])
+            md = render_markdown(snap)
+            self.assertIn("TrainBench (GPU 0 LoRA & Scratch)", md)
+
+    def test_trainbench_verdict_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            telem = root / "telemetry"
+            telem.mkdir()
+            (telem / "axon_tools_perf_baseline.json").write_text('{"ok": true}', encoding="utf-8")
+            (telem / "superopt.lock.json").write_text(json.dumps({"entries": {"k1": {"wrong_acc": 0}}}), encoding="utf-8")
+            # Test PASS -> OK
+            trainbench_data = {
+                "baseline": {"track_a_lora": {}},
+                "track_a_current": {},
+                "track_a_gate": {"verdict": "PASS"},
+            }
+            (telem / "TRAINBENCH_REPORT.json").write_text(json.dumps(trainbench_data), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            self.assertEqual(snap["trainbench"]["verdict"], "OK")
+            # Test FAIL -> WARN
+            trainbench_data["track_a_gate"]["verdict"] = "FAIL"
+            (telem / "TRAINBENCH_REPORT.json").write_text(json.dumps(trainbench_data), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            self.assertEqual(snap["trainbench"]["verdict"], "WARN")
+            # Test missing gate -> INFO (gate={} still has present=True but verdict defaults to INFO)
+            trainbench_data["track_a_gate"] = {}
+            (telem / "TRAINBENCH_REPORT.json").write_text(json.dumps(trainbench_data), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            self.assertEqual(snap["trainbench"]["verdict"], "INFO")
 
 
 def main(argv: list[str] | None = None) -> int:

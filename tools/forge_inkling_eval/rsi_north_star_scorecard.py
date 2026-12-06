@@ -34,6 +34,7 @@ DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
 DEFAULT_OUT_JSON = DEFAULT_FORGE_DIR / "telemetry" / "RSI_NORTH_STAR_SCORECARD.json"
 DEFAULT_OUT_MD = DEFAULT_FORGE_DIR / "telemetry" / "RSI_NORTH_STAR_SCORECARD.md"
 DEFAULT_HISTORY_JSONL = DEFAULT_FORGE_DIR / "telemetry" / "rsi_north_star_history.jsonl"
+TRAINBENCH_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/TRAINBENCH_REPORT.json")
 
 
 def _now_et() -> str:
@@ -45,6 +46,29 @@ def _read_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def _parse_trainbench_report(report_path: Path = TRAINBENCH_REPORT_PATH) -> dict[str, Any]:
+    """Parse TRAINBENCH_REPORT.json and extract TrainBench Training Speedup KPI."""
+    report = _read_json(report_path)
+    if not report:
+        return {"present": False}
+    
+    track_a_current = report.get("track_a_current") or {}
+    baseline = report.get("baseline", {}).get("track_a_lora") or {}
+    gate = report.get("track_a_gate") or {}
+    
+    # Training speedup KPI: median_tokens_per_s from current vs baseline
+    current_median = track_a_current.get("median_tokens_per_s")
+    baseline_median = baseline.get("median_tokens_per_s")
+    speedup_vs_baseline = gate.get("speedup_vs_baseline") if gate else None
+    
+    return {
+        "present": True,
+        "training_speedup_kpi": speedup_vs_baseline,
+        "current_median_tokens_per_s": current_median,
+        "baseline_median_tokens_per_s": baseline_median,
+    }
 
 
 def _geomean(values: list[float]) -> float | None:
@@ -363,13 +387,16 @@ def collect_north_star_scorecard(
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
     forge_dir: Path = DEFAULT_FORGE_DIR,
     axon_repo: Path = DEFAULT_AXON_REPO,
+    trainbench_path: Path | None = None,
     check_live_http: bool = True,
 ) -> dict[str, Any]:
+    tb_path = trainbench_path if trainbench_path is not None else (forge_dir / "telemetry" / "TRAINBENCH_REPORT.json")
     kpis = {
         "compilebench": _compute_compilebench_kpi(compilebench_dir),
         "harnessbench": _compute_harnessbench_kpi(forge_dir),
         "local_resolution": _compute_local_resolution_kpi(forge_dir, check_live_http=check_live_http),
         "promotion_velocity": _compute_promotion_velocity_kpi(axon_repo, forge_dir),
+        "trainbench_training_speedup": _parse_trainbench_report(tb_path),
     }
     trends = _compute_history_deltas(kpis, forge_dir / "telemetry" / "rsi_north_star_history.jsonl")
     return {
@@ -393,6 +420,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
     hb = k["harnessbench"]
     lr = k["local_resolution"]
     pv = k["promotion_velocity"]
+    tb = k.get("trainbench_training_speedup") or {}
     tr = card.get("trends_7d") or {}
     lines = [
         "# Axon & CERE RSI North-Star Weekly Compound Scorecard",
@@ -405,6 +433,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         f"| 2. HarnessBench Pass@1 & Efficiency | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` / `turns={hb.get('mean_turns')}` | `{_fmt_delta(tr.get('pass_at_1_delta'))}` | `buckets={hb.get('archetype_buckets')}` |",
         f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `{_fmt_delta(tr.get('local_resolution_delta_pct'), '%')}` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
         f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `{_fmt_delta(tr.get('commits_7d_delta'))}` | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
+        f"| TrainBench Training Speedup KPI | `speedup_vs_baseline={tb.get('training_speedup_kpi')}`x `current_median={tb.get('current_median_tokens_per_s')}` tok/s | `{_fmt_delta(tr.get('trainbench_speedup_delta'), 'x')}` | `baseline_median={tb.get('baseline_median_tokens_per_s')}` tok/s |",
         "",
     ]
     return "\n".join(lines)
@@ -514,6 +543,55 @@ class _SelfTest(unittest.TestCase):
             self.assertTrue(card["kpis"]["promotion_velocity"]["wrong_acc_zero"])
             md = render_scorecard_markdown(card)
             self.assertIn("North-Star Weekly Compound Scorecard", md)
+
+    def test_trainbench_training_speedup_kpi_with_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            # Create TRAINBENCH_REPORT.json with sample data
+            trainbench_data = {
+                "baseline": {"track_a_lora": {"median_tokens_per_s": 68.75}},
+                "track_a_current": {"median_tokens_per_s": 555.95, "best_val_loss": 1.38035},
+                "track_a_gate": {"speedup_vs_baseline": 8.09, "verdict": "PASS"},
+                "track_b_scratch": {"speedrun_val_loss_gain": 0.11564},
+            }
+            (forge / "telemetry" / "TRAINBENCH_REPORT.json").write_text(json.dumps(trainbench_data), encoding="utf-8")
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            self.assertTrue(card["kpis"]["trainbench_training_speedup"]["present"])
+            self.assertEqual(card["kpis"]["trainbench_training_speedup"]["training_speedup_kpi"], 8.09)
+            self.assertEqual(card["kpis"]["trainbench_training_speedup"]["current_median_tokens_per_s"], 555.95)
+            self.assertEqual(card["kpis"]["trainbench_training_speedup"]["baseline_median_tokens_per_s"], 68.75)
+            md = render_scorecard_markdown(card)
+            self.assertIn("TrainBench Training Speedup KPI", md)
+            self.assertIn("speedup_vs_baseline=8.09", md)
+
+    def test_trainbench_training_speedup_kpi_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            # Override TRAINBENCH_REPORT_PATH to a non-existent file for hermetic testing
+            import rsi_north_star_scorecard as mod
+            orig_path = mod.TRAINBENCH_REPORT_PATH
+            mod.TRAINBENCH_REPORT_PATH = forge / "telemetry" / "NONEXISTENT.json"
+            try:
+                card = collect_north_star_scorecard(
+                    compilebench_dir=root / "cb",
+                    forge_dir=forge,
+                    axon_repo=root / "no_git",
+                    check_live_http=False,
+                )
+                self.assertFalse(card["kpis"]["trainbench_training_speedup"]["present"])
+            finally:
+                mod.TRAINBENCH_REPORT_PATH = orig_path
+            md = render_scorecard_markdown(card)
+            self.assertIn("TrainBench Training Speedup KPI", md)
 
 
 def main(argv: list[str] | None = None) -> int:
