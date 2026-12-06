@@ -1088,7 +1088,7 @@ class WarmWeightLabState:
             try:
                 grad_accum_steps = max(1, int(body.get("grad_accum_steps", 4)))
                 use_bf16_amp = bool(
-                    self.device.type == "cuda"
+                    str(self.device).startswith("cuda")
                     and torch.cuda.is_available()
                     and torch.cuda.is_bf16_supported()
                 )
