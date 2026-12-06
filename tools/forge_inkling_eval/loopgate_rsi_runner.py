@@ -2280,16 +2280,28 @@ def mine_failure_recovery_dpo(
                 "hard_outcome_verified": bool(t.get("hard_outcome_verified", False)),
                 "source_session_id": str(t.get("source_session_id") or ""),
             })
-    # Merge & deduplicate (new_rows + prior_rows + traj_rows) so 0-pair rollover never clobbers!
-    if prior_rows or traj_rows:
+    # Merge, deduplicate & enforce ingestion-time holdout contamination guard (fail-closed)
+    holdout_blocked = 0
+    _holdout_tokens = ("08-delegation-forced", "holdout-b", "split-c")
+
+    def _is_holdout_row(r: dict[str, Any]) -> bool:
+        blob = " ".join(
+            str(r.get(k) or "") for k in ("task_id", "pair_id", "prompt", "source_session_id", "split")
+        ).lower()
+        return any(tok in blob for tok in _holdout_tokens)
+
+    if prior_rows or traj_rows or new_rows:
         merged: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
         for row in (*new_rows, *prior_rows, *traj_rows):
+            if _is_holdout_row(row):
+                holdout_blocked += 1
+                continue
             key = _dpo_row_dedup_key(row)
             if key not in seen_keys:
                 seen_keys.add(key)
                 merged.append(row)
-        if merged and out_p.parent.is_dir():
+        if out_p.parent.is_dir() and (merged or holdout_blocked > 0):
             tmp = out_p.with_suffix(f".jsonl.tmp.{os.getpid()}")
             with tmp.open("w", encoding="utf-8") as fh:
                 for row in merged:
@@ -2297,7 +2309,15 @@ def mine_failure_recovery_dpo(
             os.replace(tmp, out_p)
             new_rows = merged
     mined = stdout_mined if stdout_mined else len(new_rows)
-    return {"ok": True, "mined": mined, "total_rows": len(new_rows), "out_path": str(out_p), "cmd": cmd, "error": None}
+    return {
+        "ok": True,
+        "mined": mined,
+        "total_rows": len(new_rows),
+        "holdout_blocked": holdout_blocked,
+        "out_path": str(out_p),
+        "cmd": cmd,
+        "error": None,
+    }
 
 
 def build_kl_woud_train_cmd(

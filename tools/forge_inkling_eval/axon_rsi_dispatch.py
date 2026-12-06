@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import neon_diff_verifier as ndv  # noqa: E402
+import neon_review_rlvr_harvester as nrh  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_MICODE_BIN = "/usr/local/bin/micode"
@@ -182,6 +183,35 @@ def run_rsi_dispatch(
         neon_res = ndv.submit_escalate(payload, endpoint=neon_endpoint, timeout_s=neon_timeout_s)
 
     approved = bool(tests_ok and neon_res.get("verdict") == ndv.VERDICT_APPROVE)
+    neon_harvest: dict[str, Any] | None = None
+    pending_dir = (history_path.parent / "neon_pending_reviews") if history_path is not None else None
+    if pending_dir is not None and diff_text.strip():
+        target_key = f"{repo_dir}|{'|'.join(sorted(str(p) for p in resolved_targets))}"
+        import hashlib
+        key_file = pending_dir / f"{hashlib.sha256(target_key.encode('utf-8')).hexdigest()[:16]}.json"
+        if neon_res.get("verdict") == ndv.VERDICT_CHANGES_REQUESTED:
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            critique = str((neon_res.get("response") or {}).get("response") or neon_res.get("raw") or "")
+            key_file.write_text(
+                json.dumps({"task": task, "rejected_diff": diff_text, "neon_critique": critique}, sort_keys=True),
+                encoding="utf-8",
+            )
+        elif approved and key_file.is_file():
+            try:
+                prev = json.loads(key_file.read_text(encoding="utf-8"))
+                pair = nrh.build_neon_review_rlvr_pair(
+                    task=str(prev.get("task") or task),
+                    rejected_diff=str(prev.get("rejected_diff") or ""),
+                    neon_critique=str(prev.get("neon_critique") or ""),
+                    approved_diff=diff_text,
+                    repo=repo_dir.name,
+                )
+                rlvr_sink = history_path.parent / "neon_review_rlvr.jsonl"
+                neon_harvest = nrh.append_neon_review_pair(pair, out_jsonl=rlvr_sink)
+                key_file.unlink(missing_ok=True)
+            except Exception as exc:
+                neon_harvest = {"written": False, "error": str(exc)[:160]}
+
     committed = False
     if approved and auto_commit:
         msg = commit_message or f"rsi-dispatch: {task[:60].strip()}"
@@ -204,6 +234,7 @@ def run_rsi_dispatch(
         "neon_verdict": neon_res.get("verdict"),
         "neon_ok": bool(neon_res.get("ok", False)),
         "approved": approved,
+        "neon_rlvr_harvest": neon_harvest,
         "committed": committed,
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "local_resolved": bool(micode_rc == 0 and tests_ok),

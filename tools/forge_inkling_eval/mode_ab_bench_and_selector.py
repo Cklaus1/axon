@@ -743,6 +743,11 @@ class ModeSelectorModel:
             utility = (passes + 1.0) / (n + 2.0) * 100.0 \
                 - 1.2 * _median(walls) - 0.6 * (sum(r.get('turns', 0) for r in rows) / n) \
                 - 2.5 * (sum(r.get('tool_errors', 0) for r in rows) / n)
+            tok_vals = [float(r.get('tokens') or 0.0) for r in rows if float(r.get('tokens') or 0.0) > 0]
+            pass_toks = [float(r.get('tokens') or 0.0) for r in rows if r.get('passed') and float(r.get('tokens') or 0.0) > 0]
+            tokens_per_pass = round(sum(tok_vals) / passes, 1) if (tok_vals and passes > 0) else (
+                round(sum(pass_toks) / len(pass_toks), 1) if pass_toks else None
+            )
             archetype, mode = key.split('|', 1)
             stats[key] = {
                 'archetype': archetype, 'mode': mode, 'n': n,
@@ -752,6 +757,7 @@ class ModeSelectorModel:
                 'p90_wall_s': round(_p90(walls), 3),
                 'mean_turns': round(sum(r.get('turns', 0) for r in rows) / n, 3),
                 'mean_tool_errors': round(sum(r.get('tool_errors', 0) for r in rows) / n, 3),
+                'tokens_per_pass': tokens_per_pass,
                 'utility_score': round(utility, 3),
             }
         pairs: 'dict[tuple, list]' = {}
@@ -1219,6 +1225,16 @@ def load_harnessbench_mode_records(results_dir: str) -> 'list[dict]':
             wall_s = float(r.get('durationMs') or 0.0) / 1000.0
             turns = int(r.get('numTurns') or r.get('toolCallCount') or 1)
             tool_errors = int(r.get('toolErrorCount') or 0)
+            usage = r.get('tokenUsage') or r.get('usage')
+            usage = usage if isinstance(usage, dict) else {}
+            total_tokens = int(
+                r.get('totalTokens')
+                or r.get('total_tokens')
+                or usage.get('total_tokens')
+                or ((int(r.get('inputTokens') or usage.get('inputTokens') or usage.get('input_tokens') or 0))
+                    + (int(r.get('outputTokens') or usage.get('outputTokens') or usage.get('output_tokens') or 0)))
+                or 0
+            )
             records.append({
                 'archetype': archetype,
                 'mode': mode,
@@ -1228,6 +1244,7 @@ def load_harnessbench_mode_records(results_dir: str) -> 'list[dict]':
                 'wall_s': wall_s,
                 'turns': turns,
                 'tool_errors': tool_errors,
+                'tokens': total_tokens,
             })
     return records
 

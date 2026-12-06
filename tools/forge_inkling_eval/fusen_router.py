@@ -3413,6 +3413,10 @@ class FusenRouterEngine:
         resolved = out.get("X-Fusen-Resolved-Model") or out.get("X-Fusen-Target-Model") or ""
         if resolved:
             out.setdefault("X-Fusen-Resolved-Model", str(resolved))
+        tier_key = str(out.get("X-Fusen-Tier") or "")
+        tier_cap = TIER_CAPABILITIES.get(tier_key)
+        if tier_cap and tier_cap.get("max_ctx_tokens"):
+            out.setdefault("X-Fusen-Max-Context", str(int(tier_cap["max_ctx_tokens"])))
         saved = out.get("X-Fusen-Saved-Usd")
         if saved is not None:
             out.setdefault("X-Fusen-Cost-Saved-Usd", str(saved))

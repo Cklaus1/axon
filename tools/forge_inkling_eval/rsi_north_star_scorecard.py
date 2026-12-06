@@ -302,6 +302,62 @@ def _compute_promotion_velocity_kpi(axon_repo: Path, forge_dir: Path) -> dict[st
     }
 
 
+def _compute_history_deltas(
+    current_kpis: dict[str, Any],
+    history_path: Path,
+) -> dict[str, Any]:
+    """Compare current North-Star KPIs against the oldest snapshot within the last 7d in history."""
+    if not history_path.is_file():
+        return {"baseline_ts_et": None, "history_rows": 0}
+    rows: list[dict[str, Any]] = []
+    for ln in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict) and isinstance(obj.get("kpis"), dict):
+                rows.append(obj)
+        except Exception:
+            continue
+    if not rows:
+        return {"baseline_ts_et": None, "history_rows": 0}
+
+    def _oldest_valid(section: str, field: str) -> Any:
+        for row in rows:
+            val = ((row.get("kpis") or {}).get(section) or {}).get(field)
+            if isinstance(val, (int, float)):
+                return val
+        return None
+
+    def _diff(cur: Any, prev: Any, digits: int = 4) -> float | None:
+        if isinstance(cur, (int, float)) and isinstance(prev, (int, float)):
+            return round(float(cur) - float(prev), digits)
+        return None
+
+    return {
+        "baseline_ts_et": rows[0].get("ts_et"),
+        "history_rows": len(rows),
+        "compilebench_geomean_delta": _diff(
+            (current_kpis.get("compilebench") or {}).get("geomean_speedup_vs_ref"),
+            _oldest_valid("compilebench", "geomean_speedup_vs_ref"),
+        ),
+        "pass_at_1_delta": _diff(
+            (current_kpis.get("harnessbench") or {}).get("pass_at_1"),
+            _oldest_valid("harnessbench", "pass_at_1"),
+        ),
+        "local_resolution_delta_pct": _diff(
+            (current_kpis.get("local_resolution") or {}).get("local_resolution_rate_pct"),
+            _oldest_valid("local_resolution", "local_resolution_rate_pct"),
+            2,
+        ),
+        "commits_7d_delta": _diff(
+            (current_kpis.get("promotion_velocity") or {}).get("axon_commits_7d"),
+            _oldest_valid("promotion_velocity", "axon_commits_7d"),
+            0,
+        ),
+    }
+
+
 def collect_north_star_scorecard(
     *,
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
@@ -309,16 +365,26 @@ def collect_north_star_scorecard(
     axon_repo: Path = DEFAULT_AXON_REPO,
     check_live_http: bool = True,
 ) -> dict[str, Any]:
+    kpis = {
+        "compilebench": _compute_compilebench_kpi(compilebench_dir),
+        "harnessbench": _compute_harnessbench_kpi(forge_dir),
+        "local_resolution": _compute_local_resolution_kpi(forge_dir, check_live_http=check_live_http),
+        "promotion_velocity": _compute_promotion_velocity_kpi(axon_repo, forge_dir),
+    }
+    trends = _compute_history_deltas(kpis, forge_dir / "telemetry" / "rsi_north_star_history.jsonl")
     return {
         "schema": "axon.rsi.north_star_scorecard/1",
         "ts_et": _now_et(),
-        "kpis": {
-            "compilebench": _compute_compilebench_kpi(compilebench_dir),
-            "harnessbench": _compute_harnessbench_kpi(forge_dir),
-            "local_resolution": _compute_local_resolution_kpi(forge_dir, check_live_http=check_live_http),
-            "promotion_velocity": _compute_promotion_velocity_kpi(axon_repo, forge_dir),
-        },
+        "kpis": kpis,
+        "trends_7d": trends,
     }
+
+
+def _fmt_delta(v: Any, suffix: str = "") -> str:
+    if v is None:
+        return "—"
+    sign = "+" if float(v) >= 0 else ""
+    return f"{sign}{v}{suffix}"
 
 
 def render_scorecard_markdown(card: dict[str, Any]) -> str:
@@ -327,17 +393,18 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
     hb = k["harnessbench"]
     lr = k["local_resolution"]
     pv = k["promotion_velocity"]
+    tr = card.get("trends_7d") or {}
     lines = [
         "# Axon & CERE RSI North-Star Weekly Compound Scorecard",
         "",
-        f"- **Updated (ET):** `{card['ts_et']}`",
+        f"- **Updated (ET):** `{card['ts_et']}` | **Trend Baseline:** `{tr.get('baseline_ts_et') or 'initial'}` (`{tr.get('history_rows', 0)}` snapshots)",
         "",
-        "| North-Star KPI | Current Value | Detail |",
-        "|---|---|---|",
-        f"| 1. CompileBench Geomean Speedup | `{cb.get('geomean_speedup_vs_ref')}`x | `by_lang={cb.get('by_language')}` |",
-        f"| 2. HarnessBench Pass@1 & Efficiency | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` / `turns={hb.get('mean_turns')}` | `buckets={hb.get('archetype_buckets')}` |",
-        f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
-        f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
+        "| North-Star KPI | Current Value | 7d Delta | Detail |",
+        "|---|---:|---:|---|",
+        f"| 1. CompileBench Geomean Speedup | `{cb.get('geomean_speedup_vs_ref')}`x | `{_fmt_delta(tr.get('compilebench_geomean_delta'), 'x')}` | `by_lang={cb.get('by_language')}` |",
+        f"| 2. HarnessBench Pass@1 & Efficiency | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` / `turns={hb.get('mean_turns')}` | `{_fmt_delta(tr.get('pass_at_1_delta'))}` | `buckets={hb.get('archetype_buckets')}` |",
+        f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `{_fmt_delta(tr.get('local_resolution_delta_pct'), '%')}` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
+        f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `{_fmt_delta(tr.get('commits_7d_delta'))}` | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
         "",
     ]
     return "\n".join(lines)

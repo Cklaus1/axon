@@ -31,6 +31,7 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("axon_rsi_dispatch_selftest", [sys.executable, "axon_rsi_dispatch.py", "--self-test"]),
     ("north_star_scorecard_selftest", [sys.executable, "rsi_north_star_scorecard.py", "--self-test"]),
     ("repo_lora_builder_selftest", [sys.executable, "repo_lora_dataset_builder.py", "--self-test"]),
+    ("neon_review_harvester_selftest", [sys.executable, "neon_review_rlvr_harvester.py", "--self-test"]),
 ]
 
 

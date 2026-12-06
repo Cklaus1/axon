@@ -177,8 +177,9 @@ def collect_command_center(
     repo_lora = _read_json(forge_dir / "repo_lora_datasets" / "axon_v1" / "manifest.json") or {}
     canary_gate = _read_json(forge_dir / "telemetry" / "lora_canary_gate_latest.json") or {}
 
-    # 6. Fusen Router tool-canary (read-only)
+    # 6. Fusen Router tool-canary & WeightLab /metrics (read-only, GPU 0 only)
     router_info: dict[str, Any] = {"checked": False}
+    weightlab_info: dict[str, Any] = {"checked": False}
     if check_live_http:
         try:
             with urllib.request.urlopen("http://127.0.0.1:18496/v1/fusen/tool-canary", timeout=2) as resp:
@@ -186,6 +187,18 @@ def collect_command_center(
             router_info = {"checked": True, "tool_canary_ok": bool(body.get("ok"))}
         except Exception as exc:
             router_info = {"checked": True, "tool_canary_ok": False, "error": str(exc)[:100]}
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18495/metrics", timeout=2) as resp:
+                wl = json.loads(resp.read().decode("utf-8"))
+            weightlab_info = {
+                "checked": True,
+                "ok": bool(wl.get("ok")),
+                "device": str(wl.get("device") or "unknown"),
+                "lineage_rows": int(wl.get("lineage_rows") or 0),
+                "vram_allocated_mb": float(wl.get("vram_allocated_mb") or 0.0),
+            }
+        except Exception as exc:
+            weightlab_info = {"checked": True, "ok": False, "device": "unreachable", "error": str(exc)[:100]}
 
     invariants = audit_golden_invariants(
         baseline_path=forge_dir / "telemetry" / "axon_tools_perf_baseline.json",
@@ -204,6 +217,7 @@ def collect_command_center(
         "loopgate_rsi": loopgate_info,
         "cere_master_rsi": cere_info,
         "fusen_router": router_info,
+        "weightlab": weightlab_info,
         "rlvr_contamination": rlvr_contamination,
         "causal_dispatch": causal_dispatch,
         "north_star": north_star,
@@ -220,6 +234,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
     lg = snap["loopgate_rsi"]
     ce = snap["cere_master_rsi"]
     rt = snap["fusen_router"]
+    wl = snap.get("weightlab") or {}
     rl = snap.get("rlvr_contamination") or {}
     cd = snap.get("causal_dispatch") or {}
     ns = (snap.get("north_star") or {}).get("kpis") or {}
@@ -241,6 +256,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Loopgate RSI | `cycle={lg.get('cycle_id')}` `brier={lg.get('brier_before')}->{lg.get('brier_after')}` `promoted={lg.get('promoted')}` | `{lg.get('status')}` |",
         f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
+        f"| WeightLab Daemon | `device={wl.get('device', 'unchecked')}` `vram={wl.get('vram_allocated_mb', 0.0)}MB` `lineage={wl.get('lineage_rows', 0)}` | `{'OK' if (wl.get('ok') and str(wl.get('device', '')).startswith('cuda')) else ('WARN' if wl.get('checked') else 'UNCHECKED')}` |",
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",
         f"| North-Star KPIs | `cb_geomean={(ns.get('compilebench') or {}).get('geomean_speedup_vs_ref')}x` `pass@1={(ns.get('harnessbench') or {}).get('pass_at_1')}` `local_res={(ns.get('local_resolution') or {}).get('local_resolution_rate_pct')}%` | `{'OK' if ns else 'MISSING'}` |",
