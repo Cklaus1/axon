@@ -67,6 +67,7 @@ import argparse
 import ast
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -129,6 +130,22 @@ LIVE_SYNTHESIS_SYSTEM_PROMPT = (
     "Keep internal reasoning ultra-brief (under 200 tokens) and output ONLY the clean, "
     "bug-free pure-Python implementation in a ```python``` block."
 )
+DEFAULT_GEMINI_ENV_FILE = Path("/root/.config/cere/gemini.env")
+DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_THINKING_LEVEL = "medium"
+DEFAULT_GEMINI_MAX_OUTPUT_TOKENS = 16384
+DEFAULT_GEMINI_HTTP_TIMEOUT_SEC = 180.0
+DEFAULT_GEMINI_MAX_RETRIES = 5
+GEMINI_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+GEMINI_SYNTHESIS_SYSTEM_PROMPT = (
+    "You are CERE's autonomous verified tool synthesizer. "
+    "Output ONLY a single clean, self-contained, bug-free pure-Python 3 module inside a "
+    "fenced ```python ... ``` code block that strictly satisfies every input/output schema, "
+    "precondition, postcondition, and sandbox import rule."
+)
+DEFAULT_LIVE_MAX_REPAIR_TURNS = 2
+MAX_REPAIR_FEEDBACK_CHARS = 2000
 MIN_FUZZ_PROPERTY_CASES = 25
 DEFAULT_FUZZ_PROPERTY_CASES = 30
 MIN_UNSEEN_GENERALIZATION_RATE = 0.85
@@ -399,6 +416,65 @@ def load_dev_bearer_token(
     return None, "no bearer token key found in ready.json"
 
 
+_URL_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _scrub_secret(text: str, secret: str | None = None) -> str:
+    """Redact API keys and ?key=... query parameters so secrets never leak into logs or reports."""
+    cleaned = _URL_KEY_PARAM_RE.sub(r"\1[REDACTED]", str(text))
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def load_gemini_api_key(
+    env_file: Path | None = DEFAULT_GEMINI_ENV_FILE,
+) -> tuple[str | None, str | None]:
+    """Load GEMINI_API_KEY strictly from environment or optional env file without ever logging it."""
+    env_val = os.environ.get("GEMINI_API_KEY")
+    if isinstance(env_val, str) and env_val.strip():
+        return env_val.strip(), None
+
+    if env_file is not None:
+        p = Path(env_file)
+        if p.is_file():
+            try:
+                for raw_line in p.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export ") :].strip()
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip() != "GEMINI_API_KEY":
+                        continue
+                    val = v.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1].strip()
+                    if val:
+                        return val, None
+            except Exception as exc:
+                return None, f"failed to read gemini env file: {type(exc).__name__}"
+            return None, f"GEMINI_API_KEY not set in {p}"
+        return None, f"gemini env file missing at {p} and GEMINI_API_KEY env var not set"
+    return None, "GEMINI_API_KEY env var not set"
+
+
+def _accumulate_token_usage(
+    base: Mapping[str, int] | None,
+    delta: Mapping[str, int] | None,
+) -> dict[str, int]:
+    """Sum Gemini/LLM token usage counters cleanly."""
+    keys = ("promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount")
+    out = {k: int((base or {}).get(k, 0) or 0) for k in keys}
+    if delta:
+        for k in keys:
+            out[k] += int(delta.get(k, 0) or 0)
+    return out
+
+
 def strip_think_blocks(text: str) -> str:
     """Strip ``<think>...</think>`` reasoning blocks and stray tags."""
     cleaned = _THINK_CLOSED_RE.sub("", text)
@@ -504,6 +580,7 @@ class SynthesisCandidate:
     latency_ms: float
     ast_safety: ASTSafetyReport
     live_error: str | None = None
+    token_usage: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -516,6 +593,7 @@ class SynthesisCandidate:
             "latency_ms": round(self.latency_ms, 3),
             "ast_safety": self.ast_safety.to_dict(),
             "live_error": self.live_error,
+            "token_usage": dict(self.token_usage),
         }
 
 
@@ -2052,6 +2130,44 @@ def _build_live_synthesis_prompt(spec: CapabilitySpec) -> str:
     )
 
 
+def _build_repair_synthesis_prompt(
+    spec: CapabilitySpec,
+    *,
+    previous_source: str,
+    verification: VerificationGateResult,
+    repair_turn: int,
+    max_repair_turns: int,
+) -> str:
+    """Build focused verifier-feedback repair prompt containing ONLY spec, prior source, and exact failure."""
+    allowed = ", ".join(sorted(ALLOWED_IMPORT_MODULES))
+    stage = verification.failure_stage or "verification_failed"
+    raw_feedback = "\n".join(verification.failure_reasons) if verification.failure_reasons else stage
+    feedback_clipped = raw_feedback[:MAX_REPAIR_FEEDBACK_CHARS]
+    prev_block = previous_source.strip() or "# <empty previous source>"
+    return (
+        f"Verifier-Feedback Repair (Attempt {repair_turn}/{max_repair_turns}).\n"
+        "Your previous Python implementation failed CERE's fail-closed verification gate.\n"
+        "Fix the defect so that ALL verification gates pass from scratch.\n\n"
+        "=== Formal Specification & Signature Contract ===\n"
+        f"Capability Name: {spec.name}\n"
+        f"Domain: {spec.domain}\n"
+        f"Entry Function: {spec.entry_fn}\n"
+        f"Description: {spec.description}\n"
+        f"Input Schema (JSON Schema):\n{json.dumps(spec.input_schema, indent=2)}\n"
+        f"Output Schema (JSON Schema):\n{json.dumps(spec.output_schema, indent=2)}\n"
+        "Preconditions:\n- " + "\n- ".join(spec.preconditions) + "\n"
+        "Postconditions:\n- " + "\n- ".join(spec.postconditions) + "\n"
+        f"Allowed Safe Stdlib Imports ONLY: {allowed}\n\n"
+        "=== Previous Candidate Source ===\n"
+        f"```python\n{prev_block}\n```\n\n"
+        "=== Exact Failing Verification Stage & Feedback ===\n"
+        f"Failing Stage: {stage}\n"
+        f"Details:\n{feedback_clipped}\n\n"
+        "Return ONLY one complete, self-contained, bug-free pure-Python 3 module inside a single "
+        "fenced ```python ... ``` block.\n"
+    )
+
+
 def load_dev_ready_model(
     ready_json_path: Path = DEFAULT_DEV_READY_JSON,
     default: str = DEFAULT_LIVE_MODEL_ID,
@@ -2143,14 +2259,155 @@ def _call_live_dev_endpoint(
     return content, returned_model
 
 
+def _extract_gemini_non_thought_text(parsed: Mapping[str, Any]) -> str:
+    """Extract concatenated non-thought text parts from a Gemini generateContent response."""
+    candidates = parsed.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0]
+    if not isinstance(first, Mapping):
+        return ""
+    content_obj = first.get("content")
+    if not isinstance(content_obj, Mapping):
+        return ""
+    parts = content_obj.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    text_chunks: list[str] = []
+    for part in parts:
+        if not isinstance(part, Mapping):
+            continue
+        if part.get("thought"):
+            continue
+        txt = part.get("text")
+        if isinstance(txt, str) and txt:
+            text_chunks.append(txt)
+    return "\n".join(text_chunks).strip()
+
+
+def _extract_gemini_token_usage(parsed: Mapping[str, Any]) -> dict[str, int]:
+    """Extract exact prompt/candidates/thoughts token counts from Gemini usageMetadata."""
+    usage = parsed.get("usageMetadata")
+    if not isinstance(usage, Mapping):
+        return {
+            "promptTokenCount": 0,
+            "candidatesTokenCount": 0,
+            "thoughtsTokenCount": 0,
+        }
+    return {
+        "promptTokenCount": int(usage.get("promptTokenCount") or 0),
+        "candidatesTokenCount": int(usage.get("candidatesTokenCount") or 0),
+        "thoughtsTokenCount": int(usage.get("thoughtsTokenCount") or 0),
+    }
+
+
+def _call_gemini_endpoint(
+    prompt: str,
+    *,
+    model: str = DEFAULT_GEMINI_MODEL,
+    thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+    gemini_env_file: Path | None = DEFAULT_GEMINI_ENV_FILE,
+    api_base: str = DEFAULT_GEMINI_API_BASE,
+    max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+    temperature: float = 0.0,
+    timeout_sec: float = DEFAULT_GEMINI_HTTP_TIMEOUT_SEC,
+    max_attempts: int = DEFAULT_GEMINI_MAX_RETRIES,
+    backoff_base_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str, dict[str, int]]:
+    """Call Gemini v1beta generateContent endpoint with thinkingConfig and exponential backoff retry."""
+    clean_base = validate_endpoint_url(api_base).rstrip("/")
+    api_key, key_err = load_gemini_api_key(gemini_env_file)
+    if not api_key:
+        raise RuntimeError(f"Gemini API key unavailable ({key_err})")
+
+    model_slug = urllib.parse.quote(str(model).strip(), safe="")
+    endpoint_no_key = f"{clean_base}/models/{model_slug}:generateContent"
+    endpoint = f"{endpoint_no_key}?key={urllib.parse.quote(api_key, safe='')}"
+
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": GEMINI_SYNTHESIS_SYSTEM_PROMPT}],
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt}],
+            }
+        ],
+        "generationConfig": {
+            "temperature": float(temperature),
+            "maxOutputTokens": int(max_output_tokens),
+            "thinkingConfig": {
+                "thinkingLevel": str(thinking_level),
+            },
+        },
+    }
+    data = json.dumps(payload).encode("utf-8")
+    attempts_cap = max(1, int(max_attempts))
+    last_err: str = "gemini_request_failed"
+
+    for attempt in range(1, attempts_cap + 1):
+        req = urllib.request.Request(
+            endpoint,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw_body)
+            if not isinstance(parsed, Mapping):
+                raise RuntimeError("Gemini endpoint returned non-object JSON payload")
+            content = _extract_gemini_non_thought_text(parsed)
+            returned_model = str(parsed.get("modelVersion") or model)
+            usage = _extract_gemini_token_usage(parsed)
+            return content, returned_model, usage
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                if exc.fp is not None:
+                    err_body = exc.fp.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                err_body = ""
+            safe_detail = _scrub_secret(err_body or str(exc.reason), api_key)
+            last_err = f"Gemini HTTP {exc.code}: {safe_detail}"
+            if exc.code in GEMINI_RETRYABLE_HTTP_CODES and attempt < attempts_cap:
+                sleep_fn(float(backoff_base_sec) * (2 ** (attempt - 1)))
+                continue
+            raise RuntimeError(last_err) from None
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            last_err = f"Gemini transient {type(exc).__name__}: {_scrub_secret(str(exc), api_key)}"
+            if attempt < attempts_cap:
+                sleep_fn(float(backoff_base_sec) * (2 ** (attempt - 1)))
+                continue
+            raise RuntimeError(last_err) from None
+
+    raise RuntimeError(last_err)
+
+
 def synthesize_capability_source(
     spec: CapabilitySpec,
     *,
     mode: str = "deterministic",
     dev_url: str = DEFAULT_DEV_URL,
     ready_json_path: Path = DEFAULT_DEV_READY_JSON,
-    live_http_fn: Callable[[str, str], tuple[str, str]] | None = None,
+    live_http_fn: Callable[[str, str], tuple[Any, ...]] | None = None,
     custom_source_overrides: Mapping[str, str] | None = None,
+    prompt_override: str | None = None,
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
+    gemini_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+    gemini_env_file: Path | None = DEFAULT_GEMINI_ENV_FILE,
+    gemini_api_base: str = DEFAULT_GEMINI_API_BASE,
+    gemini_max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+    gemini_timeout_sec: float = DEFAULT_GEMINI_HTTP_TIMEOUT_SEC,
+    gemini_backoff_base_sec: float = 1.0,
 ) -> SynthesisCandidate:
     """Step 3: Synthesize executable Python module source and run static AST safety scan.
 
@@ -2189,13 +2446,20 @@ def synthesize_capability_source(
         )
 
     if mode == "live":
-        prompt = _build_live_synthesis_prompt(spec)
+        prompt = prompt_override if prompt_override is not None else _build_live_synthesis_prompt(spec)
         live_error: str | None = None
         source = ""
         model_id = load_dev_ready_model(ready_json_path)
+        token_usage: dict[str, int] = {}
         try:
             if live_http_fn is not None:
-                raw_reply, model_id = live_http_fn(prompt, dev_url)
+                fn_out = live_http_fn(prompt, dev_url)
+                if len(fn_out) == 3:
+                    raw_reply, model_id, maybe_usage = fn_out
+                    if isinstance(maybe_usage, Mapping):
+                        token_usage = _accumulate_token_usage({}, maybe_usage)
+                else:
+                    raw_reply, model_id = fn_out[0], fn_out[1]
             else:
                 raw_reply, model_id = _call_live_dev_endpoint(
                     prompt,
@@ -2203,11 +2467,11 @@ def synthesize_capability_source(
                     ready_json_path=ready_json_path,
                     model_id=model_id,
                 )
-            source = extract_python_code(raw_reply)
+            source = extract_python_code(str(raw_reply))
         except SafetyGuardError:
             raise
         except Exception as exc:
-            live_error = f"{type(exc).__name__}:{exc}"
+            live_error = _scrub_secret(f"{type(exc).__name__}:{exc}")
             source = ""
 
         ast_report = scan_ast_safety(source) if source.strip() else ASTSafetyReport(
@@ -2222,13 +2486,69 @@ def synthesize_capability_source(
             source_code=source,
             source_sha256=ast_report.source_sha256,
             generation_mode="live",
-            model_id=model_id,
+            model_id=str(model_id),
             latency_ms=(time.monotonic() - t0) * 1000.0,
             ast_safety=ast_report,
             live_error=live_error,
+            token_usage=token_usage,
         )
 
-    raise ValueError(f"Unsupported synthesis mode: {mode!r}; expected 'deterministic' or 'live'")
+    if mode == "gemini":
+        prompt = prompt_override if prompt_override is not None else _build_live_synthesis_prompt(spec)
+        live_error = None
+        source = ""
+        model_id = str(gemini_model)
+        token_usage = _accumulate_token_usage({}, None)
+        gemini_target = f"{validate_endpoint_url(gemini_api_base).rstrip('/')}/models/{gemini_model}:generateContent"
+        try:
+            if live_http_fn is not None:
+                fn_out = live_http_fn(prompt, gemini_target)
+                if len(fn_out) == 3:
+                    raw_reply, model_id, maybe_usage = fn_out
+                    if isinstance(maybe_usage, Mapping):
+                        token_usage = _accumulate_token_usage({}, maybe_usage)
+                else:
+                    raw_reply, model_id = fn_out[0], fn_out[1]
+            else:
+                raw_reply, model_id, token_usage = _call_gemini_endpoint(
+                    prompt,
+                    model=gemini_model,
+                    thinking_level=gemini_thinking_level,
+                    gemini_env_file=gemini_env_file,
+                    api_base=gemini_api_base,
+                    max_output_tokens=gemini_max_output_tokens,
+                    timeout_sec=gemini_timeout_sec,
+                    backoff_base_sec=gemini_backoff_base_sec,
+                )
+            source = extract_python_code(str(raw_reply))
+        except SafetyGuardError:
+            raise
+        except Exception as exc:
+            live_error = _scrub_secret(f"{type(exc).__name__}:{exc}")
+            source = ""
+
+        ast_report = scan_ast_safety(source) if source.strip() else ASTSafetyReport(
+            safe=False,
+            violations=[f"empty_gemini_synthesis:{live_error or 'empty_response'}"],
+            imported_modules=[],
+            defined_functions=[],
+            source_sha256=sha256_text(source),
+        )
+        return SynthesisCandidate(
+            spec=spec,
+            source_code=source,
+            source_sha256=ast_report.source_sha256,
+            generation_mode="gemini",
+            model_id=str(model_id),
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            ast_safety=ast_report,
+            live_error=live_error,
+            token_usage=token_usage,
+        )
+
+    raise ValueError(
+        f"Unsupported synthesis mode: {mode!r}; expected 'deterministic', 'live', or 'gemini'"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2309,120 +2629,114 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
         fn = getattr(candidate, "detect_wait_for_deadlock")
 
         def run_unit():
-            cases = []
-            # 1. Empty graph
-            r = fn()
-            cases.append(r["has_deadlock"] is False and r["safe_execution_possible"] is True and r["deadlocked_nodes"] == [])
-            # 2. Simple 2-node cycle via wait_edges
-            r = fn(wait_edges=[["T1", "T2"], ["T2", "T1"]])
-            cases.append(r["has_deadlock"] is True and r["safe_execution_possible"] is False and r["deadlocked_nodes"] == ["T1", "T2"] and ["T1", "T2"] in r["cycles"])
-            # 3. Acyclic chain with topological order
-            r = fn(wait_edges=[["T1", "T2"], ["T2", "T3"]])
-            cases.append(r["has_deadlock"] is False and set(r["topological_order"]) == {"T1", "T2", "T3"} and r["topological_order"].index("T1") < r["topological_order"].index("T2") < r["topological_order"].index("T3"))
-            # 4. Lock-based deadlock
-            r = fn(held_locks={"L1": "A", "L2": "B"}, requested_locks={"A": ["L2"], "B": ["L1"]})
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["A", "B"])
-            # 5. Self-deadlock
-            r = fn(wait_edges=[["T0", "T0"]])
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["T0"] and ["T0"] in r["cycles"])
-            # 6. Tail feeding into cycle (tail not in deadlocked_nodes)
-            r = fn(wait_edges=[["T0", "T1"], ["T1", "T2"], ["T2", "T1"]])
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["T1", "T2"])
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unit_1_empty_graph", lambda: fn(), lambda r: r["has_deadlock"] is False and r["safe_execution_possible"] is True and r["deadlocked_nodes"] == []),
+                ("unit_2_simple_2node_cycle", lambda: fn(wait_edges=[["T1", "T2"], ["T2", "T1"]]), lambda r: r["has_deadlock"] is True and r["safe_execution_possible"] is False and r["deadlocked_nodes"] == ["T1", "T2"] and ["T1", "T2"] in r["cycles"]),
+                ("unit_3_acyclic_chain_topo", lambda: fn(wait_edges=[["T1", "T2"], ["T2", "T3"]]), lambda r: r["has_deadlock"] is False and set(r["topological_order"]) == {"T1", "T2", "T3"} and r["topological_order"].index("T1") < r["topological_order"].index("T2") < r["topological_order"].index("T3")),
+                ("unit_4_lock_based_deadlock", lambda: fn(held_locks={"L1": "A", "L2": "B"}, requested_locks={"A": ["L2"], "B": ["L1"]}), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["A", "B"]),
+                ("unit_5_self_deadlock", lambda: fn(wait_edges=[["T0", "T0"]]), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["T0"] and ["T0"] in r["cycles"]),
+                ("unit_6_tail_into_cycle", lambda: fn(wait_edges=[["T0", "T1"], ["T1", "T2"], ["T2", "T1"]]), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["T1", "T2"]),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:220]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:180]}")
+            return passed, len(checks), failed
 
         def run_fuzz(n_cases):
             rng = random.Random(20261205)
             passed = 0
+            failed = []
             for i in range(n_cases):
                 num_nodes = rng.randint(3, 8)
                 nodes = [f"N{k}" for k in range(num_nodes)]
-                if i % 2 == 0:
-                    # Plant a guaranteed DAG (edges only from lower index to higher index)
-                    edges = []
-                    for a in range(num_nodes):
-                        for b in range(a + 1, num_nodes):
-                            if rng.random() < 0.45:
-                                edges.append([nodes[a], nodes[b]])
-                    rng.shuffle(edges)
-                    r = fn(wait_edges=edges)
-                    ok = (r["has_deadlock"] is False and r["safe_execution_possible"] is True and r["deadlocked_nodes"] == [] and r["cycles"] == [])
-                    if ok and edges:
-                        pos = {n: idx for idx, n in enumerate(r["topological_order"])}
-                        ok = all(pos[u] < pos[v] for u, v in edges)
-                else:
-                    # Plant a guaranteed cycle + random relabeling isomorphism check
-                    cyc_len = rng.randint(2, num_nodes)
-                    cyc_nodes = rng.sample(nodes, cyc_len)
-                    edges = [[cyc_nodes[k], cyc_nodes[(k + 1) % cyc_len]] for k in range(cyc_len)]
-                    for _ in range(rng.randint(0, 4)):
-                        u, v = rng.choice(nodes), rng.choice(nodes)
-                        if u != v:
-                            edges.append([u, v])
-                    edges_shuf = list(edges)
-                    rng.shuffle(edges_shuf)
-                    r1 = fn(wait_edges=edges)
-                    r2 = fn(wait_edges=edges_shuf)
-                    # Verify every reported cycle uses real directed edges
-                    edge_set = {(u, v) for u, v in edges}
-                    cycles_valid = bool(r1["cycles"]) and all(
-                        all((c[k], c[(k + 1) % len(c)]) in edge_set for k in range(len(c)))
-                        for c in r1["cycles"]
-                    )
-                    ok = (
-                        r1["has_deadlock"] is True
-                        and r2["has_deadlock"] is True
-                        and r1["deadlocked_nodes"] == r2["deadlocked_nodes"]
-                        and set(cyc_nodes).issubset(set(r1["deadlocked_nodes"]))
-                        and cycles_valid
-                    )
-                if ok:
-                    passed += 1
-            return passed, n_cases
+                try:
+                    if i % 2 == 0:
+                        edges = []
+                        for a in range(num_nodes):
+                            for b in range(a + 1, num_nodes):
+                                if rng.random() < 0.45:
+                                    edges.append([nodes[a], nodes[b]])
+                        rng.shuffle(edges)
+                        r = fn(wait_edges=edges)
+                        ok = (r["has_deadlock"] is False and r["safe_execution_possible"] is True and r["deadlocked_nodes"] == [] and r["cycles"] == [])
+                        if ok and edges:
+                            pos = {n: idx for idx, n in enumerate(r["topological_order"])}
+                            ok = all(pos[u] < pos[v] for u, v in edges)
+                    else:
+                        cyc_len = rng.randint(2, num_nodes)
+                        cyc_nodes = rng.sample(nodes, cyc_len)
+                        edges = [[cyc_nodes[k], cyc_nodes[(k + 1) % cyc_len]] for k in range(cyc_len)]
+                        for _ in range(rng.randint(0, 4)):
+                            u, v = rng.choice(nodes), rng.choice(nodes)
+                            if u != v:
+                                edges.append([u, v])
+                        edges_shuf = list(edges)
+                        rng.shuffle(edges_shuf)
+                        r1 = fn(wait_edges=edges)
+                        r2 = fn(wait_edges=edges_shuf)
+                        edge_set = {(u, v) for u, v in edges}
+                        cycles_valid = bool(r1["cycles"]) and all(
+                            all((c[k], c[(k + 1) % len(c)]) in edge_set for k in range(len(c)))
+                            for c in r1["cycles"]
+                        )
+                        ok = (
+                            r1["has_deadlock"] is True
+                            and r2["has_deadlock"] is True
+                            and r1["deadlocked_nodes"] == r2["deadlocked_nodes"]
+                            and set(cyc_nodes).issubset(set(r1["deadlocked_nodes"]))
+                            and cycles_valid
+                        )
+                    if ok:
+                        passed += 1
+                    elif len(failed) < 5:
+                        failed.append(f"fuzz_{i}_{'dag' if i % 2 == 0 else 'cycle'}: assertion_failed")
+                except Exception as exc:
+                    if len(failed) < 5:
+                        failed.append(f"fuzz_{i}: exc={type(exc).__name__}:{str(exc)[:140]}")
+            return passed, n_cases, failed
 
         def run_unseen():
-            cases = []
-            # 1. Disjoint two cycles
-            r = fn(wait_edges=[["A", "B"], ["B", "A"], ["C", "D"], ["D", "E"], ["E", "C"]])
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["A", "B", "C", "D", "E"] and len(r["cycles"]) >= 2)
-            # 2. Unheld lock requested -> no deadlock
-            r = fn(held_locks={"L1": "T1"}, requested_locks={"T2": ["L99"]})
-            cases.append(r["has_deadlock"] is False and r["safe_execution_possible"] is True)
-            # 3. Hybrid wait_edges + held/requested forming cross-cycle
-            r = fn(wait_edges=[["T1", "T2"]], held_locks={"M": "T1"}, requested_locks={"T2": ["M"]})
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["T1", "T2"])
-            # 4. Diamond DAG (multiple paths, zero cycles)
-            r = fn(wait_edges=[["A", "B"], ["A", "C"], ["B", "D"], ["C", "D"]])
-            cases.append(r["has_deadlock"] is False and len(r["topological_order"]) == 4)
-            # 5. 4-thread dining philosophers deadlock via locks
-            r = fn(
-                held_locks={"F0": "P0", "F1": "P1", "F2": "P2", "F3": "P3"},
-                requested_locks={"P0": ["F1"], "P1": ["F2"], "P2": ["F3"], "P3": ["F0"]},
-            )
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["P0", "P1", "P2", "P3"])
-            # 6. 4-thread dining philosophers with asymmetric order (deadlock-free)
-            r = fn(
-                held_locks={"F0": "P0", "F1": "P1", "F2": "P2"},
-                requested_locks={"P0": ["F1"], "P1": ["F2"], "P2": ["F3"], "P3": ["F3"]},
-            )
-            cases.append(r["has_deadlock"] is False)
-            # 7. Duplicate edges must not break cycle detection or topo order
-            r = fn(wait_edges=[["X", "Y"], ["X", "Y"], ["Y", "Z"]])
-            cases.append(r["has_deadlock"] is False and r["topological_order"] == ["X", "Y", "Z"])
-            # 8. Cycle plus isolated node
-            r = fn(wait_edges=[["U", "V"], ["V", "U"]], held_locks={"L_iso": "ISO"})
-            cases.append(r["has_deadlock"] is True and r["deadlocked_nodes"] == ["U", "V"])
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unseen_1_disjoint_two_cycles", lambda: fn(wait_edges=[["A", "B"], ["B", "A"], ["C", "D"], ["D", "E"], ["E", "C"]]), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["A", "B", "C", "D", "E"] and len(r["cycles"]) >= 2),
+                ("unseen_2_unheld_lock", lambda: fn(held_locks={"L1": "T1"}, requested_locks={"T2": ["L99"]}), lambda r: r["has_deadlock"] is False and r["safe_execution_possible"] is True),
+                ("unseen_3_hybrid_cross_cycle", lambda: fn(wait_edges=[["T1", "T2"]], held_locks={"M": "T1"}, requested_locks={"T2": ["M"]}), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["T1", "T2"]),
+                ("unseen_4_diamond_dag", lambda: fn(wait_edges=[["A", "B"], ["A", "C"], ["B", "D"], ["C", "D"]]), lambda r: r["has_deadlock"] is False and len(r["topological_order"]) == 4),
+                ("unseen_5_dining_philosophers_deadlock", lambda: fn(held_locks={"F0": "P0", "F1": "P1", "F2": "P2", "F3": "P3"}, requested_locks={"P0": ["F1"], "P1": ["F2"], "P2": ["F3"], "P3": ["F0"]}), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["P0", "P1", "P2", "P3"]),
+                ("unseen_6_dining_philosophers_safe", lambda: fn(held_locks={"F0": "P0", "F1": "P1", "F2": "P2"}, requested_locks={"P0": ["F1"], "P1": ["F2"], "P2": ["F3"], "P3": ["F3"]}), lambda r: r["has_deadlock"] is False),
+                ("unseen_7_duplicate_edges", lambda: fn(wait_edges=[["X", "Y"], ["X", "Y"], ["Y", "Z"]]), lambda r: r["has_deadlock"] is False and r["topological_order"] == ["X", "Y", "Z"]),
+                ("unseen_8_cycle_plus_isolated", lambda: fn(wait_edges=[["U", "V"], ["V", "U"]], held_locks={"L_iso": "ISO"}), lambda r: r["has_deadlock"] is True and r["deadlocked_nodes"] == ["U", "V"]),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:200]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return passed, len(checks), failed
 
         mode = sys.argv[1]
         if mode == "unit":
-            p, t = run_unit()
+            p, t, failed = run_unit()
         elif mode == "fuzz":
-            p, t = run_fuzz(int(sys.argv[2]))
+            p, t, failed = run_fuzz(int(sys.argv[2]))
         elif mode == "unseen":
-            p, t = run_unseen()
+            p, t, failed = run_unseen()
         else:
             raise ValueError(mode)
-        print(json.dumps({"passed": p, "total": t}))
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
         '''
     ),
     "formal_interval_and_smt_invariants": textwrap.dedent(
@@ -2433,31 +2747,32 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
         fn = getattr(candidate, "verify_interval_bounds")
 
         def run_unit():
-            cases = []
-            # 1. Simple addition proved
-            r = fn(intervals={"x": [1, 3], "y": [2, 4]}, operations=[{"op": "add", "lhs": "x", "rhs": "y", "out": "z"}], invariant={"var": "z", "op": "<=", "value": 7})
-            cases.append(r["status"] == "PROVED" and r["invariant_holds"] is True and r["env_bounds"]["z"] == [3.0, 7.0])
-            # 2. Signed multiplication crossing zero
-            r = fn(intervals={"x": [-2, 3], "y": [-4, 5]}, operations=[{"op": "mul", "lhs": "x", "rhs": "y", "out": "p"}], invariant={"var": "p", "op": "in_range", "lo": -12, "hi": 15})
-            cases.append(r["status"] == "PROVED" and r["env_bounds"]["p"] == [-12.0, 15.0])
-            # 3. Division by zero detected as INVALID
-            r = fn(intervals={"x": [1, 5], "y": [-1, 1]}, operations=[{"op": "div", "lhs": "x", "rhs": "y", "out": "q"}])
-            cases.append(r["status"] == "INVALID" and r["division_by_zero_risk"] is True)
-            # 4. Refuted invariant
-            r = fn(intervals={"x": [5, 10]}, operations=[{"op": "affine", "arg": "x", "scale": 2, "offset": 1, "out": "y"}], invariant={"var": "y", "op": "<", "value": 10})
-            cases.append(r["status"] == "REFUTED" and r["invariant_holds"] is False)
-            # 5. Straddling invariant -> UNKNOWN
-            r = fn(intervals={"x": [-1, 2]}, operations=[], invariant={"var": "x", "op": ">=", "value": 0})
-            cases.append(r["status"] == "UNKNOWN" and r["invariant_holds"] is False)
-            # 6. Invalid inverted input interval
-            r = fn(intervals={"x": [5, 1]})
-            cases.append(r["status"] == "INVALID")
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unit_1_add_proved", lambda: fn(intervals={"x": [1, 3], "y": [2, 4]}, operations=[{"op": "add", "lhs": "x", "rhs": "y", "out": "z"}], invariant={"var": "z", "op": "<=", "value": 7}), lambda r: r["status"] == "PROVED" and r["invariant_holds"] is True and r["env_bounds"]["z"] == [3.0, 7.0]),
+                ("unit_2_mul_crossing_zero", lambda: fn(intervals={"x": [-2, 3], "y": [-4, 5]}, operations=[{"op": "mul", "lhs": "x", "rhs": "y", "out": "p"}], invariant={"var": "p", "op": "in_range", "lo": -12, "hi": 15}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["p"] == [-12.0, 15.0]),
+                ("unit_3_div_by_zero_invalid", lambda: fn(intervals={"x": [1, 5], "y": [-1, 1]}, operations=[{"op": "div", "lhs": "x", "rhs": "y", "out": "q"}]), lambda r: r["status"] == "INVALID" and r["division_by_zero_risk"] is True),
+                ("unit_4_affine_refuted", lambda: fn(intervals={"x": [5, 10]}, operations=[{"op": "affine", "arg": "x", "scale": 2, "offset": 1, "out": "y"}], invariant={"var": "y", "op": "<", "value": 10}), lambda r: r["status"] == "REFUTED" and r["invariant_holds"] is False),
+                ("unit_5_straddling_unknown", lambda: fn(intervals={"x": [-1, 2]}, operations=[], invariant={"var": "x", "op": ">=", "value": 0}), lambda r: r["status"] == "UNKNOWN" and r["invariant_holds"] is False),
+                ("unit_6_inverted_interval_invalid", lambda: fn(intervals={"x": [5, 1]}), lambda r: r["status"] == "INVALID"),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:220]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:180]}")
+            return passed, len(checks), failed
 
         def run_fuzz(n_cases):
             rng = random.Random(20261206)
             passed = 0
-            for _ in range(n_cases):
+            failed = []
+            for i in range(n_cases):
                 x1, x2 = sorted([round(rng.uniform(-10, 10), 2), round(rng.uniform(-10, 10), 2)])
                 y1, y2 = sorted([round(rng.uniform(-10, 10), 2), round(rng.uniform(-10, 10), 2)])
                 ops = [
@@ -2465,63 +2780,63 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
                     {"op": "sub", "lhs": "m", "rhs": "x", "out": "s"},
                     {"op": "abs", "arg": "s", "out": "a"},
                 ]
-                r = fn(intervals={"x": [x1, x2], "y": [y1, y2]}, operations=ops, invariant={"var": "a", "op": ">=", "value": 0})
-                a_lo, a_hi = r["env_bounds"]["a"]
-                # Fundamental soundness theorem: concrete samples MUST lie within computed interval
-                sound = (r["status"] == "PROVED" and r["invariant_holds"] is True and a_lo >= 0.0)
-                for _s in range(15):
-                    xv = rng.uniform(x1, x2)
-                    yv = rng.uniform(y1, y2)
-                    av = abs(xv * yv - xv)
-                    if not (a_lo - 1e-9 <= av <= a_hi + 1e-9):
-                        sound = False
-                        break
-                # Widening monotonicity check
-                r_wide = fn(intervals={"x": [x1 - 1.0, x2 + 1.0], "y": [y1 - 1.0, y2 + 1.0]}, operations=ops)
-                w_lo, w_hi = r_wide["env_bounds"]["a"]
-                monotone = (w_lo <= a_lo + 1e-9 and w_hi >= a_hi - 1e-9)
-                if sound and monotone:
-                    passed += 1
-            return passed, n_cases
+                try:
+                    r = fn(intervals={"x": [x1, x2], "y": [y1, y2]}, operations=ops, invariant={"var": "a", "op": ">=", "value": 0})
+                    a_lo, a_hi = r["env_bounds"]["a"]
+                    sound = (r["status"] == "PROVED" and r["invariant_holds"] is True and a_lo >= 0.0)
+                    for _s in range(15):
+                        xv = rng.uniform(x1, x2)
+                        yv = rng.uniform(y1, y2)
+                        av = abs(xv * yv - xv)
+                        if not (a_lo - 1e-9 <= av <= a_hi + 1e-9):
+                            sound = False
+                            break
+                    r_wide = fn(intervals={"x": [x1 - 1.0, x2 + 1.0], "y": [y1 - 1.0, y2 + 1.0]}, operations=ops)
+                    w_lo, w_hi = r_wide["env_bounds"]["a"]
+                    monotone = (w_lo <= a_lo + 1e-9 and w_hi >= a_hi - 1e-9)
+                    if sound and monotone:
+                        passed += 1
+                    elif len(failed) < 5:
+                        failed.append(f"fuzz_{i}: sound={sound},monotone={monotone}")
+                except Exception as exc:
+                    if len(failed) < 5:
+                        failed.append(f"fuzz_{i}: exc={type(exc).__name__}:{str(exc)[:140]}")
+            return passed, n_cases, failed
 
         def run_unseen():
-            cases = []
-            # 1. Clamp guarantees range invariant
-            r = fn(intervals={"x": [-100, 100]}, operations=[{"op": "clamp", "arg": "x", "lo": 0, "hi": 10, "out": "c"}], invariant={"var": "c", "op": "in_range", "lo": 0, "hi": 10})
-            cases.append(r["status"] == "PROVED" and r["env_bounds"]["c"] == [0.0, 10.0])
-            # 2. Safe positive division
-            r = fn(intervals={"x": [4, 8], "y": [2, 4]}, operations=[{"op": "div", "lhs": "x", "rhs": "y", "out": "q"}], invariant={"var": "q", "op": "in_range", "lo": 1, "hi": 4})
-            cases.append(r["status"] == "PROVED" and r["division_by_zero_risk"] is False)
-            # 3. Safe negative division
-            r = fn(intervals={"x": [4, 8], "y": [-4, -2]}, operations=[{"op": "div", "lhs": "x", "rhs": "y", "out": "q"}], invariant={"var": "q", "op": "<=", "value": -1})
-            cases.append(r["status"] == "PROVED" and r["division_by_zero_risk"] is False)
-            # 4. Exact point equality proved
-            r = fn(intervals={"x": [3, 3], "y": [4, 4]}, operations=[{"op": "add", "lhs": "x", "rhs": "y", "out": "z"}], invariant={"var": "z", "op": "==", "value": 7})
-            cases.append(r["status"] == "PROVED")
-            # 5. Min/Max composition
-            r = fn(intervals={"x": [1, 5], "y": [3, 9]}, operations=[{"op": "min", "lhs": "x", "rhs": "y", "out": "mn"}, {"op": "max", "lhs": "x", "rhs": "y", "out": "mx"}], invariant={"var": "mn", "op": "<=", "value": 5})
-            cases.append(r["status"] == "PROVED" and r["env_bounds"]["mx"] == [3.0, 9.0])
-            # 6. Negation flips order
-            r = fn(intervals={"x": [2, 6]}, operations=[{"op": "neg", "arg": "x", "out": "nx"}], invariant={"var": "nx", "op": "in_range", "lo": -6, "hi": -2})
-            cases.append(r["status"] == "PROVED" and r["env_bounds"]["nx"] == [-6.0, -2.0])
-            # 7. Refuted strict inequality
-            r = fn(intervals={"x": [0, 5]}, operations=[], invariant={"var": "x", "op": "<", "value": 0})
-            cases.append(r["status"] == "REFUTED")
-            # 8. Missing invariant variable -> INVALID
-            r = fn(intervals={"x": [0, 1]}, operations=[], invariant={"var": "does_not_exist", "op": ">=", "value": 0})
-            cases.append(r["status"] == "INVALID")
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unseen_1_clamp", lambda: fn(intervals={"x": [-100, 100]}, operations=[{"op": "clamp", "arg": "x", "lo": 0, "hi": 10, "out": "c"}], invariant={"var": "c", "op": "in_range", "lo": 0, "hi": 10}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["c"] == [0.0, 10.0]),
+                ("unseen_2_safe_pos_div", lambda: fn(intervals={"x": [4, 8], "y": [2, 4]}, operations=[{"op": "div", "lhs": "x", "rhs": "y", "out": "q"}], invariant={"var": "q", "op": "in_range", "lo": 1, "hi": 4}), lambda r: r["status"] == "PROVED" and r["division_by_zero_risk"] is False),
+                ("unseen_3_safe_neg_div", lambda: fn(intervals={"x": [4, 8], "y": [-4, -2]}, operations=[{"op": "div", "lhs": "x", "rhs": "y", "out": "q"}], invariant={"var": "q", "op": "<=", "value": -1}), lambda r: r["status"] == "PROVED" and r["division_by_zero_risk"] is False),
+                ("unseen_4_point_equality", lambda: fn(intervals={"x": [3, 3], "y": [4, 4]}, operations=[{"op": "add", "lhs": "x", "rhs": "y", "out": "z"}], invariant={"var": "z", "op": "==", "value": 7}), lambda r: r["status"] == "PROVED"),
+                ("unseen_5_min_max", lambda: fn(intervals={"x": [1, 5], "y": [3, 9]}, operations=[{"op": "min", "lhs": "x", "rhs": "y", "out": "mn"}, {"op": "max", "lhs": "x", "rhs": "y", "out": "mx"}], invariant={"var": "mn", "op": "<=", "value": 5}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["mx"] == [3.0, 9.0]),
+                ("unseen_6_neg", lambda: fn(intervals={"x": [2, 6]}, operations=[{"op": "neg", "arg": "x", "out": "nx"}], invariant={"var": "nx", "op": "in_range", "lo": -6, "hi": -2}), lambda r: r["status"] == "PROVED" and r["env_bounds"]["nx"] == [-6.0, -2.0]),
+                ("unseen_7_refuted_strict_lt", lambda: fn(intervals={"x": [0, 5]}, operations=[], invariant={"var": "x", "op": "<", "value": 0}), lambda r: r["status"] == "REFUTED"),
+                ("unseen_8_missing_inv_var", lambda: fn(intervals={"x": [0, 1]}, operations=[], invariant={"var": "does_not_exist", "op": ">=", "value": 0}), lambda r: r["status"] == "INVALID"),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:200]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return passed, len(checks), failed
 
         mode = sys.argv[1]
         if mode == "unit":
-            p, t = run_unit()
+            p, t, failed = run_unit()
         elif mode == "fuzz":
-            p, t = run_fuzz(int(sys.argv[2]))
+            p, t, failed = run_fuzz(int(sys.argv[2]))
         elif mode == "unseen":
-            p, t = run_unseen()
+            p, t, failed = run_unseen()
         else:
             raise ValueError(mode)
-        print(json.dumps({"passed": p, "total": t}))
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
         '''
     ),
     "monotonic_lock_order_checker": textwrap.dedent(
@@ -2532,105 +2847,96 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
         fn = getattr(candidate, "check_monotonic_lock_order")
 
         def run_unit():
-            cases = []
-            # 1. Valid monotonic trace
-            r = fn(lock_rank={"L1": 1, "L2": 2, "L3": 3}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["acquire", "L2"], ["release", "L2"], ["release", "L1"]]}])
-            cases.append(r["is_monotonic"] is True and r["violations"] == [] and r["order_graph_cycles"] == [])
-            # 2. Direct rank inversion
-            r = fn(lock_rank={"L1": 1, "L2": 2}, traces=[{"thread": "T1", "events": [["acquire", "L2"], ["acquire", "L1"]]}])
-            cases.append(r["is_monotonic"] is False and any(v["type"] == "rank_inversion" for v in r["violations"]))
-            # 3. Cross-thread order cycle without explicit lock_rank
-            r = fn(lock_rank={}, traces=[{"thread": "T1", "events": [["acquire", "A"], ["acquire", "B"], ["release", "B"], ["release", "A"]]}, {"thread": "T2", "events": [["acquire", "B"], ["acquire", "A"], ["release", "A"], ["release", "B"]]}])
-            cases.append(r["is_monotonic"] is False and ["A", "B"] in r["order_graph_cycles"])
-            # 4. Double acquire caught
-            r = fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["acquire", "L1"]]}])
-            cases.append(r["is_monotonic"] is False and any(v["type"] == "double_acquire" for v in r["violations"]))
-            # 5. Unmatched release caught
-            r = fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["release", "L1"]]}])
-            cases.append(r["is_monotonic"] is False and any(v["type"] == "unmatched_release" for v in r["violations"]))
-            # 6. Sequential release then lower-rank acquire is safe!
-            r = fn(lock_rank={"L1": 1, "L2": 2}, traces=[{"thread": "T1", "events": [["acquire", "L2"], ["release", "L2"], ["acquire", "L1"], ["release", "L1"]]}])
-            cases.append(r["is_monotonic"] is True)
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unit_1_valid_monotonic", lambda: fn(lock_rank={"L1": 1, "L2": 2, "L3": 3}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["acquire", "L2"], ["release", "L2"], ["release", "L1"]]}]), lambda r: r["is_monotonic"] is True and r["violations"] == [] and r["order_graph_cycles"] == []),
+                ("unit_2_direct_rank_inversion", lambda: fn(lock_rank={"L1": 1, "L2": 2}, traces=[{"thread": "T1", "events": [["acquire", "L2"], ["acquire", "L1"]]}]), lambda r: r["is_monotonic"] is False and any(v["type"] == "rank_inversion" for v in r["violations"])),
+                ("unit_3_cross_thread_cycle_no_ranks", lambda: fn(lock_rank={}, traces=[{"thread": "T1", "events": [["acquire", "A"], ["acquire", "B"], ["release", "B"], ["release", "A"]]}, {"thread": "T2", "events": [["acquire", "B"], ["acquire", "A"], ["release", "A"], ["release", "B"]]}]), lambda r: r["is_monotonic"] is False and ["A", "B"] in r["order_graph_cycles"]),
+                ("unit_4_double_acquire", lambda: fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["acquire", "L1"]]}]), lambda r: r["is_monotonic"] is False and any(v["type"] == "double_acquire" for v in r["violations"])),
+                ("unit_5_unmatched_release", lambda: fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["release", "L1"]]}]), lambda r: r["is_monotonic"] is False and any(v["type"] == "unmatched_release" for v in r["violations"])),
+                ("unit_6_sequential_release_then_lower_acquire", lambda: fn(lock_rank={"L1": 1, "L2": 2}, traces=[{"thread": "T1", "events": [["acquire", "L2"], ["release", "L2"], ["acquire", "L1"], ["release", "L1"]]}]), lambda r: r["is_monotonic"] is True),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:220]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:180]}")
+            return passed, len(checks), failed
 
         def run_fuzz(n_cases):
             rng = random.Random(20261207)
             passed = 0
+            failed = []
             for i in range(n_cases):
                 locks = [f"L{k}" for k in range(rng.randint(3, 7))]
                 ranks = {lk: idx + 1 for idx, lk in enumerate(locks)}
-                if i % 2 == 0:
-                    # Strictly ascending traces across multiple threads -> always monotonic
-                    traces = []
-                    for t_idx in range(rng.randint(1, 4)):
-                        sub = sorted(rng.sample(locks, rng.randint(1, len(locks))), key=lambda x: ranks[x])
-                        evs = [["acquire", lk] for lk in sub] + [["release", lk] for lk in reversed(sub)]
-                        traces.append({"thread": f"T{t_idx}", "events": evs})
-                    r1 = fn(lock_rank=ranks, traces=traces)
-                    r2 = fn(lock_rank=ranks, traces=list(reversed(traces)))
-                    ok = r1["is_monotonic"] is True and r2["is_monotonic"] is True and r1["lock_order_edges"] == r2["lock_order_edges"]
-                else:
-                    # Inject guaranteed rank inversion
-                    pair = sorted(rng.sample(locks, 2), key=lambda x: ranks[x])
-                    low_lk, high_lk = pair[0], pair[1]
-                    traces = [
-                        {"thread": "T_good", "events": [["acquire", low_lk], ["acquire", high_lk], ["release", high_lk], ["release", low_lk]]},
-                        {"thread": "T_bad", "events": [["acquire", high_lk], ["acquire", low_lk], ["release", low_lk], ["release", high_lk]]},
-                    ]
-                    r = fn(lock_rank=ranks, traces=traces)
-                    ok = (r["is_monotonic"] is False and any(v["type"] == "rank_inversion" for v in r["violations"]) and len(r["order_graph_cycles"]) >= 1)
-                if ok:
-                    passed += 1
-            return passed, n_cases
+                try:
+                    if i % 2 == 0:
+                        traces = []
+                        for t_idx in range(rng.randint(1, 4)):
+                            sub = sorted(rng.sample(locks, rng.randint(1, len(locks))), key=lambda x: ranks[x])
+                            evs = [["acquire", lk] for lk in sub] + [["release", lk] for lk in reversed(sub)]
+                            traces.append({"thread": f"T{t_idx}", "events": evs})
+                        r1 = fn(lock_rank=ranks, traces=traces)
+                        r2 = fn(lock_rank=ranks, traces=list(reversed(traces)))
+                        ok = r1["is_monotonic"] is True and r2["is_monotonic"] is True and r1["lock_order_edges"] == r2["lock_order_edges"]
+                    else:
+                        pair = sorted(rng.sample(locks, 2), key=lambda x: ranks[x])
+                        low_lk, high_lk = pair[0], pair[1]
+                        traces = [
+                            {"thread": "T_good", "events": [["acquire", low_lk], ["acquire", high_lk], ["release", high_lk], ["release", low_lk]]},
+                            {"thread": "T_bad", "events": [["acquire", high_lk], ["acquire", low_lk], ["release", low_lk], ["release", high_lk]]},
+                        ]
+                        r = fn(lock_rank=ranks, traces=traces)
+                        ok = (r["is_monotonic"] is False and any(v["type"] == "rank_inversion" for v in r["violations"]) and len(r["order_graph_cycles"]) >= 1)
+                    if ok:
+                        passed += 1
+                    elif len(failed) < 5:
+                        failed.append(f"fuzz_{i}_{'mono' if i % 2 == 0 else 'inv'}: assertion_failed")
+                except Exception as exc:
+                    if len(failed) < 5:
+                        failed.append(f"fuzz_{i}: exc={type(exc).__name__}:{str(exc)[:140]}")
+            return passed, n_cases, failed
 
         def run_unseen():
-            cases = []
-            # 1. Equal ranks held simultaneously violates strict monotonicity
-            r = fn(lock_rank={"A": 5, "B": 5}, traces=[{"thread": "T1", "events": [["acquire", "A"], ["acquire", "B"]]}])
-            cases.append(r["is_monotonic"] is False and any(v["type"] == "rank_inversion" for v in r["violations"]))
-            # 2. 3-thread triangle cycle without ranks
-            r = fn(lock_rank={}, traces=[
-                {"thread": "T1", "events": [["acquire", "A"], ["acquire", "B"]]},
-                {"thread": "T2", "events": [["acquire", "B"], ["acquire", "C"]]},
-                {"thread": "T3", "events": [["acquire", "C"], ["acquire", "A"]]},
-            ])
-            cases.append(r["is_monotonic"] is False and ["A", "B", "C"] in r["order_graph_cycles"])
-            # 3. Non-LIFO release (hand-over-hand locking) while preserving rank order
-            r = fn(lock_rank={"L1": 1, "L2": 2, "L3": 3}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["acquire", "L2"], ["release", "L1"], ["acquire", "L3"], ["release", "L2"], ["release", "L3"]]}])
-            cases.append(r["is_monotonic"] is True)
-            # 4. Empty traces -> monotonic
-            r = fn(lock_rank={"L1": 1}, traces=[])
-            cases.append(r["is_monotonic"] is True and r["checked_threads"] == 0)
-            # 5. Multiple consistent threads without ranks -> acyclic
-            r = fn(lock_rank={}, traces=[
-                {"thread": "T1", "events": [["acquire", "X"], ["acquire", "Y"], ["release", "Y"], ["release", "X"]]},
-                {"thread": "T2", "events": [["acquire", "Y"], ["acquire", "Z"], ["release", "Z"], ["release", "Y"]]},
-            ])
-            cases.append(r["is_monotonic"] is True and r["order_graph_cycles"] == [])
-            # 6. Unknown action caught
-            r = fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["upgrade", "L1"]]}])
-            cases.append(r["is_monotonic"] is False)
-            # 7. Partial rank map + cycle on unranked locks caught
-            r = fn(lock_rank={"L1": 1}, traces=[
-                {"thread": "T1", "events": [["acquire", "U1"], ["acquire", "U2"]]},
-                {"thread": "T2", "events": [["acquire", "U2"], ["acquire", "U1"]]},
-            ])
-            cases.append(r["is_monotonic"] is False and ["U1", "U2"] in r["order_graph_cycles"])
-            # 8. Re-acquire after release is valid
-            r = fn(lock_rank={"L1": 1, "L2": 2}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["release", "L1"], ["acquire", "L1"], ["acquire", "L2"], ["release", "L2"], ["release", "L1"]]}])
-            cases.append(r["is_monotonic"] is True)
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unseen_1_equal_ranks", lambda: fn(lock_rank={"A": 5, "B": 5}, traces=[{"thread": "T1", "events": [["acquire", "A"], ["acquire", "B"]]}]), lambda r: r["is_monotonic"] is False and any(v["type"] == "rank_inversion" for v in r["violations"])),
+                ("unseen_2_triangle_cycle", lambda: fn(lock_rank={}, traces=[{"thread": "T1", "events": [["acquire", "A"], ["acquire", "B"]]}, {"thread": "T2", "events": [["acquire", "B"], ["acquire", "C"]]}, {"thread": "T3", "events": [["acquire", "C"], ["acquire", "A"]]}]), lambda r: r["is_monotonic"] is False and ["A", "B", "C"] in r["order_graph_cycles"]),
+                ("unseen_3_hand_over_hand", lambda: fn(lock_rank={"L1": 1, "L2": 2, "L3": 3}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["acquire", "L2"], ["release", "L1"], ["acquire", "L3"], ["release", "L2"], ["release", "L3"]]}]), lambda r: r["is_monotonic"] is True),
+                ("unseen_4_empty_traces", lambda: fn(lock_rank={"L1": 1}, traces=[]), lambda r: r["is_monotonic"] is True and r["checked_threads"] == 0),
+                ("unseen_5_consistent_no_ranks", lambda: fn(lock_rank={}, traces=[{"thread": "T1", "events": [["acquire", "X"], ["acquire", "Y"], ["release", "Y"], ["release", "X"]]}, {"thread": "T2", "events": [["acquire", "Y"], ["acquire", "Z"], ["release", "Z"], ["release", "Y"]]}]), lambda r: r["is_monotonic"] is True and r["order_graph_cycles"] == []),
+                ("unseen_6_unknown_action", lambda: fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["upgrade", "L1"]]}]), lambda r: r["is_monotonic"] is False),
+                ("unseen_7_partial_rank_cycle", lambda: fn(lock_rank={"L1": 1}, traces=[{"thread": "T1", "events": [["acquire", "U1"], ["acquire", "U2"]]}, {"thread": "T2", "events": [["acquire", "U2"], ["acquire", "U1"]]}]), lambda r: r["is_monotonic"] is False and ["U1", "U2"] in r["order_graph_cycles"]),
+                ("unseen_8_reacquire_after_release", lambda: fn(lock_rank={"L1": 1, "L2": 2}, traces=[{"thread": "T1", "events": [["acquire", "L1"], ["release", "L1"], ["acquire", "L1"], ["acquire", "L2"], ["release", "L2"], ["release", "L1"]]}]), lambda r: r["is_monotonic"] is True),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:200]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return passed, len(checks), failed
 
         mode = sys.argv[1]
         if mode == "unit":
-            p, t = run_unit()
+            p, t, failed = run_unit()
         elif mode == "fuzz":
-            p, t = run_fuzz(int(sys.argv[2]))
+            p, t, failed = run_fuzz(int(sys.argv[2]))
         elif mode == "unseen":
-            p, t = run_unseen()
+            p, t, failed = run_unseen()
         else:
             raise ValueError(mode)
-        print(json.dumps({"passed": p, "total": t}))
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
         '''
     ),
     "overflow_checked_arithmetic_bounds": textwrap.dedent(
@@ -2641,31 +2947,32 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
         fn = getattr(candidate, "check_overflow_arithmetic_bounds")
 
         def run_unit():
-            cases = []
-            # 1. Safe i8 addition
-            r = fn(bit_width=8, signed=True, inputs={"a": [-50, 50], "b": [-50, 50]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is True and r["min_representable"] == -128 and r["max_representable"] == 127 and r["result_bounds"]["c"] == [-100, 100])
-            # 2. Signed i8 overflow
-            r = fn(bit_width=8, signed=True, inputs={"a": [100, 120], "b": [10, 20]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is False and any(v["type"] == "overflow" for v in r["violations"]))
-            # 3. Unsigned u8 underflow
-            r = fn(bit_width=8, signed=False, inputs={"a": [0, 10], "b": [5, 20]}, operations=[{"op": "sub", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is False and any(v["type"] == "underflow" for v in r["violations"]))
-            # 4. Negating INT8_MIN (-128) overflows signed i8 (+128 > 127)
-            r = fn(bit_width=8, signed=True, inputs={"a": [-128, -128]}, operations=[{"op": "neg", "arg": "a", "out": "n"}])
-            cases.append(r["overflow_free"] is False and any(v["type"] == "overflow" for v in r["violations"]))
-            # 5. Division by zero caught
-            r = fn(bit_width=16, signed=True, inputs={"a": [10, 20], "b": [-2, 2]}, operations=[{"op": "floordiv", "lhs": "a", "rhs": "b", "out": "q"}])
-            cases.append(r["overflow_free"] is False and any(v["type"] == "division_by_zero" for v in r["violations"]))
-            # 6. Shift >= bit_width caught
-            r = fn(bit_width=8, signed=False, inputs={"a": [1, 1], "s": [0, 8]}, operations=[{"op": "shl", "lhs": "a", "rhs": "s", "out": "y"}])
-            cases.append(r["overflow_free"] is False and any(v["type"] == "shift_out_of_range" for v in r["violations"]))
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unit_1_safe_i8_add", lambda: fn(bit_width=8, signed=True, inputs={"a": [-50, 50], "b": [-50, 50]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is True and r["min_representable"] == -128 and r["max_representable"] == 127 and r["result_bounds"]["c"] == [-100, 100]),
+                ("unit_2_signed_i8_overflow", lambda: fn(bit_width=8, signed=True, inputs={"a": [100, 120], "b": [10, 20]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is False and any(v["type"] == "overflow" for v in r["violations"])),
+                ("unit_3_unsigned_u8_underflow", lambda: fn(bit_width=8, signed=False, inputs={"a": [0, 10], "b": [5, 20]}, operations=[{"op": "sub", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is False and any(v["type"] == "underflow" for v in r["violations"])),
+                ("unit_4_neg_int8_min_overflow", lambda: fn(bit_width=8, signed=True, inputs={"a": [-128, -128]}, operations=[{"op": "neg", "arg": "a", "out": "n"}]), lambda r: r["overflow_free"] is False and any(v["type"] == "overflow" for v in r["violations"])),
+                ("unit_5_div_by_zero", lambda: fn(bit_width=16, signed=True, inputs={"a": [10, 20], "b": [-2, 2]}, operations=[{"op": "floordiv", "lhs": "a", "rhs": "b", "out": "q"}]), lambda r: r["overflow_free"] is False and any(v["type"] == "division_by_zero" for v in r["violations"])),
+                ("unit_6_shift_ge_bitwidth", lambda: fn(bit_width=8, signed=False, inputs={"a": [1, 1], "s": [0, 8]}, operations=[{"op": "shl", "lhs": "a", "rhs": "s", "out": "y"}]), lambda r: r["overflow_free"] is False and any(v["type"] == "shift_out_of_range" for v in r["violations"])),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:220]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:180]}")
+            return passed, len(checks), failed
 
         def run_fuzz(n_cases):
             rng = random.Random(20261208)
             passed = 0
-            for _ in range(n_cases):
+            failed = []
+            for i in range(n_cases):
                 width = rng.choice([8, 16, 32])
                 signed = rng.choice([True, False])
                 min_r = -(1 << (width - 1)) if signed else 0
@@ -2678,65 +2985,67 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
                     {"op": "add", "lhs": "a", "rhs": "b", "out": "s"},
                     {"op": "mul", "lhs": "a", "rhs": "b", "out": "p"},
                 ]
-                r = fn(bit_width=width, signed=signed, inputs={"a": [a1, a2], "b": [b1, b2]}, operations=ops)
-                s_lo, s_hi = r["result_bounds"]["s"]
-                p_lo, p_hi = r["result_bounds"]["p"]
-                sound = True
-                for _k in range(15):
-                    av = rng.randint(a1, a2)
-                    bv = rng.randint(b1, b2)
-                    sv = av + bv
-                    pv = av * bv
-                    if not (s_lo <= sv <= s_hi and p_lo <= pv <= p_hi):
-                        sound = False
-                        break
-                    if r["overflow_free"] and not (min_r <= sv <= max_r and min_r <= pv <= max_r):
-                        sound = False
-                        break
-                expected_safe = (min_r <= s_lo <= s_hi <= max_r) and (min_r <= p_lo <= p_hi <= max_r)
-                if sound and (r["overflow_free"] == expected_safe):
-                    passed += 1
-            return passed, n_cases
+                try:
+                    r = fn(bit_width=width, signed=signed, inputs={"a": [a1, a2], "b": [b1, b2]}, operations=ops)
+                    s_lo, s_hi = r["result_bounds"]["s"]
+                    p_lo, p_hi = r["result_bounds"]["p"]
+                    sound = True
+                    for _k in range(15):
+                        av = rng.randint(a1, a2)
+                        bv = rng.randint(b1, b2)
+                        sv = av + bv
+                        pv = av * bv
+                        if not (s_lo <= sv <= s_hi and p_lo <= pv <= p_hi):
+                            sound = False
+                            break
+                        if r["overflow_free"] and not (min_r <= sv <= max_r and min_r <= pv <= max_r):
+                            sound = False
+                            break
+                    expected_safe = (min_r <= s_lo <= s_hi <= max_r) and (min_r <= p_lo <= p_hi <= max_r)
+                    if sound and (r["overflow_free"] == expected_safe):
+                        passed += 1
+                    elif len(failed) < 5:
+                        failed.append(f"fuzz_{i}: sound={sound},expected_safe={expected_safe},got={r['overflow_free']}")
+                except Exception as exc:
+                    if len(failed) < 5:
+                        failed.append(f"fuzz_{i}: exc={type(exc).__name__}:{str(exc)[:140]}")
+            return passed, n_cases, failed
 
         def run_unseen():
-            cases = []
-            # 1. Exact i32 max boundary safe
-            r = fn(bit_width=32, signed=True, inputs={"a": [2147483640, 2147483646], "b": [0, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is True and r["result_bounds"]["c"][1] == 2147483647)
-            # 2. Exact i32 max + 1 overflows
-            r = fn(bit_width=32, signed=True, inputs={"a": [2147483647, 2147483647], "b": [1, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is False)
-            # 3. u64 large exact arithmetic without float precision loss!
             big = (1 << 64) - 2
-            r = fn(bit_width=64, signed=False, inputs={"a": [big, big], "b": [1, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is True and r["result_bounds"]["c"] == [(1 << 64) - 1, (1 << 64) - 1])
-            # 4. u64 overflow by 1
-            r = fn(bit_width=64, signed=False, inputs={"a": [(1 << 64) - 1, (1 << 64) - 1], "b": [1, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}])
-            cases.append(r["overflow_free"] is False)
-            # 5. abs(INT8_MIN) overflows i8
-            r = fn(bit_width=8, signed=True, inputs={"a": [-128, 10]}, operations=[{"op": "abs", "arg": "a", "out": "x"}])
-            cases.append(r["overflow_free"] is False and r["result_bounds"]["x"] == [0, 128])
-            # 6. Safe u8 shift left
-            r = fn(bit_width=8, signed=False, inputs={"a": [1, 15], "s": [0, 4]}, operations=[{"op": "shl", "lhs": "a", "rhs": "s", "out": "y"}])
-            cases.append(r["overflow_free"] is True and r["result_bounds"]["y"] == [1, 240])
-            # 7. Overflowing u8 shift left
-            r = fn(bit_width=8, signed=False, inputs={"a": [16, 16], "s": [4, 4]}, operations=[{"op": "shl", "lhs": "a", "rhs": "s", "out": "y"}])
-            cases.append(r["overflow_free"] is False)
-            # 8. Input already out of u8 range caught
-            r = fn(bit_width=8, signed=False, inputs={"a": [-1, 5]}, operations=[])
-            cases.append(r["overflow_free"] is False and any(v["type"] == "input_out_of_range" for v in r["violations"]))
-            return sum(1 for c in cases if c), len(cases)
+            checks = [
+                ("unseen_1_i32_max_safe", lambda: fn(bit_width=32, signed=True, inputs={"a": [2147483640, 2147483646], "b": [0, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is True and r["result_bounds"]["c"][1] == 2147483647),
+                ("unseen_2_i32_max_plus_1", lambda: fn(bit_width=32, signed=True, inputs={"a": [2147483647, 2147483647], "b": [1, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is False),
+                ("unseen_3_u64_exact", lambda: fn(bit_width=64, signed=False, inputs={"a": [big, big], "b": [1, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is True and r["result_bounds"]["c"] == [(1 << 64) - 1, (1 << 64) - 1]),
+                ("unseen_4_u64_overflow", lambda: fn(bit_width=64, signed=False, inputs={"a": [(1 << 64) - 1, (1 << 64) - 1], "b": [1, 1]}, operations=[{"op": "add", "lhs": "a", "rhs": "b", "out": "c"}]), lambda r: r["overflow_free"] is False),
+                ("unseen_5_abs_int8_min", lambda: fn(bit_width=8, signed=True, inputs={"a": [-128, 10]}, operations=[{"op": "abs", "arg": "a", "out": "x"}]), lambda r: r["overflow_free"] is False and r["result_bounds"]["x"] == [0, 128]),
+                ("unseen_6_safe_u8_shl", lambda: fn(bit_width=8, signed=False, inputs={"a": [1, 15], "s": [0, 4]}, operations=[{"op": "shl", "lhs": "a", "rhs": "s", "out": "y"}]), lambda r: r["overflow_free"] is True and r["result_bounds"]["y"] == [1, 240]),
+                ("unseen_7_overflow_u8_shl", lambda: fn(bit_width=8, signed=False, inputs={"a": [16, 16], "s": [4, 4]}, operations=[{"op": "shl", "lhs": "a", "rhs": "s", "out": "y"}]), lambda r: r["overflow_free"] is False),
+                ("unseen_8_input_out_of_range", lambda: fn(bit_width=8, signed=False, inputs={"a": [-1, 5]}, operations=[]), lambda r: r["overflow_free"] is False and any(v["type"] == "input_out_of_range" for v in r["violations"])),
+            ]
+            passed = 0
+            failed = []
+            for label, call, pred in checks:
+                try:
+                    r = call()
+                    if pred(r):
+                        passed += 1
+                    else:
+                        failed.append(f"{label}: got={repr(r)[:200]}")
+                except Exception as exc:
+                    failed.append(f"{label}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return passed, len(checks), failed
 
         mode = sys.argv[1]
         if mode == "unit":
-            p, t = run_unit()
+            p, t, failed = run_unit()
         elif mode == "fuzz":
-            p, t = run_fuzz(int(sys.argv[2]))
+            p, t, failed = run_fuzz(int(sys.argv[2]))
         elif mode == "unseen":
-            p, t = run_unseen()
+            p, t, failed = run_unseen()
         else:
             raise ValueError(mode)
-        print(json.dumps({"passed": p, "total": t}))
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
         '''
     ),
 }
@@ -3010,7 +3319,9 @@ def verify_synthesized_capability(
     unit_t = int(res_a.get("total", 0)) if ok_a and res_a else 0
     unit_ok = ok_a and unit_t > 0 and unit_p == unit_t
     if not unit_ok:
-        failures.append(f"gate_a_unit_failed:{unit_p}/{unit_t}:{err_a}")
+        failed_a = res_a.get("failed_cases") if isinstance(res_a, Mapping) else None
+        detail_a = "; ".join(str(x) for x in failed_a) if isinstance(failed_a, list) and failed_a else err_a
+        failures.append(f"gate_a_unit_failed:{unit_p}/{unit_t}:{detail_a}")
         return _finish(
             passed=False,
             unit_p=unit_p,
@@ -3030,7 +3341,9 @@ def verify_synthesized_capability(
     fuzz_t = int(res_b.get("total", 0)) if ok_b and res_b else 0
     fuzz_ok = ok_b and fuzz_t >= MIN_FUZZ_PROPERTY_CASES and fuzz_p == fuzz_t
     if not fuzz_ok:
-        failures.append(f"gate_b_fuzz_failed:{fuzz_p}/{fuzz_t}:{err_b}")
+        failed_b = res_b.get("failed_cases") if isinstance(res_b, Mapping) else None
+        detail_b = "; ".join(str(x) for x in failed_b) if isinstance(failed_b, list) and failed_b else err_b
+        failures.append(f"gate_b_fuzz_failed:{fuzz_p}/{fuzz_t}:{detail_b}")
         return _finish(
             passed=False,
             unit_p=unit_p,
@@ -3079,7 +3392,9 @@ def verify_synthesized_capability(
     unseen_rate = (unseen_p / unseen_t) if unseen_t > 0 else 0.0
     unseen_ok = ok_d and unseen_t > 0 and unseen_rate >= MIN_UNSEEN_GENERALIZATION_RATE
     if not unseen_ok:
-        failures.append(f"gate_d_unseen_failed:{unseen_p}/{unseen_t}({unseen_rate:.3f}):{err_d}")
+        failed_d = res_d.get("failed_cases") if isinstance(res_d, Mapping) else None
+        detail_d = "; ".join(str(x) for x in failed_d) if isinstance(failed_d, list) and failed_d else err_d
+        failures.append(f"gate_d_unseen_failed:{unseen_p}/{unseen_t}({unseen_rate:.3f}):{detail_d}")
 
     # T7 Zero-Retrain Spec-Reading Dispatcher Usability Test
     probe = _T7_SPEC_DISPATCH_PROBES[spec.cluster_id]
@@ -3407,23 +3722,39 @@ def build_synthesized_mcp_manifest(
 
 def render_synthesis_report_md(summary: Mapping[str, Any]) -> str:
     """Render AUTONOMOUS_CAPABILITY_SYNTHESIS_REPORT.md strictly in Eastern Time (zero UTC)."""
+    tok = summary.get("token_usage") or {}
     lines: list[str] = [
         "# CERE Keystone #1: Autonomous Tool & Capability Synthesis Report",
         "",
         f"- **Generated (ET):** {summary['generated_at_et']}",
         f"- **Timezone:** America/New_York (ET)",
         f"- **Synthesis Mode:** `{summary['mode']}`",
-        f"- **Output Directory:** `{summary['out_dir']}`",
-        f"- **Prioritized Failure Clusters:** {summary['clusters_analyzed']}",
-        f"- **Verified & Action-Space-Expanded Tools:** {summary['verified_count']}",
-        f"- **Falsified Candidates Archived:** {summary['falsified_count']}",
-        f"- **Skipped (Prior Falsified Dead Ends):** {summary['skipped_falsified_count']}",
-        "",
-        "## 1. Prioritized Recurring Failure Clusters",
-        "",
-        "| Cluster ID | Domain | Priority | Failure Count | Sources |",
-        "| --- | --- | ---: | ---: | --- |",
     ]
+    if summary.get("mode") == "gemini":
+        lines.append(
+            f"- **Gemini Model / Thinking:** `{summary.get('gemini_model', DEFAULT_GEMINI_MODEL)}` "
+            f"(thinkingLevel=`{summary.get('gemini_thinking_level', DEFAULT_GEMINI_THINKING_LEVEL)}`)"
+        )
+    lines.extend(
+        [
+            f"- **Max Verifier Repair Turns:** {summary.get('max_repair_turns', 0)} "
+            f"(total repairs used: {summary.get('total_repair_turns_used', 0)}, "
+            f"repaired-and-verified: {summary.get('repaired_verified_count', 0)})",
+            f"- **Token Usage:** prompt={tok.get('promptTokenCount', 0)}, "
+            f"candidates={tok.get('candidatesTokenCount', 0)}, "
+            f"thoughts={tok.get('thoughtsTokenCount', 0)}",
+            f"- **Output Directory:** `{summary['out_dir']}`",
+            f"- **Prioritized Failure Clusters:** {summary['clusters_analyzed']}",
+            f"- **Verified & Action-Space-Expanded Tools:** {summary['verified_count']}",
+            f"- **Falsified Candidates Archived:** {summary['falsified_count']}",
+            f"- **Skipped (Prior Falsified Dead Ends):** {summary['skipped_falsified_count']}",
+            "",
+            "## 1. Prioritized Recurring Failure Clusters",
+            "",
+            "| Cluster ID | Domain | Priority | Failure Count | Sources |",
+            "| --- | --- | ---: | ---: | --- |",
+        ]
+    )
     for cl in summary.get("clusters", []):
         src_str = ", ".join(cl.get("sources", []))
         lines.append(
@@ -3436,13 +3767,14 @@ def render_synthesis_report_md(summary: Mapping[str, Any]) -> str:
             "",
             "## 2. 4-Stage Fail-Closed Verification & Action-Space Expansion Results",
             "",
-            "| Capability Tool | Status | Gate A (Unit) | Gate B (Fuzz) | Gate C (Mutant) | Gate D (Unseen) | T7 Spec Dispatch |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| Capability Tool | Status | Repairs | Gate A (Unit) | Gate B (Fuzz) | Gate C (Mutant) | Gate D (Unseen) | T7 Spec Dispatch |",
+            "| --- | --- | ---: | --- | --- | --- | --- | --- |",
         ]
     )
     for res in summary.get("results", []):
         name = res["spec"]["name"]
         st = res["status"]
+        rep = int(res.get("repair_turns_used", 0))
         v = res.get("verification")
         if v:
             ga = f"{v['gate_a_unit_passed']}/{v['gate_a_unit_total']}"
@@ -3452,7 +3784,7 @@ def render_synthesis_report_md(summary: Mapping[str, Any]) -> str:
             t7 = "PASSED" if v["gate_d_t7_spec_dispatch_passed"] else "FAILED"
         else:
             ga = gb = gc = gd = t7 = "SKIPPED"
-        lines.append(f"| `{name}` | **{st}** | {ga} | {gb} | {gc} | {gd} | {t7} |")
+        lines.append(f"| `{name}` | **{st}** | {rep} | {ga} | {gb} | {gc} | {gd} | {t7} |")
 
     lines.extend(
         [
@@ -3504,11 +3836,26 @@ def run_autonomous_synthesis(
     timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     clusters_filter: Sequence[str] | None = None,
     custom_source_overrides: Mapping[str, str] | None = None,
-    live_http_fn: Callable[[str, str], tuple[str, str]] | None = None,
+    live_http_fn: Callable[[str, str], tuple[Any, ...]] | None = None,
+    max_repair_turns: int | None = None,
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
+    gemini_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+    gemini_env_file: Path | None = DEFAULT_GEMINI_ENV_FILE,
+    gemini_api_base: str = DEFAULT_GEMINI_API_BASE,
+    gemini_max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+    gemini_timeout_sec: float = DEFAULT_GEMINI_HTTP_TIMEOUT_SEC,
+    gemini_backoff_base_sec: float = 1.0,
 ) -> dict[str, Any]:
     """Execute the complete 7-Step Autonomous Capability Synthesis & Action-Space Expansion Loop."""
     # Unconditionally block prod GPU 1 (:18307)
     validate_endpoint_url(dev_url)
+    if mode == "gemini":
+        validate_endpoint_url(gemini_api_base)
+
+    if max_repair_turns is None:
+        resolved_max_repair_turns = DEFAULT_LIVE_MAX_REPAIR_TURNS if mode in ("live", "gemini") else 0
+    else:
+        resolved_max_repair_turns = max(0, int(max_repair_turns))
 
     out_root = Path(out_dir)
     validate_write_path(out_root)
@@ -3542,10 +3889,13 @@ def run_autonomous_synthesis(
     verified_entries: list[dict[str, Any]] = []
     live_reg_results: list[dict[str, Any]] = []
     emitted_files: list[Path] = []
+    total_token_usage = _accumulate_token_usage({}, None)
 
     verified_count = 0
     falsified_count = 0
     skipped_falsified_count = 0
+    total_repair_turns_used = 0
+    repaired_verified_count = 0
 
     for cluster, spec in zip(clusters, specs):
         # Step 2b: Falsification Guard — skip known dead-end signatures
@@ -3557,6 +3907,8 @@ def run_autonomous_synthesis(
                     "status": "SKIPPED_FALSIFIED",
                     "spec": spec.to_dict(),
                     "reason": "signature_sha256_present_in_falsification_ledger",
+                    "repair_turns_used": 0,
+                    "token_usage": _accumulate_token_usage({}, None),
                     "verification": None,
                 }
             )
@@ -3570,7 +3922,15 @@ def run_autonomous_synthesis(
             ready_json_path=ready_json_path,
             live_http_fn=live_http_fn,
             custom_source_overrides=custom_source_overrides,
+            gemini_model=gemini_model,
+            gemini_thinking_level=gemini_thinking_level,
+            gemini_env_file=gemini_env_file,
+            gemini_api_base=gemini_api_base,
+            gemini_max_output_tokens=gemini_max_output_tokens,
+            gemini_timeout_sec=gemini_timeout_sec,
+            gemini_backoff_base_sec=gemini_backoff_base_sec,
         )
+        cap_token_usage = _accumulate_token_usage({}, candidate.token_usage)
 
         # Step 4: 4-Stage Fail-Closed Verification Gate
         verification = verify_synthesized_capability(
@@ -3579,6 +3939,59 @@ def run_autonomous_synthesis(
             fuzz_cases=fuzz_cases,
             timeout_sec=timeout_sec,
         )
+
+        # Step 4b: Fail-Closed Multi-Turn Verifier-Feedback Repair Loop
+        repair_turns_used = 0
+        repair_history: list[dict[str, Any]] = []
+        is_custom_override = bool(custom_source_overrides and spec.cluster_id in custom_source_overrides)
+        while (
+            not verification.passed
+            and repair_turns_used < resolved_max_repair_turns
+            and mode in ("live", "gemini")
+            and not is_custom_override
+        ):
+            repair_history.append(
+                {
+                    "attempt": repair_turns_used + 1,
+                    "failure_stage": verification.failure_stage,
+                    "failure_reasons": list(verification.failure_reasons),
+                    "source_sha256": candidate.source_sha256,
+                }
+            )
+            repair_turns_used += 1
+            repair_prompt = _build_repair_synthesis_prompt(
+                spec,
+                previous_source=candidate.source_code,
+                verification=verification,
+                repair_turn=repair_turns_used,
+                max_repair_turns=resolved_max_repair_turns,
+            )
+            candidate = synthesize_capability_source(
+                spec,
+                mode=mode,
+                dev_url=dev_url,
+                ready_json_path=ready_json_path,
+                live_http_fn=live_http_fn,
+                prompt_override=repair_prompt,
+                gemini_model=gemini_model,
+                gemini_thinking_level=gemini_thinking_level,
+                gemini_env_file=gemini_env_file,
+                gemini_api_base=gemini_api_base,
+                gemini_max_output_tokens=gemini_max_output_tokens,
+                gemini_timeout_sec=gemini_timeout_sec,
+                gemini_backoff_base_sec=gemini_backoff_base_sec,
+            )
+            cap_token_usage = _accumulate_token_usage(cap_token_usage, candidate.token_usage)
+            # Re-run ALL 4 FAIL-CLOSED GATES from scratch (AST + Gate A + Gate B + Gate C + Gate D + T7)
+            verification = verify_synthesized_capability(
+                candidate,
+                peer_specs=specs,
+                fuzz_cases=fuzz_cases,
+                timeout_sec=timeout_sec,
+            )
+
+        total_repair_turns_used += repair_turns_used
+        total_token_usage = _accumulate_token_usage(total_token_usage, cap_token_usage)
 
         if not verification.passed:
             # Step 6: Negative-Result Archival
@@ -3597,6 +4010,9 @@ def run_autonomous_synthesis(
                     "spec": spec.to_dict(),
                     "candidate": candidate.to_dict(),
                     "verification": verification.to_dict(),
+                    "repair_turns_used": repair_turns_used,
+                    "repair_history": repair_history,
+                    "token_usage": cap_token_usage,
                     "falsification_entry": fals_entry,
                 }
             )
@@ -3604,6 +4020,8 @@ def run_autonomous_synthesis(
 
         # Step 5: Auto-Registration & Verified Module Materialization
         verified_count += 1
+        if repair_turns_used > 0:
+            repaired_verified_count += 1
         module_path = tools_dir / f"{spec.name}.py"
         header = (
             f"# CERE Keystone #1 Verified Synthesized Capability\n"
@@ -3642,6 +4060,9 @@ def run_autonomous_synthesis(
             "spec": spec.to_dict(),
             "candidate": candidate.to_dict(),
             "verification": verification.to_dict(),
+            "repair_turns_used": repair_turns_used,
+            "repair_history": repair_history,
+            "token_usage": cap_token_usage,
             "module_path": str(module_path),
             "module_sha256": module_sha,
             "capability_asset_record_path": str(record_path),
@@ -3668,6 +4089,10 @@ def run_autonomous_synthesis(
         "mode": mode,
         "dev_url": dev_url,
         "out_dir": str(out_root),
+        "max_repair_turns": resolved_max_repair_turns,
+        "total_repair_turns_used": total_repair_turns_used,
+        "repaired_verified_count": repaired_verified_count,
+        "token_usage": total_token_usage,
         "clusters_analyzed": len(clusters),
         "verified_count": verified_count,
         "falsified_count": falsified_count,
@@ -3686,6 +4111,9 @@ def run_autonomous_synthesis(
             "registry_records_dir": str(records_dir),
         },
     }
+    if mode == "gemini":
+        summary["gemini_model"] = str(gemini_model)
+        summary["gemini_thinking_level"] = str(gemini_thinking_level)
     _atomic_write_text(summary_path, json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     emitted_files.append(summary_path)
 
@@ -3733,7 +4161,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("deterministic", "live"),
+        choices=("deterministic", "live", "gemini"),
         default="deterministic",
         help="Synthesis backend mode (default: deterministic)",
     )
@@ -3742,6 +4170,36 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default=DEFAULT_DEV_URL,
         help="Dev Inkling endpoint URL (prod :18307 is strictly hard-blocked)",
+    )
+    parser.add_argument(
+        "--gemini-model",
+        type=str,
+        default=DEFAULT_GEMINI_MODEL,
+        help=f"Gemini model ID for --mode gemini (default: {DEFAULT_GEMINI_MODEL})",
+    )
+    parser.add_argument(
+        "--gemini-thinking-level",
+        type=str,
+        default=DEFAULT_GEMINI_THINKING_LEVEL,
+        help=f"Gemini thinkingConfig.thinkingLevel for --mode gemini (default: {DEFAULT_GEMINI_THINKING_LEVEL})",
+    )
+    parser.add_argument(
+        "--gemini-env-file",
+        type=Path,
+        default=DEFAULT_GEMINI_ENV_FILE,
+        help=f"Optional env file containing GEMINI_API_KEY=... (default: {DEFAULT_GEMINI_ENV_FILE})",
+    )
+    parser.add_argument(
+        "--gemini-max-output-tokens",
+        type=int,
+        default=DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+        help=f"Gemini maxOutputTokens (default: {DEFAULT_GEMINI_MAX_OUTPUT_TOKENS})",
+    )
+    parser.add_argument(
+        "--max-repair-turns",
+        type=int,
+        default=None,
+        help="Fail-closed verifier-feedback repair turns after Turn 1 failure (default: 2 for live/gemini, 0 for deterministic)",
     )
     parser.add_argument(
         "--nas-dir",
@@ -3807,6 +4265,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         register_dir=args.register_dir,
         cere_math_bin=args.cere_math_bin,
         fuzz_cases=args.fuzz_cases,
+        max_repair_turns=args.max_repair_turns,
+        gemini_model=args.gemini_model,
+        gemini_thinking_level=args.gemini_thinking_level,
+        gemini_env_file=args.gemini_env_file,
+        gemini_max_output_tokens=args.gemini_max_output_tokens,
     )
     if args.emit_json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -3815,16 +4278,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[Autonomous Capability Synthesizer ({summary['mode']})] "
             f"clusters={summary['clusters_analyzed']} verified={summary['verified_count']} "
             f"falsified={summary['falsified_count']} skipped={summary['skipped_falsified_count']} "
+            f"repairs_used={summary.get('total_repair_turns_used', 0)} "
             f"at {summary['generated_at_et']}"
         )
         for item in summary["results"]:
             name = item["spec"]["name"]
             st = item["status"]
             v = item.get("verification")
+            rep = int(item.get("repair_turns_used", 0))
             if v:
                 print(
                     f"  - {name}: {st} "
-                    f"(unit={v['gate_a_unit_passed']}/{v['gate_a_unit_total']}, "
+                    f"(repairs={rep}, unit={v['gate_a_unit_passed']}/{v['gate_a_unit_total']}, "
                     f"fuzz={v['gate_b_fuzz_passed']}/{v['gate_b_fuzz_total']}, "
                     f"mutant_killed={v['gate_c_mutant_killed']}, "
                     f"unseen={v['gate_d_unseen_passed']}/{v['gate_d_unseen_total']}, "
