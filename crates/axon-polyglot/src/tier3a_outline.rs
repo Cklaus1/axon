@@ -7,6 +7,8 @@
 //! explicitly delegates Tier-3C functions back to the host runtime, and emits a runnable
 //! `ctypes` host fallback wrapper with `WrongAcc == 0` equivalence.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::frontend_python::parse_python;
@@ -556,6 +558,675 @@ fn inject_referenced_module_constants(
 /// Tier-3C markers), returning `(PolyFunction, print_arity)` where `print_arity` is `1`
 /// (direct `int64_t`) or `2` (fail-closed 31-bit packed `(v1 << 32) | v2`, returning `-1`
 /// on overflow so the host falls back to CPython with `WrongAcc == 0`).
+/// Split a comma-separated Python expression list respecting nested `()`, `[]`, `{}`.
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
+}
+
+/// Find the byte index of a top-level single `=` (not `==`, `!=`, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, `%=`, `//=`).
+fn find_top_level_assign(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                if next == b'=' {
+                    i += 2;
+                    continue;
+                }
+                if matches!(prev, b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^') {
+                    i += 1;
+                    continue;
+                }
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split an inline Python ternary `A if COND else B` at top level.
+fn split_top_level_ternary(expr: &str) -> Option<(String, String, String)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let mut if_pos = None;
+    let mut else_pos = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 => {
+                if if_pos.is_none() && expr[i..].starts_with(" if ") {
+                    if_pos = Some(i);
+                    i += 4;
+                    continue;
+                }
+                if if_pos.is_some() && else_pos.is_none() && expr[i..].starts_with(" else ") {
+                    else_pos = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let ip = if_pos?;
+    let ep = else_pos?;
+    Some((
+        expr[..ip].trim().to_string(),
+        expr[ip + 4..ep].trim().to_string(),
+        expr[ep + 6..].trim().to_string(),
+    ))
+}
+
+fn is_valid_py_ident(s: &str) -> bool {
+    !s.is_empty()
+        && (s.as_bytes()[0].is_ascii_alphabetic() || s.as_bytes()[0] == b'_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Desugar simple Python idioms (chained assign, tuple unpack, inline ternary assign) into flat lines.
+fn desugar_python_compute_lines(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut tmp_counter = 0usize;
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push((*raw).to_string());
+            continue;
+        }
+        let indent = &raw[..raw.len() - raw.trim_start().len()];
+        if let Some(eq_idx) = find_top_level_assign(trimmed) {
+            let lhs = trimmed[..eq_idx].trim();
+            let rhs = trimmed[eq_idx + 1..].trim();
+            // 1. Chained assignment `a = b = expr`
+            if is_valid_py_ident(lhs) {
+                if let Some(eq2) = find_top_level_assign(rhs) {
+                    let lhs2 = rhs[..eq2].trim();
+                    let rhs2 = rhs[eq2 + 1..].trim();
+                    if is_valid_py_ident(lhs2) && find_top_level_assign(rhs2).is_none() {
+                        out.push(format!("{indent}{lhs2} = {rhs2}"));
+                        out.push(format!("{indent}{lhs} = {lhs2}"));
+                        continue;
+                    }
+                }
+            }
+            // 2. Tuple unpacking `a, b = e1, e2`
+            let lhs_parts = split_top_level_commas(lhs);
+            let rhs_parts = split_top_level_commas(rhs);
+            if lhs_parts.len() > 1 && lhs_parts.len() == rhs_parts.len() {
+                let mut tmps = Vec::new();
+                for r in &rhs_parts {
+                    let tn = format!("__axon_t{tmp_counter}");
+                    tmp_counter += 1;
+                    out.push(format!("{indent}{tn} = {r}"));
+                    tmps.push(tn);
+                }
+                for (l, tn) in lhs_parts.iter().zip(tmps.iter()) {
+                    out.push(format!("{indent}{l} = {tn}"));
+                }
+                continue;
+            }
+            // 3. Inline ternary `v = a if cond else b`
+            if let Some((a_e, cond_e, b_e)) = split_top_level_ternary(rhs) {
+                out.push(format!("{indent}if {cond_e}:"));
+                out.push(format!("{indent}    {lhs} = {a_e}"));
+                out.push(format!("{indent}else:"));
+                out.push(format!("{indent}    {lhs} = {b_e}"));
+                continue;
+            }
+        }
+        out.push((*raw).to_string());
+    }
+    out
+}
+
+/// Rewrite Python `//` floor division inside a numeric expression into C `__axon_floordiv(a, b)`
+/// (or safe C `/` when wrapped appropriately). Only handles clean single-operator or parenthesized forms.
+fn rewrite_py_expr_to_c(expr: &str, float_vars: &BTreeSet<String>, float_arrays: &BTreeSet<String>) -> Option<String> {
+    let mut s = expr.replace("math.sqrt(", "sqrt(");
+    // Reject unsupported Python expression tokens
+    for bad in ["\"", "'", "{", "}", "lambda", "yield", "await", "import", "getattr", "setattr", "eval", "exec"] {
+        if s.contains(bad) {
+            return None;
+        }
+    }
+    // Logical operators for `while` / `if` conditions
+    s = s.replace(" and ", " && ").replace(" or ", " || ");
+    // Replace numeric underscore separators like `300_000` -> `300000`
+    let mut clean = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] == '_'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        clean.push(chars[i]);
+    }
+    s = clean;
+    // Reject chained comparisons like `0 <= x < 10` at top level between logical ops (C parses as `(0 <= x) < 10`)
+    for clause in s.split(" && ").flat_map(|c| c.split(" || ")) {
+        let mut depth = 0i32;
+        let mut cmp_count = 0usize;
+        let cb = clause.as_bytes();
+        let mut j = 0usize;
+        while j < cb.len() {
+            match cb[j] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'<' | b'>' if depth == 0 => {
+                    cmp_count += 1;
+                    if j + 1 < cb.len() && cb[j + 1] == b'=' {
+                        j += 1;
+                    }
+                }
+                b'=' | b'!' if depth == 0 && j + 1 < cb.len() && cb[j + 1] == b'=' => {
+                    cmp_count += 1;
+                    j += 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if cmp_count > 1 {
+            return None;
+        }
+    }
+    // Lower `a // b` (Python integer floor division) by splitting around `//`
+    while let Some(pos) = s.find("//") {
+        let left_slice = s[..pos].trim_end();
+        let l_start = find_operand_start(left_slice)?;
+        let before = left_slice[..l_start].trim_end();
+        // Fail closed on preceding unary minus or equal-precedence `*`/`/`/`%` (preserves left-to-right semantics)
+        if before.ends_with('-') || before.ends_with('*') || before.ends_with('/') || before.ends_with('%') {
+            return None;
+        }
+        let l_expr = left_slice[l_start..].trim();
+        let right_slice = s[pos + 2..].trim_start();
+        let r_end = find_operand_end(right_slice)?;
+        let r_expr = right_slice[..r_end].trim();
+        if expr_looks_float(l_expr, float_vars, float_arrays) || expr_looks_float(r_expr, float_vars, float_arrays) {
+            return None;
+        }
+        let prefix = &left_slice[..l_start];
+        let suffix = &right_slice[r_end..];
+        s = format!("{prefix}__axon_floordiv((int64_t)({l_expr}), (int64_t)({r_expr})){suffix}");
+    }
+    // Lower `a % b` (Python floored integer modulo) -> `__axon_mod((int64_t)(a), (int64_t)(b))`
+    while let Some(pos) = s.find('%') {
+        let left_slice = s[..pos].trim_end();
+        let l_start = find_operand_start(left_slice)?;
+        let before = left_slice[..l_start].trim_end();
+        if before.ends_with('-') || before.ends_with('*') || before.ends_with('/') || before.ends_with('%') {
+            return None;
+        }
+        let l_expr = left_slice[l_start..].trim();
+        let right_slice = s[pos + 1..].trim_start();
+        let r_end = find_operand_end(right_slice)?;
+        let r_expr = right_slice[..r_end].trim();
+        if expr_looks_float(l_expr, float_vars, float_arrays) || expr_looks_float(r_expr, float_vars, float_arrays) {
+            return None;
+        }
+        let prefix = &left_slice[..l_start];
+        let suffix = &right_slice[r_end..];
+        s = format!("{prefix}__axon_mod((int64_t)({l_expr}), (int64_t)({r_expr})){suffix}");
+    }
+    // Lower Python `/` (always floating-point division) -> `((double)(a) / (double)(b))` only if both sides look int
+    // Note: in our numeric expressions, if either side contains `.` or a float var/array, C `/` is already double;
+    // otherwise wrap numerator in `(double)` so `3 / 2` matches Python `1.5`.
+    let _ = (float_vars, float_arrays);
+    let mut out = String::with_capacity(s.len() + 16);
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'/' && (i + 1 >= b.len() || b[i + 1] != b'/') && (i == 0 || b[i - 1] != b'/') {
+            out.push_str("/ (double)");
+            i += 1;
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn find_operand_start(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut i = b.len();
+    if b[i - 1] == b')' {
+        let mut depth = 0i32;
+        while i > 0 {
+            i -= 1;
+            if b[i] == b')' {
+                depth += 1;
+            } else if b[i] == b'(' {
+                depth -= 1;
+                if depth == 0 {
+                    // include optional function name before '('
+                    while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+                        i -= 1;
+                    }
+                    return Some(i);
+                }
+            }
+        }
+        return None;
+    }
+    while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.') {
+        i -= 1;
+    }
+    if i == b.len() { None } else { Some(i) }
+}
+
+fn find_operand_end(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    if b[0] == b'(' {
+        let mut depth = 0i32;
+        while i < b.len() {
+            if b[i] == b'(' {
+                depth += 1;
+            } else if b[i] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            i += 1;
+        }
+        return None;
+    }
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+        i += 1;
+    }
+    if i == 0 { None } else { Some(i) }
+}
+
+fn expr_looks_float(expr: &str, float_vars: &BTreeSet<String>, float_arrays: &BTreeSet<String>) -> bool {
+    if expr.contains('.') || expr.contains("sqrt(") {
+        return true;
+    }
+    if expr.replace("//", "").contains('/') {
+        return true;
+    }
+    for tok in expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if float_vars.contains(tok) || float_arrays.contains(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-closed general Python-to-C lowerer for standalone numeric `def main() -> None:` compute
+/// programs (handles scalar loops, chained/tuple assigns, inline ternary, `math.sqrt`, and 1D
+/// `[expr for var in range(N)]` numeric list comprehensions). Returns `None` on any unsupported
+/// Python construct so callers fall back safely to CPython (`WrongAcc == 0`).
+pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Option<String> {
+    let module_consts = extract_python_module_scalar_constants(dynamic_python_src);
+    let defs = extract_python_top_level_defs(dynamic_python_src);
+    if defs.len() != 1 || defs[0].0 != "main" {
+        return None;
+    }
+    // Verify top-level lines outside `def main()` contain ONLY imports (math), scalar consts, comments, or `if __name__ == "__main__": main()`
+    let mut in_main = false;
+    let mut in_name_guard = false;
+    for line in dynamic_python_src.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let ind = line.len() - line.trim_start().len();
+        if ind == 0 {
+            in_main = trimmed == "def main():" || trimmed == "def main() -> None:";
+            in_name_guard = trimmed == r#"if __name__ == "__main__":"# || trimmed == "if __name__ == '__main__':";
+            if in_main || in_name_guard || trimmed == "import math" {
+                continue;
+            }
+            if let Some(eq) = find_top_level_assign(trimmed) {
+                let lhs = trimmed[..eq].trim();
+                if is_valid_py_ident(lhs) && module_consts.iter().any(|(k, _, _)| k == lhs) {
+                    continue;
+                }
+            }
+            return None;
+        } else if in_name_guard {
+            if trimmed != "main()" {
+                return None;
+            }
+        } else if !in_main {
+            return None;
+        }
+    }
+
+    let (_, main_block) = &defs[0];
+    let lines: Vec<&str> = main_block.lines().collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    let mut last_idx = lines.len() - 1;
+    while last_idx > 0 && (lines[last_idx].trim().is_empty() || lines[last_idx].trim().starts_with('#')) {
+        last_idx -= 1;
+    }
+    let last_line = lines[last_idx].trim();
+    let print_inner = last_line.strip_prefix("print(")?.strip_suffix(')')?.trim();
+    if print_inner.is_empty() || print_inner.contains('"') || print_inner.contains('\'') {
+        return None;
+    }
+
+    let body_raw = &lines[1..last_idx];
+    let joined = body_raw.join("\n");
+    if !(joined.contains("for ") || joined.contains("while ")) {
+        return None;
+    }
+    if joined.contains("return") || joined.contains("print(") || joined.contains("class ") || joined.contains("def ") {
+        return None;
+    }
+    for bad in ["dict(", "set(", "list(", "open(", "eval(", "exec(", "lambda", "yield", "import ", "try:", "except"] {
+        if joined.contains(bad) {
+            return None;
+        }
+    }
+
+    let desugared = desugar_python_compute_lines(body_raw);
+    let mut float_vars: BTreeSet<String> = BTreeSet::new();
+    let mut int_vars: BTreeSet<String> = BTreeSet::new();
+    let mut float_arrays: BTreeSet<String> = BTreeSet::new();
+    let mut declared_scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
+    let mut alloc_arrays: Vec<String> = Vec::new();
+    let is_declared = |scopes: &[BTreeSet<String>], name: &str| -> bool {
+        scopes.iter().any(|s| s.contains(name))
+    };
+
+    let mut c_out = String::new();
+    c_out.push_str("#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\n");
+    c_out.push_str(
+        "static inline int64_t __axon_floordiv(int64_t a, int64_t b) {\n\
+         \x20\x20int64_t q = a / b;\n\
+         \x20\x20int64_t r = a % b;\n\
+         \x20\x20if (r != 0 && ((r < 0) != (b < 0))) q -= 1;\n\
+         \x20\x20return q;\n\
+         }\n\n\
+         static inline int64_t __axon_mod(int64_t a, int64_t b) {\n\
+         \x20\x20int64_t r = a % b;\n\
+         \x20\x20if (r != 0 && ((r < 0) != (b < 0))) r += b;\n\
+         \x20\x20return r;\n\
+         }\n\n",
+    );
+    c_out.push_str("int main(void) {\n");
+
+    for (k, v, is_f) in &module_consts {
+        let clean_v = v.replace('_', "");
+        if *is_f || clean_v.contains('.') {
+            c_out.push_str(&format!("  const double {k} = {clean_v};\n"));
+            float_vars.insert(k.clone());
+        } else {
+            c_out.push_str(&format!("  const int64_t {k} = {clean_v}LL;\n"));
+            int_vars.insert(k.clone());
+        }
+        declared_scopes[0].insert(k.clone());
+    }
+
+    let base_indent = desugared
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .unwrap_or(4);
+    let mut indent_stack: Vec<usize> = vec![base_indent];
+    let mut expect_child_indent = false;
+    let mut loop_counter = 0usize;
+
+    for raw in &desugared {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let ind = raw.len() - raw.trim_start().len();
+        if expect_child_indent {
+            if ind <= *indent_stack.last().unwrap() {
+                return None;
+            }
+            indent_stack.push(ind);
+            expect_child_indent = false;
+        } else {
+            while indent_stack.len() > 1 && ind < *indent_stack.last().unwrap() {
+                indent_stack.pop();
+                declared_scopes.pop();
+                let pad = "  ".repeat(indent_stack.len());
+                c_out.push_str(&format!("{pad}}}\n"));
+            }
+            if ind != *indent_stack.last().unwrap() {
+                return None;
+            }
+        }
+        let pad = "  ".repeat(indent_stack.len());
+
+        // Skip `sqrt = math.sqrt` alias
+        if trimmed == "sqrt = math.sqrt" {
+            continue;
+        }
+        // `else:`
+        if trimmed == "else:" {
+            if c_out.ends_with("}\n") {
+                c_out.truncate(c_out.len() - 1);
+                c_out.push_str(" else {\n");
+            } else {
+                return None;
+            }
+            expect_child_indent = true;
+            declared_scopes.push(BTreeSet::new());
+            continue;
+        }
+        // `if <cond>:`
+        if let Some(cond_raw) = trimmed.strip_prefix("if ").and_then(|s| s.strip_suffix(':')) {
+            let cond_c = rewrite_py_expr_to_c(cond_raw.trim(), &float_vars, &float_arrays)?;
+            c_out.push_str(&format!("{pad}if ({cond_c}) {{\n"));
+            expect_child_indent = true;
+            declared_scopes.push(BTreeSet::new());
+            continue;
+        }
+        // `while <cond>:`
+        if let Some(cond_raw) = trimmed.strip_prefix("while ").and_then(|s| s.strip_suffix(':')) {
+            let cond_c = rewrite_py_expr_to_c(cond_raw.trim(), &float_vars, &float_arrays)?;
+            c_out.push_str(&format!("{pad}while ({cond_c}) {{\n"));
+            expect_child_indent = true;
+            declared_scopes.push(BTreeSet::new());
+            continue;
+        }
+        // `for <var> in range(...):`
+        if let Some(rest) = trimmed.strip_prefix("for ").and_then(|s| s.strip_suffix(':')) {
+            let (var_raw, iter_raw) = rest.split_once(" in ")?;
+            let var_name = if var_raw.trim() == "_" {
+                let n = format!("__axon_unused_{loop_counter}");
+                loop_counter += 1;
+                n
+            } else {
+                if !is_valid_py_ident(var_raw.trim()) || is_declared(&declared_scopes, var_raw.trim()) {
+                    return None;
+                }
+                var_raw.trim().to_string()
+            };
+            let range_args = iter_raw.trim().strip_prefix("range(")?.strip_suffix(')')?;
+            let rparts = split_top_level_commas(range_args);
+            let (start_c, stop_c) = match rparts.len() {
+                1 => ("0LL".to_string(), rewrite_py_expr_to_c(&rparts[0], &float_vars, &float_arrays)?),
+                2 => (
+                    rewrite_py_expr_to_c(&rparts[0], &float_vars, &float_arrays)?,
+                    rewrite_py_expr_to_c(&rparts[1], &float_vars, &float_arrays)?,
+                ),
+                _ => return None,
+            };
+            int_vars.insert(var_name.clone());
+            c_out.push_str(&format!(
+                "{pad}for (int64_t {var_name} = ({start_c}); {var_name} < ({stop_c}); {var_name}++) {{\n"
+            ));
+            expect_child_indent = true;
+            let mut loop_scope = BTreeSet::new();
+            loop_scope.insert(var_name);
+            declared_scopes.push(loop_scope);
+            continue;
+        }
+        // Augmented assignment (`+=`, `-=`, `*=`)
+        let mut handled_aug = false;
+        for op in ["+=", "-=", "*="] {
+            if let Some((lhs_r, rhs_r)) = trimmed.split_once(op) {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                // Fail closed on int -> float promotion (prevents silent int64_t truncation)
+                if int_vars.contains(lhs) && expr_looks_float(rhs, &float_vars, &float_arrays) {
+                    return None;
+                }
+                let rhs_c = rewrite_py_expr_to_c(rhs, &float_vars, &float_arrays)?;
+                c_out.push_str(&format!("{pad}{lhs} {op} ({rhs_c});\n"));
+                handled_aug = true;
+                break;
+            }
+        }
+        if handled_aug {
+            continue;
+        }
+        // Plain assignment (including 1D list comprehension `[expr for var in range(N)]`)
+        if let Some(eq) = find_top_level_assign(trimmed) {
+            let lhs = trimmed[..eq].trim();
+            let rhs = trimmed[eq + 1..].trim();
+            // 1D List comprehension: `arr = [expr for var in range(N)]`
+            if is_valid_py_ident(lhs) && rhs.starts_with('[') && rhs.ends_with(']') {
+                let inner = rhs[1..rhs.len() - 1].trim();
+                let (elem_expr, for_part) = inner.split_once(" for ")?;
+                let (lvar, iter_part) = for_part.split_once(" in ")?;
+                let lvar = lvar.trim();
+                if !is_valid_py_ident(lvar) {
+                    return None;
+                }
+                let n_expr = iter_part.trim().strip_prefix("range(")?.strip_suffix(')')?.trim();
+                let n_c = rewrite_py_expr_to_c(n_expr, &float_vars, &float_arrays)?;
+                let elem_c = rewrite_py_expr_to_c(elem_expr.trim(), &float_vars, &float_arrays)?;
+                float_arrays.insert(lhs.to_string());
+                declared_scopes.last_mut().unwrap().insert(lhs.to_string());
+                alloc_arrays.push(lhs.to_string());
+                c_out.push_str(&format!(
+                    "{pad}double *{lhs} = (double *)calloc((size_t)({n_c}), sizeof(double));\n\
+                     {pad}if (!{lhs}) return 1;\n\
+                     {pad}for (int64_t {lvar} = 0; {lvar} < ({n_c}); {lvar}++) {{ {lhs}[{lvar}] = (double)({elem_c}); }}\n"
+                ));
+                continue;
+            }
+            let rhs_c = rewrite_py_expr_to_c(rhs, &float_vars, &float_arrays)?;
+            if is_valid_py_ident(lhs) {
+                if !is_declared(&declared_scopes, lhs) {
+                    let is_f = expr_looks_float(rhs, &float_vars, &float_arrays);
+                    if is_f {
+                        float_vars.insert(lhs.to_string());
+                        c_out.push_str(&format!("{pad}double {lhs} = (double)({rhs_c});\n"));
+                    } else {
+                        int_vars.insert(lhs.to_string());
+                        c_out.push_str(&format!("{pad}int64_t {lhs} = (int64_t)({rhs_c});\n"));
+                    }
+                    declared_scopes.last_mut().unwrap().insert(lhs.to_string());
+                } else {
+                    // Fail closed if reassigning float expression into an int64_t variable
+                    if int_vars.contains(lhs) && expr_looks_float(rhs, &float_vars, &float_arrays) {
+                        return None;
+                    }
+                    c_out.push_str(&format!("{pad}{lhs} = ({rhs_c});\n"));
+                }
+                continue;
+            }
+            // Indexed assignment `arr[i] = expr`
+            if lhs.contains('[') && lhs.ends_with(']') {
+                c_out.push_str(&format!("{pad}{lhs} = ({rhs_c});\n"));
+                continue;
+            }
+        }
+        // Any unrecognized statement -> fail closed!
+        return None;
+    }
+
+    if expect_child_indent {
+        return None;
+    }
+    while indent_stack.len() > 1 {
+        indent_stack.pop();
+        let pad = "  ".repeat(indent_stack.len());
+        c_out.push_str(&format!("{pad}}}\n"));
+    }
+
+    // Final print statement (fail closed on raw float prints to guarantee exact CPython stdout parity)
+    if let Some(int_arg) = print_inner.strip_prefix("int(").and_then(|s| s.strip_suffix(')')) {
+        let expr_c = rewrite_py_expr_to_c(int_arg.trim(), &float_vars, &float_arrays)?;
+        c_out.push_str(&format!(
+            "  double __axon_pv = (double)({expr_c});\n\
+             \x20\x20if (!isfinite(__axon_pv) || fabs(__axon_pv) >= 9.0e18) return 1;\n\
+             \x20\x20printf(\"%lld\\n\", (long long)((int64_t)__axon_pv));\n"
+        ));
+    } else {
+        let pvars = split_top_level_commas(print_inner);
+        if pvars.len() == 1 && is_valid_py_ident(&pvars[0]) && int_vars.contains(&pvars[0]) && !float_vars.contains(&pvars[0]) {
+            c_out.push_str(&format!("  printf(\"%lld\\n\", (long long)({}));\n", pvars[0]));
+        } else if pvars.len() == 2
+            && is_valid_py_ident(&pvars[0])
+            && is_valid_py_ident(&pvars[1])
+            && int_vars.contains(&pvars[0])
+            && int_vars.contains(&pvars[1])
+            && !float_vars.contains(&pvars[0])
+            && !float_vars.contains(&pvars[1])
+        {
+            c_out.push_str(&format!(
+                "  printf(\"%lld %lld\\n\", (long long)({}), (long long)({}));\n",
+                pvars[0], pvars[1]
+            ));
+        } else {
+            return None;
+        }
+    }
+
+    for arr in &alloc_arrays {
+        c_out.push_str(&format!("  free({arr});\n"));
+    }
+    c_out.push_str("  return 0;\n}\n");
+    Some(c_out)
+}
+
 pub fn try_extract_python_main_compute(
     dynamic_python_src: &str,
 ) -> Option<(PolyFunction, usize)> {
@@ -985,5 +1656,46 @@ def main():
         assert_eq!(plan.module.functions[0].name, "collatz_best_steps");
         let ir = crate::llvm_emit::emit_llvm_ir(&plan.module).expect("outlined collatz IR should emit");
         assert!(ir.contains("@collatz_best_steps"), "IR was:\n{ir}");
+    }
+
+    #[test]
+    fn test_lower_python_numeric_array_main_to_c_and_fail_closed() {
+        let nbody_like = r#"
+import math
+
+def main() -> None:
+    N = 8
+    x = [i * 0.5 for i in range(N)]
+    sqrt = math.sqrt
+    s = 0.0
+    for i in range(N):
+        xi, yi = x[i], x[i] + 1.0
+        s += sqrt(xi * xi + yi * yi)
+    print(int(s * 100.0))
+
+if __name__ == "__main__":
+    main()
+"#;
+        let c = try_lower_python_numeric_array_main_to_c(nbody_like).expect("should lower numeric array main");
+        assert!(c.contains("calloc("));
+        assert!(c.contains("free(x);"));
+        assert!(c.contains("isfinite(__axon_pv)"));
+
+        // Dynamic Python with dict/open must fail closed (None)
+        let dynamic = "def main():\n    d = dict()\n    for i in range(5):\n        d[i] = i\n    print(d)\n";
+        assert!(try_lower_python_numeric_array_main_to_c(dynamic).is_none());
+
+        // 2-space indentation must track dynamic child indentation (not close early)
+        let two_space = "def main():\n  s = 0\n  for i in range(5):\n    s += i\n  print(s)\n";
+        let c2 = try_lower_python_numeric_array_main_to_c(two_space).expect("2-space indent should lower");
+        assert!(c2.contains("for (int64_t i = (0LL); i < (5); i++) {\n    s += (i);\n  }"));
+
+        // Silent int->float truncation, chained comparisons, and raw float print must fail closed
+        let int_to_float = "def main():\n    s = 0\n    for i in range(5):\n        s += 0.5\n    print(s)\n";
+        assert!(try_lower_python_numeric_array_main_to_c(int_to_float).is_none());
+        let chained = "def main():\n    s = 0\n    for i in range(5):\n        if 0 <= i < 3:\n            s += 1\n    print(s)\n";
+        assert!(try_lower_python_numeric_array_main_to_c(chained).is_none());
+        let raw_float_print = "def main():\n    s = 0.0\n    for i in range(5):\n        s += 0.5\n    print(s)\n";
+        assert!(try_lower_python_numeric_array_main_to_c(raw_float_print).is_none());
     }
 }

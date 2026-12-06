@@ -47,6 +47,8 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("axon_smallmodel_selftest", [sys.executable, "axon_train_smallmodel.py", "--self-test"]),
     ("smallmodel_rsi_selftest", [sys.executable, "axon_smallmodel_rsi_runner.py", "--self-test"]),
     ("axon_smallmodel_infer_selftest", [sys.executable, "axon_smallmodel_infer.py", "--self-test"]),
+    ("axon_decision_heads_selftest", [sys.executable, "axon_train_decision_heads.py", "--self-test"]),
+    ("axon_drafter_export_selftest", [sys.executable, "axon_drafter_export.py", "--self-test"]),
 ]
 
 

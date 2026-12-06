@@ -1050,6 +1050,49 @@ pub fn compile_python_program(
         }
     }
 
+    // Path A2: Pure Native Numeric Compute Main ELF (zero libpython — handles scalar & 1D numeric array loops)
+    if let Some(c_src) = crate::tier3a_outline::try_lower_python_numeric_array_main_to_c(&source) {
+        let c_path = work_dir.join("axon_py_compute.c");
+        fs::write(&c_path, &c_src)?;
+        let opt_flag = format!("-O{}", opts.opt_level.min(3));
+        let mut cmd = Command::new(&cfg.clang_path);
+        cmd.arg(&opt_flag)
+            .arg(&c_path)
+            .arg("-lm")
+            .arg("-o")
+            .arg(&final_output);
+        if opts.march_native {
+            cmd.arg("-march=native");
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && final_output.is_file() {
+                let _ = fs::remove_dir_all(&work_dir);
+                let (artifact_sha256, artifact_bytes) = sha256_file_hex(&final_output)?;
+                let source_root = py_file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                return Ok(FullProgramReceipt {
+                    language: "python".into(),
+                    mode: "python_pure_native_compute".into(),
+                    source_root,
+                    output_path: final_output,
+                    artifact_sha256,
+                    artifact_bytes,
+                    opt_level: opts.opt_level,
+                    lto_mode: opts.lto_mode.as_str().into(),
+                    march_native: opts.march_native,
+                    profile: None,
+                    package: None,
+                    bin_name: Some(stem.into()),
+                    outlined_native_functions: vec!["main".into()],
+                    wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+    }
+
     // Path B: Full Python 3 + Automatic Tier-3A LLVM Hot-Loop Outlining in ONE standalone ELF
     let (py_includes, py_ldflags, py_libdir) = discover_python3_embed_flags()?;
 

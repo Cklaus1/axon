@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Supervised JEPA Latent Decision-Head Trainer & ROC-AUC Evaluator (`axon_train_decision_heads.py`).
+
+Trains zero-token, zero-`lm_head` pooled latent `decision_head` classifiers on top of `AxonSmallModel`
+backbones for sub-millisecond content/routing/code-review decisions:
+  - `axon-small-router`   : `("fast_local", "deep_escalation")` from live failure + routine repo prompts
+  - `axon-small-reviewer` : `("APPROVE", "CHANGES_REQUESTED")` from Neon ground-truth dual-review pairs
+
+Evaluates exact holdout Accuracy, Macro-F1, ROC-AUC (exact Mann-Whitney U, zero external deps),
+and warm `classify_content_decision` latency (`generated_tokens == 0`).
+
+STRICT SAFETY: CPU or GPU 0 ONLY (via `gpu_queue.py`). Unconditionally refuses GPU 1 (`cuda:1` / `:18307`).
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_smallmodel_infer as sm_inf  # noqa: E402
+import axon_train_smallmodel as axon_sm  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_SERVED_DIR = Path("/var/lib/axon-forge/smallmodel_served")
+DEFAULT_RUNS_DIR = Path("/var/lib/axon-forge/smallmodel_runs")
+DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
+DEFAULT_DISTILL_PATH = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
+DEFAULT_FAILURES_PATH = Path("/var/lib/axon-forge/telemetry/live_failure_rlvr_tasks.jsonl")
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def compute_binary_roc_auc(y_true: list[int], y_score: list[float]) -> float:
+    """Exact binary ROC-AUC via pairwise Mann-Whitney U statistic (handles ties accurately)."""
+    pos = [s for y, s in zip(y_true, y_score) if y == 1]
+    neg = [s for y, s in zip(y_true, y_score) if y == 0]
+    if not pos or not neg:
+        return 0.5
+    wins = 0.0
+    for ps in pos:
+        for ns in neg:
+            if ps > ns:
+                wins += 1.0
+            elif ps == ns:
+                wins += 0.5
+    return round(wins / float(len(pos) * len(neg)), 5)
+
+
+def compute_binary_f1(y_true: list[int], y_pred: list[int]) -> float:
+    tp = sum(1 for y, p in zip(y_true, y_pred) if y == 1 and p == 1)
+    fp = sum(1 for y, p in zip(y_true, y_pred) if y == 0 and p == 1)
+    fn = sum(1 for y, p in zip(y_true, y_pred) if y == 1 and p == 0)
+    denom = 2 * tp + fp + fn
+    return round((2.0 * tp / denom) if denom > 0 else 0.0, 5)
+
+
+def load_router_labeled_examples(
+    failures_path: Path = DEFAULT_FAILURES_PATH,
+    repo_root: Path = DEFAULT_AXON_REPO,
+) -> list[tuple[str, int]]:
+    """Build `(text, label)` pairs: 0=`fast_local`, 1=`deep_escalation`."""
+    examples: list[tuple[str, int]] = []
+    # Class 1: real high-complexity / failure / truncation / compiler tasks
+    if failures_path.is_file():
+        for ln in failures_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+                txt = f"task={d.get('task_type','')} priority={d.get('priority','')} desc={d.get('description','')} sig={str(d.get('signal',''))[:160]}"
+                examples.append((txt, 1))
+            except ValueError:
+                continue
+    # Class 0: routine local utility queries / short code snippets from Axon tools
+    tools_dir = repo_root / "tools" / "forge_inkling_eval"
+    if tools_dir.is_dir():
+        for p in sorted(tools_dir.glob("*.py"))[:35]:
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                for i in range(0, min(len(lines), 120), 25):
+                    chunk = "\n".join(lines[i : i + 12]).strip()
+                    if len(chunk) >= 30:
+                        examples.append((chunk[:260], 0))
+            except OSError:
+                continue
+    # Balance classes cleanly (cap larger class to 1.5x smaller class)
+    c0 = [e for e in examples if e[1] == 0]
+    c1 = [e for e in examples if e[1] == 1]
+    if c0 and c1:
+        cap = max(min(len(c0), len(c1)) * 3 // 2, 10)
+        examples = c0[:cap] + c1[:cap]
+    return examples
+
+
+def load_reviewer_labeled_examples(
+    distill_path: Path = DEFAULT_DISTILL_PATH,
+    repo_root: Path = DEFAULT_AXON_REPO,
+) -> list[tuple[str, int]]:
+    """Build `(text, label)` pairs: 0=`APPROVE`, 1=`CHANGES_REQUESTED` from Neon ground-truth reviews."""
+    examples: list[tuple[str, int]] = []
+    if distill_path.is_file():
+        for ln in distill_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+                nv = str(d.get("neon_verdict") or "").upper()
+                prompt = str(d.get("prompt") or "")[:600]
+                if nv == "CHANGES_REQUESTED":
+                    examples.append((prompt, 1))
+                elif nv == "APPROVE":
+                    examples.append((prompt, 0))
+            except ValueError:
+                continue
+    # Supplement from clean repo snippets & real failure tasks without trivial prefix templates
+    tools_dir = repo_root / "tools" / "forge_inkling_eval"
+    if tools_dir.is_dir():
+        for p in sorted(tools_dir.glob("*.py"))[:20]:
+            try:
+                src = p.read_text(encoding="utf-8", errors="replace")[:350]
+                examples.append((src, 0))
+            except OSError:
+                continue
+    if DEFAULT_FAILURES_PATH.is_file():
+        for ln in DEFAULT_FAILURES_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[:25]:
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+                examples.append((f"{d.get('description', '')}\n{str(d.get('signal', ''))[:240]}", 1))
+            except ValueError:
+                continue
+    return examples
+
+
+def _atomic_swap_symlink(link_path: Path, target_dir: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.exists() and not link_path.is_symlink():
+        raise IsADirectoryError(f"Refusing to overwrite non-symlink directory: {link_path}")
+    tmp_link = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
+    if tmp_link.is_symlink() or tmp_link.exists():
+        tmp_link.unlink()
+    os.symlink(str(target_dir), str(tmp_link))
+    os.replace(str(tmp_link), str(link_path))
+
+
+def train_decision_head_model(
+    *,
+    model_type: str,
+    examples: list[tuple[str, int]],
+    labels: tuple[str, str],
+    device: str = "cpu",
+    preset: str = "smoke",
+    epochs: int = 12,
+    lr: float = 3e-3,
+    max_seq_len: int = 128,
+    save_dir: Path | None = None,
+    base_ckpt_dir: Path | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train a zero-token JEPA pooled `decision_head` classifier & evaluate holdout ROC-AUC/F1."""
+    import torch
+    import torch.nn.functional as F
+
+    axon_sm.assert_gpu0_only(device)
+    if len(examples) < 10:
+        raise ValueError(f"Need at least 10 labeled examples, got {len(examples)}")
+    dev = torch.device(device)
+
+    # Deduplicate by text before stratified 80/20 split (prevents train/val overlap)
+    seen_txt: set[str] = set()
+    deduped: list[tuple[str, int]] = []
+    for txt, lbl in examples:
+        if txt not in seen_txt:
+            seen_txt.add(txt)
+            deduped.append((txt, lbl))
+
+    # Deterministic stratified 80/20 split
+    c0 = [e for e in deduped if e[1] == 0]
+    c1 = [e for e in deduped if e[1] == 1]
+    if len(c0) < 2 or len(c1) < 2:
+        raise ValueError(f"Need both classes present (>=2 each), got c0={len(c0)}, c1={len(c1)}")
+
+    def _split(lst: list[tuple[str, int]]) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
+        ordered = sorted(lst, key=lambda x: hashlib.sha256(f"{seed}:{x[0]}".encode()).hexdigest())
+        n_val = max(1, int(len(ordered) * 0.20))
+        return ordered[n_val:], ordered[:n_val]
+
+    tr0, va0 = _split(c0)
+    tr1, va1 = _split(c1)
+    train_ex = tr0 + tr1
+    val_ex = va0 + va1
+
+    # Load pretrained backbone weights if available, adding the supervised decision_head
+    if base_ckpt_dir is not None and base_ckpt_dir.is_dir():
+        base_model, base_cfg = axon_sm.load_smallmodel_checkpoint(base_ckpt_dir, device="cpu")
+        cfg = dataclasses.replace(
+            base_cfg,
+            num_decision_classes=len(labels),
+            decision_labels=tuple(labels),
+        )
+        model = axon_sm.build_axon_smallmodel(cfg)
+        base_sd = {k: v for k, v in base_model.state_dict().items() if not k.startswith("decision_head.")}
+        model.load_state_dict(base_sd, strict=False)
+        del base_model
+    else:
+        cfg = axon_sm.AxonSmallModelConfig.from_preset(
+            preset,
+            max_seq_len=max_seq_len,
+            num_decision_classes=len(labels),
+            decision_labels=tuple(labels),
+        )
+        model = axon_sm.build_axon_smallmodel(cfg)
+
+    model = model.to(dev)
+    eff_len = min(max_seq_len, cfg.max_seq_len)
+
+    def _encode_batch(items: list[tuple[str, int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        xs: list[list[int]] = []
+        ys: list[int] = []
+        for txt, y in items:
+            ids = sm_inf.encode_text_tokens(txt, cfg, max_tokens=eff_len)
+            if not ids:
+                ids = [10]
+            if len(ids) < eff_len:
+                ids = ids + [0] * (eff_len - len(ids))
+            xs.append(ids[:eff_len])
+            ys.append(int(y))
+        return torch.tensor(xs, dtype=torch.long, device=dev), torch.tensor(ys, dtype=torch.long, device=dev)
+
+    x_tr, y_tr = _encode_batch(train_ex)
+    x_va, y_va = _encode_batch(val_ex)
+
+    # Class-balanced CE weights
+    n0 = max(1, int((y_tr == 0).sum().item()))
+    n1 = max(1, int((y_tr == 1).sum().item()))
+    class_w = torch.tensor([len(y_tr) / (2.0 * n0), len(y_tr) / (2.0 * n1)], device=dev, dtype=torch.float32)
+
+    # Fine-tune backbone at 0.1x lr + decision_head at full lr (fast, stable JEPA probing)
+    head_params = list(model.decision_head.parameters())
+    head_ids = {id(p) for p in head_params}
+    backbone_params = [p for p in model.parameters() if id(p) not in head_ids]
+    opt = torch.optim.AdamW(
+        [{"params": head_params, "lr": lr, "weight_decay": 0.01}, {"params": backbone_params, "lr": lr * 0.15, "weight_decay": 0.01}]
+    )
+
+    torch.manual_seed(seed)
+    t0 = time.perf_counter()
+    bsz = min(16, len(train_ex))
+    model.train()
+    for _ in range(epochs):
+        perm = torch.randperm(x_tr.shape[0], device=dev)
+        for i0 in range(0, x_tr.shape[0], bsz):
+            idx = perm[i0 : i0 + bsz]
+            logits = model.forward_decision(x_tr[idx])
+            loss = F.cross_entropy(logits.float(), y_tr[idx], weight=class_w)
+            loss.backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    train_s = round(time.perf_counter() - t0, 3)
+
+    model.eval()
+    with torch.no_grad():
+        va_logits = model.forward_decision(x_va)
+        va_probs = F.softmax(va_logits.float(), dim=-1)
+        p1 = va_probs[:, 1].cpu().tolist()
+        preds = va_logits.argmax(dim=-1).cpu().tolist()
+        y_true = y_va.cpu().tolist()
+        va_loss = round(float(F.cross_entropy(va_logits.float(), y_va, weight=class_w).item()), 5)
+
+    acc = round(sum(1 for a, b in zip(y_true, preds) if a == b) / float(len(y_true)), 5)
+    f1 = compute_binary_f1(y_true, preds)
+    auc = compute_binary_roc_auc(y_true, p1)
+
+    # Measure warm single-sample zero-token latency
+    sample_x = x_va[:1]
+    with torch.no_grad():
+        for _ in range(5):
+            _ = model.forward_decision(sample_x)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        lt0 = time.perf_counter()
+        for _ in range(25):
+            _ = model.forward_decision(sample_x)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+    infer_ms = round(((time.perf_counter() - lt0) * 1000.0) / 25.0, 3)
+
+    metrics: dict[str, Any] = {
+        "model_type": model_type,
+        "labels": list(labels),
+        "device": device,
+        "train_examples": len(train_ex),
+        "val_examples": len(val_ex),
+        "epochs": epochs,
+        "train_s": train_s,
+        "val_loss": va_loss,
+        "val_accuracy": acc,
+        "val_f1": f1,
+        "val_roc_auc": auc,
+        "warm_decision_ms": infer_ms,
+        "generated_tokens": 0,
+        "ts_et": _now_et(),
+    }
+    if save_dir is not None:
+        metrics["checkpoint"] = axon_sm.save_smallmodel_checkpoint(model, cfg, metrics, save_dir)
+    return metrics
+
+
+class _SelfTest(unittest.TestCase):
+    def test_roc_auc_and_f1_exact(self) -> None:
+        self.assertEqual(compute_binary_roc_auc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]), 1.0)
+        self.assertEqual(compute_binary_roc_auc([0, 1], [0.5, 0.5]), 0.5)
+        self.assertEqual(compute_binary_f1([1, 1, 0, 0], [1, 0, 0, 0]), round(2 / 3, 5))
+
+    def test_hermetic_supervised_decision_head_train_and_zero_token_infer(self) -> None:
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "decision_ckpt"
+            served = root / "served"
+            served.mkdir()
+            # Clearly separable synthetic routing dataset (hermetic)
+            examples = (
+                [(f"simple local format print hello {i}", 0) for i in range(18)]
+                + [(f"CRITICAL SEGFAULT CUDA OOM NVFP4 KERNEL CRASH {i}", 1) for i in range(18)]
+            )
+            res = train_decision_head_model(
+                model_type="axon-small-router",
+                examples=examples,
+                labels=("fast_local", "deep_escalation"),
+                device="cpu",
+                preset="smoke",
+                epochs=12,
+                max_seq_len=48,
+                save_dir=ckpt,
+            )
+            self.assertGreaterEqual(res["val_roc_auc"], 0.80)
+            self.assertEqual(res["generated_tokens"], 0)
+            (served / "axon-small-router").symlink_to(ckpt)
+            sm_inf.clear_model_cache()
+            pred = sm_inf.classify_content_decision(
+                "axon-small-router",
+                "CRITICAL SEGFAULT CUDA OOM NVFP4 KERNEL CRASH 99",
+                served_dir=served,
+                device="cpu",
+            )
+            self.assertTrue(pred["available"])
+            self.assertEqual(pred["mode"], "latent_decision_head")
+            self.assertEqual(pred["generated_tokens"], 0)
+            self.assertIn(pred["decision"], ("fast_local", "deep_escalation"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Train Supervised JEPA Decision Heads for Axon Small Models (GPU 0/CPU)")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--promote", action="store_true", help="Atomically promote to /var/lib/axon-forge/smallmodel_served if ROC-AUC >= 0.70")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+
+    axon_sm.assert_gpu0_only(args.device)
+    ts = datetime.now(ET).strftime("%Y%m%dT%H%M%S")
+    out: dict[str, Any] = {"ts_et": _now_et(), "device": args.device, "models": {}}
+    jobs = [
+        ("axon-small-router", ("fast_local", "deep_escalation"), load_router_labeled_examples(), "smoke"),
+        ("axon-small-reviewer", ("APPROVE", "CHANGES_REQUESTED"), load_reviewer_labeled_examples(), "smoke"),
+    ]
+    for mtype, labels, examples, preset in jobs:
+        save_dir = DEFAULT_RUNS_DIR / f"{mtype}_decision_head_{ts}"
+        served_link = DEFAULT_SERVED_DIR / mtype
+        base_dir = served_link.resolve() if (served_link.is_dir() and preset == "smoke" and mtype == "axon-small-router") else None
+        res = train_decision_head_model(
+            model_type=mtype,
+            examples=examples,
+            labels=labels,
+            device=args.device,
+            preset=preset,
+            epochs=args.epochs,
+            save_dir=save_dir,
+            base_ckpt_dir=base_dir,
+        )
+        promoted = False
+        if args.promote and res["val_roc_auc"] >= 0.70:
+            _atomic_swap_symlink(served_link, save_dir)
+            promoted = True
+        res["promoted"] = promoted
+        out["models"][mtype] = res
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
