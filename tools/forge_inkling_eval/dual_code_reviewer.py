@@ -219,7 +219,12 @@ def _call_local_fusen_reviewer(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer any-key"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": "Bearer any-key",
+            "x-trainloop-think": "off",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -501,8 +506,8 @@ def run_dual_review(
     return {
         "receipt": receipt,
         "stats": stats,
-        "local_response": str(local_res.get("response_text") or "")[:1200],
-        "neon_response": str(neon_res.get("response_text") or "")[:1200],
+        "local_response": str(local_res.get("response_text") or "")[:4000],
+        "neon_response": str(neon_res.get("response_text") or "")[:4000],
     }
 
 

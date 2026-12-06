@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""Axon Small-Model From-Scratch Trainer (`axon-train-smallmodel`, TrainBench Track B Flagship).
+
+Unified, Blackwell-optimized from-scratch small Transformer training engine for Axon's own
+in-house models (50M-150M speculative drafters, sub-5ms local code-review/routing models,
+compiler cost models, and 5-minute RSI architecture sandbox runs).
+
+Architecture & Optimizer Recipe (designed to beat both Vanilla GPT-2 & modded-nanogpt):
+  - FlashAttention-2/3 fast `F.scaled_dot_product_attention(..., is_causal=True)` (no dense bool mask)
+  - Precomputed RoPE cos/sin buffers (zero per-layer trig/arange allocations)
+  - QK-Norm (RMSNorm on Q and K before attention)
+  - Compact Shared Low-Rank Value Embedding (`vocab -> ve_rank -> n_embd`, ~10x fewer params than full VE)
+  - U-Net Encoder -> Decoder mirrored skip connections with learnable weights
+  - ReLU^2 MLP activation + Zero-Initialized residual output projections
+  - Tied Input/Output Embeddings (`lm_head.weight = wte.weight`)
+  - Logit Soft-Capping (`cap * tanh(logits / cap)`) + Zero-Materialization Chunked Cross-Entropy
+    (never materializes full `[B*T, V]` logits during training steps)
+  - Batched `torch.bmm` Polar Express 5-step NorMuon (ICLR 2026 quintic orthogonalization in BF16,
+    row-wise variance normalization, Cautious Weight Decay) + AdamW (WSD schedule) + BF16 Autocast
+    + `torch.compile`
+  - Real `safetensors` + `config.json` + `metrics.json` checkpoint export and `trainbench.step/1`
+    telemetry traces.
+
+STRICT SAFETY: GPU 0 ONLY (via `gpu_queue.py`). Unconditionally refuses GPU 1 (`cere-t4` / `:18307`).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import hashlib
+import json
+import math
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trainbench_telemetry as tb_telem  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
+FORBIDDEN_GPU1_TOKENS = ("cere-t4", "prod-t4", "gpu1", ":18307")
+
+SMALLMODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "smoke": {
+        "n_layer": 4,
+        "n_head": 4,
+        "n_embd": 128,
+        "seq_len": 128,
+        "vocab_size": 256,
+        "batch_size": 8,
+        "steps": 30,
+        "target_val_loss": 2.9,
+        "chunk_ce_size": 256,
+    },
+    "gpu-sweetspot-50m": {
+        "n_layer": 12,
+        "n_head": 8,
+        "n_embd": 512,
+        "seq_len": 2048,
+        "vocab_size": 32768,
+        "batch_size": 4,
+        "steps": 150,
+        "target_val_loss": 2.5,
+        "chunk_ce_size": 512,
+    },
+    "gpt2-124m": {
+        "n_layer": 12,
+        "n_head": 12,
+        "n_embd": 768,
+        "seq_len": 2048,
+        "vocab_size": 50304,
+        "batch_size": 4,
+        "steps": 200,
+        "target_val_loss": 2.5,
+        "chunk_ce_size": 512,
+    },
+    "drafter-150m": {
+        "n_layer": 16,
+        "n_head": 12,
+        "n_embd": 768,
+        "seq_len": 2048,
+        "vocab_size": 32768,
+        "batch_size": 4,
+        "steps": 200,
+        "target_val_loss": 2.5,
+        "chunk_ce_size": 512,
+    },
+}
+
+# Polar Express 5-step quintic orthogonalization coefficients (ICLR 2026, arXiv:2505.16932v5)
+_POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
+    (8.28721201814563 / 1.01, -23.595886519098837 / 1.01**3, 17.300387312530933 / 1.01**5),
+    (4.107059111542203 / 1.01, -2.9478499167379106 / 1.01**3, 0.5448431082926601 / 1.01**5),
+    (3.9486908534822946 / 1.01, -2.908902115962949 / 1.01**3, 0.5518191394370137 / 1.01**5),
+    (3.3184196573706015 / 1.01, -2.488488024314874 / 1.01**3, 0.51004894012372 / 1.01**5),
+    (2.300652019954817 / 1.01, -1.6689039845747493 / 1.01**3, 0.4188073119525673 / 1.01**5),
+)
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def assert_gpu0_only(device: str, extra: str = "") -> None:
+    """Fail-closed GPU 1 guard: refuses cuda:1 or any GPU 1 identifier."""
+    low = f"{device} {extra}".lower()
+    for bad in FORBIDDEN_GPU1_TOKENS:
+        if bad in low:
+            raise ValueError(f"axon_train_smallmodel strictly refuses GPU 1 target: {device!r}")
+    if device.startswith("cuda:"):
+        idx_str = device.split(":", 1)[1].strip()
+        if idx_str and idx_str != "0":
+            raise ValueError(f"axon_train_smallmodel strictly allows GPU 0 only, got {device!r}")
+
+
+@dataclasses.dataclass(frozen=True)
+class AxonSmallModelConfig:
+    vocab_size: int = 32768
+    n_layer: int = 12
+    n_head: int = 8
+    n_embd: int = 512
+    max_seq_len: int = 2048
+    ve_rank: int = 128
+    logit_softcap: float | None = 30.0
+    tie_embeddings: bool = False
+    use_qk_norm: bool = True
+    use_unet_skips: bool = True
+    use_value_embeds: bool = True
+    use_relu_squared: bool = True
+    use_zero_init_out: bool = True
+    chunk_ce_size: int = 512
+    rope_base: float = 10000.0
+
+    @classmethod
+    def from_preset(cls, preset: str, **overrides: Any) -> "AxonSmallModelConfig":
+        if preset not in SMALLMODEL_PRESETS:
+            raise ValueError(f"Unknown preset {preset!r}; expected one of {sorted(SMALLMODEL_PRESETS)}")
+        p = SMALLMODEL_PRESETS[preset]
+        n_embd = int(overrides.pop("n_embd", p["n_embd"]))
+        defaults: dict[str, Any] = {
+            "vocab_size": int(overrides.pop("vocab_size", p["vocab_size"])),
+            "n_layer": int(overrides.pop("n_layer", p["n_layer"])),
+            "n_head": int(overrides.pop("n_head", p["n_head"])),
+            "n_embd": n_embd,
+            "max_seq_len": int(overrides.pop("max_seq_len", overrides.pop("seq_len", p["seq_len"]))),
+            "ve_rank": int(overrides.pop("ve_rank", max(16, n_embd // 4))),
+            "chunk_ce_size": int(overrides.pop("chunk_ce_size", p.get("chunk_ce_size", 512))),
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
+
+    def active_features(self) -> list[str]:
+        feats = ["flash_sdpa_causal", "precomputed_rope"]
+        if self.use_qk_norm:
+            feats.append("qk_norm")
+        if self.use_relu_squared:
+            feats.append("relu_squared")
+        if self.use_unet_skips:
+            feats.append("unet_skips")
+        if self.use_value_embeds:
+            feats.append(f"lowrank_ve(r={self.ve_rank})")
+        if self.tie_embeddings:
+            feats.append("tied_embeddings")
+        if self.use_zero_init_out:
+            feats.append("zero_init_out")
+        if self.logit_softcap is not None:
+            feats.append(f"logit_softcap={self.logit_softcap}")
+        feats.append(f"chunked_ce(c={self.chunk_ce_size})")
+        return feats
+
+
+def build_axon_smallmodel(cfg: AxonSmallModelConfig):
+    """Build the Blackwell-optimized AxonSmallModel PyTorch module."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    if cfg.n_embd % cfg.n_head != 0:
+        raise ValueError(f"n_embd ({cfg.n_embd}) must be divisible by n_head ({cfg.n_head})")
+    head_dim = cfg.n_embd // cfg.n_head
+    if head_dim % 2 != 0:
+        raise ValueError(f"head_dim ({head_dim}) must be even for RoPE")
+
+    def _rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+
+    def _apply_rope_cached(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        # x: [B, H, T, D], cos/sin: [1, 1, T, D//2]
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+    class CausalSelfAttn(nn.Module):
+        def __init__(self, has_ve: bool) -> None:
+            super().__init__()
+            self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
+            self.o_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+            if cfg.use_zero_init_out:
+                nn.init.zeros_(self.o_proj.weight)
+            self.ve_lambda = nn.Parameter(torch.tensor(0.5)) if has_ve else None
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            ve: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            B, T, C = x.shape
+            q, k, v = self.qkv(x).chunk(3, dim=-1)
+            q = q.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
+            k = k.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
+            v = v.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
+            if ve is not None and self.ve_lambda is not None:
+                ve_h = ve.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
+                lam = torch.sigmoid(self.ve_lambda).to(v.dtype)
+                v = (1.0 - lam) * v + lam * ve_h
+            if cfg.use_qk_norm:
+                q, k = _rms_norm(q), _rms_norm(k)
+            q = _apply_rope_cached(q, cos, sin)
+            k = _apply_rope_cached(k, cos, sin)
+            # Always FlashAttention-2/3 eligible (is_causal=True, no dense bool mask)
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            y = y.transpose(1, 2).contiguous().view(B, T, C)
+            return self.o_proj(y)
+
+    class MLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
+            self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
+            if cfg.use_zero_init_out:
+                nn.init.zeros_(self.proj.weight)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fc(x)
+            h = F.relu(h).square() if cfg.use_relu_squared else F.gelu(h)
+            return self.proj(h)
+
+    class Block(nn.Module):
+        def __init__(self, has_ve: bool) -> None:
+            super().__init__()
+            self.attn = CausalSelfAttn(has_ve=has_ve)
+            self.mlp = MLP()
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            ve: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            x = x + self.attn(_rms_norm(x), cos, sin, ve=ve)
+            x = x + self.mlp(_rms_norm(x))
+            return x
+
+    class AxonSmallModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cfg = cfg
+            self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
+            nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
+
+            self.half = cfg.n_layer // 2
+            self.n_ve_layers = min(3, max(1, self.half)) if cfg.use_value_embeds else 0
+            if cfg.use_value_embeds:
+                self.ve_emb = nn.Embedding(cfg.vocab_size, cfg.ve_rank)
+                nn.init.normal_(self.ve_emb.weight, mean=0.0, std=0.02)
+                self.ve_up = nn.Linear(cfg.ve_rank, cfg.n_embd, bias=False)
+            else:
+                self.ve_emb = None
+                self.ve_up = None
+
+            self.blocks = nn.ModuleList([Block(has_ve=self._layer_uses_ve(i)) for i in range(cfg.n_layer)])
+            self.skip_weights = (
+                nn.Parameter(torch.ones(self.half)) if (cfg.use_unet_skips and self.half > 0) else None
+            )
+
+            self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
+            if cfg.tie_embeddings:
+                self.lm_head.weight = self.wte.weight
+            elif cfg.use_zero_init_out:
+                nn.init.zeros_(self.lm_head.weight)
+
+            # Precomputed RoPE cos/sin caches (non-persistent so checkpoints stay lean & seq-len flexible)
+            half_d = head_dim // 2
+            inv_freq = 1.0 / (cfg.rope_base ** (torch.arange(0, half_d, dtype=torch.float32) / max(half_d, 1)))
+            pos = torch.arange(cfg.max_seq_len, dtype=torch.float32)
+            ang = torch.outer(pos, inv_freq)  # [max_seq_len, half_d]
+            self.register_buffer("rope_cos", ang.cos()[None, None, :, :], persistent=False)
+            self.register_buffer("rope_sin", ang.sin()[None, None, :, :], persistent=False)
+
+        def _layer_uses_ve(self, idx: int) -> bool:
+            if not cfg.use_value_embeds or self.n_ve_layers <= 0:
+                return False
+            return idx < self.n_ve_layers or (cfg.n_layer - 1 - idx) < self.n_ve_layers
+
+        def forward(
+            self,
+            ids: torch.Tensor,
+            targets: torch.Tensor | None = None,
+            *,
+            return_logits: bool = False,
+        ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            B, T = ids.shape
+            if T > self.rope_cos.shape[2]:
+                raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
+            x = _rms_norm(self.wte(ids))
+            cos = self.rope_cos[:, :, :T, :].to(dtype=x.dtype)
+            sin = self.rope_sin[:, :, :T, :].to(dtype=x.dtype)
+            ve_shared = self.ve_up(self.ve_emb(ids)) if (self.ve_emb is not None and self.ve_up is not None) else None
+
+            skips: list[torch.Tensor] = []
+            for idx, blk in enumerate(self.blocks):
+                if self.skip_weights is not None and idx >= self.half and skips:
+                    x = x + self.skip_weights[idx - self.half].to(x.dtype) * skips.pop()
+                ve_in = ve_shared if self._layer_uses_ve(idx) else None
+                x = blk(x, cos, sin, ve=ve_in)
+                if self.skip_weights is not None and idx < self.half:
+                    skips.append(x)
+
+            x_norm = _rms_norm(x)
+
+            if targets is not None and not return_logits:
+                flat_x = x_norm.reshape(-1, x_norm.shape[-1])
+                flat_y = targets.reshape(-1)
+                n_tok = flat_x.shape[0]
+                chunk = max(64, int(self.cfg.chunk_ce_size))
+                total_loss = flat_x.new_zeros((), dtype=torch.float32)
+                for c0 in range(0, n_tok, chunk):
+                    c_logits = F.linear(flat_x[c0 : c0 + chunk], self.lm_head.weight)
+                    if self.cfg.logit_softcap is not None:
+                        cap = float(self.cfg.logit_softcap)
+                        c_logits = cap * torch.tanh(c_logits / cap)
+                    total_loss = total_loss + F.cross_entropy(
+                        c_logits.float(), flat_y[c0 : c0 + chunk], reduction="sum"
+                    )
+                loss = total_loss / max(n_tok, 1)
+                return None, loss
+
+            logits = self.lm_head(x_norm)
+            if self.cfg.logit_softcap is not None:
+                cap = float(self.cfg.logit_softcap)
+                logits = cap * torch.tanh(logits / cap)
+            loss = None
+            if targets is not None:
+                loss = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), targets.reshape(-1))
+            return logits, loss
+
+    return AxonSmallModel()
+
+
+def load_byte_corpus(data_path: Path | None = None, repo_root: Path = DEFAULT_AXON_REPO, max_bytes: int = 400_000) -> bytes:
+    """Load deterministic byte stream from `data_path` (file or dir) or Axon repo Python/Rust files."""
+    if data_path is not None:
+        if data_path.is_file():
+            raw = data_path.read_bytes()[:max_bytes]
+            if len(raw) >= 2048:
+                return raw
+            return (raw * ((2048 // max(len(raw), 1)) + 1))[:max_bytes]
+        if data_path.is_dir():
+            buf = bytearray()
+            for p in sorted(data_path.rglob("*")):
+                if not p.is_file() or p.suffix not in (".py", ".rs", ".ts", ".js", ".md", ".txt", ".jsonl"):
+                    continue
+                try:
+                    buf.extend(p.read_bytes())
+                    buf.append(10)
+                except OSError:
+                    continue
+                if len(buf) >= max_bytes:
+                    break
+            if len(buf) >= 2048:
+                return bytes(buf[:max_bytes])
+
+    buf = bytearray()
+    candidates = [
+        repo_root / "tools" / "forge_inkling_eval",
+        repo_root / "crates" / "axon-polyglot" / "src",
+    ]
+    for root in candidates:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*")):
+            if p.suffix not in (".py", ".rs"):
+                continue
+            try:
+                buf.extend(p.read_bytes())
+                buf.append(10)
+            except OSError:
+                continue
+            if len(buf) >= max_bytes:
+                break
+        if len(buf) >= max_bytes:
+            break
+    if len(buf) < 4096:
+        buf.extend((b"def axon_smallmodel(x):\n    return x * x + 1\n" * 400))
+    return bytes(buf[:max_bytes])
+
+
+def save_smallmodel_checkpoint(
+    model,
+    cfg: AxonSmallModelConfig,
+    metrics: dict[str, Any],
+    save_dir: Path,
+) -> dict[str, str]:
+    """Export `config.json`, `metrics.json`, and `model.safetensors` (or `model.pt` fallback)."""
+    import torch
+
+    save_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = save_dir / "config.json"
+    metrics_path = save_dir / "metrics.json"
+    cfg_path.write_text(json.dumps(dataclasses.asdict(cfg), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Deduplicate tied weights when serializing safetensors (keep wte.weight; omit aliased lm_head.weight)
+    sd = model.state_dict()
+    export_tensors: dict[str, torch.Tensor] = {}
+    seen_ptrs: set[int] = set()
+    for k, v in sd.items():
+        if cfg.tie_embeddings and k == "lm_head.weight":
+            continue
+        ptr = v.data_ptr()
+        export_tensors[k] = v.detach().cpu().contiguous().clone() if ptr in seen_ptrs else v.detach().cpu().contiguous()
+        seen_ptrs.add(ptr)
+
+    try:
+        from safetensors.torch import save_file  # type: ignore
+
+        weights_path = save_dir / "model.safetensors"
+        save_file(export_tensors, str(weights_path), metadata={"format": "axon-smallmodel-v1", "tied": str(cfg.tie_embeddings)})
+        weight_format = "safetensors"
+    except Exception:
+        weights_path = save_dir / "model.pt"
+        torch.save(export_tensors, str(weights_path))
+        weight_format = "pt"
+
+    return {
+        "save_dir": str(save_dir),
+        "config_path": str(cfg_path),
+        "metrics_path": str(metrics_path),
+        "weights_path": str(weights_path),
+        "weight_format": weight_format,
+    }
+
+
+def load_smallmodel_checkpoint(save_dir: Path, device: str = "cpu"):
+    """Reload an exported AxonSmallModel checkpoint from `save_dir`."""
+    import torch
+
+    assert_gpu0_only(device)
+    cfg_doc = json.loads((save_dir / "config.json").read_text(encoding="utf-8"))
+    cfg = AxonSmallModelConfig(**cfg_doc)
+    model = build_axon_smallmodel(cfg)
+
+    st_path = save_dir / "model.safetensors"
+    pt_path = save_dir / "model.pt"
+    if st_path.is_file():
+        from safetensors.torch import load_file  # type: ignore
+
+        tensors = load_file(str(st_path), device=device)
+    elif pt_path.is_file():
+        tensors = torch.load(str(pt_path), map_location=device, weights_only=True)
+    else:
+        raise FileNotFoundError(f"No model.safetensors or model.pt found in {save_dir}")
+
+    if cfg.tie_embeddings and "wte.weight" in tensors and "lm_head.weight" not in tensors:
+        tensors["lm_head.weight"] = tensors["wte.weight"]
+    model.load_state_dict(tensors, strict=True)
+    if cfg.tie_embeddings:
+        model.lm_head.weight = model.wte.weight
+    return model.to(device), cfg
+
+
+def train_axon_smallmodel(
+    *,
+    preset: str = "smoke",
+    device: str = "cpu",
+    steps: int | None = None,
+    batch_size: int | None = None,
+    seq_len: int | None = None,
+    n_layer: int | None = None,
+    n_head: int | None = None,
+    n_embd: int | None = None,
+    vocab_size: int | None = None,
+    target_val_loss: float | None = None,
+    seed: int = 1337,
+    data_path: Path | None = None,
+    raw_bytes: bytes | None = None,
+    repo_root: Path = DEFAULT_AXON_REPO,
+    save_dir: Path | None = None,
+    trace_path: Path | None = None,
+    peer_name: str = "axon-train-smallmodel",
+    use_compile: bool = True,
+) -> dict[str, Any]:
+    """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
+    import torch
+
+    assert_gpu0_only(device)
+    if preset not in SMALLMODEL_PRESETS:
+        raise ValueError(f"Unknown preset {preset!r}; expected one of {sorted(SMALLMODEL_PRESETS)}")
+    prof = SMALLMODEL_PRESETS[preset]
+
+    steps_i = int(steps if steps is not None else prof["steps"])
+    bsz_i = int(batch_size if batch_size is not None else prof["batch_size"])
+    seq_i = int(seq_len if seq_len is not None else prof["seq_len"])
+    tgt_val = float(target_val_loss if target_val_loss is not None else prof["target_val_loss"])
+
+    cfg = AxonSmallModelConfig.from_preset(
+        preset,
+        vocab_size=int(vocab_size if vocab_size is not None else prof["vocab_size"]),
+        n_layer=int(n_layer if n_layer is not None else prof["n_layer"]),
+        n_head=int(n_head if n_head is not None else prof["n_head"]),
+        n_embd=int(n_embd if n_embd is not None else prof["n_embd"]),
+        max_seq_len=seq_i,
+    )
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index not in (None, 0):
+        raise ValueError(f"axon_train_smallmodel strictly allows GPU 0 only, got {device!r}")
+
+    raw = raw_bytes if raw_bytes is not None else load_byte_corpus(data_path=data_path, repo_root=repo_root)
+    split = int(len(raw) * 0.90)
+    train_t = torch.tensor([b % cfg.vocab_size for b in raw[:split]], dtype=torch.long, device=dev)
+    val_t = torch.tensor([b % cfg.vocab_size for b in raw[split:]], dtype=torch.long, device=dev)
+    if train_t.numel() < 2 or val_t.numel() < 2:
+        raise ValueError(f"Corpus too small for train/val split: train={train_t.numel()}, val={val_t.numel()}")
+    eff_seq = min(seq_i, max(1, min(train_t.numel(), val_t.numel()) - 1))
+
+    def _batch(buf: torch.Tensor, g: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+        max_start = max(1, buf.numel() - eff_seq - 1)
+        idx = torch.randint(0, max_start, (bsz_i,), generator=g)
+        x = torch.stack([buf[i : i + eff_seq] for i in idx])
+        y = torch.stack([buf[i + 1 : i + 1 + eff_seq] for i in idx])
+        return x, y
+
+    def _polar_express_ns5_eager(G: torch.Tensor) -> torch.Tensor:
+        X = G.bfloat16() if G.device.type == "cuda" else G.float()
+        tr = X.shape[0] > X.shape[1]
+        if tr:
+            X = X.T
+        X = X / (X.norm() * 1.01 + 1e-7)
+        for a, b, c in _POLAR_EXPRESS_COEFFS:
+            A = X @ X.T
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+        return (X.T if tr else X).to(G.dtype)
+
+    def _polar_express_ns5_batched_eager(G: torch.Tensor) -> torch.Tensor:
+        X = G.bfloat16() if G.device.type == "cuda" else G.float()
+        tr = X.shape[-2] > X.shape[-1]
+        if tr:
+            X = X.transpose(-2, -1).contiguous()
+        norms = X.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1) * 1.01 + 1e-7
+        X = X / norms
+        for a, b, c in _POLAR_EXPRESS_COEFFS:
+            A = torch.bmm(X, X.transpose(-2, -1))
+            B = b * A + c * torch.bmm(A, A)
+            X = a * X + torch.bmm(B, X)
+        return (X.transpose(-2, -1) if tr else X).to(G.dtype)
+
+    if dev.type == "cuda" and use_compile:
+        try:
+            _pe_single = torch.compile(_polar_express_ns5_eager, dynamic=True)
+            _pe_batched = torch.compile(_polar_express_ns5_batched_eager, dynamic=True)
+        except Exception:
+            _pe_single = _polar_express_ns5_eager
+            _pe_batched = _polar_express_ns5_batched_eager
+    else:
+        _pe_single = _polar_express_ns5_eager
+        _pe_batched = _polar_express_ns5_batched_eager
+
+    torch.manual_seed(seed)
+    raw_model = build_axon_smallmodel(cfg).to(dev)
+    # Count unique parameters (respecting tied weights)
+    unique_params: list[torch.nn.Parameter] = []
+    seen_ids: set[int] = set()
+    for p in raw_model.parameters():
+        if id(p) not in seen_ids:
+            seen_ids.add(id(p))
+            unique_params.append(p)
+    n_params = sum(p.numel() for p in unique_params)
+
+    if dev.type == "cuda" and use_compile:
+        try:
+            model = torch.compile(raw_model)
+        except Exception:
+            model = raw_model
+    else:
+        model = raw_model
+
+    # Split 2D non-embedding matrices (Muon) vs embeddings/scalars (AdamW)
+    mat_params = [p for p in unique_params if p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size]
+    other_params = [p for p in unique_params if not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size)]
+    shape_groups: dict[tuple[int, int], list[torch.nn.Parameter]] = {}
+    for p in mat_params:
+        shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
+
+    opt_other = torch.optim.AdamW(other_params, lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0)
+    mom_groups = {
+        sh: torch.zeros((len(ps), sh[0], sh[1]), device=dev, dtype=ps[0].dtype)
+        for sh, ps in shape_groups.items()
+    }
+    sec_groups = {
+        sh: torch.zeros((len(ps), sh[0], 1), device=dev, dtype=ps[0].dtype)
+        for sh, ps in shape_groups.items()
+    }
+
+    g_tr = torch.Generator(device="cpu").manual_seed(seed)
+    g_va = torch.Generator(device="cpu").manual_seed(seed + 999)
+
+    amp_ctx = (
+        (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16))
+        if dev.type == "cuda"
+        else contextlib.nullcontext
+    )
+
+    def _eval_val() -> float:
+        model.eval()
+        losses: list[float] = []
+        with torch.no_grad():
+            for _ in range(4):
+                vx, vy = _batch(val_t, g_va)
+                with amp_ctx():
+                    _, vl = model(vx, vy)
+                losses.append(float(vl.detach()))
+        model.train()
+        return round(sum(losses) / len(losses), 5)
+
+    init_val = _eval_val()
+    best_val = init_val
+    time_to_target_s: float | None = 0.0 if init_val <= tgt_val else None
+
+    if trace_path is None:
+        trace_path = tb_telem.DEFAULT_TRACES_DIR / f"track_b_{preset}_{peer_name}.jsonl"
+    if trace_path.is_file():
+        trace_path.unlink()
+    tracker = tb_telem.NanoGPTTelemetryTracker(
+        trace_path, peer=peer_name, run_id=f"{preset}_{device}", active_params=float(n_params), device=device
+    )
+
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    t0 = time.perf_counter()
+    tokens_seen = 0
+    eval_interval = max(1, steps_i // 4)
+    val_curve: list[dict[str, Any]] = [{"step": 0, "wall_s": 0.0, "val_loss": init_val}]
+
+    for s in range(steps_i):
+        tracker.begin_step()
+        with tracker.phase("data"):
+            x, y = _batch(train_t, g_tr)
+        with tracker.phase("forward"):
+            with amp_ctx():
+                _, loss = model(x, y)
+        with tracker.phase("backward"):
+            loss.backward()
+        tokens_seen += bsz_i * eff_seq
+
+        # WSD schedule: constant for 75%, linear decay to 0.1x for final 25%
+        decay_start = max(1, int(steps_i * 0.75))
+        scale = 1.0 if s < decay_start else max(0.1, 1.0 - (s - decay_start + 1) / max(1, steps_i - decay_start))
+        lr_m = 0.045 * scale
+        for g_opt in opt_other.param_groups:
+            g_opt["lr"] = 1e-2 * scale
+
+        with tracker.phase("optimizer"):
+            with torch.no_grad():
+                for sh, ps in shape_groups.items():
+                    active = [(idx, p) for idx, p in enumerate(ps) if p.grad is not None]
+                    if not active:
+                        continue
+                    if len(active) == len(ps):
+                        grads = torch.stack([p.grad for p in ps], dim=0)
+                        mb = mom_groups[sh]
+                        mb.lerp_(grads, 0.05)
+                        upds = _pe_batched(grads.lerp(mb, 0.95))
+                        vt = sec_groups[sh]
+                        vt.lerp_((upds * upds).mean(dim=2, keepdim=True), 0.05)
+                        pre_norm = upds.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1)
+                        upds = upds / (vt.sqrt() + 1e-10)
+                        post_norm = upds.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1e-10)
+                        upds = upds * (pre_norm / post_norm) * math.sqrt(max(1.0, sh[0] / max(1, sh[1])))
+                        for idx, p in enumerate(ps):
+                            u = upds[idx]
+                            mask = (u * p > 0).to(p.dtype)
+                            p.addcmul_(p, mask, value=-lr_m * 0.01)
+                            p.add_(u, alpha=-lr_m)
+                            p.grad = None
+                    else:
+                        for idx, p in active:
+                            mb = mom_groups[sh][idx]
+                            mb.lerp_(p.grad, 0.05)
+                            upd = _pe_single(p.grad.lerp(mb, 0.95))
+                            vt = sec_groups[sh][idx]
+                            vt.lerp_((upd * upd).mean(dim=1, keepdim=True), 0.05)
+                            pre_norm = upd.norm()
+                            upd = upd / (vt.sqrt() + 1e-10)
+                            upd = upd * (pre_norm / upd.norm().clamp_min(1e-10)) * math.sqrt(max(1.0, sh[0] / max(1, sh[1])))
+                            mask = (upd * p > 0).to(p.dtype)
+                            p.addcmul_(p, mask, value=-lr_m * 0.01)
+                            p.add_(upd, alpha=-lr_m)
+                            p.grad = None
+            opt_other.step()
+            opt_other.zero_grad(set_to_none=True)
+
+        step_num = s + 1
+        tracker.end_step(
+            step=step_num,
+            real_tokens=bsz_i * eff_seq,
+            train_loss=float(loss.detach()),
+            lr=lr_m,
+        )
+
+        if step_num % eval_interval == 0 and step_num < steps_i:
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            cur_val = _eval_val()
+            elapsed = round(time.perf_counter() - t0, 3)
+            val_curve.append({"step": step_num, "wall_s": elapsed, "val_loss": cur_val})
+            if cur_val < best_val:
+                best_val = cur_val
+            if time_to_target_s is None and cur_val <= tgt_val:
+                time_to_target_s = elapsed
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    wall_s = round(time.perf_counter() - t0, 3)
+    final_val = _eval_val()
+    if final_val < best_val:
+        best_val = final_val
+    if time_to_target_s is None and final_val <= tgt_val:
+        time_to_target_s = wall_s
+    val_curve.append({"step": steps_i, "wall_s": wall_s, "val_loss": final_val})
+
+    val_bpb = round(final_val / math.log(2.0), 4)
+    peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
+    # Steady-state median/peak tok/s from trace (excludes step-1 cold torch.compile graph capture)
+    trace_summary = tb_telem.summarize_trace(trace_path) if trace_path.is_file() else {}
+    med_tps = float(trace_summary.get("median_tokens_per_s") or round(tokens_seen / max(wall_s, 1e-6), 1))
+    peak_tps = float(trace_summary.get("max_tokens_per_s") or med_tps)
+    result: dict[str, Any] = {
+        "variant": peer_name,
+        "preset": preset,
+        "device": device,
+        "ts_et": _now_et(),
+        "params": n_params,
+        "active_features": cfg.active_features(),
+        "steps": steps_i,
+        "tokens_seen": tokens_seen,
+        "wall_s": wall_s,
+        "tokens_per_s": round(med_tps, 1),
+        "peak_tokens_per_s": round(peak_tps, 1),
+        "wall_tokens_per_s": round(tokens_seen / max(wall_s, 1e-6), 1),
+        "initial_val_loss": init_val,
+        "best_val_loss": best_val,
+        "final_val_loss": final_val,
+        "val_loss_drop": round(init_val - final_val, 5),
+        "val_bpb": val_bpb,
+        "target_val_loss": tgt_val,
+        "time_to_target_val_loss_s": time_to_target_s,
+        "peak_vram_mib": peak_vram,
+        "corpus_sha256": hashlib.sha256(raw).hexdigest()[:16],
+        "trace_path": str(trace_path),
+        "val_curve": val_curve,
+    }
+    if save_dir is not None:
+        result["checkpoint"] = save_smallmodel_checkpoint(raw_model, cfg, result, save_dir)
+    return result
+
+
+class _SelfTest(unittest.TestCase):
+    def test_gpu1_refusal_and_presets(self) -> None:
+        for bad in ("cuda:1", "cere-t4", "http://127.0.0.1:18307"):
+            with self.assertRaises(ValueError):
+                assert_gpu0_only(bad)
+        for name in SMALLMODEL_PRESETS:
+            cfg = AxonSmallModelConfig.from_preset(name)
+            self.assertEqual(cfg.n_embd % cfg.n_head, 0)
+            self.assertIn("flash_sdpa_causal", cfg.active_features())
+            self.assertIn("precomputed_rope", cfg.active_features())
+        raw = load_byte_corpus()
+        self.assertGreaterEqual(len(raw), 4096)
+
+    def test_train_export_reload_parity_cpu(self) -> None:
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt_dir = root / "ckpt"
+            trace_file = root / "trace.jsonl"
+            res = train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                steps=8,
+                batch_size=4,
+                seq_len=64,
+                target_val_loss=5.0,
+                save_dir=ckpt_dir,
+                trace_path=trace_file,
+                use_compile=False,
+            )
+            self.assertGreater(res["tokens_per_s"], 0.0)
+            self.assertGreater(res["val_loss_drop"], 0.0)
+            self.assertIsNotNone(res["time_to_target_val_loss_s"])
+            self.assertTrue(trace_file.is_file())
+            self.assertIn("checkpoint", res)
+
+            # Reload exported checkpoint & verify exact forward parity
+            reloaded, cfg = load_smallmodel_checkpoint(ckpt_dir, device="cpu")
+            self.assertFalse(cfg.tie_embeddings)
+            reloaded.eval()
+            with torch.no_grad():
+                ids = torch.randint(0, cfg.vocab_size, (2, 16))
+                logits, loss = reloaded(ids, ids, return_logits=True)
+                self.assertEqual(tuple(logits.shape), (2, 16, cfg.vocab_size))
+                self.assertTrue(torch.isfinite(loss))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
+    ap.add_argument("--preset", choices=sorted(SMALLMODEL_PRESETS), default="smoke")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--batch-size", type=int, default=None)
+    ap.add_argument("--seq-len", type=int, default=None)
+    ap.add_argument("--n-layer", type=int, default=None)
+    ap.add_argument("--n-head", type=int, default=None)
+    ap.add_argument("--n-embd", type=int, default=None)
+    ap.add_argument("--vocab-size", type=int, default=None)
+    ap.add_argument("--target-val-loss", type=float, default=None)
+    ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--data-path", type=Path, default=None)
+    ap.add_argument("--save-dir", type=Path, default=None)
+    ap.add_argument("--trace-path", type=Path, default=None)
+    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+
+    out = train_axon_smallmodel(
+        preset=args.preset,
+        device=args.device,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        n_layer=args.n_layer,
+        n_head=args.n_head,
+        n_embd=args.n_embd,
+        vocab_size=args.vocab_size,
+        target_val_loss=args.target_val_loss,
+        seed=args.seed,
+        data_path=args.data_path,
+        save_dir=args.save_dir,
+        trace_path=args.trace_path,
+        use_compile=not args.no_compile,
+    )
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

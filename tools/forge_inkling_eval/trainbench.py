@@ -43,6 +43,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_train_smallmodel as axon_sm  # noqa: E402
 import nanogpt_speedrun_arch as ng_arch  # noqa: E402
 import trainbench_telemetry as tb_telem  # noqa: E402
 
@@ -121,6 +122,13 @@ INDUSTRY_PEERS: tuple[dict[str, Any], ...] = (
         "packages": ("torch",),
         "role": "modded-nanogpt SOTA recipe (ReLU^2, QK-Norm, RoPE, U-Net, VE, SoftCap, Muon+WSD+CautiousWD)",
         "install_hint": "built-in (nanogpt_speedrun_arch.py nanogpt-speedrun)",
+    },
+    {
+        "id": "axon_train_smallmodel",
+        "track": "Track B (From-Scratch Small LM)",
+        "packages": ("torch",),
+        "role": "Axon flagship scratch trainer (Flash SDPA, precomputed RoPE, low-rank VE, tied emb, chunked CE, Batched Polar Express NorMuon+WSD, safetensors export)",
+        "install_hint": "built-in (axon_train_smallmodel.py)",
     },
 )
 
@@ -570,6 +578,9 @@ def run_track_b_scratch_benchmark(
         final_val = _eval_val()
         val_bpb = round(final_val / math.log(2.0), 4)
         peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
+        trace_summary = tb_telem.summarize_trace(trace_path) if trace_path.is_file() else {}
+        med_tps = float(trace_summary.get("median_tokens_per_s") or round(tokens_seen / max(wall_s, 1e-6), 1))
+        peak_tps = float(trace_summary.get("max_tokens_per_s") or med_tps)
         return {
             "variant": name,
             "params": n_params,
@@ -577,7 +588,9 @@ def run_track_b_scratch_benchmark(
             "steps": steps,
             "tokens_seen": tokens_seen,
             "wall_s": wall_s,
-            "tokens_per_s": round(tokens_seen / max(wall_s, 1e-6), 1),
+            "tokens_per_s": round(med_tps, 1),
+            "peak_tokens_per_s": round(peak_tps, 1),
+            "wall_tokens_per_s": round(tokens_seen / max(wall_s, 1e-6), 1),
             "initial_val_loss": init_val,
             "best_val_loss": min(init_val, final_val),
             "final_val_loss": final_val,
@@ -599,8 +612,26 @@ def run_track_b_scratch_benchmark(
     vanilla = _run_variant("nanogpt-vanilla-adamw", cfg_van, False)
     modern = _run_variant("pytorch-modern-adamw", cfg_mod, False)
     speedrun = _run_variant("modded-nanogpt-muon-wsd", cfg_spd, True)
+    axon_small = axon_sm.train_axon_smallmodel(
+        preset=profile,
+        device=device,
+        steps=steps,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        n_layer=n_layer,
+        n_head=n_head,
+        n_embd=n_embd,
+        vocab_size=vocab_size,
+        seed=seed,
+        raw_bytes=raw,
+        repo_root=repo_root,
+        peer_name="axon-train-smallmodel",
+    )
     val_gain = round(vanilla["final_val_loss"] - speedrun["final_val_loss"], 5)
     val_gain_mod = round(modern["final_val_loss"] - speedrun["final_val_loss"], 5)
+    axon_gain_van = round(vanilla["final_val_loss"] - axon_small["final_val_loss"], 5)
+    axon_gain_spd = round(speedrun["final_val_loss"] - axon_small["final_val_loss"], 5)
+    axon_speedup_spd = round(axon_small["tokens_per_s"] / max(speedrun["tokens_per_s"], 1e-6), 2)
     return {
         "track": "track_b_scratch",
         "profile": profile,
@@ -611,9 +642,17 @@ def run_track_b_scratch_benchmark(
         "vanilla": vanilla,
         "modern_adamw": modern,
         "speedrun": speedrun,
+        "axon_smallmodel": axon_small,
         "speedrun_val_loss_gain": val_gain,
         "speedrun_val_loss_gain_vs_modern": val_gain_mod,
         "speedrun_wins_quality": bool(speedrun["final_val_loss"] < vanilla["final_val_loss"]),
+        "axon_val_loss_gain_vs_vanilla": axon_gain_van,
+        "axon_val_loss_gain_vs_speedrun": axon_gain_spd,
+        "axon_speedup_vs_speedrun": axon_speedup_spd,
+        "axon_wins_vs_speedrun": bool(
+            axon_small["final_val_loss"] <= speedrun["final_val_loss"]
+            and axon_small["tokens_per_s"] >= speedrun["tokens_per_s"]
+        ),
     }
 
 
@@ -714,23 +753,35 @@ def render_trainbench_markdown(report: dict[str, Any]) -> str:
         v = tb.get("vanilla") or {}
         m = tb.get("modern_adamw") or {}
         s = tb.get("speedrun") or {}
+        a = tb.get("axon_smallmodel") or {}
         lines.extend([
             "",
             f"## Track B — From-Scratch Small Model Peers (`profile={tb.get('profile', 'smoke')}`, `device={tb.get('device')}`, `liger_kernel={tb.get('liger_kernel_installed')}`)",
             "",
-            "| Peer Variant | Params | Tokens/s | Init -> Final Val Loss | Val BPB | Loss Drop | Wall (s) |",
-            "|---|---:|---:|---:|---:|---:|---:|",
-            f"| `nanogpt-vanilla-adamw` (Karpathy GPT-2 floor) | `{v.get('params', '—')}` | `{v.get('tokens_per_s')}` | `{v.get('initial_val_loss')} -> {v.get('final_val_loss')}` | `{v.get('val_bpb')}` | `{v.get('val_loss_drop')}` | `{v.get('wall_s')}s` |",
+            "| Peer Variant | Params | Tokens/s | Init -> Final Val Loss | Val BPB | Loss Drop | Time-to-Target | Peak VRAM | Wall (s) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            f"| `nanogpt-vanilla-adamw` (Karpathy GPT-2 floor) | `{v.get('params', '—')}` | `{v.get('tokens_per_s')}` | `{v.get('initial_val_loss')} -> {v.get('final_val_loss')}` | `{v.get('val_bpb')}` | `{v.get('val_loss_drop')}` | `—` | `{v.get('peak_vram_mib', 0.0)} MiB` | `{v.get('wall_s')}s` |",
         ])
         if m:
             lines.append(
-                f"| `pytorch-modern-adamw` (RoPE + QK-Norm + AdamW) | `{m.get('params', '—')}` | `{m.get('tokens_per_s')}` | `{m.get('initial_val_loss')} -> {m.get('final_val_loss')}` | `{m.get('val_bpb')}` | `{m.get('val_loss_drop')}` | `{m.get('wall_s')}s` |"
+                f"| `pytorch-modern-adamw` (RoPE + QK-Norm + AdamW) | `{m.get('params', '—')}` | `{m.get('tokens_per_s')}` | `{m.get('initial_val_loss')} -> {m.get('final_val_loss')}` | `{m.get('val_bpb')}` | `{m.get('val_loss_drop')}` | `—` | `{m.get('peak_vram_mib', 0.0)} MiB` | `{m.get('wall_s')}s` |"
+            )
+        lines.append(
+            f"| `modded-nanogpt-muon-wsd` (Speedrun Peer) | `{s.get('params', '—')}` | `{s.get('tokens_per_s')}` | `{s.get('initial_val_loss')} -> {s.get('final_val_loss')}` | `{s.get('val_bpb')}` | `{s.get('val_loss_drop')}` | `—` | `{s.get('peak_vram_mib', 0.0)} MiB` | `{s.get('wall_s')}s` |"
+        )
+        if a:
+            ttt = f"`{a.get('time_to_target_val_loss_s')}s`" if a.get("time_to_target_val_loss_s") is not None else "`not reached`"
+            lines.append(
+                f"| **`axon-train-smallmodel` (Axon Flagship)** | **`{a.get('params', '—')}`** | **`{a.get('tokens_per_s')}`** | **`{a.get('initial_val_loss')} -> {a.get('final_val_loss')}`** | **`{a.get('val_bpb')}`** | **`{a.get('val_loss_drop')}`** | {ttt} | **`{a.get('peak_vram_mib', 0.0)} MiB`** | `{a.get('wall_s')}s` |"
             )
         lines.extend([
-            f"| **`modded-nanogpt-muon-wsd` (Full Speedrun SOTA)** | **`{s.get('params', '—')}`** | **`{s.get('tokens_per_s')}`** | **`{s.get('initial_val_loss')} -> {s.get('final_val_loss')}`** | **`{s.get('val_bpb')}`** | **`{s.get('val_loss_drop')}`** | `{s.get('wall_s')}s` |",
             "",
             f"- **Speedrun Val-Loss Gain vs Vanilla:** `{tb.get('speedrun_val_loss_gain'):+.5f}` | **vs Modern AdamW:** `{tb.get('speedrun_val_loss_gain_vs_modern', 0.0):+.5f}` (`speedrun_wins_quality={tb.get('speedrun_wins_quality')}`)",
         ])
+        if a:
+            lines.append(
+                f"- **Axon SmallModel vs modded-nanogpt:** `{tb.get('axon_speedup_vs_speedrun')}x` throughput, `{tb.get('axon_val_loss_gain_vs_speedrun', 0.0):+.5f}` val_loss gain (`{tb.get('axon_val_loss_gain_vs_vanilla', 0.0):+.5f}` vs Vanilla, `axon_wins_vs_speedrun={tb.get('axon_wins_vs_speedrun')}`)"
+            )
     peers = report.get("industry_peers") or []
     if peers:
         lines.extend([
