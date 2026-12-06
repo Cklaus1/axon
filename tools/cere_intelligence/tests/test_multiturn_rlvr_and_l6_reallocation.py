@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from tools.cere_intelligence import cere_gold_100 as cg100
 from tools.cere_intelligence import l6_moe_expert_reallocation as l6_mod
 from tools.cere_intelligence import multiturn_debug_rlvr as mt_mod
 
@@ -399,3 +402,209 @@ def test_end_to_end_clis_emit_all_artifacts_et_only_reports_and_sha256_manifest(
     for fname in expected_files[:-1]:
         assert fname in manifest_map
         assert manifest_map[fname] == _sha256_file(out_dir / fname)
+
+
+def test_ready_json_token_priority_think_stripping_and_reasoning_fallback(tmp_path: Path) -> None:
+    """Verify ready.json token/bearer_token/api_key discovery and closed/unclosed <think> + reasoning_content parsing."""
+    for key, expected in (
+        ("token", "tok-primary"),
+        ("bearer_token", "tok-bearer"),
+        ("api_key", "tok-apikey"),
+    ):
+        p = tmp_path / f"ready_{key}.json"
+        p.write_text(json.dumps({key: expected}), encoding="utf-8")
+        tok, err = mt_mod.load_dev_bearer_token(p)
+        assert err is None
+        assert tok == expected
+
+    # Priority order: token > bearer_token > api_key
+    prio = tmp_path / "ready_prio.json"
+    prio.write_text(json.dumps({"api_key": "k3", "bearer_token": "k2", "token": "k1"}), encoding="utf-8")
+    tok, err = mt_mod.load_dev_bearer_token(prio)
+    assert err is None and tok == "k1"
+
+    # Closed <think> with distracting scratch code block stripped before final code block
+    closed_msg = {
+        "content": (
+            "<think>\nrough scratch:\n```python\ndef broken():\n    return 0\n```\n</think>\n"
+            "```python\ndef good(x):\n    return x + 1\n```"
+        )
+    }
+    assert mt_mod.extract_code_block(closed_msg, "python").strip() == "def good(x):\n    return x + 1"
+
+    # Unclosed <think> truncated before </think> falls back cleanly to code inside thought
+    unclosed_msg = {
+        "content": "<think>\nLet's draft the fix:\n```python\ndef recovered(n):\n    return n * 2\n```"
+    }
+    assert mt_mod.extract_code_block(unclosed_msg, "python").strip() == "def recovered(n):\n    return n * 2"
+
+    # Empty content with reasoning_content fallback (Inkling-2-Mini live :18309 format)
+    reasoning_msg = {
+        "content": "",
+        "reasoning_content": "Reasoning trace...\n```python\ndef from_reasoning(v):\n    return v - 1\n```",
+    }
+    assert mt_mod.extract_code_block(reasoning_msg, "python").strip() == "def from_reasoning(v):\n    return v - 1"
+    extracted = mt_mod.extract_assistant_response_text(reasoning_msg, "python")
+    assert "def from_reasoning(v):" in extracted
+
+
+def test_multiturn_cli_mode_live_and_backend_live_against_mock_18309(tmp_path: Path) -> None:
+    """CLI accepts both --mode live and --backend live, enforces max_tokens>=1536 & timeout>=45s, and strips <think>."""
+    assert mt_mod.normalize_backend_name(mode="live") == "live_inkling"
+    assert mt_mod.normalize_backend_name(backend="live") == "live_inkling"
+    assert mt_mod.normalize_backend_name(mode="offline") == "deterministic"
+    assert mt_mod.normalize_backend_name(backend="offline") == "deterministic"
+    with pytest.raises(ValueError, match="Conflicting"):
+        mt_mod.normalize_backend_name(backend="deterministic", mode="live")
+
+    ready = tmp_path / "ready.json"
+    secret_tok = "dev-18309-live-token"
+    ready.write_text(json.dumps({"token": secret_tok}), encoding="utf-8")
+
+    # Pick the two new targeted formal_invariants & concurrency tasks
+    formal_task = next(t for t in mt_mod.BUILTIN_DEBUG_TASKS if t.task_id == "mtdbg_py_09_formal_fixpoint_closure")
+    conc_task = next(t for t in mt_mod.BUILTIN_DEBUG_TASKS if t.task_id == "mtdbg_py_10_concurrency_wait_for_deadlock")
+
+    observed_requests: list[dict[str, object]] = []
+    lock = threading.Lock()
+
+    class _MockLiveHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.headers.get("Authorization") != f"Bearer {secret_tok}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            msgs = req["messages"]
+            user_prompt = str(msgs[1]["content"])
+            is_retry = len(msgs) > 2 and "Exact stderr / traceback" in str(msgs[-1]["content"])
+            task = next(t for t in mt_mod.BUILTIN_DEBUG_TASKS if t.task_id in user_prompt)
+            with lock:
+                observed_requests.append(
+                    {
+                        "task_id": task.task_id,
+                        "max_tokens": int(req.get("max_tokens", 0)),
+                        "is_retry": is_retry,
+                        "path": self.path,
+                    }
+                )
+            if not is_retry and task.turn1_buggy_attempt.strip():
+                # Turn 1: simulate <think>...</think> wrapping buggy attempt
+                msg_out = {
+                    "role": "assistant",
+                    "content": (
+                        f"<think>drafting:\n```python\nINVALID_SYNTAX((\n```\n</think>\n"
+                        f"```python\n{task.turn1_buggy_attempt}\n```"
+                    ),
+                }
+            else:
+                # Turn 2: simulate empty content + reasoning_content carrying the fixed patch!
+                msg_out = {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": (
+                        f"Fixed based on traceback.\n```python\n{task.reference_fix}\n```"
+                    ),
+                }
+            body = json.dumps({"choices": [{"message": msg_out}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockLiveHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1) LiveInklingDevBackend enforces max_tokens >= 1536 and http_timeout_sec >= 45.0
+        backend = mt_mod.LiveInklingDevBackend(
+            endpoint_url=f"http://127.0.0.1:{port}",  # base URL auto-normalized to /v1/chat/completions
+            ready_json_path=ready,
+        )
+        assert backend.endpoint_url.endswith("/v1/chat/completions")
+        assert backend.max_tokens >= 1536
+        assert backend.http_timeout_sec >= 45.0
+
+        # 2) Run targeted formal & concurrency tasks live via run_multiturn_debug_suite(mode="live")
+        out_targeted = tmp_path / "live_targeted"
+        summary = mt_mod.run_multiturn_debug_suite(
+            out_dir=out_targeted,
+            tasks=[formal_task, conc_task],
+            mode="live",
+            endpoint_url=f"http://127.0.0.1:{port}",
+            ready_json_path=ready,
+            include_rust=False,
+        )
+        assert summary["backend"] == "live_inkling"
+        assert summary["evaluated_tasks"] == 2
+        assert summary["pass_at_turn1_count"] == 0
+        assert summary["pass_at_turn2_count"] == 2
+        assert summary["turn1_to_turn2_recovery_lift"] == pytest.approx(1.0)
+        assert summary["verified_trajectories_emitted"] == 2
+        assert all(int(r["max_tokens"]) >= 1536 for r in observed_requests)
+        assert any(bool(r["is_retry"]) for r in observed_requests)
+
+        # 3) Run CLI with `--mode live` end-to-end (Python tasks only)
+        cli_out = tmp_path / "cli_mode_live"
+        rc = mt_mod.main(
+            [
+                "--out-dir",
+                str(cli_out),
+                "--mode",
+                "live",
+                "--endpoint-url",
+                f"http://127.0.0.1:{port}",
+                "--ready-json",
+                str(ready),
+                "--no-rust",
+            ]
+        )
+        assert rc == 0
+        cli_summary = json.loads((cli_out / "multiturn_debug_summary.json").read_text(encoding="utf-8"))
+        assert cli_summary["backend"] == "live_inkling"
+        assert cli_summary["pass_at_turn3_rate"] == pytest.approx(1.0)
+        assert "UTC" not in (cli_out / "MULTITURN_DEBUG_RLVR_REPORT.md").read_text(encoding="utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_new_formal_and_concurrency_tasks_verified_by_real_python_and_disjoint_from_gold_100() -> None:
+    """New formal_invariants & concurrency tasks execute in real python3 and have zero CERE-Gold-100 leakage."""
+    target_ids = (
+        "mtdbg_py_09_formal_fixpoint_closure",
+        "mtdbg_py_10_concurrency_wait_for_deadlock",
+    )
+    tasks = [next(t for t in mt_mod.BUILTIN_DEBUG_TASKS if t.task_id == tid) for tid in target_ids]
+
+    for task in tasks:
+        # Buggy starter fails real python3
+        res_buggy = mt_mod.execute_candidate_patch(task, task.buggy_code)
+        assert res_buggy.passed is False, f"{task.task_id} buggy_code unexpectedly passed"
+
+        # Turn 1 partial fix fails real python3 with diagnostic AssertionError
+        res_t1 = mt_mod.execute_candidate_patch(task, task.turn1_buggy_attempt)
+        assert res_t1.passed is False, f"{task.task_id} turn1_buggy_attempt unexpectedly passed"
+        assert "AssertionError" in res_t1.stderr
+
+        # Reference fix passes real python3 with zero reward hacking
+        res_ref = mt_mod.execute_candidate_patch(task, task.reference_fix)
+        assert res_ref.passed is True, f"{task.task_id} reference_fix failed: {res_ref.stderr}"
+        assert mt_mod.detect_reward_hacking(task.reference_fix, buggy_code=task.buggy_code).is_hacked is False
+
+        # Deterministic multi-turn run shows Turn 1 -> Turn 2 recovery lift
+        traj = mt_mod.run_multiturn_debug_task(task, model_fn=mt_mod.deterministic_offline_backend, max_turns=3)
+        assert traj.passed is True
+        assert traj.passed_on_turn == 2
+        assert traj.turns_used == 2
+
+    # Strictly disjoint from sacred CERE-Gold-100 suite (zero prompt/ID/10-gram leakage for the new tasks)
+    gold_suite = cg100.build_cere_gold_100()
+    leak_check = cg100.assert_no_gold_leakage([t.prompt_text for t in tasks], gold_suite)
+    assert leak_check["clean"] is True

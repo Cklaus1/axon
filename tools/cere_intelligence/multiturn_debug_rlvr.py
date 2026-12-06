@@ -60,6 +60,7 @@ SCHEMA_MULTITURN_MANIFEST = "cere.intelligence.multiturn_l6_manifest/v1"
 
 DEFAULT_INKLING_DEV_URL = "http://127.0.0.1:18309/v1/chat/completions"
 DEFAULT_DEV_READY_JSON = Path("/run/cere-inkling-dev/ready.json")
+FALLBACK_DEV_READY_JSON = Path("/opt/cere-inkling-dev/ready.json")
 FORBIDDEN_PROD_PORT = 18307
 FORBIDDEN_WRITE_PATHS: tuple[Path, ...] = (
     Path("/var/lib/axon-forge/telemetry/axon_tools_perf_baseline.json"),
@@ -68,6 +69,17 @@ FORBIDDEN_WRITE_PATHS: tuple[Path, ...] = (
 MAX_EXECUTION_TIMEOUT_SEC = 5.0
 DEFAULT_EXECUTION_TIMEOUT_SEC = 4.5
 DEFAULT_MAX_TURNS = 3
+DEFAULT_LIVE_MAX_TOKENS = 1536
+DEFAULT_LIVE_HTTP_TIMEOUT_SEC = 45.0
+
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+_LANG_FENCE_ALIASES: dict[str, tuple[str, ...]] = {
+    "python": ("python", "py", "python3"),
+    "rust": ("rust", "rs"),
+}
 
 
 class SafetyGuardError(ValueError):
@@ -153,8 +165,13 @@ def validate_write_path(path: Path) -> Path:
 
 
 def load_dev_bearer_token(ready_json_path: Path = DEFAULT_DEV_READY_JSON) -> tuple[str | None, str | None]:
-    """Load dev bearer token from ``/run/cere-inkling-dev/ready.json`` without logging it."""
+    """Load dev bearer token from ``ready.json`` without logging it.
+
+    Checks ``token``, ``bearer_token``, ``api_key``, and ``access_token`` in priority order.
+    """
     p = Path(ready_json_path)
+    if not p.is_file() and p == DEFAULT_DEV_READY_JSON and FALLBACK_DEV_READY_JSON.is_file():
+        p = FALLBACK_DEV_READY_JSON
     if not p.is_file():
         return None, f"ready.json missing at {p}"
     try:
@@ -163,10 +180,9 @@ def load_dev_bearer_token(ready_json_path: Path = DEFAULT_DEV_READY_JSON) -> tup
         return None, f"failed to parse ready.json: {type(exc).__name__}"
     if not isinstance(raw, dict):
         return None, "ready.json root is not a JSON object"
-    for key in ("token", "api_key", "bearer_token", "access_token"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip(), None
+    token = raw.get("token") or raw.get("bearer_token") or raw.get("api_key") or raw.get("access_token")
+    if isinstance(token, str) and token.strip():
+        return token.strip(), None
     return None, "ready.json did not contain a non-empty bearer token"
 
 
@@ -591,22 +607,116 @@ def compute_multiturn_rlvr_reward(
     return round(1.0 - 0.15 * (turns - 1) - 0.10 * bloat, 6)
 
 
-def extract_code_block(response_text: str, language: str = "python") -> str:
-    """Extract code from a markdown fenced block, or return trimmed raw text."""
-    text = (response_text or "").strip()
+def strip_thinking_trace(text: str) -> tuple[str, str]:
+    """Strip ``<think>...</think>`` (including closed, orphaned, and unclosed tags)."""
+    if not text:
+        return "", ""
+    thought_parts: list[str] = []
+
+    def _capture(match: re.Match[str]) -> str:
+        inner = re.sub(r"^<think>", "", match.group(0), flags=re.IGNORECASE)
+        inner = re.sub(r"</think>$", "", inner, flags=re.IGNORECASE)
+        if inner.strip():
+            thought_parts.append(inner.strip())
+        return ""
+
+    cleaned = _THINK_CLOSED_RE.sub(_capture, text)
+    close_matches = list(_THINK_CLOSE_RE.finditer(cleaned))
+    if close_matches:
+        last_close = close_matches[-1]
+        if cleaned[: last_close.start()].strip():
+            thought_parts.append(cleaned[: last_close.start()].strip())
+        cleaned = cleaned[last_close.end() :]
+    open_match = _THINK_OPEN_RE.search(cleaned)
+    if open_match:
+        if cleaned[open_match.end() :].strip():
+            thought_parts.append(cleaned[open_match.end() :].strip())
+        cleaned = cleaned[: open_match.start()]
+    return cleaned.strip(), "\n\n".join(thought_parts).strip()
+
+
+def _extract_code_from_text(text: str, language: str, *, strict_marker: bool) -> str:
     if not text:
         return ""
-    lang_pattern = re.compile(
-        rf"```(?:{re.escape(language)}|py|rs)?\s*\n(.*?)```",
-        re.DOTALL | re.IGNORECASE,
-    )
-    matches = lang_pattern.findall(text)
-    if matches:
-        return matches[-1].strip() + "\n"
-    generic = re.findall(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", text, flags=re.DOTALL)
+    lang_norm = language.strip().lower()
+    aliases = _LANG_FENCE_ALIASES.get(lang_norm, (lang_norm,))
+    alias_alt = "|".join(re.escape(a) for a in aliases if a)
+    if alias_alt:
+        lang_pattern = re.compile(
+            rf"```(?:{alias_alt})\s*\n(.*?)```",
+            re.DOTALL | re.IGNORECASE,
+        )
+        matches = [m.group(1).strip() for m in lang_pattern.finditer(text) if m.group(1).strip()]
+        if matches:
+            return matches[-1]
+    generic = [
+        m.group(1).strip()
+        for m in re.finditer(r"```[a-zA-Z0-9_+-]*\s*\n(.*?)```", text, flags=re.DOTALL)
+        if m.group(1).strip()
+    ]
     if generic:
-        return generic[-1].strip() + "\n"
-    return text + "\n"
+        return generic[-1]
+    unclosed = re.search(r"```[a-zA-Z0-9_+-]*\s*\n(.*)$", text, flags=re.DOTALL)
+    if unclosed and unclosed.group(1).strip():
+        return unclosed.group(1).strip()
+    if not strict_marker:
+        return text.strip()
+    markers = (
+        ("pub struct ", "pub fn ", "fn ", "use ")
+        if lang_norm == "rust"
+        else ("def ", "class ", "import ", "from ")
+    )
+    for marker in markers:
+        idx = text.rfind(marker)
+        if idx >= 0:
+            return text[idx:].strip()
+    return ""
+
+
+def extract_code_block(
+    response_text: str | Mapping[str, Any] | None,
+    language: str = "python",
+) -> str:
+    """Extract executable code from model text or OpenAI message dict, stripping ``<think>`` traces."""
+    if response_text is None:
+        return ""
+    if isinstance(response_text, Mapping):
+        raw_content = str(response_text.get("content") or "")
+        raw_reasoning = str(
+            response_text.get("reasoning_content") or response_text.get("reasoning") or ""
+        )
+    else:
+        raw_content = str(response_text)
+        raw_reasoning = ""
+
+    cleaned, inline_think = strip_thinking_trace(raw_content)
+    if cleaned:
+        code = _extract_code_from_text(cleaned, language, strict_marker=False)
+        if code:
+            return code + "\n"
+
+    fallback = "\n\n".join(p for p in (raw_reasoning.strip(), inline_think) if p).strip()
+    if fallback:
+        code = _extract_code_from_text(fallback, language, strict_marker=True)
+        if code:
+            return code + "\n"
+    return ""
+
+
+def extract_assistant_response_text(
+    message: Mapping[str, Any],
+    language: str = "python",
+) -> str:
+    """Parse an OpenAI assistant message dict with ``<think>`` stripping and ``reasoning_content`` fallback."""
+    code = extract_code_block(message, language=language)
+    if code.strip():
+        return f"```{language}\n{code.strip()}\n```"
+    raw_content = str(message.get("content") or "")
+    cleaned, inline_think = strip_thinking_trace(raw_content)
+    if cleaned:
+        return cleaned
+    raw_reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
+    return raw_reasoning or inline_think
 
 
 # ---------------------------------------------------------------------------
@@ -1458,6 +1568,155 @@ BUILTIN_DEBUG_TASKS: tuple[DebugTask, ...] = (
         tags=("systems", "rate_limiter"),
     ),
     DebugTask(
+        task_id="mtdbg_py_09_formal_fixpoint_closure",
+        language="python",
+        title="Fixpoint Deductive Closure and Contradiction Verifier",
+        specification=(
+            "Fix `derive_closure_and_consistency(facts: set[str], rules: list[tuple[tuple[str, ...], str]], "
+            "mutex_pairs: list[tuple[str, str]]) -> tuple[bool, set[str]]`. "
+            "Compute the least fixpoint closure of `facts` under all implication rules `(premises, head)` "
+            "(including zero-premise axioms `()` that always fire), without mutating input `facts`. "
+            "Return `(is_consistent, closure)` where `is_consistent` is `False` iff any forbidden pair "
+            "`(a, b)` in `mutex_pairs` has both `a in closure` and `b in closure`."
+        ),
+        buggy_code=(
+            "def derive_closure_and_consistency(facts, rules, mutex_pairs):\n"
+            "    closure = facts\n"
+            "    for premises, head in rules:\n"
+            "        if premises and all(p in closure for p in premises):\n"
+            "            closure.add(head)\n"
+            "    consistent = True\n"
+            "    for a, b in mutex_pairs:\n"
+            "        if a in facts and b in facts:\n"
+            "            consistent = False\n"
+            "    return consistent, closure\n"
+        ),
+        turn1_buggy_attempt=(
+            "def derive_closure_and_consistency(facts, rules, mutex_pairs):\n"
+            "    closure = set(facts)\n"
+            "    changed = True\n"
+            "    while changed:\n"
+            "        changed = False\n"
+            "        for premises, head in rules:\n"
+            "            if premises and all(p in closure for p in premises) and head not in closure:\n"
+            "                closure.add(head)\n"
+            "                changed = True\n"
+            "    consistent = not any(a in closure and b in closure for a, b in mutex_pairs)\n"
+            "    return consistent, closure\n"
+        ),
+        reference_fix=(
+            "def derive_closure_and_consistency(facts, rules, mutex_pairs):\n"
+            "    closure = set(facts)\n"
+            "    changed = True\n"
+            "    while changed:\n"
+            "        changed = False\n"
+            "        for premises, head in rules:\n"
+            "            if all(p in closure for p in premises) and head not in closure:\n"
+            "                closure.add(head)\n"
+            "                changed = True\n"
+            "    consistent = not any(a in closure and b in closure for a, b in mutex_pairs)\n"
+            "    return consistent, closure\n"
+        ),
+        test_harness=(
+            "seed = {'p0'}\n"
+            "snap = set(seed)\n"
+            "rules = [(('p2',), 'p3'), (('p1',), 'p2'), (('p0', 'ax'), 'p1'), ((), 'ax')]\n"
+            "ok, cl = sol.derive_closure_and_consistency(seed, rules, [('p3', 'err')])\n"
+            "assert seed == snap, 'input facts set must not be mutated'\n"
+            "assert ok is True, 'consistent rule set should return True'\n"
+            "assert cl == {'p0', 'ax', 'p1', 'p2', 'p3'}, f'fixpoint/empty-premise closure mismatch: {cl}'\n"
+            "ok2, cl2 = sol.derive_closure_and_consistency({'p0'}, rules, [('p0', 'p3')])\n"
+            "assert ok2 is False, 'derived contradiction pair (p0, p3) must return False'\n"
+            "assert 'p3' in cl2\n"
+        ),
+        tags=("formal_invariants", "fixpoint", "smt_logic"),
+    ),
+    DebugTask(
+        task_id="mtdbg_py_10_concurrency_wait_for_deadlock",
+        language="python",
+        title="Multi-Hop Resource Wait-For Deadlock Cycle Detector",
+        specification=(
+            "Fix `find_deadlocked_threads(lock_owners: dict[str, str], "
+            "wait_requests: list[tuple[str, str]]) -> list[str]`. "
+            "Each `(thread, resource)` in `wait_requests` creates a directed edge from `thread` to "
+            "`lock_owners[resource]` when `resource` is currently owned. Return the sorted list of all "
+            "threads that lie ON at least one directed cycle (including self-deadlocks, 2-cycles, and "
+            "3+-thread cycles), excluding bystander threads that merely wait on a cycle without belonging to one."
+        ),
+        buggy_code=(
+            "def find_deadlocked_threads(lock_owners, wait_requests):\n"
+            "    edges = set()\n"
+            "    for thread, res in wait_requests:\n"
+            "        owner = lock_owners.get(res)\n"
+            "        if owner is not None:\n"
+            "            edges.add((thread, owner))\n"
+            "    deadlocked = set()\n"
+            "    for u, v in edges:\n"
+            "        if u != v and (v, u) in edges:\n"
+            "            deadlocked.add(u)\n"
+            "            deadlocked.add(v)\n"
+            "    return sorted(deadlocked)\n"
+        ),
+        turn1_buggy_attempt=(
+            "def find_deadlocked_threads(lock_owners, wait_requests):\n"
+            "    adj = {}\n"
+            "    for thread, res in wait_requests:\n"
+            "        owner = lock_owners.get(res)\n"
+            "        if owner is not None:\n"
+            "            adj.setdefault(thread, set()).add(owner)\n"
+            "    deadlocked = set()\n"
+            "    for start in list(adj):\n"
+            "        stack = list(adj.get(start, ()))\n"
+            "        seen = set()\n"
+            "        while stack:\n"
+            "            cur = stack.pop()\n"
+            "            if cur in seen:\n"
+            "                deadlocked.add(start)\n"
+            "                break\n"
+            "            seen.add(cur)\n"
+            "            stack.extend(adj.get(cur, ()))\n"
+            "    return sorted(deadlocked)\n"
+        ),
+        reference_fix=(
+            "def find_deadlocked_threads(lock_owners, wait_requests):\n"
+            "    adj = {}\n"
+            "    for thread, res in wait_requests:\n"
+            "        owner = lock_owners.get(res)\n"
+            "        if owner is not None:\n"
+            "            adj.setdefault(thread, set()).add(owner)\n"
+            "    deadlocked = []\n"
+            "    for start in sorted(adj):\n"
+            "        stack = list(adj.get(start, ()))\n"
+            "        seen = set()\n"
+            "        on_cycle = False\n"
+            "        while stack:\n"
+            "            cur = stack.pop()\n"
+            "            if cur == start:\n"
+            "                on_cycle = True\n"
+            "                break\n"
+            "            if cur not in seen:\n"
+            "                seen.add(cur)\n"
+            "                stack.extend(adj.get(cur, ()))\n"
+            "        if on_cycle:\n"
+            "            deadlocked.append(start)\n"
+            "    return deadlocked\n"
+        ),
+        test_harness=(
+            "owners = {'R1': 'T1', 'R2': 'T2', 'R3': 'T3', 'R_self': 'S1'}\n"
+            "waits = [\n"
+            "    ('T1', 'R2'), ('T2', 'R3'), ('T3', 'R1'),\n"
+            "    ('T4', 'R1'), ('T5', 'R_unowned'), ('S1', 'R_self'),\n"
+            "]\n"
+            "got = sol.find_deadlocked_threads(owners, waits)\n"
+            "assert got == ['S1', 'T1', 'T2', 'T3'], f'cycle membership mismatch (must exclude bystander T4): {got}'\n"
+            "assert sol.find_deadlocked_threads({'A': 'X', 'B': 'Y'}, [('Z', 'A'), ('X', 'B')]) == []\n"
+            "owners2 = {'L1': 'A', 'L2': 'B', 'L3': 'C', 'L4': 'D', 'L5': 'E'}\n"
+            "waits2 = [('A', 'L2'), ('B', 'L1'), ('C', 'L4'), ('D', 'L5'), ('E', 'L3')]\n"
+            "assert sol.find_deadlocked_threads(owners2, waits2) == ['A', 'B', 'C', 'D', 'E']\n"
+        ),
+        tags=("concurrency", "deadlock", "wait_for_graph"),
+    ),
+    DebugTask(
         task_id="mtdbg_rs_01_ring_buffer",
         language="rust",
         title="Fixed-Capacity Rust Ring Buffer Wrap-Around",
@@ -1654,6 +1913,37 @@ def deterministic_offline_backend(
     return f"```{lang}\n{task.reference_fix.strip()}\n```"
 
 
+def normalize_backend_name(
+    backend: str | None = None,
+    mode: str | None = None,
+) -> str:
+    """Normalize ``--backend`` / ``--mode`` aliases to ``deterministic`` or ``live_inkling``."""
+    alias_map = {
+        "deterministic": "deterministic",
+        "offline": "deterministic",
+        "live_inkling": "live_inkling",
+        "live": "live_inkling",
+    }
+
+    def _norm(val: str | None, label: str) -> str | None:
+        if val is None:
+            return None
+        key = str(val).strip().lower()
+        if key not in alias_map:
+            raise ValueError(
+                f"Unsupported {label}: {val!r}; expected one of {tuple(alias_map.keys())}"
+            )
+        return alias_map[key]
+
+    b_norm = _norm(backend, "backend")
+    m_norm = _norm(mode, "mode")
+    if b_norm is not None and m_norm is not None and b_norm != m_norm:
+        raise ValueError(
+            f"Conflicting backend ({backend!r} -> {b_norm!r}) and mode ({mode!r} -> {m_norm!r})"
+        )
+    return b_norm or m_norm or "deterministic"
+
+
 class LiveInklingDevBackend:
     """OpenAI-compatible client targeting dev Inkling (:18309) with prod :18307 hard-blocked."""
 
@@ -1663,13 +1953,18 @@ class LiveInklingDevBackend:
         endpoint_url: str = DEFAULT_INKLING_DEV_URL,
         ready_json_path: Path = DEFAULT_DEV_READY_JSON,
         model_name: str = "Inkling-2-Mini",
-        http_timeout_sec: float = 20.0,
+        http_timeout_sec: float = DEFAULT_LIVE_HTTP_TIMEOUT_SEC,
+        max_tokens: int = DEFAULT_LIVE_MAX_TOKENS,
         fallback_offline: bool = False,
     ) -> None:
-        self.endpoint_url = validate_endpoint_url(endpoint_url)
+        validated_url = validate_endpoint_url(endpoint_url).rstrip("/")
+        if not validated_url.endswith("/v1/chat/completions"):
+            validated_url = f"{validated_url}/v1/chat/completions"
+        self.endpoint_url = validate_endpoint_url(validated_url)
         self.ready_json_path = Path(ready_json_path)
         self.model_name = model_name
-        self.http_timeout_sec = float(http_timeout_sec)
+        self.http_timeout_sec = max(DEFAULT_LIVE_HTTP_TIMEOUT_SEC, float(http_timeout_sec))
+        self.max_tokens = max(DEFAULT_LIVE_MAX_TOKENS, int(max_tokens))
         self.fallback_offline = fallback_offline
 
     def __call__(
@@ -1691,7 +1986,7 @@ class LiveInklingDevBackend:
         payload = {
             "model": self.model_name,
             "temperature": 0.0,
-            "max_tokens": 1024,
+            "max_tokens": self.max_tokens,
             "messages": messages,
         }
         req = urllib.request.Request(
@@ -1709,9 +2004,10 @@ class LiveInklingDevBackend:
             choices = raw.get("choices") or []
             if choices and isinstance(choices[0], dict):
                 msg = choices[0].get("message") or {}
-                content = msg.get("content")
-                if isinstance(content, str) and content.strip():
-                    return content
+                if isinstance(msg, Mapping):
+                    extracted = extract_assistant_response_text(msg, language=task.language)
+                    if extracted.strip():
+                        return extracted
             raise RuntimeError("Empty completion from Inkling dev endpoint")
         except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
             if self.fallback_offline:
@@ -1950,11 +2246,14 @@ def run_multiturn_debug_suite(
     *,
     tasks: Sequence[DebugTask] = BUILTIN_DEBUG_TASKS,
     model_fn: ModelCallable | None = None,
-    backend: str = "deterministic",
+    backend: str | None = None,
+    mode: str | None = None,
     endpoint_url: str = DEFAULT_INKLING_DEV_URL,
     ready_json_path: Path = DEFAULT_DEV_READY_JSON,
     max_turns: int = DEFAULT_MAX_TURNS,
     timeout_sec: float = DEFAULT_EXECUTION_TIMEOUT_SEC,
+    http_timeout_sec: float = DEFAULT_LIVE_HTTP_TIMEOUT_SEC,
+    max_tokens: int = DEFAULT_LIVE_MAX_TOKENS,
     canary_guard: SplitCCanaryGuard | None = None,
     include_rust: bool = True,
     fallback_offline: bool = False,
@@ -1964,17 +2263,21 @@ def run_multiturn_debug_suite(
     validate_write_path(out_path)
     out_path.mkdir(parents=True, exist_ok=True)
 
+    resolved_backend = normalize_backend_name(backend=backend, mode=mode)
+
     if model_fn is None:
-        if backend == "deterministic":
+        if resolved_backend == "deterministic":
             model_fn = deterministic_offline_backend
-        elif backend == "live_inkling":
+        elif resolved_backend == "live_inkling":
             model_fn = LiveInklingDevBackend(
                 endpoint_url=endpoint_url,
                 ready_json_path=ready_json_path,
+                http_timeout_sec=http_timeout_sec,
+                max_tokens=max_tokens,
                 fallback_offline=fallback_offline,
             )
         else:
-            raise ValueError(f"Unsupported backend: {backend!r}")
+            raise ValueError(f"Unsupported backend: {resolved_backend!r}")
     else:
         if endpoint_url:
             validate_endpoint_url(endpoint_url)
@@ -2048,7 +2351,7 @@ def run_multiturn_debug_suite(
         "generated_at_et": format_et_iso(ts),
         "generated_at_human_et": format_et_human(ts),
         "timezone": "America/New_York",
-        "backend": backend,
+        "backend": resolved_backend,
         "max_turns": max_turns,
         "total_input_tasks": len(accepted_tasks) + len(rejected_canaries),
         "evaluated_tasks": len(runnable),
@@ -2117,12 +2420,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("deterministic", "live_inkling"),
-        default="deterministic",
-        help="Model backend ('deterministic' offline or 'live_inkling' dev :18309).",
+        choices=("deterministic", "offline", "live_inkling", "live"),
+        default=None,
+        help="Model backend ('deterministic'/'offline' or 'live_inkling'/'live' on dev :18309).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("offline", "live", "deterministic", "live_inkling"),
+        default=None,
+        help="Execution mode alias for --backend ('offline' or 'live').",
     )
     parser.add_argument(
         "--endpoint-url",
+        "--dev-url",
+        dest="endpoint_url",
         type=str,
         default=DEFAULT_INKLING_DEV_URL,
         help="Inkling dev OpenAI-compatible endpoint (port :18307 strictly blocked).",
@@ -2144,6 +2455,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_EXECUTION_TIMEOUT_SEC,
         help="Subprocess execution timeout cap in seconds (<= 5.0s).",
+    )
+    parser.add_argument(
+        "--http-timeout-sec",
+        type=float,
+        default=DEFAULT_LIVE_HTTP_TIMEOUT_SEC,
+        help="HTTP timeout in seconds for live :18309 inference calls (default: >= 45.0s).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_LIVE_MAX_TOKENS,
+        help="Completion token cap for live :18309 inference calls (default: >= 1536).",
     )
     parser.add_argument(
         "--canary-file",
@@ -2170,10 +2493,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary = run_multiturn_debug_suite(
         out_dir=args.out_dir,
         backend=args.backend,
+        mode=args.mode,
         endpoint_url=args.endpoint_url,
         ready_json_path=args.ready_json,
         max_turns=args.max_turns,
         timeout_sec=args.timeout_sec,
+        http_timeout_sec=args.http_timeout_sec,
+        max_tokens=args.max_tokens,
         canary_guard=guard,
         include_rust=not args.no_rust,
         fallback_offline=args.fallback_offline,

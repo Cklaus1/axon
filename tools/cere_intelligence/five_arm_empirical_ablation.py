@@ -85,7 +85,16 @@ DEFAULT_NAS_HARVEST_DIR = Path("/mnt/nas/Models/hf-research")
 DEFAULT_READY_JSON_PATH = Path("/opt/cere-inkling-dev/ready.json")
 MIN_DELTA_PASS_PER_GPU_HR = 0.01  # +1% pass@1 per GPU-hr pruning threshold
 
-ARM_ORDER: tuple[str, ...] = (
+ARM5_ID = "arm5_domain_gated_concise_plus_verifier"
+SECURITY_UNCONSTRAINED_TRACK = "security_and_parser_hardening"
+VERIFIER_RETRY_ARMS: frozenset[str] = frozenset(
+    {
+        "arm1_library_a_mcp_tools",
+        ARM5_ID,
+    }
+)
+
+BASE_FIVE_ARMS: tuple[str, ...] = (
     "arm0_base_inkling",
     "arm1_library_a_mcp_tools",
     "arm2_l4_editswap_lora",
@@ -93,12 +102,19 @@ ARM_ORDER: tuple[str, ...] = (
     "arm4_l6_moe_donor_augmented",
 )
 
+ARM_ORDER: tuple[str, ...] = (
+    *BASE_FIVE_ARMS,
+    ARM5_ID,
+)
+ALL_ARMS: tuple[str, ...] = ARM_ORDER
+
 ARM_LABELS: dict[str, str] = {
     "arm0_base_inkling": "Arm 0: Base Inkling-2-Mini (EditSwap OFF)",
     "arm1_library_a_mcp_tools": "Arm 1: Library A CERE-MATH Verifier-Feedback Retry",
     "arm2_l4_editswap_lora": "Arm 2: L4 GPU-0 EditSwap LoRA (forge-rsi-active ON)",
     "arm3_l5_steering_and_conciseness": "Arm 3: L5 Orthogonal Conciseness & Security Steering",
     "arm4_l6_moe_donor_augmented": "Arm 4: L6 MoE/Donor Failure-Guided Hints",
+    ARM5_ID: "Arm 5: RSI Hybrid Domain-Gated Conciseness + Verifier-Feedback Retry",
 }
 
 FORBIDDEN_PORT_RE = re.compile(r":18307(?:/|\b)")
@@ -120,6 +136,69 @@ L5_STEERING_SYSTEM_PROMPT = (
     "overflow, traversal, injection, and empty-input edge case, and return ONLY clean, minimal, "
     "self-contained code inside a single fenced code block."
 )
+
+L5_DOMAIN_GATED_CONCISE_SYSTEM_PROMPT = (
+    "You are Inkling-2-Mini with L5 orthogonal conciseness steering active "
+    "(domain-gated for non-security tracks). "
+    "Use a strict concise reasoning budget (avoid circular self-doubt), verify boundary, "
+    "overflow, concurrency, and formal invariant edge cases cleanly, and return ONLY clean, "
+    "minimal, self-contained code inside a single fenced code block."
+)
+
+
+def arm5_uses_conciseness_for_track(track: str) -> bool:
+    """Return True iff Arm 5 enables L5 conciseness steering for ``track``.
+
+    Strictly disables conciseness on ``security_and_parser_hardening`` to preserve
+    full unconstrained security reasoning and prevent security regressions.
+    """
+    return str(track).strip() != SECURITY_UNCONSTRAINED_TRACK
+
+
+def resolve_arm_prompt_config(
+    arm_id: str,
+    task: GoldTask,
+    *,
+    l5_ctx: dict[str, Any],
+    l6_ctx: dict[str, Any],
+    base_max_tokens: int = 1536,
+) -> dict[str, Any]:
+    """Resolve system prompt, user prompt, token budget, conciseness flag, and retry policy."""
+    sys_prompt = BASE_SYSTEM_PROMPT
+    user_prompt = f"Target language: {task.language}\n\n{task.prompt}"
+    max_toks = int(base_max_tokens)
+    conciseness_applied = False
+    verifier_retry = arm_id in VERIFIER_RETRY_ARMS
+
+    if arm_id == "arm3_l5_steering_and_conciseness":
+        sys_prompt = L5_STEERING_SYSTEM_PROMPT
+        max_toks = int(l5_ctx.get("max_tokens_budget", 1024))
+        conciseness_applied = True
+    elif arm_id == "arm4_l6_moe_donor_augmented":
+        hint = (l6_ctx.get("hints_by_track") or {}).get(task.track, "")
+        user_prompt = (
+            f"Target language: {task.language}\n"
+            f"Domain guidance ({l6_ctx.get('top_antipattern', 'edge_guards')}): {hint}\n\n"
+            f"{task.prompt}"
+        )
+    elif arm_id == ARM5_ID:
+        if arm5_uses_conciseness_for_track(task.track):
+            sys_prompt = L5_DOMAIN_GATED_CONCISE_SYSTEM_PROMPT
+            max_toks = int(l5_ctx.get("max_tokens_budget", 1024))
+            conciseness_applied = True
+        else:
+            # Strictly unconstrained security reasoning on security_and_parser_hardening
+            sys_prompt = BASE_SYSTEM_PROMPT
+            max_toks = int(base_max_tokens)
+            conciseness_applied = False
+
+    return {
+        "system_prompt": sys_prompt,
+        "user_prompt": user_prompt,
+        "max_tokens": max_toks,
+        "conciseness_applied": conciseness_applied,
+        "verifier_retry": verifier_retry,
+    }
 
 L6_TRACK_FAILURE_HINTS: dict[str, str] = {
     "python_algorithms_and_edge_guards": (
@@ -330,8 +409,10 @@ def discover_dev_tokens(ready_json: Path = DEFAULT_READY_JSON_PATH) -> tuple[str
     bearer = os.environ.get("INKLING_DEV_BEARER_TOKEN") or os.environ.get("OPENAI_API_KEY")
     operator = os.environ.get("INKLING_DEV_OPERATOR_TOKEN") or os.environ.get("CERE_OPERATOR_TOKEN")
     data = _read_json_optional(ready_json)
+    if data is None and Path(ready_json) == DEFAULT_READY_JSON_PATH:
+        data = _read_json_optional(Path("/run/cere-inkling-dev/ready.json"))
     if data:
-        bearer = bearer or data.get("bearer_token") or data.get("token") or data.get("api_key")
+        bearer = bearer or data.get("token") or data.get("bearer_token") or data.get("api_key")
         operator = operator or data.get("operator_token") or data.get("admin_token")
     return (
         str(bearer).strip() if bearer else None,
@@ -585,6 +666,19 @@ def _offline_candidate_for_arm(
         code = task.reference_solution if bucket < 5 else task.buggy_mutant
         return code, 21.0
 
+    if arm_id == ARM5_ID:
+        # RSI Hybrid H4: Domain-gated L5 conciseness on non-security tracks + verifier-feedback retry.
+        if arm5_uses_conciseness_for_track(task.track):
+            if prior_error is not None and bucket in (7, 8):
+                return task.reference_solution, 16.0
+            code = task.reference_solution if bucket < 7 else task.buggy_mutant
+            return code, 12.5
+        # Strictly unconstrained security reasoning + verifier-feedback retry on security_and_parser_hardening
+        if prior_error is not None and bucket in (5, 6, 7):
+            return task.reference_solution, 22.0
+        code = task.reference_solution if bucket < 5 else task.buggy_mutant
+        return code, 18.0
+
     return task.buggy_mutant, 20.0
 
 
@@ -682,13 +776,22 @@ def _eval_single_arm(
         for idx, task in enumerate(tasks):
             t_task0 = time.monotonic()
             attempts = 1
+            prompt_cfg = resolve_arm_prompt_config(
+                arm_id,
+                task,
+                l5_ctx=l5_ctx,
+                l6_ctx=l6_ctx,
+            )
+            conciseness_applied = bool(prompt_cfg["conciseness_applied"])
+            uses_verifier_retry = bool(prompt_cfg["verifier_retry"])
+
             if custom_arm_solver is not None:
                 code, gen_ms = custom_arm_solver(arm_id, task, None)
                 grade = grade_gold_task(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
                 model_gpu_sec += max(0.0, float(gen_ms)) / 1000.0
-                if arm_id == "arm1_library_a_mcp_tools" and not grade.passed and not grade.skipped:
+                if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
                     code2, gen_ms2 = custom_arm_solver(arm_id, task, grade.error_summary or grade.status)
                     grade = grade_gold_task(
@@ -701,7 +804,7 @@ def _eval_single_arm(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
                 model_gpu_sec += sim_ms / 1000.0
-                if arm_id == "arm1_library_a_mcp_tools" and not grade.passed and not grade.skipped:
+                if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
                     code2, sim_ms2 = _offline_candidate_for_arm(
                         arm_id, task, idx, prior_error=grade.error_summary or grade.status
@@ -712,19 +815,9 @@ def _eval_single_arm(
                     model_gpu_sec += sim_ms2 / 1000.0
             else:
                 assert client is not None
-                sys_prompt = BASE_SYSTEM_PROMPT
-                max_toks = 1536
-                user_prompt = f"Target language: {task.language}\n\n{task.prompt}"
-                if arm_id == "arm3_l5_steering_and_conciseness":
-                    sys_prompt = L5_STEERING_SYSTEM_PROMPT
-                    max_toks = int(l5_ctx.get("max_tokens_budget", 1024))
-                elif arm_id == "arm4_l6_moe_donor_augmented":
-                    hint = (l6_ctx.get("hints_by_track") or {}).get(task.track, "")
-                    user_prompt = (
-                        f"Target language: {task.language}\n"
-                        f"Domain guidance ({l6_ctx.get('top_antipattern', 'edge_guards')}): {hint}\n\n"
-                        f"{task.prompt}"
-                    )
+                sys_prompt = str(prompt_cfg["system_prompt"])
+                max_toks = int(prompt_cfg["max_tokens"])
+                user_prompt = str(prompt_cfg["user_prompt"])
 
                 code, gen_ms, _err = client.chat_completion(
                     system_prompt=sys_prompt,
@@ -737,8 +830,8 @@ def _eval_single_arm(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
 
-                # Arm 1: Library A verifier-feedback repair retry using REAL compiler/runtime stderr!
-                if arm_id == "arm1_library_a_mcp_tools" and not grade.passed and not grade.skipped:
+                # Arm 1 & Arm 5: verifier-feedback repair retry using REAL compiler/runtime stderr!
+                if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
                     repair_prompt = (
                         f"Target language: {task.language}\n\n{task.prompt}\n\n"
@@ -747,7 +840,7 @@ def _eval_single_arm(
                         f"Fix the bug and return ONLY the corrected complete code inside one fenced code block."
                     )
                     code2, gen_ms2, _err2 = client.chat_completion(
-                        system_prompt=BASE_SYSTEM_PROMPT,
+                        system_prompt=sys_prompt,
                         user_prompt=repair_prompt,
                         language=task.language,
                         max_tokens=max_toks,
@@ -768,6 +861,7 @@ def _eval_single_arm(
                     "skipped": grade.skipped,
                     "status": grade.status,
                     "attempts": attempts,
+                    "conciseness_applied": conciseness_applied,
                     "latency_ms": wall_task_ms,
                     "verifier_latency_ms": grade.latency_ms,
                     "error_summary": grade.error_summary[:200],
@@ -824,8 +918,10 @@ def _eval_single_arm(
 
 def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     """Render strictly Eastern Time Markdown report (`FIVE_ARM_ABLATION_REPORT.md`), ZERO UTC strings."""
+    active_arms = [a for a in ARM_ORDER if a in results.get("arms", {})]
+    arm_count = len(active_arms)
     lines: list[str] = [
-        "# CERE-Gold-100 Controlled 5-Arm Empirical Ablation Report",
+        f"# CERE-Gold-100 Controlled {arm_count}-Arm Empirical Ablation Report",
         "",
         f"- **Generated (ET):** `{results['generated_at_et']}`",
         f"- **Mode:** `{results['mode']}`",
@@ -833,14 +929,15 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         f"- **Benchmark:** `CERE-Gold-100` (subset `{results['subset_size']}/{results['full_suite_size']}`)",
         f"- **Immutable Suite Seal (SHA-256):** `{results['gold_100_seal_digest']}`",
         f"- **rustc Available:** `{results['rustc_available']}`",
+        f"- **Arm 5 Included (`{ARM5_ID}`):** `{ARM5_ID in active_arms}` (conciseness strictly OFF on `{SECURITY_UNCONSTRAINED_TRACK}`)",
         f"- **Pruning Efficiency Threshold:** `delta_pass@1 / GPU-hr >= +{results['min_delta_pass_per_gpu_hr']:.2f}` (`+1%/GPU-hr`) AND non-regressive",
         "",
-        "## 1. Head-to-Head 5-Arm Summary (vs Arm 0 Baseline)",
+        f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Arm 0 Baseline)",
         "",
         "| Arm | pass@1 | Pass/Eval | Delta pass@1 | GPU-sec | Delta/GPU-hr | McNemar p (2-sided) | Wins/Reg | Verdict |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
-    for arm_id in ARM_ORDER:
+    for arm_id in active_arms:
         arm = results["arms"][arm_id]
         mc = arm.get("mcnemar") or {}
         pr = arm.get("pruning") or {}
@@ -860,13 +957,13 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
             "",
             "## 2. Per-Track Real Compiler/Subprocess pass@1 Breakdown",
             "",
-            "| Track | " + " | ".join(f"`{a}`" for a in ARM_ORDER) + " |",
-            "| --- | " + " | ".join("---:" for _ in ARM_ORDER) + " |",
+            "| Track | " + " | ".join(f"`{a}`" for a in active_arms) + " |",
+            "| --- | " + " | ".join("---:" for _ in active_arms) + " |",
         ]
     )
     for tr in GOLD_100_TRACKS:
         vals = []
-        for arm_id in ARM_ORDER:
+        for arm_id in active_arms:
             v = results["arms"][arm_id]["per_track_pass_at_1"].get(tr)
             vals.append(f"`{v:.3f}`" if isinstance(v, (int, float)) else "`n/a`")
         lines.append(f"| `{tr}` | " + " | ".join(vals) + " |")
@@ -877,7 +974,7 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     lines.append(f"- **KEEP_WINNER ({len(keepers)}):** {', '.join(f'`{a}`' for a in keepers) if keepers else '_none_'}")
     lines.append(f"- **KILL_UNDERPERFORMER ({len(killed)}):** {', '.join(f'`{a}`' for a in killed) if killed else '_none_'}")
     lines.append("")
-    for arm_id in ARM_ORDER[1:]:
+    for arm_id in active_arms[1:]:
         arm = results["arms"][arm_id]
         pr = arm["pruning"]
         lines.append(
@@ -890,6 +987,18 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     lines.append("- Prod GPU 1 (`:18307`) guard: **ENFORCED (hard-blocked)**")
     lines.append(f"- Arm 0 EditSwap pre-reset audit: `{json.dumps(arm0_audit, sort_keys=True)}`")
     lines.append(f"- Arm 2 EditSwap ON/OFF `finally:` rollback audit: `{json.dumps(arm2_audit, sort_keys=True)}`")
+    if ARM5_ID in results["arms"]:
+        arm5_rows = results["arms"][ARM5_ID].get("task_results") or []
+        sec_concise = sum(
+            1 for r in arm5_rows if r.get("track") == SECURITY_UNCONSTRAINED_TRACK and r.get("conciseness_applied")
+        )
+        non_sec_concise = sum(
+            1 for r in arm5_rows if r.get("track") != SECURITY_UNCONSTRAINED_TRACK and r.get("conciseness_applied")
+        )
+        lines.append(
+            f"- Arm 5 domain-gated conciseness audit: `security_concise_count={sec_concise}` (MUST be `0`), "
+            f"`non_security_concise_count={non_sec_concise}`"
+        )
     lines.append("")
 
     report = "\n".join(lines)
@@ -914,10 +1023,11 @@ def run_five_arm_ablation(
     min_delta_pass_per_gpu_hr: float = MIN_DELTA_PASS_PER_GPU_HR,
     subprocess_timeout_sec: float = MAX_SUBPROCESS_TIMEOUT_SEC,
     live_timeout_sec: float = 45.0,
+    include_arm5: bool = True,
     custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None = None,
     tasks_override: Sequence[GoldTask] | None = None,
 ) -> dict[str, Any]:
-    """Run controlled 5-arm empirical ablation on CERE-Gold-100 and emit all artifacts."""
+    """Run controlled multi-arm empirical ablation (Arms 0..4 + RSI Hybrid Arm 5) on CERE-Gold-100."""
     if mode not in ("live", "offline"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'live' or 'offline'")
 
@@ -946,9 +1056,10 @@ def run_five_arm_ablation(
             timeout_sec=live_timeout_sec,
         )
 
+    active_arms: tuple[str, ...] = ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
     setup_map = dict(arm_setup_gpu_seconds or {})
     outcomes: dict[str, ArmOutcome] = {}
-    for arm_id in ARM_ORDER:
+    for arm_id in active_arms:
         outcomes[arm_id] = _eval_single_arm(
             arm_id=arm_id,
             tasks=eval_tasks,
@@ -970,7 +1081,7 @@ def run_five_arm_ablation(
     keep_winners: list[str] = []
     kill_underperformers: list[str] = []
 
-    for arm_id in ARM_ORDER:
+    for arm_id in active_arms:
         arm = outcomes[arm_id]
         arm_vec = [bool(r["passed"]) for r in arm.task_results if not r["skipped"]]
         arm.delta_pass_at_1 = round(arm.pass_at_1 - arm0.pass_at_1, 6)
@@ -1007,6 +1118,8 @@ def run_five_arm_ablation(
         "dev_base_url": dev_base_url,
         "model_id": model_id,
         "edit_name": edit_name,
+        "include_arm5": bool(include_arm5),
+        "active_arms": list(active_arms),
         "gold_100_seal_digest": seal,
         "full_suite_size": len(full_suite),
         "subset_size": len(eval_tasks),
@@ -1015,7 +1128,7 @@ def run_five_arm_ablation(
         "min_delta_pass_per_gpu_hr": min_delta_pass_per_gpu_hr,
         "l5_steering_context": l5_ctx,
         "l6_donor_context": {k: v for k, v in l6_ctx.items() if k != "hints_by_track"},
-        "arms": {aid: outcomes[aid].to_dict() for aid in ARM_ORDER},
+        "arms": {aid: outcomes[aid].to_dict() for aid in active_arms},
         "pruning_summary": {
             "baseline_arm": "arm0_base_inkling",
             "baseline_pass_at_1": arm0.pass_at_1,
@@ -1057,7 +1170,9 @@ def run_five_arm_ablation(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Controlled 5-Arm Head-to-Head Empirical Ablation on CERE-Gold-100")
+    p = argparse.ArgumentParser(
+        description="Controlled Head-to-Head Empirical Ablation (Arms 0..4 + RSI Hybrid Arm 5) on CERE-Gold-100"
+    )
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for ablation artifacts")
     p.add_argument("--mode", choices=("offline", "live"), default="offline", help="Execution mode")
     p.add_argument("--subset", type=int, default=20, help="Track-stratified task subset size (1..100)")
@@ -1066,6 +1181,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--edit-name", type=str, default=DEFAULT_EDIT_NAME, help="EditSwap adapter slot name for Arm 2")
     p.add_argument("--nas-dir", type=Path, default=DEFAULT_NAS_HARVEST_DIR, help="Read-only NAS harvest directory")
     p.add_argument("--queue-path", type=Path, default=None, help="Optional active mining queue JSON path for Arm 4")
+    p.add_argument(
+        "--include-arm5",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include RSI Hybrid Arm 5 (domain-gated conciseness + verifier-feedback retry; default: True)",
+    )
     p.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON summary to stdout")
     return p
 
@@ -1081,13 +1202,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         edit_name=args.edit_name,
         nas_dir=args.nas_dir,
         active_mining_queue_path=args.queue_path,
+        include_arm5=bool(args.include_arm5),
     )
     if args.emit_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
         ps = res["pruning_summary"]
         print(
-            f"[5-Arm Ablation mode={res['mode']} subset={res['subset_size']}] "
+            f"[{len(res['active_arms'])}-Arm Ablation mode={res['mode']} subset={res['subset_size']}] "
             f"baseline={ps['baseline_pass_at_1']:.4f} "
             f"KEEP={ps['keep_winners']} KILL={ps['kill_underperformers']} "
             f"report={res['artifact_paths']['report']} at {res['generated_at_et']}"
