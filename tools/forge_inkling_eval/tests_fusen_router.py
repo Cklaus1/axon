@@ -392,5 +392,89 @@ class PrefixCanonicalizeTests(unittest.TestCase):
         self.assertEqual(fr.PREFIX_CANON_STATS["prefix_keys_sorted_count"], before["prefix_keys_sorted_count"] + 1)
 
 
+class OpenAIToolTranslationTests(unittest.TestCase):
+    def test_anthropic_to_openai_tools_and_multi_turn_messages(self):
+        body = {
+            "system": "You are a coder.",
+            "tools": [
+                {
+                    "name": "write_file",
+                    "description": "Write file",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "write_file"},
+            "messages": [
+                {"role": "user", "content": "Create a.txt"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Writing now."},
+                        {"type": "tool_use", "id": "toolu_1", "name": "write_file", "input": {"path": "a.txt"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "ok"}]},
+                    ],
+                },
+            ],
+        }
+        oai_tools = fr._anthropic_to_openai_tools(body)
+        self.assertEqual(len(oai_tools), 1)
+        self.assertEqual(oai_tools[0]["type"], "function")
+        self.assertEqual(oai_tools[0]["function"]["name"], "write_file")
+        self.assertEqual(
+            fr._anthropic_to_openai_tool_choice(body),
+            {"type": "function", "function": {"name": "write_file"}},
+        )
+
+        msgs = fr._anthropic_to_openai_messages(body)
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[2]["role"], "assistant")
+        self.assertEqual(msgs[2]["tool_calls"][0]["id"], "toolu_1")
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "write_file")
+        self.assertEqual(msgs[3]["role"], "tool")
+        self.assertEqual(msgs[3]["tool_call_id"], "toolu_1")
+        self.assertEqual(msgs[3]["content"], "ok")
+
+    def test_openai_tool_calls_to_anthropic_json_and_sse(self):
+        tcs = [
+            {
+                "id": "call_abc",
+                "type": "function",
+                "function": {"name": "write_file", "arguments": '{"path":"hello.txt","content":"hi"}'},
+            }
+        ]
+        anth = fr._build_anthropic_response(
+            "claude-fusen-local", "", "tr-1", "tier_2_megapc_5090", 292, 120, 0,
+            tool_calls=tcs, finish_reason="tool_calls",
+        )
+        self.assertEqual(anth["stop_reason"], "tool_use")
+        self.assertEqual(anth["content"][0]["type"], "tool_use")
+        self.assertEqual(anth["content"][0]["name"], "write_file")
+        self.assertEqual(anth["content"][0]["input"], {"path": "hello.txt", "content": "hi"})
+
+        sse = fr._anthropic_to_sse(anth).decode("utf-8")
+        self.assertIn('"type": "tool_use"', sse)
+        self.assertIn('"type": "input_json_delta"', sse)
+        self.assertIn('"stop_reason": "tool_use"', sse)
+
+        oai = fr._build_openai_response(
+            "fusen-local", "", "tr-1", "tier_2_megapc_5090", 292, 120, 0,
+            tool_calls=tcs, finish_reason="tool_calls",
+        )
+        self.assertEqual(oai["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(oai["choices"][0]["message"]["tool_calls"][0]["id"], "call_abc")
+        oai_sse = fr._openai_to_sse(oai).decode("utf-8")
+        self.assertIn('"tool_calls"', oai_sse)
+        self.assertIn('"finish_reason": "tool_calls"', oai_sse)
+
+
 if __name__ == "__main__":
     unittest.main()

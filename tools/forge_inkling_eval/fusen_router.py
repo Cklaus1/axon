@@ -421,10 +421,76 @@ def _convert_image_block_to_openai(b: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _flatten_tool_result_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, dict):
+                parts.append(json.dumps(item, ensure_ascii=False))
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _anthropic_to_openai_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert Anthropic `tools[]` (or passthrough OpenAI `tools[]`) into OpenAI function tools."""
+    raw_tools = body.get("tools")
+    if not isinstance(raw_tools, list) or not raw_tools:
+        return []
+    out: list[dict[str, Any]] = []
+    for t in raw_tools:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            out.append(t)
+            continue
+        name = str(t.get("name") or "").strip()
+        if not name:
+            continue
+        fn_obj: dict[str, Any] = {
+            "name": name,
+            "parameters": t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {"type": "object", "properties": {}},
+        }
+        desc = t.get("description")
+        if isinstance(desc, str) and desc:
+            fn_obj["description"] = desc
+        out.append({"type": "function", "function": fn_obj})
+    return out
+
+
+def _anthropic_to_openai_tool_choice(body: dict[str, Any]) -> Any:
+    tc = body.get("tool_choice")
+    if tc is None:
+        return None
+    if isinstance(tc, str):
+        return tc
+    if isinstance(tc, dict):
+        t = str(tc.get("type") or "").lower()
+        if t == "auto":
+            return "auto"
+        if t == "any":
+            return "required"
+        if t == "none":
+            return "none"
+        if t == "tool" and tc.get("name"):
+            return {"type": "function", "function": {"name": str(tc["name"])}}
+        if t == "function" and isinstance(tc.get("function"), dict):
+            return tc
+    return None
+
+
 def _anthropic_to_openai_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     """
     Convert Anthropic `/v1/messages` payload (`system` + `messages[]`) into OpenAI `messages[]`,
-    faithfully preserving image blocks (`image` -> OpenAI `image_url` data URI).
+    faithfully preserving image blocks (`image` -> OpenAI `image_url` data URI), assistant
+    `tool_use` blocks -> OpenAI `tool_calls`, and user `tool_result` blocks -> `role: "tool"`.
     """
     out: list[dict[str, Any]] = []
     sys_p = body.get("system")
@@ -442,34 +508,63 @@ def _anthropic_to_openai_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(c, str):
             out.append({"role": role, "content": c})
         elif isinstance(c, list):
-            has_img = any(
-                isinstance(b, dict) and b.get("type") in ("image", "image_url", "input_image")
-                for b in c
-            )
-            if has_img:
-                mm_parts: list[dict[str, Any]] = []
-                for b in c:
+            if role == "assistant":
+                text_parts: list[str] = []
+                oai_tcs: list[dict[str, Any]] = []
+                for idx, b in enumerate(c):
                     if not isinstance(b, dict):
                         continue
                     btype = b.get("type")
                     if btype == "text":
+                        text_parts.append(str(b.get("text", "")))
+                    elif btype == "tool_use":
+                        tc_id = str(b.get("id") or f"call_{uuid.uuid4().hex[:12]}")
+                        tc_name = str(b.get("name") or "")
+                        tc_input = b.get("input")
+                        args_str = tc_input if isinstance(tc_input, str) else json.dumps(tc_input if tc_input is not None else {}, ensure_ascii=False)
+                        oai_tcs.append({
+                            "id": tc_id,
+                            "index": idx,
+                            "type": "function",
+                            "function": {"name": tc_name, "arguments": args_str},
+                        })
+                msg_obj: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts) if text_parts else (None if oai_tcs else "")}
+                if oai_tcs:
+                    msg_obj["tool_calls"] = oai_tcs
+                out.append(msg_obj)
+                continue
+
+            # User message: emit `tool_result` blocks as OpenAI `role: "tool"` messages
+            tool_results = [b for b in c if isinstance(b, dict) and b.get("type") == "tool_result"]
+            other_blocks = [b for b in c if isinstance(b, dict) and b.get("type") != "tool_result"]
+            for tr in tool_results:
+                out.append({
+                    "role": "tool",
+                    "tool_call_id": str(tr.get("tool_use_id") or ""),
+                    "content": _flatten_tool_result_content(tr.get("content")),
+                })
+            if not other_blocks:
+                continue
+
+            has_img = any(
+                b.get("type") in ("image", "image_url", "input_image")
+                for b in other_blocks
+            )
+            if has_img:
+                mm_parts: list[dict[str, Any]] = []
+                for b in other_blocks:
+                    btype = b.get("type")
+                    if btype == "text":
                         mm_parts.append({"type": "text", "text": str(b.get("text", ""))})
-                    elif btype == "tool_result":
-                        mm_parts.append({"type": "text", "text": str(b.get("content", ""))})
                     elif btype in ("image", "image_url", "input_image"):
                         conv = _convert_image_block_to_openai(b)
                         if conv is not None:
                             mm_parts.append(conv)
                 out.append({"role": role, "content": mm_parts})
             else:
-                parts = []
-                for b in c:
-                    if isinstance(b, dict):
-                        if b.get("type") == "text":
-                            parts.append(str(b.get("text", "")))
-                        elif b.get("type") == "tool_result":
-                            parts.append(str(b.get("content", "")))
-                out.append({"role": role, "content": "\n".join(parts)})
+                parts = [str(b.get("text", "")) for b in other_blocks if b.get("type") == "text"]
+                if parts:
+                    out.append({"role": role, "content": "\n".join(parts)})
     return out
 
 
@@ -1738,6 +1833,23 @@ def derive_session_affinity_key(hdrs: dict[str, Any] | None, body: dict[str, Any
     return hashlib.sha256((system_prefix + first_user).encode("utf-8")).hexdigest()[:16]
 
 
+def _parse_oai_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"value": parsed}
+        except Exception:
+            return {"raw": raw_args}
+    return {}
+
+
 def _build_anthropic_response(
     model: str,
     text: str,
@@ -1746,6 +1858,8 @@ def _build_anthropic_response(
     in_tok: int = 0,
     out_tok: int = 0,
     cache_read_tok: int = 0,
+    tool_calls: list[dict[str, Any]] | None = None,
+    finish_reason: str | None = None,
 ) -> dict[str, Any]:
     usage: dict[str, Any] = {
         "input_tokens": max(0, in_tok - cache_read_tok) if cache_read_tok > 0 else in_tok,
@@ -1753,13 +1867,38 @@ def _build_anthropic_response(
     }
     if cache_read_tok > 0:
         usage["cache_read_input_tokens"] = cache_read_tok
+    content: list[dict[str, Any]] = []
+    if text or not tool_calls:
+        content.append({"type": "text", "text": text})
+    if tool_calls:
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or tc.get("name") or "")
+            if not name:
+                continue
+            tc_id = str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:16]}")
+            args = _parse_oai_tool_args(fn.get("arguments") if "arguments" in fn else tc.get("input"))
+            content.append({
+                "type": "tool_use",
+                "id": tc_id,
+                "name": name,
+                "input": args,
+            })
+    if any(b.get("type") == "tool_use" for b in content):
+        stop_reason = "tool_use"
+    elif finish_reason == "length":
+        stop_reason = "max_tokens"
+    else:
+        stop_reason = "end_turn"
     return {
         "id": f"msg_fusen_{uuid.uuid4().hex[:16]}",
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": text}],
-        "stop_reason": "end_turn",
+        "content": content,
+        "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": usage,
         "fusen_meta": {
@@ -1777,6 +1916,8 @@ def _build_openai_response(
     in_tok: int = 0,
     out_tok: int = 0,
     cache_read_tok: int = 0,
+    tool_calls: list[dict[str, Any]] | None = None,
+    finish_reason: str | None = None,
 ) -> dict[str, Any]:
     usage: dict[str, Any] = {
         "prompt_tokens": in_tok,
@@ -1785,6 +1926,10 @@ def _build_openai_response(
     }
     if cache_read_tok > 0:
         usage["prompt_tokens_details"] = {"cached_tokens": cache_read_tok}
+    msg: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    eff_finish = finish_reason or ("tool_calls" if tool_calls else "stop")
     return {
         "id": f"chatcmpl_fusen_{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
@@ -1793,8 +1938,8 @@ def _build_openai_response(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
+                "message": msg,
+                "finish_reason": eff_finish,
             }
         ],
         "usage": usage,
@@ -1806,19 +1951,49 @@ def _build_openai_response(
 
 
 def _anthropic_to_sse(resp_obj: dict[str, Any]) -> bytes:
-    """Wrap a synthetic Tier-0 (WASM/Memo) Anthropic response into valid Anthropic SSE events."""
-    text = ""
-    for b in resp_obj.get("content", []):
-        if isinstance(b, dict) and b.get("type") == "text":
-            text += str(b.get("text", ""))
-    events = [
+    """Wrap an Anthropic response (text and/or tool_use blocks) into valid Anthropic SSE events."""
+    events: list[tuple[str, dict[str, Any]]] = [
         ("message_start", {"type": "message_start", "message": {**resp_obj, "content": []}}),
-        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
-        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": resp_obj.get("usage", {})}),
-        ("message_stop", {"type": "message_stop"}),
     ]
+    blocks = resp_obj.get("content") or []
+    if not blocks:
+        blocks = [{"type": "text", "text": ""}]
+    for idx, b in enumerate(blocks):
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "tool_use":
+            events.append((
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": str(b.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+                        "name": str(b.get("name") or ""),
+                        "input": {},
+                    },
+                },
+            ))
+            partial_json = json.dumps(b.get("input") if isinstance(b.get("input"), dict) else {}, ensure_ascii=False)
+            events.append((
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "input_json_delta", "partial_json": partial_json},
+                },
+            ))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        else:
+            text = str(b.get("text", ""))
+            events.append(("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}}))
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": text}}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+    stop_reason = str(resp_obj.get("stop_reason") or "end_turn")
+    events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": resp_obj.get("usage", {})}))
+    events.append(("message_stop", {"type": "message_stop"}))
     out = []
     for ev, data in events:
         out.append(f"event: {ev}\ndata: {json.dumps(data)}\n\n")
@@ -1826,21 +2001,36 @@ def _anthropic_to_sse(resp_obj: dict[str, Any]) -> bytes:
 
 
 def _openai_to_sse(resp_obj: dict[str, Any]) -> bytes:
-    """Wrap a synthetic Tier-0 (WASM/Memo) OpenAI response into valid OpenAI SSE chunks."""
-    text = resp_obj["choices"][0]["message"]["content"]
+    """Wrap an OpenAI response (content and/or tool_calls) into valid OpenAI SSE chunks."""
+    choice = resp_obj["choices"][0]
+    msg = choice["message"]
+    finish_reason = choice.get("finish_reason") or "stop"
+    delta: dict[str, Any] = {"role": "assistant"}
+    if msg.get("content") is not None:
+        delta["content"] = msg["content"]
+    if msg.get("tool_calls"):
+        delta["tool_calls"] = [
+            {
+                "index": i,
+                "id": tc.get("id", f"call_{i}"),
+                "type": tc.get("type", "function"),
+                "function": tc.get("function", {}),
+            }
+            for i, tc in enumerate(msg["tool_calls"])
+        ]
     chunk1 = {
         "id": resp_obj["id"],
         "object": "chat.completion.chunk",
         "created": resp_obj["created"],
         "model": resp_obj["model"],
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
     }
     chunk2 = {
         "id": resp_obj["id"],
         "object": "chat.completion.chunk",
         "created": resp_obj["created"],
         "model": resp_obj["model"],
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
         "usage": resp_obj.get("usage", {}),
     }
     return f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n".encode("utf-8")
@@ -2616,13 +2806,19 @@ class FusenRouterEngine:
         is_stream: bool,
     ) -> tuple[int, str, bytes]:
         oai_msgs = _anthropic_to_openai_messages(clean_body) if api_shape == "anthropic" else (clean_body.get("messages") or [])
-        oai_payload = {
+        oai_tools = _anthropic_to_openai_tools(clean_body)
+        oai_tool_choice = _anthropic_to_openai_tool_choice(clean_body)
+        oai_payload: dict[str, Any] = {
             "model": model,
             "messages": oai_msgs,
-            "max_tokens": int(clean_body.get("max_tokens") or 2048),
+            "max_tokens": int(clean_body.get("max_tokens") or (4096 if oai_tools else 2048)),
             "temperature": float(clean_body.get("temperature", 0.2)),
             "stream": False,
         }
+        if oai_tools:
+            oai_payload["tools"] = oai_tools
+            if oai_tool_choice is not None:
+                oai_payload["tool_choice"] = oai_tool_choice
         hdrs = {"Content-Type": "application/json", fg.TRACE_HEADER_NAME: trace_id}
         if api_key:
             hdrs["Authorization"] = f"Bearer {api_key}"
@@ -2638,17 +2834,41 @@ class FusenRouterEngine:
         if status >= 400:
             raise RuntimeError(f"HTTP Error {status}: {raw_resp.decode('utf-8', errors='ignore')[:200]}")
         oai_resp = json.loads(raw_resp.decode("utf-8"))
-        txt = str(oai_resp.get("choices", [{}])[0].get("message", {}).get("content", ""))
+        choice0 = (oai_resp.get("choices") or [{}])[0]
+        msg0 = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+        txt = str(msg0.get("content") or "")
+        raw_tcs = msg0.get("tool_calls") if isinstance(msg0.get("tool_calls"), list) else None
+        finish_reason = choice0.get("finish_reason")
         u = oai_resp.get("usage") or {}
         in_t = int(u.get("prompt_tokens") or 0)
         out_t = int(u.get("completion_tokens") or 0)
         ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
         cache_read_t = int(ptd.get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
         if api_shape == "anthropic":
-            out_obj = _build_anthropic_response(requested_model, txt, trace_id, tier, in_t, out_t, cache_read_t)
+            out_obj = _build_anthropic_response(
+                requested_model,
+                txt,
+                trace_id,
+                tier,
+                in_t,
+                out_t,
+                cache_read_t,
+                tool_calls=raw_tcs,
+                finish_reason=finish_reason,
+            )
             raw = _anthropic_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
         else:
-            out_obj = _build_openai_response(requested_model, txt, trace_id, tier, in_t, out_t, cache_read_t)
+            out_obj = _build_openai_response(
+                requested_model,
+                txt,
+                trace_id,
+                tier,
+                in_t,
+                out_t,
+                cache_read_t,
+                tool_calls=raw_tcs,
+                finish_reason=finish_reason,
+            )
             raw = _openai_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
         return 200, ("text/event-stream" if is_stream else "application/json"), raw
 
@@ -3728,7 +3948,7 @@ class FusenRouterEngine:
                         stream_writer=stream_writer if is_stream else None,
                         response_headers=stream_resp_hdrs,
                     )
-                    if not already_streamed and code in (429, 529):
+                    if not already_streamed and code in (429, 502, 503, 504, 529):
                         raise _UpstreamOverloadedError(code, raw.decode("utf-8", errors="ignore")[:160])
                     with self._lock:
                         self.stats["tier1_inkling_gpu0"] += 1
