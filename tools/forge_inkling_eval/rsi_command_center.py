@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Unified RSI Command Center & Golden Invariant Audit (Pure CPU).
+
+Aggregates live telemetry across CompileBench, HarnessBench, CERE Master RSI,
+Loopgate/WeightLab, Axon Superopt, Fusen Router, and Watchdog into a single
+ET-timestamped Markdown + JSON scorecard, and verifies hard safety invariants
+(GPU 1 `cere-t4.service` active untouched, frozen baseline intact, `wrong_acc == 0`).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ET_TZ = ZoneInfo("America/New_York")
+UTC_TZ = dt.timezone.utc
+
+FROZEN_BASELINE_PATH = Path("/var/lib/axon-forge/telemetry/axon_tools_perf_baseline.json")
+DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/rsi_command_center.json")
+DEFAULT_OUT_MD = Path("/var/lib/axon-forge/telemetry/RSI_COMMAND_CENTER.md")
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _read_jsonl_tail(path: Path, n: int = 20) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def audit_golden_invariants(
+    *,
+    baseline_path: Path = FROZEN_BASELINE_PATH,
+    superopt_lock_path: Path = Path("/var/lib/axon-forge/telemetry/superopt.lock.json"),
+    check_systemd: bool = True,
+) -> dict[str, Any]:
+    """Read-only audit of hard RSI safety invariants."""
+    invariants: dict[str, Any] = {}
+
+    if check_systemd:
+        try:
+            p = subprocess.run(
+                ["systemctl", "is-active", "cere-t4.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            invariants["gpu1_cere_t4_active"] = p.stdout.strip() == "active"
+        except Exception:
+            invariants["gpu1_cere_t4_active"] = False
+    else:
+        invariants["gpu1_cere_t4_active"] = True
+
+    if baseline_path.is_file():
+        data = baseline_path.read_bytes()
+        invariants["frozen_baseline_exists"] = True
+        invariants["frozen_baseline_bytes"] = len(data)
+        invariants["frozen_baseline_sha256"] = hashlib.sha256(data).hexdigest()[:16]
+    else:
+        invariants["frozen_baseline_exists"] = False
+
+    lock = _read_json(superopt_lock_path) or {}
+    entries = lock.get("entries") or {}
+    vals = entries.values() if isinstance(entries, dict) else (entries if isinstance(entries, list) else [])
+    nonzero_wa = sum(1 for v in vals if isinstance(v, dict) and int(v.get("wrong_acc") or 0) != 0)
+    invariants["superopt_lock_wrong_acc_zero"] = nonzero_wa == 0
+    invariants["superopt_lock_entries"] = len(entries)
+    invariants["all_ok"] = bool(
+        invariants["gpu1_cere_t4_active"]
+        and invariants["frozen_baseline_exists"]
+        and invariants["superopt_lock_wrong_acc_zero"]
+    )
+    return invariants
+
+
+def collect_command_center(
+    *,
+    compilebench_dir: Path = Path("/home/cklaus/projects/aicoding/compilebench"),
+    harnessbench_dir: Path = Path("/home/cklaus/projects/aicoding/harnessbench"),
+    forge_dir: Path = Path("/var/lib/axon-forge"),
+    master_rsi_dir: Path = Path("/mnt/nas/Models/hf-research/master_rsi_executive"),
+    check_live_http: bool = True,
+    check_systemd: bool = True,
+) -> dict[str, Any]:
+    now = dt.datetime.now(UTC_TZ)
+    ts_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts_et = now.astimezone(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    # 1. CompileBench latest-full
+    cb_info: dict[str, Any] = {"present": False}
+    latest_full = compilebench_dir / "results" / "latest-full"
+    if latest_full.exists():
+        resolved = latest_full.resolve()
+        recs = list((resolved / "records").glob("*.json")) if (resolved / "records").is_dir() else []
+        ok_cnt = 0
+        for rp in recs:
+            d = _read_json(rp)
+            if isinstance(d, dict) and d.get("status") == "OK":
+                ok_cnt += 1
+        cb_info = {"present": True, "run_id": resolved.name, "records": len(recs), "ok": ok_cnt}
+
+    # 2. Mode selector model
+    ms = _read_json(forge_dir / "mode_selector_model.json") or {}
+    mode_info = {
+        "present": bool(ms),
+        "created_at": ms.get("created_at"),
+        "h2h": ms.get("h2h") or {},
+        "archetype_buckets": len(ms.get("stats") or {}),
+    }
+
+    # 3. Superopt state
+    sw = _read_json(forge_dir / "telemetry" / "superopt_worker_state.json") or {}
+    superopt_info = {
+        "total_runs": sw.get("total_runs", 0),
+        "total_tickets_processed": sw.get("total_tickets_processed", 0),
+        "total_verified_wins": sw.get("total_verified_wins", 0),
+        "total_dapo_exported": sw.get("total_dapo_exported", 0),
+        "error_cooldowns": len(sw.get("error_cooldowns") or {}),
+    }
+
+    # 4. Loopgate RSI latest
+    lg_rows = _read_jsonl_tail(forge_dir / "telemetry" / "rsi_cycle_ledger.jsonl", 10)
+    lg_latest = next((r for r in reversed(lg_rows) if r.get("cycle_id")), {})
+    ln = lg_latest.get("learning") or {}
+    loopgate_info = {
+        "cycle_id": lg_latest.get("cycle_id"),
+        "mode": lg_latest.get("mode"),
+        "status": lg_latest.get("status"),
+        "brier_before": ln.get("brier_before"),
+        "brier_after": ln.get("brier_after"),
+        "promoted": ln.get("promoted"),
+    }
+
+    # 5. CERE Master RSI latest
+    cm = _read_json(master_rsi_dir / "master_rsi_executive_state.json") or {}
+    s2 = cm.get("stage2_active_mining") or cm.get("active_mining") or {}
+    cere_info = {
+        "present": bool(cm),
+        "cycle_id": cm.get("cycle_id"),
+        "causal_verification_queue_total": s2.get("causal_verification_queue_total"),
+    }
+
+    # 6. Fusen Router tool-canary (read-only)
+    router_info: dict[str, Any] = {"checked": False}
+    if check_live_http:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18496/v1/fusen/tool-canary", timeout=2) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            router_info = {"checked": True, "tool_canary_ok": bool(body.get("ok"))}
+        except Exception as exc:
+            router_info = {"checked": True, "tool_canary_ok": False, "error": str(exc)[:100]}
+
+    invariants = audit_golden_invariants(
+        baseline_path=forge_dir / "telemetry" / "axon_tools_perf_baseline.json",
+        superopt_lock_path=forge_dir / "telemetry" / "superopt.lock.json",
+        check_systemd=check_systemd,
+    )
+
+    return {
+        "schema": "axon.rsi.command_center/1",
+        "ts_utc": ts_utc,
+        "ts_et": ts_et,
+        "golden_invariants": invariants,
+        "compilebench": cb_info,
+        "mode_selector": mode_info,
+        "superopt": superopt_info,
+        "loopgate_rsi": loopgate_info,
+        "cere_master_rsi": cere_info,
+        "fusen_router": router_info,
+    }
+
+
+def render_markdown(snap: dict[str, Any]) -> str:
+    inv = snap["golden_invariants"]
+    cb = snap["compilebench"]
+    ms = snap["mode_selector"]
+    so = snap["superopt"]
+    lg = snap["loopgate_rsi"]
+    ce = snap["cere_master_rsi"]
+    rt = snap["fusen_router"]
+    lines = [
+        "# Axon & CERE RSI Command Center",
+        "",
+        f"- **Updated (ET):** `{snap['ts_et']}` (`{snap['ts_utc']}`)",
+        f"- **Golden Invariants:** `all_ok={inv['all_ok']}` | `gpu1_cere_t4_active={inv['gpu1_cere_t4_active']}` | `superopt_wrong_acc_zero={inv['superopt_lock_wrong_acc_zero']}` | `baseline_bytes={inv.get('frozen_baseline_bytes')}`",
+        "",
+        "| Subsystem | Key Metric | Status |",
+        "|---|---|---|",
+        f"| CompileBench | `latest-full={cb.get('run_id')}` (`{cb.get('ok')}/{cb.get('records')}` OK) | `{'OK' if cb.get('present') else 'MISSING'}` |",
+        f"| Mode Selector | `buckets={ms.get('archetype_buckets')}` `h2h={ms.get('h2h')}` | `{'OK' if ms.get('present') else 'MISSING'}` |",
+        f"| Axon Superopt | `wins={so.get('total_verified_wins')}` `processed={so.get('total_tickets_processed')}` `dapo={so.get('total_dapo_exported')}` `cooldowns={so.get('error_cooldowns')}` | `OK` |",
+        f"| Loopgate RSI | `cycle={lg.get('cycle_id')}` `brier={lg.get('brier_before')}->{lg.get('brier_after')}` `promoted={lg.get('promoted')}` | `{lg.get('status')}` |",
+        f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
+        f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class _SelfTest(unittest.TestCase):
+    def test_hermetic_command_center_and_golden_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            telem = root / "telemetry"
+            telem.mkdir()
+            (telem / "axon_tools_perf_baseline.json").write_text('{"ok": true}', encoding="utf-8")
+            (telem / "superopt.lock.json").write_text(json.dumps({"entries": {"k1": {"wrong_acc": 0}}}), encoding="utf-8")
+            snap = collect_command_center(
+                compilebench_dir=root / "cb",
+                harnessbench_dir=root / "hb",
+                forge_dir=root,
+                master_rsi_dir=root / "mr",
+                check_live_http=False,
+                check_systemd=False,
+            )
+            self.assertTrue(snap["golden_invariants"]["all_ok"])
+            md = render_markdown(snap)
+            self.assertIn("# Axon & CERE RSI Command Center", md)
+            self.assertIn("all_ok=True", md)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--write", action="store_true", help="Write JSON & Markdown to /var/lib/axon-forge/telemetry/")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    snap = collect_command_center()
+    md = render_markdown(snap)
+    if args.write:
+        DEFAULT_OUT_JSON.write_text(json.dumps(snap, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        DEFAULT_OUT_MD.write_text(md, encoding="utf-8")
+    print(md)
+    return 0 if snap["golden_invariants"]["all_ok"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

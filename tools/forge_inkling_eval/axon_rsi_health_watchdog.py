@@ -1314,6 +1314,49 @@ def check_fusen_router_tool_canary(
         return {"checked": True, "ok": False, "error": str(exc)[:160]}
 
 
+def check_weightlab_health(
+    *,
+    health_url: str | None,
+    findings: list[Finding],
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Read-only probe of GPU 0 Warm WeightLab daemon `/health` endpoint."""
+    if not health_url:
+        return {"checked": False}
+    import urllib.request
+    try:
+        req = urllib.request.Request(health_url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        ok = bool(body.get("ok", True)) and str(body.get("status", "ok")).lower() in ("ok", "ready", "healthy")
+        if not ok:
+            findings.append(
+                Finding(
+                    finding_id="weightlab-health-unhealthy",
+                    category="weightlab_health",
+                    severity="high",
+                    unit_or_sink="axon-forge-warm-weightlab.service",
+                    summary=f"Warm WeightLab /health reported unhealthy status: {body}",
+                    evidence={"url": health_url, "body": body},
+                    recommended_action="Check `journalctl -u axon-forge-warm-weightlab.service -n 40` and restart if needed.",
+                )
+            )
+        return {"checked": True, "ok": ok, "body": body}
+    except Exception as exc:
+        findings.append(
+            Finding(
+                finding_id="weightlab-health-unreachable",
+                category="weightlab_health",
+                severity="warn",
+                unit_or_sink="axon-forge-warm-weightlab.service",
+                summary=f"Warm WeightLab /health unreachable: {str(exc)[:120]}",
+                evidence={"url": health_url, "error": str(exc)[:200]},
+                recommended_action="Check `systemctl status axon-forge-warm-weightlab.service`.",
+            )
+        )
+        return {"checked": True, "ok": False, "error": str(exc)[:160]}
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render human-readable RSI_HEALTH_WATCHDOG.md with ET timestamps."""
     lines: list[str] = []
@@ -1513,6 +1556,15 @@ def run_watchdog(
         canary_url=canary_url,
         findings=findings,
     )
+    weightlab_url = (
+        os.environ.get("WEIGHTLAB_HEALTH_URL", "http://127.0.0.1:18495/health")
+        if forge_dir == DEFAULT_FORGE_DIR
+        else None
+    )
+    weightlab_health = check_weightlab_health(
+        health_url=weightlab_url,
+        findings=findings,
+    )
 
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.category, f.finding_id))
     sev_counts = {"critical": 0, "high": 0, "warn": 0, "info": 0}
@@ -1548,6 +1600,7 @@ def run_watchdog(
         "compilebench_freshness": compilebench_freshness,
         "headroom": headroom,
         "fusen_tool_canary": fusen_tool_canary,
+        "weightlab_health": weightlab_health,
     }
 
 

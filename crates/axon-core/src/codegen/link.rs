@@ -962,6 +962,7 @@ pub(super) fn optimize_for_ir_dump(
 
 /// Link the hosted program object at `obj_path` into a binary at
 /// `output_path` against the runtime staticlib `rt`.
+#[allow(dead_code)]
 fn link_object_file(
     obj_path: &str,
     output_path: &str,

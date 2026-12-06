@@ -270,6 +270,8 @@ class Wave6LiveWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_env = os.environ.pop("FUSEN_MODE_SELECTOR_PATH", None)
         self.td = tempfile.mkdtemp()
+        # Keep unit tests hermetic from host /var/lib/axon-forge/mode_selector_model.json
+        os.environ["FUSEN_MODE_SELECTOR_PATH"] = str(Path(self.td) / "absent_mode_selector.json")
         self.eng = fr.FusenRouterEngine(
             routing_log=Path(self.td) / "route.jsonl",
             memo_db=Path(self.td) / "memo.sqlite",

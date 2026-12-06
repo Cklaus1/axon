@@ -444,9 +444,17 @@ def run_axon_cycle(
 
     cb_tickets_path = out_dir / "compilebench_rsi_tickets.jsonl"
     cb_tickets_raw = read_jsonl(cb_tickets_path, 500) if cb_tickets_path.is_file() else []
+    # Deduplicate by (bench, row) keeping latest ticket and dropping superseded pre-fix Python-vs-C tickets
+    cb_latest_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for t in cb_tickets_raw:
+        if not isinstance(t, dict) or not t.get("bench") or not t.get("row"):
+            continue
+        if t.get("row") == "axon-polyglot-python" and t.get("baseline_row") not in (None, "python"):
+            continue
+        cb_latest_by_key[(str(t["bench"]), str(t["row"]))] = t
     cb_tickets_top = sorted(
-        (t for t in cb_tickets_raw if isinstance(t, dict) and t.get("bench") and t.get("row")),
-        key=lambda t: float(_num(t.get("worst_ratio")) or _num(t.get("ratio")) or 0.0),
+        cb_latest_by_key.values(),
+        key=lambda t: float(_num(t.get("worst_ratio")) or _num(t.get("trigger_ratio")) or _num(t.get("ratio")) or 0.0),
         reverse=True,
     )[:5]
 

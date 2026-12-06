@@ -4875,6 +4875,24 @@ class FusenRouterEngine:
     def _mode_selector_path(model_path: str | None = None) -> str:
         return str(model_path or os.environ.get("FUSEN_MODE_SELECTOR_PATH") or DEFAULT_MODE_SELECTOR_PATH)
 
+    def _load_mode_selector_cached(self, path: str) -> Any:
+        """Hot-reload ModeSelectorModel only when file mtime changes (avoids per-request disk I/O)."""
+        if ModeSelectorModel is None or not Path(path).is_file():
+            return None
+        try:
+            mtime_ns = Path(path).stat().st_mtime_ns
+        except OSError:
+            return None
+        cache = getattr(self, "_mode_selector_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 3 and cache[0] == path and cache[1] == mtime_ns:
+            return cache[2]
+        try:
+            loaded = ModeSelectorModel.load(path)
+            self._mode_selector_cache = (path, mtime_ns, loaded)
+            return loaded
+        except Exception:
+            return None
+
     def recommend_micode_mode(self, task_features: dict[str, Any], model_path: str | None = None) -> dict[str, Any]:
         """Recommend a MiCode mode (plan/shell/codemode/build) for a task prompt or archetype.
 
@@ -4921,12 +4939,7 @@ class FusenRouterEngine:
         if EpsilonGreedyModeDispatcher is None:
             return {"ok": False, "error": "wave6 mode dispatcher unavailable", "model_loaded": False}
         path = self._mode_selector_path(model_path)
-        model: Any = None
-        if ModeSelectorModel is not None and Path(path).is_file():
-            try:
-                model = ModeSelectorModel.load(path)
-            except Exception:
-                model = None
+        model: Any = self._load_mode_selector_cached(path)
         explore = bool(features.get("explore", False))
         try:
             disp = EpsilonGreedyModeDispatcher(model=model, epsilon=WAVE6_EXPLORE_EPSILON if explore else 0.0)
@@ -5236,6 +5249,15 @@ def make_handler(engine: FusenRouterEngine):
                         "emitted_tool_calls": em,
                         "tool_call_success_rate": round(em / att, 4) if att else None,
                     }
+                live_probe: dict[str, Any] | None = None
+                if "live=1" in self.path:
+                    fleet = engine.probe_fleet_status()
+                    nodes = fleet.get("nodes") or {}
+                    live_probe = {
+                        k: {"ok": bool(v.get("ok")), "latency_ms": v.get("latency_ms")}
+                        for k, v in nodes.items()
+                        if isinstance(v, dict)
+                    }
                 payload = {
                     "schema": "fusen.router.tool_canary/1",
                     "ts_utc": utc_now(),
@@ -5243,6 +5265,7 @@ def make_handler(engine: FusenRouterEngine):
                     "openai_tool_adapter_ok": adapter_ok,
                     "tier_capabilities": TIER_CAPABILITIES,
                     "tier_tool_calls": rates,
+                    **({"live_fleet_probe": live_probe} if live_probe is not None else {}),
                 }
                 self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
             else:

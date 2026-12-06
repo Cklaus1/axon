@@ -760,12 +760,21 @@ class ModeSelectorModel:
         shell_wins = code_wins = ties = 0
         for _k, by_mode in pairs.items():
             if 'shell' in by_mode and 'codemode' in by_mode:
-                s, c = by_mode['shell'].get('passed'), by_mode['codemode'].get('passed')
+                s_rec, c_rec = by_mode['shell'], by_mode['codemode']
+                s, c = s_rec.get('passed'), c_rec.get('passed')
                 if s and not c:
                     shell_wins += 1
                 elif c and not s:
                     code_wins += 1
-                elif not s and not c:
+                elif s and c:
+                    sw, cw = float(s_rec.get('wall_s') or 0.0), float(c_rec.get('wall_s') or 0.0)
+                    if sw > 0 and cw > 0 and sw < cw * 0.95:
+                        shell_wins += 1
+                    elif sw > 0 and cw > 0 and cw < sw * 0.95:
+                        code_wins += 1
+                    else:
+                        ties += 1
+                else:
                     ties += 1
         total = shell_wins + code_wins + ties
         h2h = {'shell_wins': shell_wins, 'codemode_wins': code_wins,
@@ -1184,8 +1193,8 @@ def load_harnessbench_mode_records(results_dir: str) -> 'list[dict]':
         'python-polyglot-bugfix': 'large_repo_test_debug',
         'multi-file-regression-triage': 'large_repo_test_debug',
         'log-report': 'git_ops_cli',
-        'delegation-audit': 'git_ops_cli',
-        'delegation-forced': 'git_ops_cli',
+        'delegation-audit': 'large_repo_test_debug',
+        'delegation-forced': 'large_repo_test_debug',
     }
     records: list[dict] = []
     for idx, p in enumerate(sorted(root.glob('runs-*.jsonl'))):
@@ -1214,7 +1223,7 @@ def load_harnessbench_mode_records(results_dir: str) -> 'list[dict]':
                 'archetype': archetype,
                 'mode': mode,
                 'task_id': tname,
-                'round_idx': idx,
+                'round_idx': f'{idx}:{int(r.get("trial") or 0)}',
                 'passed': passed,
                 'wall_s': wall_s,
                 'turns': turns,

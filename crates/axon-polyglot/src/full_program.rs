@@ -1181,6 +1181,7 @@ pub fn compile_python_program(
 _AXON_SCRIPT_FILE = {script_file_json}
 _AXON_SCRIPT_DIR = {script_dir_json}
 _AXON_NATIVE_SPECS = {specs_json}
+_AXON_SELF_LIB = ctypes.CDLL(None) if _AXON_NATIVE_SPECS else None
 if _AXON_SCRIPT_DIR and _AXON_SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _AXON_SCRIPT_DIR)
 
@@ -1188,7 +1189,7 @@ def _axon_make_native_wrapper(orig_fn, spec):
     if os.environ.get("AXON_PY_DISABLE_NATIVE", "") in ("1", "true", "TRUE"):
         return orig_fn
     try:
-        lib = ctypes.CDLL(None)
+        lib = _AXON_SELF_LIB or ctypes.CDLL(None)
         cfn = getattr(lib, spec["sym"])
         ct_map = {{
             "ctypes.c_int64": ctypes.c_int64,
@@ -1268,6 +1269,7 @@ extern const unsigned char AXON_PY_BOOTSTRAP[];
 extern const size_t AXON_PY_BOOTSTRAP_LEN;
 extern const unsigned char AXON_PY_USER_SRC[];
 extern const size_t AXON_PY_USER_SRC_LEN;
+extern const int AXON_PY_DISABLE_SITE;
 
 static int handle_py_exception(void) {
     if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
@@ -1314,6 +1316,9 @@ int main(int argc, char **argv) {
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
     config.parse_argv = 0;
+    if (AXON_PY_DISABLE_SITE) {
+        config.site_import = 0;
+    }
     status = PyConfig_SetBytesArgv(&config, argc, argv);
     if (PyStatus_Exception(status)) {
         PyConfig_Clear(&config);
@@ -1371,6 +1376,26 @@ int main(int argc, char **argv) {
 }
 "#;
 
+    let uses_external_import = source.lines().any(|l| {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("import ").or_else(|| t.strip_prefix("from ")) {
+            let root_mod = rest
+                .split(|c: char| c.is_whitespace() || c == '.' || c == ',')
+                .next()
+                .unwrap_or("");
+            !matches!(
+                root_mod,
+                "" | "sys" | "os" | "math" | "time" | "json" | "re" | "collections"
+                    | "itertools" | "functools" | "typing" | "array" | "struct"
+                    | "random" | "hashlib" | "pathlib" | "dataclasses" | "unittest"
+                    | "ctypes" | "ast" | "io" | "bisect" | "heapq" | "statistics"
+            )
+        } else {
+            false
+        }
+    });
+    let disable_site: i32 = if uses_external_import { 0 } else { 1 };
+
     let payload_c = format!(
         r#"#include <stddef.h>
 
@@ -1383,11 +1408,14 @@ const unsigned char AXON_PY_USER_SRC[] = {{
 {user_arr}
 }};
 const size_t AXON_PY_USER_SRC_LEN = {user_len}u;
+
+const int AXON_PY_DISABLE_SITE = {disable_site};
 "#,
         boot_arr = format_c_byte_array(boot_bytes),
         boot_len = boot_bytes.len(),
         user_arr = format_c_byte_array(src_bytes),
         user_len = src_bytes.len(),
+        disable_site = disable_site,
     );
 
     let payload_c_path = work_dir.join("axon_py_payload.c");

@@ -280,6 +280,11 @@ class TestPillar38FastMicrobatchedDapo(unittest.TestCase):
         self.assertGreater(res["speedup_x"], 0.0)
         self.assertGreaterEqual(res["grad_norm"], 0.0)
 
+    def test_str_device_bf16_amp_guard_source_check(self) -> None:
+        daemon_src = (Path(__file__).resolve().parent / "warm_weightlab_daemon.py").read_text(encoding="utf-8")
+        self.assertNotIn("self.device.type ==", daemon_src)
+        self.assertIn('str(self.device).startswith("cuda")', daemon_src)
+
 
 class TestPillar39CounterfactualNegatives(unittest.TestCase):
     def test_refuses_heldout_and_broken_baseline(self) -> None:

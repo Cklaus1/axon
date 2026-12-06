@@ -8628,6 +8628,7 @@ struct CguUnit {
 #[cfg(feature = "codegen")]
 struct CguPlan {
     /// Hash of everything a CGU's object depends on besides its own bodies.
+    #[allow(dead_code)]
     interface_hash: String,
     /// Number of emitted functions (top-level + impl methods).
     n_fns: usize,

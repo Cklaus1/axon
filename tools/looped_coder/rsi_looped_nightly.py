@@ -598,8 +598,29 @@ def _mine_from_compilebench_benchmarks(bench_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _char_trigrams(text: str) -> set[str]:
+    norm = " ".join(text.lower().split())
+    if len(norm) < 3:
+        return {norm} if norm else set()
+    return {norm[i : i + 3] for i in range(len(norm) - 2)}
+
+
+def _is_near_duplicate(text: str, prior_trigrams: list[set[str]], threshold: float = 0.85) -> bool:
+    grams = _char_trigrams(text)
+    if not grams:
+        return False
+    for prev in prior_trigrams:
+        union = len(grams | prev)
+        if union and (len(grams & prev) / union) >= threshold:
+            return True
+    prior_trigrams.append(grams)
+    return False
+
+
 def _mine_from_harnessbench_runs(bench_dir: Path, max_pairs: int = 200) -> list[dict[str, Any]]:
-    """Mine failure->pass criteria recovery summaries from HarnessBench `runs-*.jsonl` with SHA-256 prompt dedup."""
+    """Mine failure->pass criteria recovery summaries from HarnessBench `runs-*.jsonl`
+    with exact SHA-256 + Jaccard trigram near-duplicate filtering (`threshold=0.85`).
+    """
     search_dirs: list[Path] = []
     if bench_dir.is_dir():
         search_dirs.append(bench_dir)
@@ -632,6 +653,7 @@ def _mine_from_harnessbench_runs(bench_dir: Path, max_pairs: int = 200) -> list[
 
     out: list[dict[str, Any]] = []
     seen_prompt_sha: set[str] = set()
+    seen_trigrams: list[set[str]] = []
     for tname, grp in sorted(by_task.items()):
         if not grp["pass"] or not grp["fail"]:
             continue
@@ -655,7 +677,7 @@ def _mine_from_harnessbench_runs(bench_dir: Path, max_pairs: int = 200) -> list[
                 f"(errorCategory={err_cat}, failed_criteria={failed_crit[:5]}) to satisfy all verification criteria."
             )
             psha = _stable_hash(prompt_text)
-            if psha in seen_prompt_sha:
+            if psha in seen_prompt_sha or _is_near_duplicate(prompt_text, seen_trigrams, threshold=0.85):
                 continue
             seen_prompt_sha.add(psha)
             rej_summary = (

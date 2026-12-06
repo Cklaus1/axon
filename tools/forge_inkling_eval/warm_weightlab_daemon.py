@@ -1068,8 +1068,48 @@ class WarmWeightLabState:
         with self.lock:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                # GPU 0 VRAM headroom guard so LoRA training yields gracefully instead of OOMing
+                min_free_vram_mb = float(body.get("min_free_vram_mb", 2048.0))
+                try:
+                    free_b, _total_b = torch.cuda.mem_get_info()
+                    free_mb = free_b / (1024.0 * 1024.0)
+                    if free_mb < min_free_vram_mb:
+                        return {
+                            "schema": "fusen.decision.rlcd_lora/1",
+                            "trace_id": trace_id,
+                            "status": "deferred_low_vram",
+                            "free_vram_mb": round(free_mb, 1),
+                            "min_free_vram_mb": min_free_vram_mb,
+                        }
+                except Exception:
+                    pass
             t0 = time.perf_counter()
-            brier_before, ece_before, _ = _eval_model(raw_base)
+            # Time-ordered 20% heldout split when >= 10 samples (measures out-of-sample Brier/ECE)
+            heldout_frac = max(0.0, min(0.4, float(body.get("heldout_frac", 0.2))))
+            if len(pre_encoded) >= 10 and heldout_frac > 0.0:
+                n_hold = max(2, int(round(len(pre_encoded) * heldout_frac)))
+                train_encoded = pre_encoded[:-n_hold]
+                eval_encoded = pre_encoded[-n_hold:]
+            else:
+                train_encoded = pre_encoded
+                eval_encoded = pre_encoded
+
+            def _eval_subset(mdl: Any, subset: list[tuple[dict[str, Any], float]]) -> tuple[float, float]:
+                mdl.eval()
+                probs: list[float] = []
+                labels: list[float] = []
+                with torch.no_grad():
+                    for enc_cpu, y in subset:
+                        enc = {k: v.to(self.device) for k, v in enc_cpu.items()}
+                        out = mdl(**enc, use_cache=False)
+                        last_l = out.logits[0, -1, :].float()
+                        y_l = torch.logsumexp(last_l[yes_ids], dim=0)
+                        n_l = torch.logsumexp(last_l[no_ids], dim=0)
+                        probs.append(_sigmoid(float((y_l - n_l).item())))
+                        labels.append(y)
+                return _compute_brier_and_ece(probs, labels)
+
+            brier_before, ece_before = _eval_subset(raw_base, eval_encoded)
 
             lora_cfg = LoraConfig(
                 r=rank,
@@ -1097,7 +1137,8 @@ class WarmWeightLabState:
                     "fusen_decision",
                     "train_rlcd_lora",
                     meta={
-                        "samples": len(samples),
+                        "samples": len(train_encoded),
+                        "eval_samples": len(eval_encoded),
                         "epochs": epochs,
                         "rank": rank,
                         "grad_accum_steps": grad_accum_steps,
@@ -1107,8 +1148,8 @@ class WarmWeightLabState:
                     for _ep in range(epochs):
                         ep_loss = 0.0
                         opt.zero_grad(set_to_none=True)
-                        n_enc = len(pre_encoded)
-                        for idx, (enc_cpu, y) in enumerate(pre_encoded):
+                        n_enc = len(train_encoded)
+                        for idx, (enc_cpu, y) in enumerate(train_encoded):
                             enc = {k: v.to(self.device) for k, v in enc_cpu.items()}
                             if use_bf16_amp:
                                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -1129,9 +1170,9 @@ class WarmWeightLabState:
                                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                                 opt.step()
                                 opt.zero_grad(set_to_none=True)
-                        losses.append(round(ep_loss / max(1, len(samples)), 5))
+                        losses.append(round(ep_loss / max(1, len(train_encoded)), 5))
 
-                brier_after, ece_after, _ = _eval_model(peft_model)
+                brier_after, ece_after = _eval_subset(peft_model, eval_encoded)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 peft_model.save_pretrained(str(out_dir))
                 weights_file = out_dir / "adapter_model.safetensors"
@@ -1140,6 +1181,31 @@ class WarmWeightLabState:
                     if weights_file.is_file()
                     else ""
                 )
+                # Append immutable SHA-256 adapter lineage entry for 1-command bisect/rollback
+                try:
+                    lineage_path = out_dir.parent / "lineage.jsonl"
+                    with lineage_path.open("a", encoding="utf-8") as lfh:
+                        lfh.write(
+                            json.dumps(
+                                {
+                                    "schema": "weightlab.adapter.lineage/1",
+                                    "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "trace_id": trace_id,
+                                    "adapter_sha256": sha_hex,
+                                    "out_dir": str(out_dir),
+                                    "train_samples": len(train_encoded),
+                                    "eval_samples": len(eval_encoded),
+                                    "brier_before": brier_before,
+                                    "brier_after": brier_after,
+                                    "ece_before": ece_before,
+                                    "ece_after": ece_after,
+                                },
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        )
+                except OSError:
+                    pass
             finally:
                 if not keep_loaded:
                     peft_model.unload()

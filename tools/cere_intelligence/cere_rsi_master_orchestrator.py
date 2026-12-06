@@ -393,7 +393,10 @@ def run_voi_allocation_stage(
             selfplay_summary=selfplay,
             falsification_ledger=ledger,
         )
-        voi_payload = optimizer.optimize_portfolio(budget_gpu_sec=budget_gpu_sec)
+        voi_payload = optimizer.optimize_portfolio(
+            budget_gpu_sec=budget_gpu_sec,
+            exploration_floor_pct=5.0,
+        )
         atomic_write_json(out_dir / VOI_ALLOCATION_FILENAME, voi_payload)
         engine_mode = "live_voi_optimizer"
     except Exception as exc:

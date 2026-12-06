@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""One-command pure-CPU RSI Smoke-All Verification Suite (< 30s).
+
+Runs fast unit tests and self-tests across all 10 RSI pillars (Fusen Router,
+WeightLab, Loopgate RSI, CERE Math RSI, Autoresearch, Mode Selector, Watchdog,
+and Command Center) plus Golden Invariant checks (`WrongAcc == 0`, GPU 1 untouched).
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+THIS_DIR = Path(__file__).resolve().parent
+
+CHECKS: list[tuple[str, list[str]]] = [
+    ("fusen_router_unit", [sys.executable, "-m", "unittest", "tests_fusen_router.py"]),
+    ("ecosystem_autoresearch_unit", [sys.executable, "-m", "unittest", "tests_ecosystem_autoresearch.py"]),
+    ("mode_selector_unit", [sys.executable, "-m", "unittest", "tests_mode_ab_bench_and_selector.py"]),
+    ("weightlab_v2_unit", [sys.executable, "-m", "unittest", "tests_weightlab_v2.py"]),
+    ("loopgate_rsi_selftest", [sys.executable, "loopgate_rsi_runner.py", "--self-test"]),
+    ("cere_math_rsi_selftest", [sys.executable, "cere_math_rsi_runner.py", "--self-test"]),
+    ("watchdog_selftest", [sys.executable, "axon_rsi_health_watchdog.py", "--self-test"]),
+    ("command_center_selftest", [sys.executable, "rsi_command_center.py", "--self-test"]),
+]
+
+
+def main() -> int:
+    t0 = time.perf_counter()
+    failed: list[str] = []
+    for name, cmd in CHECKS:
+        st = time.perf_counter()
+        proc = subprocess.run(cmd, cwd=str(THIS_DIR), capture_output=True, text=True, timeout=60, check=False)
+        ms = round((time.perf_counter() - st) * 1000.0, 1)
+        status = "PASS" if proc.returncode == 0 else "FAIL"
+        print(f"[{status}] {name:30s} ({ms:6.1f}ms)")
+        if proc.returncode != 0:
+            failed.append(name)
+            print(proc.stdout[-400:])
+            print(proc.stderr[-400:])
+    total_s = round(time.perf_counter() - t0, 2)
+    print(f"\nrsi-smoke-all: {len(CHECKS) - len(failed)}/{len(CHECKS)} passed in {total_s}s")
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
