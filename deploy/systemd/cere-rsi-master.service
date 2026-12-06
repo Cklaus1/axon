@@ -7,7 +7,7 @@ After=local-fs.target
 Type=oneshot
 WorkingDirectory=/var/lib/axon-forge/cere-math-rsi-runtime
 Environment=PYTHONPATH=/var/lib/axon-forge/cere-math-rsi-runtime
-ExecStart=/usr/bin/python3 /var/lib/axon-forge/cere-math-rsi-runtime/tools/cere_intelligence/cere_rsi_master_orchestrator.py --out-dir /var/lib/axon-forge/cere-rsi-master --nas-dir /mnt/nas/Models/hf-research --rsi-dir /var/lib/axon-forge/cere-math-rsi-v3 --registry-dir /mnt/nas/Models/hf-research/registry
+ExecStart=/usr/bin/python3 /var/lib/axon-forge/cere-math-rsi-runtime/tools/cere_intelligence/cere_rsi_master_orchestrator.py --out-dir /mnt/nas/Models/hf-research/master_rsi_executive --nas-dir /mnt/nas/Models/hf-research --rsi-dir /var/lib/axon-forge/cere-math-rsi-v3 --registry-dir /mnt/nas/Models/hf-research/registry
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

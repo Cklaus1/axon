@@ -4550,6 +4550,12 @@ def load_v4_extended_canary_audit(
     }
 
 
+def _adapter_iter_sort_key(dir_name: str) -> tuple[int, str]:
+    """Sort key ordering ``adapter_iter_<N>`` numerically by iteration index."""
+    m = re.search(r"adapter_iter_(\d+)$", dir_name)
+    return (int(m.group(1)) if m else -1, dir_name)
+
+
 def prune_staging_adapters(
     out_dir: Path,
     *,
@@ -4559,15 +4565,21 @@ def prune_staging_adapters(
     portfolio: DomainPortfolioAccumulator | None = None,
     keep_last_n: int = DEFAULT_ADAPTER_KEEP_LAST_N,
 ) -> dict[str, Any]:
-    """Optimization #6: Prune stale rejected `adapter_iter_*` directories in `<out_dir>`.
+    """Optimization #6: Prune stale ``adapter_iter_*`` directories in ``<out_dir>``.
 
-    Retains ONLY:
-      1. The current active/promoted best adapter,
-      2. The last `keep_last_n` promoted rollback epochs, and
-      3. Any adapter referenced by `MapElitesArchive` or `DomainPortfolioAccumulator`.
+    Enforces a strict bounded retention policy:
+      1. Retains at most ``keep_last_n`` newest staging/promoted rollback epochs
+         (prioritizing ``promoted_history``, then newest archive/portfolio
+         adapter references when fewer than ``keep_last_n`` promoted entries
+         exist on disk; or newest staging dirs when no metadata is supplied).
+      2. Always preserves an explicitly protected ``active_adapter_dir``
+         (even if it is older than the newest ``keep_last_n`` epochs), without
+         allowing historical per-domain ``MapElitesArchive`` or
+         ``DomainPortfolioAccumulator`` entries to bypass ``keep_last_n``.
     """
     base = Path(out_dir)
     validate_safety_guards(write_paths=[base])
+    keep_limit = max(0, int(keep_last_n))
     if not base.is_dir():
         return {
             "adapters_pruned": 0,
@@ -4575,14 +4587,19 @@ def prune_staging_adapters(
             "pruned_dirs": [],
             "retained_dirs": [],
             "protected_dirs": [],
-            "keep_last_n": int(keep_last_n),
+            "keep_last_n": keep_limit,
         }
 
-    protected: set[str] = set()
-    if active_adapter_dir:
-        protected.add(Path(active_adapter_dir).name)
+    candidates = [
+        cand
+        for cand in sorted(base.glob("adapter_iter_*"), key=lambda p: _adapter_iter_sort_key(p.name))
+        if cand.is_dir() and not cand.is_symlink()
+    ]
+    existing_names = {cand.name for cand in candidates}
 
-    # Deduplicate promoted_history preserving order, keep last `keep_last_n`
+    active_name = Path(active_adapter_dir).name if active_adapter_dir else None
+
+    # Deduplicate promoted_history preserving recency order
     seen_hist: list[str] = []
     for item in promoted_history:
         name = Path(item).name
@@ -4591,32 +4608,68 @@ def prune_staging_adapters(
         if name in seen_hist:
             seen_hist.remove(name)
         seen_hist.append(name)
-    if keep_last_n > 0:
-        for name in seen_hist[-int(keep_last_n) :]:
-            protected.add(name)
 
+    # Collect archive/portfolio adapter references sorted newest-first
+    archive_refs: set[str] = set()
     if map_elites is not None:
         for entry in map_elites.elites.values():
             ad = (entry.metadata or {}).get("adapter_dir")
             if ad:
-                protected.add(Path(str(ad)).name)
+                archive_refs.add(Path(str(ad)).name)
             elif entry.track == "inkling_woud_lora_train" and entry.iteration > 0:
-                protected.add(f"adapter_iter_{entry.iteration:03d}")
+                archive_refs.add(f"adapter_iter_{entry.iteration:03d}")
 
     if portfolio is not None:
         for asset in portfolio.winners.values():
             ad = getattr(asset, "adapter_dir", None)
             if ad:
-                protected.add(Path(str(ad)).name)
+                archive_refs.add(Path(str(ad)).name)
             elif asset.track == "inkling_woud_lora_train" and asset.iteration > 0:
-                protected.add(f"adapter_iter_{asset.iteration:03d}")
+                archive_refs.add(f"adapter_iter_{asset.iteration:03d}")
+
+    has_retention_metadata = bool(
+        active_name
+        or seen_hist
+        or map_elites is not None
+        or portfolio is not None
+    )
+
+    budgeted_keep: list[str] = []
+    if keep_limit > 0:
+        if has_retention_metadata:
+            # Priority 1: newest existing promoted rollback epochs up to `keep_limit`
+            for name in reversed(seen_hist):
+                if name in existing_names and name not in budgeted_keep:
+                    budgeted_keep.append(name)
+                    if len(budgeted_keep) >= keep_limit:
+                        break
+            # Priority 2: fill remaining budget (never exceeding `keep_limit`) from newest archive/portfolio refs
+            if len(budgeted_keep) < keep_limit and archive_refs:
+                ordered_refs = sorted(
+                    (n for n in archive_refs if n in existing_names),
+                    key=_adapter_iter_sort_key,
+                    reverse=True,
+                )
+                for name in ordered_refs:
+                    if name not in budgeted_keep:
+                        budgeted_keep.append(name)
+                        if len(budgeted_keep) >= keep_limit:
+                            break
+        else:
+            # Bare pruning without metadata: retain the newest `keep_limit` staging adapters
+            for cand in reversed(candidates):
+                budgeted_keep.append(cand.name)
+                if len(budgeted_keep) >= keep_limit:
+                    break
+
+    protected: set[str] = set(budgeted_keep)
+    if active_name:
+        protected.add(active_name)
 
     pruned_dirs: list[str] = []
     retained_dirs: list[str] = []
 
-    for cand in sorted(base.glob("adapter_iter_*")):
-        if not cand.is_dir() or cand.is_symlink():
-            continue
+    for cand in sorted(candidates, key=lambda p: p.name):
         if cand.name in protected:
             retained_dirs.append(cand.name)
         else:
@@ -4629,7 +4682,7 @@ def prune_staging_adapters(
         "pruned_dirs": pruned_dirs,
         "retained_dirs": retained_dirs,
         "protected_dirs": sorted(protected),
-        "keep_last_n": int(keep_last_n),
+        "keep_last_n": keep_limit,
     }
 
 

@@ -19,6 +19,7 @@ from tools.cere_intelligence.canonical_activation_sae_engine import (
     ORTHOGONALITY_TOLERANCE,
     CanonicalProbeActivationCache,
     CrossArchCrosscoder,
+    FastCheckpointTokenizer,
     SplitCContaminationError,
     TopKSparseAutoencoder,
     benchmark_sae_transfer_init,
@@ -304,6 +305,86 @@ def test_streaming_extractor_f16_dense_and_visual_decoy_filter_fallback_tokenize
     for trace in res["layer_trace"].values():
         for tname in trace["tensors_used"]:
             assert "visual" not in tname.lower()
+
+
+def test_native_tiktoken_model_and_vocab_json_tokenizers(tmp_path: Path) -> None:
+    import base64
+
+    # 1) Checkpoint with native top-level `tiktoken.model` (like Kimi-Linear-48B & Qwen4-35B-A3B)
+    ckpt = _create_synthetic_checkpoint(
+        tmp_path / "checkpoints" / "Mock-Kimi-Tiktoken",
+        d_model=64,
+        num_layers=6,
+        vocab_size=512,
+        dtype="BF16",
+        with_moe_router=True,
+        with_tokenizer_json=False,
+        seed=41,
+    )
+    entries = [
+        (b"Rust", 100),
+        (b" borrow", 101),
+        (b" lifetime", 102),
+        (b" CUDA", 103),
+        (b" ", 10),
+    ]
+    # Add single-byte ASCII entries
+    for b in range(32, 127):
+        entries.append((bytes([b]), b))
+    tiktoken_lines = [
+        f"{base64.b64encode(tok_bytes).decode('ascii')} {tok_id}"
+        for tok_bytes, tok_id in entries
+    ]
+    (ckpt / "tiktoken.model").write_text("\n".join(tiktoken_lines) + "\n", encoding="utf-8")
+
+    tok = FastCheckpointTokenizer(ckpt, vocab_size=512)
+    assert tok.mode == "tiktoken_model"
+    assert tok.encode("Rust borrow lifetime", max_tokens=16) == [100, 101, 102]
+
+    cache = CanonicalProbeActivationCache(tmp_path / "out_tiktoken")
+    extracted = cache.get_or_extract(ckpt)
+    assert extracted["tokenizer_mode"] == "tiktoken_model"
+    assert extracted["activations"]["0.50"].shape == (256, 64)
+    assert np.all(np.isfinite(extracted["activations"]["0.50"]))
+
+    # 2) Nested `tiktoken/tokenizer.model` path also resolves to `tiktoken_model`
+    nested_dir = tmp_path / "checkpoints" / "Mock-Nested-Tiktoken"
+    (nested_dir / "tiktoken").mkdir(parents=True)
+    (nested_dir / "tiktoken" / "tokenizer.model").write_text(
+        "\n".join(tiktoken_lines) + "\n", encoding="utf-8"
+    )
+    nested_tok = FastCheckpointTokenizer(nested_dir, vocab_size=512)
+    assert nested_tok.mode == "tiktoken_model"
+    assert nested_tok.encode("Rust CUDA", max_tokens=16) == [100, 103]
+
+    # 3) Native `vocab.json` (GPT-2 BPE Ġ space prefix) resolves to `vocab_json`
+    vocab_dir = tmp_path / "checkpoints" / "Mock-VocabJson"
+    vocab_dir.mkdir(parents=True)
+    vocab_payload = {"Rust": 200, "Ġborrow": 201, "Ġlifetime": 202, "Ġ": 20}
+    (vocab_dir / "vocab.json").write_text(json.dumps(vocab_payload), encoding="utf-8")
+    vocab_tok = FastCheckpointTokenizer(vocab_dir, vocab_size=512)
+    assert vocab_tok.mode == "vocab_json"
+    assert vocab_tok.encode("Rust borrow lifetime", max_tokens=16) == [200, 201, 202]
+
+    # 4) Stale `regex_byte_fallback` cache auto-refreshes when `tiktoken.model` appears
+    fb_ckpt = _create_synthetic_checkpoint(
+        tmp_path / "checkpoints" / "Mock-Upgrade-Cache",
+        d_model=64,
+        num_layers=4,
+        vocab_size=512,
+        dtype="BF16",
+        with_tokenizer_json=False,
+        seed=52,
+    )
+    upgrade_cache = CanonicalProbeActivationCache(tmp_path / "out_upgrade")
+    r_fb = upgrade_cache.get_or_extract(fb_ckpt)
+    assert r_fb["tokenizer_mode"] == "regex_byte_fallback"
+    assert r_fb["cache_hit"] is False
+    assert upgrade_cache.get_or_extract(fb_ckpt)["cache_hit"] is True
+    (fb_ckpt / "tiktoken.model").write_text("\n".join(tiktoken_lines) + "\n", encoding="utf-8")
+    r_upgraded = upgrade_cache.get_or_extract(fb_ckpt)
+    assert r_upgraded["cache_hit"] is False
+    assert r_upgraded["tokenizer_mode"] == "tiktoken_model"
 
 
 # ---------------------------------------------------------------------------
