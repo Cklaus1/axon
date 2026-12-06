@@ -666,7 +666,7 @@ def test_arm5_domain_gating_skips_security_applies_formal_and_runs_verifier_retr
 
 
 # ---------------------------------------------------------------------------
-# 6. Arm 6: Lesson F12 Failure-Gated Intervention + Keystone #1 MCP Tools & --arms CLI
+# 6. Arm 6 v3: Strict Reactive Turn-2-Only + Keystone #1 MCP Tools & --arms CLI
 # ---------------------------------------------------------------------------
 
 def test_arm6_synthesized_tools_ablation_dry_run_and_cli_arms_filter(tmp_path: Path) -> None:
@@ -685,17 +685,12 @@ def test_arm6_synthesized_tools_ablation_dry_run_and_cli_arms_filter(tmp_path: P
     manifest_path = synth_out / "synthesized_mcp_tools.json"
     assert manifest_path.is_file()
 
-    # Verify Lesson F12 prompt config across ALL 5 tracks:
-    # - Turn 1 concise=False on EVERY track (zero conciseness regressions!)
-    # - Turn 1 injects Keystone #1 tools ONLY on formal_invariants & concurrency
-    # - Turn 1 injects ZERO tools on python, rust, and security (turn1_clean=True)
+    # Verify Arm 6 v3 Strict Reactive Turn-2-Only prompt config across ALL 5 tracks:
+    # - Turn 1 is 100% IDENTICAL to clean arm0_base_inkling on EVERY track (including concurrency & formal_invariants!)
+    # - conciseness_applied=False, turn1_clean=True, strict_reactive_turn1_clean=True
+    # - ZERO Turn-1 tool injection across all 5 tracks
     suite = cg100.build_cere_gold_100()
     subset_5 = cg100.select_stratified_subset(suite, subset_size=5)
-    py_task = next(t for t in subset_5 if t.track == "python_algorithms_and_edge_guards")
-    sec_task = next(t for t in subset_5 if t.track == "security_and_parser_hardening")
-    formal_task = next(t for t in subset_5 if t.track == "formal_invariants_and_smt_logic")
-    conc_task = next(t for t in subset_5 if t.track == "concurrency_and_systems_protocols")
-    rust_task = next(t for t in subset_5 if t.track == "rust_ownership_and_overflow_safety")
 
     synth_ctx = faa.load_synthesized_tools_context(tmp_path / "nas_mock")
     assert synth_ctx["loaded"] is True
@@ -704,34 +699,20 @@ def test_arm6_synthesized_tools_ablation_dry_run_and_cli_arms_filter(tmp_path: P
     l5_ctx = {"loaded": True, "max_tokens_budget": 1024}
     l6_ctx = {"loaded": False, "hints_by_track": {}}
 
-    for clean_task in (py_task, rust_task, sec_task):
-        cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, clean_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
-        assert cfg["conciseness_applied"] is False
-        assert cfg["turn1_clean"] is True
-        assert cfg["system_prompt"] == faa.BASE_SYSTEM_PROMPT
-        assert cfg["max_tokens"] == 1536
-        assert cfg["verifier_retry"] is True
-        assert cfg["synthesized_tools_invoked"] == 0
-        assert cfg["synthesized_tools_matched"] == []
-        assert "Keystone #1 Verified Synthesized MCP Tool" not in cfg["user_prompt"]
-
-    formal_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, formal_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
-    assert formal_cfg["conciseness_applied"] is False
-    assert formal_cfg["turn1_clean"] is False
-    assert formal_cfg["system_prompt"] == faa.BASE_SYSTEM_PROMPT
-    assert formal_cfg["max_tokens"] == 1536
-    assert formal_cfg["synthesized_tools_invoked"] == 1
-    assert formal_cfg["synthesized_tool_hits"] == 1
-    assert "cere_synth_formal_interval_bounds" in formal_cfg["user_prompt"]
-    assert "Verified tool-oracle check" in formal_cfg["user_prompt"]
-
-    conc_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, conc_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
-    assert conc_cfg["conciseness_applied"] is False
-    assert conc_cfg["turn1_clean"] is False
-    assert conc_cfg["synthesized_tools_invoked"] == 2
-    assert conc_cfg["synthesized_tool_hits"] == 2
-    assert "cere_synth_concurrency_wait_for_deadlock" in conc_cfg["user_prompt"]
-    assert "cere_synth_monotonic_lock_order_checker" in conc_cfg["user_prompt"]
+    for task in subset_5:
+        assert faa.arm6_uses_turn1_tool_guidance_for_track(task.track) is False
+        arm0_cfg = faa.resolve_arm_prompt_config("arm0_base_inkling", task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
+        arm6_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
+        assert arm6_cfg["conciseness_applied"] is False
+        assert arm6_cfg["turn1_clean"] is True
+        assert arm6_cfg["strict_reactive_turn1_clean"] is True
+        assert arm6_cfg["system_prompt"] == arm0_cfg["system_prompt"] == faa.BASE_SYSTEM_PROMPT
+        assert arm6_cfg["user_prompt"] == arm0_cfg["user_prompt"]
+        assert arm6_cfg["max_tokens"] == arm0_cfg["max_tokens"] == 1536
+        assert arm6_cfg["verifier_retry"] is True
+        assert arm6_cfg["synthesized_tools_invoked"] == 0
+        assert arm6_cfg["synthesized_tools_matched"] == []
+        assert "Keystone #1 Verified Synthesized MCP Tool" not in arm6_cfg["user_prompt"]
 
     # Full offline dry-run with --arms CLI filtering
     out_dir = tmp_path / "arm6_cli_out"
@@ -755,34 +736,43 @@ def test_arm6_synthesized_tools_ablation_dry_run_and_cli_arms_filter(tmp_path: P
 
     results = json.loads((out_dir / "five_arm_ablation_results.json").read_text(encoding="utf-8"))
     assert results["active_arms"] == ["arm0_base_inkling", faa.ARM5_ID, faa.ARM6_ID]
+    arm0 = results["arms"]["arm0_base_inkling"]
     arm6 = results["arms"][faa.ARM6_ID]
-    # 10 tasks => 2 per track => Turn-1 blind-spot invocations: formal (2*1) + concurrency (2*2) = 6
-    # Plus any reactive Turn-2 Rust failure invocations (>= 0)
-    assert arm6["synthesized_tools_invoked"] >= 6
-    assert arm6["synthesized_tool_hits"] == arm6["synthesized_tools_invoked"]
+    assert arm6["strict_reactive_turn1_clean"] is True
+    assert arm6["turn1_pass_count"] == arm0["pass_count"]
+    assert arm6["mcnemar"]["n10_regressions"] == 0
     assert all(r["conciseness_applied"] is False for r in arm6["task_results"])
-    assert arm6["failure_gated_turn1_clean_tracks"] == [
-        "python_algorithms_and_edge_guards",
-        "rust_ownership_and_overflow_safety",
-        "security_and_parser_hardening",
-    ]
+    assert all(r["turn1_clean"] is True for r in arm6["task_results"])
+    assert all(r["turn1_synthesized_tools_invoked"] == 0 for r in arm6["task_results"])
+    # Tasks that passed Turn 1 MUST stop at 1 attempt with 0 synthesized tool calls
+    for row in arm6["task_results"]:
+        if row["turn1_passed"]:
+            assert row["attempts"] == 1
+            assert row["synthesized_tools_invoked"] == 0
+    assert arm6["synthesized_tools_invoked"] == sum(
+        int(r["turn2_synthesized_tools_invoked"]) for r in arm6["task_results"]
+    )
+    assert arm6["synthesized_tool_hits"] == arm6["synthesized_tools_invoked"]
+    assert arm6["failure_gated_turn1_clean_tracks"] == sorted(cg100.GOLD_100_TRACKS)
     assert arm6["pass_at_1"] >= results["arms"][faa.ARM5_ID]["pass_at_1"]
     assert arm6["pruning"]["verdict"] == "KEEP_WINNER"
 
     report_md = (out_dir / "FIVE_ARM_ABLATION_REPORT.md").read_text(encoding="utf-8")
     assert faa.ARM6_ID in report_md
+    assert "strict_reactive_turn1_clean=True" in report_md
     assert "turn1_concise_count=0" in report_md
-    assert "failure_gated_turn1_clean_tracks=" in report_md
+    assert "turn1_synth_invoked_count=0" in report_md
+    assert f"turn1_pass_count={arm6['turn1_pass_count']}" in report_md
     assert f"turn2_recoveries={arm6['turn2_recoveries']}" in report_md
     assert f"synthesized_tools_invoked={arm6['synthesized_tools_invoked']}" in report_md
     assert "UTC" not in report_md
 
 
-def test_arm6_lesson_f12_failure_gated_live_turn1_clean_and_reactive_turn2(tmp_path: Path) -> None:
-    """Verify live HTTP behavior of Arm 6 Lesson F12 Failure-Gated Intervention end-to-end."""
+def test_arm6_strict_reactive_turn2_only_live_zero_regressions_and_optional_turn3(tmp_path: Path) -> None:
+    """Verify live HTTP behavior of Arm 6 v3 Strict Reactive Turn-2-Only Augmentation end-to-end."""
     from tools.cere_intelligence import autonomous_capability_synthesizer as acs
 
-    synth_out = tmp_path / "nas_f12" / "autonomous_capability_synthesis"
+    synth_out = tmp_path / "nas_arm6v3" / "autonomous_capability_synthesis"
     acs.run_autonomous_synthesis(
         out_dir=synth_out,
         mode="deterministic",
@@ -795,15 +785,20 @@ def test_arm6_lesson_f12_failure_gated_live_turn1_clean_and_reactive_turn2(tmp_p
     suite = cg100.build_cere_gold_100()
     subset_5 = cg100.select_stratified_subset(suite, subset_size=5)  # 1 per track
     rust_available = cg100.find_rustc_binary() is not None
-    # Force Turn-1 failure on python_algorithms (always runnable) and on rust_ownership (if rustc present)
-    fail_turn1_tracks = {"python_algorithms_and_edge_guards"}
+    # Deterministic policy: Turn 1 PASSES on python_algorithms & security;
+    # Turn 1 FAILS on formal_invariants, concurrency, and rust_ownership (when rustc present).
+    fail_turn1_tracks = {
+        "formal_invariants_and_smt_logic",
+        "concurrency_and_systems_protocols",
+    }
     if rust_available:
         fail_turn1_tracks.add("rust_ownership_and_overflow_safety")
 
     recorded_calls: list[dict[str, object]] = []
     lock = threading.Lock()
+    state: dict[str, object] = {"require_turn3_for_formal": False, "formal_repairs_seen": 0}
 
-    class _Arm6F12Handler(BaseHTTPRequestHandler):
+    class _Arm6V3Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
@@ -838,9 +833,17 @@ def test_arm6_lesson_f12_failure_gated_live_turn1_clean_and_reactive_turn2(tmp_p
                             "user_msg": user_msg,
                         }
                     )
+                    require_t3 = bool(state["require_turn3_for_formal"])
+                    if is_repair and matched.track == "formal_invariants_and_smt_logic":
+                        state["formal_repairs_seen"] = int(state["formal_repairs_seen"]) + 1  # type: ignore[arg-type]
+                        formal_rep = int(state["formal_repairs_seen"])  # type: ignore[arg-type]
+                    else:
+                        formal_rep = 0
 
-                # Fail Turn 1 on selected clean tracks, pass all other Turn 1s, and recover on Turn 2!
                 if not is_repair and matched.track in fail_turn1_tracks:
+                    reply = f"```{matched.language}\n{matched.buggy_mutant}\n```"
+                elif is_repair and require_t3 and matched.track == "formal_invariants_and_smt_logic" and formal_rep == 1:
+                    # Force Turn 2 to still fail on formal_invariants to exercise optional Turn 3!
                     reply = f"```{matched.language}\n{matched.buggy_mutant}\n```"
                 else:
                     reply = f"```{matched.language}\n{matched.reference_solution}\n```"
@@ -855,12 +858,12 @@ def test_arm6_lesson_f12_failure_gated_live_turn1_clean_and_reactive_turn2(tmp_p
             self.send_response(404)
             self.end_headers()
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Arm6F12Handler)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Arm6V3Handler)
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
-        out_dir = tmp_path / "arm6_f12_live"
+        out_dir = tmp_path / "arm6_v3_live"
         res = faa.run_five_arm_ablation(
             out_dir=out_dir,
             mode="live",
@@ -870,50 +873,103 @@ def test_arm6_lesson_f12_failure_gated_live_turn1_clean_and_reactive_turn2(tmp_p
             operator_token="op-tok",
             nas_dir=tmp_path / "no_nas",
             synthesized_tools_manifest=manifest_path,
-            arms=[faa.ARM6_ID],
+            arms=["arm0_base_inkling", faa.ARM6_ID],
         )
 
+        arm0 = res["arms"]["arm0_base_inkling"]
         arm6 = res["arms"][faa.ARM6_ID]
         assert arm6["pass_at_1"] == 1.0
+        assert arm6["strict_reactive_turn1_clean"] is True
+        assert arm6["turn1_pass_count"] == arm0["pass_count"]
         assert arm6["turn2_recoveries"] == len(fail_turn1_tracks)
-        assert arm6["failure_gated_turn1_clean_tracks"] == [
-            "python_algorithms_and_edge_guards",
-            "rust_ownership_and_overflow_safety",
-            "security_and_parser_hardening",
-        ]
+        assert arm6["mcnemar"]["n10_regressions"] == 0
+        assert arm6["mcnemar"]["n01_wins"] == len(fail_turn1_tracks)
+        assert arm6["failure_gated_turn1_clean_tracks"] == sorted(cg100.GOLD_100_TRACKS)
 
-        turn1_calls = [c for c in recorded_calls if not c["is_repair"]]
-        turn2_calls = [c for c in recorded_calls if c["is_repair"]]
-        assert len(turn1_calls) == 5
-        assert len(turn2_calls) == len(fail_turn1_tracks)
+        # First 5 calls are Arm 0; next calls are Arm 6 Turn 1 (5) + Arm 6 Turn 2 (only failures!)
+        arm0_calls = recorded_calls[:5]
+        arm6_calls = recorded_calls[5:]
+        arm6_turn1_calls = [c for c in arm6_calls if not c["is_repair"]]
+        arm6_turn2_calls = [c for c in arm6_calls if c["is_repair"]]
+        assert len(arm6_turn1_calls) == 5
+        assert len(arm6_turn2_calls) == len(fail_turn1_tracks)
 
-        # Every Turn 1 call MUST have concise=False (BASE_SYSTEM_PROMPT, max_tokens=1536)
-        for c in turn1_calls:
-            assert c["sys_msg"] == faa.BASE_SYSTEM_PROMPT
-            assert c["max_tokens"] == 1536
-            if c["track"] in faa.ARM6_TURN1_BLIND_SPOT_TRACKS:
-                assert c["has_synth_spec"] is True
-            else:
-                assert c["has_synth_spec"] is False
+        # Arm 6 Turn 1 MUST be 100% byte-for-byte identical to Arm 0 across ALL 5 tracks!
+        for c0, c6 in zip(arm0_calls, arm6_turn1_calls):
+            assert c6["track"] == c0["track"]
+            assert c6["sys_msg"] == c0["sys_msg"] == faa.BASE_SYSTEM_PROMPT
+            assert c6["user_msg"] == c0["user_msg"]
+            assert c6["max_tokens"] == c0["max_tokens"] == 1536
+            assert c6["has_synth_spec"] is False
 
-        # Turn 2 ONLY fired for Turn-1 failures; Rust Turn 2 reactively received overflow tool spec!
-        assert {c["track"] for c in turn2_calls} == fail_turn1_tracks
+        # Turn 2 fired ONLY for Turn-1 failures and injected traceback + matching Keystone #1 tool specs!
+        assert {c["track"] for c in arm6_turn2_calls} == fail_turn1_tracks
+        formal_t2 = next(c for c in arm6_turn2_calls if c["track"] == "formal_invariants_and_smt_logic")
+        assert formal_t2["has_synth_spec"] is True
+        assert "cere_synth_formal_interval_bounds" in str(formal_t2["user_msg"])
+        assert "Verified tool-oracle check" in str(formal_t2["user_msg"])
+        assert "failed real compiler/test verification" in str(formal_t2["user_msg"])
+
+        conc_t2 = next(c for c in arm6_turn2_calls if c["track"] == "concurrency_and_systems_protocols")
+        assert conc_t2["has_synth_spec"] is True
+        assert "cere_synth_concurrency_wait_for_deadlock" in str(conc_t2["user_msg"])
+        assert "cere_synth_monotonic_lock_order_checker" in str(conc_t2["user_msg"])
+        assert "Verified tool-oracle check" in str(conc_t2["user_msg"])
+
         if rust_available:
-            rust_t2 = next(c for c in turn2_calls if c["track"] == "rust_ownership_and_overflow_safety")
+            rust_t2 = next(c for c in arm6_turn2_calls if c["track"] == "rust_ownership_and_overflow_safety")
             assert rust_t2["has_synth_spec"] is True
             assert "cere_synth_overflow_checked_arithmetic_bounds" in str(rust_t2["user_msg"])
 
         by_track = {r["track"]: r for r in arm6["task_results"]}
-        assert by_track["security_and_parser_hardening"]["attempts"] == 1
-        assert by_track["formal_invariants_and_smt_logic"]["attempts"] == 1
-        assert by_track["concurrency_and_systems_protocols"]["attempts"] == 1
-        assert by_track["python_algorithms_and_edge_guards"]["attempts"] == 2
-        assert by_track["python_algorithms_and_edge_guards"]["turn2_recovered"] is True
+        # Passing Turn-1 tracks stop immediately at 1 attempt with 0 tool invocations!
+        for pass_tr in ("python_algorithms_and_edge_guards", "security_and_parser_hardening"):
+            assert by_track[pass_tr]["attempts"] == 1
+            assert by_track[pass_tr]["turn1_passed"] is True
+            assert by_track[pass_tr]["turn2_recovered"] is False
+            assert by_track[pass_tr]["synthesized_tools_invoked"] == 0
+
+        # Failing Turn-1 tracks invoke synthesized tools ONLY on Turn 2!
+        assert by_track["formal_invariants_and_smt_logic"]["attempts"] == 2
+        assert by_track["formal_invariants_and_smt_logic"]["turn1_synthesized_tools_invoked"] == 0
+        assert by_track["formal_invariants_and_smt_logic"]["turn2_synthesized_tools_invoked"] == 1
+        assert by_track["formal_invariants_and_smt_logic"]["turn2_recovered"] is True
+
+        assert by_track["concurrency_and_systems_protocols"]["attempts"] == 2
+        assert by_track["concurrency_and_systems_protocols"]["turn1_synthesized_tools_invoked"] == 0
+        assert by_track["concurrency_and_systems_protocols"]["turn2_synthesized_tools_invoked"] == 2
+        assert by_track["concurrency_and_systems_protocols"]["turn2_recovered"] is True
+
         if rust_available:
             assert by_track["rust_ownership_and_overflow_safety"]["attempts"] == 2
             assert by_track["rust_ownership_and_overflow_safety"]["turn1_synthesized_tools_invoked"] == 0
             assert by_track["rust_ownership_and_overflow_safety"]["turn2_synthesized_tools_invoked"] == 1
             assert by_track["rust_ownership_and_overflow_safety"]["turn2_recovered"] is True
+
+        # Optional Turn 3 check: arm6_max_turns=3 recovers when Turn 2 still fails
+        with lock:
+            recorded_calls.clear()
+            state["require_turn3_for_formal"] = True
+            state["formal_repairs_seen"] = 0
+        res3 = faa.run_five_arm_ablation(
+            out_dir=tmp_path / "arm6_v3_turn3",
+            mode="live",
+            subset_size=5,
+            dev_base_url=f"http://127.0.0.1:{port}",
+            bearer_token="dev-tok",
+            operator_token="op-tok",
+            nas_dir=tmp_path / "no_nas",
+            synthesized_tools_manifest=manifest_path,
+            arms=[faa.ARM6_ID],
+            arm6_max_turns=3,
+        )
+        arm6_t3 = res3["arms"][faa.ARM6_ID]
+        by_tr3 = {r["track"]: r for r in arm6_t3["task_results"]}
+        assert arm6_t3["pass_at_1"] == 1.0
+        assert by_tr3["formal_invariants_and_smt_logic"]["attempts"] == 3
+        assert by_tr3["formal_invariants_and_smt_logic"]["turn2_recovered"] is True
+        assert by_tr3["formal_invariants_and_smt_logic"]["turn2_synthesized_tools_invoked"] == 1
+        assert by_tr3["python_algorithms_and_edge_guards"]["attempts"] == 1
     finally:
         srv.shutdown()
         srv.server_close()

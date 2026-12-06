@@ -933,15 +933,34 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
             output_schema={
                 "type": "object",
                 "properties": {
-                    "has_deadlock": {"type": "boolean"},
-                    "safe_execution_possible": {"type": "boolean"},
-                    "deadlocked_nodes": {"type": "array", "items": {"type": "string"}},
+                    "has_deadlock": {
+                        "type": "boolean",
+                        "description": "True iff the wait-for graph contains at least one directed cycle (including self-loops).",
+                    },
+                    "safe_execution_possible": {
+                        "type": "boolean",
+                        "description": "Always equal to (not has_deadlock).",
+                    },
+                    "deadlocked_nodes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Sorted list of nodes that participate in at least one directed cycle (excludes upstream tail nodes and isolated nodes).",
+                    },
                     "cycles": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "string"}},
+                        "description": "Sorted list of canonical elementary cycles, each rotated to start at its lexicographically smallest node without repeating the start node (e.g. ['T1', 'T2'], or ['T0'] for a self-loop).",
                     },
-                    "topological_order": {"type": "array", "items": {"type": "string"}},
-                    "wait_for_graph": {"type": "object"},
+                    "topological_order": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Deterministic topological order of all graph nodes where waiter precedes holder for every directed edge [waiter, holder] when has_deadlock is False, else [].",
+                    },
+                    "wait_for_graph": {
+                        "type": "object",
+                        "description": "Mapping of node -> sorted list of unique outgoing neighbor nodes.",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    },
                 },
                 "required": [
                     "has_deadlock",
@@ -953,16 +972,16 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                 ],
             },
             preconditions=[
-                "wait_edges is a list of 2-element string pairs [waiter, holder]",
-                "held_locks maps resource IDs to holding thread IDs",
-                "requested_locks maps thread IDs to lists of requested resource IDs",
+                "all parameters have defaults: wait_edges=(), held_locks=None, requested_locks=None",
+                "wait_edges is a list of 2-element string pairs [waiter, holder] (duplicate edges deduplicated)",
+                "held_locks maps resource IDs to holding thread IDs; requested_locks maps thread IDs to lists of requested resource IDs (unheld locks add no edge)",
             ],
             postconditions=[
-                "has_deadlock is True iff the wait-for graph contains at least one directed cycle",
+                "has_deadlock is True iff the wait-for graph contains at least one directed cycle (including self-loops [T, T])",
                 "safe_execution_possible == (not has_deadlock)",
-                "every cycle in cycles is canonicalized (starts at lexicographically smallest node) and follows valid wait-for edges",
-                "deadlocked_nodes is sorted and contains every node participating in any cycle",
-                "topological_order contains all graph nodes iff has_deadlock is False, else empty",
+                "every cycle in cycles is canonicalized (starts at lexicographically smallest node, does NOT repeat the start node at the end) and follows valid wait-for edges",
+                "deadlocked_nodes is sorted and contains ONLY nodes participating in at least one cycle (excludes tail nodes leading into a cycle and isolated nodes)",
+                "topological_order contains all graph nodes with waiter before holder for every edge iff has_deadlock is False, else []",
             ],
             keywords=[
                 "deadlock",
@@ -1005,13 +1024,46 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                     },
                     "operations": {
                         "type": "array",
-                        "description": "Ordered list of SSA interval operations.",
-                        "items": {"type": "object"},
+                        "description": (
+                            "Ordered list of SSA interval operation dicts, each specifying 'op' and 'out': "
+                            "binary ops {'op': 'add'|'sub'|'mul'|'div'|'min'|'max', 'lhs': var_or_num, 'rhs': var_or_num, 'out': str}; "
+                            "unary ops {'op': 'neg'|'abs', 'arg': var_or_num, 'out': str} (accept 'lhs' fallback); "
+                            "clamp {'op': 'clamp', 'arg': var_or_num, 'lo': num, 'hi': num, 'out': str}; "
+                            "affine {'op': 'affine', 'arg': var_or_num, 'scale': num, 'offset': num, 'out': str}."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": ["add", "sub", "mul", "div", "neg", "abs", "min", "max", "clamp", "affine"],
+                                },
+                                "out": {"type": "string"},
+                                "lhs": {},
+                                "rhs": {},
+                                "arg": {},
+                                "lo": {"type": "number"},
+                                "hi": {"type": "number"},
+                                "scale": {"type": "number"},
+                                "offset": {"type": "number"},
+                            },
+                            "required": ["op", "out"],
+                        },
                         "default": [],
                     },
                     "invariant": {
                         "type": ["object", "null"],
-                        "description": "Optional invariant predicate {var, op, value|lo|hi}.",
+                        "description": (
+                            "Optional invariant predicate: {'var': str, 'op': '<='|'<'|'>='|'>'|'==', 'value': num} "
+                            "or {'var': str, 'op': 'in_range', 'lo': num, 'hi': num} or None."
+                        ),
+                        "properties": {
+                            "var": {"type": "string"},
+                            "op": {"type": "string", "enum": ["<=", "<", ">=", ">", "==", "in_range"]},
+                            "value": {"type": "number"},
+                            "lo": {"type": "number"},
+                            "hi": {"type": "number"},
+                        },
                         "default": None,
                     },
                 },
@@ -1022,10 +1074,25 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                 "type": "object",
                 "properties": {
                     "status": {"type": "string", "enum": ["PROVED", "REFUTED", "UNKNOWN", "INVALID"]},
-                    "invariant_holds": {"type": "boolean"},
-                    "division_by_zero_risk": {"type": "boolean"},
+                    "invariant_holds": {
+                        "type": "boolean",
+                        "description": "True iff status == 'PROVED'.",
+                    },
+                    "division_by_zero_risk": {
+                        "type": "boolean",
+                        "description": "True iff a 'div' operation has divisor interval containing 0.0 (lo <= 0.0 <= hi).",
+                    },
                     "sound_overapproximation": {"type": "boolean"},
-                    "env_bounds": {"type": "object"},
+                    "env_bounds": {
+                        "type": "object",
+                        "description": "Mapping of variable name -> [float_lo, float_hi] sound closed interval bounds.",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                    },
                     "diagnostics": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": [
@@ -1038,14 +1105,16 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                 ],
             },
             preconditions=[
-                "each interval [lo, hi] in intervals is finite with lo <= hi",
-                "each operation specifies out and op in {add, sub, mul, div, neg, abs, min, max, clamp, affine}",
+                "parameters default to operations=() and invariant=None when omitted",
+                "each interval [lo, hi] in intervals is finite with lo <= hi (if inverted/invalid, return status='INVALID' and invariant_holds=False; do NOT raise)",
+                "each operation specifies 'out' and 'op' in {add, sub, mul, div, neg, abs, min, max, clamp, affine} using exact keys lhs/rhs/arg/lo/hi/scale/offset",
             ],
             postconditions=[
-                "every concrete evaluation of inputs inside their intervals lies inside the computed output interval",
-                "division by any interval containing 0 sets division_by_zero_risk=True and status='INVALID'",
-                "status=='PROVED' implies invariant_holds is True for all points in the sound over-approximation",
-                "status=='REFUTED' implies invariant_holds is False across the entire sound interval",
+                "every concrete evaluation of inputs inside their intervals lies inside the computed float output interval env_bounds[var] = [lo, hi]",
+                "division by any interval containing 0 sets division_by_zero_risk=True, status='INVALID', and invariant_holds=False (do NOT raise)",
+                "invalid input intervals (lo > hi) or missing invariant variable return status='INVALID' and invariant_holds=False (do NOT raise)",
+                "when invariant is None and all inputs/operations are valid, return status='PROVED' and invariant_holds=True",
+                "status=='PROVED' implies invariant_holds is True for all points in the sound over-approximation; status=='REFUTED' implies False across the entire interval; status=='UNKNOWN' implies straddling with invariant_holds=False",
             ],
             keywords=[
                 "interval",
@@ -1096,14 +1165,43 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
             output_schema={
                 "type": "object",
                 "properties": {
-                    "is_monotonic": {"type": "boolean"},
-                    "violations": {"type": "array", "items": {"type": "object"}},
+                    "is_monotonic": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty AND order_graph_cycles is empty.",
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": (
+                            "List of violation dicts. EVERY violation dict MUST contain key 'type' using one of the exact "
+                            "enum strings: 'rank_inversion', 'double_acquire', 'unmatched_release', 'unknown_action', or 'malformed_event'."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "rank_inversion",
+                                        "double_acquire",
+                                        "unmatched_release",
+                                        "unknown_action",
+                                        "malformed_event",
+                                    ],
+                                },
+                                "thread": {"type": "string"},
+                                "step": {"type": "integer"},
+                            },
+                            "required": ["type"],
+                        },
+                    },
                     "order_graph_cycles": {
                         "type": "array",
+                        "description": "Sorted list of canonical elementary cycles in the observed held-before lock graph, each rotated to start at its lexicographically smallest lock name without repeating the start lock (e.g. ['A', 'B'] or ['A', 'B', 'C']).",
                         "items": {"type": "array", "items": {"type": "string"}},
                     },
                     "lock_order_edges": {
                         "type": "array",
+                        "description": "Sorted list of unique [held_lock, acquired_lock] pairs observed across all traces (deterministic regardless of trace ordering).",
                         "items": {"type": "array", "items": {"type": "string"}},
                     },
                     "checked_threads": {"type": "integer"},
@@ -1117,13 +1215,14 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                 ],
             },
             preconditions=[
-                "traces is a list of per-thread acquire/release event sequences",
-                "lock_rank maps lock names to integer ranks when a declared hierarchy exists",
+                "parameters are (traces, lock_rank=None); traces is a list of per-thread {thread, events} acquire/release sequences",
+                "lock_rank maps lock names to integer ranks when a declared hierarchy exists (optional / may be empty or partial)",
             ],
             postconditions=[
                 "is_monotonic is True iff violations is empty and order_graph_cycles is empty",
-                "acquiring lock B while holding lock A with rank(B) <= rank(A) reports a rank_inversion violation",
-                "any cycle in the observed held-before lock order graph is reported in order_graph_cycles",
+                "every violation entry in violations is a dict containing key 'type' with exact string value: 'rank_inversion' (acquiring lock B while holding lock A with rank(B) <= rank(A), including equal ranks), 'double_acquire' (acquiring an already-held lock on the same thread), 'unmatched_release' (releasing a lock not currently held), 'unknown_action' (event action not 'acquire'/'release'), or 'malformed_event'",
+                "any cycle in the observed held-before lock order graph is canonicalized (starts at lexicographically smallest lock, no repeated start node) and reported in order_graph_cycles",
+                "lock_order_edges is sorted and deduplicated so result is invariant to trace list ordering",
             ],
             keywords=[
                 "lock_order",
@@ -1174,8 +1273,25 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                     },
                     "operations": {
                         "type": "array",
-                        "description": "Ordered list of integer SSA operations (add, sub, mul, floordiv, neg, abs, shl).",
-                        "items": {"type": "object"},
+                        "description": (
+                            "Ordered list of integer SSA operation dicts, each specifying 'op' and 'out': "
+                            "binary ops {'op': 'add'|'sub'|'mul'|'floordiv'|'shl', 'lhs': var_or_int, 'rhs': var_or_int, 'out': str}; "
+                            "unary ops {'op': 'neg'|'abs', 'arg': var_or_int, 'out': str} (also accept 'lhs' fallback)."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": ["add", "sub", "mul", "floordiv", "neg", "abs", "shl"],
+                                },
+                                "out": {"type": "string"},
+                                "lhs": {},
+                                "rhs": {},
+                                "arg": {},
+                            },
+                            "required": ["op", "out"],
+                        },
                         "default": [],
                     },
                 },
@@ -1185,12 +1301,57 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
             output_schema={
                 "type": "object",
                 "properties": {
-                    "overflow_free": {"type": "boolean"},
-                    "min_representable": {"type": "integer"},
-                    "max_representable": {"type": "integer"},
-                    "result_bounds": {"type": "object"},
-                    "violations": {"type": "array", "items": {"type": "object"}},
-                    "safe_operations_count": {"type": "integer"},
+                    "overflow_free": {
+                        "type": "boolean",
+                        "description": "True iff violations is empty.",
+                    },
+                    "min_representable": {
+                        "type": "integer",
+                        "description": "Exact minimum representable integer: -(1 << (bit_width - 1)) if signed else 0.",
+                    },
+                    "max_representable": {
+                        "type": "integer",
+                        "description": "Exact maximum representable integer: (1 << (bit_width - 1)) - 1 if signed else (1 << bit_width) - 1.",
+                    },
+                    "result_bounds": {
+                        "type": "object",
+                        "description": "Mapping of every input variable and every computed operation 'out' variable -> [lo_int, hi_int] exact arbitrary-precision integer bounds.",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                    },
+                    "violations": {
+                        "type": "array",
+                        "description": (
+                            "List of violation dicts. EVERY violation dict MUST contain key 'type' using one of the exact "
+                            "enum strings: 'input_out_of_range', 'overflow', 'underflow', 'division_by_zero', or 'shift_out_of_range'."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "input_out_of_range",
+                                        "overflow",
+                                        "underflow",
+                                        "division_by_zero",
+                                        "shift_out_of_range",
+                                    ],
+                                },
+                                "stage": {"type": "string"},
+                                "var": {"type": "string"},
+                            },
+                            "required": ["type"],
+                        },
+                    },
+                    "safe_operations_count": {
+                        "type": "integer",
+                        "description": "Count of operations that produced no violation.",
+                    },
                 },
                 "required": [
                     "overflow_free",
@@ -1202,13 +1363,15 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
                 ],
             },
             preconditions=[
-                "bit_width is one of {8, 16, 32, 64, 128}",
+                "parameters are (bit_width, signed, inputs, operations=()); bit_width is one of {8, 16, 32, 64, 128}",
                 "each input [lo, hi] consists of integers with lo <= hi",
+                "binary ops ('add', 'sub', 'mul', 'floordiv', 'shl') use keys 'lhs', 'rhs', 'out'; unary ops ('neg', 'abs') use 'arg' (or fallback 'lhs') and 'out'",
             ],
             postconditions=[
-                "min_representable and max_representable match exact two's complement signed or unsigned bounds",
-                "overflow_free is True iff no input or intermediate/output bound exits [min_representable, max_representable] and no div-by-zero/bad-shift occurs",
-                "every concrete integer evaluation within inputs stays inside result_bounds",
+                "min_representable and max_representable match exact two's complement signed (-(2^(w-1)) .. 2^(w-1)-1) or unsigned (0 .. 2^w-1) bounds",
+                "overflow_free is True iff violations is empty (no input_out_of_range, overflow, underflow, division_by_zero, or shift_out_of_range)",
+                "every violation entry in violations MUST be a dict containing key 'type' with the EXACT enum string: 'input_out_of_range' (input lo < min_representable or hi > max_representable — record violation and DO NOT raise), 'underflow' (operation result lo < min_representable), 'overflow' (operation result hi > max_representable), 'division_by_zero' (floordiv divisor interval contains 0, i.e. b_lo <= 0 <= b_hi — record violation and DO NOT raise ZeroDivisionError), or 'shift_out_of_range' (shl shift interval has s_lo < 0 or s_hi >= bit_width — record violation and DO NOT raise)",
+                "every concrete integer evaluation within inputs stays inside result_bounds[var] = [lo, hi] using exact arbitrary-precision Python integers (including out-of-range outputs like abs([-128, 10]) -> [0, 128])",
             ],
             keywords=[
                 "overflow",
@@ -2123,6 +2286,10 @@ def _build_live_synthesis_prompt(spec: CapabilitySpec) -> str:
         f"Output Schema (JSON Schema):\n{json.dumps(spec.output_schema, indent=2)}\n\n"
         f"Preconditions:\n- " + "\n- ".join(spec.preconditions) + "\n\n"
         f"Postconditions:\n- " + "\n- ".join(spec.postconditions) + "\n\n"
+        "Strict Schema & Contract Adherence:\n"
+        "- Match EVERY return dictionary key, nested object field (including violation 'type' keys), "
+        "and enum string value in Output Schema and Postconditions VERBATIM.\n"
+        "- Do NOT rename keys or enum strings (e.g., use exact enum values listed in Output Schema).\n\n"
         "Strict Security & Sandbox Rules:\n"
         f"- ONLY import from safe stdlib modules: {allowed}\n"
         "- NEVER use os, subprocess, socket, urllib, sys, pathlib, open, eval, exec, or __import__.\n"

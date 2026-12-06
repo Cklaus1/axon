@@ -852,3 +852,76 @@ def test_fail_closed_two_turn_verifier_repair_loop_recovers_gate_a_and_ast(tmp_p
     assert summary_fail["falsified_count"] == 1
     assert summary_fail["results"][0]["status"] == "FALSIFIED"
     assert summary_fail["results"][0]["repair_turns_used"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 13. Lesson F13: Unambiguous Public Contract Schema & Violation Enum Clarity
+# ---------------------------------------------------------------------------
+
+
+def test_lesson_f13_spec_and_synthesis_prompt_explicitly_document_exact_contract_schemas(
+    tmp_path: Path,
+) -> None:
+    clusters = acs.cluster_recurring_failures(
+        ablation_path=tmp_path / "no_abla.json",
+        multiturn_path=tmp_path / "no_mt.json",
+        nas_dir=tmp_path / "no_nas",
+    )
+    specs = {c.cluster_id: acs.build_capability_spec(c) for c in clusters}
+
+    # 1) overflow_checked_arithmetic_bounds MUST explicitly document all violation 'type' enums
+    #    checked by unit_1..unit_6 (including unit_5_div_by_zero -> "division_by_zero") and unseen_8!
+    ovf_spec = specs["overflow_checked_arithmetic_bounds"]
+    ovf_viol_item = ovf_spec.output_schema["properties"]["violations"]["items"]
+    assert ovf_viol_item["required"] == ["type"]
+    assert set(ovf_viol_item["properties"]["type"]["enum"]) == {
+        "input_out_of_range",
+        "overflow",
+        "underflow",
+        "division_by_zero",
+        "shift_out_of_range",
+    }
+    ovf_prompt = acs._build_live_synthesis_prompt(ovf_spec)
+    for token in (
+        "overflow_free",
+        "min_representable",
+        "max_representable",
+        "result_bounds",
+        "violations",
+        "safe_operations_count",
+        '"type"',
+        "division_by_zero",
+        "shift_out_of_range",
+        "input_out_of_range",
+        "underflow",
+        "overflow",
+        "floordiv",
+        "shl",
+        "ZeroDivisionError",
+    ):
+        assert token in ovf_prompt, f"Missing contract token {token!r} in overflow synthesis prompt"
+
+    # 2) Double-check the other 3 specs have ZERO undocumented return keys or enum strings
+    lock_spec = specs["monotonic_lock_order_checker"]
+    lock_viol_item = lock_spec.output_schema["properties"]["violations"]["items"]
+    assert lock_viol_item["required"] == ["type"]
+    assert set(lock_viol_item["properties"]["type"]["enum"]) == {
+        "rank_inversion",
+        "double_acquire",
+        "unmatched_release",
+        "unknown_action",
+        "malformed_event",
+    }
+    lock_prompt = acs._build_live_synthesis_prompt(lock_spec)
+    for token in ("rank_inversion", "double_acquire", "unmatched_release", "unknown_action", "order_graph_cycles"):
+        assert token in lock_prompt
+
+    int_spec = specs["formal_interval_and_smt_invariants"]
+    int_prompt = acs._build_live_synthesis_prompt(int_spec)
+    for token in ("PROVED", "REFUTED", "UNKNOWN", "INVALID", "in_range", "division_by_zero_risk", "clamp", "affine"):
+        assert token in int_prompt
+
+    deadlock_spec = specs["concurrency_wait_for_deadlock"]
+    deadlock_prompt = acs._build_live_synthesis_prompt(deadlock_spec)
+    for token in ("has_deadlock", "safe_execution_possible", "deadlocked_nodes", "cycles", "topological_order", "wait_for_graph"):
+        assert token in deadlock_prompt
