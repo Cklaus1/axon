@@ -592,3 +592,41 @@ def test_cli_t7_and_router_emits_jsons_et_only_report_and_sha256_manifest(tmp_pa
     for fname in (T7_RESULTS_FILENAME, ROUTING_FILENAME, T7_REPORT_FILENAME):
         assert fname in manifest["files"]
         assert t7_sha256_file(out_dir / fname) == manifest["files"][fname]["sha256"]
+
+
+def test_t7_live_solver_reads_ready_json_model_and_auto_resolves_base_url(tmp_path: Path) -> None:
+    # Bare base URLs auto-append /v1/chat/completions while preserving prod :18307 blocking
+    assert validate_endpoint_url("http://127.0.0.1:18309") == "http://127.0.0.1:18309/v1/chat/completions"
+    assert validate_endpoint_url("http://127.0.0.1:18309/") == "http://127.0.0.1:18309/v1/chat/completions"
+    assert validate_endpoint_url("http://127.0.0.1:18309/v1") == "http://127.0.0.1:18309/v1/chat/completions"
+    with pytest.raises(SafetyGuardError):
+        validate_endpoint_url("http://127.0.0.1:18307")
+
+    ready_with_model = tmp_path / "ready_model.json"
+    ready_with_model.write_text(
+        json.dumps({"token": "tok-t7", "model": "Inkling-2-Mini-Dev"}),
+        encoding="utf-8",
+    )
+    solver_from_ready = LiveInklingDevSolver(
+        endpoint_url="http://127.0.0.1:18309",
+        ready_json_path=ready_with_model,
+    )
+    assert solver_from_ready.endpoint_url == "http://127.0.0.1:18309/v1/chat/completions"
+    assert solver_from_ready.model == "Inkling-2-Mini-Dev"
+
+    # Fallback when ready.json has no model key -> "Inkling-2-Mini" (never HTTP-404 "cere-inkling-dev")
+    ready_no_model = tmp_path / "ready_no_model.json"
+    ready_no_model.write_text(json.dumps({"token": "tok-t7"}), encoding="utf-8")
+    solver_fallback = LiveInklingDevSolver(
+        endpoint_url="http://127.0.0.1:18309",
+        ready_json_path=ready_no_model,
+    )
+    assert solver_fallback.model == "Inkling-2-Mini"
+
+    # Explicit override always wins
+    solver_override = LiveInklingDevSolver(
+        endpoint_url="http://127.0.0.1:18309",
+        ready_json_path=ready_with_model,
+        model="Explicit-Override-Model",
+    )
+    assert solver_override.model == "Explicit-Override-Model"

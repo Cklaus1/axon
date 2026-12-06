@@ -1012,3 +1012,48 @@ def test_keystones_1_and_2_and_frontier_companions_ingested_into_section_7b(tmp_
     assert "RISA Reasoning IR Compiler" in report_md
     assert "T7 Unseen Capability Benchmark" in report_md
     assert "Temporal KG Contradiction Audit" in report_md
+
+
+def test_section_7b_reasoning_ir_parses_live_compiler_summary_schema_with_zero_none(tmp_path: Path) -> None:
+    nas_dir = tmp_path / "nas"
+    rsi_dir = tmp_path / "rsi"
+    reg_dir = tmp_path / "registry"
+    out_dir = tmp_path / "out"
+    for d in (nas_dir, rsi_dir, reg_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Exact live schema emitted by reasoning_ir_compiler.py on NAS
+    _write_json(
+        nas_dir / "reasoning_ir" / "reasoning_compiler_summary.json",
+        {
+            "schema": "cere.reasoning_compiler_summary/v1",
+            "assets_compiled": 4,
+            "assets_verified": 4,
+            "total_fixtures_evaluated": 9,
+            "total_fixtures_passed": 9,
+            "fixture_pass_rate": 1.0,
+            "mean_token_compression_ratio": 17.8768,
+            "mean_donor_fusion_gain": 0.4575,
+        },
+    )
+
+    orch = CereRsiMasterOrchestrator(
+        out_dir=out_dir,
+        nas_dir=nas_dir,
+        rsi_dir=rsi_dir,
+        registry_dir=reg_dir,
+    )
+    state = orch.run_cycle(cycle_id="cycle-rir-live-schema")
+    rir = state["knowledge_synthesis"]["reasoning_ir"]
+    assert rir["present"] is True
+    assert rir["compiled_graphs"] == 4
+    assert rir["token_compression_ratio"] == pytest.approx(17.8768)
+    assert rir["fused_verification_pass_rate"] == pytest.approx(1.0)
+    assert rir["donor_fusion_gain"] == pytest.approx(0.4575)
+
+    report_md = (out_dir / REPORT_FILENAME).read_text(encoding="utf-8")
+    assert "compiled_graphs=`4`" in report_md
+    assert "fused_pass_rate=`1.0`" in report_md
+    assert "donor_fusion_gain=`0.4575`" in report_md
+    assert "fused_pass_rate=`None`" not in report_md
+    assert "UTC" not in report_md

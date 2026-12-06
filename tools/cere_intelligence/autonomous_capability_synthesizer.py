@@ -123,6 +123,12 @@ MAX_SUBPROCESS_TIMEOUT_SEC = 4.9
 DEFAULT_SUBPROCESS_TIMEOUT_SEC = 4.5
 DEFAULT_LIVE_HTTP_TIMEOUT_SEC = 60.0
 DEFAULT_LIVE_MAX_TOKENS = 2048
+DEFAULT_LIVE_MODEL_ID = "Inkling-2-Mini"
+LIVE_SYNTHESIS_SYSTEM_PROMPT = (
+    "You are CERE's autonomous verified tool synthesizer. "
+    "Keep internal reasoning ultra-brief (under 200 tokens) and output ONLY the clean, "
+    "bug-free pure-Python implementation in a ```python``` block."
+)
 MIN_FUZZ_PROPERTY_CASES = 25
 DEFAULT_FUZZ_PROPERTY_CASES = 30
 MIN_UNSEEN_GENERALIZATION_RATE = 0.85
@@ -132,6 +138,10 @@ _THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(
     r"```(?:python3?|py)?\s*\n(.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+_PYTHON_FENCE_RE = re.compile(
+    r"```(?:python3?|py)\s*\n(.*?)```",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -2042,12 +2052,50 @@ def _build_live_synthesis_prompt(spec: CapabilitySpec) -> str:
     )
 
 
+def load_dev_ready_model(
+    ready_json_path: Path = DEFAULT_DEV_READY_JSON,
+    default: str = DEFAULT_LIVE_MODEL_ID,
+) -> str:
+    """Read ``model`` from ``ready.json`` when present, falling back to ``Inkling-2-Mini``."""
+    p = Path(ready_json_path)
+    if not p.is_file() and p == DEFAULT_DEV_READY_JSON and FALLBACK_DEV_READY_JSON.is_file():
+        p = FALLBACK_DEV_READY_JSON
+    if not p.is_file():
+        return default
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+    if isinstance(raw, dict):
+        val = raw.get("model")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
+
+
+def extract_live_message_reply(msg: Mapping[str, Any]) -> str:
+    """Extract code reply from live chat message, falling back to fenced ```python in reasoning_content."""
+    content = str(msg.get("content") or "")
+    if content.strip():
+        return content
+    reasoning = str(msg.get("reasoning_content") or "")
+    if not reasoning.strip():
+        return ""
+    py_blocks = _PYTHON_FENCE_RE.findall(reasoning)
+    if py_blocks:
+        def_blocks = [b.strip() for b in py_blocks if "def " in b]
+        chosen = max(def_blocks, key=len) if def_blocks else max((b.strip() for b in py_blocks), key=len)
+        if chosen:
+            return f"```python\n{chosen}\n```"
+    return ""
+
+
 def _call_live_dev_endpoint(
     prompt: str,
     *,
     dev_url: str,
     ready_json_path: Path,
-    model_id: str = "Inkling-2-Mini",
+    model_id: str | None = None,
     timeout_sec: float = DEFAULT_LIVE_HTTP_TIMEOUT_SEC,
     max_tokens: int = DEFAULT_LIVE_MAX_TOKENS,
 ) -> tuple[str, str]:
@@ -2055,21 +2103,23 @@ def _call_live_dev_endpoint(
     token, err = load_dev_bearer_token(ready_json_path)
     if not token:
         raise RuntimeError(f"Dev bearer token unavailable ({err})")
+    resolved_model = (
+        str(model_id).strip()
+        if isinstance(model_id, str) and model_id.strip()
+        else load_dev_ready_model(ready_json_path)
+    )
 
     payload = {
-        "model": model_id,
+        "model": resolved_model,
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "You are CERE's autonomous verified tool synthesizer. "
-                    "Return clean, bug-free, deterministic pure-Python code."
-                ),
+                "content": LIVE_SYNTHESIS_SYSTEM_PROMPT,
             },
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.0,
-        "max_tokens": max_tokens,
+        "max_tokens": int(max_tokens),
     }
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -2084,12 +2134,12 @@ def _call_live_dev_endpoint(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         raw_body = resp.read().decode("utf-8", errors="replace")
     parsed = json.loads(raw_body)
-    returned_model = str(parsed.get("model") or model_id)
+    returned_model = str(parsed.get("model") or resolved_model)
     choices = parsed.get("choices") or []
     if not choices or not isinstance(choices[0], dict):
         raise RuntimeError("Live endpoint returned empty choices")
     msg = choices[0].get("message") or {}
-    content = str(msg.get("content") or "")
+    content = extract_live_message_reply(msg if isinstance(msg, Mapping) else {})
     return content, returned_model
 
 
@@ -2142,7 +2192,7 @@ def synthesize_capability_source(
         prompt = _build_live_synthesis_prompt(spec)
         live_error: str | None = None
         source = ""
-        model_id = "Inkling-2-Mini"
+        model_id = load_dev_ready_model(ready_json_path)
         try:
             if live_http_fn is not None:
                 raw_reply, model_id = live_http_fn(prompt, dev_url)
@@ -2151,6 +2201,7 @@ def synthesize_capability_source(
                     prompt,
                     dev_url=dev_url,
                     ready_json_path=ready_json_path,
+                    model_id=model_id,
                 )
             source = extract_python_code(raw_reply)
         except SafetyGuardError:

@@ -936,3 +936,173 @@ def test_mcp_live_z3_cbmc_and_stdio_subprocess(tmp_path: Path) -> None:
     reg_res = by_id[6]["result"]["structuredContent"]
     assert reg_res["total_matches"] == 1
     assert reg_res["assets"][0]["asset_id"] == "CERE-MATH-0001"
+
+
+def test_mcp_dynamic_synthesized_tools_loading_isolated_exec_and_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    synth_dir = tmp_path / "synthesized_tools"
+    synth_dir.mkdir(parents=True, exist_ok=True)
+
+    good_mod = synth_dir / "cere_synth_test_adder.py"
+    good_mod.write_text(
+        "def add_checked(a: int, b: int) -> dict:\n"
+        "    return {'sum': int(a) + int(b), 'ok': True}\n",
+        encoding="utf-8",
+    )
+    good_sha = "sha256:" + hashlib.sha256(good_mod.read_bytes()).hexdigest()
+
+    slow_mod = synth_dir / "cere_synth_slow_tool.py"
+    slow_mod.write_text(
+        "import time\n"
+        "def hang_briefly() -> dict:\n"
+        "    time.sleep(2.0)\n"
+        "    return {'done': True}\n",
+        encoding="utf-8",
+    )
+    slow_sha = "sha256:" + hashlib.sha256(slow_mod.read_bytes()).hexdigest()
+
+    tampered_mod = synth_dir / "cere_synth_tampered.py"
+    tampered_mod.write_text("def bad() -> dict:\n    return {'bad': True}\n", encoding="utf-8")
+
+    manifest_path = tmp_path / "synthesized_mcp_tools.json"
+    manifest_payload = {
+        "schema": "cere.intelligence.synthesized_mcp_tools/v1",
+        "tools": [
+            {
+                "name": "cere_synth_test_adder",
+                "description": "Deterministic integer adder test tool.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer"},
+                    },
+                    "required": ["a", "b"],
+                    "additionalProperties": False,
+                },
+                "x_cere_metadata": {
+                    "capability_id": "cap_test_adder",
+                    "domain": "formal_invariants_and_smt_logic",
+                    "entry_fn": "add_checked",
+                    "module_path": str(good_mod),
+                    "module_sha256": good_sha,
+                },
+            },
+            {
+                "name": "cere_synth_slow_tool",
+                "description": "Tool used to verify strict <5s subprocess timeout.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
+                },
+                "x_cere_metadata": {
+                    "capability_id": "cap_slow_tool",
+                    "domain": "formal_invariants_and_smt_logic",
+                    "entry_fn": "hang_briefly",
+                    "module_path": str(slow_mod),
+                    "module_sha256": slow_sha,
+                },
+            },
+            {
+                "name": "cere_synth_tampered",
+                "description": "Must be rejected fail-closed due to SHA-256 mismatch.",
+                "inputSchema": {"type": "object", "properties": {}, "required": []},
+                "x_cere_metadata": {
+                    "capability_id": "cap_tampered",
+                    "domain": "formal_invariants_and_smt_logic",
+                    "entry_fn": "bad",
+                    "module_path": str(tampered_mod),
+                    "module_sha256": "sha256:" + ("0" * 64),
+                },
+            },
+        ],
+    }
+    manifest_path.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
+
+    reg_dir = tmp_path / "registry"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    server = CereMathMCPServer(
+        cere_math_bin=DEFAULT_CERE_MATH_BIN,
+        registry_dir=reg_dir,
+        synthesized_tools_manifest=manifest_path,
+        synthesized_tool_timeout_sec=0.35,
+    )
+
+    # tools/list exposes 5 built-in + 2 verified synthesized tools (tampered rejected fail-closed!)
+    list_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert list_resp is not None
+    listed_names = [t["name"] for t in list_resp["result"]["tools"]]
+    assert len(listed_names) == 7
+    assert "cere_synth_test_adder" in listed_names
+    assert "cere_synth_slow_tool" in listed_names
+    assert "cere_synth_tampered" not in listed_names
+
+    # tools/call executes in isolated python3 -I subprocess via JSON stdin/stdout bridge
+    call_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cere_synth_test_adder",
+                "arguments": {"a": 17, "b": 25},
+            },
+        }
+    )
+    assert call_resp is not None
+    assert call_resp["result"]["isError"] is False
+    sc = call_resp["result"]["structuredContent"]
+    assert sc["ok"] is True
+    assert sc["synthesized"] is True
+    assert sc["result"] == {"sum": 42, "ok": True}
+
+    # Schema validation rejects missing required & unexpected args with JSON-RPC -32602
+    missing_arg = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "cere_synth_test_adder", "arguments": {"a": 1}},
+        }
+    )
+    assert missing_arg is not None and missing_arg["error"]["code"] == -32602
+
+    extra_arg = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "cere_synth_test_adder", "arguments": {"a": 1, "b": 2, "c": 3}},
+        }
+    )
+    assert extra_arg is not None and extra_arg["error"]["code"] == -32602
+
+    # Timeout fails closed
+    slow_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "cere_synth_slow_tool", "arguments": {}},
+        }
+    )
+    assert slow_resp is not None
+    assert slow_resp["result"]["structuredContent"]["ok"] is False
+    assert slow_resp["result"]["structuredContent"]["timed_out"] is True
+
+    # OpenAI export includes synthesized tools when manifest is passed
+    oa_tools = export_openai_tools(synthesized_tools_manifest=manifest_path)
+    oa_names = {t["function"]["name"] for t in oa_tools}
+    assert "cere_synth_test_adder" in oa_names
+    assert "cere_synth_tampered" not in oa_names
+
+    # Env override CERE_SYNTHESIZED_MCP_TOOLS loads dynamically without constructor arg
+    monkeypatch.setenv("CERE_SYNTHESIZED_MCP_TOOLS", str(manifest_path))
+    env_server = CereMathMCPServer(cere_math_bin=DEFAULT_CERE_MATH_BIN, registry_dir=reg_dir)
+    assert "cere_synth_test_adder" in env_server.list_synthesized_tool_names()

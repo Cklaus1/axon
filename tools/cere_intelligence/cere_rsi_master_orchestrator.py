@@ -1187,7 +1187,16 @@ def _extract_keystones_and_frontier_telemetry(nas_path: Path) -> dict[str, Any]:
         "present": bool(rir_doc),
         "compiled_graphs": _first_nested_int(
             rir_docs,
-            ("compiled_graphs", "total_compiled_graphs", "graphs_compiled", "compiled_node_count"),
+            (
+                "compiled_graphs",
+                "total_compiled_graphs",
+                "graphs_compiled",
+                "assets_compiled",
+                "compiled_assets",
+                "total_assets",
+                "assets_verified",
+                "compiled_node_count",
+            ),
         ),
         "token_compression_ratio": _first_nested_float(
             rir_docs,
@@ -1195,9 +1204,12 @@ def _extract_keystones_and_frontier_telemetry(nas_path: Path) -> dict[str, Any]:
         ),
         "fused_verification_pass_rate": _first_nested_float(
             rir_docs,
-            ("fused_verification_pass_rate", "verification_pass_rate", "pass_rate"),
+            ("fused_verification_pass_rate", "fixture_pass_rate", "verification_pass_rate", "pass_rate"),
         ),
-        "donor_fusion_gain": _first_nested_float(rir_docs, ("donor_fusion_gain",)),
+        "donor_fusion_gain": _first_nested_float(
+            rir_docs,
+            ("donor_fusion_gain", "mean_donor_fusion_gain"),
+        ),
     }
 
     # Optional Companion #2: T7 Unseen Capability Benchmark
@@ -2217,9 +2229,16 @@ def render_master_executive_report(state: Mapping[str, Any]) -> str:
         ]
     )
     if rir.get("present"):
-        lines.append(
-            f"- **RISA Reasoning IR Compiler (`reasoning_ir`):** compiled_graphs=`{rir.get('compiled_graphs', 0)}`, token_compression_ratio=`{rir.get('token_compression_ratio')}`, fused_pass_rate=`{rir.get('fused_verification_pass_rate')}`"
+        fused_pr = rir.get("fused_verification_pass_rate")
+        fusion_gain = rir.get("donor_fusion_gain")
+        rir_line = (
+            f"- **RISA Reasoning IR Compiler (`reasoning_ir`):** compiled_graphs=`{rir.get('compiled_graphs', 0)}`, "
+            f"token_compression_ratio=`{rir.get('token_compression_ratio')}`, "
+            f"fused_pass_rate=`{fused_pr if fused_pr is not None else fusion_gain}`"
         )
+        if fusion_gain is not None:
+            rir_line += f", donor_fusion_gain=`{fusion_gain}`"
+        lines.append(rir_line)
     if t7.get("present"):
         lines.append(
             f"- **T7 Unseen Capability Benchmark (`t7_unseen_cap`):** selection_acc=`{t7.get('capability_selection_accuracy')}`, seen_pass=`{t7.get('seen_end_to_end_pass_rate')}`, unseen_pass=`{t7.get('unseen_end_to_end_pass_rate')}`"

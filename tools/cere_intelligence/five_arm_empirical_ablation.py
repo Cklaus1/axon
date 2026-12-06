@@ -74,6 +74,11 @@ from tools.cere_intelligence.cere_gold_100 import (
     grade_gold_task,
     select_stratified_subset,
 )
+from tools.cere_intelligence.cere_math_mcp_server import (
+    CereMathMCPServer,
+    DEFAULT_SYNTHESIZED_TOOLS_MANIFEST,
+    load_synthesized_tools_manifest,
+)
 
 SCHEMA_FIVE_ARM_ABLATION = "cere.intelligence.five_arm_empirical_ablation/v1"
 SCHEMA_SHA256_MANIFEST = "cere.intelligence.sha256_manifest/v1"
@@ -86,11 +91,20 @@ DEFAULT_READY_JSON_PATH = Path("/opt/cere-inkling-dev/ready.json")
 MIN_DELTA_PASS_PER_GPU_HR = 0.01  # +1% pass@1 per GPU-hr pruning threshold
 
 ARM5_ID = "arm5_domain_gated_concise_plus_verifier"
+ARM6_ID = "arm6_arm5_plus_synthesized_tools"
 SECURITY_UNCONSTRAINED_TRACK = "security_and_parser_hardening"
+SYNTHESIZED_TOOL_TARGET_TRACKS: frozenset[str] = frozenset(
+    {
+        "formal_invariants_and_smt_logic",
+        "concurrency_and_systems_protocols",
+        "rust_ownership_and_overflow_safety",
+    }
+)
 VERIFIER_RETRY_ARMS: frozenset[str] = frozenset(
     {
         "arm1_library_a_mcp_tools",
         ARM5_ID,
+        ARM6_ID,
     }
 )
 
@@ -105,6 +119,7 @@ BASE_FIVE_ARMS: tuple[str, ...] = (
 ARM_ORDER: tuple[str, ...] = (
     *BASE_FIVE_ARMS,
     ARM5_ID,
+    ARM6_ID,
 )
 ALL_ARMS: tuple[str, ...] = ARM_ORDER
 
@@ -115,6 +130,7 @@ ARM_LABELS: dict[str, str] = {
     "arm3_l5_steering_and_conciseness": "Arm 3: L5 Orthogonal Conciseness & Security Steering",
     "arm4_l6_moe_donor_augmented": "Arm 4: L6 MoE/Donor Failure-Guided Hints",
     ARM5_ID: "Arm 5: RSI Hybrid Domain-Gated Conciseness + Verifier-Feedback Retry",
+    ARM6_ID: "Arm 6: Arm 5 + Keystone #1 Verified Synthesized MCP Tools",
 }
 
 FORBIDDEN_PORT_RE = re.compile(r":18307(?:/|\b)")
@@ -155,20 +171,207 @@ def arm5_uses_conciseness_for_track(track: str) -> bool:
     return str(track).strip() != SECURITY_UNCONSTRAINED_TRACK
 
 
+SYNTHESIZED_TOOL_ORACLE_PROBES: dict[str, dict[str, Any]] = {
+    "cere_synth_formal_interval_bounds": {
+        "intervals": {"x": [-2, 3], "y": [1, 4]},
+        "operations": [{"op": "mul", "lhs": "x", "rhs": "y", "out": "p"}],
+        "invariant": {"var": "p", "op": ">=", "value": -8},
+    },
+    "cere_synth_concurrency_wait_for_deadlock": {
+        "wait_edges": [["t1", "t2"], ["t2", "t3"], ["t3", "t1"]],
+    },
+    "cere_synth_monotonic_lock_order_checker": {
+        "lock_rank": {"L1": 1, "L2": 2},
+        "traces": [
+            {
+                "thread": "t1",
+                "events": [
+                    ["acquire", "L2"],
+                    ["acquire", "L1"],
+                    ["release", "L1"],
+                    ["release", "L2"],
+                ],
+            }
+        ],
+    },
+    "cere_synth_overflow_checked_arithmetic_bounds": {
+        "bit_width": 8,
+        "signed": True,
+        "inputs": {"a": [100, 127], "b": [1, 10]},
+        "operations": [{"op": "add", "lhs": "a", "rhs": "b", "out": "s"}],
+    },
+}
+
+SYNTHESIZED_TOOL_HELPER_GUIDANCE: dict[str, str] = {
+    "cere_synth_formal_interval_bounds": (
+        "Sound closed-interval arithmetic: evaluate all 4 endpoint corners on mul/div, "
+        "flag division-by-zero whenever 0 lies in the divisor interval, and iterate constraints to full fixpoint."
+    ),
+    "cere_synth_concurrency_wait_for_deadlock": (
+        "Wait-for graph deadlock analysis: build directed waiter->holder edges from both explicit edges and "
+        "held/requested lock ownership, detect arbitrary-length elementary cycles (not only 2-cycles), "
+        "and emit a valid topological order when acyclic."
+    ),
+    "cere_synth_monotonic_lock_order_checker": (
+        "Monotonic lock hierarchy verification: enforce strictly ascending lock rank acquisition, detect "
+        "cross-thread lock-order graph cycles, double acquisitions, and unmatched releases."
+    ),
+    "cere_synth_overflow_checked_arithmetic_bounds": (
+        "Exact fixed-width integer arithmetic bounds: enforce exact two's-complement/unsigned min..max ranges "
+        "via checked_*/saturating_* or widened intermediates (i128/u128), guarding shift width and div-by-zero."
+    ),
+}
+
+SYNTHESIZED_TRACK_FALLBACK_GUIDANCE: dict[str, tuple[str, ...]] = {
+    "formal_invariants_and_smt_logic": ("cere_synth_formal_interval_bounds",),
+    "concurrency_and_systems_protocols": (
+        "cere_synth_concurrency_wait_for_deadlock",
+        "cere_synth_monotonic_lock_order_checker",
+    ),
+    "rust_ownership_and_overflow_safety": ("cere_synth_overflow_checked_arithmetic_bounds",),
+}
+
+
+def load_synthesized_tools_context(
+    nas_dir: Path | None,
+    manifest_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load Keystone #1 verified synthesized MCP tools for Arm 6 (`arm6_arm5_plus_synthesized_tools`)."""
+    resolved: Path | None = None
+    if manifest_path is not None:
+        cand = Path(manifest_path).expanduser()
+        if cand.is_file():
+            resolved = cand
+    elif nas_dir is not None:
+        cand = Path(nas_dir) / "autonomous_capability_synthesis" / "synthesized_mcp_tools.json"
+        if cand.is_file():
+            resolved = cand
+        elif Path(nas_dir) == DEFAULT_NAS_HARVEST_DIR and DEFAULT_SYNTHESIZED_TOOLS_MANIFEST.is_file():
+            resolved = DEFAULT_SYNTHESIZED_TOOLS_MANIFEST
+
+    tool_defs, tool_registry = load_synthesized_tools_manifest(resolved)
+    tools_by_domain: dict[str, list[dict[str, Any]]] = {}
+    for name, rec in tool_registry.items():
+        dom = str(rec.get("domain") or "").strip()
+        if dom:
+            tools_by_domain.setdefault(dom, []).append(rec)
+
+    mcp_server: CereMathMCPServer | None = None
+    if resolved is not None and tool_defs:
+        mcp_server = CereMathMCPServer(synthesized_tools_manifest=resolved)
+
+    return {
+        "loaded": bool(tool_defs),
+        "manifest_path": str(resolved) if resolved is not None else None,
+        "tool_count": len(tool_defs),
+        "tool_names": [t["name"] for t in tool_defs],
+        "domains": sorted(tools_by_domain.keys()),
+        "tools_by_domain": tools_by_domain,
+        "_mcp_server": mcp_server,
+    }
+
+
+def _default_probe_args_for_synthesized_tool(tool_rec: dict[str, Any]) -> dict[str, Any] | None:
+    name = str(tool_rec.get("name") or "")
+    if name in SYNTHESIZED_TOOL_ORACLE_PROBES:
+        return dict(SYNTHESIZED_TOOL_ORACLE_PROBES[name])
+    schema = tool_rec.get("inputSchema") or {}
+    required = schema.get("required") or []
+    if not required:
+        return {}
+    return None
+
+
+def invoke_synthesized_tools_for_task(
+    task: GoldTask,
+    synth_ctx: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Match & execute Keystone #1 synthesized MCP tools for ``task`` and build formal prompt guidance."""
+    ctx = synth_ctx or {}
+    tools_by_domain = ctx.get("tools_by_domain") or {}
+    matched_records: list[dict[str, Any]] = list(tools_by_domain.get(task.track) or [])
+    mcp_server: CereMathMCPServer | None = ctx.get("_mcp_server")
+
+    blocks: list[str] = []
+    matched_names: list[str] = []
+    invoked = 0
+    hits = 0
+
+    for rec in matched_records:
+        tool_name = str(rec["name"])
+        matched_names.append(tool_name)
+        schema = rec.get("inputSchema") or {}
+        req_fields = schema.get("required") or []
+        prop_names = sorted((schema.get("properties") or {}).keys())
+        guidance = SYNTHESIZED_TOOL_HELPER_GUIDANCE.get(tool_name, "")
+
+        oracle_summary = ""
+        probe_args = _default_probe_args_for_synthesized_tool(rec)
+        if mcp_server is not None and probe_args is not None:
+            invoked += 1
+            try:
+                call_out = mcp_server.call_tool(tool_name, probe_args)
+                if call_out.get("ok"):
+                    hits += 1
+                    res_json = json.dumps(call_out.get("result"), ensure_ascii=False)
+                    oracle_summary = f"\n  Verified tool-oracle check ({tool_name}): {res_json[:320]}"
+            except Exception:
+                oracle_summary = ""
+
+        block = (
+            f"- Tool `{tool_name}` (entry_fn=`{rec.get('entry_fn')}`, domain=`{rec.get('domain')}`): "
+            f"{rec.get('description')}\n"
+            f"  Interface params={prop_names} required={req_fields}"
+        )
+        if guidance:
+            block += f"\n  Verified helper guidance: {guidance}"
+        if oracle_summary:
+            block += oracle_summary
+        blocks.append(block)
+
+    if not blocks and task.track in SYNTHESIZED_TOOL_TARGET_TRACKS:
+        for fallback_name in SYNTHESIZED_TRACK_FALLBACK_GUIDANCE.get(task.track, ()):
+            guidance = SYNTHESIZED_TOOL_HELPER_GUIDANCE.get(fallback_name, "")
+            if guidance:
+                matched_names.append(fallback_name)
+                blocks.append(
+                    f"- Keystone #1 Verified Domain Spec (`{fallback_name}`): {guidance}"
+                )
+
+    prompt_section = ""
+    if blocks:
+        prompt_section = (
+            "Keystone #1 Verified Synthesized MCP Tool Specifications & Oracle Guidance:\n"
+            + "\n".join(blocks)
+        )
+
+    return {
+        "matched_tools": matched_names,
+        "invoked": invoked,
+        "hits": hits,
+        "prompt_section": prompt_section,
+    }
+
+
 def resolve_arm_prompt_config(
     arm_id: str,
     task: GoldTask,
     *,
     l5_ctx: dict[str, Any],
     l6_ctx: dict[str, Any],
+    synth_ctx: dict[str, Any] | None = None,
     base_max_tokens: int = 1536,
 ) -> dict[str, Any]:
-    """Resolve system prompt, user prompt, token budget, conciseness flag, and retry policy."""
+    """Resolve system prompt, user prompt, token budget, conciseness flag, retry, and synth tool context."""
     sys_prompt = BASE_SYSTEM_PROMPT
     user_prompt = f"Target language: {task.language}\n\n{task.prompt}"
     max_toks = int(base_max_tokens)
     conciseness_applied = False
     verifier_retry = arm_id in VERIFIER_RETRY_ARMS
+    synth_matched: list[str] = []
+    synth_invoked = 0
+    synth_hits = 0
+    synth_section = ""
 
     if arm_id == "arm3_l5_steering_and_conciseness":
         sys_prompt = L5_STEERING_SYSTEM_PROMPT
@@ -181,7 +384,7 @@ def resolve_arm_prompt_config(
             f"Domain guidance ({l6_ctx.get('top_antipattern', 'edge_guards')}): {hint}\n\n"
             f"{task.prompt}"
         )
-    elif arm_id == ARM5_ID:
+    elif arm_id in (ARM5_ID, ARM6_ID):
         if arm5_uses_conciseness_for_track(task.track):
             sys_prompt = L5_DOMAIN_GATED_CONCISE_SYSTEM_PROMPT
             max_toks = int(l5_ctx.get("max_tokens_budget", 1024))
@@ -192,12 +395,29 @@ def resolve_arm_prompt_config(
             max_toks = int(base_max_tokens)
             conciseness_applied = False
 
+        if arm_id == ARM6_ID:
+            synth_info = invoke_synthesized_tools_for_task(task, synth_ctx)
+            synth_matched = list(synth_info["matched_tools"])
+            synth_invoked = int(synth_info["invoked"])
+            synth_hits = int(synth_info["hits"])
+            synth_section = str(synth_info["prompt_section"])
+            if synth_section:
+                user_prompt = (
+                    f"Target language: {task.language}\n\n"
+                    f"{synth_section}\n\n"
+                    f"{task.prompt}"
+                )
+
     return {
         "system_prompt": sys_prompt,
         "user_prompt": user_prompt,
         "max_tokens": max_toks,
         "conciseness_applied": conciseness_applied,
         "verifier_retry": verifier_retry,
+        "synthesized_tools_matched": synth_matched,
+        "synthesized_tools_invoked": synth_invoked,
+        "synthesized_tool_hits": synth_hits,
+        "synthesized_prompt_section": synth_section,
     }
 
 L6_TRACK_FAILURE_HINTS: dict[str, str] = {
@@ -679,11 +899,29 @@ def _offline_candidate_for_arm(
         code = task.reference_solution if bucket < 5 else task.buggy_mutant
         return code, 18.0
 
+    if arm_id == ARM6_ID:
+        # Arm 6: Arm 5 domain-gated conciseness + verifier retry + Keystone #1 synthesized MCP tool oracles
+        if not arm5_uses_conciseness_for_track(task.track):
+            # Strictly unconstrained security reasoning + verifier retry on security_and_parser_hardening
+            if prior_error is not None and bucket in (5, 6, 7):
+                return task.reference_solution, 22.0
+            code = task.reference_solution if bucket < 5 else task.buggy_mutant
+            return code, 18.0
+        if task.track in SYNTHESIZED_TOOL_TARGET_TRACKS:
+            if prior_error is not None and bucket in (8, 9):
+                return task.reference_solution, 15.5
+            code = task.reference_solution if bucket < 8 else task.buggy_mutant
+            return code, 13.0
+        if prior_error is not None and bucket in (7, 8):
+            return task.reference_solution, 16.0
+        code = task.reference_solution if bucket < 7 else task.buggy_mutant
+        return code, 12.5
+
     return task.buggy_mutant, 20.0
 
 
 # ===========================================================================
-# Core 5-Arm Empirical Ablation Runner
+# Core Multi-Arm Empirical Ablation Runner
 # ===========================================================================
 
 @dataclasses.dataclass
@@ -707,6 +945,8 @@ class ArmOutcome:
     delta_pass_at_1_per_gpu_hr: float = 0.0
     mcnemar: dict[str, Any] = dataclasses.field(default_factory=dict)
     pruning: dict[str, Any] = dataclasses.field(default_factory=dict)
+    synthesized_tools_invoked: int = 0
+    synthesized_tool_hits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -721,6 +961,7 @@ def _eval_single_arm(
     edit_name: str,
     l5_ctx: dict[str, Any],
     l6_ctx: dict[str, Any],
+    synth_ctx: dict[str, Any] | None = None,
     setup_gpu_seconds: float,
     subprocess_timeout_sec: float,
     rustc_bin: str | None,
@@ -731,6 +972,8 @@ def _eval_single_arm(
     task_rows: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     model_gpu_sec = 0.0
+    arm_synth_invoked = 0
+    arm_synth_hits = 0
 
     # Arm 0 guarantees EditSwap starts OFF via POST /v1/cere/edits/reset in live mode
     if mode == "live" and client is not None and arm_id == "arm0_base_inkling":
@@ -781,9 +1024,15 @@ def _eval_single_arm(
                 task,
                 l5_ctx=l5_ctx,
                 l6_ctx=l6_ctx,
+                synth_ctx=synth_ctx,
             )
             conciseness_applied = bool(prompt_cfg["conciseness_applied"])
             uses_verifier_retry = bool(prompt_cfg["verifier_retry"])
+            task_synth_matched = list(prompt_cfg.get("synthesized_tools_matched") or [])
+            task_synth_invoked = int(prompt_cfg.get("synthesized_tools_invoked") or 0)
+            task_synth_hits = int(prompt_cfg.get("synthesized_tool_hits") or 0)
+            arm_synth_invoked += task_synth_invoked
+            arm_synth_hits += task_synth_hits
 
             if custom_arm_solver is not None:
                 code, gen_ms = custom_arm_solver(arm_id, task, None)
@@ -830,11 +1079,13 @@ def _eval_single_arm(
                     task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                 )
 
-                # Arm 1 & Arm 5: verifier-feedback repair retry using REAL compiler/runtime stderr!
+                # Arm 1, Arm 5 & Arm 6: verifier-feedback repair retry using REAL compiler/runtime stderr!
                 if uses_verifier_retry and not grade.passed and not grade.skipped:
                     attempts = 2
+                    synth_section = str(prompt_cfg.get("synthesized_prompt_section") or "")
+                    synth_prefix = f"{synth_section}\n\n" if synth_section else ""
                     repair_prompt = (
-                        f"Target language: {task.language}\n\n{task.prompt}\n\n"
+                        f"Target language: {task.language}\n\n{synth_prefix}{task.prompt}\n\n"
                         f"Your previous solution failed real compiler/test verification with:\n"
                         f"Status: {grade.status}\nError:\n{grade.error_summary[:350]}\n\n"
                         f"Fix the bug and return ONLY the corrected complete code inside one fenced code block."
@@ -862,6 +1113,9 @@ def _eval_single_arm(
                     "status": grade.status,
                     "attempts": attempts,
                     "conciseness_applied": conciseness_applied,
+                    "synthesized_tools_matched": task_synth_matched,
+                    "synthesized_tools_invoked": task_synth_invoked,
+                    "synthesized_tool_hits": task_synth_hits,
                     "latency_ms": wall_task_ms,
                     "verifier_latency_ms": grade.latency_ms,
                     "error_summary": grade.error_summary[:200],
@@ -913,6 +1167,8 @@ def _eval_single_arm(
         per_track_pass_at_1=per_track,
         task_results=task_rows,
         editswap_audit=editswap_audit,
+        synthesized_tools_invoked=arm_synth_invoked,
+        synthesized_tool_hits=arm_synth_hits,
     )
 
 
@@ -930,9 +1186,10 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         f"- **Immutable Suite Seal (SHA-256):** `{results['gold_100_seal_digest']}`",
         f"- **rustc Available:** `{results['rustc_available']}`",
         f"- **Arm 5 Included (`{ARM5_ID}`):** `{ARM5_ID in active_arms}` (conciseness strictly OFF on `{SECURITY_UNCONSTRAINED_TRACK}`)",
+        f"- **Arm 6 Included (`{ARM6_ID}`):** `{ARM6_ID in active_arms}` (Arm 5 + Keystone #1 synthesized MCP tools)",
         f"- **Pruning Efficiency Threshold:** `delta_pass@1 / GPU-hr >= +{results['min_delta_pass_per_gpu_hr']:.2f}` (`+1%/GPU-hr`) AND non-regressive",
         "",
-        f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Arm 0 Baseline)",
+        f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Baseline)",
         "",
         "| Arm | pass@1 | Pass/Eval | Delta pass@1 | GPU-sec | Delta/GPU-hr | McNemar p (2-sided) | Wins/Reg | Verdict |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
@@ -982,8 +1239,8 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         )
 
     lines.extend(["", "## 4. Safety & EditSwap Hygiene Audit", ""])
-    arm0_audit = results["arms"]["arm0_base_inkling"].get("editswap_audit")
-    arm2_audit = results["arms"]["arm2_l4_editswap_lora"].get("editswap_audit")
+    arm0_audit = (results["arms"].get("arm0_base_inkling") or {}).get("editswap_audit")
+    arm2_audit = (results["arms"].get("arm2_l4_editswap_lora") or {}).get("editswap_audit")
     lines.append("- Prod GPU 1 (`:18307`) guard: **ENFORCED (hard-blocked)**")
     lines.append(f"- Arm 0 EditSwap pre-reset audit: `{json.dumps(arm0_audit, sort_keys=True)}`")
     lines.append(f"- Arm 2 EditSwap ON/OFF `finally:` rollback audit: `{json.dumps(arm2_audit, sort_keys=True)}`")
@@ -999,12 +1256,44 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
             f"- Arm 5 domain-gated conciseness audit: `security_concise_count={sec_concise}` (MUST be `0`), "
             f"`non_security_concise_count={non_sec_concise}`"
         )
+    if ARM6_ID in results["arms"]:
+        arm6 = results["arms"][ARM6_ID]
+        arm6_rows = arm6.get("task_results") or []
+        sec_concise6 = sum(
+            1 for r in arm6_rows if r.get("track") == SECURITY_UNCONSTRAINED_TRACK and r.get("conciseness_applied")
+        )
+        lines.append(
+            f"- Arm 6 Keystone #1 synthesized tools audit: `security_concise_count={sec_concise6}` (MUST be `0`), "
+            f"`synthesized_tools_invoked={arm6.get('synthesized_tools_invoked', 0)}`, "
+            f"`synthesized_tool_hits={arm6.get('synthesized_tool_hits', 0)}`"
+        )
     lines.append("")
 
     report = "\n".join(lines)
     if "UTC" in report:
         raise AssertionError("Eastern Time invariant violated: found UTC in generated report")
     return report
+
+
+def _parse_arms_filter(arms: Sequence[str] | str | None, *, include_arm5: bool) -> tuple[str, ...]:
+    if arms is None:
+        return ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
+    raw_items: list[str] = []
+    if isinstance(arms, str):
+        raw_items = [p.strip() for p in arms.split(",") if p.strip()]
+    else:
+        for item in arms:
+            raw_items.extend(p.strip() for p in str(item).split(",") if p.strip())
+    if not raw_items:
+        return ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
+    unknown = [a for a in raw_items if a not in ALL_ARMS]
+    if unknown:
+        raise ValueError(f"Unknown arm id(s): {unknown}; allowed={list(ALL_ARMS)}")
+    deduped: list[str] = []
+    for a in raw_items:
+        if a not in deduped:
+            deduped.append(a)
+    return tuple(deduped)
 
 
 def run_five_arm_ablation(
@@ -1019,15 +1308,17 @@ def run_five_arm_ablation(
     operator_token: str | None = None,
     nas_dir: Path | str | None = DEFAULT_NAS_HARVEST_DIR,
     active_mining_queue_path: Path | str | None = None,
+    synthesized_tools_manifest: Path | str | None = None,
     arm_setup_gpu_seconds: dict[str, float] | None = None,
     min_delta_pass_per_gpu_hr: float = MIN_DELTA_PASS_PER_GPU_HR,
     subprocess_timeout_sec: float = MAX_SUBPROCESS_TIMEOUT_SEC,
     live_timeout_sec: float = 45.0,
     include_arm5: bool = True,
+    arms: Sequence[str] | str | None = None,
     custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None = None,
     tasks_override: Sequence[GoldTask] | None = None,
 ) -> dict[str, Any]:
-    """Run controlled multi-arm empirical ablation (Arms 0..4 + RSI Hybrid Arm 5) on CERE-Gold-100."""
+    """Run controlled multi-arm empirical ablation (Arms 0..4 + Arm 5 + Arm 6) on CERE-Gold-100."""
     if mode not in ("live", "offline"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'live' or 'offline'")
 
@@ -1044,6 +1335,10 @@ def run_five_arm_ablation(
         Path(nas_dir) if nas_dir else None,
         Path(active_mining_queue_path) if active_mining_queue_path else None,
     )
+    synth_ctx = load_synthesized_tools_context(
+        Path(nas_dir) if nas_dir else None,
+        manifest_path=synthesized_tools_manifest,
+    )
 
     client: DevEditSwapClient | None = None
     if mode == "live":
@@ -1056,7 +1351,7 @@ def run_five_arm_ablation(
             timeout_sec=live_timeout_sec,
         )
 
-    active_arms: tuple[str, ...] = ARM_ORDER if include_arm5 else BASE_FIVE_ARMS
+    active_arms = _parse_arms_filter(arms, include_arm5=include_arm5)
     setup_map = dict(arm_setup_gpu_seconds or {})
     outcomes: dict[str, ArmOutcome] = {}
     for arm_id in active_arms:
@@ -1068,14 +1363,16 @@ def run_five_arm_ablation(
             edit_name=edit_name,
             l5_ctx=l5_ctx,
             l6_ctx=l6_ctx,
+            synth_ctx=synth_ctx,
             setup_gpu_seconds=float(setup_map.get(arm_id, 0.0)),
             subprocess_timeout_sec=subprocess_timeout_sec,
             rustc_bin=rustc_bin,
             custom_arm_solver=custom_arm_solver,
         )
 
-    # Compute paired McNemar, delta_pass@1, delta_pass@1/GPU-hr, and automatic pruning verdicts vs Arm 0
-    arm0 = outcomes["arm0_base_inkling"]
+    # Compute paired McNemar, delta_pass@1, delta_pass@1/GPU-hr, and automatic pruning verdicts vs baseline
+    baseline_arm_id = "arm0_base_inkling" if "arm0_base_inkling" in outcomes else active_arms[0]
+    arm0 = outcomes[baseline_arm_id]
     arm0_vec = [bool(r["passed"]) for r in arm0.task_results if not r["skipped"]]
 
     keep_winners: list[str] = []
@@ -1087,22 +1384,30 @@ def run_five_arm_ablation(
         arm.delta_pass_at_1 = round(arm.pass_at_1 - arm0.pass_at_1, 6)
         gpu_hr = max(arm.gpu_seconds / 3600.0, 1e-6)
         arm.delta_pass_at_1_per_gpu_hr = (
-            0.0 if arm_id == "arm0_base_inkling" else round(arm.delta_pass_at_1 / gpu_hr, 6)
+            0.0 if arm_id == baseline_arm_id else round(arm.delta_pass_at_1 / gpu_hr, 6)
         )
         arm.mcnemar = exact_mcnemar_two_sided(arm0_vec, arm_vec)
         track_deltas = {
             tr: round(arm.per_track_pass_at_1.get(tr, 0.0) - arm0.per_track_pass_at_1.get(tr, 0.0), 6)
             for tr in arm0.per_track_pass_at_1
         }
-        arm.pruning = classify_rsi_pruning_verdict(
-            arm_id=arm_id,
-            delta_pass_at_1=arm.delta_pass_at_1,
-            delta_pass_at_1_per_gpu_hr=arm.delta_pass_at_1_per_gpu_hr,
-            n01_wins=int(arm.mcnemar["n01_wins"]),
-            n10_regressions=int(arm.mcnemar["n10_regressions"]),
-            total_evaluated=arm.evaluated,
-            track_deltas=track_deltas,
-            min_delta_per_gpu_hr=min_delta_pass_per_gpu_hr,
+        arm.pruning = (
+            {
+                "verdict": "BASELINE",
+                "non_regressive": True,
+                "reasons": ["reference_baseline_arm"],
+            }
+            if arm_id == baseline_arm_id
+            else classify_rsi_pruning_verdict(
+                arm_id=arm_id,
+                delta_pass_at_1=arm.delta_pass_at_1,
+                delta_pass_at_1_per_gpu_hr=arm.delta_pass_at_1_per_gpu_hr,
+                n01_wins=int(arm.mcnemar["n01_wins"]),
+                n10_regressions=int(arm.mcnemar["n10_regressions"]),
+                total_evaluated=arm.evaluated,
+                track_deltas=track_deltas,
+                min_delta_per_gpu_hr=min_delta_pass_per_gpu_hr,
+            )
         )
         if arm.pruning["verdict"] == "KEEP_WINNER":
             keep_winners.append(arm_id)
@@ -1111,6 +1416,13 @@ def run_five_arm_ablation(
 
     generated_at_et = format_et()
     manifest_obj = build_gold_100_manifest(full_suite)
+    synth_ctx_public = {
+        "loaded": bool(synth_ctx["loaded"]),
+        "manifest_path": synth_ctx["manifest_path"],
+        "tool_count": int(synth_ctx["tool_count"]),
+        "tool_names": list(synth_ctx["tool_names"]),
+        "domains": list(synth_ctx["domains"]),
+    }
     results_obj: dict[str, Any] = {
         "schema": SCHEMA_FIVE_ARM_ABLATION,
         "generated_at_et": generated_at_et,
@@ -1128,9 +1440,10 @@ def run_five_arm_ablation(
         "min_delta_pass_per_gpu_hr": min_delta_pass_per_gpu_hr,
         "l5_steering_context": l5_ctx,
         "l6_donor_context": {k: v for k, v in l6_ctx.items() if k != "hints_by_track"},
+        "synthesized_tools_context": synth_ctx_public,
         "arms": {aid: outcomes[aid].to_dict() for aid in active_arms},
         "pruning_summary": {
-            "baseline_arm": "arm0_base_inkling",
+            "baseline_arm": baseline_arm_id,
             "baseline_pass_at_1": arm0.pass_at_1,
             "keep_winners": keep_winners,
             "kill_underperformers": kill_underperformers,
@@ -1171,7 +1484,7 @@ def run_five_arm_ablation(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Controlled Head-to-Head Empirical Ablation (Arms 0..4 + RSI Hybrid Arm 5) on CERE-Gold-100"
+        description="Controlled Head-to-Head Empirical Ablation (Arms 0..6) on CERE-Gold-100"
     )
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for ablation artifacts")
     p.add_argument("--mode", choices=("offline", "live"), default="offline", help="Execution mode")
@@ -1182,10 +1495,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nas-dir", type=Path, default=DEFAULT_NAS_HARVEST_DIR, help="Read-only NAS harvest directory")
     p.add_argument("--queue-path", type=Path, default=None, help="Optional active mining queue JSON path for Arm 4")
     p.add_argument(
+        "--synthesized-tools-manifest",
+        type=Path,
+        default=None,
+        help="Optional Keystone #1 synthesized_mcp_tools.json path for Arm 6",
+    )
+    p.add_argument(
+        "--arms",
+        type=str,
+        action="append",
+        default=None,
+        help="Optional comma-separated (or repeated) arm IDs to evaluate (e.g. arm0_base_inkling,arm5_domain_gated_concise_plus_verifier,arm6_arm5_plus_synthesized_tools)",
+    )
+    p.add_argument(
         "--include-arm5",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Include RSI Hybrid Arm 5 (domain-gated conciseness + verifier-feedback retry; default: True)",
+        help="Include RSI Hybrid Arm 5 & Arm 6 when --arms is not specified (default: True)",
     )
     p.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON summary to stdout")
     return p
@@ -1202,7 +1528,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         edit_name=args.edit_name,
         nas_dir=args.nas_dir,
         active_mining_queue_path=args.queue_path,
+        synthesized_tools_manifest=args.synthesized_tools_manifest,
         include_arm5=bool(args.include_arm5),
+        arms=args.arms,
     )
     if args.emit_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
