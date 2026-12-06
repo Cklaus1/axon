@@ -586,6 +586,8 @@ class WarmWeightLabState:
         kind, sys_inst, user_body, options, max_in, trace_id = self._build_decision_spec(body)
         use_prefix_cache = bool(body.get("use_prefix_cache", True))
 
+        import torch
+
         with self.lock:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1345,6 +1347,8 @@ class WarmWeightLabState:
 
         layers = trainer.parse_layer_spec(layers_spec)
         rows, dataset_digest = trainer.load_and_validate_trajectories(traj, objective)
+
+        import torch
 
         with self.lock:
             if torch.cuda.is_available():

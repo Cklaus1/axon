@@ -1640,6 +1640,20 @@ def build_adapter_attribution(
     ts_utc, ts_et = fmt_utc(now_dt), fmt_et(now_dt)
     # 30-minute window bucket for idempotent JSONL snapshot dedup
     window_bucket = now_dt.strftime("%Y-%m-%dT%H:") + ("00" if now_dt.minute < 30 else "30")
+    cutoff_dt = now_dt - timedelta(hours=24)
+
+    def _is_stale_row(row: Dict[str, Any]) -> bool:
+        for k in ("ts_utc", "ts", "timestamp"):
+            raw = row.get(k)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    return parsed.astimezone(timezone.utc) < cutoff_dt
+                except ValueError:
+                    continue
+        return False
 
     groups: Dict[Tuple[str, str, int, str], Dict[str, Any]] = defaultdict(
         lambda: {
@@ -1652,8 +1666,10 @@ def build_adapter_attribution(
         }
     )
 
-    # 5a. loopgate_tee_trajectories.jsonl
+    # 5a. loopgate_tee_trajectories.jsonl (24h rolling window)
     for rec in iter_jsonl(cfg.tee_path):
+        if _is_stale_row(rec):
+            continue
         resp = rec.get("response") if isinstance(rec.get("response"), dict) else {}
         cere = resp.get("cere") if isinstance(resp.get("cere"), dict) else {}
         adapter_sha = str(rec.get("adapter_sha") or cere.get("adapter_sha256") or default_sha)[:16]
@@ -1680,12 +1696,16 @@ def build_adapter_attribution(
         if 200 <= status < 300 and finish_reason not in ("length", "max_tokens"):
             g["successes"] += 1
 
-    # 5b. pipeline_spans.jsonl (focus on inference/routing/eval spans)
+    # 5b. pipeline_spans.jsonl (24h rolling window, inference/routing/eval spans)
     for span in iter_jsonl(cfg.spans_path):
+        if _is_stale_row(span):
+            continue
         comp = str(span.get("component") or "")
         stage = str(span.get("stage") or "")
         meta = span.get("meta") if isinstance(span.get("meta"), dict) else {}
         if comp not in ("fusen_router", "cere", "loopgate_rsi", "fusen_decision"):
+            continue
+        if stage == "wave_infer_gpu0" and not (meta.get("adapter_sha256") or meta.get("adapter_sha")):
             continue
         adapter_sha = str(meta.get("adapter_sha256") or meta.get("adapter_sha") or default_sha)[:16]
         gear = str(meta.get("gear") or meta.get("tier") or stage or comp)

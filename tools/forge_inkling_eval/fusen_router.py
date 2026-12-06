@@ -4791,7 +4791,7 @@ def make_handler(engine: FusenRouterEngine):
             sys.stderr.write(f"[fusen-router] {self.address_string()} - {fmt % args}\n")
 
         def do_GET(self) -> None:
-            if self.path == "/healthz":
+            if self.path in ("/healthz", "/health"):
                 raw = json.dumps(
                     {
                         "ok": True,

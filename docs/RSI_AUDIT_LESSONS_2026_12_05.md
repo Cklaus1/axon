@@ -166,5 +166,16 @@ This document captures every concrete failure, root cause, verified fix, measure
   - Excluded non-inference `loopgate_rsi` gears from Signal #5 rollback triggers in `rsi_telemetry_capture.py` & `loopgate_rsi_runner.py` + tracked `unrollbackable_adapter_shas`: live flagged groups dropped **`5 → 1`** (`11/11` runner tests PASS).
   - Updated `ecosystem_autoresearch.py` to prefer `latest-full`, guard `wall_delta` by same-suite record count, and include tasks `13–15` (`57/57` tests PASS; live `--target axon` now tracks `32/32` full records with `keep_or_revert: "keep"`).
 
+### L17. Fixed `axon-forge-warm-weightlab` (`:18495/decide` & `/train`) `NameError: torch` HTTP 500, Signal #5 24h Rolling Window (`5 → 0` False Rollbacks), & `fusen-router` `GET /health`
+- **Failures & Root Causes:**
+  1. `tools/forge_inkling_eval/warm_weightlab_daemon.py` imported `torch` locally inside individual methods, but omitted `import torch` in BOTH `handle_decide()` (`POST :18495/decide`) and `handle_train()` (`POST :18495/train`). As a result, `decisions_served` was `0`, every `POST /decide` threw **`HTTP 500: {"error": "name 'torch' is not defined"}`**, and `loopgate-rsi-nightly`'s `run_nightly_regression_gate` failed `bench_gate` on every 3-hour run!
+  2. `rsi_telemetry_capture.py` Signal #5 (`build_adapter_attribution`) scanned the entire unbounded history of `pipeline_spans.jsonl` and `loopgate_tee_trajectories.jsonl` with zero rolling window cutoff, blaming 52 stale `2026-12-02` `wave_infer_gpu0` spans (`adapter_sha256=None`) on every subsequent adapter forever.
+  3. `fusen_router.py` only handled `GET /healthz` and returned `404` on `GET /health`.
+- **Fixes & Live Verification (`WrongAcc == 0`):**
+  - Added `import torch` to `handle_decide()` and `handle_train()` in `warm_weightlab_daemon.py` and restarted `axon-forge-warm-weightlab.service` (CPU coexist mode, 0 MiB GPU 0 VRAM, GPU 1 untouched): live `POST :18495/decide` now returns **`HTTP 200`** (`decision: true, p_true: 0.71391, rlcd_calibrated: true`)!
+  - Added a 24h rolling window cutoff + untagged `wave_infer_gpu0` filter to `build_adapter_attribution()` in `rsi_telemetry_capture.py` (`15/15` tests PASS): live `axon-rsi-telemetry-capture.service` dropped Signal #5 flagged rollback groups **`5 → 0`** (`21` active groups)!
+  - Added `GET /health` alias in `fusen_router.py` and restarted `axon-fusen-router.service` (verified live `HTTP 200`).
+
+
 
 
