@@ -442,11 +442,27 @@ def run_axon_cycle(
     if tma and tma.get("dominant"):
         issues.append(f"tma_dominant={tma['dominant']}")
 
+    cb_tickets_path = out_dir / "compilebench_rsi_tickets.jsonl"
+    cb_tickets_raw = read_jsonl(cb_tickets_path, 500) if cb_tickets_path.is_file() else []
+    cb_tickets_top = sorted(
+        (t for t in cb_tickets_raw if isinstance(t, dict) and t.get("bench") and t.get("row")),
+        key=lambda t: float(_num(t.get("worst_ratio")) or _num(t.get("ratio")) or 0.0),
+        reverse=True,
+    )[:5]
+
     next_experiments: list[str] = []
     if regressions:
         next_experiments.append("Bisect the regression: rerun arr-sum axon-native vs previous commit")
     if cb is None:
         next_experiments.append("Run compilebench harness/run.py --bench arr-sum --lang axon-native --runs 1")
+    for tk in cb_tickets_top[:3]:
+        ratio = _num(tk.get("worst_ratio")) or _num(tk.get("ratio"))
+        ratio_s = f"{ratio:.2f}x" if ratio is not None else "trailing"
+        tma_b = tk.get("tma_bottleneck") or "unknown"
+        base_r = tk.get("baseline_row") or "baseline"
+        next_experiments.append(
+            f"CompileBench RSI ticket {tk['bench']} ({tk['row']} {ratio_s} vs {base_r}, tma={tma_b})"
+        )
     if tma and tma.get("dominant"):
         hints = ((tma.get("categories") or [{}])[0].get("hints") or [])[:2]
         for h in hints:
@@ -470,6 +486,7 @@ def run_axon_cycle(
             "records": cb["records"] if cb else 0,
             "check": check,
             "tma_dominant": (tma or {}).get("dominant"),
+            "compilebench_rsi_tickets": len(cb_tickets_raw),
         },
         "issues": issues + regressions,
         "next_experiments": next_experiments,

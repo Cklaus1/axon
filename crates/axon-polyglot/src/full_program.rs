@@ -1258,77 +1258,72 @@ def _axon_exec_main(src_bytes):
 
     let src_bytes = source.as_bytes();
     let boot_bytes = bootstrap_py.as_bytes();
-    let launcher_c = format!(
-        r#"#define PY_SSIZE_T_CLEAN
+    const LAUNCHER_RT_C: &str = r#"#define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-static const unsigned char AXON_PY_BOOTSTRAP[] = {{
-{boot_arr}
-}};
-static const Py_ssize_t AXON_PY_BOOTSTRAP_LEN = {boot_len};
+extern const unsigned char AXON_PY_BOOTSTRAP[];
+extern const size_t AXON_PY_BOOTSTRAP_LEN;
+extern const unsigned char AXON_PY_USER_SRC[];
+extern const size_t AXON_PY_USER_SRC_LEN;
 
-static const unsigned char AXON_PY_USER_SRC[] = {{
-{user_arr}
-}};
-static const Py_ssize_t AXON_PY_USER_SRC_LEN = {user_len};
-
-static int handle_py_exception(void) {{
-    if (PyErr_ExceptionMatches(PyExc_SystemExit)) {{
+static int handle_py_exception(void) {
+    if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
         PyObject *ptype = NULL, *pvalue = NULL, *ptraceback = NULL;
         PyErr_Fetch(&ptype, &pvalue, &ptraceback);
         PyErr_NormalizeException(&ptype, &pvalue, &ptraceback);
         int code = 0;
-        if (pvalue != NULL) {{
+        if (pvalue != NULL) {
             PyObject *code_obj = PyObject_GetAttrString(pvalue, "code");
-            if (code_obj == NULL) {{
+            if (code_obj == NULL) {
                 PyErr_Clear();
-            }} else if (code_obj == Py_None) {{
+            } else if (code_obj == Py_None) {
                 code = 0;
-            }} else if (PyLong_Check(code_obj)) {{
+            } else if (PyLong_Check(code_obj)) {
                 code = (int)PyLong_AsLong(code_obj);
-                if (PyErr_Occurred()) {{
+                if (PyErr_Occurred()) {
                     PyErr_Clear();
                     code = 1;
-                }}
-            }} else {{
+                }
+            } else {
                 PyObject *str_obj = PyObject_Str(code_obj);
-                if (str_obj != NULL) {{
+                if (str_obj != NULL) {
                     const char *s = PyUnicode_AsUTF8(str_obj);
-                    if (s != NULL) {{
+                    if (s != NULL) {
                         fprintf(stderr, "%s\n", s);
-                    }}
+                    }
                     Py_DECREF(str_obj);
-                }}
+                }
                 code = 1;
-            }}
+            }
             Py_XDECREF(code_obj);
-        }}
+        }
         Py_XDECREF(ptype);
         Py_XDECREF(pvalue);
         Py_XDECREF(ptraceback);
         return code;
-    }}
+    }
     PyErr_Print();
     return 1;
-}}
+}
 
-int main(int argc, char **argv) {{
+int main(int argc, char **argv) {
     PyStatus status;
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
     config.parse_argv = 0;
     status = PyConfig_SetBytesArgv(&config, argc, argv);
-    if (PyStatus_Exception(status)) {{
+    if (PyStatus_Exception(status)) {
         PyConfig_Clear(&config);
         Py_ExitStatusException(status);
-    }}
+    }
     status = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config);
-    if (PyStatus_Exception(status)) {{
+    if (PyStatus_Exception(status)) {
         Py_ExitStatusException(status);
-    }}
+    }
 
     int rc = 0;
     PyObject *boot_ns = PyDict_New();
@@ -1336,7 +1331,7 @@ int main(int argc, char **argv) {{
     PyDict_SetItemString(boot_ns, "__builtins__", builtins);
 
     PyObject *boot_str = PyUnicode_FromStringAndSize(
-        (const char *)AXON_PY_BOOTSTRAP, AXON_PY_BOOTSTRAP_LEN);
+        (const char *)AXON_PY_BOOTSTRAP, (Py_ssize_t)AXON_PY_BOOTSTRAP_LEN);
     PyObject *boot_fname = PyUnicode_FromString("<axon_py_bootstrap>");
     PyObject *boot_code = Py_CompileStringObject(
         PyUnicode_AsUTF8(boot_str),
@@ -1347,33 +1342,47 @@ int main(int argc, char **argv) {{
     );
     Py_DECREF(boot_fname);
     Py_DECREF(boot_str);
-    if (boot_code == NULL) {{
+    if (boot_code == NULL) {
         rc = handle_py_exception();
-    }} else {{
+    } else {
         PyObject *res = PyEval_EvalCode(boot_code, boot_ns, boot_ns);
         Py_DECREF(boot_code);
-        if (res == NULL) {{
+        if (res == NULL) {
             rc = handle_py_exception();
-        }} else {{
+        } else {
             Py_DECREF(res);
             PyObject *exec_fn = PyDict_GetItemString(boot_ns, "_axon_exec_main");
             PyObject *src_bytes = PyBytes_FromStringAndSize(
-                (const char *)AXON_PY_USER_SRC, AXON_PY_USER_SRC_LEN);
+                (const char *)AXON_PY_USER_SRC, (Py_ssize_t)AXON_PY_USER_SRC_LEN);
             PyObject *call_res = PyObject_CallOneArg(exec_fn, src_bytes);
             Py_DECREF(src_bytes);
-            if (call_res == NULL) {{
+            if (call_res == NULL) {
                 rc = handle_py_exception();
-            }} else {{
+            } else {
                 Py_DECREF(call_res);
-            }}
-        }}
-    }}
+            }
+        }
+    }
     Py_DECREF(boot_ns);
-    if (Py_FinalizeEx() < 0 && rc == 0) {{
+    if (Py_FinalizeEx() < 0 && rc == 0) {
         rc = 120;
-    }}
+    }
     return rc;
-}}
+}
+"#;
+
+    let payload_c = format!(
+        r#"#include <stddef.h>
+
+const unsigned char AXON_PY_BOOTSTRAP[] = {{
+{boot_arr}
+}};
+const size_t AXON_PY_BOOTSTRAP_LEN = {boot_len}u;
+
+const unsigned char AXON_PY_USER_SRC[] = {{
+{user_arr}
+}};
+const size_t AXON_PY_USER_SRC_LEN = {user_len}u;
 "#,
         boot_arr = format_c_byte_array(boot_bytes),
         boot_len = boot_bytes.len(),
@@ -1381,8 +1390,8 @@ int main(int argc, char **argv) {{
         user_len = src_bytes.len(),
     );
 
-    let launcher_c_path = work_dir.join("axon_py_launcher.c");
-    fs::write(&launcher_c_path, &launcher_c)?;
+    let payload_c_path = work_dir.join("axon_py_payload.c");
+    fs::write(&payload_c_path, &payload_c)?;
 
     if let Some(parent) = final_output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1391,6 +1400,56 @@ int main(int argc, char **argv) {{
     }
 
     let opt_flag = format!("-O{}", opts.opt_level.min(3));
+
+    // Cache the invariant CPython runtime launcher `.o` (avoids re-parsing `<Python.h>` on every build)
+    let launcher_cache_dir = opts.cache_dir.join("py_launcher_cache");
+    let _ = fs::create_dir_all(&launcher_cache_dir);
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(LAUNCHER_RT_C.as_bytes());
+    key_hasher.update(cfg.clang_path.to_string_lossy().as_bytes());
+    key_hasher.update(opt_flag.as_bytes());
+    key_hasher.update(if opts.march_native { &b"native"[..] } else { &b"portable"[..] });
+    for inc in &py_includes {
+        key_hasher.update(inc.as_bytes());
+        key_hasher.update(b"\0");
+    }
+    let key_hex: String = key_hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cached_rt_obj = launcher_cache_dir.join(format!("axon_py_launcher_rt_{key_hex}.o"));
+    if !cached_rt_obj.is_file() {
+        let rt_c_path = work_dir.join("axon_py_launcher_rt.c");
+        let tmp_obj = launcher_cache_dir.join(format!(
+            "axon_py_launcher_rt_{key_hex}.{}.tmp.o",
+            std::process::id()
+        ));
+        fs::write(&rt_c_path, LAUNCHER_RT_C)?;
+        let mut rt_cmd = Command::new(&cfg.clang_path);
+        rt_cmd.arg(&opt_flag).arg("-fPIC");
+        if opts.march_native {
+            rt_cmd.arg("-march=native");
+        }
+        rt_cmd
+            .args(&py_includes)
+            .arg("-c")
+            .arg(&rt_c_path)
+            .arg("-o")
+            .arg(&tmp_obj);
+        let rt_out = rt_cmd.output()?;
+        if !rt_out.status.success() {
+            let _ = fs::remove_file(&tmp_obj);
+            return Err(PolyglotError::ToolchainError {
+                cmd: format!("clang {opt_flag} -c axon_py_launcher_rt.c"),
+                code: rt_out.status.code(),
+                stderr: String::from_utf8_lossy(&rt_out.stderr).to_string(),
+            });
+        }
+        let _ = fs::rename(&tmp_obj, &cached_rt_obj);
+    }
+
     let mut link_cmd = Command::new(&cfg.clang_path);
     link_cmd.arg(&opt_flag);
     if opts.march_native {
@@ -1398,8 +1457,8 @@ int main(int argc, char **argv) {{
     }
     link_cmd
         .arg("-Wl,--export-dynamic")
-        .args(&py_includes)
-        .arg(&launcher_c_path);
+        .arg(&cached_rt_obj)
+        .arg(&payload_c_path);
     if let Some(ref obj) = hot_obj_path {
         link_cmd.arg(obj);
     }
@@ -1412,7 +1471,7 @@ int main(int argc, char **argv) {{
     let out = link_cmd.output()?;
     if !out.status.success() {
         return Err(PolyglotError::ToolchainError {
-            cmd: format!("clang {opt_flag} axon_py_launcher.c ... -o {}", final_output.display()),
+            cmd: format!("clang {opt_flag} axon_py_launcher_rt.o axon_py_payload.c ... -o {}", final_output.display()),
             code: out.status.code(),
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
         });

@@ -2173,7 +2173,78 @@ def _emit_c_abi_kernel_tickets_for_crate(
     return out
 
 
+_PY_DEF_RE = re.compile(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:->\s*([^:]+))?:")
+_PY_LOOP_RE = re.compile(r"^\s*(?:for|while)\s+")
+
+
+def _scan_python_functions_in_source(path: Path) -> List[Dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = text.splitlines()
+    results: List[Dict[str, Any]] = []
+    i = 0
+    n_lines = len(lines)
+    while i < n_lines:
+        m = _PY_DEF_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        fn_name = m.group(1)
+        params = m.group(2).strip()
+        ret = (m.group(3) or "object").strip()
+        if fn_name.startswith(("test_", "bench_")):
+            i += 1
+            continue
+        start_line = i
+        body_lines = [lines[i]]
+        loop_indents: List[int] = []
+        max_loop_depth = 0
+        loop_count = 0
+        j = i + 1
+        while j < n_lines and (j - i) < 350:
+            cur = lines[j]
+            stripped = cur.strip()
+            if stripped and not cur.startswith((" ", "\t")):
+                break
+            body_lines.append(cur)
+            if stripped and not stripped.startswith("#"):
+                indent = len(cur) - len(cur.lstrip(" \t"))
+                while loop_indents and indent <= loop_indents[-1]:
+                    loop_indents.pop()
+                if _PY_LOOP_RE.match(cur):
+                    loop_count += 1
+                    loop_indents.append(indent)
+                    if len(loop_indents) > max_loop_depth:
+                        max_loop_depth = len(loop_indents)
+            j += 1
+        body_text = "\n".join(body_lines)
+        numeric_ops = len(_NUMERIC_OP_RE.findall(body_text))
+        loc = len(body_lines)
+        if max_loop_depth >= 1 and (numeric_ops >= 4 or max_loop_depth >= 2) and loc >= 4:
+            results.append(
+                {
+                    "fn_name": fn_name,
+                    "source_lang": "python",
+                    "line_start": start_line + 1,
+                    "line_end": j,
+                    "loop_depth": max_loop_depth,
+                    "loop_count": loop_count,
+                    "numeric_ops": numeric_ops,
+                    "loc": loc,
+                    "c_signature": f"def {fn_name}({params}) -> {ret}"[:240],
+                    "source_code": body_text[:4000],
+                    "ir_sha256": hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest(),
+                }
+            )
+        i = max(i + 1, j)
+    return results
+
+
 def _scan_functions_in_source(path: Path, lang: str) -> List[Dict[str, Any]]:
+    if lang == "python":
+        return _scan_python_functions_in_source(path)
     if lang == "rust" and _is_test_source_path(path):
         return []
     try:
@@ -2366,15 +2437,22 @@ def capture_hot_loop_tickets(
                 c_abi_candidates.extend(c_abi_tickets)
                 candidates.extend(c_abi_tickets)
 
-    # 6b. Scan compilebench/benchmarks (if present)
+    # 6b. Scan compilebench/benchmarks (if present) across C, C++, Rust, and Python
     cb_bench = cfg.compilebench_dir / "benchmarks"
     if cb_bench.is_dir():
         for src_file in sorted(cb_bench.rglob("*")):
-            if not src_file.is_file() or src_file.suffix not in (".c", ".rs"):
+            if not src_file.is_file() or src_file.suffix not in (".c", ".cpp", ".cc", ".cxx", ".rs", ".py"):
                 continue
             if src_file.suffix == ".rs" and _is_test_source_path(src_file):
                 continue
-            lang = "c" if src_file.suffix == ".c" else "rust"
+            if src_file.suffix == ".py":
+                lang = "python"
+            elif src_file.suffix in (".cpp", ".cc", ".cxx"):
+                lang = "cpp"
+            elif src_file.suffix == ".c":
+                lang = "c"
+            else:
+                lang = "rust"
             suite_name = f"compilebench/{src_file.parent.parent.name}"
             for fn in _scan_functions_in_source(src_file, lang):
                 score = round((fn["loop_depth"] * 28.0 + fn["loop_count"] * 7.0 + min(fn["numeric_ops"], 80) * 1.0) * 1.25, 2)

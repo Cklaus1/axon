@@ -1,0 +1,10 @@
+[Unit]
+Description=Axon Polyglot Build Cache GC and Stale Temp Pruner (Pure CPU)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/bin:/root/.cargo/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c '/usr/local/bin/axon-polyglot cache gc --max-mb 2048 || true; find /tmp -maxdepth 1 \( -name "axon_*" -o -name "compilebench*" -o -name "py_prog_*" \) -mtime +1 -exec rm -rf {} + 2>/dev/null || true'
+Nice=19
+IOSchedulingClass=idle

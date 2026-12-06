@@ -3575,7 +3575,7 @@ class LoopgateRSIRunner:
         if (
             not rec["skip_gpu"]
             and not dry_run
-            and mode == "fast"
+            and mode in ("fast", "nightly")
             and not force_lora
             and not force_cal
             and traj_sha256

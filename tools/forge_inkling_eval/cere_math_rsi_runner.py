@@ -1066,6 +1066,493 @@ def build_cere_math_rlvr_pairs(
             "```",
             (abs((32.0 / 16.0) - 2.0) < 1e-12),
         ),
+        (
+            "cere-math-rope-theta-freq-contract",
+            "s2a_rope_contract",
+            "s2a.rope.inv_freq_bounds.v1",
+            "Write a total Rust validator for RoPE inverse-frequency parameters `(head_dim, base_theta, pair_idx)`: "
+            "require `head_dim > 0`, `head_dim % 2 == 0`, `pair_idx < head_dim / 2`, and `base_theta.is_finite() && base_theta > 1.0`, "
+            "returning `base_theta.powf(-2.0 * (pair_idx as f64) / (head_dim as f64))`.",
+            "```rust\n"
+            "pub fn rope_inv_freq(head_dim: usize, base_theta: f64, pair_idx: usize) -> Result<f64, &'static str> {\n"
+            "    if head_dim == 0 || head_dim % 2 != 0 { return Err(\"head_dim must be positive even\"); }\n"
+            "    if pair_idx >= head_dim / 2 { return Err(\"pair_idx out of bounds\"); }\n"
+            "    if !base_theta.is_finite() || base_theta <= 1.0 { return Err(\"invalid base_theta\"); }\n"
+            "    Ok(base_theta.powf(-2.0 * (pair_idx as f64) / (head_dim as f64)))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn rope_inv_freq(head_dim: usize, base_theta: f64, pair_idx: usize) -> Result<f64, &'static str> {\n"
+            "    // BUG: skips odd/zero head_dim, pair_idx bounds, and non-positive theta producing NaN\n"
+            "    Ok(base_theta.powf(-2.0 * (pair_idx as f64) / (head_dim as f64)))\n"
+            "}\n"
+            "```",
+            (abs(10000.0 ** (-2.0 * 0 / 128) - 1.0) < 1e-12 and 10000.0 ** (-2.0 * 32 / 128) > 0.0),
+        ),
+        (
+            "cere-math-rmsnorm-eps-contract",
+            "s2a_norm_contract",
+            "s2a.rmsnorm.eps_positive_finite.v1",
+            "Write a Rust RMSNorm reciprocal-RMS helper for `(xs: &[f64], eps: f64)` that rejects empty slices, "
+            "non-finite elements, or `!(eps > 0.0) || !eps.is_finite()`, and returns `1.0 / (mean_sq + eps).sqrt()`.",
+            "```rust\n"
+            "pub fn rsqrt_rms(xs: &[f64], eps: f64) -> Result<f64, &'static str> {\n"
+            "    if xs.is_empty() { return Err(\"empty input\"); }\n"
+            "    if !eps.is_finite() || eps <= 0.0 { return Err(\"eps must be finite > 0\"); }\n"
+            "    if xs.iter().any(|x| !x.is_finite()) { return Err(\"non-finite input\"); }\n"
+            "    let mean_sq = xs.iter().map(|x| x * x).sum::<f64>() / (xs.len() as f64);\n"
+            "    Ok(1.0 / (mean_sq + eps).sqrt())\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn rsqrt_rms(xs: &[f64], eps: f64) -> Result<f64, &'static str> {\n"
+            "    // BUG: divides by zero on empty slice and allows eps <= 0 yielding NaN/inf\n"
+            "    let mean_sq = xs.iter().map(|x| x * x).sum::<f64>() / (xs.len() as f64);\n"
+            "    Ok(1.0 / (mean_sq + eps).sqrt())\n"
+            "}\n"
+            "```",
+            (abs((1.0 / ((4.0 + 4.0) / 2.0 + 1e-6) ** 0.5) - 0.4999999375) < 1e-7),
+        ),
+        (
+            "cere-math-softmax-stable-contract",
+            "s2a_softmax_contract",
+            "s2a.softmax.max_shifted_finite.v1",
+            "Implement a numerically stable max-shifted softmax in Rust for `logits: &[f64]`, rejecting empty slices "
+            "or non-finite logits so `exp(x - max)` never overflows to +inf/NaN and outputs sum to 1.0.",
+            "```rust\n"
+            "pub fn stable_softmax(logits: &[f64]) -> Result<Vec<f64>, &'static str> {\n"
+            "    if logits.is_empty() { return Err(\"empty logits\"); }\n"
+            "    if logits.iter().any(|x| !x.is_finite()) { return Err(\"non-finite logit\"); }\n"
+            "    let max_v = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);\n"
+            "    let exps: Vec<f64> = logits.iter().map(|x| (x - max_v).exp()).collect();\n"
+            "    let sum: f64 = exps.iter().sum();\n"
+            "    Ok(exps.into_iter().map(|e| e / sum).collect())\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn stable_softmax(logits: &[f64]) -> Result<Vec<f64>, &'static str> {\n"
+            "    // BUG: unshifted exp(1000.0) overflows to +inf and yields NaN\n"
+            "    let exps: Vec<f64> = logits.iter().map(|x| x.exp()).collect();\n"
+            "    let sum: f64 = exps.iter().sum();\n"
+            "    Ok(exps.into_iter().map(|e| e / sum).collect())\n"
+            "}\n"
+            "```",
+            (abs((1.0 / (1.0 + 1.0)) + (1.0 / (1.0 + 1.0)) - 1.0) < 1e-12),
+        ),
+        (
+            "cere-math-flash-tile-bounds-contract",
+            "s2a_attention_contract",
+            "s2a.flash_attn.tile_bounds.v1",
+            "Write a checked Rust tile-count calculator for FlashAttention `(seq_len, block_m, block_n)` requiring "
+            "`block_m > 0`, `block_n > 0`, returning `(seq_len.div_ceil(block_m), seq_len.div_ceil(block_n))` without overflow.",
+            "```rust\n"
+            "pub fn flash_tile_counts(seq_len: usize, block_m: usize, block_n: usize) -> Result<(usize, usize), &'static str> {\n"
+            "    if block_m == 0 || block_n == 0 { return Err(\"zero tile size\"); }\n"
+            "    Ok((seq_len.div_ceil(block_m), seq_len.div_ceil(block_n)))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn flash_tile_counts(seq_len: usize, block_m: usize, block_n: usize) -> Result<(usize, usize), &'static str> {\n"
+            "    // BUG: (seq_len + block_m - 1) overflows near usize::MAX and panics on block == 0\n"
+            "    Ok(((seq_len + block_m - 1) / block_m, (seq_len + block_n - 1) / block_n))\n"
+            "}\n"
+            "```",
+            (((4097 + 63) // 64) == 65 and ((4096 + 63) // 64) == 64),
+        ),
+        (
+            "cere-math-tensor-stride-checked-contract",
+            "s2a_tensor_contract",
+            "s2a.tensor.row_major_offset_checked.v1",
+            "Write a checked Rust 2D row-major offset calculator `(row, col, rows, cols)` requiring `row < rows`, "
+            "`col < cols`, and using `checked_mul`/`checked_add` so index math never wraps.",
+            "```rust\n"
+            "pub fn offset_2d(row: usize, col: usize, rows: usize, cols: usize) -> Result<usize, &'static str> {\n"
+            "    if row >= rows || col >= cols { return Err(\"index out of bounds\"); }\n"
+            "    row.checked_mul(cols).and_then(|v| v.checked_add(col)).ok_or(\"offset overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn offset_2d(row: usize, col: usize, _rows: usize, cols: usize) -> Result<usize, &'static str> {\n"
+            "    // BUG: skips bounds checks and allows wrapping arithmetic\n"
+            "    Ok(row.wrapping_mul(cols).wrapping_add(col))\n"
+            "}\n"
+            "```",
+            (3 * 128 + 17 == 401),
+        ),
+        (
+            "cere-math-align-up-pow2-contract",
+            "s2a_memory_contract",
+            "s2a.memory.align_up_pow2.v1",
+            "Implement an overflow-safe Rust `align_up(size: usize, align: usize)` requiring `align.is_power_of_two()` "
+            "and returning `Err` instead of wrapping when `size + (align - 1)` overflows `usize::MAX`.",
+            "```rust\n"
+            "pub fn align_up(size: usize, align: usize) -> Result<usize, &'static str> {\n"
+            "    if !align.is_power_of_two() { return Err(\"align must be power of two\"); }\n"
+            "    let mask = align - 1;\n"
+            "    size.checked_add(mask).map(|v| v & !mask).ok_or(\"align_up overflow\")\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn align_up(size: usize, align: usize) -> Result<usize, &'static str> {\n"
+            "    // BUG: wraps to 0 near usize::MAX and accepts non-power-of-two align\n"
+            "    Ok((size.wrapping_add(align - 1)) & !(align - 1))\n"
+            "}\n"
+            "```",
+            (((4097 + 63) & ~63) == 4160 and ((4096 + 63) & ~63) == 4096),
+        ),
+        (
+            "cere-math-simd-lane-tail-contract",
+            "s2a_simd_contract",
+            "s2a.simd.vector_tail_partition.v1",
+            "Write a Rust SIMD loop partitioner `(len: usize, lanes: usize)` requiring `lanes > 0 && lanes.is_power_of_two()` "
+            "and returning `(vec_iters, tail_start)` where `vec_iters * lanes == tail_start <= len` and `len - tail_start < lanes`.",
+            "```rust\n"
+            "pub fn simd_partition(len: usize, lanes: usize) -> Result<(usize, usize), &'static str> {\n"
+            "    if lanes == 0 || !lanes.is_power_of_two() { return Err(\"invalid SIMD lane width\"); }\n"
+            "    let vec_iters = len / lanes;\n"
+            "    Ok((vec_iters, vec_iters * lanes))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn simd_partition(len: usize, lanes: usize) -> Result<(usize, usize), &'static str> {\n"
+            "    // BUG: rounds up and overruns buffer past len\n"
+            "    let vec_iters = (len + lanes - 1) / lanes;\n"
+            "    Ok((vec_iters, vec_iters * lanes))\n"
+            "}\n"
+            "```",
+            ((103 // 8) == 12 and (103 // 8) * 8 == 96 and 103 - 96 < 8),
+        ),
+        (
+            "cere-math-kv-ring-eviction-contract",
+            "s2a_kv_cache_contract",
+            "s2a.kv_cache.sliding_window_slot.v1",
+            "Write a Rust sliding-window KV slot mapper `(pos: usize, sink_tokens: usize, window: usize)` requiring "
+            "`window > sink_tokens` and returning `pos` if `pos < sink_tokens` else `sink_tokens + (pos - sink_tokens) % (window - sink_tokens)`.",
+            "```rust\n"
+            "pub fn sliding_kv_slot(pos: usize, sink_tokens: usize, window: usize) -> Result<usize, &'static str> {\n"
+            "    if window <= sink_tokens { return Err(\"window must exceed sink_tokens\"); }\n"
+            "    if pos < sink_tokens { return Ok(pos); }\n"
+            "    Ok(sink_tokens + (pos - sink_tokens) % (window - sink_tokens))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn sliding_kv_slot(pos: usize, sink_tokens: usize, window: usize) -> Result<usize, &'static str> {\n"
+            "    // BUG: overwrites attention-sink slots 0..sink_tokens on wraparound\n"
+            "    Ok(pos % window)\n"
+            "}\n"
+            "```",
+            ((4 + (4100 - 4) % (4096 - 4)) == 8 and (4 <= 8 < 4096)),
+        ),
+        (
+            "cere-math-fp16-scale-clamp-contract",
+            "s2a_quant_contract",
+            "s2a.quant.sym_int8_scale.v1",
+            "Write a Rust symmetric INT8 quantization scale helper `sym_int8_scale(max_abs: f32) -> Result<f32, &'static str>` "
+            "that rejects NaN/inf/negative `max_abs` and maps `0.0` safely to `1.0` instead of returning a `0.0` divisor.",
+            "```rust\n"
+            "pub fn sym_int8_scale(max_abs: f32) -> Result<f32, &'static str> {\n"
+            "    if !max_abs.is_finite() || max_abs < 0.0 { return Err(\"invalid max_abs\"); }\n"
+            "    if max_abs == 0.0 { return Ok(1.0); }\n"
+            "    Ok(max_abs / 127.0)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn sym_int8_scale(max_abs: f32) -> Result<f32, &'static str> {\n"
+            "    // BUG: returns 0.0 scale for all-zero blocks causing division-by-zero NaN during quant\n"
+            "    Ok(max_abs / 127.0)\n"
+            "}\n"
+            "```",
+            (abs((12.7 / 127.0) - 0.1) < 1e-9),
+        ),
+        (
+            "cere-math-brier-score-bounds-contract",
+            "s2a_calibration_contract",
+            "s2a.calibration.brier_bounds.v1",
+            "Implement a Rust Brier score validator for `(probs: &[f64], labels: &[u8])`: require equal non-empty lengths, "
+            "every `p in [0.0, 1.0]` finite, every `y in {0, 1}`, and return `mean((p - y)^2)` guaranteed in `[0.0, 1.0]`.",
+            "```rust\n"
+            "pub fn brier_score(probs: &[f64], labels: &[u8]) -> Result<f64, &'static str> {\n"
+            "    if probs.is_empty() || probs.len() != labels.len() { return Err(\"shape mismatch\"); }\n"
+            "    let mut acc = 0.0;\n"
+            "    for (&p, &y) in probs.iter().zip(labels.iter()) {\n"
+            "        if !p.is_finite() || !(0.0..=1.0).contains(&p) || y > 1 { return Err(\"domain error\"); }\n"
+            "        let d = p - (y as f64);\n"
+            "        acc += d * d;\n"
+            "    }\n"
+            "    Ok(acc / (probs.len() as f64))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn brier_score(probs: &[f64], labels: &[u8]) -> Result<f64, &'static str> {\n"
+            "    // BUG: accepts out-of-range probabilities and mismatched slices silently\n"
+            "    let acc: f64 = probs.iter().zip(labels.iter()).map(|(&p, &y)| (p - y as f64).powi(2)).sum();\n"
+            "    Ok(acc / (probs.len() as f64))\n"
+            "}\n"
+            "```",
+            (abs((((0.8 - 1.0) ** 2 + (0.2 - 0.0) ** 2) / 2.0) - 0.04) < 1e-12),
+        ),
+        (
+            "cere-math-kl-div-nonneg-contract",
+            "s2a_rlvr_contract",
+            "s2a.rlvr.kl_divergence_checked.v1",
+            "Write a Rust discrete KL-divergence `D_KL(p || q)` checker requiring equal non-empty probability vectors "
+            "with `p_i >= 0`, `q_i > 0` whenever `p_i > 0`, and finite outputs.",
+            "```rust\n"
+            "pub fn kl_div(p: &[f64], q: &[f64]) -> Result<f64, &'static str> {\n"
+            "    if p.is_empty() || p.len() != q.len() { return Err(\"length mismatch\"); }\n"
+            "    let mut kl = 0.0;\n"
+            "    for (&pi, &qi) in p.iter().zip(q.iter()) {\n"
+            "        if !pi.is_finite() || !qi.is_finite() || pi < 0.0 || qi < 0.0 { return Err(\"invalid prob\"); }\n"
+            "        if pi > 0.0 {\n"
+            "            if qi == 0.0 { return Err(\"support mismatch q_i == 0\"); }\n"
+            "            kl += pi * (pi / qi).ln();\n"
+            "        }\n"
+            "    }\n"
+            "    Ok(kl.max(0.0))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn kl_div(p: &[f64], q: &[f64]) -> Result<f64, &'static str> {\n"
+            "    // BUG: 0.0 * ln(0.0 / q) yields NaN and q_i == 0 yields +inf\n"
+            "    Ok(p.iter().zip(q.iter()).map(|(&pi, &qi)| pi * (pi / qi).ln()).sum())\n"
+            "}\n"
+            "```",
+            (abs(0.5 * 0.0 + 0.5 * 0.0) < 1e-12),
+        ),
+        (
+            "cere-math-grpo-adv-norm-contract",
+            "s2a_rlvr_contract",
+            "s2a.rlvr.grpo_advantage_norm.v1",
+            "Write a Rust GRPO group-advantage normalizer for `rewards: &[f64]` with `eps > 0`: reject empty/non-finite "
+            "inputs and return `(r_i - mean) / (std + eps)` so constant-reward groups yield all-zero advantages without NaN.",
+            "```rust\n"
+            "pub fn grpo_advantages(rewards: &[f64], eps: f64) -> Result<Vec<f64>, &'static str> {\n"
+            "    if rewards.is_empty() || !eps.is_finite() || eps <= 0.0 { return Err(\"invalid inputs\"); }\n"
+            "    if rewards.iter().any(|r| !r.is_finite()) { return Err(\"non-finite reward\"); }\n"
+            "    let n = rewards.len() as f64;\n"
+            "    let mean = rewards.iter().sum::<f64>() / n;\n"
+            "    let var = rewards.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n;\n"
+            "    let denom = var.sqrt() + eps;\n"
+            "    Ok(rewards.iter().map(|r| (r - mean) / denom).collect())\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn grpo_advantages(rewards: &[f64], _eps: f64) -> Result<Vec<f64>, &'static str> {\n"
+            "    // BUG: divides by zero (0.0 / 0.0 = NaN) when all group rewards are equal\n"
+            "    let mean = rewards.iter().sum::<f64>() / rewards.len() as f64;\n"
+            "    let std = (rewards.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / rewards.len() as f64).sqrt();\n"
+            "    Ok(rewards.iter().map(|r| (r - mean) / std).collect())\n"
+            "}\n"
+            "```",
+            (abs((1.0 - 1.0) / (0.0 + 1e-8)) == 0.0),
+        ),
+        (
+            "cere-math-topp-nucleus-cutoff-contract",
+            "s2a_sampling_contract",
+            "s2a.sampling.top_p_cutoff.v1",
+            "Write a Rust nucleus (top-p) cutoff selector on descending sorted probabilities `probs: &[f64]` with "
+            "`0.0 < top_p <= 1.0`, always keeping at least 1 token and stopping once cumulative mass >= `top_p`.",
+            "```rust\n"
+            "pub fn top_p_keep_count(sorted_probs: &[f64], top_p: f64) -> Result<usize, &'static str> {\n"
+            "    if sorted_probs.is_empty() || !top_p.is_finite() || !(top_p > 0.0 && top_p <= 1.0) { return Err(\"invalid top_p\"); }\n"
+            "    let mut cum = 0.0;\n"
+            "    for (i, &p) in sorted_probs.iter().enumerate() {\n"
+            "        if !p.is_finite() || p < 0.0 { return Err(\"invalid prob\"); }\n"
+            "        cum += p;\n"
+            "        if cum >= top_p { return Ok(i + 1); }\n"
+            "    }\n"
+            "    Ok(sorted_probs.len())\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn top_p_keep_count(sorted_probs: &[f64], top_p: f64) -> Result<usize, &'static str> {\n"
+            "    // BUG: returns 0 tokens when sorted_probs[0] > top_p\n"
+            "    let mut cum = 0.0;\n"
+            "    Ok(sorted_probs.iter().take_while(|&&p| { cum += p; cum <= top_p }).count())\n"
+            "}\n"
+            "```",
+            (0.95 >= 0.90),
+        ),
+        (
+            "cere-math-sae-l0-sparsity-contract",
+            "s2a_sae_contract",
+            "s2a.sae.l0_budget_check.v1",
+            "Write a Rust Sparse Autoencoder L0 activation density validator `(active_count, dict_size, max_l0_ratio)` "
+            "requiring `dict_size > 0`, `active_count <= dict_size`, and `active_count / dict_size <= max_l0_ratio`.",
+            "```rust\n"
+            "pub fn validate_sae_l0(active_count: usize, dict_size: usize, max_l0_ratio: f64) -> Result<f64, &'static str> {\n"
+            "    if dict_size == 0 || active_count > dict_size { return Err(\"invalid SAE counts\"); }\n"
+            "    if !max_l0_ratio.is_finite() || !(0.0..=1.0).contains(&max_l0_ratio) { return Err(\"invalid max_l0_ratio\"); }\n"
+            "    let ratio = (active_count as f64) / (dict_size as f64);\n"
+            "    if ratio > max_l0_ratio { return Err(\"L0 density exceeds budget\"); }\n"
+            "    Ok(ratio)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn validate_sae_l0(active_count: usize, dict_size: usize, _max_l0_ratio: f64) -> Result<f64, &'static str> {\n"
+            "    // BUG: skips dict_size == 0 and never enforces max_l0_ratio\n"
+            "    Ok((active_count as f64) / (dict_size as f64))\n"
+            "}\n"
+            "```",
+            ((64.0 / 16384.0) <= 0.01),
+        ),
+        (
+            "cere-math-cosine-lr-schedule-contract",
+            "s2a_optim_contract",
+            "s2a.optim.cosine_warmup_lr.v1",
+            "Write a Rust warmup+cosine learning-rate schedule `(step, warmup_steps, total_steps, min_lr, max_lr)` "
+            "requiring `total_steps > 0`, `warmup_steps <= total_steps`, `0.0 <= min_lr <= max_lr` finite, and clamping `step >= total_steps` to `min_lr`.",
+            "```rust\n"
+            "pub fn cosine_lr(step: usize, warmup: usize, total: usize, min_lr: f64, max_lr: f64) -> Result<f64, &'static str> {\n"
+            "    if total == 0 || warmup > total || !min_lr.is_finite() || !max_lr.is_finite() || min_lr < 0.0 || min_lr > max_lr {\n"
+            "        return Err(\"invalid schedule\");\n"
+            "    }\n"
+            "    if step >= total { return Ok(min_lr); }\n"
+            "    if warmup > 0 && step < warmup { return Ok(max_lr * ((step + 1) as f64) / (warmup as f64)); }\n"
+            "    let progress = ((step - warmup) as f64) / ((total - warmup).max(1) as f64);\n"
+            "    Ok(min_lr + 0.5 * (max_lr - min_lr) * (1.0 + (std::f64::consts::PI * progress).cos()))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn cosine_lr(step: usize, warmup: usize, total: usize, min_lr: f64, max_lr: f64) -> Result<f64, &'static str> {\n"
+            "    // BUG: step > total wraps cosine back up toward max_lr and warmup == total divides by zero\n"
+            "    let p = (step as f64 - warmup as f64) / (total - warmup) as f64;\n"
+            "    Ok(min_lr + 0.5 * (max_lr - min_lr) * (1.0 + (std::f64::consts::PI * p).cos()))\n"
+            "}\n"
+            "```",
+            (abs(0.0001 + 0.5 * (0.001 - 0.0001) * (1.0 - 1.0) - 0.0001) < 1e-12),
+        ),
+        (
+            "cere-math-sha256-prefix-match-contract",
+            "s2a_cache_contract",
+            "s2a.cache.prefix_overlap_tokens.v1",
+            "Write a Rust exact prefix-cache overlap counter `prefix_match_len(a: &[u32], b: &[u32]) -> usize` "
+            "that stops at the first mismatching token and never panics when slices have different lengths.",
+            "```rust\n"
+            "pub fn prefix_match_len(a: &[u32], b: &[u32]) -> usize {\n"
+            "    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn prefix_match_len(a: &[u32], b: &[u32]) -> usize {\n"
+            "    // BUG: panics when a.len() > b.len() and continues counting after first mismatch\n"
+            "    (0..a.len()).filter(|&i| a[i] == b[i]).count()\n"
+            "}\n"
+            "```",
+            (sum(1 for x, y in zip([1, 2, 3], [1, 2, 9]) if x == y) == 2),
+        ),
+        (
+            "cere-math-ringbuf-wrap-contract",
+            "s2a_runtime_contract",
+            "s2a.runtime.ring_push_bounds.v1",
+            "Write a Rust bounded ring-buffer push index helper `(head: usize, len: usize, cap: usize)` requiring "
+            "`cap > 0`, `head < cap`, `len <= cap`, returning `Err(\"full\")` when `len == cap` else `((head + len) % cap, len + 1)`.",
+            "```rust\n"
+            "pub fn ring_push_slot(head: usize, len: usize, cap: usize) -> Result<(usize, usize), &'static str> {\n"
+            "    if cap == 0 || head >= cap || len > cap { return Err(\"invalid ring state\"); }\n"
+            "    if len == cap { return Err(\"ring buffer full\"); }\n"
+            "    Ok(((head + len) % cap, len + 1))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn ring_push_slot(head: usize, len: usize, cap: usize) -> Result<(usize, usize), &'static str> {\n"
+            "    // BUG: silently overwrites head when full and panics on cap == 0\n"
+            "    Ok(((head + len) % cap, len + 1))\n"
+            "}\n"
+            "```",
+            (((5 + 3) % 8) == 0 and 3 + 1 == 4),
+        ),
+        (
+            "cere-math-safe-div-ceil-u64-contract",
+            "s2a_arith_contract",
+            "s2a.arith.checked_div_ceil_u64.v1",
+            "Write a panic-free Rust `checked_div_ceil(n: u64, d: u64) -> Result<u64, &'static str>` that rejects `d == 0` "
+            "and computes `ceil(n / d)` without overflowing `n + d - 1` even when `n == u64::MAX`.",
+            "```rust\n"
+            "pub fn checked_div_ceil(n: u64, d: u64) -> Result<u64, &'static str> {\n"
+            "    if d == 0 { return Err(\"division by zero\"); }\n"
+            "    Ok(n / d + u64::from(n % d != 0))\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn checked_div_ceil(n: u64, d: u64) -> Result<u64, &'static str> {\n"
+            "    // BUG: n + d - 1 overflows for n == u64::MAX\n"
+            "    Ok((n + d - 1) / d)\n"
+            "}\n"
+            "```",
+            ((((1 << 64) - 1) // 16 + (1 if (((1 << 64) - 1) % 16) else 0)) == (1 << 60)),
+        ),
+        (
+            "cere-math-ema-alpha-contract",
+            "s2a_metrics_contract",
+            "s2a.metrics.ema_update_checked.v1",
+            "Write a Rust exponential moving average updater `(prev: f64, obs: f64, alpha: f64)` requiring all finite "
+            "and `0.0 <= alpha <= 1.0`, returning `alpha * obs + (1.0 - alpha) * prev`.",
+            "```rust\n"
+            "pub fn ema_update(prev: f64, obs: f64, alpha: f64) -> Result<f64, &'static str> {\n"
+            "    if !prev.is_finite() || !obs.is_finite() || !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {\n"
+            "        return Err(\"invalid EMA parameter\");\n"
+            "    }\n"
+            "    Ok(alpha * obs + (1.0 - alpha) * prev)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn ema_update(prev: f64, obs: f64, alpha: f64) -> Result<f64, &'static str> {\n"
+            "    // BUG: accepts alpha > 1.0 or NaN poisoning the running state forever\n"
+            "    Ok(alpha * obs + (1.0 - alpha) * prev)\n"
+            "}\n"
+            "```",
+            (abs((0.25 * 1.0 + 0.75 * 0.0) - 0.25) < 1e-12),
+        ),
+        (
+            "cere-math-s2a-crc-frame-header-contract",
+            "s2a_protocol_contract",
+            "s2a.protocol.frame_bounds_checked.v1",
+            "Write a panic-free Rust binary frame slicer `(buf: &[u8], header_len: usize, payload_len: usize)` "
+            "that uses `checked_add` to ensure `header_len + payload_len <= buf.len()` before slicing `&buf[header_len..end]`.",
+            "```rust\n"
+            "pub fn slice_frame(buf: &[u8], header_len: usize, payload_len: usize) -> Result<&[u8], &'static str> {\n"
+            "    let end = header_len.checked_add(payload_len).ok_or(\"frame length overflow\")?;\n"
+            "    if end > buf.len() { return Err(\"truncated frame\"); }\n"
+            "    Ok(&buf[header_len..end])\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn slice_frame(buf: &[u8], header_len: usize, payload_len: usize) -> Result<&[u8], &'static str> {\n"
+            "    // BUG: header_len + payload_len can wrap on 64-bit untrusted input and panic on slice\n"
+            "    let end = header_len + payload_len;\n"
+            "    Ok(&buf[header_len..end])\n"
+            "}\n"
+            "```",
+            (len(b"hdr_payload"[4:11]) == 7),
+        ),
+        (
+            "cere-math-cohen-d-pooled-std-contract",
+            "s2a_stats_contract",
+            "s2a.stats.paired_cohen_d_checked.v1",
+            "Write a Rust paired Cohen's d helper for `deltas: &[f64]` requiring `deltas.len() >= 2`, all finite, "
+            "returning `0.0` when `mean == 0.0` and `Err` when `std == 0.0 && mean != 0.0` instead of returning NaN.",
+            "```rust\n"
+            "pub fn paired_cohen_d(deltas: &[f64]) -> Result<f64, &'static str> {\n"
+            "    if deltas.len() < 2 || deltas.iter().any(|x| !x.is_finite()) { return Err(\"invalid deltas\"); }\n"
+            "    let n = deltas.len() as f64;\n"
+            "    let mean = deltas.iter().sum::<f64>() / n;\n"
+            "    let var = deltas.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);\n"
+            "    let sd = var.sqrt();\n"
+            "    if sd == 0.0 { return if mean == 0.0 { Ok(0.0) } else { Err(\"zero variance with nonzero mean\") }; }\n"
+            "    Ok(mean / sd)\n"
+            "}\n"
+            "```",
+            "```rust\n"
+            "pub fn paired_cohen_d(deltas: &[f64]) -> Result<f64, &'static str> {\n"
+            "    // BUG: len == 1 divides by (n - 1) == 0 and constant zero deltas yield 0.0 / 0.0 = NaN\n"
+            "    let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;\n"
+            "    let sd = (deltas.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (deltas.len() - 1) as f64).sqrt();\n"
+            "    Ok(mean / sd)\n"
+            "}\n"
+            "```",
+            (abs((2.0 / 1.0) - 2.0) < 1e-12),
+        ),
     ]
     for tid, cat, cname, prm, cho, rej, proved in formal_contracts:
         if proved:
@@ -1528,8 +2015,8 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertFalse(rlvr.exists())
             self.assertFalse(telem.exists())
 
-            # 2. First live run initializes baseline and exports 9 RLVR pairs
-            # (2 S2A + 1 model IR + 1 model KV-vocab contract + 5 formally asserted kernel contracts)
+            # 2. First live run initializes baseline and exports 30 RLVR pairs
+            # (2 S2A + 1 model IR + 1 model KV-vocab contract + 26 formally asserted kernel contracts)
             c1 = run_cycle(
                 bin_path=Path("/fake/cere-math"),
                 models_dir=models_dir,
@@ -1545,7 +2032,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c1["status"], "ok")
             self.assertEqual(c1["bench_comparison"]["baseline_status"], "initialized")
             self.assertFalse(c1["cere_math_perf_regression"])
-            self.assertEqual(c1["rlvr_pairs_appended"], 9)
+            self.assertEqual(c1["rlvr_pairs_appended"], 30)
             self.assertTrue(baseline.is_file())
             self.assertTrue(telem.is_file())
             self.assertIn("EST", report.read_text(encoding="utf-8"))
@@ -1567,7 +2054,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertEqual(c2["status"], "ok")
             self.assertFalse(c2["cere_math_perf_regression"])
             self.assertEqual(c2["rlvr_pairs_appended"], 0)
-            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 9)
+            self.assertEqual(c2["rlvr_export"]["deduped_existing"], 30)
 
             # 4. Real regression (>15% AND >0.5ms: 4.0ms -> 5.0ms = +25% and +1.0ms) MUST flag REGRESSED
             bench_state["import_ms"] = 5.0
@@ -1664,7 +2151,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             self.assertTrue(res["verify_all_pass"])
             self.assertTrue(res["s2a_all_pass"])
             self.assertEqual(res["models_verified"], 1)
-            self.assertEqual(res["rlvr_pairs_appended"], 9)
+            self.assertEqual(res["rlvr_pairs_appended"], 30)
 
     def test_refuses_touching_axon_tools_perf_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:

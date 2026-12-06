@@ -475,6 +475,13 @@ class OpenAIToolTranslationTests(unittest.TestCase):
         self.assertIn('"tool_calls"', oai_sse)
         self.assertIn('"finish_reason": "tool_calls"', oai_sse)
 
+    def test_tier_capabilities_and_effort_gating(self):
+        self.assertTrue(fr.tier_supports_tools("tier_1_gpu0_inkling"))
+        self.assertTrue(fr.tier_supports_tools("tier_2_megapc_5090_vllm"))
+        self.assertFalse(fr.tier_supports_tools("tier_2_megapc_5090_vision"))
+        self.assertFalse(fr.tier_supports_effort_high("tier_1_gpu0_inkling"))
+        self.assertTrue(fr.tier_supports_effort_high("tier_3_frontier"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -651,6 +651,35 @@ def run_active_mining_stage(
                 _safe_float(s.get("downgraded_or_blocked", s.get("blocked_or_downgraded", 0)))
             )
 
+    # Build VoI-ranked causal verification queue for blocked assets missing causal_audit fields
+    required_causal_fields = [
+        "donor_ablation_drop",
+        "donor_patch_restoration",
+        "student_split_b_delta",
+        "student_split_c_canary_delta",
+        "goodhart_ratio",
+        "refusal_subspace_leakage",
+    ]
+    causal_verification_queue: list[dict[str, Any]] = []
+    for aid, dec in sorted(causal_decisions_by_id.items()):
+        if dec.get("causal_verified"):
+            continue
+        reasons = list(dec.get("blocking_reasons") or [])
+        missing_fields = [f for f in required_causal_fields if any(f in str(r) for r in reasons)]
+        if not missing_fields:
+            missing_fields = list(required_causal_fields)
+        causal_verification_queue.append(
+            {
+                "asset_id": aid,
+                "evidence_tier": dec.get("evidence_tier", "unknown"),
+                "blocking_reason_count": len(reasons),
+                "blocking_reasons": reasons[:6],
+                "required_causal_fields": missing_fields,
+                "priority_score": round(100.0 / max(1, len(reasons)), 2),
+            }
+        )
+    causal_verification_queue.sort(key=lambda r: (-r["priority_score"], r["asset_id"]))
+
     return {
         "engine_mode": engine_mode,
         "queue_source": queue_source,
@@ -660,6 +689,8 @@ def run_active_mining_stage(
         "dispatch_queue_total": len(dispatch_queue),
         "causal_gate_audit_summary": audit_summary,
         "causal_decisions_by_id": causal_decisions_by_id,
+        "causal_verification_queue": causal_verification_queue[:20],
+        "causal_verification_queue_total": len(causal_verification_queue),
     }
 
 

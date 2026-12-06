@@ -595,6 +595,35 @@ class TestAutoresearchReport(unittest.TestCase):
         self.assertEqual(ear.decide_keep_or_revert(["x"], []), "hold")
         self.assertEqual(ear.decide_keep_or_revert(["x"], ["y"]), "revert")
 
+    def test_axon_cycle_surfaces_compilebench_rsi_tickets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "tele"
+            ear.append_jsonl(
+                out / "compilebench_rsi_tickets.jsonl",
+                {
+                    "bench": "collatz",
+                    "row": "axon-polyglot-python",
+                    "baseline_row": "python",
+                    "worst_ratio": 1.24,
+                    "tma_bottleneck": "retiring",
+                },
+            )
+            res = ear.run(
+                "axon",
+                out_dir=out,
+                now=_utc(1, 0),
+                dry_run=True,
+                compilebench_dir=_make_compilebench(tmp / "cb"),
+                axon_root=tmp / "axon",
+            )
+            row = res["axon"]
+            self.assertEqual(row["performance"]["compilebench_rsi_tickets"], 1)
+            self.assertTrue(
+                any("collatz" in exp and "axon-polyglot-python" in exp for exp in row["next_experiments"]),
+                row["next_experiments"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

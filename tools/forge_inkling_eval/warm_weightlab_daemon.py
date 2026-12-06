@@ -1086,28 +1086,49 @@ class WarmWeightLabState:
             losses: list[float] = []
 
             try:
+                grad_accum_steps = max(1, int(body.get("grad_accum_steps", 4)))
+                use_bf16_amp = bool(
+                    self.device.type == "cuda"
+                    and torch.cuda.is_available()
+                    and torch.cuda.is_bf16_supported()
+                )
                 with self.ledger.span(
                     trace_id,
                     "fusen_decision",
                     "train_rlcd_lora",
-                    meta={"samples": len(samples), "epochs": epochs, "rank": rank},
+                    meta={
+                        "samples": len(samples),
+                        "epochs": epochs,
+                        "rank": rank,
+                        "grad_accum_steps": grad_accum_steps,
+                        "bf16_amp": use_bf16_amp,
+                    },
                 ):
                     for _ep in range(epochs):
                         ep_loss = 0.0
-                        for enc_cpu, y in pre_encoded:
-                            opt.zero_grad(set_to_none=True)
+                        opt.zero_grad(set_to_none=True)
+                        n_enc = len(pre_encoded)
+                        for idx, (enc_cpu, y) in enumerate(pre_encoded):
                             enc = {k: v.to(self.device) for k, v in enc_cpu.items()}
-                            out = peft_model(**enc, use_cache=False)
+                            if use_bf16_amp:
+                                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                    out = peft_model(**enc, use_cache=False)
+                            else:
+                                out = peft_model(**enc, use_cache=False)
                             last_l = out.logits[0, -1, :].float()
                             y_l = torch.logsumexp(last_l[yes_ids], dim=0)
                             n_l = torch.logsumexp(last_l[no_ids], dim=0)
                             margin = y_l - n_l
                             target_t = torch.tensor(float(y), dtype=torch.float32, device=margin.device)
-                            loss = F.binary_cross_entropy_with_logits(margin, target_t)
-                            loss.backward()
-                            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-                            opt.step()
-                            ep_loss += float(loss.item())
+                            raw_loss = F.binary_cross_entropy_with_logits(margin, target_t)
+                            # Scale loss by effective accumulation window for invariant step size
+                            win = min(grad_accum_steps, n_enc - (idx // grad_accum_steps) * grad_accum_steps)
+                            (raw_loss / float(max(1, win))).backward()
+                            ep_loss += float(raw_loss.item())
+                            if ((idx + 1) % grad_accum_steps == 0) or (idx + 1 == n_enc):
+                                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                                opt.step()
+                                opt.zero_grad(set_to_none=True)
                         losses.append(round(ep_loss / max(1, len(samples)), 5))
 
                 brier_after, ece_after, _ = _eval_model(peft_model)

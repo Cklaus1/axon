@@ -239,6 +239,37 @@ FUSEN_MODELS = [
 _FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision|plan))?$", re.IGNORECASE)
 _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$", re.IGNORECASE)
 
+# Explicit per-tier capability table so agentic tool-bearing requests never silently
+# fail over to a 0-tool-call tier, and incompatible `output_config.effort` values are
+# normalized before hitting local servers.
+TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
+    "tier_1_gpu0_inkling": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
+    "tier_2_qwen_local": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
+    "tier_2_megapc_5090_vllm": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
+    "tier_2_megapc_5090_vllm_hedged": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
+    "tier_2_megapc_5090": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
+    "tier_2_megapc_5090_vision": {"supports_tools": False, "max_ctx_tokens": 32768, "supports_effort_high": False},
+    "tier_2_cere_evo": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
+    "tier_2_5_gemini_flash_longctx": {"supports_tools": True, "max_ctx_tokens": 1000000, "supports_effort_high": True},
+    "tier_3_gemini": {"supports_tools": True, "max_ctx_tokens": 1000000, "supports_effort_high": True},
+    "tier_3_frontier": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
+    "tier_3_agy_neon": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
+}
+
+
+def tier_supports_tools(tier_name: str) -> bool:
+    cap = TIER_CAPABILITIES.get(tier_name)
+    if cap is None:
+        return True
+    return bool(cap.get("supports_tools", True))
+
+
+def tier_supports_effort_high(tier_name: str) -> bool:
+    cap = TIER_CAPABILITIES.get(tier_name)
+    if cap is None:
+        return False
+    return bool(cap.get("supports_effort_high", False))
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2870,6 +2901,13 @@ class FusenRouterEngine:
                 finish_reason=finish_reason,
             )
             raw = _openai_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
+        if oai_tools:
+            with self._lock:
+                tc_map = self.stats.setdefault("tier_tool_calls", {})
+                entry = tc_map.setdefault(tier, {"attempts": 0, "emitted_tool_calls": 0})
+                entry["attempts"] += 1
+                if raw_tcs:
+                    entry["emitted_tool_calls"] += 1
         return 200, ("text/event-stream" if is_stream else "application/json"), raw
 
     def _build_forward_headers(
@@ -3769,6 +3807,7 @@ class FusenRouterEngine:
         #    breaking deepseek-harness when it sends {"type":"enabled"} without budget_tokens.
         if (
             not plan.get("allow_cloud")
+            or not tier_supports_effort_high(str(plan.get("tier") or ""))
             or plan.get("upstream") in ("gpu0_inkling", "gpu1_cere_t4", "megapc_5090_vllm", "megapc_5090", "evo_vllm")
         ):
             oc = clean_body.get("output_config")
@@ -4133,9 +4172,15 @@ class FusenRouterEngine:
 
         except Exception as primary_exc:
             # For `fusen-local`: try private local fleet fallback (WireGuard 5090 vLLM -> 5090 Ollama -> NEVER cloud!)
+            # Enforce capability gate: tool-bearing requests only fail over to tiers with `supports_tools=True`.
+            has_tools = bool(clean_body.get("tools"))
             if not plan["allow_cloud"]:
                 vllm_exc: Exception | None = None
-                if not has_images and plan["upstream"] != "megapc_5090_vllm":
+                if (
+                    not has_images
+                    and plan["upstream"] != "megapc_5090_vllm"
+                    and (not has_tools or tier_supports_tools("tier_2_megapc_5090_vllm"))
+                ):
                     try:
                         code, ctype, raw = self._dispatch_megapc_vllm(
                             api_shape=api_shape,
@@ -5114,6 +5159,57 @@ def make_handler(engine: FusenRouterEngine):
             elif self.path == "/v1/fusen/fleet":
                 raw = json.dumps(engine.probe_fleet_status(), indent=2).encode("utf-8")
                 self._send(200, "application/json", raw)
+            elif self.path.startswith("/v1/fusen/tool-canary"):
+                # Self-verify Anthropic<->OpenAI tool schema + tool_calls round-trip translation (`WrongAcc == 0`)
+                canary_body = {
+                    "model": "claude-fusen-local",
+                    "messages": [{"role": "user", "content": "write hello.txt"}],
+                    "tools": [{
+                        "name": "write_file",
+                        "description": "Write a file",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+                    }],
+                    "tool_choice": {"type": "tool", "name": "write_file"},
+                }
+                oai_tools = _anthropic_to_openai_tools(canary_body)
+                oai_tc = _anthropic_to_openai_tool_choice(canary_body)
+                adapted = _build_anthropic_response(
+                    "claude-fusen-local",
+                    "",
+                    "canary-trace",
+                    "tier_2_megapc_5090_vllm",
+                    10,
+                    5,
+                    0,
+                    tool_calls=[{"id": "call_canary", "type": "function", "function": {"name": "write_file", "arguments": '{"path":"hello.txt"}'}}],
+                    finish_reason="tool_calls",
+                )
+                adapter_ok = (
+                    bool(oai_tools)
+                    and isinstance(oai_tc, dict)
+                    and adapted.get("stop_reason") == "tool_use"
+                    and any(b.get("type") == "tool_use" and b.get("name") == "write_file" for b in adapted.get("content", []))
+                )
+                with engine._lock:
+                    tc_stats = dict(engine.stats.get("tier_tool_calls") or {})
+                rates = {}
+                for tname, rec in tc_stats.items():
+                    att = int(rec.get("attempts") or 0)
+                    em = int(rec.get("emitted_tool_calls") or 0)
+                    rates[tname] = {
+                        "attempts": att,
+                        "emitted_tool_calls": em,
+                        "tool_call_success_rate": round(em / att, 4) if att else None,
+                    }
+                payload = {
+                    "schema": "fusen.router.tool_canary/1",
+                    "ts_utc": utc_now(),
+                    "ok": adapter_ok,
+                    "openai_tool_adapter_ok": adapter_ok,
+                    "tier_capabilities": TIER_CAPABILITIES,
+                    "tier_tool_calls": rates,
+                }
+                self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
             else:
                 self._send(404, "application/json", b'{"error":"not found"}')
 

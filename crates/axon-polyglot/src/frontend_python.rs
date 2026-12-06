@@ -845,6 +845,7 @@ struct PyParser<'a> {
     tokens: Vec<PyTok<'a>>,
     pos: usize,
     structs: Vec<StructDef>,
+    tup_counter: usize,
 }
 
 impl<'a> PyParser<'a> {
@@ -853,6 +854,7 @@ impl<'a> PyParser<'a> {
             tokens,
             pos: 0,
             structs: Vec::new(),
+            tup_counter: 0,
         }
     }
 
@@ -1269,9 +1271,7 @@ impl<'a> PyParser<'a> {
                 self.skip_newlines();
                 return Ok(stmts);
             }
-            if let Some(s) = self.parse_stmt()? {
-                stmts.push(s);
-            }
+            self.parse_stmt_into(&mut stmts)?;
             return Ok(stmts);
         }
 
@@ -1283,13 +1283,106 @@ impl<'a> PyParser<'a> {
             if self.check(&PyTokKind::Dedent) || self.check(&PyTokKind::Eof) {
                 break;
             }
-            if let Some(stmt) = self.parse_stmt()? {
-                stmts.push(stmt);
-            }
+            self.parse_stmt_into(&mut stmts)?;
             self.skip_newlines();
         }
         self.expect(&PyTokKind::Dedent, "dedent")?;
         Ok(stmts)
+    }
+
+    fn try_parse_tuple_assign_into(&mut self, out: &mut Vec<Stmt>) -> Result<bool> {
+        // Lookahead for `ident1, ident2 [, ...] = expr1, expr2 [, ...]`
+        if !matches!(self.peek().kind, PyTokKind::Ident(_))
+            || self.peek_offset(1).kind != PyTokKind::Comma
+        {
+            return Ok(false);
+        }
+        let mut offset = 0usize;
+        let mut targets: Vec<String> = Vec::new();
+        loop {
+            match self.peek_offset(offset).kind {
+                PyTokKind::Ident(name) => {
+                    targets.push(name.to_string());
+                    offset += 1;
+                }
+                _ => return Ok(false),
+            }
+            match self.peek_offset(offset).kind {
+                PyTokKind::Comma => {
+                    offset += 1;
+                }
+                PyTokKind::Eq => {
+                    offset += 1;
+                    break;
+                }
+                _ => return Ok(false),
+            }
+        }
+        if targets.len() < 2 {
+            return Ok(false);
+        }
+
+        // Commit past `ident1, ident2, ... =`
+        for _ in 0..offset {
+            self.bump();
+        }
+
+        let mut values: Vec<Expr> = Vec::with_capacity(targets.len());
+        values.push(self.parse_expr()?);
+        while self.eat(&PyTokKind::Comma) {
+            if self.check(&PyTokKind::Newline)
+                || self.check(&PyTokKind::Dedent)
+                || self.check(&PyTokKind::Eof)
+            {
+                break;
+            }
+            values.push(self.parse_expr()?);
+        }
+        self.skip_newlines();
+
+        if values.len() != targets.len() {
+            let t = self.peek();
+            return Err(PolyglotError::ParseError {
+                lang: "python".into(),
+                line: t.line,
+                col: t.col,
+                msg: format!(
+                    "tuple unpacking arity mismatch: {} targets vs {} values",
+                    targets.len(),
+                    values.len()
+                ),
+            });
+        }
+
+        // Preserve exact Python simultaneous evaluation semantics (`a, b = b, a`)
+        let id = self.tup_counter;
+        self.tup_counter += 1;
+        let mut tmps = Vec::with_capacity(values.len());
+        for (idx, val) in values.into_iter().enumerate() {
+            let tmp = format!("__tup_{id}_{idx}");
+            out.push(Stmt::Assign {
+                name: tmp.clone(),
+                value: val,
+            });
+            tmps.push(tmp);
+        }
+        for (target, tmp) in targets.into_iter().zip(tmps.into_iter()) {
+            out.push(Stmt::Assign {
+                name: target,
+                value: Expr::var(&tmp),
+            });
+        }
+        Ok(true)
+    }
+
+    fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<()> {
+        if self.try_parse_tuple_assign_into(out)? {
+            return Ok(());
+        }
+        if let Some(stmt) = self.parse_stmt()? {
+            out.push(stmt);
+        }
+        Ok(())
     }
 
     fn parse_stmt(&mut self) -> Result<Option<Stmt>> {
@@ -2432,5 +2525,20 @@ mod tests {
         }
         let elapsed = t0.elapsed();
         assert!(total_toks > 0 && elapsed.as_secs_f64() < 5.0);
+    }
+
+    #[test]
+    fn test_parse_python_tuple_unpacking_and_swap() {
+        let src = r#"
+def fib_iter(n: int) -> int:
+    a, b = 0, 1
+    for _i in range(n):
+        a, b = b, a + b
+    return a
+"#;
+        let m = parse_python("tup_test", src).expect("tuple unpacking should parse");
+        assert_eq!(m.functions.len(), 1);
+        let ir = crate::llvm_emit::emit_llvm_ir(&m).expect("tuple unpacking should lower to LLVM IR");
+        assert!(ir.contains("@fib_iter"), "IR was:\n{ir}");
     }
 }

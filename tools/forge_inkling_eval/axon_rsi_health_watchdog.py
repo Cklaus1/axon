@@ -1235,6 +1235,85 @@ def check_compilebench_freshness(
     return {"present": True, "exists": True, "run_dir": resolved.name, "age_hours": round(age_hours, 2), "records": len(records)}
 
 
+def check_shm_and_tmp_headroom(
+    *,
+    findings: list[Finding],
+    min_shm_free_mb: float = 512.0,
+    min_tmp_free_mb: float = 2048.0,
+    paths: tuple[tuple[str, float], ...] = (("/dev/shm", 512.0), ("/tmp", 2048.0)),
+) -> dict[str, Any]:
+    """Preflight check on /dev/shm and /tmp free headroom so WeightLab/CompileBench never OOM/ENOSPC."""
+    out: dict[str, Any] = {}
+    for mount_path, threshold_mb in paths:
+        if not Path(mount_path).exists():
+            continue
+        try:
+            st = os.statvfs(mount_path)
+            free_mb = round((st.f_bavail * st.f_frsize) / (1024.0 * 1024.0), 1)
+            total_mb = round((st.f_blocks * st.f_frsize) / (1024.0 * 1024.0), 1)
+        except OSError:
+            continue
+        eff_min = min_shm_free_mb if mount_path == "/dev/shm" else (min_tmp_free_mb if mount_path == "/tmp" else threshold_mb)
+        ok = free_mb >= eff_min
+        out[mount_path] = {"free_mb": free_mb, "total_mb": total_mb, "min_free_mb": eff_min, "ok": ok}
+        if not ok:
+            findings.append(
+                Finding(
+                    finding_id=f"headroom-low-{mount_path.strip('/').replace('/', '-')}",
+                    category="storage_headroom",
+                    severity="high",
+                    unit_or_sink=mount_path,
+                    summary=f"{mount_path} free space {free_mb:.1f} MB is below {eff_min:.0f} MB preflight threshold",
+                    evidence=out[mount_path],
+                    recommended_action=f"Run `systemctl start axon-cache-gc.service` and prune stale files under {mount_path}.",
+                )
+            )
+    return out
+
+
+def check_fusen_router_tool_canary(
+    *,
+    canary_url: str | None,
+    findings: list[Finding],
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Read-only probe of Fusen Router `/v1/fusen/tool-canary` endpoint."""
+    if not canary_url:
+        return {"checked": False}
+    import urllib.request
+    try:
+        req = urllib.request.Request(canary_url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        ok = bool(body.get("ok"))
+        if not ok:
+            findings.append(
+                Finding(
+                    finding_id="fusen-router-tool-canary-failed",
+                    category="router_tool_canary",
+                    severity="critical",
+                    unit_or_sink="axon-fusen-router.service",
+                    summary="Fusen Router /v1/fusen/tool-canary reported ok=false (tool-call translation broken)",
+                    evidence={"url": canary_url, "body": body},
+                    recommended_action="Inspect tools/forge_inkling_eval/fusen_router.py OpenAI tool adapter and run tests_fusen_router.py.",
+                )
+            )
+        return {"checked": True, "ok": ok, "tier_tool_calls": body.get("tier_tool_calls") or {}}
+    except Exception as exc:
+        findings.append(
+            Finding(
+                finding_id="fusen-router-tool-canary-unreachable",
+                category="router_tool_canary",
+                severity="warn",
+                unit_or_sink="axon-fusen-router.service",
+                summary=f"Fusen Router /v1/fusen/tool-canary unreachable: {str(exc)[:120]}",
+                evidence={"url": canary_url, "error": str(exc)[:200]},
+                recommended_action="Check `systemctl status axon-fusen-router.service` and restart if needed.",
+            )
+        )
+        return {"checked": True, "ok": False, "error": str(exc)[:160]}
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render human-readable RSI_HEALTH_WATCHDOG.md with ET timestamps."""
     lines: list[str] = []
@@ -1424,6 +1503,16 @@ def run_watchdog(
         now_utc=now,
         findings=findings,
     )
+    headroom = check_shm_and_tmp_headroom(findings=findings)
+    canary_url = (
+        os.environ.get("FUSEN_TOOL_CANARY_URL", "http://127.0.0.1:18496/v1/fusen/tool-canary")
+        if forge_dir == DEFAULT_FORGE_DIR
+        else None
+    )
+    fusen_tool_canary = check_fusen_router_tool_canary(
+        canary_url=canary_url,
+        findings=findings,
+    )
 
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.category, f.finding_id))
     sev_counts = {"critical": 0, "high": 0, "warn": 0, "info": 0}
@@ -1457,6 +1546,8 @@ def run_watchdog(
         "cere_math_rsi": cere_math_rsi,
         "harnessbench_freshness": harnessbench_freshness,
         "compilebench_freshness": compilebench_freshness,
+        "headroom": headroom,
+        "fusen_tool_canary": fusen_tool_canary,
     }
 
 

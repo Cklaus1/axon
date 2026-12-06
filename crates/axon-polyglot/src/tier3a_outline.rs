@@ -406,6 +406,151 @@ fn extract_python_top_level_defs(source: &str) -> Vec<(String, String)> {
     blocks
 }
 
+/// Extract top-level module scalar numeric constants (`LIMIT = 300_000`, `SCALE = 1.5`, etc.)
+/// so Tier-3A outlined functions referencing module-level constants compile natively without
+/// unresolved variable errors (`WrongAcc == 0`: never shadows parameters or assigned locals).
+fn extract_python_module_scalar_constants(source: &str) -> Vec<(String, String, bool)> {
+    let mut consts: Vec<(String, String, bool)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw in source.lines() {
+        if raw.starts_with(' ') || raw.starts_with('\t') {
+            continue;
+        }
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty()
+            || line.starts_with("def ")
+            || line.starts_with("class ")
+            || line.starts_with("import ")
+            || line.starts_with("from ")
+            || line.starts_with("if ")
+            || line.starts_with('@')
+        {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if rhs.starts_with('=') {
+            continue;
+        }
+        // Optional type annotation on constant: `LIMIT: int = 300_000`
+        let name = lhs.split(':').next().unwrap_or("").trim();
+        if name.is_empty()
+            || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let val = rhs.trim();
+        let clean_num = val.replace('_', "");
+        let is_int = clean_num.parse::<i64>().is_ok();
+        let is_float = !is_int
+            && clean_num.contains('.')
+            && clean_num.parse::<f64>().is_ok();
+        if (is_int || is_float) && seen.insert(name.to_string()) {
+            consts.push((name.to_string(), val.to_string(), is_float));
+        }
+    }
+    consts
+}
+
+fn contains_ident_word(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let ibytes = ident.as_bytes();
+    if ibytes.is_empty() || bytes.len() < ibytes.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while let Some(idx) = haystack[pos..].find(ident) {
+        let abs = pos + idx;
+        let left_ok = abs == 0
+            || !(bytes[abs - 1].is_ascii_alphanumeric()
+                || bytes[abs - 1] == b'_'
+                || bytes[abs - 1] == b'.');
+        let end = abs + ibytes.len();
+        let right_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = abs + 1;
+    }
+    false
+}
+
+fn inject_referenced_module_constants(
+    block: &str,
+    consts: &[(String, String, bool)],
+) -> String {
+    if consts.is_empty() {
+        return block.to_string();
+    }
+    let lines: Vec<&str> = block.lines().collect();
+    let Some(def_idx) = lines
+        .iter()
+        .position(|l| l.starts_with("def ") || l.starts_with("async def "))
+    else {
+        return block.to_string();
+    };
+    let header = lines[def_idx];
+    let body_lines = &lines[def_idx + 1..];
+    if body_lines.is_empty() {
+        return block.to_string();
+    }
+    let body = body_lines.join("\n");
+    let indent = body_lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| &l[..l.len() - l.trim_start().len()])
+        .unwrap_or("    ");
+
+    // Extract parameter names to avoid shadowing
+    let mut param_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
+        if rp > lp {
+            for part in header[lp + 1..rp].split(',') {
+                let pname = part.split(':').next().unwrap_or("").trim();
+                if !pname.is_empty() {
+                    param_names.insert(pname.to_string());
+                }
+            }
+        }
+    }
+
+    let mut injected = Vec::new();
+    for (cname, lit, is_float) in consts {
+        if param_names.contains(cname) || !contains_ident_word(&body, cname) {
+            continue;
+        }
+        // Never shadow if function assigns to `cname`
+        let assigned = body_lines.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with(&format!("{cname} ="))
+                || t.starts_with(&format!("{cname}:"))
+                || t.starts_with(&format!("{cname} +="))
+                || t.starts_with(&format!("{cname} -="))
+        });
+        if assigned {
+            continue;
+        }
+        let ty = if *is_float { "float" } else { "int" };
+        injected.push(format!("{indent}{cname}: {ty} = {lit}"));
+    }
+    if injected.is_empty() {
+        return block.to_string();
+    }
+
+    let mut out = Vec::with_capacity(lines.len() + injected.len());
+    for l in &lines[..=def_idx] {
+        out.push((*l).to_string());
+    }
+    out.extend(injected);
+    for l in body_lines {
+        out.push((*l).to_string());
+    }
+    out.join("\n")
+}
+
 /// Analyze a real dynamic Python source file, outline all Tier 0–2 hot functions into a
 /// native `PolyModule` (with optional speculative Tier-3A deopt guards), delegate Tier-3C
 /// functions cleanly to CPython, and synthesize a runnable `ctypes` fallback host wrapper.
@@ -417,6 +562,7 @@ pub fn outline_python_hot_regions(
     let mut module = PolyModule::new(module_name);
     let mut reports = Vec::new();
     let mut outlined_specs: Vec<(String, PolyFunction, bool)> = Vec::new();
+    let module_consts = extract_python_module_scalar_constants(dynamic_python_src);
 
     for (name, block) in extract_python_top_level_defs(dynamic_python_src) {
         if let Some((_, reason)) = PY_TIER3C_MARKERS.iter().find(|(pat, _)| block.contains(pat)) {
@@ -429,8 +575,9 @@ pub fn outline_python_hot_regions(
             continue;
         }
 
-        let candidate_block = try_infer_untyped_python_hot_fn(&name, &block)
-            .unwrap_or_else(|| block.clone());
+        let block_with_consts = inject_referenced_module_constants(&block, &module_consts);
+        let candidate_block = try_infer_untyped_python_hot_fn(&name, &block_with_consts)
+            .unwrap_or_else(|| block_with_consts.clone());
 
         match parse_python(&name, &candidate_block) {
             Ok(parsed) if !parsed.functions.is_empty() => {
@@ -714,5 +861,36 @@ pub fn outline_ts_hot_regions(
         module,
         functions: reports,
         host_wrapper_source: manifest_json,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_outline_python_module_constant_and_tuple_unpacking() {
+        let src = r#"
+LIMIT = 300_000
+
+def collatz_best_steps():
+    best_n, best_steps = 1, 0
+    for n in range(1, LIMIT + 1):
+        x, steps = n, 0
+        while x != 1:
+            x = x // 2 if x % 2 == 0 else 3 * x + 1
+            steps += 1
+        if steps > best_steps:
+            best_n, best_steps = n, steps
+    return best_steps
+
+def main():
+    print(collatz_best_steps())
+"#;
+        let plan = outline_python_hot_regions("collatz_mod", src, false);
+        assert_eq!(plan.outlined_count(), 1, "expected collatz_best_steps to outline natively: {:?}", plan.functions);
+        assert_eq!(plan.module.functions[0].name, "collatz_best_steps");
+        let ir = crate::llvm_emit::emit_llvm_ir(&plan.module).expect("outlined collatz IR should emit");
+        assert!(ir.contains("@collatz_best_steps"), "IR was:\n{ir}");
     }
 }

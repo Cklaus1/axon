@@ -1270,7 +1270,7 @@ impl<'ctx> Codegen<'ctx> {
                 .attrs
                 .iter()
                 .any(|a| a.name == "naked" || a.name == "noinline")
-            && Self::is_small_nonrecursive_fn(f, 15)
+            && Self::is_small_nonrecursive_fn(f, 28)
         {
             let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("inlinehint");
             if fn_val

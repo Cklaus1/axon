@@ -2154,8 +2154,20 @@ class VoiResearchPortfolioOptimizer:
             return True
         return False
 
-    def optimize_portfolio(self, *, budget_gpu_sec: float = 1800.0) -> dict[str, Any]:
-        """Compute VoI density per action and greedily allocate ``budget_gpu_sec``."""
+    def optimize_portfolio(
+        self,
+        *,
+        budget_gpu_sec: float = 1800.0,
+        exploration_floor_pct: float = 0.0,
+    ) -> dict[str, Any]:
+        """Compute VoI density per action and greedily allocate ``budget_gpu_sec``.
+
+        When ``exploration_floor_pct > 0`` (e.g. ``5.0``), starved actions receive a
+        bounded exploration re-probe floor (up to ``exploration_floor_pct``% of budget
+        each, capped at 20% total budget) so previously starved levers like
+        ``editswap_loo_pruning``, ``inkling_woud_lora_train``, and ``kimi_l5_l6_stitching``
+        are periodically re-sampled instead of permanently stuck at 0s.
+        """
         budget = max(float(budget_gpu_sec), 0.0)
         rng = np.random.default_rng(self.seed)
 
@@ -2214,9 +2226,29 @@ class VoiResearchPortfolioOptimizer:
             )
         )
 
-        # Greedy budget-constrained allocation in descending VoI density order.
+        # Optional bounded exploration floor for starved actions so levers can re-enter
+        # after upstream fixes (disabled when exploration_floor_pct <= 0.0).
         remaining = round(budget, 2)
+        floor_pct = max(0.0, min(float(exploration_floor_pct), 10.0))
+        if floor_pct > 0.0 and budget >= 60.0:
+            starved_rows = [r for r in scored if r["starved"]]
+            if starved_rows:
+                per_starved_cap = round(budget * (floor_pct / 100.0), 2)
+                total_floor_cap = round(budget * 0.20, 2)
+                floor_spent = 0.0
+                for row in starved_rows:
+                    avail = round(min(per_starved_cap, total_floor_cap - floor_spent, remaining), 2)
+                    if avail < 10.0:
+                        break
+                    row["allocated_gpu_sec"] = avail
+                    row["status"] = "EXPLORATION_FLOOR"
+                    floor_spent = round(floor_spent + avail, 2)
+                    remaining = round(max(0.0, remaining - avail), 2)
+
+        # Greedy budget-constrained allocation in descending VoI density order.
         for row in scored:
+            if row["status"] == "EXPLORATION_FLOOR":
+                continue
             if row["starved"]:
                 row["allocated_gpu_sec"] = 0.0
                 row["status"] = "STARVED"

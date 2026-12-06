@@ -7084,6 +7084,65 @@ def build_synthesized_mcp_manifest(
     }
 
 
+def prune_idle_synthesized_tools(
+    manifest: Mapping[str, Any],
+    usage_telemetry: Mapping[str, Mapping[str, Any]],
+    *,
+    min_invocation_share: float = 0.01,
+    max_idle_days: float = 14.0,
+    max_p95_latency_ms: float = 250.0,
+) -> dict[str, Any]:
+    """Prune Keystone #1 synthesized MCP tools that are idle (<1% share / >14d zero lift)
+    or violate latency / `WrongAcc == 0` correctness gates.
+    """
+    tools = list(manifest.get("tools") or [])
+    openai_tools = list(manifest.get("openai_tools") or [])
+    total_calls = sum(
+        int((usage_telemetry.get(str(t.get("name") or "")) or {}).get("invocations", 0))
+        for t in tools
+    )
+    kept_tools: list[dict[str, Any]] = []
+    kept_names: set[str] = set()
+    pruned: list[dict[str, Any]] = []
+    for tool in tools:
+        tname = str(tool.get("name") or "")
+        stats = usage_telemetry.get(tname) or {}
+        inv = int(stats.get("invocations", 0))
+        idle_days = float(stats.get("idle_days", 0.0))
+        lift = float(stats.get("verified_lift", 0.0))
+        wrong_acc = int(stats.get("wrong_acc", 0))
+        p95_ms = float(stats.get("p95_latency_ms", 0.0))
+        share = (inv / total_calls) if total_calls > 0 else 1.0
+        reasons: list[str] = []
+        if wrong_acc > 0:
+            reasons.append(f"wrong_acc={wrong_acc}")
+        if p95_ms > max_p95_latency_ms:
+            reasons.append(f"p95_latency_ms={p95_ms:.1f}>{max_p95_latency_ms:.0f}")
+        if idle_days >= max_idle_days and lift <= 0.0:
+            reasons.append(f"idle_{idle_days:.1f}d_zero_lift")
+        if total_calls > 0 and share < min_invocation_share and lift <= 0.0:
+            reasons.append(f"low_share={share:.4f}<{min_invocation_share}")
+        if reasons:
+            pruned.append({"name": tname, "reasons": reasons, "invocations": inv})
+        else:
+            kept_tools.append(tool)
+            kept_names.add(tname)
+    kept_openai = [
+        ot for ot in openai_tools
+        if str(((ot.get("function") or {}).get("name")) or "") in kept_names
+    ]
+    pruned_manifest = dict(manifest)
+    pruned_manifest["tools"] = kept_tools
+    pruned_manifest["openai_tools"] = kept_openai
+    pruned_manifest["tool_count"] = len(kept_tools)
+    return {
+        "manifest": pruned_manifest,
+        "kept_count": len(kept_tools),
+        "pruned_count": len(pruned),
+        "pruned": pruned,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Step 7: Report & Manifest Generation (Strictly ET, Zero UTC)
 # ---------------------------------------------------------------------------

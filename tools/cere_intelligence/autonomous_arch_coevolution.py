@@ -682,6 +682,37 @@ def plan_single_factor_mutations(
     return proposals, skipped
 
 
+def format_falsified_ledger_context(
+    ledger: ArchFalsificationLedger | Mapping[str, Any] | None,
+    *,
+    max_entries: int = 12,
+) -> str:
+    """Format a compact prompt block summarizing falsified architecture mutations so
+    autonomous Keystone #2 proposers never re-propose failed regions.
+    """
+    if ledger is None:
+        return "Falsified architecture ledger: empty (no previously rejected mutations)."
+    entries: list[Mapping[str, Any]] = []
+    if isinstance(ledger, ArchFalsificationLedger):
+        entries = list(ledger.entries_by_sig.values())
+    elif isinstance(ledger, Mapping):
+        raw = ledger.get("entries") or ledger.get("falsified") or []
+        if isinstance(raw, list):
+            entries = [e for e in raw if isinstance(e, Mapping)]
+    if not entries:
+        return "Falsified architecture ledger: empty (no previously rejected mutations)."
+    lines = [
+        "DO NOT re-propose any of the following previously falsified architecture mutations:"
+    ]
+    for row in entries[:max_entries]:
+        sig = str(row.get("genome_signature_sha256") or "")[:12]
+        field = str(row.get("mutated_field") or "unknown_field")
+        val = row.get("new_value")
+        reason = str(row.get("reason") or row.get("falsification_reason") or "failed_gate")
+        lines.append(f"- sig={sig} field={field} value={val!r} reason={reason}")
+    return "\n".join(lines)
+
+
 def propose_single_factor_mutations(
     incumbent: ArchGenome,
     ledger: ArchFalsificationLedger | Mapping[str, Any] | set[str] | frozenset[str] | None = None,
