@@ -91,7 +91,20 @@ SMALLMODEL_PRESETS: dict[str, dict[str, Any]] = {
         "target_val_loss": 2.5,
         "chunk_ce_size": 512,
     },
+    "specialist-350m": {
+        "n_layer": 24,
+        "n_head": 16,
+        "n_embd": 1024,
+        "seq_len": 2048,
+        "vocab_size": 32768,
+        "batch_size": 2,
+        "steps": 150,
+        "target_val_loss": 2.5,
+        "chunk_ce_size": 512,
+    },
 }
+MAX_SPECIALIST_PARAMS = 500_000_000  # PM guardrail: 20M-350M specialists, not generalist 7B+ scratch pretraining
+BLACKWELL_BF16_PEAK_FLOPS = 503.8e12  # RTX PRO 6000 Blackwell Max-Q dense BF16 peak FLOP/s
 
 # Polar Express 5-step quintic orthogonalization coefficients (ICLR 2026, arXiv:2505.16932v5)
 _POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
@@ -140,6 +153,25 @@ class AxonSmallModelConfig:
     arch_version: int = 2
     num_decision_classes: int = 0
     decision_labels: tuple[str, ...] = ()
+    # CERE-aligned hybrid GatedDeltaNet (fla 0.6.0, 3:1 GDN:FullAttn) & optional Blackwell FP8 Linear
+    use_gated_deltanet: bool = False
+    gdn_ratio: int = 4
+    use_fp8_linear: bool = False
+
+    def estimated_params(self) -> int:
+        # Transformer blocks (~12 * d^2 per layer) + embeddings + optional untied lm_head + low-rank VE
+        per_layer = 12 * self.n_embd * self.n_embd
+        emb = self.vocab_size * self.n_embd * (1 if self.tie_embeddings else 2)
+        ve = self.vocab_size * self.ve_rank if self.use_value_embeds else 0
+        return self.n_layer * per_layer + emb + ve
+
+    def validate_specialist_scope(self) -> None:
+        est = self.estimated_params()
+        if est > MAX_SPECIALIST_PARAMS:
+            raise ValueError(
+                f"PM scope guardrail: estimated params ({est:,}) exceed specialist limit ({MAX_SPECIALIST_PARAMS:,}). "
+                "axon-train-smallmodel targets 20M-350M specialists, not generalist 7B+ single-GPU pretraining."
+            )
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> "AxonSmallModelConfig":
@@ -175,6 +207,10 @@ class AxonSmallModelConfig:
             feats.append("zero_init_out")
         if self.logit_softcap is not None:
             feats.append(f"logit_softcap={self.logit_softcap}")
+        if self.use_gated_deltanet:
+            feats.append(f"hybrid_gdn(ratio={self.gdn_ratio})")
+        if self.use_fp8_linear:
+            feats.append("fp8_scaled_mm")
         feats.append(f"chunked_ce(c={self.chunk_ce_size})")
         return feats
 
@@ -200,14 +236,121 @@ def _get_axon_model_class():
         x1, x2 = x[..., :half], x[..., half:]
         return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
+    class _FP8LinearFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x: torch.Tensor, w: torch.Tensor):
+            ctx.save_for_backward(x, w)
+            orig = x.shape[:-1]
+            x2 = x.reshape(-1, x.shape[-1])
+            m, k = x2.shape
+            n = w.shape[0]
+            if (
+                x.is_cuda
+                and hasattr(torch, "_scaled_mm")
+                and m >= 16
+                and m % 16 == 0
+                and n % 16 == 0
+                and k % 16 == 0
+            ):
+                sx = (x2.float().abs().amax().clamp_min(1e-12) / 448.0).reshape(1)
+                sw = (w.float().abs().amax().clamp_min(1e-12) / 448.0).reshape(1)
+                qx = (x2.float() / sx).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+                qw = (w.float() / sw).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+                out = torch._scaled_mm(
+                    qx,
+                    qw.t(),
+                    scale_a=sx.to(torch.float32),
+                    scale_b=sw.to(torch.float32),
+                    out_dtype=torch.bfloat16,
+                )
+                return out.to(x.dtype).reshape(*orig, n)
+            return F.linear(x, w.to(x.dtype))
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            x, w = ctx.saved_tensors
+            g2 = grad_out.reshape(-1, grad_out.shape[-1])
+            x2 = x.reshape(-1, x.shape[-1])
+            dx = (g2 @ w.to(g2.dtype)).to(x.dtype).reshape_as(x)
+            dw = (g2.float().t() @ x2.float()).to(w.dtype)
+            return dx, dw
+
+    class _MaybeFP8Linear(nn.Linear):
+        def __init__(self, in_features: int, out_features: int, use_fp8: bool) -> None:
+            super().__init__(in_features, out_features, bias=False)
+            self.use_fp8 = use_fp8
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.use_fp8 and x.is_cuda:
+                return _FP8LinearFn.apply(x, self.weight)
+            return F.linear(x, self.weight, self.bias)
+
+    class HybridGDNMixer(nn.Module):
+        """CERE-aligned GatedDeltaNet linear-attention block (uses fla 0.6.0 on CUDA, causal gated conv fallback on CPU)."""
+
+        def __init__(self, cfg: AxonSmallModelConfig, layer_idx: int) -> None:
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.n_embd = cfg.n_embd
+            head_dim = cfg.n_embd // cfg.n_head
+            self._fla_gdn = None
+            try:
+                from fla.layers import GatedDeltaNet  # type: ignore
+
+                self._fla_gdn = GatedDeltaNet(
+                    hidden_size=cfg.n_embd,
+                    expand_v=1.0,
+                    head_dim=head_dim,
+                    num_heads=cfg.n_head,
+                    mode="chunk",
+                    use_gate=True,
+                    use_short_conv=True,
+                    layer_idx=layer_idx,
+                )
+            except Exception:
+                self._fla_gdn = None
+            # Pure-PyTorch CPU/no-fla fallback (causal gated depthwise conv + linear proj)
+            if self._fla_gdn is None:
+                self.in_proj = nn.Linear(cfg.n_embd, 2 * cfg.n_embd, bias=False)
+                self.conv = nn.Conv1d(cfg.n_embd, cfg.n_embd, kernel_size=4, padding=3, groups=cfg.n_embd, bias=False)
+                self.out_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+                if cfg.use_zero_init_out:
+                    nn.init.zeros_(self.out_proj.weight)
+            else:
+                self.in_proj = self.conv = self.out_proj = None
+
+        @torch._dynamo.disable
+        def _run_fla_gdn(self, x: torch.Tensor) -> torch.Tensor:
+            out, _, _ = self._fla_gdn(x)
+            return out
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            ve_low: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if self._fla_gdn is not None:
+                if not x.is_cuda:
+                    raise RuntimeError(
+                        "fla GatedDeltaNet requires CUDA; run on cuda:0 instead of silently zeroing mixer layers on CPU."
+                    )
+                return self._run_fla_gdn(x)
+            if self.in_proj is not None and self.conv is not None and self.out_proj is not None:
+                v, g = self.in_proj(x).chunk(2, dim=-1)
+                h = self.conv(v.transpose(1, 2))[..., : x.shape[1]].transpose(1, 2)
+                return self.out_proj(F.silu(g) * h)
+            raise RuntimeError("HybridGDNMixer has neither fla GatedDeltaNet nor CPU fallback initialized")
+
     class CausalSelfAttn(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool) -> None:
             super().__init__()
             self.n_head = cfg.n_head
             self.head_dim = cfg.n_embd // cfg.n_head
             self.use_qk_norm = cfg.use_qk_norm
-            self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
-            self.o_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+            self.qkv = _MaybeFP8Linear(cfg.n_embd, 3 * cfg.n_embd, cfg.use_fp8_linear)
+            self.o_proj = _MaybeFP8Linear(cfg.n_embd, cfg.n_embd, cfg.use_fp8_linear)
             if cfg.use_zero_init_out:
                 nn.init.zeros_(self.o_proj.weight)
             self.ve_up = nn.Linear(cfg.ve_rank, cfg.n_embd, bias=False) if has_ve else None
@@ -242,8 +385,8 @@ def _get_axon_model_class():
         def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
             self.use_relu_squared = cfg.use_relu_squared
-            self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
-            self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
+            self.fc = _MaybeFP8Linear(cfg.n_embd, 4 * cfg.n_embd, cfg.use_fp8_linear)
+            self.proj = _MaybeFP8Linear(4 * cfg.n_embd, cfg.n_embd, cfg.use_fp8_linear)
             if cfg.use_zero_init_out:
                 nn.init.zeros_(self.proj.weight)
 
@@ -253,9 +396,10 @@ def _get_axon_model_class():
             return self.proj(h)
 
     class Block(nn.Module):
-        def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool) -> None:
+        def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool, layer_idx: int) -> None:
             super().__init__()
-            self.attn = CausalSelfAttn(cfg, has_ve=has_ve)
+            use_gdn = cfg.use_gated_deltanet and ((layer_idx + 1) % max(2, cfg.gdn_ratio) != 0)
+            self.attn = HybridGDNMixer(cfg, layer_idx=layer_idx) if use_gdn else CausalSelfAttn(cfg, has_ve=has_ve)
             self.mlp = MLP(cfg)
 
         def forward(
@@ -272,15 +416,20 @@ def _get_axon_model_class():
     class AxonSmallModel(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
+            cfg.validate_specialist_scope()
             self.cfg = cfg
             head_dim = cfg.n_embd // cfg.n_head
             self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
+            if cfg.tie_embeddings:
+                nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
 
             self.half = cfg.n_layer // 2
             self.n_ve_layers = min(3, max(1, self.half)) if cfg.use_value_embeds else 0
             self.ve_emb = nn.Embedding(cfg.vocab_size, cfg.ve_rank) if cfg.use_value_embeds else None
 
-            self.blocks = nn.ModuleList([Block(cfg, has_ve=self._layer_uses_ve(i)) for i in range(cfg.n_layer)])
+            self.blocks = nn.ModuleList(
+                [Block(cfg, has_ve=self._layer_uses_ve(i), layer_idx=i) for i in range(cfg.n_layer)]
+            )
             self.skip_weights = (
                 nn.Parameter(torch.ones(self.half)) if (cfg.use_unet_skips and self.half > 0) else None
             )
@@ -538,6 +687,9 @@ def train_axon_smallmodel(
     trace_path: Path | None = None,
     peer_name: str = "axon-train-smallmodel",
     use_compile: bool = True,
+    use_gated_deltanet: bool = False,
+    gdn_ratio: int = 4,
+    use_fp8_linear: bool = False,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -552,31 +704,41 @@ def train_axon_smallmodel(
     seq_i = int(seq_len if seq_len is not None else prof["seq_len"])
     tgt_val = float(target_val_loss if target_val_loss is not None else prof["target_val_loss"])
 
-    cfg = AxonSmallModelConfig.from_preset(
-        preset,
-        vocab_size=int(vocab_size if vocab_size is not None else prof["vocab_size"]),
-        n_layer=int(n_layer if n_layer is not None else prof["n_layer"]),
-        n_head=int(n_head if n_head is not None else prof["n_head"]),
-        n_embd=int(n_embd if n_embd is not None else prof["n_embd"]),
-        max_seq_len=seq_i,
-        tokenizer_path=str(tokenizer_path) if tokenizer_path is not None else None,
-    )
-
     dev = torch.device(device)
     if dev.type == "cuda" and dev.index not in (None, 0):
         raise ValueError(f"axon_train_smallmodel strictly allows GPU 0 only, got {device!r}")
 
+    vocab_i = int(vocab_size if vocab_size is not None else prof["vocab_size"])
     raw = raw_bytes if raw_bytes is not None else load_byte_corpus(data_path=data_path, repo_root=repo_root)
     tok_ids: list[int] | None = None
+    used_tokenizer_path: str | None = None
     if tokenizer_path is not None and tokenizer_path.is_file():
         try:
             from tokenizers import Tokenizer  # type: ignore
 
             tok = Tokenizer.from_file(str(tokenizer_path))
-            tok_ids = [int(i) % cfg.vocab_size for i in tok.encode(raw.decode("utf-8", errors="replace")).ids]
+            tok_ids = [int(i) % vocab_i for i in tok.encode(raw.decode("utf-8", errors="replace")).ids]
+            if len(tok_ids) >= 64:
+                used_tokenizer_path = str(tokenizer_path)
+            else:
+                tok_ids = None
         except Exception:
             tok_ids = None
-    stream = tok_ids if (tok_ids is not None and len(tok_ids) >= 64) else [b % cfg.vocab_size for b in raw]
+
+    cfg = AxonSmallModelConfig.from_preset(
+        preset,
+        vocab_size=vocab_i,
+        n_layer=int(n_layer if n_layer is not None else prof["n_layer"]),
+        n_head=int(n_head if n_head is not None else prof["n_head"]),
+        n_embd=int(n_embd if n_embd is not None else prof["n_embd"]),
+        max_seq_len=seq_i,
+        tokenizer_path=used_tokenizer_path,
+        use_gated_deltanet=use_gated_deltanet,
+        gdn_ratio=gdn_ratio,
+        use_fp8_linear=use_fp8_linear,
+    )
+    cfg.validate_specialist_scope()
+    stream = tok_ids if tok_ids is not None else [b % cfg.vocab_size for b in raw]
     split = int(len(stream) * 0.90)
     train_t = torch.tensor(stream[:split], dtype=torch.long, device=dev)
     val_t = torch.tensor(stream[split:], dtype=torch.long, device=dev)
@@ -799,6 +961,7 @@ def train_axon_smallmodel(
     trace_summary = tb_telem.summarize_trace(trace_path) if trace_path.is_file() else {}
     med_tps = float(trace_summary.get("median_tokens_per_s") or round(tokens_seen / max(wall_s, 1e-6), 1))
     peak_tps = float(trace_summary.get("max_tokens_per_s") or med_tps)
+    mfu_pct = round(100.0 * (6.0 * float(n_params) * med_tps) / BLACKWELL_BF16_PEAK_FLOPS, 2) if dev.type == "cuda" else 0.0
     result: dict[str, Any] = {
         "variant": peer_name,
         "preset": preset,
@@ -812,6 +975,7 @@ def train_axon_smallmodel(
         "tokens_per_s": round(med_tps, 1),
         "peak_tokens_per_s": round(peak_tps, 1),
         "wall_tokens_per_s": round(tokens_seen / max(wall_s, 1e-6), 1),
+        "mfu_pct": mfu_pct,
         "initial_val_loss": init_val,
         "best_val_loss": best_val,
         "final_val_loss": final_val,
@@ -836,9 +1000,13 @@ class _SelfTest(unittest.TestCase):
                 assert_gpu0_only(bad)
         for name in SMALLMODEL_PRESETS:
             cfg = AxonSmallModelConfig.from_preset(name)
+            cfg.validate_specialist_scope()
             self.assertEqual(cfg.n_embd % cfg.n_head, 0)
             self.assertIn("flash_sdpa_causal", cfg.active_features())
             self.assertIn("precomputed_rope", cfg.active_features())
+        # PM guardrail refuses generalist >500M single-GPU scratch models
+        with self.assertRaises(ValueError):
+            AxonSmallModelConfig(vocab_size=50304, n_layer=32, n_head=32, n_embd=4096).validate_specialist_scope()
         raw = load_byte_corpus()
         self.assertGreaterEqual(len(raw), 4096)
 
@@ -898,6 +1066,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--save-dir", type=Path, default=None)
     ap.add_argument("--trace-path", type=Path, default=None)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--hybrid-gdn", action="store_true", help="Enable CERE-aligned 3:1 GatedDeltaNet (fla) hybrid layers")
+    ap.add_argument("--gdn-ratio", type=int, default=4)
+    ap.add_argument("--fp8", action="store_true", help="Enable Blackwell F.scaled_mm FP8 linear projections")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -924,6 +1095,9 @@ def main(argv: list[str] | None = None) -> int:
         save_dir=args.save_dir,
         trace_path=args.trace_path,
         use_compile=not args.no_compile,
+        use_gated_deltanet=args.hybrid_gdn,
+        gdn_ratio=args.gdn_ratio,
+        use_fp8_linear=args.fp8,
     )
     print(json.dumps(out, indent=2))
     return 0

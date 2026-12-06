@@ -30,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axon_train_smallmodel as axon_sm  # noqa: E402
 
 DEFAULT_SERVED_DIR = Path("/var/lib/axon-forge/smallmodel_served")
-_MODEL_CACHE: dict[tuple[str, str], tuple[Any, axon_sm.AxonSmallModelConfig, str]] = {}
+_MODEL_CACHE: dict[tuple[str, str], tuple[str, Any, axon_sm.AxonSmallModelConfig, str]] = {}
+_TOKENIZER_CACHE: dict[str, Any] = {}
 
 
 def _torch_available() -> bool:
@@ -39,6 +40,7 @@ def _torch_available() -> bool:
 
 def clear_model_cache() -> None:
     _MODEL_CACHE.clear()
+    _TOKENIZER_CACHE.clear()
 
 
 def _resolve_served_model(
@@ -47,33 +49,38 @@ def _resolve_served_model(
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
 ) -> tuple[Any, axon_sm.AxonSmallModelConfig, str] | None:
-    """Load & cache a served small model from `served_dir / model_type`."""
+    """Load & cache a served small model from `served_dir / model_type`, evicting superseded versions."""
     axon_sm.assert_gpu0_only(device)
     if not _torch_available():
         return None
     link = served_dir / model_type
     if not link.is_dir():
         return None
-    resolved = str(link.resolve())
-    cache_key = (resolved, device)
-    if cache_key in _MODEL_CACHE:
-        return _MODEL_CACHE[cache_key]
-    model, cfg = axon_sm.load_smallmodel_checkpoint(link, device=device)
+    resolved_path = link.resolve()
+    resolved = str(resolved_path)
+    cache_key = (str(link), device)
+    cached = _MODEL_CACHE.get(cache_key)
+    if cached is not None and cached[0] == resolved:
+        return cached[1], cached[2], cached[3]
+    model, cfg = axon_sm.load_smallmodel_checkpoint(resolved_path, device=device)
     model.eval()
-    version = Path(resolved).name
-    _MODEL_CACHE[cache_key] = (model, cfg, version)
-    return _MODEL_CACHE[cache_key]
+    version = resolved_path.name
+    _MODEL_CACHE[cache_key] = (resolved, model, cfg, version)
+    return model, cfg, version
 
 
 def encode_text_tokens(text: str, cfg: axon_sm.AxonSmallModelConfig, max_tokens: int | None = None) -> list[int]:
-    """Encode text using configured BPE tokenizer (if present) or deterministic UTF-8 byte stream."""
+    """Encode text using cached BPE tokenizer (if present) or deterministic UTF-8 byte stream."""
     limit = min(cfg.max_seq_len, max_tokens) if max_tokens is not None else cfg.max_seq_len
     tok_path = getattr(cfg, "tokenizer_path", None)
     if tok_path and Path(tok_path).is_file():
         try:
-            from tokenizers import Tokenizer  # type: ignore
+            tok = _TOKENIZER_CACHE.get(str(tok_path))
+            if tok is None:
+                from tokenizers import Tokenizer  # type: ignore
 
-            tok = Tokenizer.from_file(str(tok_path))
+                tok = Tokenizer.from_file(str(tok_path))
+                _TOKENIZER_CACHE[str(tok_path)] = tok
             ids = [int(i) % cfg.vocab_size for i in tok.encode(text).ids]
             return ids[:limit]
         except Exception:

@@ -50,6 +50,7 @@ import trainbench_telemetry as tb_telem  # noqa: E402
 ET = ZoneInfo("America/New_York")
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "trainbench_baseline.json"
+DEFAULT_TRACK_B_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "trainbench_track_b_baseline.json"
 DEFAULT_HISTORY_PATH = DEFAULT_TELEMETRY_DIR / "trainbench_history.jsonl"
 DEFAULT_REPORT_MD = DEFAULT_TELEMETRY_DIR / "TRAINBENCH_REPORT.md"
 DEFAULT_REPORT_JSON = DEFAULT_TELEMETRY_DIR / "TRAINBENCH_REPORT.json"
@@ -487,6 +488,10 @@ def run_track_b_scratch_benchmark(
             return round(sum(losses) / len(losses), 5)
 
         init_val = _eval_val()
+        best_val = init_val
+        tgt_val = float(axon_sm.SMALLMODEL_PRESETS.get(profile, {}).get("target_val_loss", 2.5))
+        time_to_target_s: float | None = 0.0 if init_val <= tgt_val else None
+        eval_interval = max(1, steps // 4)
         trace_path = tb_telem.DEFAULT_TRACES_DIR / f"track_b_{profile}_{name}.jsonl"
         if trace_path.is_file():
             trace_path.unlink()
@@ -571,16 +576,30 @@ def run_track_b_scratch_benchmark(
                 train_loss=float(loss.detach()),
                 lr=step_lr,
             )
+            step_num = s + 1
+            if step_num % eval_interval == 0 and step_num < steps:
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                cur_val = _eval_val()
+                if cur_val < best_val:
+                    best_val = cur_val
+                if time_to_target_s is None and cur_val <= tgt_val:
+                    time_to_target_s = round(time.perf_counter() - t0, 3)
 
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         wall_s = round(time.perf_counter() - t0, 3)
         final_val = _eval_val()
+        if final_val < best_val:
+            best_val = final_val
+        if time_to_target_s is None and final_val <= tgt_val:
+            time_to_target_s = wall_s
         val_bpb = round(final_val / math.log(2.0), 4)
         peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
         trace_summary = tb_telem.summarize_trace(trace_path) if trace_path.is_file() else {}
         med_tps = float(trace_summary.get("median_tokens_per_s") or round(tokens_seen / max(wall_s, 1e-6), 1))
         peak_tps = float(trace_summary.get("max_tokens_per_s") or med_tps)
+        mfu_pct = round(100.0 * (6.0 * float(n_params) * med_tps) / axon_sm.BLACKWELL_BF16_PEAK_FLOPS, 2) if dev.type == "cuda" else 0.0
         return {
             "variant": name,
             "params": n_params,
@@ -591,11 +610,14 @@ def run_track_b_scratch_benchmark(
             "tokens_per_s": round(med_tps, 1),
             "peak_tokens_per_s": round(peak_tps, 1),
             "wall_tokens_per_s": round(tokens_seen / max(wall_s, 1e-6), 1),
+            "mfu_pct": mfu_pct,
             "initial_val_loss": init_val,
-            "best_val_loss": min(init_val, final_val),
+            "best_val_loss": best_val,
             "final_val_loss": final_val,
             "val_loss_drop": round(init_val - final_val, 5),
             "val_bpb": val_bpb,
+            "target_val_loss": tgt_val,
+            "time_to_target_val_loss_s": time_to_target_s,
             "peak_vram_mib": peak_vram,
         }
 
@@ -627,6 +649,22 @@ def run_track_b_scratch_benchmark(
         repo_root=repo_root,
         peer_name="axon-train-smallmodel",
     )
+    axon_small_gdn = axon_sm.train_axon_smallmodel(
+        preset=profile,
+        device=device,
+        steps=steps,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        n_layer=n_layer,
+        n_head=n_head,
+        n_embd=n_embd,
+        vocab_size=vocab_size,
+        seed=seed,
+        raw_bytes=raw,
+        repo_root=repo_root,
+        peer_name="axon-train-smallmodel-gdn",
+        use_gated_deltanet=True,
+    )
     val_gain = round(vanilla["final_val_loss"] - speedrun["final_val_loss"], 5)
     val_gain_mod = round(modern["final_val_loss"] - speedrun["final_val_loss"], 5)
     axon_gain_van = round(vanilla["final_val_loss"] - axon_small["final_val_loss"], 5)
@@ -643,6 +681,7 @@ def run_track_b_scratch_benchmark(
         "modern_adamw": modern,
         "speedrun": speedrun,
         "axon_smallmodel": axon_small,
+        "axon_smallmodel_gdn": axon_small_gdn,
         "speedrun_val_loss_gain": val_gain,
         "speedrun_val_loss_gain_vs_modern": val_gain_mod,
         "speedrun_wins_quality": bool(speedrun["final_val_loss"] < vanilla["final_val_loss"]),
@@ -718,6 +757,58 @@ def freeze_baseline(
     return baseline_path
 
 
+def freeze_track_b_baseline(
+    track_b_doc: dict[str, Any],
+    baseline_path: Path = DEFAULT_TRACK_B_BASELINE_PATH,
+    *,
+    force_overwrite: bool = False,
+) -> Path:
+    """Write immutable Track B baseline (separate from Track A's frozen trainbench_baseline.json)."""
+    if baseline_path.resolve() == DEFAULT_BASELINE_PATH.resolve():
+        raise ValueError("Refusing to write Track B baseline into Track A's frozen trainbench_baseline.json")
+    return freeze_baseline(track_b_doc, baseline_path=baseline_path, force_overwrite=force_overwrite)
+
+
+def evaluate_track_b_regression(
+    candidate: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    max_tps_drop_frac: float = 0.05,
+    max_val_loss_regression: float = 0.02,
+    max_ttt_regression_frac: float = 0.15,
+) -> dict[str, Any]:
+    """Fail-closed Track B regression gate (throughput, final_val_loss, time_to_target_val_loss_s)."""
+    base_gate = evaluate_regression(
+        {
+            "tokens_per_s": candidate.get("tokens_per_s"),
+            "best_val_loss": candidate.get("final_val_loss"),
+            "peak_vram_mib": candidate.get("peak_vram_mib"),
+            "vram_cap_mib": candidate.get("vram_cap_mib"),
+        },
+        {
+            "tokens_per_s": baseline.get("tokens_per_s"),
+            "best_val_loss": baseline.get("final_val_loss"),
+        },
+        max_tps_drop_frac=max_tps_drop_frac,
+        max_val_loss_regression=max_val_loss_regression,
+    )
+    reasons = list(base_gate["reasons"])
+    b_ttt = baseline.get("time_to_target_val_loss_s")
+    c_ttt = candidate.get("time_to_target_val_loss_s")
+    if isinstance(b_ttt, (int, float)) and b_ttt > 0:
+        if c_ttt is None:
+            reasons.append("time_to_target_not_reached")
+        elif float(c_ttt) > float(b_ttt) * (1.0 + max_ttt_regression_frac):
+            reasons.append(f"time_to_target_regression:{c_ttt}s>{b_ttt * (1.0 + max_ttt_regression_frac):.2f}s")
+    return {
+        "pass": len(reasons) == 0,
+        "verdict": "PASS" if not reasons else "FAIL_REGRESSION",
+        "speedup_vs_baseline": base_gate["speedup_vs_baseline"],
+        "val_loss_delta": base_gate["val_loss_delta"],
+        "reasons": reasons,
+    }
+
+
 def render_trainbench_markdown(report: dict[str, Any]) -> str:
     ta_base = (report.get("baseline") or {}).get("track_a_lora") or {}
     ta_cur = report.get("track_a_current") or {}
@@ -754,25 +845,34 @@ def render_trainbench_markdown(report: dict[str, Any]) -> str:
         m = tb.get("modern_adamw") or {}
         s = tb.get("speedrun") or {}
         a = tb.get("axon_smallmodel") or {}
+        g = tb.get("axon_smallmodel_gdn") or {}
+
+        def _ttt(row: dict[str, Any]) -> str:
+            val = row.get("time_to_target_val_loss_s")
+            return f"`{val}s`" if val is not None else "`—`"
+
         lines.extend([
             "",
             f"## Track B — From-Scratch Small Model Peers (`profile={tb.get('profile', 'smoke')}`, `device={tb.get('device')}`, `liger_kernel={tb.get('liger_kernel_installed')}`)",
             "",
-            "| Peer Variant | Params | Tokens/s | Init -> Final Val Loss | Val BPB | Loss Drop | Time-to-Target | Peak VRAM | Wall (s) |",
+            "| Peer Variant | Params | Median / Peak tok/s | MFU % | Init -> Final Val Loss | Val BPB | Time-to-2.50 | Peak VRAM | Wall (s) |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-            f"| `nanogpt-vanilla-adamw` (Karpathy GPT-2 floor) | `{v.get('params', '—')}` | `{v.get('tokens_per_s')}` | `{v.get('initial_val_loss')} -> {v.get('final_val_loss')}` | `{v.get('val_bpb')}` | `{v.get('val_loss_drop')}` | `—` | `{v.get('peak_vram_mib', 0.0)} MiB` | `{v.get('wall_s')}s` |",
+            f"| `nanogpt-vanilla-adamw` (Karpathy GPT-2 floor) | `{v.get('params', '—')}` | `{v.get('tokens_per_s')} / {v.get('peak_tokens_per_s', v.get('tokens_per_s'))}` | `{v.get('mfu_pct', 0.0)}%` | `{v.get('initial_val_loss')} -> {v.get('final_val_loss')}` | `{v.get('val_bpb')}` | {_ttt(v)} | `{v.get('peak_vram_mib', 0.0)} MiB` | `{v.get('wall_s')}s` |",
         ])
         if m:
             lines.append(
-                f"| `pytorch-modern-adamw` (RoPE + QK-Norm + AdamW) | `{m.get('params', '—')}` | `{m.get('tokens_per_s')}` | `{m.get('initial_val_loss')} -> {m.get('final_val_loss')}` | `{m.get('val_bpb')}` | `{m.get('val_loss_drop')}` | `—` | `{m.get('peak_vram_mib', 0.0)} MiB` | `{m.get('wall_s')}s` |"
+                f"| `pytorch-modern-adamw` (RoPE + QK-Norm + AdamW) | `{m.get('params', '—')}` | `{m.get('tokens_per_s')} / {m.get('peak_tokens_per_s', m.get('tokens_per_s'))}` | `{m.get('mfu_pct', 0.0)}%` | `{m.get('initial_val_loss')} -> {m.get('final_val_loss')}` | `{m.get('val_bpb')}` | {_ttt(m)} | `{m.get('peak_vram_mib', 0.0)} MiB` | `{m.get('wall_s')}s` |"
             )
         lines.append(
-            f"| `modded-nanogpt-muon-wsd` (Speedrun Peer) | `{s.get('params', '—')}` | `{s.get('tokens_per_s')}` | `{s.get('initial_val_loss')} -> {s.get('final_val_loss')}` | `{s.get('val_bpb')}` | `{s.get('val_loss_drop')}` | `—` | `{s.get('peak_vram_mib', 0.0)} MiB` | `{s.get('wall_s')}s` |"
+            f"| `modded-nanogpt-muon-wsd` (Speedrun Peer) | `{s.get('params', '—')}` | `{s.get('tokens_per_s')} / {s.get('peak_tokens_per_s', s.get('tokens_per_s'))}` | `{s.get('mfu_pct', 0.0)}%` | `{s.get('initial_val_loss')} -> {s.get('final_val_loss')}` | `{s.get('val_bpb')}` | {_ttt(s)} | `{s.get('peak_vram_mib', 0.0)} MiB` | `{s.get('wall_s')}s` |"
         )
         if a:
-            ttt = f"`{a.get('time_to_target_val_loss_s')}s`" if a.get("time_to_target_val_loss_s") is not None else "`not reached`"
             lines.append(
-                f"| **`axon-train-smallmodel` (Axon Flagship)** | **`{a.get('params', '—')}`** | **`{a.get('tokens_per_s')}`** | **`{a.get('initial_val_loss')} -> {a.get('final_val_loss')}`** | **`{a.get('val_bpb')}`** | **`{a.get('val_loss_drop')}`** | {ttt} | **`{a.get('peak_vram_mib', 0.0)} MiB`** | `{a.get('wall_s')}s` |"
+                f"| **`axon-train-smallmodel` (Axon Flagship)** | **`{a.get('params', '—')}`** | **`{a.get('tokens_per_s')} / {a.get('peak_tokens_per_s', a.get('tokens_per_s'))}`** | **`{a.get('mfu_pct', 0.0)}%`** | **`{a.get('initial_val_loss')} -> {a.get('final_val_loss')}`** | **`{a.get('val_bpb')}`** | {_ttt(a)} | **`{a.get('peak_vram_mib', 0.0)} MiB`** | `{a.get('wall_s')}s` |"
+            )
+        if g:
+            lines.append(
+                f"| **`axon-train-smallmodel-gdn` (CERE 3:1 GDN Hybrid)** | **`{g.get('params', '—')}`** | **`{g.get('tokens_per_s')} / {g.get('peak_tokens_per_s', g.get('tokens_per_s'))}`** | **`{g.get('mfu_pct', 0.0)}%`** | **`{g.get('initial_val_loss')} -> {g.get('final_val_loss')}`** | **`{g.get('val_bpb')}`** | {_ttt(g)} | **`{g.get('peak_vram_mib', 0.0)} MiB`** | `{g.get('wall_s')}s` |"
             )
         lines.extend([
             "",
