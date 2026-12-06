@@ -339,7 +339,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Loopgate RSI | `cycle={lg.get('cycle_id')}` `brier={lg.get('brier_before')}->{lg.get('brier_after')}` `promoted={lg.get('promoted')}` | `{lg.get('status')}` |",
         f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
-        f"| WeightLab Daemon | `device={wl.get('device', 'unchecked')}` `vram={wl.get('vram_allocated_mb', 0.0)}MB` `lineage={wl.get('lineage_rows', 0)}` | `{'OK' if (wl.get('ok') and str(wl.get('device', '')).startswith('cuda')) else ('WARN' if wl.get('checked') else 'UNCHECKED')}` |",
+        f"| WeightLab Daemon | `device={wl.get('device', 'unchecked')}` `vram={wl.get('vram_allocated_mb', 0.0)}MB` `lineage={wl.get('lineage_rows', 0)}` | `{'OK' if (wl.get('ok') and str(wl.get('device', '')).startswith('cuda')) else ('OK (cpu-coexist)' if (wl.get('ok') and str(wl.get('device', '')) == 'cpu') else ('WARN' if wl.get('checked') else 'UNCHECKED'))}` |",
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",
         f"| North-Star KPIs | `cb_geomean={(ns.get('compilebench') or {}).get('geomean_speedup_vs_ref')}x` `pass@1={(ns.get('harnessbench') or {}).get('pass_at_1')}` `local_res={(ns.get('local_resolution') or {}).get('local_resolution_rate_pct')}%` | `{'OK' if ns else 'MISSING'}` |",

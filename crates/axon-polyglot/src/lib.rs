@@ -33,8 +33,8 @@ pub use frontend_rust::{
 };
 pub use frontend_ts::parse_typescript;
 pub use full_program::{
-    compile_c_program, compile_python_program, compile_rust_workspace, discover_c_project_in_dir,
-    resolve_cargo_manifest, FullProgramOptions, FullProgramReceipt,
+    compile_c_program, compile_python_program, compile_rust_workspace, compile_typescript_program,
+    discover_c_project_in_dir, resolve_cargo_manifest, FullProgramOptions, FullProgramReceipt,
 };
 pub use ir::{
     BinOp, CapabilityTier, EnumDef, EnumVariant, Expr, ExternDecl, MatchArm, Param, PolyFunction,

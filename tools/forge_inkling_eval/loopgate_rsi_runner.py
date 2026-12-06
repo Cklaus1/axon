@@ -3570,8 +3570,9 @@ class LoopgateRSIRunner:
                 errors.append(f"trainloop_bridge rc={bridge_res.get('returncode')}: {str(bridge_res.get('stderr', ''))[:240]}")
                 self._emit_span(trace_id, "trainloop_bridge", timings["bridge_ms"], status="error")
 
-        # Determine verified outcome watermark
-        total_verified_outcomes = outcomes_loaded if outcomes_loaded > 0 else count_verified_outcomes_from_disk(self.cfg.capture_dir)
+        # Determine verified outcome watermark (always take cumulative disk total so fast --since/--cursor slices never undercount!)
+        disk_verified_outcomes = count_verified_outcomes_from_disk(self.cfg.capture_dir)
+        total_verified_outcomes = max(outcomes_loaded, disk_verified_outcomes)
         last_lora_count = int(state.get("last_lora_outcome_count", 0) or 0)
         new_outcomes = max(0, total_verified_outcomes - last_lora_count)
         funnel["total_verified_outcomes"] = total_verified_outcomes

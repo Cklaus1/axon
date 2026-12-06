@@ -6,10 +6,11 @@ use clap::{Parser, Subcommand};
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
     compile_module_to_ptx, compile_python_program, compile_rust_workspace,
-    discover_c_project_in_dir, emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
-    optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto, resolve_cargo_manifest,
-    verify_ptx_with_ptxas, BuildUnitSpec, FullProgramOptions, LtoConfig, LtoMode, LtoPipeline,
-    MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError, SourceUnit,
+    compile_typescript_program, discover_c_project_in_dir, emit_llvm_ir, find_workspace_root,
+    gc_cache, inspect_cache, optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto,
+    resolve_cargo_manifest, verify_ptx_with_ptxas, BuildUnitSpec, FullProgramOptions, LtoConfig,
+    LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError,
+    SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -512,6 +513,47 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     println!(
                         "Built {} ({}) -> {} [lang={}, outlined={}, bytes={}, wall={:.2}ms]",
                         rec.bin_name.as_deref().unwrap_or("py_app"),
+                        rec.mode,
+                        rec.output_path.display(),
+                        rec.language,
+                        rec.outlined_native_functions.len(),
+                        rec.artifact_bytes,
+                        rec.wall_ms
+                    );
+                }
+                return Ok(());
+            }
+
+            // 2b. Full standalone TypeScript program dispatch (`--bin` with a single `.ts`/`.mts` input)
+            if bin
+                && inputs.len() == 1
+                && meta_programs.is_empty()
+                && !dyn_runtime
+                && inputs[0]
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("ts") || s.eq_ignore_ascii_case("mts"))
+                    .unwrap_or(false)
+            {
+                let full_opts = FullProgramOptions {
+                    opt_level,
+                    lto_mode: parsed_lto_mode,
+                    march_native: !portable,
+                    package,
+                    bin_name,
+                    pgo_auto,
+                    cache_dir: cdir,
+                    c_include_dirs: include_dirs,
+                    c_link_libs: link_libs,
+                    c_extra_flags: c_flags,
+                };
+                let rec = compile_typescript_program(&inputs[0], output.as_deref(), &full_opts)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                } else {
+                    println!(
+                        "Built {} ({}) -> {} [lang={}, outlined={}, bytes={}, wall={:.2}ms]",
+                        rec.bin_name.as_deref().unwrap_or("ts_app"),
                         rec.mode,
                         rec.output_path.display(),
                         rec.language,

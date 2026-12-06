@@ -27,6 +27,7 @@ STRICT SAFETY: GPU 0 ONLY (via `gpu_queue.py`). Unconditionally refuses GPU 1 (`
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -405,29 +406,63 @@ def run_track_b_scratch_benchmark(
             X = a * X + B @ X
         return (X.T if tr else X).to(G.dtype)
 
+    def _polar_express_ns5_batched_eager(G: torch.Tensor) -> torch.Tensor:
+        """Batched 3D Polar Express 5-step orthogonalization (`[N, M, K]` -> `[N, M, K]`) via `torch.bmm`."""
+        X = G.bfloat16() if G.device.type == "cuda" else G.float()
+        tr = X.shape[-2] > X.shape[-1]
+        if tr:
+            X = X.transpose(-2, -1).contiguous()
+        norms = X.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1) * 1.01 + 1e-7
+        X = X / norms
+        for a, b, c in _POLAR_EXPRESS_COEFFS:
+            A = torch.bmm(X, X.transpose(-2, -1))
+            B = b * A + c * torch.bmm(A, A)
+            X = a * X + torch.bmm(B, X)
+        return (X.transpose(-2, -1) if tr else X).to(G.dtype)
+
     if dev.type == "cuda":
         try:
             _polar_express_ns5 = torch.compile(_polar_express_ns5_eager, dynamic=True)
+            _polar_express_ns5_batched = torch.compile(_polar_express_ns5_batched_eager, dynamic=True)
         except Exception:
             _polar_express_ns5 = _polar_express_ns5_eager
+            _polar_express_ns5_batched = _polar_express_ns5_batched_eager
     else:
         _polar_express_ns5 = _polar_express_ns5_eager
+        _polar_express_ns5_batched = _polar_express_ns5_batched_eager
 
     # Back-compat alias kept so any external callers still resolve.
     _zeropower_ns5 = _polar_express_ns5
 
     def _run_variant(name: str, cfg: ng_arch.NanoGPTSpeedrunConfig, use_muon_wsd: bool) -> dict[str, Any]:
         torch.manual_seed(seed)
-        model = ng_arch.build_speedrun_model(cfg, training_mode="scratch_draft").to(dev)
-        n_params = sum(p.numel() for p in model.parameters())
-        mat_params = [p for p in model.parameters() if p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != vocab_size]
-        other_params = [p for p in model.parameters() if not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != vocab_size)]
+        raw_model = ng_arch.build_speedrun_model(cfg, training_mode="scratch_draft").to(dev)
+        n_params = sum(p.numel() for p in raw_model.parameters())
+        if dev.type == "cuda":
+            try:
+                model = torch.compile(raw_model)
+            except Exception:
+                model = raw_model
+        else:
+            model = raw_model
+        mat_params = [p for p in raw_model.parameters() if p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != vocab_size]
+        other_params = [p for p in raw_model.parameters() if not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != vocab_size)]
+        # Group equal-shaped 2D weight matrices so Polar Express runs in 3-4 batched bmm calls instead of 60 loops
+        shape_groups: dict[tuple[int, int], list[torch.nn.Parameter]] = {}
+        for p in mat_params:
+            shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
         if use_muon_wsd:
             opt_other = torch.optim.AdamW(other_params, lr=8e-3, weight_decay=0.0)
-            mom_bufs: dict[int, torch.Tensor] = {}
-            sec_bufs: dict[int, torch.Tensor] = {}
+            mom_groups: dict[tuple[int, int], torch.Tensor] = {
+                sh: torch.zeros((len(ps), sh[0], sh[1]), device=dev, dtype=ps[0].dtype)
+                for sh, ps in shape_groups.items()
+            }
+            sec_groups: dict[tuple[int, int], torch.Tensor] = {
+                sh: torch.zeros((len(ps), sh[0], 1), device=dev, dtype=ps[0].dtype)
+                for sh, ps in shape_groups.items()
+            }
         else:
-            opt_all = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.01)
+            opt_all = torch.optim.AdamW(raw_model.parameters(), lr=3e-3, weight_decay=0.01)
 
         g_tr = torch.Generator(device="cpu").manual_seed(seed)
         g_va = torch.Generator(device="cpu").manual_seed(seed + 999)
@@ -452,15 +487,22 @@ def run_track_b_scratch_benchmark(
         )
         t0 = time.perf_counter()
         if dev.type == "cuda":
+            torch.set_float32_matmul_precision("high")
             torch.cuda.reset_peak_memory_stats(dev)
 
+        amp_ctx = (
+            (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16))
+            if dev.type == "cuda"
+            else contextlib.nullcontext
+        )
         tokens_seen = 0
         for s in range(steps):
             tracker.begin_step()
             with tracker.phase("data"):
                 x, y = _batch(train_t, g_tr)
             with tracker.phase("forward"):
-                _, loss = model(x, y)
+                with amp_ctx():
+                    _, loss = model(x, y)
             with tracker.phase("backward"):
                 loss.backward()
             tokens_seen += batch_size * seq_len
@@ -474,31 +516,42 @@ def run_track_b_scratch_benchmark(
                     for g_opt in opt_other.param_groups:
                         g_opt["lr"] = 8e-3 * scale
                     with torch.no_grad():
-                        for p in mat_params:
-                            if p.grad is None:
+                        for sh, ps in shape_groups.items():
+                            active = [(idx, p) for idx, p in enumerate(ps) if p.grad is not None]
+                            if not active:
                                 continue
-                            pid = id(p)
-                            buf = mom_bufs.get(pid)
-                            if buf is None:
-                                buf = mom_bufs[pid] = torch.zeros_like(p.grad)
-                            buf.lerp_(p.grad, 0.05)
-                            upd = _polar_express_ns5(p.grad.lerp(buf, 0.95))
-                            # NorMuon row-wise second-moment normalization (beta2=0.95):
-                            # vt <- beta2 * vt + (1 - beta2) * mean_cols(upd^2)
-                            vt = sec_bufs.get(pid)
-                            if vt is None:
-                                vt = sec_bufs[pid] = torch.zeros(p.shape[0], 1, device=p.device, dtype=p.dtype)
-                            row_sq = (upd * upd).mean(dim=1, keepdim=True)  # [m, 1]
-                            vt.lerp_(row_sq, 0.05)  # beta2 = 0.95 EMA
-                            pre_norm = upd.norm()  # pre-normalization Frobenius norm
-                            step_size = 1.0 / (vt.sqrt() + 1e-10)  # upstream NorMuon step size
-                            upd = upd * step_size
-                            upd = upd * (pre_norm / upd.norm().clamp_min(1e-10))  # preserve Frobenius norm
-                            upd = upd * math.sqrt(max(1.0, p.shape[0] / max(1, p.shape[1])))
-                            mask = (upd * p > 0).to(p.dtype)
-                            p.addcmul_(p, mask, value=-lr_m * 0.01)
-                            p.add_(upd, alpha=-lr_m)
-                            p.grad = None
+                            if len(active) == len(ps):
+                                grads = torch.stack([p.grad for p in ps], dim=0)
+                                mb = mom_groups[sh]
+                                mb.lerp_(grads, 0.05)
+                                upds = _polar_express_ns5_batched(grads.lerp(mb, 0.95))
+                                vt = sec_groups[sh]
+                                row_sq = (upds * upds).mean(dim=2, keepdim=True)
+                                vt.lerp_(row_sq, 0.05)
+                                pre_norm = upds.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1)
+                                upds = upds / (vt.sqrt() + 1e-10)
+                                post_norm = upds.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1e-10)
+                                upds = upds * (pre_norm / post_norm) * math.sqrt(max(1.0, sh[0] / max(1, sh[1])))
+                                for idx, p in enumerate(ps):
+                                    u = upds[idx]
+                                    mask = (u * p > 0).to(p.dtype)
+                                    p.addcmul_(p, mask, value=-lr_m * 0.01)
+                                    p.add_(u, alpha=-lr_m)
+                                    p.grad = None
+                            else:
+                                for idx, p in active:
+                                    mb = mom_groups[sh][idx]
+                                    mb.lerp_(p.grad, 0.05)
+                                    upd = _polar_express_ns5(p.grad.lerp(mb, 0.95))
+                                    vt = sec_groups[sh][idx]
+                                    vt.lerp_((upd * upd).mean(dim=1, keepdim=True), 0.05)
+                                    pre_norm = upd.norm()
+                                    upd = upd / (vt.sqrt() + 1e-10)
+                                    upd = upd * (pre_norm / upd.norm().clamp_min(1e-10)) * math.sqrt(max(1.0, sh[0] / max(1, sh[1])))
+                                    mask = (upd * p > 0).to(p.dtype)
+                                    p.addcmul_(p, mask, value=-lr_m * 0.01)
+                                    p.add_(upd, alpha=-lr_m)
+                                    p.grad = None
                     opt_other.step()
                     opt_other.zero_grad(set_to_none=True)
                 else:

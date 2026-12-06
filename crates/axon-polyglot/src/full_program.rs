@@ -18,7 +18,7 @@ use crate::frontend_python::parse_python;
 use crate::ir::{Expr, PolyFunction, PolyModule, PolyType, Stmt};
 use crate::llvm_emit::emit_llvm_ir;
 use crate::lto::{default_llvm_profdata_path, LtoConfig, LtoMode, LtoPipeline, SourceUnit};
-use crate::tier3a_outline::outline_python_hot_regions;
+use crate::tier3a_outline::{outline_python_hot_regions, outline_ts_hot_regions};
 
 /// Options controlling full-program compilation across Rust, Python, and C.
 #[derive(Debug, Clone)]
@@ -1566,6 +1566,245 @@ const int AXON_PY_DISABLE_SITE = {disable_site};
         package: None,
         bin_name: Some(stem.into()),
         outlined_native_functions: outlined_names,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Detect a simple standalone TypeScript benchmark entry of the form:
+/// `console.log(String(<fn>(<int_or_float_args>)));` or `console.log(<fn>(<int_or_float_args>));`
+/// where all non-function top-level lines are just that single print call.
+fn parse_ts_pure_print_call(source: &str, outlined_names: &BTreeSet<String>) -> Option<(String, Vec<String>)> {
+    // Strip top-level function blocks by tracking brace depth
+    let mut top_lines: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut in_fn = false;
+    for raw in source.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if depth == 0 {
+            if trimmed.starts_with("function ")
+                || trimmed.starts_with("export function ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("interface ")
+            {
+                in_fn = true;
+            }
+        }
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        if !in_fn && depth == 0 {
+            top_lines.push(trimmed.to_string());
+        }
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if depth == 0 {
+            in_fn = false;
+        }
+    }
+    if top_lines.len() != 1 {
+        return None;
+    }
+    let stmt = top_lines[0].trim_end_matches(';').trim();
+    let inner = stmt.strip_prefix("console.log(")?.strip_suffix(')')?.trim();
+    let call_str = inner
+        .strip_prefix("String(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(inner)
+        .trim();
+    let open = call_str.find('(')?;
+    if !call_str.ends_with(')') {
+        return None;
+    }
+    let fn_name = call_str[..open].trim();
+    if !outlined_names.contains(fn_name) {
+        return None;
+    }
+    let args_str = call_str[open + 1..call_str.len() - 1].trim();
+    let mut args = Vec::new();
+    if !args_str.is_empty() {
+        for part in args_str.split(',') {
+            let clean = part.trim().replace('_', "");
+            if clean.parse::<i64>().is_err() && clean.parse::<f64>().is_err() {
+                return None;
+            }
+            args.push(clean);
+        }
+    }
+    Some((fn_name.to_string(), args))
+}
+
+/// Compile a standalone TypeScript program (`.ts` / `.mts`) into an executable binary:
+/// - Path A (`ts_pure_native`): Pure Tier 0–2 LLVM LTO ELF (zero Node/Bun runtime!) when all
+///   functions outline natively and top-level is a single `console.log([String(]fn(args)[)])`.
+/// - Path B (`ts_bun_compiled`): Standalone compiled executable via `bun build --compile`
+///   for arbitrary dynamic TypeScript programs (`Float64Array`, `Uint8Array`, etc.).
+pub fn compile_typescript_program(
+    ts_file: &Path,
+    output_bin: Option<&Path>,
+    opts: &FullProgramOptions,
+) -> Result<FullProgramReceipt> {
+    let t0 = Instant::now();
+    let source = fs::read_to_string(ts_file)?;
+    let stem = ts_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ts_app");
+    let final_output = output_bin
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(stem));
+    let work_dir = opts
+        .cache_dir
+        .join(format!("ts_prog_{}_{}", stem, std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir)?;
+
+    // Path A: Pure Tier 0–2 standalone native LLVM ELF (zero JS runtime)
+    let outline_plan = outline_ts_hot_regions(stem, &source);
+    let outlined_names: BTreeSet<String> = outline_plan
+        .module
+        .functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    if let Some((entry_fn, call_args)) = parse_ts_pure_print_call(&source, &outlined_names) {
+        if let Some(target) = outline_plan
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == entry_fn && f.params.len() == call_args.len())
+        {
+            if is_scalar_cabi_type(&target.ret_type)
+                && target.params.iter().all(|p| is_scalar_cabi_type(&p.ty))
+            {
+                let mut parsed = outline_plan.module.clone();
+                let renamed: BTreeSet<String> = parsed.functions.iter().map(|f| f.name.clone()).collect();
+                for f in &mut parsed.functions {
+                    f.name = format!("__axon_ts_{}", f.name);
+                    for st in &mut f.body {
+                        rewrite_callees_stmt(st, &renamed, "__axon_ts_");
+                    }
+                }
+                let c_ty = |t: &PolyType| -> &'static str {
+                    match t {
+                        PolyType::Bool => "bool",
+                        PolyType::I32 => "int32_t",
+                        PolyType::U32 => "uint32_t",
+                        PolyType::F32 => "float",
+                        PolyType::F64 => "double",
+                        _ => "int64_t",
+                    }
+                };
+                let ret_c = c_ty(&target.ret_type);
+                let param_sig = if target.params.is_empty() {
+                    "void".to_string()
+                } else {
+                    target
+                        .params
+                        .iter()
+                        .map(|p| c_ty(&p.ty))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let arg_list = call_args.join(", ");
+                let print_stmt = match target.ret_type {
+                    PolyType::Bool => format!(
+                        "bool r = __axon_ts_{entry_fn}({arg_list});\n    printf(\"%s\\n\", r ? \"true\" : \"false\");"
+                    ),
+                    PolyType::F64 | PolyType::F32 => {
+                        format!(
+                            "double r = (double)__axon_ts_{entry_fn}({arg_list});\n    if (isfinite(r) && r >= -9223372036854775808.0 && r < 9223372036854775808.0 && r == (double)(long long)r) printf(\"%lld\\n\", (long long)r); else printf(\"%.15g\\n\", r);"
+                        )
+                    }
+                    _ => format!(
+                        "long long r = (long long)__axon_ts_{entry_fn}({arg_list});\n    printf(\"%lld\\n\", r);"
+                    ),
+                };
+                let c_entry = format!(
+                    "#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} __axon_ts_{entry_fn}({param_sig});\nint main(void) {{\n    {print_stmt}\n    return 0;\n}}\n"
+                );
+                let mut lto_cfg = LtoConfig::default();
+                lto_cfg.opt_level = opts.opt_level;
+                lto_cfg.lto_mode = opts.lto_mode;
+                lto_cfg.march_native = opts.march_native;
+                lto_cfg.unit_cache_dir = Some(opts.cache_dir.join("unit_bc_cache"));
+                let pipeline = LtoPipeline::new(lto_cfg);
+                let units = vec![
+                    SourceUnit::PolyIr(parsed),
+                    SourceUnit::C {
+                        name: "axon_ts_entry".into(),
+                        source: c_entry,
+                    },
+                ];
+                if pipeline
+                    .compile_and_link_executable(&units, &work_dir, &final_output)
+                    .is_ok()
+                {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    let (artifact_sha256, artifact_bytes) = sha256_file_hex(&final_output)?;
+                    let source_root = ts_file
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    return Ok(FullProgramReceipt {
+                        language: "typescript".into(),
+                        mode: "ts_pure_native".into(),
+                        source_root,
+                        output_path: final_output,
+                        artifact_sha256,
+                        artifact_bytes,
+                        opt_level: opts.opt_level,
+                        lto_mode: opts.lto_mode.as_str().into(),
+                        march_native: opts.march_native,
+                        profile: None,
+                        package: None,
+                        bin_name: Some(stem.into()),
+                        outlined_native_functions: outlined_names.into_iter().collect(),
+                        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // Path B: Full TypeScript standalone binary via `bun build --compile`
+    let abs_ts = fs::canonicalize(ts_file).unwrap_or_else(|_| ts_file.to_path_buf());
+    let out = Command::new("bun")
+        .arg("build")
+        .arg("--compile")
+        .arg("--minify")
+        .arg(&abs_ts)
+        .arg("--outfile")
+        .arg(&final_output)
+        .output()?;
+    let _ = fs::remove_dir_all(&work_dir);
+    if !out.status.success() {
+        return Err(PolyglotError::ToolchainError {
+            cmd: format!("bun build --compile {} --outfile {}", abs_ts.display(), final_output.display()),
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        });
+    }
+    let (artifact_sha256, artifact_bytes) = sha256_file_hex(&final_output)?;
+    let source_root = abs_ts
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    Ok(FullProgramReceipt {
+        language: "typescript".into(),
+        mode: "ts_bun_compiled".into(),
+        source_root,
+        output_path: final_output,
+        artifact_sha256,
+        artifact_bytes,
+        opt_level: opts.opt_level,
+        lto_mode: opts.lto_mode.as_str().into(),
+        march_native: opts.march_native,
+        profile: None,
+        package: None,
+        bin_name: Some(stem.into()),
+        outlined_native_functions: Vec::new(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
