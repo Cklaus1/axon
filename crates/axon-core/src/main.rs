@@ -8458,6 +8458,9 @@ fn run_build_pipeline(
         // separate entries.
         hasher_input.extend_from_slice(b"\0opt-level=");
         hasher_input.extend_from_slice(opts.opt.as_str().as_bytes());
+        // AX-214: env-driven backend tuning (target CPU / features, ThinLTO, PGO)
+        // changes the emitted object bytes, so it MUST participate in the cache key.
+        append_build_tuning_salt(&mut hasher_input);
         // The artifact: a hosted executable's object (see `cacheable`). Keyed
         // so that caching another kind later cannot collide with it.
         hasher_input.extend_from_slice(b"\0artifact=hosted-exe-object");
@@ -8575,6 +8578,59 @@ struct CguPlan {
     cgus: Vec<CguUnit>,
 }
 
+/// Append AX-214 backend-tuning env knobs (`AXON_TARGET_CPU`, `AXON_LTO`, `AXON_PGO_GEN`,
+/// `AXON_PGO_USE` + profile metadata) to a cache-key buffer so switching between `generic`
+/// and `native` (AVX2/AVX-512), ThinLTO, or PGO never serves a stale object file.
+#[cfg(feature = "codegen")]
+fn append_build_tuning_salt(buf: &mut Vec<u8>) {
+    let env_nonempty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(cpu) = env_nonempty("AXON_TARGET_CPU") {
+        buf.extend_from_slice(b"\0target-cpu=");
+        if cpu == "native" {
+            buf.extend_from_slice(
+                inkwell::targets::TargetMachine::get_host_cpu_name()
+                    .to_str()
+                    .unwrap_or("native")
+                    .as_bytes(),
+            );
+            buf.extend_from_slice(b"\0target-features=");
+            buf.extend_from_slice(
+                inkwell::targets::TargetMachine::get_host_cpu_features()
+                    .to_str()
+                    .unwrap_or("")
+                    .as_bytes(),
+            );
+        } else {
+            buf.extend_from_slice(cpu.as_bytes());
+        }
+    }
+    if let Some(lto) = env_nonempty("AXON_LTO") {
+        buf.extend_from_slice(b"\0lto=");
+        buf.extend_from_slice(lto.to_ascii_lowercase().as_bytes());
+    }
+    if let Some(pgo_gen) = env_nonempty("AXON_PGO_GEN") {
+        buf.extend_from_slice(b"\0pgo-gen=");
+        buf.extend_from_slice(pgo_gen.as_bytes());
+    }
+    if let Some(pgo_use) = env_nonempty("AXON_PGO_USE") {
+        buf.extend_from_slice(b"\0pgo-use=");
+        buf.extend_from_slice(pgo_use.as_bytes());
+        if let Ok(md) = std::fs::metadata(&pgo_use) {
+            buf.extend_from_slice(&md.len().to_le_bytes());
+            if let Ok(mt) = md.modified() {
+                if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                    buf.extend_from_slice(&d.as_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// Drop `Span { .. }` payloads from a `Debug` rendering so that moving code
 /// around in the file (which shifts every later byte offset) does not
 /// invalidate the keys of functions that did not change.
@@ -8685,6 +8741,9 @@ fn plan_cgus(
     h.update(target_triple.as_bytes());
     h.update(b"\0opt=");
     h.update(opt.as_str().as_bytes());
+    let mut tuning_salt = Vec::new();
+    append_build_tuning_salt(&mut tuning_salt);
+    h.update(&tuning_salt);
     for item in &program.items {
         match item {
             Item::FnDef(f) => {

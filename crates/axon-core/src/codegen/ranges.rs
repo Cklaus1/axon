@@ -492,13 +492,353 @@ pub(super) fn bounds_safe_indices<'a>(body: &'a ast::Expr) -> HashSet<*const ast
     bounds_safe_indices_with_params(std::iter::empty(), body)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LenKey<'a> {
+    ArrayLen(&'a str),
+    Var(&'a str),
+    VarPlusConst(&'a str, i64),
+    Const(i64),
+}
+
+fn parse_len_key<'a>(
+    e: &'a ast::Expr,
+    once: &impl Fn(&str) -> bool,
+    mutated: &HashSet<&str>,
+) -> Option<LenKey<'a>> {
+    use ast::Expr as E;
+    if let Some(a) = len_of(e) {
+        return Some(LenKey::ArrayLen(a));
+    }
+    match e {
+        E::Ident(n) if once(n) && !mutated.contains(n.as_str()) => Some(LenKey::Var(n)),
+        E::Literal(ast::Literal::Int(k)) if *k >= 0 => Some(LenKey::Const(*k)),
+        E::BinOp {
+            op: ast::BinOp::Add,
+            left,
+            right,
+        } => match (&**left, &**right) {
+            (E::Ident(n), E::Literal(ast::Literal::Int(k)))
+            | (E::Literal(ast::Literal::Int(k)), E::Ident(n))
+                if *k >= 0 && once(n) && !mutated.contains(n.as_str()) =>
+            {
+                Some(LenKey::VarPlusConst(n, *k))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Match `n * n` where `n` is a single-bound, unmutated identifier.
+fn match_square_var<'a>(
+    e: &'a ast::Expr,
+    once: &impl Fn(&str) -> bool,
+    mutated: &HashSet<&str>,
+) -> Option<&'a str> {
+    if let ast::Expr::BinOp {
+        op: ast::BinOp::Mul,
+        left,
+        right,
+    } = e
+    {
+        if let (ast::Expr::Ident(a), ast::Expr::Ident(b)) = (&**left, &**right) {
+            if a == b && once(a) && !mutated.contains(a.as_str()) {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+/// Match `a * b` where both are identifiers, returning `(a, b)`.
+fn match_mul_idents<'a>(e: &'a ast::Expr) -> Option<(&'a str, &'a str)> {
+    if let ast::Expr::BinOp {
+        op: ast::BinOp::Mul,
+        left,
+        right,
+    } = e
+    {
+        if let (ast::Expr::Ident(a), ast::Expr::Ident(b)) = (&**left, &**right) {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+/// Match `arr_repeat(_, len_expr)` or `arr_range(0, len_expr)` returning `len_expr`.
+fn arr_ctor_len_expr(e: &ast::Expr) -> Option<&ast::Expr> {
+    if let ast::Expr::Call { callee, args, .. } = e {
+        if let ast::Expr::Ident(f) = &**callee {
+            if f == "arr_repeat" && args.len() == 2 {
+                return Some(&args[1]);
+            }
+            if f == "arr_range"
+                && args.len() == 2
+                && matches!(args[0], ast::Expr::Literal(ast::Literal::Int(0)))
+            {
+                return Some(&args[1]);
+            }
+        }
+    }
+    None
+}
+
+struct BoundsCtx<'a, 'b> {
+    once: &'b dyn Fn(&str) -> bool,
+    mutated: &'b HashSet<&'a str>,
+    arr_lens: &'b HashMap<&'a str, Vec<LenKey<'a>>>,
+    arr_sq_len: &'b HashMap<&'a str, &'a str>,
+    active_bounds: Vec<(&'a str, LenKey<'a>)>,
+    /// Active single-bound `let row = i * n` bindings inside an enclosing `for i in 0..n`.
+    row_muls: Vec<(&'a str, &'a str, &'a str)>,
+    out: HashSet<*const ast::Expr>,
+}
+
+impl<'a, 'b> BoundsCtx<'a, 'b> {
+    fn var_has_bound(&self, var: &str, key: LenKey<'a>) -> bool {
+        self.active_bounds
+            .iter()
+            .rev()
+            .find(|(v, _)| *v == var)
+            .is_some_and(|(_, k)| *k == key)
+    }
+
+    fn var_is_nonneg_bounded(&self, var: &str) -> bool {
+        self.active_bounds.iter().any(|(v, _)| *v == var)
+    }
+
+    fn arr_matches_bound(&self, arr: &str, key: LenKey<'a>) -> bool {
+        if key == LenKey::ArrayLen(arr) {
+            return true;
+        }
+        self.arr_lens
+            .get(arr)
+            .is_some_and(|keys| keys.contains(&key))
+    }
+
+    fn check_index(&mut self, idx_node: &'a ast::Expr, receiver: &'a ast::Expr, index: &'a ast::Expr) {
+        use ast::Expr as E;
+        let E::Ident(arr) = receiver else {
+            return;
+        };
+        if !(self.once)(arr) || self.mutated.contains(arr.as_str()) {
+            return;
+        }
+        // 1D proof: `arr[v]` where active `for v in start..end` has `0 <= start <= v < end == arr.len()`.
+        if let E::Ident(v) = index {
+            if let Some((_, bound_key)) = self.active_bounds.iter().rev().find(|(bv, _)| *bv == v.as_str()) {
+                if self.arr_matches_bound(arr, *bound_key) {
+                    self.out.insert(idx_node as *const ast::Expr);
+                    return;
+                }
+            }
+        }
+        // 2D flattened proof: `arr[i * n + j]` or `arr[row + j]` (with `let row = i * n`)
+        // where `arr.len() == n * n` and both `0 <= i < n` and `0 <= j < n`.
+        if let Some(&n) = self.arr_sq_len.get(arr.as_str()) {
+            if let E::BinOp {
+                op: ast::BinOp::Add,
+                left,
+                right,
+            } = index
+            {
+                let check_pair = |mul_or_row: &E, col_e: &E| -> bool {
+                    let E::Ident(j) = col_e else {
+                        return false;
+                    };
+                    if !self.var_has_bound(j, LenKey::Var(n)) {
+                        return false;
+                    }
+                    if let Some((a, b)) = match_mul_idents(mul_or_row) {
+                        let i_var = if b == n {
+                            Some(a)
+                        } else if a == n {
+                            Some(b)
+                        } else {
+                            None
+                        };
+                        if let Some(iv) = i_var {
+                            return self.var_has_bound(iv, LenKey::Var(n));
+                        }
+                    }
+                    if let E::Ident(row) = mul_or_row {
+                        return self
+                            .row_muls
+                            .iter()
+                            .rev()
+                            .any(|(r, iv, rn)| *r == row.as_str() && *rn == n && self.var_has_bound(iv, LenKey::Var(n)));
+                    }
+                    false
+                };
+                if check_pair(left, right) || check_pair(right, left) {
+                    self.out.insert(idx_node as *const ast::Expr);
+                }
+            }
+        }
+    }
+
+    fn visit_stmts(&mut self, stmts: &'a [ast::Stmt]) {
+        let saved_rows = self.row_muls.len();
+        for s in stmts {
+            self.visit_expr(&s.expr);
+            if let ast::Expr::Let { name, value, .. } = &s.expr {
+                if (self.once)(name) && !self.mutated.contains(name.as_str()) {
+                    if let Some((a, b)) = match_mul_idents(value) {
+                        if self.var_has_bound(a, LenKey::Var(b)) {
+                            self.row_muls.push((name, a, b));
+                        } else if self.var_has_bound(b, LenKey::Var(a)) {
+                            self.row_muls.push((name, b, a));
+                        }
+                    }
+                }
+            }
+        }
+        self.row_muls.truncate(saved_rows);
+    }
+
+    fn visit_expr(&mut self, e: &'a ast::Expr) {
+        use ast::Expr as E;
+        match e {
+            E::Index { receiver, index } => {
+                self.check_index(e, receiver, index);
+                self.visit_expr(receiver);
+                self.visit_expr(index);
+            }
+            E::For {
+                var,
+                start,
+                end,
+                inclusive: false,
+                body,
+            } => {
+                self.visit_expr(start);
+                self.visit_expr(end);
+                // Soundness: start must be provably >= 0 and overflow-free.
+                let start_ok = match &**start {
+                    E::Literal(ast::Literal::Int(k)) => *k >= 0,
+                    E::Ident(prev) => self.var_is_nonneg_bounded(prev),
+                    E::BinOp {
+                        op: ast::BinOp::Add,
+                        left,
+                        right,
+                    } => match (&**left, &**right) {
+                        (E::Ident(prev), E::Literal(ast::Literal::Int(1)))
+                        | (E::Literal(ast::Literal::Int(1)), E::Ident(prev)) => {
+                            // `prev` is bounded `< end <= i64::MAX`, so `prev + 1` cannot overflow.
+                            self.var_is_nonneg_bounded(prev)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                let end_key = parse_len_key(end, &self.once, self.mutated);
+                let mut pushed = false;
+                if start_ok && !self.mutated.contains(var.as_str()) {
+                    if let Some(key) = end_key {
+                        let mut inner = Vec::new();
+                        for s in body {
+                            binders_in(&s.expr, &mut inner);
+                        }
+                        let end_var = match key {
+                            LenKey::ArrayLen(a) | LenKey::Var(a) | LenKey::VarPlusConst(a, _) => Some(a),
+                            LenKey::Const(_) => None,
+                        };
+                        let shadows = inner.iter().any(|n| *n == var.as_str() || Some(*n) == end_var);
+                        if !shadows {
+                            self.active_bounds.push((var, key));
+                            pushed = true;
+                        }
+                    }
+                }
+                self.visit_stmts(body);
+                if pushed {
+                    self.active_bounds.pop();
+                }
+            }
+            E::Block(stmts) => self.visit_stmts(stmts),
+            E::If { cond, then, else_ } => {
+                self.visit_expr(cond);
+                self.visit_expr(then);
+                if let Some(eb) = else_ {
+                    self.visit_expr(eb);
+                }
+            }
+            E::While { cond, body } => {
+                self.visit_expr(cond);
+                self.visit_stmts(body);
+            }
+            E::WhileLet { expr, body, .. } => {
+                self.visit_expr(expr);
+                self.visit_stmts(body);
+            }
+            E::Match { subject, arms } => {
+                self.visit_expr(subject);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.visit_expr(g);
+                    }
+                    self.visit_expr(&arm.body);
+                }
+            }
+            E::Let { value, .. } | E::Assign { value, .. } => self.visit_expr(value),
+            E::AssignTo { place, value } => {
+                self.visit_expr(place);
+                self.visit_expr(value);
+            }
+            E::BinOp { left, right, .. } => {
+                self.visit_expr(left);
+                self.visit_expr(right);
+            }
+            E::UnaryOp { operand, .. } => self.visit_expr(operand),
+            E::Call { callee, args, .. } => {
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            E::MethodCall { receiver, args, .. } => {
+                self.visit_expr(receiver);
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            E::FieldAccess { receiver, .. } => self.visit_expr(receiver),
+            E::Return(Some(v)) | E::Ok(v) | E::Err(v) | E::Some(v) => self.visit_expr(v),
+            E::Array(xs) | E::Tuple(xs) => {
+                for x in xs {
+                    self.visit_expr(x);
+                }
+            }
+            E::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.visit_expr(v);
+                }
+            }
+            E::FmtStr { parts } => {
+                for p in parts {
+                    if let ast::FmtPart::Expr(inner) = p {
+                        self.visit_expr(inner);
+                    }
+                }
+            }
+            E::For {
+                start, end, body, ..
+            } => {
+                self.visit_expr(start);
+                self.visit_expr(end);
+                self.visit_stmts(body);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// [`bounds_safe_indices`] for a function whose parameters are `params`.
 pub(super) fn bounds_safe_indices_with_params<'a>(
     params: impl IntoIterator<Item = &'a str>,
     body: &'a ast::Expr,
 ) -> HashSet<*const ast::Expr> {
     use ast::Expr as E;
-    let mut out = HashSet::new();
     let mut bind_count: HashMap<&str, u32> = HashMap::new();
     for p in params {
         *bind_count.entry(p).or_default() += 1;
@@ -511,9 +851,9 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
     // Names whose value or length may change behind the analysis' back.
     let mut mutated: HashSet<&str> = HashSet::new();
     let mut opaque = false;
-    // `let n = arr.len()`: n -> arr, and the preorder position of the let.
-    let mut len_lets: HashMap<&str, &str> = HashMap::new();
-    let mut fors: Vec<(&'a E, &'a str, &'a E, &'a [ast::Stmt])> = Vec::new();
+    let mut raw_len_lets: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut raw_ctor_lets: Vec<(&'a str, &'a E)> = Vec::new();
+    let mut raw_sq_lets: Vec<(&'a str, &'a E)> = Vec::new();
     ast::walk_expr(body, &mut |e| match e {
         E::Lambda { .. }
         | E::Spawn(_)
@@ -525,7 +865,19 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
         | E::InlineAsm { .. } => opaque = true,
         E::Let { name, value, .. } => {
             if let Some(a) = len_of(value) {
-                len_lets.insert(name, a);
+                raw_len_lets.push((name, a));
+            }
+            if let Some(len_e) = arr_ctor_len_expr(value) {
+                raw_ctor_lets.push((name, len_e));
+            }
+            if matches!(
+                &**value,
+                E::BinOp {
+                    op: ast::BinOp::Mul,
+                    ..
+                }
+            ) {
+                raw_sq_lets.push((name, value));
             }
         }
         E::Assign { name, .. } => {
@@ -551,8 +903,11 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
             });
         }
         E::Call { callee, args, .. } => {
-            let is_len = matches!(&**callee, E::Ident(f) if f == "len");
-            if !is_len {
+            let is_non_mutating = matches!(
+                &**callee,
+                E::Ident(f) if matches!(f.as_str(), "len" | "arr_repeat" | "arr_range")
+            );
+            if !is_non_mutating {
                 for a in args {
                     if let E::Ident(n) = strip_ref(a) {
                         mutated.insert(n);
@@ -560,62 +915,56 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
                 }
             }
         }
-        E::For {
-            var,
-            start,
-            end,
-            inclusive: false,
-            body,
-        } if matches!(&**start, E::Literal(ast::Literal::Int(k)) if *k >= 0) => {
-            fors.push((e, var, end, body));
-        }
         _ => {}
     });
     if opaque {
-        return out;
+        return HashSet::new();
     }
     let once = |n: &str| bind_count.get(n).copied() == Some(1);
-    for (_, var, end, loop_body) in fors {
-        // The array the loop's bound is the length of.
-        let arr = match end {
-            E::Ident(n) if once(n) && !mutated.contains(n.as_str()) => match len_lets.get(n.as_str()) {
-                Some(a) => *a,
-                None => continue,
-            },
-            other => match len_of(other) {
-                Some(a) => a,
-                None => continue,
-            },
-        };
-        if !once(arr) || mutated.contains(arr) || mutated.contains(var) {
-            continue;
-        }
-        // No inner binder of the loop may shadow `i`, `arr` or the length.
-        let mut inner = Vec::new();
-        for s in loop_body {
-            binders_in(&s.expr, &mut inner);
-        }
-        let len_name = match end {
-            E::Ident(n) => Some(n.as_str()),
-            _ => None,
-        };
-        if inner
-            .iter()
-            .any(|n| *n == var || *n == arr || Some(*n) == len_name)
-        {
-            continue;
-        }
-        for s in loop_body {
-            ast::walk_expr(&s.expr, &mut |x| {
-                if let E::Index { receiver, index } = x {
-                    if matches!((&**receiver, &**index), (E::Ident(a), E::Ident(i)) if a == arr && i == var) {
-                        out.insert(x as *const ast::Expr);
-                    }
-                }
-            });
+
+    let mut sq_vars: HashMap<&'a str, &'a str> = HashMap::new();
+    for (nn, val) in raw_sq_lets {
+        if once(nn) && !mutated.contains(nn) {
+            if let Some(n) = match_square_var(val, &once, &mutated) {
+                sq_vars.insert(nn, n);
+            }
         }
     }
-    out
+
+    let mut arr_lens: HashMap<&'a str, Vec<LenKey<'a>>> = HashMap::new();
+    let mut arr_sq_len: HashMap<&'a str, &'a str> = HashMap::new();
+    for (len_var, arr) in raw_len_lets {
+        if once(len_var) && !mutated.contains(len_var) && once(arr) && !mutated.contains(arr) {
+            arr_lens.entry(arr).or_default().push(LenKey::Var(len_var));
+        }
+    }
+    for (arr, len_e) in raw_ctor_lets {
+        if !once(arr) || mutated.contains(arr) {
+            continue;
+        }
+        if let Some(key) = parse_len_key(len_e, &once, &mutated) {
+            arr_lens.entry(arr).or_default().push(key);
+            if let LenKey::Var(nn) = key {
+                if let Some(&n) = sq_vars.get(nn) {
+                    arr_sq_len.insert(arr, n);
+                }
+            }
+        } else if let Some(n) = match_square_var(len_e, &once, &mutated) {
+            arr_sq_len.insert(arr, n);
+        }
+    }
+
+    let mut ctx = BoundsCtx {
+        once: &once,
+        mutated: &mutated,
+        arr_lens: &arr_lens,
+        arr_sq_len: &arr_sq_len,
+        active_bounds: Vec::new(),
+        row_muls: Vec::new(),
+        out: HashSet::new(),
+    };
+    ctx.visit_expr(body);
+    ctx.out
 }
 
 #[cfg(test)]
@@ -771,5 +1120,35 @@ mod tests {
     fn a_closure_disables_the_index_proof() {
         let src = "fn f(a: &[i64]) -> i64 {\n    let g = || 1\n    let s = 0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    s\n}\n";
         assert_eq!(safe_indices(src), (0, 1));
+    }
+
+    #[test]
+    fn arr_repeat_nested_triangular_and_2d_flattened_indices_are_safe() {
+        // nbody pattern: multiple arrays created via arr_repeat(_, n) with nested `for j in i + 1..n`
+        let nbody = "fn f(n: i64) -> f64 {\n    let x = arr_repeat(0.0, n)\n    let vx = arr_repeat(0.0, n)\n    for i in 0..n {\n        for j in i + 1..n {\n            let dx = x[j] - x[i]\n            vx[i] = vx[i] + dx\n            vx[j] = vx[j] - dx\n        }\n    }\n    vx[0]\n}\n";
+        assert_eq!(safe_indices(nbody), (6, 7));
+
+        // matmul pattern: `let nn = n * n`, `arr_repeat(0.0, nn)`, `let row_c = i * n`, `c[row_c + j]`
+        let matmul = "fn f(n: i64) -> f64 {\n    let nn = n * n\n    let a = arr_repeat(0.0, nn)\n    let b = arr_repeat(0.0, nn)\n    let c = arr_repeat(0.0, nn)\n    for i in 0..n {\n        let row_c = i * n\n        for k in 0..n {\n            let aik = a[row_c + k]\n            let row_b = k * n\n            for j in 0..n {\n                c[row_c + j] = c[row_c + j] + aik * b[row_b + j]\n            }\n        }\n    }\n    let s = 0.0\n    for idx in 0..nn {\n        s = s + c[idx]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(matmul), (5, 5));
+
+        // sieve tail pattern: `arr_repeat(true, limit + 1)` with `for k in 0..limit + 1`
+        let sieve = "fn f(limit: i64) -> i64 {\n    let flags = arr_repeat(true, limit + 1)\n    let count = 0\n    for k in 0..limit + 1 {\n        if flags[k] { count = count + 1 }\n    }\n    count\n}\n";
+        assert_eq!(safe_indices(sieve), (1, 1));
+    }
+
+    #[test]
+    fn unsafe_2d_and_triangular_offsets_stay_checked() {
+        let cases = [
+            // `i + 2` could overflow i64::MAX when i == i64::MAX - 1
+            "fn f(n: i64) -> f64 {\n    let x = arr_repeat(0.0, n)\n    let s = 0.0\n    for i in 0..n {\n        for j in i + 2..n {\n            s = s + x[j]\n        }\n    }\n    s\n}\n",
+            // array has length n (not n * n), so i * n + j is out of bounds
+            "fn f(n: i64) -> f64 {\n    let a = arr_repeat(0.0, n)\n    let s = 0.0\n    for i in 0..n {\n        for j in 0..n {\n            s = s + a[i * n + j]\n        }\n    }\n    s\n}\n",
+            // nn mutated before loop
+            "fn f(n: i64) -> f64 {\n    let nn = n * n\n    let a = arr_repeat(0.0, nn)\n    nn = nn + 1\n    let s = 0.0\n    for i in 0..nn {\n        s = s + a[i]\n    }\n    s\n}\n",
+        ];
+        for src in cases {
+            assert_eq!(safe_indices(src).0, 0, "{src}");
+        }
     }
 }

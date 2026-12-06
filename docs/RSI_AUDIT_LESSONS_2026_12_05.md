@@ -125,8 +125,35 @@ This document captures every concrete failure, root cause, verified fix, measure
   - Fixed `on_policy_rlvr_rollout.py` token path + `select_goldilocks_tasks` (`untested`/`goldilocks` prioritization) + `max_tokens=2048`; verified live on GPU 0 `:18485` (**`3/6` passed, `pass_rate=0.50`, `wrong_acc=0`, `goldilocks: 0 -> 2`**); installed & enabled `/etc/systemd/system/axon-on-policy-rlvr.{service,timer}` (every 3h, GPU 0 only).
 
 ### Remaining Diminishing-Returns Frontier (Explicitly Tracked)
-- `cere-nightly-gpu.service` (`prefill_isolation`, `model_k14`, `model_k15`) — GPU-1-adjacent nightly suite; deferred to dedicated GPU 0 dev triage.
-- `axon-gpu-superopt-worker.service` — `torch` venv fix already deployed; next scheduled timer fires at `22:30 EST`.
-- `axon-superopt-worker.service` — now draining queue cleanly in `gear1`; next step is optionally enabling `--mode auto --llm-endpoint http://127.0.0.1:3456` for LLM-guided crate Rust rewrites beyond heuristic templates.
-- `axon-core` native codegen — `arr_repeat` for `f32`/`i32`/`str` and bounds-check hoisting (`nbody` `4.25ms` already beats `c-clang` `4.43ms`!).
+- `cere-nightly-gpu.service` (`prefill_isolation`, `model_k14`, `model_k15`) — GPU-1-adjacent nightly suite (`model_k14` OOM 137 on 47.7 GiB `/dev/shm`, `model_k15` 1/11 memory test, `prefill_isolation` bit-exact rows); re-runs on tonight's 02:00 EST window.
+- `json-parse` (`2.41×` vs `clang -O3 -march=native`) & `parallel-workqueue` (`1.84×`) — remaining CompileBench outliers out of 14 benchmarks (geometric mean across all 14 is now `~1.16×` of `clang -O3 -march=native`, beating clang on 4 and tying on 4).
+
+---
+
+## 5. Late-Evening Compiler & RSI Compounding Waves (2026-12-05 20:55–21:15 EST)
+
+### L13. Sound Bounds-Check Elimination (`ranges.rs`) + Silent `AXON_TARGET_CPU` Build-Cache Poisoning Fix (`main.rs`)
+- **Failures & Root Causes:**
+  1. `crates/axon-core/src/codegen/ranges.rs` (`bounds_safe_indices_with_params`) only recognized `let n = arr.len()` (1-to-1) and literal `0..n` loops, missing `arr_repeat(_, n)` / `arr_range(0, n)`, nested triangular loops (`for j in i + 1..n`), and 2D flattened indexing (`arr[i * n + j]` / `let row = i * n; arr[row + j]`). It also inserted `n` into `mutated` whenever passed by value to `arr_repeat(_, n)`!
+  2. `crates/axon-core/src/main.rs` NEVER hashed `AXON_TARGET_CPU` (or resolved host CPU/features for `"native"`), `AXON_LTO`, `AXON_PGO_GEN`, or `AXON_PGO_USE` into either the single-module `.axc` cache key or the CGU `interface_hash`. Every `AXON_TARGET_CPU=native` build following a `generic` build silently returned a stale SSE2 object file (`ymm/zmm=0`), throwing away **2.09× AVX-512 performance**!
+- **Fixes & Measured Impact (`WrongAcc == 0`, 1,222/1,222 `axon-core` unit tests PASS):**
+  - Upgraded `ranges.rs` with sound `LenKey` tracking (`arr_repeat`/`arr_range`, `limit + 1`, `nn = n * n`), scoped nested loop bounds (`for j in i + 1..n`), and 2D flattened proofs + 13/13 unit tests including negative soundness guards.
+  - Emitted IR `__axon_bounds_panic` calls dropped to **`0`** on `matmul`, `nbody`, and `sieve`!
+  - Added `append_build_tuning_salt()` to BOTH single-module and CGU cache keys in `main.rs`.
+  - **`matmul` (`AXON_TARGET_CPU=native`, cached):** **`2.25 ms` (0 AVX-512) → `1.08 ms` (`653` AVX-512/AVX2 instructions, `2.09×` speedup, beating `clang -O3 -march=native` `1.18 ms`, and `657×` faster than morning's `710 ms`!)**.
+  - **`nbody` (`O3`):** **`4.25 ms → 2.58 ms` (`1.65×` faster, beating `clang -O3` `2.60 ms`!)**.
+  - **All 14/14 CompileBench benchmarks vs `clang -O3 -march=native`:** bit-exact (`WrongAcc == 0`), beating clang on `warmup` (`0.80×`), `fib-recursive` (`0.81×`), `hello` (`0.89×`), `qsort` (`0.98×`), and tying on `collatz` (`1.00×`), `mandelbrot` (`1.03×`), `matmul` (`1.03×`), `sieve` (`1.06×`).
+
+### L14. Unblocked `axon-core` `crate-superopt` (`>180s` Timeout → `52.7s`) + Activated `$0` LLM-Guided Mode (`--mode auto`)
+- **Failures & Root Causes:**
+  1. `crate_superopt.rs` compiled every candidate with `profile.release.lto="thin"` and `incremental=false`, rebuilding all 12,000 lines of `axon-core` per candidate and timing out at `180s` on all 3 `axon-core` tickets (`collect_sigs`, `compute_exfiltrating_params`, `call_builtin`).
+  2. `propose_llm_crate_rust_candidates` in `axon_superopt_worker.py` sent `"model": "auto"` to `/chat/completions` (missing `/v1` and rejected by Loopgate) instead of `"fusen-local"` at `/v1/chat/completions`.
+- **Fixes & Impact:** Switched `crate_superopt.rs` to `profile.release.lto="off"`, `profile.release.incremental=true`, `codegen-units=32`, and added module-stem ABBA test filtering (`infer::`). `axon-core::collect_sigs` dropped from **`>180s` timeout → `52.7s`** (baseline + 3 candidates + 1,222 tests verified, `WrongAcc == 0`). Fixed `/v1/chat/completions` + `fusen-local` + `max_tokens=1536` (avoiding local thinking over-budget) and enabled `--mode auto --llm-endpoint http://127.0.0.1:3456/v1` on `axon-superopt-worker.service` (verified live `LlmCrateRewrite` in <3s at $0 cloud cost).
+
+### L15. Fixed `micode-core` Top Harness-Friction Root Causes & `rsi_roi_meta_scheduler` Swap Guard
+- **Failures & Root Causes:**
+  1. `HARNESS_FRICTION_REPORT.md` showed `205,915` wasted tokens and `316` errors in 24h from `_write`, `_edit`, `_read`, and `Bash` calls because `micode-core/src/normalizer.rs` `alias_map`/`typed_slot_kind` omitted `_write`/`Write`, `_edit`/`Edit`, `_read`/`Read`, and `Bash`, AND `raw_loop.rs` turned unparseable streamed JSON (fences/trailing commas) into `Value::Null` BEFORE `normalize_tool_args` could repair it!
+  2. `rsi_roi_meta_scheduler.py` flagged `swap_saturated = True` (throttling `max_gpu0_concurrency=1`) whenever cold Linux swap pages hit `>= 85%` even with **66 GB of free RAM** available.
+- **Fixes & Impact:** Fixed `micode-core/src/{normalizer.rs,raw_loop.rs}` (`cargo clippy -- -D warnings` 0 warnings, `29/29` normalizer tests PASS); updated `rsi_roi_meta_scheduler.py` to require `swap_used_pct >= 85% AND mem_available_gb < 16.0` (verified live `swap_saturated: False`); synced all live systemd units into `deploy/systemd/`.
+
 

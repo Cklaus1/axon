@@ -90,12 +90,16 @@ def read_host_swap_pressure(meminfo_path: Path = Path("/proc/meminfo")) -> dict[
         pass
     used_kb = max(0, total_kb - free_kb)
     pct = round(100.0 * used_kb / total_kb, 2) if total_kb > 0 else 0.0
+    mem_avail_gb = round(mem_avail_kb / (1024.0 * 1024.0), 2)
+    # Cold anonymous pages sitting in swap on a host with abundant free RAM (>= 16 GB available)
+    # are normal Linux pagecache behavior, not active OOM/swap thrashing pressure.
+    swap_saturated = bool(pct >= SWAP_PRESSURE_PCT_THRESHOLD and mem_avail_gb < 16.0)
     return {
         "swap_total_mb": round(total_kb / 1024.0, 1),
         "swap_used_mb": round(used_kb / 1024.0, 1),
         "swap_used_pct": pct,
-        "mem_available_gb": round(mem_avail_kb / (1024.0 * 1024.0), 2),
-        "swap_saturated": pct >= SWAP_PRESSURE_PCT_THRESHOLD,
+        "mem_available_gb": mem_avail_gb,
+        "swap_saturated": swap_saturated,
     }
 
 

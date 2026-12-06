@@ -430,9 +430,11 @@ fn build_crate_release_test_bins(
             "--config",
             "build.rustc-wrapper=\"\"",
             "--config",
-            "profile.release.lto=\"thin\"",
+            "profile.release.lto=\"off\"",
             "--config",
-            "profile.release.codegen-units=16",
+            "profile.release.incremental=true",
+            "--config",
+            "profile.release.codegen-units=32",
             "-p",
             crate_name,
         ])
@@ -498,23 +500,41 @@ fn run_test_bins_verify(bins: &[PathBuf]) -> Result<(bool, usize, String)> {
     Ok((true, total_passed, String::new()))
 }
 
-fn detect_targeted_test_filter(bins: &[PathBuf], fn_name: &str) -> Option<(PathBuf, String)> {
+fn detect_targeted_test_filter(
+    bins: &[PathBuf],
+    fn_name: &str,
+    source_file: &Path,
+) -> Option<(PathBuf, String)> {
     let needle = fn_name.to_ascii_lowercase();
+    let stem = source_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 3 && s != "lib" && s != "mod" && s != "main");
+    let mut stem_fallback: Option<(PathBuf, String)> = None;
     for b in bins {
         if let Ok(out) = Command::new(b).arg("--list").output() {
             if out.status.success() {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 for line in txt.lines() {
                     if let Some(tname) = line.strip_suffix(": test") {
-                        if tname.to_ascii_lowercase().contains(&needle) {
+                        let low = tname.to_ascii_lowercase();
+                        if low.contains(&needle) {
                             return Some((b.clone(), fn_name.to_string()));
+                        }
+                        if stem_fallback.is_none() {
+                            if let Some(ref st) = stem {
+                                if low.contains(&format!("{st}::")) {
+                                    stem_fallback = Some((b.clone(), format!("{st}::")));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    None
+    stem_fallback
 }
 
 fn median_f64(mut v: Vec<f64>) -> f64 {
@@ -661,7 +681,7 @@ pub fn optimize_crate_function_inplace_with_extra(
             )));
         }
 
-        let targeted = detect_targeted_test_filter(&base_bins, fn_name);
+        let targeted = detect_targeted_test_filter(&base_bins, fn_name, source_file);
         let bench_filter = targeted.as_ref().map(|(_, f)| f.clone());
         let base_bench_bins: Vec<PathBuf> = match &targeted {
             Some((b, _)) => vec![b.clone()],
@@ -735,7 +755,7 @@ pub fn optimize_crate_function_inplace_with_extra(
             }
 
             let cand_bench_bins: Vec<PathBuf> = match &bench_filter {
-                Some(f) => detect_targeted_test_filter(&cand_bins, f)
+                Some(f) => detect_targeted_test_filter(&cand_bins, f, source_file)
                     .map(|(b, _)| vec![b])
                     .unwrap_or_else(|| cand_bins.clone()),
                 None => cand_bins.clone(),

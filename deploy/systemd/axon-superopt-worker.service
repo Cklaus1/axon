@@ -1,0 +1,17 @@
+[Unit]
+Description=Axon Superopt Scheduled Ticket Consumer Worker (Pure CPU, Gear-1, WrongAcc==0)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment="HOME=/root"
+Environment="CARGO_HOME=/root/.cargo"
+Environment="RUSTUP_HOME=/root/.rustup"
+Environment="PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_superopt_worker.py --max-tickets 5 --mode auto --llm-endpoint http://127.0.0.1:3456/v1
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

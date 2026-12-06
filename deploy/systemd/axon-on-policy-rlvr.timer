@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Axon Pillar #3 On-Policy Multi-Turn RLVR Rollouts Every 3 Hours (GPU 0 Only)
+
+[Timer]
+OnCalendar=00/3:30:00
+RandomizedDelaySec=120
+Persistent=true
+Unit=axon-on-policy-rlvr.service
+
+[Install]
+WantedBy=timers.target

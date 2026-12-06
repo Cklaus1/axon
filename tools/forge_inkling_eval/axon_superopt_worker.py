@@ -1408,19 +1408,19 @@ def propose_llm_crate_rust_candidates(
         return []
     url = validated.rstrip("/")
     if not url.endswith("/chat/completions"):
-        url = url + "/chat/completions"
+        url = (url + "/chat/completions") if url.endswith("/v1") else (url + "/v1/chat/completions")
 
     prompt = (
-        f"Optimize this Rust method `{fn_name}` (`{c_signature}`) for maximum CPU throughput "
-        f"while preserving 100% exact observable behavior (WrongAcc == 0; all crate unit tests must pass). "
-        f"Preserve the exact function signature and indentation. Return ONLY one ```rust``` block with the "
-        f"replacement function.\n\n```rust\n{baseline_src}\n```"
+        f"Optimize Rust function `{fn_name}` (`{c_signature}`) for CPU speed (WrongAcc == 0). "
+        f"Keep exact signature & indentation. Reply concisely with ONLY one ```rust``` block.\n\n"
+        f"```rust\n{baseline_src}\n```"
     )
+    llm_model = os.environ.get("AXON_SUPEROPT_LLM_MODEL", "fusen-local").strip() or "fusen-local"
     payload = json.dumps(
         {
-            "model": "auto",
+            "model": llm_model,
             "temperature": 0.2,
-            "max_tokens": 2048,
+            "max_tokens": 1536,
             "messages": [
                 {
                     "role": "system",
@@ -1433,7 +1433,11 @@ def propose_llm_crate_rust_candidates(
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "axon-crate-superopt/1"},
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer axon-superopt-local",
+            "User-Agent": "axon-crate-superopt/1",
+        },
         method="POST",
     )
     try:

@@ -1,0 +1,14 @@
+[Unit]
+Description=Axon Pillar #3 On-Policy Multi-Turn RLVR (GRPO/DAPO) Rollout Engine (GPU 0 Inkling-2-Mini Only, WrongAcc==0)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/on_policy_rlvr_rollout.py
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/on_policy_rlvr_rollout.py --group-size 3 --max-turns 2 --max-tasks 4
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
