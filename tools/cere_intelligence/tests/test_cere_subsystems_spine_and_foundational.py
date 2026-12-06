@@ -533,9 +533,13 @@ def test_package_eager_and_lazy_exports():
     assert subs.CommonExtractionEngine is sp.CommonExtractionEngine
     assert subs.compare_donor_fingerprints is sp.compare_donor_fingerprints
     assert subs.FOUNDATIONAL_SUBSYSTEMS == ("concepts", "semantics", "representation", "multimodal")
-    assert len(subs.ALL_SUBSYSTEM_NAMES) == 15 == len(set(subs.ALL_SUBSYSTEM_NAMES))
+    assert len(subs.ALL_SUBSYSTEM_NAMES) == 35 == len(set(subs.ALL_SUBSYSTEM_NAMES))
+    assert subs.SUBSYSTEM_MODULES == subs.ALL_SUBSYSTEM_NAMES
+    assert "SUBSYSTEM_MODULES" in subs.__all__
+    assert all(name in subs.__all__ for name in subs.ALL_SUBSYSTEM_NAMES)
     assert set(subs.FOUNDATIONAL_SUBSYSTEMS) <= set(subs.ALL_SUBSYSTEM_NAMES)
     installed = subs.list_installed_subsystems()
+    assert len(installed) == 35
     assert set(subs.FOUNDATIONAL_SUBSYSTEMS) <= set(installed)
     assert installed == [n for n in subs.ALL_SUBSYSTEM_NAMES if n in installed]
     assert subs.load_subsystem("concepts") is cn and subs.concepts is cn
