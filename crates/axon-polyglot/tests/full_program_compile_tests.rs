@@ -319,3 +319,35 @@ def main() -> int:
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_python_recursive_ternary_short_circuits_lazily() {
+    let tmp = fresh_tmp_dir("py_rec_ternary");
+    let py_file = tmp.join("fib.py");
+    fs::write(
+        &py_file,
+        r#"def fib(n: int) -> int:
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+def main() -> None:
+    print(fib(20))
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+
+    let out_bin = tmp.join("fib_bin");
+    let mut opts = FullProgramOptions::default();
+    opts.cache_dir = tmp.join("cache");
+
+    let rec = compile_python_program(&py_file, Some(&out_bin), &opts).expect("compile recursive ternary py");
+    assert!(rec.outlined_native_functions.contains(&"fib".to_string()));
+
+    let run = Command::new(&out_bin).output().expect("run fib_bin");
+    assert!(run.status.success(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "6765");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

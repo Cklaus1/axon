@@ -1879,24 +1879,52 @@ impl<'a> FnEmitter<'a> {
                 then_expr,
                 else_expr,
             } => {
+                // Lazy short-circuiting ternary (`a if cond else b` / `cond ? a : b`):
+                // emit conditional branch + phi so recursive calls, div-by-zero, or
+                // guarded indexing in the untaken arm are NEVER speculatively evaluated.
+                // LLVM SimplifyCFG still folds pure/cheap arms back into branchless `select`.
                 let (cv, ct) = self.emit_expr(cond)?;
                 let cb = self.coerce(cv, ct, PolyType::Bool)?;
-                let (tv, tt) = self.emit_expr(then_expr)?;
-                let (ev, et) = self.emit_expr(else_expr)?;
-                let res_ty = if tt == PolyType::F64 || et == PolyType::F64 {
+                let then_lbl = self.fresh_lbl("sel.then");
+                let else_lbl = self.fresh_lbl("sel.else");
+                let merge_lbl = self.fresh_lbl("sel.end");
+
+                let tt_inferred = self.infer_expr_type(then_expr);
+                let et_inferred = self.infer_expr_type(else_expr);
+                let res_ty = if tt_inferred == PolyType::F64 || et_inferred == PolyType::F64 {
                     PolyType::F64
+                } else if tt_inferred == PolyType::F32 || et_inferred == PolyType::F32 {
+                    PolyType::F32
                 } else {
-                    tt
+                    tt_inferred
                 };
-                let tv2 = self.coerce(tv, tt, res_ty)?;
-                let ev2 = self.coerce(ev, et, res_ty)?;
-                let r = self.fresh_reg();
+
                 self.emit_line(&format!(
-                    "{r} = select i1 {cb}, {} {tv2}, {} {ev2}",
-                    res_ty.llvm_type(),
+                    "br i1 {cb}, label %{then_lbl}, label %{else_lbl}"
+                ));
+                self.terminated = true;
+
+                self.start_block(&then_lbl);
+                let (tv, tt) = self.emit_expr(then_expr)?;
+                let tv2 = self.coerce(tv, tt, res_ty)?;
+                let then_end = self.cur_label.clone();
+                self.emit_line(&format!("br label %{merge_lbl}"));
+                self.terminated = true;
+
+                self.start_block(&else_lbl);
+                let (ev, et) = self.emit_expr(else_expr)?;
+                let ev2 = self.coerce(ev, et, res_ty)?;
+                let else_end = self.cur_label.clone();
+                self.emit_line(&format!("br label %{merge_lbl}"));
+                self.terminated = true;
+
+                self.start_block(&merge_lbl);
+                let phi = self.fresh_reg();
+                self.emit_line(&format!(
+                    "{phi} = phi {} [ {tv2}, %{then_end} ], [ {ev2}, %{else_end} ]",
                     res_ty.llvm_type()
                 ));
-                Ok((r, res_ty))
+                Ok((phi, res_ty))
             }
             Expr::BinOp {
                 op: BinOp::And,
