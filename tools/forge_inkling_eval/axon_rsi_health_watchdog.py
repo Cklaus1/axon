@@ -123,8 +123,8 @@ MONITORED_LOOPS: tuple[dict[str, Any], ...] = (
         "timer": "axon-superopt-worker.timer",
         "sink": "telemetry/superopt_worker_ledger.jsonl",
         "sla_hours": 12.0,
-        "zero_output_patterns": [r"\bwins=0\b", r'"written"\s*:\s*0\b'],
-        "ignore_patterns": [r"\bdeferred_non_c=[1-9]\d*\b"],
+        "zero_output_patterns": [r"\bprocessed=0\b", r"\bwins=0\b", r'"written"\s*:\s*0\b'],
+        "ignore_patterns": [r"\bdeferred_non_c=[1-9]\d*\b", r"\bprocessed=[1-9]\d*\b"],
     },
     {
         "service": "axon-superopt-pr-factory.service",
