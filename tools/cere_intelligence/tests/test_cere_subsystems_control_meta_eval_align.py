@@ -737,14 +737,39 @@ def test_hygiene_timestamps_et_only():
 
 
 def test_hygiene_lazy_spine_and_namespace():
-    for mod in (alignment, control, evaluation, intuition, meta):
-        assert mod._spine is None
+    import subprocess
+
+    import tools.cere_intelligence.subsystems as pkg
+    mods = (alignment, control, evaluation, intuition, meta)
+    for mod in mods:
         assert mod.__name__.startswith("tools.cere_intelligence.subsystems.")
     sub = Path(alignment.__file__).parent
-    assert not (sub / "__init__.py").exists() and not (sub / "spine.py").exists()
-    import tools.cere_intelligence.subsystems as pkg
-    assert getattr(pkg, "__file__", None) is None
-    assert len(list(pkg.__path__)) == 1
+    if (sub / "spine.py").exists():
+        import tools.cere_intelligence.subsystems.spine as spine_mod
+
+        for mod in mods:
+            assert mod._spine is spine_mod
+            assert mod._spine.__name__ == "tools.cere_intelligence.subsystems.spine"
+        assert len(list(pkg.__path__)) == 1
+        assert (sub / "__init__.py").exists()
+    else:
+        assert all(mod._spine is None for mod in mods)
+
+    # Masked spine: every module imports cleanly and falls back to ``_spine is None``.
+    repo_root = Path(__file__).resolve().parents[3]
+    code = (
+        "import sys\n"
+        "sys.modules['tools.cere_intelligence.subsystems.spine'] = None\n"
+        "from tools.cere_intelligence.subsystems import alignment, control, evaluation, intuition, meta\n"
+        "mods = (alignment, control, evaluation, intuition, meta)\n"
+        "assert all(m._spine is None for m in mods), [m._spine for m in mods]\n"
+        "print('ok')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=repo_root, capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"
 
 
 # ======================= FAIL-CLOSED HARDENING =======================

@@ -58,7 +58,7 @@ globals().pop("spine", None)
 #: The four foundational subsystems shipped together with the spine.
 FOUNDATIONAL_SUBSYSTEMS: tuple[str, ...] = ("concepts", "semantics", "representation", "multimodal")
 
-#: Every subsystem across the CERE architecture (15 modules).
+#: Every horizontal subsystem across the CERE architecture (35 modules).
 ALL_SUBSYSTEM_NAMES: tuple[str, ...] = (
     "concepts",
     "semantics",
@@ -75,7 +75,30 @@ ALL_SUBSYSTEM_NAMES: tuple[str, ...] = (
     "control",
     "evaluation",
     "alignment",
+    "archaeology",
+    "decompile",
+    "localization",
+    "reconstruct",
+    "fusion",
+    "interference",
+    "dependencies",
+    "minimality",
+    "dynamics",
+    "plasticity",
+    "robustness",
+    "composition",
+    "equivalence",
+    "discovery",
+    "synthesis",
+    "attribution",
+    "preservation",
+    "economics",
+    "portability",
+    "observability",
 )
+
+#: Alias of :data:`ALL_SUBSYSTEM_NAMES`.
+SUBSYSTEM_MODULES: tuple[str, ...] = ALL_SUBSYSTEM_NAMES
 
 _PACKAGE = __name__
 
@@ -128,9 +151,45 @@ def __dir__() -> list[str]:
 __all__ = [
     "FOUNDATIONAL_SUBSYSTEMS",
     "ALL_SUBSYSTEM_NAMES",
+    "SUBSYSTEM_MODULES",
     "list_installed_subsystems",
     "load_subsystem",
     "spine",
+    "concepts",
+    "semantics",
+    "representation",
+    "multimodal",
+    "worldmodel",
+    "spatiotemporal",
+    "social",
+    "learning",
+    "abstraction",
+    "creativity",
+    "intuition",
+    "meta",
+    "control",
+    "evaluation",
+    "alignment",
+    "archaeology",
+    "decompile",
+    "localization",
+    "reconstruct",
+    "fusion",
+    "interference",
+    "dependencies",
+    "minimality",
+    "dynamics",
+    "plasticity",
+    "robustness",
+    "composition",
+    "equivalence",
+    "discovery",
+    "synthesis",
+    "attribution",
+    "preservation",
+    "economics",
+    "portability",
+    "observability",
     "BEHAVIORAL_STAGES", "BLOCKED_PROD_IDENTIFIERS", "CAUSAL_STAGES", "ET_ZONE", "EXTRACTION_STAGES",
     "FAMILY_TO_LAYER", "INTELLIGENCE_FAMILIES", "INTELLIGENCE_LAYERS", "PROD_PORT", "STATIC_STAGES",
     "AssetIntegrityError", "CausalEvidenceStatus", "CommonExtractionEngine", "DimensionProfile",

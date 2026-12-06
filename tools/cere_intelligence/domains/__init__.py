@@ -12,17 +12,41 @@ from types import ModuleType
 
 from . import domain_sdk, finance_quant_lab
 
-_OPTIONAL_LABS: tuple[str, ...] = ("cybersecurity_lab", "biology_lab")
+#: Every vertical domain lab (20). ``finance_quant_lab`` is imported eagerly; the rest lazily.
+ALL_DOMAIN_LABS: tuple[str, ...] = (
+    "finance_quant_lab",
+    "cybersecurity_lab",
+    "biology_lab",
+    "medicine_lab",
+    "chemistry_lab",
+    "physics_lab",
+    "earth_sciences_lab",
+    "software_lab",
+    "engineering_lab",
+    "mathematics_lab",
+    "ai_research_lab",
+    "robotics_lab",
+    "energy_lab",
+    "logistics_lab",
+    "business_lab",
+    "law_lab",
+    "economics_lab",
+    "education_lab",
+    "history_lab",
+    "psychology_lab",
+)
+_OPTIONAL_LABS: tuple[str, ...] = tuple(name for name in ALL_DOMAIN_LABS if name != "finance_quant_lab")
 
 __all__ = [
+    "ALL_DOMAIN_LABS",
     "available_domain_labs",
     "domain_sdk",
-    "finance_quant_lab",
+    *ALL_DOMAIN_LABS,
 ]
 
 
 def __getattr__(name: str) -> ModuleType:
-    """Lazily import optional lab modules (``cybersecurity_lab``, ``biology_lab``)."""
+    """Lazily import optional lab modules (every entry of :data:`_OPTIONAL_LABS`)."""
     if name in _OPTIONAL_LABS:
         qualified = f"{__name__}.{name}"
         try:
@@ -38,8 +62,12 @@ def __getattr__(name: str) -> ModuleType:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(ALL_DOMAIN_LABS))
+
+
 def available_domain_labs() -> list[str]:
-    """Return installed lab module names (``finance_quant_lab`` is always present)."""
+    """Return installed lab module names in :data:`ALL_DOMAIN_LABS` order (finance is always present)."""
     labs = ["finance_quant_lab"]
     for name in _OPTIONAL_LABS:
         try:

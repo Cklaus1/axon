@@ -83,6 +83,40 @@ def test_lazy_optional_lab_import_caches(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delitem(vars(domains), "cybersecurity_lab", raising=False)
 
 
+def test_all_twenty_domain_labs_discoverable() -> None:
+    expected = (
+        "finance_quant_lab",
+        "cybersecurity_lab",
+        "biology_lab",
+        "medicine_lab",
+        "chemistry_lab",
+        "physics_lab",
+        "earth_sciences_lab",
+        "software_lab",
+        "engineering_lab",
+        "mathematics_lab",
+        "ai_research_lab",
+        "robotics_lab",
+        "energy_lab",
+        "logistics_lab",
+        "business_lab",
+        "law_lab",
+        "economics_lab",
+        "education_lab",
+        "history_lab",
+        "psychology_lab",
+    )
+    assert domains.ALL_DOMAIN_LABS == expected
+    assert len(set(expected)) == 20
+    available = domains.available_domain_labs()
+    for name in expected:
+        assert name in domains.ALL_DOMAIN_LABS
+        assert name in domains.__all__
+        assert name in available
+        assert name in dir(domains)
+        assert getattr(domains, name).__name__ == f"{domains.__name__}.{name}"
+
+
 def test_unknown_attribute_raises_attribute_error() -> None:
     with pytest.raises(AttributeError):
         domains.not_a_lab  # noqa: B018

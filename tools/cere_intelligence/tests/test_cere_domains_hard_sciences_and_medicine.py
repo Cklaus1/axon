@@ -1296,13 +1296,34 @@ def test_all_four_labs_export_into_one_registry_with_distinct_ids() -> None:
 
 
 def test_zero_conflict_module_isolation() -> None:
-    """All four science labs exist as standalone modules without mutating core SDK contracts."""
+    """All four science labs exist as standalone modules, lazily exported, without mutating core SDK contracts."""
+    import ast
+
+    from tools.cere_intelligence import domains
+
+    stems = ("medicine_lab", "chemistry_lab", "physics_lab", "earth_sciences_lab")
     root = _REPO_ROOT / "tools" / "cere_intelligence" / "domains"
-    for stem in ("medicine_lab", "chemistry_lab", "physics_lab", "earth_sciences_lab"):
+    for stem in stems:
         assert (root / f"{stem}.py").is_file()
+
+    # Not eagerly imported: no top-level import statement in ``__init__`` pulls in these labs.
     init_text = (root / "__init__.py").read_text()
-    for stem in ("medicine_lab", "chemistry_lab", "physics_lab", "earth_sciences_lab"):
-        assert stem not in init_text
+    eager: set[str] = set()
+    for node in ast.parse(init_text).body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                eager.update(alias.name.split("."))
+        elif isinstance(node, ast.ImportFrom):
+            eager.update((node.module or "").split("."))
+            eager.update(alias.name for alias in node.names)
+    for stem in stems:
+        assert stem not in eager, stem
+
+    # Cleanly discoverable via the lazy registry.
+    available = domains.available_domain_labs()
+    for stem in stems:
+        assert stem in domains.ALL_DOMAIN_LABS, stem
+        assert stem in available, stem
     assert len(sdk.CANONICAL_20_DOMAINS) == 20
 
 
