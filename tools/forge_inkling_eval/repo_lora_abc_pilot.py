@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ sys.path.insert(0, str(CERE_ROOT / "scripts" / "native"))
 sys.path.insert(0, str(CERE_ROOT / "scripts" / "prod"))
 sys.path.insert(0, str(CERE_ROOT / "scripts"))
 
+import bench_backend  # noqa: E402
 import native_backend  # noqa: E402
 import native_dev  # noqa: E402
 import native_parity  # noqa: E402
@@ -208,7 +210,16 @@ def _http_json(method: str, url: str, body: dict[str, Any] | None, token: str, t
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, (json.loads(raw) if raw.strip() else {})
+            if not raw.strip():
+                return resp.status, {}
+            try:
+                parsed = json.loads(raw)
+                return resp.status, (parsed if isinstance(parsed, dict) else {"value": parsed})
+            except ValueError:
+                return resp.status, {"text": raw.strip()[:300]}
+    except urllib.error.HTTPError as exc:
+        err_raw = exc.read().decode("utf-8", errors="replace")[:300]
+        return exc.code, {"error": err_raw}
     except Exception as exc:
         return 0, {"error": str(exc)[:300]}
 
@@ -443,7 +454,7 @@ def main() -> int:
         extra_mounts=((str(args.adapters_root.resolve()), adapter_mount_dst, True),),
     )
 
-    lock = native_dev.acquire_dev_lock()
+    lock = bench_backend.take_lock()
     server = None
     try:
         print(f"[repo-lora-pilot] Starting GPU 0 cered -v50 with adapters mounted from {args.adapters_root}...", flush=True)
@@ -514,6 +525,7 @@ def main() -> int:
     finally:
         if server is not None:
             native_backend.stop(native_dev.run_command)
+        lock.close()
 
 
 if __name__ == "__main__":
