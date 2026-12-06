@@ -46,6 +46,8 @@ class NanoGPTSpeedrunConfig:
     use_value_embeds: bool = False
     logit_softcap: float | None = None
     use_zero_init_out: bool = False
+    # Optional 2025/2026 sliding-window attention (modded-nanogpt speedrun); None = full causal
+    sliding_window: int | None = None
 
     @classmethod
     def from_preset(cls, preset: str, **kwargs: Any) -> "NanoGPTSpeedrunConfig":
@@ -60,6 +62,7 @@ class NanoGPTSpeedrunConfig:
                 use_value_embeds=True,
                 logit_softcap=30.0,
                 use_zero_init_out=True,
+                sliding_window=64,
                 **kwargs,
             )
         raise ValueError(f"Unknown arch preset: {preset!r} (expected 'vanilla' or 'nanogpt-speedrun')")
@@ -80,6 +83,8 @@ class NanoGPTSpeedrunConfig:
             feats.append(f"logit_softcap={self.logit_softcap}")
         if self.use_zero_init_out:
             feats.append("zero_init_out")
+        if self.sliding_window is not None:
+            feats.append(f"sliding_window={self.sliding_window}")
         return feats
 
 
@@ -136,7 +141,12 @@ def build_speedrun_model(cfg: NanoGPTSpeedrunConfig, training_mode: str = "scrat
                 nn.init.zeros_(self.o_proj.weight)
             self.ve_lambda = nn.Parameter(torch.tensor(0.5)) if cfg.use_value_embeds else None
 
-        def forward(self, x: torch.Tensor, ve: torch.Tensor | None = None) -> torch.Tensor:
+        def forward(
+            self,
+            x: torch.Tensor,
+            ve: torch.Tensor | None = None,
+            window_size: int | None = None,
+        ) -> torch.Tensor:
             B, T, C = x.shape
             q, k, v = self.qkv(x).chunk(3, dim=-1)
             q = q.view(B, T, cfg.n_head, head_dim).transpose(1, 2)
@@ -149,7 +159,12 @@ def build_speedrun_model(cfg: NanoGPTSpeedrunConfig, training_mode: str = "scrat
                 q, k = _rms_norm(q), _rms_norm(k)
             if cfg.use_rope:
                 q, k = _apply_rope(q), _apply_rope(k)
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            if window_size is not None and window_size < T:
+                pos = torch.arange(T, device=x.device)
+                mask = (pos[:, None] >= pos[None, :]) & ((pos[:, None] - pos[None, :]) < window_size)
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
+            else:
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             y = y.transpose(1, 2).contiguous().view(B, T, C)
             return self.o_proj(y)
 
@@ -172,8 +187,13 @@ def build_speedrun_model(cfg: NanoGPTSpeedrunConfig, training_mode: str = "scrat
             self.attn = CausalAttn()
             self.mlp = MLP()
 
-        def forward(self, x: torch.Tensor, ve: torch.Tensor | None = None) -> torch.Tensor:
-            x = x + self.attn(_rms_norm(x), ve=ve)
+        def forward(
+            self,
+            x: torch.Tensor,
+            ve: torch.Tensor | None = None,
+            window_size: int | None = None,
+        ) -> torch.Tensor:
+            x = x + self.attn(_rms_norm(x), ve=ve, window_size=window_size)
             x = x + self.mlp(_rms_norm(x))
             return x
 
@@ -222,7 +242,14 @@ def build_speedrun_model(cfg: NanoGPTSpeedrunConfig, training_mode: str = "scrat
                 if self.skip_weights is not None and idx >= self.half and skips:
                     w = self.skip_weights[idx - self.half]
                     x = x + w * skips.pop()
-                x = blk(x, ve=self._ve_for_layer(idx, ids))
+                # Long-short alternating windows: sliding_window on even layers, full causal on odd
+                # layers and the final layer
+                window_size = (
+                    self.cfg.sliding_window
+                    if self.cfg.sliding_window is not None and idx % 2 == 0 and idx < len(self.blocks) - 1
+                    else None
+                )
+                x = blk(x, ve=self._ve_for_layer(idx, ids), window_size=window_size)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
             logits = self.lm_head(_rms_norm(x))
@@ -252,7 +279,7 @@ class _SelfTest(unittest.TestCase):
         # 2. Scratch draft / verifier modes allow full nanogpt-speedrun preset
         ok_scratch = validate_training_mode("scratch_draft", speed_cfg)
         self.assertTrue(ok_scratch["allowed"])
-        self.assertEqual(len(ok_scratch["active_features"]), 7)
+        self.assertEqual(len(ok_scratch["active_features"]), 8)
 
         # 3. Real forward/backward check if torch is installed (runs in system/venv python)
         try:

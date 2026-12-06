@@ -43,6 +43,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nanogpt_speedrun_arch as ng_arch  # noqa: E402
+import trainbench_telemetry as tb_telem  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
@@ -379,17 +380,34 @@ def run_track_b_scratch_benchmark(
         y = torch.stack([buf[i + 1 : i + 1 + seq_len] for i in idx])
         return x, y
 
-    def _zeropower_ns5(G: torch.Tensor) -> torch.Tensor:
-        a, b, c = (3.4445, -4.7750, 2.0315)
+    # Polar Express 5-step polynomial schedule (ICLR 2026, NoahAmsel et al.): precomputed d=5
+    # quintic coefficients for unit target spectrum, best-tuned \ell = 1e-3 composition.
+    _POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
+        (8.28721201814563 / 1.01, -23.595886519098837 / 1.01**3, 17.300387312530933 / 1.01**5),
+        (4.107059111542203 / 1.01, -2.9478499167379106 / 1.01**3, 0.5448431082926601 / 1.01**5),
+        (3.9486908534822946 / 1.01, -2.908902115962949 / 1.01**3, 0.5518191394370137 / 1.01**5),
+        (3.3184196573706015 / 1.01, -2.488488024314874 / 1.01**3, 0.51004894012372 / 1.01**5),
+        (2.300652019954817 / 1.01, -1.6689039845747493 / 1.01**3, 0.4188073119525673 / 1.01**5),
+    )
+
+    def _polar_express_ns5(G: torch.Tensor) -> torch.Tensor:
+        """Polar Express 5-step orthogonalization (a, b, c quintic coefficients per step)."""
+        # Reference: The Polar Express, ICLR 2026 (arXiv:2505.16932v5); quintic coefficients for
+        # unit target spectrum, \ell = 1e-3 composition (see _POLAR_EXPRESS_COEFFS above).
+
         X = G.float()
         tr = X.shape[0] > X.shape[1]
         if tr:
             X = X.T
-        X = X / (X.norm() + 1e-7)
-        for _ in range(5):
+        X = X / (X.norm() * 1.01 + 1e-7)  # numerical stability factor from Section 3.4
+        for a, b, c in _POLAR_EXPRESS_COEFFS:
             A = X @ X.T
-            X = a * X + (b * A + c * (A @ A)) @ X
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
         return (X.T if tr else X).to(G.dtype)
+
+    # Back-compat alias kept so any external callers still resolve.
+    _zeropower_ns5 = _polar_express_ns5
 
     def _run_variant(name: str, cfg: ng_arch.NanoGPTSpeedrunConfig, use_muon_wsd: bool) -> dict[str, Any]:
         torch.manual_seed(seed)
@@ -400,6 +418,7 @@ def run_track_b_scratch_benchmark(
         if use_muon_wsd:
             opt_other = torch.optim.AdamW(other_params, lr=8e-3, weight_decay=0.0)
             mom_bufs: dict[int, torch.Tensor] = {}
+            sec_bufs: dict[int, torch.Tensor] = {}
         else:
             opt_all = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.01)
 
@@ -418,42 +437,72 @@ def run_track_b_scratch_benchmark(
             return round(sum(losses) / len(losses), 5)
 
         init_val = _eval_val()
+        trace_path = tb_telem.DEFAULT_TRACES_DIR / f"track_b_{profile}_{name}.jsonl"
+        if trace_path.is_file():
+            trace_path.unlink()
+        tracker = tb_telem.NanoGPTTelemetryTracker(
+            trace_path, peer=name, run_id=f"{profile}_{device}", active_params=float(n_params), device=device
+        )
         t0 = time.perf_counter()
         if dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats(dev)
 
         tokens_seen = 0
         for s in range(steps):
-            x, y = _batch(train_t, g_tr)
-            _, loss = model(x, y)
-            loss.backward()
+            tracker.begin_step()
+            with tracker.phase("data"):
+                x, y = _batch(train_t, g_tr)
+            with tracker.phase("forward"):
+                _, loss = model(x, y)
+            with tracker.phase("backward"):
+                loss.backward()
             tokens_seen += batch_size * seq_len
-            if use_muon_wsd:
-                decay_start = max(1, int(steps * 0.75))
-                scale = 1.0 if s < decay_start else max(0.1, 1.0 - (s - decay_start + 1) / max(1, steps - decay_start))
-                lr_m = 0.04 * scale
-                for g_opt in opt_other.param_groups:
-                    g_opt["lr"] = 8e-3 * scale
-                with torch.no_grad():
-                    for p in mat_params:
-                        if p.grad is None:
-                            continue
-                        pid = id(p)
-                        buf = mom_bufs.get(pid)
-                        if buf is None:
-                            buf = mom_bufs[pid] = torch.zeros_like(p.grad)
-                        buf.lerp_(p.grad, 0.05)
-                        upd = _zeropower_ns5(p.grad.lerp(buf, 0.95))
-                        upd = upd * math.sqrt(max(1.0, p.shape[0] / max(1, p.shape[1])))
-                        mask = (upd * p > 0).to(p.dtype)
-                        p.addcmul_(p, mask, value=-lr_m * 0.01)
-                        p.add_(upd, alpha=-lr_m)
-                        p.grad = None
-                opt_other.step()
-                opt_other.zero_grad(set_to_none=True)
-            else:
-                opt_all.step()
-                opt_all.zero_grad(set_to_none=True)
+            step_lr = 3e-3
+            with tracker.phase("optimizer"):
+                if use_muon_wsd:
+                    decay_start = max(1, int(steps * 0.75))
+                    scale = 1.0 if s < decay_start else max(0.1, 1.0 - (s - decay_start + 1) / max(1, steps - decay_start))
+                    lr_m = 0.04 * scale
+                    step_lr = lr_m
+                    for g_opt in opt_other.param_groups:
+                        g_opt["lr"] = 8e-3 * scale
+                    with torch.no_grad():
+                        for p in mat_params:
+                            if p.grad is None:
+                                continue
+                            pid = id(p)
+                            buf = mom_bufs.get(pid)
+                            if buf is None:
+                                buf = mom_bufs[pid] = torch.zeros_like(p.grad)
+                            buf.lerp_(p.grad, 0.05)
+                            upd = _polar_express_ns5(p.grad.lerp(buf, 0.95))
+                            # NorMuon row-wise second-moment normalization (beta2=0.95):
+                            # vt <- beta2 * vt + (1 - beta2) * mean_cols(upd^2)
+                            vt = sec_bufs.get(pid)
+                            if vt is None:
+                                vt = sec_bufs[pid] = torch.zeros(p.shape[0], 1, device=p.device, dtype=p.dtype)
+                            row_sq = (upd * upd).mean(dim=1, keepdim=True)  # [m, 1]
+                            vt.lerp_(row_sq, 0.05)  # beta2 = 0.95 EMA
+                            pre_norm = upd.norm()  # pre-normalization Frobenius norm
+                            step_size = 1.0 / (vt.sqrt() + 1e-10)  # upstream NorMuon step size
+                            upd = upd * step_size
+                            upd = upd * (pre_norm / upd.norm().clamp_min(1e-10))  # preserve Frobenius norm
+                            upd = upd * math.sqrt(max(1.0, p.shape[0] / max(1, p.shape[1])))
+                            mask = (upd * p > 0).to(p.dtype)
+                            p.addcmul_(p, mask, value=-lr_m * 0.01)
+                            p.add_(upd, alpha=-lr_m)
+                            p.grad = None
+                    opt_other.step()
+                    opt_other.zero_grad(set_to_none=True)
+                else:
+                    opt_all.step()
+                    opt_all.zero_grad(set_to_none=True)
+            tracker.end_step(
+                step=s + 1,
+                real_tokens=batch_size * seq_len,
+                train_loss=float(loss.detach()),
+                lr=step_lr,
+            )
 
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)

@@ -36,6 +36,7 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("repo_lora_autoresearch_selftest", [sys.executable, "repo_lora_autoresearch.py", "--self-test"]),
     ("nanogpt_speedrun_arch_selftest", [sys.executable, "nanogpt_speedrun_arch.py", "--self-test"]),
     ("trainbench_selftest", [sys.executable, "trainbench.py", "--self-test"]),
+    ("trainbench_telemetry_selftest", [sys.executable, "trainbench_telemetry.py", "--self-test"]),
 ]
 
 
