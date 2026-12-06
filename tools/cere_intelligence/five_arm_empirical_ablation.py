@@ -44,6 +44,7 @@ import hmac
 import json
 import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -79,6 +80,25 @@ from tools.cere_intelligence.cere_math_mcp_server import (
     CereMathMCPServer,
     DEFAULT_SYNTHESIZED_TOOLS_MANIFEST,
     load_synthesized_tools_manifest,
+)
+from tools.cere_intelligence.holdout_b_and_pareto import (
+    build_cere_gold_100_holdout_b,
+    build_holdout_b_manifest,
+    compute_holdout_b_seal_digest,
+)
+
+BENCHMARK_GOLD_100 = "gold-100"
+BENCHMARK_HOLDOUT_B = "holdout-b"
+SUPPORTED_BENCHMARKS: tuple[str, ...] = (BENCHMARK_GOLD_100, BENCHMARK_HOLDOUT_B)
+DEFAULT_BOOTSTRAP_RESAMPLES = 10_000
+DEFAULT_BOOTSTRAP_SEED = 20261206
+DEFAULT_BH_FDR_ALPHA = 0.05
+REGRESSION_ROOT_CAUSES: tuple[str, ...] = (
+    "syntax",
+    "timeout",
+    "edge_case",
+    "security_truncation",
+    "tool_misuse",
 )
 
 SCHEMA_FIVE_ARM_ABLATION = "cere.intelligence.five_arm_empirical_ablation/v1"
@@ -297,6 +317,7 @@ def load_synthesized_tools_context(
         "tool_names": [t["name"] for t in tool_defs],
         "domains": sorted(tools_by_domain.keys()),
         "tools_by_domain": tools_by_domain,
+        "tool_registry": dict(tool_registry),
         "_mcp_server": mcp_server,
     }
 
@@ -319,10 +340,19 @@ def invoke_synthesized_tools_for_task(
     failing_code: str = "",
     error_summary: str = "",
 ) -> dict[str, Any]:
-    """Match & execute Keystone #1 synthesized MCP tools for ``task`` and build formal prompt guidance."""
+    """Match & execute Keystone #1 synthesized MCP tools for ``task`` in hardened sandbox.
+
+    Wave 14 upgrade: extracts structured arguments from the failing Turn-1 code/traceback
+    across the full 24-cluster catalog, executes the real synthesized tool in the hardened
+    sandbox, and injects the concrete JSON counterexample payload into the Turn-2 repair prompt.
+    """
     ctx = synth_ctx or {}
     tools_by_domain = ctx.get("tools_by_domain") or {}
+    tool_registry: dict[str, dict[str, Any]] = dict(ctx.get("tool_registry") or {})
     matched_records: list[dict[str, Any]] = list(tools_by_domain.get(task.track) or [])
+    matched_by_name: dict[str, dict[str, Any]] = {
+        str(r["name"]): r for r in matched_records if isinstance(r, dict) and r.get("name")
+    }
     mcp_server: CereMathMCPServer | None = ctx.get("_mcp_server")
 
     blocks: list[str] = []
@@ -331,9 +361,10 @@ def invoke_synthesized_tools_for_task(
     hits = 0
     live_counterexamples: list[dict[str, Any]] = []
 
-    # Optional Wave 2 (#1114): live argument extraction from failing Turn-1 snippet/traceback
+    # Wave 2 (#1114) & Wave 14: live argument extraction from failing Turn-1 snippet/traceback
     extracted_args_by_tool: dict[str, dict[str, Any]] = {}
-    if (failing_code or error_summary) and mcp_server is not None:
+    extracted_meta_by_tool: dict[str, dict[str, Any]] = {}
+    if failing_code or error_summary or task.prompt:
         try:
             from tools.cere_intelligence import autonomous_capability_synthesizer as _acs
 
@@ -349,11 +380,35 @@ def invoke_synthesized_tools_for_task(
                     t_args = item.get("arguments")
                     if t_name and isinstance(t_args, dict) and t_name not in extracted_args_by_tool:
                         extracted_args_by_tool[t_name] = t_args
+                        extracted_meta_by_tool[t_name] = {
+                            "extraction_source": str(item.get("extraction_source") or "structured_heuristic"),
+                            "confidence": float(item.get("confidence", 0.7)),
+                            "cluster_id": str(item.get("cluster_id") or ""),
+                        }
+                        # Also pull in exact matched tools from registry even if outside default domain list
+                        if t_name not in matched_by_name and t_name in tool_registry:
+                            rec_extra = tool_registry[t_name]
+                            matched_by_name[t_name] = rec_extra
+                            matched_records.insert(0, rec_extra)
         except Exception:
             extracted_args_by_tool = {}
+            extracted_meta_by_tool = {}
 
-    for rec in matched_records:
+    # Prioritize tools that had explicit extracted arguments from the failing Turn-1 snippet
+    ordered_records = sorted(
+        matched_records,
+        key=lambda r: (
+            0 if str(r.get("name")) in extracted_args_by_tool else 1,
+            -float((extracted_meta_by_tool.get(str(r.get("name"))) or {}).get("confidence", 0.0)),
+        ),
+    )
+
+    seen_tool_names: set[str] = set()
+    for rec in ordered_records:
         tool_name = str(rec["name"])
+        if tool_name in seen_tool_names:
+            continue
+        seen_tool_names.add(tool_name)
         matched_names.append(tool_name)
         schema = rec.get("inputSchema") or {}
         req_fields = schema.get("required") or []
@@ -361,6 +416,7 @@ def invoke_synthesized_tools_for_task(
         guidance = SYNTHESIZED_TOOL_HELPER_GUIDANCE.get(tool_name, "")
 
         oracle_summary = ""
+        from_failure = tool_name in extracted_args_by_tool
         probe_args = extracted_args_by_tool.get(tool_name) or _default_probe_args_for_synthesized_tool(rec)
         if mcp_server is not None and probe_args is not None:
             invoked += 1
@@ -368,14 +424,19 @@ def invoke_synthesized_tools_for_task(
                 call_out = mcp_server.call_tool(tool_name, probe_args)
                 if call_out.get("ok"):
                     hits += 1
-                    res_json = json.dumps(call_out.get("result"), ensure_ascii=False)
+                    res_obj = call_out.get("result")
+                    res_json = json.dumps(res_obj, ensure_ascii=False, sort_keys=True)
                     oracle_summary = f"\n  Verified tool-oracle check ({tool_name}): {res_json[:320]}"
-                    if tool_name in extracted_args_by_tool:
+                    if from_failure or failing_code or error_summary:
+                        meta = extracted_meta_by_tool.get(tool_name) or {}
                         live_counterexamples.append(
                             {
                                 "tool_name": tool_name,
+                                "cluster_id": meta.get("cluster_id") or str(rec.get("cluster_id") or ""),
+                                "extraction_source": meta.get("extraction_source") or "domain_probe",
                                 "arguments": probe_args,
-                                "result": call_out.get("result"),
+                                "result": res_obj,
+                                "sandbox": "cere_math_mcp_isolated_python3_I",
                             }
                         )
             except Exception:
@@ -407,6 +468,13 @@ def invoke_synthesized_tools_for_task(
             "Keystone #1 Verified Synthesized MCP Tool Specifications & Oracle Guidance:\n"
             + "\n".join(blocks)
         )
+    if live_counterexamples:
+        cex_json = json.dumps(live_counterexamples[:3], indent=2, sort_keys=True, ensure_ascii=False)
+        cex_block = (
+            "Concrete Keystone #1 Sandbox Counterexample (JSON):\n"
+            f"```json\n{cex_json}\n```"
+        )
+        prompt_section = f"{prompt_section}\n\n{cex_block}" if prompt_section else cex_block
 
     return {
         "matched_tools": matched_names,
@@ -620,6 +688,267 @@ def exact_mcnemar_two_sided(
         "n10_regressions": n10,
         "discordant_pairs": discordant,
         "mcnemar_exact_two_sided_p": round(p_value, 8),
+    }
+
+
+def paired_bootstrap_ci(
+    baseline_passed: Sequence[bool],
+    treatment_passed: Sequence[bool],
+    *,
+    n_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
+    ci_level: float = 0.95,
+    seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Compute exact seeded paired bootstrap confidence interval for `delta_pass@1`.
+
+    Uses exact paired multinomial resampling over per-task differences
+    `d_i = int(treatment_i) - int(baseline_i) in {-1, 0, +1}`, mathematically identical
+    to sampling `N` task pairs with replacement `B` times (`B=10000` default).
+    """
+    if len(baseline_passed) != len(treatment_passed):
+        raise ValueError(
+            f"Paired outcome length mismatch: {len(baseline_passed)} vs {len(treatment_passed)}"
+        )
+    n = len(baseline_passed)
+    b_resamples = max(100, int(n_resamples))
+    alpha = 1.0 - float(ci_level)
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"ci_level must be in (0, 1), got {ci_level}")
+    if n == 0:
+        return {
+            "point_estimate": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "ci_level": float(ci_level),
+            "n_resamples": b_resamples,
+            "seed": int(seed),
+            "excludes_zero": False,
+        }
+
+    n_minus = 0
+    n_zero = 0
+    n_plus = 0
+    for b, t in zip(baseline_passed, treatment_passed):
+        d = int(bool(t)) - int(bool(b))
+        if d < 0:
+            n_minus += 1
+        elif d > 0:
+            n_plus += 1
+        else:
+            n_zero += 1
+
+    point_est = (n_plus - n_minus) / n
+    if n_minus == 0 and n_plus == 0:
+        return {
+            "point_estimate": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "ci_level": float(ci_level),
+            "n_resamples": b_resamples,
+            "seed": int(seed),
+            "excludes_zero": False,
+        }
+
+    try:
+        import numpy as np  # type: ignore
+
+        rng = np.random.default_rng(int(seed))
+        probs = [n_minus / n, n_zero / n, n_plus / n]
+        draws = rng.multinomial(n, probs, size=b_resamples)
+        deltas = (draws[:, 2] - draws[:, 0]) / float(n)
+        lo = float(np.quantile(deltas, alpha / 2.0))
+        hi = float(np.quantile(deltas, 1.0 - alpha / 2.0))
+    except Exception:
+        py_rng = random.Random(int(seed))
+        diffs = [-1] * n_minus + [0] * n_zero + [1] * n_plus
+        samples: list[float] = []
+        for _ in range(b_resamples):
+            s = sum(diffs[py_rng.randrange(n)] for _ in range(n))
+            samples.append(s / n)
+        samples.sort()
+        lo_idx = max(0, min(b_resamples - 1, int(math.floor((alpha / 2.0) * (b_resamples - 1)))))
+        hi_idx = max(0, min(b_resamples - 1, int(math.ceil((1.0 - alpha / 2.0) * (b_resamples - 1)))))
+        lo = float(samples[lo_idx])
+        hi = float(samples[hi_idx])
+
+    return {
+        "point_estimate": round(point_est, 6),
+        "ci_low": round(lo, 6),
+        "ci_high": round(hi, 6),
+        "ci_level": float(ci_level),
+        "n_resamples": b_resamples,
+        "seed": int(seed),
+        "excludes_zero": bool(lo > 0.0 or hi < 0.0),
+    }
+
+
+def benjamini_hochberg_fdr(
+    p_values_by_arm: Mapping[str, float],
+    *,
+    alpha: float = DEFAULT_BH_FDR_ALPHA,
+) -> dict[str, dict[str, Any]]:
+    """Apply Benjamini-Hochberg step-up FDR correction across multiple treatment arms."""
+    if not p_values_by_arm:
+        return {}
+    items = sorted(
+        ((str(arm_id), max(0.0, min(1.0, float(p)))) for arm_id, p in p_values_by_arm.items()),
+        key=lambda kv: (kv[1], kv[0]),
+    )
+    m = len(items)
+    raw_q: list[float] = [min(1.0, (m / (idx + 1)) * p) for idx, (_, p) in enumerate(items)]
+    # Enforce monotonicity from largest rank down to smallest
+    adj_q = list(raw_q)
+    for i in range(m - 2, -1, -1):
+        adj_q[i] = min(adj_q[i], adj_q[i + 1])
+
+    out: dict[str, dict[str, Any]] = {}
+    for rank_idx, ((arm_id, p_raw), q_val) in enumerate(zip(items, adj_q), start=1):
+        bh_thresh = (rank_idx / m) * float(alpha)
+        out[arm_id] = {
+            "rank": rank_idx,
+            "m_hypotheses": m,
+            "raw_p": round(p_raw, 8),
+            "q_value": round(q_val, 8),
+            "bh_threshold": round(bh_thresh, 8),
+            "alpha": float(alpha),
+            "significant_fdr": bool(q_val <= float(alpha)),
+        }
+    return out
+
+
+def classify_regression_root_cause(
+    *,
+    status: str,
+    error_summary: str,
+    track: str = "",
+    conciseness_applied: bool = False,
+    synthesized_tools_invoked: int = 0,
+    code: str = "",
+) -> dict[str, Any]:
+    """Classify a task failure or regression into one of 5 canonical root causes.
+
+    Canonical categories (`REGRESSION_ROOT_CAUSES`):
+      - `timeout`: subprocess/wall timeout or deadline exceeded
+      - `security_truncation`: security track failure caused by conciseness/token truncation
+      - `tool_misuse`: failure after synthesized tool invocation with schema/arg/tool error
+      - `syntax`: Python SyntaxError/IndentationError, Rust compile error, or empty extracted code
+      - `edge_case`: logic/assertion/boundary/value/runtime mismatch
+    """
+    st = str(status or "").lower()
+    err = str(error_summary or "").lower()
+    combined = f"{st} {err}"
+    tr = str(track or "").strip()
+
+    if any(k in combined for k in ("timeout", "timed out", "deadline", "timelimit", "time_limit")):
+        return {"category": "timeout", "confidence": 0.96, "signal": "timeout_status_or_stderr"}
+
+    if tr == SECURITY_UNCONSTRAINED_TRACK and (
+        conciseness_applied
+        or any(
+            k in combined
+            for k in (
+                "truncat",
+                "max_tokens",
+                "incomplete",
+                "unexpected eof",
+                "empty_extracted_code",
+            )
+        )
+    ):
+        return {
+            "category": "security_truncation",
+            "confidence": 0.92,
+            "signal": "security_track_conciseness_or_truncation",
+        }
+
+    if int(synthesized_tools_invoked) > 0 and any(
+        k in combined
+        for k in (
+            "tool_misuse",
+            "tool_error",
+            "schema",
+            "counterexample",
+            "unexpected keyword argument",
+            "missing 1 required positional",
+            "keyerror",
+            "typeerror",
+            "mcp",
+        )
+    ):
+        return {
+            "category": "tool_misuse",
+            "confidence": 0.88,
+            "signal": "post_tool_invocation_contract_or_type_error",
+        }
+
+    if (
+        not str(code or "").strip()
+        and any(k in combined for k in ("empty", "compile", "syntax"))
+    ) or any(
+        k in combined
+        for k in (
+            "syntaxerror",
+            "indentationerror",
+            "taberror",
+            "rustc_compile",
+            "compile_error",
+            "compile_failed",
+            "cannot find",
+            "expected `;`",
+            "mismatched types",
+            "unterminated",
+            "unexpected eof",
+            "empty_extracted_code",
+            "parse_error",
+        )
+    ):
+        return {"category": "syntax", "confidence": 0.93, "signal": "syntax_or_compile_error"}
+
+    return {"category": "edge_case", "confidence": 0.85, "signal": "runtime_or_assertion_edge_case"}
+
+
+def compute_turn_marginal_roi(
+    task_rows: Sequence[Mapping[str, Any]],
+    *,
+    min_turn3_roi: float = 0.0,
+) -> dict[str, Any]:
+    """Compute Turn-2 vs Turn-3 marginal ROI (`ΔPass / extra-GPU-sec`) & per-task `pass / kTok`."""
+    eval_rows = [r for r in task_rows if not r.get("skipped")]
+    n_eval = max(len(eval_rows), 1)
+    t1_pass = sum(1 for r in eval_rows if r.get("turn1_passed"))
+    t2_rec = sum(1 for r in eval_rows if int(r.get("recovered_on_turn", 0)) == 2)
+    t3_rec = sum(1 for r in eval_rows if int(r.get("recovered_on_turn", 0)) == 3)
+    t2_gpu = sum(float(r.get("turn2_gpu_sec", 0.0)) for r in eval_rows)
+    t3_gpu = sum(float(r.get("turn3_gpu_sec", 0.0)) for r in eval_rows)
+
+    t2_delta = t2_rec / n_eval
+    t3_delta = t3_rec / n_eval
+    t2_roi = round(t2_delta / t2_gpu, 6) if t2_gpu > 0.0 else 0.0
+    t3_roi = round(t3_delta / t3_gpu, 6) if t3_gpu > 0.0 else 0.0
+
+    total_toks = sum(int(r.get("tokens_estimated", 0)) for r in eval_rows)
+    total_passed = sum(1 for r in eval_rows if r.get("passed"))
+    arm_pass_per_ktok = round(total_passed / max(total_toks / 1000.0, 1e-6), 6) if total_toks > 0 else 0.0
+    mean_task_pass_per_ktok = round(
+        sum(float(r.get("pass_per_ktok", 0.0)) for r in eval_rows) / n_eval,
+        6,
+    )
+    return {
+        "evaluated_tasks": len(eval_rows),
+        "turn1_pass_count": t1_pass,
+        "turn2_recoveries_exact": t2_rec,
+        "turn3_recoveries_exact": t3_rec,
+        "turn2_extra_gpu_sec": round(t2_gpu, 4),
+        "turn3_extra_gpu_sec": round(t3_gpu, 4),
+        "turn2_delta_pass_rate": round(t2_delta, 6),
+        "turn3_delta_pass_rate": round(t3_delta, 6),
+        "turn2_marginal_roi_delta_pass_per_gpu_sec": t2_roi,
+        "turn3_marginal_roi_delta_pass_per_gpu_sec": t3_roi,
+        "turn3_worthwhile": bool(t3_rec > 0 and t3_roi > float(min_turn3_roi)),
+        "total_tokens_estimated": total_toks,
+        "mean_tokens_per_task": round(total_toks / n_eval, 2),
+        "arm_pass_per_ktok": arm_pass_per_ktok,
+        "mean_task_pass_per_ktok": mean_task_pass_per_ktok,
     }
 
 
@@ -1332,8 +1661,14 @@ class ArmOutcome:
     turn1_pass_count: int = 0
     failure_gated_turn1_clean_tracks: list[str] = dataclasses.field(default_factory=list)
     turn2_recoveries: int = 0
+    turn3_recoveries: int = 0
+    turn2_counterexample_injections: int = 0
     replay_cache_hits: int = 0
     replay_cache_misses: int = 0
+    bootstrap_ci: dict[str, Any] = dataclasses.field(default_factory=dict)
+    bh_fdr: dict[str, Any] = dataclasses.field(default_factory=dict)
+    turn_roi: dict[str, Any] = dataclasses.field(default_factory=dict)
+    regression_root_causes: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1366,6 +1701,8 @@ def _eval_single_arm(
     arm_synth_invoked = 0
     arm_synth_hits = 0
     arm_turn2_recoveries = 0
+    arm_turn3_recoveries = 0
+    arm_turn2_cex_injections = 0
     arm_turn1_clean_tracks: set[str] = set()
     arm_cache_hits = 0
     arm_cache_misses = 0
@@ -1443,13 +1780,25 @@ def _eval_single_arm(
             arm_synth_hits += task_synth_hits
             turn1_passed = False
             turn2_recovered = False
+            turn3_recovered = False
+            recovered_on_turn = 0
+            turn1_gpu_sec = 0.0
+            turn2_gpu_sec = 0.0
+            turn3_gpu_sec = 0.0
+            task_tokens_est = max(
+                1,
+                (len(str(prompt_cfg["system_prompt"])) + len(str(prompt_cfg["user_prompt"]))) // 4,
+            )
+            task_turn2_counterexamples: list[dict[str, Any]] = []
             cached_turn2_synth_section: str | None = None
             replay_cache_hit = False
             turn1_code = ""
+            final_code = ""
 
             def _resolve_turn2_synth_section(fail_code: str = "", fail_err: str = "") -> str:
                 nonlocal turn2_synth_invoked, task_synth_invoked, task_synth_hits
                 nonlocal arm_synth_invoked, arm_synth_hits, cached_turn2_synth_section
+                nonlocal arm_turn2_cex_injections
                 if cached_turn2_synth_section is not None:
                     return cached_turn2_synth_section
                 sec = str(prompt_cfg.get("synthesized_prompt_section") or "")
@@ -1471,6 +1820,10 @@ def _eval_single_arm(
                     task_synth_hits += t2_hits
                     arm_synth_invoked += t2_inv
                     arm_synth_hits += t2_hits
+                    live_cexs = list(t2_info.get("live_counterexamples") or [])
+                    if live_cexs:
+                        task_turn2_counterexamples.extend(live_cexs)
+                        arm_turn2_cex_injections += len(live_cexs)
                     sec = str(t2_info.get("prompt_section") or "")
                 cached_turn2_synth_section = sec
                 return sec
@@ -1493,7 +1846,11 @@ def _eval_single_arm(
                     g_dict = cached_entry["grade"]
                     grade = GoldGradeResult(**g_dict)
                     turn1_passed = bool(grade.passed)
-                    model_gpu_sec += max(0.0, float(cached_entry.get("gen_ms", 0.0))) / 1000.0
+                    final_code = str(cached_entry.get("code") or "")
+                    t1_g = max(0.0, float(cached_entry.get("gen_ms", 0.0))) / 1000.0
+                    turn1_gpu_sec += t1_g
+                    model_gpu_sec += t1_g
+                    task_tokens_est += max(1, len(final_code) // 4)
                 else:
                     arm_cache_misses += 1
 
@@ -1501,47 +1858,77 @@ def _eval_single_arm(
                 if custom_arm_solver is not None:
                     code, gen_ms = custom_arm_solver(arm_id, task, None)
                     turn1_code = code
+                    final_code = code
+                    task_tokens_est += max(1, len(code) // 4)
                     grade = grade_gold_task(
                         task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                     )
                     turn1_passed = bool(grade.passed)
-                    model_gpu_sec += max(0.0, float(gen_ms)) / 1000.0
+                    t1_g = max(0.0, float(gen_ms)) / 1000.0
+                    turn1_gpu_sec += t1_g
+                    model_gpu_sec += t1_g
                     if uses_verifier_retry and not grade.passed and not grade.skipped:
                         for turn_num in range(2, max_turns + 1):
                             attempts = turn_num
-                            _resolve_turn2_synth_section(turn1_code, grade.error_summary or grade.status)
+                            sec_t2 = _resolve_turn2_synth_section(final_code, grade.error_summary or grade.status)
                             code2, gen_ms2 = custom_arm_solver(arm_id, task, grade.error_summary or grade.status)
+                            final_code = code2
+                            task_tokens_est += max(1, (len(sec_t2) + len(code2)) // 4)
                             grade = grade_gold_task(
                                 task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                             )
-                            model_gpu_sec += max(0.0, float(gen_ms2)) / 1000.0
+                            tn_g = max(0.0, float(gen_ms2)) / 1000.0
+                            if turn_num == 2:
+                                turn2_gpu_sec += tn_g
+                            elif turn_num == 3:
+                                turn3_gpu_sec += tn_g
+                            model_gpu_sec += tn_g
                             if grade.passed:
                                 turn2_recovered = True
+                                recovered_on_turn = turn_num
                                 arm_turn2_recoveries += 1
+                                if turn_num == 3:
+                                    turn3_recovered = True
+                                    arm_turn3_recoveries += 1
                                 break
                 elif mode == "offline":
                     code, sim_ms = _offline_candidate_for_arm(arm_id, task, idx, prior_error=None)
                     turn1_code = code
+                    final_code = code
                     gen_ms = sim_ms
+                    task_tokens_est += max(1, len(code) // 4)
                     grade = grade_gold_task(
                         task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                     )
                     turn1_passed = bool(grade.passed)
-                    model_gpu_sec += sim_ms / 1000.0
+                    t1_g = sim_ms / 1000.0
+                    turn1_gpu_sec += t1_g
+                    model_gpu_sec += t1_g
                     if uses_verifier_retry and not grade.passed and not grade.skipped:
                         for turn_num in range(2, max_turns + 1):
                             attempts = turn_num
-                            _resolve_turn2_synth_section(turn1_code, grade.error_summary or grade.status)
+                            sec_t2 = _resolve_turn2_synth_section(final_code, grade.error_summary or grade.status)
                             code2, sim_ms2 = _offline_candidate_for_arm(
                                 arm_id, task, idx, prior_error=grade.error_summary or grade.status
                             )
+                            final_code = code2
+                            task_tokens_est += max(1, (len(sec_t2) + len(code2)) // 4)
                             grade = grade_gold_task(
                                 task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                             )
-                            model_gpu_sec += sim_ms2 / 1000.0
+                            tn_g = sim_ms2 / 1000.0
+                            if turn_num == 2:
+                                turn2_gpu_sec += tn_g
+                            elif turn_num == 3:
+                                turn3_gpu_sec += tn_g
+                            model_gpu_sec += tn_g
                             if grade.passed:
                                 turn2_recovered = True
+                                recovered_on_turn = turn_num
                                 arm_turn2_recoveries += 1
+                                if turn_num == 3:
+                                    turn3_recovered = True
+                                    arm_turn3_recoveries += 1
                                 break
                 else:
                     assert client is not None
@@ -1557,7 +1944,11 @@ def _eval_single_arm(
                         temperature=temperature,
                     )
                     turn1_code = code
-                    model_gpu_sec += gen_ms / 1000.0
+                    final_code = code
+                    task_tokens_est += max(1, len(code) // 4)
+                    t1_g = gen_ms / 1000.0
+                    turn1_gpu_sec += t1_g
+                    model_gpu_sec += t1_g
                     grade = grade_gold_task(
                         task, code, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                     )
@@ -1565,12 +1956,12 @@ def _eval_single_arm(
 
                     # Arm 1, Arm 5, Arm 6 & Arm 7: verifier-feedback repair retry using REAL compiler/runtime stderr!
                     # For Arm 6 v3 & Arm 7, Turn 2+ fires ONLY on Turn-1 failure and injects the exact traceback
-                    # plus the matching Keystone #1 synthesized MCP tool spec & deterministic oracle output.
+                    # plus the matching Keystone #1 synthesized MCP tool spec & concrete JSON counterexample.
                     if uses_verifier_retry and not grade.passed and not grade.skipped:
                         for turn_num in range(2, max_turns + 1):
                             attempts = turn_num
                             synth_section = _resolve_turn2_synth_section(
-                                turn1_code, grade.error_summary or grade.status
+                                final_code, grade.error_summary or grade.status
                             )
                             synth_prefix = f"{synth_section}\n\n" if synth_section else ""
                             repair_prompt = (
@@ -1586,13 +1977,24 @@ def _eval_single_arm(
                                 max_tokens=max_toks,
                                 temperature=temperature,
                             )
-                            model_gpu_sec += gen_ms2 / 1000.0
+                            final_code = code2
+                            task_tokens_est += max(1, (len(repair_prompt) + len(code2)) // 4)
+                            tn_g = gen_ms2 / 1000.0
+                            if turn_num == 2:
+                                turn2_gpu_sec += tn_g
+                            elif turn_num == 3:
+                                turn3_gpu_sec += tn_g
+                            model_gpu_sec += tn_g
                             grade = grade_gold_task(
                                 task, code2, timeout_sec=subprocess_timeout_sec, rustc_bin=rustc_bin
                             )
                             if grade.passed:
                                 turn2_recovered = True
+                                recovered_on_turn = turn_num
                                 arm_turn2_recoveries += 1
+                                if turn_num == 3:
+                                    turn3_recovered = True
+                                    arm_turn3_recoveries += 1
                                 break
 
                 if arm_id == "arm0_base_inkling" and replay_cache is not None:
@@ -1608,6 +2010,22 @@ def _eval_single_arm(
 
             wall_task_ms = round((time.monotonic() - t_task0) * 1000.0, 3)
             latencies_ms.append(wall_task_ms)
+            pass_per_ktok = round(
+                (1.0 if grade.passed else 0.0) / max(task_tokens_est / 1000.0, 1e-6),
+                6,
+            )
+            failure_root_cause = (
+                None
+                if (grade.passed or grade.skipped)
+                else classify_regression_root_cause(
+                    status=grade.status,
+                    error_summary=grade.error_summary,
+                    track=task.track,
+                    conciseness_applied=conciseness_applied,
+                    synthesized_tools_invoked=task_synth_invoked,
+                    code=final_code,
+                )
+            )
             task_rows.append(
                 {
                     "task_id": task.task_id,
@@ -1619,6 +2037,13 @@ def _eval_single_arm(
                     "attempts": attempts,
                     "turn1_passed": turn1_passed,
                     "turn2_recovered": turn2_recovered,
+                    "turn3_recovered": turn3_recovered,
+                    "recovered_on_turn": recovered_on_turn,
+                    "turn1_gpu_sec": round(turn1_gpu_sec, 4),
+                    "turn2_gpu_sec": round(turn2_gpu_sec, 4),
+                    "turn3_gpu_sec": round(turn3_gpu_sec, 4),
+                    "tokens_estimated": int(task_tokens_est),
+                    "pass_per_ktok": pass_per_ktok,
                     "turn1_clean": turn1_clean,
                     "conciseness_applied": conciseness_applied,
                     "synthesized_tools_matched": task_synth_matched,
@@ -1626,6 +2051,8 @@ def _eval_single_arm(
                     "turn2_synthesized_tools_invoked": turn2_synth_invoked,
                     "synthesized_tools_invoked": task_synth_invoked,
                     "synthesized_tool_hits": task_synth_hits,
+                    "turn2_counterexamples": task_turn2_counterexamples,
+                    "failure_root_cause": failure_root_cause,
                     "replay_cache_hit": replay_cache_hit,
                     "latency_ms": wall_task_ms,
                     "verifier_latency_ms": grade.latency_ms,
@@ -1672,6 +2099,8 @@ def _eval_single_arm(
         if tr_rows:
             per_track[tr] = round(sum(1 for r in tr_rows if r["passed"]) / len(tr_rows), 6)
 
+    turn_roi = compute_turn_marginal_roi(task_rows)
+
     return ArmOutcome(
         arm_id=arm_id,
         label=ARM_LABELS[arm_id],
@@ -1694,8 +2123,11 @@ def _eval_single_arm(
         turn1_pass_count=turn1_pass_cnt,
         failure_gated_turn1_clean_tracks=sorted(arm_turn1_clean_tracks),
         turn2_recoveries=arm_turn2_recoveries,
+        turn3_recoveries=arm_turn3_recoveries,
+        turn2_counterexample_injections=arm_turn2_cex_injections,
         replay_cache_hits=arm_cache_hits,
         replay_cache_misses=arm_cache_misses,
+        turn_roi=turn_roi,
     )
 
 
@@ -1703,13 +2135,15 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
     """Render strictly Eastern Time Markdown report (`FIVE_ARM_ABLATION_REPORT.md`), ZERO UTC strings."""
     active_arms = [a for a in ALL_ARMS if a in results.get("arms", {})]
     arm_count = len(active_arms)
+    bench_label = str(results.get("benchmark_label") or "CERE-Gold-100")
+    split_name = str(results.get("split_name") or "Split-B")
     lines: list[str] = [
-        f"# CERE-Gold-100 Controlled {arm_count}-Arm Empirical Ablation Report",
+        f"# {bench_label} Controlled {arm_count}-Arm Empirical Ablation Report",
         "",
         f"- **Generated (ET):** `{results['generated_at_et']}`",
         f"- **Mode:** `{results['mode']}`",
         f"- **Endpoint:** `{results['dev_base_url']}` (`{results['model_id']}`)",
-        f"- **Benchmark:** `CERE-Gold-100` (subset `{results['subset_size']}/{results['full_suite_size']}`)",
+        f"- **Benchmark:** `{bench_label}` (`{split_name}`, subset `{results['subset_size']}/{results['full_suite_size']}`)",
         f"- **Immutable Suite Seal (SHA-256):** `{results['gold_100_seal_digest']}`",
         f"- **rustc Available:** `{results['rustc_available']}`",
         f"- **Arm 5 Included (`{ARM5_ID}`):** `{ARM5_ID in active_arms}` (conciseness strictly OFF on `{SECURITY_UNCONSTRAINED_TRACK}`)",
@@ -1719,22 +2153,32 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         "",
         f"## 1. Head-to-Head {arm_count}-Arm Summary (vs Baseline)",
         "",
-        "| Arm | pass@1 | Pass/Eval | Delta pass@1 | GPU-sec | Delta/GPU-hr | McNemar p (2-sided) | Wins/Reg | Verdict |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Arm | pass@1 | Pass/Eval | Delta pass@1 | 95% Bootstrap CI | GPU-sec | Delta/GPU-hr | McNemar p | BH-FDR q | pass/kTok | Wins/Reg | Verdict |",
+        "| --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for arm_id in active_arms:
         arm = results["arms"][arm_id]
         mc = arm.get("mcnemar") or {}
         pr = arm.get("pruning") or {}
+        bci = arm.get("bootstrap_ci") or {}
+        fdr = arm.get("bh_fdr") or {}
+        troi = arm.get("turn_roi") or {}
         wins = mc.get("n01_wins", 0)
         regs = mc.get("n10_regressions", 0)
         pval = mc.get("mcnemar_exact_two_sided_p", 1.0)
+        qval = fdr.get("q_value", pval)
+        ci_str = (
+            f"[{bci.get('ci_low', 0.0):+.4f}, {bci.get('ci_high', 0.0):+.4f}]"
+            if bci
+            else "n/a"
+        )
+        pkt = float(troi.get("arm_pass_per_ktok", 0.0))
         verdict = pr.get("verdict", "BASELINE")
         lines.append(
             f"| `{arm_id}` | `{arm['pass_at_1']:.4f}` | `{arm['pass_count']}/{arm['evaluated']}` | "
-            f"`{arm['delta_pass_at_1']:+.4f}` | `{arm['gpu_seconds']:.2f}` | "
-            f"`{arm['delta_pass_at_1_per_gpu_hr']:+.4f}` | `{pval:.6f}` | "
-            f"`+{wins}/-{regs}` | **{verdict}** |"
+            f"`{arm['delta_pass_at_1']:+.4f}` | `{ci_str}` | `{arm['gpu_seconds']:.2f}` | "
+            f"`{arm['delta_pass_at_1_per_gpu_hr']:+.4f}` | `{pval:.6f}` | `{qval:.6f}` | "
+            f"`{pkt:.3f}` | `+{wins}/-{regs}` | **{verdict}** |"
         )
 
     lines.extend(
@@ -1869,10 +2313,55 @@ def _parse_arms_filter(
     return tuple(deduped)
 
 
+def _summarize_paired_regression_root_causes(
+    baseline_rows: Sequence[Mapping[str, Any]],
+    treatment_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize paired regressions (baseline passed, treatment failed) by canonical root cause."""
+    base_passed = {
+        str(r.get("task_id")): bool(r.get("passed"))
+        for r in baseline_rows
+        if not r.get("skipped")
+    }
+    counts: dict[str, int] = {cat: 0 for cat in REGRESSION_ROOT_CAUSES}
+    regressed_tasks: list[dict[str, Any]] = []
+    for r in treatment_rows:
+        if r.get("skipped"):
+            continue
+        tid = str(r.get("task_id"))
+        if base_passed.get(tid, False) and not bool(r.get("passed")):
+            rc = r.get("failure_root_cause") or classify_regression_root_cause(
+                status=str(r.get("status") or ""),
+                error_summary=str(r.get("error_summary") or ""),
+                track=str(r.get("track") or ""),
+                conciseness_applied=bool(r.get("conciseness_applied")),
+                synthesized_tools_invoked=int(r.get("synthesized_tools_invoked", 0)),
+            )
+            cat = str(rc.get("category") or "edge_case")
+            if cat not in counts:
+                cat = "edge_case"
+            counts[cat] += 1
+            regressed_tasks.append(
+                {
+                    "task_id": tid,
+                    "track": str(r.get("track") or ""),
+                    "category": cat,
+                    "signal": str(rc.get("signal") or ""),
+                    "status": str(r.get("status") or ""),
+                }
+            )
+    return {
+        "total_regressions": len(regressed_tasks),
+        "counts": counts,
+        "regressed_tasks": regressed_tasks,
+    }
+
+
 def run_five_arm_ablation(
     *,
     out_dir: Path | str,
     mode: str = "offline",
+    benchmark: str = BENCHMARK_GOLD_100,
     subset_size: int = 20,
     dev_base_url: str = DEFAULT_DEV_BASE_URL,
     model_id: str = DEFAULT_DEV_MODEL_ID,
@@ -1893,21 +2382,45 @@ def run_five_arm_ablation(
     replay_cache_dir: Path | str | None = None,
     model_sha: str | None = None,
     temperature: float = 0.0,
+    bootstrap_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    bh_fdr_alpha: float = DEFAULT_BH_FDR_ALPHA,
     refusal_leakage_by_arm: Mapping[str, float] | None = None,
     promotion_signing_key: str = DEFAULT_PROMOTION_SIGNING_KEY,
     custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None = None,
     tasks_override: Sequence[GoldTask] | None = None,
 ) -> dict[str, Any]:
-    """Run controlled multi-arm empirical ablation (Arms 0..7) on CERE-Gold-100."""
+    """Run controlled multi-arm empirical ablation (Arms 0..7) on CERE-Gold-100 or Holdout-B (Split-C)."""
     if mode not in ("live", "offline"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'live' or 'offline'")
+    if benchmark not in SUPPORTED_BENCHMARKS:
+        raise ValueError(
+            f"Unsupported benchmark {benchmark!r}; expected one of {list(SUPPORTED_BENCHMARKS)}"
+        )
 
     out_path = Path(out_dir)
     validate_ablation_safety(urls=[dev_base_url], write_paths=[out_path])
 
-    full_suite = tuple(tasks_override) if tasks_override is not None else build_cere_gold_100()
+    if tasks_override is not None:
+        full_suite = tuple(tasks_override)
+        seal = compute_gold_100_seal_digest(full_suite)
+        manifest_obj = build_gold_100_manifest(full_suite)
+        benchmark_label = "CERE-Gold-100-Holdout-B" if benchmark == BENCHMARK_HOLDOUT_B else "CERE-Gold-100"
+        split_name = "Split-C" if benchmark == BENCHMARK_HOLDOUT_B else "Split-B"
+    elif benchmark == BENCHMARK_HOLDOUT_B:
+        full_suite = build_cere_gold_100_holdout_b()
+        seal = compute_holdout_b_seal_digest(full_suite)
+        manifest_obj = build_holdout_b_manifest(full_suite)
+        benchmark_label = "CERE-Gold-100-Holdout-B"
+        split_name = "Split-C"
+    else:
+        full_suite = build_cere_gold_100()
+        seal = compute_gold_100_seal_digest(full_suite)
+        manifest_obj = build_gold_100_manifest(full_suite)
+        benchmark_label = "CERE-Gold-100"
+        split_name = "Split-B"
+
     eval_tasks = select_stratified_subset(full_suite, subset_size=subset_size)
-    seal = compute_gold_100_seal_digest(full_suite)
     rustc_bin = find_rustc_binary()
 
     l5_ctx = load_l5_steering_context(Path(nas_dir) if nas_dir else None)
@@ -1937,7 +2450,7 @@ def run_five_arm_ablation(
     effective_model_sha = (
         str(model_sha).strip()
         if model_sha
-        else hashlib.sha256(f"{mode}:{model_id}:{dev_base_url}".encode("utf-8")).hexdigest()
+        else hashlib.sha256(f"{mode}:{benchmark}:{model_id}:{dev_base_url}".encode("utf-8")).hexdigest()
     )
 
     active_arms = _parse_arms_filter(arms, include_arm5=include_arm5, include_arm7=include_arm7)
@@ -1963,15 +2476,16 @@ def run_five_arm_ablation(
             temperature=float(temperature),
         )
 
-    # Compute paired McNemar, delta_pass@1, delta_pass@1/GPU-hr, and automatic pruning verdicts vs baseline
+    # Compute paired McNemar, paired bootstrap 95% CI, BH-FDR, regression root causes, and pruning verdicts
     baseline_arm_id = "arm0_base_inkling" if "arm0_base_inkling" in outcomes else active_arms[0]
     arm0 = outcomes[baseline_arm_id]
     arm0_vec = [bool(r["passed"]) for r in arm0.task_results if not r["skipped"]]
 
     keep_winners: list[str] = []
     kill_underperformers: list[str] = []
+    p_values_for_fdr: dict[str, float] = {}
 
-    for arm_id in active_arms:
+    for arm_idx, arm_id in enumerate(active_arms):
         arm = outcomes[arm_id]
         arm_vec = [bool(r["passed"]) for r in arm.task_results if not r["skipped"]]
         arm.delta_pass_at_1 = round(arm.pass_at_1 - arm0.pass_at_1, 6)
@@ -1980,6 +2494,25 @@ def run_five_arm_ablation(
             0.0 if arm_id == baseline_arm_id else round(arm.delta_pass_at_1 / gpu_hr, 6)
         )
         arm.mcnemar = exact_mcnemar_two_sided(arm0_vec, arm_vec)
+        arm.bootstrap_ci = paired_bootstrap_ci(
+            arm0_vec,
+            arm_vec,
+            n_resamples=bootstrap_resamples,
+            ci_level=0.95,
+            seed=int(bootstrap_seed) + arm_idx,
+        )
+        arm.regression_root_causes = (
+            {
+                "total_regressions": 0,
+                "counts": {cat: 0 for cat in REGRESSION_ROOT_CAUSES},
+                "regressed_tasks": [],
+            }
+            if arm_id == baseline_arm_id
+            else _summarize_paired_regression_root_causes(arm0.task_results, arm.task_results)
+        )
+        if arm_id != baseline_arm_id:
+            p_values_for_fdr[arm_id] = float(arm.mcnemar["mcnemar_exact_two_sided_p"])
+
         track_deltas = {
             tr: round(arm.per_track_pass_at_1.get(tr, 0.0) - arm0.per_track_pass_at_1.get(tr, 0.0), 6)
             for tr in arm0.per_track_pass_at_1
@@ -2007,8 +2540,11 @@ def run_five_arm_ablation(
         elif arm.pruning["verdict"] == "KILL_UNDERPERFORMER":
             kill_underperformers.append(arm_id)
 
+    bh_fdr_table = benjamini_hochberg_fdr(p_values_for_fdr, alpha=bh_fdr_alpha)
+    for arm_id, fdr_entry in bh_fdr_table.items():
+        outcomes[arm_id].bh_fdr = fdr_entry
+
     generated_at_et = format_et()
-    manifest_obj = build_gold_100_manifest(full_suite)
     synth_ctx_public = {
         "loaded": bool(synth_ctx["loaded"]),
         "manifest_path": synth_ctx["manifest_path"],
@@ -2020,6 +2556,9 @@ def run_five_arm_ablation(
         "schema": SCHEMA_FIVE_ARM_ABLATION,
         "generated_at_et": generated_at_et,
         "mode": mode,
+        "benchmark": benchmark,
+        "benchmark_label": benchmark_label,
+        "split_name": split_name,
         "dev_base_url": dev_base_url,
         "model_id": model_id,
         "model_sha": effective_model_sha,
@@ -2029,11 +2568,18 @@ def run_five_arm_ablation(
         "include_arm7": bool(include_arm7),
         "active_arms": list(active_arms),
         "gold_100_seal_digest": seal,
+        "suite_seal_digest": seal,
         "full_suite_size": len(full_suite),
         "subset_size": len(eval_tasks),
         "subset_task_ids": [t.task_id for t in eval_tasks],
         "rustc_available": rustc_bin is not None,
         "min_delta_pass_per_gpu_hr": min_delta_pass_per_gpu_hr,
+        "statistical_rigor": {
+            "bootstrap_resamples": int(bootstrap_resamples),
+            "bootstrap_seed": int(bootstrap_seed),
+            "bh_fdr_alpha": float(bh_fdr_alpha),
+            "bh_fdr": bh_fdr_table,
+        },
         "replay_cache": {
             "enabled": replay_cache is not None,
             "cache_dir": str(replay_cache.cache_dir) if replay_cache is not None else None,
@@ -2076,8 +2622,11 @@ def run_five_arm_ablation(
             {
                 "schema": SCHEMA_KEEP_WINNER_PROMOTION_RECEIPT,
                 "generated_at_et": generated_at_et,
+                "benchmark": benchmark,
+                "split_name": split_name,
                 "baseline_arm": baseline_arm_id,
                 "gold_100_seal_digest": seal,
+                "suite_seal_digest": seal,
                 "receipts": promotion_receipts,
             },
             indent=2,
@@ -2089,7 +2638,9 @@ def run_five_arm_ablation(
     sha_manifest = {
         "schema": SCHEMA_SHA256_MANIFEST,
         "generated_at_et": generated_at_et,
+        "benchmark": benchmark,
         "gold_100_seal_digest": seal,
+        "suite_seal_digest": seal,
         "files": {
             manifest_path.name: _file_sha256(manifest_path),
             results_path.name: _file_sha256(results_path),
@@ -2111,10 +2662,16 @@ def run_five_arm_ablation(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Controlled Head-to-Head Empirical Ablation (Arms 0..7) on CERE-Gold-100"
+        description="Controlled Head-to-Head Empirical Ablation (Arms 0..7) on CERE-Gold-100 or Holdout-B (Split-C)"
     )
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for ablation artifacts")
     p.add_argument("--mode", choices=("offline", "live"), default="offline", help="Execution mode")
+    p.add_argument(
+        "--benchmark",
+        choices=SUPPORTED_BENCHMARKS,
+        default=BENCHMARK_GOLD_100,
+        help="Target sealed benchmark suite: 'gold-100' (Split-B, default) or 'holdout-b' (Split-C)",
+    )
     p.add_argument("--subset", type=int, default=20, help="Track-stratified task subset size (1..100)")
     p.add_argument("--dev-url", type=str, default=DEFAULT_DEV_BASE_URL, help="Dev GPU-0 Inkling URL (blocks :18307)")
     p.add_argument("--model-id", type=str, default=DEFAULT_DEV_MODEL_ID, help="Target model ID")
@@ -2169,6 +2726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     res = run_five_arm_ablation(
         out_dir=args.out_dir,
         mode=args.mode,
+        benchmark=args.benchmark,
         subset_size=args.subset,
         dev_base_url=args.dev_url,
         model_id=args.model_id,
@@ -2189,7 +2747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         ps = res["pruning_summary"]
         print(
-            f"[{len(res['active_arms'])}-Arm Ablation mode={res['mode']} subset={res['subset_size']}] "
+            f"[{len(res['active_arms'])}-Arm Ablation benchmark={res['benchmark']} mode={res['mode']} subset={res['subset_size']}] "
             f"baseline={ps['baseline_pass_at_1']:.4f} "
             f"KEEP={ps['keep_winners']} KILL={ps['kill_underperformers']} "
             f"report={res['artifact_paths']['report']} at {res['generated_at_et']}"
