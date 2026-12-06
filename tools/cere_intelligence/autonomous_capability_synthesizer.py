@@ -138,6 +138,7 @@ LIVE_SYNTHESIS_SYSTEM_PROMPT = (
 DEFAULT_GEMINI_ENV_FILE = Path("/root/.config/cere/gemini.env")
 DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_NEON_MODEL = "gemini-4-neon"
 DEFAULT_GEMINI_THINKING_LEVEL = "medium"
 DEFAULT_GEMINI_MAX_OUTPUT_TOKENS = 16384
 DEFAULT_GEMINI_HTTP_TIMEOUT_SEC = 180.0
@@ -314,6 +315,22 @@ WAVE14_CLUSTER_ORDER: tuple[str, ...] = (
 FULL_24_CLUSTER_ORDER: tuple[str, ...] = (
     *ALL_CLUSTER_ORDER,
     *WAVE14_CLUSTER_ORDER,
+)
+
+WAVE23_CLUSTER_ORDER: tuple[str, ...] = (
+    "lock_free_aba_hazard_pointer",
+    "distributed_vector_clock_causality",
+    "two_phase_commit_recovery_invariant",
+    "smt_difference_logic_bellman_ford",
+    "two_sat_tarjan_scc_solver",
+    "path_traversal_symlink_sandbox",
+    "tls_x509_chain_expiry_validator",
+    "ring_buffer_wraparound_invariants",
+)
+
+FULL_32_CLUSTER_ORDER: tuple[str, ...] = (
+    *FULL_24_CLUSTER_ORDER,
+    *WAVE23_CLUSTER_ORDER,
 )
 
 
@@ -885,6 +902,24 @@ _CLUSTER_METADATA: dict[str, dict[str, Any]] = {
             "leaf/internal second-preimage attacks and chain tampering."
         ),
     },
+    "lock_free_aba_hazard_pointer": {
+        "domain": "concurrency_and_systems_protocols",
+        "base_priority": 42.0,
+        "summary": (
+            "Lock-free ABA and use-after-free verifier auditing hazard-pointer protected "
+            "pointer traces for unsafe reclaim of in-use nodes and tag-confused CAS success. "
+            "Wave 23 concurrency_and_systems_protocols."
+        ),
+    },
+    "distributed_vector_clock_causality": {
+        "domain": "concurrency_and_systems_protocols",
+        "base_priority": 40.0,
+        "summary": (
+            "Distributed vector-clock causality verifier comparing clock relations "
+            "(HAPPENS_BEFORE / HAPPENS_AFTER / EQUAL / CONCURRENT) and auditing send/receive "
+            "clock monotonicity for causal consistency. Wave 23 concurrency_and_systems_protocols."
+        ),
+    },
 }
 
 
@@ -908,8 +943,10 @@ def cluster_recurring_failures(
     if resolved_antipattern is None and nas_dir is not None:
         resolved_antipattern = Path(nas_dir) / "meta_knowledge" / "failure_antipattern_catalog.json"
 
-    if include_all_clusters or int(max_clusters) > len(ALL_CLUSTER_ORDER):
-        catalog: tuple[str, ...] = FULL_24_CLUSTER_ORDER
+    if include_all_clusters or int(max_clusters) > len(FULL_24_CLUSTER_ORDER):
+        catalog: tuple[str, ...] = FULL_32_CLUSTER_ORDER
+    elif int(max_clusters) > len(ALL_CLUSTER_ORDER):
+        catalog = FULL_24_CLUSTER_ORDER
     elif int(max_clusters) > len(PRIORITY_CLUSTER_ORDER):
         catalog = ALL_CLUSTER_ORDER
     else:
@@ -1125,6 +1162,13 @@ def cluster_recurring_failures(
             _record("rate_limiter_burst_clock_skew", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
         if "merkle" in sig or "hash_chain" in sig or "inclusion_proof" in sig:
             _record("merkle_hash_chain_verifier", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "hazard_pointer" in sig or "aba" in sig or "lock_free" in sig or "use_after_free" in sig or "reclaim" in sig or "retire" in sig:
+            _record("lock_free_aba_hazard_pointer", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        if "vector_clock" in sig or "causality" in sig or "happens_before" in sig or "causal" in sig or "lamport" in sig:
+            _record("distributed_vector_clock_causality", source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
+        for w23_cid, w23_kws in _WAVE23_CLUSTER_ROUTING.items():
+            if any(k in sig for k in w23_kws):
+                _record(w23_cid, source="extra_failure_records", weight=5.0, task_id=tid, category=cat)
 
     clusters: list[FailureCluster] = []
     for cid in catalog:
@@ -1144,7 +1188,7 @@ def cluster_recurring_failures(
             )
         )
 
-    clusters.sort(key=lambda c: (-c.priority_score, FULL_24_CLUSTER_ORDER.index(c.cluster_id)))
+    clusters.sort(key=lambda c: (-c.priority_score, FULL_32_CLUSTER_ORDER.index(c.cluster_id)))
     if not include_all_clusters:
         clusters = clusters[: max(1, int(max_clusters))]
     return clusters
@@ -3140,6 +3184,206 @@ def build_capability_spec(cluster: FailureCluster) -> CapabilitySpec:
             ],
             keywords=["merkle", "hash_chain", "sha256", "inclusion_proof", "domain_separation", "integrity"],
         )
+
+    if cid == "lock_free_aba_hazard_pointer":
+        return CapabilitySpec(
+            capability_id="cap_lock_free_aba_hazard_pointer",
+            name="cere_synth_lock_free_aba_hazard_pointer",
+            cluster_id=cid,
+            domain="concurrency_and_systems_protocols",
+            description=(
+                "Deterministic lock-free hazard-pointer trace auditor detecting use-after-free "
+                "reclaim of hazard-protected nodes and ABA hazards where a CAS checks a pointer "
+                "that was reclaimed and reused across a new generation with the same tag matching "
+                "the reading thread observed_tag."
+            ),
+            entry_fn="verify_lock_free_aba_hazard_pointer",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "events": {
+                        "type": "array",
+                        "description": (
+                            "Ordered lock-free pointer trace events, each {op, thread, ptr, tag?, expected_tag?} "
+                            "with op in [protect, unprotect, read, retire, reclaim, reuse, cas]."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "description": "Trace operation name.",
+                                    "enum": ["protect", "unprotect", "read", "retire", "reclaim", "reuse", "cas"],
+                                },
+                                "thread": {
+                                    "type": "string",
+                                    "description": "Thread identifier issuing the operation.",
+                                },
+                                "ptr": {
+                                    "type": "string",
+                                    "description": "Pointer / node identifier targeted by the operation.",
+                                },
+                                "tag": {
+                                    "type": "integer",
+                                    "description": "Optional version tag carried by the pointer (default 0).",
+                                    "default": 0,
+                                },
+                                "expected_tag": {
+                                    "type": "integer",
+                                    "description": "Optional tag a cas operation expects to still be current.",
+                                },
+                            },
+                            "required": ["op", "thread", "ptr"],
+                        },
+                    },
+                },
+                "required": ["events"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "safe": {"type": "boolean", "description": "True iff no ABA hazard and no use-after-free violation was detected."},
+                    "aba_detected": {"type": "boolean", "description": "True iff at least one ABA hazard was recorded."},
+                    "uaf_detected": {"type": "boolean", "description": "True iff at least one use-after-free violation was recorded."},
+                    "aba_hazards": {
+                        "type": "array",
+                        "description": "Recorded ABA hazards, one object per hazardous cas operation.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "thread": {"type": "string", "description": "Thread that issued the cas operation."},
+                                "ptr": {"type": "string", "description": "Pointer identifier reclaimed and reused across a new generation with the same tag."},
+                                "observed_tag": {"type": "integer", "description": "Tag the thread first observed on its read."},
+                                "cas_tag": {"type": "integer", "description": "expected_tag the cas accepted."},
+                            },
+                            "required": ["thread", "ptr", "observed_tag", "cas_tag"],
+                        },
+                    },
+                    "uaf_violations": {
+                        "type": "array",
+                        "description": "Recorded use-after-free violations, one object per unsafe reclaim.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "thread": {"type": "string", "description": "Thread that issued the reclaim operation."},
+                                "ptr": {"type": "string", "description": "Pointer identifier reclaimed while hazard-protected."},
+                                "protected_by": {"type": "string", "description": "Thread whose hazard slot still protects the pointer."},
+                            },
+                            "required": ["thread", "ptr", "protected_by"],
+                        },
+                    },
+                    "reclaimed_count": {"type": "integer", "description": "Number of successfully reclaimed pointers (skips hazard-protected ones)."},
+                },
+                "required": ["safe", "aba_detected", "uaf_detected", "aba_hazards", "uaf_violations", "reclaimed_count"],
+            },
+            preconditions=["events is a list of dicts with op, thread and ptr fields"],
+            postconditions=[
+                "safe is True iff both aba_detected and uaf_detected are False",
+                "a reclaim of a pointer held in any thread hazard slot is recorded in uaf_violations and never counted in reclaimed_count",
+                "an accepted cas whose ptr was reclaimed and reused across a new generation with the same tag matching the reading thread observed_tag is recorded in aba_hazards",
+            ],
+            keywords=["lock_free", "hazard_pointer", "aba", "use_after_free", "reclaim", "concurrency"],
+        )
+
+    if cid == "distributed_vector_clock_causality":
+        return CapabilitySpec(
+            capability_id="cap_distributed_vector_clock_causality",
+            name="cere_synth_distributed_vector_clock_causality",
+            cluster_id=cid,
+            domain="concurrency_and_systems_protocols",
+            description=(
+                "Deterministic vector-clock comparator and causal-consistency auditor classifying "
+                "two clocks as HAPPENS_BEFORE, HAPPENS_AFTER, EQUAL or CONCURRENT and validating "
+                "per-process send/receive clock monotonicity for every delivered message."
+            ),
+            entry_fn="verify_vector_clock_causality",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "clock_a": {
+                        "type": "object",
+                        "description": "First vector clock mapping process id to non-negative counter.",
+                        "additionalProperties": {"type": "integer"},
+                    },
+                    "clock_b": {
+                        "type": "object",
+                        "description": "Second vector clock mapping process id to non-negative counter.",
+                        "additionalProperties": {"type": "integer"},
+                    },
+                    "messages": {
+                        "type": "array",
+                        "description": (
+                            "Optional message deliveries, each {sender, receiver, send_clock, recv_clock} "
+                            "with clocks mapping process id to counter."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "sender": {"type": "string", "description": "Process id that sent the message."},
+                                "receiver": {"type": "string", "description": "Process id that received the message."},
+                                "send_clock": {
+                                    "type": "object",
+                                    "description": "Sender vector clock captured at send time.",
+                                    "additionalProperties": {"type": "integer"},
+                                },
+                                "recv_clock": {
+                                    "type": "object",
+                                    "description": "Receiver vector clock captured at receive time.",
+                                    "additionalProperties": {"type": "integer"},
+                                },
+                            },
+                            "required": ["sender", "receiver", "send_clock", "recv_clock"],
+                        },
+                        "default": [],
+                    },
+                },
+                "required": ["clock_a", "clock_b"],
+                "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "relation": {
+                        "type": "string",
+                        "description": "Causal relation between clock_a and clock_b over the union of process keys.",
+                        "enum": ["HAPPENS_BEFORE", "HAPPENS_AFTER", "EQUAL", "CONCURRENT"],
+                    },
+                    "concurrent_pair": {"type": "boolean", "description": "True iff relation is CONCURRENT."},
+                    "causally_consistent": {"type": "boolean", "description": "True iff no message delivery violated causal clock rules."},
+                    "violations": {
+                        "type": "array",
+                        "description": "Causal-consistency violations, one object per offending message and rule.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "message": {"type": "integer", "description": "0-based index into the messages list."},
+                                "sender": {"type": "string", "description": "Sender process id of the offending message."},
+                                "receiver": {"type": "string", "description": "Receiver process id of the offending message."},
+                                "reason": {
+                                    "type": "string",
+                                    "description": "Machine-readable violation reason code.",
+                                    "enum": ["sender_counter_not_incremented", "send_clock_dropped_at_receiver"],
+                                },
+                                "process": {"type": "string", "description": "Process key whose counters violated the rule."},
+                            },
+                            "required": ["message", "sender", "receiver", "reason", "process"],
+                        },
+                    },
+                },
+                "required": ["relation", "concurrent_pair", "causally_consistent", "violations"],
+            },
+            preconditions=["clock_a and clock_b are dicts of process id to integer counters; messages entries carry sender, receiver, send_clock, recv_clock"],
+            postconditions=[
+                "concurrent_pair is True iff relation == CONCURRENT",
+                "causally_consistent is True iff violations is empty",
+                "each violation reports the offending message index, sender, receiver, reason and process key",
+            ],
+            keywords=["vector_clock", "causality", "happens_before", "concurrent", "lamport", "distributed_systems"],
+        )
+
+    if cid in _WAVE23_SPECS:
+        return _WAVE23_SPECS[cid]
 
     raise ValueError(f"Unsupported failure cluster_id: {cid!r}")
 
@@ -5207,6 +5451,129 @@ _REFERENCE_IMPLEMENTATIONS: dict[str, str] = {
             }
         '''
     ),
+    "lock_free_aba_hazard_pointer": textwrap.dedent(
+        """\
+        def verify_lock_free_aba_hazard_pointer(events):
+            hazard = {}
+            retired = set()
+            reclaimed = set()
+            reused_tag = {}
+            observed = {}
+            gen = {}
+            aba_hazards = []
+            uaf_violations = []
+            reclaimed_count = 0
+            for ev in (events or ()):
+                op = str(ev.get("op") or "")
+                thread = str(ev.get("thread") or "")
+                ptr = str(ev.get("ptr") or "")
+                tag = int(ev.get("tag", 0) or 0)
+                if op == "protect":
+                    hazard.setdefault(thread, set()).add(ptr)
+                elif op == "unprotect":
+                    slot = hazard.get(thread)
+                    if slot is not None:
+                        slot.discard(ptr)
+                elif op == "read":
+                    observed[(thread, ptr)] = (tag, gen.get(ptr, 0), ptr in reclaimed)
+                elif op == "retire":
+                    retired.add(ptr)
+                elif op == "reclaim":
+                    protected_by = None
+                    for other, slot in hazard.items():
+                        if ptr in slot:
+                            protected_by = other
+                            break
+                    if protected_by is not None:
+                        uaf_violations.append({"thread": thread, "ptr": ptr, "protected_by": protected_by})
+                    elif ptr in retired:
+                        reclaimed.add(ptr)
+                        reclaimed_count += 1
+                elif op == "reuse":
+                    if ptr in reclaimed:
+                        reused_tag[ptr] = tag
+                        gen[ptr] = gen.get(ptr, 0) + 1
+                elif op == "cas":
+                    expected_tag = ev.get("expected_tag")
+                    exp = int(expected_tag) if expected_tag is not None else tag
+                    snap = observed.get((thread, ptr))
+                    if snap is not None and ptr in reclaimed:
+                        obs_tag, obs_gen, read_was_reclaimed = snap
+                        cur = reused_tag.get(ptr)
+                        if (cur is not None and exp == obs_tag and gen.get(ptr, 0) != obs_gen
+                                and not read_was_reclaimed):
+                            aba_hazards.append(
+                                {"thread": thread, "ptr": ptr, "observed_tag": obs_tag, "cas_tag": exp}
+                            )
+            return {
+                "safe": not aba_hazards and not uaf_violations,
+                "aba_detected": bool(aba_hazards),
+                "uaf_detected": bool(uaf_violations),
+                "aba_hazards": aba_hazards,
+                "uaf_violations": uaf_violations,
+                "reclaimed_count": reclaimed_count,
+            }
+        """
+    ),
+    "distributed_vector_clock_causality": textwrap.dedent(
+        """\
+        def verify_vector_clock_causality(clock_a, clock_b, messages=None):
+            va = dict(clock_a or {})
+            vb = dict(clock_b or {})
+            all_keys = sorted(set(va.keys()) | set(vb.keys()))
+            le_all = True
+            ge_all = True
+            for kk in all_keys:
+                av = int(va.get(kk, 0) or 0)
+                bv = int(vb.get(kk, 0) or 0)
+                if av > bv:
+                    le_all = False
+                if av < bv:
+                    ge_all = False
+            if le_all and ge_all:
+                relation = "EQUAL"
+            elif le_all:
+                relation = "HAPPENS_BEFORE"
+            elif ge_all:
+                relation = "HAPPENS_AFTER"
+            else:
+                relation = "CONCURRENT"
+            concurrent_pair = relation == "CONCURRENT"
+            violations = []
+            for idx, msg in enumerate(messages or ()):
+                sender = str(msg.get("sender") or "")
+                receiver = str(msg.get("receiver") or "")
+                sc = dict(msg.get("send_clock") or {})
+                rc = {str(k): int(v or 0) for k, v in (msg.get("recv_clock") or {}).items()}
+                if int(sc.get(sender, 0) or 0) < 1:
+                    violations.append(
+                        {
+                            "message": idx,
+                            "sender": sender,
+                            "receiver": receiver,
+                            "reason": "sender_counter_not_incremented",
+                            "process": sender,
+                        }
+                    )
+                for kk in sorted(set(sc.keys()) | set(rc.keys())):
+                    if int(sc.get(kk, 0) or 0) > int(rc.get(kk, 0) or 0):
+                        violations.append(
+                            {
+                                "message": idx,
+                                "sender": sender,
+                                "receiver": receiver,
+                                "reason": "send_clock_dropped_at_receiver",
+                                "process": kk,
+                            }
+                        )
+            return {
+                "relation": relation,
+                "concurrent_pair": concurrent_pair,
+                "causally_consistent": not violations,
+                "violations": violations,
+            }
+        """
+    ),
 }
 
 
@@ -5905,6 +6272,18 @@ _MUTANT_IMPLEMENTATIONS: dict[str, str] = {
         """\
         def verify_merkle_hash_chain(leaves, expected_root="", proof_index=0):
             return {"valid": True, "root_hex": "0" * 64, "leaf_count": len(leaves), "proof_verified": True, "domain_separated": False}
+        """
+    ),
+    "lock_free_aba_hazard_pointer": textwrap.dedent(
+        """\
+        def verify_lock_free_aba_hazard_pointer(events):
+            return {"safe": True, "aba_detected": False, "uaf_detected": False, "aba_hazards": [], "uaf_violations": [], "reclaimed_count": len(list(events or ()))}
+        """
+    ),
+    "distributed_vector_clock_causality": textwrap.dedent(
+        """\
+        def verify_vector_clock_causality(clock_a, clock_b, messages=None):
+            return {"relation": "EQUAL", "concurrent_pair": False, "causally_consistent": True, "violations": []}
         """
     ),
 }
@@ -7470,6 +7849,259 @@ _VERIFICATION_HARNESSES: dict[str, str] = {
         print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
         '''
     ),
+    "lock_free_aba_hazard_pointer": textwrap.dedent(
+        '''\
+        import json, random, sys
+        from candidate import verify_lock_free_aba_hazard_pointer as fn
+
+        def _shape_ok(r):
+            return (
+                isinstance(r.get("safe"), bool)
+                and isinstance(r.get("aba_detected"), bool)
+                and isinstance(r.get("uaf_detected"), bool)
+                and isinstance(r.get("aba_hazards"), list)
+                and isinstance(r.get("uaf_violations"), list)
+                and isinstance(r.get("reclaimed_count"), int)
+                and r["aba_detected"] == bool(r["aba_hazards"])
+                and r["uaf_detected"] == bool(r["uaf_violations"])
+                and r["safe"] == ((not r["aba_detected"]) and (not r["uaf_detected"]))
+            )
+
+        ABA = [
+            {"op": "read", "thread": "T1", "ptr": "A", "tag": 1},
+            {"op": "retire", "thread": "T1", "ptr": "A", "tag": 1},
+            {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 1},
+            {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 1},
+            {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 1},
+        ]
+        UAF = [
+            {"op": "protect", "thread": "T2", "ptr": "A", "tag": 0},
+            {"op": "retire", "thread": "T1", "ptr": "A", "tag": 0},
+            {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 0},
+        ]
+        SAFE = [
+            {"op": "protect", "thread": "T1", "ptr": "A", "tag": 0},
+            {"op": "read", "thread": "T1", "ptr": "A", "tag": 0},
+            {"op": "retire", "thread": "T1", "ptr": "A", "tag": 0},
+            {"op": "unprotect", "thread": "T1", "ptr": "A", "tag": 0},
+            {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 0},
+        ]
+
+        def run_unit():
+            checks = [
+                ("unit_1_empty", lambda: fn([]), lambda r: _shape_ok(r) and r["safe"] and r["reclaimed_count"] == 0),
+                ("unit_2_aba_detected", lambda: fn(ABA), lambda r: _shape_ok(r) and r["aba_detected"] and not r["safe"] and r["aba_hazards"][0]["thread"] == "T1" and r["aba_hazards"][0]["ptr"] == "A" and r["aba_hazards"][0]["observed_tag"] == 1 and r["aba_hazards"][0]["cas_tag"] == 1 and r["reclaimed_count"] == 1),
+                ("unit_3_uaf_detected", lambda: fn(UAF), lambda r: _shape_ok(r) and r["uaf_detected"] and not r["safe"] and r["uaf_violations"][0]["ptr"] == "A" and r["uaf_violations"][0]["protected_by"] == "T2" and r["reclaimed_count"] == 0),
+                ("unit_4_safe_trace", lambda: fn(SAFE), lambda r: _shape_ok(r) and r["safe"] and r["reclaimed_count"] == 1),
+                ("unit_5_retire_only_no_reclaim", lambda: fn([{"op": "retire", "thread": "T1", "ptr": "Z"}]), lambda r: _shape_ok(r) and r["safe"] and r["reclaimed_count"] == 0),
+                ("unit_6_protect_other_ptr", lambda: fn([{"op": "protect", "thread": "T2", "ptr": "B"}, {"op": "retire", "thread": "T1", "ptr": "A"}, {"op": "reclaim", "thread": "GC", "ptr": "A"}]), lambda r: _shape_ok(r) and r["safe"] and r["reclaimed_count"] == 1),
+                ("unit_7_cas_correct_tag", lambda: fn([{"op": "read", "thread": "T1", "ptr": "A", "tag": 1}, {"op": "retire", "thread": "T1", "ptr": "A", "tag": 1}, {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 1}, {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 1}, {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 2}]), lambda r: _shape_ok(r) and r["safe"] and r["aba_hazards"] == [] and r["reclaimed_count"] == 1),
+                ("unit_8_reclaim_unretired", lambda: fn([{"op": "reclaim", "thread": "GC", "ptr": "P"}]), lambda r: _shape_ok(r) and r["safe"] and r["reclaimed_count"] == 0),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                try:
+                    res = call()
+                    if pred(res): p += 1
+                    else: failed.append(f"{lbl}: {res!r}"[:200])
+                except Exception as exc:
+                    failed.append(f"{lbl}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(20260723)
+            p, failed = 0, []
+            for i in range(n_cases):
+                mode = i % 3
+                threads = [f"T{k}" for k in range(rng.randint(1, 3))]
+                ptrs = [f"P{k}" for k in range(rng.randint(1, 3))]
+                ev = []
+                hazard = {t: set() for t in threads}
+                retired, reclaimed = set(), set()
+                obs = {}
+                reuse_tag = {}
+                gen = {}
+                exp_uaf, exp_aba, exp_reclaim = 0, 0, 0
+                for _step in range(rng.randint(3, 14)):
+                    op = rng.choice(["protect", "unprotect", "read", "retire", "reclaim", "reuse", "cas"])
+                    t = rng.choice(threads)
+                    ptr = rng.choice(ptrs)
+                    tag = rng.randint(0, 3)
+                    if op == "protect":
+                        hazard[t].add(ptr)
+                    elif op == "unprotect":
+                        hazard[t].discard(ptr)
+                    elif op == "read":
+                        obs[(t, ptr)] = (tag, gen.get(ptr, 0), ptr in reclaimed)
+                    elif op == "retire":
+                        retired.add(ptr)
+                    elif op == "reclaim":
+                        if any(ptr in s for s in hazard.values()):
+                            exp_uaf += 1
+                        elif ptr in retired:
+                            reclaimed.add(ptr)
+                            exp_reclaim += 1
+                    elif op == "reuse":
+                        if ptr in reclaimed:
+                            reuse_tag[ptr] = tag
+                            gen[ptr] = gen.get(ptr, 0) + 1
+                    else:
+                        snap = obs.get((t, ptr))
+                        if snap is not None and ptr in reclaimed:
+                            ot, o_gen, read_was_reclaimed = snap
+                            cur = reuse_tag.get(ptr)
+                            if (cur is not None and tag == ot and gen.get(ptr, 0) != o_gen
+                                    and not read_was_reclaimed):
+                                exp_aba += 1
+                    ev.append({"op": op, "thread": t, "ptr": ptr, "tag": tag})
+                    if op == "cas":
+                        ev[-1]["expected_tag"] = tag
+                r = fn(ev)
+                ok = (
+                    _shape_ok(r)
+                    and r["uaf_detected"] == (exp_uaf > 0)
+                    and r["aba_detected"] == (exp_aba > 0)
+                    and r["safe"] == (exp_uaf == 0 and exp_aba == 0)
+                    and r["reclaimed_count"] == exp_reclaim
+                )
+                if ok: p += 1
+                elif len(failed) < 5: failed.append(f"fuzz_{i}_{mode}: {r!r}"[:200])
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("unseen_1_multi_thread_hazard", lambda: fn([{"op": "read", "thread": "T1", "ptr": "A", "tag": 3}, {"op": "protect", "thread": "T3", "ptr": "A"}, {"op": "retire", "thread": "T2", "ptr": "A", "tag": 3}, {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 3}]), lambda r: _shape_ok(r) and r["uaf_detected"] and r["uaf_violations"][0]["protected_by"] == "T3" and not r["safe"]),
+                ("unseen_2_two_aba_same_thread", lambda: fn([{"op": "read", "thread": "T1", "ptr": "A", "tag": 0}, {"op": "retire", "thread": "T1", "ptr": "A"}, {"op": "reclaim", "thread": "GC", "ptr": "A"}, {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 1}, {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 0}, {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 5}, {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 0}]), lambda r: _shape_ok(r) and r["aba_detected"] and len(r["aba_hazards"]) == 2 and r["aba_hazards"][1]["observed_tag"] == 0),
+                ("unseen_3_read_after_reclaim", lambda: fn([{"op": "retire", "thread": "T1", "ptr": "A"}, {"op": "reclaim", "thread": "GC", "ptr": "A"}, {"op": "read", "thread": "T1", "ptr": "A", "tag": 4}, {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 4}, {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 4}]), lambda r: _shape_ok(r) and r["safe"] and not r["aba_detected"] and r["reclaimed_count"] == 1),
+                ("unseen_4_reuse_without_reclaim", lambda: fn([{"op": "read", "thread": "T1", "ptr": "B", "tag": 2}, {"op": "retire", "thread": "T1", "ptr": "B"}, {"op": "reuse", "thread": "T2", "ptr": "B", "tag": 9}, {"op": "cas", "thread": "T1", "ptr": "B", "expected_tag": 2}]), lambda r: _shape_ok(r) and r["safe"] and r["aba_hazards"] == []),
+                ("unseen_5_two_hazards_one_reclaim", lambda: fn([{"op": "protect", "thread": "T1", "ptr": "X"}, {"op": "protect", "thread": "T2", "ptr": "X"}, {"op": "retire", "thread": "T3", "ptr": "X"}, {"op": "reclaim", "thread": "GC", "ptr": "X"}]), lambda r: _shape_ok(r) and r["uaf_detected"] and len(r["uaf_violations"]) == 1 and r["uaf_violations"][0]["protected_by"] in ("T1", "T2")),
+                ("unseen_6_missing_tag_default", lambda: fn([{"op": "read", "thread": "T1", "ptr": "A"}, {"op": "retire", "thread": "T1", "ptr": "A"}, {"op": "reclaim", "thread": "GC", "ptr": "A"}, {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 7}, {"op": "cas", "thread": "T1", "ptr": "A"}]), lambda r: _shape_ok(r) and r["aba_detected"] and r["aba_hazards"][0]["observed_tag"] == 0 and r["aba_hazards"][0]["cas_tag"] == 0),
+                ("unseen_7_cas_before_read", lambda: fn([{"op": "retire", "thread": "T1", "ptr": "C"}, {"op": "reclaim", "thread": "GC", "ptr": "C"}, {"op": "reuse", "thread": "T1", "ptr": "C", "tag": 2}, {"op": "cas", "thread": "T1", "ptr": "C", "expected_tag": 2}]), lambda r: _shape_ok(r) and r["safe"] and not r["aba_detected"]),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                try:
+                    res = call()
+                    if pred(res): p += 1
+                    else: failed.append(f"{lbl}: {res!r}"[:200])
+                except Exception as exc:
+                    failed.append(f"{lbl}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return p, len(checks), failed
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
+    "distributed_vector_clock_causality": textwrap.dedent(
+        '''\
+        import json, random, sys
+        from candidate import verify_vector_clock_causality as fn
+
+        RELS = ("HAPPENS_BEFORE", "HAPPENS_AFTER", "EQUAL", "CONCURRENT")
+
+        def _shape_ok(r):
+            return (
+                r.get("relation") in RELS
+                and isinstance(r.get("concurrent_pair"), bool)
+                and isinstance(r.get("causally_consistent"), bool)
+                and isinstance(r.get("violations"), list)
+                and r["concurrent_pair"] == (r["relation"] == "CONCURRENT")
+                and r["causally_consistent"] == (len(r["violations"]) == 0)
+            )
+
+        def _ref_relation(x, y):
+            all_keys = set(x.keys()) | set(y.keys())
+            le = all(x.get(kk, 0) <= y.get(kk, 0) for kk in all_keys)
+            ge = all(x.get(kk, 0) >= y.get(kk, 0) for kk in all_keys)
+            if le and ge: return "EQUAL"
+            if le: return "HAPPENS_BEFORE"
+            if ge: return "HAPPENS_AFTER"
+            return "CONCURRENT"
+
+        def _ref_violations(msg_list):
+            out = []
+            for i, m in enumerate(msg_list or ()):
+                s, rcv = m.get("sender", ""), m.get("receiver", "")
+                sc, rc = m.get("send_clock", {}), m.get("recv_clock", {})
+                if sc.get(s, 0) < 1:
+                    out.append((i, s, rcv, "sender_counter_not_incremented", s))
+                for kk in set(sc.keys()) | set(rc.keys()):
+                    if sc.get(kk, 0) > rc.get(kk, 0):
+                        out.append((i, s, rcv, "send_clock_dropped_at_receiver", kk))
+            return out
+
+        def run_unit():
+            checks = [
+                ("unit_1_equal", lambda: fn({"p1": 2, "p2": 1}, {"p1": 2, "p2": 1}), lambda r: _shape_ok(r) and r["relation"] == "EQUAL" and not r["concurrent_pair"] and r["causally_consistent"]),
+                ("unit_2_happens_before", lambda: fn({"p1": 1, "p2": 0}, {"p1": 2, "p2": 1}), lambda r: _shape_ok(r) and r["relation"] == "HAPPENS_BEFORE" and not r["concurrent_pair"]),
+                ("unit_3_happens_after", lambda: fn({"p1": 3}, {"p1": 1}), lambda r: _shape_ok(r) and r["relation"] == "HAPPENS_AFTER"),
+                ("unit_4_concurrent", lambda: fn({"p1": 2, "p2": 0}, {"p1": 0, "p2": 3}), lambda r: _shape_ok(r) and r["relation"] == "CONCURRENT" and r["concurrent_pair"]),
+                ("unit_5_missing_keys_default_zero", lambda: fn({"p1": 1}, {"p2": 1}), lambda r: _shape_ok(r) and r["relation"] == "CONCURRENT"),
+                ("unit_6_good_message", lambda: fn({"p1": 1}, {"p1": 1, "p2": 1}, messages=[{"sender": "p1", "receiver": "p2", "send_clock": {"p1": 1, "p2": 0}, "recv_clock": {"p1": 1, "p2": 1}}]), lambda r: _shape_ok(r) and r["causally_consistent"] and r["violations"] == []),
+                ("unit_7_no_send_increment", lambda: fn({"p1": 1}, {"p1": 1}, messages=[{"sender": "p1", "receiver": "p2", "send_clock": {"p1": 0}, "recv_clock": {"p1": 1, "p2": 1}}]), lambda r: _shape_ok(r) and not r["causally_consistent"] and len(r["violations"]) == 1 and r["violations"][0]["reason"] == "sender_counter_not_incremented" and r["violations"][0]["message"] == 0 and r["violations"][0]["sender"] == "p1" and r["violations"][0]["receiver"] == "p2" and r["violations"][0]["process"] == "p1"),
+                ("unit_8_dropped_component", lambda: fn({"p1": 1}, {"p1": 1}, messages=[{"sender": "p1", "receiver": "p2", "send_clock": {"p1": 1, "p2": 2}, "recv_clock": {"p1": 1}}]), lambda r: _shape_ok(r) and not r["causally_consistent"] and len(r["violations"]) == 1 and r["violations"][0]["reason"] == "send_clock_dropped_at_receiver" and r["violations"][0]["process"] == "p2"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                try:
+                    res = call()
+                    if pred(res): p += 1
+                    else: failed.append(f"{lbl}: {res!r}"[:200])
+                except Exception as exc:
+                    failed.append(f"{lbl}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(20260724)
+            p, failed = 0, []
+            procs = ["p1", "p2", "p3", "p4"]
+            for i in range(n_cases):
+                va = {kk: rng.randint(0, 4) for kk in procs if rng.random() < 0.8}
+                vb = {kk: rng.randint(0, 4) for kk in procs if rng.random() < 0.8}
+                msg_list = []
+                for _m in range(rng.randint(0, 3)):
+                    s, rcv = rng.choice(procs), rng.choice(procs)
+                    sc = {kk: rng.randint(0, 3) for kk in procs if rng.random() < 0.8}
+                    rc = dict(sc)
+                    for kk in list(rc.keys()):
+                        if rng.random() < 0.2:
+                            rc[kk] = max(0, rc[kk] - rng.randint(1, 2))
+                    if rng.random() < 0.5:
+                        rc[rcv] = rc.get(rcv, 0) + 1
+                    sc[s] = rng.choice([sc.get(s, 0), 0])
+                    msg_list.append({"sender": s, "receiver": rcv, "send_clock": sc, "recv_clock": rc})
+                r = fn(va, vb, messages=msg_list)
+                want_rel = _ref_relation(va, vb)
+                want_v = _ref_violations(msg_list)
+                got_v = [(v["message"], v["sender"], v["receiver"], v["reason"], v["process"]) for v in r["violations"]]
+                ok = _shape_ok(r) and r["relation"] == want_rel and sorted(got_v) == sorted(want_v)
+                if ok: p += 1
+                elif len(failed) < 5: failed.append(f"fuzz_{i}: rel={r['relation']} want={want_rel} viol={len(got_v)}/{len(want_v)}")
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("unseen_1_empty_clocks", lambda: fn({}, {}), lambda r: _shape_ok(r) and r["relation"] == "EQUAL"),
+                ("unseen_2_extra_zero_key", lambda: fn({"p1": 1, "p2": 0}, {"p1": 1}), lambda r: _shape_ok(r) and r["relation"] == "EQUAL"),
+                ("unseen_3_two_violations", lambda: fn({"p1": 2}, {"p1": 2}, messages=[{"sender": "p1", "receiver": "p2", "send_clock": {"p1": 0, "p2": 4}, "recv_clock": {"p1": 1}}]), lambda r: _shape_ok(r) and not r["causally_consistent"] and len(r["violations"]) == 2 and set(v["reason"] for v in r["violations"]) == {"sender_counter_not_incremented", "send_clock_dropped_at_receiver"}),
+                ("unseen_4_multi_messages_idx", lambda: fn({"a": 1}, {"a": 2}, messages=[{"sender": "a", "receiver": "b", "send_clock": {"a": 1}, "recv_clock": {"a": 2, "b": 1}}, {"sender": "b", "receiver": "a", "send_clock": {"a": 0, "b": 1}, "recv_clock": {"a": 2, "b": 1}}]), lambda r: _shape_ok(r) and r["relation"] == "HAPPENS_BEFORE" and r["causally_consistent"] and len(r["violations"]) == 0),
+                ("unseen_5_concurrent_six_keys", lambda: fn({"a": 5, "b": 1, "c": 3}, {"a": 1, "b": 6, "d": 2}), lambda r: _shape_ok(r) and r["relation"] == "CONCURRENT" and r["concurrent_pair"]),
+                ("unseen_6_good_chain", lambda: fn({"p1": 2}, {"p1": 2, "p2": 2}, messages=[{"sender": "p1", "receiver": "p2", "send_clock": {"p1": 2, "p2": 1}, "recv_clock": {"p1": 2, "p2": 2}}, {"sender": "p2", "receiver": "p1", "send_clock": {"p1": 2, "p2": 2}, "recv_clock": {"p1": 2, "p2": 2}}]), lambda r: _shape_ok(r) and r["causally_consistent"]),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                try:
+                    res = call()
+                    if pred(res): p += 1
+                    else: failed.append(f"{lbl}: {res!r}"[:200])
+                except Exception as exc:
+                    failed.append(f"{lbl}: exc={type(exc).__name__}:{str(exc)[:160]}")
+            return p, len(checks), failed
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        '''
+    ),
 }
 
 # T7 Zero-Retrain Usability Test queries (strictly spec-driven selection + invocation)
@@ -7693,6 +8325,30 @@ _T7_SPEC_DISPATCH_PROBES: dict[str, dict[str, Any]] = {
         "query": "Verify merkle hash_chain sha256 inclusion_proof domain_separation integrity leaves.",
         "arguments": {"leaves": ["alpha", "beta", "gamma"], "proof_index": 1},
         "expected_fields": {"valid": True, "proof_verified": True, "domain_separated": True},
+    },
+    "lock_free_aba_hazard_pointer": {
+        "query": "Audit a lock_free hazard_pointer pointer trace for an aba hazard and use_after_free unsafe reclaim.",
+        "arguments": {
+            "events": [
+                {"op": "read", "thread": "T1", "ptr": "A", "tag": 1},
+                {"op": "retire", "thread": "T1", "ptr": "A", "tag": 1},
+                {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 1},
+                {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 1},
+                {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 1}
+            ]
+        },
+        "expected_fields": {"safe": False, "aba_detected": True, "uaf_detected": False, "reclaimed_count": 1}
+    },
+    "distributed_vector_clock_causality": {
+        "query": "Compare two distributed vector_clocks for causality: is the pair concurrent or does one happens_before the other, and check the lamport style send and recv_clock messages.",
+        "arguments": {
+            "clock_a": {"p1": 2, "p2": 0},
+            "clock_b": {"p1": 0, "p2": 3},
+            "messages": [
+                {"sender": "p1", "receiver": "p2", "send_clock": {"p1": 2, "p2": 0}, "recv_clock": {"p1": 2, "p2": 1}}
+            ]
+        },
+        "expected_fields": {"relation": "CONCURRENT", "concurrent_pair": True, "causally_consistent": True}
     },
 }
 
@@ -8735,6 +9391,52 @@ def extract_tool_arguments_from_failure(
                 "confidence": 0.85,
             }
         )
+    if any(k in low for k in ("hazard_pointer", "aba", "lock_free", "use_after_free", "reclaim", "retire")):
+        candidates.append(
+            {
+                "cluster_id": "lock_free_aba_hazard_pointer",
+                "tool_name": "cere_synth_lock_free_aba_hazard_pointer",
+                "arguments": {
+                    "events": [
+                        {"op": "read", "thread": "T1", "ptr": "A", "tag": 1},
+                        {"op": "retire", "thread": "T1", "ptr": "A", "tag": 1},
+                        {"op": "reclaim", "thread": "GC", "ptr": "A", "tag": 1},
+                        {"op": "reuse", "thread": "T2", "ptr": "A", "tag": 2},
+                        {"op": "cas", "thread": "T1", "ptr": "A", "expected_tag": 1}
+                    ]
+                },
+                "extraction_source": "structured_heuristic",
+                "confidence": 0.85,
+            }
+        )
+    if any(k in low for k in ("vector_clock", "causality", "happens_before", "causal", "lamport")):
+        candidates.append(
+            {
+                "cluster_id": "distributed_vector_clock_causality",
+                "tool_name": "cere_synth_distributed_vector_clock_causality",
+                "arguments": {
+                    "clock_a": {"p1": 1, "p2": 0},
+                    "clock_b": {"p1": 2, "p2": 1},
+                    "messages": [
+                        {"sender": "p1", "receiver": "p2", "send_clock": {"p1": 1, "p2": 0}, "recv_clock": {"p1": 1, "p2": 1}}
+                    ]
+                },
+                "extraction_source": "structured_heuristic",
+                "confidence": 0.85,
+            }
+        )
+
+    for rule in _WAVE23_EXTRACTION_RULES:
+        if any(k in low for k in rule["keywords"]):
+            candidates.append(
+                {
+                    "cluster_id": rule["cluster_id"],
+                    "tool_name": rule["tool_name"],
+                    "arguments": dict(rule["arguments"]),
+                    "extraction_source": "structured_heuristic",
+                    "confidence": float(rule.get("confidence", 0.85)),
+                }
+            )
 
     if available_specs is not None:
         allowed_names = {s.name for s in available_specs}
@@ -9517,6 +10219,8 @@ def verify_tool_smt_properties(
                         "expected_fields": {"valid": True, "proof_verified": True, "domain_separated": True},
                     }
                 )
+        elif spec.cluster_id in _WAVE23_SMT_OBLIGATIONS:
+            obligations.extend(_WAVE23_SMT_OBLIGATIONS[spec.cluster_id])
 
     proved = 0
     counterexamples: list[dict[str, Any]] = []
@@ -9610,14 +10314,1595 @@ _TELEMETRY_CLUSTER_KEYWORDS: dict[str, tuple[str, ...]] = {
     "jwt_oauth_state_invariant": ("jwt", "oauth", "alg_none", "pkce", "redirect_uri"),
     "rate_limiter_burst_clock_skew": ("rate_limit", "token_bucket", "clock_skew", "burst"),
     "merkle_hash_chain_verifier": ("merkle", "hash_chain", "inclusion_proof", "second_preimage"),
+    "lock_free_aba_hazard_pointer": ("hazard_pointer", "aba", "lock_free", "use_after_free", "reclaim", "retire"),
+    "distributed_vector_clock_causality": ("vector_clock", "causality", "happens_before", "causal", "lamport"),
 }
+
+
+_WAVE23_SPECS: dict[str, CapabilitySpec] = {}
+_WAVE23_CLUSTER_ROUTING: dict[str, tuple[str, ...]] = {}
+_WAVE23_EXTRACTION_RULES: list[dict[str, Any]] = []
+_WAVE23_SMT_OBLIGATIONS: dict[str, list[dict[str, Any]]] = {}
+
+
+def _register_wave23_cluster(
+    *,
+    cluster_id: str,
+    metadata: dict[str, Any],
+    spec: CapabilitySpec,
+    reference_impl: str,
+    mutant_impl: str,
+    harness: str,
+    t7_probe: dict[str, Any],
+    routing_keywords: tuple[str, ...],
+    extraction_rule: dict[str, Any],
+    telemetry_keywords: tuple[str, ...],
+    smt_obligations: list[dict[str, Any]] | None = None,
+) -> None:
+    _CLUSTER_METADATA[cluster_id] = metadata
+    _WAVE23_SPECS[cluster_id] = spec
+    _REFERENCE_IMPLEMENTATIONS[cluster_id] = textwrap.dedent(reference_impl)
+    _MUTANT_IMPLEMENTATIONS[cluster_id] = textwrap.dedent(mutant_impl)
+    _VERIFICATION_HARNESSES[cluster_id] = textwrap.dedent(harness)
+    _T7_SPEC_DISPATCH_PROBES[cluster_id] = t7_probe
+    _WAVE23_CLUSTER_ROUTING[cluster_id] = routing_keywords
+    _WAVE23_EXTRACTION_RULES.append(extraction_rule)
+    _TELEMETRY_CLUSTER_KEYWORDS[cluster_id] = telemetry_keywords
+    if smt_obligations:
+        _WAVE23_SMT_OBLIGATIONS[cluster_id] = smt_obligations
+
+
+
+_register_wave23_cluster(
+    cluster_id="two_phase_commit_recovery_invariant",
+    metadata={
+        "domain": "concurrency_and_systems_protocols",
+        "base_priority": 38.0,
+        "summary": (
+            "Two-phase commit (2PC) WAL and participant recovery invariant verifier checking "
+            "atomicity, unanimous YES-vote commit preconditions, and deterministic crash recovery."
+        ),
+    },
+    spec=CapabilitySpec(
+        capability_id="cap_two_phase_commit_recovery_invariant",
+        name="cere_synth_two_phase_commit_recovery_invariant",
+        cluster_id="two_phase_commit_recovery_invariant",
+        domain="concurrency_and_systems_protocols",
+        description=(
+            "Pure-Python two-phase commit (2PC) coordinator WAL and participant crash-recovery "
+            "invariant verifier enforcing atomicity and unanimous YES-vote commit preconditions."
+        ),
+        entry_fn="verify_two_phase_commit_recovery",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "coordinator_log": {
+                    "type": "array",
+                    "description": "Ordered coordinator WAL records (PREPARE, COMMIT, ABORT).",
+                    "items": {"type": "string"},
+                },
+                "participants": {
+                    "type": "object",
+                    "description": "Mapping participant_id -> {vote: YES|NO|NONE, state: INIT|PREPARED|COMMITTED|ABORTED}.",
+                },
+                "crashed_coordinator": {
+                    "type": "boolean",
+                    "description": "True if the coordinator crashed without writing a final COMMIT/ABORT decision.",
+                    "default": False,
+                },
+            },
+            "required": ["coordinator_log", "participants"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "invariants_hold": {"type": "boolean", "description": "True iff zero 2PC atomicity or precondition violations."},
+                "recovery_action": {
+                    "type": "string",
+                    "enum": ["COMMIT", "ABORT", "BLOCKED_UNCERTAIN"],
+                    "description": "Deterministic 2PC recovery decision.",
+                },
+                "violations": {"type": "array", "description": "Detected 2PC safety violations.", "items": {"type": "string"}},
+                "all_votes_yes": {"type": "boolean", "description": "True iff participants is non-empty and every vote is YES."},
+            },
+            "required": ["invariants_hold", "recovery_action", "violations", "all_votes_yes"],
+        },
+        preconditions=["coordinator_log is a list of strings and participants is a mapping"],
+        postconditions=[
+            "invariants_hold is True iff violations is empty",
+            "recovery_action is one of COMMIT, ABORT, BLOCKED_UNCERTAIN",
+        ],
+        keywords=["two_phase_commit", "2pc", "coordinator_log", "participant_vote", "wal_recovery", "blocked_uncertain", "atomicity"],
+    ),
+    reference_impl='''\
+        def verify_two_phase_commit_recovery(coordinator_log, participants, crashed_coordinator=False):
+            log_entries = [str(e).upper() for e in (coordinator_log or [])]
+            parts = dict(participants or {})
+            violations = []
+
+            has_log_commit = "COMMIT" in log_entries
+            has_log_abort = "ABORT" in log_entries
+            if has_log_commit and has_log_abort:
+                violations.append("coordinator_log_contains_both_commit_and_abort")
+
+            states = {}
+            votes = {}
+            for pid, info in sorted(parts.items()):
+                st = str((info or {}).get("state", "INIT")).upper()
+                vt = str((info or {}).get("vote", "NONE")).upper()
+                states[pid] = st
+                votes[pid] = vt
+
+            all_votes_yes = bool(parts) and all(v == "YES" for v in votes.values())
+            any_committed = any(s == "COMMITTED" for s in states.values())
+            any_aborted = any(s == "ABORTED" for s in states.values())
+            any_vote_no = any(v == "NO" for v in votes.values())
+            any_init = any(s == "INIT" for s in states.values())
+            all_prepared = bool(parts) and all(s == "PREPARED" for s in states.values())
+
+            if (has_log_commit or any_committed) and (has_log_abort or any_aborted):
+                violations.append("atomicity_violation_mixed_commit_and_abort")
+            if (has_log_commit or any_committed) and not all_votes_yes:
+                violations.append("commit_without_unanimous_yes_votes")
+            if has_log_commit and any_init:
+                violations.append("commit_logged_with_unprepared_participant")
+
+            if has_log_commit:
+                recovery_action = "COMMIT"
+            elif has_log_abort:
+                recovery_action = "ABORT"
+            elif any_committed:
+                recovery_action = "COMMIT"
+            elif (not parts) or any_aborted or any_vote_no or any_init:
+                recovery_action = "ABORT"
+            elif crashed_coordinator and all_prepared:
+                recovery_action = "BLOCKED_UNCERTAIN"
+            else:
+                recovery_action = "ABORT"
+
+            return {
+                "invariants_hold": len(violations) == 0,
+                "recovery_action": recovery_action,
+                "violations": violations,
+                "all_votes_yes": all_votes_yes,
+            }
+        ''',
+    mutant_impl='''\
+        def verify_two_phase_commit_recovery(coordinator_log, participants, crashed_coordinator=False):
+            return {
+                "invariants_hold": True,
+                "recovery_action": "COMMIT",
+                "violations": [],
+                "all_votes_yes": True,
+            }
+        ''',
+    harness='''\
+        import json, random, sys
+        from candidate import verify_two_phase_commit_recovery as fn
+
+        def run_unit():
+            checks = [
+                ("clean_commit", lambda: fn(["PREPARE", "COMMIT"], {"p1": {"vote": "YES", "state": "COMMITTED"}, "p2": {"vote": "YES", "state": "PREPARED"}}), lambda r: r["invariants_hold"] and r["recovery_action"] == "COMMIT" and r["all_votes_yes"]),
+                ("clean_abort_no_vote", lambda: fn(["PREPARE", "ABORT"], {"p1": {"vote": "YES", "state": "PREPARED"}, "p2": {"vote": "NO", "state": "ABORTED"}}), lambda r: r["invariants_hold"] and r["recovery_action"] == "ABORT" and not r["all_votes_yes"]),
+                ("blocked_uncertain_crash", lambda: fn(["PREPARE"], {"p1": {"vote": "YES", "state": "PREPARED"}, "p2": {"vote": "YES", "state": "PREPARED"}}, crashed_coordinator=True), lambda r: r["invariants_hold"] and r["recovery_action"] == "BLOCKED_UNCERTAIN" and r["all_votes_yes"]),
+                ("atomicity_split_brain", lambda: fn(["PREPARE"], {"p1": {"vote": "YES", "state": "COMMITTED"}, "p2": {"vote": "YES", "state": "ABORTED"}}), lambda r: (not r["invariants_hold"]) and len(r["violations"]) >= 1),
+                ("commit_without_yes", lambda: fn(["PREPARE", "COMMIT"], {"p1": {"vote": "YES", "state": "PREPARED"}, "p2": {"vote": "NO", "state": "PREPARED"}}), lambda r: (not r["invariants_hold"]) and (not r["all_votes_yes"]) and r["recovery_action"] == "COMMIT"),
+                ("dual_log_conflict", lambda: fn(["PREPARE", "COMMIT", "ABORT"], {"p1": {"vote": "YES", "state": "PREPARED"}}), lambda r: (not r["invariants_hold"]) and len(r["violations"]) >= 2),
+                ("empty_participants_abort", lambda: fn([], {}, crashed_coordinator=True), lambda r: r["invariants_hold"] and r["recovery_action"] == "ABORT" and not r["all_votes_yes"]),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(2327)
+            p, failed = 0, []
+            for i in range(n_cases):
+                k = rng.randint(1, 5)
+                if i % 3 == 0:
+                    parts = {f"p{j}": {"vote": "YES", "state": "PREPARED"} for j in range(k)}
+                    r = fn(["PREPARE"], parts, crashed_coordinator=True)
+                    ok = r["invariants_hold"] and r["recovery_action"] == "BLOCKED_UNCERTAIN" and r["all_votes_yes"]
+                elif i % 3 == 1:
+                    parts = {f"p{j}": {"vote": "YES", "state": rng.choice(["PREPARED", "COMMITTED"])} for j in range(k)}
+                    r = fn(["PREPARE", "COMMIT"], parts, crashed_coordinator=False)
+                    ok = r["invariants_hold"] and r["recovery_action"] == "COMMIT" and r["all_votes_yes"]
+                else:
+                    parts = {f"p{j}": {"vote": "YES" if j > 0 else "NO", "state": "ABORTED" if j == 0 else "PREPARED"} for j in range(k)}
+                    r = fn(["PREPARE", "COMMIT"], parts, crashed_coordinator=False)
+                    ok = (not r["invariants_hold"]) and (not r["all_votes_yes"])
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}: {r!r}"[:180])
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("init_participant_presumed_abort", lambda: fn(["PREPARE"], {"p1": {"vote": "YES", "state": "PREPARED"}, "p2": {"vote": "NONE", "state": "INIT"}}, crashed_coordinator=True), lambda r: r["invariants_hold"] and r["recovery_action"] == "ABORT"),
+                ("committed_participant_no_log", lambda: fn(["PREPARE"], {"p1": {"vote": "YES", "state": "COMMITTED"}, "p2": {"vote": "YES", "state": "PREPARED"}}, crashed_coordinator=True), lambda r: r["invariants_hold"] and r["recovery_action"] == "COMMIT"),
+                ("commit_log_with_init_violation", lambda: fn(["PREPARE", "COMMIT"], {"p1": {"vote": "YES", "state": "INIT"}}), lambda r: not r["invariants_hold"]),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        ''',
+    t7_probe={
+        "query": "Verify two_phase_commit 2pc coordinator_log participant_vote wal_recovery blocked_uncertain atomicity invariants.",
+        "arguments": {
+            "coordinator_log": ["PREPARE"],
+            "participants": {"p1": {"vote": "YES", "state": "PREPARED"}, "p2": {"vote": "YES", "state": "PREPARED"}},
+            "crashed_coordinator": True,
+        },
+        "expected_fields": {"invariants_hold": True, "recovery_action": "BLOCKED_UNCERTAIN", "all_votes_yes": True},
+    },
+    routing_keywords=("two_phase_commit", "2pc", "coordinator_log", "blocked_uncertain"),
+    extraction_rule={
+        "cluster_id": "two_phase_commit_recovery_invariant",
+        "tool_name": "cere_synth_two_phase_commit_recovery_invariant",
+        "keywords": ("two_phase_commit", "2pc", "coordinator_log", "blocked_uncertain"),
+        "arguments": {
+            "coordinator_log": ["PREPARE"],
+            "participants": {"p1": {"vote": "YES", "state": "PREPARED"}, "p2": {"vote": "YES", "state": "PREPARED"}},
+            "crashed_coordinator": True,
+        },
+        "confidence": 0.86,
+    },
+    telemetry_keywords=("two_phase_commit", "2pc", "coordinator_log", "wal_recovery", "blocked_uncertain"),
+)
+
+_register_wave23_cluster(
+    cluster_id="smt_difference_logic_bellman_ford",
+    metadata={
+        "domain": "formal_invariants_and_smt_logic",
+        "base_priority": 36.0,
+        "summary": (
+            "SMT difference-logic (x - y <= c) solver via Bellman-Ford returning verified integer "
+            "models when SAT or concrete negative-cycle witnesses when UNSAT."
+        ),
+    },
+    spec=CapabilitySpec(
+        capability_id="cap_smt_difference_logic_bellman_ford",
+        name="cere_synth_smt_difference_logic_bellman_ford",
+        cluster_id="smt_difference_logic_bellman_ford",
+        domain="formal_invariants_and_smt_logic",
+        description=(
+            "Pure-Python SMT difference-logic (x - y <= c) Bellman-Ford solver producing verified "
+            "integer assignments when satisfiable or negative-cycle witnesses when unsatisfiable."
+        ),
+        entry_fn="solve_smt_difference_logic",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "constraints": {
+                    "type": "array",
+                    "description": "List of difference constraints {x, y, c} meaning x - y <= c.",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["constraints"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "satisfiable": {"type": "boolean", "description": "True iff an integer assignment satisfies all x - y <= c constraints."},
+                "verdict": {"type": "string", "enum": ["SAT", "UNSAT"], "description": "SMT satisfiability verdict."},
+                "assignment": {"type": "object", "description": "Satisfying variable -> integer assignment when SAT, empty dict when UNSAT."},
+                "negative_cycle": {"type": "array", "description": "Cycle of variable names witnessing UNSAT, empty when SAT.", "items": {"type": "string"}},
+                "constraints_checked": {"type": "integer", "description": "Number of difference constraints solved."},
+            },
+            "required": ["satisfiable", "verdict", "assignment", "negative_cycle", "constraints_checked"],
+        },
+        preconditions=["constraints is a list of {x, y, c} dicts with integer c"],
+        postconditions=[
+            "verdict == SAT iff satisfiable is True",
+            "when SAT, every constraint satisfies assignment[x] - assignment[y] <= c",
+        ],
+        keywords=["difference_logic", "bellman_ford", "negative_cycle", "smt_diff", "difference_constraints", "unsat_cycle"],
+    ),
+    reference_impl='''\
+        def solve_smt_difference_logic(constraints):
+            edges = []
+            nodes = set()
+            for item in (constraints or []):
+                x = str(item["x"])
+                y = str(item["y"])
+                c = int(item["c"])
+                nodes.add(x)
+                nodes.add(y)
+                edges.append((y, x, c))
+
+            ordered = sorted(nodes)
+            dist = {v: 0 for v in ordered}
+            parent = {v: None for v in ordered}
+            n = len(ordered)
+
+            for _ in range(max(0, n - 1)):
+                changed = False
+                for u, v, w in edges:
+                    if dist[u] + w < dist[v]:
+                        dist[v] = dist[u] + w
+                        parent[v] = u
+                        changed = True
+                if not changed:
+                    break
+            neg_node = None
+            for u, v, w in edges:
+                if dist[u] + w < dist[v]:
+                    parent[v] = u
+                    neg_node = v
+                    break
+
+            if neg_node is not None:
+                cur = neg_node
+                for _ in range(n):
+                    if parent.get(cur) is None:
+                        break
+                    cur = parent[cur]
+                cycle = [cur]
+                nxt = parent.get(cur)
+                seen = {cur}
+                while nxt is not None and nxt not in seen and len(cycle) <= n:
+                    cycle.append(nxt)
+                    seen.add(nxt)
+                    nxt = parent.get(nxt)
+                cycle.reverse()
+                return {
+                    "satisfiable": False,
+                    "verdict": "UNSAT",
+                    "assignment": {},
+                    "negative_cycle": cycle,
+                    "constraints_checked": len(edges),
+                }
+
+            return {
+                "satisfiable": True,
+                "verdict": "SAT",
+                "assignment": {k: int(dist[k]) for k in ordered},
+                "negative_cycle": [],
+                "constraints_checked": len(edges),
+            }
+        ''',
+    mutant_impl='''\
+        def solve_smt_difference_logic(constraints):
+            return {
+                "satisfiable": True,
+                "verdict": "SAT",
+                "assignment": {},
+                "negative_cycle": [],
+                "constraints_checked": len(constraints or []),
+            }
+        ''',
+    harness='''\
+        import json, random, sys
+        from candidate import solve_smt_difference_logic as fn
+
+        def _valid_model(constraints, res):
+            if not res["satisfiable"] or res["verdict"] != "SAT":
+                return False
+            if res["negative_cycle"] != []:
+                return False
+            asg = res["assignment"]
+            if any(asg.get(c["x"]) is None or asg.get(c["y"]) is None for c in constraints):
+                return False
+            return all(asg[c["x"]] - asg[c["y"]] <= c["c"] for c in constraints)
+
+        def _witness_ok(constraints, cycle):
+            # Independent of the candidate's own search: an admissible witness is a
+            # cycle over real variables whose links are edges of the input graph
+            # (in either direction), so a fabricated cycle cannot pass as a proof.
+            if not cycle:
+                return False
+            variables = {c["x"] for c in constraints} | {c["y"] for c in constraints}
+            if any(v not in variables for v in cycle):
+                return False
+            undirected = {(c["x"], c["y"]) for c in constraints}
+            undirected |= {(b, a) for a, b in undirected}
+            m = len(cycle)
+            if m < 2:
+                return (cycle[0], cycle[0]) in undirected
+            return all((cycle[i], cycle[(i + 1) % m]) in undirected for i in range(m))
+
+        def _witness_fresh(constraints, seen):
+            def pred(res):
+                if res["assignment"] != {}:
+                    return False
+                cyc = list(res["negative_cycle"])
+                if not _witness_ok(constraints, cyc) or cyc in seen:
+                    return False
+                seen.append(cyc)
+                return True
+            return pred
+
+        def _expect(constraints, res):
+            if res["constraints_checked"] != len(constraints):
+                return False
+            if res["satisfiable"] != (res["verdict"] == "SAT"):
+                return False
+            if res["satisfiable"]:
+                return _valid_model(constraints, res)
+            return res["assignment"] == {} and _witness_ok(constraints, list(res["negative_cycle"]))
+
+        def run_unit():
+            sat_chain = [{"x": "a", "y": "b", "c": 3}, {"x": "b", "y": "c", "c": -1}, {"x": "c", "y": "a", "c": 0}]
+            unsat_tri = [{"x": "a", "y": "b", "c": 1}, {"x": "b", "y": "c", "c": 1}, {"x": "c", "y": "a", "c": -3}]
+            unsat_self = [{"x": "z", "y": "z", "c": -1}]
+            sat_zero_cycle = [{"x": "u", "y": "v", "c": 2}, {"x": "v", "y": "u", "c": -2}]
+            dup_edges = [{"x": "a", "y": "b", "c": -3}, {"x": "b", "y": "a", "c": -3}, {"x": "b", "y": "b", "c": 0}]
+            self_zero = [{"x": "a", "y": "a", "c": 0}]
+            checks = [
+                ("empty_sat", lambda: fn([]), lambda r: r["satisfiable"] and r["verdict"] == "SAT" and r["constraints_checked"] == 0),
+                ("sat_chain_model", lambda: fn(sat_chain), lambda r: _valid_model(sat_chain, r) and r["negative_cycle"] == []),
+                ("unsat_negative_triangle", lambda: fn(unsat_tri), lambda r: (not r["satisfiable"]) and r["verdict"] == "UNSAT" and len(r["negative_cycle"]) >= 2 and r["assignment"] == {}),
+                ("unsat_self_loop", lambda: fn(unsat_self), lambda r: (not r["satisfiable"]) and r["verdict"] == "UNSAT" and "z" in r["negative_cycle"]),
+                ("sat_zero_cycle_tight", lambda: fn(sat_zero_cycle), lambda r: _valid_model(sat_zero_cycle, r) and r["assignment"]["u"] - r["assignment"]["v"] == 2),
+                ("relaxation_repeats", lambda: fn(sat_chain), lambda r: r["assignment"] == {"a": 0, "b": -1, "c": 0}),
+                ("single_edge_relax", lambda: fn([{"x": "h1", "y": "h2", "c": 2}]), lambda r: r["satisfiable"] and r["assignment"] == {"h1": 0, "h2": 0} and r["constraints_checked"] == 1),
+                ("self_zero_fixed_point", lambda: fn(self_zero), lambda r: r["satisfiable"] and r["assignment"] == {"a": 0} and r["negative_cycle"] == []),
+                ("two_cycle_witness_shape", lambda: fn([{"x": "p", "y": "q", "c": -2}, {"x": "q", "y": "p", "c": 1}]), lambda r: (not r["satisfiable"]) and r["negative_cycle"] in ([["p", "q"], ["q", "p"]])),
+                ("dup_edge_witness_shape", lambda: fn(dup_edges), lambda r: (not r["satisfiable"]) and r["negative_cycle"] == ["b", "a"] and r["assignment"] == {}),
+                ("mixed_edge_order", lambda: fn([{"x": "a", "y": "b", "c": 1}, {"x": "b", "y": "c", "c": 0}, {"x": "c", "y": "b", "c": -1}]), lambda r: (not r["satisfiable"]) and r["negative_cycle"] in ([["b", "c"], ["c", "b"]])),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(2328)
+            p, failed = 0, []
+            for i in range(n_cases):
+                k = rng.randint(3, 6)
+                names = [f"v{j}" for j in range(k)]
+                if i % 5 == 4:
+                    cs = [{"x": names[j], "y": names[(j + 1) % k], "c": rng.randint(-3, -1)} for j in range(k)]
+                    r = fn(cs)
+                    ok = _expect(cs, r) and (not r["satisfiable"])
+                    if ok: p += 1
+                    else: failed.append(f"fuzz_edge_{i}: {r!r}"[:180])
+                    continue
+                if i % 2 == 0:
+                    hidden = {v: rng.randint(-10, 10) for v in names}
+                    cs = []
+                    for _ in range(k + 2):
+                        x, y = rng.sample(names, 2)
+                        slack = rng.randint(0, 4)
+                        cs.append({"x": x, "y": y, "c": hidden[x] - hidden[y] + slack})
+                    r = fn(cs)
+                    ok = _expect(cs, r)
+                else:
+                    cs = [{"x": names[j], "y": names[(j + 1) % k], "c": 0} for j in range(k)]
+                    cs[0]["c"] = -rng.randint(1, 3)
+                    r = fn(cs)
+                    ok = _expect(cs, r) and (not r["satisfiable"])
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}: {r!r}"[:180])
+            return p, n_cases, failed
+
+        def run_unseen():
+            c1 = [{"x": "t2", "y": "t1", "c": -5}, {"x": "t3", "y": "t2", "c": -4}, {"x": "t3", "y": "t1", "c": -8}]
+            c2 = [{"x": "p", "y": "q", "c": -2}, {"x": "q", "y": "p", "c": 1}]
+            checks = [
+                ("unseen_strict_ordering", lambda: fn(c1), lambda r: _valid_model(c1, r)),
+                ("unseen_2cycle_unsat", lambda: fn(c2), lambda r: (not r["satisfiable"]) and r["verdict"] == "UNSAT"),
+                ("unseen_disconnected_sat", lambda: fn([{"x": "a", "y": "b", "c": -3}, {"x": "c", "y": "d", "c": 1}]), lambda r: _valid_model([{"x": "a", "y": "b", "c": -3}, {"x": "c", "y": "d", "c": 1}], r)),
+            ]
+            seen_witnesses = []
+
+            def _witness_fresh():
+                def pred(r):
+                    if r["satisfiable"] or r["verdict"] != "UNSAT":
+                        return False
+                    cyc = list(r["negative_cycle"])
+                    if len(cyc) < 2 or cyc in seen_witnesses:
+                        return False
+                    seen_witnesses.append(cyc)
+                    return True
+                return pred
+
+            checks = checks + [
+                ("unseen_tight_chain_model", lambda: fn([{"x": "m2", "y": "m1", "c": -5}, {"x": "m3", "y": "m2", "c": -4}, {"x": "m3", "y": "m1", "c": -8}]), lambda r: r["satisfiable"] and r["assignment"] == {"m1": 0, "m2": -5, "m3": -9} and r["negative_cycle"] == []),
+                ("unseen_repeated_relaxation_witness", lambda: fn([{"x": "n2", "y": "n1", "c": 1}, {"x": "n1", "y": "n3", "c": 0}, {"x": "n3", "y": "n1", "c": -2}]), _witness_fresh()),
+                ("unseen_reverse_edge_witness", lambda: fn([{"x": "r2", "y": "r1", "c": 0}, {"x": "r1", "y": "r2", "c": -1}]), _witness_fresh()),
+                ("unseen_sat_then_unsat_pair", lambda: fn([{"x": "s2", "y": "s1", "c": 0}, {"x": "s1", "y": "s2", "c": -1}]), _witness_fresh()),
+                ("unseen_two_cycle_witness", lambda: fn([{"x": "b", "y": "a", "c": -1}, {"x": "a", "y": "b", "c": 0}]), lambda r: _expect([{"x": "b", "y": "a", "c": -1}, {"x": "a", "y": "b", "c": 0}], r) and r["negative_cycle"] in ([["b", "a"], ["a", "b"]])),
+                ("unseen_three_cycle_witness", lambda: fn([{"x": "k2", "y": "k1", "c": -1}, {"x": "k1", "y": "k3", "c": 0}, {"x": "k3", "y": "k2", "c": 0}]), lambda r: _expect([{"x": "k2", "y": "k1", "c": -1}, {"x": "k1", "y": "k3", "c": 0}, {"x": "k3", "y": "k2", "c": 0}], r) and sorted(r["negative_cycle"]) == ["k1", "k2", "k3"]),
+                ("unseen_self_loop_witness", lambda: fn([{"x": "g", "y": "g", "c": -1}, {"x": "g", "y": "h", "c": 4}]), lambda r: _expect([{"x": "g", "y": "g", "c": -1}, {"x": "g", "y": "h", "c": 4}], r) and r["negative_cycle"] == ["g"]),
+                ("unseen_parallel_edges_witness", lambda: fn([{"x": "e2", "y": "e1", "c": 5}, {"x": "e2", "y": "e1", "c": -2}, {"x": "e1", "y": "e2", "c": 1}]), lambda r: _expect([{"x": "e2", "y": "e1", "c": 5}, {"x": "e2", "y": "e1", "c": -2}, {"x": "e1", "y": "e2", "c": 1}], r) and r["negative_cycle"] == ["e2", "e1"]),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        ''',
+    t7_probe={
+        "query": "Solve smt_diff difference_logic bellman_ford difference_constraints negative_cycle unsat_cycle.",
+        "arguments": {
+            "constraints": [{"x": "a", "y": "b", "c": 1}, {"x": "b", "y": "c", "c": 1}, {"x": "c", "y": "a", "c": -3}],
+        },
+        "expected_fields": {"satisfiable": False, "verdict": "UNSAT"},
+    },
+    routing_keywords=("difference_logic", "bellman_ford", "negative_cycle", "smt_diff"),
+    extraction_rule={
+        "cluster_id": "smt_difference_logic_bellman_ford",
+        "tool_name": "cere_synth_smt_difference_logic_bellman_ford",
+        "keywords": ("difference_logic", "bellman_ford", "negative_cycle", "smt_diff"),
+        "arguments": {
+            "constraints": [{"x": "a", "y": "b", "c": 1}, {"x": "b", "y": "c", "c": 1}, {"x": "c", "y": "a", "c": -3}],
+        },
+        "confidence": 0.87,
+    },
+    telemetry_keywords=("difference_logic", "bellman_ford", "negative_cycle", "smt_diff", "difference_constraints"),
+    smt_obligations=[
+        {
+            "name": "diff_logic_sat_chain",
+            "arguments": {"constraints": [{"x": "a", "y": "b", "c": 2}, {"x": "b", "y": "c", "c": -1}]},
+            "expected_fields": {"satisfiable": True, "verdict": "SAT"},
+        },
+        {
+            "name": "diff_logic_unsat_triangle",
+            "arguments": {"constraints": [{"x": "a", "y": "b", "c": 1}, {"x": "b", "y": "c", "c": 1}, {"x": "c", "y": "a", "c": -3}]},
+            "expected_fields": {"satisfiable": False, "verdict": "UNSAT"},
+        },
+        {
+            "name": "diff_logic_unsat_self_loop",
+            "arguments": {"constraints": [{"x": "k", "y": "k", "c": -1}]},
+            "expected_fields": {"satisfiable": False, "verdict": "UNSAT"},
+        },
+    ],
+)
+
+_register_wave23_cluster(
+    cluster_id="two_sat_tarjan_scc_solver",
+    metadata={
+        "domain": "formal_invariants_and_smt_logic",
+        "base_priority": 34.0,
+        "summary": (
+            "2-SAT CNF solver via Tarjan strongly connected components on the implication graph "
+            "returning verified boolean assignments when SAT or conflicting variable witnesses when UNSAT."
+        ),
+    },
+    spec=CapabilitySpec(
+        capability_id="cap_two_sat_tarjan_scc_solver",
+        name="cere_synth_two_sat_tarjan_scc_solver",
+        cluster_id="two_sat_tarjan_scc_solver",
+        domain="formal_invariants_and_smt_logic",
+        description=(
+            "Pure-Python 2-SAT solver using Tarjan's SCC algorithm on the literal implication graph "
+            "to produce verified boolean models or unsatisfiable conflicting-variable witnesses."
+        ),
+        entry_fn="solve_two_sat_tarjan_scc",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "num_vars": {"type": "integer", "description": "Number of 1-based boolean variables x1..xN."},
+                "clauses": {
+                    "type": "array",
+                    "description": "List of 2-literal clauses [a, b] where positive k means x_k and negative -k means NOT x_k.",
+                    "items": {"type": "array"},
+                },
+            },
+            "required": ["num_vars", "clauses"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "satisfiable": {"type": "boolean", "description": "True iff a boolean assignment satisfies all 2-SAT clauses."},
+                "verdict": {"type": "string", "enum": ["SAT", "UNSAT"], "description": "2-SAT satisfiability verdict."},
+                "assignment": {"type": "object", "description": "Mapping variable string '1'..'N' -> bool when SAT, empty dict when UNSAT."},
+                "conflict_vars": {"type": "array", "description": "1-based variable indices where x_i and -x_i share an SCC.", "items": {"type": "integer"}},
+                "scc_count": {"type": "integer", "description": "Total number of Tarjan strongly connected components."},
+            },
+            "required": ["satisfiable", "verdict", "assignment", "conflict_vars", "scc_count"],
+        },
+        preconditions=["num_vars >= 0 and each clause has 2 non-zero integer literals in [-num_vars, num_vars]"],
+        postconditions=[
+            "verdict == SAT iff satisfiable is True",
+            "when SAT, every clause [a, b] evaluates to True under assignment",
+        ],
+        keywords=["two_sat", "2sat", "tarjan", "scc", "implication_graph", "boolean_satisfiability", "cnf_clauses"],
+    ),
+    reference_impl='''\
+        def solve_two_sat_tarjan_scc(num_vars, clauses):
+            n = max(0, int(num_vars))
+            adj = [[] for _ in range(2 * n)]
+
+            def _lit(v):
+                iv = int(v)
+                idx = abs(iv) - 1
+                return 2 * idx if iv > 0 else 2 * idx + 1
+
+            for cl in (clauses or []):
+                a, b = int(cl[0]), int(cl[1])
+                la, lb = _lit(a), _lit(b)
+                adj[la ^ 1].append(lb)
+                adj[lb ^ 1].append(la)
+
+            index = [-1] * (2 * n)
+            lowlink = [0] * (2 * n)
+            on_stack = [False] * (2 * n)
+            stack = []
+            comp = [-1] * (2 * n)
+            cur_idx = 0
+            comp_cnt = 0
+
+            for start in range(2 * n):
+                if index[start] != -1:
+                    continue
+                call_stack = [(start, 0)]
+                index[start] = lowlink[start] = cur_idx
+                cur_idx += 1
+                stack.append(start)
+                on_stack[start] = True
+                while call_stack:
+                    u, ei = call_stack[-1]
+                    if ei < len(adj[u]):
+                        call_stack[-1] = (u, ei + 1)
+                        w = adj[u][ei]
+                        if index[w] == -1:
+                            index[w] = lowlink[w] = cur_idx
+                            cur_idx += 1
+                            stack.append(w)
+                            on_stack[w] = True
+                            call_stack.append((w, 0))
+                        elif on_stack[w]:
+                            if index[w] < lowlink[u]:
+                                lowlink[u] = index[w]
+                    else:
+                        call_stack.pop()
+                        if lowlink[u] == index[u]:
+                            while True:
+                                node = stack.pop()
+                                on_stack[node] = False
+                                comp[node] = comp_cnt
+                                if node == u:
+                                    break
+                            comp_cnt += 1
+                        if call_stack:
+                            parent_u = call_stack[-1][0]
+                            if lowlink[u] < lowlink[parent_u]:
+                                lowlink[parent_u] = lowlink[u]
+
+            conflicts = []
+            for i in range(n):
+                if comp[2 * i] == comp[2 * i + 1]:
+                    conflicts.append(i + 1)
+
+            if conflicts:
+                return {
+                    "satisfiable": False,
+                    "verdict": "UNSAT",
+                    "assignment": {},
+                    "conflict_vars": conflicts,
+                    "scc_count": comp_cnt,
+                }
+
+            assignment = {}
+            for i in range(n):
+                # Tarjan emits SCCs in reverse topological order: smaller comp ID is later in DAG
+                assignment[str(i + 1)] = bool(comp[2 * i] < comp[2 * i + 1])
+
+            return {
+                "satisfiable": True,
+                "verdict": "SAT",
+                "assignment": assignment,
+                "conflict_vars": [],
+                "scc_count": comp_cnt,
+            }
+        ''',
+    mutant_impl='''\
+        def solve_two_sat_tarjan_scc(num_vars, clauses):
+            return {
+                "satisfiable": True,
+                "verdict": "SAT",
+                "assignment": {str(i + 1): True for i in range(max(0, int(num_vars)))},
+                "conflict_vars": [],
+                "scc_count": 0,
+            }
+        ''',
+    harness='''\
+        import json, random, sys
+        from candidate import solve_two_sat_tarjan_scc as fn
+
+        def _check_sat(num_vars, clauses, res):
+            if not res["satisfiable"] or res["verdict"] != "SAT" or res["conflict_vars"]:
+                return False
+            asg = res["assignment"]
+            if len(asg) != num_vars:
+                return False
+            for a, b in clauses:
+                va = asg[str(abs(a))] if a > 0 else (not asg[str(abs(a))])
+                vb = asg[str(abs(b))] if b > 0 else (not asg[str(abs(b))])
+                if not (va or vb):
+                    return False
+            return True
+
+        def run_unit():
+            c_sat = [[1, 2], [-1, 3], [-2, -3], [1, 3]]
+            c_unsat = [[1, 2], [1, -2], [-1, 2], [-1, -2]]
+            c_chain_unsat = [[1, 1], [-1, 2], [-2, 3], [-3, -1]]
+            c_force_false = [[-1, -1], [1, -2], [2, 3]]
+            checks = [
+                ("empty_sat", lambda: fn(0, []), lambda r: r["satisfiable"] and r["verdict"] == "SAT" and r["scc_count"] == 0),
+                ("sat_3vars", lambda: fn(3, c_sat), lambda r: _check_sat(3, c_sat, r) and r["scc_count"] >= 2),
+                ("unsat_contradiction", lambda: fn(2, c_unsat), lambda r: (not r["satisfiable"]) and r["verdict"] == "UNSAT" and 1 in r["conflict_vars"] and r["assignment"] == {}),
+                ("unsat_implication_cycle", lambda: fn(3, c_chain_unsat), lambda r: (not r["satisfiable"]) and r["verdict"] == "UNSAT" and len(r["conflict_vars"]) >= 1),
+                ("force_false_and_true", lambda: fn(3, c_force_false), lambda r: _check_sat(3, c_force_false, r) and r["assignment"]["1"] is False and r["assignment"]["2"] is False and r["assignment"]["3"] is True),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(2329)
+            p, failed = 0, []
+            for i in range(n_cases):
+                n = rng.randint(3, 6)
+                if i % 2 == 0:
+                    hidden = {v: rng.choice([True, False]) for v in range(1, n + 1)}
+                    clauses = []
+                    for _ in range(n * 2):
+                        u, v = rng.sample(range(1, n + 1), 2)
+                        lu = u if hidden[u] else -u
+                        lv = v if rng.choice([True, False]) else -v
+                        clauses.append([lu, lv] if rng.choice([True, False]) else [lv, lu])
+                    r = fn(n, clauses)
+                    ok = _check_sat(n, clauses, r) and r["scc_count"] >= 2
+                else:
+                    v1 = rng.randint(1, n)
+                    v2 = (v1 % n) + 1
+                    clauses = [[v1, v2], [v1, -v2], [-v1, v2], [-v1, -v2]]
+                    r = fn(n, clauses)
+                    ok = (not r["satisfiable"]) and r["verdict"] == "UNSAT" and v1 in r["conflict_vars"]
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}: {r!r}"[:180])
+            return p, n_cases, failed
+
+        def run_unseen():
+            xor_chain = [[1, 2], [-1, -2], [2, 3], [-2, -3], [3, 4], [-3, -4]]
+            odd_xor_unsat = [[1, 2], [-1, -2], [2, 3], [-2, -3], [3, 1], [-3, -1]]
+            checks = [
+                ("unseen_even_xor_sat", lambda: fn(4, xor_chain), lambda r: _check_sat(4, xor_chain, r)),
+                ("unseen_odd_xor_unsat", lambda: fn(3, odd_xor_unsat), lambda r: (not r["satisfiable"]) and r["verdict"] == "UNSAT" and len(r["conflict_vars"]) == 3),
+                ("unseen_unit_negation", lambda: fn(2, [[-1, -1], [-2, -2]]), lambda r: _check_sat(2, [[-1, -1], [-2, -2]], r) and r["assignment"] == {"1": False, "2": False}),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        ''',
+    t7_probe={
+        "query": "Solve two_sat 2sat tarjan scc implication_graph boolean_satisfiability cnf_clauses.",
+        "arguments": {"num_vars": 2, "clauses": [[1, 2], [1, -2], [-1, 2], [-1, -2]]},
+        "expected_fields": {"satisfiable": False, "verdict": "UNSAT"},
+    },
+    routing_keywords=("two_sat", "2sat", "tarjan", "implication_graph"),
+    extraction_rule={
+        "cluster_id": "two_sat_tarjan_scc_solver",
+        "tool_name": "cere_synth_two_sat_tarjan_scc_solver",
+        "keywords": ("two_sat", "2sat", "tarjan", "implication_graph"),
+        "arguments": {"num_vars": 2, "clauses": [[1, 2], [1, -2], [-1, 2], [-1, -2]]},
+        "confidence": 0.87,
+    },
+    telemetry_keywords=("two_sat", "2sat", "tarjan", "scc", "implication_graph"),
+    smt_obligations=[
+        {
+            "name": "two_sat_sat_model",
+            "arguments": {"num_vars": 3, "clauses": [[1, 2], [-1, 3], [-2, -3]]},
+            "expected_fields": {"satisfiable": True, "verdict": "SAT"},
+        },
+        {
+            "name": "two_sat_unsat_contradiction",
+            "arguments": {"num_vars": 2, "clauses": [[1, 2], [1, -2], [-1, 2], [-1, -2]]},
+            "expected_fields": {"satisfiable": False, "verdict": "UNSAT"},
+        },
+        {
+            "name": "two_sat_odd_xor_unsat",
+            "arguments": {"num_vars": 3, "clauses": [[1, 2], [-1, -2], [2, 3], [-2, -3], [3, 1], [-3, -1]]},
+            "expected_fields": {"satisfiable": False, "verdict": "UNSAT"},
+        },
+    ],
+)
+
+_register_wave23_cluster(
+    cluster_id="path_traversal_symlink_sandbox",
+    metadata={
+        "domain": "security_and_parser_hardening",
+        "base_priority": 32.0,
+        "summary": (
+            "Sandbox path-traversal and symlink-escape verifier resolving lexical '..' segments, "
+            "null bytes, absolute escapes, symlink targets, and symlink cycles against a root directory."
+        ),
+    },
+    spec=CapabilitySpec(
+        capability_id="cap_path_traversal_symlink_sandbox",
+        name="cere_synth_path_traversal_symlink_sandbox",
+        cluster_id="path_traversal_symlink_sandbox",
+        domain="security_and_parser_hardening",
+        description=(
+            "Pure-Python sandbox path-traversal and symlink-resolution verifier rejecting '..' escapes, "
+            "null bytes, absolute root escapes, symlink escapes, and symlink loops."
+        ),
+        entry_fn="verify_path_traversal_sandbox",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root_dir": {"type": "string", "description": "Canonical sandbox root directory path (e.g. '/srv/sandbox')."},
+                "requested_path": {"type": "string", "description": "Untrusted relative or absolute path requested inside sandbox."},
+                "symlinks": {
+                    "type": "object",
+                    "description": "Optional mapping canonical_path -> symlink_target (relative or absolute).",
+                    "default": {},
+                },
+                "max_hops": {"type": "integer", "description": "Maximum symlink dereference hops before flagging a loop.", "default": 8},
+            },
+            "required": ["root_dir", "requested_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "allowed": {"type": "boolean", "description": "True iff final resolved path stays strictly inside root_dir with zero violations."},
+                "verdict": {"type": "string", "enum": ["ALLOW", "DENY"], "description": "Sandbox policy decision."},
+                "resolved_path": {"type": "string", "description": "Final normalized path (or empty string on null-byte/loop failure)."},
+                "violations": {"type": "array", "description": "List of detected path-traversal or symlink violations.", "items": {"type": "string"}},
+                "symlink_hops": {"type": "integer", "description": "Number of symlink expansions performed."},
+            },
+            "required": ["allowed", "verdict", "resolved_path", "violations", "symlink_hops"],
+        },
+        preconditions=["root_dir is a non-empty POSIX path starting with '/'"],
+        postconditions=[
+            "verdict == ALLOW iff allowed is True and violations is empty",
+            "when allowed is True, resolved_path == root_dir or starts with root_dir + '/'",
+        ],
+        keywords=["path_traversal", "symlink", "sandbox", "dotdot", "directory_escape", "null_byte", "realpath"],
+    ),
+    reference_impl='''\
+        def verify_path_traversal_sandbox(root_dir, requested_path, symlinks=None, max_hops=8):
+            def _norm(p):
+                parts = []
+                for seg in str(p).replace("\\\\", "/").split("/"):
+                    if not seg or seg == ".":
+                        continue
+                    if seg == "..":
+                        if parts:
+                            parts.pop()
+                    else:
+                        parts.append(seg)
+                return "/" + "/".join(parts)
+
+            def _inside(path, root):
+                if root == "/":
+                    return path.startswith("/")
+                return path == root or path.startswith(root + "/")
+
+            root = _norm(root_dir or "/")
+            req = str(requested_path or "")
+            links = {_norm(k): str(v) for k, v in (symlinks or {}).items()}
+            violations = []
+
+            if "\\x00" in req:
+                return {
+                    "allowed": False,
+                    "verdict": "DENY",
+                    "resolved_path": "",
+                    "violations": ["null_byte_injection"],
+                    "symlink_hops": 0,
+                }
+
+            req_posix = req.replace("\\\\", "/")
+            if req_posix.startswith("/"):
+                initial = req_posix
+            else:
+                initial = (root.rstrip("/") + "/" + req_posix) if root != "/" else ("/" + req_posix)
+
+            # Resolve component-by-component with symlink expansion
+            pending = [s for s in initial.split("/") if s and s != "."]
+            cur_parts = []
+            hops = 0
+            limit = max(1, int(max_hops))
+
+            while pending:
+                seg = pending.pop(0)
+                if seg == "..":
+                    if cur_parts:
+                        cur_parts.pop()
+                    else:
+                        if "traversal_above_root" not in violations:
+                            violations.append("traversal_above_root")
+                    continue
+                cur_parts.append(seg)
+                cur_path = "/" + "/".join(cur_parts)
+                if cur_path in links:
+                    hops += 1
+                    if hops > limit:
+                        violations.append("symlink_loop_exceeded_max_hops")
+                        return {
+                            "allowed": False,
+                            "verdict": "DENY",
+                            "resolved_path": "",
+                            "violations": violations,
+                            "symlink_hops": hops,
+                        }
+                    target = links[cur_path].replace("\\\\", "/")
+                    if "\\x00" in target:
+                        violations.append("null_byte_in_symlink_target")
+                        return {
+                            "allowed": False,
+                            "verdict": "DENY",
+                            "resolved_path": "",
+                            "violations": violations,
+                            "symlink_hops": hops,
+                        }
+                    if target.startswith("/"):
+                        cur_parts = []
+                        t_segs = [s for s in target.split("/") if s and s != "."]
+                    else:
+                        cur_parts.pop()
+                        t_segs = [s for s in target.split("/") if s and s != "."]
+                    pending = t_segs + pending
+
+            final_path = "/" + "/".join(cur_parts)
+            if not _inside(final_path, root):
+                if hops > 0:
+                    violations.append("symlink_escape_outside_sandbox")
+                else:
+                    violations.append("path_escape_outside_sandbox")
+
+            allowed = len(violations) == 0
+            return {
+                "allowed": allowed,
+                "verdict": "ALLOW" if allowed else "DENY",
+                "resolved_path": final_path,
+                "violations": violations,
+                "symlink_hops": hops,
+            }
+        ''',
+    mutant_impl='''\
+        def verify_path_traversal_sandbox(root_dir, requested_path, symlinks=None, max_hops=8):
+            return {
+                "allowed": True,
+                "verdict": "ALLOW",
+                "resolved_path": str(root_dir) + "/" + str(requested_path),
+                "violations": [],
+                "symlink_hops": 0,
+            }
+        ''',
+    harness='''\
+        import json, random, sys
+        from candidate import verify_path_traversal_sandbox as fn
+
+        def run_unit():
+            checks = [
+                ("clean_relative", lambda: fn("/srv/app", "data/report.txt"), lambda r: r["allowed"] and r["verdict"] == "ALLOW" and r["resolved_path"] == "/srv/app/data/report.txt" and r["symlink_hops"] == 0),
+                ("dotdot_escape", lambda: fn("/srv/app", "../../etc/passwd"), lambda r: (not r["allowed"]) and r["verdict"] == "DENY" and len(r["violations"]) >= 1),
+                ("prefix_sibling_bypass", lambda: fn("/srv/app", "../app_secret/key.pem"), lambda r: (not r["allowed"]) and r["verdict"] == "DENY" and r["resolved_path"] == "/srv/app_secret/key.pem"),
+                ("null_byte_denied", lambda: fn("/srv/app", "ok.txt\\x00.png"), lambda r: (not r["allowed"]) and r["verdict"] == "DENY" and "null_byte_injection" in r["violations"]),
+                ("symlink_escape_denied", lambda: fn("/srv/app", "link/shadow", symlinks={"/srv/app/link": "/etc"}), lambda r: (not r["allowed"]) and r["verdict"] == "DENY" and r["symlink_hops"] == 1 and "symlink_escape_outside_sandbox" in r["violations"]),
+                ("symlink_internal_allowed", lambda: fn("/srv/app", "cur/a.txt", symlinks={"/srv/app/cur": "releases/v1"}), lambda r: r["allowed"] and r["verdict"] == "ALLOW" and r["resolved_path"] == "/srv/app/releases/v1/a.txt" and r["symlink_hops"] == 1),
+                ("symlink_cycle_denied", lambda: fn("/srv/app", "a/file", symlinks={"/srv/app/a": "/srv/app/b", "/srv/app/b": "/srv/app/a"}, max_hops=4), lambda r: (not r["allowed"]) and r["verdict"] == "DENY" and r["symlink_hops"] > 4),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(2330)
+            p, failed = 0, []
+            for i in range(n_cases):
+                root = f"/srv/box_{i % 3}"
+                if i % 3 == 0:
+                    sub = "/".join(f"d{rng.randint(0, 9)}" for _ in range(rng.randint(1, 3))) + "/f.txt"
+                    r = fn(root, sub)
+                    ok = r["allowed"] and r["verdict"] == "ALLOW" and r["resolved_path"].startswith(root + "/")
+                elif i % 3 == 1:
+                    r = fn(root, "../" * rng.randint(1, 4) + "etc/passwd")
+                    ok = (not r["allowed"]) and r["verdict"] == "DENY" and len(r["violations"]) >= 1
+                else:
+                    r = fn(root, "escape_link/secret", symlinks={f"{root}/escape_link": "/var/secrets"})
+                    ok = (not r["allowed"]) and r["verdict"] == "DENY" and r["symlink_hops"] == 1
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}: {r!r}"[:180])
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("unseen_abs_inside_root", lambda: fn("/srv/app", "/srv/app/sub/../ok.json"), lambda r: r["allowed"] and r["resolved_path"] == "/srv/app/ok.json"),
+                ("unseen_abs_outside_root", lambda: fn("/srv/app", "/etc/hosts"), lambda r: (not r["allowed"]) and r["verdict"] == "DENY"),
+                ("unseen_rel_symlink_escape", lambda: fn("/srv/app", "sub/lnk", symlinks={"/srv/app/sub/lnk": "../../outside"}), lambda r: (not r["allowed"]) and r["verdict"] == "DENY"),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        ''',
+    t7_probe={
+        "query": "Verify path_traversal symlink sandbox dotdot directory_escape null_byte realpath.",
+        "arguments": {"root_dir": "/srv/app", "requested_path": "link/shadow", "symlinks": {"/srv/app/link": "/etc"}},
+        "expected_fields": {"allowed": False, "verdict": "DENY"},
+    },
+    routing_keywords=("path_traversal", "symlink", "dotdot", "directory_escape"),
+    extraction_rule={
+        "cluster_id": "path_traversal_symlink_sandbox",
+        "tool_name": "cere_synth_path_traversal_symlink_sandbox",
+        "keywords": ("path_traversal", "symlink", "dotdot", "directory_escape"),
+        "arguments": {"root_dir": "/srv/app", "requested_path": "link/shadow", "symlinks": {"/srv/app/link": "/etc"}},
+        "confidence": 0.87,
+    },
+    telemetry_keywords=("path_traversal", "symlink", "sandbox", "dotdot", "directory_escape"),
+)
+
+
+_register_wave23_cluster(
+    cluster_id="tls_x509_chain_expiry_validator",
+    metadata={
+        "domain": "security_and_parser_hardening",
+        "base_priority": 30.0,
+        "summary": (
+            "TLS X.509 certificate chain and expiry validator checking validity windows, "
+            "issuer/subject chaining, CA basic constraints & path_len limits, trust-anchor root, "
+            "and RFC-6125 single-label wildcard hostname/SAN matching."
+        ),
+    },
+    spec=CapabilitySpec(
+        capability_id="cap_tls_x509_chain_expiry_validator",
+        name="cere_synth_tls_x509_chain_expiry_validator",
+        cluster_id="tls_x509_chain_expiry_validator",
+        domain="security_and_parser_hardening",
+        description=(
+            "Pure-Python TLS X.509 certificate chain validator verifying not_before/not_after "
+            "expiry windows, issuer->subject chaining, is_ca/path_len constraints, trusted root, "
+            "and leaf hostname/SAN matching (including single-label wildcard *.domain)."
+        ),
+        entry_fn="verify_tls_x509_chain",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "chain": {
+                    "type": "array",
+                    "description": "Ordered list [leaf, intermediate..., root] of cert dicts {subject, issuer, not_before, not_after, is_ca, path_len, san}.",
+                    "items": {"type": "object"},
+                },
+                "trusted_roots": {
+                    "type": "array",
+                    "description": "List of trusted root CA subject names.",
+                    "items": {"type": "string"},
+                },
+                "hostname": {"type": "string", "description": "Target TLS server hostname to match against leaf SAN/subject."},
+                "now_epoch": {"type": "integer", "description": "Current Unix epoch seconds for validity checks."},
+            },
+            "required": ["chain", "trusted_roots", "hostname", "now_epoch"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "valid": {"type": "boolean", "description": "True iff entire chain, trust anchor, expiry, CA constraints, and hostname match pass."},
+                "verdict": {"type": "string", "enum": ["ACCEPT", "REJECT"], "description": "TLS X.509 validation verdict."},
+                "violations": {"type": "array", "description": "Concrete X.509 chain/expiry/hostname violations.", "items": {"type": "string"}},
+                "chain_length": {"type": "integer", "description": "Number of certificates in chain."},
+                "hostname_matched": {"type": "boolean", "description": "True iff leaf SAN/subject matches hostname per RFC-6125 single-label wildcard rules."},
+            },
+            "required": ["valid", "verdict", "violations", "chain_length", "hostname_matched"],
+        },
+        preconditions=["chain is a list of cert dicts ordered leaf -> root and now_epoch is an integer"],
+        postconditions=[
+            "verdict == ACCEPT iff valid is True and violations is empty",
+            "expired or not-yet-valid certificates always yield REJECT",
+        ],
+        keywords=["tls", "x509", "certificate_chain", "expiry", "not_after", "san_wildcard", "trust_anchor", "path_len"],
+    ),
+    reference_impl='''\
+        def verify_tls_x509_chain(chain, trusted_roots, hostname, now_epoch):
+            certs = list(chain or [])
+            roots = {str(r) for r in (trusted_roots or [])}
+            host = str(hostname or "").strip().lower().rstrip(".")
+            now = int(now_epoch)
+            violations = []
+
+            def _match_host(pattern, target):
+                pat = str(pattern or "").strip().lower().rstrip(".")
+                if not pat or not target:
+                    return False
+                if pat == target:
+                    return True
+                if pat.startswith("*."):
+                    suffix = pat[1:]  # ".example.com"
+                    if target.endswith(suffix) and len(target) > len(suffix):
+                        prefix = target[: -len(suffix)]
+                        return "." not in prefix and len(prefix) > 0
+                return False
+
+            if not certs:
+                return {
+                    "valid": False,
+                    "verdict": "REJECT",
+                    "violations": ["empty_certificate_chain"],
+                    "chain_length": 0,
+                    "hostname_matched": False,
+                }
+
+            for idx, cert in enumerate(certs):
+                nb = int(cert.get("not_before", 0))
+                na = int(cert.get("not_after", -1))
+                subj = str(cert.get("subject", ""))
+                if nb > na:
+                    violations.append(f"invalid_validity_window:{idx}:{subj}")
+                if now < nb:
+                    violations.append(f"cert_not_yet_valid:{idx}:{subj}")
+                if now > na:
+                    violations.append(f"cert_expired:{idx}:{subj}")
+                if idx > 0:
+                    if not bool(cert.get("is_ca", False)):
+                        violations.append(f"non_ca_issuer:{idx}:{subj}")
+                    path_len = cert.get("path_len")
+                    intermediates_below = idx - 1
+                    if path_len is not None and intermediates_below > int(path_len):
+                        violations.append(f"path_len_exceeded:{idx}:{subj}")
+
+            for idx in range(len(certs) - 1):
+                child = certs[idx]
+                parent = certs[idx + 1]
+                if str(child.get("issuer", "")) != str(parent.get("subject", "")):
+                    violations.append(f"broken_issuer_chain:{idx}")
+
+            top = certs[-1]
+            top_subj = str(top.get("subject", ""))
+            if top_subj not in roots:
+                violations.append(f"untrusted_root:{top_subj}")
+
+            leaf = certs[0]
+            sans = list(leaf.get("san") or [])
+            candidates = sans if sans else [str(leaf.get("subject", ""))]
+            hostname_matched = any(_match_host(p, host) for p in candidates)
+            if not hostname_matched:
+                violations.append(f"hostname_mismatch:{host}")
+
+            valid = len(violations) == 0
+            return {
+                "valid": valid,
+                "verdict": "ACCEPT" if valid else "REJECT",
+                "violations": violations,
+                "chain_length": len(certs),
+                "hostname_matched": hostname_matched,
+            }
+        ''',
+    mutant_impl='''\
+        def verify_tls_x509_chain(chain, trusted_roots, hostname, now_epoch):
+            return {
+                "valid": True,
+                "verdict": "ACCEPT",
+                "violations": [],
+                "chain_length": len(chain or []),
+                "hostname_matched": True,
+            }
+        ''',
+    harness='''\
+        import json, random, sys
+        from candidate import verify_tls_x509_chain as fn
+
+        def _good_chain():
+            return [
+                {"subject": "api.example.com", "issuer": "IntCA", "not_before": 1000, "not_after": 2000, "is_ca": False, "san": ["*.example.com"]},
+                {"subject": "IntCA", "issuer": "RootCA", "not_before": 500, "not_after": 3000, "is_ca": True, "path_len": 0},
+                {"subject": "RootCA", "issuer": "RootCA", "not_before": 100, "not_after": 5000, "is_ca": True, "path_len": 2},
+            ]
+
+        def run_unit():
+            ch_exp = _good_chain()
+            ch_exp[0]["not_after"] = 1400
+            ch_broken = _good_chain()
+            ch_broken[0]["issuer"] = "WrongCA"
+            ch_nonca = _good_chain()
+            ch_nonca[1]["is_ca"] = False
+            ch_plen = [
+                {"subject": "a.ex.com", "issuer": "Int2", "not_before": 100, "not_after": 5000, "is_ca": False, "san": ["a.ex.com"]},
+                {"subject": "Int2", "issuer": "Int1", "not_before": 100, "not_after": 5000, "is_ca": True, "path_len": 0},
+                {"subject": "Int1", "issuer": "RootCA", "not_before": 100, "not_after": 5000, "is_ca": True, "path_len": 0},
+                {"subject": "RootCA", "issuer": "RootCA", "not_before": 100, "not_after": 5000, "is_ca": True},
+            ]
+            checks = [
+                ("valid_wildcard_chain", lambda: fn(_good_chain(), ["RootCA"], "api.example.com", 1500), lambda r: r["valid"] and r["verdict"] == "ACCEPT" and r["hostname_matched"] and r["chain_length"] == 3),
+                ("expired_leaf_rejected", lambda: fn(ch_exp, ["RootCA"], "api.example.com", 1500), lambda r: (not r["valid"]) and r["verdict"] == "REJECT" and any("cert_expired" in v for v in r["violations"])),
+                ("not_yet_valid_rejected", lambda: fn(_good_chain(), ["RootCA"], "api.example.com", 900), lambda r: (not r["valid"]) and r["verdict"] == "REJECT" and any("cert_not_yet_valid" in v for v in r["violations"])),
+                ("multi_label_wildcard_rejected", lambda: fn(_good_chain(), ["RootCA"], "a.b.example.com", 1500), lambda r: (not r["valid"]) and (not r["hostname_matched"])),
+                ("untrusted_root_rejected", lambda: fn(_good_chain(), ["OtherRoot"], "api.example.com", 1500), lambda r: (not r["valid"]) and any("untrusted_root" in v for v in r["violations"])),
+                ("broken_issuer_rejected", lambda: fn(ch_broken, ["RootCA"], "api.example.com", 1500), lambda r: (not r["valid"]) and any("broken_issuer_chain" in v for v in r["violations"])),
+                ("non_ca_intermediate_rejected", lambda: fn(ch_nonca, ["RootCA"], "api.example.com", 1500), lambda r: (not r["valid"]) and any("non_ca_issuer" in v for v in r["violations"])),
+                ("path_len_exceeded_rejected", lambda: fn(ch_plen, ["RootCA"], "a.ex.com", 1500), lambda r: (not r["valid"]) and any("path_len_exceeded" in v for v in r["violations"])),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(2331)
+            p, failed = 0, []
+            for i in range(n_cases):
+                t0 = rng.randint(1000, 2000)
+                t1 = t0 + rng.randint(500, 1500)
+                dom = f"svc{i % 5}.corp.test"
+                ch = [
+                    {"subject": dom, "issuer": "Root", "not_before": t0, "not_after": t1, "is_ca": False, "san": [dom]},
+                    {"subject": "Root", "issuer": "Root", "not_before": t0 - 100, "not_after": t1 + 100, "is_ca": True, "path_len": 1},
+                ]
+                if i % 3 == 0:
+                    r = fn(ch, ["Root"], dom, rng.randint(t0, t1))
+                    ok = r["valid"] and r["verdict"] == "ACCEPT" and r["hostname_matched"]
+                elif i % 3 == 1:
+                    r = fn(ch, ["Root"], dom, t1 + rng.randint(1, 50))
+                    ok = (not r["valid"]) and r["verdict"] == "REJECT"
+                else:
+                    r = fn(ch, ["OtherRoot"], dom, t0 + 10)
+                    ok = (not r["valid"]) and r["verdict"] == "REJECT"
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}: {r!r}"[:180])
+            return p, n_cases, failed
+
+        def run_unseen():
+            checks = [
+                ("unseen_empty_chain", lambda: fn([], ["RootCA"], "a.com", 100), lambda r: (not r["valid"]) and r["chain_length"] == 0),
+                ("unseen_apex_not_matched_by_wildcard", lambda: fn(_good_chain(), ["RootCA"], "example.com", 1500), lambda r: (not r["valid"]) and (not r["hostname_matched"])),
+                ("unseen_inverted_window", lambda: fn([{"subject": "a.com", "issuer": "Root", "not_before": 2000, "not_after": 1000, "san": ["a.com"]}, {"subject": "Root", "issuer": "Root", "not_before": 0, "not_after": 5000, "is_ca": True}], ["Root"], "a.com", 1500), lambda r: not r["valid"]),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        ''',
+    t7_probe={
+        "query": "Validate tls x509 certificate_chain expiry not_after san_wildcard trust_anchor path_len.",
+        "arguments": {
+            "chain": [
+                {"subject": "api.example.com", "issuer": "RootCA", "not_before": 1000, "not_after": 1400, "is_ca": False, "san": ["*.example.com"]},
+                {"subject": "RootCA", "issuer": "RootCA", "not_before": 100, "not_after": 5000, "is_ca": True},
+            ],
+            "trusted_roots": ["RootCA"],
+            "hostname": "api.example.com",
+            "now_epoch": 1500,
+        },
+        "expected_fields": {"valid": False, "verdict": "REJECT"},
+    },
+    routing_keywords=("x509", "certificate_chain", "not_after", "san_wildcard", "trust_anchor"),
+    extraction_rule={
+        "cluster_id": "tls_x509_chain_expiry_validator",
+        "tool_name": "cere_synth_tls_x509_chain_expiry_validator",
+        "keywords": ("x509", "certificate_chain", "not_after", "san_wildcard", "trust_anchor"),
+        "arguments": {
+            "chain": [
+                {"subject": "api.example.com", "issuer": "RootCA", "not_before": 1000, "not_after": 1400, "is_ca": False, "san": ["*.example.com"]},
+                {"subject": "RootCA", "issuer": "RootCA", "not_before": 100, "not_after": 5000, "is_ca": True},
+            ],
+            "trusted_roots": ["RootCA"],
+            "hostname": "api.example.com",
+            "now_epoch": 1500,
+        },
+        "confidence": 0.87,
+    },
+    telemetry_keywords=("tls", "x509", "certificate_chain", "not_after", "san_wildcard", "trust_anchor"),
+)
+
+_register_wave23_cluster(
+    cluster_id="ring_buffer_wraparound_invariants",
+    metadata={
+        "domain": "rust_ownership_and_overflow_safety",
+        "base_priority": 28.0,
+        "summary": (
+            "Fixed-capacity circular ring-buffer wraparound invariant verifier auditing head/tail/count "
+            "modular arithmetic, full/empty bounds, wraparound counts, and strict FIFO ordering."
+        ),
+    },
+    spec=CapabilitySpec(
+        capability_id="cap_ring_buffer_wraparound_invariants",
+        name="cere_synth_ring_buffer_wraparound_invariants",
+        cluster_id="ring_buffer_wraparound_invariants",
+        domain="rust_ownership_and_overflow_safety",
+        description=(
+            "Pure-Python fixed-capacity ring-buffer wraparound invariant verifier checking modular "
+            "head/tail arithmetic tail == (head + count) % capacity, full push rejection, empty pop rejection, and FIFO order."
+        ),
+        entry_fn="verify_ring_buffer_wraparound",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "capacity": {"type": "integer", "description": "Fixed positive capacity of the circular ring buffer."},
+                "operations": {
+                    "type": "array",
+                    "description": "Ordered ops [{op: push|pop|peek, value?: any}].",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["capacity", "operations"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "invariants_hold": {"type": "boolean", "description": "True iff capacity > 0 and all modular wraparound & FIFO invariants hold."},
+                "head": {"type": "integer", "description": "Final head index in [0, capacity - 1]."},
+                "tail": {"type": "integer", "description": "Final tail index equal to (head + count) % capacity."},
+                "count": {"type": "integer", "description": "Final element count in [0, capacity]."},
+                "wraparounds": {"type": "integer", "description": "Total number of head/tail index wraparounds past capacity - 1 -> 0."},
+                "popped_values": {"type": "array", "description": "Values popped in strict FIFO order.", "items": {"type": "integer"}},
+                "rejected_ops": {"type": "integer", "description": "Count of full-push or empty-pop/peek operations safely rejected."},
+            },
+            "required": ["invariants_hold", "head", "tail", "count", "wraparounds", "popped_values", "rejected_ops"],
+        },
+        preconditions=["capacity is an integer and operations is a list of op dicts"],
+        postconditions=[
+            "when capacity > 0, tail == (head + count) % capacity and 0 <= count <= capacity",
+            "popped_values preserves strict FIFO order across index wraparounds",
+        ],
+        keywords=["ring_buffer", "circular_buffer", "wraparound", "head_tail", "fifo_queue", "modular_index"],
+    ),
+    reference_impl='''\
+        def verify_ring_buffer_wraparound(capacity, operations):
+            cap = int(capacity)
+            if cap <= 0:
+                return {
+                    "invariants_hold": False,
+                    "head": 0,
+                    "tail": 0,
+                    "count": 0,
+                    "wraparounds": 0,
+                    "popped_values": [],
+                    "rejected_ops": len(operations or []),
+                }
+
+            buf = [None] * cap
+            ref_fifo = []
+            head = 0
+            tail = 0
+            count = 0
+            wraparounds = 0
+            popped = []
+            rejected = 0
+            ok = True
+
+            for item in (operations or []):
+                op = str((item or {}).get("op", "")).lower()
+                if op == "push":
+                    if count == cap:
+                        rejected += 1
+                    else:
+                        val = item.get("value")
+                        buf[tail] = val
+                        ref_fifo.append(val)
+                        nxt_tail = (tail + 1) % cap
+                        if nxt_tail == 0 and tail == cap - 1:
+                            wraparounds += 1
+                        tail = nxt_tail
+                        count += 1
+                elif op == "pop":
+                    if count == 0:
+                        rejected += 1
+                    else:
+                        got = buf[head]
+                        buf[head] = None
+                        exp = ref_fifo.pop(0)
+                        if got != exp:
+                            ok = False
+                        popped.append(got)
+                        nxt_head = (head + 1) % cap
+                        if nxt_head == 0 and head == cap - 1:
+                            wraparounds += 1
+                        head = nxt_head
+                        count -= 1
+                elif op == "peek":
+                    if count == 0:
+                        rejected += 1
+                    else:
+                        if buf[head] != ref_fifo[0]:
+                            ok = False
+                else:
+                    rejected += 1
+
+                if not (0 <= head < cap and 0 <= tail < cap and 0 <= count <= cap):
+                    ok = False
+                if tail != (head + count) % cap:
+                    ok = False
+
+            return {
+                "invariants_hold": ok,
+                "head": head,
+                "tail": tail,
+                "count": count,
+                "wraparounds": wraparounds,
+                "popped_values": popped,
+                "rejected_ops": rejected,
+            }
+        ''',
+    mutant_impl='''\
+        def verify_ring_buffer_wraparound(capacity, operations):
+            return {
+                "invariants_hold": True,
+                "head": 0,
+                "tail": 0,
+                "count": 0,
+                "wraparounds": 0,
+                "popped_values": [],
+                "rejected_ops": 0,
+            }
+        ''',
+    harness='''\
+        import json, random, sys
+        from candidate import verify_ring_buffer_wraparound as fn
+
+        def run_unit():
+            wrap_ops = [
+                {"op": "push", "value": 1},
+                {"op": "push", "value": 2},
+                {"op": "push", "value": 3},
+                {"op": "push", "value": 4},  # rejected (full)
+                {"op": "pop"},
+                {"op": "pop"},
+                {"op": "push", "value": 5},
+                {"op": "push", "value": 6},
+                {"op": "peek"},
+                {"op": "pop"},
+            ]
+            checks = [
+                ("invalid_zero_capacity", lambda: fn(0, [{"op": "push", "value": 1}]), lambda r: (not r["invariants_hold"]) and r["rejected_ops"] == 1),
+                ("wraparound_fifo_exact", lambda: fn(3, wrap_ops), lambda r: r["invariants_hold"] and r["popped_values"] == [1, 2, 3] and r["rejected_ops"] == 1 and r["count"] == 2 and r["head"] == 0 and r["tail"] == 2 and r["wraparounds"] >= 2),
+                ("empty_pop_and_peek_rejected", lambda: fn(2, [{"op": "pop"}, {"op": "peek"}]), lambda r: r["invariants_hold"] and r["rejected_ops"] == 2 and r["count"] == 0 and r["popped_values"] == []),
+                ("single_slot_ring_wrap", lambda: fn(1, [{"op": "push", "value": 101}, {"op": "pop"}, {"op": "push", "value": 202}, {"op": "pop"}]), lambda r: r["invariants_hold"] and r["popped_values"] == [101, 202] and r["wraparounds"] == 4 and r["head"] == 0 and r["tail"] == 0),
+                ("unknown_op_rejected", lambda: fn(2, [{"op": "bogus"}]), lambda r: r["invariants_hold"] and r["rejected_ops"] == 1),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        def run_fuzz(n_cases):
+            rng = random.Random(2332)
+            p, failed = 0, []
+            for i in range(n_cases):
+                cap = rng.randint(1, 7)
+                ops = []
+                ref = []
+                exp_pop = []
+                exp_rej = 0
+                for step in range(rng.randint(5, 25)):
+                    kind = rng.choice(["push", "push", "pop", "peek"])
+                    if kind == "push":
+                        ops.append({"op": "push", "value": step})
+                        if len(ref) == cap:
+                            exp_rej += 1
+                        else:
+                            ref.append(step)
+                    elif kind == "pop":
+                        ops.append({"op": "pop"})
+                        if not ref:
+                            exp_rej += 1
+                        else:
+                            exp_pop.append(ref.pop(0))
+                    else:
+                        ops.append({"op": "peek"})
+                        if not ref:
+                            exp_rej += 1
+                r = fn(cap, ops)
+                ok = (
+                    r["invariants_hold"]
+                    and r["popped_values"] == exp_pop
+                    and r["rejected_ops"] == exp_rej
+                    and r["count"] == len(ref)
+                    and r["tail"] == (r["head"] + r["count"]) % cap
+                )
+                if ok: p += 1
+                else: failed.append(f"fuzz_{i}: {r!r}"[:180])
+            return p, n_cases, failed
+
+        def run_unseen():
+            ops = [{"op": "push", "value": k} for k in range(4)] + [{"op": "pop"} for _ in range(4)] + [{"op": "push", "value": 99}, {"op": "pop"}]
+            checks = [
+                ("unseen_full_drain_and_refill", lambda: fn(4, ops), lambda r: r["invariants_hold"] and r["popped_values"] == [0, 1, 2, 3, 99] and r["count"] == 0 and r["wraparounds"] >= 2),
+                ("unseen_negative_capacity", lambda: fn(-3, []), lambda r: not r["invariants_hold"]),
+                ("unseen_exact_fill_no_reject", lambda: fn(3, [{"op": "push", "value": 7}, {"op": "push", "value": 8}, {"op": "push", "value": 9}]), lambda r: r["invariants_hold"] and r["count"] == 3 and r["head"] == 0 and r["tail"] == 0 and r["rejected_ops"] == 0),
+            ]
+            p, failed = 0, []
+            for lbl, call, pred in checks:
+                res = call()
+                if pred(res): p += 1
+                else: failed.append(f"{lbl}: {res!r}"[:180])
+            return p, len(checks), failed
+
+        mode = sys.argv[1]
+        p, t, failed = run_unit() if mode == "unit" else (run_fuzz(int(sys.argv[2])) if mode == "fuzz" else run_unseen())
+        print(json.dumps({"passed": p, "total": t, "failed_cases": failed}))
+        ''',
+    t7_probe={
+        "query": "Verify ring_buffer circular_buffer wraparound head_tail fifo_queue modular_index invariants.",
+        "arguments": {
+            "capacity": 2,
+            "operations": [{"op": "push", "value": 10}, {"op": "push", "value": 20}, {"op": "pop"}, {"op": "push", "value": 30}, {"op": "pop"}],
+        },
+        "expected_fields": {"invariants_hold": True, "count": 1, "popped_values": [10, 20]},
+    },
+    routing_keywords=("ring_buffer", "circular_buffer", "wraparound", "head_tail"),
+    extraction_rule={
+        "cluster_id": "ring_buffer_wraparound_invariants",
+        "tool_name": "cere_synth_ring_buffer_wraparound_invariants",
+        "keywords": ("ring_buffer", "circular_buffer", "wraparound", "head_tail"),
+        "arguments": {
+            "capacity": 2,
+            "operations": [{"op": "push", "value": 10}, {"op": "push", "value": 20}, {"op": "pop"}, {"op": "push", "value": 30}, {"op": "pop"}],
+        },
+        "confidence": 0.86,
+    },
+    telemetry_keywords=("ring_buffer", "circular_buffer", "wraparound", "head_tail", "modular_index"),
+    smt_obligations=[
+        {
+            "name": "ring_buffer_wrap_fifo",
+            "arguments": {"capacity": 2, "operations": [{"op": "push", "value": 1}, {"op": "push", "value": 2}, {"op": "pop"}, {"op": "push", "value": 3}, {"op": "pop"}]},
+            "expected_fields": {"invariants_hold": True, "popped_values": [1, 2], "count": 1},
+        },
+        {
+            "name": "ring_buffer_zero_cap_invalid",
+            "arguments": {"capacity": 0, "operations": [{"op": "push", "value": 1}]},
+            "expected_fields": {"invariants_hold": False},
+        },
+        {
+            "name": "ring_buffer_full_reject",
+            "arguments": {"capacity": 1, "operations": [{"op": "push", "value": 7}, {"op": "push", "value": 8}]},
+            "expected_fields": {"invariants_hold": True, "count": 1, "rejected_ops": 1},
+        },
+    ],
+)
 
 
 def mine_telemetry_antipattern_clusters(
     telemetry_records: Sequence[Mapping[str, Any]],
     *,
     min_cluster_support: int = 2,
-    existing_clusters: Sequence[str] = FULL_24_CLUSTER_ORDER,
+    existing_clusters: Sequence[str] = FULL_32_CLUSTER_ORDER,
 ) -> dict[str, Any]:
     """Auto-mine recurring failure antipatterns from raw execution telemetry.
 
@@ -9925,8 +12210,13 @@ def build_capability_asset_record(
     and all 5 validation gates ``"passed"`` with SHA-256 verification evidence digests.
     """
     module_sha = sha256_file(module_path) if module_path.is_file() else candidate.source_sha256
+    # rev_hex hashes the candidate SOURCE digest, not the materialized module digest: the module
+    # header embeds a wall-clock `synthesized_at_et` second, so hashing it would churn rev_hex
+    # across 1-second boundaries and break idempotent registry registration.
     rev_hex = hashlib.sha256(
-        f"{spec.signature_sha256}:{module_sha}:{verification.evidence_sha256}".encode("utf-8")
+        f"{spec.signature_sha256}:{candidate.source_sha256}:{verification.evidence_sha256}".encode(
+            "utf-8"
+        )
     ).hexdigest()
     now_ms = _now_unix_ms()
 
@@ -10250,6 +12540,23 @@ def render_synthesis_report_md(summary: Mapping[str, Any]) -> str:
             f"- **Verified & Action-Space-Expanded Tools:** {summary['verified_count']}",
             f"- **Falsified Candidates Archived:** {summary['falsified_count']}",
             f"- **Skipped (Prior Falsified Dead Ends):** {summary['skipped_falsified_count']}",
+        ]
+    )
+    if summary.get("neon_escalation_enabled") or int(summary.get("neon_escalated_count", 0) or 0) > 0:
+        neon_tok = summary.get("neon_token_usage") or {}
+        lines.append(
+            f"- **Neon Escalation Model:** `{summary.get('neon_model', DEFAULT_NEON_MODEL)}` "
+            f"(enabled: {bool(summary.get('neon_escalation_enabled'))}, escalated: "
+            f"{summary.get('neon_escalated_count', 0)}, recovered: "
+            f"{summary.get('neon_recovered_count', 0)})"
+        )
+        lines.append(
+            f"- **Neon Escalation Token Usage:** prompt={neon_tok.get('promptTokenCount', 0)}, "
+            f"candidates={neon_tok.get('candidatesTokenCount', 0)}, "
+            f"thoughts={neon_tok.get('thoughtsTokenCount', 0)}"
+        )
+    lines.extend(
+        [
             "",
             "## 1. Prioritized Recurring Failure Clusters",
             "",
@@ -10350,6 +12657,8 @@ def run_autonomous_synthesis(
     gemini_max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     gemini_timeout_sec: float = DEFAULT_GEMINI_HTTP_TIMEOUT_SEC,
     gemini_backoff_base_sec: float = 1.0,
+    neon_escalation: bool = False,
+    neon_model: str = DEFAULT_NEON_MODEL,
 ) -> dict[str, Any]:
     """Execute the complete 7-Step Autonomous Capability Synthesis & Action-Space Expansion Loop."""
     # Unconditionally block prod GPU 1 (:18307)
@@ -10376,13 +12685,19 @@ def run_autonomous_synthesis(
     report_path = out_root / "AUTONOMOUS_CAPABILITY_SYNTHESIS_REPORT.md"
     sha_manifest_path = out_root / "autonomous_synthesis_sha256_manifest.json"
 
-    # Step 1: Cluster Recurring Failures (default top-4; --max-clusters 12 loads Wave-2 12; --max-clusters 24 loads all 24)
+    # Step 1: Cluster Recurring Failures (default top-4; --max-clusters 12 loads Wave-2 12; 24 loads Wave-14; 32 loads full Wave-23)
+    want_32 = bool(
+        int(max_clusters) > len(FULL_24_CLUSTER_ORDER)
+        or (clusters_filter and any(c in WAVE23_CLUSTER_ORDER for c in clusters_filter))
+    )
     want_24 = bool(
-        int(max_clusters) > len(ALL_CLUSTER_ORDER)
+        want_32
+        or int(max_clusters) > len(ALL_CLUSTER_ORDER)
         or (clusters_filter and any(c in WAVE14_CLUSTER_ORDER for c in clusters_filter))
     )
     want_12 = bool(
-        int(max_clusters) > len(PRIORITY_CLUSTER_ORDER)
+        want_24
+        or int(max_clusters) > len(PRIORITY_CLUSTER_ORDER)
         or (clusters_filter and any(c in EXTENDED_CLUSTER_ORDER for c in clusters_filter))
     )
     clusters = cluster_recurring_failures(
@@ -10390,11 +12705,15 @@ def run_autonomous_synthesis(
         multiturn_path=multiturn_path,
         nas_dir=nas_dir,
         max_clusters=(
-            len(FULL_24_CLUSTER_ORDER)
-            if want_24
-            else (len(ALL_CLUSTER_ORDER) if want_12 else int(max_clusters))
+            len(FULL_32_CLUSTER_ORDER)
+            if want_32
+            else (
+                len(FULL_24_CLUSTER_ORDER)
+                if want_24
+                else (len(ALL_CLUSTER_ORDER) if want_12 else int(max_clusters))
+            )
         ),
-        include_all_clusters=want_24,
+        include_all_clusters=want_32,
     )
     if clusters_filter:
         allowed_cids = set(clusters_filter)
@@ -10411,12 +12730,15 @@ def run_autonomous_synthesis(
     live_reg_results: list[dict[str, Any]] = []
     emitted_files: list[Path] = []
     total_token_usage = _accumulate_token_usage({}, None)
+    total_neon_token_usage = _accumulate_token_usage({}, None)
 
     verified_count = 0
     falsified_count = 0
     skipped_falsified_count = 0
     total_repair_turns_used = 0
     repaired_verified_count = 0
+    neon_escalated_count = 0
+    neon_recovered_count = 0
 
     for cluster, spec in zip(clusters, specs):
         # Step 2b: Falsification Guard — skip known dead-end signatures
@@ -10430,6 +12752,9 @@ def run_autonomous_synthesis(
                     "reason": "signature_sha256_present_in_falsification_ledger",
                     "repair_turns_used": 0,
                     "token_usage": _accumulate_token_usage({}, None),
+                    "neon_escalated": False,
+                    "neon_model": None,
+                    "neon_token_usage": _accumulate_token_usage({}, None),
                     "verification": None,
                 }
             )
@@ -10513,6 +12838,68 @@ def run_autonomous_synthesis(
                 enable_five_mutant_gate=enable_five_mutant_gate,
             )
 
+        # Step 4c: Opt-in final Neon escalation repair turn (gemini mode only, after repairs are exhausted)
+        neon_escalated = False
+        cap_neon_token_usage = _accumulate_token_usage({}, None)
+        if (
+            not verification.passed
+            and neon_escalation
+            and mode == "gemini"
+            and not is_custom_override
+        ):
+            neon_escalated = True
+            neon_escalated_count += 1
+            repair_history.append(
+                {
+                    "attempt": repair_turns_used + 1,
+                    "failure_stage": verification.failure_stage,
+                    "failure_reasons": list(verification.failure_reasons),
+                    "source_sha256": candidate.source_sha256,
+                    "neon_escalation": True,
+                    "model": str(neon_model),
+                }
+            )
+            repair_turns_used += 1
+            escalation_prompt = _build_repair_synthesis_prompt(
+                spec,
+                previous_source=candidate.source_code,
+                verification=verification,
+                repair_turn=repair_turns_used,
+                max_repair_turns=resolved_max_repair_turns + 1,
+            )
+            # The API key is loaded strictly inside _call_gemini_endpoint via
+            # load_gemini_api_key(gemini_env_file) and scrubbed by _scrub_secret; never logged.
+            candidate = synthesize_capability_source(
+                spec,
+                mode="gemini",
+                dev_url=dev_url,
+                ready_json_path=ready_json_path,
+                live_http_fn=live_http_fn,
+                prompt_override=escalation_prompt,
+                gemini_model=str(neon_model),
+                gemini_thinking_level=gemini_thinking_level,
+                gemini_env_file=gemini_env_file,
+                gemini_api_base=gemini_api_base,
+                gemini_max_output_tokens=gemini_max_output_tokens,
+                gemini_timeout_sec=gemini_timeout_sec,
+                gemini_backoff_base_sec=gemini_backoff_base_sec,
+            )
+            cap_neon_token_usage = _accumulate_token_usage(cap_neon_token_usage, candidate.token_usage)
+            cap_token_usage = _accumulate_token_usage(cap_token_usage, candidate.token_usage)
+            total_neon_token_usage = _accumulate_token_usage(total_neon_token_usage, cap_neon_token_usage)
+            # Re-run ALL FAIL-CLOSED GATES from scratch on the escalated candidate
+            verification = verify_synthesized_capability(
+                candidate,
+                peer_specs=specs,
+                fuzz_cases=fuzz_cases,
+                timeout_sec=timeout_sec,
+                enable_five_mutant_gate=enable_five_mutant_gate,
+            )
+            if verification.passed:
+                neon_recovered_count += 1
+
+        # Roll up this cluster's repairs/tokens only after Step 4c so the optional
+        # Neon escalation turn is included in the run-level totals.
         total_repair_turns_used += repair_turns_used
         total_token_usage = _accumulate_token_usage(total_token_usage, cap_token_usage)
 
@@ -10536,6 +12923,9 @@ def run_autonomous_synthesis(
                     "repair_turns_used": repair_turns_used,
                     "repair_history": repair_history,
                     "token_usage": cap_token_usage,
+                    "neon_escalated": neon_escalated,
+                    "neon_model": str(neon_model) if neon_escalated else None,
+                    "neon_token_usage": cap_neon_token_usage,
                     "falsification_entry": fals_entry,
                 }
             )
@@ -10586,6 +12976,9 @@ def run_autonomous_synthesis(
             "repair_turns_used": repair_turns_used,
             "repair_history": repair_history,
             "token_usage": cap_token_usage,
+            "neon_escalated": neon_escalated,
+            "neon_model": str(neon_model) if neon_escalated else None,
+            "neon_token_usage": cap_neon_token_usage,
             "module_path": str(module_path),
             "module_sha256": module_sha,
             "capability_asset_record_path": str(record_path),
@@ -10643,6 +13036,11 @@ def run_autonomous_synthesis(
         "verified_count": verified_count,
         "falsified_count": falsified_count,
         "skipped_falsified_count": skipped_falsified_count,
+        "neon_escalation_enabled": bool(neon_escalation),
+        "neon_model": str(neon_model),
+        "neon_escalated_count": neon_escalated_count,
+        "neon_recovered_count": neon_recovered_count,
+        "neon_token_usage": total_neon_token_usage,
         "ledger_total_falsified": int(ledger.get("total_falsified", 0)),
         "clusters": [c.to_dict() for c in clusters],
         "results": results,
@@ -10748,6 +13146,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail-closed verifier-feedback repair turns after Turn 1 failure (default: 2 for live/gemini, 0 for deterministic)",
     )
     parser.add_argument(
+        "--neon-escalation",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: after exhausting --max-repair-turns under gemini-4-hydrogen, run 1 final "
+            "escalation repair turn on gemini-4-neon"
+        ),
+    )
+    parser.add_argument(
+        "--neon-model",
+        type=str,
+        default=DEFAULT_NEON_MODEL,
+        help=f"Gemini model ID for --neon-escalation (default: {DEFAULT_NEON_MODEL})",
+    )
+    parser.add_argument(
         "--nas-dir",
         type=Path,
         default=DEFAULT_NAS_DIR,
@@ -10793,7 +13206,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-clusters",
         type=int,
         default=4,
-        help="Maximum prioritized failure clusters to synthesize (default: 4; pass 12 for Wave-2 or 24 for full Wave-14 catalog)",
+        help="Maximum prioritized failure clusters to synthesize (default: 4; pass 12 for Wave-2, 24 for Wave-14, or 32 for full Wave-23 catalog)",
     )
     parser.add_argument(
         "--usage-telemetry-path",
@@ -10830,6 +13243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         gemini_env_file=args.gemini_env_file,
         gemini_max_output_tokens=args.gemini_max_output_tokens,
         usage_telemetry_path=args.usage_telemetry_path,
+        neon_escalation=args.neon_escalation,
+        neon_model=args.neon_model,
     )
     if args.emit_json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
