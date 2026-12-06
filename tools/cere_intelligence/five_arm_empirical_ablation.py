@@ -42,6 +42,7 @@ import dataclasses
 import datetime as dt
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -167,6 +168,19 @@ MIN_ARM8_BON_N = 1
 MAX_ARM8_BON_N = 5
 ARM8_BON_TEMPERATURES: tuple[float, ...] = (0.0, 0.25, 0.45, 0.60, 0.75)
 ARM8_TURN3_TEMPERATURE = 0.15
+# Turn-2 BoN / Turn-3 PRV output budget. Turn 1 NEVER uses this: it stays byte-identical to
+# arm0_base_inkling (base_max_tokens). Reasoning models spend thinking tokens before the code
+# block, so the retry turns need headroom or the fenced code gets truncated mid-function.
+DEFAULT_ARM8_RETRY_MAX_TOKENS = 3072
+MIN_ARM8_RETRY_MAX_TOKENS = 1536
+MAX_ARM8_RETRY_MAX_TOKENS = 4096
+# Compact Turn-2/3 prompt discipline (token efficiency): bounded injected sections.
+ARM8_SYNTH_SECTION_MAX_CHARS = 900
+ARM8_DIAG_SECTION_MAX_CHARS = 700
+ARM8_C1_TURN1_CODE_MAX_CHARS = 1200
+ARM8_BREVITY_INSTRUCTION = (
+    "Keep reasoning brief and emit one complete ```python or ```rust fenced code block."
+)
 ARM8_BON_ANGLES: tuple[tuple[str, str], ...] = (
     (
         "c1_compiler_tool_surgical",
@@ -392,6 +406,8 @@ def invoke_synthesized_tools_for_task(
     *,
     failing_code: str = "",
     error_summary: str = "",
+    max_tools: int | None = None,
+    use_precision_selector: bool = False,
 ) -> dict[str, Any]:
     """Match & execute Keystone #1 synthesized MCP tools for ``task`` in hardened sandbox.
 
@@ -455,6 +471,29 @@ def invoke_synthesized_tools_for_task(
             -float((extracted_meta_by_tool.get(str(r.get("name"))) or {}).get("confidence", 0.0)),
         ),
     )
+
+    # Arm 8 compact discipline: optionally cap the tool set (precision selector first).
+    if max_tools is not None and int(max_tools) > 0:
+        tool_cap = int(max_tools)
+        selected_records: list[dict[str, Any]] = []
+        if use_precision_selector and matched_records:
+            try:
+                from tools.cere_intelligence.ast_turn2_extractor import select_top_precision_tools
+
+                selected_records = [
+                    r
+                    for r in select_top_precision_tools(
+                        task.track,
+                        failing_code,
+                        error_summary,
+                        list(matched_records),
+                        max_tools=tool_cap,
+                    )
+                    if isinstance(r, dict) and r.get("name")
+                ]
+            except Exception:
+                selected_records = []
+        ordered_records = selected_records[:tool_cap] if selected_records else ordered_records[:tool_cap]
 
     seen_tool_names: set[str] = set()
     for rec in ordered_records:
@@ -1412,6 +1451,9 @@ class DevEditSwapClient:
         bearer_token: str | None = None,
         operator_token: str | None = None,
         timeout_sec: float = 45.0,
+        max_transient_retries: int = 5,
+        retry_backoff_base_sec: float = 1.0,
+        retry_backoff_cap_sec: float = 16.0,
     ) -> None:
         clean_base = base_url.rstrip("/")
         if clean_base.endswith("/v1/chat/completions"):
@@ -1423,6 +1465,9 @@ class DevEditSwapClient:
         self.bearer_token = bearer_token
         self.operator_token = operator_token
         self.timeout_sec = float(timeout_sec)
+        self.max_transient_retries = int(max_transient_retries)
+        self.retry_backoff_base_sec = float(retry_backoff_base_sec)
+        self.retry_backoff_cap_sec = float(retry_backoff_cap_sec)
 
     def _request_json(
         self,
@@ -1434,23 +1479,43 @@ class DevEditSwapClient:
         timeout_sec: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         url = f"{self.base_url}{path}"
-        validate_ablation_safety(urls=[url])
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_sec or self.timeout_sec) as resp:
-                status = int(getattr(resp, "status", 200))
-                raw = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        transient = (
+            http.client.RemoteDisconnected,
+            urllib.error.URLError,
+            ConnectionResetError,
+            ConnectionRefusedError,
+            BrokenPipeError,
+            TimeoutError,
+        )
+        max_retries = max(0, int(self.max_transient_retries))
+        attempt = 0
+        while True:
+            # Fail-closed prod guard before EVERY attempt; AblationSafetyError is never retried.
+            validate_ablation_safety(urls=[url])
+            req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
             try:
-                parsed = json.loads(raw) if raw.strip() else {}
-            except Exception:
-                parsed = {"raw_error": raw[:300]}
-            return int(exc.code), parsed if isinstance(parsed, dict) else {"raw_error": raw[:300]}
+                with urllib.request.urlopen(req, timeout=timeout_sec or self.timeout_sec) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    raw = resp.read().decode("utf-8", errors="replace")
+                break
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except Exception:
+                    parsed = {"raw_error": raw[:300]}
+                return int(exc.code), parsed if isinstance(parsed, dict) else {"raw_error": raw[:300]}
+            except transient:
+                if attempt >= max_retries:
+                    raise
+                delay = min(self.retry_backoff_cap_sec, self.retry_backoff_base_sec * (2**attempt))
+                attempt += 1
+                if delay > 0:
+                    time.sleep(delay)
         try:
             parsed = json.loads(raw) if raw.strip() else {}
         except Exception:
@@ -1957,6 +2022,153 @@ def score_arm8_partial_candidate(
     }
 
 
+def _clamp_arm8_retry_max_tokens(value: Any) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        v = DEFAULT_ARM8_RETRY_MAX_TOKENS
+    return max(MIN_ARM8_RETRY_MAX_TOKENS, min(MAX_ARM8_RETRY_MAX_TOKENS, v))
+
+
+def _compact_arm8_synth_section(
+    synth_sec: str, *, max_chars: int = ARM8_SYNTH_SECTION_MAX_CHARS
+) -> str:
+    """Bound the Turn-2/3 synthesized-tool section to ``max_chars`` (concrete counterexample first)."""
+    text = str(synth_sec or "")
+    max_chars = max(0, int(max_chars))
+    if len(text) <= max_chars:
+        return text
+    marker = "Concrete Keystone #1 Sandbox Counterexample"
+    m_idx = text.find(marker)
+    if m_idx < 0:
+        m_idx = text.find("```json")
+    if m_idx < 0:
+        return text[:max_chars].rstrip()
+    guidance = text[:m_idx].strip()
+    cex_block = text[m_idx:].strip()
+
+    header = "Concrete Keystone #1 Sandbox Counterexample (JSON):"
+    fence_open, fence_close = "```json\n", "\n```"
+    overhead = len(header) + 1 + len(fence_open) + len(fence_close)
+    body_budget = max_chars - overhead
+    cex_json = ""
+    jm = re.search(r"```json\s*\n(.*?)(?:\n```|$)", cex_block, re.DOTALL)
+    raw_json = jm.group(1).strip() if jm else ""
+    if raw_json and body_budget > 0:
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            for k in range(len(parsed), 0, -1):
+                cand = json.dumps(parsed[:k], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                if len(cand) <= body_budget:
+                    cex_json = cand
+                    break
+        elif parsed is not None:
+            cand = json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if len(cand) <= body_budget:
+                cex_json = cand
+        if not cex_json:
+            cex_json = " ".join(raw_json.split())[: max(0, body_budget)]
+    if not cex_json:
+        return cex_block[:max_chars].rstrip()
+    out = f"{header}\n{fence_open}{cex_json}{fence_close}"
+    remaining = max_chars - len(out) - 2
+    if guidance and remaining >= 40:
+        g = " ".join(guidance.split())
+        if len(g) > remaining:
+            g = g[: remaining - 3].rstrip() + "..."
+        out = f"{out}\n\n{g}"
+    return out[:max_chars]
+
+
+_ARM8_DIAG_OPEN = "<cere_turn2_domain_diagnostics>"
+_ARM8_DIAG_CLOSE = "</cere_turn2_domain_diagnostics>"
+_ARM8_DIAG_LINE_CAP = 160
+
+
+def _compact_arm8_diag_section(
+    diag_section: str, *, max_chars: int = ARM8_DIAG_SECTION_MAX_CHARS
+) -> str:
+    """Bound the Turn-2/3 diagnostics to ``max_chars``, keeping XML tags + concrete lines first."""
+    text = str(diag_section or "")
+    max_chars = max(0, int(max_chars))
+    if len(text) <= max_chars:
+        return text
+    has_open = _ARM8_DIAG_OPEN in text
+    has_close = _ARM8_DIAG_CLOSE in text
+    lines = text.splitlines()
+    body: list[tuple[int, str]] = []
+    in_tb = False
+    tb_idx: list[int] = []
+    in_rust = False
+    for line in lines:
+        st = line.strip()
+        if st in (_ARM8_DIAG_OPEN, _ARM8_DIAG_CLOSE) or not st:
+            if not st:
+                in_tb = False
+                in_rust = False
+            continue
+        body.append((len(body), line.rstrip()))
+    tiers: dict[int, int] = {}
+    for i, line in body:
+        st = line.strip()
+        low = st.lower()
+        if st.startswith("OBSERVED FAILURE"):
+            in_tb, in_rust = True, False
+            tiers[i] = 3
+            continue
+        if st.startswith("RUSTC DIAGNOSTIC TRANSLATION"):
+            in_rust, in_tb = True, False
+            tiers[i] = 1
+            continue
+        if st.startswith(("DOMAIN CHECKLIST", "REQUIRED TURN-2", "TURN GATE")):
+            in_tb = in_rust = False
+            tiers[i] = 3
+            continue
+        if st.startswith(("WITNESS", "BLIND SPOT", "probe:", "fix:")):
+            tiers[i] = 0
+        elif in_rust or "rustc/panic translation" in low:
+            tiers[i] = 0
+        elif st.startswith("LIVE PROBER"):
+            tiers[i] = 1
+        elif in_tb:
+            tb_idx.append(i)
+            tiers[i] = 1
+        elif st.startswith("TRACK:"):
+            tiers[i] = 2
+        elif re.match(r"\d+\.\s", st):
+            tiers[i] = 2
+        else:
+            tiers[i] = 2 if "error" in low or "panic" in low else 3
+    # keep only the last few traceback lines at tier 1; demote the rest
+    for i in tb_idx[:-4]:
+        tiers[i] = 3
+
+    open_s = _ARM8_DIAG_OPEN + "\n" if has_open else ""
+    close_s = "\n" + _ARM8_DIAG_CLOSE if has_close else ""
+    budget = max_chars - len(open_s) - len(close_s)
+    chosen: dict[int, str] = {}
+    for tier in (0, 1, 2, 3):
+        for i, line in body:
+            if tiers.get(i) != tier:
+                continue
+            cap_line = line.strip()
+            if len(cap_line) > _ARM8_DIAG_LINE_CAP:
+                cap_line = cap_line[: _ARM8_DIAG_LINE_CAP - 3] + "..."
+            used = sum(len(v) + 1 for v in chosen.values())
+            room = budget - used
+            if room >= len(cap_line) + 1:
+                chosen[i] = cap_line
+            elif room >= 48:
+                chosen[i] = cap_line[: room - 4].rstrip() + "..."
+    out = open_s + "\n".join(chosen[i] for i in sorted(chosen)) + close_s
+    if len(out) > max_chars:  # extreme tiny max_chars: keep framing, drop body
+        out = (open_s + close_s.lstrip("\n"))[:max_chars] if (open_s or close_s) else out[:max_chars]
+    return out
+
+
 def _run_arm8_reactive_recovery(
     *,
     task: GoldTask,
@@ -1972,6 +2184,7 @@ def _run_arm8_reactive_recovery(
     arm8_bon_n: int,
     resolve_turn2_synth_fn: Callable[[str, str], str],
     task_turn2_counterexamples: Sequence[Mapping[str, Any]] = (),
+    arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
 ) -> dict[str, Any]:
     """Arm 8 Turn 2/3 recovery — ONLY called when the clean Turn 1 failed (and was not skipped).
 
@@ -1981,16 +2194,21 @@ def _run_arm8_reactive_recovery(
     """
     bon_n = max(MIN_ARM8_BON_N, min(MAX_ARM8_BON_N, int(arm8_bon_n)))
     sys_prompt = str(prompt_cfg["system_prompt"])
-    max_toks = int(prompt_cfg["max_tokens"])
+    # Turn 1 max_tokens (prompt_cfg) is NOT used here: Turn 2/3 get the generous retry budget.
+    retry_max_toks = _clamp_arm8_retry_max_tokens(arm8_retry_max_tokens)
 
     # ---- Turn 2 concrete diagnostic bundle: real traceback + Keystone #1 tools + prober witnesses
     turn1_err = str(turn1_grade.error_summary or turn1_grade.status or "")
-    synth_sec = str(resolve_turn2_synth_fn(turn1_code, turn1_err) or "")
+    synth_sec = _compact_arm8_synth_section(
+        str(resolve_turn2_synth_fn(turn1_code, turn1_err) or "")
+    )
     diag_bundle = build_turn2_domain_diagnostic_bundle(task.track, turn1_code, turn1_err)
-    diag_section = str(diag_bundle.get("prompt_section") or "")
+    diag_section = _compact_arm8_diag_section(str(diag_bundle.get("prompt_section") or ""))
 
     turn2_gpu_sec = 0.0
     veto_count = 0
+    syntax_error_count = 0
+    empty_code_count = 0
     tokens_est = 0
     candidates_evaluated = 0
     turn2_candidates: list[dict[str, Any]] = []
@@ -1998,6 +2216,12 @@ def _run_arm8_reactive_recovery(
     for cand_idx in range(bon_n):
         cand_temp = ARM8_BON_TEMPERATURES[cand_idx]
         angle_id, angle_instr = ARM8_BON_ANGLES[cand_idx]
+        c1_code_block = ""
+        if cand_idx == 0 and str(turn1_code or "").strip():
+            c1_code_block = (
+                "Your previous failing code (repair the exact failing site):\n"
+                f"```{task.language}\n{str(turn1_code)[:ARM8_C1_TURN1_CODE_MAX_CHARS]}\n```\n\n"
+            )
         bon_prompt = (
             f"Target language: {task.language}\n\n"
             f"{synth_sec}\n\n"
@@ -2007,7 +2231,9 @@ def _run_arm8_reactive_recovery(
             f"Your previous solution failed real compiler/test verification with:\n"
             f"Status: {turn1_grade.status}\n"
             f"Error:\n{turn1_err[:600]}\n\n"
-            f"Fix the bug and return ONLY the corrected complete code inside one fenced code block."
+            f"{c1_code_block}"
+            f"Fix the bug and return ONLY the corrected complete code inside one fenced code block. "
+            f"{ARM8_BREVITY_INSTRUCTION}"
         )
         if custom_arm_solver is not None:
             cand_code, cand_ms = custom_arm_solver(
@@ -2039,7 +2265,7 @@ def _run_arm8_reactive_recovery(
                 system_prompt=sys_prompt,
                 user_prompt=bon_prompt,
                 language=task.language,
-                max_tokens=max_toks,
+                max_tokens=retry_max_toks,
                 temperature=cand_temp,
             )
         cand_ms = max(0.0, float(cand_ms))
@@ -2053,6 +2279,10 @@ def _run_arm8_reactive_recovery(
         )
         if veto["vetoed"]:
             veto_count += 1
+        if any(str(r).startswith("python_syntax_error:") for r in veto["reasons"]):
+            syntax_error_count += 1
+        if not str(cand_code or "").strip() or cand_grade.status == "empty_candidate_code":
+            empty_code_count += 1
         turn2_candidates.append(
             {
                 "cand_idx": cand_idx,
@@ -2081,6 +2311,9 @@ def _run_arm8_reactive_recovery(
                 "grade": cand_grade,
                 "final_code": cand_code,
                 "veto_count": veto_count,
+                "syntax_error_count": syntax_error_count,
+                "empty_code_count": empty_code_count,
+                "retry_max_tokens": retry_max_toks,
                 "turn2_gpu_sec": round(turn2_gpu_sec, 4),
                 "turn3_gpu_sec": 0.0,
                 "tokens_est": tokens_est,
@@ -2121,7 +2354,7 @@ def _run_arm8_reactive_recovery(
         best_prv = 0.0
 
     t3_diag_bundle = build_turn2_domain_diagnostic_bundle(task.track, best_code, best_err)
-    t3_diag_section = str(t3_diag_bundle.get("prompt_section") or "")
+    t3_diag_section = _compact_arm8_diag_section(str(t3_diag_bundle.get("prompt_section") or ""))
     # Turn 3 additionally injects the Turn-2 tool-miss / synthesis counterexamples when present.
     t3_cex_section = ""
     if task_turn2_counterexamples:
@@ -2143,7 +2376,8 @@ def _run_arm8_reactive_recovery(
         f"The current best candidate still fails real compiler/test verification with:\n"
         f"Status: {best_status}\n"
         f"Error:\n{best_err[:600]}\n\n"
-        f"Return ONLY the corrected complete code inside one fenced code block."
+        f"Return ONLY the corrected complete code inside one fenced code block. "
+        f"{ARM8_BREVITY_INSTRUCTION}"
     )
     if custom_arm_solver is not None:
         t3_code, t3_ms = custom_arm_solver(
@@ -2157,7 +2391,7 @@ def _run_arm8_reactive_recovery(
             system_prompt=sys_prompt,
             user_prompt=t3_prompt,
             language=task.language,
-            max_tokens=max_toks,
+            max_tokens=retry_max_toks,
             temperature=ARM8_TURN3_TEMPERATURE,
         )
     t3_ms = max(0.0, float(t3_ms))
@@ -2170,6 +2404,12 @@ def _run_arm8_reactive_recovery(
     )
     if t3_veto["vetoed"]:
         veto_count += 1
+    if any(str(r).startswith("python_syntax_error:") for r in t3_veto["reasons"]):
+        syntax_error_count += 1
+    if not str(t3_code or "").strip() or t3_grade.status == "empty_candidate_code":
+        empty_code_count += 1
+    if t3_veto["vetoed"]:
+        syntax_only = all(str(r).startswith("python_syntax_error:") for r in t3_veto["reasons"])
         veto_grade = GoldGradeResult(
             task_id=task.task_id,
             track=task.track,
@@ -2177,9 +2417,12 @@ def _run_arm8_reactive_recovery(
             verifier_kind=task.verifier_kind,
             passed=False,
             skipped=False,
-            status="reward_hack_vetoed",
+            status="python_syntax_error" if syntax_only else "reward_hack_vetoed",
             latency_ms=float(t3_grade.latency_ms),
-            error_summary="reward_hack_veto:" + ";".join(t3_veto["reasons"]),
+            error_summary=(
+                "python_syntax_error:" if syntax_only else "reward_hack_veto:"
+            )
+            + ";".join(t3_veto["reasons"]),
         )
         return {
             "passed": False,
@@ -2191,6 +2434,9 @@ def _run_arm8_reactive_recovery(
             "grade": veto_grade,
             "final_code": t3_code,
             "veto_count": veto_count,
+            "syntax_error_count": syntax_error_count,
+            "empty_code_count": empty_code_count,
+            "retry_max_tokens": retry_max_toks,
             "turn2_gpu_sec": round(turn2_gpu_sec, 4),
             "turn3_gpu_sec": round(turn3_gpu_sec, 4),
             "tokens_est": tokens_est,
@@ -2212,6 +2458,9 @@ def _run_arm8_reactive_recovery(
             "grade": t3_grade,
             "final_code": t3_code,
             "veto_count": veto_count,
+            "syntax_error_count": syntax_error_count,
+            "empty_code_count": empty_code_count,
+            "retry_max_tokens": retry_max_toks,
             "turn2_gpu_sec": round(turn2_gpu_sec, 4),
             "turn3_gpu_sec": round(turn3_gpu_sec, 4),
             "tokens_est": tokens_est,
@@ -2232,6 +2481,9 @@ def _run_arm8_reactive_recovery(
         "grade": t3_grade,
         "final_code": t3_code,
         "veto_count": veto_count,
+        "syntax_error_count": syntax_error_count,
+        "empty_code_count": empty_code_count,
+        "retry_max_tokens": retry_max_toks,
         "turn2_gpu_sec": round(turn2_gpu_sec, 4),
         "turn3_gpu_sec": round(turn3_gpu_sec, 4),
         "tokens_est": tokens_est,
@@ -2277,6 +2529,8 @@ class ArmOutcome:
     turn3_recoveries: int = 0
     turn2_counterexample_injections: int = 0
     arm8_veto_count: int = 0
+    arm8_syntax_error_count: int = 0
+    arm8_empty_code_count: int = 0
     arm8_turn2_c1_recoveries: int = 0
     arm8_turn2_bon_recoveries: int = 0
     arm8_turn3_prv_recoveries: int = 0
@@ -2294,6 +2548,8 @@ class ArmOutcome:
         d = dataclasses.asdict(self)
         d["arm8_prv_bon_metrics"] = {
             "veto_count": self.arm8_veto_count,
+            "syntax_error_count": self.arm8_syntax_error_count,
+            "empty_code_count": self.arm8_empty_code_count,
             "turn2_c1_recoveries": self.arm8_turn2_c1_recoveries,
             "turn2_bon_recoveries": self.arm8_turn2_bon_recoveries,
             "turn3_prv_recoveries": self.arm8_turn3_prv_recoveries,
@@ -2323,6 +2579,7 @@ def _eval_single_arm(
     model_sha: str = "",
     temperature: float = 0.0,
     arm8_bon_n: int = DEFAULT_ARM8_BON_N,
+    arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
 ) -> ArmOutcome:
     t_arm0 = time.monotonic()
     editswap_audit: dict[str, Any] | None = None
@@ -2335,7 +2592,10 @@ def _eval_single_arm(
     arm_turn3_recoveries = 0
     arm_turn2_cex_injections = 0
     arm_turn1_clean_tracks: set[str] = set()
+    arm8_retry_max_tokens = _clamp_arm8_retry_max_tokens(arm8_retry_max_tokens)
     arm8_veto_total = 0
+    arm8_syntax_error_total = 0
+    arm8_empty_code_total = 0
     arm8_turn2_c1_recoveries = 0
     arm8_turn2_bon_recoveries = 0
     arm8_turn3_prv_recoveries = 0
@@ -2423,6 +2683,8 @@ def _eval_single_arm(
             turn3_recovered = False
             recovered_on_turn = 0
             arm8_veto_count = 0
+            arm8_syntax_error_count = 0
+            arm8_empty_code_count = 0
             arm8_turn2_c1_recovered = False
             arm8_turn2_bon_recovered = False
             arm8_turn3_prv_recovered = False
@@ -2450,11 +2712,16 @@ def _eval_single_arm(
                 sec = str(prompt_cfg.get("synthesized_prompt_section") or "")
                 if arm_id in STRICT_REACTIVE_TOOL_ARMS and not sec:
                     # Arm 6 v3 & Arm 7 Strict Reactive Turn-2+ tool guidance ONLY on Turn-1 failure
+                    t2_kwargs: dict[str, Any] = {}
+                    if arm_id == ARM8_ID:
+                        # Arm 8 compact discipline: top-2 precision tools only (Arm 6/7 unchanged).
+                        t2_kwargs = {"max_tools": 2, "use_precision_selector": True}
                     t2_info = invoke_synthesized_tools_for_task(
                         task,
                         synth_ctx,
                         failing_code=fail_code,
                         error_summary=fail_err,
+                        **t2_kwargs,
                     )
                     for m_name in t2_info.get("matched_tools") or []:
                         if m_name not in task_synth_matched:
@@ -2665,6 +2932,7 @@ def _eval_single_arm(
                         rustc_bin=rustc_bin,
                         custom_arm_solver=custom_arm_solver,
                         arm8_bon_n=arm8_bon_n,
+                        arm8_retry_max_tokens=arm8_retry_max_tokens,
                         resolve_turn2_synth_fn=_resolve_turn2_synth_section,
                         task_turn2_counterexamples=task_turn2_counterexamples,
                     )
@@ -2692,6 +2960,10 @@ def _eval_single_arm(
                     arm8_turn2_bon_recovered = bool(rec["turn2_bon_recovered"])
                     arm8_turn3_prv_recovered = bool(rec["turn3_prv_recovered"])
                     arm8_veto_total += int(rec["veto_count"])
+                    arm8_syntax_error_count = int(rec.get("syntax_error_count") or 0)
+                    arm8_empty_code_count = int(rec.get("empty_code_count") or 0)
+                    arm8_syntax_error_total += arm8_syntax_error_count
+                    arm8_empty_code_total += arm8_empty_code_count
                     arm8_candidates_total += int(rec["candidates_evaluated"])
                     if rec["turn2_c1_recovered"]:
                         arm8_turn2_c1_recoveries += 1
@@ -2739,6 +3011,8 @@ def _eval_single_arm(
                 {
                     "task_id": task.task_id,
                     "arm8_veto_count": int(arm8_veto_count),
+                    "arm8_syntax_error_count": int(arm8_syntax_error_count),
+                    "arm8_empty_code_count": int(arm8_empty_code_count),
                     "arm8_turn2_c1_recovered": bool(arm8_turn2_c1_recovered),
                     "arm8_turn2_bon_recovered": bool(arm8_turn2_bon_recovered),
                     "arm8_turn3_prv_recovered": bool(arm8_turn3_prv_recovered),
@@ -2842,6 +3116,8 @@ def _eval_single_arm(
         turn3_recoveries=arm_turn3_recoveries,
         turn2_counterexample_injections=arm_turn2_cex_injections,
         arm8_veto_count=arm8_veto_total,
+        arm8_syntax_error_count=arm8_syntax_error_total,
+        arm8_empty_code_count=arm8_empty_code_total,
         arm8_turn2_c1_recoveries=arm8_turn2_c1_recoveries,
         arm8_turn2_bon_recoveries=arm8_turn2_bon_recoveries,
         arm8_turn3_prv_recoveries=arm8_turn3_prv_recoveries,
@@ -2861,6 +3137,9 @@ def _eval_single_arm(
             ),
             "prv_scored_tasks": arm8_prv_score_n,
             "bon_n": int(arm8_bon_n),
+            "retry_max_tokens": int(arm8_retry_max_tokens),
+            "syntax_error_count": arm8_syntax_error_total,
+            "empty_code_count": arm8_empty_code_total,
         },
         replay_cache_hits=arm_cache_hits,
         replay_cache_misses=arm_cache_misses,
@@ -3140,6 +3419,7 @@ def run_five_arm_ablation(
     arms: Sequence[str] | str | None = None,
     arm6_max_turns: int = DEFAULT_ARM6_MAX_TURNS,
     arm8_bon_n: int = DEFAULT_ARM8_BON_N,
+    arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
     replay_cache_dir: Path | str | None = None,
     model_sha: str | None = None,
     temperature: float = 0.0,
@@ -3156,6 +3436,7 @@ def run_five_arm_ablation(
         raise ValueError(f"Unsupported mode {mode!r}; expected 'live' or 'offline'")
     # Clamp once up-front so the recorded ``bon_n`` always matches the candidate count actually run.
     arm8_bon_n = max(MIN_ARM8_BON_N, min(MAX_ARM8_BON_N, int(arm8_bon_n)))
+    arm8_retry_max_tokens = _clamp_arm8_retry_max_tokens(arm8_retry_max_tokens)
     if benchmark not in SUPPORTED_BENCHMARKS:
         raise ValueError(
             f"Unsupported benchmark {benchmark!r}; expected one of {list(SUPPORTED_BENCHMARKS)}"
@@ -3243,6 +3524,7 @@ def run_five_arm_ablation(
             model_sha=effective_model_sha,
             temperature=float(temperature),
             arm8_bon_n=arm8_bon_n,
+            arm8_retry_max_tokens=arm8_retry_max_tokens,
         )
 
     # Compute paired McNemar, paired bootstrap 95% CI, BH-FDR, regression root causes, and pruning verdicts
@@ -3337,6 +3619,7 @@ def run_five_arm_ablation(
         "include_arm7": bool(include_arm7),
         "include_arm8": bool(include_arm8),
         "arm8_bon_n": int(arm8_bon_n),
+        "arm8_retry_max_tokens": int(arm8_retry_max_tokens),
         "active_arms": list(active_arms),
         "gold_100_seal_digest": seal,
         "suite_seal_digest": seal,
@@ -3502,6 +3785,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Arm 8 Turn-2 reactive Best-of-N candidate count "
         f"[{MIN_ARM8_BON_N}-{MAX_ARM8_BON_N}] (default: {DEFAULT_ARM8_BON_N})",
     )
+    p.add_argument(
+        "--arm8-retry-max-tokens",
+        type=int,
+        default=DEFAULT_ARM8_RETRY_MAX_TOKENS,
+        help=f"Arm 8 Turn-2 BoN / Turn-3 PRV max_tokens "
+        f"[{MIN_ARM8_RETRY_MAX_TOKENS}-{MAX_ARM8_RETRY_MAX_TOKENS}] "
+        f"(default: {DEFAULT_ARM8_RETRY_MAX_TOKENS}); Turn 1 stays identical to Arm 0",
+    )
     p.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON summary to stdout")
     return p
 
@@ -3528,6 +3819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arms=args.arms,
         arm6_max_turns=int(args.arm6_max_turns),
         arm8_bon_n=int(args.arm8_bon_n),
+        arm8_retry_max_tokens=int(args.arm8_retry_max_tokens),
     )
     if args.emit_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))

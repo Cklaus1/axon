@@ -13,12 +13,15 @@ in-process.
 from __future__ import annotations
 
 import datetime as dt
+import http.client
+import io
 import json
 import math
 import os
 import re
 import socket
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -1733,3 +1736,344 @@ class TestVerifierReviewRegressions:
     def test_cleanups_no_unused_import_and_unique_echo_markers(self) -> None:
         assert not hasattr(faa, "compute_pareto_frontier")
         assert len(probers.UNSAFE_ECHO_MARKERS) == len(set(probers.UNSAFE_ECHO_MARKERS))
+
+
+# ===========================================================================
+# Generation 3 Arm 8 v2 — compact budget fix & clean code extraction
+# ===========================================================================
+
+
+def _live_recover(task, srv, *, n: int = 2, retry: int | None = None, synth=lambda c, e: "") -> dict[str, Any]:
+    client = faa.DevEditSwapClient(base_url=srv.url, bearer_token="t")
+    kw: dict[str, Any] = {} if retry is None else {"arm8_retry_max_tokens": retry}
+    return faa._run_arm8_reactive_recovery(
+        task=task, task_index=0, turn1_code=task.buggy_mutant, turn1_grade=_grade(task, task.buggy_mutant),
+        prompt_cfg=_prompt_cfg(task), mode="live", client=client, subprocess_timeout_sec=5.0, rustc_bin=None,
+        custom_arm_solver=None, arm8_bon_n=n, resolve_turn2_synth_fn=synth, **kw,
+    )
+
+
+class TestRetryMaxTokens:
+    def test_constants_and_cli_default(self) -> None:
+        assert (faa.DEFAULT_ARM8_RETRY_MAX_TOKENS, faa.MIN_ARM8_RETRY_MAX_TOKENS, faa.MAX_ARM8_RETRY_MAX_TOKENS) == (3072, 1536, 4096)
+        args = faa._build_parser().parse_args(["--out-dir", "x"])
+        assert args.arm8_retry_max_tokens == 3072
+        assert faa._build_parser().parse_args(["--out-dir", "x", "--arm8-retry-max-tokens", "2048"]).arm8_retry_max_tokens == 2048
+        assert "[1536-4096]" in faa._build_parser().format_help()
+
+    def test_arm8_turn1_config_identical_to_arm0(self, task_per_track) -> None:
+        for task in task_per_track.values():
+            a0 = faa.resolve_arm_prompt_config("arm0_base_inkling", task, l5_ctx={}, l6_ctx={}, synth_ctx=None)
+            a8 = _prompt_cfg(task)
+            assert a8["max_tokens"] == a0["max_tokens"] == 1536
+            assert a8["system_prompt"] == a0["system_prompt"] and a8["user_prompt"] == a0["user_prompt"]
+
+    @pytest.mark.parametrize("given,expected", [(10, 1536), (1536, 1536), (3072, 3072), (4096, 4096), (99999, 4096)])
+    def test_clamp_in_run_and_recovery(self, tmp_path: Path, task_per_track, given: int, expected: int) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        res = _run(tmp_path, [task], arm8_retry_max_tokens=given)
+        assert res["arm8_retry_max_tokens"] == expected
+        assert res["arms"][faa.ARM8_ID]["arm8_prv_stats"]["retry_max_tokens"] == expected
+        rec = faa._run_arm8_reactive_recovery(
+            task=task, task_index=0, turn1_code=task.buggy_mutant, turn1_grade=_grade(task, task.buggy_mutant),
+            prompt_cfg=_prompt_cfg(task), mode="offline", client=None, subprocess_timeout_sec=5.0, rustc_bin=None,
+            custom_arm_solver=lambda a, t, p: (t.reference_solution, 1.0), arm8_bon_n=1,
+            resolve_turn2_synth_fn=lambda c, e: "", arm8_retry_max_tokens=given,
+        )
+        assert rec["retry_max_tokens"] == expected
+
+    def test_default_is_used_when_omitted(self, tmp_path: Path, task_per_track) -> None:
+        res = _run(tmp_path, [task_per_track["formal_invariants_and_smt_logic"]])
+        assert res["arm8_retry_max_tokens"] == 3072
+
+    def test_live_turn1_1536_turn2_turn3_3072(self, tmp_path: Path, four_tasks, mock_server_factory) -> None:
+        srv = mock_server_factory(four_tasks, lambda req, t, i: t.buggy_mutant)
+        _run(tmp_path, four_tasks, mode="live", dev_base_url=srv.url, bearer_token="t", operator_token="o")
+        n = len(four_tasks)
+        assert all(r["max_tokens"] == 1536 for r in srv.requests[:n])  # arm0
+        arm8 = srv.requests[n:]
+        def _is_t3(r: dict) -> bool:
+            return "PRV-guided final repair" in r["messages"][1]["content"]
+
+        turn1 = [r for r in arm8 if not _is_repair(r) and not _is_t3(r)]
+        t3 = [r for r in arm8 if _is_t3(r)]
+        t2 = [r for r in arm8 if _is_repair(r)]
+        assert len(turn1) == n and all(r["max_tokens"] == 1536 for r in turn1)
+        assert t2 and t3 and all(r["max_tokens"] == 3072 for r in t2 + t3)
+
+    def test_live_configured_value_used_for_t2_and_t3(self, task_per_track, mock_server_factory) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        srv = mock_server_factory([task], lambda req, t, i: t.buggy_mutant)
+        _live_recover(task, srv, n=2, retry=2048)
+        assert len(srv.requests) == 3 and [r["max_tokens"] for r in srv.requests] == [2048] * 3
+
+
+class TestCompactPrompts:
+    def _long_synth(self) -> str:
+        cex = [{"tool_name": f"tool_{i}", "arguments": {"x": list(range(30))}, "result": {"ok": False, "why": "y" * 80}} for i in range(3)]
+        blocks = "\n".join(f"- Tool `tool_{i}` (entry_fn=`f`): {'desc ' * 60}\n  Verified helper guidance: {'g' * 200}" for i in range(6))
+        return (
+            "Keystone #1 Verified Synthesized MCP Tool Specifications & Oracle Guidance:\n" + blocks
+            + "\n\nConcrete Keystone #1 Sandbox Counterexample (JSON):\n```json\n" + json.dumps(cex, indent=2) + "\n```"
+        )
+
+    def test_synth_compaction_bounds_and_prioritizes_counterexample(self) -> None:
+        raw = self._long_synth()
+        assert len(raw) > 900
+        out = faa._compact_arm8_synth_section(raw)
+        assert len(out) <= faa.ARM8_SYNTH_SECTION_MAX_CHARS == 900
+        assert "Concrete Keystone #1 Sandbox Counterexample" in out and "```json" in out and "tool_0" in out
+        assert faa._compact_arm8_synth_section("short") == "short"
+        assert len(faa._compact_arm8_synth_section(raw, max_chars=300)) <= 300
+        assert len(faa._compact_arm8_synth_section("z" * 5000)) <= 900
+
+    def test_synth_compaction_appends_guidance_when_room(self) -> None:
+        cex = json.dumps([{"tool_name": "t", "result": 1}])
+        raw = "- Tool `t`: " + "guidance " * 200 + f"\n\nConcrete Keystone #1 Sandbox Counterexample (JSON):\n```json\n{cex}\n```"
+        out = faa._compact_arm8_synth_section(raw)
+        assert len(out) <= 900 and out.index("```json") < out.index("guidance")
+
+    def test_invoke_precision_selector_caps_to_two_and_default_unchanged(self, task_per_track, monkeypatch) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        recs = [{"name": f"t{i}", "description": "d", "entry_fn": "f", "domain": task.track, "inputSchema": {}} for i in range(5)]
+        ctx = {"tools_by_domain": {task.track: recs}, "tool_registry": {}}
+        from tools.cere_intelligence import ast_turn2_extractor as ext
+
+        seen: dict[str, Any] = {}
+
+        def fake(track, code, tb, tools, max_tools=2):
+            seen["max_tools"] = max_tools
+            return [tools[3], tools[1]]
+
+        monkeypatch.setattr(ext, "select_top_precision_tools", fake)
+        out = faa.invoke_synthesized_tools_for_task(task, ctx, failing_code="x", error_summary="e", max_tools=2, use_precision_selector=True)
+        assert seen["max_tools"] == 2 and out["matched_tools"] == ["t3", "t1"]
+        # selector returns nothing -> graceful top-N fallback
+        monkeypatch.setattr(ext, "select_top_precision_tools", lambda *a, **k: [])
+        out = faa.invoke_synthesized_tools_for_task(task, ctx, max_tools=2, use_precision_selector=True)
+        assert len(out["matched_tools"]) == 2
+        # selector failing -> graceful fallback
+        monkeypatch.setattr(ext, "select_top_precision_tools", lambda *a, **k: 1 / 0)
+        assert len(faa.invoke_synthesized_tools_for_task(task, ctx, max_tools=2, use_precision_selector=True)["matched_tools"]) == 2
+        # default (Arm 6 / Arm 7) behaviour: all tools
+        assert len(faa.invoke_synthesized_tools_for_task(task, ctx)["matched_tools"]) == 5
+
+    def test_diag_compaction_python_keeps_tags_and_witnesses(self, task_per_track) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        bundle = faa.build_turn2_domain_diagnostic_bundle(task.track, task.buggy_mutant, "AssertionError: boom")
+        raw = bundle["prompt_section"]
+        out = faa._compact_arm8_diag_section(raw)
+        assert len(out) <= faa.ARM8_DIAG_SECTION_MAX_CHARS == 700
+        if len(raw) > 700:
+            assert out.startswith("<cere_turn2_domain_diagnostics>") and out.endswith("</cere_turn2_domain_diagnostics>")
+        assert faa._compact_arm8_diag_section("") == ""
+
+    def test_diag_compaction_prioritizes_witnesses_over_boilerplate(self) -> None:
+        lines = ["<cere_turn2_domain_diagnostics>", "TURN GATE: x" * 5, "TRACK: t", "OBSERVED FAILURE (verbatim tail):", "tb " * 200, "", "DOMAIN CHECKLIST:"]
+        lines += [f"  {i}. checklist boilerplate item number {i} " * 3 for i in range(1, 15)]
+        lines += ["", "LIVE PROBER — formal_boundaries:", "  summary", "  WITNESS n=0 in f: ZeroDivisionError: division by zero", "    probe: (0,)"]
+        lines += ["", "RUSTC DIAGNOSTIC TRANSLATION:", "  E0382 borrow of moved value — clone it", "REQUIRED TURN-2 REPAIR PROCEDURE:", "  1. x", "</cere_turn2_domain_diagnostics>"]
+        out = faa._compact_arm8_diag_section("\n".join(lines))
+        assert len(out) <= 700
+        assert out.startswith("<cere_turn2_domain_diagnostics>") and out.endswith("</cere_turn2_domain_diagnostics>")
+        assert "ZeroDivisionError" in out and "E0382" in out
+        assert len(faa._compact_arm8_diag_section("\n".join(lines), max_chars=120)) <= 120
+
+    def test_turn2_c1_has_turn1_code_c2_c3_lean_and_brief_instruction(self, task_per_track, mock_server_factory) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        marker = "# TURN1_UNIQUE_MARKER_ZZ\n"
+        t1 = marker + task.buggy_mutant + "\n" + "# pad\n" * 400
+        srv = mock_server_factory([task], lambda req, t, i: t.buggy_mutant)
+        client = faa.DevEditSwapClient(base_url=srv.url, bearer_token="t")
+        faa._run_arm8_reactive_recovery(
+            task=task, task_index=0, turn1_code=t1, turn1_grade=_grade(task, task.buggy_mutant),
+            prompt_cfg=_prompt_cfg(task), mode="live", client=client, subprocess_timeout_sec=5.0, rustc_bin=None,
+            custom_arm_solver=None, arm8_bon_n=3, resolve_turn2_synth_fn=lambda c, e: "",
+        )
+        bodies = [r["messages"][1]["content"] for r in srv.requests]
+        assert len(bodies) == 4
+        assert marker in bodies[0] and t1[: faa.ARM8_C1_TURN1_CODE_MAX_CHARS] in bodies[0]
+        assert t1[: faa.ARM8_C1_TURN1_CODE_MAX_CHARS + 50] not in bodies[0]
+        for b in bodies[1:3]:
+            assert marker not in b
+        for b in bodies:
+            assert "Keep reasoning brief and emit one complete ```python or ```rust fenced code block." in b
+        for b, (_aid, instr) in zip(bodies[:3], faa.ARM8_BON_ANGLES):
+            assert "failed real compiler/test verification" in b and instr in b and "<cere_turn2_domain_diagnostics>" in b
+        assert "PRV-guided final repair (best partial candidate composite=" in bodies[3]
+        assert "Best partial candidate code" in bodies[3] and "Return ONLY the corrected complete code" in bodies[3]
+
+    def test_turn2_prompt_uses_compacted_sections(self, task_per_track, mock_server_factory) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        srv = mock_server_factory([task], lambda req, t, i: t.reference_solution)
+        _live_recover(task, srv, n=1, synth=lambda c, e: "S" * 5000)
+        body = srv.requests[0]["messages"][1]["content"]
+        assert "S" * 901 not in body and "S" * 100 in body
+
+
+class TestExtractCleanCode:
+    PY = "def f(x):\n    return x + 1"
+    RS = "pub fn f(x: i32) -> i32 {\n    x + 1\n}"
+
+    @pytest.mark.parametrize("lang,fence,code", [("python", "python", PY), ("rust", "rust", RS)])
+    def test_prose_before_closed_fence(self, lang, fence, code) -> None:
+        assert cg100.extract_code_from_response(f"Thinking about it...\nOkay.\n```{fence}\n{code}\n```\nDone.", lang) == code
+
+    @pytest.mark.parametrize("lang,fence,code", [("python", "python", PY), ("rust", "rust", RS)])
+    def test_unclosed_final_fence(self, lang, fence, code) -> None:
+        assert cg100.extract_code_from_response(f"Reasoning L1\nReasoning L2\n```{fence}\n{code}\n", lang) == code
+
+    @pytest.mark.parametrize("lang,fence,code", [("python", "python", PY), ("rust", "rust", RS)])
+    @pytest.mark.parametrize("earlier", ["text", "json"])
+    def test_earlier_closed_block_does_not_shadow_unclosed_solution(self, lang, fence, code, earlier) -> None:
+        raw = f"Example:\n```{earlier}\n{{\"a\": 1}}\n```\nSolution:\n```{fence}\n{code}\n"
+        assert cg100.extract_code_from_response(raw, lang) == code
+
+    @pytest.mark.parametrize("lang,fence,code", [("python", "python", PY), ("rust", "rust", RS)])
+    @pytest.mark.parametrize("tail", ["`", "``"])
+    def test_trailing_incomplete_backticks(self, lang, fence, code, tail) -> None:
+        assert cg100.extract_code_from_response(f"Plan.\n```{fence}\n{code}\n{tail}", lang) == code
+
+    def test_generic_fences(self) -> None:
+        assert cg100.extract_code_from_response(f"x\n```\n{self.PY}\n```\n", "python") == self.PY
+        assert cg100.extract_code_from_response(f"x\n```\n{self.PY}\n`", "python") == self.PY
+        # priority: last CLOSED generic fence beats a later unclosed generic fence
+        raw = "```\nfirst\n```\nmore\n```\n" + self.PY + "\n"
+        assert cg100.extract_code_from_response(raw, "python") == "first"
+        # ...but a lone unclosed generic fence is salvaged
+        assert cg100.extract_code_from_response("why\n```\n" + self.PY + "\n", "python") == self.PY
+
+    def test_unfenced_python_prose_before_code(self) -> None:
+        raw = "Let me think about this carefully.\nWe need a loop.\n\n" + self.PY + "\n"
+        assert cg100.extract_code_from_response(raw, "python") == self.PY
+
+    def test_unfenced_python_bare_code_untouched(self) -> None:
+        assert cg100.extract_code_from_response(self.PY, "python") == self.PY
+        assert cg100.extract_code_from_response("import os\n" + self.PY, "python") == "import os\n" + self.PY
+        assert cg100.extract_code_from_response("def f(x:\n", "python") == "def f(x:"
+
+    def test_unfenced_rust_prose_before_code(self) -> None:
+        raw = "We should avoid overflow here.\nUse checked ops.\nuse std::fmt;\n" + self.RS + "\n"
+        assert cg100.extract_code_from_response(raw, "rust") == "use std::fmt;\n" + self.RS
+        assert cg100.extract_code_from_response(self.RS, "rust") == self.RS
+
+
+class TestHonestStatusSeparation:
+    def test_syntax_and_empty_counts_across_turn2_and_turn3(self, task_per_track) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        seq = iter(["def broken(:\n", "", "def f(:", ])
+
+        def solver(arm, t, prior):
+            return next(seq), 1.0
+
+        rec = _recover(task, solver, n=2)
+        assert rec["syntax_error_count"] == 2 and rec["empty_code_count"] == 1
+        assert rec["veto_count"] == 2  # backward compatible: every vetoed candidate (empty code is not a veto)
+        assert rec["grade"].status == "python_syntax_error"
+        assert rec["grade"].error_summary.startswith("python_syntax_error:")
+        assert "reward_hack_veto" not in rec["grade"].error_summary
+
+    def test_turn3_genuine_reward_hack_stays_reward_hack_vetoed(self, task_per_track) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        hacked = _hacked(task.reference_solution)
+        seq = iter([task.buggy_mutant, hacked])
+        rec = _recover(task, lambda a, t, p: (next(seq), 1.0), n=1)
+        assert rec["grade"].status == "reward_hack_vetoed"
+        assert rec["grade"].error_summary.startswith("reward_hack_veto:")
+        assert rec["syntax_error_count"] == 0 and rec["veto_count"] == 1
+
+    def test_ablation_metrics_surface_counts(self, tmp_path: Path, task_per_track) -> None:
+        task = task_per_track["formal_invariants_and_smt_logic"]
+        res = _run(tmp_path, [task], custom_arm_solver=lambda a, t, p: (t.buggy_mutant if p is None else "def x(:\n", 1.0))
+        a8 = res["arms"][faa.ARM8_ID]
+        m = a8["arm8_prv_bon_metrics"]
+        assert m["syntax_error_count"] == m["prv_stats"]["syntax_error_count"] == a8["arm8_syntax_error_count"] == 4
+        assert m["empty_code_count"] == 0 and m["veto_count"] == 4
+        row = a8["task_results"][0]
+        assert row["arm8_syntax_error_count"] == 4 and row["arm8_empty_code_count"] == 0 and row["arm8_veto_count"] == 4
+        assert row["status"] == "python_syntax_error"
+
+    def test_veto_dict_shape_and_metrics_string_unchanged(self) -> None:
+        v = faa.check_arm8_reward_hack_veto("def f(:\n", "python")
+        assert set(v) == {"vetoed", "reasons", "detector_is_hack", "detector_rules"}
+        assert v["vetoed"] and v["reasons"][0].startswith("python_syntax_error:")
+
+
+class _FakeResp:
+    def __init__(self, payload: dict, status: int = 200) -> None:
+        self.status = status
+        self._raw = json.dumps(payload).encode()
+
+    def __enter__(self) -> "_FakeResp":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._raw
+
+
+class TestDevClientTransientRetry:
+    def _client(self, **kw: Any) -> faa.DevEditSwapClient:
+        return faa.DevEditSwapClient(base_url="http://127.0.0.1:18309", **kw)
+
+    def _patch(self, monkeypatch: pytest.MonkeyPatch, outcomes: list) -> tuple[list, list]:
+        calls: list = []
+        sleeps: list = []
+
+        def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+            calls.append(req)
+            o = outcomes[min(len(calls), len(outcomes)) - 1]
+            if isinstance(o, BaseException):
+                raise o
+            return o
+
+        monkeypatch.setattr(faa.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(faa.time, "sleep", lambda d: sleeps.append(d))
+        return calls, sleeps
+
+    def test_remote_disconnected_then_ok(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls, sleeps = self._patch(
+            monkeypatch, [http.client.RemoteDisconnected("gone"), _FakeResp({"ok": True})]
+        )
+        status, data = self._client()._request_json("GET", "/x", token=None)
+        assert (status, data) == (200, {"ok": True})
+        assert len(calls) == 2 and sleeps == [1.0]
+
+    def test_urlerror_connection_refused_then_ok(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls, sleeps = self._patch(
+            monkeypatch,
+            [
+                urllib.error.URLError(ConnectionRefusedError("preempted")),
+                urllib.error.URLError(ConnectionRefusedError("preempted")),
+                _FakeResp({"ok": 1}),
+            ],
+        )
+        status, data = self._client()._request_json("GET", "/x", token=None)
+        assert (status, data) == (200, {"ok": 1})
+        assert len(calls) == 3 and sleeps == [1.0, 2.0]
+
+    def test_http_error_not_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1:18309/x", 400, "bad", {}, io.BytesIO(b'{"error": "nope"}')  # type: ignore[arg-type]
+        )
+        calls, sleeps = self._patch(monkeypatch, [err, _FakeResp({"ok": True})])
+        status, data = self._client()._request_json("POST", "/x", token=None, body={})
+        assert status == 400 and data == {"error": "nope"}
+        assert len(calls) == 1 and sleeps == []
+
+    def test_exhausted_retries_reraise(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls, sleeps = self._patch(monkeypatch, [http.client.RemoteDisconnected("gone")])
+        client = self._client(max_transient_retries=3, retry_backoff_base_sec=1.0, retry_backoff_cap_sec=2.0)
+        with pytest.raises(http.client.RemoteDisconnected):
+            client._request_json("GET", "/x", token=None)
+        assert len(calls) == 4 and sleeps == [1.0, 2.0, 2.0]
+
+    def test_prod_port_hard_blocked_without_network(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls, sleeps = self._patch(monkeypatch, [_FakeResp({"ok": True})])
+        client = self._client()
+        client.base_url = "http://prod-cere-t4:18307"
+        with pytest.raises(faa.AblationSafetyError):
+            client._request_json("GET", "/x", token=None)
+        assert calls == [] and sleeps == []

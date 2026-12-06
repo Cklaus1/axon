@@ -30,6 +30,7 @@ Strict Split-A / Split-B Training-Exclusion Guard:
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import dataclasses
 import datetime as dt
@@ -189,6 +190,55 @@ def strip_thinking_trace(text: str) -> tuple[str, str]:
     return cleaned.strip(), "\n\n".join(thought_parts).strip()
 
 
+_PY_TOP_LEVEL_RE = re.compile(
+    r"^(?:def\s|async\s+def\s|class\s|import\s+\w|from\s+[\w.]+\s+import\b|@)", re.MULTILINE
+)
+_RUST_TOP_LEVEL_RE = re.compile(
+    r"^(?:#!?\[|(?:pub(?:\([^)\n]*\))?\s+)?(?:"
+    r"(?:async\s+|unsafe\s+|const\s+)*fn\s+\w|struct\s+\w|enum\s+\w|trait\s+\w[^\n]*\{|"
+    r"impl\b[^\n]*\{\s*$|type\s+\w+[^\n]*=|const\s+\w+\s*:|static\s+(?:mut\s+)?\w+\s*:|"
+    r"mod\s+\w+\s*[{;]|use\s+[^\n]*;\s*$))",
+    re.MULTILINE,
+)
+
+
+def _strip_trailing_partial_fence(body: str) -> str:
+    """Drop an incomplete closing fence (one or two stray backticks) at EOF."""
+    return re.sub(r"[ \t]*`{1,2}\s*$", "", body).strip()
+
+
+def _salvage_unfenced_code(text: str, lang_norm: str) -> str:
+    """Strip leading reasoning prose from UNFENCED model text, keeping bare code untouched."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if lang_norm in ("python", "py", "python3"):
+        try:
+            ast.parse(stripped)
+            return stripped
+        except (SyntaxError, ValueError):
+            pass
+        starts = [m.start() for m in _PY_TOP_LEVEL_RE.finditer(stripped)]
+        if not starts:
+            return stripped
+        if starts[0] == 0:
+            return stripped  # bare code (valid or not) starting with a code token
+        for st in starts:
+            suffix = stripped[st:].strip()
+            try:
+                ast.parse(suffix)
+                return suffix
+            except (SyntaxError, ValueError):
+                continue
+        return stripped[starts[0] :].strip()
+    if lang_norm in ("rust", "rs"):
+        m = _RUST_TOP_LEVEL_RE.search(stripped)
+        if m is None or m.start() == 0:
+            return stripped
+        return stripped[m.start() :].strip()
+    return stripped
+
+
 def extract_code_from_response(raw_response: str | dict[str, Any] | None, language: str) -> str:
     """Extract executable code from raw model text or OpenAI assistant message dict."""
     if raw_response is None:
@@ -208,20 +258,36 @@ def extract_code_from_response(raw_response: str | dict[str, Any] | None, langua
         lang_norm = language.strip().lower()
         aliases = _LANG_FENCE_ALIASES.get(lang_norm, (lang_norm,))
         alias_alt = "|".join(re.escape(a) for a in aliases if a)
+        # 1. last CLOSED language-matching fence
         if alias_alt:
-            pat = re.compile(rf"```(?:{alias_alt})\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+            pat = re.compile(rf"```(?:{alias_alt})[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
             hits = [m.group(1).strip() for m in pat.finditer(text) if m.group(1).strip()]
             if hits:
                 return hits[-1]
-        any_pat = re.compile(r"```[A-Za-z0-9_+-]*\s*\n(.*?)```", re.DOTALL)
+            # 2. last UNCLOSED language-matching fence (an earlier closed ```text``` / ```json```
+            #    snippet in reasoning prose must not shadow the unclosed solution block)
+            open_pat = re.compile(rf"```(?:{alias_alt})[ \t]*\r?\n", re.IGNORECASE)
+            for m in reversed(list(open_pat.finditer(text))):
+                rest = text[m.end() :]
+                if "```" in rest:
+                    continue
+                body = _strip_trailing_partial_fence(rest)
+                if body:
+                    return body
+        # 3. last CLOSED generic fence
+        any_pat = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
         any_hits = [m.group(1).strip() for m in any_pat.finditer(text) if m.group(1).strip()]
         if any_hits:
             return any_hits[-1]
-        unclosed = re.search(r"```[A-Za-z0-9_+-]*\s*\n(.*)$", text, re.DOTALL)
-        if unclosed and unclosed.group(1).strip():
-            return unclosed.group(1).strip()
+        # 4. last UNCLOSED generic fence (LAST opening fence)
+        generic_opens = list(re.finditer(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n", text))
+        if generic_opens:
+            body = _strip_trailing_partial_fence(text[generic_opens[-1].end() :])
+            if body:
+                return body
+        # 5. unfenced text
         if not strict_marker:
-            return text.strip()
+            return _salvage_unfenced_code(text, lang_norm)
         markers = ("pub fn ", "fn ", "use ") if lang_norm == "rust" else ("def ", "class ", "import ", "from ")
         for mk in markers:
             idx = text.rfind(mk)
