@@ -49,6 +49,7 @@ Implements two tightly integrated pure-NumPy mechanistic transfer subsystems:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import gc
 import hashlib
@@ -1215,54 +1216,175 @@ def _streaming_linear_matmul(
     return out, bytes_read
 
 
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    """Return standard GPT-2/BPE byte-to-unicode table for decoding vocab.json tokens."""
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
+
+
+def _has_native_tokenizer_artifact(checkpoint_dir: Path) -> bool:
+    """Return True if ``checkpoint_dir`` contains a native tokenizer vocab/model file."""
+    ckpt = Path(checkpoint_dir)
+    for rel in (
+        Path("tokenizer.json"),
+        Path("tiktoken.model"),
+        Path("tiktoken") / "tokenizer.model",
+        Path("vocab.json"),
+        Path("tokenizer-compat") / "vocab.json",
+        Path("tokenizer-compat") / "tokenizer.json",
+    ):
+        if (ckpt / rel).is_file():
+            return True
+    return False
+
+
 class FastCheckpointTokenizer:
-    """Tokenizer using real ``tokenizer.json`` (HF ``tokenizers`` or pure-Python vocab)
-    with deterministic regex/byte fallback when ``tokenizer.json`` is unavailable.
+    """Tokenizer supporting real ``tokenizer.json``, native ``tiktoken.model``
+    (pure-Python base64 vocab/rank parser, zero ``tiktoken`` package required),
+    and ``vocab.json``, with deterministic regex/byte fallback only when no
+    native tokenizer file exists.
     """
 
     _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[^\sA-Za-z0-9_]")
 
     def __init__(self, checkpoint_dir: Path, vocab_size: int) -> None:
-        self.checkpoint_dir = checkpoint_dir
+        self.checkpoint_dir = Path(checkpoint_dir)
         self.vocab_size = max(256, int(vocab_size))
         self.mode = "regex_byte_fallback"
         self._hf_tokenizer: Any = None
         self._vocab: dict[str, int] | None = None
+        self._bytes_to_id: dict[bytes, int] | None = None
+        self._max_token_bytes: int = 1
 
-        tok_json = checkpoint_dir / "tokenizer.json"
-        if tok_json.is_file():
-            # 1) Try native Rust `tokenizers` if installed
-            try:
-                from tokenizers import Tokenizer  # type: ignore[import-not-found]
+        # 1) Top-level HuggingFace tokenizer.json (native Rust `tokenizers` or pure-Python vocab)
+        tok_json = self.checkpoint_dir / "tokenizer.json"
+        if tok_json.is_file() and self._load_tokenizer_json(tok_json):
+            return
 
-                self._hf_tokenizer = Tokenizer.from_file(str(tok_json))
-                self.mode = "hf_tokenizers_json"
+        # 2) Native tiktoken.model / tiktoken/tokenizer.model (e.g., Kimi-Linear-48B, Qwen4-35B-A3B)
+        for tiktoken_path in (
+            self.checkpoint_dir / "tiktoken.model",
+            self.checkpoint_dir / "tiktoken" / "tokenizer.model",
+        ):
+            if tiktoken_path.is_file() and self._load_tiktoken_model(tiktoken_path):
                 return
-            except Exception:
-                pass
 
-            # 2) Pure-Python real vocab lookup directly from tokenizer.json
-            try:
-                raw = json.loads(tok_json.read_text(encoding="utf-8"))
-                model_obj = raw.get("model", {}) if isinstance(raw, dict) else {}
-                vocab_raw = model_obj.get("vocab")
-                vocab_map: dict[str, int] = {}
-                if isinstance(vocab_raw, dict):
-                    for k, v in vocab_raw.items():
-                        if isinstance(v, int):
-                            vocab_map[str(k)] = v
-                elif isinstance(vocab_raw, list):
-                    for idx, item in enumerate(vocab_raw):
-                        if isinstance(item, (list, tuple)) and item:
-                            vocab_map[str(item[0])] = idx
-                for added in raw.get("added_tokens", []) or []:
-                    if isinstance(added, dict) and "content" in added and "id" in added:
-                        vocab_map[str(added["content"])] = int(added["id"])
-                if vocab_map:
-                    self._vocab = vocab_map
-                    self.mode = "pure_python_tokenizer_json_vocab"
-            except Exception:
-                self._vocab = None
+        # 3) Native vocab.json (including tokenizer-compat/vocab.json)
+        for vocab_path in (
+            self.checkpoint_dir / "vocab.json",
+            self.checkpoint_dir / "tokenizer-compat" / "vocab.json",
+        ):
+            if vocab_path.is_file() and self._load_vocab_json(vocab_path):
+                return
+
+        # 4) Fallback compatibility tokenizer.json inside tokenizer-compat/
+        compat_tok_json = self.checkpoint_dir / "tokenizer-compat" / "tokenizer.json"
+        if compat_tok_json.is_file() and self._load_tokenizer_json(compat_tok_json):
+            return
+
+    def _load_tokenizer_json(self, tok_json: Path) -> bool:
+        # 1a) Try native Rust `tokenizers` if installed
+        try:
+            from tokenizers import Tokenizer  # type: ignore[import-not-found]
+
+            self._hf_tokenizer = Tokenizer.from_file(str(tok_json))
+            self.mode = "hf_tokenizers_json"
+            return True
+        except Exception:
+            pass
+
+        # 1b) Pure-Python real vocab lookup directly from tokenizer.json
+        try:
+            raw = json.loads(tok_json.read_text(encoding="utf-8"))
+            model_obj = raw.get("model", {}) if isinstance(raw, dict) else {}
+            vocab_raw = model_obj.get("vocab")
+            vocab_map: dict[str, int] = {}
+            if isinstance(vocab_raw, dict):
+                for k, v in vocab_raw.items():
+                    if isinstance(v, int):
+                        vocab_map[str(k)] = v
+            elif isinstance(vocab_raw, list):
+                for idx, item in enumerate(vocab_raw):
+                    if isinstance(item, (list, tuple)) and item:
+                        vocab_map[str(item[0])] = idx
+            for added in raw.get("added_tokens", []) or []:
+                if isinstance(added, dict) and "content" in added and "id" in added:
+                    vocab_map[str(added["content"])] = int(added["id"])
+            if vocab_map:
+                self._vocab = vocab_map
+                self.mode = "pure_python_tokenizer_json_vocab"
+                return True
+        except Exception:
+            self._vocab = None
+        return False
+
+    def _load_tiktoken_model(self, tiktoken_path: Path) -> bool:
+        """Pure-Python base64 vocab/rank loader for ``tiktoken.model`` (zero external deps)."""
+        try:
+            bmap: dict[bytes, int] = {}
+            max_len = 1
+            for line in tiktoken_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.strip().split()
+                if len(parts) != 2:
+                    continue
+                try:
+                    tok_bytes = base64.b64decode(parts[0])
+                    tok_id = int(parts[1])
+                except Exception:
+                    continue
+                if 0 <= tok_id < self.vocab_size and tok_bytes:
+                    bmap[tok_bytes] = tok_id
+                    if len(tok_bytes) <= 32 and len(tok_bytes) > max_len:
+                        max_len = len(tok_bytes)
+            if bmap:
+                self._bytes_to_id = bmap
+                self._max_token_bytes = min(max_len, 32)
+                self.mode = "tiktoken_model"
+                return True
+        except Exception:
+            self._bytes_to_id = None
+        return False
+
+    def _load_vocab_json(self, vocab_path: Path) -> bool:
+        """Pure-Python byte-level loader for ``vocab.json`` (GPT-2/BPE and SentencePiece)."""
+        try:
+            vocab_raw = json.loads(vocab_path.read_text(encoding="utf-8"))
+            if not isinstance(vocab_raw, dict) or not vocab_raw:
+                return False
+            b2u = _gpt2_bytes_to_unicode()
+            u2b = {u: b for b, u in b2u.items()}
+            bmap: dict[bytes, int] = {}
+            max_len = 1
+            for tok_str, tok_id in vocab_raw.items():
+                if not isinstance(tok_id, int) or not (0 <= tok_id < self.vocab_size) or not tok_str:
+                    continue
+                if all(ch in u2b for ch in tok_str):
+                    raw_b = bytes(u2b[ch] for ch in tok_str)
+                else:
+                    raw_b = str(tok_str).replace("▁", " ").encode("utf-8", errors="ignore")
+                if raw_b and raw_b not in bmap:
+                    bmap[raw_b] = tok_id
+                    if len(raw_b) <= 32 and len(raw_b) > max_len:
+                        max_len = len(raw_b)
+            if bmap:
+                self._bytes_to_id = bmap
+                self._max_token_bytes = min(max_len, 32)
+                self.mode = "vocab_json"
+                return True
+        except Exception:
+            self._bytes_to_id = None
+        return False
 
     def _hash_token(self, piece: str) -> int:
         digest = hashlib.blake2b(piece.encode("utf-8"), digest_size=8).digest()
@@ -1273,6 +1395,32 @@ class FastCheckpointTokenizer:
             ids = list(self._hf_tokenizer.encode(text).ids)
             if ids:
                 return [int(t) % self.vocab_size for t in ids[:max_tokens]]
+
+        if self._bytes_to_id is not None:
+            raw = text.encode("utf-8")
+            if not raw:
+                return [0]
+            ids: list[int] = []
+            n = len(raw)
+            i = 0
+            max_w = self._max_token_bytes
+            bmap = self._bytes_to_id
+            while i < n and len(ids) < max_tokens:
+                matched_id: int | None = None
+                matched_len = 1
+                upper = min(max_w, n - i)
+                for length in range(upper, 0, -1):
+                    cand = bmap.get(raw[i : i + length])
+                    if cand is not None:
+                        matched_id = cand
+                        matched_len = length
+                        break
+                if matched_id is None:
+                    matched_id = raw[i] % self.vocab_size
+                    matched_len = 1
+                ids.append(matched_id)
+                i += matched_len
+            return ids or [0]
 
         pieces = self._WORD_RE.findall(text)
         if not pieces:
@@ -1322,7 +1470,7 @@ class FastCheckpointTokenizer:
                         cursor += 2
             return out or [0]
 
-        # Deterministic regex + byte fallback when tokenizer.json is absent
+        # Deterministic regex + byte fallback when native tokenizer files are absent
         return [self._hash_token(piece) for piece in pieces[:max_tokens]]
 
 
@@ -1721,7 +1869,9 @@ class CanonicalProbeActivationCache:
     def _model_cache_dir(self, model_id: str) -> Path:
         return self.activations_root / sanitize_model_id(model_id)
 
-    def _try_load_cached(self, model_id: str) -> dict[str, Any] | None:
+    def _try_load_cached(
+        self, model_id: str, checkpoint_dir: Path | None = None
+    ) -> dict[str, Any] | None:
         cache_dir = self._model_cache_dir(model_id)
         meta_path = cache_dir / "metadata.json"
         if not meta_path.is_file():
@@ -1734,6 +1884,12 @@ class CanonicalProbeActivationCache:
         if meta.get("cache_version") != ACTIVATION_CACHE_VERSION:
             return None
         if meta.get("suite_sha256") != self.probe_suite["suite_sha256"]:
+            return None
+        if (
+            meta.get("tokenizer_mode") == "regex_byte_fallback"
+            and checkpoint_dir is not None
+            and _has_native_tokenizer_artifact(checkpoint_dir)
+        ):
             return None
 
         expected_digests = meta.get("tensor_digests", {})
@@ -1775,7 +1931,7 @@ class CanonicalProbeActivationCache:
         resolved_id = sanitize_model_id(model_id or ckpt.name)
 
         if not force_refresh:
-            cached = self._try_load_cached(resolved_id)
+            cached = self._try_load_cached(resolved_id, checkpoint_dir=ckpt)
             if cached is not None:
                 return cached
 

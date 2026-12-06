@@ -845,8 +845,8 @@ def _scan_microlab_best_val_loss(directory: Path) -> tuple[float | None, str | N
     return best_loss, best_model, runs_found
 
 
-def _extract_rsi_v3_metrics(rsi_dir: Path) -> dict[str, Any]:
-    """Aggregate live telemetry from `cere-math-rsi-v3/` directory."""
+def _extract_rsi_v3_metrics(rsi_dir: Path, nas_dir: Path | None = None) -> dict[str, Any]:
+    """Aggregate live telemetry from `cere-math-rsi-v3/` and sibling ablation artifacts."""
     out: dict[str, Any] = {
         "present": rsi_dir.is_dir(),
         "path": str(rsi_dir),
@@ -867,11 +867,32 @@ def _extract_rsi_v3_metrics(rsi_dir: Path) -> dict[str, Any]:
         or safe_read_json(rsi_dir / "gold_100_results.json")
     )
 
-    for fname in ("rsi_v3_state.json", "cere_math_rsi_v3_ledger.json", "gold_100_eval.json", "gold_100_summary.json", "gold_100_results.json"):
+    ablation_candidates: list[Path] = [
+        rsi_dir / "five_arm_ablation_results.json",
+        rsi_dir.parent / "cere-gold-100-ablation" / "five_arm_ablation_results.json",
+    ]
+    if nas_dir is not None:
+        ablation_candidates.append(nas_dir / "cere-gold-100-ablation" / "five_arm_ablation_results.json")
+    ablation: dict[str, Any] | None = None
+    for cand in ablation_candidates:
+        loaded = safe_read_json(cand)
+        if loaded is not None:
+            ablation = loaded
+            out["artifacts_found"].append(str(cand.name))
+            break
+
+    for fname in (
+        "rsi_v3_state.json",
+        "cere_math_rsi_v3_ledger.json",
+        "cere_math_rsi_v3_ledger.jsonl",
+        "gold_100_eval.json",
+        "gold_100_summary.json",
+        "gold_100_results.json",
+    ):
         if (rsi_dir / fname).is_file():
             out["artifacts_found"].append(fname)
 
-    # Extract mean_citb_gap
+    # Extract mean_citb_gap (supports scalar summary keys AND live `portfolio.winners` map)
     citb_candidates: list[float] = []
     for doc in (state, ledger):
         if not isinstance(doc, dict):
@@ -886,18 +907,73 @@ def _extract_rsi_v3_metrics(rsi_dir: Path) -> dict[str, Any]:
                 v = _safe_optional_float(port.get(k))
                 if v is not None:
                     citb_candidates.append(v)
+            winners = port.get("winners")
+            winner_rows = (
+                list(winners.values())
+                if isinstance(winners, dict)
+                else list(winners)
+                if isinstance(winners, list)
+                else []
+            )
+            winner_gaps = [
+                g
+                for row in winner_rows
+                if isinstance(row, dict)
+                for g in (_safe_optional_float(row.get("citb_gap_recovered")),)
+                if g is not None
+            ]
+            if winner_gaps:
+                citb_candidates.append(sum(winner_gaps) / len(winner_gaps))
         summary = doc.get("summary")
         if isinstance(summary, dict):
             for k in ("mean_citb_gap", "mean_citb_gap_recovered"):
                 v = _safe_optional_float(summary.get(k))
                 if v is not None:
                     citb_candidates.append(v)
+
+    # Parse JSONL ledger if present for fallback CITB gap, GPU seconds, and iterations
+    jsonl_path = rsi_dir / "cere_math_rsi_v3_ledger.jsonl"
+    jsonl_gpu_sec = 0.0
+    jsonl_max_iter = 0
+    jsonl_domain_gaps: dict[str, float] = {}
+    if jsonl_path.is_file():
+        try:
+            for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+                it_val = _safe_optional_float(row.get("iteration"))
+                if it_val is not None and int(it_val) > jsonl_max_iter:
+                    jsonl_max_iter = int(it_val)
+                if str(row.get("plane") or "").lower() == "gpu0":
+                    el = _safe_optional_float(row.get("gpu_seconds", row.get("elapsed_sec")))
+                    if el is not None and el > 0.0:
+                        jsonl_gpu_sec += el
+                dom = str(row.get("domain") or "").strip()
+                citb_obj = row.get("citb")
+                gap_val = _safe_optional_float(
+                    citb_obj.get("citb_gap_recovered")
+                    if isinstance(citb_obj, dict)
+                    else row.get("citb_gap_recovered")
+                )
+                if dom and gap_val is not None:
+                    if dom not in jsonl_domain_gaps or gap_val > jsonl_domain_gaps[dom]:
+                        jsonl_domain_gaps[dom] = gap_val
+        except Exception:
+            pass
+
+    if not citb_candidates and jsonl_domain_gaps:
+        citb_candidates.append(sum(jsonl_domain_gaps.values()) / len(jsonl_domain_gaps))
+
     if citb_candidates:
         out["mean_citb_gap"] = round(max(citb_candidates), 6)
 
-    # Extract gold_100_pass_at_1
+    # Extract gold_100_pass_at_1 (supports direct JSON reports AND 5-arm ablation results)
     gold_candidates: list[float] = []
-    for doc in (gold, state, ledger):
+    for doc in (gold, ablation, state, ledger):
         if not isinstance(doc, dict):
             continue
         for k in ("gold_100_pass_at_1", "pass_at_1", "sealed_canary_pass_at_1"):
@@ -910,6 +986,21 @@ def _extract_rsi_v3_metrics(rsi_dir: Path) -> dict[str, Any]:
                 v = _safe_optional_float(summary.get(k))
                 if v is not None:
                     gold_candidates.append(v)
+        arms = doc.get("arms")
+        if isinstance(arms, dict):
+            for arm in arms.values():
+                if not isinstance(arm, dict):
+                    continue
+                if _safe_float(arm.get("evaluated", 1), 1.0) <= 0.0:
+                    continue
+                v = _safe_optional_float(arm.get("pass_at_1"))
+                if v is not None:
+                    gold_candidates.append(v)
+        pruning_sum = doc.get("pruning_summary")
+        if isinstance(pruning_sum, dict):
+            v = _safe_optional_float(pruning_sum.get("baseline_pass_at_1"))
+            if v is not None:
+                gold_candidates.append(v)
     if gold_candidates:
         out["gold_100_pass_at_1"] = round(max(gold_candidates), 6)
 
@@ -921,10 +1012,23 @@ def _extract_rsi_v3_metrics(rsi_dir: Path) -> dict[str, Any]:
             v = _safe_optional_float(doc.get(k))
             if v is not None and v > out["gpu_seconds_spent"]:
                 out["gpu_seconds_spent"] = round(v, 2)
-        for k in ("total_iterations", "iterations_completed", "run_count"):
+        for k in ("total_iterations", "iterations_completed", "global_iter_cursor", "run_count"):
             v = _safe_optional_float(doc.get(k))
             if v is not None and int(v) > out["total_iterations"]:
                 out["total_iterations"] = int(v)
+
+    if out["total_iterations"] == 0 and jsonl_max_iter > 0:
+        out["total_iterations"] = jsonl_max_iter
+    if out["gpu_seconds_spent"] <= 0.0 and jsonl_gpu_sec > 0.0:
+        out["gpu_seconds_spent"] = round(jsonl_gpu_sec, 2)
+    elif out["gpu_seconds_spent"] <= 0.0 and isinstance(ablation, dict) and isinstance(ablation.get("arms"), dict):
+        ablation_gpu = sum(
+            _safe_float(arm.get("gpu_seconds", 0.0))
+            for arm in ablation["arms"].values()
+            if isinstance(arm, dict)
+        )
+        if ablation_gpu > 0.0:
+            out["gpu_seconds_spent"] = round(ablation_gpu, 2)
 
     return out
 
@@ -958,38 +1062,125 @@ def synthesize_knowledge_and_transfer(
     # L5/L6 Kimi -> Inkling Transfer
     l5_l6_report = safe_read_json(nas_path / "l5_l6_kimi_to_inkling" / "l5_l6_kimi_to_inkling_report.json") or {}
     l6_graft_plan = safe_read_json(nas_path / "l5_l6_kimi_to_inkling" / "l6_certified_graft_plan.json") or {}
+    l5_embed = l5_l6_report.get("l5_embedding_alignment")
+    if not isinstance(l5_embed, dict):
+        l5_embed = {}
+    l6_summary_block = l5_l6_report.get("l6_graft_summary")
+    if not isinstance(l6_summary_block, dict):
+        l6_summary_block = {}
+
+    l5_l6_mean_cka: float | None = None
+    for raw_cka in (
+        l5_l6_report.get("mean_cka"),
+        (l5_l6_report.get("summary") or {}).get("mean_cka")
+        if isinstance(l5_l6_report.get("summary"), dict)
+        else None,
+        (l5_l6_report.get("l5_alignment") or {}).get("mean_cka")
+        if isinstance(l5_l6_report.get("l5_alignment"), dict)
+        else None,
+        l5_embed.get("procrustes_cka"),
+        l5_embed.get("raw_cka"),
+        l5_embed.get("ridge_cka"),
+    ):
+        parsed_cka = _safe_optional_float(raw_cka)
+        if parsed_cka is not None:
+            l5_l6_mean_cka = round(parsed_cka, 6)
+            break
+
+    raw_graft_layers = (
+        l6_graft_plan.get("certified_layers")
+        or l6_graft_plan.get("graft_layers")
+        or l6_graft_plan.get("candidates")
+        or []
+    )
+    certified_graft_count = len(raw_graft_layers) if isinstance(raw_graft_layers, list) else 0
+    if certified_graft_count == 0:
+        for raw_slots in (
+            l6_graft_plan.get("total_candidate_graft_slots"),
+            l6_summary_block.get("total_candidate_graft_slots"),
+        ):
+            parsed_slots = _safe_optional_float(raw_slots)
+            if parsed_slots is not None and int(parsed_slots) > 0:
+                certified_graft_count = int(parsed_slots)
+                break
+
+    refusal_guard_passed: Any = None
+    if "refusal_guard_passed" in l5_l6_report:
+        refusal_guard_passed = l5_l6_report.get("refusal_guard_passed")
+    elif isinstance(l5_l6_report.get("summary"), dict) and "refusal_guard_passed" in l5_l6_report["summary"]:
+        refusal_guard_passed = l5_l6_report["summary"].get("refusal_guard_passed")
+    elif isinstance(l6_summary_block.get("refusal_guard"), dict) and "certified_fail_closed" in l6_summary_block["refusal_guard"]:
+        refusal_guard_passed = bool(l6_summary_block["refusal_guard"].get("certified_fail_closed"))
+    elif isinstance(l6_graft_plan.get("refusal_guard"), dict) and "certified_fail_closed" in l6_graft_plan["refusal_guard"]:
+        refusal_guard_passed = bool(l6_graft_plan["refusal_guard"].get("certified_fail_closed"))
+
     l5_l6_summary = {
         "present": bool(l5_l6_report or l6_graft_plan),
-        "mean_cka": _safe_optional_float(
-            l5_l6_report.get("mean_cka")
-            or (l5_l6_report.get("summary") or {}).get("mean_cka")
-            or (l5_l6_report.get("l5_alignment") or {}).get("mean_cka")
-        ),
-        "certified_graft_layers": len(
-            l6_graft_plan.get("certified_layers")
-            or l6_graft_plan.get("graft_layers")
-            or []
-        ),
-        "refusal_guard_passed": (
-            l5_l6_report.get("refusal_guard_passed")
-            if "refusal_guard_passed" in l5_l6_report
-            else (l5_l6_report.get("summary") or {}).get("refusal_guard_passed")
-        ),
+        "mean_cka": l5_l6_mean_cka,
+        "certified_graft_layers": certified_graft_count,
+        "refusal_guard_passed": refusal_guard_passed,
     }
 
     # Canonical ActCache & Transfer-Init Crosscoder SAE
     stitching = safe_read_json(nas_path / "canonical_actcache_sae" / "cross_arch_functional_stitching.json") or {}
     sae_report = safe_read_json(nas_path / "canonical_actcache_sae" / "sae_transfer_init_and_crosscoder.json") or {}
+    stitch_rows = (
+        stitching.get("pairwise_stitching")
+        or stitching.get("pairs")
+        or stitching.get("pair_results")
+        or []
+    )
+    if not isinstance(stitch_rows, list):
+        stitch_rows = []
+
+    mean_stitch_cka = _safe_optional_float(
+        stitching.get("mean_cka")
+        if stitching.get("mean_cka") is not None
+        else (stitching.get("summary") or {}).get("mean_cka")
+        if isinstance(stitching.get("summary"), dict)
+        else None
+    )
+    if mean_stitch_cka is None and stitch_rows:
+        cka_vals: list[float] = []
+        for row in stitch_rows:
+            if not isinstance(row, dict):
+                continue
+            for k in ("linear_cka_full", "linear_cka_held_out", "mean_cka", "cka"):
+                cand_v = _safe_optional_float(row.get(k))
+                if cand_v is not None:
+                    cka_vals.append(cand_v)
+                    break
+        if cka_vals:
+            mean_stitch_cka = round(sum(cka_vals) / len(cka_vals), 6)
+    elif mean_stitch_cka is not None:
+        mean_stitch_cka = round(mean_stitch_cka, 6)
+
+    sae_speedup = _safe_optional_float(
+        sae_report.get("convergence_speedup")
+        if sae_report.get("convergence_speedup") is not None
+        else (sae_report.get("summary") or {}).get("convergence_speedup")
+        if isinstance(sae_report.get("summary"), dict)
+        else None
+    )
+    if sae_speedup is None:
+        bench_rows = sae_report.get("transfer_init_benchmarks")
+        if isinstance(bench_rows, list) and bench_rows:
+            speedups: list[float] = []
+            for row in bench_rows:
+                if not isinstance(row, dict):
+                    continue
+                r_steps = _safe_optional_float(row.get("random_steps_to_target"))
+                t_steps = _safe_optional_float(row.get("transfer_steps_to_target"))
+                if r_steps is not None and t_steps is not None and t_steps > 0.0:
+                    speedups.append(r_steps / t_steps)
+            if speedups:
+                sae_speedup = round(sum(speedups) / len(speedups), 4)
+
     actcache_summary = {
         "present": bool(stitching or sae_report),
-        "stitching_pairs": len(stitching.get("pairs") or stitching.get("pair_results") or []),
-        "mean_stitch_cka": _safe_optional_float(
-            stitching.get("mean_cka") or (stitching.get("summary") or {}).get("mean_cka")
-        ),
-        "sae_transfer_speedup": _safe_optional_float(
-            sae_report.get("convergence_speedup")
-            or (sae_report.get("summary") or {}).get("convergence_speedup")
-        ),
+        "stitching_pairs": len(stitch_rows),
+        "mean_stitch_cka": mean_stitch_cka,
+        "sae_transfer_speedup": sae_speedup,
     }
 
     # Composition Micro-Lab & 50M GPU-0 Micro-Lab
@@ -1059,7 +1250,7 @@ def synthesize_knowledge_and_transfer(
     }
 
     # RSI v3 telemetry & Registry
-    rsi_v3 = _extract_rsi_v3_metrics(rsi_path)
+    rsi_v3 = _extract_rsi_v3_metrics(rsi_path, nas_dir=nas_path)
     registry_assets = load_registry_assets(reg_path)
     registry_summary = summarize_registry(registry_assets)
 

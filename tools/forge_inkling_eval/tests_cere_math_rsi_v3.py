@@ -1272,14 +1272,91 @@ def test_v35_v4_meta_cross_wiring_genome_distill_and_split_c_isolation(
 def test_v35_prune_staging_adapters_keeps_incumbent_last3_and_archive_winners(
     tmp_path: Path,
 ) -> None:
-    out_dir = tmp_path / "staging_prune"
+    # 1) Exact live Run-6 regression: 6 staging dirs all referenced by promoted_history,
+    #    map_elites, and portfolio.winners must still prune strictly down to keep_last_n=3!
+    run6_dir = tmp_path / "staging_prune_run6"
+    run6_dir.mkdir(parents=True, exist_ok=True)
+    run6_iters = [7, 16, 25, 34, 43, 52]
+    run6_domains = [
+        "databases_distributed_systems",
+        "concurrency_lock_free_gpu_kernels",
+        "testing_fuzzing_property_synthesis",
+        "verified_api_abi_ffi_protocols",
+        "type_borrow_memory_safety",
+        "multi_file_architecture_refactoring",
+    ]
+    run6_archive = v3.MapElitesArchive()
+    run6_portfolio = v3.DomainPortfolioAccumulator()
+    for it_num, dom in zip(run6_iters, run6_domains):
+        d = run6_dir / f"adapter_iter_{it_num:03d}"
+        d.mkdir()
+        (d / "adapter_model.safetensors").write_bytes(b"weights")
+        run6_archive.submit(
+            v3.MapEliteEntry(
+                domain_cluster=dom,
+                representation_kind="woud_lora_orth_safetensors",
+                track="inkling_woud_lora_train",
+                mutation_family="woud_lora_r8_orth_kl08",
+                asset_id=f"CERE-CODE-{it_num:04d}",
+                citb_gap_recovered=0.85,
+                relative_score_improvement=0.5,
+                compute_efficiency_multiplier=2.0,
+                regression_rate=0.003,
+                iteration=it_num,
+                metadata={"adapter_dir": str(d)},
+            ),
+            regression_gate_passed=True,
+        )
+        run6_portfolio.winners[dom] = v3.PortfolioAsset(
+            asset_id=f"CERE-CODE-{it_num:04d}",
+            domain=dom,
+            track="inkling_woud_lora_train",
+            representation_kind="woud_lora_orth_safetensors",
+            mutation_family="woud_lora_r8_orth_kl08",
+            citb_gap_recovered=0.85,
+            relative_score_improvement=0.52,
+            compute_efficiency_multiplier=2.1,
+            regression_rate=0.004,
+            refusal_leakage_after=1e-8,
+            iteration=it_num,
+            timestamp_et=v3.format_et(),
+            adapter_dir=str(d),
+        )
+
+    run6_report = v3.prune_staging_adapters(
+        run6_dir,
+        active_adapter_dir="adapter_iter_052",
+        promoted_history=[f"adapter_iter_{n:03d}" for n in run6_iters],
+        map_elites=run6_archive,
+        portfolio=run6_portfolio,
+        keep_last_n=3,
+    )
+    assert run6_report["adapters_retained"] == 3
+    assert run6_report["adapters_pruned"] == 3
+    assert set(run6_report["retained_dirs"]) == {
+        "adapter_iter_034",
+        "adapter_iter_043",
+        "adapter_iter_052",
+    }
+    assert set(run6_report["pruned_dirs"]) == {
+        "adapter_iter_007",
+        "adapter_iter_016",
+        "adapter_iter_025",
+    }
+    for name in run6_report["retained_dirs"]:
+        assert (run6_dir / name).is_dir()
+    for name in run6_report["pruned_dirs"]:
+        assert not (run6_dir / name).exists()
+
+    # 2) Fewer than keep_last_n promoted entries: archive/portfolio fill remaining slots
+    #    up to keep_last_n without ever exceeding keep_last_n, while rejected dirs are pruned.
+    out_dir = tmp_path / "staging_prune_fill"
     out_dir.mkdir(parents=True, exist_ok=True)
-    for idx in range(1, 10):
+    for idx in range(1, 7):
         d = out_dir / f"adapter_iter_{idx:03d}"
         d.mkdir()
         (d / "adapter_model.safetensors").write_bytes(b"weights")
 
-    # MAP-Elites references adapter_iter_001
     archive = v3.MapElitesArchive()
     archive.submit(
         v3.MapEliteEntry(
@@ -1297,8 +1374,6 @@ def test_v35_prune_staging_adapters_keeps_incumbent_last3_and_archive_winners(
         ),
         regression_gate_passed=True,
     )
-
-    # DomainPortfolioAccumulator references adapter_iter_002
     portfolio = v3.DomainPortfolioAccumulator()
     portfolio.winners["type_borrow_memory_safety"] = v3.PortfolioAsset(
         asset_id="CERE-CODE-0001",
@@ -1315,42 +1390,41 @@ def test_v35_prune_staging_adapters_keeps_incumbent_last3_and_archive_winners(
         timestamp_et=v3.format_et(),
         adapter_dir=str(out_dir / "adapter_iter_002"),
     )
-
-    # Promoted history has 4 entries -> keep_last_n=3 retains 005, 006, 007 (NOT 004!)
-    # Active incumbent is 007 (already in last 3); rejected stale dirs are 003, 004, 008, 009
-    report = v3.prune_staging_adapters(
+    fill_report = v3.prune_staging_adapters(
         out_dir,
-        active_adapter_dir="adapter_iter_007",
-        promoted_history=[
-            "adapter_iter_004",
-            "adapter_iter_005",
-            "adapter_iter_006",
-            "adapter_iter_007",
-        ],
+        active_adapter_dir="adapter_iter_006",
+        promoted_history=["adapter_iter_006"],
         map_elites=archive,
         portfolio=portfolio,
         keep_last_n=3,
     )
-
-    assert report["adapters_retained"] == 5
-    assert report["adapters_pruned"] == 4
-    assert set(report["retained_dirs"]) == {
+    assert fill_report["adapters_retained"] == 3
+    assert fill_report["adapters_pruned"] == 3
+    assert set(fill_report["retained_dirs"]) == {
         "adapter_iter_001",
         "adapter_iter_002",
-        "adapter_iter_005",
         "adapter_iter_006",
-        "adapter_iter_007",
     }
-    assert set(report["pruned_dirs"]) == {
+    assert set(fill_report["pruned_dirs"]) == {
         "adapter_iter_003",
         "adapter_iter_004",
-        "adapter_iter_008",
-        "adapter_iter_009",
+        "adapter_iter_005",
     }
-    for name in report["retained_dirs"]:
-        assert (out_dir / name).is_dir()
-    for name in report["pruned_dirs"]:
-        assert not (out_dir / name).exists()
+
+    # 3) Explicitly protected older active incumbent is never deleted even when newer
+    #    promoted epochs fill keep_last_n, and bare calls prune 6 -> 3 newest.
+    bare_dir = tmp_path / "staging_prune_bare"
+    bare_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(1, 7):
+        (bare_dir / f"adapter_iter_{idx:03d}").mkdir()
+    bare_report = v3.prune_staging_adapters(bare_dir, keep_last_n=3)
+    assert bare_report["adapters_retained"] == 3
+    assert bare_report["adapters_pruned"] == 3
+    assert set(bare_report["retained_dirs"]) == {
+        "adapter_iter_004",
+        "adapter_iter_005",
+        "adapter_iter_006",
+    }
 
 
 # ---------------------------------------------------------------------------

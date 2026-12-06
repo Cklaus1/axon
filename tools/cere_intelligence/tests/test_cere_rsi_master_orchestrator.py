@@ -627,6 +627,7 @@ def test_systemd_service_and_timer_syntax_blackout_and_prod_isolation() -> None:
         "/var/lib/axon-forge/cere-math-rsi-runtime/tools/cere_intelligence/cere_rsi_master_orchestrator.py"
         in exec_start
     )
+    assert "--out-dir /mnt/nas/Models/hf-research/master_rsi_executive" in exec_start
 
     tmr_cfg = configparser.ConfigParser(interpolation=None)
     tmr_cfg.read_string(timer_text)
@@ -750,3 +751,141 @@ def test_orchestrator_multi_cycle_cli_accumulates_history_and_detects_plateau(tm
     }
     for row in history["cycles"]:
         assert required_keys.issubset(row.keys())
+
+
+def test_live_schema_metric_extraction_citb_l5_l6_stitching_and_ablation(tmp_path: Path) -> None:
+    """Verify exact live JSON schemas populate real metrics (no 0.0000 / None placeholders)."""
+    nas_dir = tmp_path / "nas_hf_research"
+    forge_root = tmp_path / "axon-forge"
+    rsi_dir = forge_root / "cere-math-rsi-v3"
+    ablation_dir = forge_root / "cere-gold-100-ablation"
+    reg_dir = nas_dir / "registry"
+    out_dir = tmp_path / "master_out"
+
+    # 1) Live `rsi_v3_state.json` schema: `portfolio.winners` dict (no scalar mean_citb_gap!)
+    winner_gaps = [
+        0.786667, 0.877333, 0.707636, 0.823478, 0.945652, 0.707636, 0.972826,
+        0.707636, 0.707636, 0.786667, 0.707636, 0.915, 1.003478, 0.853913,
+    ]
+    _write_json(
+        rsi_dir / "rsi_v3_state.json",
+        {
+            "schema": "axon.cere_math.rsi_v3_state/v1",
+            "global_iter_cursor": 54,
+            "runs_completed": 6,
+            "portfolio": {
+                "winners": {
+                    f"domain_{idx:02d}": {"citb_gap_recovered": gap, "iteration": idx + 1}
+                    for idx, gap in enumerate(winner_gaps)
+                }
+            },
+        },
+    )
+    # Live JSONL ledger with gpu0 elapsed_sec
+    (rsi_dir / "cere_math_rsi_v3_ledger.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"iteration": 53, "plane": "gpu0", "elapsed_sec": 120.5}),
+                json.dumps({"iteration": 54, "plane": "gpu0", "elapsed_sec": 79.5}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2) Sibling `five_arm_ablation_results.json` with live `arms` dict
+    _write_json(
+        ablation_dir / "five_arm_ablation_results.json",
+        {
+            "schema": "cere.intelligence.five_arm_empirical_ablation/v1",
+            "arms": {
+                "arm0_base_inkling": {"evaluated": 10, "pass_at_1": 0.7, "gpu_seconds": 26.5},
+                "arm1_library_a_mcp_tools": {"evaluated": 10, "pass_at_1": 0.8, "gpu_seconds": 40.4},
+                "arm2_l4_editswap_lora": {"evaluated": 10, "pass_at_1": 0.6, "gpu_seconds": 27.8},
+            },
+            "pruning_summary": {"baseline_pass_at_1": 0.7, "keep_winners": ["arm1_library_a_mcp_tools"]},
+        },
+    )
+
+    # 3) Live `l5_l6_kimi_to_inkling` schema (`l5_embedding_alignment.procrustes_cka`, `candidates`)
+    _write_json(
+        nas_dir / "l5_l6_kimi_to_inkling" / "l5_l6_kimi_to_inkling_report.json",
+        {
+            "schema": "cere.intelligence.l5_l6_cross_model_transfer_report/v1",
+            "l5_embedding_alignment": {
+                "raw_cka": 0.7913447035531997,
+                "procrustes_cka": 0.7913447030800231,
+                "ridge_cka": 0.6282337805536098,
+            },
+            "l6_graft_summary": {
+                "total_candidate_graft_slots": 24,
+                "refusal_guard": {"certified_fail_closed": True},
+            },
+        },
+    )
+    _write_json(
+        nas_dir / "l5_l6_kimi_to_inkling" / "l6_certified_graft_plan.json",
+        {
+            "schema": "cere.intelligence.l6_certified_graft_plan/v1",
+            "total_candidate_graft_slots": 24,
+            "refusal_guard": {"certified_fail_closed": True},
+            "candidates": [{"slot_id": f"L6-GRAFT-{i:03d}"} for i in range(1, 25)],
+        },
+    )
+
+    # 4) Live `canonical_actcache_sae` schema (`pairwise_stitching` with `linear_cka_full`)
+    pair_ckas = [0.314295, 0.8211, 0.7854, 0.642, 0.7195, 0.8801]
+    _write_json(
+        nas_dir / "canonical_actcache_sae" / "cross_arch_functional_stitching.json",
+        {
+            "schema": "cere.cross_arch_functional_stitching/v1",
+            "pairwise_stitching": [
+                {"donor_id": f"donor_{i}", "linear_cka_full": cka, "linear_cka_held_out": cka + 0.05}
+                for i, cka in enumerate(pair_ckas)
+            ],
+        },
+    )
+    _write_json(
+        nas_dir / "canonical_actcache_sae" / "sae_transfer_init_and_crosscoder.json",
+        {
+            "schema": "cere.sae_transfer_init_crosscoder/v1",
+            "transfer_init_benchmarks": [
+                {"donor_id": "kimi", "random_steps_to_target": 29, "transfer_steps_to_target": 22},
+                {"donor_id": "qwen4", "random_steps_to_target": 30, "transfer_steps_to_target": 20},
+            ],
+        },
+    )
+    _write_json(reg_dir / "index.json", {"assets": {}})
+
+    orch = CereRsiMasterOrchestrator(
+        out_dir=out_dir,
+        nas_dir=nas_dir,
+        rsi_dir=rsi_dir,
+        registry_dir=reg_dir,
+    )
+    state = orch.run_cycle(cycle_id="cycle-live-schema")
+    synth = state["knowledge_synthesis"]
+
+    expected_citb = sum(winner_gaps) / len(winner_gaps)
+    expected_stitch_cka = sum(pair_ckas) / len(pair_ckas)
+
+    assert synth["rsi_v3"]["mean_citb_gap"] == pytest.approx(expected_citb, abs=1e-5)
+    assert synth["rsi_v3"]["gold_100_pass_at_1"] == pytest.approx(0.8)
+    assert synth["rsi_v3"]["total_iterations"] == 54
+    assert synth["rsi_v3"]["gpu_seconds_spent"] == pytest.approx(200.0)
+
+    assert synth["l5_l6_transfer"]["mean_cka"] == pytest.approx(0.791345, abs=1e-6)
+    assert synth["l5_l6_transfer"]["certified_graft_layers"] == 24
+    assert synth["l5_l6_transfer"]["refusal_guard_passed"] is True
+
+    assert synth["canonical_actcache_sae"]["stitching_pairs"] == 6
+    assert synth["canonical_actcache_sae"]["mean_stitch_cka"] == pytest.approx(expected_stitch_cka, abs=1e-5)
+    assert synth["canonical_actcache_sae"]["sae_transfer_speedup"] == pytest.approx((29 / 22 + 30 / 20) / 2, abs=1e-3)
+
+    report_md = (out_dir / REPORT_FILENAME).read_text(encoding="utf-8")
+    assert f"| Mean CITB Gap Recovered | `{expected_citb:.4f}` |" in report_md
+    assert "| Gold-100 Pass@1 | `0.8000` |" in report_md
+    assert "mean_cka=`0.791345`, certified_graft_layers=`24`" in report_md
+    assert f"stitching_pairs=`6`, mean_stitch_cka=`{round(expected_stitch_cka, 6)}`" in report_md
+    assert "mean_cka=`None`" not in report_md
+    assert "mean_stitch_cka=`None`" not in report_md
