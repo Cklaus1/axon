@@ -64,13 +64,18 @@ def build_payload(
     summary: str,
     context: str = "",
     timeout_s: int = DEFAULT_TIMEOUT_S,
+    effort: str = "medium",
 ) -> dict[str, Any]:
-    prompt = f"git diff:\n{diff_text}\n\ntest summary: {summary}"
+    prompt = (
+        f"git diff:\n{diff_text}\n\ntest summary: {summary}\n\n"
+        "Review concisely for correctness, safety, and regressions. "
+        "End your reply with a standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
+    )
     return {
         "prompt": prompt,
         "context": context,
         "reason": "wave4_neon_verification",
-        "effort": "high",
+        "effort": effort,
         "timeout_s": timeout_s,
     }
 
@@ -283,6 +288,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--diff-file", default=None, help="path to a git diff text file (or - for stdin)")
     p.add_argument("--summary", default="", help="one-line test summary")
     p.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="override POST endpoint")
+    p.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max"), help="Neon reasoning effort (default: medium)")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="timeout in seconds")
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON to stdout")
     p.add_argument("--self-test", action="store_true", help="run hermetic mock self-test (zero network)")
@@ -297,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     diff_text = _read_diff_text(args.diff_file)
     summary = args.summary or "(no summary provided)"
-    payload = build_payload(diff_text, summary, timeout_s=args.timeout)
+    payload = build_payload(diff_text, summary, timeout_s=args.timeout, effort=args.effort)
     result = submit_escalate(payload, endpoint=args.endpoint, timeout_s=args.timeout)
     if args.json:
         print(json.dumps({"component": "neon_diff_verifier", **result}, indent=2))

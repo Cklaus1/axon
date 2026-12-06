@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -43,6 +44,7 @@ except Exception:
     ptel = None  # type: ignore[assignment]
 
 DEFAULT_HOST = "127.0.0.1"
+MAX_INLINE_PROMPT_BYTES = 24_000  # Avoid Linux MAX_ARG_STRLEN (128 KiB) cliff by piping large diffs via temp file
 DEFAULT_PORT = 18498
 DEFAULT_AGY_BIN = os.environ.get("AGY_BIN", "/root/.local/bin/agy")
 DEFAULT_GEMINI_ENV = Path("/etc/axon-fusen/gemini.env")
@@ -223,32 +225,48 @@ class AgyNeonBridge:
     ) -> dict[str, Any]:
         if not self.agy_bin:
             raise RuntimeError("agy CLI binary not found and GEMINI_API_KEY not set for google-antigravity SDK")
-        cmd = [
-            self.agy_bin,
-            "--output-format",
-            "json",
-            "--disable-slash-commands",
-            "--effort",
-            effort or "high",
-            f"--print-timeout={int(max(10, timeout_s))}s",
-        ]
-        if model:
-            cmd.extend(["--model", model])
-        if workspace and Path(workspace).is_dir():
-            cmd.extend(["--add-dir", workspace])
-        cmd.append(f"--print={full_prompt}")
+        prompt_bytes = len(full_prompt.encode("utf-8"))
+        use_tempfile = prompt_bytes > MAX_INLINE_PROMPT_BYTES
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="agy-bridge-prompt-") if use_tempfile else None
+        try:
+            cmd = [
+                self.agy_bin,
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--effort",
+                effort or "medium",
+                f"--print-timeout={int(max(10, timeout_s))}s",
+            ]
+            if model:
+                cmd.extend(["--model", model])
+            if workspace and Path(workspace).is_dir():
+                cmd.extend(["--add-dir", workspace])
+            if tmp_ctx is not None:
+                prompt_path = Path(tmp_ctx.name) / "review_prompt.txt"
+                prompt_path.write_text(full_prompt, encoding="utf-8")
+                cmd.extend(["--add-dir", tmp_ctx.name])
+                cmd.append(
+                    f"--print=Read the complete escalation/review prompt in {prompt_path} using view_file "
+                    "and respond concisely following all instructions inside it."
+                )
+            else:
+                cmd.append(f"--print={full_prompt}")
 
-        run_env = dict(os.environ)
-        if not run_env.get("HOME"):
-            run_env["HOME"] = str(Path.home()) if str(Path.home()) != "/" else "/root"
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            env=run_env,
-            timeout=timeout_s + 15.0,
-            check=False,
-        )
+            run_env = dict(os.environ)
+            if not run_env.get("HOME"):
+                run_env["HOME"] = str(Path.home()) if str(Path.home()) != "/" else "/root"
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                env=run_env,
+                timeout=timeout_s + 15.0,
+                check=False,
+            )
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
         stdout = (proc.stdout or "").strip()
         parsed: dict[str, Any] | None = None
         for ln in reversed(stdout.splitlines()):
@@ -263,10 +281,12 @@ class AgyNeonBridge:
                     continue
         if proc.returncode != 0 and parsed is None:
             raise RuntimeError(f"agy CLI failed (rc={proc.returncode}): {(proc.stderr or stdout)[:300]}")
+        transport = "tempfile" if use_tempfile else "inline"
         if parsed is None:
             return {
                 "response": stdout,
                 "backend": "agy-cli",
+                "prompt_transport": transport,
                 "model": model or "gemini-4-neon",
                 "conversation_id": None,
                 "usage": {},
@@ -274,6 +294,7 @@ class AgyNeonBridge:
         return {
             "response": str(parsed.get("response", "")).strip(),
             "backend": "agy-cli",
+            "prompt_transport": transport,
             "model": model or "gemini-4-neon",
             "conversation_id": parsed.get("conversation_id"),
             "status": parsed.get("status", "SUCCESS"),
@@ -286,9 +307,11 @@ class AgyNeonBridge:
             raise ValueError("prompt is required")
         context = str(body.get("context") or "")
         reason = str(body.get("reason") or "architecture_plan")
-        effort = str(body.get("effort") or "high").lower()
+        is_review = any(k in reason.lower() for k in ("verification", "review", "diff"))
+        default_effort = "medium" if is_review else "high"
+        effort = str(body.get("effort") or default_effort).lower()
         if effort not in ("low", "medium", "high", "xhigh", "max"):
-            effort = "high"
+            effort = default_effort
         model = str(body.get("model") or "").strip() or None
         workspace = str(body.get("workspace") or "").strip() or None
         timeout_s = float(body.get("timeout_s") or 120.0)
