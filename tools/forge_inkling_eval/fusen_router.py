@@ -1738,7 +1738,21 @@ def derive_session_affinity_key(hdrs: dict[str, Any] | None, body: dict[str, Any
     return hashlib.sha256((system_prefix + first_user).encode("utf-8")).hexdigest()[:16]
 
 
-def _build_anthropic_response(model: str, text: str, trace_id: str, tier: str, in_tok: int = 0, out_tok: int = 0) -> dict[str, Any]:
+def _build_anthropic_response(
+    model: str,
+    text: str,
+    trace_id: str,
+    tier: str,
+    in_tok: int = 0,
+    out_tok: int = 0,
+    cache_read_tok: int = 0,
+) -> dict[str, Any]:
+    usage: dict[str, Any] = {
+        "input_tokens": max(0, in_tok - cache_read_tok) if cache_read_tok > 0 else in_tok,
+        "output_tokens": out_tok,
+    }
+    if cache_read_tok > 0:
+        usage["cache_read_input_tokens"] = cache_read_tok
     return {
         "id": f"msg_fusen_{uuid.uuid4().hex[:16]}",
         "type": "message",
@@ -1747,10 +1761,7 @@ def _build_anthropic_response(model: str, text: str, trace_id: str, tier: str, i
         "content": [{"type": "text", "text": text}],
         "stop_reason": "end_turn",
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": in_tok,
-            "output_tokens": out_tok,
-        },
+        "usage": usage,
         "fusen_meta": {
             "trace_id": trace_id,
             "selected_tier": tier,
@@ -1758,7 +1769,22 @@ def _build_anthropic_response(model: str, text: str, trace_id: str, tier: str, i
     }
 
 
-def _build_openai_response(model: str, text: str, trace_id: str, tier: str, in_tok: int = 0, out_tok: int = 0) -> dict[str, Any]:
+def _build_openai_response(
+    model: str,
+    text: str,
+    trace_id: str,
+    tier: str,
+    in_tok: int = 0,
+    out_tok: int = 0,
+    cache_read_tok: int = 0,
+) -> dict[str, Any]:
+    usage: dict[str, Any] = {
+        "prompt_tokens": in_tok,
+        "completion_tokens": out_tok,
+        "total_tokens": in_tok + out_tok,
+    }
+    if cache_read_tok > 0:
+        usage["prompt_tokens_details"] = {"cached_tokens": cache_read_tok}
     return {
         "id": f"chatcmpl_fusen_{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
@@ -1771,11 +1797,7 @@ def _build_openai_response(model: str, text: str, trace_id: str, tier: str, in_t
                 "finish_reason": "stop",
             }
         ],
-        "usage": {
-            "prompt_tokens": in_tok,
-            "completion_tokens": out_tok,
-            "total_tokens": in_tok + out_tok,
-        },
+        "usage": usage,
         "fusen_meta": {
             "trace_id": trace_id,
             "selected_tier": tier,
@@ -2620,11 +2642,13 @@ class FusenRouterEngine:
         u = oai_resp.get("usage") or {}
         in_t = int(u.get("prompt_tokens") or 0)
         out_t = int(u.get("completion_tokens") or 0)
+        ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+        cache_read_t = int(ptd.get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
         if api_shape == "anthropic":
-            out_obj = _build_anthropic_response(requested_model, txt, trace_id, tier, in_t, out_t)
+            out_obj = _build_anthropic_response(requested_model, txt, trace_id, tier, in_t, out_t, cache_read_t)
             raw = _anthropic_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
         else:
-            out_obj = _build_openai_response(requested_model, txt, trace_id, tier, in_t, out_t)
+            out_obj = _build_openai_response(requested_model, txt, trace_id, tier, in_t, out_t, cache_read_t)
             raw = _openai_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
         return 200, ("text/event-stream" if is_stream else "application/json"), raw
 

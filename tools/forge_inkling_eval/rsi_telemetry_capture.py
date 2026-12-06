@@ -339,6 +339,7 @@ class CaptureConfig:
         ]
     )
     axon_crates_dir: Path = field(default_factory=lambda: Path("/home/cklaus/projects/axon/crates"))
+    micode_crates_dir: Optional[Path] = None
     compilebench_dir: Path = field(default_factory=lambda: Path("/home/cklaus/projects/aicoding/compilebench"))
     summary_md_path: Optional[Path] = None
     state_path: Optional[Path] = None
@@ -1825,6 +1826,9 @@ _PRIORITY_CRATES = {
     "axon-superopt": 1.30,
     "axon-audio-mel": 1.40,
     "axon-fusen-fast": 1.30,
+    "micode-core": 1.30,
+    "micode-providers": 1.20,
+    "micode-verify": 1.15,
     "axon-core": 1.15,
     "axon-vm": 1.25,
     "axon-wasm": 1.20,
@@ -2287,9 +2291,30 @@ def capture_hot_loop_tickets(
     c_abi_candidates: List[Dict[str, Any]] = []
     ts_utc, ts_et = fmt_utc(), fmt_et()
 
-    # 6a. Scan Axon crates (prioritize key numeric/exec crates first; strictly exclude test code)
+    # 6a. Scan Axon + MiCode crates (prioritize key numeric/exec/harness crates; strictly exclude test code)
+    crate_roots: List[Path] = []
     if cfg.axon_crates_dir.is_dir():
-        crate_dirs = sorted(cfg.axon_crates_dir.iterdir(), key=lambda p: (-_PRIORITY_CRATES.get(p.name, 1.0), p.name))
+        crate_roots.append(cfg.axon_crates_dir)
+    resolved_micode_crates = (
+        Path(cfg.micode_crates_dir)
+        if cfg.micode_crates_dir is not None
+        else (
+            Path("/home/cklaus/projects/aicoding/micode/crates")
+            if cfg.axon_crates_dir == Path("/home/cklaus/projects/axon/crates")
+            else None
+        )
+    )
+    if resolved_micode_crates is not None and resolved_micode_crates.is_dir():
+        crate_roots.append(resolved_micode_crates)
+
+    crate_dirs: List[Path] = []
+    for root in crate_roots:
+        for cdir in root.iterdir():
+            if (cdir / "src").is_dir():
+                crate_dirs.append(cdir)
+    crate_dirs.sort(key=lambda p: (-_PRIORITY_CRATES.get(p.name, 1.0), p.name))
+
+    if crate_dirs:
         for cdir in crate_dirs:
             src_dir = cdir / "src"
             if not src_dir.is_dir():
