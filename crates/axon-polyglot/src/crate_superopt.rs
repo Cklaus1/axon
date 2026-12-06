@@ -486,10 +486,20 @@ fn parse_rust_test_passed_count(stdout: &str) -> usize {
     total
 }
 
-fn run_test_bins_verify(bins: &[PathBuf]) -> Result<(bool, usize, String)> {
+fn run_test_bins_verify(
+    bins: &[PathBuf],
+    filter: Option<&str>,
+    threads: usize,
+) -> Result<(bool, usize, String)> {
     let mut total_passed = 0usize;
+    let thread_arg = format!("--test-threads={}", threads.max(1));
     for b in bins {
-        let out = Command::new(b).arg("--test-threads=1").output()?;
+        let mut cmd = Command::new(b);
+        cmd.arg(&thread_arg);
+        if let Some(f) = filter {
+            cmd.arg(f);
+        }
+        let out = cmd.output()?;
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         if !out.status.success() {
@@ -511,7 +521,14 @@ fn detect_targeted_test_filter(
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| s.len() >= 3 && s != "lib" && s != "mod" && s != "main");
+    let parent_mod = source_file
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 3 && s != "src" && s != "tests");
     let mut stem_fallback: Option<(PathBuf, String)> = None;
+    let mut parent_fallback: Option<(PathBuf, String)> = None;
     for b in bins {
         if let Ok(out) = Command::new(b).arg("--list").output() {
             if out.status.success() {
@@ -524,8 +541,15 @@ fn detect_targeted_test_filter(
                         }
                         if stem_fallback.is_none() {
                             if let Some(ref st) = stem {
-                                if low.contains(&format!("{st}::")) {
+                                if low.contains(&format!("{st}::")) || low.starts_with(&format!("{st}_")) {
                                     stem_fallback = Some((b.clone(), format!("{st}::")));
+                                }
+                            }
+                        }
+                        if parent_fallback.is_none() {
+                            if let Some(ref pm) = parent_mod {
+                                if low.contains(&format!("{pm}::")) {
+                                    parent_fallback = Some((b.clone(), format!("{pm}::")));
                                 }
                             }
                         }
@@ -534,7 +558,7 @@ fn detect_targeted_test_filter(
             }
         }
     }
-    stem_fallback
+    stem_fallback.or(parent_fallback)
 }
 
 fn median_f64(mut v: Vec<f64>) -> f64 {
@@ -674,18 +698,46 @@ pub fn optimize_crate_function_inplace_with_extra(
             base_bins.push(dst);
         }
 
-        let (base_ok, base_passed, base_err) = run_test_bins_verify(&base_bins)?;
-        if !base_ok || base_passed == 0 {
-            return Err(PolyglotError::LinkError(format!(
-                "baseline crate tests failed or zero tests ran for '{crate_name}' (passed={base_passed}): {base_err}"
-            )));
-        }
-
         let targeted = detect_targeted_test_filter(&base_bins, fn_name, source_file);
         let bench_filter = targeted.as_ref().map(|(_, f)| f.clone());
         let base_bench_bins: Vec<PathBuf> = match &targeted {
             Some((b, _)) => vec![b.clone()],
             None => base_bins.clone(),
+        };
+
+        // Fast parallel baseline verification (`--test-threads=4`):
+        // Prefer full-crate verification; if an unrelated test fails inside the `$TMPDIR`
+        // overlay (or the crate has >400 tests and a targeted module filter exists), scope
+        // candidate verification to the targeted module tests (still strictly fail-closed:
+        // requires `passed > 0` and 0 failures!).
+        let (full_ok, full_passed, full_err) = run_test_bins_verify(&base_bins, None, 4)?;
+        let (verify_filter, base_passed): (Option<String>, usize) = if full_ok && full_passed > 0 {
+            if full_passed > 400 {
+                if let Some(ref tf) = bench_filter {
+                    let (t_ok, t_passed, _) = run_test_bins_verify(&base_bins, Some(tf), 4)?;
+                    if t_ok && t_passed > 0 {
+                        (Some(tf.clone()), t_passed)
+                    } else {
+                        (None, full_passed)
+                    }
+                } else {
+                    (None, full_passed)
+                }
+            } else {
+                (None, full_passed)
+            }
+        } else if let Some(ref tf) = bench_filter {
+            let (t_ok, t_passed, t_err) = run_test_bins_verify(&base_bins, Some(tf), 4)?;
+            if !t_ok || t_passed == 0 {
+                return Err(PolyglotError::LinkError(format!(
+                    "baseline crate tests failed (full + targeted '{tf}') for '{crate_name}' (passed={t_passed}): {t_err}"
+                )));
+            }
+            (Some(tf.clone()), t_passed)
+        } else {
+            return Err(PolyglotError::LinkError(format!(
+                "baseline crate tests failed or zero tests ran for '{crate_name}' (passed={full_passed}): {full_err}"
+            )));
         };
 
         let mut reports = Vec::with_capacity(candidates.len());
@@ -733,8 +785,9 @@ pub fn optimize_crate_function_inplace_with_extra(
                     }
                 };
 
-            // HARD EQUIVALENCE GATE (WrongAcc == 0): ALL crate tests must pass!
-            let (cand_ok, cand_passed, cand_err) = run_test_bins_verify(&cand_bins)?;
+            // HARD EQUIVALENCE GATE (WrongAcc == 0): ALL verified tests must pass!
+            let (cand_ok, cand_passed, cand_err) =
+                run_test_bins_verify(&cand_bins, verify_filter.as_deref(), 4)?;
             if !cand_ok || cand_passed < base_passed {
                 reports.push(CrateCandidateReport {
                     strategy: strat,

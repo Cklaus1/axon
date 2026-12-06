@@ -9,12 +9,12 @@ WorkingDirectory=/home/cklaus/projects/aicoding/compilebench
 Environment=HOME=/root
 Environment=CARGO_HOME=/root/.cargo
 Environment=RUSTUP_HOME=/root/.rustup
-Environment=PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
+Environment=PATH=/root/.bun/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 Environment=AXON_TARGET_CPU=native
 Nice=10
 # Pure CPU only — never touches GPU 0 or GPU 1 (cere-t4.service).
 # Re-probe host toolchains, run compute suite across all default rows (including axon-native
 # and axon-polyglot-{c,rust,rust-cargo,python,superopt}), compare against latest-full,
 # emit Signal #6 tickets on regressions/outliers, and advance latest-full cleanly.
-ExecStart=/bin/bash -lc 'python3 toolchains/probe.py && python3 harness/run.py --suite compute --opt default --runs 5 --compile-runs 3 --no-profile --no-drop-caches --compare-baseline results/latest-full --emit-rsi-tickets /var/lib/axon-forge/telemetry/compilebench_rsi_tickets.jsonl'
+ExecStart=/bin/bash -lc 'python3 toolchains/probe.py && python3 harness/run.py --suite compute --opt default --runs 5 --compile-runs 3 --force-latest --no-profile --no-drop-caches --compare-baseline results/latest-full --emit-rsi-tickets /var/lib/axon-forge/telemetry/compilebench_rsi_tickets.jsonl'
 TimeoutStartSec=1800

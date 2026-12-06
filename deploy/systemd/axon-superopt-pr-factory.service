@@ -14,7 +14,7 @@ Environment="MICODE_SESSION_LOG=0"
 Environment="MICODE_SKILLS_BUILTINS=off"
 Environment="MICODE_CAPTURE_TRUST_CASES=off"
 Environment="PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_superopt_pr_factory.py --apply --max-tickets 2
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_superopt_pr_factory.py --apply --auto-merge --max-tickets 2
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

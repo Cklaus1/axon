@@ -1006,25 +1006,62 @@ class WarmWeightLabState:
         yes_ids = list(self.yes_tok_ids)
         no_ids = list(self.no_tok_ids)
 
+        # Pre-tokenize every sample once (avoids 4x duplicate tokenization across before/train/after).
+        pre_encoded: list[tuple[dict[str, Any], float]] = []
+        for prompt_text, y in samples:
+            enc = self.tokenizer(
+                prompt_text,
+                return_tensors="pt",
+                truncation=True,
+                max_length=max_input_tokens,
+            )
+            pre_encoded.append((enc, float(y)))
+
+        pad_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(self.tokenizer, "eos_token_id", None)
+        if pad_id is None:
+            pad_id = 0
+        eval_batch_size = 8
+
         def _eval_model(mdl: Any) -> tuple[float, float, list[float]]:
             mdl.eval()
             probs: list[float] = []
             labels: list[float] = []
             with torch.inference_mode():
-                for prompt_text, y in samples:
-                    enc = self.tokenizer(
-                        prompt_text,
-                        return_tensors="pt",
-                        truncation=True,
-                        max_length=max_input_tokens,
+                for start in range(0, len(pre_encoded), eval_batch_size):
+                    chunk = pre_encoded[start : start + eval_batch_size]
+                    if len(chunk) == 1:
+                        enc_cpu, y = chunk[0]
+                        enc = {k: v.to(self.device) for k, v in enc_cpu.items()}
+                        out = mdl(**enc, use_cache=False)
+                        last_l = out.logits[0, -1, :].float()
+                        y_l = torch.logsumexp(last_l[yes_ids], dim=0)
+                        n_l = torch.logsumexp(last_l[no_ids], dim=0)
+                        probs.append(_sigmoid(float((y_l - n_l).item())))
+                        labels.append(y)
+                        continue
+                    lens = [int(e["input_ids"].shape[1]) for e, _ in chunk]
+                    max_l = max(lens)
+                    bsz = len(chunk)
+                    ids_b = torch.full((bsz, max_l), int(pad_id), dtype=chunk[0][0]["input_ids"].dtype)
+                    mask_b = torch.zeros((bsz, max_l), dtype=torch.long)
+                    for bi, (e, _) in enumerate(chunk):
+                        seq_l = int(e["input_ids"].shape[1])
+                        ids_b[bi, :seq_l] = e["input_ids"][0]
+                        mask_b[bi, :seq_l] = 1
+                    out = mdl(
+                        input_ids=ids_b.to(self.device),
+                        attention_mask=mask_b.to(self.device),
+                        use_cache=False,
                     )
-                    enc = {k: v.to(self.device) for k, v in enc.items()}
-                    out = mdl(**enc, use_cache=False)
-                    last_l = out.logits[0, -1, :].float()
-                    y_l = torch.logsumexp(last_l[yes_ids], dim=0)
-                    n_l = torch.logsumexp(last_l[no_ids], dim=0)
-                    probs.append(_sigmoid(float((y_l - n_l).item())))
-                    labels.append(y)
+                    logits_f = out.logits.float()
+                    for bi, (_, y) in enumerate(chunk):
+                        last_l = logits_f[bi, lens[bi] - 1, :]
+                        y_l = torch.logsumexp(last_l[yes_ids], dim=0)
+                        n_l = torch.logsumexp(last_l[no_ids], dim=0)
+                        probs.append(_sigmoid(float((y_l - n_l).item())))
+                        labels.append(y)
             brier, ece = _compute_brier_and_ece(probs, labels)
             return brier, ece, probs
 
@@ -1057,15 +1094,9 @@ class WarmWeightLabState:
                 ):
                     for _ep in range(epochs):
                         ep_loss = 0.0
-                        for prompt_text, y in samples:
+                        for enc_cpu, y in pre_encoded:
                             opt.zero_grad(set_to_none=True)
-                            enc = self.tokenizer(
-                                prompt_text,
-                                return_tensors="pt",
-                                truncation=True,
-                                max_length=max_input_tokens,
-                            )
-                            enc = {k: v.to(self.device) for k, v in enc.items()}
+                            enc = {k: v.to(self.device) for k, v in enc_cpu.items()}
                             out = peft_model(**enc, use_cache=False)
                             last_l = out.logits[0, -1, :].float()
                             y_l = torch.logsumexp(last_l[yes_ids], dim=0)

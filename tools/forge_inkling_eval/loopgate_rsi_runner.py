@@ -116,7 +116,7 @@ DEFAULT_LORA_OUTCOME_WATERMARK = 50
 DEFAULT_GPU_UTIL_LIMIT_PCT = 70.0
 DEFAULT_GPU_QUEUE_SCRIPT = Path("/home/cklaus/projects/aicoding/cere/ai-cere/scripts/live/gpu_queue.py")
 DEFAULT_GPU0_DEV_LOCK = Path("/home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock")
-DEFAULT_GPU_QUEUE_SHORT_BOUND_S = 600
+DEFAULT_GPU_QUEUE_SHORT_BOUND_S = 900
 GPU_QUEUE_SHORT_MAX_S = 600
 DEFAULT_INKLING_STATUS_PATH = Path("/run/cere-inkling-dev/status.json")
 DEFAULT_COUNCIL_DIR = Path("/var/lib/axon-forge/council")
@@ -203,7 +203,7 @@ class RunnerConfig:
     nightly_lora_samples: int = 128
     subprocess_timeout_s: float = 300.0
     http_timeout_s: float = 180.0
-    lora_http_timeout_s: float = 570.0
+    lora_http_timeout_s: float = 840.0
     enable_looped_v3_rsi: bool = False
     enable_looped_v4_rsi: bool = False
     dynamic_gpu0_guard: bool = False
@@ -4501,8 +4501,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--lora-http-timeout",
         type=float,
-        default=570.0,
-        help="HTTP timeout in seconds for POST /train_rlcd_lora (default: 570s, fits inside 600s short GPU slot)",
+        default=840.0,
+        help="HTTP timeout in seconds for POST /train_rlcd_lora (default: 840s, fits inside 900s short GPU slot)",
     )
     ap.add_argument(
         "--auto-fold-base",

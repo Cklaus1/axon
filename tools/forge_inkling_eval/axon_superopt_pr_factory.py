@@ -1040,6 +1040,7 @@ def process_single_ticket(
     oracle_rlvr_path: Path = DEFAULT_ORACLE_RLVR_PATH,
     cere_math_telemetry_path: Path = DEFAULT_CERE_MATH_TELEMETRY_PATH,
     oracle_runner: CmdRunner | None = None,
+    auto_merge: bool = False,
 ) -> dict[str, Any]:
     """Run full isolated worktree -> micode -> Oracle Teacher -> Gate #1 -> Gate #2 -> commit/push/PR cycle."""
     ts_utc, ts_et = format_timestamps()
@@ -1272,6 +1273,33 @@ def process_single_ticket(
 
         record["pr_url"] = str(pr_res.get("stdout") or "").strip().splitlines()[-1]
         record["status"] = "pr_opened"
+        if auto_merge:
+            # All 4 fail-closed gates passed (single-file scope, cere-math oracle-teacher,
+            # Gate #1 release cargo test + clippy -D warnings, Gate #2 selfbench WrongAcc==0).
+            mg_res = runner(
+                ["gh", "pr", "merge", "--squash", "--delete-branch", record["pr_url"]],
+                cwd=worktree,
+                timeout=90,
+            )
+            if mg_res.get("ok"):
+                record["status"] = "merged"
+                record["auto_merged"] = True
+                record["auto_merge_status"] = "merged_immediately"
+            else:
+                # Fallback to GitHub auto-merge queue when branch protection awaits CI checks.
+                am_res = runner(
+                    ["gh", "pr", "merge", "--squash", "--auto", "--delete-branch", record["pr_url"]],
+                    cwd=worktree,
+                    timeout=90,
+                )
+                record["auto_merged"] = False
+                if am_res.get("ok"):
+                    record["auto_merge_status"] = "auto_merge_queued"
+                else:
+                    record["auto_merge_status"] = "merge_deferred"
+                    record["auto_merge_note"] = str(
+                        am_res.get("stderr") or mg_res.get("stderr") or ""
+                    )[-200:]
         return record
     finally:
         cleanup_worktree(repo_root, worktree, branch, runner)
@@ -1301,6 +1329,7 @@ def run_factory(
     oracle_rlvr_path: Path | None = None,
     cere_math_telemetry_path: Path | None = None,
     oracle_runner: CmdRunner | None = None,
+    auto_merge: bool = False,
 ) -> dict[str, Any]:
     ts_utc, ts_et = format_timestamps()
     # Keep RLVR & telemetry paths isolated inside ledger_path.parent during non-prod / unit-test runs
@@ -1414,6 +1443,7 @@ def run_factory(
             oracle_rlvr_path=resolved_oracle_rlvr,
             cere_math_telemetry_path=resolved_cmath_tele,
             oracle_runner=oracle_runner or cere_math_runner,
+            auto_merge=auto_merge,
         )
         summary["attempts"].append(rec)
         append_jsonl(ledger_path, rec)
@@ -1421,8 +1451,8 @@ def run_factory(
         tid = t["ticket_id"]
         prev = tracked.get(tid) or {}
         attempts_n = int(prev.get("attempts") or 0) + 1
-        if rec["status"] == "pr_opened":
-            new_status = "pr_opened"
+        if rec["status"] in ("pr_opened", "merged"):
+            new_status = rec["status"]
         elif rec["status"] == "committed_no_push":
             new_status = "committed_no_push"
         elif attempts_n >= max_attempts or rec["status"].startswith("failed_gate2_"):
@@ -1877,6 +1907,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Convert Rust superopt hot-loop tickets into Gate #1 + Gate #2 verified PRs.",
     )
     p.add_argument("--apply", action="store_true", help="Execute micode + gates + PR creation (default: dry-run).")
+    p.add_argument(
+        "--auto-merge",
+        action="store_true",
+        help="Auto-squash-merge PRs after all 4 fail-closed gates pass (scope, oracle-teacher, Gate #1, Gate #2 WrongAcc==0).",
+    )
     p.add_argument("--dry-run", action="store_true", help="Select eligible tickets and inspect health without running micode.")
     p.add_argument("--self-test", action="store_true", help="Run hermetic self-test suite and exit.")
     p.add_argument("--max-tickets", type=int, default=2, help="Max eligible tickets per cycle (default: 2).")
@@ -1919,6 +1954,7 @@ def main(argv: list[str] | None = None) -> int:
         oracle_teacher_enabled=not bool(args.skip_oracle_teacher),
         oracle_rlvr_path=args.oracle_rlvr_out,
         cere_math_telemetry_path=args.cere_math_telemetry_out,
+        auto_merge=bool(args.auto_merge),
     )
 
     if args.json:
