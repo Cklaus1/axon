@@ -26,6 +26,7 @@ Security invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -50,10 +51,33 @@ from tools.cere_intelligence import (
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "cere-math-library-a"
 MAX_CODE_BYTES = 256 * 1024  # 256 KiB
+MAX_SYNTH_ARGS_BYTES = 128 * 1024  # 128 KiB
 MAX_TIMEOUT_SEC = 120
 DEFAULT_TIMEOUT_SEC = 30
+SYNTHESIZED_TOOL_MAX_TIMEOUT_SEC = 4.9  # Strict < 5s timeout matching Keystone #1 sandbox
+SYNTHESIZED_TOOL_DEFAULT_TIMEOUT_SEC = 4.5
+DEFAULT_SYNTHESIZED_TOOLS_MANIFEST = Path(
+    "/mnt/nas/Models/hf-research/autonomous_capability_synthesis/synthesized_mcp_tools.json"
+)
+ENV_SYNTHESIZED_MCP_TOOLS = "CERE_SYNTHESIZED_MCP_TOOLS"
 
 ALLOWED_SMT_LANES = frozenset({"z3", "cvc5"})
+
+_SYNTH_ISOLATED_RUNNER_CODE = (
+    "import importlib.util, json, sys\n"
+    "payload = json.loads(sys.stdin.read())\n"
+    "mod_path = payload['module_path']\n"
+    "entry_fn = payload['entry_fn']\n"
+    "arguments = payload.get('arguments') or {}\n"
+    "spec = importlib.util.spec_from_file_location('_cere_synth_tool', mod_path)\n"
+    "if spec is None or spec.loader is None:\n"
+    "    raise RuntimeError(f'Unable to load module spec from {mod_path}')\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "fn = getattr(mod, entry_fn)\n"
+    "result = fn(**arguments)\n"
+    "print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))\n"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -235,8 +259,129 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
-def export_openai_tools() -> list[dict[str, Any]]:
-    """Export all 5 Library A tools in OpenAI function-calling schema format."""
+BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in TOOL_DEFINITIONS)
+
+
+def _sha256_file_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_module_sha256(path: Path, expected: Any) -> bool:
+    """Fail-closed SHA-256 verification for Keystone #1 synthesized tool modules."""
+    if not expected:
+        return True
+    exp = str(expected).strip().lower()
+    if exp.startswith("sha256:"):
+        exp = exp[len("sha256:") :]
+    if len(exp) != 64:
+        return False
+    try:
+        return _sha256_file_hex(path) == exp
+    except OSError:
+        return False
+
+
+def _normalize_manifest_setting(raw: Path | str | None) -> Path | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() in {"none", "off", "false", "disabled"}:
+        return None
+    return Path(text).expanduser()
+
+
+def load_synthesized_tools_manifest(
+    manifest_path: Path | str | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load and verify Keystone #1 synthesized MCP tools from ``synthesized_mcp_tools.json``.
+
+    Fail-closed: skips entries missing a valid Python module, invalid entry_fn,
+    colliding with built-in tool names, or failing SHA-256 integrity verification.
+    """
+    resolved_manifest = _normalize_manifest_setting(manifest_path)
+    if resolved_manifest is None or not resolved_manifest.is_file():
+        return [], {}
+    try:
+        data = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    except Exception:
+        return [], {}
+    if not isinstance(data, dict):
+        return [], {}
+
+    raw_tools = data.get("tools")
+    if not isinstance(raw_tools, list):
+        return [], {}
+
+    tool_defs: list[dict[str, Any]] = []
+    registry: dict[str, dict[str, Any]] = {}
+    for entry in raw_tools:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        desc = str(entry.get("description") or "").strip()
+        input_schema = entry.get("inputSchema")
+        meta = entry.get("x_cere_metadata")
+        if (
+            not name
+            or not desc
+            or name in BUILTIN_TOOL_NAMES
+            or name in registry
+            or not isinstance(input_schema, dict)
+            or not isinstance(meta, dict)
+        ):
+            continue
+
+        entry_fn = str(meta.get("entry_fn") or "").strip()
+        raw_mod = str(meta.get("module_path") or "").strip()
+        if not entry_fn or not entry_fn.isidentifier() or entry_fn.startswith("_") or not raw_mod:
+            continue
+
+        mod_path = Path(raw_mod)
+        if not mod_path.is_absolute():
+            mod_path = (resolved_manifest.parent / mod_path).resolve()
+        else:
+            mod_path = mod_path.resolve()
+        if not mod_path.is_file() or mod_path.suffix.lower() != ".py":
+            continue
+
+        expected_sha = meta.get("module_sha256")
+        if not _verify_module_sha256(mod_path, expected_sha):
+            continue
+
+        tool_def = {
+            "name": name,
+            "description": desc,
+            "inputSchema": input_schema,
+        }
+        tool_defs.append(tool_def)
+        registry[name] = {
+            "name": name,
+            "description": desc,
+            "inputSchema": input_schema,
+            "module_path": mod_path,
+            "entry_fn": entry_fn,
+            "module_sha256": str(expected_sha) if expected_sha else f"sha256:{_sha256_file_hex(mod_path)}",
+            "capability_id": str(meta.get("capability_id") or name),
+            "cluster_id": str(meta.get("cluster_id") or ""),
+            "domain": str(meta.get("domain") or ""),
+            "verification_digest": meta.get("verification_digest"),
+        }
+
+    return tool_defs, registry
+
+
+def export_openai_tools(
+    synthesized_tools_manifest: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Export Library A tools (plus optional Keystone #1 synthesized tools) in OpenAI schema format."""
+    all_defs = list(TOOL_DEFINITIONS)
+    if synthesized_tools_manifest is not None:
+        synth_defs, _ = load_synthesized_tools_manifest(synthesized_tools_manifest)
+        all_defs.extend(synth_defs)
     return [
         {
             "type": "function",
@@ -246,7 +391,7 @@ def export_openai_tools() -> list[dict[str, Any]]:
                 "parameters": tool["inputSchema"],
             },
         }
-        for tool in TOOL_DEFINITIONS
+        for tool in all_defs
     ]
 
 
@@ -311,22 +456,83 @@ def _parse_json_output(stdout: str) -> dict[str, Any] | None:
         return None
 
 
+def _validate_synthesized_tool_args(args: dict[str, Any], input_schema: dict[str, Any]) -> None:
+    """Validate arguments for a synthesized MCP tool against its JSON Schema constraints."""
+    required = input_schema.get("required") or []
+    for req_key in required:
+        if req_key not in args:
+            raise ToolValidationError(f"Missing required argument: {req_key!r}")
+    if input_schema.get("additionalProperties") is False:
+        allowed_props = set((input_schema.get("properties") or {}).keys())
+        extra = sorted(k for k in args if k not in allowed_props)
+        if extra:
+            raise ToolValidationError(f"Unexpected argument(s): {', '.join(extra)}")
+    try:
+        encoded = json.dumps(args, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ToolValidationError(f"Tool arguments must be JSON-serializable: {exc}") from exc
+    if "\x00" in encoded:
+        raise ToolValidationError("Tool arguments must not contain null bytes")
+    if len(encoded.encode("utf-8")) > MAX_SYNTH_ARGS_BYTES:
+        raise ToolValidationError(
+            f"Tool arguments exceed maximum size of {MAX_SYNTH_ARGS_BYTES} bytes"
+        )
+
+
 # ---------------------------------------------------------------------------
 # MCP Server Core
 # ---------------------------------------------------------------------------
 
 
 class CereMathMCPServer:
-    """Library A JSON-RPC 2.0 MCP Server & Tool Executor."""
+    """Library A JSON-RPC 2.0 MCP Server & Tool Executor (with Keystone #1 dynamic tools)."""
 
     def __init__(
         self,
         *,
         cere_math_bin: Path = DEFAULT_CERE_MATH_BIN,
         registry_dir: Path = DEFAULT_REGISTRY_DIR,
+        synthesized_tools_manifest: Path | str | None = None,
+        synthesized_tool_timeout_sec: float = SYNTHESIZED_TOOL_DEFAULT_TIMEOUT_SEC,
     ) -> None:
         self.cere_math_bin = Path(cere_math_bin)
         self.registry_dir = Path(registry_dir)
+        self.synthesized_tool_timeout_sec = min(
+            max(0.25, float(synthesized_tool_timeout_sec)),
+            SYNTHESIZED_TOOL_MAX_TIMEOUT_SEC,
+        )
+
+        # Resolve Keystone #1 synthesized tools manifest:
+        # 1. Explicit constructor arg wins (supports "none"/"off"/"" to disable)
+        # 2. Environment variable CERE_SYNTHESIZED_MCP_TOOLS
+        # 3. Default manifest when using DEFAULT_REGISTRY_DIR, or sibling manifest under custom registry_dir
+        if synthesized_tools_manifest is not None:
+            resolved_manifest = _normalize_manifest_setting(synthesized_tools_manifest)
+        elif ENV_SYNTHESIZED_MCP_TOOLS in os.environ:
+            resolved_manifest = _normalize_manifest_setting(os.environ.get(ENV_SYNTHESIZED_MCP_TOOLS))
+        elif self.registry_dir == DEFAULT_REGISTRY_DIR:
+            resolved_manifest = DEFAULT_SYNTHESIZED_TOOLS_MANIFEST
+        else:
+            resolved_manifest = (
+                self.registry_dir.parent
+                / "autonomous_capability_synthesis"
+                / "synthesized_mcp_tools.json"
+            )
+
+        self.synthesized_tools_manifest: Path | None = (
+            resolved_manifest if (resolved_manifest is not None and resolved_manifest.is_file()) else None
+        )
+        self._synthesized_tool_defs, self._synthesized_tools = load_synthesized_tools_manifest(
+            self.synthesized_tools_manifest
+        )
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        """Return built-in Library A tools plus dynamically loaded Keystone #1 synthesized tools."""
+        return [*TOOL_DEFINITIONS, *self._synthesized_tool_defs]
+
+    def list_synthesized_tool_names(self) -> list[str]:
+        """Return names of all verified Keystone #1 synthesized tools currently loaded."""
+        return [t["name"] for t in self._synthesized_tool_defs]
 
     def _run_cere_math(self, args: list[str], timeout_sec: int) -> dict[str, Any]:
         if not self.cere_math_bin.is_file():
@@ -580,6 +786,115 @@ class CereMathMCPServer:
             "assets": trimmed,
         }
 
+    def _run_synthesized_tool(
+        self,
+        tool_record: dict[str, Any],
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute a verified Keystone #1 synthesized tool in an isolated ``python3 -I`` subprocess (< 5s)."""
+        tool_name = str(tool_record["name"])
+        input_schema = tool_record.get("inputSchema") or {}
+        _validate_synthesized_tool_args(arguments, input_schema)
+
+        mod_path = Path(tool_record["module_path"])
+        if not mod_path.is_file():
+            raise RuntimeError(f"Synthesized tool module missing: {mod_path}")
+        if not _verify_module_sha256(mod_path, tool_record.get("module_sha256")):
+            raise RuntimeError(f"Synthesized tool SHA-256 verification failed for {tool_name}")
+
+        stdin_payload = json.dumps(
+            {
+                "module_path": str(mod_path),
+                "entry_fn": str(tool_record["entry_fn"]),
+                "arguments": arguments,
+            },
+            ensure_ascii=False,
+        )
+        capped_timeout = min(
+            max(0.25, float(self.synthesized_tool_timeout_sec)),
+            SYNTHESIZED_TOOL_MAX_TIMEOUT_SEC,
+        )
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="cere_mcp_synth_") as tmp_dir:
+            os.chmod(tmp_dir, 0o700)
+            safe_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-c", _SYNTH_ISOLATED_RUNNER_CODE],
+                    input=stdin_payload,
+                    cwd=tmp_dir,
+                    env=safe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=capped_timeout,
+                    shell=False,
+                    check=False,
+                )
+                wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            except subprocess.TimeoutExpired:
+                return {
+                    "tool": tool_name,
+                    "synthesized": True,
+                    "capability_id": tool_record.get("capability_id"),
+                    "domain": tool_record.get("domain"),
+                    "entry_fn": tool_record.get("entry_fn"),
+                    "module_sha256": tool_record.get("module_sha256"),
+                    "ok": False,
+                    "timed_out": True,
+                    "returncode": -1,
+                    "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    "error": f"synthesized tool timed out after {capped_timeout}s",
+                    "result": None,
+                }
+
+        if proc.returncode != 0:
+            return {
+                "tool": tool_name,
+                "synthesized": True,
+                "capability_id": tool_record.get("capability_id"),
+                "domain": tool_record.get("domain"),
+                "entry_fn": tool_record.get("entry_fn"),
+                "module_sha256": tool_record.get("module_sha256"),
+                "ok": False,
+                "timed_out": False,
+                "returncode": proc.returncode,
+                "wall_ms": wall_ms,
+                "error": (proc.stderr or proc.stdout).strip()[:600] or f"returncode_{proc.returncode}",
+                "result": None,
+            }
+
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        parsed = _parse_json_output(lines[-1]) if lines else None
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            return {
+                "tool": tool_name,
+                "synthesized": True,
+                "capability_id": tool_record.get("capability_id"),
+                "domain": tool_record.get("domain"),
+                "entry_fn": tool_record.get("entry_fn"),
+                "module_sha256": tool_record.get("module_sha256"),
+                "ok": False,
+                "timed_out": False,
+                "returncode": proc.returncode,
+                "wall_ms": wall_ms,
+                "error": "invalid_synthesized_tool_json_output",
+                "result": None,
+            }
+
+        return {
+            "tool": tool_name,
+            "synthesized": True,
+            "capability_id": tool_record.get("capability_id"),
+            "domain": tool_record.get("domain"),
+            "entry_fn": tool_record.get("entry_fn"),
+            "module_sha256": tool_record.get("module_sha256"),
+            "ok": True,
+            "timed_out": False,
+            "returncode": 0,
+            "wall_ms": wall_ms,
+            "result": parsed.get("result"),
+        }
+
     def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         args = arguments if arguments is not None else {}
         if not isinstance(args, dict):
@@ -593,9 +908,12 @@ class CereMathMCPServer:
             "cere_registry_search": self.tool_cere_registry_search,
         }
         handler = dispatch.get(name)
-        if handler is None:
-            raise KeyError(f"Unknown tool: {name!r}")
-        return handler(args)
+        if handler is not None:
+            return handler(args)
+        synth_rec = self._synthesized_tools.get(name)
+        if synth_rec is not None:
+            return self._run_synthesized_tool(synth_rec, args)
+        raise KeyError(f"Unknown tool: {name!r}")
 
     # --- JSON-RPC 2.0 MCP Protocol Handler ---
 
@@ -631,7 +949,7 @@ class CereMathMCPServer:
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": result}
 
         if method == "tools/list":
-            result = {"tools": TOOL_DEFINITIONS}
+            result = {"tools": self.list_tools()}
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": result}
 
         if method == "tools/call":
@@ -737,18 +1055,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_REGISTRY_DIR,
         help="Path to CERE capability asset registry directory",
     )
+    parser.add_argument(
+        "--synthesized-tools-manifest",
+        type=str,
+        default=None,
+        help=(
+            "Optional path to Keystone #1 synthesized_mcp_tools.json "
+            "(defaults to /mnt/nas/Models/hf-research/autonomous_capability_synthesis/"
+            "synthesized_mcp_tools.json when present, or CERE_SYNTHESIZED_MCP_TOOLS; "
+            "pass 'none' to disable)"
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     if args.export_openai_tools:
-        print(json.dumps(export_openai_tools(), indent=2, ensure_ascii=False))
+        manifest = args.synthesized_tools_manifest
+        if manifest is None and ENV_SYNTHESIZED_MCP_TOOLS in os.environ:
+            manifest = os.environ.get(ENV_SYNTHESIZED_MCP_TOOLS)
+        print(json.dumps(export_openai_tools(synthesized_tools_manifest=manifest), indent=2, ensure_ascii=False))
         return 0
 
     server = CereMathMCPServer(
         cere_math_bin=args.cere_math_bin,
         registry_dir=args.registry_dir,
+        synthesized_tools_manifest=args.synthesized_tools_manifest,
     )
     server.serve_stdio()
     return 0

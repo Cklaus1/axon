@@ -151,8 +151,11 @@ def sha256_file(path: Path) -> str:
     return "sha256:" + h.hexdigest()
 
 
+DEFAULT_DEV_MODEL = "Inkling-2-Mini"
+
+
 def validate_endpoint_url(url: str) -> str:
-    """Fail-closed guard strictly blocking prod GPU 1 (:18307) endpoints."""
+    """Fail-closed guard strictly blocking prod GPU 1 (:18307) endpoints and normalizing chat URL."""
     raw = str(url).strip()
     if not raw:
         raise SafetyGuardError("Endpoint URL must be non-empty")
@@ -168,6 +171,11 @@ def validate_endpoint_url(url: str) -> str:
         raise SafetyGuardError(
             f"BLOCKED: prod GPU 1 port {FORBIDDEN_PROD_PORT} is strictly forbidden: {raw}"
         )
+    path = (parsed.path or "").rstrip("/")
+    if not path:
+        return f"{raw.rstrip('/')}/v1/chat/completions"
+    if path == "/v1":
+        return f"{raw.rstrip('/')}/chat/completions"
     return raw
 
 
@@ -177,6 +185,27 @@ def validate_write_path(path: Path) -> Path:
         if resolved == forbidden.resolve():
             raise SafetyGuardError(f"BLOCKED: refusing to write protected path: {resolved}")
     return resolved
+
+
+def load_dev_model_id(
+    ready_json_path: Path = DEFAULT_DEV_READY_JSON,
+    default: str = DEFAULT_DEV_MODEL,
+) -> str:
+    """Read ``model`` from dev ``ready.json`` when present (fallback ``Inkling-2-Mini``)."""
+    p = Path(ready_json_path)
+    if not p.is_file() and p == DEFAULT_DEV_READY_JSON and FALLBACK_DEV_READY_JSON.is_file():
+        p = FALLBACK_DEV_READY_JSON
+    if not p.is_file():
+        return default
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+    if isinstance(raw, dict):
+        val = raw.get("model")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
 
 
 def load_dev_bearer_token(
@@ -1182,13 +1211,17 @@ class LiveInklingDevSolver:
         endpoint_url: str = DEFAULT_DEV_ENDPOINT,
         *,
         ready_json_path: Path = DEFAULT_DEV_READY_JSON,
-        model: str = "cere-inkling-dev",
+        model: str | None = None,
         timeout_sec: float = 45.0,
         max_tokens: int = 512,
     ) -> None:
         self.endpoint_url = validate_endpoint_url(endpoint_url)
         self.ready_json_path = Path(ready_json_path)
-        self.model = model
+        self.model = (
+            str(model).strip()
+            if isinstance(model, str) and model.strip()
+            else load_dev_model_id(self.ready_json_path, default=DEFAULT_DEV_MODEL)
+        )
         self.timeout_sec = float(timeout_sec)
         self.max_tokens = int(max_tokens)
         self.name = f"live_inkling_dev({self.model})"
@@ -1239,7 +1272,10 @@ class LiveInklingDevSolver:
         )
         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        content = body["choices"][0]["message"]["content"]
+        msg = body["choices"][0]["message"]
+        content = str(msg.get("content") or "")
+        if not content.strip():
+            content = str(msg.get("reasoning_content") or "")
         # Strip optional <think>...</think> and code fences
         cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL | re.IGNORECASE).strip()
         match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
@@ -2045,7 +2081,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ready-json",
         type=Path,
         default=DEFAULT_DEV_READY_JSON,
-        help="Path to dev ready.json holding the bearer token.",
+        help="Path to dev ready.json holding the bearer token and optional model ID.",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Optional model ID override for --live-dev-endpoint (defaults to ready.json['model'] or Inkling-2-Mini).",
     )
     parser.add_argument(
         "--failure-input",
@@ -2064,6 +2106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         solver = LiveInklingDevSolver(
             endpoint_url=args.live_dev_endpoint,
             ready_json_path=args.ready_json,
+            model=args.model,
         )
     res = emit_t7_and_router_artifacts(
         args.output_dir,

@@ -492,3 +492,109 @@ def test_end_to_end_cli_emits_all_artifacts_et_report_and_sha256_manifest(
         assert actual_path.is_file()
         assert acs.sha256_file(actual_path) == meta["sha256"]
         assert actual_path.stat().st_size == meta["size_bytes"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Lesson F6b: Live Prompt Budget, ready.json["model"], & reasoning_content Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_live_f6b_ready_json_model_concise_prompt_and_reasoning_content_fallback(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    assert acs.DEFAULT_LIVE_MAX_TOKENS >= 1536
+    assert "under 200 tokens" in acs.LIVE_SYNTHESIS_SYSTEM_PROMPT
+
+    ready_with_model = tmp_path / "ready_with_model.json"
+    ready_with_model.write_text(
+        json.dumps({"token": "tok-live-f6b", "model": "Inkling-2-Mini-Custom"}),
+        encoding="utf-8",
+    )
+    ready_no_model = tmp_path / "ready_no_model.json"
+    ready_no_model.write_text(json.dumps({"token": "tok-live-f6b"}), encoding="utf-8")
+
+    assert acs.load_dev_ready_model(ready_with_model) == "Inkling-2-Mini-Custom"
+    assert acs.load_dev_ready_model(ready_no_model) == "Inkling-2-Mini"
+
+    seen_requests: list[dict[str, object]] = []
+    mode_state = {"reply_mode": "reasoning_fallback"}
+
+    class _LiveF6bHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_requests.append(req_body)
+
+            if mode_state["reply_mode"] == "reasoning_fallback":
+                msg = {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": (
+                        "Brief thought: implement clean deadlock detector.\n"
+                        "```python\n"
+                        "def detect_wait_for_deadlock(wait_edges=(), held_locks=None, requested_locks=None):\n"
+                        "    return {'has_deadlock': False, 'cycles': []}\n"
+                        "```\n"
+                    ),
+                }
+            else:
+                msg = {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Ran out of tokens thinking without emitting code...",
+                }
+
+            resp = json.dumps({"model": req_body["model"], "choices": [{"message": msg}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _LiveF6bHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        clusters = acs.cluster_recurring_failures(
+            nas_dir=tmp_path / "no_nas",
+            ablation_path=tmp_path / "no_abla.json",
+            multiturn_path=tmp_path / "no_mt.json",
+        )
+        deadlock_spec = acs.build_capability_spec(
+            next(c for c in clusters if c.cluster_id == "concurrency_wait_for_deadlock")
+        )
+
+        # Case A: empty content + valid fenced ```python in reasoning_content -> clean fallback extraction!
+        cand_ok = acs.synthesize_capability_source(
+            deadlock_spec,
+            mode="live",
+            dev_url=f"http://127.0.0.1:{port}",
+            ready_json_path=ready_with_model,
+        )
+        assert cand_ok.ast_safety.safe is True
+        assert "def detect_wait_for_deadlock" in cand_ok.source_code
+        assert cand_ok.model_id == "Inkling-2-Mini-Custom"
+        assert len(seen_requests) == 1
+        assert seen_requests[0]["model"] == "Inkling-2-Mini-Custom"
+        assert int(seen_requests[0]["max_tokens"]) >= 1536  # type: ignore[arg-type]
+        assert "under 200 tokens" in str(seen_requests[0]["messages"][0]["content"])  # type: ignore[index]
+
+        # Case B: empty content + reasoning_content with NO fenced python block -> fail closed!
+        mode_state["reply_mode"] = "empty_no_fence"
+        cand_empty = acs.synthesize_capability_source(
+            deadlock_spec,
+            mode="live",
+            dev_url=f"http://127.0.0.1:{port}",
+            ready_json_path=ready_no_model,
+        )
+        assert cand_empty.ast_safety.safe is False
+        assert any("empty_live_synthesis" in v for v in cand_empty.ast_safety.violations)
+        assert seen_requests[1]["model"] == "Inkling-2-Mini"
+    finally:
+        srv.shutdown()
+        srv.server_close()

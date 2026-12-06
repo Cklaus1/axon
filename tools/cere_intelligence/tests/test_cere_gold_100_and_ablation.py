@@ -663,3 +663,97 @@ def test_arm5_domain_gating_skips_security_applies_formal_and_runs_verifier_retr
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Arm 6: Arm 5 + Keystone #1 Verified Synthesized MCP Tools & --arms CLI
+# ---------------------------------------------------------------------------
+
+def test_arm6_synthesized_tools_ablation_dry_run_and_cli_arms_filter(tmp_path: Path) -> None:
+    from tools.cere_intelligence import autonomous_capability_synthesizer as acs
+
+    # Synthesize all 4 real Keystone #1 tools into isolated tmp_path (NEVER touches /mnt/nas/Models!)
+    synth_out = tmp_path / "nas_mock" / "autonomous_capability_synthesis"
+    synth_summary = acs.run_autonomous_synthesis(
+        out_dir=synth_out,
+        mode="deterministic",
+        nas_dir=tmp_path / "empty_nas",
+        ablation_path=tmp_path / "no_abla.json",
+        multiturn_path=tmp_path / "no_mt.json",
+    )
+    assert synth_summary["verified_count"] == 4
+    manifest_path = synth_out / "synthesized_mcp_tools.json"
+    assert manifest_path.is_file()
+
+    # Verify prompt config: Arm 6 never applies conciseness on security, injects synth specs + oracle on target domains
+    suite = cg100.build_cere_gold_100()
+    subset_5 = cg100.select_stratified_subset(suite, subset_size=5)
+    sec_task = next(t for t in subset_5 if t.track == "security_and_parser_hardening")
+    formal_task = next(t for t in subset_5 if t.track == "formal_invariants_and_smt_logic")
+    conc_task = next(t for t in subset_5 if t.track == "concurrency_and_systems_protocols")
+    rust_task = next(t for t in subset_5 if t.track == "rust_ownership_and_overflow_safety")
+
+    synth_ctx = faa.load_synthesized_tools_context(tmp_path / "nas_mock")
+    assert synth_ctx["loaded"] is True
+    assert synth_ctx["tool_count"] == 4
+
+    l5_ctx = {"loaded": True, "max_tokens_budget": 1024}
+    l6_ctx = {"loaded": False, "hints_by_track": {}}
+
+    sec_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, sec_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
+    assert sec_cfg["conciseness_applied"] is False
+    assert sec_cfg["verifier_retry"] is True
+    assert sec_cfg["synthesized_tools_invoked"] == 0
+
+    formal_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, formal_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
+    assert formal_cfg["conciseness_applied"] is True
+    assert formal_cfg["synthesized_tools_invoked"] == 1
+    assert formal_cfg["synthesized_tool_hits"] == 1
+    assert "cere_synth_formal_interval_bounds" in formal_cfg["user_prompt"]
+    assert "Verified tool-oracle check" in formal_cfg["user_prompt"]
+
+    conc_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, conc_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
+    assert conc_cfg["synthesized_tools_invoked"] == 2
+    assert conc_cfg["synthesized_tool_hits"] == 2
+    assert "cere_synth_concurrency_wait_for_deadlock" in conc_cfg["user_prompt"]
+    assert "cere_synth_monotonic_lock_order_checker" in conc_cfg["user_prompt"]
+
+    rust_cfg = faa.resolve_arm_prompt_config(faa.ARM6_ID, rust_task, l5_ctx=l5_ctx, l6_ctx=l6_ctx, synth_ctx=synth_ctx)
+    assert rust_cfg["synthesized_tools_invoked"] == 1
+    assert rust_cfg["synthesized_tool_hits"] == 1
+    assert "cere_synth_overflow_checked_arithmetic_bounds" in rust_cfg["user_prompt"]
+
+    # Full offline dry-run with --arms CLI filtering
+    out_dir = tmp_path / "arm6_cli_out"
+    rc = faa.main(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--mode",
+            "offline",
+            "--subset",
+            "10",
+            "--nas-dir",
+            str(tmp_path / "no_nas"),
+            "--synthesized-tools-manifest",
+            str(manifest_path),
+            "--arms",
+            f"arm0_base_inkling,{faa.ARM5_ID},{faa.ARM6_ID}",
+        ]
+    )
+    assert rc == 0
+
+    results = json.loads((out_dir / "five_arm_ablation_results.json").read_text(encoding="utf-8"))
+    assert results["active_arms"] == ["arm0_base_inkling", faa.ARM5_ID, faa.ARM6_ID]
+    arm6 = results["arms"][faa.ARM6_ID]
+    # 10 tasks => 2 per track => formal (2*1) + concurrency (2*2) + rust (2*1) = 8 isolated tool invocations!
+    assert arm6["synthesized_tools_invoked"] == 8
+    assert arm6["synthesized_tool_hits"] == 8
+    assert arm6["pass_at_1"] >= results["arms"][faa.ARM5_ID]["pass_at_1"]
+    assert arm6["pruning"]["verdict"] == "KEEP_WINNER"
+
+    report_md = (out_dir / "FIVE_ARM_ABLATION_REPORT.md").read_text(encoding="utf-8")
+    assert faa.ARM6_ID in report_md
+    assert "synthesized_tools_invoked=8" in report_md
+    assert "synthesized_tool_hits=8" in report_md
+    assert "UTC" not in report_md
