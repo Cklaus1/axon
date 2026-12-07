@@ -157,6 +157,7 @@ class AxonSmallModelConfig:
     use_gated_deltanet: bool = False
     gdn_ratio: int = 4
     use_fp8_linear: bool = False
+    grad_ckpt: bool = False
 
     def estimated_params(self) -> int:
         # Transformer blocks (~12 * d^2 per layer) + embeddings + optional untied lm_head + low-rank VE
@@ -470,7 +471,10 @@ def _get_axon_model_class():
                 if self.skip_weights is not None and idx >= self.half and skips:
                     x = x + self.skip_weights[idx - self.half].to(x.dtype) * skips.pop()
                 ve_in = ve_low if self._layer_uses_ve(idx) else None
-                x = blk(x, cos, sin, ve_low=ve_in)
+                if self.training and self.cfg.grad_ckpt:
+                    x = torch.utils.checkpoint.checkpoint(blk, x, cos, sin, ve_in, use_reentrant=False)
+                else:
+                    x = blk(x, cos, sin, ve_low=ve_in)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
             return _rms_norm(x)
@@ -680,6 +684,7 @@ def train_axon_smallmodel(
     target_val_loss: float | None = None,
     seed: int = 1337,
     data_path: Path | None = None,
+    token_shard_path: Path | None = None,
     raw_bytes: bytes | None = None,
     tokenizer_path: Path | None = None,
     repo_root: Path = DEFAULT_AXON_REPO,
@@ -690,6 +695,7 @@ def train_axon_smallmodel(
     use_gated_deltanet: bool = False,
     gdn_ratio: int = 4,
     use_fp8_linear: bool = False,
+    grad_ckpt: bool = False,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -709,10 +715,30 @@ def train_axon_smallmodel(
         raise ValueError(f"axon_train_smallmodel strictly allows GPU 0 only, got {device!r}")
 
     vocab_i = int(vocab_size if vocab_size is not None else prof["vocab_size"])
-    raw = raw_bytes if raw_bytes is not None else load_byte_corpus(data_path=data_path, repo_root=repo_root)
+    used_tokenizer_path: str | None = str(tokenizer_path) if (tokenizer_path is not None and tokenizer_path.is_file()) else None
+    shard_mm = None
+    corpus_digest = ""
+    raw = b""
+    if token_shard_path is not None and token_shard_path.is_file():
+        import numpy as np
+
+        shard_mm = np.memmap(token_shard_path, dtype=np.uint32, mode="r")
+        if shard_mm.size < 64:
+            raise ValueError(f"Token shard {token_shard_path} too small ({shard_mm.size} tokens)")
+        meta_p = token_shard_path.with_suffix(".json")
+        if used_tokenizer_path is None and meta_p.is_file():
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                if m.get("tokenizer_path"):
+                    used_tokenizer_path = str(m["tokenizer_path"])
+            except Exception:
+                pass
+        corpus_digest = hashlib.sha256(bytes(shard_mm[: min(4096, shard_mm.size)].tobytes())).hexdigest()[:16]
+    else:
+        raw = raw_bytes if raw_bytes is not None else load_byte_corpus(data_path=data_path, repo_root=repo_root)
+        corpus_digest = hashlib.sha256(raw).hexdigest()[:16]
     tok_ids: list[int] | None = None
-    used_tokenizer_path: str | None = None
-    if tokenizer_path is not None and tokenizer_path.is_file():
+    if shard_mm is None and tokenizer_path is not None and tokenizer_path.is_file():
         try:
             from tokenizers import Tokenizer  # type: ignore
 
@@ -736,17 +762,42 @@ def train_axon_smallmodel(
         use_gated_deltanet=use_gated_deltanet,
         gdn_ratio=gdn_ratio,
         use_fp8_linear=use_fp8_linear,
+        grad_ckpt=grad_ckpt,
     )
     cfg.validate_specialist_scope()
-    stream = tok_ids if tok_ids is not None else [b % cfg.vocab_size for b in raw]
-    split = int(len(stream) * 0.90)
-    train_t = torch.tensor(stream[:split], dtype=torch.long, device=dev)
-    val_t = torch.tensor(stream[split:], dtype=torch.long, device=dev)
-    if train_t.numel() < 2 or val_t.numel() < 2:
-        raise ValueError(f"Corpus too small for train/val split: train={train_t.numel()}, val={val_t.numel()}")
-    eff_seq = min(seq_i, max(1, min(train_t.numel(), val_t.numel()) - 1))
+    if shard_mm is not None:
+        split = int(shard_mm.size * 0.90)
+        train_mm = shard_mm[:split]
+        val_mm = shard_mm[split:]
+        if train_mm.size < 2 or val_mm.size < 2:
+            raise ValueError(f"Shard too small for train/val split: train={train_mm.size}, val={val_mm.size}")
+        eff_seq = min(seq_i, max(1, min(int(train_mm.size), int(val_mm.size)) - 1))
+        train_t = train_mm
+        val_t = val_mm
+    else:
+        stream = tok_ids if tok_ids is not None else [b % cfg.vocab_size for b in raw]
+        split = int(len(stream) * 0.90)
+        train_t = torch.tensor(stream[:split], dtype=torch.long, device=dev)
+        val_t = torch.tensor(stream[split:], dtype=torch.long, device=dev)
+        if train_t.numel() < 2 or val_t.numel() < 2:
+            raise ValueError(f"Corpus too small for train/val split: train={train_t.numel()}, val={val_t.numel()}")
+        eff_seq = min(seq_i, max(1, min(train_t.numel(), val_t.numel()) - 1))
 
-    def _batch(buf: torch.Tensor, g: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    def _batch(buf: Any, g: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+        if shard_mm is not None:
+            import numpy as np
+
+            max_start = max(1, int(buf.size) - eff_seq - 1)
+            idx = torch.randint(0, max_start, (bsz_i,), generator=g).tolist()
+            arr = np.stack([buf[i : i + eff_seq + 1] for i in idx]).astype(np.int64, copy=False)
+            if vocab_i > 0:
+                arr = np.remainder(arr, vocab_i)
+            t_cpu = torch.from_numpy(arr)
+            if dev.type == "cuda":
+                t_dev = t_cpu.pin_memory().to(dev, non_blocking=True)
+            else:
+                t_dev = t_cpu.to(dev)
+            return t_dev[:, :-1].contiguous(), t_dev[:, 1:].contiguous()
         max_start = max(1, buf.numel() - eff_seq - 1)
         idx = torch.randint(0, max_start, (bsz_i,), generator=g)
         x = torch.stack([buf[i : i + eff_seq] for i in idx])
@@ -815,7 +866,11 @@ def train_axon_smallmodel(
     for p in mat_params:
         shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
 
-    opt_other = torch.optim.AdamW(other_params, lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0)
+    # Scale AdamW embedding/head LR down gently for large BPE vocabularies (>10K) so rare code tokens converge cleanly
+    base_other_lr = 3e-3 if cfg.vocab_size > 10000 else 1e-2
+    opt_other = torch.optim.AdamW(
+        other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0, fused=(dev.type == "cuda")
+    )
     mom_groups = {
         sh: torch.zeros((len(ps), sh[0], sh[1]), device=dev, dtype=ps[0].dtype)
         for sh, ps in shape_groups.items()
@@ -884,7 +939,7 @@ def train_axon_smallmodel(
         scale = 1.0 if s < decay_start else max(0.1, 1.0 - (s - decay_start + 1) / max(1, steps_i - decay_start))
         lr_m = 0.045 * scale
         for g_opt in opt_other.param_groups:
-            g_opt["lr"] = 1e-2 * scale
+            g_opt["lr"] = base_other_lr * scale
 
         with tracker.phase("optimizer"):
             with torch.no_grad():
@@ -903,11 +958,13 @@ def train_axon_smallmodel(
                         upds = upds / (vt.sqrt() + 1e-10)
                         post_norm = upds.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1e-10)
                         upds = upds * (pre_norm / post_norm) * math.sqrt(max(1.0, sh[0] / max(1, sh[1])))
-                        for idx, p in enumerate(ps):
-                            u = upds[idx]
-                            mask = (u * p > 0).to(p.dtype)
-                            p.addcmul_(p, mask, value=-lr_m * 0.01)
-                            p.add_(u, alpha=-lr_m)
+                        u_list = list(upds.unbind(0))
+                        # Fused multi-tensor cautious weight decay + NorMuon step
+                        prod_list = torch._foreach_mul(u_list, ps)
+                        masks = [(pr > 0).to(p.dtype) for pr, p in zip(prod_list, ps)]
+                        torch._foreach_addcmul_(ps, ps, masks, value=-lr_m * 0.01)
+                        torch._foreach_add_(ps, u_list, alpha=-lr_m)
+                        for p in ps:
                             p.grad = None
                     else:
                         for idx, p in active:
@@ -984,7 +1041,7 @@ def train_axon_smallmodel(
         "target_val_loss": tgt_val,
         "time_to_target_val_loss_s": time_to_target_s,
         "peak_vram_mib": peak_vram,
-        "corpus_sha256": hashlib.sha256(raw).hexdigest()[:16],
+        "corpus_sha256": corpus_digest,
         "trace_path": str(trace_path),
         "val_curve": val_curve,
     }
@@ -1062,6 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target-val-loss", type=float, default=None)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--data-path", type=Path, default=None)
+    ap.add_argument("--token-shard-path", type=Path, default=None, help="Path to uint32 numpy memmap BPE token shard")
     ap.add_argument("--tokenizer-path", type=Path, default=None)
     ap.add_argument("--save-dir", type=Path, default=None)
     ap.add_argument("--trace-path", type=Path, default=None)
@@ -1069,6 +1127,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hybrid-gdn", action="store_true", help="Enable CERE-aligned 3:1 GatedDeltaNet (fla) hybrid layers")
     ap.add_argument("--gdn-ratio", type=int, default=4)
     ap.add_argument("--fp8", action="store_true", help="Enable Blackwell F.scaled_mm FP8 linear projections")
+    ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation gradient checkpointing for 350M / long context")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -1091,6 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
         target_val_loss=args.target_val_loss,
         seed=args.seed,
         data_path=args.data_path,
+        token_shard_path=args.token_shard_path,
         tokenizer_path=args.tokenizer_path,
         save_dir=args.save_dir,
         trace_path=args.trace_path,
@@ -1098,6 +1158,7 @@ def main(argv: list[str] | None = None) -> int:
         use_gated_deltanet=args.hybrid_gdn,
         gdn_ratio=args.gdn_ratio,
         use_fp8_linear=args.fp8,
+        grad_ckpt=args.grad_ckpt,
     )
     print(json.dumps(out, indent=2))
     return 0

@@ -19,6 +19,7 @@ import argparse
 import importlib.util
 import json
 import math
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,12 +31,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axon_train_smallmodel as axon_sm  # noqa: E402
 
 DEFAULT_SERVED_DIR = Path("/var/lib/axon-forge/smallmodel_served")
+DEFAULT_TORCH_VENV_PYTHON = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python")
 _MODEL_CACHE: dict[tuple[str, str], tuple[str, Any, axon_sm.AxonSmallModelConfig, str]] = {}
 _TOKENIZER_CACHE: dict[str, Any] = {}
 
 
 def _torch_available() -> bool:
     return importlib.util.find_spec("torch") is not None
+
+
+def _run_via_torch_venv(payload: dict[str, Any], *, timeout_s: float = 8.0) -> dict[str, Any] | None:
+    """When invoked from system Python without torch, delegate a single fast decision call to the PyTorch venv."""
+    if _torch_available() or not DEFAULT_TORCH_VENV_PYTHON.is_file():
+        return None
+    try:
+        p = subprocess.run(
+            [str(DEFAULT_TORCH_VENV_PYTHON), str(Path(__file__).resolve()), "--decide-json", json.dumps(payload)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            return json.loads(p.stdout.strip().splitlines()[-1])
+    except Exception:
+        return None
+    return None
 
 
 def clear_model_cache() -> None:
@@ -194,14 +215,71 @@ def jev_decide_sliced(
     candidate_labels: list[str],
     *,
     temperature: float = 1.0,
+    label_bias: list[float] | None = None,
+    abstain_threshold: float = 0.0,
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     max_tokens: int = 256,
 ) -> dict[str, Any]:
     """Jev-style single-forward-pass 1-token constrained logit decision slicing ONLY candidate rows of `lm_head`."""
+    res = jev_decide_batch(
+        model_type,
+        [prompt],
+        candidate_labels,
+        temperature=temperature,
+        label_bias=label_bias,
+        abstain_threshold=abstain_threshold,
+        served_dir=served_dir,
+        device=device,
+        max_tokens=max_tokens,
+    )
+    if not res.get("available"):
+        return res
+    item = res["results"][0]
+    return {
+        "available": True,
+        "mode": "jev_sliced_lm_head",
+        "model_type": model_type,
+        "version": res["version"],
+        "decision": item["decision"],
+        "confidence": item["confidence"],
+        "abstain": item["abstain"],
+        "probs": item["probs"],
+        "sliced_rows": res["sliced_rows"],
+        "generated_tokens": 0,
+        "latency_ms": res["latency_ms"],
+    }
+
+
+def jev_decide_batch(
+    model_type: str,
+    prompts: list[str],
+    candidate_labels: list[str],
+    *,
+    temperature: float = 1.0,
+    label_bias: list[float] | None = None,
+    abstain_threshold: float = 0.0,
+    served_dir: Path = DEFAULT_SERVED_DIR,
+    device: str = "cpu",
+    max_tokens: int = 256,
+) -> dict[str, Any]:
+    """Batched Jev sliced-`lm_head` decision for `B` prompts in ONE single forward pass (0 generated tokens)."""
     axon_sm.assert_gpu0_only(device)
     if not candidate_labels:
         raise ValueError("candidate_labels must be non-empty")
+    if not prompts:
+        return {
+            "available": True,
+            "mode": "jev_sliced_lm_head_batch",
+            "model_type": model_type,
+            "batch_size": 0,
+            "sliced_rows": len(candidate_labels),
+            "generated_tokens": 0,
+            "latency_ms": 0.0,
+            "results": [],
+        }
+    if label_bias is not None and len(label_bias) != len(candidate_labels):
+        raise ValueError(f"label_bias length ({len(label_bias)}) must match candidate_labels ({len(candidate_labels)})")
     t0 = time.perf_counter()
     loaded = _resolve_served_model(model_type, served_dir=served_dir, device=device)
     if loaded is None:
@@ -214,7 +292,6 @@ def jev_decide_sliced(
     import torch.nn.functional as F
 
     model, cfg, version = loaded
-    ids_list = encode_text_tokens(prompt, cfg, max_tokens=max_tokens) or [10]
     cand_tok_ids: list[int] = []
     seen_tok_ids: dict[int, str] = {}
     for lbl in candidate_labels:
@@ -230,33 +307,109 @@ def jev_decide_sliced(
         seen_tok_ids[tid] = lbl
         cand_tok_ids.append(tid)
 
+    encoded = [encode_text_tokens(p, cfg, max_tokens=max_tokens) or [10] for p in prompts]
+    max_len = max(len(e) for e in encoded)
+    lengths = [len(e) - 1 for e in encoded]
+    padded = [e + [0] * (max_len - len(e)) for e in encoded]
+
     dev = torch.device(device)
-    x = torch.tensor([ids_list], dtype=torch.long, device=dev)
+    x = torch.tensor(padded, dtype=torch.long, device=dev)
     idx_t = torch.tensor(cand_tok_ids, dtype=torch.long, device=dev)
+    pos_t = torch.tensor(lengths, dtype=torch.long, device=dev)
+    bias_t = torch.tensor(label_bias, dtype=torch.float32, device=dev) if label_bias is not None else None
     with torch.no_grad():
-        h_last = model.forward_hidden(x)[:, -1, :]  # [1, C]
-        # Slice lm_head weight (and bias if present) to ONLY the K candidate rows
+        h_all = model.forward_hidden(x)
+        b_idx = torch.arange(len(prompts), device=dev)
+        h_last = h_all[b_idx, pos_t, :]
         w_slice = model.lm_head.weight.index_select(0, idx_t)
         b_slice = model.lm_head.bias.index_select(0, idx_t) if model.lm_head.bias is not None else None
         logits = F.linear(h_last, w_slice, b_slice).float()
         if cfg.logit_softcap is not None and float(cfg.logit_softcap) > 0:
             cap = float(cfg.logit_softcap)
             logits = cap * torch.tanh(logits / cap)
-        probs = F.softmax(logits / max(float(temperature), 1e-4), dim=-1)[0].tolist()
+        if bias_t is not None:
+            logits = logits + bias_t.unsqueeze(0)
+        probs_all = F.softmax(logits / max(float(temperature), 1e-4), dim=-1).tolist()
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
-    best_i = int(max(range(len(probs)), key=lambda i: probs[i]))
+    out_rows: list[dict[str, Any]] = []
+    for probs in probs_all:
+        best_i = int(max(range(len(probs)), key=lambda i: probs[i]))
+        conf = round(float(probs[best_i]), 5)
+        abstain = conf < float(abstain_threshold)
+        out_rows.append(
+            {
+                "decision": "ABSTAIN" if abstain else candidate_labels[best_i],
+                "raw_decision": candidate_labels[best_i],
+                "confidence": conf,
+                "abstain": abstain,
+                "probs": {candidate_labels[i]: round(float(probs[i]), 5) for i in range(len(candidate_labels))},
+            }
+        )
     return {
         "available": True,
-        "mode": "jev_sliced_lm_head",
+        "mode": "jev_sliced_lm_head_batch",
         "model_type": model_type,
         "version": version,
-        "decision": candidate_labels[best_i],
-        "confidence": round(float(probs[best_i]), 5),
-        "probs": {candidate_labels[i]: round(float(probs[i]), 5) for i in range(len(candidate_labels))},
+        "batch_size": len(prompts),
         "sliced_rows": len(candidate_labels),
         "generated_tokens": 0,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "results": out_rows,
+    }
+
+
+def decide_cascade(
+    model_type: str,
+    text: str,
+    candidate_labels: list[str] | None = None,
+    *,
+    jepa_confidence_threshold: float = 0.90,
+    jev_confidence_threshold: float = 0.70,
+    temperature: float = 1.0,
+    label_bias: list[float] | None = None,
+    served_dir: Path = DEFAULT_SERVED_DIR,
+    device: str = "cpu",
+    max_tokens: int = 256,
+) -> dict[str, Any]:
+    """2-stage JEPA -> Jev -> Escalate cascade (0 generated tokens on both fast stages)."""
+    axon_sm.assert_gpu0_only(device)
+    t0 = time.perf_counter()
+    s1 = classify_content_decision(model_type, text, served_dir=served_dir, device=device, max_tokens=max_tokens)
+    if not s1.get("available"):
+        return s1
+    if s1.get("mode") == "latent_decision_head" and float(s1.get("confidence", 0.0)) >= jepa_confidence_threshold:
+        return {
+            **s1,
+            "cascade_stage": "stage1_jepa",
+            "escalate": False,
+            "total_latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    labels = candidate_labels or ["Yes", "No"]
+    s2 = jev_decide_sliced(
+        model_type,
+        text,
+        labels,
+        temperature=temperature,
+        label_bias=label_bias,
+        abstain_threshold=jev_confidence_threshold,
+        served_dir=served_dir,
+        device=device,
+        max_tokens=max_tokens,
+    )
+    if not s2.get("available"):
+        return {
+            **s1,
+            "cascade_stage": "stage1_fallback",
+            "escalate": True,
+            "total_latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    return {
+        **s2,
+        "cascade_stage": "stage3_escalate" if s2.get("abstain") else "stage2_jev",
+        "escalate": bool(s2.get("abstain")),
+        "stage1_jepa_confidence": s1.get("confidence"),
+        "total_latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
 
@@ -267,11 +420,34 @@ def shadow_prescreen_diff(
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     novelty_threshold_nll: float = 3.2,
+    allow_venv_bridge: bool = True,
 ) -> dict[str, Any]:
-    """Shadow diff pre-screener backed by `axon-small-reviewer` (never blocks or alters verdicts)."""
+    """Shadow diff pre-screener backed by `axon-small-reviewer` JEPA decision head (never blocks verdicts)."""
+    axon_sm.assert_gpu0_only(device)
     sample = f"summary: {summary[:400]}\ndiff:\n{diff_text[:1500]}"
-    res = score_text_nll("axon-small-reviewer", sample, served_dir=served_dir, device=device, max_tokens=384)
+    if not _torch_available() and allow_venv_bridge and (served_dir / "axon-small-reviewer").exists():
+        bridged = _run_via_torch_venv(
+            {
+                "op": "prescreen",
+                "diff_text": diff_text[:1500],
+                "summary": summary[:400],
+                "served_dir": str(served_dir),
+                "device": device,
+                "novelty_threshold_nll": novelty_threshold_nll,
+            }
+        )
+        if bridged is not None:
+            return bridged
+    res = classify_content_decision("axon-small-reviewer", sample, served_dir=served_dir, device=device, max_tokens=384)
     if not res.get("available"):
+        return res
+    if res.get("mode") == "latent_decision_head":
+        dec = str(res.get("decision", "")).lower()
+        res["shadow_risk_tier"] = (
+            "high_novelty_escalate"
+            if any(k in dec for k in ("high", "escalate", "reject", "changes", "warn"))
+            else "familiar_low_risk"
+        )
         return res
     nll = float(res["nll"])
     res["shadow_risk_tier"] = "high_novelty_escalate" if nll >= novelty_threshold_nll else "familiar_low_risk"
@@ -284,10 +460,28 @@ def shadow_route_hint(
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     complex_threshold_nll: float = 2.8,
+    allow_venv_bridge: bool = True,
 ) -> dict[str, Any]:
-    """Shadow route hint backed by `axon-small-router` (`fast_local` vs `deep_escalation`)."""
-    res = score_text_nll("axon-small-router", prompt_text[:1024], served_dir=served_dir, device=device, max_tokens=128)
+    """Shadow route hint backed by `axon-small-router` JEPA/Jev cascade (`fast_local` vs `deep_escalation`)."""
+    axon_sm.assert_gpu0_only(device)
+    if not _torch_available() and allow_venv_bridge and (served_dir / "axon-small-router").exists():
+        bridged = _run_via_torch_venv(
+            {
+                "op": "route",
+                "prompt_text": prompt_text[:1024],
+                "served_dir": str(served_dir),
+                "device": device,
+                "complex_threshold_nll": complex_threshold_nll,
+            }
+        )
+        if bridged is not None:
+            return bridged
+    res = classify_content_decision("axon-small-router", prompt_text[:1024], served_dir=served_dir, device=device, max_tokens=128)
     if not res.get("available"):
+        return res
+    if res.get("mode") == "latent_decision_head":
+        dec = str(res.get("decision", "")).lower()
+        res["shadow_route"] = "deep_escalation" if any(k in dec for k in ("deep", "escalate", "neon")) else "fast_local"
         return res
     nll = float(res["nll"])
     res["shadow_route"] = "deep_escalation" if nll >= complex_threshold_nll else "fast_local"
@@ -436,11 +630,37 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(r_jev["generated_tokens"], 0)
             self.assertIn(r_jev["decision"], ("Yes", "No"))
 
+            r_jb = jev_decide_batch(
+                "axon-small-drafter",
+                ["def a(): return 1", "def b(x, y): return x + y"],
+                ["Yes", "No"],
+                label_bias=[2.5, -2.5],
+                abstain_threshold=0.5,
+                served_dir=served,
+            )
+            self.assertTrue(r_jb["available"])
+            self.assertEqual(r_jb["batch_size"], 2)
+            self.assertEqual(len(r_jb["results"]), 2)
+            self.assertEqual(r_jb["results"][0]["decision"], "Yes")
+
+            r_cas = decide_cascade(
+                "axon-small-router",
+                "def fast_loop(n): return n",
+                ["Yes", "No"],
+                jepa_confidence_threshold=0.99,
+                jev_confidence_threshold=0.99,
+                served_dir=served,
+            )
+            self.assertTrue(r_cas["available"])
+            self.assertEqual(r_cas["cascade_stage"], "stage3_escalate")
+            self.assertTrue(r_cas["escalate"])
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model Inference & Shadow Scoring Engine")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--score", choices=("axon-small-drafter", "axon-small-router", "axon-small-reviewer", "axon-small-superopt"), default=None)
+    ap.add_argument("--decide-json", default=None, help="Internal JSON RPC payload for venv-bridged shadow decisions")
     ap.add_argument("--text", default="")
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args(argv)
@@ -448,6 +668,32 @@ def main(argv: list[str] | None = None) -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
+    if args.decide_json:
+        req = json.loads(args.decide_json)
+        op = req.get("op")
+        sdir = Path(req.get("served_dir") or str(DEFAULT_SERVED_DIR))
+        dev = str(req.get("device") or "cpu")
+        if op == "prescreen":
+            out = shadow_prescreen_diff(
+                str(req.get("diff_text", "")),
+                str(req.get("summary", "")),
+                served_dir=sdir,
+                device=dev,
+                novelty_threshold_nll=float(req.get("novelty_threshold_nll", 3.2)),
+                allow_venv_bridge=False,
+            )
+        elif op == "route":
+            out = shadow_route_hint(
+                str(req.get("prompt_text", "")),
+                served_dir=sdir,
+                device=dev,
+                complex_threshold_nll=float(req.get("complex_threshold_nll", 2.8)),
+                allow_venv_bridge=False,
+            )
+        else:
+            out = {"available": False, "reason": f"unknown_op:{op}"}
+        print(json.dumps(out))
+        return 0
     if args.score:
         print(json.dumps(score_text_nll(args.score, args.text or "def f(x): return x", device=args.device), indent=2))
         return 0

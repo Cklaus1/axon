@@ -49,6 +49,8 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("axon_smallmodel_infer_selftest", [sys.executable, "axon_smallmodel_infer.py", "--self-test"]),
     ("axon_decision_heads_selftest", [sys.executable, "axon_train_decision_heads.py", "--self-test"]),
     ("axon_drafter_export_selftest", [sys.executable, "axon_drafter_export.py", "--self-test"]),
+    ("axon_bpe_corpus_selftest", [sys.executable, "axon_build_bpe_corpus.py", "--self-test"]),
+    ("warm_weightlab_syntax_and_imports", [sys.executable, "-c", "import ast; src=open('warm_weightlab_daemon.py').read(); ast.parse(src); assert 'from datetime import datetime, timezone' in src"]),
 ]
 
 
