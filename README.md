@@ -288,6 +288,29 @@ spec/                 # Language specification
 examples/             # Sample programs
 ```
 
+## Zero-Legacy Native Compiler & Bare-Metal GPU Backends
+
+Axon ships a clean-slate, **zero-legacy** compiler pipeline (`axon-polyglot` + `axon-superopt`, exposed through the front-door `axon` CLI, `axon-contained`, and `axon-mcp`) that bypasses LLVM, `clang`, `lld`, `glibc`, `llc`, ROCm, HIP, and Vulkan:
+
+```bash
+# 1. Zero-LLVM / Zero-clang / Zero-lld / Zero-glibc static Linux x86_64 ELF64 (< 1 KB, ~25 µs compile)
+axon zero-build kernel.py helper.ts math.c -o app --print-i64
+axon build --zero-legacy kernel.py -o app
+
+# 2. Drop-in @[contained] sandboxed execution for Python & TypeScript (CLI + MCP server)
+axon-contained --zero-legacy --fs none --net none --exec none agent.py
+axon-mcp serve    # exposes axon_run_contained (with zero_legacy: true), axon_check_contained, axon_verify_receipt
+
+# 3. Direct NVIDIA PTX 8.7 (sm_120 Blackwell, zero LLVM / zero llc) + 23-bit SASS control-code optimizer
+axon zero-ptx kernel.py --sm sm_120 -o kernel.ptx
+axon-superopt sass-audit kernel.cubin
+axon-superopt sass-patch kernel.cubin --strategy no_yield_tight_alu -o kernel_opt.cubin
+
+# 4. Bare-metal AMD RDNA 3.5 (gfx1151 / Strix Halo) machine-code compiler + direct /dev/kfd AQL doorbell probe
+axon zero-rdna35 kernel.py -o kernel.hsaco --out-kfd-blob kernel.kfd
+axon kfd-probe
+```
+
 ## Status
 
 Phases 1–4 complete (functions/structs/enums/generics/traits/closures/LSP). The

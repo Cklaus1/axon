@@ -868,19 +868,33 @@ impl CParser {
                 }
                 s if Self::is_type_keyword(s) => {
                     let ty = self.parse_type()?;
-                    let name = self.expect_ident()?;
-                    let init = if self.eat_sym("=") {
-                        self.parse_expr()?
-                    } else if ty.is_float() {
-                        Expr::FloatLit { value: 0.0 }
-                    } else {
-                        Expr::IntLit { value: 0 }
-                    };
+                    let mut decls = Vec::new();
+                    loop {
+                        let name = self.expect_ident()?;
+                        let init = if self.eat_sym("=") {
+                            self.parse_expr()?
+                        } else if ty.is_float() {
+                            Expr::FloatLit { value: 0.0 }
+                        } else {
+                            Expr::IntLit { value: 0 }
+                        };
+                        decls.push(Stmt::VarDecl {
+                            name,
+                            ty: Some(ty),
+                            init,
+                        });
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
                     self.expect_sym(";")?;
-                    return Ok(Stmt::VarDecl {
-                        name,
-                        ty: Some(ty),
-                        init,
+                    if decls.len() == 1 {
+                        return Ok(decls.pop().unwrap());
+                    }
+                    return Ok(Stmt::If {
+                        cond: Expr::BoolLit { value: true },
+                        then_body: decls,
+                        else_body: Vec::new(),
                     });
                 }
                 _ => {}

@@ -245,7 +245,47 @@ enum Command {
         /// Extra library to link (`-l <LIB>`) for C/polyglot builds.
         #[arg(short = 'l', long = "link-lib", value_name = "LIB")]
         link_libs: Vec<String>,
+
+        /// Bypass LLVM, clang, lld, and glibc completely via Axon's zero-legacy x86_64+ELF64 compiler.
+        #[arg(long, help = "Zero-legacy build (0 LLVM, 0 clang, 0 lld, 0 glibc)")]
+        zero_legacy: bool,
     },
+
+    /// Zero-Legacy AI Compiler: compile .py / .ts / .c / .json directly to a static x86_64 ELF64
+    /// binary with ZERO LLVM, ZERO clang, ZERO lld, and ZERO glibc.
+    ZeroBuild {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "main")]
+        entry: String,
+        #[arg(long)]
+        print_i64: bool,
+    },
+
+    /// Zero-Legacy Direct NVIDIA PTX 8.7 (`sm_120`) compiler (ZERO LLVM, ZERO `llc`).
+    ZeroPtx {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(long, default_value = "sm_120")]
+        sm: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Zero-Legacy Bare-Metal AMD RDNA 3.5 (`gfx1151` / Evo Strix Halo) compiler (ZERO LLVM/ROCm/HIP/Vulkan).
+    ZeroRdna35 {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        out_kfd_blob: Option<PathBuf>,
+    },
+
+    /// Pure-Rust mainline Linux `/dev/kfd` AMD GPU topology probe (ZERO ROCm/HIP/Vulkan).
+    KfdProbe,
 
     /// Start the Axon language server (JSON-RPC 2.0 on stdin/stdout).
     ///
@@ -1393,7 +1433,26 @@ fn dispatch(command: Command) {
             bin_name,
             include_dirs,
             link_libs,
+            zero_legacy,
         } => {
+            if zero_legacy {
+                let mut zargs: Vec<String> = vec!["zero-build".into()];
+                for f in &files {
+                    zargs.push(f.display().to_string());
+                }
+                let out_path = out.unwrap_or_else(|| {
+                    files
+                        .first()
+                        .and_then(|f| f.file_stem())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("a.out"))
+                });
+                zargs.push("-o".into());
+                zargs.push(out_path.display().to_string());
+                zargs.push("--print-i64".into());
+                delegate_polyglot_passthrough(&zargs);
+                return;
+            }
             if files.iter().any(|f| is_polyglot_target(f)) {
                 let eff_opt = match opt_level.as_deref() {
                     Some("0") => 0u8,
@@ -1456,6 +1515,60 @@ fn dispatch(command: Command) {
         Command::Fmt { files, check } => cmd_fmt(files, check),
         Command::Doc { files, out } => cmd_doc(files, out),
         Command::Lsp => cmd_lsp(),
+        Command::ZeroBuild {
+            inputs,
+            output,
+            entry,
+            print_i64,
+        } => {
+            let mut zargs: Vec<String> = vec!["zero-build".into()];
+            for f in &inputs {
+                zargs.push(f.display().to_string());
+            }
+            zargs.push("-o".into());
+            zargs.push(output.display().to_string());
+            zargs.push("--entry".into());
+            zargs.push(entry);
+            if print_i64 {
+                zargs.push("--print-i64".into());
+            }
+            delegate_polyglot_passthrough(&zargs);
+        }
+        Command::ZeroPtx { inputs, sm, output } => {
+            let mut zargs: Vec<String> = vec!["zero-ptx".into()];
+            for f in &inputs {
+                zargs.push(f.display().to_string());
+            }
+            zargs.push("--sm".into());
+            zargs.push(sm);
+            if let Some(o) = output {
+                zargs.push("-o".into());
+                zargs.push(o.display().to_string());
+            }
+            delegate_polyglot_passthrough(&zargs);
+        }
+        Command::ZeroRdna35 {
+            inputs,
+            output,
+            out_kfd_blob,
+        } => {
+            let mut zargs: Vec<String> = vec!["zero-rdna35".into()];
+            for f in &inputs {
+                zargs.push(f.display().to_string());
+            }
+            if let Some(o) = output {
+                zargs.push("-o".into());
+                zargs.push(o.display().to_string());
+            }
+            if let Some(b) = out_kfd_blob {
+                zargs.push("--out-kfd-blob".into());
+                zargs.push(b.display().to_string());
+            }
+            delegate_polyglot_passthrough(&zargs);
+        }
+        Command::KfdProbe => {
+            delegate_polyglot_passthrough(&["kfd-probe".into()]);
+        }
         Command::Cache { action } => cmd_cache(action),
         Command::Improve { action } => cmd_improve(action),
         Command::Ai { action } => cmd_ai(action),
@@ -9723,6 +9836,23 @@ fn locate_axon_polyglot() -> PathBuf {
         }
     }
     PathBuf::from("axon-polyglot")
+}
+
+fn delegate_polyglot_passthrough(args: &[String]) {
+    let poly = locate_axon_polyglot();
+    let status = process::Command::new(&poly)
+        .args(args)
+        .status()
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "error: failed to launch axon-polyglot ({}): {e}",
+                poly.display()
+            );
+            process::exit(1);
+        });
+    if !status.success() {
+        process::exit(status.code().unwrap_or(1));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

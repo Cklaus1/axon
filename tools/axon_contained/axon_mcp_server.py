@@ -58,6 +58,11 @@ TOOLS: list[dict[str, Any]] = [
                 "net": {"type": "array", "items": {"type": "string"}, "default": []},
                 "exec": {"type": "array", "items": {"type": "string"}, "default": []},
                 "timeout_s": {"type": "number", "default": 10.0},
+                "zero_legacy": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Use Axon's zero-LLVM/zero-clang/zero-glibc static x86_64 ELF64 compiler when supported",
+                },
             },
             "required": ["language", "code"],
         },
@@ -144,11 +149,14 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "axon_run_contained":
         lang = str(arguments.get("language") or "python")
         code = str(arguments.get("code") or "")
+        raw_zl = arguments.get("zero_legacy", False)
+        if not isinstance(raw_zl, bool):
+            raise ValueError("parameter `zero_legacy` must be a boolean")
         pol = _policy_from_args(arguments)
         with tempfile.TemporaryDirectory(prefix="axon_mcp_run_") as td:
             fp = Path(td) / f"snippet{_ext_for_lang(lang)}"
             fp.write_text(code, encoding="utf-8")
-            return ac.run_contained(fp, pol)
+            return ac.run_contained(fp, pol, zero_legacy=raw_zl)
 
     if name == "axon_verify_receipt":
         rec = arguments.get("receipt")
@@ -329,6 +337,22 @@ class _SelfTest(unittest.TestCase):
             "params": {"name": "axon_verify_receipt", "arguments": {"receipt": good_doc}},
         })
         self.assertTrue(json.loads(ver["result"]["content"][0]["text"])["verified"])
+
+        # Zero-legacy static ELF64 path via MCP (0 LLVM, 0 clang, 0 glibc)
+        if ac.DEFAULT_POLYGLOT_BIN.is_file():
+            zl = handle_jsonrpc_request({
+                "jsonrpc": "2.0", "id": 51, "method": "tools/call",
+                "params": {"name": "axon_run_contained", "arguments": {
+                    "language": "python",
+                    "code": "def main() -> int:\n    s: int = 0\n    for i in range(10):\n        s = s + i\n    return s\n",
+                    "zero_legacy": True,
+                }},
+            })
+            self.assertFalse(zl["result"]["isError"])
+            zl_doc = json.loads(zl["result"]["content"][0]["text"])
+            self.assertEqual(zl_doc["mode"], "axon_zero_legacy_elf64")
+            self.assertEqual(zl_doc["stdout"].strip(), "45")
+            self.assertEqual(zl_doc["zero_legacy_receipt"]["external_tools_invoked"], [])
 
         # Capability diff catches net escalation
         diff = handle_jsonrpc_request({
