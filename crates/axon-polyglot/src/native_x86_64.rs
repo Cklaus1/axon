@@ -29,6 +29,7 @@ pub struct NativeX86Artifact {
     pub code_sha256: String,
     pub compile_us: u64,
     pub opt_folds: usize,
+    pub regs_allocated: usize,
     pub external_tools_invoked: Vec<String>,
 }
 
@@ -363,7 +364,19 @@ pub enum Reg64 {
     R9 = 9,
     R10 = 10,
     R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
 }
+
+const CALLEE_SAVED_POOL: [Reg64; 5] = [
+    Reg64::Rbx,
+    Reg64::R12,
+    Reg64::R13,
+    Reg64::R14,
+    Reg64::R15,
+];
 
 const ARG_INT_REGS: [Reg64; 6] = [
     Reg64::Rdi,
@@ -538,11 +551,187 @@ struct LoopCtx {
     continue_patches: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalLoc {
+    Stack(i32),
+    Reg(Reg64),
+}
+
+fn scan_expr_weights(expr: &Expr, weight: usize, weights: &mut HashMap<String, usize>, float_vars: &mut std::collections::HashSet<String>) {
+    match expr {
+        Expr::Var { name } => {
+            *weights.entry(name.clone()).or_insert(0) += weight;
+        }
+        Expr::UnaryOp { expr, .. } => scan_expr_weights(expr, weight, weights, float_vars),
+        Expr::BinOp { lhs, rhs, .. } => {
+            scan_expr_weights(lhs, weight, weights, float_vars);
+            scan_expr_weights(rhs, weight, weights, float_vars);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                scan_expr_weights(a, weight, weights, float_vars);
+            }
+        }
+        Expr::Index { base, index } => {
+            scan_expr_weights(base, weight, weights, float_vars);
+            scan_expr_weights(index, weight, weights, float_vars);
+        }
+        Expr::Cast { expr, .. } => scan_expr_weights(expr, weight, weights, float_vars),
+        Expr::Select { cond, then_expr, else_expr } => {
+            scan_expr_weights(cond, weight, weights, float_vars);
+            scan_expr_weights(then_expr, weight, weights, float_vars);
+            scan_expr_weights(else_expr, weight, weights, float_vars);
+        }
+        _ => {}
+    }
+}
+
+fn expr_might_be_float(
+    expr: &Expr,
+    float_vars: &std::collections::HashSet<String>,
+    float_ptr_vars: &std::collections::HashSet<String>,
+    fn_sigs: &HashMap<String, (Vec<PolyType>, PolyType)>,
+) -> bool {
+    match expr {
+        Expr::FloatLit { .. } => true,
+        Expr::Var { name } => float_vars.contains(name),
+        Expr::Cast { target, .. } => target.is_float(),
+        Expr::BinOp { op, lhs, rhs } => {
+            !op.is_comparison()
+                && !op.is_logical()
+                && (expr_might_be_float(lhs, float_vars, float_ptr_vars, fn_sigs)
+                    || expr_might_be_float(rhs, float_vars, float_ptr_vars, fn_sigs))
+        }
+        Expr::UnaryOp { op, expr } => {
+            !matches!(op, UnaryOp::Not)
+                && expr_might_be_float(expr, float_vars, float_ptr_vars, fn_sigs)
+        }
+        Expr::Index { base, .. } => match base.as_ref() {
+            Expr::Var { name } => float_ptr_vars.contains(name),
+            _ => true,
+        },
+        Expr::Call { callee, .. } => {
+            matches!(callee.as_str(), "sqrt" | "fabs")
+                || fn_sigs
+                    .get(callee)
+                    .map(|(_, rt)| rt.is_float())
+                    .unwrap_or(false)
+        }
+        Expr::Select {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_might_be_float(then_expr, float_vars, float_ptr_vars, fn_sigs)
+                || expr_might_be_float(else_expr, float_vars, float_ptr_vars, fn_sigs)
+        }
+        _ => false,
+    }
+}
+
+fn scan_stmts_weights(
+    stmts: &[Stmt],
+    weight: usize,
+    weights: &mut HashMap<String, usize>,
+    float_vars: &mut std::collections::HashSet<String>,
+    float_ptr_vars: &std::collections::HashSet<String>,
+    fn_sigs: &HashMap<String, (Vec<PolyType>, PolyType)>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, ty, init } => {
+                if ty
+                    .map(|t| t.is_float())
+                    .unwrap_or_else(|| expr_might_be_float(init, float_vars, float_ptr_vars, fn_sigs))
+                {
+                    float_vars.insert(name.clone());
+                }
+                *weights.entry(name.clone()).or_insert(0) += weight;
+                scan_expr_weights(init, weight, weights, float_vars);
+            }
+            Stmt::Assign { name, value } => {
+                if expr_might_be_float(value, float_vars, float_ptr_vars, fn_sigs) {
+                    float_vars.insert(name.clone());
+                }
+                *weights.entry(name.clone()).or_insert(0) += weight;
+                scan_expr_weights(value, weight, weights, float_vars);
+            }
+            Stmt::IndexAssign { array, index, value } => {
+                *weights.entry(array.clone()).or_insert(0) += weight;
+                scan_expr_weights(index, weight, weights, float_vars);
+                scan_expr_weights(value, weight, weights, float_vars);
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                scan_expr_weights(cond, weight, weights, float_vars);
+                scan_stmts_weights(then_body, weight, weights, float_vars, float_ptr_vars, fn_sigs);
+                scan_stmts_weights(else_body, weight, weights, float_vars, float_ptr_vars, fn_sigs);
+            }
+            Stmt::While { cond, body } => {
+                let lw = weight.saturating_mul(10);
+                scan_expr_weights(cond, lw, weights, float_vars);
+                scan_stmts_weights(body, lw, weights, float_vars, float_ptr_vars, fn_sigs);
+            }
+            Stmt::ForRange { var, start, end, step, body } => {
+                let lw = weight.saturating_mul(10);
+                *weights.entry(var.clone()).or_insert(0) += lw * 2;
+                scan_expr_weights(start, weight, weights, float_vars);
+                scan_expr_weights(end, lw, weights, float_vars);
+                if let Some(st) = step {
+                    scan_expr_weights(st, lw, weights, float_vars);
+                }
+                scan_stmts_weights(body, lw, weights, float_vars, float_ptr_vars, fn_sigs);
+            }
+            Stmt::Return { value } => {
+                if let Some(e) = value {
+                    scan_expr_weights(e, weight, weights, float_vars);
+                }
+            }
+            Stmt::ExprStmt { expr } => scan_expr_weights(expr, weight, weights, float_vars),
+            _ => {}
+        }
+    }
+}
+
+/// Linear-scan frequency-weighted register allocator assigning hot integer/pointer locals to
+/// System V AMD64 callee-saved registers (`RBX, R12, R13, R14, R15`).
+fn plan_register_allocations(
+    func: &PolyFunction,
+    fn_sigs: &HashMap<String, (Vec<PolyType>, PolyType)>,
+) -> HashMap<String, Reg64> {
+    let mut weights: HashMap<String, usize> = HashMap::new();
+    let mut float_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut float_ptr_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &func.params {
+        if p.ty.is_float() {
+            float_vars.insert(p.name.clone());
+        } else {
+            if matches!(p.ty, PolyType::PtrF64 | PolyType::PtrF32) {
+                float_ptr_vars.insert(p.name.clone());
+            }
+            *weights.entry(p.name.clone()).or_insert(0) += 1;
+        }
+    }
+    scan_stmts_weights(&func.body, 1, &mut weights, &mut float_vars, &float_ptr_vars, fn_sigs);
+    let mut cands: Vec<(String, usize)> = weights
+        .into_iter()
+        .filter(|(name, w)| *w >= 2 && !float_vars.contains(name))
+        .collect();
+    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut plan = HashMap::new();
+    for ((name, _), &reg) in cands.into_iter().zip(CALLEE_SAVED_POOL.iter()) {
+        plan.insert(name, reg);
+    }
+    plan
+}
+
 struct FnCompiler<'a> {
     asm: &'a mut X86Asm,
     fn_sigs: &'a HashMap<String, (Vec<PolyType>, PolyType)>,
     call_patches: &'a mut Vec<(usize, String)>,
-    locals: HashMap<String, (i32, PolyType)>,
+    reg_plan: HashMap<String, Reg64>,
+    saved_callee_regs: Vec<(Reg64, i32)>,
+    locals: HashMap<String, (LocalLoc, PolyType)>,
     next_slot: i32, // negative offset from rbp, e.g. -8, -16, ...
     loops: Vec<LoopCtx>,
     ret_type: PolyType,
@@ -554,13 +743,50 @@ impl<'a> FnCompiler<'a> {
         self.next_slot
     }
 
-    fn alloc_local(&mut self, name: &str, ty: PolyType) -> i32 {
-        if let Some((slot, _)) = self.locals.get(name) {
-            return *slot;
+    fn alloc_local(&mut self, name: &str, ty: PolyType) -> LocalLoc {
+        if let Some((loc, _)) = self.locals.get(name) {
+            return *loc;
         }
-        let slot = self.alloc_slot();
-        self.locals.insert(name.to_string(), (slot, ty));
-        slot
+        let loc = if !ty.is_float() {
+            if let Some(&reg) = self.reg_plan.get(name) {
+                LocalLoc::Reg(reg)
+            } else {
+                LocalLoc::Stack(self.alloc_slot())
+            }
+        } else {
+            LocalLoc::Stack(self.alloc_slot())
+        };
+        self.locals.insert(name.to_string(), (loc, ty));
+        loc
+    }
+
+    fn store_local_r64(&mut self, loc: LocalLoc, src: Reg64) {
+        match loc {
+            LocalLoc::Reg(r) => {
+                if r != src {
+                    self.asm.mov_r64_r64(r, src);
+                }
+            }
+            LocalLoc::Stack(slot) => self.asm.store_rbp_r64(slot, src),
+        }
+    }
+
+    fn load_local_r64(&mut self, dst: Reg64, loc: LocalLoc) {
+        match loc {
+            LocalLoc::Reg(r) => {
+                if dst != r {
+                    self.asm.mov_r64_r64(dst, r);
+                }
+            }
+            LocalLoc::Stack(slot) => self.asm.load_rbp_r64(dst, slot),
+        }
+    }
+
+    fn emit_epilogue(&mut self) {
+        for &(reg, slot) in self.saved_callee_regs.iter().rev() {
+            self.asm.load_rbp_r64(reg, slot);
+        }
+        self.asm.leave_ret();
     }
 
     fn infer_expr_type(&self, expr: &Expr) -> PolyType {
@@ -617,13 +843,27 @@ impl<'a> FnCompiler<'a> {
         self.asm.mov_rbp_rsp();
         let frame_patch = self.asm.sub_rsp_imm32(0);
 
-        // Spill System V AMD64 incoming register args into dedicated local slots
+        // Save any callee-saved registers used by the linear-scan allocator (System V AMD64 ABI)
+        let mut used_regs: Vec<Reg64> = self.reg_plan.values().copied().collect();
+        used_regs.sort_by_key(|r| *r as u8);
+        used_regs.dedup();
+        for r in used_regs {
+            let save_slot = self.alloc_slot();
+            self.asm.store_rbp_r64(save_slot, r);
+            self.saved_callee_regs.push((r, save_slot));
+        }
+
+        // Spill System V AMD64 incoming register args into dedicated locals (register or stack)
         let mut int_idx = 0usize;
         let mut flt_idx = 0usize;
         let mut stack_arg_off = 16i32;
         for p in &func.params {
-            let slot = self.alloc_local(&p.name, p.ty);
+            let loc = self.alloc_local(&p.name, p.ty);
             if p.ty.is_float() {
+                let slot = match loc {
+                    LocalLoc::Stack(s) => s,
+                    LocalLoc::Reg(_) => self.alloc_slot(),
+                };
                 if flt_idx < 8 {
                     if p.ty == PolyType::F32 {
                         // Promote incoming f32 in xmmN to f64 for uniform internal arithmetic
@@ -648,18 +888,18 @@ impl<'a> FnCompiler<'a> {
                     // Sign-extend incoming 32-bit int to 64-bit in RAX
                     self.asm.mov_r64_r64(Reg64::Rax, reg);
                     self.asm.emit(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
-                    self.asm.store_rbp_r64(slot, Reg64::Rax);
+                    self.store_local_r64(loc, Reg64::Rax);
                 } else if p.ty == PolyType::U32 {
                     self.asm.mov_r64_r64(Reg64::Rax, reg);
                     self.asm.emit(&[0x89, 0xC0]); // mov eax, eax (zero-extend to 64-bit)
-                    self.asm.store_rbp_r64(slot, Reg64::Rax);
+                    self.store_local_r64(loc, Reg64::Rax);
                 } else {
-                    self.asm.store_rbp_r64(slot, reg);
+                    self.store_local_r64(loc, reg);
                 }
                 int_idx += 1;
             } else {
                 self.asm.load_rbp_r64(Reg64::Rax, stack_arg_off);
-                self.asm.store_rbp_r64(slot, Reg64::Rax);
+                self.store_local_r64(loc, Reg64::Rax);
                 stack_arg_off += 8;
             }
         }
@@ -674,7 +914,7 @@ impl<'a> FnCompiler<'a> {
         } else {
             self.asm.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
         }
-        self.asm.leave_ret();
+        self.emit_epilogue();
 
         // Patch stack frame size rounded up to 16-byte alignment
         let used = (-self.next_slot).max(0);
@@ -709,7 +949,7 @@ impl<'a> FnCompiler<'a> {
                 index,
                 value,
             } => {
-                let (arr_slot, arr_ty) = *self.locals.get(array).ok_or_else(|| {
+                let (arr_loc, arr_ty) = *self.locals.get(array).ok_or_else(|| {
                     PolyglotError::CodegenError(format!("unknown array variable '{array}'"))
                 })?;
                 let idx_ty = self.compile_expr(index)?;
@@ -720,7 +960,7 @@ impl<'a> FnCompiler<'a> {
                 self.asm.store_rbp_r64(idx_slot, Reg64::Rax);
 
                 let val_ty = self.compile_expr(value)?;
-                self.asm.load_rbp_r64(Reg64::Rdx, arr_slot);
+                self.load_local_r64(Reg64::Rdx, arr_loc);
                 self.asm.load_rbp_r64(Reg64::Rcx, idx_slot);
                 match arr_ty {
                     PolyType::PtrI64 => {
@@ -820,12 +1060,12 @@ impl<'a> FnCompiler<'a> {
                 step,
                 body,
             } => {
-                let var_slot = self.alloc_local(var, PolyType::I64);
+                let var_loc = self.alloc_local(var, PolyType::I64);
                 let st_ty = self.compile_expr(start)?;
                 if st_ty.is_float() {
                     self.asm.cvttsd2si_rax_xmm0();
                 }
-                self.asm.store_rbp_r64(var_slot, Reg64::Rax);
+                self.store_local_r64(var_loc, Reg64::Rax);
 
                 let end_ty = self.compile_expr(end)?;
                 if end_ty.is_float() {
@@ -849,7 +1089,7 @@ impl<'a> FnCompiler<'a> {
                 let loop_head = self.asm.pos();
                 // Check step direction: if step >= 0 exit when var >= end; if step < 0 exit when var <= end
                 self.asm.load_rbp_r64(Reg64::Rdx, step_slot);
-                self.asm.load_rbp_r64(Reg64::Rax, var_slot);
+                self.load_local_r64(Reg64::Rax, var_loc);
                 self.asm.load_rbp_r64(Reg64::Rcx, end_slot);
                 self.asm.emit(&[0x48, 0x85, 0xD2]); // test rdx, rdx
                 let jns_pos = self.asm.jcc_rel32_placeholder(0x89); // jns pos_step
@@ -877,10 +1117,10 @@ impl<'a> FnCompiler<'a> {
                 for cp in ctx.continue_patches {
                     self.asm.patch_rel32(cp, step_pos);
                 }
-                self.asm.load_rbp_r64(Reg64::Rax, var_slot);
+                self.load_local_r64(Reg64::Rax, var_loc);
                 self.asm.load_rbp_r64(Reg64::Rcx, step_slot);
                 self.asm.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
-                self.asm.store_rbp_r64(var_slot, Reg64::Rax);
+                self.store_local_r64(var_loc, Reg64::Rax);
                 let jmp_back = self.asm.jmp_rel32_placeholder();
                 self.asm.patch_rel32(jmp_back, loop_head);
 
@@ -922,7 +1162,7 @@ impl<'a> FnCompiler<'a> {
                         self.asm.cvttsd2si_rax_xmm0();
                     }
                 }
-                self.asm.leave_ret();
+                self.emit_epilogue();
                 Ok(())
             }
             Stmt::ExprStmt { expr } => {
@@ -935,27 +1175,36 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    fn coerce_and_store(&mut self, slot: i32, got_ty: PolyType, target_ty: PolyType) {
+    fn coerce_and_store(&mut self, loc: LocalLoc, got_ty: PolyType, target_ty: PolyType) {
         if target_ty.is_float() {
             if !got_ty.is_float() {
                 self.asm.cvtsi2sd_xmm0_rax();
             }
-            self.asm.store_rbp_xmm(slot, 0);
+            match loc {
+                LocalLoc::Stack(slot) => self.asm.store_rbp_xmm(slot, 0),
+                LocalLoc::Reg(r) => {
+                    self.asm.movq_rax_xmm0();
+                    self.asm.mov_r64_r64(r, Reg64::Rax);
+                }
+            }
         } else {
             if got_ty.is_float() {
                 self.asm.cvttsd2si_rax_xmm0();
             }
-            self.asm.store_rbp_r64(slot, Reg64::Rax);
+            self.store_local_r64(loc, Reg64::Rax);
         }
     }
 
     fn compile_cond_to_rax(&mut self, cond: &Expr) -> Result<()> {
         let ty = self.compile_expr(cond)?;
         if ty.is_float() {
-            // rax = (xmm0 != 0.0)
+            // IEEE-754 truthiness: xmm0 != 0.0 || isnan(xmm0) => ZF=0 || PF=1
             self.asm.emit(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1, xmm1
             self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-            self.asm.emit(&[0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]); // setne al; movzx rax, al
+            self.asm.emit(&[0x0F, 0x95, 0xC0]); // setne al
+            self.asm.emit(&[0x0F, 0x9A, 0xC2]); // setp dl
+            self.asm.emit(&[0x08, 0xD0]); // or al, dl
+            self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
         }
         Ok(())
     }
@@ -978,14 +1227,20 @@ impl<'a> FnCompiler<'a> {
                 Ok(PolyType::Bool)
             }
             Expr::Var { name } => {
-                let (slot, ty) = *self.locals.get(name).ok_or_else(|| {
+                let (loc, ty) = *self.locals.get(name).ok_or_else(|| {
                     PolyglotError::CodegenError(format!("unknown variable '{name}'"))
                 })?;
                 if ty.is_float() {
-                    self.asm.load_rbp_xmm(0, slot);
+                    match loc {
+                        LocalLoc::Stack(slot) => self.asm.load_rbp_xmm(0, slot),
+                        LocalLoc::Reg(r) => {
+                            self.asm.mov_r64_r64(Reg64::Rax, r);
+                            self.asm.movq_xmm0_rax();
+                        }
+                    }
                     Ok(PolyType::F64)
                 } else {
-                    self.asm.load_rbp_r64(Reg64::Rax, slot);
+                    self.load_local_r64(Reg64::Rax, loc);
                     Ok(ty)
                 }
             }
@@ -1006,9 +1261,13 @@ impl<'a> FnCompiler<'a> {
                     }
                     UnaryOp::Not => {
                         if ty.is_float() {
+                            // IEEE-754 `!x`: true iff x == 0.0 && !isnan(x) => ZF=1 && PF=0
                             self.asm.emit(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1, xmm1
                             self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                            self.asm.emit(&[0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                            self.asm.emit(&[0x0F, 0x94, 0xC0]); // sete al
+                            self.asm.emit(&[0x0F, 0x9B, 0xC2]); // setnp dl
+                            self.asm.emit(&[0x20, 0xD0]); // and al, dl
+                            self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
                         } else {
                             self.asm.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
                             self.asm.emit(&[0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]); // sete al; movzx rax, al
@@ -1339,7 +1598,7 @@ impl<'a> FnCompiler<'a> {
                 for (arg, &pty) in args.iter().zip(param_tys.iter()) {
                     let got = self.compile_expr(arg)?;
                     let slot = self.alloc_slot();
-                    self.coerce_and_store(slot, got, pty);
+                    self.coerce_and_store(LocalLoc::Stack(slot), got, pty);
                     arg_slots.push((slot, pty));
                 }
                 // Load args into System V AMD64 ABI registers (up to 6 int + 8 float)
@@ -1401,6 +1660,7 @@ pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact
     let mut asm = X86Asm::default();
     let mut symbols: HashMap<String, usize> = HashMap::new();
     let mut call_patches: Vec<(usize, String)> = Vec::new();
+    let mut total_regs_allocated = 0usize;
 
     for f in &opt_mod.functions {
         // Align each function entry to 16 bytes with NOPs (0x90)
@@ -1409,10 +1669,14 @@ pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact
         }
         let start_off = asm.pos();
         symbols.insert(f.name.clone(), start_off);
+        let reg_plan = plan_register_allocations(f, &fn_sigs);
+        total_regs_allocated += reg_plan.len();
         let mut fc = FnCompiler {
             asm: &mut asm,
             fn_sigs: &fn_sigs,
             call_patches: &mut call_patches,
+            reg_plan,
+            saved_callee_regs: Vec::new(),
             locals: HashMap::new(),
             next_slot: 0,
             loops: Vec::new(),
@@ -1439,6 +1703,7 @@ pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact
         code_sha256,
         compile_us: t0.elapsed().as_micros() as u64,
         opt_folds,
+        regs_allocated: total_regs_allocated,
         external_tools_invoked: Vec::new(),
     })
 }
@@ -1558,6 +1823,7 @@ def dot_f64(a: list[float], b: list[float], n: int) -> float:
         let m = parse_python("py_zero_test", py).expect("parse python");
         let art = compile_module_to_x86_64(&m).expect("compile zero-llvm x86_64");
         assert!(art.external_tools_invoked.is_empty());
+        assert!(art.regs_allocated >= 2, "expected linear-scan regalloc to promote hot vars, got {}", art.regs_allocated);
         let jit = NativeJitModule::from_artifact(&art).expect("jit map");
 
         unsafe {

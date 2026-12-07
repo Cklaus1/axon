@@ -42,7 +42,7 @@ pub struct ZeroLegacyReceipt {
 /// the decimal `i64` result to stdout via raw `SYS_write`, and exiting via `SYS_exit_group`.
 fn emit_start_trampoline(
     entry_offset_after_start: usize,
-    ret_is_float: bool,
+    ret_type: Option<crate::ir::PolyType>,
     print_i64_stdout: bool,
 ) -> (Vec<u8>, usize) {
     let mut asm = X86Asm::default();
@@ -50,9 +50,13 @@ fn emit_start_trampoline(
     asm.emit(&[0x48, 0x83, 0xE4, 0xF0]);
     // Placeholder `call rel32` to entry function
     let call_patch = asm.call_rel32_placeholder();
-    if ret_is_float {
-        // Convert float/double return in XMM0 to i64 in RAX
-        asm.cvttsd2si_rax_xmm0();
+    if let Some(rt) = ret_type {
+        if rt == crate::ir::PolyType::F32 {
+            asm.cvtss2sd_xmm0();
+            asm.cvttsd2si_rax_xmm0();
+        } else if rt.is_float() {
+            asm.cvttsd2si_rax_xmm0();
+        }
     }
 
     if print_i64_stdout {
@@ -142,12 +146,8 @@ pub fn build_static_elf64_bytes(
 
     // Pad header region to 128 bytes (16-byte aligned code start)
     let code_file_off = 128usize;
-    let ret_is_float = art
-        .ret_types
-        .get(entry_symbol)
-        .map(|t| t.is_float())
-        .unwrap_or(false);
-    let (tramp, _tramp_len) = emit_start_trampoline(entry_off, ret_is_float, print_i64_stdout);
+    let ret_type = art.ret_types.get(entry_symbol).copied();
+    let (tramp, _tramp_len) = emit_start_trampoline(entry_off, ret_type, print_i64_stdout);
     let total_size = code_file_off + tramp.len() + art.code.len();
     let entry_vaddr = ELF_BASE_VADDR + code_file_off as u64;
 

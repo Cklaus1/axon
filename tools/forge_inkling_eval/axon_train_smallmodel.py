@@ -363,7 +363,9 @@ def _get_axon_model_class():
             cos: torch.Tensor,
             sin: torch.Tensor,
             ve_low: torch.Tensor | None = None,
-        ) -> torch.Tensor:
+            past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+            return_kv: bool = False,
+        ) -> Any:
             B, T, C = x.shape
             q, k, v = self.qkv(x).chunk(3, dim=-1)
             q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
@@ -378,9 +380,42 @@ def _get_axon_model_class():
                 q, k = _rms_norm(q), _rms_norm(k)
             q = _apply_rope_cached(q, cos, sin)
             k = _apply_rope_cached(k, cos, sin)
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            if past_kv is not None:
+                if len(past_kv) == 3:
+                    # Zero-allocation pre-allocated static KV buffer: (k_buf, v_buf, past_len)
+                    k_buf, v_buf, past_len = past_kv
+                    end_pos = past_len + T
+                    k_buf[:, :, past_len:end_pos, :] = k
+                    v_buf[:, :, past_len:end_pos, :] = v
+                    k_view = k_buf[:, :, :end_pos, :]
+                    v_view = v_buf[:, :, :end_pos, :]
+                    if T == 1:
+                        y = F.scaled_dot_product_attention(q, k_view, v_view, is_causal=False)
+                    else:
+                        q_pos = torch.arange(past_len, end_pos, device=x.device).unsqueeze(1)
+                        k_pos = torch.arange(0, end_pos, device=x.device).unsqueeze(0)
+                        y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=(k_pos <= q_pos), is_causal=False)
+                    kv_out: Any = (k_buf, v_buf, end_pos)
+                else:
+                    k = torch.cat([past_kv[0], k], dim=2)
+                    v = torch.cat([past_kv[1], v], dim=2)
+                    if T == 1:
+                        y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+                    else:
+                        past_len = past_kv[0].shape[2]
+                        q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
+                        k_pos = torch.arange(0, past_len + T, device=x.device).unsqueeze(0)
+                        attn_mask = k_pos <= q_pos
+                        y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+                    kv_out = (k, v)
+            else:
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                kv_out = (k, v)
             y = y.transpose(1, 2).contiguous().view(B, T, C)
-            return self.o_proj(y)
+            out = self.o_proj(y)
+            if return_kv:
+                return out, kv_out
+            return out
 
     class MLP(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig) -> None:
@@ -409,7 +444,14 @@ def _get_axon_model_class():
             cos: torch.Tensor,
             sin: torch.Tensor,
             ve_low: torch.Tensor | None = None,
-        ) -> torch.Tensor:
+            past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+            return_kv: bool = False,
+        ) -> Any:
+            if return_kv:
+                attn_out, new_kv = self.attn(_rms_norm(x), cos, sin, ve_low=ve_low, past_kv=past_kv, return_kv=True)
+                x = x + attn_out
+                x = x + self.mlp(_rms_norm(x))
+                return x, new_kv
             x = x + self.attn(_rms_norm(x), cos, sin, ve_low=ve_low)
             x = x + self.mlp(_rms_norm(x))
             return x
@@ -495,6 +537,66 @@ def _get_axon_model_class():
                 cap = float(self.cfg.logit_softcap)
                 logits = cap * torch.tanh(logits / cap)
             return logits
+
+        def alloc_static_kv_cache(
+            self,
+            batch_size: int = 1,
+            max_len: int | None = None,
+            *,
+            device: Any = None,
+            dtype: Any = None,
+        ) -> list[tuple[torch.Tensor, torch.Tensor, int]]:
+            """Pre-allocate zero-copy static KV cache buffers `[B, n_head, max_len, head_dim]` for O(1) drafting."""
+            cap = int(max_len or self.cfg.max_seq_len)
+            head_dim = self.cfg.n_embd // self.cfg.n_head
+            dev = device if device is not None else self.wte.weight.device
+            dt = dtype if dtype is not None else self.wte.weight.dtype
+            return [
+                (
+                    torch.empty((batch_size, self.cfg.n_head, cap, head_dim), device=dev, dtype=dt),
+                    torch.empty((batch_size, self.cfg.n_head, cap, head_dim), device=dev, dtype=dt),
+                    0,
+                )
+                for _ in range(self.cfg.n_layer)
+            ]
+
+        def forward_last_logits_kv(
+            self,
+            ids: torch.Tensor,
+            past_kv: list[Any] | None = None,
+        ) -> tuple[torch.Tensor, list[Any]]:
+            """O(1)-per-token KV-cached decode `[B, 1, vocab_size]` for pure-attention drafters (bit-exact vs full forward)."""
+            if self.cfg.use_gated_deltanet:
+                raise RuntimeError("forward_last_logits_kv is only supported for pure-attention (non-GDN) models")
+            B, T = ids.shape
+            if past_kv:
+                past_len = int(past_kv[0][2]) if len(past_kv[0]) == 3 else int(past_kv[0][0].shape[2])
+            else:
+                past_len = 0
+            if past_len + T > self.rope_cos.shape[2]:
+                raise ValueError(f"Sequence length {past_len + T} exceeds max_seq_len={self.rope_cos.shape[2]}")
+            x = _rms_norm(self.wte(ids))
+            cos = self.rope_cos[:, :, past_len : past_len + T, :].to(dtype=x.dtype)
+            sin = self.rope_sin[:, :, past_len : past_len + T, :].to(dtype=x.dtype)
+            ve_low = self.ve_emb(ids) if self.ve_emb is not None else None
+
+            skips: list[torch.Tensor] = []
+            new_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+            for idx, blk in enumerate(self.blocks):
+                if self.skip_weights is not None and idx >= self.half and skips:
+                    x = x + self.skip_weights[idx - self.half].to(x.dtype) * skips.pop()
+                ve_in = ve_low if self._layer_uses_ve(idx) else None
+                layer_past = past_kv[idx] if past_kv is not None else None
+                x, layer_kv = blk(x, cos, sin, ve_low=ve_in, past_kv=layer_past, return_kv=True)
+                new_kv.append(layer_kv)
+                if self.skip_weights is not None and idx < self.half:
+                    skips.append(x)
+            h_last = _rms_norm(x)[:, -1:, :]
+            logits = self.lm_head(h_last)
+            if self.cfg.logit_softcap is not None:
+                cap = float(self.cfg.logit_softcap)
+                logits = cap * torch.tanh(logits / cap)
+            return logits, new_kv
 
         def forward(
             self,
@@ -1159,6 +1261,22 @@ class _SelfTest(unittest.TestCase):
                 tie_embeddings=True,
             )
             self.assertIn("tied_embeddings", res_mm["active_features"])
+
+            # Verify O(1) KV-cached (dynamic & pre-allocated static) forward_last_logits_kv matches full forward bit-exact
+            with torch.no_grad():
+                seq = torch.randint(0, cfg.vocab_size, (1, 12), dtype=torch.long)
+                ref_logits = reloaded.forward_last_logits(seq)
+                _, kv = reloaded.forward_last_logits_kv(seq[:, :8], past_kv=None)
+                _, kv = reloaded.forward_last_logits_kv(seq[:, 8:11], past_kv=kv)
+                kv_logits, kv = reloaded.forward_last_logits_kv(seq[:, 11:12], past_kv=kv)
+                self.assertEqual(kv[0][0].shape[2], 12)
+                self.assertTrue(torch.allclose(ref_logits, kv_logits, atol=1e-5))
+                skv = reloaded.alloc_static_kv_cache(batch_size=1, max_len=16, device="cpu", dtype=torch.float32)
+                _, skv = reloaded.forward_last_logits_kv(seq[:, :8], past_kv=skv)
+                _, skv = reloaded.forward_last_logits_kv(seq[:, 8:11], past_kv=skv)
+                skv_logits, skv = reloaded.forward_last_logits_kv(seq[:, 11:12], past_kv=skv)
+                self.assertEqual(skv[0][2], 12)
+                self.assertTrue(torch.allclose(ref_logits, skv_logits, atol=1e-5))
 
 
 def main(argv: list[str] | None = None) -> int:

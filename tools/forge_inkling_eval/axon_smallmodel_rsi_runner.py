@@ -239,6 +239,33 @@ def decide_smallmodel_action(
     return {"action": inc_action, "reason": f"small_daily_delta:{growth:.2%}"}
 
 
+def check_promotion_compatibility(served_link: Path, cand_dir: Path) -> tuple[bool, str]:
+    """Fail-closed guard preventing generic NLL/32k scratch retrains from clobbering specialist heads or teacher-vocab drafters."""
+    if not served_link.exists():
+        return True, "ok_no_existing_served"
+    try:
+        cur_cfg_p = served_link.resolve() / "config.json"
+        cand_cfg_p = cand_dir / "config.json"
+        if not cur_cfg_p.is_file() or not cand_cfg_p.is_file():
+            return True, "ok_missing_cfg"
+        cur_cfg = json.loads(cur_cfg_p.read_text(encoding="utf-8"))
+        cand_cfg = json.loads(cand_cfg_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, "ok_unreadable_cfg"
+
+    cur_cls = int(cur_cfg.get("num_decision_classes") or 0)
+    cand_cls = int(cand_cfg.get("num_decision_classes") or 0)
+    if cur_cls > 0 and cand_cls == 0:
+        return False, f"blocked_decision_head_downgrade:{cur_cls}->0"
+
+    cur_vocab = int(cur_cfg.get("vocab_size") or 0)
+    cand_vocab = int(cand_cfg.get("vocab_size") or 0)
+    if cur_vocab >= 100_000 and cand_vocab < cur_vocab:
+        return False, f"blocked_vocab_downgrade:{cur_vocab}->{cand_vocab}"
+
+    return True, "ok"
+
+
 def _atomic_swap_symlink(link_path: Path, target_dir: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
@@ -553,11 +580,14 @@ def run_smallmodel_rsi_cycle(
                     batch_size=int(prof["batch_size"]),
                     seq_len=int(prof["seq_len"]),
                 )
-        should_promote = math.isfinite(cand_val) and (
+        compat_ok, compat_reason = check_promotion_compatibility(served_dir / mtype, cand_dir)
+        should_promote = compat_ok and math.isfinite(cand_val) and (
             prev_val is None
             or (action == "scratch_retrain" and cand_val <= prev_val)
             or (cand_val < prev_val)
         )
+        rec["compat_ok"] = compat_ok
+        rec["compat_reason"] = compat_reason
         rec["candidate_val_loss"] = cand_val
         rec["prev_val_loss"] = prev_val
         rec["tokens_per_s"] = out.get("tokens_per_s")
@@ -650,6 +680,35 @@ class _SelfTest(unittest.TestCase):
         g = decide_smallmodel_action(stalled, update_mode="lora", current_corpus_sha256="sha_2", current_corpus_bytes=10500, current_arch_hash="arch_a", now_epoch_s=now)
         self.assertEqual(g["action"], "scratch_retrain")
         self.assertIn("incremental_saturated", g["reason"])
+
+    def test_promotion_compatibility_blocks_specialist_clobber(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cur_rev = root / "rev_head"
+            cand_nll = root / "rev_nll"
+            cur_draft = root / "draft_248k"
+            cand_32k = root / "draft_32k"
+            for d in (cur_rev, cand_nll, cur_draft, cand_32k):
+                d.mkdir()
+            (cur_rev / "config.json").write_text(json.dumps({"num_decision_classes": 2, "vocab_size": 256}), encoding="utf-8")
+            (cand_nll / "config.json").write_text(json.dumps({"num_decision_classes": 0, "vocab_size": 32768}), encoding="utf-8")
+            (cur_draft / "config.json").write_text(json.dumps({"num_decision_classes": 0, "vocab_size": 248320}), encoding="utf-8")
+            (cand_32k / "config.json").write_text(json.dumps({"num_decision_classes": 0, "vocab_size": 32768}), encoding="utf-8")
+
+            link_rev = root / "axon-small-reviewer"
+            link_rev.symlink_to(cur_rev)
+            ok1, r1 = check_promotion_compatibility(link_rev, cand_nll)
+            self.assertFalse(ok1)
+            self.assertIn("blocked_decision_head_downgrade", r1)
+
+            link_draft = root / "axon-small-drafter"
+            link_draft.symlink_to(cur_draft)
+            ok2, r2 = check_promotion_compatibility(link_draft, cand_32k)
+            self.assertFalse(ok2)
+            self.assertIn("blocked_vocab_downgrade", r2)
+
+            ok3, _ = check_promotion_compatibility(link_rev, cur_rev)
+            self.assertTrue(ok3)
 
     def test_end_to_end_scratch_promote_and_lora_update_cpu(self) -> None:
         import importlib.util

@@ -839,6 +839,7 @@ def run_contained(
     policy: ContainmentPolicy,
     *,
     prefer_native: bool = True,
+    zero_legacy: bool = False,
     polyglot_bin: Path = DEFAULT_POLYGLOT_BIN,
     out_receipt: Path | None = None,
 ) -> dict[str, Any]:
@@ -891,7 +892,45 @@ def run_contained(
             raise RuntimeError("TOCTOU detected: source file changed during @[contained] audit")
         bin_path = Path(td) / "contained_bin"
         ran_native = False
-        if prefer_native and lang in ("python", "typescript") and polyglot_bin.is_file() and not audit["detected_capabilities"]:
+        zero_legacy_receipt: dict[str, Any] | None = None
+        if zero_legacy and lang in ("python", "typescript") and polyglot_bin.is_file() and not audit["detected_capabilities"]:
+            try:
+                zproc = subprocess.run(
+                    [str(polyglot_bin), "zero-build", str(audited_copy), "-o", str(bin_path), "--print-i64"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                zproc = None
+            if zproc is not None and zproc.returncode == 0 and bin_path.is_file() and bin_path.stat().st_size < 1_000_000:
+                try:
+                    zero_legacy_receipt = json.loads(zproc.stdout or "{}")
+                except ValueError:
+                    zero_legacy_receipt = None
+                binary_sha256 = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+                try:
+                    rproc = subprocess.run(
+                        [str(bin_path)],
+                        env=safe_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=policy.timeout_s,
+                        preexec_fn=_limit_child_resources(policy.max_mem_mb, policy.timeout_s, apply_rlimit_as=True),
+                        check=False,
+                    )
+                    rc = rproc.returncode
+                    stdout_s = rproc.stdout or ""
+                    stderr_s = rproc.stderr or ""
+                    mode = "axon_zero_legacy_elf64"
+                except subprocess.TimeoutExpired as exc:
+                    rc = 124
+                    stdout_s = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+                    stderr_s = f"[E1003] contained zero-legacy execution timed out after {policy.timeout_s}s"
+                    mode = "axon_zero_legacy_elf64_timeout"
+                ran_native = True
+        if not ran_native and prefer_native and lang in ("python", "typescript") and polyglot_bin.is_file() and not audit["detected_capabilities"]:
             try:
                 bproc = subprocess.run(
                     [str(polyglot_bin), "build", "--bin", "-O", "3", "-o", str(bin_path), str(audited_copy)],
@@ -1022,6 +1061,7 @@ def run_contained(
         "stderr": stderr_s[:2000],
         "stdout_sha256": _sha256_str(stdout_s),
         "binary_sha256": binary_sha256,
+        "zero_legacy_receipt": zero_legacy_receipt,
         "violations": [],
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     })
@@ -1184,6 +1224,26 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(r_ok["stdout"].strip(), "999000")
             self.assertTrue(verify_receipt(r_ok))
 
+            # 5. Wave 20: Zero-Legacy static ELF64 path (0 LLVM, 0 clang, 0 lld, 0 glibc)
+            if DEFAULT_POLYGLOT_BIN.is_file():
+                zero_py = root / "zero_compute.py"
+                zero_py.write_text(
+                    "def main() -> int:\n"
+                    "    s: int = 0\n"
+                    "    for i in range(100):\n"
+                    "        s = s + i * 2\n"
+                    "    return s\n",
+                    encoding="utf-8",
+                )
+                r_zero = run_contained(zero_py, strict, zero_legacy=True)
+                self.assertFalse(r_zero["blocked_pre_exec"])
+                self.assertEqual(r_zero["exit_code"], 0)
+                self.assertEqual(r_zero["mode"], "axon_zero_legacy_elf64")
+                self.assertEqual(r_zero["stdout"].strip(), "9900")
+                self.assertEqual(r_zero["zero_legacy_receipt"]["external_tools_invoked"], [])
+                self.assertEqual(r_zero["zero_legacy_receipt"]["dynamic_libs"], [])
+                self.assertTrue(verify_receipt(r_zero))
+
 
 def _parse_csv_list(val: str) -> tuple[str, ...]:
     s = (val or "").strip()
@@ -1202,6 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exec", dest="exec_allow", default="none", help="Comma-separated allowed executables or 'none'")
     ap.add_argument("--allow-env", action="store_true")
     ap.add_argument("--no-native", action="store_true", help="Disable axon-polyglot native ELF fast path")
+    ap.add_argument("--zero-legacy", action="store_true", help="Compile & run via zero-LLVM/zero-glibc static ELF64 backend")
     ap.add_argument("--timeout", type=float, default=15.0)
     ap.add_argument("--max-mem-mb", type=int, default=512)
     ap.add_argument("--out-receipt", type=Path, default=None)
@@ -1231,7 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
         res = audit_file(args.file, policy)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
-    rec = run_contained(args.file, policy, prefer_native=not args.no_native, out_receipt=args.out_receipt)
+    rec = run_contained(args.file, policy, prefer_native=not args.no_native, zero_legacy=args.zero_legacy, out_receipt=args.out_receipt)
     if args.json:
         print(json.dumps(rec, indent=2))
     else:

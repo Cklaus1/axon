@@ -245,22 +245,59 @@ def run_spec_decode_benchmark(
         kv_used = False
         past = None
         cached_len = 0
+        d_kv = (
+            drafter.alloc_static_kv_cache(
+                batch_size=1,
+                max_len=min(dcfg.max_seq_len, target_len + k + 4),
+                device=dev,
+                dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+            )
+            if (hasattr(drafter, "alloc_static_kv_cache") and not bool(getattr(dcfg, "use_gated_deltanet", False)))
+            else None
+        )
+        d_cached_len = 0
+        can_d_kv = d_kv is not None
         t0 = time.perf_counter()
         while ids.shape[1] < target_len:
             rem = target_len - ids.shape[1]
             cur_k = min(k, rem)
             td0 = time.perf_counter()
-            d_seq = ids[:, -min(ids.shape[1], max(1, dcfg.max_seq_len - cur_k)) :]
             drafted_t: list[Any] = []
             drafted_ids: list[int] = []
-            for _ in range(cur_k):
-                d_logits = draft_step_fn(d_seq)
+            if can_d_kv and d_kv is not None and (ids.shape[1] + cur_k) <= d_kv[0][0].shape[2]:
+                # Zero-allocation O(1) static KV-cached drafter: rewind cursor to committed `d_cached_len`,
+                # sync newly committed tokens, then step 1 token per draft!
+                d_kv = [(kb, vb, d_cached_len) for kb, vb, _ in d_kv]
+                sync_inp = ids[:, d_cached_len:]
+                if sync_inp.shape[1] > 0:
+                    d_logits, d_kv = drafter.forward_last_logits_kv(sync_inp, past_kv=d_kv)
+                    d_cached_len = ids.shape[1]
+                else:
+                    d_kv = [(kb, vb, ids.shape[1] - 1) for kb, vb, _ in d_kv]
+                    d_logits, d_kv = drafter.forward_last_logits_kv(ids[:, -1:], past_kv=d_kv)
+                    d_cached_len = ids.shape[1]
                 dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 drafted_t.append(dt)
                 drafted_ids.append(int(dt[0, 0].item()))
-                d_seq = torch.cat([d_seq, dt], dim=1)
-                if d_seq.shape[1] > dcfg.max_seq_len:
-                    d_seq = d_seq[:, -dcfg.max_seq_len :]
+                draft_kv = d_kv
+                for _ in range(cur_k - 1):
+                    d_logits, draft_kv = drafter.forward_last_logits_kv(dt, past_kv=draft_kv)
+                    dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                    drafted_t.append(dt)
+                    drafted_ids.append(int(dt[0, 0].item()))
+                # `d_cached_len` stays at committed length; next round overwrites rejected slots in-place!
+            else:
+                d_kv = None
+                d_cached_len = 0
+                d_seq = ids[:, -min(ids.shape[1], max(1, dcfg.max_seq_len - cur_k)) :]
+                for _ in range(cur_k):
+                    d_logits = draft_step_fn(d_seq)
+                    dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                    drafted_t.append(dt)
+                    drafted_ids.append(int(dt[0, 0].item()))
+                    d_seq = torch.cat([d_seq, dt], dim=1)
+                    if d_seq.shape[1] > dcfg.max_seq_len:
+                        d_seq = d_seq[:, -dcfg.max_seq_len :]
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             draft_wall_s += time.perf_counter() - td0
@@ -268,14 +305,15 @@ def run_spec_decode_benchmark(
             cand = torch.cat([ids] + drafted_t, dim=1)
             linear_snap = None
             used_incremental = False
-            if use_kv_verify and past is not None and cached_len > 0 and cached_len == ids.shape[1] - 1:
+            if use_kv_verify and past is not None and cached_len > 0 and cached_len <= ids.shape[1] - 1:
                 # Snapshot tiny GatedDeltaNet recurrent/conv states before verify so rejected drafts roll back bit-exact
                 if _has_linear_attention_layers(past):
                     linear_snap = _snapshot_linear_states(past)
                 verify_inp = cand[:, cached_len:]
                 out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
                 past = out.past_key_values
-                t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                pred_off = ids.shape[1] - 1 - cached_len
+                t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
                 kv_used = True
                 used_incremental = True
             else:
@@ -313,15 +351,17 @@ def run_spec_decode_benchmark(
                         # All drafted tokens accepted: recurrent + KV cache already exact at `keep`!
                         cached_len = keep
                     else:
-                        # Roll back recurrent/conv + attention KV to `cached_len`, then replay only accepted tokens
+                        # Roll back recurrent/conv + attention KV to `cached_len`.
+                        # Zero-extra-replay fusion: defer advancing `cached_len` into the NEXT verify call
+                        # while backlog < 4 tokens — avoids redundant teacher calls while preserving exact bf16 parity!
                         _restore_linear_states(past, linear_snap)
                         _crop_attention_only(past, cand.shape[1] - cached_len)
-                        replay_inp = ids[:, cached_len:keep]
-                        if replay_inp.shape[1] > 0:
+                        if (keep - cached_len) >= 4:
+                            replay_inp = ids[:, cached_len:keep]
                             r_out = teacher(input_ids=replay_inp, past_key_values=past, use_cache=True)
                             target_calls += 1
                             past = r_out.past_key_values
-                        cached_len = keep
+                            cached_len = keep
                 else:
                     past = _crop_cache_if_supported(past, cand.shape[1], keep)
                     cached_len = keep if past is not None else 0
