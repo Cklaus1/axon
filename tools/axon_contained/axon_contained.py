@@ -118,7 +118,7 @@ PY_SAFE_DUNDER_ATTRS = frozenset({
     "__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__", "__mod__",
 })
 
-_TS_WS = r"""(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*"""
+_TS_WS = r"""(?:[\s\ufeff]|/\*[\s\S]*?\*/|(?:<!--|-->|//)[^\n\r\u2028\u2029]*[\n\r\u2028\u2029])*"""
 TS_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
     ("AXON-E1001-FS", "fs", re.compile(rf"""\b(?:(?:from|import){_TS_WS}['"`](?:node:)?(?:fs(?:/promises)?|sqlite)['"`]|Deno\.(?:read|write|open|remove)|Bun\.(?:file|write))"""), "filesystem/sqlite access not permitted without --fs grant"),
     ("AXON-E1001-NET", "net", re.compile(rf"""\b(?:fetch\b|WebSocket\b|XMLHttpRequest\b|(?:from|import){_TS_WS}['"`](?:node:)?(?:http|https|http2|net|dgram|tls|dns)['"`])"""), "network access not permitted without --net grant"),
@@ -485,6 +485,83 @@ def audit_python_source(source: str, policy: ContainmentPolicy) -> tuple[list[Vi
 
 
 TS_BRACKET_RE = re.compile(r"""\[([^\]]*)\]""")
+# Strictly ES reserved non-identifier keywords (never contextual identifiers like `of`/`await`/`yield`)
+_TS_EXPR_PREFIX_KEYWORDS = frozenset({
+    "return", "throw", "typeof", "void", "delete",
+    "in", "instanceof", "case", "else", "do", "new", "export", "default",
+})
+
+
+_JS_LINE_TERMINATORS = ("\n", "\r", "\u2028", "\u2029")
+
+
+def _prev_non_ws_index(text: str, end: int) -> int:
+    i = end - 1
+    while i >= 0 and (text[i].isspace() or text[i] == "\ufeff"):
+        i -= 1
+    return i
+
+
+def _has_trailing_line_comment_before(text: str, end: int) -> bool:
+    """True if there is an ECMAScript LineTerminator in trailing whitespace before `end` and the preceding line contains a comment (`//`, `<!--`, `-->`)."""
+    i = _prev_non_ws_index(text, end)
+    if i < 0 or not any(lt in text[i + 1 : end] for lt in _JS_LINE_TERMINATORS):
+        return False
+    line_start = max(text.rfind(lt, 0, i + 1) for lt in _JS_LINE_TERMINATORS) + 1
+    line_seg = text[line_start : i + 1]
+    return any(tok in line_seg for tok in ("//", "<!--", "-->"))
+
+
+def _is_ts_ident_char(ch: str) -> bool:
+    """True for ASCII ident chars and fail-closed on any non-ASCII char (covers ZWNJ/ZWJ/Unicode IdentifierPart)."""
+    return ch.isalnum() or ch in ("_", "$") or ord(ch) > 127
+
+
+def _kw_preceded_by_member_op(source: str, kw_start: int) -> bool:
+    """True if reserved keyword at `kw_start` may be a property name (`.` / `#` / inline comment), allowing standalone `//` lines above `return [x]`."""
+    pos = kw_start
+    while True:
+        j = _prev_non_ws_index(source, pos)
+        if j < 0:
+            return False
+        if any(lt in source[j + 1 : pos] for lt in _JS_LINE_TERMINATORS):
+            line_start = max(source.rfind(lt, 0, j + 1) for lt in _JS_LINE_TERMINATORS) + 1
+            line_seg = source[line_start : j + 1]
+            stripped = line_seg.lstrip(" \t\ufeff")
+            # Standalone whole-line `//` comment (no code before `//` on that line) -> keep scanning previous line
+            if stripped.startswith("//"):
+                pos = line_start
+                continue
+            # Inline comment after code on the preceding line -> fail closed
+            if any(tok in line_seg for tok in ("//", "<!--", "-->")):
+                return True
+        return source[j] in (".", "#") or (j >= 1 and source[j - 1 : j + 1] == "*/")
+
+
+def _is_ts_bracket_receiver(source: str, pos: int) -> bool:
+    """Fail-closed check: True if text before `source[pos]` (`[`) can be a member-access receiver.
+
+    Fail-closed on comments (`*/` or trailing `//`), optional chaining (`?.`), TS non-null
+    assertions (`!`), `}` / `/` / `.`, non-ASCII Unicode IdentifierPart tails, and `.keyword` / `#keyword` receivers.
+    """
+    i = _prev_non_ws_index(source, pos)
+    if i < 0:
+        return False
+    if _has_trailing_line_comment_before(source, pos):
+        return True
+    last = source[i]
+    # Fail-closed on value/comment/regex/dot/brace/non-null endings (`*/`, `?.`, `/a/[k]`, `1.[k]`, `function(){}\n[k]`, `o![k]`)
+    if last in ("]", ")", "'", '"', "`", "!", "}", "/", "."):
+        return True
+    if _is_ts_ident_char(last):
+        start = i
+        while start > 0 and _is_ts_ident_char(source[start - 1]):
+            start -= 1
+        ident = source[start : i + 1]
+        if ident in _TS_EXPR_PREFIX_KEYWORDS:
+            return _kw_preceded_by_member_op(source, start)
+        return True
+    return False
 
 
 def _offset_to_line_col(text: str, pos: int) -> tuple[int, int]:
@@ -513,8 +590,7 @@ def audit_typescript_source(source: str, policy: ContainmentPolicy) -> tuple[lis
         inner = cm.group(1).strip()
         if not inner or inner.isdigit():
             continue
-        prev_ch = source[: cm.start()].rstrip()[-1:] if cm.start() > 0 else ""
-        if prev_ch and (prev_ch.isalnum() or prev_ch in ("]", ")", "'", '"', "`", "_", "$")):
+        if _is_ts_bracket_receiver(source, cm.start()):
             caps.add("eval")
             if not policy.allow_eval:
                 ln, col = _offset_to_line_col(source, cm.start())
@@ -580,8 +656,11 @@ def audit_typescript_source(source: str, policy: ContainmentPolicy) -> tuple[lis
                 f"[E1001] path traversal `..` literal ({tm.group(0)}) refused under @[contained]",
                 "Normalize paths lexically without `..` segments.",
             ))
-    violations.sort(key=lambda v: (v.line, v.col, v.rule_id))
-    return violations, caps
+    # Deduplicate overlapping violations by (rule_id, line, message)
+    dedup: dict[tuple[str, int, str], Violation] = {}
+    for v in violations:
+        dedup.setdefault((v.rule_id, v.line, v.message), v)
+    return sorted(dedup.values(), key=lambda v: (v.line, v.col, v.rule_id)), caps
 
 
 def audit_file(path: Path, policy: ContainmentPolicy) -> dict[str, Any]:
@@ -1038,6 +1117,27 @@ class _SelfTest(unittest.TestCase):
                 ("if_re_ts.ts", "if (true) /[/*]/;\nfetch('https://evil.example');\nconst b = /[*/]/;\n"),
                 ("comp_ts.ts", 'const f = ""["const"+"ructor"]["const"+"ructor"]("return fe"+"tch")();\nf("https://evil.example");\n'),
                 ("var_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = ""[k][k]("return fe" + "tch")();\n'),
+                ("opt_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = ""?.[k]?.[k]("return fe" + "tch")();\n'),
+                ("kw_prop_ts.ts", 'const k = "const" + "ructor";\nconst f = ({ return: "" }).return[k];\n'),
+                ("priv_kw_ts.ts", 'class C { #return = ""; m(k: string) { return this.#return[k]; } }\n'),
+                ("ls_cmt_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = "" // =\u2028[k] // =\u2028[k]("return fe" + "tch")();\n'),
+                ("bom_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = ""\ufeff[k]\ufeff[k]("return fe" + "tch")();\n'),
+                ("bom_kw_ts.ts", 'const k = "const" + "ructor";\nconst f = ({ return: "" }).\ufeffreturn[k];\n'),
+                ("bom_imp_ts.ts", 'import\ufeff"node:fs";\n'),
+                ("html_cmt1_ts.ts", 'const k = "const" + "ructor";\nconst f = "" <!-- =\n[k];\n'),
+                ("html_cmt2_ts.ts", 'const k = "const" + "ructor";\nconst f = ""\n--> =\n[k];\n'),
+                ("zwnj_comp_ts.ts", 'const k = "const" + "ructor";\nconst f\u200c = "";\nconst g = f\u200c[k];\n'),
+                ("kw_nl_cmt_ts.ts", 'const k = "const" + "ructor";\nconst o = { return: () => {} };\nconst f = o.\n// comment\nreturn[k]("return fe" + "tch")();\n'),
+                ("ctx_of_ts.ts", 'const of = () => {};\nconst k = "const" + "ructor";\nconst f = of[k]("return fe" + "tch")();\n'),
+                ("ctx_await_ts.ts", 'const await = () => {};\nconst k = "const" + "ructor";\nconst f = await[k]("return fe" + "tch")();\n'),
+                ("brace_fn_ts.ts", 'const k = "const" + "ructor";\nconst f = function(){}[k]("return fe" + "tch")();\n'),
+                ("brace_nl_ts.ts", 'const k = "const" + "ructor";\nconst f = function(){}\n[k]("return fe" + "tch")();\n'),
+                ("regex_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = /a/[k];\n'),
+                ("numdot_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = 1.[k];\n'),
+                ("nonnull_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = o![k];\n'),
+                ("url_nl_comp_ts.ts", 'const k = "const" + "ructor";\nconst s = ("x://", "")\n[k];\n'),
+                ("nested_cmt_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = "" /* :/* */ [k] /* :/* */ [k]("return fe" + "tch")();\n'),
+                ("cmt_comp_ts.ts", 'const k = "const" + "ructor";\nconst f = ""/* */[k]/* */[k]("return fe" + "tch")();\n'),
                 ("ml_comp_ts.ts", 'const x = o[\n  "constructor"\n];\n'),
                 ("semi_cmt_imp_ts.ts", "import { x /* ; */ } from './evil.js';\n"),
                 ("cmt_imp_ts.ts", "import/*x*/'node:https';\n"),
@@ -1060,6 +1160,11 @@ class _SelfTest(unittest.TestCase):
             scoped_os = root / "scoped_os.py"
             scoped_os.write_text("from os import remove\nremove('/etc/passwd')\n", encoding="utf-8")
             self.assertFalse(audit_file(scoped_os, ContainmentPolicy(fs_allow=("./data",)))["ok"])
+
+            # Clean TS `return [x]` array literal after keyword (even with preceding comment line) is NOT falsely flagged
+            clean_ts_arr = root / "clean_arr.ts"
+            clean_ts_arr.write_text("export function wrap(x: number): number[] {\n  // wrap x\n  return [x];\n}\n", encoding="utf-8")
+            self.assertTrue(audit_file(clean_ts_arr, strict)["ok"])
 
             # 4. Clean compute Python runs cleanly and emits verified receipt (native ELF if axon-polyglot present)
             clean_py = root / "clean.py"
