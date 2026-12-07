@@ -16,6 +16,13 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{PolyglotError, Result};
 use crate::ir::{BinOp, Expr, PolyFunction, PolyModule, PolyType, Stmt, UnaryOp};
+use crate::native_magic_div::{
+    emit_barrett_fast_div_mod, emit_barrett_preheader, emit_signed_magic_div_mod, signed_magic_i64,
+};
+use crate::native_ssa::{
+    allocate_intervals_reuse, egraph_optimize_pure_int_expr, inline_small_callees_general,
+    specialize_const_arg_calls,
+};
 
 /// Compiled x86_64 machine-code artifact emitted with ZERO LLVM / ZERO clang / ZERO external tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,14 +40,20 @@ pub struct NativeX86Artifact {
     pub external_tools_invoked: Vec<String>,
 }
 
-/// Pure-Rust IR optimizer: constant folding, algebraic simplification, strength reduction,
-/// dead-branch elimination, tiny-callee inlining, associative tail-recursion accumulation,
-/// pure if-conversion to `Select`, and loop-invariant code motion (LICM).
+/// Pure-Rust IR optimizer: IPSCCP constant-arg specialization, multi-statement callee inlining,
+/// associative tail-recursion accumulation, immutable constant propagation, E-Graph equality
+/// saturation, constant folding, algebraic simplification, pure if-conversion, and LICM.
 pub fn optimize_poly_module(module: &PolyModule) -> (PolyModule, usize) {
     let mut folds = 0usize;
     let mut out = module.clone();
 
-    // Pass A: Tiny pure single-return callee inlining (zero-overhead helper calls)
+    // Pass 4b: IPSCCP interprocedural constant-argument function specialization
+    specialize_const_arg_calls(&mut out, &mut folds);
+
+    // Pass 4a: General multi-statement callee inliner (<= 40 stmts, single terminal return)
+    inline_small_callees_general(&mut out, 40, &mut folds);
+
+    // Pass A: Tiny pure single-return expression inlining (handles nested call expressions)
     let mut inline_map: HashMap<String, (Vec<String>, Expr)> = HashMap::new();
     for f in &out.functions {
         if f.params.len() <= 4
@@ -73,8 +86,10 @@ pub fn optimize_poly_module(module: &PolyModule) -> (PolyModule, usize) {
         }
     }
 
-    // Pass C: Constant folding, algebraic identities, if-conversion, and LICM
+    // Pass C: Immutable integer constant propagation (unlocks IPSCCP + magic-multiplier division),
+    // constant folding, E-Graph saturation, algebraic identities, if-conversion, and LICM
     for f in &mut out.functions {
+        propagate_immutable_int_consts(&mut f.body, &mut folds);
         let mut int_vars: HashMap<String, bool> = HashMap::new();
         for p in &f.params {
             int_vars.insert(p.name.clone(), p.ty.is_int());
@@ -82,6 +97,123 @@ pub fn optimize_poly_module(module: &PolyModule) -> (PolyModule, usize) {
         f.body = opt_stmts(&f.body, &mut int_vars, &mut folds);
     }
     (out, folds)
+}
+
+fn propagate_immutable_int_consts(body: &mut [Stmt], folds: &mut usize) {
+    let mut const_env: HashMap<String, Expr> = HashMap::new();
+    for s in body.iter() {
+        if let Stmt::VarDecl { name, init: Expr::IntLit { value }, .. } = s {
+            if count_writes_in_stmts(body, name) == 1 {
+                const_env.insert(name.clone(), Expr::IntLit { value: *value });
+            }
+        }
+    }
+    if const_env.is_empty() {
+        return;
+    }
+    let mut active: HashMap<String, Expr> = HashMap::new();
+    fn apply_stmts(stmts: &mut [Stmt], active: &HashMap<String, Expr>, folds: &mut usize) {
+        for s in stmts.iter_mut() {
+            match s {
+                Stmt::VarDecl { init, .. } => {
+                    let next = subst_expr(init, active);
+                    if &next != init {
+                        *init = next;
+                        *folds += 1;
+                    }
+                }
+                Stmt::Assign { value, .. } => {
+                    let next = subst_expr(value, active);
+                    if &next != value {
+                        *value = next;
+                        *folds += 1;
+                    }
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    let ni = subst_expr(index, active);
+                    if &ni != index {
+                        *index = ni;
+                        *folds += 1;
+                    }
+                    let nv = subst_expr(value, active);
+                    if &nv != value {
+                        *value = nv;
+                        *folds += 1;
+                    }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    let nc = subst_expr(cond, active);
+                    if &nc != cond {
+                        *cond = nc;
+                        *folds += 1;
+                    }
+                    apply_stmts(then_body, active, folds);
+                    apply_stmts(else_body, active, folds);
+                }
+                Stmt::While { cond, body } => {
+                    let nc = subst_expr(cond, active);
+                    if &nc != cond {
+                        *cond = nc;
+                        *folds += 1;
+                    }
+                    apply_stmts(body, active, folds);
+                }
+                Stmt::ForRange { var, start, end, step, body } => {
+                    let ns = subst_expr(start, active);
+                    if &ns != start {
+                        *start = ns;
+                        *folds += 1;
+                    }
+                    let ne = subst_expr(end, active);
+                    if &ne != end {
+                        *end = ne;
+                        *folds += 1;
+                    }
+                    if let Some(st) = step {
+                        let nst = subst_expr(st, active);
+                        if &nst != st {
+                            *st = nst;
+                            *folds += 1;
+                        }
+                    }
+                    if active.contains_key(var) {
+                        let mut inner_active = active.clone();
+                        inner_active.remove(var);
+                        apply_stmts(body, &inner_active, folds);
+                    } else {
+                        apply_stmts(body, active, folds);
+                    }
+                }
+                Stmt::Return { value } => {
+                    if let Some(v) = value {
+                        let nv = subst_expr(v, active);
+                        if &nv != v {
+                            *v = nv;
+                            *folds += 1;
+                        }
+                    }
+                }
+                Stmt::ExprStmt { expr } => {
+                    let ne = subst_expr(expr, active);
+                    if &ne != expr {
+                        *expr = ne;
+                        *folds += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for s in body.iter_mut() {
+        if !active.is_empty() {
+            apply_stmts(std::slice::from_mut(s), &active, folds);
+        }
+        if let Stmt::VarDecl { name, .. } = s {
+            if let Some(val) = const_env.get(name) {
+                active.insert(name.clone(), val.clone());
+            }
+        }
+    }
 }
 
 fn expr_node_count(expr: &Expr) -> usize {
@@ -949,11 +1081,19 @@ fn opt_expr(expr: &Expr, int_vars: &HashMap<String, bool>, folds: &mut usize) ->
                 }
                 _ => {}
             }
-            Expr::BinOp {
+            let built = Expr::BinOp {
                 op: *op,
                 lhs: Box::new(l),
                 rhs: Box::new(r),
+            };
+            // Pass 5: Bounded E-Graph equality saturation on provably pure integer expression trees
+            if is_pure_int_expr(&built, int_vars) && expr_node_count(&built) >= 4 {
+                if let Some(eg_opt) = egraph_optimize_pure_int_expr(&built) {
+                    *folds += 1;
+                    return eg_opt;
+                }
             }
+            built
         }
         Expr::Call { callee, args } => Expr::Call {
             callee: callee.clone(),
@@ -1285,18 +1425,22 @@ impl X86Asm {
         }
     }
 
-    /// Emit ModRM + SIB (+ disp8=0 when base is Rbp/R13) for `[base + idx * (1<<scale_bits)]`.
-    fn emit_sib_indexed(&mut self, reg_field: u8, base: Reg64, idx: Reg64, scale_bits: u8) {
+    /// Emit ModRM + SIB (+ disp8 when disp != 0 or base is Rbp/R13) for `[base + idx * (1<<scale_bits) + disp]`.
+    fn emit_sib_indexed_disp(&mut self, reg_field: u8, base: Reg64, idx: Reg64, scale_bits: u8, disp: i8) {
         debug_assert!(idx != Reg64::Rsp);
         let b = base as u8;
         let x = idx as u8;
         let sib = ((scale_bits & 3) << 6) | ((x & 7) << 3) | (b & 7);
-        if (b & 7) == 5 {
-            // Rbp or R13 requires mod=01 + disp8=0 to encode [reg + idx*scale]
-            self.emit(&[0x44 | ((reg_field & 7) << 3), sib, 0x00]);
+        if disp != 0 || (b & 7) == 5 {
+            self.emit(&[0x44 | ((reg_field & 7) << 3), sib, disp as u8]);
         } else {
             self.emit(&[0x04 | ((reg_field & 7) << 3), sib]);
         }
+    }
+
+    /// Emit ModRM + SIB (+ disp8=0 when base is Rbp/R13) for `[base + idx * (1<<scale_bits)]`.
+    fn emit_sib_indexed(&mut self, reg_field: u8, base: Reg64, idx: Reg64, scale_bits: u8) {
+        self.emit_sib_indexed_disp(reg_field, base, idx, scale_bits, 0);
     }
 
     /// `mov dst, [base + idx*8]`
@@ -1557,6 +1701,90 @@ impl X86Asm {
         self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 3);
         self.emit(&[0x58, 0xC1]);
         self.vzeroupper();
+    }
+
+    pub fn vmovupd_load_indexed_disp(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64, disp: i8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 1);
+        self.emit(&[0x10]);
+        self.emit_sib_indexed_disp(dst_ymm, base, idx, 3, disp);
+    }
+
+    pub fn vmovdqu_load_indexed_disp(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64, disp: i8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 2);
+        self.emit(&[0x6F]);
+        self.emit_sib_indexed_disp(dst_ymm, base, idx, 3, disp);
+    }
+
+    /// `vmovups ymm_dst, [base + idx*4 + disp]` (8x f32 unaligned load).
+    pub fn vmovups_load_indexed_disp(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64, disp: i8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 0);
+        self.emit(&[0x10]);
+        self.emit_sib_indexed_disp(dst_ymm, base, idx, 2, disp);
+    }
+
+    /// `vcvtps2pd ymm_dst, [base + idx*4 + disp]` (load 4x f32 and widen exact to 4x f64 in 1 instruction!).
+    pub fn vcvtps2pd_load_indexed_disp(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64, disp: i8) {
+        let b = base as u8;
+        let x = idx as u8;
+        // VEX.256.0F.WIG 5A /r (map_sel=1, w=0, vvvv=0, l=1, pp=0)
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 0);
+        self.emit(&[0x5A]);
+        self.emit_sib_indexed_disp(dst_ymm, base, idx, 2, disp);
+    }
+
+    /// `vpmovsxdq ymm_dst, [base + idx*4 + disp]` (load 4x i32 and sign-extend to 4x i64 in 1 instruction!).
+    pub fn vpmovsxdq_load_indexed_disp(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64, disp: i8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 2, 0, 0, 1, 1);
+        self.emit(&[0x25]);
+        self.emit_sib_indexed_disp(dst_ymm, base, idx, 2, disp);
+    }
+
+    pub fn vxorps_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 0);
+        self.emit(&[0x57, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    pub fn vaddps_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 0);
+        self.emit(&[0x58, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vfmadd231ps dst, a, b` => `dst = a * b + dst` (8x f32 fused multiply-add, W=0).
+    pub fn vfmadd231ps_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (b >> 3) & 1, 2, 0, a, 1, 1);
+        self.emit(&[0xB8, 0xC0 | ((dst & 7) << 3) | (b & 7)]);
+    }
+
+    /// Horizontal sum of 8xf32 lanes in `ymm0` -> scalar f64 in `xmm0` (ends with `vzeroupper`).
+    pub fn hsum_ymm0_f32_to_xmm0_f64(&mut self) {
+        // vextractf128 xmm1, ymm0, 1
+        self.emit_vex3(0, 0, 0, 3, 0, 0, 1, 1);
+        self.emit(&[0x19, 0xC1, 0x01]);
+        // vaddps xmm0, xmm0, xmm1 (L=0, pp=0)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 0);
+        self.emit(&[0x58, 0xC1]);
+        // vmovhlps xmm1, xmm1, xmm0 (L=0, pp=0, vvvv=1, op=0x12, modrm=0xC8)
+        self.emit_vex3(0, 0, 0, 1, 0, 1, 0, 0);
+        self.emit(&[0x12, 0xC8]);
+        // vaddps xmm0, xmm0, xmm1
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 0);
+        self.emit(&[0x58, 0xC1]);
+        // vshufps xmm1, xmm0, xmm0, 1 (L=0, pp=0, vvvv=0, op=0xC6, modrm=0xC8, imm8=1)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 0);
+        self.emit(&[0xC6, 0xC8, 0x01]);
+        // vaddss xmm0, xmm0, xmm1 (L=0, pp=2 F3, op=0x58, modrm=0xC1)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 2);
+        self.emit(&[0x58, 0xC1]);
+        self.vzeroupper();
+        self.cvtss2sd_xmm0();
     }
 
     /// Horizontal sum of 4xi64 lanes in `ymm0` -> scalar i64 in `rax` (clobbers `ymm0, ymm1`, ends with `vzeroupper`).
@@ -1917,13 +2145,6 @@ fn plan_register_allocations(
     );
 
     let min_weight = if is_leaf { 1 } else { 2 };
-    let mut int_cands: Vec<(String, usize)> = weights
-        .iter()
-        .filter(|(name, &w)| w >= min_weight && !float_vars.contains(*name))
-        .map(|(k, &v)| (k.clone(), v))
-        .collect();
-    int_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
     let mut plan: HashMap<String, LocalLoc> = HashMap::new();
     if is_leaf {
         // Avoid assigning caller-saved R8/R9 if incoming args arrive in R8/R9 (int_param_count >= 5/6)
@@ -1936,27 +2157,25 @@ fn plan_register_allocations(
                 _ => true,
             })
             .collect();
-        for ((name, _), reg) in int_cands.into_iter().zip(int_pool.into_iter()) {
+        // Pass 1: Poletto–Sarkar live-range interval allocator with physical reg reuse across disjoint loops!
+        for (name, reg) in allocate_intervals_reuse(func, &float_vars, false, min_weight, &int_pool) {
             plan.insert(name, LocalLoc::Reg(reg));
         }
 
-        // Allocate leaf float locals into XMM4..XMM15 (disjoint from incoming xmm0..xmm(flt_param_count-1))
-        let mut flt_cands: Vec<(String, usize)> = weights
-            .into_iter()
-            .filter(|(name, w)| *w >= 1 && float_vars.contains(name))
-            .collect();
-        flt_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Allocate leaf float locals into XMM4..XMM15 with disjoint-lifetime reuse
         let min_xmm = 4usize.max(flt_param_count) as u8;
         let xmm_pool: Vec<u8> = LEAF_XMM_POOL
             .iter()
             .copied()
             .filter(|&x| x >= min_xmm)
             .collect();
-        for ((name, _), xmm) in flt_cands.into_iter().zip(xmm_pool.into_iter()) {
+        for (name, xmm) in allocate_intervals_reuse(func, &float_vars, true, 1, &xmm_pool) {
             plan.insert(name, LocalLoc::Xmm(xmm));
         }
     } else {
-        for ((name, _), &reg) in int_cands.into_iter().zip(CALLEE_SAVED_POOL.iter()) {
+        for (name, reg) in
+            allocate_intervals_reuse(func, &float_vars, false, min_weight, &CALLEE_SAVED_POOL)
+        {
             plan.insert(name, LocalLoc::Reg(reg));
         }
     }
@@ -2044,6 +2263,7 @@ struct FnCompiler<'a> {
     free_temp_slots: Vec<i32>,
     has_stack_args: bool,
     is_leaf: bool,
+    barrett_divisors: HashMap<String, (Reg64, i32)>,
     loops: Vec<LoopCtx>,
     ret_type: PolyType,
 }
@@ -2064,6 +2284,107 @@ impl<'a> FnCompiler<'a> {
 
     fn free_temp_slot(&mut self, slot: i32) {
         self.free_temp_slots.push(slot);
+    }
+
+    /// Pass 2: Hoist loop-invariant runtime divisor reciprocals (`M = u64::MAX / m`)
+    /// into preheader slots for 5-cycle Barrett fastmod/fastdiv across both `ForRange` and `While` loops.
+    /// Safe before 0-trip loop entry checks because `emit_barrett_preheader` guards `cmp div_reg, 2; jl bad`
+    /// and writes sentinel `0` without executing `div` whenever `m < 2` (including `m == 0`).
+    fn hoist_barrett_divisors(
+        &mut self,
+        body: &[Stmt],
+        exclude_var: Option<&str>,
+        body_mutated: &HashSet<String>,
+    ) -> Vec<(String, i32)> {
+        fn scan_e(e: &Expr, out: &mut Vec<String>) {
+            match e {
+                Expr::BinOp { op, lhs, rhs } => {
+                    if matches!(op, BinOp::Div | BinOp::Mod | BinOp::FloorDiv | BinOp::PyMod) {
+                        if let Expr::Var { name } = rhs.as_ref() {
+                            if !out.contains(name) {
+                                out.push(name.clone());
+                            }
+                        }
+                    }
+                    scan_e(lhs, out);
+                    scan_e(rhs, out);
+                }
+                Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => scan_e(expr, out),
+                Expr::Index { base, index } => {
+                    scan_e(base, out);
+                    scan_e(index, out);
+                }
+                Expr::Select { cond, then_expr, else_expr } => {
+                    scan_e(cond, out);
+                    scan_e(then_expr, out);
+                    scan_e(else_expr, out);
+                }
+                Expr::Call { args, .. } => {
+                    for a in args {
+                        scan_e(a, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_div_vars(stmts: &[Stmt], out: &mut Vec<String>) {
+            for s in stmts {
+                match s {
+                    Stmt::VarDecl { init, .. } => scan_e(init, out),
+                    Stmt::Assign { value, .. } => scan_e(value, out),
+                    Stmt::IndexAssign { index, value, .. } => {
+                        scan_e(index, out);
+                        scan_e(value, out);
+                    }
+                    Stmt::If { cond, then_body, else_body } => {
+                        scan_e(cond, out);
+                        collect_div_vars(then_body, out);
+                        collect_div_vars(else_body, out);
+                    }
+                    Stmt::While { cond, body } => {
+                        scan_e(cond, out);
+                        collect_div_vars(body, out);
+                    }
+                    Stmt::ForRange { body, .. } => collect_div_vars(body, out),
+                    Stmt::Return { value } => {
+                        if let Some(v) = value {
+                            scan_e(v, out);
+                        }
+                    }
+                    Stmt::ExprStmt { expr } => scan_e(expr, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut div_cands = Vec::new();
+        collect_div_vars(body, &mut div_cands);
+        let mut hoisted = Vec::new();
+        for dname in div_cands.into_iter().take(2) {
+            if exclude_var.is_some_and(|ex| ex == dname)
+                || body_mutated.contains(&dname)
+                || self.barrett_divisors.contains_key(&dname)
+            {
+                continue;
+            }
+            if let Some(&(LocalLoc::Reg(div_reg), ty)) = self.locals.get(&dname) {
+                if !ty.is_float()
+                    && !matches!(div_reg, Reg64::Rax | Reg64::Rcx | Reg64::Rdx | Reg64::Rdi)
+                {
+                    let magic_slot = self.alloc_temp_slot();
+                    emit_barrett_preheader(&mut self.asm, div_reg, magic_slot);
+                    self.barrett_divisors.insert(dname.clone(), (div_reg, magic_slot));
+                    hoisted.push((dname, magic_slot));
+                }
+            }
+        }
+        hoisted
+    }
+
+    fn release_barrett_divisors(&mut self, hoisted: Vec<(String, i32)>) {
+        for (dname, mslot) in hoisted {
+            self.barrett_divisors.remove(&dname);
+            self.free_temp_slot(mslot);
+        }
     }
 
     fn alloc_local(&mut self, name: &str, ty: PolyType) -> LocalLoc {
@@ -2769,22 +3090,41 @@ impl<'a> FnCompiler<'a> {
             }
         }
 
-        // Helper: match `Expr::Index { base: Var(arr), index: Var(var) }`
-        let match_idx = |e: &Expr| -> Option<String> {
-            if let Expr::Index { base, index } = e {
-                if let (Expr::Var { name: arr }, Expr::Var { name: idx }) =
-                    (base.as_ref(), index.as_ref())
-                {
-                    if idx == var {
-                        return Some(arr.clone());
+        // Helper: match `arr[var]` OR `arr[off_var + var]` / `arr[var + off_var]` (for matmul row-dot!)
+        let match_idx_with_off = |e: &Expr| -> Option<(String, Option<String>)> {
+            let Expr::Index { base, index } = e else {
+                return None;
+            };
+            let Expr::Var { name: arr } = base.as_ref() else {
+                return None;
+            };
+            match index.as_ref() {
+                Expr::Var { name: idx } if idx == var => Some((arr.clone(), None)),
+                Expr::BinOp { op: BinOp::Add, lhs, rhs } => match (lhs.as_ref(), rhs.as_ref()) {
+                    (Expr::Var { name: off }, Expr::Var { name: idx }) if idx == var && off != var => {
+                        Some((arr.clone(), Some(off.clone())))
                     }
-                }
+                    (Expr::Var { name: idx }, Expr::Var { name: off }) if idx == var && off != var => {
+                        Some((arr.clone(), Some(off.clone())))
+                    }
+                    _ => None,
+                },
+                _ => None,
             }
-            None
+        };
+        let match_idx = |e: &Expr| -> Option<String> {
+            match_idx_with_off(e).and_then(|(a, off)| if off.is_none() { Some(a) } else { None })
         };
 
         enum VecPattern {
             DotF64 {
+                acc: String,
+                a: String,
+                a_off: Option<String>,
+                b: String,
+                b_off: Option<String>,
+            },
+            DotF32 {
                 acc: String,
                 a: String,
                 b: String,
@@ -2793,7 +3133,15 @@ impl<'a> FnCompiler<'a> {
                 acc: String,
                 a: String,
             },
+            SumF32 {
+                acc: String,
+                a: String,
+            },
             SumI64 {
+                acc: String,
+                a: String,
+            },
+            SumI32 {
                 acc: String,
                 a: String,
             },
@@ -2832,17 +3180,39 @@ impl<'a> FnCompiler<'a> {
                                 rhs: mr,
                             } = term
                             {
-                                if let (Some(a), Some(b)) = (match_idx(ml), match_idx(mr)) {
-                                    let a_ok = matches!(
-                                        self.locals.get(&a),
-                                        Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
-                                    );
-                                    let b_ok = matches!(
-                                        self.locals.get(&b),
-                                        Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
-                                    );
-                                    if a_ok && b_ok && a != var && b != var {
+                                if let (Some((a, a_off)), Some((b, b_off))) =
+                                    (match_idx_with_off(ml), match_idx_with_off(mr))
+                                {
+                                    let a_info = self.locals.get(&a).copied();
+                                    let b_info = self.locals.get(&b).copied();
+                                    let not_rsi_rdx = |r: Reg64| !matches!(r, Reg64::Rsi | Reg64::Rdx);
+                                    let off_ok = |o: &Option<String>| {
+                                        o.as_ref().map_or(true, |on| {
+                                            matches!(self.locals.get(on), Some(&(LocalLoc::Reg(r), ty)) if !ty.is_float() && not_rsi_rdx(r))
+                                        })
+                                    };
+                                    if matches!(a_info, Some((LocalLoc::Reg(ra_r), PolyType::PtrF64)) if not_rsi_rdx(ra_r))
+                                        && matches!(b_info, Some((LocalLoc::Reg(rb_r), PolyType::PtrF64)) if not_rsi_rdx(rb_r))
+                                        && a != var
+                                        && b != var
+                                        && off_ok(&a_off)
+                                        && off_ok(&b_off)
+                                    {
                                         Some(VecPattern::DotF64 {
+                                            acc: acc.clone(),
+                                            a,
+                                            a_off,
+                                            b,
+                                            b_off,
+                                        })
+                                    } else if a_off.is_none()
+                                        && b_off.is_none()
+                                        && matches!(a_info, Some((LocalLoc::Reg(_), PolyType::PtrF32)))
+                                        && matches!(b_info, Some((LocalLoc::Reg(_), PolyType::PtrF32)))
+                                        && a != var
+                                        && b != var
+                                    {
+                                        Some(VecPattern::DotF32 {
                                             acc: acc.clone(),
                                             a,
                                             b,
@@ -2854,35 +3224,44 @@ impl<'a> FnCompiler<'a> {
                                     None
                                 }
                             } else if let Some(a) = match_idx(term) {
-                                if matches!(
-                                    self.locals.get(&a),
-                                    Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
-                                ) && a != var
-                                {
-                                    Some(VecPattern::SumF64 {
-                                        acc: acc.clone(),
-                                        a,
-                                    })
-                                } else {
-                                    None
+                                match self.locals.get(&a) {
+                                    Some(&(LocalLoc::Reg(_), PolyType::PtrF64)) if a != var => {
+                                        Some(VecPattern::SumF64 {
+                                            acc: acc.clone(),
+                                            a,
+                                        })
+                                    }
+                                    Some(&(LocalLoc::Reg(_), PolyType::PtrF32)) if a != var => {
+                                        Some(VecPattern::SumF32 {
+                                            acc: acc.clone(),
+                                            a,
+                                        })
+                                    }
+                                    _ => None,
                                 }
                             } else {
                                 None
                             }
                         } else if acc_ty == PolyType::I64 {
                             if let Some(a) = match_idx(term) {
-                                if matches!(
-                                    self.locals.get(&a),
+                                match self.locals.get(&a) {
                                     Some(&(LocalLoc::Reg(_), PolyType::PtrI64))
-                                ) && a != var
-                                    && acc != var
-                                {
-                                    Some(VecPattern::SumI64 {
-                                        acc: acc.clone(),
-                                        a,
-                                    })
-                                } else {
-                                    None
+                                        if a != var && acc != var =>
+                                    {
+                                        Some(VecPattern::SumI64 {
+                                            acc: acc.clone(),
+                                            a,
+                                        })
+                                    }
+                                    Some(&(LocalLoc::Reg(_), PolyType::PtrI32))
+                                        if a != var && acc != var =>
+                                    {
+                                        Some(VecPattern::SumI32 {
+                                            acc: acc.clone(),
+                                            a,
+                                        })
+                                    }
+                                    _ => None,
                                 }
                             } else {
                                 None
@@ -3002,6 +3381,9 @@ impl<'a> FnCompiler<'a> {
         let LocalLoc::Reg(idx_reg) = var_loc else {
             return Ok(false);
         };
+        if matches!(idx_reg, Reg64::Rsi | Reg64::Rdx | Reg64::Rdi | Reg64::Rcx | Reg64::Rax) {
+            return Ok(false);
+        }
 
         // Evaluate start -> idx_reg; end -> Rdi
         let st_ty = self.compile_expr(start)?;
@@ -3024,31 +3406,67 @@ impl<'a> FnCompiler<'a> {
         self.asm.sub_r64_r64(Reg64::Rdi, idx_reg);
 
         match pat {
-            VecPattern::DotF64 { acc, a, b } => {
+            VecPattern::DotF64 { acc, a, a_off, b, b_off } => {
                 let (acc_loc, _) = self.locals[&acc];
-                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                let (LocalLoc::Reg(ra_raw), _) = self.locals[&a] else {
                     unreachable!()
                 };
-                let (LocalLoc::Reg(rb), _) = self.locals[&b] else {
+                let (LocalLoc::Reg(rb_raw), _) = self.locals[&b] else {
                     unreachable!()
                 };
+                // Support matmul-style `a[row_off + k] * b[col_off + k]` via 1-instruction `lea` base shift!
+                let ra = if let Some(off_name) = a_off {
+                    let (LocalLoc::Reg(roff), _) = self.locals[&off_name] else {
+                        unreachable!()
+                    };
+                    self.asm.lea_r64_sib_disp(Reg64::Rsi, ra_raw, roff, 3, 0);
+                    Reg64::Rsi
+                } else {
+                    ra_raw
+                };
+                let rb = if let Some(off_name) = b_off {
+                    let (LocalLoc::Reg(roff), _) = self.locals[&off_name] else {
+                        unreachable!()
+                    };
+                    self.asm.lea_r64_sib_disp(Reg64::Rdx, rb_raw, roff, 3, 0);
+                    Reg64::Rdx
+                } else {
+                    rb_raw
+                };
 
-                // rcx = trip >> 2 (number of 4-wide chunks)
-                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
-                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2); // shr rcx, 2
-                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
-                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
-
+                // Pass 3: 2x-unrolled dual-accumulator 8-wide AVX2+FMA loop (ymm0 + ymm3 hides 4-cycle FMA latency!)
                 self.asm.vxorpd_ymm(0, 0, 0);
-                let vec_head = self.asm.pos();
-                self.asm.vmovupd_load_indexed(1, ra, idx_reg);
-                self.asm.vmovupd_load_indexed(2, rb, idx_reg);
+                self.asm.vxorpd_ymm(3, 3, 3);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3); // shr rcx, 3 (8-element chunks)
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                let vec8_head = self.asm.pos();
+                self.asm.vmovupd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vmovupd_load_indexed_disp(2, rb, idx_reg, 0);
+                self.asm.vfmadd231pd_ymm(0, 1, 2);
+                self.asm.vmovupd_load_indexed_disp(1, ra, idx_reg, 32);
+                self.asm.vmovupd_load_indexed_disp(2, rb, idx_reg, 32);
+                self.asm.vfmadd231pd_ymm(3, 1, 2);
+                self.asm.add_r64_imm32(idx_reg, 8);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec8, vec8_head);
+                self.asm.vaddpd_ymm(0, 0, 3);
+
+                let vec4_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                // Optional remaining 4-element chunk if `(trip & 4) != 0`
+                self.asm.test_r64_imm32(Reg64::Rdi, 4);
+                let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.vmovupd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vmovupd_load_indexed_disp(2, rb, idx_reg, 0);
                 self.asm.vfmadd231pd_ymm(0, 1, 2);
                 self.asm.add_r64_imm32(idx_reg, 4);
-                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
-                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
-                self.asm.patch_rel32(jnz_vec, vec_head);
 
+                let reduce_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_reduce, reduce_pos);
                 self.asm.hsum_ymm0_f64_to_xmm0();
                 match acc_loc {
                     LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
@@ -3059,8 +3477,6 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
 
-                let tail_pos = self.asm.pos();
-                self.asm.patch_rel32(jz_tail, tail_pos);
                 self.asm.alu_r64_imm32(4, Reg64::Rdi, 3); // and rdi, 3
                 let jz_done = self.asm.jcc_rel32_placeholder(0x84);
 
@@ -3085,26 +3501,48 @@ impl<'a> FnCompiler<'a> {
                 self.asm.patch_rel32(jge_done, done_pos);
                 self.asm.patch_rel32(jz_done, done_pos);
             }
-            VecPattern::SumF64 { acc, a } => {
+            VecPattern::DotF32 { acc, a, b } => {
                 let (acc_loc, _) = self.locals[&acc];
                 let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
                     unreachable!()
                 };
+                let (LocalLoc::Reg(rb), _) = self.locals[&b] else {
+                    unreachable!()
+                };
 
-                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
-                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
-                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
-                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
-
+                // 2x-unrolled 8-wide F32->F64 widening AVX2+FMA (`vcvtps2pd` + `vfmadd231pd`)
+                // Preserves full IEEE-754 f64 accumulation precision while hiding 4-cycle FMA latency!
                 self.asm.vxorpd_ymm(0, 0, 0);
-                let vec_head = self.asm.pos();
-                self.asm.vmovupd_load_indexed(1, ra, idx_reg);
-                self.asm.vaddpd_ymm(0, 0, 1);
-                self.asm.add_r64_imm32(idx_reg, 4);
-                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
-                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
-                self.asm.patch_rel32(jnz_vec, vec_head);
+                self.asm.vxorpd_ymm(3, 3, 3);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3); // shr rcx, 3 (8 f32/iter)
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
 
+                let vec8_head = self.asm.pos();
+                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 0);
+                self.asm.vfmadd231pd_ymm(0, 1, 2);
+                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 16);
+                self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 16);
+                self.asm.vfmadd231pd_ymm(3, 1, 2);
+                self.asm.add_r64_imm32(idx_reg, 8);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec8, vec8_head);
+                self.asm.vaddpd_ymm(0, 0, 3);
+
+                let vec4_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                self.asm.test_r64_imm32(Reg64::Rdi, 4);
+                let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 0);
+                self.asm.vfmadd231pd_ymm(0, 1, 2);
+                self.asm.add_r64_imm32(idx_reg, 4);
+
+                let reduce_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_reduce, reduce_pos);
                 self.asm.hsum_ymm0_f64_to_xmm0();
                 match acc_loc {
                     LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
@@ -3115,13 +3553,150 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
 
-                let tail_pos = self.asm.pos();
-                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f32(0, ra, idx_reg);
+                self.asm.cvtss2sd_xmm0();
+                self.asm.load_indexed_f32(1, rb, idx_reg);
+                self.asm.sse2_xmm_xmm(0xF3, 0x5A, 1, 1);
+                self.asm.mulsd_xmm(0, 1);
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::SumF64 { acc, a } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+
+                // 2x-unrolled dual-accumulator 8-wide F64 sum
+                self.asm.vxorpd_ymm(0, 0, 0);
+                self.asm.vxorpd_ymm(3, 3, 3);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                let vec8_head = self.asm.pos();
+                self.asm.vmovupd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vaddpd_ymm(0, 0, 1);
+                self.asm.vmovupd_load_indexed_disp(2, ra, idx_reg, 32);
+                self.asm.vaddpd_ymm(3, 3, 2);
+                self.asm.add_r64_imm32(idx_reg, 8);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec8, vec8_head);
+                self.asm.vaddpd_ymm(0, 0, 3);
+
+                let vec4_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                self.asm.test_r64_imm32(Reg64::Rdi, 4);
+                let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.vmovupd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vaddpd_ymm(0, 0, 1);
+                self.asm.add_r64_imm32(idx_reg, 4);
+
+                let reduce_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_reduce, reduce_pos);
+                self.asm.hsum_ymm0_f64_to_xmm0();
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+
                 self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
                 let jz_done = self.asm.jcc_rel32_placeholder(0x84);
 
                 let tail_head = self.asm.pos();
                 self.asm.load_indexed_f64(0, ra, idx_reg);
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::SumF32 { acc, a } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+
+                // 2x-unrolled 8-wide F32->F64 widening sum (`vcvtps2pd` + `vaddpd`)
+                self.asm.vxorpd_ymm(0, 0, 0);
+                self.asm.vxorpd_ymm(3, 3, 3);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                let vec8_head = self.asm.pos();
+                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vaddpd_ymm(0, 0, 1);
+                self.asm.vcvtps2pd_load_indexed_disp(2, ra, idx_reg, 16);
+                self.asm.vaddpd_ymm(3, 3, 2);
+                self.asm.add_r64_imm32(idx_reg, 8);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec8, vec8_head);
+                self.asm.vaddpd_ymm(0, 0, 3);
+
+                let vec4_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                self.asm.test_r64_imm32(Reg64::Rdi, 4);
+                let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vaddpd_ymm(0, 0, 1);
+                self.asm.add_r64_imm32(idx_reg, 4);
+
+                let reduce_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_reduce, reduce_pos);
+                self.asm.hsum_ymm0_f64_to_xmm0();
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f32(0, ra, idx_reg);
+                self.asm.cvtss2sd_xmm0();
                 match acc_loc {
                     LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
                     _ => {
@@ -3145,20 +3720,35 @@ impl<'a> FnCompiler<'a> {
                     unreachable!()
                 };
 
-                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
-                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
-                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
-                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
-
+                // 2x-unrolled dual-accumulator 8-wide I64 sum (bit-exact mod 2^64!)
                 self.asm.vpxor_ymm(0, 0, 0);
-                let vec_head = self.asm.pos();
-                self.asm.vmovdqu_load_indexed(1, ra, idx_reg);
+                self.asm.vpxor_ymm(3, 3, 3);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                let vec8_head = self.asm.pos();
+                self.asm.vmovdqu_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vpaddq_ymm(0, 0, 1);
+                self.asm.vmovdqu_load_indexed_disp(2, ra, idx_reg, 32);
+                self.asm.vpaddq_ymm(3, 3, 2);
+                self.asm.add_r64_imm32(idx_reg, 8);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec8, vec8_head);
+                self.asm.vpaddq_ymm(0, 0, 3);
+
+                let vec4_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                self.asm.test_r64_imm32(Reg64::Rdi, 4);
+                let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.vmovdqu_load_indexed_disp(1, ra, idx_reg, 0);
                 self.asm.vpaddq_ymm(0, 0, 1);
                 self.asm.add_r64_imm32(idx_reg, 4);
-                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
-                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
-                self.asm.patch_rel32(jnz_vec, vec_head);
 
+                let reduce_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_reduce, reduce_pos);
                 self.asm.hsum_ymm0_i64_to_rax();
                 match acc_loc {
                     LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
@@ -3169,13 +3759,78 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
 
-                let tail_pos = self.asm.pos();
-                self.asm.patch_rel32(jz_tail, tail_pos);
                 self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
                 let jz_done = self.asm.jcc_rel32_placeholder(0x84);
 
                 let tail_head = self.asm.pos();
                 self.asm.load_indexed_i64(Reg64::Rax, ra, idx_reg);
+                match acc_loc {
+                    LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
+                    _ => {
+                        self.load_local_r64(Reg64::Rdx, acc_loc);
+                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                        self.store_local_r64(acc_loc, Reg64::Rax);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::SumI32 { acc, a } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+
+                // 2x-unrolled 8-wide I32 -> I64 sum via `vpmovsxdq` + `vpaddq` (ZERO 32-bit overflow!)
+                self.asm.vpxor_ymm(0, 0, 0);
+                self.asm.vpxor_ymm(3, 3, 3);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                let vec8_head = self.asm.pos();
+                self.asm.vpmovsxdq_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vpaddq_ymm(0, 0, 1);
+                self.asm.vpmovsxdq_load_indexed_disp(2, ra, idx_reg, 16);
+                self.asm.vpaddq_ymm(3, 3, 2);
+                self.asm.add_r64_imm32(idx_reg, 8);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec8, vec8_head);
+                self.asm.vpaddq_ymm(0, 0, 3);
+
+                let vec4_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                self.asm.test_r64_imm32(Reg64::Rdi, 4);
+                let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.vpmovsxdq_load_indexed_disp(1, ra, idx_reg, 0);
+                self.asm.vpaddq_ymm(0, 0, 1);
+                self.asm.add_r64_imm32(idx_reg, 4);
+
+                let reduce_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_reduce, reduce_pos);
+                self.asm.hsum_ymm0_i64_to_rax();
+                match acc_loc {
+                    LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
+                    _ => {
+                        self.load_local_r64(Reg64::Rdx, acc_loc);
+                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                        self.store_local_r64(acc_loc, Reg64::Rax);
+                    }
+                }
+
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_i32(Reg64::Rax, ra, idx_reg);
                 match acc_loc {
                     LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
                     _ => {
@@ -3459,6 +4114,9 @@ impl<'a> FnCompiler<'a> {
                 Ok(())
             }
             Stmt::While { cond, body } => {
+                let mut body_mutated = HashSet::new();
+                collect_mutated_vars(body, &mut body_mutated);
+                let hoisted_barrett = self.hoist_barrett_divisors(body, None, &body_mutated);
                 let loop_head = self.asm.pos();
                 let jz_exit = self.compile_branch_if_false(cond)?;
                 self.loops.push(LoopCtx {
@@ -3479,6 +4137,7 @@ impl<'a> FnCompiler<'a> {
                 for bp in ctx.break_patches {
                     self.asm.patch_rel32(bp, exit_pos);
                 }
+                self.release_barrett_divisors(hoisted_barrett);
                 Ok(())
             }
             Stmt::ForRange {
@@ -3557,6 +4216,8 @@ impl<'a> FnCompiler<'a> {
                         EndBound::Slot(end_slot)
                     };
 
+                    let hoisted_barrett = self.hoist_barrett_divisors(body, Some(var), &body_mutated);
+
                     let loop_head = self.asm.pos();
                     match (var_loc, &bound) {
                         (LocalLoc::Reg(rv), EndBound::Imm(e32)) => {
@@ -3613,6 +4274,7 @@ impl<'a> FnCompiler<'a> {
                     for bp in ctx.break_patches {
                         self.asm.patch_rel32(bp, exit_pos);
                     }
+                    self.release_barrett_divisors(hoisted_barrett);
                     if let EndBound::Slot(eslot) = bound {
                         self.free_temp_slot(eslot);
                     }
@@ -4055,7 +4717,7 @@ impl<'a> FnCompiler<'a> {
                         | BinOp::Ge => true,
                         BinOp::Shl | BinOp::Shr | BinOp::UShr => (0..64).contains(&imm),
                         BinOp::Div | BinOp::Mod | BinOp::FloorDiv | BinOp::PyMod => {
-                            imm > 1 && (imm as u32).is_power_of_two() && (imm as u32) <= (1u32 << 30)
+                            imm == 1 || signed_magic_i64(imm as i64).is_some()
                         }
                         _ => false,
                     };
@@ -4114,43 +4776,77 @@ impl<'a> FnCompiler<'a> {
                                 return Ok(PolyType::I64);
                             }
                             BinOp::FloorDiv => {
-                                let s = (imm as u32).trailing_zeros() as u8;
-                                self.asm.shift_r64_imm8(7, Reg64::Rax, s);
+                                if imm == 1 {
+                                    return Ok(PolyType::I64);
+                                }
+                                if imm > 1 && (imm as u32).is_power_of_two() && (imm as u32) <= (1u32 << 30) {
+                                    let s = (imm as u32).trailing_zeros() as u8;
+                                    self.asm.shift_r64_imm8(7, Reg64::Rax, s);
+                                } else {
+                                    let m = signed_magic_i64(imm as i64).unwrap();
+                                    emit_signed_magic_div_mod(&mut self.asm, BinOp::FloorDiv, m);
+                                }
                                 return Ok(PolyType::I64);
                             }
                             BinOp::PyMod => {
-                                let mask = imm - 1;
-                                self.asm.alu_r64_imm32(4, Reg64::Rax, mask);
+                                if imm == 1 {
+                                    self.asm.mov_r64_imm64(Reg64::Rax, 0);
+                                    return Ok(PolyType::I64);
+                                }
+                                if imm > 1 && (imm as u32).is_power_of_two() && (imm as u32) <= (1u32 << 30) {
+                                    let mask = imm - 1;
+                                    self.asm.alu_r64_imm32(4, Reg64::Rax, mask);
+                                } else {
+                                    let m = signed_magic_i64(imm as i64).unwrap();
+                                    emit_signed_magic_div_mod(&mut self.asm, BinOp::PyMod, m);
+                                }
                                 return Ok(PolyType::I64);
                             }
                             BinOp::Div => {
-                                let s = (imm as u32).trailing_zeros() as u8;
-                                self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
-                                if s == 1 {
-                                    self.asm.shift_r64_imm8(5, Reg64::Rdx, 63);
-                                    self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
-                                    self.asm.shift_r64_imm8(7, Reg64::Rax, 1);
+                                if imm == 1 {
+                                    return Ok(PolyType::I64);
+                                }
+                                if imm > 1 && (imm as u32).is_power_of_two() && (imm as u32) <= (1u32 << 30) {
+                                    let s = (imm as u32).trailing_zeros() as u8;
+                                    self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+                                    if s == 1 {
+                                        self.asm.shift_r64_imm8(5, Reg64::Rdx, 63);
+                                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                        self.asm.shift_r64_imm8(7, Reg64::Rax, 1);
+                                    } else {
+                                        self.asm.shift_r64_imm8(7, Reg64::Rdx, 63);
+                                        self.asm.alu_r64_imm32(4, Reg64::Rdx, imm - 1);
+                                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                        self.asm.shift_r64_imm8(7, Reg64::Rax, s);
+                                    }
                                 } else {
-                                    self.asm.shift_r64_imm8(7, Reg64::Rdx, 63);
-                                    self.asm.alu_r64_imm32(4, Reg64::Rdx, imm - 1);
-                                    self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
-                                    self.asm.shift_r64_imm8(7, Reg64::Rax, s);
+                                    let m = signed_magic_i64(imm as i64).unwrap();
+                                    emit_signed_magic_div_mod(&mut self.asm, BinOp::Div, m);
                                 }
                                 return Ok(PolyType::I64);
                             }
                             BinOp::Mod => {
-                                let s = (imm as u32).trailing_zeros() as u8;
-                                let mask = imm - 1;
-                                self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
-                                if s == 1 {
-                                    self.asm.shift_r64_imm8(5, Reg64::Rdx, 63);
-                                } else {
-                                    self.asm.shift_r64_imm8(7, Reg64::Rdx, 63);
-                                    self.asm.alu_r64_imm32(4, Reg64::Rdx, mask);
+                                if imm == 1 {
+                                    self.asm.mov_r64_imm64(Reg64::Rax, 0);
+                                    return Ok(PolyType::I64);
                                 }
-                                self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
-                                self.asm.alu_r64_imm32(4, Reg64::Rax, mask);
-                                self.asm.sub_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                if imm > 1 && (imm as u32).is_power_of_two() && (imm as u32) <= (1u32 << 30) {
+                                    let s = (imm as u32).trailing_zeros() as u8;
+                                    let mask = imm - 1;
+                                    self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+                                    if s == 1 {
+                                        self.asm.shift_r64_imm8(5, Reg64::Rdx, 63);
+                                    } else {
+                                        self.asm.shift_r64_imm8(7, Reg64::Rdx, 63);
+                                        self.asm.alu_r64_imm32(4, Reg64::Rdx, mask);
+                                    }
+                                    self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                    self.asm.alu_r64_imm32(4, Reg64::Rax, mask);
+                                    self.asm.sub_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                } else {
+                                    let m = signed_magic_i64(imm as i64).unwrap();
+                                    emit_signed_magic_div_mod(&mut self.asm, BinOp::Mod, m);
+                                }
                                 return Ok(PolyType::I64);
                             }
                             BinOp::Eq
@@ -4235,6 +4931,15 @@ impl<'a> FnCompiler<'a> {
                                 return Ok(PolyType::Bool);
                             }
                             _ => {
+                                // Pass 2: Use preheader-hoisted Barrett reciprocal if `rhs` is a loop-invariant divisor!
+                                if matches!(op, BinOp::Div | BinOp::Mod | BinOp::FloorDiv | BinOp::PyMod) {
+                                    if let Expr::Var { name: dname } = rhs.as_ref() {
+                                        if let Some(&(div_reg, magic_slot)) = self.barrett_divisors.get(dname) {
+                                            emit_barrett_fast_div_mod(&mut self.asm, *op, div_reg, magic_slot);
+                                            return Ok(PolyType::I64);
+                                        }
+                                    }
+                                }
                                 // Div/Mod/Shift with register RHS: move rr -> rcx, no stack spill!
                                 self.asm.mov_r64_r64(Reg64::Rcx, rr);
                                 return self.emit_int_binop_rax_rcx(*op);
@@ -4714,6 +5419,7 @@ pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact
             free_temp_slots: Vec::new(),
             has_stack_args: false,
             is_leaf,
+            barrett_divisors: HashMap::new(),
             loops: Vec::new(),
             ret_type: f.ret_type,
         };
@@ -5161,6 +5867,275 @@ def licm_check(n: int, a: int, b: int) -> int:
 
             let licm: extern "C" fn(i64, i64, i64) -> i64 = jit.get_fn("licm_check").unwrap();
             assert_eq!(licm(10, 4, 5), 10 * (4 * 3 + 5) + 45);
+        }
+    }
+
+    #[test]
+    fn test_zero_llvm_99pct_passes_magic_div_barrett_ipsccp_unrolled_avx2_matmul() {
+        use crate::ir::{Param, PolyFunction, SourceLang};
+        let mut m = PolyModule::new("passes_99pct");
+        // 1. Compile-time Granlund-Montgomery constant Div/Mod/FloorDiv/PyMod (d = 3, 7, 10, -7, 1)
+        let mk_c = |name: &str, op: BinOp, d: i64| PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::bin(op, Expr::var("x"), Expr::int(d))),
+            }],
+        };
+        m.functions.push(mk_c("div3", BinOp::Div, 3));
+        m.functions.push(mk_c("mod7", BinOp::Mod, 7));
+        m.functions.push(mk_c("div10", BinOp::Div, 10));
+        m.functions.push(mk_c("div_neg7", BinOp::Div, -7));
+        m.functions.push(mk_c("mod_neg7", BinOp::Mod, -7));
+        m.functions.push(mk_c("fdiv7", BinOp::FloorDiv, 7));
+        m.functions.push(mk_c("pymod7", BinOp::PyMod, 7));
+        m.functions.push(mk_c("div1", BinOp::Div, 1));
+        m.functions.push(mk_c("mod1", BinOp::Mod, 1));
+
+        // 2. Runtime Barrett loop-invariant fastmod (`arr-sum`: xs[i] % m)
+        m.functions.push(PolyFunction {
+            name: "barrett_mod_sum".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("xs", PolyType::PtrI64),
+                Param::new("n", PolyType::I64),
+                Param::new("m", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::int(0) },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::int(0),
+                    end: Expr::var("n"),
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::bin(
+                            BinOp::Add,
+                            Expr::var("s"),
+                            Expr::bin(
+                                BinOp::Mod,
+                                Expr::Index {
+                                    base: Box::new(Expr::var("xs")),
+                                    index: Box::new(Expr::var("i")),
+                                },
+                                Expr::var("m"),
+                            ),
+                        ),
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::var("s")) },
+            ],
+        });
+
+        // 3. IPSCCP constant-arg specialization + multi-stmt callee inlining (`mod_sum_const7`)
+        m.functions.push(PolyFunction {
+            name: "mod_sum_const7".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("xs", PolyType::PtrI64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: "barrett_mod_sum".into(),
+                    args: vec![Expr::var("xs"), Expr::var("n"), Expr::int(7)],
+                }),
+            }],
+        });
+
+        // 4. Pass 3: 8-wide F32 Dot + Sum + 8-wide overflow-free I32->I64 Sum + MatmulRowDotF64
+        m.functions.push(PolyFunction {
+            name: "dot_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF32),
+                Param::new("b", PolyType::PtrF32),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::float(0.0) },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::int(0),
+                    end: Expr::var("n"),
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::bin(
+                            BinOp::Add,
+                            Expr::var("acc"),
+                            Expr::bin(
+                                BinOp::Mul,
+                                Expr::Index { base: Box::new(Expr::var("a")), index: Box::new(Expr::var("i")) },
+                                Expr::Index { base: Box::new(Expr::var("b")), index: Box::new(Expr::var("i")) },
+                            ),
+                        ),
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::var("acc")) },
+            ],
+        });
+        m.functions.push(PolyFunction {
+            name: "sum_i32_to_i64".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrI32),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::I64), init: Expr::int(0) },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::int(0),
+                    end: Expr::var("n"),
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::bin(
+                            BinOp::Add,
+                            Expr::var("acc"),
+                            Expr::Index { base: Box::new(Expr::var("a")), index: Box::new(Expr::var("i")) },
+                        ),
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::var("acc")) },
+            ],
+        });
+        m.functions.push(PolyFunction {
+            name: "matmul_row_dot".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("row_off", PolyType::I64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::float(0.0) },
+                Stmt::ForRange {
+                    var: "k".into(),
+                    start: Expr::int(0),
+                    end: Expr::var("n"),
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::bin(
+                            BinOp::Add,
+                            Expr::var("acc"),
+                            Expr::bin(
+                                BinOp::Mul,
+                                Expr::Index {
+                                    base: Box::new(Expr::var("a")),
+                                    index: Box::new(Expr::bin(BinOp::Add, Expr::var("row_off"), Expr::var("k"))),
+                                },
+                                Expr::Index { base: Box::new(Expr::var("b")), index: Box::new(Expr::var("k")) },
+                            ),
+                        ),
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::var("acc")) },
+            ],
+        });
+
+        let art = compile_module_to_x86_64(&m).expect("compile 99pct passes");
+        let jit = NativeJitModule::from_artifact(&art).unwrap();
+        unsafe {
+            let div3: extern "C" fn(i64) -> i64 = jit.get_fn("div3").unwrap();
+            let mod7: extern "C" fn(i64) -> i64 = jit.get_fn("mod7").unwrap();
+            let div10: extern "C" fn(i64) -> i64 = jit.get_fn("div10").unwrap();
+            let div_neg7: extern "C" fn(i64) -> i64 = jit.get_fn("div_neg7").unwrap();
+            let mod_neg7: extern "C" fn(i64) -> i64 = jit.get_fn("mod_neg7").unwrap();
+            let fdiv7: extern "C" fn(i64) -> i64 = jit.get_fn("fdiv7").unwrap();
+            let pymod7: extern "C" fn(i64) -> i64 = jit.get_fn("pymod7").unwrap();
+            let div1: extern "C" fn(i64) -> i64 = jit.get_fn("div1").unwrap();
+            let mod1: extern "C" fn(i64) -> i64 = jit.get_fn("mod1").unwrap();
+            for x in [0i64, 1, -1, 3, -3, 6, -6, 7, -7, 13, -13, 100, -100, i64::MAX, i64::MIN] {
+                assert_eq!(div3(x), x / 3, "div3({x})");
+                assert_eq!(mod7(x), x % 7, "mod7({x})");
+                assert_eq!(div10(x), x / 10, "div10({x})");
+                assert_eq!(div_neg7(x), x / -7, "div_neg7({x})");
+                assert_eq!(mod_neg7(x), x % -7, "mod_neg7({x})");
+                assert_eq!(fdiv7(x), x.div_euclid(7), "fdiv7({x})");
+                assert_eq!(pymod7(x), x.rem_euclid(7), "pymod7({x})");
+                assert_eq!(div1(x), x, "div1({x})");
+                assert_eq!(mod1(x), 0, "mod1({x})");
+            }
+
+            let bmod: extern "C" fn(*const i64, i64, i64) -> i64 = jit.get_fn("barrett_mod_sum").unwrap();
+            let bmod7: extern "C" fn(*const i64, i64) -> i64 = jit.get_fn("mod_sum_const7").unwrap();
+            let xs: Vec<i64> = (0..137).map(|i| i * 17).collect();
+            for mval in [1i64, 2, 7, 13, 16, 97, -7] {
+                let want: i64 = xs.iter().map(|&v| v % mval).sum();
+                assert_eq!(bmod(xs.as_ptr(), xs.len() as i64, mval), want, "barrett m={mval}");
+            }
+            let xs_neg = vec![-15i64, -7, -1, 0, 1, 7, 15, i64::MAX];
+            assert_eq!(
+                bmod(xs_neg.as_ptr(), xs_neg.len() as i64, 7),
+                xs_neg.iter().map(|&v| v % 7).sum::<i64>()
+            );
+            // Verify 0-trip loop with divisor == 0 does NOT SIGFPE in Barrett preheader!
+            assert_eq!(bmod(xs.as_ptr(), 0, 0), 0);
+            assert_eq!(
+                bmod7(xs.as_ptr(), xs.len() as i64),
+                xs.iter().map(|&v| v % 7).sum::<i64>()
+            );
+
+            let dot_f32: extern "C" fn(*const f32, *const f32, i64) -> f64 = jit.get_fn("dot_f32").unwrap();
+            let sum_i32: extern "C" fn(*const i32, i64) -> i64 = jit.get_fn("sum_i32_to_i64").unwrap();
+            let mm_dot: extern "C" fn(*const f64, *const f64, i64, i64) -> f64 =
+                jit.get_fn("matmul_row_dot").unwrap();
+            for n in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 131] {
+                let af: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 - 2.0).collect();
+                let bf: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 + 1.0).collect();
+                let want_f32: f64 = af.iter().zip(bf.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+                let got_f32 = dot_f32(af.as_ptr(), bf.as_ptr(), n as i64);
+                assert!((got_f32 - want_f32).abs() < 1e-9, "dot_f32(n={n}): got={got_f32} want={want_f32}");
+
+                // Overflow-free i32 -> i64 sum (values near i32::MAX!)
+                let ai32: Vec<i32> = (0..n).map(|i| 1_000_000_000 + (i as i32)).collect();
+                let want_i64: i64 = ai32.iter().map(|&v| v as i64).sum();
+                assert_eq!(sum_i32(ai32.as_ptr(), n as i64), want_i64, "sum_i32(n={n})");
+
+                // MatmulRowDotF64 with non-zero row offset
+                let row_off = 5usize;
+                let ad: Vec<f64> = (0..n + row_off).map(|i| (i as f64) * 0.5 - 1.0).collect();
+                let bd: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + 2.0).collect();
+                let want_mm: f64 = (0..n).map(|k| ad[row_off + k] * bd[k]).sum();
+                let got_mm = mm_dot(ad.as_ptr(), bd.as_ptr(), row_off as i64, n as i64);
+                assert!((got_mm - want_mm).abs() < 1e-8, "matmul_row_dot(n={n}): got={got_mm} want={want_mm}");
+            }
         }
     }
 }

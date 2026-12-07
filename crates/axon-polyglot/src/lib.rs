@@ -14,8 +14,10 @@ pub mod meta_bridge;
 pub mod meta_build_driver;
 pub mod native_c_pp;
 pub mod native_elf64;
+pub mod native_magic_div;
 pub mod native_ptx;
 pub mod native_rdna35;
+pub mod native_ssa;
 pub mod native_x86_64;
 pub mod nvptx_emit;
 pub mod tier3a_outline;
@@ -91,6 +93,11 @@ pub use native_elf64::{build_static_elf64_bytes, write_static_elf64, ZeroLegacyR
 pub use native_ptx::{emit_direct_ptx, DirectPtxArtifact};
 pub use native_rdna35::{
     compile_module_to_rdna35, AmdHsaKernelDescriptor, Rdna35Asm, Rdna35KernelArtifact,
+};
+pub use native_magic_div::{signed_magic_i64, SignedMagic64};
+pub use native_ssa::{
+    abba_superopt_i64_modules, egraph_optimize_pure_int_expr, lower_poly_to_ssa, run_ssa_gvn_dce,
+    AbbaSuperoptReceipt, ExprEGraph, SsaFunction,
 };
 pub use native_x86_64::{
     compile_module_to_x86_64, optimize_poly_module, NativeJitModule, NativeX86Artifact,
