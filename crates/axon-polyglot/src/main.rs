@@ -5,13 +5,13 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, compile_module_to_x86_64, compile_python_program,
-    compile_rust_workspace, compile_typescript_program, discover_c_project_in_dir, emit_direct_ptx,
-    emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
-    optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto, parse_c_to_poly_module,
-    resolve_cargo_manifest, verify_ptx_with_ptxas, write_static_elf64, BuildUnitSpec,
-    FullProgramOptions, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph,
-    MetaExecStep, PolyModule, PolyglotError, SourceUnit,
+    compile_module_to_ptx, compile_module_to_rdna35, compile_module_to_x86_64,
+    compile_python_program, compile_rust_workspace, compile_typescript_program,
+    discover_c_project_in_dir, emit_direct_ptx, emit_llvm_ir, find_workspace_root, gc_cache,
+    inspect_cache, optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto,
+    parse_c_to_poly_module, probe_kfd_gpus, resolve_cargo_manifest, verify_ptx_with_ptxas,
+    write_static_elf64, BuildUnitSpec, FullProgramOptions, LtoConfig, LtoMode, LtoPipeline,
+    MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -308,6 +308,26 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+
+    /// Zero-Legacy AMD RDNA 3.5 (`gfx1151` / Evo Strix Halo): compile .py / .ts / .c / .json straight
+    /// to bare-metal `gfx1151` machine words + 64-byte `amdhsa` Kernel Descriptor + ELF64 `.hsaco`
+    /// with ZERO LLVM, ZERO ROCm, ZERO HIP, and ZERO Vulkan
+    ZeroRdna35 {
+        /// Input source files (.py, .ts, .c, .json)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Optional output `.hsaco` ELF64 object path (writes first kernel)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Optional raw `[64B KernelDescriptor | gfx1151 code]` blob path for direct `/dev/kfd` AQL load
+        #[arg(long)]
+        out_kfd_blob: Option<PathBuf>,
+    },
+
+    /// Pure-Rust mainline Linux `/dev/kfd` & topology probe (ZERO ROCm/HIP/Vulkan)
+    KfdProbe,
 }
 
 fn main() {
@@ -955,6 +975,64 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             } else {
                 println!("{}", art.ptx_text);
             }
+        }
+        Commands::ZeroRdna35 {
+            inputs,
+            output,
+            out_kfd_blob,
+        } => {
+            let mut merged = PolyModule::new("axon_zero_rdna35");
+            for p in &inputs {
+                match SourceUnit::from_file(p)? {
+                    SourceUnit::Python { name, source } => {
+                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
+                    }
+                    SourceUnit::TypeScript { name, source } => {
+                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::C { name, source } => {
+                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
+                    }
+                    SourceUnit::PolyIr(m) => merged.merge(m),
+                    other => {
+                        return Err(PolyglotError::LinkError(format!(
+                            "zero-rdna35 supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            let arts = compile_module_to_rdna35(&merged)?;
+            if let Some(first) = arts.first() {
+                if let Some(out) = output {
+                    fs::write(&out, &first.elf64_bytes)?;
+                }
+                if let Some(blob) = out_kfd_blob {
+                    fs::write(&blob, &first.kfd_kernel_object_bytes)?;
+                }
+            }
+            let summary: Vec<serde_json::Value> = arts
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "name": a.name,
+                        "target_gpu": a.target_gpu,
+                        "kernarg_size": a.kernarg_size,
+                        "vgpr_count": a.vgpr_count,
+                        "sgpr_count": a.sgpr_count,
+                        "instruction_words": a.instruction_words.len(),
+                        "kfd_kernel_object_bytes": a.kfd_kernel_object_bytes.len(),
+                        "elf64_bytes": a.elf64_bytes.len(),
+                        "code_sha256": a.code_sha256,
+                        "compile_us": a.compile_us,
+                        "external_tools_invoked": a.external_tools_invoked,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Commands::KfdProbe => {
+            let rep = probe_kfd_gpus();
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
     }
     Ok(())

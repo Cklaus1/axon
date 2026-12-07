@@ -6,6 +6,7 @@ pub mod frontend_rust;
 pub mod frontend_ts;
 pub mod full_program;
 pub mod ir;
+pub mod kfd_aql;
 pub mod llvm_emit;
 pub mod loader;
 pub mod lto;
@@ -14,6 +15,7 @@ pub mod meta_build_driver;
 pub mod native_c_pp;
 pub mod native_elf64;
 pub mod native_ptx;
+pub mod native_rdna35;
 pub mod native_x86_64;
 pub mod nvptx_emit;
 pub mod tier3a_outline;
@@ -87,6 +89,14 @@ pub use nvptx_emit::{
 pub use native_c_pp::{parse_c_to_poly_module, preprocess_c};
 pub use native_elf64::{build_static_elf64_bytes, write_static_elf64, ZeroLegacyReceipt};
 pub use native_ptx::{emit_direct_ptx, DirectPtxArtifact};
+pub use native_rdna35::{
+    compile_module_to_rdna35, AmdHsaKernelDescriptor, Rdna35Asm, Rdna35KernelArtifact,
+};
 pub use native_x86_64::{
     compile_module_to_x86_64, optimize_poly_module, NativeJitModule, NativeX86Artifact,
+};
+pub use kfd_aql::{
+    format_gfx_target_version, parse_kfd_node_properties, probe_kfd_gpus,
+    submit_aql_packet_and_ring_doorbell, HsaAmdSignal, HsaKernelDispatchPacket, KfdGpuNode,
+    KfdProbeReport,
 };
