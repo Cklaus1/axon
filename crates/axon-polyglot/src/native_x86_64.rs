@@ -789,6 +789,46 @@ impl<'a> FnCompiler<'a> {
         self.asm.leave_ret();
     }
 
+    fn expr_may_be_float(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::FloatLit { .. } => true,
+            Expr::IntLit { .. } | Expr::BoolLit { .. } => false,
+            Expr::Var { name } => self
+                .locals
+                .get(name)
+                .map(|(_, t)| t.is_float())
+                .unwrap_or(true),
+            Expr::UnaryOp { op, expr } => !matches!(op, UnaryOp::Not) && self.expr_may_be_float(expr),
+            Expr::BinOp { op, lhs, rhs } => {
+                !op.is_comparison()
+                    && !op.is_logical()
+                    && (self.expr_may_be_float(lhs) || self.expr_may_be_float(rhs))
+            }
+            Expr::Call { callee, args } => {
+                // Match compile_expr builtin interception precedence before fn_sigs lookup
+                if callee == "sqrt" && args.len() == 1 {
+                    true
+                } else if (callee == "abs" || callee == "fabs") && args.len() == 1 {
+                    self.expr_may_be_float(&args[0])
+                } else if let Some((_, rt)) = self.fn_sigs.get(callee) {
+                    rt.is_float()
+                } else {
+                    true
+                }
+            }
+            Expr::Index { base, .. } => self
+                .infer_expr_type(base)
+                .elem_type()
+                .map(|t| t.is_float())
+                .unwrap_or(true),
+            Expr::Cast { target, .. } => target.is_float(),
+            Expr::Select { then_expr, else_expr, .. } => {
+                self.expr_may_be_float(then_expr) || self.expr_may_be_float(else_expr)
+            }
+            _ => true,
+        }
+    }
+
     fn infer_expr_type(&self, expr: &Expr) -> PolyType {
         match expr {
             Expr::IntLit { .. } => PolyType::I64,
@@ -1300,6 +1340,176 @@ impl<'a> FnCompiler<'a> {
                     let done_pos = self.asm.pos();
                     self.asm.patch_rel32(j_done, done_pos);
                     return Ok(PolyType::Bool);
+                }
+
+                // Zero-spill fast path for integer BinOp with i32 immediate RHS (or commutative LHS like `3 * x`)
+                let imm_fast = match (lhs.as_ref(), rhs.as_ref()) {
+                    (_, Expr::IntLit { value: imm })
+                        if !self.expr_may_be_float(lhs)
+                            && i32::try_from(*imm).is_ok() =>
+                    {
+                        Some((lhs.as_ref(), *imm as i32))
+                    }
+                    (Expr::IntLit { value: imm }, _)
+                        if matches!(op, BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                            && !self.expr_may_be_float(rhs)
+                            && i32::try_from(*imm).is_ok() =>
+                    {
+                        Some((rhs.as_ref(), *imm as i32))
+                    }
+                    _ => None,
+                };
+                if let Some((var_side, imm)) = imm_fast {
+                    let can_fast = match op {
+                        BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge => true,
+                        BinOp::Shl | BinOp::Shr | BinOp::UShr => (0..64).contains(&imm),
+                        BinOp::Div | BinOp::Mod | BinOp::FloorDiv | BinOp::PyMod => {
+                            imm > 1 && (imm as u32).is_power_of_two() && (imm as u32) <= (1u32 << 30)
+                        }
+                        _ => false,
+                    };
+                    if can_fast {
+                        let vt = self.compile_expr(var_side)?;
+                        if vt.is_float() {
+                            return Err(PolyglotError::CodegenError(
+                                "internal type mismatch: float expression entered integer immediate fastpath"
+                                    .into(),
+                            ));
+                        }
+                        match op {
+                                BinOp::Add => {
+                                    self.asm.emit(&[0x48, 0x05]); // add rax, imm32
+                                    self.asm.emit_i32(imm);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Sub => {
+                                    self.asm.emit(&[0x48, 0x2D]); // sub rax, imm32
+                                    self.asm.emit_i32(imm);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Mul => {
+                                    if imm == 3 {
+                                        self.asm.emit(&[0x48, 0x8D, 0x04, 0x40]); // lea rax, [rax + rax*2]
+                                    } else if imm == 5 {
+                                        self.asm.emit(&[0x48, 0x8D, 0x04, 0x80]); // lea rax, [rax + rax*4]
+                                    } else if imm == 9 {
+                                        self.asm.emit(&[0x48, 0x8D, 0x04, 0xC0]); // lea rax, [rax + rax*8]
+                                    } else {
+                                        self.asm.emit(&[0x48, 0x69, 0xC0]); // imul rax, rax, imm32
+                                        self.asm.emit_i32(imm);
+                                    }
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::BitAnd => {
+                                    self.asm.emit(&[0x48, 0x25]); // and rax, imm32
+                                    self.asm.emit_i32(imm);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::BitOr => {
+                                    self.asm.emit(&[0x48, 0x0D]); // or rax, imm32
+                                    self.asm.emit_i32(imm);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::BitXor => {
+                                    self.asm.emit(&[0x48, 0x35]); // xor rax, imm32
+                                    self.asm.emit_i32(imm);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Shl => {
+                                    self.asm.emit(&[0x48, 0xC1, 0xE0, imm as u8]);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Shr => {
+                                    self.asm.emit(&[0x48, 0xC1, 0xF8, imm as u8]);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::UShr => {
+                                    self.asm.emit(&[0x48, 0xC1, 0xE8, imm as u8]);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::FloorDiv => {
+                                    // Two's-complement arithmetic shift == exact Python floor division by 2^s for all i64
+                                    let s = (imm as u32).trailing_zeros() as u8;
+                                    self.asm.emit(&[0x48, 0xC1, 0xF8, s]); // sar rax, s
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::PyMod => {
+                                    // Two's-complement bitmask == exact Python floor modulo by 2^s for all i64
+                                    let mask = imm - 1;
+                                    self.asm.emit(&[0x48, 0x25]); // and rax, (2^s - 1)
+                                    self.asm.emit_i32(mask);
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Div => {
+                                    // Exact branchless C truncating division by 2^s for all i64 (including negative & i64::MIN):
+                                    // bias = (x < 0) ? (2^s - 1) : 0; return (x + bias) >> s
+                                    let s = (imm as u32).trailing_zeros() as u8;
+                                    self.asm.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+                                    if s == 1 {
+                                        self.asm.emit(&[0x48, 0xC1, 0xEA, 63]); // shr rdx, 63
+                                        self.asm.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
+                                        self.asm.emit(&[0x48, 0xD1, 0xF8]); // sar rax, 1
+                                    } else {
+                                        self.asm.emit(&[0x48, 0xC1, 0xFA, 63]); // sar rdx, 63
+                                        self.asm.emit(&[0x48, 0x81, 0xE2]); // and rdx, (2^s - 1)
+                                        self.asm.emit_i32(imm - 1);
+                                        self.asm.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
+                                        self.asm.emit(&[0x48, 0xC1, 0xF8, s]); // sar rax, s
+                                    }
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Mod => {
+                                    // Exact branchless C truncating remainder by 2^s for all i64:
+                                    // bias = (x < 0) ? (2^s - 1) : 0; return ((x + bias) & (2^s - 1)) - bias
+                                    let s = (imm as u32).trailing_zeros() as u8;
+                                    let mask = imm - 1;
+                                    self.asm.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+                                    if s == 1 {
+                                        self.asm.emit(&[0x48, 0xC1, 0xEA, 63]); // shr rdx, 63
+                                    } else {
+                                        self.asm.emit(&[0x48, 0xC1, 0xFA, 63]); // sar rdx, 63
+                                        self.asm.emit(&[0x48, 0x81, 0xE2]); // and rdx, mask
+                                        self.asm.emit_i32(mask);
+                                    }
+                                    self.asm.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
+                                    self.asm.emit(&[0x48, 0x25]); // and rax, mask
+                                    self.asm.emit_i32(mask);
+                                    self.asm.emit(&[0x48, 0x29, 0xD0]); // sub rax, rdx
+                                    return Ok(PolyType::I64);
+                                }
+                                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                    self.asm.emit(&[0x48, 0x3D]); // cmp rax, imm32
+                                    self.asm.emit_i32(imm);
+                                    let cc = match op {
+                                        BinOp::Eq => 0x94,
+                                        BinOp::Ne => 0x95,
+                                        BinOp::Lt => 0x9C,
+                                        BinOp::Le => 0x9E,
+                                        BinOp::Gt => 0x9F,
+                                        BinOp::Ge => 0x9D,
+                                        _ => unreachable!(),
+                                    };
+                                    self.asm.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                                    return Ok(PolyType::Bool);
+                                }
+                                _ => {
+                                    return Err(PolyglotError::CodegenError(format!(
+                                        "internal error: unhandled op {op:?} in immediate fastpath"
+                                    )));
+                                }
+                            }
+                    }
                 }
 
                 let lt = self.compile_expr(lhs)?;
@@ -1937,6 +2147,55 @@ export function weightedSum(n: number): number {
             assert_eq!(nan_eq(2.0), 1);
             assert_eq!(nan_lt(f64::NAN), 0);
             assert_eq!(nan_lt(0.5), 1);
+        }
+    }
+
+    #[test]
+    fn test_zero_llvm_pow2_div_mod_strength_reduction_signed_exact() {
+        use crate::ir::{Param, PolyFunction, SourceLang};
+        let mut m = PolyModule::new("pow2_exact");
+        let mk = |name: &str, op: BinOp, k: i64| PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::bin(op, Expr::var("x"), Expr::int(k))),
+            }],
+        };
+        m.functions.push(mk("c_div2", BinOp::Div, 2));
+        m.functions.push(mk("c_mod2", BinOp::Mod, 2));
+        m.functions.push(mk("c_div8", BinOp::Div, 8));
+        m.functions.push(mk("c_mod8", BinOp::Mod, 8));
+        m.functions.push(mk("py_fdiv2", BinOp::FloorDiv, 2));
+        m.functions.push(mk("py_mod2", BinOp::PyMod, 2));
+        m.functions.push(mk("py_fdiv8", BinOp::FloorDiv, 8));
+        m.functions.push(mk("py_mod8", BinOp::PyMod, 8));
+        let art = compile_module_to_x86_64(&m).expect("compile pow2");
+        let jit = NativeJitModule::from_artifact(&art).unwrap();
+        unsafe {
+            let c_div2: extern "C" fn(i64) -> i64 = jit.get_fn("c_div2").unwrap();
+            let c_mod2: extern "C" fn(i64) -> i64 = jit.get_fn("c_mod2").unwrap();
+            let c_div8: extern "C" fn(i64) -> i64 = jit.get_fn("c_div8").unwrap();
+            let c_mod8: extern "C" fn(i64) -> i64 = jit.get_fn("c_mod8").unwrap();
+            let py_fdiv2: extern "C" fn(i64) -> i64 = jit.get_fn("py_fdiv2").unwrap();
+            let py_mod2: extern "C" fn(i64) -> i64 = jit.get_fn("py_mod2").unwrap();
+            let py_fdiv8: extern "C" fn(i64) -> i64 = jit.get_fn("py_fdiv8").unwrap();
+            let py_mod8: extern "C" fn(i64) -> i64 = jit.get_fn("py_mod8").unwrap();
+            for x in [0i64, 1, -1, 2, -2, 3, -3, 7, -7, 8, -8, 15, -15, 1023, -1023, i64::MAX, i64::MIN] {
+                assert_eq!(c_div2(x), x / 2, "c_div2({x})");
+                assert_eq!(c_mod2(x), x % 2, "c_mod2({x})");
+                assert_eq!(c_div8(x), x / 8, "c_div8({x})");
+                assert_eq!(c_mod8(x), x % 8, "c_mod8({x})");
+                assert_eq!(py_fdiv2(x), x.div_euclid(2), "py_fdiv2({x})");
+                assert_eq!(py_mod2(x), x.rem_euclid(2), "py_mod2({x})");
+                assert_eq!(py_fdiv8(x), x.div_euclid(8), "py_fdiv8({x})");
+                assert_eq!(py_mod8(x), x.rem_euclid(8), "py_mod8({x})");
+            }
         }
     }
 }
