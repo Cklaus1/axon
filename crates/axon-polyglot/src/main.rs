@@ -326,6 +326,15 @@ enum Commands {
         out_kfd_blob: Option<PathBuf>,
     },
 
+    /// Zero-Legacy AMD RDNA 3.5 (`gfx1151` / Evo Strix Halo) Matrix Kernel Emitter: emit bare-metal
+    /// `v_dot2_f32_bf16` BF16 GEMV + `v_wmma_f32_16x16x16_bf16` Matrix-Core GEMM `.kfd` and `.hsaco`
+    /// blobs with ZERO LLVM, ZERO ROCm, ZERO HIP, and ZERO Vulkan
+    ZeroRdna35Matrix {
+        /// Output directory for `qwen4_bf16_gemv.{kfd,hsaco}` and `qwen4_bf16_wmma.{kfd,hsaco}`
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+
     /// Zero-Legacy x86_64 JIT Code Dump: compile .py / .ts / .c / .json directly to raw x86_64
     /// machine code bytes + symbol offsets JSON (ZERO LLVM, ZERO clang, ZERO lld) for in-process
     /// AVX2/FMA benchmarking harnesses such as MetalBench
@@ -1052,6 +1061,34 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     })
                 })
                 .collect();
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Commands::ZeroRdna35Matrix { out_dir } => {
+            fs::create_dir_all(&out_dir)?;
+            let arts = vec![
+                axon_polyglot::build_rdna35_bf16_gemv_kernel("qwen4_bf16_gemv"),
+                axon_polyglot::build_rdna35_bf16_wmma_16x16x16_kernel("qwen4_bf16_wmma"),
+            ];
+            let mut summary = Vec::new();
+            for a in &arts {
+                let kfd_path = out_dir.join(format!("{}.kfd", a.name));
+                let hsaco_path = out_dir.join(format!("{}.hsaco", a.name));
+                fs::write(&kfd_path, &a.kfd_kernel_object_bytes)?;
+                fs::write(&hsaco_path, &a.elf64_bytes)?;
+                summary.push(serde_json::json!({
+                    "name": a.name,
+                    "target_gpu": a.target_gpu,
+                    "kernarg_size": a.kernarg_size,
+                    "vgpr_count": a.vgpr_count,
+                    "sgpr_count": a.sgpr_count,
+                    "instruction_words": a.instruction_words.len(),
+                    "kfd_bytes": a.kfd_kernel_object_bytes.len(),
+                    "hsaco_bytes": a.elf64_bytes.len(),
+                    "code_sha256": a.code_sha256,
+                    "compile_us": a.compile_us,
+                    "external_tools_invoked": a.external_tools_invoked,
+                }));
+            }
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Commands::ZeroJitDump { inputs } => {

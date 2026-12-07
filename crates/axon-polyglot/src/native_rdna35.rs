@@ -48,6 +48,18 @@ impl AmdHsaKernelDescriptor {
         lds_bytes: u32,
         entry_byte_offset: i64,
     ) -> Self {
+        Self::new_gfx1151_wave32_nd(kernarg_size, vgpr_count, sgpr_count, lds_bytes, entry_byte_offset, false)
+    }
+
+    /// Construct a `gfx1151` Wave32 kernel descriptor with optional `ENABLE_SGPR_WORKGROUP_ID_Y` (`s3 = wgid_y`).
+    pub fn new_gfx1151_wave32_nd(
+        kernarg_size: u32,
+        vgpr_count: u32,
+        sgpr_count: u32,
+        lds_bytes: u32,
+        entry_byte_offset: i64,
+        enable_wg_id_y: bool,
+    ) -> Self {
         // GFX11 Wave32 VGPR granularity is 8 VGPRs per granule: granules = ceil(vgprs / 8) - 1
         let vgpr_gran = (vgpr_count.max(8).div_ceil(8)).saturating_sub(1).min(63);
         let sgpr_gran = (sgpr_count.max(8).div_ceil(8)).saturating_sub(1).min(15);
@@ -60,8 +72,9 @@ impl AmdHsaKernelDescriptor {
             | (1u32 << 30)    // MEM_ORDERED
             | (1u32 << 31);   // FWD_PROGRESS
 
-        // COMPUTE_PGM_RSRC2: USER_SGPR_COUNT=2 (s[0:1] = kernarg ptr, bits 5:1), ENABLE_SGPR_WORKGROUP_ID_X=1 (bit 7)
-        let rsrc2: u32 = (2u32 << 1) | (1u32 << 7);
+        // COMPUTE_PGM_RSRC2: USER_SGPR_COUNT=2 (s[0:1] = kernarg ptr, bits 5:1),
+        // ENABLE_SGPR_WORKGROUP_ID_X=1 (bit 7), optional ENABLE_SGPR_WORKGROUP_ID_Y=1 (bit 8)
+        let rsrc2: u32 = (2u32 << 1) | (1u32 << 7) | if enable_wg_id_y { 1u32 << 8 } else { 0 };
 
         // kernel_code_properties: ENABLE_SGPR_KERNARG_SEGMENT_PTR = bit 3 (0x0008), ENABLE_WAVEFRONT_SIZE32 = bit 10 (0x0400)
         let props: u16 = (1u16 << 3) | (1u16 << 10);
@@ -376,6 +389,140 @@ impl Rdna35Asm {
     pub fn global_store_b64(&mut self, vaddr: u8, vdata: u8, saddr_pair: u8, offset13: i16) {
         let dw0 = 0xDC6E_0000u32 | ((offset13 as u16 as u32) & 0x1FFF);
         let dw1 = ((saddr_pair as u32) << 16) | ((vdata as u32) << 8) | (vaddr as u32);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `global_load_b128 v[vdst:vdst+3], vaddr, s[saddr:saddr+1] offset:offset13` (FLAT/GLOBAL op 0x17, seg=2)
+    pub fn global_load_b128(&mut self, vdst: u8, vaddr: u8, saddr_pair: u8, offset13: i16) {
+        let dw0 = 0xDC5E_0000u32 | ((offset13 as u16 as u32) & 0x1FFF);
+        let dw1 = ((vdst as u32) << 24) | ((saddr_pair as u32) << 16) | (vaddr as u32);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `s_add_u32 sdst, src0, src1` (SOP2 op 0x00)
+    pub fn s_add_u32(&mut self, sdst: u8, src0: u8, src1: u8) {
+        self.emit(0x8000_0000u32 | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32));
+    }
+
+    /// `s_add_u32 sdst, src0, imm32` (uses inline constant if 0..=64, else literal word)
+    pub fn s_add_u32_imm(&mut self, sdst: u8, src0: u8, imm: u32) {
+        if imm <= 64 {
+            let inl = (128 + imm) as u8;
+            self.s_add_u32(sdst, src0, inl);
+        } else {
+            self.s_add_u32(sdst, src0, 0xFF);
+            self.emit(imm);
+        }
+    }
+
+    /// `s_addc_u32 sdst, src0, src1` (SOP2 op 0x04 -> high byte 0x82)
+    pub fn s_addc_u32(&mut self, sdst: u8, src0: u8, src1: u8) {
+        self.emit(0x8200_0000u32 | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32));
+    }
+
+    /// `s_lshl_b32 sdst, src0, shift_inline` (SOP2 op 0x08 -> high byte 0x84, shift in 0..=31)
+    pub fn s_lshl_b32(&mut self, sdst: u8, src0: u8, shift: u8) {
+        let inl = 128u32 + (shift as u32);
+        self.emit(0x8400_0000u32 | ((sdst as u32) << 16) | (inl << 8) | (src0 as u32));
+    }
+
+    /// `s_lshl_b64 s[sdst:sdst+1], s[src0:src0+1], shift_inline` (SOP2 op 0x09 -> 0x8480_0000)
+    pub fn s_lshl_b64(&mut self, sdst: u8, src0: u8, shift: u8) {
+        let inl = 128u32 + (shift as u32);
+        self.emit(0x8480_0000u32 | ((sdst as u32) << 16) | (inl << 8) | (src0 as u32));
+    }
+
+    /// `s_mul_hi_u32 sdst, src0, src1` (SOP2 op 0x2D -> 0x9680_0000)
+    pub fn s_mul_hi_u32(&mut self, sdst: u8, src0: u8, src1: u8) {
+        self.emit(0x9680_0000u32 | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32));
+    }
+
+    /// `s_cmp_lt_u32 src0, src1` (SOPC op 0x0A -> 0xBF0A_0000)
+    pub fn s_cmp_lt_u32(&mut self, src0: u8, src1: u8) {
+        self.emit(0xBF0A_0000u32 | ((src1 as u32) << 8) | (src0 as u32));
+    }
+
+    /// `s_cmp_ge_u32 src0, src1` (SOPC op 0x09 -> 0xBF09_0000)
+    pub fn s_cmp_ge_u32(&mut self, src0: u8, src1: u8) {
+        self.emit(0xBF09_0000u32 | ((src1 as u32) << 8) | (src0 as u32));
+    }
+
+    /// `s_cbranch_scc1 rel16` placeholder -> returns word index to patch
+    pub fn s_cbranch_scc1_placeholder(&mut self) -> usize {
+        let idx = self.word_pos();
+        self.emit(0xBFA2_0000);
+        idx
+    }
+
+    /// `v_lshrrev_b32_e32 vdst, shift_src0, vsrc1` (VOP2 op 0x19)
+    pub fn v_lshrrev_b32(&mut self, vdst: u8, shift_src0: u16, vsrc1: u8) {
+        self.emit(
+            (0x19u32 << 25)
+                | ((vdst as u32) << 17)
+                | ((vsrc1 as u32) << 9)
+                | ((shift_src0 as u32) & 0x1FF),
+        );
+    }
+
+    /// `v_and_b32_e32 vdst, src0, vsrc1` (VOP2 op 0x1B)
+    pub fn v_and_b32(&mut self, vdst: u8, src0: u16, vsrc1: u8) {
+        self.emit(
+            (0x1Bu32 << 25)
+                | ((vdst as u32) << 17)
+                | ((vsrc1 as u32) << 9)
+                | ((src0 as u32) & 0x1FF),
+        );
+    }
+
+    /// `v_readfirstlane_b32 sdst, vsrc0` (VOP1 op 0x02)
+    pub fn v_readfirstlane_b32(&mut self, sdst: u8, vsrc0: u8) {
+        self.emit(0x7E00_0400u32 | ((sdst as u32) << 17) | ((256u32 + vsrc0 as u32) & 0x1FF));
+    }
+
+    /// `v_cmp_eq_u32_e64 sdst, src0, src1` (VOP3 op 0x04A)
+    pub fn v_cmp_eq_u32(&mut self, sdst: u8, src0: u16, src1: u16) {
+        self.emit_vop3(0x04A, sdst, src0, src1, 0, 0);
+    }
+
+    /// `v_dot2_f32_bf16 vdst, vsrc0, vsrc1, vsrc2` (RDNA 3.5 VOP3P op 0x1A: 2x BF16 MAC -> FP32!)
+    pub fn v_dot2_f32_bf16(&mut self, vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) {
+        let dw0 = 0xCC1A_4000u32 | (vdst as u32);
+        let dw1 = 0x1800_0000u32
+            | (((256u32 + vsrc2 as u32) & 0x1FF) << 18)
+            | (((256u32 + vsrc1 as u32) & 0x1FF) << 9)
+            | ((256u32 + vsrc0 as u32) & 0x1FF);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `v_wmma_f32_16x16x16_bf16 v[vdst:vdst+7], v[va:va+7], v[vb:vb+7], v[vc:vc+7]`
+    /// (RDNA 3.5 VOP3P-WMMA op 0x41: 16x16x16 BF16 -> FP32 Wave32 Hardware Matrix Core!)
+    pub fn v_wmma_f32_16x16x16_bf16(&mut self, vdst: u8, va: u8, vb: u8, vc: u8) {
+        let dw0 = 0xCC41_4000u32 | (vdst as u32);
+        let dw1 = 0x1800_0000u32
+            | (((256u32 + vc as u32) & 0x1FF) << 18)
+            | (((256u32 + vb as u32) & 0x1FF) << 9)
+            | ((256u32 + va as u32) & 0x1FF);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `v_add_f32_dpp vdst, vsrc0, vsrc1 <dpp_ctrl> row_mask:0xf bank_mask:0xf` (zero-LDS intra-row shuffle+add!)
+    pub fn v_add_f32_dpp(&mut self, vdst: u8, vsrc0: u8, vsrc1: u8, dpp_ctrl: u16) {
+        let dw0 = 0x0600_00FAu32 | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9);
+        let dw1 = 0xFF00_0000u32 | (((dpp_ctrl as u32) & 0x1FF) << 8) | (vsrc0 as u32);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `v_permlanex16_b32 vdst, vsrc0, ssrc1, ssrc2` (VOP3 op 0x25C: cross-half-wave lane swap, zero LDS!)
+    pub fn v_permlanex16_b32(&mut self, vdst: u8, vsrc0: u8, ssrc1: u8, ssrc2: u8) {
+        let dw0 = 0xD65C_0000u32 | (vdst as u32);
+        let dw1 = (((ssrc2 as u32) & 0x1FF) << 18)
+            | (((ssrc1 as u32) & 0x1FF) << 9)
+            | ((256u32 + vsrc0 as u32) & 0x1FF);
         self.emit(dw0);
         self.emit(dw1);
     }
@@ -965,6 +1112,244 @@ pub fn compile_module_to_rdna35(module: &PolyModule) -> Result<Vec<Rdna35KernelA
     Ok(out)
 }
 
+fn finalize_rdna35_artifact(
+    name: &str,
+    asm: Rdna35Asm,
+    kernarg_size: u32,
+    vgpr_count: u8,
+    sgpr_count: u8,
+    enable_wg_id_y: bool,
+    t0: Instant,
+) -> Rdna35KernelArtifact {
+    let code_bytes = asm.to_bytes();
+    let desc = AmdHsaKernelDescriptor::new_gfx1151_wave32_nd(
+        kernarg_size,
+        vgpr_count as u32,
+        sgpr_count as u32,
+        0,
+        256,
+        enable_wg_id_y,
+    );
+    let desc_bytes = desc.to_bytes();
+    let mut kfd_obj = Vec::with_capacity(256 + code_bytes.len());
+    kfd_obj.extend_from_slice(&desc_bytes);
+    kfd_obj.resize(256, 0u8);
+    kfd_obj.extend_from_slice(&code_bytes);
+
+    let elf64_bytes = build_amdgpu_elf64_object(&desc_bytes, &code_bytes);
+    let mut sha = String::with_capacity(64);
+    for b in Sha256::digest(&code_bytes) {
+        sha.push_str(&format!("{b:02x}"));
+    }
+
+    Rdna35KernelArtifact {
+        name: name.to_string(),
+        target_gpu: "gfx1151".into(),
+        kernarg_size,
+        vgpr_count,
+        sgpr_count,
+        instruction_words: asm.words,
+        kfd_kernel_object_bytes: kfd_obj,
+        elf64_bytes,
+        code_sha256: sha,
+        compile_us: t0.elapsed().as_micros() as u64,
+        external_tools_invoked: Vec::new(),
+    }
+}
+
+/// Build a zero-ROCm bare-metal AMD RDNA 3.5 (`gfx1151`) BF16 decode GEMV kernel using hardware
+/// `global_load_b128` (16-byte coalesced loads) + `v_dot2_f32_bf16` (2x BF16 MAC/insn) + zero-LDS
+/// Wave32 DPP / `v_permlanex16_b32` butterfly reduction.
+///
+/// Kernarg layout (48 bytes):
+///   +0x00: x_ptr (*const bf16, [K], 16B aligned)
+///   +0x08: w_ptr (*const bf16, [N, K] row-major, 16B aligned)
+///   +0x10: y_ptr (*mut f32, [N])
+///   +0x18: n     (u32)
+///   +0x20: k     (u32, multiple of 256)
+///   +0x28: workgroup_size_x (u32, 256 = 8 Wave32s / 8 output rows per workgroup)
+pub fn build_rdna35_bf16_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    // Load kernargs from s[0:1]
+    asm.s_load_b64(4, 0, 0);   // s[4:5] = x_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7] = w_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9] = y_ptr
+    asm.s_load_b32(10, 0, 24); // s10 = n
+    asm.s_load_b32(11, 0, 32); // s11 = k
+    asm.s_waitcnt_lgkm0();
+
+    // Wave32 decomposition: 8 waves per 256-thread workgroup -> 1 wave per output row `col`
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);  // v1 = wave (0..7)
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);     // v2 = lane (0..31)
+    asm.v_readfirstlane_b32(12, 1);                       // s12 = wave
+    asm.s_lshl_b32(13, 2, 3);                             // s13 = wgid_x * 8
+    asm.s_add_u32(13, 13, 12);                            // s13 = col = wgid_x * 8 + wave
+    asm.s_cmp_ge_u32(13, 10);                             // if col >= n -> exit
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // Compute 64-bit byte address w_row = w_ptr + (col * k) * 2
+    asm.s_mul_i32(14, 13, 11);
+    asm.s_mul_hi_u32(15, 13, 11);
+    asm.s_lshl_b64(14, 14, 1);
+    asm.s_add_u32(6, 6, 14);
+    asm.s_addc_u32(7, 7, 15);
+
+    // Loop bounds & per-lane byte offset (lane * 16 bytes = 8 BF16s/lane -> 256 BF16s = 512 B per wave step)
+    asm.s_lshl_b32(16, 11, 1);                            // s16 = k_bytes = k * 2
+    asm.s_mov_b32_imm(17, 0);                             // s17 = step = 0
+    asm.v_lshlrev_b32(3, src_inline_int(4).unwrap(), 2);  // v3 = lane * 16
+    asm.v_mov_b32_imm(12, 0);                             // v12 = acc = 0.0f
+
+    let loop_top = asm.word_pos();
+    // Issue both 128-bit coalesced loads before pointer updates to hide scalar ALU under VMEM latency
+    asm.global_load_b128(4, 3, 4, 0);                     // v[4:7]  = x[step/2 + lane*8 .. +8]
+    asm.global_load_b128(8, 3, 6, 0);                     // v[8:11] = w[col, step/2 + lane*8 .. +8]
+    asm.s_add_u32_imm(4, 4, 512);
+    asm.s_addc_u32(5, 5, 128);                            // +0 with carry
+    asm.s_add_u32_imm(6, 6, 512);
+    asm.s_addc_u32(7, 7, 128);                            // +0 with carry
+    asm.s_add_u32_imm(17, 17, 512);
+    asm.s_waitcnt_vm0();
+
+    // 4x hardware v_dot2_f32_bf16 = 8 BF16 MACs/lane = 256 MACs/wave per iteration
+    asm.v_dot2_f32_bf16(12, 4, 8, 12);
+    asm.v_dot2_f32_bf16(12, 5, 9, 12);
+    asm.v_dot2_f32_bf16(12, 6, 10, 12);
+    asm.v_dot2_f32_bf16(12, 7, 11, 12);
+
+    asm.s_cmp_lt_u32(17, 16);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("loop branch fits i16");
+
+    // Zero-LDS Wave32 butterfly sum reduction (^1, ^2, ^4, ^8 via DPP, ^16 via v_permlanex16_b32)
+    asm.v_add_f32_dpp(12, 12, 12, 0x00B1);                // quad_perm:[1,0,3,2]
+    asm.v_add_f32_dpp(12, 12, 12, 0x004E);                // quad_perm:[2,3,0,1]
+    asm.v_add_f32_dpp(12, 12, 12, 0x0164);                // row_xmask:4
+    asm.v_add_f32_dpp(12, 12, 12, 0x0168);                // row_xmask:8
+    asm.s_mov_b32_imm(18, 0x7654_3210);
+    asm.s_mov_b32_imm(19, 0xFEDC_BA98);
+    asm.v_permlanex16_b32(13, 12, 18, 19);
+    asm.v_add_f32(12, src_vgpr(13), 12);
+
+    // Lane 0 stores FP32 y[col]
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(21, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(20, 13, 2);                            // s20 = col * 4
+    asm.v_mov_b32(14, src_sgpr(20));
+    asm.global_store_b32(14, 12, 8, 0);
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("exit branch fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 48, 16, 24, false, t0)
+}
+
+/// Build a zero-ROCm bare-metal AMD RDNA 3.5 (`gfx1151`) hardware Matrix-Core (`v_wmma_f32_16x16x16_bf16`)
+/// 2D tiled GEMM kernel computing `C[M, N] = A[M, K] @ B[N, K]^T` (`A, B`: BF16, `C`: FP32).
+///
+/// Dispatch with 2D grid: `workgroup_size = (32, 1, 1)`, `grid_size = ((N/16)*32, M/16, 1)`.
+/// Kernarg layout (48 bytes):
+///   +0x00: a_ptr (*const bf16, [M, K], 16B aligned)
+///   +0x08: b_ptr (*const bf16, [N, K], 16B aligned)
+///   +0x10: c_ptr (*mut f32,    [M, N])
+///   +0x18: n     (u32, multiple of 16)
+///   +0x20: k     (u32, multiple of 16)
+///   +0x28: reserved / workgroup_size_x (u32, 32)
+pub fn build_rdna35_bf16_wmma_16x16x16_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    // Hardware ABI: s[0:1]=kernarg, s2=wgid_x (tile_n), s3=wgid_y (tile_m), v0=lane (0..31)
+    asm.s_load_b64(4, 0, 0);   // s[4:5] = a_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7] = b_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9] = c_ptr
+    asm.s_load_b32(10, 0, 24); // s10 = n
+    asm.s_load_b32(11, 0, 32); // s11 = k
+    asm.s_waitcnt_lgkm0();
+
+    asm.s_lshl_b32(12, 3, 4);  // s12 = m0 = tile_m * 16
+    asm.s_lshl_b32(13, 2, 4);  // s13 = n0 = tile_n * 16
+
+    // Advance a_ptr += (m0 * k) * 2
+    asm.s_mul_i32(14, 12, 11);
+    asm.s_mul_hi_u32(15, 12, 11);
+    asm.s_lshl_b64(14, 14, 1);
+    asm.s_add_u32(4, 4, 14);
+    asm.s_addc_u32(5, 5, 15);
+
+    // Advance b_ptr += (n0 * k) * 2
+    asm.s_mul_i32(14, 13, 11);
+    asm.s_mul_hi_u32(15, 13, 11);
+    asm.s_lshl_b64(14, 14, 1);
+    asm.s_add_u32(6, 6, 14);
+    asm.s_addc_u32(7, 7, 15);
+
+    // Advance c_ptr += (m0 * n + n0) * 4 (overflow-proof 64-bit tile base)
+    asm.s_mul_i32(14, 12, 10);
+    asm.s_mul_hi_u32(15, 12, 10);
+    asm.s_add_u32(14, 14, 13);
+    asm.s_addc_u32(15, 15, 128);
+    asm.s_lshl_b64(14, 14, 2);
+    asm.s_add_u32(8, 8, 14);
+    asm.s_addc_u32(9, 9, 15);
+
+    // Lane geometry: r = lane & 15, half = lane >> 4, ab_row_off = (r * k) * 2
+    asm.v_and_b32(1, src_inline_int(15).unwrap(), 0);     // v1 = r (0..15)
+    asm.v_lshrrev_b32(2, src_inline_int(4).unwrap(), 0);  // v2 = half (0..1)
+    asm.v_mul_lo_u32(3, src_sgpr(11), src_vgpr(1));       // v3 = r * k
+    asm.v_lshlrev_b32(3, src_inline_int(1).unwrap(), 3);  // v3 = (r * k) * 2 bytes
+
+    // Zero 8 FP32 WMMA accumulator VGPRs v[20:27]
+    for acc_v in 20u8..=27u8 {
+        asm.v_mov_b32_imm(acc_v, 0);
+    }
+
+    asm.s_lshl_b32(16, 11, 1);                            // s16 = k_bytes = k * 2
+    asm.s_mov_b32_imm(17, 0);                             // s17 = step = 0
+
+    let loop_top = asm.word_pos();
+    // Load 16x16 BF16 A-tile (32 B/lane -> 2x global_load_b128) and B-tile (32 B/lane -> 2x global_load_b128)
+    asm.global_load_b128(4, 3, 4, 0);                     // v[4:7]   = A[m0+r, k0..k0+7]
+    asm.global_load_b128(8, 3, 4, 16);                    // v[8:11]  = A[m0+r, k0+8..k0+15]
+    asm.global_load_b128(12, 3, 6, 0);                    // v[12:15] = B[n0+r, k0..k0+7]
+    asm.global_load_b128(16, 3, 6, 16);                   // v[16:19] = B[n0+r, k0+8..k0+15]
+    asm.s_add_u32_imm(4, 4, 32);
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_add_u32_imm(6, 6, 32);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(17, 17, 32);
+    asm.s_waitcnt_vm0();
+
+    // Execute ONE hardware RDNA 3.5 Wave32 16x16x16 BF16->FP32 Matrix Core instruction (4,096 MACs!)
+    asm.v_wmma_f32_16x16x16_bf16(20, 4, 12, 20);
+
+    asm.s_cmp_lt_u32(17, 16);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("wmma loop branch fits i16");
+
+    // Store C tile: element i in 0..8 maps to tile-local row = 2*i + half, col = r
+    // Byte offset = ((2*i + half) * n + r) * 4 = (half * n + r) * 4 + i * (2 * n * 4)
+    asm.v_mul_lo_u32(28, src_sgpr(10), src_vgpr(2));      // v28 = half * n
+    asm.v_add_nc_u32(28, src_vgpr(1), 28);                // v28 = half * n + r
+    asm.v_lshlrev_b32(28, src_inline_int(2).unwrap(), 28);// v28 = (half * n + r) * 4
+    asm.s_lshl_b32(19, 10, 3);                            // s19 = 2 * n * 4 (row-pair stride in bytes)
+
+    for i in 0u8..8u8 {
+        asm.global_store_b32(28, 20 + i, 8, 0);
+        if i < 7 {
+            asm.v_add_nc_u32(28, src_sgpr(19), 28);
+        }
+    }
+    asm.s_waitcnt_all();
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 48, 32, 24, true, t0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,6 +1417,57 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
             let last_load = dis.rfind("global_load_b64").unwrap();
             let vm_wait = dis.find("s_waitcnt vmcnt(0)").unwrap();
             assert!(last_load < vm_wait, "both global_load_b64 must issue before s_waitcnt vmcnt(0):\n{dis}");
+        }
+    }
+
+    #[test]
+    fn test_zero_rocm_rdna35_bf16_gemv_and_wmma_disassemble_bit_exact() {
+        let gemv = build_rdna35_bf16_gemv_kernel("qwen4_bf16_gemv");
+        let wmma = build_rdna35_bf16_wmma_16x16x16_kernel("qwen4_bf16_wmma");
+        assert!(gemv.external_tools_invoked.is_empty());
+        assert!(wmma.external_tools_invoked.is_empty());
+        assert_eq!(*gemv.instruction_words.last().unwrap(), 0xBFB0_0000);
+        assert_eq!(*wmma.instruction_words.last().unwrap(), 0xBFB0_0000);
+
+        if Path::new("/usr/bin/llvm-objdump-21").is_file() {
+            for (tag, art, must_have) in [
+                (
+                    "gemv",
+                    &gemv,
+                    &[
+                        "global_load_b128",
+                        "v_dot2_f32_bf16",
+                        "v_add_f32_dpp",
+                        "v_permlanex16_b32",
+                        "global_store_b32",
+                        "s_endpgm",
+                    ][..],
+                ),
+                (
+                    "wmma",
+                    &wmma,
+                    &[
+                        "global_load_b128",
+                        "v_wmma_f32_16x16x16_bf16",
+                        "global_store_b32",
+                        "s_endpgm",
+                    ][..],
+                ),
+            ] {
+                let p = std::env::temp_dir().join(format!("axon_gfx1151_{tag}_{}.o", std::process::id()));
+                std::fs::write(&p, &art.elf64_bytes).unwrap();
+                let od = Command::new("/usr/bin/llvm-objdump-21")
+                    .args(["-d", "--mcpu=gfx1151", p.to_str().unwrap()])
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&p);
+                assert!(od.status.success());
+                let dis = String::from_utf8_lossy(&od.stdout);
+                assert!(!dis.contains("<unknown>"), "invalid gfx1151 opcode in {tag}:\n{dis}");
+                for needle in must_have {
+                    assert!(dis.contains(needle), "missing {needle} in {tag}:\n{dis}");
+                }
+            }
         }
     }
 }
