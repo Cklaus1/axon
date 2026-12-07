@@ -1071,7 +1071,9 @@ fn lower_py_void_int_list_helper(
         declared_scopes[0].insert(p.clone());
     }
     let len_var = format!("__axon_len_{arr_name}");
-    let mut proto = format!("static int {fn_name}(int64_t *{arr_name}, size_t {len_var}");
+    let is_recursive = desugared.iter().any(|l| l.contains(&format!("{fn_name}(")));
+    let kw = if is_recursive { "static int" } else { "static inline int" };
+    let mut proto = format!("{kw} {fn_name}(int64_t * restrict {arr_name}, size_t {len_var}");
     for p in &scalar_params {
         proto.push_str(&format!(", int64_t {p}"));
     }
@@ -2890,7 +2892,10 @@ fn lower_ts_f64_array_helper(
         scalar_params.push(pn.to_string());
     }
     let len_var = format!("__axon_len_{arr_name}");
-    let mut proto = format!("static int {fn_name}(double *{arr_name}, size_t {len_var}");
+    let body = &block[open + 1..close];
+    let is_recursive = body.contains(&format!("{fn_name}("));
+    let kw = if is_recursive { "static int" } else { "static inline int" };
+    let mut proto = format!("{kw} {fn_name}(double * restrict {arr_name}, size_t {len_var}");
     for p in &scalar_params {
         proto.push_str(&format!(", int64_t {p}"));
     }
@@ -2906,7 +2911,6 @@ fn lower_ts_f64_array_helper(
     let mut brace_depth = 0usize;
     let mut counter = 0usize;
 
-    let body = &block[open + 1..close];
     for raw_line in body.lines() {
         let t = raw_line.trim();
         if t.is_empty() { continue; }
@@ -3692,7 +3696,7 @@ def main() -> None:
     print(a[0], a[-1], cs)
 "#;
         let c_qs = try_lower_python_numeric_array_main_to_c(qsort_like).expect("qsort should lower natively");
-        assert!(c_qs.contains("static int quicksort(int64_t *a, size_t __axon_len_a, int64_t lo, int64_t hi)"));
+        assert!(c_qs.contains("static int quicksort(int64_t * restrict a, size_t __axon_len_a, int64_t lo, int64_t hi)"));
         assert!(c_qs.contains("if (quicksort(a, __axon_len_a, (int64_t)(0), (int64_t)(N - 1))) return 1;"));
 
         // fib-recursive pure typed integer helper fast path (zero libpython) + fail-closed paren/keyword guards
@@ -3780,7 +3784,8 @@ function main(): void {
 main();
 "#;
         let c_qs = try_lower_ts_numeric_compute_to_c(ts_qsort).expect("ts qsort should lower natively");
-        assert!(c_qs.contains("static int quicksort(double *a, size_t __axon_len_a, int64_t lo, int64_t hi)"));
+        assert!(c_qs.contains("static inline int swap(double * restrict a, size_t __axon_len_a, int64_t i, int64_t j)"));
+        assert!(c_qs.contains("static int quicksort(double * restrict a, size_t __axon_len_a, int64_t lo, int64_t hi)"));
         assert!(c_qs.contains("__axon_ts_rd_f64(a, __axon_len_a, (int64_t)(N - 1), &__axon_err)"));
         assert!(c_qs.contains("printf(\"%lld %lld %lld\\n\""));
     }

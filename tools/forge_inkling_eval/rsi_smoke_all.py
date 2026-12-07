@@ -53,6 +53,8 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("axon_calibrate_jev_selftest", [sys.executable, "axon_calibrate_jev.py", "--self-test"]),
     ("axon_drafter_distill_kd_selftest", [sys.executable, "axon_drafter_distill_kd.py", "--self-test"]),
     ("axon_reviewer_lora_selftest", [sys.executable, "axon_train_reviewer_lora.py", "--self-test"]),
+    ("repo_lora_ablation_selftest", [sys.executable, "repo_lora_ablation_eval.py", "--self-test"]),
+    ("axon_spec_decode_bench_selftest", [sys.executable, "axon_spec_decode_bench.py", "--self-test"]),
     ("warm_weightlab_syntax_and_imports", [sys.executable, "-c", "import ast; src=open('warm_weightlab_daemon.py').read(); ast.parse(src); assert 'from datetime import datetime, timezone' in src"]),
 ]
 

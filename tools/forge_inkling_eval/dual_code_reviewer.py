@@ -234,6 +234,7 @@ def _call_local_fusen_reviewer(
             "model": model,
             "temperature": 0,
             "max_tokens": max_tok,
+            "reasoning": {"effort": "none"},
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": f"/no_think\n{sys_msg}"},
@@ -671,6 +672,51 @@ class _SelfTest(unittest.TestCase):
                         break
             self.assertIsNotNone(warn_row)
             self.assertEqual(warn_row.get("priority"), "parse_warn_gap")
+
+            # 7. Empty content + truncated reasoning_content echoing rubric -> WARN (never false verdict)
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            import threading
+
+            class _TruncatedThinkHandler(BaseHTTPRequestHandler):
+                def do_POST(self) -> None:  # noqa: N802
+                    n = int(self.headers.get("Content-Length", "0"))
+                    _ = self.rfile.read(n)
+                    body = json.dumps(
+                        {
+                            "model": "mock-local",
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": "",
+                                        "reasoning_content": "I must end with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED. Analyzing...",
+                                    }
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args: Any) -> None:
+                    return
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedThinkHandler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                loc_trunc = _call_local_fusen_reviewer(
+                    "+++ b/tools/ok.py\n@@ -1 +1 @@\n+x = 1\n",
+                    "ok",
+                    {"ok": True, "findings": []},
+                    endpoint=f"http://127.0.0.1:{port}/v1/chat/completions",
+                )
+                self.assertEqual(loc_trunc["verdict"], ndv.VERDICT_WARN)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 def main(argv: list[str] | None = None) -> int:

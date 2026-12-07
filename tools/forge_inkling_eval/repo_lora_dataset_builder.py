@@ -199,6 +199,200 @@ CURATED_QA: list[tuple[str, str, str]] = [
     ),
 ]
 
+# Wave 12: 6 Repo-LoRA coding-effectiveness categories (strictly disjoint from holdout eval probes):
+#   1. tool_trajectory      - Verified multi-turn MiCode edit -> test -> self-repair patterns
+#   2. error_fix            - Real compiler / test / Neon review error -> root-cause -> fix patterns
+#   3. cross_file_contract  - Multi-file schema / RPC / service coupling contracts
+#   4. build_matrix         - Exact verification commands, env vars, interpreters, and git hygiene
+#   5. anti_pattern         - Negative contrast ("bad edit vs safe edit") for Axon's sharpest traps
+#   6. general_replay       - Clean non-Axon algorithmic/refactor/tool-use replay (~20% anti-forgetting)
+CODING_EFFECTIVENESS_QA: list[tuple[str, str, str, str]] = [
+    (
+        "traj/rg-edit-test-repair",
+        "tool_trajectory",
+        "Walk through the optimal MiCode workflow to fix a failing test in an unfamiliar 1,000-line Axon file.",
+        "1) Anchor with `rg -n 'def |fn |class ' <file>` and read only the target slice with `sed -n 'start,endp'`. "
+        "2) Apply a minimal drop-in edit via `edit_file`. "
+        "3) Run the narrowest `--self-test` or `cargo test -p <crate> <test_name>` first; if it fails, inject the exact error tail to repair once, then run `rsi_smoke_all.py` + `dual_code_reviewer.py`.",
+    ),
+    (
+        "traj/self-repair-loop",
+        "tool_trajectory",
+        "When an initial edit fails unit tests during an unattended RSI dispatch, how should the retry turn proceed?",
+        "Read the exact failing command, return code, and stderr tail from the test runner; inspect only the failing function and test assertion; fix the root cause without weakening the assertion; and re-run the full verification command until `rc == 0`.",
+    ),
+    (
+        "errfix/warm-weightlab-datetime",
+        "error_fix",
+        "warm_weightlab_daemon.py returned HTTP 500 with `NameError: name 'datetime' is not defined` on `/metrics`. What is the root cause and fix?",
+        "Root cause: missing `from datetime import datetime, timezone` import in `tools/forge_inkling_eval/warm_weightlab_daemon.py`. "
+        "Fix: add the import, add an AST/import syntax check in `rsi_smoke_all.py`, restart `axon-forge-warm-weightlab.service`, and verify `GET :18495/metrics` returns HTTP 200.",
+    ),
+    (
+        "errfix/cargo-systemd-path",
+        "error_fix",
+        "A systemd RSI unit fails with `rc=127: cargo: not found` even though `cargo` works in interactive root shells. How do you fix it?",
+        "Systemd services do not inherit interactive `~/.profile` PATH entries. Add `Environment=\"PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin\"` to the unit file, run `systemctl daemon-reload`, and verify zero failed units.",
+    ),
+    (
+        "errfix/local-thinking-truncation",
+        "error_fix",
+        "A local Qwen OpenAI-compatible endpoint returns `content: \"\"` with a long truncated `reasoning_content` that quotes the review rubric. Why is falling back to `reasoning_content` dangerous?",
+        "Parsing `VERDICT:` from truncated `reasoning_content` can match the echoed prompt instructions instead of an actual decision. Treat empty `content` as `WARN`, send `chat_template_kwargs: {enable_thinking: false}` plus `reasoning: {effort: 'none'}`, and retry concisely.",
+    ),
+    (
+        "contract/dual-reviewer-endpoints",
+        "cross_file_contract",
+        "What files and endpoints interact when `dual_code_reviewer.py` runs with `--verify-cmd`?",
+        "`dual_code_reviewer.py` runs static diff checks, executes `--verify-cmd` fail-closed, calls `axon_smallmodel_infer.shadow_prescreen_diff` (via `/run/axon-smallmodel.sock` served by `axon-smallmodel-worker.service`), queries local Fusen GPU 0 (`:18496`) and Neon (`:18498` via `neon_diff_verifier.py`) in parallel, logs `dual_review_history.jsonl`, and harvests disagreements into `dual_review_distill_rlvr.jsonl` for `axon_train_reviewer_lora.py`.",
+    ),
+    (
+        "contract/polyglot-binary-install",
+        "cross_file_contract",
+        "After editing `crates/axon-polyglot/src/tier3a_outline.rs` or `lto.rs`, what downstream binary and benchmark must be updated before measuring CompileBench?",
+        "Run `cargo test --manifest-path /home/cklaus/projects/axon/Cargo.toml -p axon-polyglot`, build release (`cargo build --release -p axon-polyglot`), atomically install `target/release/axon-polyglot` to `/usr/local/bin/axon-polyglot`, run `python3 -m harness.run` in `/home/cklaus/projects/aicoding/compilebench`, and refresh `rsi_north_star_scorecard.py --write`.",
+    ),
+    (
+        "matrix/interpreters-and-tests",
+        "build_matrix",
+        "Which Python interpreter runs pure-CPU RSI scripts vs PyTorch small-model/LoRA scripts in Axon?",
+        "System `/usr/bin/python3` runs pure-CPU RSI tools and `rsi_smoke_all.py` (delegating small-model calls over `/run/axon-smallmodel.sock`). PyTorch training, calibration, and `--self-test` scripts (`axon_train_smallmodel.py`, `axon_smallmodel_infer.py`, `axon_train_reviewer_lora.py`) run under `/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python`.",
+    ),
+    (
+        "matrix/dual-review-before-push",
+        "build_matrix",
+        "What exact pre-commit verification and git push workflow is required for Axon RSI waves?",
+        "Generate a patch of only the intended tracked files, run `dual_code_reviewer.py --json --diff-file <patch> --verify-cmd \"...\"`, resolve every blocking Neon finding, stage only explicit tracked files (never `target/`, `Cargo.lock`, `.micode/`, `.claude/`), commit with no co-author trailer, and run `git pull --rebase origin main && git push origin main`.",
+    ),
+    (
+        "antipattern/clang-gcc-flags",
+        "anti_pattern",
+        "Bad edit vs safe edit: adding `-finline-limit=-1` or `-emit-llvm` on native `.o` archive targets in `crates/axon-polyglot/src/lto.rs`.",
+        "BAD: `-finline-limit=-1` is GCC-only (Clang warns/fails under `-Werror`) and `-emit-llvm -c` into `.o` files archived by `ar rcs` breaks `rustc` static linking. "
+        "SAFE: keep native `.o` builds as plain `-c`, emit LLVM bitcode only for `.bc` LTO jobs, and validate with `cargo test -p axon-polyglot`.",
+    ),
+    (
+        "antipattern/reduce-shadowing-and-oob",
+        "anti_pattern",
+        "Bad edit vs safe edit: lowering TypeScript `.reduce((s, x) => ...)` or unchecked array indexing to C in `tier3a_outline.rs`.",
+        "BAD: allowing `elem_v` to shadow `lhs` or existing locals causes C redeclaration/shadow bugs, and raw `a[i]` reads risk UB on OOB indices. "
+        "SAFE: reject `elem_v == lhs || all_declared.contains(elem_v)` fail-closed and route array reads/writes through bounds-checked helpers (`__axon_ts_rd_*`).",
+    ),
+    (
+        "antipattern/train-val-leakage",
+        "anti_pattern",
+        "Bad edit vs safe edit: oversampling minority classes before splitting train/validation in LoRA training.",
+        "BAD: oversampling before splitting leaks identical rows into validation, inflating accuracy metrics. "
+        "SAFE: perform deterministic grouped train/val split first, then apply minority-class oversampling ONLY to `train_rows` while keeping `val_rows` untouched.",
+    ),
+    # --- Category 6: General-Capability Replay (non-Axon clean coding/debugging patterns) ---
+    (
+        "replay/python-atomic-write",
+        "general_replay",
+        "How do you atomically write a JSON configuration file in Python on POSIX so readers never observe a half-written file?",
+        "Write to a temporary file in the same parent directory (`tmp = path.with_suffix('.tmp')`), flush and `os.fsync(fh.fileno())` if durability is required, then call `os.replace(tmp, path)` which is atomic on POSIX filesystems.",
+    ),
+    (
+        "replay/rust-iter-borrow",
+        "general_replay",
+        "In Rust, how do you mutate a `HashMap<String, usize>` entry cleanly without performing two hash lookups?",
+        "Use the Entry API: `*counts.entry(key).or_insert(0) += 1;` which performs a single hash lookup and inserts the default only when absent.",
+    ),
+    (
+        "replay/ts-debounce-cleanup",
+        "general_replay",
+        "Write a concise TypeScript debounce helper that clears any pending timer before scheduling the next invocation.",
+        "```ts\nexport function debounce<T extends (...args: any[]) => void>(fn: T, ms: number) {\n  let timer: ReturnType<typeof setTimeout> | null = null;\n  return (...args: Parameters<T>) => {\n    if (timer !== null) clearTimeout(timer);\n    timer = setTimeout(() => { timer = null; fn(...args); }, ms);\n  };\n}\n```",
+    ),
+    (
+        "replay/c-overflow-safe-mid",
+        "general_replay",
+        "In C/C++, why is `lo + (hi - lo) / 2` preferred over `(lo + hi) / 2` for computing a binary-search midpoint?",
+        "When `lo` and `hi` are large signed integers (`lo + hi > INT_MAX`), `(lo + hi)` causes signed integer overflow (undefined behavior in C/C++), whereas `lo + (hi - lo) / 2` stays within `[lo, hi]` whenever `0 <= lo <= hi`.",
+    ),
+    (
+        "replay/http-retry-backoff",
+        "general_replay",
+        "Which HTTP status codes should an idempotent GET client retry with exponential backoff, and which should fail immediately?",
+        "Retry transient errors (`429 Too Many Requests`, `502`, `503`, `504`, and connection/read timeouts) with capped exponential backoff + jitter; fail immediately on client logic errors (`400`, `401`, `403`, `404`, `422`).",
+    ),
+]
+
+ALL_CODING_CATEGORIES: tuple[str, ...] = (
+    "lookup",
+    "tool_trajectory",
+    "error_fix",
+    "cross_file_contract",
+    "build_matrix",
+    "anti_pattern",
+    "general_replay",
+)
+
+
+def build_ablation_pool(
+    *,
+    categories: tuple[str, ...] = ALL_CODING_CATEGORIES,
+    general_replay_frac: float = 0.0,
+    repo_root: Path = DEFAULT_REPO,
+) -> list[dict[str, Any]]:
+    """Build a deterministic, category-tagged, zero-contamination training pool for Repo-LoRA ablations."""
+    wanted = set(categories)
+    pool: list[dict[str, Any]] = []
+    if "lookup" in wanted:
+        for cid, q, a in CURATED_QA:
+            if _is_contaminated(q) or _is_contaminated(a):
+                continue
+            pool.append(
+                {
+                    "id": cid,
+                    "kind": "curated_invariant",
+                    "category": "lookup",
+                    "group_key": cid,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": q},
+                        {"role": "assistant", "content": a},
+                    ],
+                }
+            )
+    replay_items: list[dict[str, Any]] = []
+    for cid, cat, q, a in CODING_EFFECTIVENESS_QA:
+        if cat not in wanted:
+            continue
+        if _is_contaminated(q) or _is_contaminated(a):
+            continue
+        row = {
+            "id": cid,
+            "kind": f"coding_{cat}",
+            "category": cat,
+            "group_key": cid,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": q},
+                {"role": "assistant", "content": a},
+            ],
+        }
+        if cat == "general_replay":
+            replay_items.append(row)
+        else:
+            pool.append(row)
+
+    if replay_items:
+        if general_replay_frac > 0.0 and pool:
+            # Target `general_replay_frac` share of total pool deterministically
+            target_replay = max(len(replay_items), int(round((general_replay_frac / max(1.0 - general_replay_frac, 0.05)) * len(pool))))
+            for idx in range(target_replay):
+                base = replay_items[idx % len(replay_items)]
+                cp = dict(base)
+                cp["id"] = f"{base['id']}#r{idx}" if idx >= len(replay_items) else base["id"]
+                pool.append(cp)
+        else:
+            pool.extend(replay_items)
+    # Deterministic interleave so gradient steps see balanced categories early
+    rng = random.Random(42)
+    rng.shuffle(pool)
+    return pool
+
 
 def _now_et() -> str:
     return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -748,12 +942,26 @@ def build_repo_lora_dataset(
     if val_frac > 0 and not val_raw and len(train_raw) >= 2:
         val_raw.append(train_raw.pop())
 
-    # 4. Curated architecture & safety invariants (oversampled in TRAIN only, zero leakage)
+    # 4. Curated architecture, safety invariants & Wave 12 coding-effectiveness mix (TRAIN only, zero leakage)
     curated_examples: list[dict[str, Any]] = []
     for cid, q, a in CURATED_QA:
         curated_examples.append({
             "id": cid,
             "kind": "curated_invariant",
+            "category": "lookup",
+            "group_key": cid,
+            "messages": [
+                {"role": "user", "content": q},
+                {"role": "assistant", "content": a},
+            ],
+        })
+    for cid, cat, q, a in CODING_EFFECTIVENESS_QA:
+        if _is_contaminated(q) or _is_contaminated(a):
+            continue
+        curated_examples.append({
+            "id": cid,
+            "kind": f"coding_{cat}",
+            "category": cat,
             "group_key": cid,
             "messages": [
                 {"role": "user", "content": q},
@@ -911,6 +1119,14 @@ class _SelfTest(unittest.TestCase):
             curated_ids = [json.loads(l)["id"] for l in (out_dir / "repo_lora_train.jsonl").read_text().splitlines() if l.strip()]
             self.assertIn("curated/smallmodel-unix-worker", curated_ids)
             self.assertTrue(any(cid == "curated/smallmodel-unix-worker" for cid, _, _ in CURATED_QA))
+
+            # Verify 6-category ablation pool builder & general replay ratio
+            p_lookup = build_ablation_pool(categories=("lookup",))
+            p_full = build_ablation_pool(categories=ALL_CODING_CATEGORIES, general_replay_frac=0.20)
+            self.assertTrue(all(r["category"] == "lookup" for r in p_lookup))
+            replay_n = sum(1 for r in p_full if r["category"] == "general_replay")
+            self.assertGreaterEqual(replay_n / max(len(p_full), 1), 0.15)
+            self.assertTrue({"tool_trajectory", "error_fix", "cross_file_contract", "build_matrix", "anti_pattern", "general_replay"}.issubset({r["category"] for r in p_full}))
 
             # Test incremental git-diff delta rebuild
             (repo / "tools" / "forge_inkling_eval" / "mod_0.py").write_text(

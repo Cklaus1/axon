@@ -805,11 +805,19 @@ def _handle_rpc_payload(req: dict[str, Any], *, default_served_dir: Path = DEFAU
             jev_confidence_threshold=float(req.get("jev_confidence_threshold", 0.70)),
             temperature=req.get("temperature"),
             label_bias=req.get("label_bias"),
-            use_calibration=bool(req.get("use_calibration", True)),
+            use_calibration=bool(req.get("use_calibration", False)),
             served_dir=sdir,
             device=dev,
             max_tokens=int(req.get("max_tokens", 256)),
             allow_venv_bridge=False,
+        )
+    if op == "rank_superopt":
+        cands = req.get("candidates")
+        return rank_superopt_candidates(
+            str(req.get("context", "")),
+            [str(x) for x in cands] if isinstance(cands, list) else [],
+            served_dir=sdir,
+            device=dev,
         )
     if op == "ping":
         return {"ok": True, "cached_models": len(_MODEL_CACHE), "device": dev}
