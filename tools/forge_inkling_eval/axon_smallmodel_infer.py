@@ -188,6 +188,78 @@ def classify_content_decision(
     }
 
 
+def jev_decide_sliced(
+    model_type: str,
+    prompt: str,
+    candidate_labels: list[str],
+    *,
+    temperature: float = 1.0,
+    served_dir: Path = DEFAULT_SERVED_DIR,
+    device: str = "cpu",
+    max_tokens: int = 256,
+) -> dict[str, Any]:
+    """Jev-style single-forward-pass 1-token constrained logit decision slicing ONLY candidate rows of `lm_head`."""
+    axon_sm.assert_gpu0_only(device)
+    if not candidate_labels:
+        raise ValueError("candidate_labels must be non-empty")
+    t0 = time.perf_counter()
+    loaded = _resolve_served_model(model_type, served_dir=served_dir, device=device)
+    if loaded is None:
+        return {
+            "available": False,
+            "model_type": model_type,
+            "reason": "torch_unavailable" if not _torch_available() else "model_not_served",
+        }
+    import torch
+    import torch.nn.functional as F
+
+    model, cfg, version = loaded
+    ids_list = encode_text_tokens(prompt, cfg, max_tokens=max_tokens) or [10]
+    cand_tok_ids: list[int] = []
+    seen_tok_ids: dict[int, str] = {}
+    for lbl in candidate_labels:
+        toks = encode_text_tokens(lbl, cfg, max_tokens=2)
+        if not toks:
+            raise ValueError(f"candidate label {lbl!r} encoded to empty token sequence")
+        tid = int(toks[0])
+        if tid in seen_tok_ids:
+            raise ValueError(
+                f"candidate label {lbl!r} collides on first token id {tid} with {seen_tok_ids[tid]!r}; "
+                "use labels with distinct leading tokens"
+            )
+        seen_tok_ids[tid] = lbl
+        cand_tok_ids.append(tid)
+
+    dev = torch.device(device)
+    x = torch.tensor([ids_list], dtype=torch.long, device=dev)
+    idx_t = torch.tensor(cand_tok_ids, dtype=torch.long, device=dev)
+    with torch.no_grad():
+        h_last = model.forward_hidden(x)[:, -1, :]  # [1, C]
+        # Slice lm_head weight (and bias if present) to ONLY the K candidate rows
+        w_slice = model.lm_head.weight.index_select(0, idx_t)
+        b_slice = model.lm_head.bias.index_select(0, idx_t) if model.lm_head.bias is not None else None
+        logits = F.linear(h_last, w_slice, b_slice).float()
+        if cfg.logit_softcap is not None and float(cfg.logit_softcap) > 0:
+            cap = float(cfg.logit_softcap)
+            logits = cap * torch.tanh(logits / cap)
+        probs = F.softmax(logits / max(float(temperature), 1e-4), dim=-1)[0].tolist()
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    best_i = int(max(range(len(probs)), key=lambda i: probs[i]))
+    return {
+        "available": True,
+        "mode": "jev_sliced_lm_head",
+        "model_type": model_type,
+        "version": version,
+        "decision": candidate_labels[best_i],
+        "confidence": round(float(probs[best_i]), 5),
+        "probs": {candidate_labels[i]: round(float(probs[i]), 5) for i in range(len(candidate_labels))},
+        "sliced_rows": len(candidate_labels),
+        "generated_tokens": 0,
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def shadow_prescreen_diff(
     diff_text: str,
     summary: str = "",
@@ -356,6 +428,13 @@ class _SelfTest(unittest.TestCase):
             r_dr = draft_tokens("def fast_loop(", max_new_tokens=4, served_dir=served)
             self.assertTrue(r_dr["available"])
             self.assertEqual(len(r_dr["draft_token_ids"]), 4)
+
+            r_jev = jev_decide_sliced("axon-small-drafter", "def fast_loop(n): return n", ["Yes", "No"], served_dir=served)
+            self.assertTrue(r_jev["available"])
+            self.assertEqual(r_jev["mode"], "jev_sliced_lm_head")
+            self.assertEqual(r_jev["sliced_rows"], 2)
+            self.assertEqual(r_jev["generated_tokens"], 0)
+            self.assertIn(r_jev["decision"], ("Yes", "No"))
 
 
 def main(argv: list[str] | None = None) -> int:

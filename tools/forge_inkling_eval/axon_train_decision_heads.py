@@ -75,15 +75,18 @@ def load_router_labeled_examples(
 ) -> list[tuple[str, int]]:
     """Build `(text, label)` pairs: 0=`fast_local`, 1=`deep_escalation`."""
     examples: list[tuple[str, int]] = []
-    # Class 1: real high-complexity / failure / truncation / compiler tasks
+    # Class 1: raw failure descriptions (no format-prefix shortcut vs Class 0)
     if failures_path.is_file():
         for ln in failures_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if not ln.strip():
                 continue
             try:
                 d = json.loads(ln)
-                txt = f"task={d.get('task_type','')} priority={d.get('priority','')} desc={d.get('description','')} sig={str(d.get('signal',''))[:160]}"
-                examples.append((txt, 1))
+                desc = str(d.get("description") or "").strip()
+                sig = str(d.get("signal") or "")[:180].strip()
+                txt = f"{desc}\n{sig}".strip()
+                if len(txt) >= 15:
+                    examples.append((txt, 1))
             except ValueError:
                 continue
     # Class 0: routine local utility queries / short code snippets from Axon tools
