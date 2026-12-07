@@ -3259,6 +3259,11 @@ class FusenRouterEngine:
         )
         if d_code == 200 and float(d_res.get("p_true", 1.0)) < threshold:
             esc_payload = {**clean_body, "model": "claude-sonnet-5-5"}
+            if os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
+                esc_payload, dlp_hits = _apply_cloud_dlp_redaction(esc_payload)
+                if dlp_hits > 0:
+                    with self._lock:
+                        self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + dlp_hits
             e_code, e_ctype, e_raw = self._forward_http(
                 f"{self.loopgate_url}{endpoint_suffix}",
                 esc_payload,
@@ -3744,12 +3749,23 @@ class FusenRouterEngine:
             local_failures = int(incoming_headers.get("x-fusen-local-failures", "0") or 0)
         except Exception:
             local_failures = 0
-        if parse_fusen_mode(requested_model) == "max" and (
+        local_only_enforced = (
+            _hdr_ci(incoming_headers, "x-loopgate-compliance").strip().lower() == "local_only"
+            or os.environ.get("LOOPGATE_LOCAL_ONLY", "0").strip() == "1"
+        )
+        if not local_only_enforced and parse_fusen_mode(requested_model) == "max" and (
             local_failures >= 2 or incoming_headers.get("x-fusen-escalate-agy") == "1"
         ):
+            esc_prompt = prompt
+            if os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
+                esc_wrapped, dlp_hits = _apply_cloud_dlp_redaction({"messages": [{"role": "user", "content": prompt}]})
+                if dlp_hits > 0:
+                    esc_prompt = esc_wrapped["messages"][0]["content"]
+                    with self._lock:
+                        self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + dlp_hits
             esc_code, esc_res = self.handle_escalate_agy(
                 {
-                    "prompt": prompt,
+                    "prompt": esc_prompt,
                     "reason": f"local_failed_{local_failures}x" if local_failures >= 2 else "fusen_max_neon_plan",
                     "effort": incoming_headers.get("x-fusen-agy-effort") or "high",
                     "trace_id": trace_id,
@@ -3780,13 +3796,24 @@ class FusenRouterEngine:
                 }
 
         plan = self.select_target(requested_model, clean_body, prompt, incoming_headers=incoming_headers)
+        # Wave 17: Hard `$0 Cloud / local_only` compliance lock (`X-Loopgate-Compliance: local_only` or env)
+        if local_only_enforced:
+            with self._lock:
+                self.stats["compliance_local_only_enforced"] = int(self.stats.get("compliance_local_only_enforced", 0)) + 1
+            plan = {**plan, "allow_cloud": False}
+            if plan.get("upstream") not in (
+                "gpu0_inkling", "gpu1_cere_t4", "megapc_5090_vllm", "megapc_5090",
+                "megapc_5090_vision", "cere_vision", "evo_vllm", "loopgate_qwen",
+            ):
+                plan = {**plan, "upstream": "gpu0_inkling", "tier": "tier_1_inkling_local_only", "upstream_model": "Inkling-2-Mini"}
         # Fast Neon (`agy-neon-bridge` :18498) escalation option before slow Sonnet/Opus:
         # tool-less Tier 3 auto turns (plan_arch, or >=2 local failures) go to agy --print
         # (pure text/plan) unless the caller opts out with `x-fusen-no-neon: 1`.
         # Tool-calling turns NEVER take this path — they continue on the Anthropic-wire upstream.
         has_tools = bool(body.get("tools") or clean_body.get("tools"))
         if (
-            os.environ.get("FUSEN_PREFER_NEON_ESCALATION", "1") == "1"
+            plan.get("allow_cloud", True)
+            and os.environ.get("FUSEN_PREFER_NEON_ESCALATION", "1") == "1"
             and parse_fusen_mode(requested_model) == "auto"
             and not has_tools
             and incoming_headers.get("x-fusen-no-neon", "").strip() != "1"
@@ -3796,9 +3823,16 @@ class FusenRouterEngine:
                 or bool(plan.get("prefer_neon"))
             )
         ):
+            esc_prompt = prompt
+            if os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
+                esc_wrapped, dlp_hits = _apply_cloud_dlp_redaction({"messages": [{"role": "user", "content": prompt}]})
+                if dlp_hits > 0:
+                    esc_prompt = esc_wrapped["messages"][0]["content"]
+                    with self._lock:
+                        self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + dlp_hits
             esc_code, esc_res = self.handle_escalate_agy(
                 {
-                    "prompt": prompt,
+                    "prompt": esc_prompt,
                     "reason": f"local_failed_{local_failures}x" if local_failures >= 2 else "fusen_auto_neon_plan",
                     "effort": incoming_headers.get("x-fusen-agy-effort") or "high",
                     "trace_id": trace_id,
@@ -3873,12 +3907,20 @@ class FusenRouterEngine:
                     ).encode("utf-8")
                     cost_hdrs = self._compute_cost_overlay("tier_3_error", orig_in_tokens, preprocess_tokens_saved)
                     return 401, "application/json", err, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "gemini_unconfigured", **cost_hdrs}
+                gemini_body = clean_body
+                gemini_extra_hdrs: dict[str, str] = {}
+                if os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
+                    gemini_body, g_dlp_hits = _apply_cloud_dlp_redaction(clean_body)
+                    if g_dlp_hits > 0:
+                        with self._lock:
+                            self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + g_dlp_hits
+                        gemini_extra_hdrs["X-Loopgate-DLP-Redacted"] = str(g_dlp_hits)
                 code, ctype, raw = self._call_openai_compatible_and_adapt(
                     url=DEFAULT_GEMINI_API_URL,
                     model=plan["upstream_model"],
                     api_key=g_key,
                     api_shape=api_shape,
-                    clean_body=clean_body,
+                    clean_body=gemini_body,
                     requested_model=requested_model,
                     trace_id=trace_id,
                     tier=plan["tier"],
@@ -3896,6 +3938,7 @@ class FusenRouterEngine:
                     "X-Fusen-Tier": plan["tier"],
                     "X-Fusen-Target-Model": plan["upstream_model"],
                     **cost_hdrs,
+                    **gemini_extra_hdrs,
                 }
 
             if plan["upstream"] == "megapc_5090_vision":
@@ -3983,6 +4026,7 @@ class FusenRouterEngine:
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": plan["tier"],
                     "X-Fusen-Target-Model": f"megapc-5090-vllm/{self.megapc_vllm_model}",
+                    **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
                     **cost_hdrs,
                 }
 
@@ -4016,6 +4060,7 @@ class FusenRouterEngine:
                             fg.TRACE_HEADER_NAME: trace_id,
                             "X-Fusen-Tier": selected_tier,
                             "X-Fusen-Target-Model": target_label,
+                            **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
                             **pre_cost_hdrs,
                         },
                         requested_model,
@@ -4050,6 +4095,8 @@ class FusenRouterEngine:
                     self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
                 self._record_done(trace_id, requested_model, selected_tier, target_label, t0)
                 cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
+                if local_only_enforced:
+                    extra_out["X-Loopgate-Compliance"] = "local_only"
                 return code, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": selected_tier,
@@ -4059,10 +4106,10 @@ class FusenRouterEngine:
                 }
 
             # Loopgate local Qwen or Frontier dispatch (always rewrites `model` to concrete target to prevent loops!)
-            if not plan["allow_cloud"]:
-                raise RuntimeError("fusen-local refused cloud dispatch")
             up_model = plan["upstream_model"]
             is_loopgate_qwen = bool(plan.get("upstream") == "loopgate_qwen" or up_model == "claude-qwen")
+            if not plan["allow_cloud"] and not is_loopgate_qwen:
+                raise RuntimeError("fusen-local refused cloud dispatch")
             use_qwen_tee = bool(up_model == "claude-qwen" and self.qwen_tee_url)
             loop_gear: int | None = None
             loop_gear_hdrs: dict[str, str] = {}
@@ -4119,6 +4166,15 @@ class FusenRouterEngine:
                 fwd_headers = incoming_headers
             selected_tier = plan["tier"]
             extra_out: dict[str, str] = {**loop_gear_hdrs}
+            if local_only_enforced:
+                extra_out["X-Loopgate-Compliance"] = "local_only"
+            # Wave 17: Automatic DLP secret/PII redaction before any non-local cloud dispatch
+            if not is_loopgate_qwen and not use_qwen_tee and os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
+                up_payload, dlp_hits = _apply_cloud_dlp_redaction(up_payload)
+                if dlp_hits > 0:
+                    with self._lock:
+                        self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + dlp_hits
+                    extra_out["X-Loopgate-DLP-Redacted"] = str(dlp_hits)
 
             if is_stream and stream_writer is not None:
                 pre_cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
@@ -4128,7 +4184,7 @@ class FusenRouterEngine:
                         "X-Fusen-Tier": selected_tier,
                         "X-Fusen-Target-Model": up_model,
                         **({"X-Fusen-Qwen-Path": "loopgate-tee"} if use_qwen_tee else {}),
-                        **loop_gear_hdrs,
+                        **extra_out,
                         **pre_cost_hdrs,
                     },
                     requested_model,
@@ -4246,6 +4302,7 @@ class FusenRouterEngine:
                                 fg.TRACE_HEADER_NAME: trace_id,
                                 "X-Fusen-Tier": "tier_2_megapc_5090_vllm",
                                 "X-Fusen-Target-Model": f"megapc-5090-vllm/{self.megapc_vllm_model}",
+                                **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
                                 **cost_hdrs,
                             }
                         except Exception as exc:
@@ -4274,6 +4331,7 @@ class FusenRouterEngine:
                         fg.TRACE_HEADER_NAME: trace_id,
                         "X-Fusen-Tier": "tier_2_megapc_5090",
                         "X-Fusen-Target-Model": f"megapc-5090/{fb_ollama_model}",
+                        **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
                         **cost_hdrs,
                     }
                 except Exception as loc_exc:
@@ -4316,20 +4374,29 @@ class FusenRouterEngine:
 
             def _run_candidate(cand: tuple[str, str], allow_stream_pass: bool = False) -> tuple[str, int, str, bytes, bool, dict[str, str]]:
                 kind, mdl = cand
+                is_cloud_cand = (kind == "google_gemini") or (mdl != "claude-qwen")
+                cand_body = clean_body
+                dlp_hdrs: dict[str, str] = {}
+                if is_cloud_cand and os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
+                    cand_body, fb_dlp_hits = _apply_cloud_dlp_redaction(clean_body)
+                    if fb_dlp_hits > 0:
+                        with self._lock:
+                            self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + fb_dlp_hits
+                        dlp_hdrs["X-Loopgate-DLP-Redacted"] = str(fb_dlp_hits)
                 if kind == "google_gemini":
                     c_code, c_ctype, c_raw = self._call_openai_compatible_and_adapt(
                         url=DEFAULT_GEMINI_API_URL,
                         model=mdl,
                         api_key=g_key,
                         api_shape=api_shape,
-                        clean_body=clean_body,
+                        clean_body=cand_body,
                         requested_model=requested_model,
                         trace_id=trace_id,
                         tier=f"failover_{mdl}",
                         is_stream=is_stream,
                     )
-                    return mdl, c_code, c_ctype, c_raw, False, {}
-                fb_payload = {**clean_body, "model": mdl}
+                    return mdl, c_code, c_ctype, c_raw, False, dlp_hdrs
+                fb_payload = {**cand_body, "model": mdl}
                 fb_hdrs = {**trace_hdrs, "X-Fusen-Fallback-Reason": str(primary_exc)[:80]}
                 if allow_stream_pass and is_stream and stream_writer is not None and not stream_writer.headers_sent:
                     pre_cost = self._compute_cost_overlay(f"fallback_{mdl}", orig_in_tokens, preprocess_tokens_saved)
@@ -4338,6 +4405,7 @@ class FusenRouterEngine:
                         "X-Fusen-Tier": "fallback",
                         "X-Fusen-Target-Model": mdl,
                         "X-Fusen-Failover": failover_hdr,
+                        **dlp_hdrs,
                         **pre_cost,
                     }
                     c_code, c_ctype, c_raw, c_streamed = self._forward_http_stream(
@@ -4359,7 +4427,7 @@ class FusenRouterEngine:
                 )
                 if c_code in (429, 529):
                     raise _UpstreamOverloadedError(c_code, c_raw.decode("utf-8", errors="ignore")[:120])
-                return mdl, c_code, c_ctype, c_raw, False, {}
+                return mdl, c_code, c_ctype, c_raw, False, dlp_hdrs
 
             last_fb_exc: Exception | None = None
             try:
@@ -4369,7 +4437,7 @@ class FusenRouterEngine:
                         futs = [pool.submit(_run_candidate, cand, False) for cand in candidates[:2]]
                         for fut in concurrent.futures.as_completed(futs):
                             try:
-                                win_mdl, code, ctype, raw, _streamed, _sh = fut.result()
+                                win_mdl, code, ctype, raw, _streamed, fb_extra = fut.result()
                                 if 200 <= code < 300:
                                     self._record_done(trace_id, requested_model, "fallback_" + win_mdl, win_mdl, t0)
                                     cost_hdrs = self._compute_cost_overlay("tier_2_qwen_local" if win_mdl == "claude-qwen" else "tier_2_5_gemini_flash_longctx", orig_in_tokens, preprocess_tokens_saved)
@@ -4378,6 +4446,7 @@ class FusenRouterEngine:
                                         "X-Fusen-Tier": "fallback",
                                         "X-Fusen-Target-Model": win_mdl,
                                         "X-Fusen-Failover": failover_hdr,
+                                        **fb_extra,
                                         **cost_hdrs,
                                     }
                             except Exception as exc:
@@ -4400,6 +4469,7 @@ class FusenRouterEngine:
                                 "X-Fusen-Tier": "fallback",
                                 "X-Fusen-Target-Model": win_mdl,
                                 "X-Fusen-Failover": failover_hdr,
+                                **s_hdrs,
                                 **cost_hdrs,
                             }
                         last_fb_exc = RuntimeError(f"failover candidate {win_mdl} returned HTTP {code}")
@@ -5194,6 +5264,164 @@ class _HandlerStreamWriter:
             self._handler.wfile.flush()
 
 
+def _apply_cloud_dlp_redaction(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Redact API keys, secrets, and PII from outbound cloud payloads (including Anthropic list `system` & `tool_result`)."""
+    try:
+        stack_dir = str(Path(__file__).resolve().parent.parent / "axon_stack")
+        if stack_dir not in sys.path:
+            sys.path.insert(0, stack_dir)
+        import loopgate_enterprise as _lge  # type: ignore
+    except Exception:
+        return payload, 0
+
+    hits = 0
+
+    def _redact_str(s: str) -> str:
+        nonlocal hits
+        r = _lge.dlp_scan_and_redact(s)
+        if r["finding_count"]:
+            hits += int(r["finding_count"])
+            return str(r["redacted_text"])
+        return s
+
+    def _redact_json_value(val: Any) -> tuple[Any, bool]:
+        if isinstance(val, str):
+            nv = _redact_str(val)
+            return nv, nv != val
+        if isinstance(val, list):
+            out_l: list[Any] = []
+            ch = False
+            for item in val:
+                ni, c = _redact_json_value(item)
+                out_l.append(ni)
+                ch = ch or c
+            return (out_l, True) if ch else (val, False)
+        if isinstance(val, dict):
+            out_d: dict[str, Any] = {}
+            ch = False
+            for k, v in val.items():
+                nv, c = _redact_json_value(v)
+                out_d[k] = nv
+                ch = ch or c
+            return (out_d, True) if ch else (val, False)
+        return val, False
+
+    def _redact_blocks(blocks: list[Any]) -> tuple[list[Any], bool]:
+        out_blocks: list[Any] = []
+        changed = False
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                out_blocks.append(blk)
+                continue
+            b_copy = dict(blk)
+            b_changed = False
+            if isinstance(b_copy.get("text"), str):
+                nt = _redact_str(b_copy["text"])
+                if nt != b_copy["text"]:
+                    b_copy["text"] = nt
+                    b_changed = True
+            # Anthropic `tool_result` blocks hold secrets in `content` (`str` or list of text blocks)
+            bc = b_copy.get("content")
+            if isinstance(bc, str):
+                nc = _redact_str(bc)
+                if nc != bc:
+                    b_copy["content"] = nc
+                    b_changed = True
+            elif isinstance(bc, list):
+                nb, ch2 = _redact_blocks(bc)
+                if ch2:
+                    b_copy["content"] = nb
+                    b_changed = True
+            # Anthropic `tool_use` blocks hold secrets in `input` dicts
+            if isinstance(b_copy.get("input"), dict):
+                ni, ch3 = _redact_json_value(b_copy["input"])
+                if ch3:
+                    b_copy["input"] = ni
+                    b_changed = True
+            out_blocks.append(b_copy if b_changed else blk)
+            changed = changed or b_changed
+        return out_blocks, changed
+
+    out = dict(payload)
+    sys_val = out.get("system")
+    if isinstance(sys_val, str):
+        ns = _redact_str(sys_val)
+        if ns != sys_val:
+            out["system"] = ns
+    elif isinstance(sys_val, list):
+        ns_blocks, ch = _redact_blocks(sys_val)
+        if ch:
+            out["system"] = ns_blocks
+
+    msgs = out.get("messages")
+    if isinstance(msgs, list):
+        new_msgs = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                new_msgs.append(m)
+                continue
+            m_copy = dict(m)
+            m_changed = False
+            mc = m_copy.get("content")
+            if isinstance(mc, str):
+                nm = _redact_str(mc)
+                if nm != mc:
+                    m_copy["content"] = nm
+                    m_changed = True
+            elif isinstance(mc, list):
+                nb, ch = _redact_blocks(mc)
+                if ch:
+                    m_copy["content"] = nb
+                    m_changed = True
+            # OpenAI `tool_calls[].function.arguments`
+            tcs = m_copy.get("tool_calls")
+            if isinstance(tcs, list):
+                ntcs, ch_tc = _redact_json_value(tcs)
+                if ch_tc:
+                    m_copy["tool_calls"] = ntcs
+                    m_changed = True
+            new_msgs.append(m_copy if m_changed else m)
+        out["messages"] = new_msgs
+    return out, hits
+
+
+def _render_gateway_prometheus_metrics(engine: FusenRouterEngine) -> str:
+    """Combine live `FusenRouterEngine` counters with `cere_control` Prometheus telemetry."""
+    with engine._lock:
+        st = dict(engine.stats)
+    total = int(st.get("total_requests") or 0)
+    local = int(st.get("tier0_total") or 0) + int(st.get("tier1_total") or 0) + int(st.get("tier2_total") or 0)
+    dlp_n = int(st.get("dlp_redactions_total") or 0)
+    comp_n = int(st.get("compliance_local_only_enforced") or 0)
+    lines = [
+        "# HELP fusen_router_requests_total Total requests handled by Fusen/Loopgate router",
+        "# TYPE fusen_router_requests_total counter",
+        f"fusen_router_requests_total {total}",
+        "# HELP fusen_router_local_requests_total Requests resolved on local tiers (Tier 0/1/2)",
+        "# TYPE fusen_router_local_requests_total counter",
+        f"fusen_router_local_requests_total {local}",
+        "# HELP fusen_router_saved_usd_total Cumulative USD saved vs cloud frontier baseline",
+        "# TYPE fusen_router_saved_usd_total counter",
+        f"fusen_router_saved_usd_total {float(engine.total_saved_usd):.6f}",
+        "# HELP fusen_router_dlp_redactions_total Secrets and PII items redacted before cloud escalation",
+        "# TYPE fusen_router_dlp_redactions_total counter",
+        f"fusen_router_dlp_redactions_total {dlp_n}",
+        "# HELP fusen_router_compliance_local_only_total Requests locked to local fleet via compliance policy",
+        "# TYPE fusen_router_compliance_local_only_total counter",
+        f"fusen_router_compliance_local_only_total {comp_n}",
+    ]
+    try:
+        stack_dir = str(Path(__file__).resolve().parent.parent / "axon_stack")
+        if stack_dir not in sys.path:
+            sys.path.insert(0, stack_dir)
+        import cere_control as _cctl  # type: ignore
+
+        lines.append(_cctl.export_prometheus_metrics().rstrip("\n"))
+    except Exception:
+        pass
+    return "\n".join(lines) + "\n"
+
+
 def make_handler(engine: FusenRouterEngine):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -5304,6 +5532,9 @@ def make_handler(engine: FusenRouterEngine):
                     indent=2,
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
+            elif self.path == "/metrics":
+                prom_body = _render_gateway_prometheus_metrics(engine)
+                self._send(200, "text/plain; version=0.0.4; charset=utf-8", prom_body.encode("utf-8"))
             elif self.path == "/v1/fusen/fleet":
                 raw = json.dumps(engine.probe_fleet_status(), indent=2).encode("utf-8")
                 self._send(200, "application/json", raw)

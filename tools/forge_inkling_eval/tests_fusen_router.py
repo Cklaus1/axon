@@ -613,6 +613,82 @@ class OpenAIToolTranslationTests(unittest.TestCase):
             self.assertEqual(captured[0].get("chat_template_kwargs"), {"enable_thinking": False})
             self.assertEqual(captured[0].get("reasoning"), {"effort": "none"})
 
+    def test_wave17_dlp_redaction_and_prometheus_metrics(self):
+        # 1. DLP middleware redacts secrets/PII in string, list-system, text blocks, and Anthropic tool_result blocks
+        payload = {
+            "system": [{"type": "text", "text": "Owner email alice@corp.com"}],
+            "messages": [
+                {"role": "user", "content": "Use key sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "SSN 123-45-6789"},
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ghp_1234567890abcdefghij123456"},
+                        {"type": "tool_use", "id": "u1", "name": "bash", "input": {"cmd": "echo AKIAIOSFODNN7EXAMPLE"}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "c1", "function": {"name": "sh", "arguments": "{\"token\":\"sk-proj-1234567890abcdefghij1234\"}"}}],
+                },
+            ],
+        }
+        redacted, hits = fr._apply_cloud_dlp_redaction(payload)
+        self.assertGreaterEqual(hits, 6)
+        self.assertNotIn("alice@corp.com", redacted["system"][0]["text"])
+        self.assertNotIn("sk-ant-api03", redacted["messages"][0]["content"])
+        self.assertNotIn("123-45-6789", redacted["messages"][1]["content"][0]["text"])
+        self.assertNotIn("ghp_1234567890", redacted["messages"][1]["content"][1]["content"])
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", redacted["messages"][1]["content"][2]["input"]["cmd"])
+        self.assertNotIn("sk-proj-1234567890", redacted["messages"][2]["tool_calls"][0]["function"]["arguments"])
+
+        # 2. Prometheus /metrics renderer exports live Fusen router counters
+        with tempfile.TemporaryDirectory() as td:
+            eng = fr.FusenRouterEngine(
+                routing_log=Path(td) / "r.jsonl",
+                memo_db=Path(td) / "m.sqlite",
+            )
+            prom = fr._render_gateway_prometheus_metrics(eng)
+            self.assertIn("fusen_router_requests_total", prom)
+            self.assertIn("fusen_router_dlp_redactions_total", prom)
+            self.assertIn("fusen_router_compliance_local_only_total", prom)
+
+            # 3. X-Loopgate-Compliance: local_only forces allow_cloud=False and never dispatches to cloud
+            eng.select_target = lambda *a, **k: {"tier": "tier_3_frontier_opus", "upstream": "loopgate_frontier", "upstream_model": "claude-opus-4-6", "allow_cloud": True}
+            seen_local: list[str] = []
+
+            def fake_gpu0_dispatch(api_shape, endpoint_suffix, clean_body, incoming_headers, trace_hdrs, **_kw):
+                seen_local.append(str(endpoint_suffix))
+                return 200, "application/json", json.dumps({"content": [{"type": "text", "text": "local-ok"}]}).encode("utf-8"), False
+
+            eng._dispatch_gpu0_inkling = fake_gpu0_dispatch
+            code, _ct, _raw, hdrs = eng.handle_inference(
+                "anthropic",
+                {"model": "fusen", "messages": [{"role": "user", "content": "Review HIPAA patient data"}]},
+                {"x-loopgate-compliance": "local_only"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("X-Loopgate-Compliance"), "local_only")
+            self.assertEqual(hdrs.get("X-Fusen-Tier"), "tier_1_inkling_local_only")
+            self.assertEqual(eng.stats.get("compliance_local_only_enforced"), 1)
+            self.assertEqual(len(seen_local), 1)
+
+            # 4. X-Loopgate-Compliance: local_only allows local loopgate_qwen without raising
+            eng.select_target = lambda *a, **k: {"tier": "tier_2_qwen_local", "upstream": "loopgate_qwen", "upstream_model": "claude-qwen", "allow_cloud": True}
+            eng.qwen_tee_url = ""
+            eng._forward_http = lambda url, payload, hdrs, extra, timeout_s=240.0: (
+                200,
+                "application/json",
+                json.dumps({"content": [{"type": "text", "text": "qwen-local-ok"}]}).encode("utf-8"),
+            )
+            code2, _ct2, _raw2, hdrs2 = eng.handle_inference(
+                "anthropic",
+                {"model": "fusen", "messages": [{"role": "user", "content": "Review private ITAR module"}]},
+                {"x-loopgate-compliance": "local_only"},
+            )
+            self.assertEqual(code2, 200)
+            self.assertEqual(hdrs2.get("X-Loopgate-Compliance"), "local_only")
+
 
 if __name__ == "__main__":
     unittest.main()

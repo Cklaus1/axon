@@ -324,7 +324,8 @@ def main(argv: list[str] | None = None) -> int:
         for tf in top["target_files"]:
             cmd.extend(["--file", tf])
         proc = subprocess.run(cmd, check=False)
-        return proc.returncode
+        # rc=2 means candidate patch was cleanly rejected by tests/review without modifying repo (healthy no-op)
+        return 0 if proc.returncode in (0, 2) else proc.returncode
     return 0
 
 

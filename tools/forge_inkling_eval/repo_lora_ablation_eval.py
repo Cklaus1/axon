@@ -644,6 +644,7 @@ def run_4arm_ablation(
     rank: int = 8,
     out_json: Path = DEFAULT_OUT_JSON,
     out_md: Path = DEFAULT_OUT_MD,
+    save_dpo_adapter: Path | None = None,
 ) -> dict[str, Any]:
     """Run matched 4-arm Repo-LoRA ablation on GPU 0 (`Qwen3.5-4B`) and write empirical report."""
     import torch
@@ -726,11 +727,16 @@ def run_4arm_ablation(
     sc_dpo = _score_model_on_probes(peft_dpo, tok, dev, EVAL_PROBES)
     sc_dpo["train"] = dpo_stats
     arm_scores["arm4_dpo_with_replay"] = sc_dpo
+    decision = evaluate_promotion_rule(arm_scores)
+    saved_adapter_str: str | None = None
+    if save_dpo_adapter is not None and decision.get("promote_full_mix") and decision.get("best_candidate_arm") == "arm4_dpo_with_replay":
+        save_dpo_adapter.mkdir(parents=True, exist_ok=True)
+        peft_dpo.save_pretrained(str(save_dpo_adapter))
+        saved_adapter_str = str(save_dpo_adapter)
     del peft_dpo, bm_dpo
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    decision = evaluate_promotion_rule(arm_scores)
     report = {
         "schema": "axon.repo_lora_ablation/1",
         "ts_et": _now_et(),
@@ -741,6 +747,7 @@ def run_4arm_ablation(
         "probe_count": len(EVAL_PROBES),
         "holdout_clean": True,
         "decision": decision,
+        "saved_dpo_adapter": saved_adapter_str,
         "arms": arm_scores,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
@@ -832,6 +839,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     ap.add_argument("--out-md", type=Path, default=DEFAULT_OUT_MD)
+    ap.add_argument("--save-dpo-adapter", type=Path, default=None, help="Save winning Arm 4 DPO PEFT adapter when promote_full_mix is True")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -847,6 +855,7 @@ def main(argv: list[str] | None = None) -> int:
             rank=args.rank,
             out_json=args.out_json,
             out_md=args.out_md,
+            save_dpo_adapter=args.save_dpo_adapter,
         )
         print(json.dumps({k: v for k, v in rep.items() if k != "arms"}, indent=2))
         for ak, av in rep["arms"].items():

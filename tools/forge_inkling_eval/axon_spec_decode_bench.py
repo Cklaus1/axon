@@ -69,15 +69,30 @@ def verify_spec_step_exact(
     return emitted[:remaining_budget], accepted
 
 
-def _crop_cache_if_supported(past: Any, keep_len: int) -> Any:
-    """Safely truncate HF DynamicCache/HybridCache to `keep_len`; returns None if cache doesn't support crop."""
+def _crop_cache_if_supported(past: Any, cand_len: int, keep_len: int) -> Any:
+    """Safely truncate HF DynamicCache/HybridCache from `cand_len` back to `keep_len` (Transformers 5.x negative-delta API)."""
     if past is None:
         return None
+    tokens_to_remove = int(cand_len) - int(keep_len)
+    if tokens_to_remove < 0:
+        return None
+    is_v5_cache = hasattr(past, "activate_past_recording")
+    if tokens_to_remove == 0 and not is_v5_cache:
+        # Never call `crop(0)` on Transformers 4.x caches (it truncates to length 0!)
+        return past
     if hasattr(past, "crop"):
         try:
-            past.crop(keep_len)
+            # Transformers 5.x `Cache.crop` expects a non-positive int (`-tokens_to_remove` or `0`)
+            past.crop(-tokens_to_remove if tokens_to_remove > 0 else 0)
             return past
         except Exception:
+            if not is_v5_cache:
+                try:
+                    # Legacy Transformers 4.x fallback (`crop(max_length)`)
+                    past.crop(int(keep_len))
+                    return past
+                except Exception:
+                    return None
             return None
     return None
 
@@ -135,6 +150,15 @@ def run_spec_decode_benchmark(
         draft_wall_s = 0.0
         kv_used = False
         past = None
+        if use_kv_verify:
+            try:
+                from transformers.cache_utils import DynamicCache  # type: ignore
+
+                past = DynamicCache(config=teacher.config)
+                if hasattr(past, "activate_past_recording"):
+                    past.activate_past_recording()
+            except Exception:
+                past = None
         cached_len = 0
         t0 = time.perf_counter()
         while ids.shape[1] < target_len:
@@ -157,15 +181,24 @@ def run_spec_decode_benchmark(
             draft_wall_s += time.perf_counter() - td0
 
             cand = torch.cat([ids] + drafted_t, dim=1)
-            if use_kv_verify and past is not None and cached_len == ids.shape[1] - 1:
-                # Verify only the last accepted token + cur_k drafted tokens using cached KV prefix
+            if use_kv_verify and past is not None and cached_len > 0 and cached_len == ids.shape[1] - 1:
+                # Verify only the last accepted token + cur_k drafted tokens using cached KV/DeltaNet prefix
                 verify_inp = cand[:, cached_len:]
                 out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
                 past = out.past_key_values
                 t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
                 kv_used = True
             else:
-                out = teacher(input_ids=cand, use_cache=use_kv_verify)
+                if use_kv_verify and past is None:
+                    try:
+                        from transformers.cache_utils import DynamicCache  # type: ignore
+
+                        past = DynamicCache(config=teacher.config)
+                        if hasattr(past, "activate_past_recording"):
+                            past.activate_past_recording()
+                    except Exception:
+                        past = None
+                out = teacher(input_ids=cand, past_key_values=past, use_cache=use_kv_verify)
                 past = out.past_key_values if use_kv_verify else None
                 base = ids.shape[1] - 1
                 t_preds = out.logits[:, base : base + cur_k + 1, :].argmax(dim=-1)[0].tolist()
@@ -178,9 +211,9 @@ def run_spec_decode_benchmark(
             new_len = ids.shape[1] + len(emitted)
             ids = torch.cat([ids, new_t], dim=1)
             if use_kv_verify and past is not None:
-                # Keep KV cache strictly aligned to prefix before final newly emitted token
+                # Keep KV/linear cache strictly aligned to prefix before final newly emitted token
                 keep = new_len - 1
-                past = _crop_cache_if_supported(past, keep)
+                past = _crop_cache_if_supported(past, cand.shape[1], keep)
                 cached_len = keep if past is not None else 0
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -283,6 +316,35 @@ class _SelfTest(unittest.TestCase):
         for _lang, prompt in BENCH_PROMPTS:
             sig = prompt.strip().splitlines()[-1].strip().lower()
             self.assertNotIn(sig, seed_blob, f"Unseen spec-decode prompt leaked into KD seed prompts: {sig}")
+
+        # Verify Transformers 5.x negative-delta crop(-tokens_to_remove) and crop(0), and v4 no-op on 0
+        class _FakeV5Cache:
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+
+            def activate_past_recording(self) -> None:
+                pass
+
+            def crop(self, n: int) -> None:
+                if n > 0:
+                    raise ValueError("must be <= 0")
+                self.calls.append(n)
+
+        fc = _FakeV5Cache()
+        self.assertIs(_crop_cache_if_supported(fc, cand_len=20, keep_len=17), fc)
+        self.assertIs(_crop_cache_if_supported(fc, cand_len=20, keep_len=20), fc)
+        self.assertEqual(fc.calls, [-3, 0])
+
+        class _FakeV4Cache:
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+
+            def crop(self, n: int) -> None:
+                self.calls.append(n)
+
+        fc4 = _FakeV4Cache()
+        self.assertIs(_crop_cache_if_supported(fc4, cand_len=20, keep_len=20), fc4)
+        self.assertEqual(fc4.calls, [])
 
 
 def main(argv: list[str] | None = None) -> int:

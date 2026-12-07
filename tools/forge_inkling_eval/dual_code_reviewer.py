@@ -566,6 +566,30 @@ def run_dual_review(
     summary_json_path.parent.mkdir(parents=True, exist_ok=True)
     summary_json_path.write_text(json.dumps({"ts_et": _now_et(), **stats}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+    # Emit live tamper-evident `axon.lineage.record/1` when running against production telemetry path (never in hermetic tests)
+    if history_path == DEFAULT_HISTORY_PATH and local_fn is None:
+        try:
+            stack_dir = str(Path(__file__).resolve().parent.parent / "axon_stack")
+            if stack_dir not in sys.path:
+                sys.path.insert(0, stack_dir)
+            import axon_stack as _ax_stack  # type: ignore
+
+            _ax_stack.append_lineage_record(
+                _ax_stack.DEFAULT_LINEAGE_PATH,
+                fusen_trace_id=f"dual-review-{int(time.time() * 1000)}",
+                tenant_id="axon-rsi",
+                prompt_text=diff_text[:4000],
+                routing_tier="dual_review_local_neon",
+                model_signature=fusen_model,
+                lora_sha256="axon-reviewer-lora",
+                contained_receipt_sha256=hashlib.sha256(json.dumps(receipt, sort_keys=True).encode("utf-8")).hexdigest(),
+                blocked_pre_exec=not static_report["ok"],
+                review_verdict=final_verdict,
+                verify_ok=bool(verify_report["ok"]) if verify_report is not None else True,
+            )
+        except Exception:
+            pass
+
     return {
         "receipt": receipt,
         "stats": stats,
