@@ -296,7 +296,11 @@ def _run_rsi_dispatch_inner(
         cmds_ok, test_results = _run_tests()
         tests_ok = micode_rc == 0 and cmds_ok
 
-    # 3. Collect git diff against HEAD (includes both staged and unstaged changes) & submit to Neon verifier
+    # 3. Collect git diff against HEAD (intent-to-add new target files so worktree mode captures new files too)
+    if use_worktree:
+        new_targets = [str(p) for p in resolved_targets if p.is_file()]
+        if new_targets:
+            subprocess.run(["git", "-C", str(work_repo), "add", "-N", "--", *new_targets], capture_output=True, check=False)
     diff_proc = subprocess.run(
         ["git", "-C", str(work_repo), "diff", "HEAD"],
         capture_output=True,

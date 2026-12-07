@@ -270,11 +270,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--execute", action="store_true", help="Dispatch #1 target via axon_rsi_dispatch.py --best-of-n")
     ap.add_argument("--best-of-n", type=int, default=3)
     ap.add_argument("--lang", default=None, help="Optional filter to one language (python, ts, cpp, rust, c)")
+    ap.add_argument("--replay-superopt-module", type=Path, default=None, help="Optional SemanticModule JSON to replay via axon-meta-exec superopt.lock.json")
+    ap.add_argument("--replay-fn", default=None, help="Function name for --replay-superopt-module")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
+    if args.replay_superopt_module is not None:
+        if not args.replay_fn:
+            ap.error("--replay-fn is required with --replay-superopt-module")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import axon_meta_contracts as amc  # noqa: E402
+
+        rep = amc.replay_superopt_lockfile(
+            workspace=args.replay_superopt_module.parent,
+            module_path=args.replay_superopt_module,
+            fn_name=args.replay_fn,
+        )
+        print(json.dumps(rep, indent=2, sort_keys=True))
+        return 0 if rep.get("ok") else 2
 
     records_dir = args.compilebench_dir / "results" / "latest-full" / "records"
     doc = scan_compilebench_hotloops(records_dir)

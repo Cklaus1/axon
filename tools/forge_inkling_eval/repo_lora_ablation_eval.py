@@ -296,14 +296,22 @@ DPO_CONTRAST_PAIRS: list[dict[str, str]] = [
 
 
 def load_dpo_pairs(
-    distill_path: Path = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl"),
-    max_harvested: int = 12,
+    distill_paths: Path | tuple[Path, ...] = (
+        Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl"),
+        Path("/var/lib/axon-forge/trainloop-intake/neon_review_rlvr.jsonl"),
+        Path("/var/lib/axon-forge/trainloop-intake/micode_batching_rlvr.jsonl"),
+    ),
+    max_harvested: int = 36,
 ) -> list[dict[str, str]]:
-    """Combine clean curated contrast pairs + harvested zero-contamination Neon review DPO pairs."""
+    """Combine clean curated contrast pairs + harvested zero-contamination RLVR DPO pairs."""
+    path_list = (distill_paths,) if isinstance(distill_paths, Path) else tuple(distill_paths)
     pairs = list(DPO_CONTRAST_PAIRS)
-    if distill_path.is_file():
-        added = 0
-        for ln in distill_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    seen_p: set[str] = {p["prompt"][:160] for p in pairs}
+    added = 0
+    for dp in path_list:
+        if added >= max_harvested or not dp.is_file():
+            continue
+        for ln in dp.read_text(encoding="utf-8", errors="ignore").splitlines():
             if added >= max_harvested or not ln.strip():
                 break
             try:
@@ -318,7 +326,11 @@ def load_dpo_pairs(
             blob = f"{p} {c} {rj}".lower()
             if any(tok in blob for tok in HOLDOUT_FORBIDDEN):
                 continue
-            pairs.append({"id": f"harvest/{added}", "prompt": p, "chosen": c, "rejected": rj})
+            key = p[:160]
+            if key in seen_p:
+                continue
+            seen_p.add(key)
+            pairs.append({"id": f"harvest/{dp.stem}/{added}", "prompt": p, "chosen": c, "rejected": rj})
             added += 1
     return pairs
 
@@ -575,6 +587,8 @@ def _train_proxy_dpo_arm(
         return tok_lp.mean()
 
     # Precompute frozen reference log-probs once using disable_adapter() (zero extra VRAM)
+    if not dpo_pairs:
+        raise ValueError("dpo_pairs must be non-empty for _train_proxy_dpo_arm")
     model.eval()
     cached_pairs: list[tuple[list[int], list[int], list[int], list[int], float, float]] = []
     with torch.no_grad(), model.disable_adapter():
@@ -584,6 +598,8 @@ def _train_proxy_dpo_arm(
             ref_c = float(_seq_mean_logprob(model, pc, ac).item())
             ref_r = float(_seq_mean_logprob(model, pr, ar).item())
             cached_pairs.append((pc, ac, pr, ar, ref_c, ref_r))
+    if not cached_pairs:
+        raise ValueError("cached_pairs is empty after encoding dpo_pairs")
 
     model.train()
     t0 = time.perf_counter()

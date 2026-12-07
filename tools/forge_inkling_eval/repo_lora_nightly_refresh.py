@@ -156,6 +156,44 @@ def plan_refresh(
     }
 
 
+def build_dpo_ablation_gate_command(
+    *,
+    steps: int = 96,
+    lr: float = 3e-5,
+    grad_accum: int = 4,
+    rank: int = 8,
+) -> list[str]:
+    """Build GPU 0 `gpu_queue.py` command for the 5-arm SFT vs Contrastive DPO Repo-LoRA gate."""
+    ablation_py = Path(__file__).resolve().parent / "repo_lora_ablation_eval.py"
+    return [
+        "python3",
+        str(GPU_QUEUE_PY),
+        "--lock",
+        str(GPU0_LOCK),
+        "--class",
+        "short",
+        "--",
+        "timeout",
+        "300",
+        "env",
+        "CUDA_DEVICE_ORDER=PCI_BUS_ID",
+        "CUDA_VISIBLE_DEVICES=0",
+        str(AGENT_LORA_VENV_PY),
+        str(ablation_py),
+        "--run-ablation",
+        "--device",
+        "cuda:0",
+        "--steps",
+        str(steps),
+        "--lr",
+        str(lr),
+        "--grad-accum",
+        str(grad_accum),
+        "--rank",
+        str(rank),
+    ]
+
+
 def build_gpu0_train_command(
     *,
     train_data_dir: Path,
@@ -501,6 +539,10 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("--dense scaled-mm", cmd_str)
             self.assertNotIn("--loraplus-ratio", cmd_str)
             self.assertNotIn("--rslora", cmd_str)
+            dpo_cmd = " ".join(build_dpo_ablation_gate_command())
+            self.assertIn("gpu0-dev.lock", dpo_cmd)
+            self.assertIn("repo_lora_ablation_eval.py", dpo_cmd)
+            self.assertIn("--run-ablation", dpo_cmd)
 
 
 def main(argv: list[str] | None = None) -> int:

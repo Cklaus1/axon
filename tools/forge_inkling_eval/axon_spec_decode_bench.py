@@ -30,13 +30,16 @@ DEFAULT_TEACHER_DIR = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
 DEFAULT_DRAFTER_LINK = Path("/var/lib/axon-forge/smallmodel_served/axon-small-drafter")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/spec_decode_bench_latest.json")
 
+# 8 strictly unseen multi-language prompts (ZERO overlap with axon_drafter_distill_kd.SEED_CODE_PROMPTS, enforced in _SelfTest)
 BENCH_PROMPTS: tuple[tuple[str, str], ...] = (
-    ("python", "def binary_search(arr: list[int], target: int) -> int:\n"),
-    ("python", "def compute_geomean(values: list[float]) -> float:\n"),
-    ("rust", "pub fn dot_product(a: &[f64], b: &[f64]) -> f64 {\n"),
-    ("rust", "pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {\n"),
-    ("c", "#include <stdint.h>\nint64_t sum_array(const int64_t *a, size_t n) {\n"),
-    ("ts", "export function binarySearch(arr: number[], target: number): number {\n"),
+    ("python", "def reservoir_sample(stream: list[int], k: int, seed: int = 0) -> list[int]:\n"),
+    ("python", "def parse_semver_tuple(version: str) -> tuple[int, int, int]:\n"),
+    ("rust", "pub fn manhattan_distance(a: &[i64], b: &[i64]) -> i64 {\n"),
+    ("rust", "pub fn count_set_bits(xs: &[u64]) -> u32 {\n"),
+    ("c", "#include <stdint.h>\n#include <stddef.h>\nint64_t max_subarray_sum(const int64_t *a, size_t n) {\n"),
+    ("c", "#include <stdint.h>\nuint32_t rotl32(uint32_t x, unsigned int r) {\n"),
+    ("ts", "export function zipArrays<A, B>(xs: A[], ys: B[]): [A, B][] {\n"),
+    ("ts", "export function countBy<T>(items: T[], keyFn: (x: T) => string): Record<string, number> {\n"),
 )
 
 
@@ -272,6 +275,14 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(acc3, 4)
         with self.assertRaises(ValueError):
             asm.assert_gpu0_only("cuda:1")
+        # Strictly enforce zero overlap between unseen BENCH_PROMPTS and KD training SEED_CODE_PROMPTS
+        import axon_drafter_distill_kd as kd
+
+        seed_blob = "\n".join(kd.SEED_CODE_PROMPTS).lower()
+        self.assertEqual(len(BENCH_PROMPTS), 8)
+        for _lang, prompt in BENCH_PROMPTS:
+            sig = prompt.strip().splitlines()[-1].strip().lower()
+            self.assertNotIn(sig, seed_blob, f"Unseen spec-decode prompt leaked into KD seed prompts: {sig}")
 
 
 def main(argv: list[str] | None = None) -> int:
