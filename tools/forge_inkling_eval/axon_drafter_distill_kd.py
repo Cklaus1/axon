@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Top-K Teacher Logit KL Distillation & Speculative Acceptance Benchmarker for `axon-small-drafter`.
+
+Harvests live coding continuations + sparse top-K teacher logprobs from GPU 0 Fusen/CERE
+(`http://127.0.0.1:18496/v1/chat/completions`, strictly refusing GPU 1 `:18307` / `cere-t4`),
+fine-tunes `axon-small-drafter` with `alpha * KL_topK(p_teacher || p_student) + (1 - alpha) * CE`,
+exports the updated bundle, and measures live multi-token speculative acceptance (`k=4`) BEFORE
+vs AFTER KL distillation.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_drafter_export as ade  # noqa: E402
+import axon_train_smallmodel as asm  # noqa: E402
+
+DEFAULT_TEACHER_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
+DEFAULT_TEACHER_MODEL = "claude-fusen-local"
+DEFAULT_LOCAL_TEACHER_DIR = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
+DEFAULT_HARVEST_PATH = Path("/var/lib/axon-forge/distill/drafter_topk_kl.jsonl")
+DEFAULT_BASE_DRAFTER = Path("/var/lib/axon-forge/smallmodel_runs/axon-small-drafter-code-1200s")
+DEFAULT_OUT_DRAFTER = Path("/var/lib/axon-forge/smallmodel_runs/axon-small-drafter-kl-distilled")
+DEFAULT_BUNDLE_DIR = Path("/var/lib/axon-forge/smallmodel_served/axon-drafter-cere-bundle")
+DEFAULT_SERVED_LINK = Path("/var/lib/axon-forge/smallmodel_served/axon-small-drafter")
+
+SEED_CODE_PROMPTS: tuple[str, ...] = (
+    "Write only valid Python code completing this function:\ndef binary_search(arr: list[int], target: int) -> int:\n",
+    "Write only valid Python code completing this function:\ndef flatten_matrix(mat: list[list[float]]) -> list[float]:\n",
+    "Write only valid Python code completing this function:\nfrom pathlib import Path\ndef read_jsonl(path: Path) -> list[dict]:\n",
+    "Write only valid Python code completing this function:\ndef compute_geomean(values: list[float]) -> float:\n",
+    "Write only valid Python code completing this function:\nclass RingBuffer:\n    def __init__(self, cap: int) -> None:\n",
+    "Write only valid Python code completing this function:\ndef top_k_indices(scores: list[float], k: int) -> list[int]:\n",
+    "Write only valid Python code completing this function:\nimport hashlib\ndef sha256_file(path: str) -> str:\n",
+    "Write only valid Python code completing this function:\ndef merge_sorted(a: list[int], b: list[int]) -> list[int]:\n",
+    "Write only valid Rust code completing this function:\npub fn dot_product(a: &[f64], b: &[f64]) -> f64 {\n",
+    "Write only valid Rust code completing this function:\npub fn parse_u64_hex(s: &str) -> Option<u64> {\n",
+    "Write only valid Rust code completing this function:\nuse std::collections::HashMap;\npub fn word_counts(text: &str) -> HashMap<String, usize> {\n",
+    "Write only valid Rust code completing this function:\npub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {\n",
+    "Write only valid C code completing this function:\n#include <stdint.h>\nint64_t sum_array(const int64_t *a, size_t n) {\n",
+    "Write only valid TypeScript code completing this function:\nexport function debounce<T extends (...args: any[]) => void>(fn: T, ms: number) {\n",
+    "Write only valid Python code completing this PyTorch module:\nimport torch\nimport torch.nn as nn\nclass RMSNorm(nn.Module):\n",
+    "Write only valid Python code completing this function:\ndef softmax(xs: list[float]) -> list[float]:\n",
+)
+
+
+def assert_gpu0_teacher(endpoint: str) -> None:
+    low = (endpoint or "").lower()
+    if "18307" in low or "18308" in low or "cere-t4" in low:
+        raise ValueError(f"Refusing GPU 1 / prod-tee endpoint for drafter distillation: {endpoint}")
+
+
+def harvest_teacher_topk(
+    prompts: list[str] | tuple[str, ...] = SEED_CODE_PROMPTS,
+    *,
+    endpoint: str = DEFAULT_TEACHER_ENDPOINT,
+    model: str = DEFAULT_TEACHER_MODEL,
+    max_tokens: int = 48,
+    top_k: int = 8,
+    out_path: Path = DEFAULT_HARVEST_PATH,
+    timeout_s: float = 25.0,
+) -> dict[str, Any]:
+    """Query GPU 0 teacher endpoint for coding completions + sparse top-K logprobs."""
+    assert_gpu0_teacher(endpoint)
+    t0 = time.perf_counter()
+    rows: list[dict[str, Any]] = []
+    failed_requests = 0
+    for idx, prompt in enumerate(prompts):
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "logprobs": True,
+            "top_logprobs": top_k,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {"role": "system", "content": "/no_think\nOutput only concise code continuation, no markdown prose."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": "Bearer any-key",
+                "x-trainloop-think": "off",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            failed_requests += 1
+            continue
+        cere_meta = doc.get("cere") or {}
+        worker_id = str(cere_meta.get("worker_id") or "")
+        if "gpu1" in worker_id.lower():
+            raise RuntimeError(f"Aborted: teacher unexpectedly routed to {worker_id}")
+        choice = (doc.get("choices") or [{}])[0]
+        content = str((choice.get("message") or {}).get("content") or "")
+        lp_items = ((choice.get("logprobs") or {}).get("content") or [])
+        if not content or not lp_items:
+            continue
+        steps_lp = []
+        for item in lp_items:
+            top_list = []
+            for tl in item.get("top_logprobs") or []:
+                tok_s = str(tl.get("token") or "")
+                lp_v = float(tl.get("logprob", -20.0))
+                top_list.append({"token": tok_s, "logprob": round(lp_v, 5)})
+            steps_lp.append(
+                {
+                    "token": str(item.get("token") or ""),
+                    "logprob": round(float(item.get("logprob", -20.0)), 5),
+                    "top_logprobs": top_list,
+                }
+            )
+        rows.append(
+            {
+                "id": idx,
+                "prompt": prompt,
+                "completion": content,
+                "worker_id": worker_id,
+                "steps": steps_lp,
+            }
+        )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+    return {
+        "schema": "axon.drafter_kl_harvest/1",
+        "out_path": str(out_path),
+        "prompts_requested": len(prompts),
+        "samples_harvested": len(rows),
+        "failed_requests": failed_requests,
+        "total_teacher_tokens": sum(len(r["steps"]) for r in rows),
+        "wall_s": round(time.perf_counter() - t0, 2),
+    }
+
+
+def harvest_local_teacher_topk(
+    prompts: list[str] | tuple[str, ...] = SEED_CODE_PROMPTS,
+    *,
+    teacher_dir: Path = DEFAULT_LOCAL_TEACHER_DIR,
+    device: str = "cuda:0",
+    max_new_tokens: int = 40,
+    top_k: int = 16,
+    out_path: Path = DEFAULT_HARVEST_PATH,
+) -> dict[str, Any]:
+    """Generate exact-vocab (`248320`) greedy trajectories + exact top-K teacher logprobs on GPU 0."""
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+
+    asm.assert_gpu0_only(device)
+    t0 = time.perf_counter()
+    dev = torch.device(device)
+    tok = AutoTokenizer.from_pretrained(str(teacher_dir), trust_remote_code=True)
+    teacher = AutoModelForCausalLM.from_pretrained(
+        str(teacher_dir),
+        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        trust_remote_code=True,
+    ).to(dev)
+    teacher.eval()
+
+    rows: list[dict[str, Any]] = []
+    with torch.no_grad():
+        for idx, raw_prompt in enumerate(prompts):
+            # Extract pure code prefix (after the first newline instruction line) for exact BPE continuation
+            code_pfx = raw_prompt.split("\n", 1)[1] if "\n" in raw_prompt else raw_prompt
+            pfx_ids = tok.encode(code_pfx, add_special_tokens=False)
+            if not pfx_ids:
+                continue
+            x = torch.tensor([pfx_ids], dtype=torch.long, device=dev)
+            gen_out = teacher.generate(
+                x,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=tok.eos_token_id,
+            )
+            full_ids = gen_out[0].tolist()
+            comp_ids = full_ids[len(pfx_ids) :]
+            if len(comp_ids) < 6:
+                continue
+            # Single forward pass over full sequence to extract exact top-K teacher logprobs at every completion position
+            logits = teacher(input_ids=gen_out[:, :-1]).logits[0]  # [T-1, V]
+            start_pos = len(pfx_ids) - 1
+            comp_logits = logits[start_pos : start_pos + len(comp_ids), :].float()
+            log_probs = F.log_softmax(comp_logits, dim=-1)
+            top_vals, top_idx = torch.topk(log_probs, k=top_k, dim=-1)
+            steps_lp = []
+            for s_i in range(len(comp_ids)):
+                steps_lp.append(
+                    {
+                        "token_id": int(comp_ids[s_i]),
+                        "top_ids": [int(v) for v in top_idx[s_i].tolist()],
+                        "top_logprobs": [round(float(v), 5) for v in top_vals[s_i].tolist()],
+                    }
+                )
+            rows.append(
+                {
+                    "id": idx,
+                    "prompt": code_pfx,
+                    "completion": tok.decode(comp_ids),
+                    "pfx_ids": [int(v) for v in pfx_ids],
+                    "comp_ids": [int(v) for v in comp_ids],
+                    "worker_id": "local_gpu0_qwen35_4b",
+                    "steps": steps_lp,
+                }
+            )
+    del teacher
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+    return {
+        "schema": "axon.drafter_kl_harvest/1",
+        "teacher": str(teacher_dir),
+        "out_path": str(out_path),
+        "prompts_requested": len(prompts),
+        "samples_harvested": len(rows),
+        "failed_requests": len(prompts) - len(rows),
+        "total_teacher_tokens": sum(len(r["steps"]) for r in rows),
+        "wall_s": round(time.perf_counter() - t0, 2),
+    }
+
+
+def evaluate_speculative_acceptance(
+    model,
+    tokenizer,
+    samples: list[dict[str, Any]],
+    *,
+    device: str = "cuda:0",
+    draft_k: int = 4,
+) -> dict[str, Any]:
+    """Measure greedy speculative acceptance (`k=draft_k`) against harvested GPU 0 teacher trajectories."""
+    import torch
+
+    asm.assert_gpu0_only(device)
+    dev = torch.device(device)
+    model.eval()
+    total_positions = 0
+    top1_hits = 0
+    top5_hits = 0
+    total_draft_blocks = 0
+    total_accepted_in_blocks = 0
+    draft_ms_samples: list[float] = []
+
+    with torch.no_grad():
+        for rec in samples:
+            pfx_ids = rec.get("pfx_ids") or tokenizer.encode(rec["prompt"]).ids
+            comp_ids = rec.get("comp_ids") or tokenizer.encode(rec["completion"]).ids
+            if not pfx_ids or len(comp_ids) < draft_k + 1:
+                continue
+            full_ids = pfx_ids + comp_ids
+            # Limit context to model max_seq_len
+            max_len = int(model.cfg.max_seq_len)
+            if len(full_ids) > max_len:
+                trim = len(full_ids) - max_len
+                if trim >= len(pfx_ids):
+                    continue
+                pfx_ids = pfx_ids[trim:]
+                full_ids = pfx_ids + comp_ids
+            x = torch.tensor([full_ids[:-1]], dtype=torch.long, device=dev)
+            t0 = time.perf_counter()
+            logits, _ = model(x, return_logits=True)
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            draft_ms_samples.append((time.perf_counter() - t0) * 1000.0)
+
+            start_pos = len(pfx_ids) - 1
+            comp_logits = logits[0, start_pos : start_pos + len(comp_ids), :]  # [L, V]
+            top5 = torch.topk(comp_logits, k=min(5, comp_logits.shape[-1]), dim=-1).indices.tolist()
+            pred1 = [row[0] for row in top5]
+
+            for pos, tgt_id in enumerate(comp_ids):
+                total_positions += 1
+                if pred1[pos] == tgt_id:
+                    top1_hits += 1
+                if tgt_id in top5[pos]:
+                    top5_hits += 1
+
+            # Block speculative acceptance (greedy k-step match on consecutive teacher tokens)
+            for b0 in range(0, len(comp_ids) - draft_k + 1, draft_k):
+                total_draft_blocks += 1
+                acc = 0
+                for j in range(draft_k):
+                    if pred1[b0 + j] == comp_ids[b0 + j]:
+                        acc += 1
+                    else:
+                        break
+                total_accepted_in_blocks += acc
+
+    top1_rate = top1_hits / max(total_positions, 1)
+    top5_rate = top5_hits / max(total_positions, 1)
+    mean_acc = total_accepted_in_blocks / max(total_draft_blocks, 1)
+    # Standard speculative decoding effective tokens/verify-step = 1 + E[accepted_draft_tokens]
+    return {
+        "positions": total_positions,
+        "top1_acceptance": round(top1_rate, 4),
+        "top5_hit_rate": round(top5_rate, 4),
+        "draft_k": draft_k,
+        "mean_accepted_per_block": round(mean_acc, 3),
+        "effective_tokens_per_verify_step": round(1.0 + mean_acc, 3),
+        "median_forward_ms": round(sorted(draft_ms_samples)[len(draft_ms_samples) // 2], 2) if draft_ms_samples else 0.0,
+    }
+
+
+def distill_drafter_topk_kl(
+    *,
+    base_dir: Path = DEFAULT_BASE_DRAFTER,
+    harvest_path: Path = DEFAULT_HARVEST_PATH,
+    out_dir: Path = DEFAULT_OUT_DRAFTER,
+    device: str = "cuda:0",
+    epochs: int = 8,
+    lr: float = 2e-4,
+    kl_alpha: float = 0.7,
+    temperature: float = 1.5,
+    promote: bool = False,
+) -> dict[str, Any]:
+    """Fine-tune `axon-small-drafter` with sparse top-K teacher KL + CE on GPU 0 and measure before/after acceptance."""
+    import torch
+    import torch.nn.functional as F
+    from tokenizers import Tokenizer  # type: ignore
+
+    asm.assert_gpu0_only(device)
+    samples = [json.loads(l) for l in harvest_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if len(samples) < 4:
+        raise ValueError(f"Need at least 4 harvested teacher samples, got {len(samples)}")
+
+    # 75% train / 25% held-out eval split (deterministic by sample id)
+    split = max(2, int(len(samples) * 0.75))
+    train_samples = samples[:split]
+    val_samples = samples[split:]
+
+    model, cfg = asm.load_smallmodel_checkpoint(base_dir, device=device)
+    tok_path = Path(cfg.tokenizer_path) if cfg.tokenizer_path else (DEFAULT_BUNDLE_DIR / "tokenizer.json")
+    tokenizer = Tokenizer.from_file(str(tok_path))
+
+    before_val = evaluate_speculative_acceptance(model, tokenizer, val_samples, device=device)
+    before_train = evaluate_speculative_acceptance(model, tokenizer, train_samples, device=device)
+
+    dev = torch.device(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=(dev.type == "cuda"))
+    t0 = time.perf_counter()
+    model.train()
+    last_loss = 0.0
+
+    # Pre-encode train examples with aligned sparse top-K teacher token IDs & probabilities
+    encoded_train: list[tuple[torch.Tensor, int, list[tuple[int, torch.Tensor, torch.Tensor]]]] = []
+    for rec in train_samples:
+        pfx_ids = rec.get("pfx_ids") or tokenizer.encode(rec["prompt"]).ids
+        comp_ids = rec.get("comp_ids") or tokenizer.encode(rec["completion"]).ids
+        if not pfx_ids or len(comp_ids) < 2:
+            continue
+        full_ids = (pfx_ids + comp_ids)[: cfg.max_seq_len]
+        start_pos = len(pfx_ids) - 1
+        if start_pos >= len(full_ids) - 1:
+            continue
+        # Map step-level top-K tokens (supports exact token IDs from local teacher or token strings from HTTP teacher)
+        kl_targets: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        for s_idx, step_rec in enumerate(rec.get("steps") or []):
+            pos = start_pos + s_idx
+            if pos >= len(full_ids) - 1:
+                break
+            t_ids: list[int] = []
+            t_lps: list[float] = []
+            if "top_ids" in step_rec and isinstance(step_rec["top_ids"], list):
+                for tid, lp in zip(step_rec["top_ids"], step_rec.get("top_logprobs") or []):
+                    if 0 <= int(tid) < cfg.vocab_size:
+                        t_ids.append(int(tid))
+                        t_lps.append(float(lp))
+            else:
+                for tl in step_rec.get("top_logprobs") or []:
+                    ids_tl = tokenizer.encode(tl["token"]).ids
+                    if len(ids_tl) == 1 and 0 <= ids_tl[0] < cfg.vocab_size:
+                        t_ids.append(int(ids_tl[0]))
+                        t_lps.append(float(tl["logprob"]))
+            if len(t_ids) >= 2:
+                lp_t = torch.tensor(t_lps, dtype=torch.float32, device=dev) / temperature
+                p_t = F.softmax(lp_t, dim=-1)
+                kl_targets.append((pos, torch.tensor(t_ids, dtype=torch.long, device=dev), p_t))
+        encoded_train.append((torch.tensor([full_ids], dtype=torch.long, device=dev), start_pos, kl_targets))
+
+    amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if dev.type == "cuda" else (lambda: _NullCtx())
+    for _ep in range(epochs):
+        ep_loss = 0.0
+        for seq, start_pos, kl_targets in encoded_train:
+            opt.zero_grad(set_to_none=True)
+            with amp_ctx():
+                h = model.forward_hidden(seq[:, :-1])  # [1, T-1, C]
+                # Completion positions only
+                h_comp = h[0, start_pos:, :]  # [L, C]
+                tgt_comp = seq[0, start_pos + 1 :]  # [L]
+                logits_comp = F.linear(h_comp, model.lm_head.weight)
+                if cfg.logit_softcap is not None and float(cfg.logit_softcap) > 0:
+                    cap = float(cfg.logit_softcap)
+                    logits_comp = cap * torch.tanh(logits_comp / cap)
+                ce_loss = F.cross_entropy(logits_comp.float(), tgt_comp)
+                kl_loss = ce_loss.new_zeros(())
+                kl_cnt = 0
+                for pos, k_ids, p_teacher in kl_targets:
+                    rel = pos - start_pos
+                    if 0 <= rel < logits_comp.shape[0]:
+                        s_logits = logits_comp[rel, k_ids].float() / temperature
+                        log_p_s = F.log_softmax(s_logits, dim=-1)
+                        kl_loss = kl_loss + F.kl_div(log_p_s, p_teacher, reduction="sum") * (temperature * temperature)
+                        kl_cnt += 1
+                if kl_cnt > 0:
+                    kl_loss = kl_loss / kl_cnt
+                    loss = kl_alpha * kl_loss + (1.0 - kl_alpha) * ce_loss
+                else:
+                    loss = ce_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            ep_loss += float(loss.detach())
+        last_loss = ep_loss / max(len(encoded_train), 1)
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    wall_s = round(time.perf_counter() - t0, 2)
+
+    after_val = evaluate_speculative_acceptance(model, tokenizer, val_samples, device=device)
+    after_train = evaluate_speculative_acceptance(model, tokenizer, train_samples, device=device)
+
+    strictly_improved = (
+        (after_val["top1_acceptance"], after_val["mean_accepted_per_block"])
+        > (before_val["top1_acceptance"], before_val["mean_accepted_per_block"])
+    )
+    metrics = {
+        "schema": "axon.drafter_kl_distill/1",
+        "base_dir": str(base_dir),
+        "out_dir": str(out_dir),
+        "device": device,
+        "epochs": epochs,
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "final_loss": round(last_loss, 5),
+        "wall_s": wall_s,
+        "before_val": before_val,
+        "after_val": after_val,
+        "before_train": before_train,
+        "after_train": after_train,
+        "val_improved": strictly_improved,
+    }
+    asm.save_smallmodel_checkpoint(model, cfg, metrics, out_dir)
+    if promote and strictly_improved and out_dir.is_dir():
+        resolved_out = out_dir.resolve()
+        ade.export_drafter_bundle(resolved_out, DEFAULT_BUNDLE_DIR)
+        tmp_link = DEFAULT_SERVED_LINK.with_name(DEFAULT_SERVED_LINK.name + ".tmp")
+        if tmp_link.exists() or tmp_link.is_symlink():
+            tmp_link.unlink()
+        tmp_link.symlink_to(resolved_out)
+        tmp_link.replace(DEFAULT_SERVED_LINK)
+        metrics["promoted"] = True
+    else:
+        metrics["promoted"] = False
+    return metrics
+
+
+class _NullCtx:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+class _SelfTest(unittest.TestCase):
+    def test_gpu1_refusal_guard(self) -> None:
+        with self.assertRaises(ValueError):
+            assert_gpu0_teacher("http://127.0.0.1:18307/v1/chat/completions")
+        with self.assertRaises(ValueError):
+            assert_gpu0_teacher("http://127.0.0.1:18308/v1/chat/completions")
+        assert_gpu0_teacher(DEFAULT_TEACHER_ENDPOINT)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Top-K Teacher KL Distillation for axon-small-drafter (GPU 0 only)")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--harvest", action="store_true")
+    ap.add_argument("--harvest-local-teacher", action="store_true", help="Harvest exact-vocab top-16 logprobs from local GPU 0 Qwen3.5-4B")
+    ap.add_argument("--distill", action="store_true")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--harvest-path", type=Path, default=DEFAULT_HARVEST_PATH)
+    ap.add_argument("--local-teacher-dir", type=Path, default=DEFAULT_LOCAL_TEACHER_DIR)
+    ap.add_argument("--base-dir", type=Path, default=DEFAULT_BASE_DRAFTER)
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DRAFTER)
+    ap.add_argument("--promote", action="store_true", help="Export and atomically promote to smallmodel_served only on strict val improvement")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    out: dict[str, Any] = {}
+    if args.harvest_local_teacher:
+        out["harvest"] = harvest_local_teacher_topk(
+            teacher_dir=args.local_teacher_dir, device=args.device, out_path=args.harvest_path
+        )
+    elif args.harvest:
+        out["harvest"] = harvest_teacher_topk(out_path=args.harvest_path)
+    if args.distill:
+        out["distill"] = distill_drafter_topk_kl(
+            base_dir=args.base_dir,
+            harvest_path=args.harvest_path,
+            out_dir=args.out_dir,
+            device=args.device,
+            epochs=args.epochs,
+            lr=args.lr,
+            promote=args.promote,
+        )
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

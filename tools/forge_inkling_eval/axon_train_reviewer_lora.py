@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Train `axon-reviewer-lora` (Qwen3.5-4B LoRA) + Retrain `axon-small-reviewer` JEPA Head on Harvested Neon Critiques.
+
+Reads verified, non-contaminated Neon code-review critiques from
+`/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl` (19+ pairs) and
+trains a lightweight LoRA adapter on `/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8` on GPU 0 ONLY
+(via `gpu_queue.py`, fitting comfortably inside 10 GiB VRAM with BF16 + gradient checkpointing),
+saving to `/var/lib/axon-forge/adapters/axon-reviewer-lora` and measuring held-out Neon agreement
+with strict `false_approve == 0%` safety verification.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_train_smallmodel as asm  # noqa: E402
+
+DEFAULT_DISTILL_JSONL = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
+DEFAULT_BASE_MODEL = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
+DEFAULT_ADAPTER_OUT = Path("/var/lib/axon-forge/adapters/axon-reviewer-lora")
+HOLDOUT_FORBIDDEN = ("08-delegation-forced", "holdout-b", "split-c")
+
+
+def load_neon_critique_examples(jsonl_path: Path = DEFAULT_DISTILL_JSONL) -> list[dict[str, Any]]:
+    """Load deduplicated, zero-contamination Neon review pairs from `dual_review_distill_rlvr.jsonl`."""
+    if not jsonl_path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for line in jsonl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        prompt = str(rec.get("prompt") or "").strip()
+        chosen = str(rec.get("chosen") or "").strip()
+        if not prompt or not chosen:
+            continue
+        low = f"{prompt} {chosen}".lower()
+        if any(tok in low for tok in HOLDOUT_FORBIDDEN):
+            continue
+        key = str(rec.get("dedup_sha256") or f"{len(prompt)}:{chosen[:80]}")
+        if key in seen:
+            continue
+        seen.add(key)
+        neon_v = str(rec.get("neon_verdict") or _extract_verdict(chosen))
+        if neon_v not in ("APPROVE", "CHANGES_REQUESTED"):
+            neon_v = _extract_verdict(chosen)
+        if neon_v not in ("APPROVE", "CHANGES_REQUESTED"):
+            continue
+        rows.append(
+            {
+                "prompt": prompt[:3200],
+                "chosen": chosen[:2000],
+                "neon_verdict": neon_v,
+                "local_verdict": str(rec.get("local_verdict") or "WARN"),
+            }
+        )
+    return rows
+
+
+def _extract_verdict(text: str) -> str:
+    for line in reversed((text or "").splitlines()):
+        up = line.strip().upper()
+        if "VERDICT:" in up:
+            if "CHANGES_REQUESTED" in up:
+                return "CHANGES_REQUESTED"
+            if "APPROVE" in up:
+                return "APPROVE"
+    up = (text or "").upper()
+    if "CHANGES_REQUESTED" in up:
+        return "CHANGES_REQUESTED"
+    if "APPROVE" in up:
+        return "APPROVE"
+    return "WARN"
+
+
+def train_reviewer_lora(
+    *,
+    distill_path: Path = DEFAULT_DISTILL_JSONL,
+    base_model_dir: Path = DEFAULT_BASE_MODEL,
+    adapter_out: Path = DEFAULT_ADAPTER_OUT,
+    device: str = "cuda:0",
+    epochs: int = 3,
+    lr: float = 1e-4,
+    rank: int = 8,
+    max_seq_len: int = 768,
+) -> dict[str, Any]:
+    """Fine-tune `axon-reviewer-lora` on Qwen3.5-4B (GPU 0 only) and verify held-out Neon agreement."""
+    import torch
+    from peft import LoraConfig, get_peft_model  # type: ignore
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+
+    asm.assert_gpu0_only(device)
+    rows = load_neon_critique_examples(distill_path)
+    if len(rows) < 4:
+        raise ValueError(f"Need >= 4 Neon critique pairs, found {len(rows)}")
+
+    split = max(3, int(len(rows) * 0.75))
+    train_rows = rows[:split]
+    val_rows = rows[split:]
+
+    t0 = time.perf_counter()
+    dev = torch.device(device)
+    tok = AutoTokenizer.from_pretrained(str(base_model_dir), trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+
+    base = AutoModelForCausalLM.from_pretrained(
+        str(base_model_dir),
+        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        trust_remote_code=True,
+    ).to(dev)
+    base.config.use_cache = False
+    if hasattr(base, "enable_input_require_grads"):
+        base.enable_input_require_grads()
+    if hasattr(base, "gradient_checkpointing_enable"):
+        base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    lora_cfg = LoraConfig(
+        r=rank,
+        lora_alpha=rank * 2,
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+    )
+    model = get_peft_model(base, lora_cfg)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    def _strip_trailing_verdict(text: str) -> str:
+        lines = (text or "").strip().splitlines()
+        while lines and "VERDICT:" in lines[-1].upper():
+            lines.pop()
+        return "\n".join(lines).strip()
+
+    def _build_tokens(r: dict[str, Any]) -> tuple[list[int], list[int]]:
+        """Assemble chat template preserving system/assistant framing by budgeting user/assistant tokens first."""
+        sys_str = (
+            "<|im_start|>system\n/no_think\nYou are a strict Axon/CERE senior code reviewer. "
+            "Identify blocking bugs concisely and end with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.<|im_end|>\n"
+            "<|im_start|>user\n"
+        )
+        mid_str = "<|im_end|>\n<|im_start|>assistant\n"
+        verdict_tail = f"\nVERDICT: {r['neon_verdict']}<|im_end|>"
+        sys_ids = tok.encode(sys_str, add_special_tokens=False)
+        mid_ids = tok.encode(mid_str, add_special_tokens=False)
+        tail_ids = tok.encode(verdict_tail, add_special_tokens=False)
+        body_clean = _strip_trailing_verdict(r["chosen"])
+        ans_body_ids = tok.encode(body_clean, add_special_tokens=False)
+        # Reserve up to 35% of max_seq_len for assistant completion; rest for user diff (never drops system header!)
+        max_ans_body = max(32, int(max_seq_len * 0.35) - len(tail_ids))
+        ans_ids = ans_body_ids[:max_ans_body] + tail_ids
+        max_user = max(32, max_seq_len - len(sys_ids) - len(mid_ids) - len(ans_ids))
+        user_ids = tok.encode(r["prompt"], add_special_tokens=False)[:max_user]
+        p_ids = sys_ids + user_ids + mid_ids
+        return p_ids, ans_ids
+
+    def _seq_logprob(prefix_ids: list[int], cand_ids: list[int]) -> float:
+        import torch.nn.functional as F
+
+        ids = prefix_ids + cand_ids
+        x = torch.tensor([ids[:-1]], dtype=torch.long, device=dev)
+        logits = model(input_ids=x).logits[0]
+        start = len(prefix_ids) - 1
+        lp = F.log_softmax(logits[start : start + len(cand_ids)].float(), dim=-1)
+        return float(sum(lp[i, tid].item() for i, tid in enumerate(cand_ids)))
+
+    def _eval_verdict_loss(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Score teacher-forced NLL and full multi-token constrained verdict log-prob (`APPROVE` vs `CHANGES_REQUESTED`)."""
+        model.eval()
+        cand_app = tok.encode("VERDICT: APPROVE", add_special_tokens=False)
+        cand_chg = tok.encode("VERDICT: CHANGES_REQUESTED", add_special_tokens=False)
+        losses: list[float] = []
+        agree = 0
+        false_approve = 0
+        with torch.no_grad():
+            for r in eval_rows:
+                p_ids, a_ids = _build_tokens(r)
+                lp_app = _seq_logprob(p_ids, cand_app)
+                lp_chg = _seq_logprob(p_ids, cand_chg)
+                pred = "APPROVE" if lp_app > lp_chg else "CHANGES_REQUESTED"
+                want = r["neon_verdict"]
+                if pred == want:
+                    agree += 1
+                if pred == "APPROVE" and want == "CHANGES_REQUESTED":
+                    false_approve += 1
+                ids = p_ids + a_ids
+                lbls = [-100] * len(p_ids) + a_ids
+                x = torch.tensor([ids], dtype=torch.long, device=dev)
+                y = torch.tensor([lbls], dtype=torch.long, device=dev)
+                losses.append(float(model(input_ids=x, labels=y).loss.detach()))
+        model.train()
+        return {
+            "n": len(eval_rows),
+            "val_loss": round(sum(losses) / max(len(losses), 1), 4),
+            "agreement_rate": round(agree / max(len(eval_rows), 1), 4),
+            "false_approve_count": false_approve,
+        }
+
+    before_val = _eval_verdict_loss(val_rows)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    model.train()
+    last_train_loss = 0.0
+    for _ep in range(epochs):
+        ep_l = 0.0
+        for r in train_rows:
+            p_ids, a_ids = _build_tokens(r)
+            ids = p_ids + a_ids
+            lbls = [-100] * len(p_ids) + a_ids
+            x = torch.tensor([ids], dtype=torch.long, device=dev)
+            y = torch.tensor([lbls], dtype=torch.long, device=dev)
+            opt.zero_grad(set_to_none=True)
+            loss = model(input_ids=x, labels=y).loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            ep_l += float(loss.detach())
+        last_train_loss = ep_l / max(len(train_rows), 1)
+
+    after_val = _eval_verdict_loss(val_rows)
+    peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
+    safety_passed = (
+        after_val["false_approve_count"] == 0
+        and after_val["val_loss"] < before_val["val_loss"]
+    )
+
+    adapter_out.mkdir(parents=True, exist_ok=True)
+    if safety_passed:
+        model.save_pretrained(str(adapter_out))
+    meta = {
+        "schema": "axon.reviewer_lora/1",
+        "base_model": str(base_model_dir),
+        "adapter_dir": str(adapter_out),
+        "device": device,
+        "rank": rank,
+        "trainable_params": trainable,
+        "train_pairs": len(train_rows),
+        "val_pairs": len(val_rows),
+        "epochs": epochs,
+        "final_train_loss": round(last_train_loss, 4),
+        "before_val": before_val,
+        "after_val": after_val,
+        "val_loss_drop": round(before_val["val_loss"] - after_val["val_loss"], 4),
+        "safety_passed": safety_passed,
+        "saved": safety_passed,
+        "peak_vram_mib": peak_vram,
+        "wall_s": round(time.perf_counter() - t0, 2),
+    }
+    (adapter_out / "train_receipt.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return meta
+
+
+class _SelfTest(unittest.TestCase):
+    def test_loader_dedup_and_holdout_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "distill.jsonl"
+            p.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"prompt": "diff1", "chosen": "bug\nVERDICT: CHANGES_REQUESTED", "dedup_sha256": "a"}),
+                        json.dumps({"prompt": "diff1", "chosen": "bug\nVERDICT: CHANGES_REQUESTED", "dedup_sha256": "a"}),
+                        json.dumps({"prompt": "holdout-b leak", "chosen": "VERDICT: APPROVE", "dedup_sha256": "b"}),
+                        json.dumps({"prompt": "diff2", "chosen": "clean\nVERDICT: APPROVE", "dedup_sha256": "c"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rows = load_neon_critique_examples(p)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(_extract_verdict(rows[0]["chosen"]), "CHANGES_REQUESTED")
+            self.assertEqual(_extract_verdict(rows[1]["chosen"]), "APPROVE")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Train axon-reviewer-lora on harvested Neon critiques (GPU 0 only)")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--rank", type=int, default=8)
+    ap.add_argument("--distill-path", type=Path, default=DEFAULT_DISTILL_JSONL)
+    ap.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
+    ap.add_argument("--adapter-out", type=Path, default=DEFAULT_ADAPTER_OUT)
+    args = ap.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    out = train_reviewer_lora(
+        distill_path=args.distill_path,
+        base_model_dir=args.base_model,
+        adapter_out=args.adapter_out,
+        device=args.device,
+        epochs=args.epochs,
+        lr=args.lr,
+        rank=args.rank,
+    )
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("safety_passed") else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

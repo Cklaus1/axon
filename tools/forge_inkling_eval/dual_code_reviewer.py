@@ -47,7 +47,7 @@ except Exception:
     _sm_infer = None
 
 ET = ZoneInfo("America/New_York")
-DEFAULT_FUSEN_ENDPOINT = "http://127.0.0.1:3456/v1/chat/completions"
+DEFAULT_FUSEN_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
 DEFAULT_FUSEN_MODEL = "claude-fusen-local"
 DEFAULT_HISTORY_PATH = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 DEFAULT_DISTILL_PATH = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
