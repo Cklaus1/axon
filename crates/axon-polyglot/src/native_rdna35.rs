@@ -9,7 +9,7 @@
 //!   - Outputs BOTH raw memory-loadable `[64-byte KernelDescriptor | gfx1151 machine code]` (for direct
 //!     `/dev/kfd` AQL doorbell dispatch with zero ELF loader!) AND a valid ELF64 AMDGPU `.hsaco` object.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -405,6 +405,10 @@ struct RdnaFnCompiler {
     param_sgprs: HashMap<String, (u8, PolyType, u32)>,
     /// Vector local name -> (base VGPR, PolyType)
     vlocals: HashMap<String, (u8, PolyType)>,
+    /// VGPRs with in-flight VMEM loads awaiting `s_waitcnt vmcnt(0)` (enables batched MLP).
+    pending_vm_vgprs: HashSet<u8>,
+    /// Common-subexpression cache for `(v_idx, shift_bits) -> v_byte_offset`.
+    shift_cse: HashMap<(u8, u8), u8>,
     next_sgpr: u8,
     next_vgpr: u8,
     /// Workgroup size X assumed for `gpu_global_id_x()` (passed via implicit kernarg or 64 default).
@@ -412,6 +416,31 @@ struct RdnaFnCompiler {
 }
 
 impl RdnaFnCompiler {
+    fn ensure_vgprs_ready(&mut self, vgprs: &[u8]) {
+        if vgprs.iter().any(|v| self.pending_vm_vgprs.contains(v)) {
+            self.asm.s_waitcnt_vm0();
+            self.pending_vm_vgprs.clear();
+        }
+    }
+
+    fn flush_pending_vm(&mut self) {
+        if !self.pending_vm_vgprs.is_empty() {
+            self.asm.s_waitcnt_vm0();
+            self.pending_vm_vgprs.clear();
+        }
+    }
+
+    fn emit_or_reuse_shift(&mut self, v_idx: u8, shift: u8) -> Result<u8> {
+        self.ensure_vgprs_ready(&[v_idx]);
+        if let Some(&v_off) = self.shift_cse.get(&(v_idx, shift)) {
+            return Ok(v_off);
+        }
+        let v_off = self.alloc_vgpr(false)?;
+        self.asm
+            .v_lshlrev_b32(v_off, src_inline_int(shift as i32).unwrap(), v_idx);
+        self.shift_cse.insert((v_idx, shift), v_off);
+        Ok(v_off)
+    }
     fn alloc_vgpr(&mut self, is_64bit: bool) -> Result<u8> {
         if is_64bit && (self.next_vgpr % 2 != 0) {
             self.next_vgpr += 1;
@@ -452,6 +481,8 @@ impl RdnaFnCompiler {
             asm: Rdna35Asm::default(),
             param_sgprs: HashMap::new(),
             vlocals: HashMap::new(),
+            pending_vm_vgprs: HashSet::new(),
+            shift_cse: HashMap::new(),
             next_sgpr: 4, // s[0:1]=kernarg, s2=wgid_x, s3=scratch
             next_vgpr: 1, // v0=tid_x
             wg_size_x_sgpr: 3,
@@ -544,9 +575,18 @@ impl RdnaFnCompiler {
                         )));
                     }
                     // Write into existing VGPR(s) so predicated inactive lanes (EXEC==0) preserve prior values!
+                    let is64 = matches!(dst_ty, PolyType::F64 | PolyType::I64);
+                    if is64 {
+                        self.ensure_vgprs_ready(&[v, v + 1, dst_v, dst_v + 1]);
+                    } else {
+                        self.ensure_vgprs_ready(&[v, dst_v]);
+                    }
+                    self.shift_cse.retain(|&(k, _), _| {
+                        k != dst_v && (!is64 || k != dst_v.saturating_add(1))
+                    });
                     if dst_v != v {
                         self.asm.v_mov_b32(dst_v, src_vgpr(v));
-                        if matches!(dst_ty, PolyType::F64 | PolyType::I64) {
+                        if is64 {
                             self.asm.v_mov_b32(dst_v + 1, src_vgpr(v + 1));
                         }
                     }
@@ -574,13 +614,22 @@ impl RdnaFnCompiler {
                     } => {
                         let (vl, _) = self.compile_expr(lhs)?;
                         let rhs_src = self.compile_scalar_or_vec_u32(rhs)?;
+                        // Flush any pre-`if` in-flight VMEM loads before branching so skipping `then_body`
+                        // never skips an `s_waitcnt vmcnt(0)` needed by post-`if` consumers.
+                        self.flush_pending_vm();
                         let save_exec = self.alloc_sgpr(false)?;
                         self.asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(vl), rhs_src);
                         self.asm.s_and_saveexec_b32(save_exec, SRC_VCC_LO as u8);
                         let br = self.asm.s_cbranch_execz_placeholder();
+                        let mut saved_cse = self.shift_cse.clone();
                         for s in then_body {
                             self.compile_stmt(s)?;
                         }
+                        self.flush_pending_vm();
+                        // Discard shifts created under masked EXEC AND any pre-`if` entry that was
+                        // invalidated (and possibly re-inserted with a new VGPR) inside `then_body`.
+                        saved_cse.retain(|k, v| self.shift_cse.get(k) == Some(v));
+                        self.shift_cse = saved_cse;
                         let end_pos = self.asm.word_pos();
                         self.asm.patch_sopp_branch(br, end_pos)?;
                         self.asm.s_mov_b32(SRC_EXEC_LO as u8, save_exec);
@@ -601,14 +650,15 @@ impl RdnaFnCompiler {
                 })?;
                 let (v_idx, _) = self.compile_expr(index)?;
                 let (v_val, val_ty) = self.compile_expr(value)?;
-                let v_off = self.alloc_vgpr(false)?;
+                // Flush any in-flight VMEM loads before global_store (prevents WAR aliasing hazards)
+                self.flush_pending_vm();
                 match (arr_ty, val_ty) {
                     (PolyType::PtrF64, PolyType::F64) | (PolyType::PtrI64, PolyType::I64) => {
-                        self.asm.v_lshlrev_b32(v_off, src_inline_int(3).unwrap(), v_idx);
+                        let v_off = self.emit_or_reuse_shift(v_idx, 3)?;
                         self.asm.global_store_b64(v_off, v_val, base_sreg, 0);
                     }
                     (PolyType::PtrF32, PolyType::F32) | (PolyType::PtrI32, PolyType::I32) => {
-                        self.asm.v_lshlrev_b32(v_off, src_inline_int(2).unwrap(), v_idx);
+                        let v_off = self.emit_or_reuse_shift(v_idx, 2)?;
                         self.asm.global_store_b32(v_off, v_val, base_sreg, 0);
                     }
                     (a, v) => {
@@ -693,27 +743,35 @@ impl RdnaFnCompiler {
                     PolyglotError::CodegenError(format!("gfx1151 unknown pointer param '{arr_name}'"))
                 })?;
                 let (v_idx, _) = self.compile_expr(index)?;
-                let v_off = self.alloc_vgpr(false)?;
                 match arr_ty {
                     PolyType::PtrF64 => {
-                        self.asm.v_lshlrev_b32(v_off, src_inline_int(3).unwrap(), v_idx);
+                        let v_off = self.emit_or_reuse_shift(v_idx, 3)?;
                         let v_dst = self.alloc_vgpr(true)?;
                         self.asm.global_load_b64(v_dst, v_off, base_sreg, 0);
-                        self.asm.s_waitcnt_vm0();
+                        self.pending_vm_vgprs.insert(v_dst);
+                        self.pending_vm_vgprs.insert(v_dst + 1);
                         Ok((v_dst, PolyType::F64))
                     }
+                    PolyType::PtrI64 => {
+                        let v_off = self.emit_or_reuse_shift(v_idx, 3)?;
+                        let v_dst = self.alloc_vgpr(true)?;
+                        self.asm.global_load_b64(v_dst, v_off, base_sreg, 0);
+                        self.pending_vm_vgprs.insert(v_dst);
+                        self.pending_vm_vgprs.insert(v_dst + 1);
+                        Ok((v_dst, PolyType::I64))
+                    }
                     PolyType::PtrF32 => {
-                        self.asm.v_lshlrev_b32(v_off, src_inline_int(2).unwrap(), v_idx);
+                        let v_off = self.emit_or_reuse_shift(v_idx, 2)?;
                         let v_dst = self.alloc_vgpr(false)?;
                         self.asm.global_load_b32(v_dst, v_off, base_sreg, 0);
-                        self.asm.s_waitcnt_vm0();
+                        self.pending_vm_vgprs.insert(v_dst);
                         Ok((v_dst, PolyType::F32))
                     }
                     PolyType::PtrI32 => {
-                        self.asm.v_lshlrev_b32(v_off, src_inline_int(2).unwrap(), v_idx);
+                        let v_off = self.emit_or_reuse_shift(v_idx, 2)?;
                         let v_dst = self.alloc_vgpr(false)?;
                         self.asm.global_load_b32(v_dst, v_off, base_sreg, 0);
-                        self.asm.s_waitcnt_vm0();
+                        self.pending_vm_vgprs.insert(v_dst);
                         Ok((v_dst, PolyType::I32))
                     }
                     other => Err(PolyglotError::CodegenError(format!(
@@ -722,6 +780,7 @@ impl RdnaFnCompiler {
                 }
             }
             // Fuse `a * b + c` directly into single hardware `v_fma_f64` / `v_fma_f32` (strictly matching types)
+            // Issuing all operand loads BEFORE one shared `s_waitcnt vmcnt(0)` doubles memory-level parallelism!
             Expr::BinOp {
                 op: BinOp::Add,
                 lhs,
@@ -737,11 +796,13 @@ impl RdnaFnCompiler {
                     let (vb, tb) = self.compile_expr(mb)?;
                     let (vc, tc) = self.compile_expr(rhs)?;
                     if ta == PolyType::F64 && tb == PolyType::F64 && tc == PolyType::F64 {
+                        self.ensure_vgprs_ready(&[va, va + 1, vb, vb + 1, vc, vc + 1]);
                         let vd = self.alloc_vgpr(true)?;
                         self.asm.v_fma_f64(vd, src_vgpr(va), src_vgpr(vb), src_vgpr(vc));
                         return Ok((vd, PolyType::F64));
                     }
                     if ta == PolyType::F32 && tb == PolyType::F32 && tc == PolyType::F32 {
+                        self.ensure_vgprs_ready(&[va, vb, vc]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_fma_f32(vd, src_vgpr(va), src_vgpr(vb), src_vgpr(vc));
                         return Ok((vd, PolyType::F32));
@@ -761,16 +822,19 @@ impl RdnaFnCompiler {
                 }
                 match tl {
                     PolyType::F64 => {
+                        self.ensure_vgprs_ready(&[vl, vl + 1, vr, vr + 1]);
                         let vd = self.alloc_vgpr(true)?;
                         self.asm.v_add_f64(vd, src_vgpr(vl), src_vgpr(vr), false);
                         Ok((vd, PolyType::F64))
                     }
                     PolyType::F32 => {
+                        self.ensure_vgprs_ready(&[vl, vr]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_add_f32(vd, src_vgpr(vl), vr);
                         Ok((vd, PolyType::F32))
                     }
                     PolyType::I32 | PolyType::U32 => {
+                        self.ensure_vgprs_ready(&[vl, vr]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_add_nc_u32(vd, src_vgpr(vl), vr);
                         Ok((vd, tl))
@@ -790,31 +854,37 @@ impl RdnaFnCompiler {
                 }
                 match (op, tl) {
                     (BinOp::Sub, PolyType::F64) => {
+                        self.ensure_vgprs_ready(&[vl, vl + 1, vr, vr + 1]);
                         let vd = self.alloc_vgpr(true)?;
                         self.asm.v_add_f64(vd, src_vgpr(vl), src_vgpr(vr), true);
                         Ok((vd, PolyType::F64))
                     }
                     (BinOp::Sub, PolyType::F32) => {
+                        self.ensure_vgprs_ready(&[vl, vr]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_sub_f32(vd, src_vgpr(vl), vr);
                         Ok((vd, PolyType::F32))
                     }
                     (BinOp::Sub, PolyType::I32 | PolyType::U32) => {
+                        self.ensure_vgprs_ready(&[vl, vr]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_sub_nc_u32(vd, src_vgpr(vl), vr);
                         Ok((vd, tl))
                     }
                     (BinOp::Mul, PolyType::F64) => {
+                        self.ensure_vgprs_ready(&[vl, vl + 1, vr, vr + 1]);
                         let vd = self.alloc_vgpr(true)?;
                         self.asm.v_mul_f64(vd, src_vgpr(vl), src_vgpr(vr));
                         Ok((vd, PolyType::F64))
                     }
                     (BinOp::Mul, PolyType::F32) => {
+                        self.ensure_vgprs_ready(&[vl, vr]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_mul_f32(vd, src_vgpr(vl), vr);
                         Ok((vd, PolyType::F32))
                     }
                     (BinOp::Mul, PolyType::I32 | PolyType::U32) => {
+                        self.ensure_vgprs_ready(&[vl, vr]);
                         let vd = self.alloc_vgpr(false)?;
                         self.asm.v_mul_lo_u32(vd, src_vgpr(vl), src_vgpr(vr));
                         Ok((vd, tl))
@@ -951,6 +1021,17 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
             assert!(dis.contains("global_store_b64"), "missing global_store_b64 in:\n{dis}");
             assert!(dis.contains("s_endpgm"), "missing s_endpgm in:\n{dis}");
             assert!(!dis.contains("<unknown>"), "invalid gfx1151 opcode in:\n{dis}");
+            // Verify Fix #4: 2 batched global_load_b64 before ONE s_waitcnt vmcnt(0) + CSE'd single v_lshlrev_b32!
+            assert_eq!(dis.matches("global_load_b64").count(), 2, "expected 2 global_load_b64:\n{dis}");
+            let pure_vm0_count = dis
+                .lines()
+                .filter(|l| l.contains("s_waitcnt vmcnt(0)") && !l.contains("expcnt(0)"))
+                .count();
+            assert_eq!(pure_vm0_count, 1, "expected 1 batched s_waitcnt vmcnt(0):\n{dis}");
+            assert_eq!(dis.matches("v_lshlrev_b32").count(), 1, "expected 1 CSE'd v_lshlrev_b32 shift:\n{dis}");
+            let last_load = dis.rfind("global_load_b64").unwrap();
+            let vm_wait = dis.find("s_waitcnt vmcnt(0)").unwrap();
+            assert!(last_load < vm_wait, "both global_load_b64 must issue before s_waitcnt vmcnt(0):\n{dis}");
         }
     }
 }
