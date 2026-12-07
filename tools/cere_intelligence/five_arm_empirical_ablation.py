@@ -779,7 +779,7 @@ def exact_mcnemar_two_sided(
         "n01_wins": n01,
         "n10_regressions": n10,
         "discordant_pairs": discordant,
-        "mcnemar_exact_two_sided_p": round(p_value, 8),
+        "mcnemar_exact_two_sided_p": float(p_value),
     }
 
 
@@ -899,8 +899,8 @@ def benjamini_hochberg_fdr(
         out[arm_id] = {
             "rank": rank_idx,
             "m_hypotheses": m,
-            "raw_p": round(p_raw, 8),
-            "q_value": round(q_val, 8),
+            "raw_p": float(p_raw),
+            "q_value": float(q_val),
             "bh_threshold": round(bh_thresh, 8),
             "alpha": float(alpha),
             "significant_fdr": bool(q_val <= float(alpha)),
@@ -1207,7 +1207,7 @@ def evaluate_keep_winner_promotion_gate(
         "metrics": {
             "n10": int(n10_regressions) if isinstance(n10_regressions, int) else -1,
             "n01": int(n01_wins) if isinstance(n01_wins, int) else 0,
-            "mcnemar_p": round(float(mcnemar_p), 8) if p_valid else 1.0,
+            "mcnemar_p": float(mcnemar_p) if p_valid else 1.0,
             "net_gain": round(float(net_gain), 6) if gain_valid else 0.0,
             "refusal_leakage": float(refusal_leakage) if refusal_ok else None,
             "security_track_regressions": int(security_track_regressions) if isinstance(security_track_regressions, int) else -1,
@@ -2086,6 +2086,8 @@ def _compact_arm8_synth_section(
 _ARM8_DIAG_OPEN = "<cere_turn2_domain_diagnostics>"
 _ARM8_DIAG_CLOSE = "</cere_turn2_domain_diagnostics>"
 _ARM8_DIAG_LINE_CAP = 160
+_ARM8_DOMAIN_HINT_PREFIX = "DOMAIN VERIFIER"
+_ARM8_DOMAIN_HINT_LINE_CAP = 280
 
 
 def _compact_arm8_diag_section(
@@ -2127,6 +2129,9 @@ def _compact_arm8_diag_section(
             in_tb = in_rust = False
             tiers[i] = 3
             continue
+        if st.startswith(_ARM8_DOMAIN_HINT_PREFIX):
+            tiers[i] = 0  # Arm 8 v3 executable domain-verifier hint: never dropped before witnesses
+            continue
         if st.startswith(("WITNESS", "BLIND SPOT", "probe:", "fix:")):
             tiers[i] = 0
         elif in_rust or "rustc/panic translation" in low:
@@ -2155,8 +2160,13 @@ def _compact_arm8_diag_section(
             if tiers.get(i) != tier:
                 continue
             cap_line = line.strip()
-            if len(cap_line) > _ARM8_DIAG_LINE_CAP:
-                cap_line = cap_line[: _ARM8_DIAG_LINE_CAP - 3] + "..."
+            line_cap = (
+                _ARM8_DOMAIN_HINT_LINE_CAP
+                if cap_line.startswith(_ARM8_DOMAIN_HINT_PREFIX)
+                else _ARM8_DIAG_LINE_CAP
+            )
+            if len(cap_line) > line_cap:
+                cap_line = cap_line[: line_cap - 3] + "..."
             used = sum(len(v) + 1 for v in chosen.values())
             room = budget - used
             if room >= len(cap_line) + 1:
@@ -2167,6 +2177,17 @@ def _compact_arm8_diag_section(
     if len(out) > max_chars:  # extreme tiny max_chars: keep framing, drop body
         out = (open_s + close_s.lstrip("\n"))[:max_chars] if (open_s or close_s) else out[:max_chars]
     return out
+
+
+def _inject_arm8_domain_hint(diag_text: str, hint_block: str) -> str:
+    """Insert the one-line ``DOMAIN VERIFIER:`` hint inside the diagnostic block (pre-compaction)."""
+    hint = " ".join(str(hint_block or "").split())
+    if not hint:
+        return diag_text
+    text = str(diag_text or "")
+    if _ARM8_DIAG_OPEN in text:
+        return text.replace(_ARM8_DIAG_OPEN, _ARM8_DIAG_OPEN + "\n" + hint, 1)
+    return hint + ("\n" + text if text else "")
 
 
 def _run_arm8_reactive_recovery(
@@ -2185,6 +2206,96 @@ def _run_arm8_reactive_recovery(
     resolve_turn2_synth_fn: Callable[[str, str], str],
     task_turn2_counterexamples: Sequence[Mapping[str, Any]] = (),
     arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
+    arm8_metacognitive: bool = False,
+) -> dict[str, Any]:
+    """Arm 8 reactive recovery entry point.
+
+    ``arm8_metacognitive=False`` (default) is byte-for-byte the Arm 8 v2 behaviour.  When True,
+    the Arm 8 v3 metacognitive router plans an adaptive Turn-2 budget from the REAL Turn-1 failure,
+    injects executable domain-verifier hints, and may skip the Turn-3 call.  Turn 1 is never touched.
+    """
+    if not arm8_metacognitive:
+        return _run_arm8_reactive_recovery_core(
+            task=task,
+            task_index=task_index,
+            turn1_code=turn1_code,
+            turn1_grade=turn1_grade,
+            prompt_cfg=prompt_cfg,
+            mode=mode,
+            client=client,
+            subprocess_timeout_sec=subprocess_timeout_sec,
+            rustc_bin=rustc_bin,
+            custom_arm_solver=custom_arm_solver,
+            arm8_bon_n=arm8_bon_n,
+            resolve_turn2_synth_fn=resolve_turn2_synth_fn,
+            task_turn2_counterexamples=task_turn2_counterexamples,
+            arm8_retry_max_tokens=arm8_retry_max_tokens,
+        )
+    from tools.cere_intelligence.arm8_metacognitive_router import plan_arm8_reactive_budget
+
+    bon_n = max(MIN_ARM8_BON_N, min(MAX_ARM8_BON_N, int(arm8_bon_n)))
+    retry_max_toks = _clamp_arm8_retry_max_tokens(arm8_retry_max_tokens)
+    plan = plan_arm8_reactive_budget(
+        task,
+        turn1_grade,
+        base_bon_n=bon_n,
+        base_retry_max_tokens=retry_max_toks,
+        turn1_code=turn1_code,
+    )
+    eff_bon_n = max(MIN_ARM8_BON_N, min(bon_n, int(plan.effective_bon_n)))
+    eff_retry = _clamp_arm8_retry_max_tokens(plan.effective_retry_max_tokens)
+    meta_out: dict[str, Any] = {}
+    rec = _run_arm8_reactive_recovery_core(
+        task=task,
+        task_index=task_index,
+        turn1_code=turn1_code,
+        turn1_grade=turn1_grade,
+        prompt_cfg=prompt_cfg,
+        mode=mode,
+        client=client,
+        subprocess_timeout_sec=subprocess_timeout_sec,
+        rustc_bin=rustc_bin,
+        custom_arm_solver=custom_arm_solver,
+        arm8_bon_n=eff_bon_n,
+        resolve_turn2_synth_fn=resolve_turn2_synth_fn,
+        task_turn2_counterexamples=task_turn2_counterexamples,
+        arm8_retry_max_tokens=eff_retry,
+        meta_plan=plan,
+        meta_out=meta_out,
+    )
+    early = bool(rec.get("metacognitive_early_stopped", False))
+    rec["metacognitive_early_stopped"] = early
+    rec["domain_verifier_hit"] = bool(meta_out.get("domain_verifier_hit", False))
+    rec["turn3_decision_reason"] = str(meta_out.get("turn3_decision_reason", ""))
+    passed_t2 = int(rec.get("recovered_on_turn", 0)) == 2
+    planned_reduction = max(0, bon_n - eff_bon_n)
+    saved = (0 if passed_t2 else planned_reduction) + (1 if early else 0)
+    rec["candidates_saved_vs_uniform"] = int(saved)
+    rec["planned_bon_reduction"] = int(planned_reduction)
+    rec["metacognitive_plan"] = plan.to_dict()
+    rec["effective_bon_n"] = int(eff_bon_n)
+    rec["effective_retry_max_tokens"] = int(eff_retry)
+    return rec
+
+
+def _run_arm8_reactive_recovery_core(
+    *,
+    task: GoldTask,
+    task_index: int,
+    turn1_code: str,
+    turn1_grade: GoldGradeResult,
+    prompt_cfg: dict[str, Any],
+    mode: str,
+    client: DevEditSwapClient | None,
+    subprocess_timeout_sec: float,
+    rustc_bin: str | None,
+    custom_arm_solver: Callable[[str, GoldTask, str | None], tuple[str, float]] | None,
+    arm8_bon_n: int,
+    resolve_turn2_synth_fn: Callable[[str, str], str],
+    task_turn2_counterexamples: Sequence[Mapping[str, Any]] = (),
+    arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
+    meta_plan: Any = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Arm 8 Turn 2/3 recovery — ONLY called when the clean Turn 1 failed (and was not skipped).
 
@@ -2203,7 +2314,20 @@ def _run_arm8_reactive_recovery(
         str(resolve_turn2_synth_fn(turn1_code, turn1_err) or "")
     )
     diag_bundle = build_turn2_domain_diagnostic_bundle(task.track, turn1_code, turn1_err)
-    diag_section = _compact_arm8_diag_section(str(diag_bundle.get("prompt_section") or ""))
+    diag_raw = str(diag_bundle.get("prompt_section") or "")
+    meta_verifiers: list[str] | None = None
+    t1_domain_hit = False
+    if meta_plan is not None:
+        from tools.cere_intelligence.arm8_metacognitive_router import run_domain_verifier_diagnostics
+
+        meta_verifiers = list(meta_plan.selected_domain_verifiers)
+        t1_diag = run_domain_verifier_diagnostics(task, turn1_code, selected_verifiers=meta_verifiers)
+        t1_domain_hit = bool(t1_diag.hint_block)
+        if meta_out is not None:
+            meta_out["domain_verifier_hit"] = bool(t1_domain_hit)
+            meta_out["metacognitive_early_stopped"] = False
+        diag_raw = _inject_arm8_domain_hint(diag_raw, t1_diag.hint_block)
+    diag_section = _compact_arm8_diag_section(diag_raw, max_chars=ARM8_DIAG_SECTION_MAX_CHARS)
 
     turn2_gpu_sec = 0.0
     veto_count = 0
@@ -2334,6 +2458,23 @@ def _run_arm8_reactive_recovery(
         scored = score_arm8_partial_candidate(
             str(cand["code"]), task.language, cand["grade"], task_prompt=task.prompt
         )
+        if meta_plan is not None and not scored["vetoed"]:
+            from tools.cere_intelligence.arm8_metacognitive_router import (
+                run_domain_verifier_diagnostics as _dvd,
+            )
+
+            c_diag = _dvd(task, str(cand["code"]), selected_verifiers=meta_verifiers)
+            cand["domain_check_passed"] = bool(c_diag.domain_check_passed)
+            cand["domain_findings_count"] = int(c_diag.findings_count)
+            cand["domain_prv_bonus"] = float(c_diag.prv_bonus)
+            if c_diag.findings_count and meta_out is not None:
+                meta_out["domain_verifier_hit"] = True
+            scored = dict(scored)
+            scored["score"] = round(max(0.0, min(1.0, float(scored["score"]) + float(c_diag.prv_bonus))), 6)
+        elif meta_plan is not None:
+            cand["domain_check_passed"] = False
+            cand["domain_findings_count"] = 0
+            cand["domain_prv_bonus"] = 0.0
         cand["prv_score"] = float(scored["score"])
         cand["prv_composite"] = float(scored["prv_composite"])
         if scored["vetoed"]:
@@ -2353,8 +2494,58 @@ def _run_arm8_reactive_recovery(
         best_status = str(turn1_grade.status)
         best_prv = 0.0
 
+    if meta_plan is not None:
+        from tools.cere_intelligence.arm8_metacognitive_router import should_run_arm8_turn3_prv
+
+        allow_t3, t3_why = should_run_arm8_turn3_prv(
+            meta_plan, turn2_candidates, turn1_grade, turn1_code=turn1_code
+        )
+        if meta_out is not None:
+            meta_out["turn3_decision_reason"] = str(t3_why)
+        if not allow_t3:
+            if meta_out is not None:
+                meta_out["metacognitive_early_stopped"] = True
+            stop_grade = turn1_grade
+            stop_code = str(turn1_code or "")
+            if best_idx >= 0:
+                stop_grade = turn2_candidates[best_idx]["grade"]
+                stop_code = str(turn2_candidates[best_idx]["code"])
+            return {
+                "passed": False,
+                "attempts": 2,
+                "recovered_on_turn": 0,
+                "turn2_c1_recovered": False,
+                "turn2_bon_recovered": False,
+                "turn3_prv_recovered": False,
+                "grade": stop_grade,
+                "final_code": stop_code,
+                "veto_count": veto_count,
+                "syntax_error_count": syntax_error_count,
+                "empty_code_count": empty_code_count,
+                "retry_max_tokens": retry_max_toks,
+                "turn2_gpu_sec": round(turn2_gpu_sec, 4),
+                "turn3_gpu_sec": 0.0,
+                "tokens_est": tokens_est,
+                "candidates_evaluated": candidates_evaluated,
+                "best_prv_score": round(best_prv, 6),
+                "best_prv_code": best_code,
+                "best_prv_cand_idx": best_idx,
+                "turn2_candidates": turn2_candidates,
+                "metacognitive_early_stopped": True,
+            }
+
     t3_diag_bundle = build_turn2_domain_diagnostic_bundle(task.track, best_code, best_err)
-    t3_diag_section = _compact_arm8_diag_section(str(t3_diag_bundle.get("prompt_section") or ""))
+    t3_diag_raw = str(t3_diag_bundle.get("prompt_section") or "")
+    if meta_plan is not None:
+        from tools.cere_intelligence.arm8_metacognitive_router import (
+            run_domain_verifier_diagnostics as _dvd3,
+        )
+
+        t3_dd = _dvd3(task, best_code, selected_verifiers=meta_verifiers)
+        if t3_dd.hint_block and meta_out is not None:
+            meta_out["domain_verifier_hit"] = True
+        t3_diag_raw = _inject_arm8_domain_hint(t3_diag_raw, t3_dd.hint_block)
+    t3_diag_section = _compact_arm8_diag_section(t3_diag_raw, max_chars=ARM8_DIAG_SECTION_MAX_CHARS)
     # Turn 3 additionally injects the Turn-2 tool-miss / synthesis counterexamples when present.
     t3_cex_section = ""
     if task_turn2_counterexamples:
@@ -2499,6 +2690,18 @@ def _run_arm8_reactive_recovery(
 # Core Multi-Arm Empirical Ablation Runner
 # ===========================================================================
 
+def _empty_arm8_metacognitive_stats(enabled: bool) -> dict[str, Any]:
+    return {
+        "enabled": bool(enabled),
+        "tasks_planned": 0,
+        "candidates_saved_vs_uniform": 0,
+        "early_stops": 0,
+        "domain_verifier_hits": 0,
+        "mean_effective_bon_n": 0.0,
+        "selected_domain_verifiers_counts": {},
+    }
+
+
 @dataclasses.dataclass
 class ArmOutcome:
     arm_id: str
@@ -2537,6 +2740,9 @@ class ArmOutcome:
     arm8_best_prv_score: float = 0.0
     arm8_candidates_evaluated: int = 0
     arm8_prv_stats: dict[str, Any] = dataclasses.field(default_factory=dict)
+    arm8_metacognitive_stats: dict[str, Any] = dataclasses.field(
+        default_factory=lambda: _empty_arm8_metacognitive_stats(False)
+    )
     replay_cache_hits: int = 0
     replay_cache_misses: int = 0
     bootstrap_ci: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -2556,6 +2762,7 @@ class ArmOutcome:
             "best_prv_score": self.arm8_best_prv_score,
             "candidates_evaluated": self.arm8_candidates_evaluated,
             "prv_stats": dict(self.arm8_prv_stats),
+            "arm8_metacognitive_stats": dict(self.arm8_metacognitive_stats),
         }
         return d
 
@@ -2580,6 +2787,7 @@ def _eval_single_arm(
     temperature: float = 0.0,
     arm8_bon_n: int = DEFAULT_ARM8_BON_N,
     arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
+    arm8_metacognitive: bool = False,
 ) -> ArmOutcome:
     t_arm0 = time.monotonic()
     editswap_audit: dict[str, Any] | None = None
@@ -2602,6 +2810,12 @@ def _eval_single_arm(
     arm8_candidates_total = 0
     arm8_prv_score_sum = 0.0
     arm8_prv_score_n = 0
+    meta_tasks_planned = 0
+    meta_candidates_saved = 0
+    meta_early_stops = 0
+    meta_domain_hits = 0
+    meta_eff_bon_sum = 0
+    meta_verifier_counts: dict[str, int] = {}
     arm_cache_hits = 0
     arm_cache_misses = 0
 
@@ -2690,6 +2904,7 @@ def _eval_single_arm(
             arm8_turn3_prv_recovered = False
             arm8_best_prv_score = 0.0
             arm8_candidates_evaluated = 0
+            arm8_meta_row: dict[str, Any] = {}
             turn1_gpu_sec = 0.0
             turn2_gpu_sec = 0.0
             turn3_gpu_sec = 0.0
@@ -2935,7 +3150,30 @@ def _eval_single_arm(
                         arm8_retry_max_tokens=arm8_retry_max_tokens,
                         resolve_turn2_synth_fn=_resolve_turn2_synth_section,
                         task_turn2_counterexamples=task_turn2_counterexamples,
+                        arm8_metacognitive=arm8_metacognitive,
                     )
+                    if arm8_metacognitive and "metacognitive_plan" in rec:
+                        mplan = rec["metacognitive_plan"]
+                        meta_tasks_planned += 1
+                        meta_candidates_saved += int(rec["candidates_saved_vs_uniform"])
+                        meta_early_stops += 1 if rec.get("metacognitive_early_stopped") else 0
+                        meta_domain_hits += 1 if rec.get("domain_verifier_hit") else 0
+                        meta_eff_bon_sum += int(rec["effective_bon_n"])
+                        for vname in mplan.get("selected_domain_verifiers") or []:
+                            meta_verifier_counts[vname] = meta_verifier_counts.get(vname, 0) + 1
+                        arm8_meta_row = {
+                            "arm8_metacognitive": True,
+                            "effective_bon_n": int(rec["effective_bon_n"]),
+                            "effective_retry_max_tokens": int(rec["effective_retry_max_tokens"]),
+                            "planned_bon_reduction": int(rec["planned_bon_reduction"]),
+                            "candidates_saved_vs_uniform": int(rec["candidates_saved_vs_uniform"]),
+                            "metacognitive_early_stopped": bool(rec.get("metacognitive_early_stopped")),
+                            "domain_verifier_hit": bool(rec.get("domain_verifier_hit")),
+                            "failure_signature": str(mplan.get("failure_signature", "")),
+                            "metacognitive_strategy": str(mplan.get("metacognitive_strategy", "")),
+                            "selected_domain_verifiers": list(mplan.get("selected_domain_verifiers") or []),
+                            "turn3_decision_reason": str(rec.get("turn3_decision_reason", "")),
+                        }
                     attempts = int(rec["attempts"])
                     grade = rec["grade"]
                     final_code = str(rec["final_code"])
@@ -3019,6 +3257,7 @@ def _eval_single_arm(
                     "arm8_best_prv_score": float(arm8_best_prv_score),
                     "arm8_candidates_evaluated": int(arm8_candidates_evaluated),
                     "prv_score": float(arm8_best_prv_score),
+                    **({"arm8_metacognitive_row": arm8_meta_row} if arm8_meta_row else {}),
                     "track": task.track,
                     "language": task.language,
                     "passed": grade.passed,
@@ -3141,6 +3380,17 @@ def _eval_single_arm(
             "syntax_error_count": arm8_syntax_error_total,
             "empty_code_count": arm8_empty_code_total,
         },
+        arm8_metacognitive_stats={
+            "enabled": bool(arm8_metacognitive),
+            "tasks_planned": int(meta_tasks_planned),
+            "candidates_saved_vs_uniform": int(meta_candidates_saved),
+            "early_stops": int(meta_early_stops),
+            "domain_verifier_hits": int(meta_domain_hits),
+            "mean_effective_bon_n": round(meta_eff_bon_sum / meta_tasks_planned, 4)
+            if meta_tasks_planned
+            else 0.0,
+            "selected_domain_verifiers_counts": dict(sorted(meta_verifier_counts.items())),
+        },
         replay_cache_hits=arm_cache_hits,
         replay_cache_misses=arm_cache_misses,
         turn_roi=turn_roi,
@@ -3200,8 +3450,10 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         troi = arm.get("turn_roi") or {}
         wins = mc.get("n01_wins", 0)
         regs = mc.get("n10_regressions", 0)
-        pval = mc.get("mcnemar_exact_two_sided_p", 1.0)
-        qval = fdr.get("q_value", pval)
+        pval = float(mc.get("mcnemar_exact_two_sided_p", 1.0))
+        qval = float(fdr.get("q_value", pval))
+        pval_s = f"{pval:.2e}" if 0.0 < pval < 1e-4 else f"{pval:.6f}"
+        qval_s = f"{qval:.2e}" if 0.0 < qval < 1e-4 else f"{qval:.6f}"
         ci_str = (
             f"[{bci.get('ci_low', 0.0):+.4f}, {bci.get('ci_high', 0.0):+.4f}]"
             if bci
@@ -3212,7 +3464,7 @@ def render_five_arm_markdown_report(results: dict[str, Any]) -> str:
         lines.append(
             f"| `{arm_id}` | `{arm['pass_at_1']:.4f}` | `{arm['pass_count']}/{arm['evaluated']}` | "
             f"`{arm['delta_pass_at_1']:+.4f}` | `{ci_str}` | `{arm['gpu_seconds']:.2f}` | "
-            f"`{arm['delta_pass_at_1_per_gpu_hr']:+.4f}` | `{pval:.6f}` | `{qval:.6f}` | "
+            f"`{arm['delta_pass_at_1_per_gpu_hr']:+.4f}` | `{pval_s}` | `{qval_s}` | "
             f"`{pkt:.3f}` | `+{wins}/-{regs}` | **{verdict}** | {_format_arm8_metrics(arm)} |"
         )
 
@@ -3420,6 +3672,7 @@ def run_five_arm_ablation(
     arm6_max_turns: int = DEFAULT_ARM6_MAX_TURNS,
     arm8_bon_n: int = DEFAULT_ARM8_BON_N,
     arm8_retry_max_tokens: int = DEFAULT_ARM8_RETRY_MAX_TOKENS,
+    arm8_metacognitive: bool = False,
     replay_cache_dir: Path | str | None = None,
     model_sha: str | None = None,
     temperature: float = 0.0,
@@ -3525,6 +3778,7 @@ def run_five_arm_ablation(
             temperature=float(temperature),
             arm8_bon_n=arm8_bon_n,
             arm8_retry_max_tokens=arm8_retry_max_tokens,
+            arm8_metacognitive=bool(arm8_metacognitive),
         )
 
     # Compute paired McNemar, paired bootstrap 95% CI, BH-FDR, regression root causes, and pruning verdicts
@@ -3620,6 +3874,7 @@ def run_five_arm_ablation(
         "include_arm8": bool(include_arm8),
         "arm8_bon_n": int(arm8_bon_n),
         "arm8_retry_max_tokens": int(arm8_retry_max_tokens),
+        "arm8_metacognitive": bool(arm8_metacognitive),
         "active_arms": list(active_arms),
         "gold_100_seal_digest": seal,
         "suite_seal_digest": seal,
@@ -3793,6 +4048,13 @@ def _build_parser() -> argparse.ArgumentParser:
         f"[{MIN_ARM8_RETRY_MAX_TOKENS}-{MAX_ARM8_RETRY_MAX_TOKENS}] "
         f"(default: {DEFAULT_ARM8_RETRY_MAX_TOKENS}); Turn 1 stays identical to Arm 0",
     )
+    p.add_argument(
+        "--arm8-metacognitive",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Arm 8 v3: metacognitive router (adaptive Turn-2/3 budget, domain-verifier hints, "
+        "Turn-3 early-stop). Turn 1 stays byte-identical to Arm 0 (default: off)",
+    )
     p.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON summary to stdout")
     return p
 
@@ -3820,6 +4082,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arm6_max_turns=int(args.arm6_max_turns),
         arm8_bon_n=int(args.arm8_bon_n),
         arm8_retry_max_tokens=int(args.arm8_retry_max_tokens),
+        arm8_metacognitive=bool(args.arm8_metacognitive),
     )
     if args.emit_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
