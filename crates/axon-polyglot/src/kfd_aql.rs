@@ -178,8 +178,17 @@ pub struct KfdIoctlUnmapMemoryFromGpuArgs {
     pub n_success: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KfdIoctlRuntimeEnableArgs {
+    pub r_debug: u64,
+    pub mode_mask: u32,
+    pub capabilities_mask: u32,
+}
+
 // Compile-time ABI size assertions matching Linux `/usr/include/linux/kfd_ioctl.h`
 const _: () = assert!(std::mem::size_of::<KfdIoctlGetVersionArgs>() == 8);
+const _: () = assert!(std::mem::size_of::<KfdIoctlRuntimeEnableArgs>() == 16);
 const _: () = assert!(std::mem::size_of::<KfdIoctlCreateQueueArgs>() == 96);
 const _: () = assert!(std::mem::size_of::<KfdIoctlDestroyQueueArgs>() == 8);
 const _: () = assert!(std::mem::size_of::<KfdIoctlSetMemoryPolicyArgs>() == 32);
@@ -211,6 +220,10 @@ pub const AMDKFD_IOC_MAP_MEMORY_TO_GPU: libc::c_ulong =
     linux_ioc(IOC_READ | IOC_WRITE, b'K' as u64, 0x18, std::mem::size_of::<KfdIoctlMapMemoryToGpuArgs>());
 pub const AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU: libc::c_ulong =
     linux_ioc(IOC_READ | IOC_WRITE, b'K' as u64, 0x19, std::mem::size_of::<KfdIoctlUnmapMemoryFromGpuArgs>());
+pub const AMDKFD_IOC_SET_XNACK_MODE: libc::c_ulong =
+    linux_ioc(IOC_READ | IOC_WRITE, b'K' as u64, 0x21, std::mem::size_of::<i32>());
+pub const AMDKFD_IOC_RUNTIME_ENABLE: libc::c_ulong =
+    linux_ioc(IOC_READ | IOC_WRITE, b'K' as u64, 0x25, std::mem::size_of::<KfdIoctlRuntimeEnableArgs>());
 
 // Exact x86_64 Linux UAPI ioctl number verification against `/usr/include/linux/kfd_ioctl.h`
 const _: () = assert!(AMDKFD_IOC_GET_VERSION == 0x8008_4B01);
@@ -729,16 +742,24 @@ impl KfdAqlDevice {
                     ))
                 })?;
 
-            // Set coherent MTYPE policy for GFX11 APU / GTT mappings
+            // Exact libhsakmt Linux 7.0 GFX11 memory policy + RUNTIME_ENABLE + XNACK=0
             let mut pol = KfdIoctlSetMemoryPolicyArgs {
-                alternate_aperture_base: 0,
-                alternate_aperture_size: 0,
+                alternate_aperture_base: 0x20_0000,
+                alternate_aperture_size: 0x7fff_ffe0_0000,
                 gpu_id: node.gpu_id,
-                default_policy: KFD_IOC_CACHE_POLICY_COHERENT,
+                default_policy: KFD_IOC_CACHE_POLICY_NONCOHERENT,
                 alternate_policy: KFD_IOC_CACHE_POLICY_COHERENT,
                 misc_process_flag: 0,
             };
             let _ = libc::ioctl(kfd_fd, AMDKFD_IOC_SET_MEMORY_POLICY, &mut pol);
+            let mut rt_en = KfdIoctlRuntimeEnableArgs {
+                r_debug: 0,
+                mode_mask: 1,
+                capabilities_mask: 0,
+            };
+            let _ = libc::ioctl(kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &mut rt_en);
+            let mut xnack_mode: i32 = 0;
+            let _ = libc::ioctl(kfd_fd, AMDKFD_IOC_SET_XNACK_MODE, &mut xnack_mode);
 
             // Start bump allocations 4 MiB above `gpuvm_base` (2 MiB aligned)
             let start_va = (aperture.gpuvm_base.saturating_add(0x40_0000) + 0x1F_FFFF) & !0x1F_FFFF;
@@ -785,22 +806,25 @@ impl KfdAqlDevice {
         }
 
         unsafe {
-            let reserved = libc::mmap(
-                va_hint as *mut libc::c_void,
-                va_span,
+            let guard_span = va_span + 8192;
+            let reserved_base = libc::mmap(
+                std::ptr::null_mut(),
+                guard_span,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
             );
-            if reserved == libc::MAP_FAILED {
+            if reserved_base == libc::MAP_FAILED {
                 return Err(PolyglotError::CodegenError("mmap VA reservation failed".into()));
             }
-            let va_addr = reserved as u64;
+            let va_addr = (reserved_base as u64) + 4096;
+            let reserved = reserved_base;
+            let va_span_unmap = guard_span;
             if va_addr < self.aperture.gpuvm_base
                 || va_addr.saturating_add(va_span as u64) > self.aperture.gpuvm_limit
             {
-                libc::munmap(reserved, va_span);
+                libc::munmap(reserved, va_span_unmap);
                 return Err(PolyglotError::CodegenError(format!(
                     "reserved VA 0x{va_addr:x} outside KFD GPUVM aperture [0x{:x}, 0x{:x}]",
                     self.aperture.gpuvm_base, self.aperture.gpuvm_limit
@@ -905,30 +929,46 @@ impl KfdAqlDevice {
             ));
         }
         let ring_bytes = ring_packets * std::mem::size_of::<HsaKernelDispatchPacket>();
-        let ring_bo = self.alloc_mapped_bo(ring_bytes, KFD_GFX11_AQL_RING_BO_FLAGS, true)?;
+        // Match verified Linux 7.0 GFX11 (`gfx1151`) ROCr/KFD queue BO layout:
+        //  - AQL ring: USERPTR (0xd6000004) or GTT coherent executable
+        //  - wptr/rptr page: dedicated GTT BO (`0x96000002`), wptr at +0x38, rptr at +0x80
+        //  - EOP buffer: VRAM executable (`0xd0000001`), CWSR: GTT (`0x90000002`)
+        //  - Doorbell BO: allocated & GPUVM-mapped (`0x94000008`) after CREATE_QUEUE!
+        let ring_flags = KFD_IOC_ALLOC_MEM_FLAGS_USERPTR
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+        let ring_bo = self.alloc_userptr_bo(ring_bytes, ring_flags)?;
         let wptr_rptr_bo = self.alloc_mapped_bo(4096, KFD_GFX11_MES_WPTR_BO_FLAGS, false)?;
-        let eop_bo = self.alloc_mapped_bo(4096, KFD_GFX11_MES_WPTR_BO_FLAGS, false)?;
+        let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let eop_bo = self.alloc_gpu_only_bo(4096, eop_flags)?;
         let (cwsr_size, ctl_stack_size, cwsr_backing_bytes) = gfx11_cwsr_layout(&self.node);
         let cwsr_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
         let cwsr_bo = self.alloc_mapped_bo(cwsr_backing_bytes, cwsr_flags, false)?;
 
-        // Pre-fill idle AQL ring slots with HSA_PACKET_TYPE_INVALID = 1 and zero wptr/rptr on separate cachelines
+        // Pre-fill idle AQL ring slots with HSA_PACKET_TYPE_INVALID = 1 and zero amd_queue_t page
+        let wptr_va = wptr_rptr_bo.va_addr + 0x38;
+        let rptr_va = wptr_rptr_bo.va_addr + 0x80;
         unsafe {
             preinit_aql_ring_invalid(
                 ring_bo.as_mut_ptr::<HsaKernelDispatchPacket>(),
                 ring_packets,
             );
-            std::ptr::write_volatile(wptr_rptr_bo.va_addr as *mut u64, 0);
-            std::ptr::write_volatile((wptr_rptr_bo.va_addr + 64) as *mut u64, 0);
+            std::ptr::write_bytes(wptr_rptr_bo.as_mut_ptr::<u8>(), 0, 4096);
             fence(Ordering::SeqCst);
         }
 
         let mut create = KfdIoctlCreateQueueArgs {
             ring_base_address: ring_bo.va_addr,
-            write_pointer_address: wptr_rptr_bo.va_addr,
-            read_pointer_address: wptr_rptr_bo.va_addr + 64,
+            write_pointer_address: wptr_va,
+            read_pointer_address: rptr_va,
             doorbell_offset: 0,
             ring_size: ring_bo.size as u32,
             gpu_id: self.node.gpu_id,
@@ -945,54 +985,22 @@ impl KfdAqlDevice {
             metadata_ring_size: 0,
         };
         let page_size = unsafe { (libc::sysconf(libc::_SC_PAGESIZE).max(4096)) as u64 };
-        // Linux KFD `kfd_doorbell_mmap` requires `vma_len == kfd_doorbell_process_slice(dev)`:
-        // 8192 B (2 * page_size) on GFX9/10/11 (64-bit doorbells, 1024 queues/process), 4096 B on older GPUs.
-        let mut db_slice = if self.node.gfx_target_version >= 90_000 {
+        let db_slice = if self.node.gfx_target_version >= 90_000 {
             page_size.saturating_mul(2)
         } else {
             page_size
         };
-        let (doorbell_page, doorbell_reg) = unsafe {
+        let (doorbell_bo, doorbell_reg) = unsafe {
             if libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_CREATE_QUEUE, &mut create) != 0 {
                 return Err(PolyglotError::CodegenError(
                     "AMDKFD_IOC_CREATE_QUEUE failed".into(),
                 ));
             }
-            let mut db_page_off = create.doorbell_offset & !(db_slice - 1);
-            let mut db_in_page = (create.doorbell_offset & (db_slice - 1)) as usize;
-            let mut db_map = libc::mmap(
-                std::ptr::null_mut(),
-                db_slice as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                self.fds.kfd_fd,
-                db_page_off as libc::off_t,
-            );
-            if db_map == libc::MAP_FAILED && db_slice != page_size {
-                // Fallback to single-page doorbell slice if kernel reports smaller slice
-                db_slice = page_size;
-                db_page_off = create.doorbell_offset & !(db_slice - 1);
-                db_in_page = (create.doorbell_offset & (db_slice - 1)) as usize;
-                db_map = libc::mmap(
-                    std::ptr::null_mut(),
-                    db_slice as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    self.fds.kfd_fd,
-                    db_page_off as libc::off_t,
-                );
-            }
-            if db_map == libc::MAP_FAILED {
-                let mut dq = KfdIoctlDestroyQueueArgs {
-                    queue_id: create.queue_id,
-                    pad: 0,
-                };
-                let _ = libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dq);
-                return Err(PolyglotError::CodegenError(
-                    "mmap(/dev/kfd, doorbell_offset) failed".into(),
-                ));
-            }
-            (db_map as *mut u8, (db_map as *mut u8).add(db_in_page) as *mut u64)
+            let db_page_off = create.doorbell_offset & !(db_slice - 1);
+            let db_in_page = (create.doorbell_offset & (db_slice - 1)) as usize;
+            let db_bo = self.alloc_doorbell_bo(db_slice as usize, db_page_off)?;
+            let reg = (db_bo.va_addr as *mut u8).add(db_in_page) as *mut u64;
+            (db_bo, reg)
         };
 
         Ok(KfdAqlQueue {
@@ -1004,10 +1012,197 @@ impl KfdAqlDevice {
             wptr_rptr_bo,
             _eop_bo: eop_bo,
             _cwsr_bo: cwsr_bo,
-            doorbell_page,
-            doorbell_page_size: db_slice as usize,
+            _doorbell_bo: doorbell_bo,
             doorbell_reg,
         })
+    }
+
+    /// Allocate a USERPTR KFD BO backed by anonymous shared CPU pages (zero-copy coherent on APU/GFX11).
+    pub fn alloc_userptr_bo(&mut self, size_bytes: usize, flags: u32) -> Result<KfdGpuBuffer> {
+        let size = size_bytes.max(4096).div_ceil(4096) * 4096;
+        unsafe {
+            let guard_span = size + 8192;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                guard_span,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return Err(PolyglotError::CodegenError("mmap guard reserve failed".into()));
+            }
+            let va_addr = (base as u64) + 4096;
+            let mapped = libc::mmap(
+                va_addr as *mut libc::c_void,
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if mapped == libc::MAP_FAILED {
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("mmap USERPTR backing failed".into()));
+            }
+            std::ptr::write_volatile(va_addr as *mut u64, 0);
+            let mut alloc = KfdIoctlAllocMemoryOfGpuArgs {
+                va_addr,
+                size: size as u64,
+                handle: 0,
+                mmap_offset: va_addr,
+                gpu_id: self.node.gpu_id,
+                flags,
+            };
+            if libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &mut alloc) != 0 {
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("ALLOC USERPTR failed".into()));
+            }
+            let mut gpu_id = self.node.gpu_id;
+            let mut map = KfdIoctlMapMemoryToGpuArgs {
+                handle: alloc.handle,
+                device_ids_array_ptr: (&mut gpu_id as *mut u32) as u64,
+                n_devices: 1,
+                n_success: 0,
+            };
+            if libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mut map) != 0
+                || map.n_success != 1
+            {
+                let mut free = KfdIoctlFreeMemoryOfGpuArgs { handle: alloc.handle };
+                let _ = libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &mut free);
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("MAP USERPTR failed".into()));
+            }
+            Ok(KfdGpuBuffer {
+                fds: Arc::clone(&self.fds),
+                gpu_id: self.node.gpu_id,
+                handle: alloc.handle,
+                va_addr,
+                size,
+                va_span: size,
+            })
+        }
+    }
+
+    /// Allocate a GPU-only BO (e.g. VRAM EOP buffer, no CPU mmap needed).
+    pub fn alloc_gpu_only_bo(&mut self, size_bytes: usize, flags: u32) -> Result<KfdGpuBuffer> {
+        let size = size_bytes.max(4096).div_ceil(4096) * 4096;
+        unsafe {
+            let guard_span = size + 8192;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                guard_span,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return Err(PolyglotError::CodegenError("mmap VRAM reserve failed".into()));
+            }
+            let va_addr = (base as u64) + 4096;
+            let mut alloc = KfdIoctlAllocMemoryOfGpuArgs {
+                va_addr,
+                size: size as u64,
+                handle: 0,
+                mmap_offset: 0,
+                gpu_id: self.node.gpu_id,
+                flags,
+            };
+            if libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &mut alloc) != 0 {
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("ALLOC GPU-only BO failed".into()));
+            }
+            let mut gpu_id = self.node.gpu_id;
+            let mut map = KfdIoctlMapMemoryToGpuArgs {
+                handle: alloc.handle,
+                device_ids_array_ptr: (&mut gpu_id as *mut u32) as u64,
+                n_devices: 1,
+                n_success: 0,
+            };
+            if libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mut map) != 0
+                || map.n_success != 1
+            {
+                let mut free = KfdIoctlFreeMemoryOfGpuArgs { handle: alloc.handle };
+                let _ = libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &mut free);
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("MAP GPU-only BO failed".into()));
+            }
+            Ok(KfdGpuBuffer {
+                fds: Arc::clone(&self.fds),
+                gpu_id: self.node.gpu_id,
+                handle: alloc.handle,
+                va_addr,
+                size,
+                va_span: size,
+            })
+        }
+    }
+
+    /// Allocate & GPUVM-map the KFD DOORBELL BO (`0x94000008`), required on Linux 7.0 GFX11 MES!
+    fn alloc_doorbell_bo(&mut self, slice_bytes: usize, db_page_off: u64) -> Result<KfdGpuBuffer> {
+        let flags = KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
+        unsafe {
+            let guard_span = slice_bytes + 8192;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                guard_span,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return Err(PolyglotError::CodegenError("mmap doorbell reserve failed".into()));
+            }
+            let va_addr = (base as u64) + 4096;
+            let mut alloc = KfdIoctlAllocMemoryOfGpuArgs {
+                va_addr,
+                size: slice_bytes as u64,
+                handle: 0,
+                mmap_offset: 0,
+                gpu_id: self.node.gpu_id,
+                flags,
+            };
+            if libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &mut alloc) != 0 {
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("ALLOC DOORBELL BO failed".into()));
+            }
+            let mapped = libc::mmap(
+                va_addr as *mut libc::c_void,
+                slice_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.fds.kfd_fd,
+                db_page_off as libc::off_t,
+            );
+            if mapped == libc::MAP_FAILED {
+                let mut free = KfdIoctlFreeMemoryOfGpuArgs { handle: alloc.handle };
+                let _ = libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &mut free);
+                libc::munmap(base, guard_span);
+                return Err(PolyglotError::CodegenError("mmap DOORBELL BO on /dev/kfd failed".into()));
+            }
+            let mut gpu_id = self.node.gpu_id;
+            let mut map = KfdIoctlMapMemoryToGpuArgs {
+                handle: alloc.handle,
+                device_ids_array_ptr: (&mut gpu_id as *mut u32) as u64,
+                n_devices: 1,
+                n_success: 0,
+            };
+            let _ = libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mut map);
+            Ok(KfdGpuBuffer {
+                fds: Arc::clone(&self.fds),
+                gpu_id: self.node.gpu_id,
+                handle: alloc.handle,
+                va_addr,
+                size: slice_bytes,
+                va_span: slice_bytes,
+            })
+        }
     }
 }
 
@@ -1021,8 +1216,7 @@ pub struct KfdAqlQueue {
     pub wptr_rptr_bo: KfdGpuBuffer,
     _eop_bo: KfdGpuBuffer,
     _cwsr_bo: KfdGpuBuffer,
-    doorbell_page: *mut u8,
-    doorbell_page_size: usize,
+    _doorbell_bo: KfdGpuBuffer,
     pub doorbell_reg: *mut u64,
 }
 
@@ -1062,8 +1256,8 @@ impl KfdAqlQueue {
             signal_bo.va_addr,
             lds_bytes,
         );
-        let wptr = &*(self.wptr_rptr_bo.va_addr as *const AtomicU64);
-        let rptr = &*((self.wptr_rptr_bo.va_addr + 64) as *const AtomicU64);
+        let wptr = &*((self.wptr_rptr_bo.va_addr + 0x38) as *const AtomicU64);
+        let rptr = &*((self.wptr_rptr_bo.va_addr + 0x80) as *const AtomicU64);
         let idx = submit_aql_packet_and_ring_doorbell_with_mode(
             self.ring_bo.as_mut_ptr::<HsaKernelDispatchPacket>(),
             self.ring_packets,
@@ -1071,7 +1265,7 @@ impl KfdAqlQueue {
             rptr,
             self.doorbell_reg,
             &pkt,
-            self.gfx_target_version >= 110_000,
+            false,
         )?;
         let t0 = std::time::Instant::now();
         while sig.value.load(Ordering::Acquire) > 0 {
@@ -1096,9 +1290,6 @@ impl Drop for KfdAqlQueue {
                 pad: 0,
             };
             let _ = libc::ioctl(self.fds.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dq);
-            if !self.doorbell_page.is_null() {
-                libc::munmap(self.doorbell_page as *mut libc::c_void, self.doorbell_page_size);
-            }
         }
     }
 }

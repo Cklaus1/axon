@@ -1154,12 +1154,13 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     xs[i] = (i as f64) * 0.25 + 1.0;
                     ys[i] = (i as f64) * 0.5 - 2.0;
                 }
-                // Kernarg layout: [x_ptr: u64, y_ptr: u64, a: f64, n: u64]
+                // Kernarg layout: [x_ptr: u64, y_ptr: u64, a: f64, n: u64, workgroup_size_x: u32]
                 let ka = kernarg_bo.as_mut_ptr::<u64>();
                 *ka.add(0) = x_bo.va_addr;
                 *ka.add(1) = y_bo.va_addr;
                 *ka.add(2) = a_val.to_bits();
                 *ka.add(3) = n as u64;
+                *(ka.add(4) as *mut u32) = 64u32;
             }
             let wg: u16 = 64;
             let grid_x: u32 = ((n as u32).saturating_add(wg as u32 - 1) / (wg as u32)) * (wg as u32);
