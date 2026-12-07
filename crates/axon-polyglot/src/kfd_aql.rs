@@ -686,8 +686,24 @@ impl KfdAqlDevice {
                 return Err(PolyglotError::CodegenError("AMDKFD_IOC_ACQUIRE_VM failed".into()));
             }
 
-            // Discover exact `[gpuvm_base, gpuvm_limit]` from kernel
-            let mut aps = [KfdProcessDeviceApertures::default(); 16];
+            // Discover exact `[gpuvm_base, gpuvm_limit]` from kernel via the required 2-step protocol:
+            // Step 1: query `num_of_nodes == 0` -> kernel writes exact node count; passing a larger
+            // static buffer count directly returns EINVAL on Linux 7.0 KFD.
+            let mut count_args = KfdIoctlGetProcessAperturesNewArgs {
+                kfd_process_device_apertures_ptr: 0,
+                num_of_nodes: 0,
+                pad: 0,
+            };
+            if libc::ioctl(kfd_fd, AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &mut count_args) != 0
+                || count_args.num_of_nodes == 0
+            {
+                libc::close(drm_fd);
+                libc::close(kfd_fd);
+                return Err(PolyglotError::CodegenError(
+                    "AMDKFD_IOC_GET_PROCESS_APERTURES_NEW count query failed".into(),
+                ));
+            }
+            let mut aps = vec![KfdProcessDeviceApertures::default(); count_args.num_of_nodes as usize];
             let mut ap_args = KfdIoctlGetProcessAperturesNewArgs {
                 kfd_process_device_apertures_ptr: aps.as_mut_ptr() as u64,
                 num_of_nodes: aps.len() as u32,

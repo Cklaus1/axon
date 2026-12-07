@@ -4,7 +4,8 @@
 
 - **CPU Metal (`cpu_x86_64`)**: `axon-metal` vs `clang -O3 -march=native`, `gcc -O3 -march=native` (and future `vx` / `qbe` / `cranelift` adapters).
   - Kernels: `collatz-300k` (branchless `CMOVcc` + `lea 3*x+1`), `fib-32` (zero-frame leaf ABI + associative TRE), `magic-mod-20m` (Granlund–Montgomery signed 64-bit magic div/mod), `barrett-rt-20m` (preheader-hoisted runtime Barrett fastmod with `noinline` barrier), `ipsccp-inline-20m` (interprocedural const-arg specialization + inlining), `lcg-bitmix-30m` (register-pressure ALU).
-- **AMD RDNA 3.5 (`gpu_gfx1151` — Evo / Strix Halo)**: `axon-polyglot zero-rdna35` zero-ROCm compile latency, `.hsaco` + KFD raw code-object bytes, `llvm-objdump-21 --mcpu=gfx1151` instruction / `s_waitcnt` / `v_lshlrev_b32` MLP & CSE audit, and read-only `/dev/kfd` topology probe.
+- **CPU AVX2+FMA Pointer Kernels (`cpu_x86_64_avx2`)**: In-process shared-buffer `ctypes` execution of Axon Zero-LLVM machine code (`axon-polyglot zero-jit-dump` → RWX `mmap` page) vs `clang -O3 -march=native`, `clang -O3 -march=native -ffast-math`, and `gcc -O3 -march=native` on `dot_f64_1m`, `sum_f64_1m`, and `matmul_256`.
+- **AMD RDNA 3.5 (`gpu_gfx1151` + `gpu_gfx1151_live` — Evo / Strix Halo)**: `axon-polyglot zero-rdna35` zero-ROCm compile latency, `.hsaco` + KFD raw code-object bytes, `llvm-objdump-21 --mcpu=gfx1151` instruction / `s_waitcnt` / `v_lshlrev_b32` MLP & CSE audit, plus live `/dev/kfd` timing (`probe`, `compile`, `open`, `create_queue`, and AQL dispatch via local `/dev/kfd` or `--evo-ssh evo`).
 - **NVIDIA Blackwell (`gpu_sm120`)**: `axon-polyglot zero-ptx --sm sm_120` compile latency, PTX bytes, and pure-CPU `ptxas -v` register/spill/cubin verification (strictly GPU-1 isolated: never dispatches load to GPU 1 / `cere-t4.service`).
 
 ## Unified Metrics (`axon.metalbench.receipt/1`)

@@ -326,8 +326,32 @@ enum Commands {
         out_kfd_blob: Option<PathBuf>,
     },
 
+    /// Zero-Legacy x86_64 JIT Code Dump: compile .py / .ts / .c / .json directly to raw x86_64
+    /// machine code bytes + symbol offsets JSON (ZERO LLVM, ZERO clang, ZERO lld) for in-process
+    /// AVX2/FMA benchmarking harnesses such as MetalBench
+    ZeroJitDump {
+        /// Input source files (.py, .ts, .c, .json)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+
     /// Pure-Rust mainline Linux `/dev/kfd` & topology probe (ZERO ROCm/HIP/Vulkan)
     KfdProbe,
+
+    /// Zero-ROCm live `/dev/kfd` AQL queue + RDNA 3.5 `evo_daxpy` micro-benchmark (Evo / Strix Halo)
+    KfdBench {
+        /// Vector length N for `y[i] = a * x[i] + y[i]`
+        #[arg(long, default_value_t = 4096)]
+        n: usize,
+
+        /// Number of warm AQL dispatch iterations after 1 cold dispatch
+        #[arg(long, default_value_t = 10)]
+        iters: usize,
+
+        /// Per-dispatch completion timeout in milliseconds
+        #[arg(long, default_value_t = 500)]
+        timeout_ms: u64,
+    },
 }
 
 fn main() {
@@ -1030,9 +1054,194 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 .collect();
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
+        Commands::ZeroJitDump { inputs } => {
+            let mut merged = PolyModule::new("axon_zero_jit");
+            for p in &inputs {
+                match SourceUnit::from_file(p)? {
+                    SourceUnit::Python { name, source } => {
+                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
+                    }
+                    SourceUnit::TypeScript { name, source } => {
+                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::C { name, source } => {
+                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
+                    }
+                    SourceUnit::PolyIr(m) => merged.merge(m),
+                    other => {
+                        return Err(PolyglotError::LinkError(format!(
+                            "zero-jit-dump supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            let art = compile_module_to_x86_64(&merged)?;
+            let mut code_hex = String::with_capacity(art.code.len() * 2);
+            for b in &art.code {
+                use std::fmt::Write as _;
+                let _ = write!(&mut code_hex, "{b:02x}");
+            }
+            let out = serde_json::json!({
+                "schema": "axon.zero_jit_dump/1",
+                "code_bytes": art.code.len(),
+                "code_hex": code_hex,
+                "symbols": art.symbols,
+                "compile_us": art.compile_us,
+                "opt_folds": art.opt_folds,
+                "external_tools_invoked": art.external_tools_invoked,
+            });
+            println!("{}", serde_json::to_string(&out)?);
+        }
         Commands::KfdProbe => {
             let rep = probe_kfd_gpus();
             println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::KfdBench {
+            n,
+            iters,
+            timeout_ms,
+        } => {
+            use axon_polyglot::kfd_aql::{
+                KfdAqlDevice, KFD_GFX11_MES_WPTR_BO_FLAGS, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE,
+            };
+            let n = n.max(1);
+            let t_probe = std::time::Instant::now();
+            let probe = probe_kfd_gpus();
+            let probe_us = t_probe.elapsed().as_micros() as u64;
+            let Some(gpu) = probe.gpu_nodes.first().cloned() else {
+                let out = serde_json::json!({
+                    "schema": "axon.kfd_bench/1",
+                    "kfd_present": probe.kfd_device_present,
+                    "gpu_found": false,
+                    "probe_us": probe_us,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            };
+            let py = "def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:\n    gid: int = gpu_global_id_x()\n    if gid < n:\n        y[gid] = a * x[gid] + y[gid]\n";
+            let m = axon_polyglot::parse_python("evo_kfd_bench", py)?;
+            let arts = compile_module_to_rdna35(&m)?;
+            let art = arts
+                .first()
+                .ok_or_else(|| PolyglotError::CodegenError("empty rdna35 artifact".into()))?;
+
+            let t_open = std::time::Instant::now();
+            let mut dev = KfdAqlDevice::open(gpu.clone())?;
+            let open_us = t_open.elapsed().as_micros() as u64;
+
+            let t_q = std::time::Instant::now();
+            let queue = dev.create_aql_queue(64)?;
+            let queue_create_us = t_q.elapsed().as_micros() as u64;
+
+            let data_flags = KFD_GFX11_MES_WPTR_BO_FLAGS;
+            let code_flags = KFD_GFX11_MES_WPTR_BO_FLAGS | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE;
+            let code_bo = dev.alloc_mapped_bo(art.kfd_kernel_object_bytes.len(), code_flags, false)?;
+            let kernarg_bo = dev.alloc_mapped_bo(4096, data_flags, false)?;
+            let x_bo = dev.alloc_mapped_bo(n.saturating_mul(8), data_flags, false)?;
+            let y_bo = dev.alloc_mapped_bo(n.saturating_mul(8), data_flags, false)?;
+            let signal_bo = dev.alloc_mapped_bo(4096, data_flags, false)?;
+
+            let a_val: f64 = 2.5;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    art.kfd_kernel_object_bytes.as_ptr(),
+                    code_bo.as_mut_ptr::<u8>(),
+                    art.kfd_kernel_object_bytes.len(),
+                );
+                let xs = std::slice::from_raw_parts_mut(x_bo.as_mut_ptr::<f64>(), n);
+                let ys = std::slice::from_raw_parts_mut(y_bo.as_mut_ptr::<f64>(), n);
+                for i in 0..n {
+                    xs[i] = (i as f64) * 0.25 + 1.0;
+                    ys[i] = (i as f64) * 0.5 - 2.0;
+                }
+                // Kernarg layout: [x_ptr: u64, y_ptr: u64, a: f64, n: u64]
+                let ka = kernarg_bo.as_mut_ptr::<u64>();
+                *ka.add(0) = x_bo.va_addr;
+                *ka.add(1) = y_bo.va_addr;
+                *ka.add(2) = a_val.to_bits();
+                *ka.add(3) = n as u64;
+            }
+            let wg: u16 = 64;
+            let grid_x: u32 = ((n as u32).saturating_add(wg as u32 - 1) / (wg as u32)) * (wg as u32);
+            let t_cold = std::time::Instant::now();
+            let cold_res = unsafe {
+                queue.dispatch_and_wait_1d(
+                    grid_x,
+                    wg,
+                    code_bo.va_addr,
+                    kernarg_bo.va_addr,
+                    &signal_bo,
+                    0,
+                    timeout_ms,
+                )
+            };
+            let (dispatch_ok, dispatch_err, cold_us, warm_us, wrong_acc) = match cold_res {
+                Ok(_) => {
+                    let cold_u = t_cold.elapsed().as_micros() as u64;
+                    let mut wrong = 0usize;
+                    unsafe {
+                        let xs = std::slice::from_raw_parts(x_bo.as_ptr::<f64>(), n);
+                        let ys = std::slice::from_raw_parts(y_bo.as_ptr::<f64>(), n);
+                        for i in 0..n {
+                            let want = a_val * xs[i] + ((i as f64) * 0.5 - 2.0);
+                            if (ys[i] - want).abs() > 1e-9 {
+                                wrong += 1;
+                            }
+                        }
+                    }
+                    let mut warm_times = Vec::with_capacity(iters);
+                    let mut err_s: Option<String> = None;
+                    for _ in 0..iters {
+                        let tw = std::time::Instant::now();
+                        match unsafe {
+                            queue.dispatch_and_wait_1d(
+                                grid_x,
+                                wg,
+                                code_bo.va_addr,
+                                kernarg_bo.va_addr,
+                                &signal_bo,
+                                0,
+                                timeout_ms,
+                            )
+                        } {
+                            Ok(_) => warm_times.push(tw.elapsed().as_micros() as u64),
+                            Err(e) => {
+                                err_s = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    warm_times.sort_unstable();
+                    let med = if warm_times.is_empty() {
+                        None
+                    } else {
+                        Some(warm_times[warm_times.len() / 2])
+                    };
+                    (err_s.is_none(), err_s, Some(cold_u), med, wrong)
+                }
+                Err(e) => (false, Some(e.to_string()), None, None, 0),
+            };
+            let out = serde_json::json!({
+                "schema": "axon.kfd_bench/1",
+                "kfd_present": true,
+                "gpu_found": true,
+                "gpu_arch": gpu.gfx_arch_name,
+                "cu_count": gpu.cu_count,
+                "cwsr_size": gpu.cwsr_size,
+                "n": n,
+                "probe_us": probe_us,
+                "compile_us": art.compile_us,
+                "open_us": open_us,
+                "queue_create_us": queue_create_us,
+                "queue_id": queue.queue_id,
+                "dispatch_ok": dispatch_ok,
+                "dispatch_error": dispatch_err,
+                "cold_dispatch_us": cold_us,
+                "warm_median_us": warm_us,
+                "wrong_acc": wrong_acc,
+                "external_tools_invoked": art.external_tools_invoked,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
     }
     Ok(())
