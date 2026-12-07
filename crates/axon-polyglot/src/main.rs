@@ -1068,6 +1068,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
             let arts = vec![
                 axon_polyglot::build_rdna35_bf16_gemv_kernel("qwen4_bf16_gemv"),
                 axon_polyglot::build_rdna35_bf16_wmma_16x16x16_kernel("qwen4_bf16_wmma"),
+                axon_polyglot::build_rdna35_bf16_wmma_lds_tiled_kernel("qwen4_bf16_wmma_lds"),
+                axon_polyglot::build_rdna35_mxfp8_gemv_kernel("qwen4_mxfp8_gemv"),
+                axon_polyglot::build_rdna35_int4_gemv_kernel("qwen4_int4_gemv"),
             ];
             let mut summary = Vec::new();
             for a in &arts {

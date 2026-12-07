@@ -93,7 +93,9 @@ pub use native_elf64::{build_static_elf64_bytes, write_static_elf64, ZeroLegacyR
 pub use native_ptx::{emit_direct_ptx, DirectPtxArtifact};
 pub use native_rdna35::{
     build_rdna35_bf16_gemv_kernel, build_rdna35_bf16_wmma_16x16x16_kernel,
-    compile_module_to_rdna35, AmdHsaKernelDescriptor, Rdna35Asm, Rdna35KernelArtifact,
+    build_rdna35_bf16_wmma_lds_tiled_kernel, build_rdna35_int4_gemv_kernel,
+    build_rdna35_mxfp8_gemv_kernel, compile_module_to_rdna35, AmdHsaKernelDescriptor, Rdna35Asm,
+    Rdna35KernelArtifact,
 };
 pub use native_magic_div::{signed_magic_i64, SignedMagic64};
 pub use native_ssa::{
