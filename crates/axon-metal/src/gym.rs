@@ -71,7 +71,7 @@ fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
             id: "affine_mix_ct_x86".into(),
             target: TargetArch::X86_64,
             entry_fn: "affine_mix_ct".into(),
-            description: "V15 constant-time integer affine hash: ((x * 5 + 11) ^ ((x * 5 + 11) >> 3))".into(),
+            description: "V15 constant-time integer affine hash: ((x * 5 + 11) + ((x * 5 + 11) >> 3))".into(),
             require_constant_time: true,
             starter_metal_src: r#"
 @metal(target = "x86_64", abi = "sysv64", constant_time = true, no_frame = true, refines = affine_mix)
@@ -209,21 +209,25 @@ pub fn evaluate_gym_submission(
             } else {
                 SandboxPolicy::default()
             };
-            if let Err(e) = VerifiedSandbox::compile(&module, &policy) {
-                return GymStepResult {
-                    schema: "axon.metalgym.step/1".into(),
-                    task_id: task_id.to_string(),
-                    parsed_ok: true,
-                    passed_v1_v15: true,
-                    wrong_acc: 1,
-                    speedup_x: 0.0,
-                    reward: 0.20,
-                    code_bytes: 0,
-                    diagnostics: Vec::new(),
-                    error: Some(e.to_string()),
-                    external_tools_invoked: Vec::new(),
-                };
-            }
+            let sb = match VerifiedSandbox::compile(&module, &policy) {
+                Ok(sb) => sb,
+                Err(e) => {
+                    return GymStepResult {
+                        schema: "axon.metalgym.step/1".into(),
+                        task_id: task_id.to_string(),
+                        parsed_ok: true,
+                        passed_v1_v15: true,
+                        wrong_acc: 1,
+                        speedup_x: 0.0,
+                        reward: 0.20,
+                        code_bytes: 0,
+                        diagnostics: Vec::new(),
+                        error: Some(e.to_string()),
+                        external_tools_invoked: Vec::new(),
+                    };
+                }
+            };
+            let emitted_code_bytes = sb.emission.artifact.code.len();
             let ref_fn: fn(i64) -> i64 = match task_id {
                 "collatz_step_x86" => |x| {
                     if (x & 1) == 0 {
@@ -257,7 +261,7 @@ pub fn evaluate_gym_submission(
                         wrong_acc: rcpt.wrong_acc,
                         speedup_x: (rcpt.speedup_x * 1000.0).round() / 1000.0,
                         reward: (reward * 10000.0).round() / 10000.0,
-                        code_bytes: rcpt.binary_sha256.len() / 2,
+                        code_bytes: emitted_code_bytes,
                         diagnostics: Vec::new(),
                         error: None,
                         external_tools_invoked: rcpt.external_tools_invoked,

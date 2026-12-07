@@ -327,6 +327,30 @@ fn escape(x: gp<i64> @reg(rdi)) -> gp<i64> {
         let m_bad = parse_metal_source("escape", bad_call).unwrap();
         assert!(VerifiedSandbox::compile(&m_bad, &SandboxPolicy::default()).is_err());
 
+        // Sandbox also rejects unbounded loops by default (in-process termination guarantee)
+        let mut loop_mod = parse_metal_source(
+            "loop_test",
+            r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true)
+fn spin(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    return x;
+}
+"#,
+        )
+        .unwrap();
+        loop_mod.kernels[0].body.insert(
+            0,
+            MetalNode::new(
+                "spin_loop",
+                MetalOp::Loop {
+                    cond: "x".into(),
+                    iter_tokens: Vec::new(),
+                    body: Vec::new(),
+                },
+            ),
+        );
+        assert!(VerifiedSandbox::compile(&loop_mod, &SandboxPolicy::default()).is_err());
+
         // 2. RSI hot-path kernels (spec_decode_accept_step CT V15, 512d decision head AVX2, Q4_0 1024d GEMV)
         let rsi_rep = run_rsi_kernels_bench().expect("rsi kernels bench");
         assert_eq!(rsi_rep.total_wrong_acc, 0);
@@ -368,6 +392,13 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
             assert!(step.passed_v1_v15, "task {} failed V1-V15: {:?}", task.id, step.diagnostics);
             assert_eq!(step.wrong_acc, 0, "task {} wrong_acc != 0", task.id);
             assert!(step.reward >= 0.60, "task {} reward too low: {}", task.id, step.reward);
+            assert!(step.code_bytes > 0, "task {} reported 0 code_bytes", task.id);
+            if task.id == "affine_mix_ct_x86" {
+                let m = parse_metal_source(&task.id, &task.starter_metal_src).unwrap();
+                let sb = VerifiedSandbox::compile(&m, &SandboxPolicy::constant_time_pure()).unwrap();
+                assert_eq!(step.code_bytes, sb.emission.artifact.code.len());
+                assert!(task.description.contains(" + "));
+            }
         }
         let bad_parse = evaluate_gym_submission("collatz_step_x86", "@metal(broken", 100);
         assert_eq!(bad_parse.reward, 0.0);

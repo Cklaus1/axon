@@ -3,7 +3,7 @@
 //! Executes untrusted AI/RSI-generated `@metal` micro-kernels safely in-process without
 //! container/Firecracker startup overhead by enforcing:
 //!   1. Strict `SandboxPolicy` (node/code budgets, zero external calls, zero MMIO/DMA/doorbells,
-//!      optional mandatory `V15` `@constant_time`).
+//!      zero unbounded loops by default, optional mandatory `V15` `@constant_time`).
 //!   2. Full pre-isel + post-isel Static Verifier `V1–V15`.
 //!   3. Exact SysV64 ABI signature validation before every `unsafe` JIT invocation.
 
@@ -27,6 +27,7 @@ pub struct SandboxPolicy {
     pub allow_calls: bool,
     pub allow_mmio_or_dma: bool,
     pub allow_memory_ops: bool,
+    pub allow_loops: bool,
 }
 
 impl Default for SandboxPolicy {
@@ -38,6 +39,7 @@ impl Default for SandboxPolicy {
             allow_calls: false,
             allow_mmio_or_dma: false,
             allow_memory_ops: false,
+            allow_loops: false,
         }
     }
 }
@@ -129,6 +131,12 @@ impl SandboxPolicy {
                     self.audit_nodes(kname, else_body, count)?;
                 }
                 MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+                    if !self.allow_loops {
+                        return Err(MetalError::EmitError {
+                            target: "sandbox".into(),
+                            msg: format!("sandbox forbids unbounded loop at `{}` in `{kname}`", n.id),
+                        });
+                    }
                     self.audit_nodes(kname, body, count)?;
                 }
                 _ => {}

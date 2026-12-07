@@ -126,6 +126,134 @@ fn get_reg(reg_map: &HashMap<String, Reg64>, id: &str) -> Result<Reg64> {
     })
 }
 
+fn mark_op_uses(
+    op: &MetalOp,
+    idx: usize,
+    body_prefix: &[MetalNode],
+    last_use: &mut HashMap<String, usize>,
+) {
+    let mut mark = |id: &str| {
+        last_use.insert(id.to_string(), idx);
+    };
+    match op {
+        MetalOp::IntConst { .. }
+        | MetalOp::FloatConst { .. }
+        | MetalOp::VZeroUpper
+        | MetalOp::GidX
+        | MetalOp::Fence { .. }
+        | MetalOp::Barrier { .. }
+        | MetalOp::AqlReserveSlot { .. }
+        | MetalOp::Break
+        | MetalOp::Continue
+        | MetalOp::Return { value: None } => {}
+        MetalOp::Add { lhs, rhs }
+        | MetalOp::Sub { lhs, rhs }
+        | MetalOp::Mul { lhs, rhs }
+        | MetalOp::Div { lhs, rhs, .. }
+        | MetalOp::Rem { lhs, rhs, .. }
+        | MetalOp::BitAnd { lhs, rhs }
+        | MetalOp::BitOr { lhs, rhs }
+        | MetalOp::BitXor { lhs, rhs }
+        | MetalOp::Cmp { lhs, rhs, .. } => {
+            mark(lhs);
+            mark(rhs);
+        }
+        MetalOp::Fma { a, b, c }
+        | MetalOp::MmaSync { a, b, c }
+        | MetalOp::Wmma { a, b, c } => {
+            mark(a);
+            mark(b);
+            mark(c);
+        }
+        MetalOp::Tcgen05Mma { a, b, acc_tmem } => {
+            mark(a);
+            mark(b);
+            mark(acc_tmem);
+        }
+        MetalOp::Sar { val, .. }
+        | MetalOp::Shl { val, .. }
+        | MetalOp::Shr { val, .. }
+        | MetalOp::LeaAffine { base: val, .. }
+        | MetalOp::IndexBytes { idx: val, .. }
+        | MetalOp::Declassify { val }
+        | MetalOp::ReadFirstLane { val }
+        | MetalOp::VMov { val }
+        | MetalOp::ViewCoherent { src: val, .. }
+        | MetalOp::TransferDma { src: val, .. }
+        | MetalOp::Return { value: Some(val) } => mark(val),
+        MetalOp::Load { base, byte_off, .. } => {
+            mark(base);
+            mark(byte_off);
+        }
+        MetalOp::Store { base, byte_off, val, .. } => {
+            mark(base);
+            mark(byte_off);
+            mark(val);
+        }
+        MetalOp::TmaLoad { src, dst_smem, .. } => {
+            mark(src);
+            mark(dst_smem);
+        }
+        MetalOp::Await { tokens } | MetalOp::FenceProxyAsync { tokens } => {
+            for t in tokens {
+                mark(t);
+            }
+        }
+        MetalOp::AqlWritePayload { slot_tok, .. } => mark(slot_tok),
+        MetalOp::AqlPublishHeader32 { body_tok, .. } => mark(body_tok),
+        MetalOp::DoorbellRing64 { pub_tok, new_wptr, .. } => {
+            mark(pub_tok);
+            mark(new_wptr);
+        }
+        MetalOp::Call { args, .. } => {
+            for a in args {
+                mark(a);
+            }
+        }
+        MetalOp::Select { cond, then_val, else_val } => {
+            mark(cond);
+            mark(then_val);
+            mark(else_val);
+            // Keep any cmp operands live through Select too!
+            for prev in body_prefix {
+                if prev.id == *cond {
+                    if let MetalOp::Cmp { lhs, rhs, .. } = &prev.op {
+                        mark(lhs);
+                        mark(rhs);
+                    }
+                }
+            }
+        }
+        MetalOp::If { cond, then_body, else_body } => {
+            mark(cond);
+            for n in then_body.iter().chain(else_body.iter()) {
+                mark_op_uses(&n.op, idx, body_prefix, last_use);
+            }
+        }
+        MetalOp::Mask { cond, body, else_body } => {
+            mark(cond);
+            for n in body.iter().chain(else_body.iter()) {
+                mark_op_uses(&n.op, idx, body_prefix, last_use);
+            }
+        }
+        MetalOp::Loop { cond, iter_tokens, body } => {
+            mark(cond);
+            for t in iter_tokens {
+                mark(t);
+            }
+            for n in body {
+                mark_op_uses(&n.op, idx, body_prefix, last_use);
+            }
+        }
+        MetalOp::WhileMask { cond, body } => {
+            mark(cond);
+            for n in body {
+                mark_op_uses(&n.op, idx, body_prefix, last_use);
+            }
+        }
+    }
+}
+
 fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     // Map SSA value ID -> physical GP register (and fused flag comparison table)
     let mut reg_map: HashMap<String, Reg64> = HashMap::new();
@@ -145,46 +273,10 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     }
 
     // Precompute exact last-use node index for every SSA value so dead scratch registers
-    // are safely recycled back into `free_regs` (real liveness-based register allocation!).
+    // are safely recycled back into `free_regs` (exhaustive over every `MetalOp`).
     let mut last_use: HashMap<String, usize> = HashMap::new();
     for (idx, node) in k.body.iter().enumerate() {
-        let mut mark = |id: &str| {
-            last_use.insert(id.to_string(), idx);
-        };
-        match &node.op {
-            MetalOp::Add { lhs, rhs }
-            | MetalOp::Sub { lhs, rhs }
-            | MetalOp::Mul { lhs, rhs }
-            | MetalOp::BitAnd { lhs, rhs }
-            | MetalOp::BitOr { lhs, rhs }
-            | MetalOp::BitXor { lhs, rhs }
-            | MetalOp::Cmp { lhs, rhs, .. } => {
-                mark(lhs);
-                mark(rhs);
-            }
-            MetalOp::Sar { val, .. }
-            | MetalOp::Shl { val, .. }
-            | MetalOp::Shr { val, .. }
-            | MetalOp::LeaAffine { base: val, .. }
-            | MetalOp::VMov { val }
-            | MetalOp::Declassify { val } => mark(val),
-            MetalOp::Select { cond, then_val, else_val } => {
-                mark(cond);
-                mark(then_val);
-                mark(else_val);
-                // Keep any cmp operands live through Select too!
-                for prev in &k.body[..idx] {
-                    if prev.id == *cond {
-                        if let MetalOp::Cmp { lhs, rhs, .. } = &prev.op {
-                            mark(lhs);
-                            mark(rhs);
-                        }
-                    }
-                }
-            }
-            MetalOp::Return { value: Some(v) } => mark(v),
-            _ => {}
-        }
+        mark_op_uses(&node.op, idx, &k.body[..idx], &mut last_use);
     }
 
     // Build caller-saved scratch register pool strictly disjoint from live arg registers;

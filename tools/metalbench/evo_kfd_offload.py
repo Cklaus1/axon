@@ -14,9 +14,11 @@ import argparse
 import datetime
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 from typing import Any
 
 
@@ -38,8 +40,36 @@ def run_evo_offload(
     rounds: int,
     bench_iters: int,
 ) -> dict[str, Any]:
-    remote_metal = "/tmp/axon-metal-evo"
-    remote_poly = "/tmp/axon-polyglot-evo"
+    run_id = uuid.uuid4().hex[:12]
+    remote_dir = f"/tmp/axon-evo-offload-{run_id}"
+    remote_metal = f"{remote_dir}/axon-metal"
+    remote_poly = f"{remote_dir}/axon-polyglot"
+    q_dir = shlex.quote(remote_dir)
+    q_metal = shlex.quote(remote_metal)
+    q_poly = shlex.quote(remote_poly)
+
+    mk = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", evo_host, f"mkdir -p -m 0700 {q_dir}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if mk.returncode != 0:
+        return {
+            "schema": SCHEMA,
+            "evo_host": evo_host,
+            "reachable": False,
+            "error": (mk.stderr or mk.stdout or "ssh mkdir failed").strip(),
+            "wrong_acc": 0,
+        }
+
+    def cleanup_remote() -> None:
+        subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", evo_host, f"rm -rf {q_dir}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
     for local_p, remote_p in ((metal_bin, remote_metal), (poly_bin, remote_poly)):
         scp = subprocess.run(
@@ -49,6 +79,7 @@ def run_evo_offload(
             check=False,
         )
         if scp.returncode != 0:
+            cleanup_remote()
             return {
                 "schema": SCHEMA,
                 "evo_host": evo_host,
@@ -58,10 +89,11 @@ def run_evo_offload(
             }
 
     remote_script = (
-        f"chmod +x {remote_metal} {remote_poly} && "
-        f"echo '===KFD===' && {remote_poly} kfd-probe && "
-        f"echo '===RSI===' && {remote_metal} rsi-bench && "
-        f"echo '===EVOLVE===' && {remote_metal} evolve --rounds {int(rounds)} --bench-iters {int(bench_iters)}"
+        f"trap 'rm -rf {q_dir}' EXIT && "
+        f"chmod +x {q_metal} {q_poly} && "
+        f"echo '===KFD===' && {q_poly} kfd-probe && "
+        f"echo '===RSI===' && {q_metal} rsi-bench && "
+        f"echo '===EVOLVE===' && {q_metal} evolve --rounds {int(rounds)} --bench-iters {int(bench_iters)}"
     )
     ssh = subprocess.run(
         ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", evo_host, remote_script],
