@@ -19,6 +19,9 @@ import argparse
 import importlib.util
 import json
 import math
+import os
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,6 +35,7 @@ import axon_train_smallmodel as axon_sm  # noqa: E402
 
 DEFAULT_SERVED_DIR = Path("/var/lib/axon-forge/smallmodel_served")
 DEFAULT_TORCH_VENV_PYTHON = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python")
+DEFAULT_UNIX_SOCKET = Path("/run/axon-smallmodel.sock")
 _MODEL_CACHE: dict[tuple[str, str], tuple[str, Any, axon_sm.AxonSmallModelConfig, str]] = {}
 _TOKENIZER_CACHE: dict[str, Any] = {}
 
@@ -40,9 +44,58 @@ def _torch_available() -> bool:
     return importlib.util.find_spec("torch") is not None
 
 
+def load_jev_calibration(served_dir: Path = DEFAULT_SERVED_DIR) -> dict[str, Any] | None:
+    """Load persisted RLCD `(temperature, label_bias)` calibration if present in `served_dir`."""
+    p = served_dir / "jev_calibration.json"
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and isinstance(doc.get("temperature"), (int, float)) and isinstance(doc.get("label_bias"), list):
+            return doc
+    except Exception:
+        return None
+    return None
+
+
+def _run_via_unix_socket(
+    payload: dict[str, Any],
+    *,
+    socket_path: Path = DEFAULT_UNIX_SOCKET,
+    timeout_s: float = 0.75,
+) -> dict[str, Any] | None:
+    """Fast <5ms IPC to persistent `axon-smallmodel-worker` Unix socket when running."""
+    if not socket_path.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout_s)
+            sock.connect(str(socket_path))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                buf = sock.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if raw:
+                return json.loads(raw.splitlines()[0])
+    except Exception:
+        return None
+    return None
+
+
 def _run_via_torch_venv(payload: dict[str, Any], *, timeout_s: float = 8.0) -> dict[str, Any] | None:
-    """When invoked from system Python without torch, delegate a single fast decision call to the PyTorch venv."""
-    if _torch_available() or not DEFAULT_TORCH_VENV_PYTHON.is_file():
+    """Delegate decision from system Python: tries persistent Unix socket (<5ms) first, then venv subprocess."""
+    if _torch_available():
+        return None
+    fast = _run_via_unix_socket(payload)
+    if fast is not None:
+        return fast
+    if not DEFAULT_TORCH_VENV_PYTHON.is_file():
         return None
     try:
         p = subprocess.run(
@@ -214,9 +267,10 @@ def jev_decide_sliced(
     prompt: str,
     candidate_labels: list[str],
     *,
-    temperature: float = 1.0,
+    temperature: float | None = None,
     label_bias: list[float] | None = None,
     abstain_threshold: float = 0.0,
+    use_calibration: bool = False,
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     max_tokens: int = 256,
@@ -229,6 +283,7 @@ def jev_decide_sliced(
         temperature=temperature,
         label_bias=label_bias,
         abstain_threshold=abstain_threshold,
+        use_calibration=use_calibration,
         served_dir=served_dir,
         device=device,
         max_tokens=max_tokens,
@@ -256,9 +311,10 @@ def jev_decide_batch(
     prompts: list[str],
     candidate_labels: list[str],
     *,
-    temperature: float = 1.0,
+    temperature: float | None = None,
     label_bias: list[float] | None = None,
     abstain_threshold: float = 0.0,
+    use_calibration: bool = False,
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     max_tokens: int = 256,
@@ -267,6 +323,14 @@ def jev_decide_batch(
     axon_sm.assert_gpu0_only(device)
     if not candidate_labels:
         raise ValueError("candidate_labels must be non-empty")
+    if use_calibration and (temperature is None or label_bias is None):
+        cal = load_jev_calibration(served_dir)
+        if cal is not None and len(cal.get("label_bias") or []) == len(candidate_labels):
+            if temperature is None:
+                temperature = float(cal["temperature"])
+            if label_bias is None:
+                label_bias = [float(v) for v in cal["label_bias"]]
+    eff_temp = 1.0 if temperature is None else float(temperature)
     if not prompts:
         return {
             "available": True,
@@ -329,7 +393,7 @@ def jev_decide_batch(
             logits = cap * torch.tanh(logits / cap)
         if bias_t is not None:
             logits = logits + bias_t.unsqueeze(0)
-        probs_all = F.softmax(logits / max(float(temperature), 1e-4), dim=-1).tolist()
+        probs_all = F.softmax(logits / max(eff_temp, 1e-4), dim=-1).tolist()
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     out_rows: list[dict[str, Any]] = []
@@ -366,8 +430,9 @@ def decide_cascade(
     *,
     jepa_confidence_threshold: float = 0.90,
     jev_confidence_threshold: float = 0.70,
-    temperature: float = 1.0,
+    temperature: float | None = None,
     label_bias: list[float] | None = None,
+    use_calibration: bool = False,
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     max_tokens: int = 256,
@@ -393,6 +458,7 @@ def decide_cascade(
         temperature=temperature,
         label_bias=label_bias,
         abstain_threshold=jev_confidence_threshold,
+        use_calibration=use_calibration,
         served_dir=served_dir,
         device=device,
         max_tokens=max_tokens,
@@ -583,6 +649,15 @@ class _SelfTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             res = shadow_route_hint("def add(a, b): return a + b", served_dir=Path(td))
             self.assertFalse(res["available"])
+            self.assertIsNone(load_jev_calibration(Path(td)))
+            (Path(td) / "jev_calibration.json").write_text(
+                json.dumps({"temperature": 1.25, "label_bias": [0.4, -0.4]}), encoding="utf-8"
+            )
+            cal = load_jev_calibration(Path(td))
+            self.assertIsNotNone(cal)
+            self.assertAlmostEqual(float(cal["temperature"]), 1.25)
+            ping = _handle_rpc_payload({"op": "ping"}, default_served_dir=Path(td))
+            self.assertTrue(ping.get("ok"))
 
     def test_live_scoring_ranking_and_drafting_cpu(self) -> None:
         if not _torch_available():
@@ -656,11 +731,111 @@ class _SelfTest(unittest.TestCase):
             self.assertTrue(r_cas["escalate"])
 
 
+def _handle_rpc_payload(req: dict[str, Any], *, default_served_dir: Path = DEFAULT_SERVED_DIR, default_device: str = "cpu") -> dict[str, Any]:
+    """Dispatch a single JSON RPC payload (used by both `--decide-json` and `--serve-unix`)."""
+    op = req.get("op")
+    sdir = Path(req.get("served_dir") or str(default_served_dir))
+    dev = str(req.get("device") or default_device)
+    if op == "prescreen":
+        return shadow_prescreen_diff(
+            str(req.get("diff_text", "")),
+            str(req.get("summary", "")),
+            served_dir=sdir,
+            device=dev,
+            novelty_threshold_nll=float(req.get("novelty_threshold_nll", 3.2)),
+            allow_venv_bridge=False,
+        )
+    if op == "route":
+        return shadow_route_hint(
+            str(req.get("prompt_text", "")),
+            served_dir=sdir,
+            device=dev,
+            complex_threshold_nll=float(req.get("complex_threshold_nll", 2.8)),
+            allow_venv_bridge=False,
+        )
+    if op == "ping":
+        return {"ok": True, "cached_models": len(_MODEL_CACHE), "device": dev}
+    return {"available": False, "reason": f"unknown_op:{op}"}
+
+
+def serve_unix_socket(
+    socket_path: Path = DEFAULT_UNIX_SOCKET,
+    *,
+    served_dir: Path = DEFAULT_SERVED_DIR,
+    device: str = "cpu",
+) -> int:
+    """Run persistent newline-JSON Unix socket server keeping JEPA/Jev small models warm (<5ms IPC)."""
+    axon_sm.assert_gpu0_only(device)
+    # Pre-warm reviewer and router models before accepting connections
+    for mtype in ("axon-small-reviewer", "axon-small-router"):
+        _resolve_served_model(mtype, served_dir=served_dir, device=device)
+
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    if socket_path.exists():
+        socket_path.unlink()
+
+    stop_flag = False
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(socket_path))
+    finally:
+        os.umask(old_umask)
+    os.chmod(socket_path, 0o600)
+    srv.listen(32)
+    srv.settimeout(0.5)
+    try:
+        while not stop_flag:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    chunks: list[bytes] = []
+                    while True:
+                        buf = conn.recv(65536)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                        if b"\n" in buf or sum(len(c) for c in chunks) > 262144:
+                            break
+                    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                    if not raw:
+                        continue
+                    req = json.loads(raw.splitlines()[0])
+                    resp = _handle_rpc_payload(req, default_served_dir=served_dir, default_device=device)
+                except Exception as exc:
+                    resp = {"available": False, "reason": f"worker_error:{type(exc).__name__}"}
+                try:
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+    finally:
+        srv.close()
+        if socket_path.exists():
+            socket_path.unlink()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model Inference & Shadow Scoring Engine")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--score", choices=("axon-small-drafter", "axon-small-router", "axon-small-reviewer", "axon-small-superopt"), default=None)
     ap.add_argument("--decide-json", default=None, help="Internal JSON RPC payload for venv-bridged shadow decisions")
+    ap.add_argument("--serve-unix", type=Path, default=None, help="Run persistent Unix-socket decision worker (e.g. /run/axon-smallmodel.sock)")
+    ap.add_argument("--served-dir", type=Path, default=DEFAULT_SERVED_DIR)
     ap.add_argument("--text", default="")
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args(argv)
@@ -668,31 +843,11 @@ def main(argv: list[str] | None = None) -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
+    if args.serve_unix is not None:
+        return serve_unix_socket(args.serve_unix, served_dir=args.served_dir, device=args.device)
     if args.decide_json:
         req = json.loads(args.decide_json)
-        op = req.get("op")
-        sdir = Path(req.get("served_dir") or str(DEFAULT_SERVED_DIR))
-        dev = str(req.get("device") or "cpu")
-        if op == "prescreen":
-            out = shadow_prescreen_diff(
-                str(req.get("diff_text", "")),
-                str(req.get("summary", "")),
-                served_dir=sdir,
-                device=dev,
-                novelty_threshold_nll=float(req.get("novelty_threshold_nll", 3.2)),
-                allow_venv_bridge=False,
-            )
-        elif op == "route":
-            out = shadow_route_hint(
-                str(req.get("prompt_text", "")),
-                served_dir=sdir,
-                device=dev,
-                complex_threshold_nll=float(req.get("complex_threshold_nll", 2.8)),
-                allow_venv_bridge=False,
-            )
-        else:
-            out = {"available": False, "reason": f"unknown_op:{op}"}
-        print(json.dumps(out))
+        print(json.dumps(_handle_rpc_payload(req, default_served_dir=args.served_dir, default_device=args.device)))
         return 0
     if args.score:
         print(json.dumps(score_text_nll(args.score, args.text or "def f(x): return x", device=args.device), indent=2))

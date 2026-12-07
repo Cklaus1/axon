@@ -2943,6 +2943,11 @@ fn lower_ts_f64_array_helper(
             let (iv, init_e) = init_r.split_once('=')?;
             let iv = iv.trim();
             if !is_valid_py_ident(iv) || is_forbidden_c_ident(iv) || iv == arr_name || float_vars.contains(iv) { return None; }
+            if expr_looks_float(init_e, &float_vars, &float_arrays)
+                || expr_looks_float(parts[2], &float_vars, &float_arrays)
+            {
+                return None;
+            }
             let init_c = ts_clean_num_expr(init_e, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
             let cond_c = ts_clean_num_expr(parts[1], &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
             let step_c = ts_clean_num_expr(parts[2], &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
@@ -3182,6 +3187,11 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
             let (iv, init_e) = parts[0].strip_prefix("let ")?.split_once('=')?;
             let iv = iv.trim();
             if !is_valid_py_ident(iv) || is_forbidden_c_ident(iv) || arr_lens.contains_key(iv) || float_vars.contains(iv) { return None; }
+            if expr_looks_float(init_e, &float_vars, &float_arrays)
+                || expr_looks_float(parts[2], &float_vars, &float_arrays)
+            {
+                return None;
+            }
             let init_c = ts_clean_num_expr(init_e, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
             let cond_c = ts_clean_num_expr(parts[1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
             let step_c = ts_clean_num_expr(parts[2], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
@@ -3228,6 +3238,11 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
             let (iv, init_e) = parts[0].strip_prefix("let ")?.split_once('=')?;
             let iv = iv.trim();
             if !is_valid_py_ident(iv) || is_forbidden_c_ident(iv) || arr_lens.contains_key(iv) || float_vars.contains(iv) { return None; }
+            if expr_looks_float(init_e, &float_vars, &float_arrays)
+                || expr_looks_float(parts[2], &float_vars, &float_arrays)
+            {
+                return None;
+            }
             let init_c = ts_clean_num_expr(init_e, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
             let cond_c = ts_clean_num_expr(parts[1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
             let step_c = ts_clean_num_expr(parts[2], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
@@ -3276,6 +3291,8 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                     || is_forbidden_c_ident(acc_v)
                     || is_forbidden_c_ident(elem_v)
                     || arr_lens.contains_key(elem_v)
+                    || elem_v == lhs
+                    || all_declared.contains(elem_v)
                 {
                     return None;
                 }
@@ -3503,11 +3520,32 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
         ));
     } else if log_inner.starts_with('`') && log_inner.ends_with('`') {
         let tpl = &log_inner[1..log_inner.len() - 1];
-        let parts: Vec<&str> = tpl.split(' ').collect();
-        if parts.is_empty() || parts.len() > 3 { return None; }
+        // Parse 1..=3 `${expr}` interpolations separated by single spaces (allows spaces inside `${a[N - 1]}`)
+        let mut exprs: Vec<&str> = Vec::new();
+        let mut pos = 0usize;
+        while pos < tpl.len() {
+            let rest = &tpl[pos..];
+            if !rest.starts_with("${") {
+                return None;
+            }
+            let after_open = &rest[2..];
+            let close_rel = after_open.find('}')?;
+            let expr = after_open[..close_rel].trim();
+            if expr.is_empty() || expr.contains('{') {
+                return None;
+            }
+            exprs.push(expr);
+            pos += 2 + close_rel + 1;
+            if pos < tpl.len() {
+                if !tpl[pos..].starts_with(' ') || pos + 1 >= tpl.len() {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        if exprs.is_empty() || exprs.len() > 3 { return None; }
         let mut pvals: Vec<String> = Vec::new();
-        for (pi, part) in parts.iter().enumerate() {
-            let expr = part.strip_prefix("${")?.strip_suffix('}')?.trim();
+        for (pi, expr) in exprs.iter().enumerate() {
             let ec = ts_clean_num_expr(expr, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
             let pv = format!("__axon_tv_{pi}");
             c_out.push_str(&format!(
@@ -3699,5 +3737,51 @@ main();
         assert!(try_lower_ts_numeric_compute_to_c(bitwise_ts).is_none());
         let float_trunc_ts = "function main(): void {\n  let s = 0;\n  for (let i = 0; i < 5; i++) { s += 0.5; }\n  console.log(String(s));\n}\nmain();\n";
         assert!(try_lower_ts_numeric_compute_to_c(float_trunc_ts).is_none());
+        let float_step_ts = "function main(): void {\n  let s = 0;\n  for (let i = 0; i < 5; i += 0.5) { s += i; }\n  console.log(String(s));\n}\nmain();\n";
+        assert!(try_lower_ts_numeric_compute_to_c(float_step_ts).is_none());
+        let reduce_shadow_ts = "function main(): void {\n  const xs = Array.from({ length: 4 }, (_, i) => i);\n  let total = 0;\n  total += xs.reduce((s, total) => s + total, 0);\n  console.log(String(total));\n}\nmain();\n";
+        assert!(try_lower_ts_numeric_compute_to_c(reduce_shadow_ts).is_none());
+
+        // TS qsort with void Float64Array helpers and spaced template interpolation `${a[N - 1]}`
+        let ts_qsort = r#"
+const N = 100;
+function swap(a: Float64Array, i: number, j: number): void {
+  const t = a[i];
+  a[i] = a[j];
+  a[j] = t;
+}
+function quicksort(a: Float64Array, lo: number, hi: number): void {
+  if (lo >= hi) return;
+  swap(a, Math.floor((lo + hi) / 2), hi);
+  const pivot = a[hi];
+  let i = lo;
+  for (let j = lo; j < hi; j++) {
+    if (a[j] < pivot) {
+      swap(a, i, j);
+      i++;
+    }
+  }
+  swap(a, i, hi);
+  quicksort(a, lo, i - 1);
+  quicksort(a, i + 1, hi);
+}
+function main(): void {
+  const a = new Float64Array(N);
+  let x = 1;
+  for (let i = 0; i < N; i++) {
+    x = (x * 48271) % 2147483647;
+    a[i] = x;
+  }
+  quicksort(a, 0, N - 1);
+  let cs = 0;
+  for (let i = 0; i < N; i++) cs = (cs * 31 + a[i]) % 1000000007;
+  console.log(`${a[0]} ${a[N - 1]} ${cs}`);
+}
+main();
+"#;
+        let c_qs = try_lower_ts_numeric_compute_to_c(ts_qsort).expect("ts qsort should lower natively");
+        assert!(c_qs.contains("static int quicksort(double *a, size_t __axon_len_a, int64_t lo, int64_t hi)"));
+        assert!(c_qs.contains("__axon_ts_rd_f64(a, __axon_len_a, (int64_t)(N - 1), &__axon_err)"));
+        assert!(c_qs.contains("printf(\"%lld %lld %lld\\n\""));
     }
 }

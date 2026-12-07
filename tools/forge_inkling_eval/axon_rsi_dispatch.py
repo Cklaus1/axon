@@ -110,6 +110,7 @@ def run_rsi_dispatch(
     neon_timeout_s: int = 240,
     dual_review: bool = False,
     best_of_n: int = 1,
+    max_local_retries: int = 1,
     history_path: Path | None = DEFAULT_HISTORY_PATH,
     auto_commit: bool = False,
     commit_message: str | None = None,
@@ -126,6 +127,46 @@ def run_rsi_dispatch(
     ]
     t0 = time.perf_counter()
     anchored_prompt = build_anchored_prompt(task, resolved_targets, test_cmds)
+
+    def _invoke_local(prompt_text: str) -> tuple[int, str]:
+        if exec_fn is not None:
+            return exec_fn(prompt_text, repo_dir)
+        env = dict(os.environ)
+        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:3456")
+        env.setdefault("ANTHROPIC_API_KEY", "any-key")
+        proc = subprocess.run(
+            [micode_bin, "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", prompt_text],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or "")[-4000:]
+
+    def _run_tests() -> tuple[bool, list[dict[str, Any]]]:
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        for cmd in test_cmds:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            ok = proc.returncode == 0
+            all_ok = all_ok and ok
+            results.append({
+                "cmd": cmd,
+                "returncode": proc.returncode,
+                "ok": ok,
+                "tail": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:],
+            })
+        return all_ok, results
 
     # 1. Execute via MiCode (single shot OR Parallel Best-of-N Verifier-Guided Search)
     bon_report: dict[str, Any] | None = None
@@ -146,45 +187,32 @@ def run_rsi_dispatch(
         )
         micode_rc = 0 if bon_report.get("pass_at_n") else 1
         micode_out = f"best_of_n={best_of_n} passing={bon_report.get('passing_count')} winner={bon_report.get('winner_idx')}"
-    elif exec_fn is not None:
-        micode_rc, micode_out = exec_fn(anchored_prompt, repo_dir)
     else:
-        env = dict(os.environ)
-        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:3456")
-        env.setdefault("ANTHROPIC_API_KEY", "any-key")
-        proc = subprocess.run(
-            [micode_bin, "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", anchored_prompt],
-            cwd=str(repo_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=600,
-            check=False,
-        )
-        micode_rc = proc.returncode
-        micode_out = (proc.stdout or "")[-4000:]
+        micode_rc, micode_out = _invoke_local(anchored_prompt)
 
-    # 2. Run local verification test commands
-    test_results: list[dict[str, Any]] = []
-    tests_ok = micode_rc == 0
-    for cmd in test_cmds:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
+    # 2. Run local verification test commands (with bounded self-repair retry before escalation)
+    cmds_ok, test_results = _run_tests()
+    tests_ok = micode_rc == 0 and cmds_ok
+    local_retries_used = 0
+    retry_budget = min(3, max(0, int(max_local_retries)))
+    while not tests_ok and best_of_n <= 1 and local_retries_used < retry_budget:
+        local_retries_used += 1
+        failed_blocks = [
+            f"FAILED CMD (rc={t['returncode']}): {t['cmd']}\nERROR TAIL:\n{t['tail']}"
+            for t in test_results
+            if not t["ok"]
+        ]
+        if not failed_blocks and micode_rc != 0:
+            failed_blocks.append(f"PREVIOUS EXECUTOR FAILED (rc={micode_rc}):\n{micode_out[-600:]}")
+        repair_prompt = (
+            build_anchored_prompt(task, resolved_targets, test_cmds)
+            + f"\n\nSELF-REPAIR RETRY {local_retries_used}/{retry_budget}:\n"
+            + "Fix the exact verification failure below without breaking existing behavior:\n"
+            + "\n\n".join(failed_blocks)
         )
-        ok = proc.returncode == 0
-        tests_ok = tests_ok and ok
-        test_results.append({
-            "cmd": cmd,
-            "returncode": proc.returncode,
-            "ok": ok,
-            "tail": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:],
-        })
+        micode_rc, micode_out = _invoke_local(repair_prompt)
+        cmds_ok, test_results = _run_tests()
+        tests_ok = micode_rc == 0 and cmds_ok
 
     # 3. Collect git diff against HEAD (includes both staged and unstaged changes) & submit to Neon verifier
     diff_proc = subprocess.run(
@@ -276,6 +304,7 @@ def run_rsi_dispatch(
         "neon_rlvr_harvest": neon_harvest,
         "committed": committed,
         "elapsed_s": round(time.perf_counter() - t0, 2),
+        "local_retries_used": local_retries_used,
         "local_resolved": bool(micode_rc == 0 and tests_ok),
     }
     if history_path is not None:
@@ -336,7 +365,38 @@ class _SelfTest(unittest.TestCase):
                 self.assertEqual(res["neon_verdict"], "APPROVE")
                 self.assertTrue(res["approved"])
                 self.assertTrue(res["committed"])
+                self.assertEqual(res["local_retries_used"], 0)
                 self.assertTrue(hist.is_file())
+
+                # Verify bounded self-repair retry recovers a failing first attempt with error tail injected
+                attempts: list[str] = []
+
+                def flaky_micode(prompt: str, rdir: Path) -> tuple[int, str]:
+                    attempts.append(prompt)
+                    if len(attempts) == 1:
+                        (rdir / "sample.py").write_text("def add(a, b):\n    return int(a) - int(b) - 99\n", encoding="utf-8")
+                    else:
+                        self.assertIn("SELF-REPAIR RETRY 1/1", prompt)
+                        self.assertIn("AssertionError", prompt)
+                        (rdir / "sample.py").write_text("def add(a, b):\n    return int(a) + int(b) + 0\n", encoding="utf-8")
+                    return 0, "ok"
+
+                res2 = run_rsi_dispatch(
+                    repo_dir=repo,
+                    task="Keep add summing integers",
+                    target_files=[target],
+                    test_cmds=["python3 -B -c 'import sample; assert sample.add(2, 3) == 5'"],
+                    neon_endpoint=f"http://127.0.0.1:{port}/v1/agy/escalate",
+                    max_local_retries=1,
+                    history_path=hist,
+                    auto_commit=False,
+                    exec_fn=flaky_micode,
+                )
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(res2["local_retries_used"], 1)
+                self.assertTrue(res2["tests_ok"])
+                self.assertTrue(res2["local_resolved"])
+                self.assertTrue(res2["approved"])
         finally:
             srv.shutdown()
             srv.server_close()
@@ -352,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--neon-endpoint", default=ndv.DEFAULT_ENDPOINT)
     ap.add_argument("--no-dual-review", action="store_true", help="Disable parallel Local Fusen + Neon dual review")
     ap.add_argument("--best-of-n", type=int, default=1, help="Parallel Best-of-N isolated worktree candidates (1..8)")
+    ap.add_argument("--max-local-retries", type=int, default=1, help="Bounded local self-repair retries on test failure (0..3)")
     ap.add_argument("--auto-commit", action="store_true")
     ap.add_argument("--commit-message", default=None)
     args = ap.parse_args(argv)
@@ -369,6 +430,7 @@ def main(argv: list[str] | None = None) -> int:
         neon_endpoint=args.neon_endpoint,
         dual_review=not args.no_dual_review,
         best_of_n=args.best_of_n,
+        max_local_retries=args.max_local_retries,
         auto_commit=args.auto_commit,
         commit_message=args.commit_message,
     )

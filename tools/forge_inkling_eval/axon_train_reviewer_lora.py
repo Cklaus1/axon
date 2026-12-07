@@ -84,6 +84,22 @@ def _extract_verdict(text: str) -> str:
     return "WARN"
 
 
+def balance_train_examples(train_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deterministically oversample minority APPROVE/CHANGES_REQUESTED class in train split only (interleaved)."""
+    pos = [r for r in train_rows if r.get("neon_verdict") == "APPROVE"]
+    neg = [r for r in train_rows if r.get("neon_verdict") == "CHANGES_REQUESTED"]
+    if not pos or not neg or len(pos) == len(neg):
+        return list(train_rows)
+    target = max(len(pos), len(neg))
+    pos_bal = [pos[i % len(pos)] for i in range(target)]
+    neg_bal = [neg[i % len(neg)] for i in range(target)]
+    out: list[dict[str, Any]] = []
+    for p, n in zip(pos_bal, neg_bal):
+        out.append(p)
+        out.append(n)
+    return out
+
+
 def train_reviewer_lora(
     *,
     distill_path: Path = DEFAULT_DISTILL_JSONL,
@@ -94,6 +110,7 @@ def train_reviewer_lora(
     lr: float = 1e-4,
     rank: int = 8,
     max_seq_len: int = 768,
+    balance_classes: bool = False,
 ) -> dict[str, Any]:
     """Fine-tune `axon-reviewer-lora` on Qwen3.5-4B (GPU 0 only) and verify held-out Neon agreement."""
     import torch
@@ -106,7 +123,8 @@ def train_reviewer_lora(
         raise ValueError(f"Need >= 4 Neon critique pairs, found {len(rows)}")
 
     split = max(3, int(len(rows) * 0.75))
-    train_rows = rows[:split]
+    raw_train_rows = rows[:split]
+    train_rows = balance_train_examples(raw_train_rows) if balance_classes else raw_train_rows
     val_rows = rows[split:]
 
     t0 = time.perf_counter()
@@ -252,7 +270,9 @@ def train_reviewer_lora(
         "device": device,
         "rank": rank,
         "trainable_params": trainable,
+        "raw_train_pairs": len(raw_train_rows),
         "train_pairs": len(train_rows),
+        "balance_classes": bool(balance_classes),
         "val_pairs": len(val_rows),
         "epochs": epochs,
         "final_train_loss": round(last_train_loss, 4),
@@ -289,6 +309,17 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(_extract_verdict(rows[0]["chosen"]), "CHANGES_REQUESTED")
             self.assertEqual(_extract_verdict(rows[1]["chosen"]), "APPROVE")
 
+            imbalanced = [
+                {"neon_verdict": "CHANGES_REQUESTED", "prompt": "a", "chosen": "x"},
+                {"neon_verdict": "CHANGES_REQUESTED", "prompt": "b", "chosen": "y"},
+                {"neon_verdict": "CHANGES_REQUESTED", "prompt": "c", "chosen": "z"},
+                {"neon_verdict": "APPROVE", "prompt": "d", "chosen": "ok"},
+            ]
+            bal = balance_train_examples(imbalanced)
+            self.assertEqual(len(bal), 6)
+            self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "APPROVE"), 3)
+            self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "CHANGES_REQUESTED"), 3)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train axon-reviewer-lora on harvested Neon critiques (GPU 0 only)")
@@ -297,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=8)
+    ap.add_argument("--balance-classes", action="store_true", help="Oversample minority APPROVE/CHANGES_REQUESTED class in train split only")
     ap.add_argument("--distill-path", type=Path, default=DEFAULT_DISTILL_JSONL)
     ap.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
     ap.add_argument("--adapter-out", type=Path, default=DEFAULT_ADAPTER_OUT)
@@ -313,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         epochs=args.epochs,
         lr=args.lr,
         rank=args.rank,
+        balance_classes=args.balance_classes,
     )
     print(json.dumps(out, indent=2))
     return 0 if out.get("safety_passed") else 2
