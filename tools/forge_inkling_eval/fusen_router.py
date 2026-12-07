@@ -338,12 +338,20 @@ def p1_multihead_decide(prompt: str, context: dict[str, Any] | None = None) -> d
 
 
 def smallmodel_shadow_route(prompt: str, *, force: bool = False) -> dict[str, Any] | None:
-    """Opt-in sub-5ms `axon-small-router` shadow route hint (enabled via FUSEN_SMALLMODEL_SHADOW=1)."""
+    """Opt-in sub-5ms `axon-small-router` JEPA->Jev->Escalate route hint (FUSEN_SMALLMODEL_SHADOW=1)."""
     if not force and os.environ.get("FUSEN_SMALLMODEL_SHADOW", "0") != "1":
         return None
     try:
         import axon_smallmodel_infer as _sm_infer
 
+        if os.environ.get("FUSEN_SMALLMODEL_CASCADE", "0") == "1":
+            return _sm_infer.decide_cascade(
+                "axon-small-router",
+                prompt[:1024],
+                ["fast_local", "deep_escalation"],
+                jepa_confidence_threshold=0.90,
+                jev_confidence_threshold=0.70,
+            )
         return _sm_infer.shadow_route_hint(prompt)
     except Exception:
         return None

@@ -216,7 +216,7 @@ def _call_local_fusen_reviewer(
             "max_tokens": max_tok,
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
-                {"role": "system", "content": sys_msg},
+                {"role": "system", "content": f"/no_think\n{sys_msg}"},
                 {"role": "user", "content": user_content},
             ],
         }
@@ -245,14 +245,14 @@ def _call_local_fusen_reviewer(
         text, verdict, used_model = _invoke(
             clipped_diff,
             "Be brief (<=6 lines, no chain-of-thought). Always end with standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
-            512,
+            768,
         )
         if not text or verdict == ndv.VERDICT_WARN:
-            # 1 fast concise retry on tighter diff slice to recover from empty/truncated local replies
+            # 1 fast concise retry with generous token headroom so local Qwen never clips before VERDICT
             retry_text, retry_verdict, retry_model = _invoke(
                 diff_text[:3500],
-                "Output 2 concise lines then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
-                256,
+                "Do not think step by step. Output 2 concise lines then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
+                1024,
             )
             if retry_text and (retry_verdict != ndv.VERDICT_WARN or not text):
                 text, verdict, used_model = retry_text, retry_verdict, retry_model

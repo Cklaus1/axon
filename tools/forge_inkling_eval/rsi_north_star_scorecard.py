@@ -134,9 +134,10 @@ def _compute_compilebench_kpi(compilebench_dir: Path) -> dict[str, Any]:
     pairs: list[tuple[str, str, tuple[str, ...]]] = [
         ("rust", "axon-polyglot-rust", ("rust", "rustc")),
         ("rust_legacy", "axon-rust", ("rustc", "rust")),
-        ("cpp", "axon-polyglot-cpp", ("clang++", "c-clang", "clang")),
+        ("cpp", "axon-polyglot-cpp", ("cpp-clang", "clang++", "c-clang", "clang")),
         ("c", "axon-polyglot-c", ("c-clang", "clang")),
         ("python", "axon-polyglot-python", ("python", "cpython")),
+        ("ts", "axon-polyglot-ts", ("ts-node", "ts-bun", "node")),
     ]
     by_lang: dict[str, Any] = {}
     all_ratios: list[float] = []

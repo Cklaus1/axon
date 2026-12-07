@@ -1320,14 +1320,212 @@ fn lower_py_void_int_list_helper(
     Some((fn_name.to_string(), scalar_params.len(), proto_decl, c_out))
 }
 
+/// Strip `prefix` ending in `(` and a matching final `)` ONLY when the opening `(` matches the final `)`
+/// (depth never drops to 0 before the last character). Prevents `print(fib(1) + fib(2))` mis-stripping!
+fn strip_balanced_call<'a>(s: &'a str, prefix_with_lparen: &str) -> Option<&'a str> {
+    let rest = s.trim().strip_prefix(prefix_with_lparen)?;
+    if !rest.ends_with(')') {
+        return None;
+    }
+    let inner = &rest[..rest.len() - 1];
+    let mut depth = 1i32;
+    for ch in inner.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 1 { Some(inner) } else { None }
+}
+
+fn is_forbidden_c_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
+            | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
+            | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+            | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
+            | "volatile" | "while" | "main" | "exit" | "div" | "abs" | "labs" | "printf"
+            | "malloc" | "calloc" | "realloc" | "free" | "memset" | "sqrt" | "fabs"
+    )
+}
+
+/// Lower a pure single-return typed integer helper `def fn(p1: int, ...) -> int: return <expr>`
+/// (supporting inline ternary `a if cond else b` and self-recursion) into a zero-libpython C `static int64_t` helper.
+fn lower_py_pure_int_helper(block: &str, module_const_names: &BTreeSet<String>) -> Option<(String, usize, String, String)> {
+    let lines: Vec<&str> = block.lines().collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let header = lines[0].trim();
+    let rest = header.strip_prefix("def ")?;
+    let (fn_name, after_name) = rest.split_once('(')?;
+    let fn_name = fn_name.trim();
+    if !is_valid_py_ident(fn_name) || is_forbidden_c_ident(fn_name) {
+        return None;
+    }
+    let (params_str, ret_part) = after_name.rsplit_once(')')?;
+    if ret_part.trim() != "-> int:" {
+        return None;
+    }
+    let raw_params = split_top_level_commas(params_str);
+    if raw_params.is_empty() {
+        return None;
+    }
+    let mut params: Vec<String> = Vec::new();
+    for rp in &raw_params {
+        let (pn, pt) = rp.split_once(':')?;
+        let pn = pn.trim();
+        if !is_valid_py_ident(pn) || is_forbidden_c_ident(pn) || pt.trim() != "int" || params.iter().any(|x| x == pn) {
+            return None;
+        }
+        params.push(pn.to_string());
+    }
+    let body_lines: Vec<&str> = lines[1..]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|t| !t.is_empty() && !t.starts_with('#') && !(t.len() >= 6 && t.starts_with("\"\"\"") && t.ends_with("\"\"\"")))
+        .collect();
+    if body_lines.len() != 1 {
+        return None;
+    }
+    let ret_expr = body_lines[0].strip_prefix("return ")?.trim();
+    let empty_set: BTreeSet<String> = BTreeSet::new();
+    if expr_looks_float(ret_expr, &empty_set, &empty_set) || ret_expr.replace("//", "").contains('/') {
+        return None;
+    }
+    // Validate every identifier token in ret_expr is a param, module const, keyword (`if`/`else`/`and`/`or`), or self-call `fn_name`
+    let param_set: BTreeSet<&str> = params.iter().map(|s| s.as_str()).collect();
+    for tok in ret_expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if tok.is_empty() || tok.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        if matches!(tok, "if" | "else" | "and" | "or")
+            || tok == fn_name
+            || param_set.contains(tok)
+            || module_const_names.contains(tok)
+        {
+            continue;
+        }
+        return None;
+    }
+    let body_c = if let Some((a_e, cond_e, b_e)) = split_top_level_ternary(ret_expr) {
+        let ac = rewrite_py_expr_to_c(&a_e, &empty_set, &empty_set)?;
+        let cc = rewrite_py_expr_to_c(&cond_e, &empty_set, &empty_set)?;
+        let bc = rewrite_py_expr_to_c(&b_e, &empty_set, &empty_set)?;
+        format!("if ({cc}) return (int64_t)({ac});\n  return (int64_t)({bc});")
+    } else {
+        let rc = rewrite_py_expr_to_c(ret_expr, &empty_set, &empty_set)?;
+        format!("return (int64_t)({rc});")
+    };
+    let params_c: Vec<String> = params.iter().map(|p| format!("int64_t {p}")).collect();
+    let proto = format!("static int64_t {fn_name}({})", params_c.join(", "));
+    let body = format!("{proto} {{\n  {body_c}\n}}\n\n");
+    Some((fn_name.to_string(), params.len(), format!("{proto};\n"), body))
+}
+
 /// Fail-closed general Python-to-C lowerer for standalone numeric `def main() -> None:` compute
 /// programs (handles scalar loops, chained/tuple assigns, inline ternary, `math.sqrt`, 1D/2D
-/// numeric list comprehensions, `bytearray`, dynamic `list[int]`, and typed void `list[int]` helpers).
-/// Returns `None` on any unsupported Python construct so callers fall back safely to CPython (`WrongAcc == 0`).
+/// numeric list comprehensions, `bytearray`, dynamic `list[int]`, typed void `list[int]` helpers,
+/// and pure typed integer helpers). Returns `None` on any unsupported Python construct so callers
+/// fall back safely to CPython (`WrongAcc == 0`).
 pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Option<String> {
     let module_consts = extract_python_module_scalar_constants(dynamic_python_src);
     let defs = extract_python_top_level_defs(dynamic_python_src);
     let main_pos = defs.iter().position(|(n, _)| n == "main")?;
+    // Fast path: 1 pure typed integer helper + `def main() -> None: print(helper(const_int))` (e.g., fib-recursive)
+    if defs.len() == 2 {
+        let helper_pos = 1 - main_pos;
+        let const_names: BTreeSet<String> = module_consts.iter().map(|(k, _, _)| k.clone()).collect();
+        if let Some((hname, harity, hproto, hbody)) = lower_py_pure_int_helper(&defs[helper_pos].1, &const_names) {
+            let main_lines: Vec<&str> = defs[main_pos]
+                .1
+                .lines()
+                .skip(1)
+                .map(|l| l.trim())
+                .filter(|t| !t.is_empty() && !t.starts_with('#'))
+                .collect();
+            if main_lines.len() == 1 {
+                if let Some(p_inner) = strip_balanced_call(main_lines[0], "print(") {
+                    if let Some(args_s) = strip_balanced_call(p_inner, &format!("{hname}(")) {
+                        let args = split_top_level_commas(args_s);
+                        let empty_set: BTreeSet<String> = BTreeSet::new();
+                        let args_valid = args.len() == harity
+                            && args.iter().all(|a| {
+                                !expr_looks_float(a, &empty_set, &empty_set)
+                                    && !a.replace("//", "").contains('/')
+                                    && a.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                        .all(|tok| tok.is_empty() || tok.as_bytes()[0].is_ascii_digit() || const_names.contains(tok))
+                            });
+                        if args_valid {
+                            // Verify top-level lines outside `def ...` are clean
+                            let mut top_ok = true;
+                            let mut in_def = false;
+                            let mut in_guard = false;
+                            for line in dynamic_python_src.lines() {
+                                let t = line.trim();
+                                if t.is_empty() || t.starts_with('#') {
+                                    continue;
+                                }
+                                let ind = line.len() - line.trim_start().len();
+                                if ind == 0 {
+                                    in_def = t == "def main():"
+                                        || t == "def main() -> None:"
+                                        || t.starts_with(&format!("def {hname}("));
+                                    in_guard = t == r#"if __name__ == "__main__":"# || t == "if __name__ == '__main__':";
+                                    if !in_def && !in_guard {
+                                        if let Some(eq) = find_top_level_assign(t) {
+                                            let lhs = t[..eq].trim();
+                                            if !(is_valid_py_ident(lhs) && module_consts.iter().any(|(k, _, _)| k == lhs)) {
+                                                top_ok = false;
+                                                break;
+                                            }
+                                        } else {
+                                            top_ok = false;
+                                            break;
+                                        }
+                                    }
+                                } else if in_guard && t != "main()" {
+                                    top_ok = false;
+                                    break;
+                                } else if !in_guard && !in_def {
+                                    top_ok = false;
+                                    break;
+                                }
+                            }
+                            if top_ok {
+                                let mut args_c = Vec::new();
+                                for a in &args {
+                                    args_c.push(format!("(int64_t)({})", rewrite_py_expr_to_c(a, &empty_set, &empty_set)?));
+                                }
+                                let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n\n");
+                                for (k, v, is_f) in &module_consts {
+                                    let clean_v = v.replace('_', "");
+                                    if *is_f || clean_v.contains('.') || clean_v.parse::<i64>().is_err() || is_forbidden_c_ident(k) {
+                                        return None;
+                                    }
+                                    c.push_str(&format!("static const int64_t {k} = {clean_v}LL;\n"));
+                                }
+                                c.push_str(&hproto);
+                                c.push_str(&hbody);
+                                c.push_str(&format!(
+                                    "int main(void) {{\n  printf(\"%lld\\n\", (long long){hname}({}));\n  return 0;\n}}\n",
+                                    args_c.join(", ")
+                                ));
+                                return Some(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Pre-register helper arities (for recursive self-calls)
     let mut helper_arities: BTreeMap<String, usize> = BTreeMap::new();
     for (name, block) in &defs {
@@ -2602,5 +2800,16 @@ def main() -> None:
         let c_qs = try_lower_python_numeric_array_main_to_c(qsort_like).expect("qsort should lower natively");
         assert!(c_qs.contains("static int quicksort(int64_t *a, size_t __axon_len_a, int64_t lo, int64_t hi)"));
         assert!(c_qs.contains("if (quicksort(a, __axon_len_a, (int64_t)(0), (int64_t)(N - 1))) return 1;"));
+
+        // fib-recursive pure typed integer helper fast path (zero libpython) + fail-closed paren/keyword guards
+        let fib_py = "def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n\ndef main() -> None:\n    print(fib(32))\n";
+        let c_fib = try_lower_python_numeric_array_main_to_c(fib_py).expect("fib-recursive should lower natively");
+        assert!(c_fib.contains("static int64_t fib(int64_t n)"));
+        assert!(c_fib.contains("fib((int64_t)(32))"));
+
+        let bad_parens = "def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n\ndef main() -> None:\n    print(fib(1) + fib(2))\n";
+        assert!(try_lower_python_numeric_array_main_to_c(bad_parens).is_none());
+        let bad_c_kw = "def exit(n: int) -> int:\n    return n + 1\n\ndef main() -> None:\n    print(exit(5))\n";
+        assert!(try_lower_python_numeric_array_main_to_c(bad_c_kw).is_none());
     }
 }

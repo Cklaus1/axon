@@ -1073,6 +1073,19 @@ pub fn compile_python_program(
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf();
+                let lowered_fns: Vec<String> = source
+                    .lines()
+                    .filter_map(|l| {
+                        let t = l.strip_prefix("def ")?;
+                        let name = t.split('(').next()?.trim();
+                        if !name.is_empty() { Some(name.to_string()) } else { None }
+                    })
+                    .collect();
+                let outlined_native_functions = if lowered_fns.is_empty() {
+                    vec!["main".into()]
+                } else {
+                    lowered_fns
+                };
                 return Ok(FullProgramReceipt {
                     language: "python".into(),
                     mode: "python_pure_native_compute".into(),
@@ -1086,7 +1099,7 @@ pub fn compile_python_program(
                     profile: None,
                     package: None,
                     bin_name: Some(stem.into()),
-                    outlined_native_functions: vec!["main".into()],
+                    outlined_native_functions,
                     wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 });
             }

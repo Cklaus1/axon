@@ -23,7 +23,8 @@ DEFAULT_ROOTS = (
     Path("/home/cklaus/projects/aicoding/cere/ai-cere"),
     Path("/home/cklaus/projects/aicoding/compilebench"),
 )
-ALLOWED_EXTS = {".py", ".rs", ".ts", ".js", ".c", ".cpp", ".h", ".hpp", ".md"}
+ALLOWED_EXTS = {".py", ".rs", ".ts", ".js", ".c", ".cpp", ".h", ".hpp"}
+ALL_EXTS = ALLOWED_EXTS | {".md"}
 SKIP_DIRS = {
     ".git", "target", "node_modules", "__pycache__", ".venv", "venv", "wt",
     "dist", "build", ".mypy_cache", ".pytest_cache", ".cargo", "results",
@@ -47,7 +48,8 @@ def find_tokenizer_path(preferred: Path | None = None) -> Path:
     raise FileNotFoundError("Could not locate Qwen3.8 BPE tokenizer.json")
 
 
-def iter_source_files(roots: tuple[Path, ...], max_file_bytes: int = 512_000) -> list[Path]:
+def iter_source_files(roots: tuple[Path, ...], max_file_bytes: int = 512_000, *, include_markdown: bool = False) -> list[Path]:
+    exts = ALL_EXTS if include_markdown else ALLOWED_EXTS
     files: list[Path] = []
     for root in roots:
         if not root.is_dir():
@@ -56,7 +58,7 @@ def iter_source_files(roots: tuple[Path, ...], max_file_bytes: int = 512_000) ->
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
             for fn in sorted(filenames):
                 p = Path(dirpath) / fn
-                if p.suffix.lower() not in ALLOWED_EXTS:
+                if p.suffix.lower() not in exts:
                     continue
                 try:
                     sz = p.stat().st_size
@@ -122,27 +124,23 @@ def build_bpe_corpus(
     files = iter_source_files(roots)
     # Deterministic interleave across repos/extensions so train (90%) and val (10%) see balanced code diversity
     files.sort(key=lambda p: hashlib.sha256(str(p).encode("utf-8")).hexdigest())
+    docs: list[tuple[str, str]] = []
     for p in files:
-        if total_tokens >= max_tokens:
-            break
         try:
-            txt = p.read_text(encoding="utf-8", errors="ignore")
+            docs.append((f"# file: {p.name}", p.read_text(encoding="utf-8", errors="ignore")))
         except OSError:
             continue
-        _add_text(txt, header=f"# file: {p.name}")
 
-    if include_traces and total_tokens < max_tokens:
+    if include_traces:
         trace_files = [
             Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl"),
             Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl"),
         ]
         for tf in trace_files:
-            if not tf.is_file() or total_tokens >= max_tokens:
+            if not tf.is_file():
                 continue
             try:
                 for line in tf.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if total_tokens >= max_tokens:
-                        break
                     try:
                         rec = json.loads(line)
                     except Exception:
@@ -150,9 +148,16 @@ def build_bpe_corpus(
                     for k in ("prompt", "chosen", "diff", "response"):
                         val = rec.get(k)
                         if isinstance(val, str) and len(val) >= 64:
-                            _add_text(val[:16384])
+                            docs.append(("", val[:16384]))
             except OSError:
                 continue
+
+    # Deterministically shuffle files + traces together so train and val splits share identical distributions
+    docs.sort(key=lambda item: hashlib.sha256((item[0] + item[1][:256]).encode("utf-8", errors="ignore")).hexdigest())
+    for hdr, txt in docs:
+        if total_tokens >= max_tokens:
+            break
+        _add_text(txt, header=hdr)
 
     if not token_chunks:
         raise RuntimeError("No tokens harvested from roots")

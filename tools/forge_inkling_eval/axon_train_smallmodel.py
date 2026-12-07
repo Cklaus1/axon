@@ -696,6 +696,7 @@ def train_axon_smallmodel(
     gdn_ratio: int = 4,
     use_fp8_linear: bool = False,
     grad_ckpt: bool = False,
+    tie_embeddings: bool = False,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -726,11 +727,19 @@ def train_axon_smallmodel(
         if shard_mm.size < 64:
             raise ValueError(f"Token shard {token_shard_path} too small ({shard_mm.size} tokens)")
         meta_p = token_shard_path.with_suffix(".json")
-        if used_tokenizer_path is None and meta_p.is_file():
+        if meta_p.is_file():
             try:
                 m = json.loads(meta_p.read_text(encoding="utf-8"))
-                if m.get("tokenizer_path"):
+                shard_vocab = int(m.get("vocab_size") or 0)
+                if shard_vocab > 0 and vocab_i < shard_vocab:
+                    raise ValueError(
+                        f"vocab_size ({vocab_i}) is smaller than token shard vocab_size ({shard_vocab}); "
+                        "pass --vocab-size >= shard vocab_size to avoid silent modulo collisions"
+                    )
+                if used_tokenizer_path is None and m.get("tokenizer_path"):
                     used_tokenizer_path = str(m["tokenizer_path"])
+            except ValueError:
+                raise
             except Exception:
                 pass
         corpus_digest = hashlib.sha256(bytes(shard_mm[: min(4096, shard_mm.size)].tobytes())).hexdigest()[:16]
@@ -763,6 +772,7 @@ def train_axon_smallmodel(
         gdn_ratio=gdn_ratio,
         use_fp8_linear=use_fp8_linear,
         grad_ckpt=grad_ckpt,
+        tie_embeddings=tie_embeddings,
     )
     cfg.validate_specialist_scope()
     if shard_mm is not None:
@@ -1128,6 +1138,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gdn-ratio", type=int, default=4)
     ap.add_argument("--fp8", action="store_true", help="Enable Blackwell F.scaled_mm FP8 linear projections")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation gradient checkpointing for 350M / long context")
+    ap.add_argument("--tie-embeddings", action="store_true", help="Tie lm_head.weight to wte.weight (saves ~127M params on 248K BPE)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -1159,6 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
         gdn_ratio=args.gdn_ratio,
         use_fp8_linear=args.fp8,
         grad_ckpt=args.grad_ckpt,
+        tie_embeddings=args.tie_embeddings,
     )
     print(json.dumps(out, indent=2))
     return 0
