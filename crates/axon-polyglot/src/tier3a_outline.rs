@@ -1507,7 +1507,8 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                                 let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n\n");
                                 for (k, v, is_f) in &module_consts {
                                     let clean_v = v.replace('_', "");
-                                    if *is_f || clean_v.contains('.') || clean_v.parse::<i64>().is_err() || is_forbidden_c_ident(k) {
+                                    let parsed_ok = clean_v.parse::<i64>().map_or(false, |n| n != i64::MIN);
+                                    if *is_f || clean_v.contains('.') || !parsed_ok || is_forbidden_c_ident(k) {
                                         return None;
                                     }
                                     c.push_str(&format!("static const int64_t {k} = {clean_v}LL;\n"));
@@ -1619,6 +1620,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
     let mut float_arrays: BTreeSet<String> = BTreeSet::new();
     let mut array_lens: BTreeMap<String, String> = BTreeMap::new();
     let mut int_arrays: BTreeSet<String> = BTreeSet::new();
+    let mut growable_int_arrays: BTreeSet<String> = BTreeSet::new();
     let mut byte_arrays: BTreeSet<String> = BTreeSet::new();
     let mut declared_scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
     let mut alloc_arrays: Vec<String> = Vec::new();
@@ -1782,10 +1784,10 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
             declared_scopes.push(loop_scope);
             continue;
         }
-        // `arr.append(expr)` on growable `int_arrays`
+        // `arr.append(expr)` on growable `growable_int_arrays`
         if let Some((arr_raw, arg_rest)) = trimmed.split_once(".append(") {
             let arr_name = arr_raw.trim();
-            if int_arrays.contains(arr_name) && arg_rest.ends_with(')') {
+            if growable_int_arrays.contains(arr_name) && arg_rest.ends_with(')') {
                 let arg = arg_rest[..arg_rest.len() - 1].trim();
                 if arg.contains(',') || expr_looks_float(arg, &float_vars, &float_arrays) {
                     return None;
@@ -1956,6 +1958,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                 let len_var = format!("__axon_len_{lhs}");
                 let cap_var = format!("__axon_cap_{lhs}");
                 int_arrays.insert(lhs.to_string());
+                growable_int_arrays.insert(lhs.to_string());
                 array_lens.insert(lhs.to_string(), len_var.clone());
                 declared_scopes.last_mut().unwrap().insert(lhs.to_string());
                 alloc_arrays.push(lhs.to_string());
@@ -2015,6 +2018,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                 let iv = format!("__axon_ri_{loop_counter}");
                 loop_counter += 1;
                 int_arrays.insert(lhs.to_string());
+                growable_int_arrays.insert(lhs.to_string());
                 array_lens.insert(lhs.to_string(), len_var.clone());
                 declared_scopes.last_mut().unwrap().insert(lhs.to_string());
                 alloc_arrays.push(lhs.to_string());
@@ -2673,6 +2677,858 @@ pub fn outline_ts_hot_regions(
     }
 }
 
+/// Rewrite every `arr[idx]` read inside a C expression into a bounds-checked accessor
+/// `{fn_name}(arr, len_var, (int64_t)(idx), &__axon_err)` (handles nested brackets).
+fn rewrite_checked_ts_arr_reads(expr: &str, arr_name: &str, len_var: &str, fn_name: &str) -> Option<String> {
+    let needle = format!("{arr_name}[");
+    let mut out = String::with_capacity(expr.len() + 32);
+    let mut rest = expr;
+    while let Some(pos) = rest.find(&needle) {
+        let before_ok = if pos == 0 {
+            out.bytes().last().map_or(true, |ch| !(ch.is_ascii_alphanumeric() || ch == b'_'))
+        } else {
+            let ch = rest.as_bytes()[pos - 1];
+            !(ch.is_ascii_alphanumeric() || ch == b'_')
+        };
+        out.push_str(&rest[..pos]);
+        if !before_ok {
+            out.push_str(&needle);
+            rest = &rest[pos + needle.len()..];
+            continue;
+        }
+        let after = &rest[pos + needle.len()..];
+        let mut depth = 1i32;
+        let mut close_pos: Option<usize> = None;
+        for (i, ch) in after.char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth -= 1;
+                if depth == 0 {
+                    close_pos = Some(i);
+                    break;
+                }
+            }
+        }
+        let cp = close_pos?;
+        let idx_inner = rewrite_checked_ts_arr_reads(&after[..cp], arr_name, len_var, fn_name)?;
+        out.push_str(&format!("{fn_name}({arr_name}, {len_var}, (int64_t)({idx_inner}), &__axon_err)"));
+        rest = &after[cp + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn is_exact_ts_even_halving(s: &str, expected_var: Option<&str>) -> bool {
+    if s.matches('/').count() != 1 {
+        return false;
+    }
+    let Some((cond_part, rest)) = s.split_once('?') else { return false; };
+    let Some((t_branch, _f_branch)) = rest.split_once(':') else { return false; };
+    let cond = cond_part.trim();
+    let v = cond
+        .strip_suffix("% 2 == 0")
+        .or_else(|| cond.strip_suffix("% 2 === 0"))
+        .map(|x| x.trim());
+    let Some(v) = v else { return false; };
+    if !is_valid_py_ident(v) {
+        return false;
+    }
+    if let Some(ev) = expected_var {
+        if v != ev {
+            return false;
+        }
+    }
+    t_branch.trim() == format!("{v} / 2")
+}
+
+/// Strip numeric underscores (`50_000_000` -> `50000000`) and normalize JS/TS numeric expressions to C
+/// with fail-closed rejection of 32-bit bitwise ops and bounds-checked typed array reads.
+fn ts_clean_num_expr(
+    expr: &str,
+    arr_lens: &BTreeMap<String, String>,
+    float_arrays: &BTreeSet<String>,
+    int_arrays: &BTreeSet<String>,
+    byte_arrays: &BTreeSet<String>,
+) -> Option<String> {
+    for bad in ["\"", "'", "`", "=>", "new ", "typeof", "instanceof", "delete ", "void ", "null", "undefined", "NaN", "Infinity", "eval(", "Function(", "^", "~", "<<", ">>", "/*"] {
+        if expr.contains(bad) {
+            return None;
+        }
+    }
+    // Reject single bitwise `&` or `|` (allowing only logical `&&` and `||`)
+    let eb = expr.as_bytes();
+    for i in 0..eb.len() {
+        if eb[i] == b'&' || eb[i] == b'|' {
+            let prev_same = i > 0 && eb[i - 1] == eb[i];
+            let next_same = i + 1 < eb.len() && eb[i + 1] == eb[i];
+            if !(prev_same ^ next_same) {
+                return None;
+            }
+        }
+    }
+    let mut s = expr.trim().to_string();
+    // Strip numeric underscores between digits
+    let chars: Vec<char> = s.chars().collect();
+    let mut clean = String::with_capacity(s.len());
+    for i in 0..chars.len() {
+        if chars[i] == '_'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        clean.push(chars[i]);
+    }
+    s = clean;
+    s = s
+        .replace("===", "==")
+        .replace("!==", "!=")
+        .replace("Math.sqrt(", "sqrt(")
+        .replace("Math.floor(", "(int64_t)floor(")
+        .replace("Math.trunc(", "(int64_t)trunc(");
+    // Replace `<arr>.length` with `__axon_len_<arr>`
+    for (arr, len_var) in arr_lens {
+        let needle = format!("{arr}.length");
+        if s.contains(&needle) {
+            let (rep, _) = replace_call_token_boundary(&s, &needle, len_var);
+            s = rep;
+        }
+    }
+    // Exact integer Collatz halving (`v % 2 == 0 ? v / 2 : ...`) stays pure int64_t only for matching ident & single `/`
+    let is_even_halving = is_exact_ts_even_halving(&s, None);
+    let mut out = String::with_capacity(s.len() + 16);
+    if is_even_halving {
+        out.push_str(&s);
+    } else {
+        // In JS, `/` is always IEEE-754 double division
+        let b = s.as_bytes();
+        for &ch in b {
+            if ch == b'/' {
+                out.push_str("/ (double)");
+            } else {
+                out.push(ch as char);
+            }
+        }
+    }
+    // Rewrite ALL array reads through bounds-checked accessors (setting `__axon_err = 1` on OOB)
+    let has_mod = out.contains('%');
+    for (arr, len_var) in arr_lens {
+        let fn_name = if float_arrays.contains(arr) {
+            if has_mod { "__axon_ts_rd_f64_as_i64" } else { "__axon_ts_rd_f64" }
+        } else if int_arrays.contains(arr) {
+            "__axon_ts_rd_i64"
+        } else if byte_arrays.contains(arr) {
+            "__axon_ts_rd_u8"
+        } else {
+            return None;
+        };
+        out = rewrite_checked_ts_arr_reads(&out, arr, len_var, fn_name)?;
+    }
+    Some(out)
+}
+
+fn ts_strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let mut cut = line.len();
+        let b = line.as_bytes();
+        let mut in_tick = false;
+        let mut i = 0;
+        while i + 1 < b.len() {
+            if b[i] == b'`' { in_tick = !in_tick; }
+            if !in_tick && b[i] == b'/' && b[i + 1] == b'/' {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+/// Lower a typed void Float64Array helper `function name(a: Float64Array, p1: number, ...): void { ... }`
+/// into a bounds-checked C `static int name(double *a, size_t __axon_len_a, int64_t p1, ...)`.
+fn lower_ts_f64_array_helper(
+    block: &str,
+    helper_arities: &BTreeMap<String, usize>,
+) -> Option<(String, String, String)> {
+    let open = block.find('{')?;
+    let close = block.rfind('}')?;
+    let header = block[..open].trim();
+    let rest = header.strip_prefix("function ")?;
+    let (fn_name, after_name) = rest.split_once('(')?;
+    let fn_name = fn_name.trim();
+    if !is_valid_py_ident(fn_name) || is_forbidden_c_ident(fn_name) {
+        return None;
+    }
+    let (params_str, ret_part) = after_name.rsplit_once(')')?;
+    let ret_part = ret_part.trim();
+    if ret_part != "" && ret_part != ": void" {
+        return None;
+    }
+    let raw_params = split_top_level_commas(params_str);
+    if raw_params.len() < 2 {
+        return None;
+    }
+    let (arr_p, arr_ty) = raw_params[0].split_once(':')?;
+    let arr_name = arr_p.trim();
+    if !is_valid_py_ident(arr_name) || arr_ty.trim() != "Float64Array" {
+        return None;
+    }
+    let mut scalar_params: Vec<String> = Vec::new();
+    for rp in &raw_params[1..] {
+        let (pn, pt) = rp.split_once(':')?;
+        let pn = pn.trim();
+        if !is_valid_py_ident(pn) || is_forbidden_c_ident(pn) || pt.trim() != "number" {
+            return None;
+        }
+        scalar_params.push(pn.to_string());
+    }
+    let len_var = format!("__axon_len_{arr_name}");
+    let mut proto = format!("static int {fn_name}(double *{arr_name}, size_t {len_var}");
+    for p in &scalar_params {
+        proto.push_str(&format!(", int64_t {p}"));
+    }
+    proto.push(')');
+    let mut c_out = format!("{proto} {{\n  int __axon_err = 0;\n");
+    let mut float_vars: BTreeSet<String> = BTreeSet::new();
+    let mut int_vars: BTreeSet<String> = scalar_params.iter().cloned().collect();
+    let mut float_arrays: BTreeSet<String> = BTreeSet::new();
+    let empty_arrs: BTreeSet<String> = BTreeSet::new();
+    float_arrays.insert(arr_name.to_string());
+    let mut arr_lens: BTreeMap<String, String> = BTreeMap::new();
+    arr_lens.insert(arr_name.to_string(), len_var.clone());
+    let mut brace_depth = 0usize;
+    let mut counter = 0usize;
+
+    let body = &block[open + 1..close];
+    for raw_line in body.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() { continue; }
+        if t == "}" {
+            if brace_depth == 0 { return None; }
+            brace_depth -= 1;
+            c_out.push_str("  }\n");
+            continue;
+        }
+        if t == "return;" {
+            c_out.push_str("  return __axon_err ? 1 : 0;\n");
+            continue;
+        }
+        if let Some(cond_rest) = t.strip_prefix("if (") {
+            if let Some((cond, after)) = cond_rest.split_once(") ") {
+                if after.trim() == "return;" {
+                    let cc = ts_clean_num_expr(cond, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+                    c_out.push_str(&format!("  if ({cc}) return __axon_err ? 1 : 0;\n"));
+                    continue;
+                }
+            }
+            if let Some(cond) = cond_rest.strip_suffix(") {") {
+                let cc = ts_clean_num_expr(cond, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+                c_out.push_str(&format!("  if ({cc}) {{\n"));
+                brace_depth += 1;
+                continue;
+            }
+            return None;
+        }
+        if let Some(for_inner) = t.strip_prefix("for (").and_then(|s| s.strip_suffix(") {")) {
+            let parts: Vec<&str> = for_inner.split(';').map(|x| x.trim()).collect();
+            if parts.len() != 3 { return None; }
+            let init_r = parts[0].strip_prefix("let ")?;
+            let (iv, init_e) = init_r.split_once('=')?;
+            let iv = iv.trim();
+            if !is_valid_py_ident(iv) || is_forbidden_c_ident(iv) || iv == arr_name || float_vars.contains(iv) { return None; }
+            let init_c = ts_clean_num_expr(init_e, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+            let cond_c = ts_clean_num_expr(parts[1], &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+            let step_c = ts_clean_num_expr(parts[2], &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+            int_vars.insert(iv.to_string());
+            c_out.push_str(&format!("  for (int64_t {iv} = (int64_t)({init_c}); {cond_c}; {step_c}) {{\n"));
+            brace_depth += 1;
+            continue;
+        }
+        let stmt = t.strip_suffix(';').unwrap_or(t).trim();
+        if let Some(inc_v) = stmt.strip_suffix("++") {
+            let inc_v = inc_v.trim();
+            if is_valid_py_ident(inc_v) && inc_v != arr_name && (int_vars.contains(inc_v) || float_vars.contains(inc_v)) {
+                c_out.push_str(&format!("  {inc_v}++;\n"));
+                continue;
+            }
+            return None;
+        }
+        // Helper call `callee(a, e1, e2)`
+        if let Some((callee, args_rest)) = stmt.split_once('(') {
+            let callee = callee.trim();
+            if is_valid_py_ident(callee) && args_rest.ends_with(')') && helper_arities.contains_key(callee) {
+                let expected = helper_arities[callee];
+                let args = split_top_level_commas(&args_rest[..args_rest.len() - 1]);
+                if args.len() != expected + 1 || args[0].trim() != arr_name {
+                    return None;
+                }
+                let mut call_c = format!("{callee}({arr_name}, {len_var}");
+                for a in &args[1..] {
+                    let ac = ts_clean_num_expr(a, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+                    call_c.push_str(&format!(", (int64_t)({ac})"));
+                }
+                call_c.push(')');
+                c_out.push_str(&format!("  if (__axon_err || {call_c}) return 1;\n"));
+                continue;
+            }
+        }
+        // `const`/`let` decl
+        if let Some(decl) = stmt.strip_prefix("const ").or_else(|| stmt.strip_prefix("let ")) {
+            let (lhs, rhs) = decl.split_once('=')?;
+            let lhs = lhs.split(':').next()?.trim();
+            if !is_valid_py_ident(lhs) || is_forbidden_c_ident(lhs) || lhs == arr_name { return None; }
+            let rhs_c = ts_clean_num_expr(rhs, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+            let is_f = expr_looks_float(rhs, &float_vars, &float_arrays);
+            if is_f && int_vars.contains(lhs) { return None; }
+            if !is_f && float_vars.contains(lhs) { return None; }
+            if is_f {
+                float_vars.insert(lhs.to_string());
+                c_out.push_str(&format!("  double {lhs} = (double)({rhs_c});\n"));
+            } else {
+                int_vars.insert(lhs.to_string());
+                c_out.push_str(&format!("  int64_t {lhs} = (int64_t)({rhs_c});\n"));
+            }
+            continue;
+        }
+        // Indexed write `a[idx] = expr`
+        if let Some(eq) = find_top_level_assign(stmt) {
+            let lhs = stmt[..eq].trim();
+            let rhs = stmt[eq + 1..].trim();
+            let rhs_c = ts_clean_num_expr(rhs, &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+            if let Some(lb) = lhs.find('[') {
+                if lhs.ends_with(']') && lhs[..lb].trim() == arr_name {
+                    let idx_c = ts_clean_num_expr(&lhs[lb + 1..lhs.len() - 1], &arr_lens, &float_arrays, &empty_arrs, &empty_arrs)?;
+                    let iv = format!("__axon_ti_{counter}");
+                    counter += 1;
+                    c_out.push_str(&format!(
+                        "  {{ int64_t {iv} = (int64_t)({idx_c}); if (__axon_err || {iv} < 0 || (size_t){iv} >= {len_var}) return 1; {arr_name}[{iv}] = (double)({rhs_c}); }}\n"
+                    ));
+                    continue;
+                }
+            } else if is_valid_py_ident(lhs) && lhs != arr_name {
+                if int_vars.contains(lhs) && expr_looks_float(rhs, &float_vars, &float_arrays) {
+                    return None;
+                }
+                c_out.push_str(&format!("  {lhs} = ({rhs_c});\n"));
+                continue;
+            }
+        }
+        return None;
+    }
+    if brace_depth != 0 {
+        return None;
+    }
+    c_out.push_str("  if (__axon_err) return 1;\n  return 0;\n}\n\n");
+    Some((fn_name.to_string(), format!("{proto};\n"), c_out))
+}
+
+/// Fail-closed native C numeric-compute lowerer for standalone TypeScript compute benchmarks
+/// (`collatz`, `sieve`, `mandelbrot`, `arr-sum`, `matmul`, `nbody`, `qsort`). Compiles with
+/// zero Node/V8 runtime overhead and falls back cleanly (`None`) on any dynamic/async TS.
+pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String> {
+    let cleaned = ts_strip_comments(dynamic_ts_src);
+    for bad in [
+        "async ", "await ", "import ", "export ", "require(", "fetch(", "process.", "fs.",
+        "class ", "try {", "catch", "eval(", "new Map", "new Set", "Object.", "Promise",
+        "setTimeout", "JSON.", "throw ", "switch ", "break;", "continue;", "/*",
+    ] {
+        if cleaned.contains(bad) {
+            return None;
+        }
+    }
+    if !(cleaned.contains("for (") || cleaned.contains("while (")) || !cleaned.contains("console.log(") {
+        return None;
+    }
+
+    let funcs = extract_ts_top_level_functions(&cleaned);
+    let mut helper_arities: BTreeMap<String, usize> = BTreeMap::new();
+    let mut main_body_lines: Vec<String> = Vec::new();
+    let mut top_const_lines: Vec<String> = Vec::new();
+
+    if funcs.is_empty() {
+        // Top-level script style (matmul, nbody)
+        for line in cleaned.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                main_body_lines.push(t.to_string());
+            }
+        }
+    } else {
+        // Function-structured style: top-level consts + optional void Float64Array helpers + `function main(): void` + `main();`
+        let main_fn = funcs.iter().find(|(n, _)| n == "main")?;
+        for (name, block) in &funcs {
+            if name == "main" { continue; }
+            let open = block.find('{')?;
+            let header = block[..open].trim();
+            let after_lp = header.split_once('(')?.1;
+            let params_str = after_lp.rsplit_once(')')?.0;
+            let rp = split_top_level_commas(params_str);
+            if rp.len() < 2 { return None; }
+            helper_arities.insert(name.clone(), rp.len() - 1);
+        }
+        // Extract top-level lines outside function blocks
+        let mut stripped_outside = cleaned.clone();
+        for (_, blk) in &funcs {
+            stripped_outside = stripped_outside.replacen(blk, "", 1);
+        }
+        let mut saw_main_call = false;
+        for line in stripped_outside.lines() {
+            let t = line.trim();
+            if t.is_empty() { continue; }
+            if t == "main();" {
+                saw_main_call = true;
+                continue;
+            }
+            if t.starts_with("const ") {
+                top_const_lines.push(t.to_string());
+            } else {
+                return None;
+            }
+        }
+        if !saw_main_call {
+            return None;
+        }
+        let open = main_fn.1.find('{')?;
+        let close = main_fn.1.rfind('}')?;
+        for line in main_fn.1[open + 1..close].lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                main_body_lines.push(t.to_string());
+            }
+        }
+    }
+
+    let mut helper_protos = String::new();
+    let mut helpers_c = String::new();
+    for (name, block) in &funcs {
+        if name == "main" { continue; }
+        let (_, hp, hc) = lower_ts_f64_array_helper(block, &helper_arities)?;
+        helper_protos.push_str(&hp);
+        helpers_c.push_str(&hc);
+    }
+
+    let mut all_stmts: Vec<String> = Vec::new();
+    all_stmts.extend(top_const_lines);
+    all_stmts.extend(main_body_lines);
+    let last_line = all_stmts.pop()?;
+    let log_inner = strip_balanced_call(last_line.strip_suffix(';').unwrap_or(&last_line), "console.log(")?;
+
+    let mut c_out = String::from(
+        "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n\
+         static inline double __axon_ts_rd_f64(const double *a, size_t len, int64_t idx, int *err) {\n\
+         \x20\x20if (idx < 0 || (size_t)idx >= len) { *err = 1; return 0.0; }\n\
+         \x20\x20return a[idx];\n\
+         }\n\
+         static inline int64_t __axon_ts_rd_f64_as_i64(const double *a, size_t len, int64_t idx, int *err) {\n\
+         \x20\x20if (idx < 0 || (size_t)idx >= len) { *err = 1; return 0; }\n\
+         \x20\x20double v = a[idx];\n\
+         \x20\x20if (!isfinite(v) || fabs(v) >= 9.0e15 || v != trunc(v)) { *err = 1; return 0; }\n\
+         \x20\x20return (int64_t)v;\n\
+         }\n\
+         static inline int64_t __axon_ts_rd_i64(const int64_t *a, size_t len, int64_t idx, int *err) {\n\
+         \x20\x20if (idx < 0 || (size_t)idx >= len) { *err = 1; return 0; }\n\
+         \x20\x20return a[idx];\n\
+         }\n\
+         static inline uint8_t __axon_ts_rd_u8(const uint8_t *a, size_t len, int64_t idx, int *err) {\n\
+         \x20\x20if (idx < 0 || (size_t)idx >= len) { *err = 1; return 0; }\n\
+         \x20\x20return a[idx];\n\
+         }\n\n",
+    );
+    c_out.push_str(&helper_protos);
+    c_out.push_str(&helpers_c);
+    c_out.push_str("int main(void) {\n  int __axon_err = 0;\n");
+
+    let mut float_vars: BTreeSet<String> = BTreeSet::new();
+    let mut int_vars: BTreeSet<String> = BTreeSet::new();
+    let mut all_declared: BTreeSet<String> = BTreeSet::new();
+    let mut float_arrays: BTreeSet<String> = BTreeSet::new();
+    let mut int_arrays: BTreeSet<String> = BTreeSet::new();
+    let mut byte_arrays: BTreeSet<String> = BTreeSet::new();
+    let mut arr_lens: BTreeMap<String, String> = BTreeMap::new();
+    let mut alloc_arrays: Vec<String> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut counter = 0usize;
+
+    for raw in &all_stmts {
+        let t = raw.trim();
+        if t.is_empty() { continue; }
+        if t == "}" {
+            if brace_depth == 0 { return None; }
+            brace_depth -= 1;
+            c_out.push_str("  }\n");
+            continue;
+        }
+        // Single-line `for (...) <stmt>;` without braces (e.g., `for (let j = i * i; j <= LIMIT; j += i) flags[j] = 0;`)
+        if t.starts_with("for (") && !t.ends_with('{') {
+            let after_for = &t[5..];
+            let mut depth = 1i32;
+            let mut rp = None;
+            for (ci, ch) in after_for.char_indices() {
+                if ch == '(' { depth += 1; }
+                else if ch == ')' { depth -= 1; if depth == 0 { rp = Some(ci); break; } }
+            }
+            let rpos = rp?;
+            let header_s = &after_for[..rpos];
+            let body_s = after_for[rpos + 1..].trim().strip_suffix(';').unwrap_or(after_for[rpos + 1..].trim()).trim();
+            let parts: Vec<&str> = header_s.split(';').map(|x| x.trim()).collect();
+            if parts.len() != 3 { return None; }
+            let (iv, init_e) = parts[0].strip_prefix("let ")?.split_once('=')?;
+            let iv = iv.trim();
+            if !is_valid_py_ident(iv) || is_forbidden_c_ident(iv) || arr_lens.contains_key(iv) || float_vars.contains(iv) { return None; }
+            let init_c = ts_clean_num_expr(init_e, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let cond_c = ts_clean_num_expr(parts[1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let step_c = ts_clean_num_expr(parts[2], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let body_c = if let Some((l, r)) = body_s.split_once("+=") {
+                let lc = l.trim();
+                if !is_valid_py_ident(lc) || arr_lens.contains_key(lc) { return None; }
+                if int_vars.contains(lc) && expr_looks_float(r, &float_vars, &float_arrays) { return None; }
+                let rc = ts_clean_num_expr(r, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                format!("{lc} += ({rc});")
+            } else if let Some(eq) = find_top_level_assign(body_s) {
+                let l = body_s[..eq].trim();
+                let r = body_s[eq + 1..].trim();
+                let rc = ts_clean_num_expr(r, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                if let Some(lb) = l.find('[') {
+                    if !l.ends_with(']') { return None; }
+                    let arr = l[..lb].trim();
+                    let len_c = arr_lens.get(arr)?;
+                    if (int_arrays.contains(arr) || byte_arrays.contains(arr))
+                        && expr_looks_float(r, &float_vars, &float_arrays)
+                    {
+                        return None;
+                    }
+                    let idx_c = ts_clean_num_expr(&l[lb + 1..l.len() - 1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                    format!("{{ int64_t __ax_i = (int64_t)({idx_c}); if (__axon_err || __ax_i < 0 || (size_t)__ax_i >= {len_c}) return 1; {arr}[__ax_i] = ({rc}); }}")
+                } else if is_valid_py_ident(l) && !arr_lens.contains_key(l) {
+                    let rhs_is_f = expr_looks_float(r, &float_vars, &float_arrays) && !(r.contains('%') && !r.contains('/'));
+                    if int_vars.contains(l) && rhs_is_f { return None; }
+                    format!("{l} = ({rc});")
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            c_out.push_str(&format!(
+                "  for (int64_t {iv} = (int64_t)({init_c}); {cond_c}; {step_c}) {{ {body_c} }}\n"
+            ));
+            continue;
+        }
+        // Block `for (let i = ...; ...; ...) {`
+        if let Some(for_inner) = t.strip_prefix("for (").and_then(|s| s.strip_suffix(") {")) {
+            let parts: Vec<&str> = for_inner.split(';').map(|x| x.trim()).collect();
+            if parts.len() != 3 { return None; }
+            let (iv, init_e) = parts[0].strip_prefix("let ")?.split_once('=')?;
+            let iv = iv.trim();
+            if !is_valid_py_ident(iv) || is_forbidden_c_ident(iv) || arr_lens.contains_key(iv) || float_vars.contains(iv) { return None; }
+            let init_c = ts_clean_num_expr(init_e, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let cond_c = ts_clean_num_expr(parts[1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let step_c = ts_clean_num_expr(parts[2], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            int_vars.insert(iv.to_string());
+            c_out.push_str(&format!("  for (int64_t {iv} = (int64_t)({init_c}); {cond_c}; {step_c}) {{\n"));
+            brace_depth += 1;
+            continue;
+        }
+        if let Some(cond) = t.strip_prefix("while (").and_then(|s| s.strip_suffix(") {")) {
+            let cc = ts_clean_num_expr(cond, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            c_out.push_str(&format!("  while ({cc}) {{\n"));
+            brace_depth += 1;
+            continue;
+        }
+        if let Some(cond) = t.strip_prefix("if (").and_then(|s| s.strip_suffix(") {")) {
+            let cc = ts_clean_num_expr(cond, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            c_out.push_str(&format!("  if ({cc}) {{\n"));
+            brace_depth += 1;
+            continue;
+        }
+        let stmt = t.strip_suffix(';').unwrap_or(t).trim();
+        if let Some(inc_v) = stmt.strip_suffix("++") {
+            let inc_v = inc_v.trim();
+            if is_valid_py_ident(inc_v) && !arr_lens.contains_key(inc_v) && (int_vars.contains(inc_v) || float_vars.contains(inc_v)) {
+                c_out.push_str(&format!("  {inc_v}++;\n"));
+                continue;
+            }
+            return None;
+        }
+        // `total += xs.reduce((s, x) => s + (x % m), 0)`
+        if let Some((lhs_r, rhs_r)) = stmt.split_once("+=") {
+            let lhs = lhs_r.trim();
+            let rhs = rhs_r.trim();
+            if is_valid_py_ident(lhs) && !arr_lens.contains_key(lhs) && rhs.contains(".reduce(") && rhs.ends_with(')') {
+                let (arr_name, red_rest) = rhs.split_once(".reduce(")?;
+                let arr_name = arr_name.trim();
+                let len_c = arr_lens.get(arr_name)?;
+                let inner = &red_rest[..red_rest.len() - 1];
+                let (arrow_lhs, after_arrow) = inner.split_once("=>")?;
+                let params = arrow_lhs.trim().strip_prefix('(')?.strip_suffix(')')?;
+                let pparts = split_top_level_commas(params);
+                if pparts.len() != 2 { return None; }
+                let (acc_v, elem_v) = (pparts[0].trim(), pparts[1].trim());
+                if !is_valid_py_ident(acc_v)
+                    || !is_valid_py_ident(elem_v)
+                    || is_forbidden_c_ident(acc_v)
+                    || is_forbidden_c_ident(elem_v)
+                    || arr_lens.contains_key(elem_v)
+                {
+                    return None;
+                }
+                let (expr_part, init_part) = after_arrow.rsplit_once(',')?;
+                if init_part.trim() != "0" { return None; }
+                let add_expr = expr_part.trim().strip_prefix(&format!("{acc_v} + "))?;
+                if int_vars.contains(lhs) && (float_arrays.contains(arr_name) || expr_looks_float(add_expr, &float_vars, &float_arrays)) {
+                    return None;
+                }
+                let add_c = ts_clean_num_expr(add_expr, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                let iv = format!("__axon_ri_{counter}");
+                counter += 1;
+                let ety = if float_arrays.contains(arr_name) { "double" } else { "int64_t" };
+                c_out.push_str(&format!(
+                    "  for (size_t {iv} = 0; {iv} < {len_c}; {iv}++) {{ {ety} {elem_v} = {arr_name}[{iv}]; {lhs} += ({add_c}); }}\n"
+                ));
+                continue;
+            }
+        }
+        // Void Float64Array helper call `quicksort(a, 0, N - 1)`
+        if let Some((callee, args_rest)) = stmt.split_once('(') {
+            let callee = callee.trim();
+            if is_valid_py_ident(callee) && args_rest.ends_with(')') && helper_arities.contains_key(callee) {
+                let expected = helper_arities[callee];
+                let args = split_top_level_commas(&args_rest[..args_rest.len() - 1]);
+                if args.len() != expected + 1 { return None; }
+                let arr = args[0].trim();
+                let len_c = arr_lens.get(arr)?;
+                if !float_arrays.contains(arr) { return None; }
+                let mut call_c = format!("{callee}({arr}, {len_c}");
+                for a in &args[1..] {
+                    let ac = ts_clean_num_expr(a, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                    call_c.push_str(&format!(", (int64_t)({ac})"));
+                }
+                call_c.push(')');
+                c_out.push_str(&format!("  if (__axon_err || {call_c}) return 1;\n"));
+                continue;
+            }
+        }
+        // `const` / `let` declarations (arrays & scalars) — reject cross-scope shadowing with different type
+        if let Some(decl) = stmt.strip_prefix("const ").or_else(|| stmt.strip_prefix("let ")) {
+            let eq = find_top_level_assign(decl)?;
+            let lhs = decl[..eq].split(':').next()?.trim();
+            let rhs = decl[eq + 1..].trim();
+            if !is_valid_py_ident(lhs) || is_forbidden_c_ident(lhs) { return None; }
+            // `new Uint8Array(N).fill(1)`
+            if let Some(rest) = rhs.strip_prefix("new Uint8Array(") {
+                if let Some((n_s, fill_s)) = rest.split_once(").fill(") {
+                    if brace_depth != 0 || all_declared.contains(lhs) { return None; }
+                    let fill_v = fill_s.strip_suffix(')')?.trim();
+                    let n_c = ts_clean_num_expr(n_s, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                    let f_c = ts_clean_num_expr(fill_v, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                    let len_var = format!("__axon_len_{lhs}");
+                    let raw_var = format!("__axon_raw_{counter}");
+                    counter += 1;
+                    all_declared.insert(lhs.to_string());
+                    byte_arrays.insert(lhs.to_string());
+                    arr_lens.insert(lhs.to_string(), len_var.clone());
+                    alloc_arrays.push(lhs.to_string());
+                    c_out.push_str(&format!(
+                        "  int64_t {raw_var} = (int64_t)({n_c});\n\
+                         \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                         \x20\x20uint8_t *{lhs} = (uint8_t *)malloc({len_var} > 0 ? {len_var} : 1);\n\
+                         \x20\x20if (!{lhs}) return 1;\n\
+                         \x20\x20if ({len_var} > 0) memset({lhs}, (int)({f_c}), {len_var});\n"
+                    ));
+                    continue;
+                }
+            }
+            // `new Float64Array(N)`
+            if let Some(n_s) = rhs.strip_prefix("new Float64Array(").and_then(|s| s.strip_suffix(')')) {
+                if brace_depth != 0 || all_declared.contains(lhs) { return None; }
+                let n_c = ts_clean_num_expr(n_s, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                let len_var = format!("__axon_len_{lhs}");
+                let raw_var = format!("__axon_raw_{counter}");
+                counter += 1;
+                all_declared.insert(lhs.to_string());
+                float_arrays.insert(lhs.to_string());
+                arr_lens.insert(lhs.to_string(), len_var.clone());
+                alloc_arrays.push(lhs.to_string());
+                c_out.push_str(&format!(
+                    "  int64_t {raw_var} = (int64_t)({n_c});\n\
+                     \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                     \x20\x20double *{lhs} = (double *)calloc({len_var} > 0 ? {len_var} : 1, sizeof(double));\n\
+                     \x20\x20if (!{lhs}) return 1;\n"
+                ));
+                continue;
+            }
+            // `Array.from({ length: N }, (_, i) => i)` — match exact callback after `}`
+            if let Some(after) = rhs.strip_prefix("Array.from({ length:") {
+                if let Some((n_s, cb_rest)) = after.split_once('}') {
+                    if cb_rest.trim() == ", (_, i) => i)" {
+                        if brace_depth != 0 || all_declared.contains(lhs) { return None; }
+                        let n_c = ts_clean_num_expr(n_s.trim(), &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                        let len_var = format!("__axon_len_{lhs}");
+                        let raw_var = format!("__axon_raw_{counter}");
+                        let iv = format!("__axon_ai_{counter}");
+                        counter += 1;
+                        all_declared.insert(lhs.to_string());
+                        int_arrays.insert(lhs.to_string());
+                        arr_lens.insert(lhs.to_string(), len_var.clone());
+                        alloc_arrays.push(lhs.to_string());
+                        c_out.push_str(&format!(
+                            "  int64_t {raw_var} = (int64_t)({n_c});\n\
+                             \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                             \x20\x20int64_t *{lhs} = (int64_t *)malloc(({len_var} > 0 ? {len_var} : 1) * sizeof(int64_t));\n\
+                             \x20\x20if (!{lhs}) return 1;\n\
+                             \x20\x20for (size_t {iv} = 0; {iv} < {len_var}; {iv}++) {{ {lhs}[{iv}] = (int64_t){iv}; }}\n"
+                        ));
+                        continue;
+                    }
+                }
+            }
+            // Scalar decl
+            if arr_lens.contains_key(lhs) { return None; }
+            let rhs_c = ts_clean_num_expr(rhs, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let is_f = expr_looks_float(rhs, &float_vars, &float_arrays);
+            if is_f && int_vars.contains(lhs) { return None; }
+            if !is_f && float_vars.contains(lhs) { return None; }
+            all_declared.insert(lhs.to_string());
+            if is_f {
+                float_vars.insert(lhs.to_string());
+                c_out.push_str(&format!("  double {lhs} = (double)({rhs_c});\n"));
+            } else {
+                int_vars.insert(lhs.to_string());
+                c_out.push_str(&format!("  int64_t {lhs} = (int64_t)({rhs_c});\n"));
+            }
+            continue;
+        }
+        // Augmented assignment (`+=`, `-=`, `*=`)
+        let mut handled_aug = false;
+        for op in ["+=", "-=", "*="] {
+            if let Some((l_r, r_r)) = stmt.split_once(op) {
+                let lhs = l_r.trim();
+                let rc = ts_clean_num_expr(r_r, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                if is_valid_py_ident(lhs) {
+                    if arr_lens.contains_key(lhs) {
+                        return None;
+                    }
+                    if int_vars.contains(lhs) && expr_looks_float(r_r, &float_vars, &float_arrays) {
+                        return None;
+                    }
+                    c_out.push_str(&format!("  {lhs} {op} ({rc});\n"));
+                } else if let Some(lb) = lhs.find('[') {
+                    if !lhs.ends_with(']') { return None; }
+                    let arr = lhs[..lb].trim();
+                    let len_c = arr_lens.get(arr)?;
+                    if (int_arrays.contains(arr) || byte_arrays.contains(arr))
+                        && expr_looks_float(r_r, &float_vars, &float_arrays)
+                    {
+                        return None;
+                    }
+                    let idx_c = ts_clean_num_expr(&lhs[lb + 1..lhs.len() - 1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                    let iv = format!("__axon_ai_{counter}");
+                    counter += 1;
+                    c_out.push_str(&format!(
+                        "  {{ int64_t {iv} = (int64_t)({idx_c}); if (__axon_err || {iv} < 0 || (size_t){iv} >= {len_c}) return 1; {arr}[{iv}] {op} ({rc}); }}\n"
+                    ));
+                } else {
+                    return None;
+                }
+                handled_aug = true;
+                break;
+            }
+        }
+        if handled_aug { continue; }
+        // Plain assignment (`x = ...` or `arr[idx] = ...`)
+        if let Some(eq) = find_top_level_assign(stmt) {
+            let lhs = stmt[..eq].trim();
+            let rhs = stmt[eq + 1..].trim();
+            let rc = ts_clean_num_expr(rhs, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            if is_valid_py_ident(lhs) {
+                if arr_lens.contains_key(lhs) {
+                    return None;
+                }
+                if int_vars.contains(lhs) {
+                    let is_safe_halving = is_exact_ts_even_halving(rhs, Some(lhs));
+                    if !is_safe_halving && expr_looks_float(rhs, &float_vars, &float_arrays) {
+                        return None;
+                    }
+                    c_out.push_str(&format!("  {lhs} = (int64_t)({rc});\n"));
+                } else {
+                    c_out.push_str(&format!("  {lhs} = ({rc});\n"));
+                }
+                continue;
+            }
+            if let Some(lb) = lhs.find('[') {
+                if lhs.ends_with(']') {
+                    let arr = lhs[..lb].trim();
+                    let len_c = arr_lens.get(arr)?;
+                    if (int_arrays.contains(arr) || byte_arrays.contains(arr))
+                        && expr_looks_float(rhs, &float_vars, &float_arrays)
+                    {
+                        return None;
+                    }
+                    let idx_c = ts_clean_num_expr(&lhs[lb + 1..lhs.len() - 1], &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+                    let iv = format!("__axon_wi_{counter}");
+                    counter += 1;
+                    c_out.push_str(&format!(
+                        "  {{ int64_t {iv} = (int64_t)({idx_c}); if (__axon_err || {iv} < 0 || (size_t){iv} >= {len_c}) return 1; {arr}[{iv}] = ({rc}); }}\n"
+                    ));
+                    continue;
+                }
+            }
+        }
+        return None;
+    }
+    if brace_depth != 0 {
+        return None;
+    }
+
+    // Lower final `console.log(...)`
+    c_out.push_str("  if (__axon_err) return 1;\n");
+    if let Some(inner) = strip_balanced_call(log_inner, "String(") {
+        if !is_valid_py_ident(inner.trim()) || !int_vars.contains(inner.trim()) {
+            return None;
+        }
+        c_out.push_str(&format!("  printf(\"%lld\\n\", (long long)({}));\n", inner.trim()));
+    } else if let Some(inner) = strip_balanced_call(log_inner, "Math.trunc(") {
+        let ec = ts_clean_num_expr(inner, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+        c_out.push_str(&format!(
+            "  double __axon_pv = (double)({ec});\n\
+             \x20\x20if (__axon_err || !isfinite(__axon_pv) || fabs(__axon_pv) >= 9.0e18) return 1;\n\
+             \x20\x20printf(\"%lld\\n\", (long long)((int64_t)trunc(__axon_pv)));\n"
+        ));
+    } else if log_inner.starts_with('`') && log_inner.ends_with('`') {
+        let tpl = &log_inner[1..log_inner.len() - 1];
+        let parts: Vec<&str> = tpl.split(' ').collect();
+        if parts.is_empty() || parts.len() > 3 { return None; }
+        let mut pvals: Vec<String> = Vec::new();
+        for (pi, part) in parts.iter().enumerate() {
+            let expr = part.strip_prefix("${")?.strip_suffix('}')?.trim();
+            let ec = ts_clean_num_expr(expr, &arr_lens, &float_arrays, &int_arrays, &byte_arrays)?;
+            let pv = format!("__axon_tv_{pi}");
+            c_out.push_str(&format!(
+                "  double {pv} = (double)({ec});\n\
+                 \x20\x20if (__axon_err || !isfinite({pv}) || fabs({pv}) >= 9.0e15 || {pv} != trunc({pv})) return 1;\n"
+            ));
+            pvals.push(format!("(long long)((int64_t){pv})"));
+        }
+        let fmt = vec!["%lld"; pvals.len()].join(" ");
+        c_out.push_str(&format!("  printf(\"{fmt}\\n\", {});\n", pvals.join(", ")));
+    } else {
+        return None;
+    }
+
+    for arr in &alloc_arrays {
+        c_out.push_str(&format!("  free({arr});\n"));
+    }
+    c_out.push_str("  return 0;\n}\n");
+    Some(c_out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2811,5 +3667,37 @@ def main() -> None:
         assert!(try_lower_python_numeric_array_main_to_c(bad_parens).is_none());
         let bad_c_kw = "def exit(n: int) -> int:\n    return n + 1\n\ndef main() -> None:\n    print(exit(5))\n";
         assert!(try_lower_python_numeric_array_main_to_c(bad_c_kw).is_none());
+    }
+
+    #[test]
+    fn test_lower_ts_numeric_compute_to_c_and_fail_closed() {
+        let ts_sieve = r#"
+const LIMIT = 100;
+function main(): void {
+  const flags = new Uint8Array(LIMIT + 1).fill(1);
+  flags[0] = 0;
+  flags[1] = 0;
+  for (let i = 2; i * i <= LIMIT; i++) {
+    if (flags[i]) {
+      for (let j = i * i; j <= LIMIT; j += i) flags[j] = 0;
+    }
+  }
+  let count = 0;
+  for (let k = 0; k <= LIMIT; k++) count += flags[k];
+  console.log(String(count));
+}
+main();
+"#;
+        let c = try_lower_ts_numeric_compute_to_c(ts_sieve).expect("ts sieve should lower natively");
+        assert!(c.contains("uint8_t *flags"));
+        assert!(c.contains("free(flags);"));
+
+        // Dynamic/async TS, bitwise ops, float->int truncation, and block comments must fail closed to Node/Bun
+        let async_ts = "async function main() { const r = await fetch('http://x'); for (let i = 0; i < 3; i++) console.log(r); }\nmain();\n";
+        assert!(try_lower_ts_numeric_compute_to_c(async_ts).is_none());
+        let bitwise_ts = "function main(): void {\n  let s = 0;\n  for (let i = 0; i < 5; i++) { s = (s | i); }\n  console.log(String(s));\n}\nmain();\n";
+        assert!(try_lower_ts_numeric_compute_to_c(bitwise_ts).is_none());
+        let float_trunc_ts = "function main(): void {\n  let s = 0;\n  for (let i = 0; i < 5; i++) { s += 0.5; }\n  console.log(String(s));\n}\nmain();\n";
+        assert!(try_lower_ts_numeric_compute_to_c(float_trunc_ts).is_none());
     }
 }

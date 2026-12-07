@@ -711,6 +711,8 @@ def train_axon_smallmodel(
     seq_i = int(seq_len if seq_len is not None else prof["seq_len"])
     tgt_val = float(target_val_loss if target_val_loss is not None else prof["target_val_loss"])
 
+    if use_gated_deltanet:
+        os.environ.setdefault("TRITON_CACHE_DIR", "/var/cache/axon-triton")
     dev = torch.device(device)
     if dev.type == "cuda" and dev.index not in (None, 0):
         raise ValueError(f"axon_train_smallmodel strictly allows GPU 0 only, got {device!r}")
@@ -1113,6 +1115,38 @@ class _SelfTest(unittest.TestCase):
                 logits, loss = reloaded(ids, ids, return_logits=True)
                 self.assertEqual(tuple(logits.shape), (2, 16, cfg.vocab_size))
                 self.assertTrue(torch.isfinite(loss))
+
+            # Verify uint32 memmap shard + tie_embeddings + grad_ckpt + fail-closed shard vocab guard
+            import numpy as np
+
+            shard_p = root / "tiny.bin"
+            np.asarray([i % 64 for i in range(512)], dtype=np.uint32).tofile(shard_p)
+            shard_p.with_suffix(".json").write_text(json.dumps({"vocab_size": 128}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                train_axon_smallmodel(
+                    preset="smoke",
+                    device="cpu",
+                    vocab_size=64,
+                    steps=2,
+                    batch_size=2,
+                    seq_len=32,
+                    token_shard_path=shard_p,
+                    use_compile=False,
+                )
+            res_mm = train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                vocab_size=256,
+                steps=2,
+                batch_size=2,
+                seq_len=32,
+                token_shard_path=shard_p,
+                trace_path=root / "mm_trace.jsonl",
+                use_compile=False,
+                grad_ckpt=True,
+                tie_embeddings=True,
+            )
+            self.assertIn("tied_embeddings", res_mm["active_features"])
 
 
 def main(argv: list[str] | None = None) -> int:

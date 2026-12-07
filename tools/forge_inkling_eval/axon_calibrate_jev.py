@@ -66,7 +66,7 @@ def fit_jev_calibration(
     for idx, (row, y) in enumerate(zip(logits_list, labels)):
         if len(row) != k:
             raise ValueError(f"Row {idx} length {len(row)} != expected {k}")
-        if not isinstance(y, int) or y < 0 or y >= k:
+        if not isinstance(y, int) or isinstance(y, bool) or y < 0 or y >= k:
             raise ValueError(f"Label {y!r} at index {idx} out of bounds [0, {k - 1}]")
     n = len(logits_list)
     before_ece = compute_ece(logits_list, labels, temperature=1.0, bias=[0.0] * k)

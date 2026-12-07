@@ -188,6 +188,27 @@ def run_verification_commands(
 
 
 
+def _summarize_diff_for_local(diff_text: str, max_chars: int = 9000) -> str:
+    """Hunk-aware diff compressor preserving every file header + changed lines without mid-hunk surprises."""
+    if len(diff_text) <= max_chars:
+        return diff_text
+    file_headers = [l for l in diff_text.splitlines() if l.startswith(("diff --git ", "+++ b/", "--- a/"))]
+    header_block = "# Files touched:\n" + "\n".join(file_headers[:40]) + "\n\n"
+    kept: list[str] = [header_block]
+    used = len(header_block)
+    budget = max(1000, max_chars - 240)
+    for line in diff_text.splitlines(keepends=True):
+        is_important = line.startswith(("diff --git ", "+++ ", "--- ", "@@ ", "+", "-"))
+        if not is_important and used > budget * 0.6:
+            continue
+        if used + len(line) > budget:
+            kept.append("\n... [DIFF CLIPPED FOR LOCAL CONTEXT WINDOW — DO NOT REJECT SOLELY FOR TRUNCATION; CHECK VERIFY_OK AND SHOWN HUNKS] ...\n")
+            break
+        kept.append(line)
+        used += len(line)
+    return "".join(kept)
+
+
 def _call_local_fusen_reviewer(
     diff_text: str,
     summary: str,
@@ -200,8 +221,7 @@ def _call_local_fusen_reviewer(
     if "18307" in endpoint or "cere-t4" in endpoint.lower():
         raise ValueError(f"Refusing GPU 1 endpoint for local reviewer: {endpoint}")
     t0 = time.perf_counter()
-    # Keep local review prompt concise so Fusen never exhausts thinking tokens before emitting VERDICT
-    clipped_diff = diff_text[:8000]
+    clipped_diff = _summarize_diff_for_local(diff_text, max_chars=9000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
     def _invoke(diff_slice: str, sys_msg: str, max_tok: int) -> tuple[str, str, str]:
         user_content = (

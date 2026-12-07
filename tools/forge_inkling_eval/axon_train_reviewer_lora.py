@@ -165,29 +165,33 @@ def train_reviewer_lora(
         p_ids = sys_ids + user_ids + mid_ids
         return p_ids, ans_ids
 
-    def _seq_logprob(prefix_ids: list[int], cand_ids: list[int]) -> float:
+    def _mean_verdict_logprob(prefix_ids: list[int], verdict_suffix_ids: list[int]) -> float:
+        """Length-normalized mean log-prob over post-`VERDICT: ` tokens (eliminates length bias)."""
         import torch.nn.functional as F
 
-        ids = prefix_ids + cand_ids
+        ids = prefix_ids + verdict_suffix_ids
         x = torch.tensor([ids[:-1]], dtype=torch.long, device=dev)
         logits = model(input_ids=x).logits[0]
         start = len(prefix_ids) - 1
-        lp = F.log_softmax(logits[start : start + len(cand_ids)].float(), dim=-1)
-        return float(sum(lp[i, tid].item() for i, tid in enumerate(cand_ids)))
+        lp = F.log_softmax(logits[start : start + len(verdict_suffix_ids)].float(), dim=-1)
+        total = sum(lp[i, tid].item() for i, tid in enumerate(verdict_suffix_ids))
+        return float(total / max(len(verdict_suffix_ids), 1))
 
     def _eval_verdict_loss(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
-        """Score teacher-forced NLL and full multi-token constrained verdict log-prob (`APPROVE` vs `CHANGES_REQUESTED`)."""
+        """Score teacher-forced NLL and length-normalized verdict log-prob (`APPROVE` vs `CHANGES_REQUESTED`)."""
         model.eval()
-        cand_app = tok.encode("VERDICT: APPROVE", add_special_tokens=False)
-        cand_chg = tok.encode("VERDICT: CHANGES_REQUESTED", add_special_tokens=False)
+        verdict_hdr = tok.encode("VERDICT:", add_special_tokens=False)
+        cand_app = tok.encode(" APPROVE", add_special_tokens=False)
+        cand_chg = tok.encode(" CHANGES_REQUESTED", add_special_tokens=False)
         losses: list[float] = []
         agree = 0
         false_approve = 0
         with torch.no_grad():
             for r in eval_rows:
                 p_ids, a_ids = _build_tokens(r)
-                lp_app = _seq_logprob(p_ids, cand_app)
-                lp_chg = _seq_logprob(p_ids, cand_chg)
+                v_pfx = p_ids + verdict_hdr
+                lp_app = _mean_verdict_logprob(v_pfx, cand_app)
+                lp_chg = _mean_verdict_logprob(v_pfx, cand_chg)
                 pred = "APPROVE" if lp_app > lp_chg else "CHANGES_REQUESTED"
                 want = r["neon_verdict"]
                 if pred == want:
@@ -235,6 +239,7 @@ def train_reviewer_lora(
     safety_passed = (
         after_val["false_approve_count"] == 0
         and after_val["val_loss"] < before_val["val_loss"]
+        and after_val["agreement_rate"] >= before_val["agreement_rate"]
     )
 
     adapter_out.mkdir(parents=True, exist_ok=True)

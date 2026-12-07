@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
 import sys
 import tempfile
 import time
@@ -50,6 +51,38 @@ SEED_CODE_PROMPTS: tuple[str, ...] = (
     "Write only valid TypeScript code completing this function:\nexport function debounce<T extends (...args: any[]) => void>(fn: T, ms: number) {\n",
     "Write only valid Python code completing this PyTorch module:\nimport torch\nimport torch.nn as nn\nclass RMSNorm(nn.Module):\n",
     "Write only valid Python code completing this function:\ndef softmax(xs: list[float]) -> list[float]:\n",
+    "Write only valid Python code completing this function:\ndef lru_cache_get(cache: dict, order: list, key: str):\n",
+    "Write only valid Python code completing this function:\ndef topological_sort(graph: dict[str, list[str]]) -> list[str]:\n",
+    "Write only valid Python code completing this function:\ndef chunk_list(items: list, size: int) -> list[list]:\n",
+    "Write only valid Python code completing this function:\ndef levenshtein(a: str, b: str) -> int:\n",
+    "Write only valid Python code completing this function:\ndef running_mean(xs: list[float], window: int) -> list[float]:\n",
+    "Write only valid Python code completing this function:\ndef cosine_similarity(a: list[float], b: list[float]) -> float:\n",
+    "Write only valid Python code completing this function:\ndef parse_csv_line(line: str) -> list[str]:\n",
+    "Write only valid Python code completing this function:\ndef matrix_transpose(mat: list[list[float]]) -> list[list[float]]:\n",
+    "Write only valid Python code completing this function:\nimport json\ndef atomic_write_json(path: Path, data: dict) -> None:\n",
+    "Write only valid Python code completing this function:\ndef exponential_backoff(attempt: int, base: float = 0.5, cap: float = 30.0) -> float:\n",
+    "Write only valid Rust code completing this function:\npub fn binary_search_i64(a: &[i64], target: i64) -> Option<usize> {\n",
+    "Write only valid Rust code completing this function:\npub fn prefix_sums(xs: &[i64]) -> Vec<i64> {\n",
+    "Write only valid Rust code completing this function:\npub fn reverse_words(s: &str) -> String {\n",
+    "Write only valid Rust code completing this function:\npub fn gcd(mut a: u64, mut b: u64) -> u64 {\n",
+    "Write only valid Rust code completing this function:\npub fn is_prime(n: u64) -> bool {\n",
+    "Write only valid Rust code completing this function:\npub fn l2_norm(v: &[f64]) -> f64 {\n",
+    "Write only valid Rust code completing this function:\npub fn dedup_sorted(xs: &mut Vec<i64>) {\n",
+    "Write only valid Rust code completing this function:\npub fn argmax_f32(xs: &[f32]) -> Option<usize> {\n",
+    "Write only valid Rust code completing this function:\npub fn hex_encode(bytes: &[u8]) -> String {\n",
+    "Write only valid Rust code completing this function:\npub fn sliding_max(xs: &[i64], k: usize) -> Vec<i64> {\n",
+    "Write only valid C code completing this function:\n#include <stdint.h>\n#include <stddef.h>\ndouble dot_f64(const double *a, const double *b, size_t n) {\n",
+    "Write only valid C code completing this function:\n#include <stdint.h>\nint64_t popcount64(uint64_t x) {\n",
+    "Write only valid C code completing this function:\n#include <stddef.h>\nvoid reverse_i64(int64_t *a, size_t n) {\n",
+    "Write only valid C code completing this function:\n#include <stdint.h>\nuint64_t fnv1a_64(const uint8_t *data, size_t len) {\n",
+    "Write only valid C++ code completing this function:\n#include <vector>\ndouble mean_vec(const std::vector<double>& v) {\n",
+    "Write only valid C++ code completing this function:\n#include <vector>\n#include <algorithm>\ndouble median_vec(std::vector<double> v) {\n",
+    "Write only valid TypeScript code completing this function:\nexport function chunkArray<T>(arr: T[], size: number): T[][] {\n",
+    "Write only valid TypeScript code completing this function:\nexport function groupBy<T>(items: T[], keyFn: (x: T) => string): Record<string, T[]> {\n",
+    "Write only valid TypeScript code completing this function:\nexport function binarySearch(arr: number[], target: number): number {\n",
+    "Write only valid TypeScript code completing this function:\nexport function clamp(x: number, lo: number, hi: number): number {\n",
+    "Write only valid Python code completing this PyTorch module:\nimport torch\nimport torch.nn.functional as F\ndef swiglu(x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:\n",
+    "Write only valid Python code completing this PyTorch function:\nimport torch\ndef apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:\n",
 )
 
 
@@ -395,7 +428,11 @@ def distill_drafter_topk_kl(
         encoded_train.append((torch.tensor([full_ids], dtype=torch.long, device=dev), start_pos, kl_targets))
 
     amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if dev.type == "cuda" else (lambda: _NullCtx())
-    for _ep in range(epochs):
+    for ep in range(epochs):
+        # Cosine LR decay across distillation epochs to prevent late-epoch overfitting
+        lr_scale = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * ep / max(epochs, 1)))
+        for pg in opt.param_groups:
+            pg["lr"] = lr * lr_scale
         ep_loss = 0.0
         for seq, start_pos, kl_targets in encoded_train:
             opt.zero_grad(set_to_none=True)
@@ -459,7 +496,27 @@ def distill_drafter_topk_kl(
     asm.save_smallmodel_checkpoint(model, cfg, metrics, out_dir)
     if promote and strictly_improved and out_dir.is_dir():
         resolved_out = out_dir.resolve()
-        ade.export_drafter_bundle(resolved_out, DEFAULT_BUNDLE_DIR)
+        # Fully atomic staged bundle promotion (stage -> verify -> swap)
+        staging_dir = DEFAULT_BUNDLE_DIR.with_name(DEFAULT_BUNDLE_DIR.name + ".staging")
+        backup_dir = DEFAULT_BUNDLE_DIR.with_name(DEFAULT_BUNDLE_DIR.name + ".prev")
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        ade.export_drafter_bundle(resolved_out, staging_dir)
+        if not ((staging_dir / "config.json").is_file() and (staging_dir / "model.safetensors").is_file()):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise RuntimeError(f"Staged drafter bundle incomplete in {staging_dir}")
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        if DEFAULT_BUNDLE_DIR.exists():
+            DEFAULT_BUNDLE_DIR.rename(backup_dir)
+        try:
+            staging_dir.rename(DEFAULT_BUNDLE_DIR)
+        except Exception:
+            if backup_dir.exists() and not DEFAULT_BUNDLE_DIR.exists():
+                backup_dir.rename(DEFAULT_BUNDLE_DIR)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+        shutil.rmtree(backup_dir, ignore_errors=True)
         tmp_link = DEFAULT_SERVED_LINK.with_name(DEFAULT_SERVED_LINK.name + ".tmp")
         if tmp_link.exists() or tmp_link.is_symlink():
             tmp_link.unlink()
@@ -486,6 +543,7 @@ class _SelfTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             assert_gpu0_teacher("http://127.0.0.1:18308/v1/chat/completions")
         assert_gpu0_teacher(DEFAULT_TEACHER_ENDPOINT)
+        self.assertGreaterEqual(len(SEED_CODE_PROMPTS), 48)
 
 
 def main(argv: list[str] | None = None) -> int:
