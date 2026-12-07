@@ -1,0 +1,62 @@
+name: Axon Contained Capability-Diff CI Gate
+
+on:
+  pull_request:
+    paths:
+      - "contained/**/*.py"
+      - "contained/**/*.ts"
+      - "contained/**/*.mts"
+      - "contained/**/*.cts"
+      - "contained/**/*.js"
+      - "contained/**/*.mjs"
+      - "contained/**/*.cjs"
+      - "contained/**/*.ax"
+      - "agents/**/*.py"
+      - "agents/**/*.ts"
+      - "agents/**/*.mts"
+      - "agents/**/*.cts"
+      - "agents/**/*.js"
+      - "agents/**/*.mjs"
+      - "agents/**/*.cjs"
+      - "agents/**/*.ax"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  axon-contained-gate:
+    name: "@[contained] Capability-Diff & SARIF Gate"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Axon Capability-Diff CI Gate
+        id: gate
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 tools/axon_contained/axon_ci_gate.py \
+            --repo . \
+            --base "origin/${BASE_REF}" \
+            --head HEAD \
+            --include-prefix "contained/,agents/" \
+            --sarif axon-contained.sarif \
+            --markdown axon-contained-pr.md \
+            --receipt axon-contained-receipt.json
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('axon-contained.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: axon-contained.sarif
+
+      - name: Enforce Gate Status
+        if: steps.gate.outcome != 'success'
+        run: |
+          [ -f axon-contained-pr.md ] && cat axon-contained-pr.md
+          exit 1

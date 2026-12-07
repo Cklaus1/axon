@@ -1,0 +1,73 @@
+{
+  "title": "Axon + CERE + Loopgate — Production Stack Overview",
+  "uid": "axon-cere-loopgate-prod",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["axon", "cere", "loopgate", "rsi"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "gauge",
+      "title": "Loopgate Local Resolution Ratio",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "loopgate_local_resolution_ratio", "refId": "A"}]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "CERE Speculative Decode Eff Tok/Step",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "cere_spec_eff_tokens_per_step", "refId": "A"}]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Axon CompileBench 5-Lang Geomean",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "axon_compilebench_geomean_speedup", "refId": "A"}]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Golden Invariant: WrongAcc == 0",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "axon_superopt_wrong_acc_zero", "refId": "A"}]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "CERE GPU Free VRAM Headroom (MiB)",
+      "gridPos": {"x": 0, "y": 6, "w": 12, "h": 8},
+      "targets": [{"expr": "cere_gpu_vram_free_mib", "legendFormat": "GPU {{gpu}} ({{name}})", "refId": "A"}]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "CERE GPU Compute Utilization (%)",
+      "gridPos": {"x": 12, "y": 6, "w": 12, "h": 8},
+      "targets": [{"expr": "cere_gpu_utilization_pct", "legendFormat": "GPU {{gpu}}", "refId": "A"}]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Pinned KV-Cache Prefixes",
+      "gridPos": {"x": 0, "y": 14, "w": 8, "h": 5},
+      "targets": [{"expr": "cere_kv_pinned_prefixes_total", "refId": "A"}]
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Pinned KV-Cache Tokens",
+      "gridPos": {"x": 8, "y": 14, "w": 8, "h": 5},
+      "targets": [{"expr": "cere_kv_pinned_tokens_total", "refId": "A"}]
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "HarnessBench Pass@1",
+      "gridPos": {"x": 16, "y": 14, "w": 8, "h": 5},
+      "targets": [{"expr": "axon_harnessbench_pass_at_1", "refId": "A"}]
+    }
+  ]
+}

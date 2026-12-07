@@ -56,6 +56,9 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("repo_lora_ablation_selftest", [sys.executable, "repo_lora_ablation_eval.py", "--self-test"]),
     ("axon_spec_decode_bench_selftest", [sys.executable, "axon_spec_decode_bench.py", "--self-test"]),
     ("axon_meta_contracts_selftest", [sys.executable, "axon_meta_contracts.py", "--self-test"]),
+    ("axon_contained_selftest", [sys.executable, str(THIS_DIR.parent / "axon_contained" / "axon_contained.py"), "--self-test"]),
+    ("axon_mcp_server_selftest", [sys.executable, str(THIS_DIR.parent / "axon_contained" / "axon_mcp_server.py"), "--self-test"]),
+    ("axon_ci_gate_selftest", [sys.executable, str(THIS_DIR.parent / "axon_contained" / "axon_ci_gate.py"), "--self-test"]),
     ("axon_anchor_parity_check", [sys.executable, "-c", "import subprocess; from pathlib import Path; import axon_rsi_dispatch as a; p=Path('rsi_smoke_all.py'); assert not Path('/usr/local/bin/axon-anchor').is_file() or a.extract_symbol_anchors(p, 10) == subprocess.check_output(['/usr/local/bin/axon-anchor', str(p), '10'], text=True).splitlines()"]),
     ("warm_weightlab_syntax_and_imports", [sys.executable, "-c", "import ast; src=open('warm_weightlab_daemon.py').read(); ast.parse(src); assert 'from datetime import datetime, timezone' in src"]),
 ]
