@@ -16,6 +16,7 @@ pub mod gpu_backend;
 pub mod llm_proposer;
 pub mod lockfile;
 pub mod profiler;
+pub mod sass_ctrl_opt;
 pub mod synth;
 pub mod ticket;
 pub mod verify;
@@ -39,6 +40,10 @@ pub use lockfile::{
     LockEntry, LockfileError, SuperoptDapoPair, SuperoptLockfile, DEFAULT_SUPEROPT_DAPO_OUT,
 };
 pub use profiler::{benchmark_abba, profile_kernel, profile_source, AbbaConfig, AbbaResult, ProfileReport};
+pub use sass_ctrl_opt::{
+    audit_cubin_sass, patch_cubin_control_codes, CubinAudit, CubinKernelSection, SassControlCode,
+    SassCtrlStrategy, SassPatchReport,
+};
 pub use synth::{Candidate, DeterministicSynthesizer};
 pub use ticket::{
     load_tickets_jsonl, parse_tickets_jsonl, sha256_hex, write_tickets_jsonl, ExperimentTicket,

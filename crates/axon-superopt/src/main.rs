@@ -6,6 +6,7 @@ use axon_superopt::gpu_backend::{
 use axon_superopt::llm_proposer::{LlmProposerConfig, DEFAULT_LOOPGATE_TEE_URL};
 use axon_superopt::lockfile::{SuperoptLockfile, DEFAULT_SUPEROPT_DAPO_OUT};
 use axon_superopt::profiler::{benchmark_abba, AbbaConfig};
+use axon_superopt::sass_ctrl_opt::{audit_cubin_sass, patch_cubin_control_codes, SassCtrlStrategy};
 use axon_superopt::ticket::{KernelSignature, SourceLang};
 use axon_superopt::verify::{verify_kernels, VerifyConfig};
 use clap::{Parser, Subcommand};
@@ -110,6 +111,25 @@ enum Commands {
         /// Output full structured JSON plan to stdout.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Pure-Rust ELF64 `.cubin` 128-bit SASS 23-bit control-code audit (ZERO `objdump`/`readelf`).
+    SassAudit {
+        /// Path to NVIDIA `.cubin` binary.
+        cubin: PathBuf,
+    },
+    /// Patch 23-bit SASS scheduling control codes inside a `.cubin` (never touches opcode/operand bits).
+    SassPatch {
+        /// Path to input NVIDIA `.cubin` binary.
+        cubin: PathBuf,
+        /// Strategy: yield_on_long_stall | no_yield_tight_alu | sched_ext_on_independent | tighten_stall_by_one
+        #[arg(long, default_value = "sched_ext_on_independent")]
+        strategy: String,
+        /// Optional substring filter for kernel name.
+        #[arg(long)]
+        kernel: Option<String>,
+        /// Output patched `.cubin` path.
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -343,6 +363,39 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        Commands::SassAudit { cubin } => {
+            let bytes = fs::read(&cubin)?;
+            let audit = audit_cubin_sass(&bytes).map_err(std::io::Error::other)?;
+            println!("{}", serde_json::to_string_pretty(&audit)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SassPatch {
+            cubin,
+            strategy,
+            kernel,
+            output,
+        } => {
+            let strat = match strategy.as_str() {
+                "yield_on_long_stall" => SassCtrlStrategy::YieldOnLongStall,
+                "no_yield_tight_alu" => SassCtrlStrategy::NoYieldTightAlu,
+                "sched_ext_on_independent" => SassCtrlStrategy::SchedExtOnIndependent,
+                "tighten_stall_by_one" => SassCtrlStrategy::TightenStallByOne,
+                other => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown SASS control-code strategy '{other}'"),
+                    )
+                    .into());
+                }
+            };
+            let bytes = fs::read(&cubin)?;
+            let (patched, reports) =
+                patch_cubin_control_codes(&bytes, strat, kernel.as_deref())
+                    .map_err(std::io::Error::other)?;
+            fs::write(&output, &patched)?;
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

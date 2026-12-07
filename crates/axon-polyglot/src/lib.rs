@@ -11,6 +11,10 @@ pub mod loader;
 pub mod lto;
 pub mod meta_bridge;
 pub mod meta_build_driver;
+pub mod native_c_pp;
+pub mod native_elf64;
+pub mod native_ptx;
+pub mod native_x86_64;
 pub mod nvptx_emit;
 pub mod tier3a_outline;
 pub mod tier3b_closed_world;
@@ -79,4 +83,10 @@ pub use meta_build_driver::{
 pub use nvptx_emit::{
     compile_module_to_ptx, emit_nvptx_llvm_ir, verify_ptx_with_ptxas, PtxArtifact,
     PtxVerificationStats,
+};
+pub use native_c_pp::{parse_c_to_poly_module, preprocess_c};
+pub use native_elf64::{build_static_elf64_bytes, write_static_elf64, ZeroLegacyReceipt};
+pub use native_ptx::{emit_direct_ptx, DirectPtxArtifact};
+pub use native_x86_64::{
+    compile_module_to_x86_64, optimize_poly_module, NativeJitModule, NativeX86Artifact,
 };

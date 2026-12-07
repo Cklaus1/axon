@@ -5,12 +5,13 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, compile_python_program, compile_rust_workspace,
-    compile_typescript_program, discover_c_project_in_dir, emit_llvm_ir, find_workspace_root,
-    gc_cache, inspect_cache, optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto,
-    resolve_cargo_manifest, verify_ptx_with_ptxas, BuildUnitSpec, FullProgramOptions, LtoConfig,
-    LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph, MetaExecStep, PolyModule, PolyglotError,
-    SourceUnit,
+    compile_module_to_ptx, compile_module_to_x86_64, compile_python_program,
+    compile_rust_workspace, compile_typescript_program, discover_c_project_in_dir, emit_direct_ptx,
+    emit_llvm_ir, find_workspace_root, gc_cache, inspect_cache,
+    optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto, parse_c_to_poly_module,
+    resolve_cargo_manifest, verify_ptx_with_ptxas, write_static_elf64, BuildUnitSpec,
+    FullProgramOptions, LtoConfig, LtoMode, LtoPipeline, MetaBuildDriver, MetaBuildGraph,
+    MetaExecStep, PolyModule, PolyglotError, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -270,6 +271,42 @@ enum Commands {
     /// Inspect an existing compiled .so for exported symbols and cross-language LTO inlining
     Inspect {
         so_path: PathBuf,
+    },
+
+    /// Zero-Legacy AI Compiler: compile .py / .ts / .c / .json directly to a static x86_64 ELF64
+    /// binary with ZERO LLVM, ZERO clang, ZERO lld, ZERO glibc, and ZERO python3/bun subprocesses
+    ZeroBuild {
+        /// Input source files (.py, .ts, .c, .json)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Output static ELF64 executable path
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Entry function name (defaults to `main`)
+        #[arg(long, default_value = "main")]
+        entry: String,
+
+        /// Print the integer return value to stdout via raw Linux SYS_write (zero libc)
+        #[arg(long)]
+        print_i64: bool,
+    },
+
+    /// Zero-Legacy Direct PTX: compile .py / .ts / .c / .json straight to NVIDIA PTX 8.7 (`sm_120`)
+    /// with ZERO LLVM and ZERO `llc`
+    ZeroPtx {
+        /// Input source files (.py, .ts, .c, .json)
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Target SM architecture (default: sm_120 Blackwell)
+        #[arg(long, default_value = "sm_120")]
+        sm: String,
+
+        /// Optional output .ptx file path (prints to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -858,6 +895,65 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     let insns = report.instruction_counts.get(func).copied().unwrap_or(0);
                     println!("  fn {func}: {insns} x86_64 insns, remaining calls = {calls:?}");
                 }
+            }
+        }
+        Commands::ZeroBuild {
+            inputs,
+            output,
+            entry,
+            print_i64,
+        } => {
+            let mut merged = PolyModule::new("axon_zero_legacy");
+            for p in &inputs {
+                match SourceUnit::from_file(p)? {
+                    SourceUnit::Python { name, source } => {
+                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
+                    }
+                    SourceUnit::TypeScript { name, source } => {
+                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::C { name, source } => {
+                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
+                    }
+                    SourceUnit::PolyIr(m) => merged.merge(m),
+                    other => {
+                        return Err(PolyglotError::LinkError(format!(
+                            "zero-build currently supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            let art = compile_module_to_x86_64(&merged)?;
+            let receipt = write_static_elf64(&art, &entry, &output, print_i64)?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
+        Commands::ZeroPtx { inputs, sm, output } => {
+            let mut merged = PolyModule::new("axon_zero_ptx");
+            for p in &inputs {
+                match SourceUnit::from_file(p)? {
+                    SourceUnit::Python { name, source } => {
+                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
+                    }
+                    SourceUnit::TypeScript { name, source } => {
+                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::C { name, source } => {
+                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
+                    }
+                    SourceUnit::PolyIr(m) => merged.merge(m),
+                    other => {
+                        return Err(PolyglotError::LinkError(format!(
+                            "zero-ptx supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            let art = emit_direct_ptx(&merged, &sm)?;
+            if let Some(out) = output {
+                fs::write(&out, &art.ptx_text)?;
+                println!("{}", serde_json::to_string_pretty(&art)?);
+            } else {
+                println!("{}", art.ptx_text);
             }
         }
     }
