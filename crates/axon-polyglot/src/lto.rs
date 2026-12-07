@@ -1041,6 +1041,7 @@ impl LtoPipeline {
         };
 
         if let Some(rs_main) = rust_entry_path {
+            let main_src = fs::read_to_string(&rs_main).unwrap_or_default();
             let mut rustc_cmd = Command::new(&self.config.rustc_path);
             rustc_cmd
                 .arg("--edition=2021")
@@ -1049,6 +1050,21 @@ impl LtoPipeline {
                 .arg(format!("opt-level={}", self.config.opt_level.min(3)));
             if self.config.march_native {
                 rustc_cmd.arg("-C").arg("target-cpu=native");
+            }
+            if self.config.opt_level >= 3 {
+                rustc_cmd.arg("-C").arg("codegen-units=1");
+                match self.config.lto_mode {
+                    LtoMode::Full => {
+                        rustc_cmd.arg("-C").arg("lto=fat");
+                    }
+                    LtoMode::Thin => {
+                        rustc_cmd.arg("-C").arg("lto=thin");
+                    }
+                    LtoMode::None => {}
+                }
+                if self.config.lto_mode != LtoMode::None {
+                    rustc_cmd.arg("-C").arg("strip=symbols");
+                }
             }
             // `#2` Cargo-free external crate resolution from `--rlib-dir` pools & explicit `--extern`
             let mut resolved_externs: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -1066,7 +1082,7 @@ impl LtoPipeline {
                 }
                 resolved_externs.insert(cname.clone(), rlib.clone());
             }
-            let main_src = fs::read_to_string(&rs_main).unwrap_or_default();
+            let mut linked_externs = 0usize;
             for (cname, rlib) in &resolved_externs {
                 // Only pass `--extern` for crates explicitly requested or referenced in source
                 // to keep rustc invocation fast and avoid pulling unrelated deps.
@@ -1075,10 +1091,17 @@ impl LtoPipeline {
                     || main_src.contains(&format!("use {cname}"))
                     || main_src.contains(&format!("extern crate {cname}"));
                 if explicit || mentioned {
+                    linked_externs += 1;
                     rustc_cmd
                         .arg("--extern")
                         .arg(format!("{cname}={}", rlib.display()));
                 }
+            }
+            if self.config.opt_level >= 3
+                && linked_externs == 0
+                && !main_src.contains("catch_unwind")
+            {
+                rustc_cmd.arg("-C").arg("panic=abort");
             }
             rustc_cmd.arg(&rs_main).arg("-o").arg(output_bin);
 

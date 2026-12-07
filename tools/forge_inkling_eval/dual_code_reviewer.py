@@ -256,22 +256,33 @@ def _call_local_fusen_reviewer(
         msg = ((doc.get("choices") or [{}])[0].get("message") or {})
         raw_content = str(msg.get("content") or "").strip()
         raw_reason = str(msg.get("reasoning_content") or "").strip()
-        raw_text = raw_content or raw_reason
-        cleaned = _THINK_RE.sub("", raw_text).strip()
-        final_text = cleaned or raw_text
-        return final_text, _extract_verdict_clean(final_text), str(doc.get("model") or model)
+        if raw_content:
+            cleaned = _THINK_RE.sub("", raw_content).strip()
+            final_text = cleaned or raw_content
+            return final_text, _extract_verdict_clean(final_text), str(doc.get("model") or model)
+        # Empty content means thinking truncated before answer: never parse echoed rubric from reasoning_content
+        return raw_reason, ndv.VERDICT_WARN, str(doc.get("model") or model)
 
     try:
         text, verdict, used_model = _invoke(
             clipped_diff,
-            "Be brief (<=6 lines, no chain-of-thought). Always end with standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
+            (
+                "Be brief (<=6 lines, no chain-of-thought). Only output VERDICT: CHANGES_REQUESTED if you cite a "
+                "concrete blocking correctness, security, data-loss, or safety-invariant bug in the diff (or "
+                "VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff truncation; "
+                "if VERIFY_OK=TRUE and no concrete blocking bug is found, state 'No blocking issues.' and end with "
+                "VERDICT: APPROVE."
+            ),
             768,
         )
         if not text or verdict == ndv.VERDICT_WARN:
             # 1 fast concise retry with generous token headroom so local Qwen never clips before VERDICT
             retry_text, retry_verdict, retry_model = _invoke(
                 diff_text[:3500],
-                "Do not think step by step. Output 2 concise lines then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.",
+                (
+                    "Do not think step by step. Output 1-2 concise lines citing a concrete blocking bug (or 'No blocking "
+                    "issues.' if none) then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
+                ),
                 1024,
             )
             if retry_text and (retry_verdict != ndv.VERDICT_WARN or not text):

@@ -88,6 +88,7 @@ def balance_train_examples(train_rows: list[dict[str, Any]]) -> list[dict[str, A
     """Deterministically oversample minority APPROVE/CHANGES_REQUESTED class in train split only (interleaved)."""
     pos = [r for r in train_rows if r.get("neon_verdict") == "APPROVE"]
     neg = [r for r in train_rows if r.get("neon_verdict") == "CHANGES_REQUESTED"]
+    other = [r for r in train_rows if r.get("neon_verdict") not in ("APPROVE", "CHANGES_REQUESTED")]
     if not pos or not neg or len(pos) == len(neg):
         return list(train_rows)
     target = max(len(pos), len(neg))
@@ -97,6 +98,7 @@ def balance_train_examples(train_rows: list[dict[str, Any]]) -> list[dict[str, A
     for p, n in zip(pos_bal, neg_bal):
         out.append(p)
         out.append(n)
+    out.extend(other)
     return out
 
 
@@ -314,11 +316,13 @@ class _SelfTest(unittest.TestCase):
                 {"neon_verdict": "CHANGES_REQUESTED", "prompt": "b", "chosen": "y"},
                 {"neon_verdict": "CHANGES_REQUESTED", "prompt": "c", "chosen": "z"},
                 {"neon_verdict": "APPROVE", "prompt": "d", "chosen": "ok"},
+                {"neon_verdict": "WARN", "prompt": "e", "chosen": "note"},
             ]
             bal = balance_train_examples(imbalanced)
-            self.assertEqual(len(bal), 6)
+            self.assertEqual(len(bal), 7)
             self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "APPROVE"), 3)
             self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "CHANGES_REQUESTED"), 3)
+            self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "WARN"), 1)
 
 
 def main(argv: list[str] | None = None) -> int:

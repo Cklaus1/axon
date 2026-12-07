@@ -51,11 +51,25 @@ def load_jev_calibration(served_dir: Path = DEFAULT_SERVED_DIR) -> dict[str, Any
         return None
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(doc, dict) and isinstance(doc.get("temperature"), (int, float)) and isinstance(doc.get("label_bias"), list):
-            return doc
+        if not isinstance(doc, dict):
+            return None
+        temp = doc.get("temperature")
+        bias = doc.get("label_bias")
+        if (
+            isinstance(temp, bool)
+            or not isinstance(temp, (int, float))
+            or not math.isfinite(float(temp))
+            or float(temp) <= 0.0
+            or not isinstance(bias, list)
+            or not all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+                for v in bias
+            )
+        ):
+            return None
+        return doc
     except Exception:
         return None
-    return None
 
 
 def _run_via_unix_socket(
@@ -436,9 +450,29 @@ def decide_cascade(
     served_dir: Path = DEFAULT_SERVED_DIR,
     device: str = "cpu",
     max_tokens: int = 256,
+    allow_venv_bridge: bool = True,
 ) -> dict[str, Any]:
     """2-stage JEPA -> Jev -> Escalate cascade (0 generated tokens on both fast stages)."""
     axon_sm.assert_gpu0_only(device)
+    if not _torch_available() and allow_venv_bridge and (served_dir / model_type).exists():
+        bridged = _run_via_torch_venv(
+            {
+                "op": "cascade",
+                "model_type": model_type,
+                "text": text[:2048],
+                "candidate_labels": candidate_labels,
+                "jepa_confidence_threshold": jepa_confidence_threshold,
+                "jev_confidence_threshold": jev_confidence_threshold,
+                "temperature": temperature,
+                "label_bias": label_bias,
+                "use_calibration": use_calibration,
+                "served_dir": str(served_dir),
+                "device": device,
+                "max_tokens": max_tokens,
+            }
+        )
+        if bridged is not None:
+            return bridged
     t0 = time.perf_counter()
     s1 = classify_content_decision(model_type, text, served_dir=served_dir, device=device, max_tokens=max_tokens)
     if not s1.get("available"):
@@ -656,6 +690,14 @@ class _SelfTest(unittest.TestCase):
             cal = load_jev_calibration(Path(td))
             self.assertIsNotNone(cal)
             self.assertAlmostEqual(float(cal["temperature"]), 1.25)
+            # Reject bool / non-positive / non-finite calibration values fail-closed
+            for bad in (
+                {"temperature": True, "label_bias": [0.1, -0.1]},
+                {"temperature": -1.0, "label_bias": [0.1, -0.1]},
+                {"temperature": 1.0, "label_bias": [False, 0.1]},
+            ):
+                (Path(td) / "jev_calibration.json").write_text(json.dumps(bad), encoding="utf-8")
+                self.assertIsNone(load_jev_calibration(Path(td)))
             ping = _handle_rpc_payload({"op": "ping"}, default_served_dir=Path(td))
             self.assertTrue(ping.get("ok"))
 
@@ -751,6 +793,22 @@ def _handle_rpc_payload(req: dict[str, Any], *, default_served_dir: Path = DEFAU
             served_dir=sdir,
             device=dev,
             complex_threshold_nll=float(req.get("complex_threshold_nll", 2.8)),
+            allow_venv_bridge=False,
+        )
+    if op == "cascade":
+        cands = req.get("candidate_labels")
+        return decide_cascade(
+            str(req.get("model_type") or "axon-small-router"),
+            str(req.get("text", "")),
+            [str(x) for x in cands] if isinstance(cands, list) else None,
+            jepa_confidence_threshold=float(req.get("jepa_confidence_threshold", 0.90)),
+            jev_confidence_threshold=float(req.get("jev_confidence_threshold", 0.70)),
+            temperature=req.get("temperature"),
+            label_bias=req.get("label_bias"),
+            use_calibration=bool(req.get("use_calibration", True)),
+            served_dir=sdir,
+            device=dev,
+            max_tokens=int(req.get("max_tokens", 256)),
             allow_venv_bridge=False,
         )
     if op == "ping":
