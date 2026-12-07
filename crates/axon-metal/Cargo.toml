@@ -1,0 +1,15 @@
+[package]
+name = "axon-metal"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Axon Metal v0.3: AI- & RSI-Native Typed Hardware ISA IR, V1-V15 Static Verifier, CuTe Layout Algebra, Machine File Admission, and Zero-LLVM Multi-Target Emitters (x86_64, gfx1151, sm_120, sm_100a)"
+
+[dependencies]
+axon-polyglot = { path = "../axon-polyglot" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"

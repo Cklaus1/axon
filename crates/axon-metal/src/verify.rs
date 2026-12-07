@@ -1,0 +1,1478 @@
+//! Axon Metal v0.3 Static Verifier (`V1–V15`).
+//!
+//! Purely static, fail-closed verification (zero runtime oracles in `V1–V15`) returning
+//! structured `(rule, node_id, message)` diagnostics for human/AI/RSI repair loops.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{MetalError, Result};
+use crate::ir::{
+    AddrSpace, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, PinSpec, RegClass,
+    ScalarType, TokenKind,
+};
+use crate::layout::verify_phase_bank_conflicts;
+use crate::machine::{MachineFile, StaticResourceSummary};
+use crate::spec::{lower_memory_model, select_op_spec};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuleId {
+    V1,
+    V2,
+    V3,
+    V4,
+    V5,
+    V6,
+    V7,
+    V8,
+    V9,
+    V10,
+    V11,
+    V12,
+    V13,
+    V14,
+    V15,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyDiagnostic {
+    pub rule: RuleId,
+    pub kernel: String,
+    pub node_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub passed: bool,
+    pub post_isel: bool,
+    pub diagnostics: Vec<VerifyDiagnostic>,
+    pub resources: BTreeMap<String, StaticResourceSummary>,
+}
+
+/// Verify a `MetalModule` against all 15 static rules (`V1–V15`).
+pub fn verify_module(
+    module: &MetalModule,
+    machine_override: Option<&MachineFile>,
+    post_isel: bool,
+) -> VerifyReport {
+    let mut diagnostics = Vec::new();
+    let mut resources = BTreeMap::new();
+    for k in &module.kernels {
+        let machine = machine_override
+            .cloned()
+            .or_else(|| k.machine.as_deref().and_then(MachineFile::from_preset))
+            .unwrap_or_else(|| MachineFile::for_target(k.target));
+        let res = verify_kernel(k, &machine, post_isel, &mut diagnostics);
+        resources.insert(k.name.clone(), res);
+    }
+    VerifyReport {
+        passed: diagnostics.is_empty(),
+        post_isel,
+        diagnostics,
+        resources,
+    }
+}
+
+/// Fail-closed helper returning `Err(MetalError::VerificationFailed(..))` on any diagnostic.
+pub fn verify_module_strict(
+    module: &MetalModule,
+    machine_override: Option<&MachineFile>,
+    post_isel: bool,
+) -> Result<VerifyReport> {
+    let rep = verify_module(module, machine_override, post_isel);
+    if !rep.passed {
+        return Err(MetalError::VerificationFailed(
+            rep.diagnostics.len(),
+            rep.diagnostics,
+        ));
+    }
+    Ok(rep)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvxState {
+    Clean,
+    Dirty,
+}
+
+#[derive(Clone)]
+struct VerifyEnv {
+    /// Defined SSA value id -> (MetalType, RegClass, is_secret)
+    vals: HashMap<String, (MetalType, RegClass, bool)>,
+    /// Live unconsumed tokens -> (TokenKind, guarded_value_id_if_any)
+    live_tokens: BTreeMap<String, (TokenKind, Option<String>)>,
+    /// Values currently pending on an unconsumed token (value_id -> token_name)
+    pending_vals: HashMap<String, String>,
+    /// Tainted memory base pointers (when a secret is stored to a base, loads from it inherit secret taint!)
+    secret_mem_bases: HashSet<String>,
+    /// Pinned physical registers in current lexical scope (reg_name -> value_id)
+    pinned_regs: HashMap<String, String>,
+    /// x86_64 AVX upper-YMM CFG typestate (`V8`)
+    avx_state: AvxState,
+    /// Depth inside divergent `mask` / `while.mask` blocks (`V6`)
+    in_mask_depth: usize,
+    /// Depth inside wave-uniform `loop` blocks
+    in_loop_depth: usize,
+    /// Loop-carried `iter_tokens` for innermost loop
+    loop_iter_tokens: Option<BTreeSet<String>>,
+    /// Hardware counters for resource accounting (`V13`)
+    vgpr_used: u32,
+    sgpr_used: u32,
+    required_features: BTreeSet<String>,
+}
+
+impl VerifyEnv {
+    fn new() -> Self {
+        Self {
+            vals: HashMap::new(),
+            live_tokens: BTreeMap::new(),
+            pending_vals: HashMap::new(),
+            secret_mem_bases: HashSet::new(),
+            pinned_regs: HashMap::new(),
+            avx_state: AvxState::Clean,
+            in_mask_depth: 0,
+            in_loop_depth: 0,
+            loop_iter_tokens: None,
+            vgpr_used: 0,
+            sgpr_used: 0,
+            required_features: BTreeSet::new(),
+        }
+    }
+
+    fn token_keys(&self) -> BTreeSet<String> {
+        self.live_tokens.keys().cloned().collect()
+    }
+}
+
+fn push_diag(
+    diags: &mut Vec<VerifyDiagnostic>,
+    rule: RuleId,
+    kernel: &str,
+    node_id: &str,
+    msg: impl Into<String>,
+) {
+    diags.push(VerifyDiagnostic {
+        rule,
+        kernel: kernel.to_string(),
+        node_id: node_id.to_string(),
+        message: msg.into(),
+    });
+}
+
+fn parse_reg_index(name: &str) -> Option<(&str, u32)> {
+    let idx = name.find(|c: char| c.is_ascii_digit())?;
+    let prefix = &name[..idx];
+    let num: u32 = name[idx..].parse().ok()?;
+    Some((prefix, num))
+}
+
+fn verify_kernel(
+    k: &MetalKernel,
+    machine: &MachineFile,
+    post_isel: bool,
+    diags: &mut Vec<VerifyDiagnostic>,
+) -> StaticResourceSummary {
+    let mut env = VerifyEnv::new();
+
+    // V13: Machine ISA match + static capacity checks
+    if k.target != machine.isa {
+        push_diag(
+            diags,
+            RuleId::V13,
+            &k.name,
+            "<header>",
+            format!(
+                "kernel target `{}` does not match MachineFile ISA `{}`",
+                k.target.as_str(),
+                machine.isa.as_str()
+            ),
+        );
+    }
+    if k.lds_bytes > machine.lds_bytes_per_wg {
+        push_diag(
+            diags,
+            RuleId::V13,
+            &k.name,
+            "<header>",
+            format!(
+                "declared lds_bytes ({}) exceeds MachineFile lds_bytes_per_wg ({})",
+                k.lds_bytes, machine.lds_bytes_per_wg
+            ),
+        );
+    }
+    if k.tmem_bytes > 0 {
+        env.required_features.insert("tmem".into());
+        if !machine.has_feature("tmem") || k.tmem_bytes > machine.tmem_bytes_per_cta {
+            push_diag(
+                diags,
+                RuleId::V13,
+                &k.name,
+                "<header>",
+                format!(
+                    "tmem_bytes ({}) rejected on `{}` (machine tmem_bytes_per_cta={}, has_tmem={})",
+                    k.tmem_bytes,
+                    machine.node,
+                    machine.tmem_bytes_per_cta,
+                    machine.has_feature("tmem")
+                ),
+            );
+        }
+    }
+    for feat in &k.features {
+        env.required_features.insert(feat.clone());
+        if !machine.has_feature(feat) {
+            push_diag(
+                diags,
+                RuleId::V13,
+                &k.name,
+                "<header>",
+                format!(
+                    "required feature `{feat}` not supported by MachineFile `{}`",
+                    machine.node
+                ),
+            );
+        }
+    }
+
+    // Bind parameters and check V3/V13/V14/V15 on parameter types & pins
+    let mut kernarg_max: u32 = 0;
+    for p in &k.params {
+        let is_sec = p.ty.is_secret();
+        if k.constant_time && is_sec && p.ty.is_float() {
+            push_diag(
+                diags,
+                RuleId::V15,
+                &k.name,
+                &p.name,
+                "floating-point secret<f16|bf16|f32|f64> parameter is forbidden under constant_time (subnormal timing hazard)",
+            );
+        }
+        if let MetalType::Ptr {
+            space,
+            residency,
+            layout,
+            ..
+        } = p.ty.strip_secret()
+        {
+            if *space == AddrSpace::Tmem && !machine.has_feature("tmem") {
+                push_diag(
+                    diags,
+                    RuleId::V13,
+                    &k.name,
+                    &p.name,
+                    format!("ptr<tmem> rejected on `{}` (no TMEM hardware)", machine.node),
+                );
+            }
+            if let Some(res) = residency {
+                if !res.is_accessible_by(k.target) {
+                    push_diag(
+                        diags,
+                        RuleId::V13,
+                        &k.name,
+                        &p.name,
+                        format!(
+                            "residency `{}` is not accessible from target `{}`",
+                            res.domain_key(),
+                            k.target.as_str()
+                        ),
+                    );
+                }
+            }
+            if let Some(lay) = layout {
+                if let Err(e) = lay.validate() {
+                    push_diag(diags, RuleId::V14, &k.name, &p.name, e.to_string());
+                }
+            }
+        }
+        if let Some(pin) = &p.pin {
+            match pin {
+                PinSpec::Reg(r) => {
+                    check_reg_pin(k, &p.name, r, &p.ty, p.class, &mut env, diags);
+                }
+                PinSpec::Kernarg(off) => {
+                    let sz = p.ty.byte_size().max(4);
+                    if off % 4 != 0 || (sz >= 8 && off % 8 != 0) {
+                        push_diag(
+                            diags,
+                            RuleId::V13,
+                            &k.name,
+                            &p.name,
+                            format!("kernarg offset {off} misaligned for {sz}-byte param"),
+                        );
+                    }
+                    kernarg_max = kernarg_max.max(off.saturating_add(sz));
+                }
+                PinSpec::Stack(_) => {}
+            }
+        }
+        match p.class {
+            RegClass::Vgpr => env.vgpr_used += (p.ty.byte_size().div_ceil(4)).max(1),
+            RegClass::Sgpr => env.sgpr_used += (p.ty.byte_size().div_ceil(4)).max(1),
+            _ => {}
+        }
+        env.vals.insert(p.name.clone(), (p.ty.clone(), p.class, is_sec));
+    }
+
+    // Walk body
+    verify_block(k, machine, post_isel, &k.body, &mut env, diags);
+
+    // End-of-kernel / end-of-function checks:
+    // V4 / V10: All async tokens must be drained before exit (`vmcnt`, `vscnt`, `lgkmcnt`, `mbar`, `aql`)
+    if !env.live_tokens.is_empty() {
+        let leaked: Vec<String> = env.live_tokens.keys().cloned().collect();
+        let rule = if k.target == crate::ir::TargetArch::Gfx1151 {
+            RuleId::V10
+        } else {
+            RuleId::V4
+        };
+        push_diag(
+            diags,
+            rule,
+            &k.name,
+            "<exit>",
+            format!("unconsumed async resource token(s) at kernel/function exit: {leaked:?}"),
+        );
+    }
+
+    // V8: On x86_64, `avx_upper_dirty` must be Clean at return unless return type itself is a 256/512b vector
+    if k.target == crate::ir::TargetArch::X86_64
+        && env.avx_state == AvxState::Dirty
+        && k.ret_type.byte_size() < 32
+    {
+        push_diag(
+            diags,
+            RuleId::V8,
+            &k.name,
+            "<exit>",
+            "avx_upper_dirty is Dirty at non-vector exit: emit `vzeroupper` before return",
+        );
+    }
+
+    // V10 / V13: Rounded register limits & occupancy check
+    let rounded_vgprs = machine.round_vgprs(env.vgpr_used.max(1));
+    if let Some(lim) = k.vgpr_limit {
+        if rounded_vgprs > lim {
+            push_diag(
+                diags,
+                RuleId::V10,
+                &k.name,
+                "<exit>",
+                format!("rounded VGPR count ({rounded_vgprs}) exceeds vgpr_limit ({lim})"),
+            );
+        }
+    }
+    if rounded_vgprs > machine.max_vgpr_per_wave {
+        push_diag(
+            diags,
+            RuleId::V13,
+            &k.name,
+            "<exit>",
+            format!(
+                "rounded VGPR count ({rounded_vgprs}) exceeds MachineFile max_vgpr_per_wave ({})",
+                machine.max_vgpr_per_wave
+            ),
+        );
+    }
+    if let Some(lim) = k.sgpr_limit {
+        if env.sgpr_used > lim {
+            push_diag(
+                diags,
+                RuleId::V10,
+                &k.name,
+                "<exit>",
+                format!("SGPR count ({}) exceeds sgpr_limit ({lim})", env.sgpr_used),
+            );
+        }
+    }
+    if env.sgpr_used > machine.max_sgpr_per_wave {
+        push_diag(
+            diags,
+            RuleId::V13,
+            &k.name,
+            "<exit>",
+            format!(
+                "SGPR count ({}) exceeds MachineFile max_sgpr_per_wave ({})",
+                env.sgpr_used, machine.max_sgpr_per_wave
+            ),
+        );
+    }
+
+    StaticResourceSummary {
+        rounded_vgprs,
+        sgprs: env.sgpr_used,
+        lds_bytes: k.lds_bytes,
+        tmem_bytes: k.tmem_bytes,
+        kernarg_bytes: kernarg_max,
+        required_features: env.required_features.into_iter().collect(),
+    }
+}
+
+fn check_reg_pin(
+    k: &MetalKernel,
+    val_id: &str,
+    reg_name: &str,
+    ty: &MetalType,
+    class: RegClass,
+    env: &mut VerifyEnv,
+    diags: &mut Vec<VerifyDiagnostic>,
+) {
+    if let Some(prev) = env.pinned_regs.get(reg_name) {
+        push_diag(
+            diags,
+            RuleId::V3,
+            &k.name,
+            val_id,
+            format!("pinned register `{reg_name}` collides with live binding `{prev}`"),
+        );
+    } else {
+        env.pinned_regs.insert(reg_name.to_string(), val_id.to_string());
+    }
+    // GFX11 SGPR pair/quad alignment check (`V3`)
+    if k.target == crate::ir::TargetArch::Gfx1151 && class == RegClass::Sgpr && ty.byte_size() >= 8 {
+        if let Some(("s", idx)) = parse_reg_index(reg_name) {
+            let align = if ty.byte_size() >= 16 { 4 } else { 2 };
+            if idx % align != 0 {
+                push_diag(
+                    diags,
+                    RuleId::V3,
+                    &k.name,
+                    val_id,
+                    format!(
+                        "gfx1151 {}-byte SGPR tuple `{reg_name}` must be {align}-SGPR aligned",
+                        ty.byte_size()
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn check_use(
+    k: &MetalKernel,
+    node_id: &str,
+    use_id: &str,
+    env: &VerifyEnv,
+    diags: &mut Vec<VerifyDiagnostic>,
+) -> Option<(MetalType, RegClass, bool)> {
+    // V4: Pending async RAW hazard check
+    if let Some(tok) = env.pending_vals.get(use_id) {
+        push_diag(
+            diags,
+            RuleId::V4,
+            &k.name,
+            node_id,
+            format!("RAW hazard: reading `{use_id}` while async token `{tok}` is unconsumed"),
+        );
+    }
+    match env.vals.get(use_id) {
+        Some(info) => Some(info.clone()),
+        None => {
+            push_diag(
+                diags,
+                RuleId::V1,
+                &k.name,
+                node_id,
+                format!("use of undefined or non-dominating SSA value `{use_id}`"),
+            );
+            None
+        }
+    }
+}
+
+fn verify_block(
+    k: &MetalKernel,
+    machine: &MachineFile,
+    post_isel: bool,
+    nodes: &[MetalNode],
+    env: &mut VerifyEnv,
+    diags: &mut Vec<VerifyDiagnostic>,
+) {
+    for node in nodes {
+        let spec = select_op_spec(k.target, &node.op);
+
+        // V12: Static SASS sched(...) field legality (purely static, zero runtime checks!)
+        if let Some(sc) = &node.sched {
+            if sc.stall > 15 {
+                push_diag(
+                    diags,
+                    RuleId::V12,
+                    &k.name,
+                    &node.id,
+                    format!("sched stall={} out of hardware range [0, 15]", sc.stall),
+                );
+            }
+            if let Some(wb) = sc.wr_bar {
+                if wb > 5 {
+                    push_diag(
+                        diags,
+                        RuleId::V12,
+                        &k.name,
+                        &node.id,
+                        format!("sched wr_bar={wb} out of Blackwell range 0..=5"),
+                    );
+                }
+            }
+            if let Some(rb) = sc.rd_bar {
+                if rb > 5 {
+                    push_diag(
+                        diags,
+                        RuleId::V12,
+                        &k.name,
+                        &node.id,
+                        format!("sched rd_bar={rb} out of Blackwell range 0..=5"),
+                    );
+                }
+            }
+            if sc.wait_mask > 0b0011_1111 {
+                push_diag(
+                    diags,
+                    RuleId::V12,
+                    &k.name,
+                    &node.id,
+                    format!("sched wait_mask=0x{:x} references barrier > 5", sc.wait_mask),
+                );
+            }
+        }
+
+        // Track operands used by this node for V1/V2/V3/V4/V15
+        let mut operand_infos: Vec<(String, MetalType, RegClass, bool)> = Vec::new();
+        let mut record_use = |uid: &str,
+                              env: &VerifyEnv,
+                              diags: &mut Vec<VerifyDiagnostic>|
+         -> Option<(MetalType, RegClass, bool)> {
+            let info = check_use(k, &node.id, uid, env, diags);
+            if let Some((ref t, c, s)) = info {
+                operand_infos.push((uid.to_string(), t.clone(), c, s));
+            }
+            info
+        };
+
+        let mut inferred_secret = false;
+
+        match &node.op {
+            MetalOp::IntConst { .. } | MetalOp::FloatConst { .. } | MetalOp::GidX => {}
+            MetalOp::Add { lhs, rhs }
+            | MetalOp::Sub { lhs, rhs }
+            | MetalOp::Mul { lhs, rhs }
+            | MetalOp::BitAnd { lhs, rhs }
+            | MetalOp::BitOr { lhs, rhs }
+            | MetalOp::BitXor { lhs, rhs }
+            | MetalOp::Cmp { lhs, rhs, .. } => {
+                record_use(lhs, env, diags);
+                record_use(rhs, env, diags);
+                if operand_infos.len() == 2
+                    && operand_infos[0].1.strip_secret() != operand_infos[1].1.strip_secret()
+                {
+                    push_diag(
+                        diags,
+                        RuleId::V2,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "mixed operand types {:?} vs {:?}",
+                            operand_infos[0].1.strip_secret(),
+                            operand_infos[1].1.strip_secret()
+                        ),
+                    );
+                }
+            }
+            MetalOp::Div { lhs, rhs, proven_safe } | MetalOp::Rem { lhs, rhs, proven_safe } => {
+                record_use(lhs, env, diags);
+                record_use(rhs, env, diags);
+                if !proven_safe && env.in_mask_depth > 0 {
+                    push_diag(
+                        diags,
+                        RuleId::V9,
+                        &k.name,
+                        &node.id,
+                        "speculative/masked integer division requires V9 proof (divisor != 0 and !(INT_MIN / -1))",
+                    );
+                }
+            }
+            MetalOp::Fma { a, b, c } => {
+                record_use(a, env, diags);
+                record_use(b, env, diags);
+                record_use(c, env, diags);
+            }
+            MetalOp::Sar { val, .. }
+            | MetalOp::Shl { val, .. }
+            | MetalOp::Shr { val, .. }
+            | MetalOp::LeaAffine { base: val, .. }
+            | MetalOp::IndexBytes { idx: val, .. }
+            | MetalOp::VMov { val } => {
+                record_use(val, env, diags);
+            }
+            MetalOp::ReadFirstLane { val } => {
+                record_use(val, env, diags);
+            }
+            MetalOp::Declassify { val } => {
+                record_use(val, env, diags);
+            }
+            MetalOp::Select { cond, then_val, else_val } => {
+                record_use(cond, env, diags);
+                record_use(then_val, env, diags);
+                record_use(else_val, env, diags);
+                if k.constant_time && post_isel && !spec.ct_safe {
+                    push_diag(
+                        diags,
+                        RuleId::V15,
+                        &k.name,
+                        &node.id,
+                        "post-isel V15 failure: select did not lower to a ct_safe branchless instruction",
+                    );
+                }
+            }
+            MetalOp::VZeroUpper => {
+                env.avx_state = AvxState::Clean;
+            }
+            MetalOp::Load {
+                base,
+                byte_off,
+                space,
+                async_op,
+                order,
+                scope,
+                align_bytes,
+                claim_conflict_free,
+            } => {
+                let base_info = record_use(base, env, diags);
+                let off_info = record_use(byte_off, env, diags);
+                // V2: check byte offset is integer (non-float)
+                if let Some((ref off_ty, _, off_sec)) = off_info {
+                    if off_ty.is_float() {
+                        push_diag(diags, RuleId::V2, &k.name, &node.id, "load byte_off must be integer");
+                    }
+                    if k.constant_time && off_sec {
+                        push_diag(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            "secret-dependent load address offset violates constant-time V15",
+                        );
+                    }
+                }
+                // V5: memory model table check
+                if lower_memory_model(k.target, *space, *order, *scope).is_none() {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        format!("unsupported memory ordering ({space:?}, {order:?}, {scope:?}) on {}", k.target.as_str()),
+                    );
+                }
+                // V14: opcode alignment & optional bank-conflict check
+                if *align_bytes < spec.required_align_bytes {
+                    push_diag(
+                        diags,
+                        RuleId::V14,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "load align_bytes ({align_bytes}) < required {} for `{}`",
+                            spec.required_align_bytes, spec.mnemonic
+                        ),
+                    );
+                }
+                if *claim_conflict_free && matches!(space, AddrSpace::Lds | AddrSpace::Shared) {
+                    if let Some((ref base_ty, _, _)) = base_info {
+                        if let MetalType::Ptr { layout: Some(lay), elem, .. } = base_ty.strip_secret() {
+                            if let Ok(()) = lay.validate() {
+                                let eb = elem.byte_size().max(1) as u64;
+                                let lanes = machine.wave_size.min(32) as u64;
+                                let mut addrs = Vec::with_capacity(lanes as usize);
+                                for lane in 0..lanes {
+                                    let r = lane % lay.shape[0];
+                                    let c = if lay.shape.len() > 1 { (lane / lay.shape[0]) % lay.shape[1] } else { 0 };
+                                    let coords: Vec<u64> = if lay.shape.len() == 1 { vec![r] } else { vec![r, c] };
+                                    if let Ok(off) = lay.eval_offset(&coords) {
+                                        addrs.push(off * eb);
+                                    }
+                                }
+                                let rep = verify_phase_bank_conflicts(
+                                    &addrs,
+                                    machine.lds_banks,
+                                    machine.bank_bytes,
+                                    machine.phase_lanes(eb as u32),
+                                );
+                                if !rep.conflict_free {
+                                    push_diag(
+                                        diags,
+                                        RuleId::V14,
+                                        &k.name,
+                                        &node.id,
+                                        format!(
+                                            "claimed bank-conflict-free LDS/SMEM load has {}-way bank conflict",
+                                            rep.max_way_conflict
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                // V15: memory-taint propagation (loading from secret-tainted base inherits secret!)
+                if env.secret_mem_bases.contains(base) {
+                    inferred_secret = true;
+                }
+                // V4: async load must produce an async token
+                if *async_op && node.out_token.is_none() {
+                    push_diag(
+                        diags,
+                        RuleId::V4,
+                        &k.name,
+                        &node.id,
+                        "async load must bind a linear hazard token in `out_token`",
+                    );
+                }
+            }
+            MetalOp::Store {
+                base,
+                byte_off,
+                val,
+                space,
+                order,
+                scope,
+                align_bytes,
+                lane_injective,
+            } => {
+                let base_info = record_use(base, env, diags);
+                let off_info = record_use(byte_off, env, diags);
+                let val_info = record_use(val, env, diags);
+                if let Some((_, _, off_sec)) = off_info {
+                    if k.constant_time && off_sec {
+                        push_diag(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            "secret-dependent store address offset violates constant-time V15",
+                        );
+                    }
+                }
+                if let Some((_, _, val_sec)) = val_info {
+                    if val_sec {
+                        // Store-to-load secret taint tracking (`V15`)
+                        env.secret_mem_bases.insert(base.clone());
+                    }
+                }
+                if lower_memory_model(k.target, *space, *order, *scope).is_none() {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        format!("unsupported store memory ordering ({space:?}, {order:?}, {scope:?})"),
+                    );
+                }
+                if *align_bytes < spec.required_align_bytes {
+                    push_diag(
+                        diags,
+                        RuleId::V14,
+                        &k.name,
+                        &node.id,
+                        format!("store align_bytes ({align_bytes}) < required {}", spec.required_align_bytes),
+                    );
+                }
+                // V5: Check pending load aliasing + intra-wave lane injectivity
+                let has_pending_load = env
+                    .live_tokens
+                    .values()
+                    .any(|(tk, _)| matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. }));
+                let base_noalias = base_info.as_ref().is_some_and(|(t, _, _)| {
+                    matches!(t.strip_secret(), MetalType::Ptr { noalias: true, .. })
+                });
+                if has_pending_load && (!base_noalias || (k.target.is_gpu() && !*lane_injective)) {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        "WAR/intra-wave aliasing hazard: store with pending loads requires `await` or (`noalias` + `lane_injective`)",
+                    );
+                }
+                // GFX11 VMEM global stores increment `vscnt` and MUST bind `token<vs>` so `V10`
+                // guarantees `s_waitcnt_vscnt null, 0` before barriers, release fences, and `s_endpgm`.
+                if k.target == crate::ir::TargetArch::Gfx1151 && *space == AddrSpace::Global {
+                    if !matches!(node.out_token, Some((_, TokenKind::Vs { .. }))) {
+                        push_diag(
+                            diags,
+                            RuleId::V10,
+                            &k.name,
+                            &node.id,
+                            "gfx1151 global store must bind `token<vs>` for `s_waitcnt_vscnt` drain tracking",
+                        );
+                    }
+                }
+            }
+            MetalOp::Await { tokens } => {
+                // Remove all awaited tokens first so order inside `tokens` never causes spurious V4 failures
+                let had_smem = env.live_tokens.values().any(|(tk, _)| matches!(tk, TokenKind::Smem));
+                let had_lds = env.live_tokens.values().any(|(tk, _)| matches!(tk, TokenKind::Lds { .. }));
+                let mut drained_lds = false;
+                for t in tokens {
+                    if let Some((tk, guarded)) = env.live_tokens.remove(t) {
+                        if let Some(g) = guarded {
+                            env.pending_vals.remove(&g);
+                        }
+                        if matches!(tk, TokenKind::Lds { .. }) {
+                            drained_lds = true;
+                        }
+                    } else {
+                        push_diag(
+                            diags,
+                            RuleId::V4,
+                            &k.name,
+                            &node.id,
+                            format!("await on unknown or already-consumed token `{t}`"),
+                        );
+                    }
+                }
+                if k.target == crate::ir::TargetArch::Gfx1151 && had_smem && had_lds && drained_lds {
+                    let smem_still_live = env
+                        .live_tokens
+                        .values()
+                        .any(|(rem, _)| matches!(rem, TokenKind::Smem));
+                    if smem_still_live {
+                        push_diag(
+                            diags,
+                            RuleId::V4,
+                            &k.name,
+                            &node.id,
+                            "gfx1151 partial LDS await while out-of-order SMEM token is live requires draining SMEM (`lgkmcnt(0)`)",
+                        );
+                    }
+                }
+            }
+            MetalOp::Fence { scope, order } => {
+                // GFX11 release fence at wg+ scope requires `vscnt == 0`
+                if k.target == crate::ir::TargetArch::Gfx1151
+                    && matches!(order, crate::ir::MemOrder::Release | crate::ir::MemOrder::AcqRel | crate::ir::MemOrder::SeqCst)
+                    && matches!(scope, crate::ir::MemScope::Wg | crate::ir::MemScope::Device | crate::ir::MemScope::System)
+                {
+                    let has_vs = env.live_tokens.values().any(|(tk, _)| matches!(tk, TokenKind::Vs { .. }));
+                    if has_vs {
+                        push_diag(
+                            diags,
+                            RuleId::V10,
+                            &k.name,
+                            &node.id,
+                            "gfx1151 release/acq_rel/seq_cst fence requires draining all `token<vs>` (`s_waitcnt_vscnt 0`) first",
+                        );
+                    }
+                }
+            }
+            MetalOp::FenceProxyAsync { tokens } => {
+                for t in tokens {
+                    match env.live_tokens.remove(t) {
+                        Some((TokenKind::AsyncProxy, g)) => {
+                            if let Some(gv) = g {
+                                env.pending_vals.remove(&gv);
+                            }
+                        }
+                        Some((other, _)) => {
+                            push_diag(
+                                diags,
+                                RuleId::V12,
+                                &k.name,
+                                &node.id,
+                                format!("fence.proxy.async expected token<async_proxy>, got {other:?}"),
+                            );
+                        }
+                        None => {
+                            push_diag(
+                                diags,
+                                RuleId::V12,
+                                &k.name,
+                                &node.id,
+                                format!("fence.proxy.async on unknown token `{t}`"),
+                            );
+                        }
+                    }
+                }
+            }
+            MetalOp::Barrier { scope, bar_id, participants } => {
+                if *scope == crate::ir::MemScope::Wg && env.in_mask_depth > 0 {
+                    // Divergent `barrier(wg)` deadlocks unless named split barrier with explicit participants
+                    if bar_id.is_none() || participants.is_none() {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            "divergent barrier(wg) inside `mask` deadlocks SIMT waves; requires WG-uniform control or typed split barrier `(bar_id, participants)`",
+                        );
+                    }
+                }
+                if k.target == crate::ir::TargetArch::Gfx1151 && *scope == crate::ir::MemScope::Wg {
+                    let has_vs = env.live_tokens.values().any(|(tk, _)| matches!(tk, TokenKind::Vs { .. }));
+                    if has_vs {
+                        push_diag(
+                            diags,
+                            RuleId::V10,
+                            &k.name,
+                            &node.id,
+                            "gfx1151 barrier(wg) requires awaiting pending `token<vs>` (`s_waitcnt_vscnt 0`)",
+                        );
+                    }
+                }
+            }
+            MetalOp::TmaLoad { src, dst_smem, mbar_id, tx_bytes, .. } => {
+                record_use(src, env, diags);
+                record_use(dst_smem, env, diags);
+                env.required_features.insert("tma".into());
+                if !machine.has_feature("tma") {
+                    push_diag(diags, RuleId::V13, &k.name, &node.id, "TMA load requires `tma` feature in MachineFile");
+                }
+                if *mbar_id > 7 || *tx_bytes == 0 || *tx_bytes % 16 != 0 {
+                    push_diag(
+                        diags,
+                        RuleId::V12,
+                        &k.name,
+                        &node.id,
+                        format!("invalid TMA mbarrier id={mbar_id} or unaligned tx_bytes={tx_bytes} (must be 16B-aligned > 0)"),
+                    );
+                }
+                if !matches!(node.out_token, Some((_, TokenKind::Mbar { .. } | TokenKind::AsyncProxy))) {
+                    push_diag(diags, RuleId::V12, &k.name, &node.id, "TMA load must bind `token<mbar>` or `token<async_proxy>`");
+                }
+            }
+            MetalOp::Tcgen05Mma { a, b, acc_tmem } => {
+                record_use(a, env, diags);
+                record_use(b, env, diags);
+                record_use(acc_tmem, env, diags);
+                env.required_features.insert("tcgen05".into());
+                if !machine.has_feature("tcgen05") {
+                    push_diag(
+                        diags,
+                        RuleId::V13,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "tcgen05.mma is unsupported on `{}` (available only on sm_100a datacenter Blackwell, NOT sm_120)",
+                            machine.node
+                        ),
+                    );
+                }
+            }
+            MetalOp::MmaSync { a, b, c } => {
+                record_use(a, env, diags);
+                record_use(b, env, diags);
+                record_use(c, env, diags);
+                env.required_features.insert("mma_sync".into());
+                if !machine.has_feature("mma_sync") {
+                    push_diag(diags, RuleId::V13, &k.name, &node.id, "mma.sync requires `mma_sync` feature");
+                }
+            }
+            MetalOp::Wmma { a, b, c } => {
+                record_use(a, env, diags);
+                record_use(b, env, diags);
+                record_use(c, env, diags);
+                env.required_features.insert("wmma_f16".into());
+                if !machine.has_feature("wmma_f16") {
+                    push_diag(diags, RuleId::V13, &k.name, &node.id, "WMMA requires `wmma_f16` feature");
+                }
+            }
+            MetalOp::AqlReserveSlot { .. } => {
+                if !matches!(node.out_token, Some((_, TokenKind::AqlSlot { .. }))) {
+                    push_diag(diags, RuleId::V11, &k.name, &node.id, "aql.reserve_slot must emit `token<aql_slot>`");
+                }
+            }
+            MetalOp::AqlWritePayload { queue, ticket, slot_tok } => {
+                match env.live_tokens.remove(slot_tok) {
+                    Some((TokenKind::AqlSlot { queue: q, ticket: t }, _)) if &q == queue && t == *ticket => {}
+                    _ => push_diag(
+                        diags,
+                        RuleId::V11,
+                        &k.name,
+                        &node.id,
+                        format!("aql.write_payload requires matching `token<aql_slot({queue}, {ticket})>`"),
+                    ),
+                }
+                if !matches!(node.out_token, Some((_, TokenKind::AqlBody { .. }))) {
+                    push_diag(diags, RuleId::V11, &k.name, &node.id, "aql.write_payload must emit `token<aql_body>`");
+                }
+            }
+            MetalOp::AqlPublishHeader32 { queue, ticket, body_tok } => {
+                match env.live_tokens.remove(body_tok) {
+                    Some((TokenKind::AqlBody { queue: q, ticket: t }, _)) if &q == queue && t == *ticket => {}
+                    _ => push_diag(
+                        diags,
+                        RuleId::V11,
+                        &k.name,
+                        &node.id,
+                        format!("aql.publish_header (32b Release) requires matching `token<aql_body({queue}, {ticket})>`"),
+                    ),
+                }
+                if !matches!(node.out_token, Some((_, TokenKind::AqlPub { .. }))) {
+                    push_diag(diags, RuleId::V11, &k.name, &node.id, "aql.publish_header must emit `token<aql_pub>`");
+                }
+            }
+            MetalOp::DoorbellRing64 { queue, ticket, pub_tok, new_wptr } => {
+                record_use(new_wptr, env, diags);
+                match env.live_tokens.remove(pub_tok) {
+                    Some((TokenKind::AqlPub { queue: q, ticket: t }, _)) if &q == queue && t == *ticket => {}
+                    _ => push_diag(
+                        diags,
+                        RuleId::V11,
+                        &k.name,
+                        &node.id,
+                        format!("doorbell.ring requires matching `token<aql_pub({queue}, {ticket})>` (header publish must precede doorbell)"),
+                    ),
+                }
+            }
+            MetalOp::ViewCoherent { src, src_res, dst_res } => {
+                record_use(src, env, diags);
+                if !machine.supports_zero_copy(src_res, dst_res) {
+                    push_diag(
+                        diags,
+                        RuleId::V13,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "view_coherent({} -> {}) rejected: MachineFile `{}` does not prove zero_copy interconnect",
+                            src_res.domain_key(),
+                            dst_res.domain_key(),
+                            machine.node
+                        ),
+                    );
+                }
+            }
+            MetalOp::TransferDma { src, .. } => {
+                record_use(src, env, diags);
+            }
+            MetalOp::Call { args, .. } => {
+                for a in args {
+                    record_use(a, env, diags);
+                }
+                let passes_wide_ymm = operand_infos
+                    .iter()
+                    .any(|(_, ty, cls, _)| matches!(cls, RegClass::Ymm | RegClass::Zmm) || ty.byte_size() >= 32);
+                if k.target == crate::ir::TargetArch::X86_64 {
+                    if k.no_frame {
+                        push_diag(
+                            diags,
+                            RuleId::V7,
+                            &k.name,
+                            &node.id,
+                            "`no_frame = true` forbids `call` without explicit 8-mod-16 RSP alignment frame",
+                        );
+                    }
+                    if env.avx_state == AvxState::Dirty && !passes_wide_ymm {
+                        push_diag(
+                            diags,
+                            RuleId::V8,
+                            &k.name,
+                            &node.id,
+                            "avx_upper_dirty is Dirty across scalar external `call`: emit `vzeroupper` first",
+                        );
+                    }
+                }
+            }
+            MetalOp::If { cond, then_body, else_body } => {
+                if let Some((_, c_cls, c_sec)) = record_use(cond, env, diags) {
+                    if k.target.is_gpu() && c_cls == RegClass::Vgpr {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            "divergent `vgpr` condition in `if`: use `mask(...)` for divergent SIMT control flow",
+                        );
+                    }
+                    if k.constant_time && c_sec {
+                        push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `if` branch violates V15");
+                    }
+                }
+                let mut then_env = env.clone();
+                let mut else_env = env.clone();
+                verify_block(k, machine, post_isel, then_body, &mut then_env, diags);
+                verify_block(k, machine, post_isel, else_body, &mut else_env, diags);
+                if then_env.token_keys() != else_env.token_keys() {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "mismatched live tokens at `if`/`else` join: then={:?} vs else={:?}",
+                            then_env.token_keys(),
+                            else_env.token_keys()
+                        ),
+                    );
+                }
+                env.live_tokens = then_env.live_tokens;
+                env.pending_vals = then_env.pending_vals;
+                if then_env.avx_state == AvxState::Dirty || else_env.avx_state == AvxState::Dirty {
+                    env.avx_state = AvxState::Dirty;
+                }
+                env.vgpr_used = env.vgpr_used.max(then_env.vgpr_used).max(else_env.vgpr_used);
+                env.sgpr_used = env.sgpr_used.max(then_env.sgpr_used).max(else_env.sgpr_used);
+                env.required_features.extend(then_env.required_features);
+                env.required_features.extend(else_env.required_features);
+                env.secret_mem_bases.extend(then_env.secret_mem_bases);
+                env.secret_mem_bases.extend(else_env.secret_mem_bases);
+                continue;
+            }
+            MetalOp::Mask { cond, body, else_body } => {
+                if let Some((_, _, c_sec)) = record_use(cond, env, diags) {
+                    if k.constant_time && c_sec {
+                        push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `mask` condition violates V15");
+                    }
+                }
+                let pre_tokens = env.token_keys();
+                let mut m_env = env.clone();
+                m_env.in_mask_depth += 1;
+                verify_block(k, machine, post_isel, body, &mut m_env, diags);
+                if !else_body.is_empty() {
+                    let mut e_env = env.clone();
+                    e_env.in_mask_depth += 1;
+                    verify_block(k, machine, post_isel, else_body, &mut e_env, diags);
+                    if m_env.token_keys() != e_env.token_keys() {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            "mismatched live tokens between `mask` and `else` arms",
+                        );
+                    }
+                    if e_env.avx_state == AvxState::Dirty {
+                        env.avx_state = AvxState::Dirty;
+                    }
+                    env.vgpr_used = env.vgpr_used.max(e_env.vgpr_used);
+                    env.sgpr_used = env.sgpr_used.max(e_env.sgpr_used);
+                    env.required_features.extend(e_env.required_features);
+                    env.secret_mem_bases.extend(e_env.secret_mem_bases);
+                }
+                if m_env.token_keys() != pre_tokens {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "tokens created or consumed unevenly inside `mask` block: before={pre_tokens:?}, after={:?}",
+                            m_env.token_keys()
+                        ),
+                    );
+                }
+                if m_env.avx_state == AvxState::Dirty {
+                    env.avx_state = AvxState::Dirty;
+                }
+                env.vgpr_used = env.vgpr_used.max(m_env.vgpr_used);
+                env.sgpr_used = env.sgpr_used.max(m_env.sgpr_used);
+                env.required_features.extend(m_env.required_features);
+                env.secret_mem_bases.extend(m_env.secret_mem_bases);
+                continue;
+            }
+            MetalOp::Loop { cond, iter_tokens, body } => {
+                if let Some((_, c_cls, c_sec)) = record_use(cond, env, diags) {
+                    if k.target.is_gpu() && c_cls == RegClass::Vgpr {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            "divergent `vgpr` condition in `loop`: use `while.mask(...)` for divergent SIMT loops",
+                        );
+                    }
+                    if k.constant_time && c_sec {
+                        push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `loop` bound violates V15");
+                    }
+                }
+                let expected_iter: BTreeSet<String> = iter_tokens.iter().cloned().collect();
+                for it in &expected_iter {
+                    if !env.live_tokens.contains_key(it) {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            format!("loop `iter_tokens` references non-live token `{it}`"),
+                        );
+                    }
+                }
+                let pre_tokens = env.token_keys();
+                let mut l_env = env.clone();
+                l_env.in_loop_depth += 1;
+                l_env.loop_iter_tokens = Some(pre_tokens.clone());
+                verify_block(k, machine, post_isel, body, &mut l_env, diags);
+                if l_env.token_keys() != pre_tokens {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "loop back-edge token invariant violated: entry={pre_tokens:?} != backedge={:?}",
+                            l_env.token_keys()
+                        ),
+                    );
+                }
+                if l_env.avx_state == AvxState::Dirty {
+                    env.avx_state = AvxState::Dirty;
+                }
+                env.vgpr_used = env.vgpr_used.max(l_env.vgpr_used);
+                env.sgpr_used = env.sgpr_used.max(l_env.sgpr_used);
+                env.required_features.extend(l_env.required_features);
+                env.secret_mem_bases.extend(l_env.secret_mem_bases);
+                continue;
+            }
+            MetalOp::WhileMask { cond, body } => {
+                if let Some((_, _, c_sec)) = record_use(cond, env, diags) {
+                    if k.constant_time && c_sec {
+                        push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `while.mask` violates V15");
+                    }
+                }
+                let pre_tokens = env.token_keys();
+                let mut w_env = env.clone();
+                w_env.in_mask_depth += 1;
+                w_env.in_loop_depth += 1;
+                w_env.loop_iter_tokens = Some(pre_tokens.clone());
+                verify_block(k, machine, post_isel, body, &mut w_env, diags);
+                if w_env.token_keys() != pre_tokens {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        "while.mask back-edge token invariant violated",
+                    );
+                }
+                if w_env.avx_state == AvxState::Dirty {
+                    env.avx_state = AvxState::Dirty;
+                }
+                env.vgpr_used = env.vgpr_used.max(w_env.vgpr_used);
+                env.sgpr_used = env.sgpr_used.max(w_env.sgpr_used);
+                env.required_features.extend(w_env.required_features);
+                env.secret_mem_bases.extend(w_env.secret_mem_bases);
+                continue;
+            }
+            MetalOp::Break | MetalOp::Continue => {
+                if env.in_mask_depth > 0 && k.target.is_gpu() {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        "`break`/`continue` inside `mask` corrupts SIMT EXEC mask restoration",
+                    );
+                }
+                if let Some(expected) = &env.loop_iter_tokens {
+                    if &env.token_keys() != expected {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "`break`/`continue` leaks/mismatches loop tokens: cur={:?} != expected={expected:?}",
+                                env.token_keys()
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+            MetalOp::Return { value } => {
+                if env.in_mask_depth > 0 && k.target.is_gpu() {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        "`return` inside `mask` skips SIMT EXEC mask restoration",
+                    );
+                }
+                if let Some(v) = value {
+                    record_use(v, env, diags);
+                }
+                if !env.live_tokens.is_empty() {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        format!("`return` with unconsumed tokens: {:?}", env.token_keys()),
+                    );
+                }
+                if k.target == crate::ir::TargetArch::X86_64
+                    && env.avx_state == AvxState::Dirty
+                    && k.ret_type.byte_size() < 32
+                {
+                    push_diag(
+                        diags,
+                        RuleId::V8,
+                        &k.name,
+                        &node.id,
+                        "early `return` while `avx_upper_dirty` is Dirty (emit `vzeroupper` first)",
+                    );
+                }
+                continue;
+            }
+        }
+
+        // V3: GFX11 Constant-Bus Limit (`max_scalar_bus_reads <= 2` per VALU op) & VGPR->SGPR demotion check
+        if k.target == crate::ir::TargetArch::Gfx1151 && node.class == Some(RegClass::Vgpr) {
+            let sgpr_reads = operand_infos
+                .iter()
+                .filter(|(_, _, c, _)| *c == RegClass::Sgpr)
+                .count();
+            if sgpr_reads > spec.max_scalar_bus_reads as usize {
+                push_diag(
+                    diags,
+                    RuleId::V3,
+                    &k.name,
+                    &node.id,
+                    format!(
+                        "gfx1151 constant-bus overflow: {sgpr_reads} SGPR inputs > max {} for `{}` (materialize via `v_mov`)",
+                        spec.max_scalar_bus_reads, spec.mnemonic
+                    ),
+                );
+            }
+        }
+        if k.target.is_gpu()
+            && node.class == Some(RegClass::Sgpr)
+            && !matches!(node.op, MetalOp::ReadFirstLane { .. })
+        {
+            if operand_infos.iter().any(|(_, _, c, _)| *c == RegClass::Vgpr) {
+                push_diag(
+                    diags,
+                    RuleId::V3,
+                    &k.name,
+                    &node.id,
+                    "illegal `vgpr -> sgpr` demotion without explicit lane reduction (`readfirstlane`)",
+                );
+            }
+            if env.in_mask_depth > 0 && !node.wave_uniform_effect {
+                push_diag(
+                    diags,
+                    RuleId::V6,
+                    &k.name,
+                    &node.id,
+                    "SGPR definition inside divergent `mask` requires explicit `@wave_uniform_effect`",
+                );
+            }
+        }
+
+        // V15: Secret taint propagation, ct_safe opcode whitelist, FP ban, and SASS .reuse ban
+        let any_operand_secret = operand_infos.iter().any(|(_, _, _, s)| *s);
+        let is_secret_out = if matches!(node.op, MetalOp::Declassify { .. }) {
+            false
+        } else {
+            inferred_secret || any_operand_secret || node.ty.as_ref().is_some_and(MetalType::is_secret)
+        };
+        if k.constant_time && (any_operand_secret || is_secret_out) {
+            if !spec.ct_safe {
+                push_diag(
+                    diags,
+                    RuleId::V15,
+                    &k.name,
+                    &node.id,
+                    format!(
+                        "non-constant-time op `{}` (`ct_safe == false`) cannot accept secret operands",
+                        spec.mnemonic
+                    ),
+                );
+            }
+            if let Some(sc) = &node.sched {
+                if !sc.reuse.is_empty() {
+                    push_diag(
+                        diags,
+                        RuleId::V15,
+                        &k.name,
+                        &node.id,
+                        "SASS `.reuse` cache hint is forbidden on secret operands under constant_time",
+                    );
+                }
+            }
+            if node.ty.as_ref().is_some_and(MetalType::is_float) {
+                push_diag(
+                    diags,
+                    RuleId::V15,
+                    &k.name,
+                    &node.id,
+                    "floating-point secret value is forbidden under constant_time V15 (subnormal timing hazard)",
+                );
+            }
+        }
+
+        // V8: Entering YMM/ZMM transitions x86_64 `avx_upper_dirty -> Dirty`
+        if k.target == crate::ir::TargetArch::X86_64
+            && matches!(node.class, Some(RegClass::Ymm | RegClass::Zmm))
+        {
+            env.avx_state = AvxState::Dirty;
+        }
+
+        // Register output value + WAW check + pin check + token binding
+        let out_ty = node.ty.clone().unwrap_or(MetalType::Scalar(ScalarType::I64));
+        let out_cls = node.class.unwrap_or(if k.target.is_gpu() { RegClass::Vgpr } else { RegClass::Gp });
+
+        if let Some(prev_tok) = env.pending_vals.get(&node.id) {
+            push_diag(
+                diags,
+                RuleId::V4,
+                &k.name,
+                &node.id,
+                format!("WAW hazard: redefining `{}` while token `{prev_tok}` is still pending", node.id),
+            );
+        }
+        if !matches!(
+            node.op,
+            MetalOp::Store { .. }
+                | MetalOp::Await { .. }
+                | MetalOp::Fence { .. }
+                | MetalOp::FenceProxyAsync { .. }
+                | MetalOp::Barrier { .. }
+                | MetalOp::VZeroUpper
+                | MetalOp::DoorbellRing64 { .. }
+        ) {
+            if let Some(PinSpec::Reg(r)) = &node.pin {
+                check_reg_pin(k, &node.id, r, &out_ty, out_cls, env, diags);
+            }
+            if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::Void)) {
+                match out_cls {
+                    RegClass::Vgpr => env.vgpr_used += (out_ty.byte_size().div_ceil(4)).max(1),
+                    RegClass::Sgpr => env.sgpr_used += (out_ty.byte_size().div_ceil(4)).max(1),
+                    _ => {}
+                }
+            }
+            if env.vals.contains_key(&node.id) {
+                push_diag(
+                    diags,
+                    RuleId::V1,
+                    &k.name,
+                    &node.id,
+                    format!("duplicate SSA definition for `{}`", node.id),
+                );
+            } else {
+                env.vals.insert(node.id.clone(), (out_ty, out_cls, is_secret_out));
+            }
+        }
+
+        if let Some((tok_name, tok_kind)) = &node.out_token {
+            if env.live_tokens.contains_key(tok_name) {
+                push_diag(
+                    diags,
+                    RuleId::V4,
+                    &k.name,
+                    &node.id,
+                    format!("linear token overwrite leak: token `{tok_name}` is already live and unconsumed"),
+                );
+            } else {
+                let guards_val = match &node.op {
+                    MetalOp::Load { async_op: true, .. } | MetalOp::TmaLoad { .. } => Some(node.id.clone()),
+                    _ => None,
+                };
+                if let Some(gv) = &guards_val {
+                    env.pending_vals.insert(gv.clone(), tok_name.clone());
+                }
+                env.live_tokens.insert(tok_name.clone(), (tok_kind.clone(), guards_val));
+            }
+        }
+    }
+}

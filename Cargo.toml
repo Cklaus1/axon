@@ -35,6 +35,7 @@ members = [
   "crates/axon-loopgate-tee",
   "crates/axon-meta-exec",
   "crates/axon-polyglot",
+  "crates/axon-metal",
   "crates/axon-superopt",
 ]
 resolver = "2"

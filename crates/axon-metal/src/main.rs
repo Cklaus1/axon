@@ -1,0 +1,178 @@
+//! `axon-metal` CLI: Verify (`V1–V15`), Lower (`PolyIR -> axon.metal.ir/1`), Emit (`x86_64`,
+//! `gfx1151`, `sm_120`, `sm_100a`), inspect Machine Files, and run end-to-end self-test.
+
+use std::fs;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use axon_metal::{
+    emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64, lower_poly_to_metal,
+    parse_metal_source, promote_refines_i64_x86_64, verify_module, MachineFile, MetalModule,
+    TargetArch,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "axon-metal",
+    version,
+    about = "Axon Metal v0.3: Typed AI/RSI Hardware ISA Verifier (V1-V15) & Zero-LLVM Multi-Target Compiler"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run static verifier V1–V15 on a `.metal` or `axon.metal.ir/1` `.json` file
+    Verify {
+        input: PathBuf,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        post_isel: bool,
+    },
+    /// Compile & emit a verified `.metal`/`.json` module for `x86_64`, `gfx1151`, `sm_120`, or `sm_100a`
+    Emit {
+        input: PathBuf,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Lower a `.py`/`.c`/`.ts` file via `axon-polyglot` into verified `axon.metal.ir/1` JSON
+    LowerPoly {
+        input: PathBuf,
+        #[arg(long, default_value = "gfx1151")]
+        target: String,
+    },
+    /// Print built-in `axon.metal.machine/1` hardware descriptors
+    Machines,
+    /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
+    SelfTest,
+}
+
+fn load_metal_module(path: &PathBuf) -> Result<MetalModule, Box<dyn std::error::Error>> {
+    let text = fs::read_to_string(path)?;
+    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        Ok(serde_json::from_str(&text)?)
+    } else {
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("metal_mod");
+        Ok(parse_metal_source(name, &text)?)
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Commands::Verify { input, machine, post_isel } => {
+            let m = load_metal_module(&input)?;
+            let mf = machine.as_deref().and_then(MachineFile::from_preset);
+            let rep = verify_module(&m, mf.as_ref(), post_isel);
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            if !rep.passed {
+                std::process::exit(1);
+            }
+        }
+        Commands::Emit { input, target, machine, output } => {
+            let m = load_metal_module(&input)?;
+            let mf = machine.as_deref().and_then(MachineFile::from_preset);
+            let tgt = target
+                .as_deref()
+                .and_then(TargetArch::from_str_name)
+                .or_else(|| m.kernels.first().map(|k| k.target))
+                .unwrap_or(TargetArch::X86_64);
+            match tgt {
+                TargetArch::X86_64 => {
+                    let em = emit_metal_x86_64(&m, mf.as_ref())?;
+                    if let Some(out) = output {
+                        fs::write(&out, &em.artifact.code)?;
+                    }
+                    let summary = serde_json::json!({
+                        "schema": "axon.metal.x86_64/1",
+                        "code_bytes": em.artifact.code.len(),
+                        "symbols": em.artifact.symbols,
+                        "binary_sha256": em.binary_sha256,
+                        "compile_us": em.artifact.compile_us,
+                        "external_tools_invoked": em.artifact.external_tools_invoked,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                }
+                TargetArch::Gfx1151 => {
+                    let arts = emit_metal_gfx1151(&m, mf.as_ref())?;
+                    if let (Some(out), Some(first)) = (output, arts.first()) {
+                        fs::write(&out, &first.kfd_kernel_object_bytes)?;
+                    }
+                    println!("{}", serde_json::to_string_pretty(&arts)?);
+                }
+                TargetArch::Sm120 | TargetArch::Sm100a => {
+                    let art = emit_metal_ptx(&m, mf.as_ref())?;
+                    if let Some(out) = output {
+                        fs::write(&out, &art.ptx_text)?;
+                    }
+                    println!("{}", serde_json::to_string_pretty(&art)?);
+                }
+            }
+        }
+        Commands::LowerPoly { input, target } => {
+            let tgt = TargetArch::from_str_name(&target)
+                .ok_or_else(|| format!("unknown target `{target}`"))?;
+            let unit = axon_polyglot::SourceUnit::from_file(&input)?;
+            let poly = match unit {
+                axon_polyglot::SourceUnit::Python { name, source } => {
+                    axon_polyglot::parse_python(&name, &source)?
+                }
+                axon_polyglot::SourceUnit::TypeScript { name, source } => {
+                    axon_polyglot::parse_typescript(&name, &source)?
+                }
+                axon_polyglot::SourceUnit::C { name, source } => {
+                    axon_polyglot::parse_c_to_poly_module(&name, &source, input.parent())?
+                }
+                axon_polyglot::SourceUnit::PolyIr(m) => m,
+                other => return Err(format!("unsupported source unit: {other:?}").into()),
+            };
+            let (mm, rep) = lower_poly_to_metal(&poly, tgt, None)?;
+            let out = serde_json::json!({
+                "module": mm,
+                "verify": rep,
+                "dag_sha256": mm.dag_sha256(),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::Machines => {
+            let list = vec![
+                MachineFile::x86_64_avx2(),
+                MachineFile::evo_strix_halo_gfx1151(),
+                MachineFile::rtx_pro_6000_sm120(),
+                MachineFile::blackwell_b200_sm100a(),
+            ];
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        Commands::SelfTest => {
+            let src = r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = true, refines = collatz_step)
+fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let half: gp<i64> = sar(x, 1);
+    let odd: gp<i64> = lea_affine(x, 3, 1);
+    let is_even = test_zero(x, 1);
+    let res: gp<i64> = select(is_even, half, odd);
+    return res;
+}
+"#;
+            let m = parse_metal_source("self_test", src)?;
+            let receipt = promote_refines_i64_x86_64(
+                &m,
+                "collatz_step_metal",
+                |x| if (x & 1) == 0 { x >> 1 } else { x.wrapping_mul(3).wrapping_add(1) },
+                &[27, 97, -7, 1024],
+                100_000,
+                0.0,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
+    }
+    Ok(())
+}
