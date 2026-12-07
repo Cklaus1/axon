@@ -25,6 +25,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import re
 import statistics
 import subprocess
@@ -463,6 +464,8 @@ def run_dual_review(
     verify_cwd: Path | None = None,
     local_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     neon_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    smallmodel_fn: Callable[[str, str], dict[str, Any] | None] | None = None,
+    smallmodel_veto_threshold: float = 0.70,
 ) -> dict[str, Any]:
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
@@ -504,9 +507,45 @@ def run_dual_review(
         local_res = fut_local.result()
         neon_res = fut_neon.result()
 
-    lv = str(local_res.get("verdict") or ndv.VERDICT_WARN)
+    raw_lv = str(local_res.get("verdict") or ndv.VERDICT_WARN)
     nv = str(neon_res.get("verdict") or ndv.VERDICT_WARN)
+
+    # Wave 18: Active fail-closed veto gate using promoted `axon-small-reviewer` (0.943 ROC-AUC, ~1.5 ms)
+    smallmodel_shadow: dict[str, Any] | None = None
+    if smallmodel_fn is not None:
+        try:
+            smallmodel_shadow = smallmodel_fn(diff_text, summary)
+        except Exception:
+            smallmodel_shadow = None
+    elif local_fn is None and _sm_infer is not None:
+        try:
+            smallmodel_shadow = _sm_infer.shadow_prescreen_diff(diff_text, summary)
+        except Exception:
+            smallmodel_shadow = None
+
+    smallmodel_veto_applied = False
+    lv = raw_lv
+    conf_raw = smallmodel_shadow.get("confidence") if isinstance(smallmodel_shadow, dict) else None
+    conf_val = (
+        float(conf_raw)
+        if isinstance(conf_raw, (int, float)) and not isinstance(conf_raw, bool) and math.isfinite(float(conf_raw))
+        else None
+    )
+    thresh_val = float(smallmodel_veto_threshold)
+    if (
+        raw_lv == ndv.VERDICT_APPROVE
+        and isinstance(smallmodel_shadow, dict)
+        and smallmodel_shadow.get("available")
+        and smallmodel_shadow.get("decision") == ndv.VERDICT_CHANGES_REQUESTED
+        and conf_val is not None
+        and math.isfinite(thresh_val)
+        and conf_val >= thresh_val
+    ):
+        lv = ndv.VERDICT_CHANGES_REQUESTED
+        smallmodel_veto_applied = True
+
     agreed = bool(local_res.get("ok") and neon_res.get("ok") and lv == nv)
+    raw_false_approve = bool(raw_lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_approve = bool(lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_reject = bool(lv == ndv.VERDICT_CHANGES_REQUESTED and nv == ndv.VERDICT_APPROVE)
 
@@ -519,22 +558,15 @@ def run_dual_review(
         final_verdict = nv
 
     harvested = False
-    if local_res.get("ok") and neon_res.get("ok") and not agreed:
+    if local_res.get("ok") and neon_res.get("ok") and (not agreed or raw_lv != nv):
         harvested = _harvest_disagreement(
             diff_text=diff_text,
             summary=summary,
             local_res=local_res,
             neon_res=neon_res,
-            false_approve=false_approve,
+            false_approve=raw_false_approve,
             distill_path=distill_path,
         )
-
-    smallmodel_shadow: dict[str, Any] | None = None
-    if local_fn is None and _sm_infer is not None:
-        try:
-            smallmodel_shadow = _sm_infer.shadow_prescreen_diff(diff_text, summary)
-        except Exception:
-            smallmodel_shadow = None
 
     receipt = {
         "schema": "axon.dual_review.receipt/1",
@@ -544,7 +576,9 @@ def run_dual_review(
         "static_ok": static_report["ok"],
         "static_findings": static_report["findings"],
         "smallmodel_shadow": smallmodel_shadow,
+        "smallmodel_veto_applied": smallmodel_veto_applied,
         "local_ok": bool(local_res.get("ok")),
+        "local_raw_verdict": raw_lv,
         "local_verdict": lv,
         "local_latency_ms": local_res.get("latency_ms"),
         "verify_ok": verify_report["ok"] if verify_report else None,
@@ -741,6 +775,39 @@ class _SelfTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+            # 7. Wave 18: Active small-reviewer veto prevents false approve when confidence >= 0.70
+            out5 = run_dual_review(
+                "+++ b/tools/risky.py\n@@ -1 +1 @@\n+eval(user_input)\n",
+                "1/1 test",
+                history_path=hist,
+                distill_path=distill,
+                summary_json_path=summ_p,
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "VERDICT: APPROVE", "latency_ms": 900.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "CHANGES_REQUESTED", "response_text": "RCE.\nVERDICT: CHANGES_REQUESTED", "latency_ms": 18000.0},
+                smallmodel_fn=lambda d, s: {"available": True, "decision": "CHANGES_REQUESTED", "confidence": 0.76},
+            )
+            self.assertTrue(out5["receipt"]["smallmodel_veto_applied"])
+            self.assertEqual(out5["receipt"]["local_raw_verdict"], "APPROVE")
+            self.assertEqual(out5["receipt"]["local_verdict"], "CHANGES_REQUESTED")
+            self.assertFalse(out5["receipt"]["false_approve"])
+            self.assertTrue(out5["receipt"]["agreed"])
+            self.assertTrue(out5["receipt"]["distill_harvested"])
+
+            # NaN confidence must never trigger veto
+            out6 = run_dual_review(
+                "+++ b/tools/risky2.py\n@@ -1 +1 @@\n+x = 2\n",
+                "1/1 test",
+                history_path=hist,
+                distill_path=distill,
+                summary_json_path=summ_p,
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "VERDICT: APPROVE", "latency_ms": 900.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "APPROVE", "response_text": "VERDICT: APPROVE", "latency_ms": 18000.0},
+                smallmodel_fn=lambda d, s: {"available": True, "decision": "CHANGES_REQUESTED", "confidence": float("nan")},
+            )
+            self.assertFalse(out6["receipt"]["smallmodel_veto_applied"])
+            self.assertEqual(out6["receipt"]["local_verdict"], "APPROVE")
 
 
 def main(argv: list[str] | None = None) -> int:

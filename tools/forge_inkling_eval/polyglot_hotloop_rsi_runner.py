@@ -19,8 +19,10 @@ STRICT SAFETY: CPU-only compiler RSI. Never touches GPU 1 (`cere-t4.service` / `
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,9 @@ DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
 DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/POLYGLOT_HOTLOOP_QUEUE.json")
 DEFAULT_OUT_MD = Path("/var/lib/axon-forge/telemetry/POLYGLOT_HOTLOOP_QUEUE.md")
+DEFAULT_COOLDOWN_JSON = Path("/var/lib/axon-forge/telemetry/polyglot_hotloop_cooldown.json")
+DEFAULT_MIN_GAP_SPEEDUP = 0.90
+DEFAULT_COOLDOWN_HOURS = 24.0
 
 # Language spec: (axon_row_candidates, ref_row_candidates, frontend_files, weight_boost)
 LANG_SPECS: dict[str, dict[str, Any]] = {
@@ -188,6 +193,75 @@ def scan_compilebench_hotloops(records_dir: Path) -> dict[str, Any]:
     }
 
 
+def _load_cooldown(path: Path) -> dict[str, float]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            return {str(k): float(v) for k, v in doc.items() if isinstance(v, (int, float)) and math.isfinite(float(v))}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_cooldown(path: Path, data: dict[str, float]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def select_dispatch_target(
+    queue: list[dict[str, Any]],
+    *,
+    min_gap_speedup: float = DEFAULT_MIN_GAP_SPEEDUP,
+    cooldown_path: Path = DEFAULT_COOLDOWN_JSON,
+    cooldown_hours: float = DEFAULT_COOLDOWN_HOURS,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Pick highest-priority dispatchable hotloop, skipping noise-floor (>= min_gap_speedup) and cooled-down items."""
+    import time
+
+    now = time.time() if now_ts is None else float(now_ts)
+    cd = _load_cooldown(cooldown_path)
+    cd_s = max(0.0, float(cooldown_hours)) * 3600.0
+    gap_cap = float(min_gap_speedup)
+    for item in queue:
+        sp = item.get("speedup")
+        if (
+            item.get("kind") == "slow_hotloop"
+            and isinstance(sp, (int, float))
+            and not isinstance(sp, bool)
+            and math.isfinite(float(sp))
+            and math.isfinite(gap_cap)
+            and float(sp) >= gap_cap
+        ):
+            continue
+        key = f"{item.get('lang')}:{item.get('bench')}"
+        last_t = cd.get(key)
+        if last_t is not None and (now - last_t) < cd_s:
+            continue
+        return item
+    return None
+
+
+def record_dispatch_attempt(item: dict[str, Any], cooldown_path: Path = DEFAULT_COOLDOWN_JSON, now_ts: float | None = None) -> None:
+    import time
+
+    cooldown_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = cooldown_path.with_suffix(".lock")
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            cd = _load_cooldown(cooldown_path)
+            key = f"{item.get('lang')}:{item.get('bench')}"
+            cd[key] = time.time() if now_ts is None else float(now_ts)
+            _save_cooldown(cooldown_path, cd)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 def build_dispatch_task(item: dict[str, Any]) -> str:
     sp = f"{item['speedup']}x" if item.get("speedup") is not None else "MISSING/NOT_APPLICABLE"
     return (
@@ -259,6 +333,18 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("WrongAcc == 0", task_str)
             md = render_markdown(doc)
             self.assertIn("Polyglot 5-Language Hot-Loop Compiler RSI Queue", md)
+            # Noise-floor (>=0.90x) and cooled-down items are skipped cleanly
+            cd_p = Path(td) / "cd.json"
+            noisy_q = [
+                {"lang": "c", "bench": "collatz", "kind": "slow_hotloop", "speedup": 0.97, "priority_score": 3.0},
+                {"lang": "python", "bench": "nbody", "kind": "slow_hotloop", "speedup": 0.72, "priority_score": 28.0},
+            ]
+            pick1 = select_dispatch_target(noisy_q, min_gap_speedup=0.90, cooldown_path=cd_p, now_ts=1000.0)
+            self.assertIsNotNone(pick1)
+            self.assertEqual(pick1["bench"], "nbody")
+            record_dispatch_attempt(pick1, cooldown_path=cd_p, now_ts=1000.0)
+            pick2 = select_dispatch_target(noisy_q, min_gap_speedup=0.90, cooldown_path=cd_p, now_ts=1100.0)
+            self.assertIsNone(pick2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--write", action="store_true", help="Write POLYGLOT_HOTLOOP_QUEUE.{json,md}")
     ap.add_argument("--execute", action="store_true", help="Dispatch #1 target via axon_rsi_dispatch.py --best-of-n")
     ap.add_argument("--best-of-n", type=int, default=3)
+    ap.add_argument("--min-gap-speedup", type=float, default=DEFAULT_MIN_GAP_SPEEDUP, help="Only dispatch slow_hotloop items strictly below this speedup")
+    ap.add_argument("--cooldown-hours", type=float, default=DEFAULT_COOLDOWN_HOURS, help="Per-(lang,bench) dispatch cooldown hours")
     ap.add_argument("--lang", default=None, help="Optional filter to one language (python, ts, cpp, rust, c)")
     ap.add_argument("--replay-superopt-module", type=Path, default=None, help="Optional SemanticModule JSON to replay via axon-meta-exec superopt.lock.json")
     ap.add_argument("--replay-fn", default=None, help="Function name for --replay-superopt-module")
@@ -306,7 +394,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(doc, indent=2, sort_keys=True))
 
     if args.execute and doc["queue"]:
-        top = doc["queue"][0]
+        top = select_dispatch_target(
+            doc["queue"],
+            min_gap_speedup=args.min_gap_speedup,
+            cooldown_hours=args.cooldown_hours,
+        )
+        if top is None:
+            print("[polyglot-hotloop-rsi] no eligible target above gap threshold / outside cooldown; healthy no-op")
+            return 0
+        record_dispatch_attempt(top)
         # Delegate fail-closed ephemeral git worktree isolation + clean apply-on-approve to axon_rsi_dispatch.py
         cmd = [
             sys.executable,

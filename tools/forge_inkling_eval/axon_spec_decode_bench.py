@@ -183,6 +183,7 @@ def run_spec_decode_benchmark(
     k: int = 4,
     max_new_tokens: int = 32,
     use_kv_verify: bool = True,
+    compile_drafter: bool = False,
     out_json: Path = DEFAULT_OUT_JSON,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
@@ -199,9 +200,24 @@ def run_spec_decode_benchmark(
         trust_remote_code=True,
     ).to(dev).eval()
     drafter, dcfg = asm.load_smallmodel_checkpoint(drafter_dir, device=device)
+    tok_vocab = int(len(tok))
+    if int(dcfg.vocab_size) < tok_vocab:
+        raise ValueError(
+            f"Drafter vocab_size ({dcfg.vocab_size}) < teacher tokenizer vocab ({tok_vocab}); "
+            f"pass a matching-vocab drafter checkpoint instead of {drafter_dir}"
+        )
     if dev.type == "cuda":
         drafter = drafter.to(dtype=torch.bfloat16)
     drafter.eval()
+    has_last_logits = hasattr(drafter, "forward_last_logits")
+    draft_step_fn = drafter.forward_last_logits if has_last_logits else (lambda s: drafter(s, return_logits=True)[0][:, -1:, :])
+    compiled_ok = False
+    if compile_drafter and dev.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            draft_step_fn = torch.compile(draft_step_fn, mode="default", dynamic=True)
+            compiled_ok = True
+        except Exception:
+            compiled_ok = False
 
     @torch.no_grad()
     def _greedy_baseline(input_ids: Any, n_new: int) -> tuple[Any, float]:
@@ -238,7 +254,7 @@ def run_spec_decode_benchmark(
             drafted_t: list[Any] = []
             drafted_ids: list[int] = []
             for _ in range(cur_k):
-                d_logits, _ = drafter(d_seq, return_logits=True)
+                d_logits = draft_step_fn(d_seq)
                 dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 drafted_t.append(dt)
                 drafted_ids.append(int(dt[0, 0].item()))
@@ -368,6 +384,8 @@ def run_spec_decode_benchmark(
         "k": k,
         "max_new_tokens": max_new_tokens,
         "kv_verify_active": any_kv,
+        "drafter_last_logits_fastpath": has_last_logits,
+        "drafter_compiled": compiled_ok,
         "exact_parity_count": exact_matches,
         "total_prompts": len(BENCH_PROMPTS),
         "wrong_acc": len(BENCH_PROMPTS) - exact_matches,
@@ -506,9 +524,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GPU 0 Speculative Decoding Parity & Throughput Benchmarker")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--teacher", type=Path, default=DEFAULT_TEACHER_DIR)
+    ap.add_argument("--drafter", type=Path, default=DEFAULT_DRAFTER_LINK)
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--max-new-tokens", type=int, default=32)
     ap.add_argument("--no-kv-verify", action="store_true")
+    ap.add_argument("--compile-drafter", action="store_true", help="Compile drafter forward_last_logits with torch.compile")
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     args = ap.parse_args(argv)
     if args.self_test:
@@ -516,10 +537,13 @@ def main(argv: list[str] | None = None) -> int:
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
     rep = run_spec_decode_benchmark(
+        teacher_dir=args.teacher,
+        drafter_link=args.drafter,
         device=args.device,
         k=args.k,
         max_new_tokens=args.max_new_tokens,
         use_kv_verify=not args.no_kv_verify,
+        compile_drafter=args.compile_drafter,
         out_json=args.out_json,
     )
     print(json.dumps(rep, indent=2))

@@ -162,10 +162,11 @@ def build_dpo_ablation_gate_command(
     lr: float = 3e-5,
     grad_accum: int = 4,
     rank: int = 8,
+    save_dpo_adapter: Path | None = None,
 ) -> list[str]:
     """Build GPU 0 `gpu_queue.py` command for the 5-arm SFT vs Contrastive DPO Repo-LoRA gate."""
     ablation_py = Path(__file__).resolve().parent / "repo_lora_ablation_eval.py"
-    return [
+    cmd = [
         "python3",
         str(GPU_QUEUE_PY),
         "--lock",
@@ -174,7 +175,7 @@ def build_dpo_ablation_gate_command(
         "short",
         "--",
         "timeout",
-        "300",
+        "360",
         "env",
         "CUDA_DEVICE_ORDER=PCI_BUS_ID",
         "CUDA_VISIBLE_DEVICES=0",
@@ -192,6 +193,9 @@ def build_dpo_ablation_gate_command(
         "--rank",
         str(rank),
     ]
+    if save_dpo_adapter is not None:
+        cmd.extend(["--save-dpo-adapter", str(save_dpo_adapter)])
+    return cmd
 
 
 def build_gpu0_train_command(
@@ -539,10 +543,11 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("--dense scaled-mm", cmd_str)
             self.assertNotIn("--loraplus-ratio", cmd_str)
             self.assertNotIn("--rslora", cmd_str)
-            dpo_cmd = " ".join(build_dpo_ablation_gate_command())
+            dpo_cmd = " ".join(build_dpo_ablation_gate_command(save_dpo_adapter=root / "dpo_out"))
             self.assertIn("gpu0-dev.lock", dpo_cmd)
             self.assertIn("repo_lora_ablation_eval.py", dpo_cmd)
             self.assertIn("--run-ablation", dpo_cmd)
+            self.assertIn("--save-dpo-adapter", dpo_cmd)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -555,11 +560,37 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--pack-tokens", type=int, default=4096)
     ap.add_argument("--no-pilot", action="store_true")
+    ap.add_argument("--dpo-ablation-gate", action="store_true", help="Run Arm 4 DPO + 20%% Replay GPU 0 promotion & pin in cere-ctl registry")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
+    if args.dpo_ablation_gate:
+        run_stamp = datetime.now(ET).strftime("%Y%m%dT%H%M%S")
+        save_dir = DEFAULT_RUNS_ROOT / f"axon-repo-lora-v6-dpo-{run_stamp}"
+        cmd = build_dpo_ablation_gate_command(save_dpo_adapter=save_dir)
+        if args.dry_run:
+            print(json.dumps({"status": "dry_run", "mode": "dpo_ablation_gate", "cmd": cmd}, indent=2))
+            return 0
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            return proc.returncode
+        if save_dir.is_dir() and any(save_dir.iterdir()) and Path("/usr/local/bin/cere-ctl").is_file():
+            ver_tag = f"v6-dpo-{run_stamp}"
+            r1 = subprocess.run(
+                ["/usr/local/bin/cere-ctl", "registry", "register", "--name", "axon-repo-lora", "--version", ver_tag, "--kind", "lora", "--path", str(save_dir)],
+                check=False,
+            )
+            if r1.returncode != 0:
+                return r1.returncode
+            r2 = subprocess.run(
+                ["/usr/local/bin/cere-ctl", "registry", "pin", "--slot", "repo_lora", "--key", f"axon-repo-lora:{ver_tag}"],
+                check=False,
+            )
+            if r2.returncode != 0:
+                return r2.returncode
+        return 0
     out = run_refresh(
         repo_root=args.repo,
         state_path=args.state,

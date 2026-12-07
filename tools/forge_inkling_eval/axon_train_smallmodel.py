@@ -487,6 +487,15 @@ def _get_axon_model_class():
             pooled = h.mean(dim=1)
             return self.decision_head(pooled)
 
+        def forward_last_logits(self, ids: torch.Tensor) -> torch.Tensor:
+            """Fast last-token decode head `[B, 1, vocab_size]` (skips T-1 wasted lm_head projections)."""
+            h_last = self.forward_hidden(ids)[:, -1:, :]
+            logits = self.lm_head(h_last)
+            if self.cfg.logit_softcap is not None:
+                cap = float(self.cfg.logit_softcap)
+                logits = cap * torch.tanh(logits / cap)
+            return logits
+
         def forward(
             self,
             ids: torch.Tensor,
@@ -1115,6 +1124,9 @@ class _SelfTest(unittest.TestCase):
                 logits, loss = reloaded(ids, ids, return_logits=True)
                 self.assertEqual(tuple(logits.shape), (2, 16, cfg.vocab_size))
                 self.assertTrue(torch.isfinite(loss))
+                last_l = reloaded.forward_last_logits(ids)
+                self.assertEqual(tuple(last_l.shape), (2, 1, cfg.vocab_size))
+                self.assertTrue(torch.allclose(last_l, logits[:, -1:, :], atol=1e-5))
 
             # Verify uint32 memmap shard + tie_embeddings + grad_ckpt + fail-closed shard vocab guard
             import numpy as np
