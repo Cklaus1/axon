@@ -214,6 +214,9 @@ class CereArchV3Config:
     rope_ntk_scale: float = 1.0
     tie_word_embeddings: bool = True
     schema_version: str = SCHEMA_ARCH_V3_CONFIG
+    # Fused / vectorized Latent-MoE expert dispatch (numerically equivalent to the
+    # per-expert reference loop; set False to run the reference loop).
+    use_fused_moe: bool = True
 
     def attention_schedule(self) -> list[str]:
         return build_v3_hybrid_schedule(self.num_layers, self.kda_ratio)
@@ -396,6 +399,47 @@ def build_cere_arch_0009_micro_config(
 
 
 # ---------------------------------------------------------------------------
+# Grouped MoE dispatch helper (framework-light; only needs tensors at call time)
+# ---------------------------------------------------------------------------
+
+
+def prepare_grouped_moe_dispatch(
+    flat_idx: "torch.Tensor",
+    flat_w: "torch.Tensor",
+    num_experts: int,
+) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    """Flatten ``(N, K)`` routing into ``M = N*K`` assignments sorted by expert id.
+
+    Returns ``(sorted_token_ids, sorted_expert_ids, sorted_weights, counts, offs)``:
+
+    - ``sorted_token_ids`` (M,) int64: source token row of every assignment
+    - ``sorted_expert_ids`` (M,) int64: expert id, non-decreasing (stable sort)
+    - ``sorted_weights`` (M,): combine weight of every assignment
+    - ``counts`` (E,) int64: assignments per expert (zero for unused experts)
+    - ``offs`` (E,) int32: inclusive cumulative offsets (``cumsum(counts)``), the
+      group-end layout consumed by ``F.grouped_mm``
+    """
+    require_torch()
+    if flat_idx.dim() != 2 or flat_idx.shape != flat_w.shape:
+        raise ValueError(
+            f"flat_idx and flat_w must both be (N, K); got {tuple(flat_idx.shape)} and "
+            f"{tuple(flat_w.shape)}"
+        )
+    n_tokens, top_k = flat_idx.shape
+    device = flat_idx.device
+    token_ids = torch.arange(n_tokens, device=device, dtype=torch.long).repeat_interleave(top_k)
+    expert_ids = flat_idx.reshape(-1).to(torch.long)
+    weights = flat_w.reshape(-1)
+    order = torch.sort(expert_ids, stable=True).indices
+    sorted_token_ids = token_ids.index_select(0, order)
+    sorted_expert_ids = expert_ids.index_select(0, order)
+    sorted_weights = weights.index_select(0, order)
+    counts = torch.bincount(expert_ids, minlength=int(num_experts)).to(torch.long)
+    offs = torch.cumsum(counts, dim=0).to(torch.int32)
+    return sorted_token_ids, sorted_expert_ids, sorted_weights, counts, offs
+
+
+# ---------------------------------------------------------------------------
 # 2. PyTorch Neural Modules (Mistral-Large-4 ssmax + Nemotron-3-Ultra Latent MoE
 #    + Full CERE-ARCH-0009 Stack)
 # ---------------------------------------------------------------------------
@@ -488,10 +532,18 @@ if TORCH_AVAILABLE:
             dyn_mix = dyn[..., :s2].view(*streams.shape[:2], s, s)
             dyn_read = dyn[..., s2 : s2 + s]
             dyn_write = dyn[..., s2 + s :]
-            mix_mat = base_mix + self.hc_head_scale[0] * dyn_mix
-            read_w = base_read + self.hc_head_scale[1] * dyn_read
-            write_w = base_write + self.hc_head_scale[2] * dyn_write
-            return mix_mat, read_w, write_w
+            # Compute coefficients in fp32 (fp32 params meet bf16 Linear outputs under
+            # autocast), then hand them back in the stream dtype so the einsums never
+            # see mixed dtypes.
+            scale = self.hc_head_scale.float()
+            dyn_mix = dyn_mix.float()
+            dyn_read = dyn_read.float()
+            dyn_write = dyn_write.float()
+            mix_mat = base_mix.float() + scale[0] * dyn_mix
+            read_w = base_read.float() + scale[1] * dyn_read
+            write_w = base_write.float() + scale[2] * dyn_write
+            cdt = streams.dtype
+            return mix_mat.to(cdt), read_w.to(cdt), write_w.to(cdt)
 
         def forward(
             self,
@@ -739,6 +791,14 @@ if TORCH_AVAILABLE:
             k = F.normalize(k, p=2, dim=-1)
             decay = torch.sigmoid(self.decay_proj(h))
             beta = torch.sigmoid(self.beta_proj(h))
+            # Unify dtypes (RMSNorm weights are fp32, Linear outputs are bf16 under
+            # autocast) so the recurrence state / einsums never mix dtypes.
+            cdt = x.dtype
+            q = q.to(cdt)
+            k = k.to(cdt)
+            v = v.to(cdt)
+            decay = decay.to(cdt)
+            beta = beta.to(cdt)
 
             if seq_len <= 128:
                 state = torch.zeros(
@@ -816,6 +876,7 @@ if TORCH_AVAILABLE:
             expert_latent_hidden_dim: int | None = None,
             shared_expert_hidden_dim: int | None = None,
             aux_free_bias_gamma: float = 0.005,
+            use_fused_moe: bool = True,
         ) -> None:
             super().__init__()
             if num_experts < 1:
@@ -828,8 +889,10 @@ if TORCH_AVAILABLE:
             self.num_experts = int(num_experts)
             self.top_k = int(top_k)
             self.aux_free_bias_gamma = float(aux_free_bias_gamma)
+            self.use_fused_moe = bool(use_fused_moe)
 
             el_hidden = int(expert_latent_hidden_dim if expert_latent_hidden_dim is not None else d_latent * 2)
+            self.expert_latent_hidden_dim = el_hidden
             sh_hidden = int(shared_expert_hidden_dim if shared_expert_hidden_dim is not None else d_model)
 
             # Canonical Nemotron-3-Ultra Latent MoE tensor names
@@ -850,6 +913,113 @@ if TORCH_AVAILABLE:
         @property
         def compression_ratio(self) -> float:
             return float(self.d_latent) / max(float(self.d_model), 1.0)
+
+        def _pack_expert_weights(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+            """Pack canonical per-expert weights into contiguous 3D tensors.
+
+            Returns ``(w_gate_up, w_down)`` with shapes ``[E, 2*H, d_latent]`` (gate rows
+            first, then up rows) and ``[E, d_latent, H]``. Packing is a differentiable
+            ``stack``/``cat`` of the live ``self.experts[e].*_proj.weight`` parameters, so
+            gradients flow back to the canonical parameters and checkpoints are unchanged.
+            """
+            w_gate_up = torch.stack(
+                [torch.cat([e.gate_proj.weight, e.up_proj.weight], dim=0) for e in self.experts],
+                dim=0,
+            )
+            w_down = torch.stack([e.down_proj.weight for e in self.experts], dim=0)
+            return w_gate_up.to(dtype=dtype).contiguous(), w_down.to(dtype=dtype).contiguous()
+
+        def _grouped_mm_eligible(self, sorted_x: torch.Tensor) -> bool:
+            """Blackwell/CUDA fast-path gate for ``F.grouped_mm`` (BF16, 16B-aligned dims)."""
+            return bool(
+                hasattr(F, "grouped_mm")
+                and sorted_x.is_cuda
+                and sorted_x.dtype == torch.bfloat16
+                and sorted_x.size(0) > 0
+                and self.d_latent % 8 == 0
+                and self.expert_latent_hidden_dim % 8 == 0
+            )
+
+        def _experts_grouped_mm(
+            self,
+            sorted_x: torch.Tensor,
+            offs: torch.Tensor,
+            w_gate_up: torch.Tensor,
+            w_down: torch.Tensor,
+        ) -> torch.Tensor:
+            gate_up = F.grouped_mm(sorted_x, w_gate_up.transpose(-2, -1), offs=offs)
+            gate_act, up_act = gate_up.chunk(2, dim=-1)
+            hidden_act = (F.silu(gate_act) * up_act).contiguous()
+            return F.grouped_mm(hidden_act, w_down.transpose(-2, -1), offs=offs)
+
+        def _experts_vectorized(
+            self,
+            sorted_x: torch.Tensor,
+            sorted_expert_ids: torch.Tensor,
+            counts: torch.Tensor,
+            offs: torch.Tensor,
+            w_gate_up: torch.Tensor,
+            w_down: torch.Tensor,
+        ) -> torch.Tensor:
+            """Vectorized expert MLPs over expert-sorted rows (batched bmm or tight slices)."""
+            num_rows = sorted_x.size(0)
+            n_exp = self.num_experts
+            counts_list = counts.tolist()
+            max_c = max(counts_list)
+            hdim = self.expert_latent_hidden_dim
+            # Padded batched path when padding waste is bounded; tight per-slice otherwise.
+            if n_exp * max_c <= 2 * num_rows:
+                starts = offs.to(torch.long) - counts
+                rank = torch.arange(num_rows, device=sorted_x.device) - starts[sorted_expert_ids]
+                padded = sorted_x.new_zeros(n_exp, max_c, sorted_x.size(-1))
+                padded = padded.index_put((sorted_expert_ids, rank), sorted_x)
+                gate_up = torch.bmm(padded, w_gate_up.transpose(-2, -1))
+                gate_act, up_act = gate_up[..., :hdim], gate_up[..., hdim:]
+                hidden_act = F.silu(gate_act) * up_act
+                y_pad = torch.bmm(hidden_act, w_down.transpose(-2, -1))
+                return y_pad[sorted_expert_ids, rank]
+            pieces: list[torch.Tensor] = []
+            start = 0
+            for eid, cnt in enumerate(counts_list):
+                if cnt == 0:
+                    continue
+                xs = sorted_x[start : start + cnt]
+                gu = F.linear(xs, w_gate_up[eid])
+                act = F.silu(gu[..., :hdim]) * gu[..., hdim:]
+                pieces.append(F.linear(act, w_down[eid]))
+                start += cnt
+            return torch.cat(pieces, dim=0)
+
+        def _fused_expert_dispatch(
+            self,
+            flat_latent: torch.Tensor,
+            flat_idx: torch.Tensor,
+            flat_w: torch.Tensor,
+            latent_out: torch.Tensor,
+        ) -> torch.Tensor:
+            """Grouped expert dispatch; accumulates into ``latent_out`` and returns counts."""
+            sorted_token_ids, sorted_expert_ids, sorted_weights, counts, offs = (
+                prepare_grouped_moe_dispatch(flat_idx, flat_w, self.num_experts)
+            )
+            expert_counts = counts.to(dtype=torch.float32)
+            if sorted_token_ids.numel() == 0:
+                return expert_counts
+            sorted_x = flat_latent.index_select(0, sorted_token_ids).contiguous()
+            w_gate_up, w_down = self._pack_expert_weights(sorted_x.dtype)
+
+            sorted_y: torch.Tensor | None = None
+            if self._grouped_mm_eligible(sorted_x):
+                try:
+                    sorted_y = self._experts_grouped_mm(sorted_x, offs, w_gate_up, w_down)
+                except (RuntimeError, NotImplementedError):
+                    sorted_y = None  # graceful fallback to the vectorized path
+            if sorted_y is None:
+                sorted_y = self._experts_vectorized(
+                    sorted_x, sorted_expert_ids, counts, offs, w_gate_up, w_down
+                )
+            contrib = (sorted_y * sorted_weights.unsqueeze(-1)).to(dtype=latent_out.dtype)
+            latent_out.index_add_(0, sorted_token_ids, contrib)
+            return expert_counts
 
         @torch.no_grad()
         def update_e_score_correction_bias(
@@ -898,17 +1068,23 @@ if TORCH_AVAILABLE:
             flat_w = topk_weights.reshape(-1, self.top_k)
 
             latent_out = torch.zeros_like(flat_latent)
-            expert_counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.float32)
-
-            for eid in range(self.num_experts):
-                mask = flat_idx == eid
-                if not bool(mask.any()):
-                    continue
-                token_pos, slot_pos = torch.nonzero(mask, as_tuple=True)
-                expert_counts[eid] = float(token_pos.numel())
-                y_e = self.experts[eid](flat_latent[token_pos])
-                w_e = flat_w[token_pos, slot_pos].unsqueeze(-1)
-                latent_out.index_add_(0, token_pos, y_e * w_e)
+            if self.use_fused_moe:
+                expert_counts = self._fused_expert_dispatch(
+                    flat_latent, flat_idx, flat_w, latent_out
+                )
+            else:
+                expert_counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.float32)
+                for eid in range(self.num_experts):
+                    mask = flat_idx == eid
+                    if not bool(mask.any()):
+                        continue
+                    token_pos, slot_pos = torch.nonzero(mask, as_tuple=True)
+                    expert_counts[eid] = float(token_pos.numel())
+                    y_e = self.experts[eid](flat_latent[token_pos])
+                    w_e = flat_w[token_pos, slot_pos].unsqueeze(-1)
+                    # Router weights may be fp32 while expert outputs are bf16 (autocast):
+                    # index_add_ requires matching dtypes.
+                    latent_out.index_add_(0, token_pos, (y_e * w_e).to(dtype=latent_out.dtype))
 
             routed_out = self.fc2_latent_proj(latent_out.reshape(bsz, seq_len, self.d_latent))
             shared_out = self.shared_expert(x)
@@ -1006,6 +1182,7 @@ if TORCH_AVAILABLE:
                     expert_latent_hidden_dim=cfg.expert_latent_hidden_dim,
                     shared_expert_hidden_dim=cfg.shared_expert_hidden_dim,
                     aux_free_bias_gamma=cfg.aux_free_bias_gamma,
+                    use_fused_moe=cfg.use_fused_moe,
                 )
             else:
                 self.ffn = SwiGLUExpert(cfg.d_model, cfg.ffn_hidden_dim)
