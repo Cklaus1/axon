@@ -8,7 +8,7 @@
 //!   3. `NativeJitModule`: W^X-safe in-memory `mmap` + `mprotect(PROT_READ|PROT_EXEC)` runner for instant
 //!      zero-subprocess execution and `WrongAcc == 0` differential verification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -33,10 +33,47 @@ pub struct NativeX86Artifact {
     pub external_tools_invoked: Vec<String>,
 }
 
-/// Pure-Rust IR optimizer: constant folding, algebraic simplification, strength reduction, dead branches.
+/// Pure-Rust IR optimizer: constant folding, algebraic simplification, strength reduction,
+/// dead-branch elimination, tiny-callee inlining, associative tail-recursion accumulation,
+/// pure if-conversion to `Select`, and loop-invariant code motion (LICM).
 pub fn optimize_poly_module(module: &PolyModule) -> (PolyModule, usize) {
     let mut folds = 0usize;
     let mut out = module.clone();
+
+    // Pass A: Tiny pure single-return callee inlining (zero-overhead helper calls)
+    let mut inline_map: HashMap<String, (Vec<String>, Expr)> = HashMap::new();
+    for f in &out.functions {
+        if f.params.len() <= 4
+            && f.params.iter().all(|p| matches!(p.ty, PolyType::I64 | PolyType::F64 | PolyType::Bool))
+            && matches!(f.ret_type, PolyType::I64 | PolyType::F64 | PolyType::Bool)
+            && f.body.len() == 1
+        {
+            if let Stmt::Return { value: Some(expr) } = &f.body[0] {
+                if is_pure_nontrapping_expr(expr) && !expr_calls_fn(expr, &f.name) && expr_node_count(expr) <= 12 {
+                    let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                    // Only inline when each param is used at most once (prevents re-evaluating args)
+                    if pnames.iter().all(|pn| expr_var_uses(expr, pn) <= 1) {
+                        inline_map.insert(f.name.clone(), (pnames, expr.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if !inline_map.is_empty() {
+        for f in &mut out.functions {
+            let fname = f.name.clone();
+            inline_calls_in_stmts(&mut f.body, &fname, &inline_map, &mut folds);
+        }
+    }
+
+    // Pass B: Associative tail-recursion accumulation (e.g. `fib(n-1) + fib(n-2)` -> accumulator loop)
+    for f in &mut out.functions {
+        if try_assoc_tail_recursion_elim(f) {
+            folds += 1;
+        }
+    }
+
+    // Pass C: Constant folding, algebraic identities, if-conversion, and LICM
     for f in &mut out.functions {
         let mut int_vars: HashMap<String, bool> = HashMap::new();
         for p in &f.params {
@@ -45,6 +82,580 @@ pub fn optimize_poly_module(module: &PolyModule) -> (PolyModule, usize) {
         f.body = opt_stmts(&f.body, &mut int_vars, &mut folds);
     }
     (out, folds)
+}
+
+fn expr_node_count(expr: &Expr) -> usize {
+    match expr {
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => 1 + expr_node_count(expr),
+        Expr::BinOp { lhs, rhs, .. } => 1 + expr_node_count(lhs) + expr_node_count(rhs),
+        Expr::Select { cond, then_expr, else_expr } => {
+            1 + expr_node_count(cond) + expr_node_count(then_expr) + expr_node_count(else_expr)
+        }
+        Expr::Index { base, index } => 1 + expr_node_count(base) + expr_node_count(index),
+        Expr::Call { args, .. } => 1 + args.iter().map(expr_node_count).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+fn expr_var_uses(expr: &Expr, name: &str) -> usize {
+    match expr {
+        Expr::Var { name: n } => usize::from(n == name),
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => expr_var_uses(expr, name),
+        Expr::BinOp { lhs, rhs, .. } => expr_var_uses(lhs, name) + expr_var_uses(rhs, name),
+        Expr::Select { cond, then_expr, else_expr } => {
+            expr_var_uses(cond, name) + expr_var_uses(then_expr, name) + expr_var_uses(else_expr, name)
+        }
+        Expr::Index { base, index } => expr_var_uses(base, name) + expr_var_uses(index, name),
+        Expr::Call { args, .. } => args.iter().map(|a| expr_var_uses(a, name)).sum(),
+        _ => 0,
+    }
+}
+
+fn expr_calls_fn(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Call { callee, args } => {
+            callee == target || args.iter().any(|a| expr_calls_fn(a, target))
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => expr_calls_fn(expr, target),
+        Expr::BinOp { lhs, rhs, .. } => expr_calls_fn(lhs, target) || expr_calls_fn(rhs, target),
+        Expr::Select { cond, then_expr, else_expr } => {
+            expr_calls_fn(cond, target) || expr_calls_fn(then_expr, target) || expr_calls_fn(else_expr, target)
+        }
+        Expr::Index { base, index } => expr_calls_fn(base, target) || expr_calls_fn(index, target),
+        _ => false,
+    }
+}
+
+fn expr_has_any_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { callee, args } => {
+            !matches!(callee.as_str(), "sqrt" | "abs" | "fabs")
+                || args.iter().any(expr_has_any_call)
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => expr_has_any_call(expr),
+        Expr::BinOp { lhs, rhs, .. } => expr_has_any_call(lhs) || expr_has_any_call(rhs),
+        Expr::Select { cond, then_expr, else_expr } => {
+            expr_has_any_call(cond) || expr_has_any_call(then_expr) || expr_has_any_call(else_expr)
+        }
+        Expr::Index { base, index } => expr_has_any_call(base) || expr_has_any_call(index),
+        _ => false,
+    }
+}
+
+fn stmts_have_any_call(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { init, .. } => {
+                if expr_has_any_call(init) {
+                    return true;
+                }
+            }
+            Stmt::Assign { value, .. } => {
+                if expr_has_any_call(value) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                if expr_has_any_call(index) || expr_has_any_call(value) {
+                    return true;
+                }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                if expr_has_any_call(cond)
+                    || stmts_have_any_call(then_body)
+                    || stmts_have_any_call(else_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body } => {
+                if expr_has_any_call(cond) || stmts_have_any_call(body) {
+                    return true;
+                }
+            }
+            Stmt::ForRange { start, end, step, body, .. } => {
+                if expr_has_any_call(start)
+                    || expr_has_any_call(end)
+                    || step.as_ref().map_or(false, expr_has_any_call)
+                    || stmts_have_any_call(body)
+                {
+                    return true;
+                }
+            }
+            Stmt::Return { value } => {
+                if value.as_ref().map_or(false, expr_has_any_call) {
+                    return true;
+                }
+            }
+            Stmt::ExprStmt { expr } => {
+                if expr_has_any_call(expr) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Strictly pure, side-effect-free, and non-trapping expression check (safe for CMOVcc, LICM, inlining).
+fn is_pure_nontrapping_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => true,
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => is_pure_nontrapping_expr(expr),
+        Expr::BinOp { op, lhs, rhs } => {
+            let safe_op = match op {
+                BinOp::Div | BinOp::Mod | BinOp::FloorDiv | BinOp::PyMod => {
+                    matches!(rhs.as_ref(), Expr::IntLit { value: k } if *k > 1 && (*k as u64).is_power_of_two() && *k <= (1i64 << 30))
+                }
+                _ => true,
+            };
+            safe_op && is_pure_nontrapping_expr(lhs) && is_pure_nontrapping_expr(rhs)
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            is_pure_nontrapping_expr(cond)
+                && is_pure_nontrapping_expr(then_expr)
+                && is_pure_nontrapping_expr(else_expr)
+        }
+        _ => false,
+    }
+}
+
+fn subst_expr(expr: &Expr, env: &HashMap<String, Expr>) -> Expr {
+    match expr {
+        Expr::Var { name } => env.get(name).cloned().unwrap_or_else(|| expr.clone()),
+        Expr::UnaryOp { op, expr } => Expr::UnaryOp {
+            op: *op,
+            expr: Box::new(subst_expr(expr, env)),
+        },
+        Expr::BinOp { op, lhs, rhs } => Expr::BinOp {
+            op: *op,
+            lhs: Box::new(subst_expr(lhs, env)),
+            rhs: Box::new(subst_expr(rhs, env)),
+        },
+        Expr::Cast { expr, target } => Expr::Cast {
+            expr: Box::new(subst_expr(expr, env)),
+            target: *target,
+        },
+        Expr::Select { cond, then_expr, else_expr } => Expr::Select {
+            cond: Box::new(subst_expr(cond, env)),
+            then_expr: Box::new(subst_expr(then_expr, env)),
+            else_expr: Box::new(subst_expr(else_expr, env)),
+        },
+        Expr::Index { base, index } => Expr::Index {
+            base: Box::new(subst_expr(base, env)),
+            index: Box::new(subst_expr(index, env)),
+        },
+        Expr::Call { callee, args } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| subst_expr(a, env)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn inline_calls_in_expr(
+    expr: &mut Expr,
+    cur_fn: &str,
+    inline_map: &HashMap<String, (Vec<String>, Expr)>,
+    folds: &mut usize,
+) {
+    match expr {
+        Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
+            inline_calls_in_expr(inner, cur_fn, inline_map, folds);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            inline_calls_in_expr(lhs, cur_fn, inline_map, folds);
+            inline_calls_in_expr(rhs, cur_fn, inline_map, folds);
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            inline_calls_in_expr(cond, cur_fn, inline_map, folds);
+            inline_calls_in_expr(then_expr, cur_fn, inline_map, folds);
+            inline_calls_in_expr(else_expr, cur_fn, inline_map, folds);
+        }
+        Expr::Index { base, index } => {
+            inline_calls_in_expr(base, cur_fn, inline_map, folds);
+            inline_calls_in_expr(index, cur_fn, inline_map, folds);
+        }
+        Expr::Call { callee, args } => {
+            for a in args.iter_mut() {
+                inline_calls_in_expr(a, cur_fn, inline_map, folds);
+            }
+            if callee != cur_fn {
+                if let Some((pnames, body_expr)) = inline_map.get(callee) {
+                    if args.len() == pnames.len()
+                        && args.iter().all(is_pure_nontrapping_expr)
+                    {
+                        let mut env = HashMap::with_capacity(pnames.len());
+                        for (pn, a) in pnames.iter().zip(args.iter()) {
+                            env.insert(pn.clone(), a.clone());
+                        }
+                        *expr = subst_expr(body_expr, &env);
+                        *folds += 1;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn inline_calls_in_stmts(
+    stmts: &mut [Stmt],
+    cur_fn: &str,
+    inline_map: &HashMap<String, (Vec<String>, Expr)>,
+    folds: &mut usize,
+) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::VarDecl { init, .. } => inline_calls_in_expr(init, cur_fn, inline_map, folds),
+            Stmt::Assign { value, .. } => inline_calls_in_expr(value, cur_fn, inline_map, folds),
+            Stmt::IndexAssign { index, value, .. } => {
+                inline_calls_in_expr(index, cur_fn, inline_map, folds);
+                inline_calls_in_expr(value, cur_fn, inline_map, folds);
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                inline_calls_in_expr(cond, cur_fn, inline_map, folds);
+                inline_calls_in_stmts(then_body, cur_fn, inline_map, folds);
+                inline_calls_in_stmts(else_body, cur_fn, inline_map, folds);
+            }
+            Stmt::While { cond, body } => {
+                inline_calls_in_expr(cond, cur_fn, inline_map, folds);
+                inline_calls_in_stmts(body, cur_fn, inline_map, folds);
+            }
+            Stmt::ForRange { start, end, step, body, .. } => {
+                inline_calls_in_expr(start, cur_fn, inline_map, folds);
+                inline_calls_in_expr(end, cur_fn, inline_map, folds);
+                if let Some(st) = step {
+                    inline_calls_in_expr(st, cur_fn, inline_map, folds);
+                }
+                inline_calls_in_stmts(body, cur_fn, inline_map, folds);
+            }
+            Stmt::Return { value } => {
+                if let Some(v) = value {
+                    inline_calls_in_expr(v, cur_fn, inline_map, folds);
+                }
+            }
+            Stmt::ExprStmt { expr } => inline_calls_in_expr(expr, cur_fn, inline_map, folds),
+            _ => {}
+        }
+    }
+}
+
+fn invert_cond_expr(cond: &Expr) -> Expr {
+    if let Expr::BinOp { op, lhs, rhs } = cond {
+        let inv = match op {
+            BinOp::Eq => Some(BinOp::Ne),
+            BinOp::Ne => Some(BinOp::Eq),
+            BinOp::Lt => Some(BinOp::Ge),
+            BinOp::Le => Some(BinOp::Gt),
+            BinOp::Gt => Some(BinOp::Le),
+            BinOp::Ge => Some(BinOp::Lt),
+            _ => None,
+        };
+        if let Some(iop) = inv {
+            return Expr::BinOp {
+                op: iop,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            };
+        }
+    }
+    Expr::UnaryOp {
+        op: UnaryOp::Not,
+        expr: Box::new(cond.clone()),
+    }
+}
+
+fn expr_has_float_lit_or_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::FloatLit { .. } => true,
+        Expr::Cast { target, expr } => target.is_float() || expr_has_float_lit_or_cast(expr),
+        Expr::UnaryOp { expr, .. } => expr_has_float_lit_or_cast(expr),
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_has_float_lit_or_cast(lhs) || expr_has_float_lit_or_cast(rhs)
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            expr_has_float_lit_or_cast(cond)
+                || expr_has_float_lit_or_cast(then_expr)
+                || expr_has_float_lit_or_cast(else_expr)
+        }
+        _ => false,
+    }
+}
+
+/// Associative tail-recursion accumulation for single-param `i64 -> i64` binary recursion:
+/// `if cond { return base } else { return f(a) + f(b) }` ->
+/// `acc = 0; while !cond { acc = acc + f(a); p = b; } return acc + base;`
+/// Cuts call count and max stack depth in half (matching clang -O3's TRE transform).
+fn try_assoc_tail_recursion_elim(func: &mut PolyFunction) -> bool {
+    if func.params.len() != 1
+        || func.params[0].ty != PolyType::I64
+        || func.ret_type != PolyType::I64
+    {
+        return false;
+    }
+    let pname = func.params[0].name.clone();
+    let fname = func.name.clone();
+
+    let extracted: Option<(Expr, Expr, Expr, Expr)> = if func.body.len() == 1 {
+        if let Stmt::Return {
+            value:
+                Some(Expr::Select {
+                    cond,
+                    then_expr: base,
+                    else_expr,
+                }),
+        } = &func.body[0]
+        {
+            if let Expr::BinOp {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } = else_expr.as_ref()
+            {
+                if let (
+                    Expr::Call { callee: c1, args: a1 },
+                    Expr::Call { callee: c2, args: a2 },
+                ) = (lhs.as_ref(), rhs.as_ref())
+                {
+                    if c1 == &fname && c2 == &fname && a1.len() == 1 && a2.len() == 1 {
+                        Some((cond.as_ref().clone(), base.as_ref().clone(), a1[0].clone(), a2[0].clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if func.body.len() == 2 {
+        match (&func.body[0], &func.body[1]) {
+            (
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                },
+                Stmt::Return {
+                    value:
+                        Some(Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs,
+                            rhs,
+                        }),
+                },
+            ) if else_body.is_empty() && then_body.len() == 1 => {
+                if let Stmt::Return { value: Some(base) } = &then_body[0] {
+                    if let (
+                        Expr::Call { callee: c1, args: a1 },
+                        Expr::Call { callee: c2, args: a2 },
+                    ) = (lhs.as_ref(), rhs.as_ref())
+                    {
+                        if c1 == &fname && c2 == &fname && a1.len() == 1 && a2.len() == 1 {
+                            Some((cond.clone(), base.clone(), a1[0].clone(), a2[0].clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some((cond, base, arg_a, arg_b)) = extracted else {
+        return false;
+    };
+    if !is_pure_nontrapping_expr(&cond)
+        || !is_pure_nontrapping_expr(&base)
+        || !is_pure_nontrapping_expr(&arg_a)
+        || !is_pure_nontrapping_expr(&arg_b)
+        || expr_has_float_lit_or_cast(&cond)
+        || expr_has_float_lit_or_cast(&base)
+        || expr_has_float_lit_or_cast(&arg_a)
+        || expr_has_float_lit_or_cast(&arg_b)
+    {
+        return false;
+    }
+
+    let acc_name = "__axon_tre_acc".to_string();
+    let loop_cond = invert_cond_expr(&cond);
+    func.body = vec![
+        Stmt::VarDecl {
+            name: acc_name.clone(),
+            ty: Some(PolyType::I64),
+            init: Expr::IntLit { value: 0 },
+        },
+        Stmt::While {
+            cond: loop_cond,
+            body: vec![
+                Stmt::Assign {
+                    name: acc_name.clone(),
+                    value: Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::Var { name: acc_name.clone() }),
+                        rhs: Box::new(Expr::Call {
+                            callee: fname,
+                            args: vec![arg_a],
+                        }),
+                    },
+                },
+                Stmt::Assign {
+                    name: pname,
+                    value: arg_b,
+                },
+            ],
+        },
+        Stmt::Return {
+            value: Some(Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var { name: acc_name }),
+                rhs: Box::new(base),
+            }),
+        },
+    ];
+    true
+}
+
+fn collect_mutated_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, .. } | Stmt::Assign { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                collect_mutated_vars(then_body, out);
+                collect_mutated_vars(else_body, out);
+            }
+            Stmt::While { body, .. } => collect_mutated_vars(body, out),
+            Stmt::ForRange { var, body, .. } => {
+                out.insert(var.clone());
+                collect_mutated_vars(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_expr_vars(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Var { name } => {
+            out.insert(name.clone());
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => collect_expr_vars(expr, out),
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_expr_vars(lhs, out);
+            collect_expr_vars(rhs, out);
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            collect_expr_vars(cond, out);
+            collect_expr_vars(then_expr, out);
+            collect_expr_vars(else_expr, out);
+        }
+        Expr::Index { base, index } => {
+            collect_expr_vars(base, out);
+            collect_expr_vars(index, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_expr_vars(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn count_writes_in_stmts(stmts: &[Stmt], name: &str) -> usize {
+    let mut n = 0;
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name: v, .. } | Stmt::Assign { name: v, .. } => {
+                if v == name {
+                    n += 1;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                n += count_writes_in_stmts(then_body, name) + count_writes_in_stmts(else_body, name);
+            }
+            Stmt::While { body, .. } => n += count_writes_in_stmts(body, name),
+            Stmt::ForRange { var, body, .. } => {
+                if var == name {
+                    n += 1;
+                }
+                n += count_writes_in_stmts(body, name);
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Hoist pure non-trapping loop-invariant `VarDecl`s out of a loop body (LICM).
+fn hoist_loop_invariants(
+    body: Vec<Stmt>,
+    loop_var: Option<&str>,
+    outer_known: &HashMap<String, bool>,
+    folds: &mut usize,
+) -> (Vec<Stmt>, Vec<Stmt>) {
+    let mut mutated = HashSet::new();
+    if let Some(lv) = loop_var {
+        mutated.insert(lv.to_string());
+    }
+    collect_mutated_vars(&body, &mut mutated);
+
+    let mut available_outer: HashSet<String> = outer_known.keys().cloned().collect();
+    let mut hoisted = Vec::new();
+    let mut remaining = Vec::with_capacity(body.len());
+
+    // Only hoist top-level VarDecls whose name is written exactly once in `body` (at this VarDecl),
+    // does not shadow an outer variable, and depends solely on outer/already-hoisted non-mutated vars.
+    let mut write_counts: HashMap<String, usize> = HashMap::new();
+    for s in &body {
+        if let Stmt::VarDecl { name, .. } = s {
+            write_counts.insert(name.clone(), count_writes_in_stmts(&body, name));
+        }
+    }
+
+    for stmt in body {
+        let mut can_hoist = false;
+        if let Stmt::VarDecl { name, init, .. } = &stmt {
+            if !available_outer.contains(name)
+                && write_counts.get(name).copied().unwrap_or(0) == 1
+                && is_pure_nontrapping_expr(init)
+            {
+                let mut used = HashSet::new();
+                collect_expr_vars(init, &mut used);
+                if used
+                    .iter()
+                    .all(|u| available_outer.contains(u) && !mutated.contains(u))
+                {
+                    can_hoist = true;
+                }
+            }
+        }
+        if can_hoist {
+            if let Stmt::VarDecl { name, .. } = &stmt {
+                mutated.remove(name);
+                available_outer.insert(name.clone());
+            }
+            *folds += 1;
+            hoisted.push(stmt);
+        } else {
+            remaining.push(stmt);
+        }
+    }
+    (hoisted, remaining)
 }
 
 fn is_pure_int_expr(expr: &Expr, int_vars: &HashMap<String, bool>) -> bool {
@@ -115,11 +726,40 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
                         *folds += 1;
                         out.extend(opt_stmts(else_body, int_vars, folds));
                     }
-                    other => out.push(Stmt::If {
-                        cond: other,
-                        then_body: opt_stmts(then_body, int_vars, folds),
-                        else_body: opt_stmts(else_body, int_vars, folds),
-                    }),
+                    other => {
+                        let tb = opt_stmts(then_body, int_vars, folds);
+                        let eb = opt_stmts(else_body, int_vars, folds);
+                        // Pass 4a: Pure diamond if-conversion -> Select (enables branchless CMOVcc)
+                        if tb.len() == 1 && eb.len() == 1 {
+                            if let (
+                                Stmt::Assign { name: a, value: v1 },
+                                Stmt::Assign { name: b, value: v2 },
+                            ) = (&tb[0], &eb[0])
+                            {
+                                if a == b
+                                    && is_pure_nontrapping_expr(&other)
+                                    && is_pure_nontrapping_expr(v1)
+                                    && is_pure_nontrapping_expr(v2)
+                                {
+                                    *folds += 1;
+                                    out.push(Stmt::Assign {
+                                        name: a.clone(),
+                                        value: Expr::Select {
+                                            cond: Box::new(other),
+                                            then_expr: Box::new(v1.clone()),
+                                            else_expr: Box::new(v2.clone()),
+                                        },
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(Stmt::If {
+                            cond: other,
+                            then_body: tb,
+                            else_body: eb,
+                        });
+                    }
                 }
             }
             Stmt::While { cond, body } => {
@@ -127,9 +767,14 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
                 if matches!(c, Expr::BoolLit { value: false }) {
                     *folds += 1;
                 } else {
+                    let outer_snapshot = int_vars.clone();
+                    let ob = opt_stmts(body, int_vars, folds);
+                    let (hoisted, rem_body) =
+                        hoist_loop_invariants(ob, None, &outer_snapshot, folds);
+                    out.extend(hoisted);
                     out.push(Stmt::While {
                         cond: c,
-                        body: opt_stmts(body, int_vars, folds),
+                        body: rem_body,
                     });
                 }
             }
@@ -140,13 +785,18 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
                 step,
                 body,
             } => {
+                let outer_snapshot = int_vars.clone();
                 int_vars.insert(var.clone(), true);
+                let ob = opt_stmts(body, int_vars, folds);
+                let (hoisted, rem_body) =
+                    hoist_loop_invariants(ob, Some(var.as_str()), &outer_snapshot, folds);
+                out.extend(hoisted);
                 out.push(Stmt::ForRange {
                     var: var.clone(),
                     start: opt_expr(start, int_vars, folds),
                     end: opt_expr(end, int_vars, folds),
                     step: step.as_ref().map(|e| opt_expr(e, int_vars, folds)),
-                    body: opt_stmts(body, int_vars, folds),
+                    body: rem_body,
                 });
             }
             Stmt::Return { value } => {
@@ -378,6 +1028,31 @@ const CALLEE_SAVED_POOL: [Reg64; 5] = [
     Reg64::R15,
 ];
 
+/// Leaf functions allocate caller-saved `R8..R11` FIRST (zero push/pop overhead!),
+/// then spill into callee-saved `RBX, R12..R15` (9 GP scalar registers total).
+const LEAF_INT_POOL: [Reg64; 9] = [
+    Reg64::R8,
+    Reg64::R9,
+    Reg64::R10,
+    Reg64::R11,
+    Reg64::Rbx,
+    Reg64::R12,
+    Reg64::R13,
+    Reg64::R14,
+    Reg64::R15,
+];
+
+/// Leaf functions allocate `XMM4..XMM15` (12 FP scalar registers; `XMM0..XMM3` reserved for
+/// expression evaluation and AVX2/FMA vector lanes).
+const LEAF_XMM_POOL: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+fn is_callee_saved(reg: Reg64) -> bool {
+    matches!(
+        reg,
+        Reg64::Rbx | Reg64::R12 | Reg64::R13 | Reg64::R14 | Reg64::R15
+    )
+}
+
 const ARG_INT_REGS: [Reg64; 6] = [
     Reg64::Rdi,
     Reg64::Rsi,
@@ -427,19 +1102,479 @@ impl X86Asm {
         self.emit(&[0xC9, 0xC3]);
     }
 
+    pub fn ret(&mut self) {
+        self.emit(&[0xC3]);
+    }
+
+    pub fn push_r64(&mut self, reg: Reg64) {
+        let r = reg as u8;
+        if r >= 8 {
+            self.emit(&[0x41]);
+        }
+        self.emit(&[0x50 + (r & 7)]);
+    }
+
+    pub fn pop_r64(&mut self, reg: Reg64) {
+        let r = reg as u8;
+        if r >= 8 {
+            self.emit(&[0x41]);
+        }
+        self.emit(&[0x58 + (r & 7)]);
+    }
+
+    pub fn sub_rsp_imm8(&mut self, bytes: u8) {
+        self.emit(&[0x48, 0x83, 0xEC, bytes]);
+    }
+
+    pub fn add_rsp_imm8(&mut self, bytes: u8) {
+        self.emit(&[0x48, 0x83, 0xC4, bytes]);
+    }
+
     pub fn mov_r64_imm64(&mut self, reg: Reg64, imm: u64) {
         let r = reg as u8;
-        let rex = 0x48 | ((r >> 3) & 1);
-        self.emit(&[rex, 0xB8 + (r & 7)]);
-        self.emit_u64(imm);
+        if imm == 0 {
+            // `xor r32, r32` (zero-extends to 64-bit, breaks dependency chain, 2-3 bytes)
+            if r >= 8 {
+                self.emit(&[0x45]);
+            }
+            let rr = r & 7;
+            self.emit(&[0x31, 0xC0 | (rr << 3) | rr]);
+        } else if imm <= u32::MAX as u64 {
+            // `mov r32, imm32` (zero-extends to 64-bit, 5-6 bytes)
+            if r >= 8 {
+                self.emit(&[0x41]);
+            }
+            self.emit(&[0xB8 + (r & 7)]);
+            self.emit_u32(imm as u32);
+        } else if let Ok(s32) = i32::try_from(imm as i64) {
+            // `mov r64, sign_extend(imm32)` (7 bytes)
+            let rex = 0x48 | ((r >> 3) & 1);
+            self.emit(&[rex, 0xC7, 0xC0 | (r & 7)]);
+            self.emit_i32(s32);
+        } else {
+            let rex = 0x48 | ((r >> 3) & 1);
+            self.emit(&[rex, 0xB8 + (r & 7)]);
+            self.emit_u64(imm);
+        }
     }
 
     pub fn mov_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        if dst == src {
+            return;
+        }
         let d = dst as u8;
         let s = src as u8;
         let rex = 0x48 | (((s >> 3) & 1) << 2) | ((d >> 3) & 1);
         let modrm = 0xC0 | ((s & 7) << 3) | (d & 7);
         self.emit(&[rex, 0x89, modrm]);
+    }
+
+    /// Emit `alu dst, imm32` (`subop`: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp).
+    pub fn alu_r64_imm32(&mut self, subop: u8, dst: Reg64, imm: i32) {
+        let d = dst as u8;
+        let rex = 0x48 | ((d >> 3) & 1);
+        let modrm = 0xC0 | ((subop & 7) << 3) | (d & 7);
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(&[rex, 0x83, modrm, i8v as u8]);
+        } else {
+            self.emit(&[rex, 0x81, modrm]);
+            self.emit_i32(imm);
+        }
+    }
+
+    pub fn add_r64_imm32(&mut self, dst: Reg64, imm: i32) {
+        self.alu_r64_imm32(0, dst, imm);
+    }
+
+    pub fn sub_r64_imm32(&mut self, dst: Reg64, imm: i32) {
+        self.alu_r64_imm32(5, dst, imm);
+    }
+
+    pub fn cmp_r64_imm32(&mut self, dst: Reg64, imm: i32) {
+        self.alu_r64_imm32(7, dst, imm);
+    }
+
+    pub fn test_r64_imm32(&mut self, dst: Reg64, imm: i32) {
+        let d = dst as u8;
+        let rex = 0x48 | ((d >> 3) & 1);
+        self.emit(&[rex, 0xF7, 0xC0 | (d & 7)]);
+        self.emit_i32(imm);
+    }
+
+    /// Emit `op dst, src` (`opcode`: 0x01=add, 0x09=or, 0x21=and, 0x29=sub, 0x31=xor, 0x39=cmp, 0x85=test).
+    pub fn alu_r64_r64(&mut self, opcode: u8, dst: Reg64, src: Reg64) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (((s >> 3) & 1) << 2) | ((d >> 3) & 1);
+        let modrm = 0xC0 | ((s & 7) << 3) | (d & 7);
+        self.emit(&[rex, opcode, modrm]);
+    }
+
+    pub fn add_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        self.alu_r64_r64(0x01, dst, src);
+    }
+
+    pub fn sub_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        self.alu_r64_r64(0x29, dst, src);
+    }
+
+    pub fn and_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        self.alu_r64_r64(0x21, dst, src);
+    }
+
+    pub fn or_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        self.alu_r64_r64(0x09, dst, src);
+    }
+
+    pub fn xor_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        self.alu_r64_r64(0x31, dst, src);
+    }
+
+    pub fn cmp_r64_r64(&mut self, lhs: Reg64, rhs: Reg64) {
+        self.alu_r64_r64(0x39, lhs, rhs);
+    }
+
+    pub fn test_r64_r64(&mut self, a: Reg64, b: Reg64) {
+        self.alu_r64_r64(0x85, a, b);
+    }
+
+    pub fn imul_r64_r64(&mut self, dst: Reg64, src: Reg64) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | ((s >> 3) & 1);
+        let modrm = 0xC0 | ((d & 7) << 3) | (s & 7);
+        self.emit(&[rex, 0x0F, 0xAF, modrm]);
+    }
+
+    /// `cmovcc dst, src` (`cc`: 0x44=E, 0x45=NE, 0x4C=L, 0x4E=LE, 0x4F=G, 0x4D=GE).
+    pub fn cmovcc_r64_r64(&mut self, cc: u8, dst: Reg64, src: Reg64) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | ((s >> 3) & 1);
+        let modrm = 0xC0 | ((d & 7) << 3) | (s & 7);
+        self.emit(&[rex, 0x0F, cc, modrm]);
+    }
+
+    /// `shl/sar/shr dst, imm8` (`subop`: 4=shl, 5=shr, 7=sar).
+    pub fn shift_r64_imm8(&mut self, subop: u8, dst: Reg64, shift: u8) {
+        let d = dst as u8;
+        let rex = 0x48 | ((d >> 3) & 1);
+        let modrm = 0xC0 | ((subop & 7) << 3) | (d & 7);
+        if shift == 1 {
+            self.emit(&[rex, 0xD1, modrm]);
+        } else {
+            self.emit(&[rex, 0xC1, modrm, shift & 63]);
+        }
+    }
+
+    /// `lea dst, [base + idx * (1<<scale_bits) + disp]` (`idx != Rsp`, `scale_bits in 0..=3`).
+    pub fn lea_r64_sib_disp(&mut self, dst: Reg64, base: Reg64, idx: Reg64, scale_bits: u8, disp: i32) {
+        debug_assert!(idx != Reg64::Rsp);
+        let d = dst as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        let sib = ((scale_bits & 3) << 6) | ((x & 7) << 3) | (b & 7);
+        if disp == 0 && (b & 7) != 5 {
+            self.emit(&[rex, 0x8D, 0x04 | ((d & 7) << 3), sib]);
+        } else if let Ok(d8) = i8::try_from(disp) {
+            self.emit(&[rex, 0x8D, 0x44 | ((d & 7) << 3), sib, d8 as u8]);
+        } else {
+            self.emit(&[rex, 0x8D, 0x84 | ((d & 7) << 3), sib]);
+            self.emit_i32(disp);
+        }
+    }
+
+    /// Emit ModRM + SIB (+ disp8=0 when base is Rbp/R13) for `[base + idx * (1<<scale_bits)]`.
+    fn emit_sib_indexed(&mut self, reg_field: u8, base: Reg64, idx: Reg64, scale_bits: u8) {
+        debug_assert!(idx != Reg64::Rsp);
+        let b = base as u8;
+        let x = idx as u8;
+        let sib = ((scale_bits & 3) << 6) | ((x & 7) << 3) | (b & 7);
+        if (b & 7) == 5 {
+            // Rbp or R13 requires mod=01 + disp8=0 to encode [reg + idx*scale]
+            self.emit(&[0x44 | ((reg_field & 7) << 3), sib, 0x00]);
+        } else {
+            self.emit(&[0x04 | ((reg_field & 7) << 3), sib]);
+        }
+    }
+
+    /// `mov dst, [base + idx*8]`
+    pub fn load_indexed_i64(&mut self, dst: Reg64, base: Reg64, idx: Reg64) {
+        let d = dst as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        self.emit(&[rex, 0x8B]);
+        self.emit_sib_indexed(d, base, idx, 3);
+    }
+
+    /// `movsxd dst, dword [base + idx*4]`
+    pub fn load_indexed_i32(&mut self, dst: Reg64, base: Reg64, idx: Reg64) {
+        let d = dst as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        self.emit(&[rex, 0x63]);
+        self.emit_sib_indexed(d, base, idx, 2);
+    }
+
+    /// `movzx dst, byte [base + idx*1]`
+    pub fn load_indexed_u8(&mut self, dst: Reg64, base: Reg64, idx: Reg64) {
+        let d = dst as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        self.emit(&[rex, 0x0F, 0xB6]);
+        self.emit_sib_indexed(d, base, idx, 0);
+    }
+
+    /// `movsd xmm, [base + idx*8]`
+    pub fn load_indexed_f64(&mut self, dst_xmm: u8, base: Reg64, idx: Reg64) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit(&[0xF2]);
+        let rex = 0x40 | (((dst_xmm >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x0F, 0x10]);
+        self.emit_sib_indexed(dst_xmm, base, idx, 3);
+    }
+
+    /// `movss xmm, [base + idx*4]`
+    pub fn load_indexed_f32(&mut self, dst_xmm: u8, base: Reg64, idx: Reg64) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit(&[0xF3]);
+        let rex = 0x40 | (((dst_xmm >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x0F, 0x10]);
+        self.emit_sib_indexed(dst_xmm, base, idx, 2);
+    }
+
+    /// `mov [base + idx*8], src`
+    pub fn store_indexed_i64(&mut self, base: Reg64, idx: Reg64, src: Reg64) {
+        let s = src as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x48 | (((s >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        self.emit(&[rex, 0x89]);
+        self.emit_sib_indexed(s, base, idx, 3);
+    }
+
+    /// `mov dword [base + idx*4], src32`
+    pub fn store_indexed_i32(&mut self, base: Reg64, idx: Reg64, src: Reg64) {
+        let s = src as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x40 | (((s >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x89]);
+        self.emit_sib_indexed(s, base, idx, 2);
+    }
+
+    /// `mov byte [base + idx*1], src8`
+    pub fn store_indexed_u8(&mut self, base: Reg64, idx: Reg64, src: Reg64) {
+        let s = src as u8;
+        let b = base as u8;
+        let x = idx as u8;
+        let rex = 0x40 | (((s >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if rex != 0x40 || s >= 4 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x88]);
+        self.emit_sib_indexed(s, base, idx, 0);
+    }
+
+    /// `movsd [base + idx*8], src_xmm`
+    pub fn store_indexed_f64(&mut self, base: Reg64, idx: Reg64, src_xmm: u8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit(&[0xF2]);
+        let rex = 0x40 | (((src_xmm >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x0F, 0x11]);
+        self.emit_sib_indexed(src_xmm, base, idx, 3);
+    }
+
+    /// `movss [base + idx*4], src_xmm`
+    pub fn store_indexed_f32(&mut self, base: Reg64, idx: Reg64, src_xmm: u8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit(&[0xF3]);
+        let rex = 0x40 | (((src_xmm >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x0F, 0x11]);
+        self.emit_sib_indexed(src_xmm, base, idx, 2);
+    }
+
+    /// Generic SSE2 `prefix [REX] 0F opcode modrm(dst, src)`.
+    pub fn sse2_xmm_xmm(&mut self, prefix: u8, opcode: u8, dst: u8, src: u8) {
+        self.emit(&[prefix]);
+        let rex = 0x40 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x0F, opcode, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    pub fn movapd_xmm(&mut self, dst: u8, src: u8) {
+        if dst != src {
+            self.sse2_xmm_xmm(0x66, 0x28, dst, src);
+        }
+    }
+
+    pub fn addsd_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_xmm_xmm(0xF2, 0x58, dst, src);
+    }
+
+    pub fn subsd_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_xmm_xmm(0xF2, 0x5C, dst, src);
+    }
+
+    pub fn mulsd_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_xmm_xmm(0xF2, 0x59, dst, src);
+    }
+
+    pub fn divsd_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_xmm_xmm(0xF2, 0x5E, dst, src);
+    }
+
+    pub fn xorpd_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_xmm_xmm(0x66, 0x57, dst, src);
+    }
+
+    pub fn ucomisd_xmm(&mut self, lhs: u8, rhs: u8) {
+        self.sse2_xmm_xmm(0x66, 0x2E, lhs, rhs);
+    }
+
+    /// Emit 3-byte VEX prefix (`0xC4`) for AVX2/FMA instructions across all 16 YMM/GP regs.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vex3(
+        &mut self,
+        r_bit: u8,
+        x_bit: u8,
+        b_bit: u8,
+        mmmmm: u8,
+        w: u8,
+        vvvv: u8,
+        l: u8,
+        pp: u8,
+    ) {
+        let b1 = (((!r_bit) & 1) << 7)
+            | (((!x_bit) & 1) << 6)
+            | (((!b_bit) & 1) << 5)
+            | (mmmmm & 0x1F);
+        let b2 = ((w & 1) << 7) | (((!vvvv) & 0xF) << 3) | ((l & 1) << 2) | (pp & 0x3);
+        self.emit(&[0xC4, b1, b2]);
+    }
+
+    pub fn vzeroupper(&mut self) {
+        self.emit(&[0xC5, 0xF8, 0x77]);
+    }
+
+    pub fn vxorpd_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0x57, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    pub fn vpxor_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0xEF, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    pub fn vmovupd_load_indexed(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 1);
+        self.emit(&[0x10]);
+        self.emit_sib_indexed(dst_ymm, base, idx, 3);
+    }
+
+    pub fn vmovupd_store_indexed(&mut self, base: Reg64, idx: Reg64, src_ymm: u8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((src_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 1);
+        self.emit(&[0x11]);
+        self.emit_sib_indexed(src_ymm, base, idx, 3);
+    }
+
+    pub fn vmovdqu_load_indexed(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 2);
+        self.emit(&[0x6F]);
+        self.emit_sib_indexed(dst_ymm, base, idx, 3);
+    }
+
+    pub fn vaddpd_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0x58, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    pub fn vmulpd_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0x59, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vfmadd231pd dst, a, b` => `dst = a * b + dst` (4x f64 fused multiply-add).
+    pub fn vfmadd231pd_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (b >> 3) & 1, 2, 1, a, 1, 1);
+        self.emit(&[0xB8, 0xC0 | ((dst & 7) << 3) | (b & 7)]);
+    }
+
+    pub fn vpaddq_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0xD4, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    pub fn vbroadcastsd_ymm_xmm(&mut self, dst_ymm: u8, src_xmm: u8) {
+        self.emit_vex3((dst_ymm >> 3) & 1, 0, (src_xmm >> 3) & 1, 2, 0, 0, 1, 1);
+        self.emit(&[0x19, 0xC0 | ((dst_ymm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    /// Horizontal sum of 4xf64 lanes in `ymm0` -> scalar f64 in `xmm0` (clobbers `ymm0, ymm1`, ends with `vzeroupper`).
+    pub fn hsum_ymm0_f64_to_xmm0(&mut self) {
+        // vextractf128 xmm1, ymm0, 1
+        self.emit_vex3(0, 0, 0, 3, 0, 0, 1, 1);
+        self.emit(&[0x19, 0xC1, 0x01]);
+        // vaddpd xmm0, xmm0, xmm1 (L=0)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 1);
+        self.emit(&[0x58, 0xC1]);
+        // vunpckhpd xmm1, xmm0, xmm0 (L=0)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 1);
+        self.emit(&[0x15, 0xC8]);
+        // vaddsd xmm0, xmm0, xmm1 (L=0, pp=3 F2)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 3);
+        self.emit(&[0x58, 0xC1]);
+        self.vzeroupper();
+    }
+
+    /// Horizontal sum of 4xi64 lanes in `ymm0` -> scalar i64 in `rax` (clobbers `ymm0, ymm1`, ends with `vzeroupper`).
+    pub fn hsum_ymm0_i64_to_rax(&mut self) {
+        // vextracti128 xmm1, ymm0, 1
+        self.emit_vex3(0, 0, 0, 3, 0, 0, 1, 1);
+        self.emit(&[0x39, 0xC1, 0x01]);
+        // vpaddq xmm0, xmm0, xmm1 (L=0)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 1);
+        self.emit(&[0xD4, 0xC1]);
+        // vpsrldq xmm1, xmm0, 8 (L=0, vvvv=1, /3, rm=0)
+        self.emit_vex3(0, 0, 0, 1, 0, 1, 0, 1);
+        self.emit(&[0x73, 0xD8, 0x08]);
+        // vpaddq xmm0, xmm0, xmm1 (L=0)
+        self.emit_vex3(0, 0, 0, 1, 0, 0, 0, 1);
+        self.emit(&[0xD4, 0xC1]);
+        self.vzeroupper();
+        self.movq_rax_xmm0();
     }
 
     /// `mov [rbp + disp], reg`
@@ -555,9 +1690,26 @@ struct LoopCtx {
 enum LocalLoc {
     Stack(i32),
     Reg(Reg64),
+    Xmm(u8),
 }
 
-fn scan_expr_weights(expr: &Expr, weight: usize, weights: &mut HashMap<String, usize>, float_vars: &mut std::collections::HashSet<String>) {
+fn avx2_fma_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn scan_expr_weights(
+    expr: &Expr,
+    weight: usize,
+    weights: &mut HashMap<String, usize>,
+    float_vars: &mut HashSet<String>,
+) {
     match expr {
         Expr::Var { name } => {
             *weights.entry(name.clone()).or_insert(0) += weight;
@@ -577,7 +1729,11 @@ fn scan_expr_weights(expr: &Expr, weight: usize, weights: &mut HashMap<String, u
             scan_expr_weights(index, weight, weights, float_vars);
         }
         Expr::Cast { expr, .. } => scan_expr_weights(expr, weight, weights, float_vars),
-        Expr::Select { cond, then_expr, else_expr } => {
+        Expr::Select {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
             scan_expr_weights(cond, weight, weights, float_vars);
             scan_expr_weights(then_expr, weight, weights, float_vars);
             scan_expr_weights(else_expr, weight, weights, float_vars);
@@ -588,8 +1744,8 @@ fn scan_expr_weights(expr: &Expr, weight: usize, weights: &mut HashMap<String, u
 
 fn expr_might_be_float(
     expr: &Expr,
-    float_vars: &std::collections::HashSet<String>,
-    float_ptr_vars: &std::collections::HashSet<String>,
+    float_vars: &HashSet<String>,
+    float_ptr_vars: &HashSet<String>,
     fn_sigs: &HashMap<String, (Vec<PolyType>, PolyType)>,
 ) -> bool {
     match expr {
@@ -610,12 +1766,17 @@ fn expr_might_be_float(
             Expr::Var { name } => float_ptr_vars.contains(name),
             _ => true,
         },
-        Expr::Call { callee, .. } => {
-            matches!(callee.as_str(), "sqrt" | "fabs")
-                || fn_sigs
+        Expr::Call { callee, args } => {
+            if callee == "sqrt" && args.len() == 1 {
+                true
+            } else if (callee == "abs" || callee == "fabs") && args.len() == 1 {
+                expr_might_be_float(&args[0], float_vars, float_ptr_vars, fn_sigs)
+            } else {
+                fn_sigs
                     .get(callee)
                     .map(|(_, rt)| rt.is_float())
                     .unwrap_or(false)
+            }
         }
         Expr::Select {
             then_expr,
@@ -633,17 +1794,16 @@ fn scan_stmts_weights(
     stmts: &[Stmt],
     weight: usize,
     weights: &mut HashMap<String, usize>,
-    float_vars: &mut std::collections::HashSet<String>,
-    float_ptr_vars: &std::collections::HashSet<String>,
+    float_vars: &mut HashSet<String>,
+    float_ptr_vars: &HashSet<String>,
     fn_sigs: &HashMap<String, (Vec<PolyType>, PolyType)>,
 ) {
     for s in stmts {
         match s {
             Stmt::VarDecl { name, ty, init } => {
-                if ty
-                    .map(|t| t.is_float())
-                    .unwrap_or_else(|| expr_might_be_float(init, float_vars, float_ptr_vars, fn_sigs))
-                {
+                if ty.map(|t| t.is_float()).unwrap_or_else(|| {
+                    expr_might_be_float(init, float_vars, float_ptr_vars, fn_sigs)
+                }) {
                     float_vars.insert(name.clone());
                 }
                 *weights.entry(name.clone()).or_insert(0) += weight;
@@ -656,22 +1816,50 @@ fn scan_stmts_weights(
                 *weights.entry(name.clone()).or_insert(0) += weight;
                 scan_expr_weights(value, weight, weights, float_vars);
             }
-            Stmt::IndexAssign { array, index, value } => {
+            Stmt::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 *weights.entry(array.clone()).or_insert(0) += weight;
                 scan_expr_weights(index, weight, weights, float_vars);
                 scan_expr_weights(value, weight, weights, float_vars);
             }
-            Stmt::If { cond, then_body, else_body } => {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 scan_expr_weights(cond, weight, weights, float_vars);
-                scan_stmts_weights(then_body, weight, weights, float_vars, float_ptr_vars, fn_sigs);
-                scan_stmts_weights(else_body, weight, weights, float_vars, float_ptr_vars, fn_sigs);
+                scan_stmts_weights(
+                    then_body,
+                    weight,
+                    weights,
+                    float_vars,
+                    float_ptr_vars,
+                    fn_sigs,
+                );
+                scan_stmts_weights(
+                    else_body,
+                    weight,
+                    weights,
+                    float_vars,
+                    float_ptr_vars,
+                    fn_sigs,
+                );
             }
             Stmt::While { cond, body } => {
                 let lw = weight.saturating_mul(10);
                 scan_expr_weights(cond, lw, weights, float_vars);
                 scan_stmts_weights(body, lw, weights, float_vars, float_ptr_vars, fn_sigs);
             }
-            Stmt::ForRange { var, start, end, step, body } => {
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
                 let lw = weight.saturating_mul(10);
                 *weights.entry(var.clone()).or_insert(0) += lw * 2;
                 scan_expr_weights(start, weight, weights, float_vars);
@@ -692,47 +1880,170 @@ fn scan_stmts_weights(
     }
 }
 
-/// Linear-scan frequency-weighted register allocator assigning hot integer/pointer locals to
-/// System V AMD64 callee-saved registers (`RBX, R12, R13, R14, R15`).
+/// Frequency-weighted register allocator:
+/// - Leaf functions: up to 9 GP regs (`R8..R11` caller-saved FIRST excluding incoming arg regs,
+///   then `RBX, R12..R15`) + up to 12 XMM float regs (`XMM4..XMM15` excluding incoming float args).
+/// - Non-leaf functions: 5 callee-saved GP regs (`RBX, R12..R15`); floats remain on stack across calls.
 fn plan_register_allocations(
     func: &PolyFunction,
     fn_sigs: &HashMap<String, (Vec<PolyType>, PolyType)>,
-) -> HashMap<String, Reg64> {
+) -> (HashMap<String, LocalLoc>, bool) {
+    let is_leaf = !stmts_have_any_call(&func.body);
     let mut weights: HashMap<String, usize> = HashMap::new();
-    let mut float_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut float_ptr_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut float_vars: HashSet<String> = HashSet::new();
+    let mut float_ptr_vars: HashSet<String> = HashSet::new();
+    let mut int_param_count = 0usize;
+    let mut flt_param_count = 0usize;
     for p in &func.params {
         if p.ty.is_float() {
             float_vars.insert(p.name.clone());
+            *weights.entry(p.name.clone()).or_insert(0) += 1;
+            flt_param_count += 1;
         } else {
             if matches!(p.ty, PolyType::PtrF64 | PolyType::PtrF32) {
                 float_ptr_vars.insert(p.name.clone());
             }
             *weights.entry(p.name.clone()).or_insert(0) += 1;
+            int_param_count += 1;
         }
     }
-    scan_stmts_weights(&func.body, 1, &mut weights, &mut float_vars, &float_ptr_vars, fn_sigs);
-    let mut cands: Vec<(String, usize)> = weights
-        .into_iter()
-        .filter(|(name, w)| *w >= 2 && !float_vars.contains(name))
-        .collect();
-    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scan_stmts_weights(
+        &func.body,
+        1,
+        &mut weights,
+        &mut float_vars,
+        &float_ptr_vars,
+        fn_sigs,
+    );
 
-    let mut plan = HashMap::new();
-    for ((name, _), &reg) in cands.into_iter().zip(CALLEE_SAVED_POOL.iter()) {
-        plan.insert(name, reg);
+    let min_weight = if is_leaf { 1 } else { 2 };
+    let mut int_cands: Vec<(String, usize)> = weights
+        .iter()
+        .filter(|(name, &w)| w >= min_weight && !float_vars.contains(*name))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    int_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut plan: HashMap<String, LocalLoc> = HashMap::new();
+    if is_leaf {
+        // Avoid assigning caller-saved R8/R9 if incoming args arrive in R8/R9 (int_param_count >= 5/6)
+        let int_pool: Vec<Reg64> = LEAF_INT_POOL
+            .iter()
+            .copied()
+            .filter(|r| match r {
+                Reg64::R8 => int_param_count < 5,
+                Reg64::R9 => int_param_count < 6,
+                _ => true,
+            })
+            .collect();
+        for ((name, _), reg) in int_cands.into_iter().zip(int_pool.into_iter()) {
+            plan.insert(name, LocalLoc::Reg(reg));
+        }
+
+        // Allocate leaf float locals into XMM4..XMM15 (disjoint from incoming xmm0..xmm(flt_param_count-1))
+        let mut flt_cands: Vec<(String, usize)> = weights
+            .into_iter()
+            .filter(|(name, w)| *w >= 1 && float_vars.contains(name))
+            .collect();
+        flt_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let min_xmm = 4usize.max(flt_param_count) as u8;
+        let xmm_pool: Vec<u8> = LEAF_XMM_POOL
+            .iter()
+            .copied()
+            .filter(|&x| x >= min_xmm)
+            .collect();
+        for ((name, _), xmm) in flt_cands.into_iter().zip(xmm_pool.into_iter()) {
+            plan.insert(name, LocalLoc::Xmm(xmm));
+        }
+    } else {
+        for ((name, _), &reg) in int_cands.into_iter().zip(CALLEE_SAVED_POOL.iter()) {
+            plan.insert(name, LocalLoc::Reg(reg));
+        }
     }
-    plan
+    (plan, is_leaf)
+}
+
+#[derive(Clone, Copy)]
+enum CmpFlagCc {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpFlagCc {
+    fn from_binop(op: BinOp) -> Option<Self> {
+        match op {
+            BinOp::Eq => Some(Self::Eq),
+            BinOp::Ne => Some(Self::Ne),
+            BinOp::Lt => Some(Self::Lt),
+            BinOp::Le => Some(Self::Le),
+            BinOp::Gt => Some(Self::Gt),
+            BinOp::Ge => Some(Self::Ge),
+            _ => None,
+        }
+    }
+
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    /// x86 `jcc rel32` opcode byte (`0F <byte>`) when the condition is FALSE (for branch-if-false).
+    fn jcc_if_false(self) -> u8 {
+        match self {
+            Self::Eq => 0x85, // jne
+            Self::Ne => 0x84, // je
+            Self::Lt => 0x8D, // jge
+            Self::Le => 0x8F, // jg
+            Self::Gt => 0x8E, // jle
+            Self::Ge => 0x8C, // jl
+        }
+    }
+
+    /// x86 `cmovcc` opcode byte (`0F <byte>`) when the condition is TRUE.
+    fn cmov_if_true(self) -> u8 {
+        match self {
+            Self::Eq => 0x44, // cmove
+            Self::Ne => 0x45, // cmovne
+            Self::Lt => 0x4C, // cmovl
+            Self::Le => 0x4E, // cmovle
+            Self::Gt => 0x4F, // cmovg
+            Self::Ge => 0x4D, // cmovge
+        }
+    }
+}
+
+fn expr_contains_select(expr: &Expr) -> bool {
+    match expr {
+        Expr::Select { .. } => true,
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => expr_contains_select(expr),
+        Expr::BinOp { lhs, rhs, .. } => expr_contains_select(lhs) || expr_contains_select(rhs),
+        Expr::Index { base, index } => expr_contains_select(base) || expr_contains_select(index),
+        Expr::Call { args, .. } => args.iter().any(expr_contains_select),
+        _ => false,
+    }
 }
 
 struct FnCompiler<'a> {
-    asm: &'a mut X86Asm,
+    asm: X86Asm,
     fn_sigs: &'a HashMap<String, (Vec<PolyType>, PolyType)>,
-    call_patches: &'a mut Vec<(usize, String)>,
-    reg_plan: HashMap<String, Reg64>,
-    saved_callee_regs: Vec<(Reg64, i32)>,
+    local_call_patches: Vec<(usize, String)>,
+    return_patches: Vec<usize>,
+    reg_plan: HashMap<String, LocalLoc>,
     locals: HashMap<String, (LocalLoc, PolyType)>,
     next_slot: i32, // negative offset from rbp, e.g. -8, -16, ...
+    free_temp_slots: Vec<i32>,
+    has_stack_args: bool,
+    is_leaf: bool,
     loops: Vec<LoopCtx>,
     ret_type: PolyType,
 }
@@ -743,15 +2054,27 @@ impl<'a> FnCompiler<'a> {
         self.next_slot
     }
 
+    fn alloc_temp_slot(&mut self) -> i32 {
+        if let Some(s) = self.free_temp_slots.pop() {
+            s
+        } else {
+            self.alloc_slot()
+        }
+    }
+
+    fn free_temp_slot(&mut self, slot: i32) {
+        self.free_temp_slots.push(slot);
+    }
+
     fn alloc_local(&mut self, name: &str, ty: PolyType) -> LocalLoc {
         if let Some((loc, _)) = self.locals.get(name) {
             return *loc;
         }
-        let loc = if !ty.is_float() {
-            if let Some(&reg) = self.reg_plan.get(name) {
-                LocalLoc::Reg(reg)
-            } else {
-                LocalLoc::Stack(self.alloc_slot())
+        let loc = if let Some(&planned) = self.reg_plan.get(name) {
+            match (ty.is_float(), planned) {
+                (false, LocalLoc::Reg(r)) => LocalLoc::Reg(r),
+                (true, LocalLoc::Xmm(x)) => LocalLoc::Xmm(x),
+                _ => LocalLoc::Stack(self.alloc_slot()),
             }
         } else {
             LocalLoc::Stack(self.alloc_slot())
@@ -762,31 +2085,72 @@ impl<'a> FnCompiler<'a> {
 
     fn store_local_r64(&mut self, loc: LocalLoc, src: Reg64) {
         match loc {
-            LocalLoc::Reg(r) => {
-                if r != src {
-                    self.asm.mov_r64_r64(r, src);
-                }
-            }
+            LocalLoc::Reg(r) => self.asm.mov_r64_r64(r, src),
             LocalLoc::Stack(slot) => self.asm.store_rbp_r64(slot, src),
+            LocalLoc::Xmm(x) => {
+                self.asm.mov_r64_r64(Reg64::Rax, src);
+                self.asm.cvtsi2sd_xmm0_rax();
+                self.asm.movapd_xmm(x, 0);
+            }
         }
     }
 
     fn load_local_r64(&mut self, dst: Reg64, loc: LocalLoc) {
         match loc {
-            LocalLoc::Reg(r) => {
-                if dst != r {
-                    self.asm.mov_r64_r64(dst, r);
-                }
-            }
+            LocalLoc::Reg(r) => self.asm.mov_r64_r64(dst, r),
             LocalLoc::Stack(slot) => self.asm.load_rbp_r64(dst, slot),
+            LocalLoc::Xmm(x) => {
+                self.asm.movapd_xmm(0, x);
+                self.asm.cvttsd2si_rax_xmm0();
+                self.asm.mov_r64_r64(dst, Reg64::Rax);
+            }
         }
     }
 
-    fn emit_epilogue(&mut self) {
-        for &(reg, slot) in self.saved_callee_regs.iter().rev() {
-            self.asm.load_rbp_r64(reg, slot);
+    fn load_local_xmm(&mut self, dst_xmm: u8, loc: LocalLoc) {
+        match loc {
+            LocalLoc::Xmm(x) => self.asm.movapd_xmm(dst_xmm, x),
+            LocalLoc::Stack(slot) => self.asm.load_rbp_xmm(dst_xmm, slot),
+            LocalLoc::Reg(r) => {
+                self.asm.mov_r64_r64(Reg64::Rax, r);
+                self.asm.movq_xmm0_rax();
+                self.asm.movapd_xmm(dst_xmm, 0);
+            }
         }
-        self.asm.leave_ret();
+    }
+
+    fn store_local_xmm(&mut self, loc: LocalLoc, src_xmm: u8) {
+        match loc {
+            LocalLoc::Xmm(x) => self.asm.movapd_xmm(x, src_xmm),
+            LocalLoc::Stack(slot) => self.asm.store_rbp_xmm(slot, src_xmm),
+            LocalLoc::Reg(r) => {
+                self.asm.movapd_xmm(0, src_xmm);
+                self.asm.movq_rax_xmm0();
+                self.asm.mov_r64_r64(r, Reg64::Rax);
+            }
+        }
+    }
+
+    fn local_int_reg(&self, expr: &Expr) -> Option<Reg64> {
+        if let Expr::Var { name } = expr {
+            if let Some(&(LocalLoc::Reg(r), ty)) = self.locals.get(name) {
+                if !ty.is_float() {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+
+    fn local_float_xmm(&self, expr: &Expr) -> Option<u8> {
+        if let Expr::Var { name } = expr {
+            if let Some(&(LocalLoc::Xmm(x), ty)) = self.locals.get(name) {
+                if ty.is_float() {
+                    return Some(x);
+                }
+            }
+        }
+        None
     }
 
     fn expr_may_be_float(&self, expr: &Expr) -> bool {
@@ -798,7 +2162,9 @@ impl<'a> FnCompiler<'a> {
                 .get(name)
                 .map(|(_, t)| t.is_float())
                 .unwrap_or(true),
-            Expr::UnaryOp { op, expr } => !matches!(op, UnaryOp::Not) && self.expr_may_be_float(expr),
+            Expr::UnaryOp { op, expr } => {
+                !matches!(op, UnaryOp::Not) && self.expr_may_be_float(expr)
+            }
             Expr::BinOp { op, lhs, rhs } => {
                 !op.is_comparison()
                     && !op.is_logical()
@@ -822,9 +2188,11 @@ impl<'a> FnCompiler<'a> {
                 .map(|t| t.is_float())
                 .unwrap_or(true),
             Expr::Cast { target, .. } => target.is_float(),
-            Expr::Select { then_expr, else_expr, .. } => {
-                self.expr_may_be_float(then_expr) || self.expr_may_be_float(else_expr)
-            }
+            Expr::Select {
+                then_expr,
+                else_expr,
+                ..
+            } => self.expr_may_be_float(then_expr) || self.expr_may_be_float(else_expr),
             _ => true,
         }
     }
@@ -856,14 +2224,12 @@ impl<'a> FnCompiler<'a> {
                 }
             }
             Expr::Call { callee, args } => {
-                if let Some((_, rt)) = self.fn_sigs.get(callee) {
-                    *rt
-                } else if matches!(callee.as_str(), "sqrt" | "fabs") {
+                if callee == "sqrt" && args.len() == 1 {
                     PolyType::F64
-                } else if matches!(callee.as_str(), "abs" | "min" | "max") {
-                    args.first()
-                        .map(|a| self.infer_expr_type(a))
-                        .unwrap_or(PolyType::I64)
+                } else if (callee == "abs" || callee == "fabs") && args.len() == 1 {
+                    self.infer_expr_type(&args[0])
+                } else if let Some((_, rt)) = self.fn_sigs.get(callee) {
+                    *rt
                 } else {
                     PolyType::I64
                 }
@@ -878,89 +2244,1055 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    fn compile_fn(&mut self, func: &PolyFunction) -> Result<()> {
-        self.asm.push_rbp();
-        self.asm.mov_rbp_rsp();
-        let frame_patch = self.asm.sub_rsp_imm32(0);
-
-        // Save any callee-saved registers used by the linear-scan allocator (System V AMD64 ABI)
-        let mut used_regs: Vec<Reg64> = self.reg_plan.values().copied().collect();
-        used_regs.sort_by_key(|r| *r as u8);
-        used_regs.dedup();
-        for r in used_regs {
-            let save_slot = self.alloc_slot();
-            self.asm.store_rbp_r64(save_slot, r);
-            self.saved_callee_regs.push((r, save_slot));
-        }
-
-        // Spill System V AMD64 incoming register args into dedicated locals (register or stack)
+    /// Compile function into `out_asm` with automatic Pass 2 zero-frame leaf / small-function
+    /// frame elimination when `next_slot == 0 && !has_stack_args`.
+    fn compile_fn_into(
+        &mut self,
+        func: &PolyFunction,
+        out_asm: &mut X86Asm,
+        global_call_patches: &mut Vec<(usize, String)>,
+    ) -> Result<()> {
+        // Move System V AMD64 incoming register/stack args into dedicated locals (reg, xmm, or stack)
         let mut int_idx = 0usize;
         let mut flt_idx = 0usize;
         let mut stack_arg_off = 16i32;
         for p in &func.params {
             let loc = self.alloc_local(&p.name, p.ty);
             if p.ty.is_float() {
-                let slot = match loc {
-                    LocalLoc::Stack(s) => s,
-                    LocalLoc::Reg(_) => self.alloc_slot(),
-                };
                 if flt_idx < 8 {
                     if p.ty == PolyType::F32 {
                         // Promote incoming f32 in xmmN to f64 for uniform internal arithmetic
                         if flt_idx > 0 {
-                            // movss xmm0, xmmN
                             self.asm.emit(&[0xF3, 0x0F, 0x10, 0xC0 | (flt_idx as u8)]);
                         }
                         self.asm.cvtss2sd_xmm0();
-                        self.asm.store_rbp_xmm(slot, 0);
+                        self.store_local_xmm(loc, 0);
                     } else {
-                        self.asm.store_rbp_xmm(slot, flt_idx as u8);
+                        self.store_local_xmm(loc, flt_idx as u8);
                     }
                     flt_idx += 1;
                 } else {
+                    self.has_stack_args = true;
                     self.asm.load_rbp_r64(Reg64::Rax, stack_arg_off);
-                    self.asm.store_rbp_r64(slot, Reg64::Rax);
+                    self.asm.movq_xmm0_rax();
+                    self.store_local_xmm(loc, 0);
                     stack_arg_off += 8;
                 }
             } else if int_idx < 6 {
                 let reg = ARG_INT_REGS[int_idx];
                 if p.ty == PolyType::I32 {
-                    // Sign-extend incoming 32-bit int to 64-bit in RAX
                     self.asm.mov_r64_r64(Reg64::Rax, reg);
                     self.asm.emit(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
                     self.store_local_r64(loc, Reg64::Rax);
                 } else if p.ty == PolyType::U32 {
                     self.asm.mov_r64_r64(Reg64::Rax, reg);
-                    self.asm.emit(&[0x89, 0xC0]); // mov eax, eax (zero-extend to 64-bit)
+                    self.asm.emit(&[0x89, 0xC0]); // mov eax, eax
                     self.store_local_r64(loc, Reg64::Rax);
                 } else {
                     self.store_local_r64(loc, reg);
                 }
                 int_idx += 1;
             } else {
+                self.has_stack_args = true;
                 self.asm.load_rbp_r64(Reg64::Rax, stack_arg_off);
                 self.store_local_r64(loc, Reg64::Rax);
                 stack_arg_off += 8;
             }
         }
 
-        for stmt in &func.body {
-            self.compile_stmt(stmt)?;
+        let body_len = func.body.len();
+        let mut ended_with_return = false;
+        for (idx, stmt) in func.body.iter().enumerate() {
+            let is_last = idx + 1 == body_len;
+            if is_last && matches!(stmt, Stmt::Return { .. }) {
+                if let Stmt::Return { value } = stmt {
+                    self.compile_return_value(value.as_ref())?;
+                }
+                ended_with_return = true;
+            } else {
+                self.compile_stmt(stmt)?;
+            }
         }
 
-        // Default fallthrough return 0 / 0.0
-        if self.ret_type.is_float() {
-            self.asm.emit(&[0x66, 0x0F, 0x57, 0xC0]); // xorpd xmm0, xmm0
+        if !ended_with_return {
+            if self.ret_type.is_float() {
+                self.asm.xorpd_xmm(0, 0);
+            } else {
+                self.asm.mov_r64_imm64(Reg64::Rax, 0);
+            }
+        }
+
+        // Patch all early returns to the shared epilogue at the end of `self.asm`
+        let epilogue_pos = self.asm.pos();
+        for rp in std::mem::take(&mut self.return_patches) {
+            self.asm.patch_rel32(rp, epilogue_pos);
+        }
+
+        // Collect callee-saved GP registers actually used by this function
+        let mut used_callee: Vec<Reg64> = self
+            .locals
+            .values()
+            .filter_map(|(loc, _)| match *loc {
+                LocalLoc::Reg(r) if is_callee_saved(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        used_callee.sort_by_key(|r| *r as u8);
+        used_callee.dedup();
+
+        let need_frame = self.next_slot < 0 || self.has_stack_args;
+        if !need_frame {
+            // Pass 2: Zero-frame leaf / small-function prologue & epilogue!
+            for &r in &used_callee {
+                out_asm.push_r64(r);
+            }
+            // System V AMD64: entry RSP is 8 mod 16; each push shifts by 8.
+            // If function makes calls and pushed an even number of regs, subtract 8 to align RSP to 16.
+            let pad_rsp = !self.is_leaf && (used_callee.len() % 2 == 0);
+            if pad_rsp {
+                out_asm.sub_rsp_imm8(8);
+            }
+            let body_base = out_asm.pos();
+            out_asm.emit(&self.asm.buf);
+            for (p, callee) in std::mem::take(&mut self.local_call_patches) {
+                global_call_patches.push((body_base + p, callee));
+            }
+            if pad_rsp {
+                out_asm.add_rsp_imm8(8);
+            }
+            for &r in used_callee.iter().rev() {
+                out_asm.pop_r64(r);
+            }
+            out_asm.ret();
         } else {
-            self.asm.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+            // Standard RBP frame with callee-saved register save slots placed below local slots
+            let mut slot = self.next_slot;
+            let mut save_slots: Vec<(Reg64, i32)> = Vec::with_capacity(used_callee.len());
+            for &r in &used_callee {
+                slot -= 8;
+                save_slots.push((r, slot));
+            }
+            let aligned = ((-slot).max(0) + 15) & !15;
+            out_asm.push_rbp();
+            out_asm.mov_rbp_rsp();
+            if aligned > 0 {
+                if let Ok(a8) = u8::try_from(aligned) {
+                    if a8 <= 127 {
+                        out_asm.sub_rsp_imm8(a8);
+                    } else {
+                        out_asm.sub_rsp_imm32(aligned);
+                    }
+                } else {
+                    out_asm.sub_rsp_imm32(aligned);
+                }
+            }
+            for &(r, s) in &save_slots {
+                out_asm.store_rbp_r64(s, r);
+            }
+            let body_base = out_asm.pos();
+            out_asm.emit(&self.asm.buf);
+            for (p, callee) in std::mem::take(&mut self.local_call_patches) {
+                global_call_patches.push((body_base + p, callee));
+            }
+            for &(r, s) in save_slots.iter().rev() {
+                out_asm.load_rbp_r64(r, s);
+            }
+            out_asm.leave_ret();
         }
-        self.emit_epilogue();
-
-        // Patch stack frame size rounded up to 16-byte alignment
-        let used = (-self.next_slot).max(0);
-        let aligned = (used + 15) & !15;
-        self.asm.patch_i32(frame_patch, aligned);
         Ok(())
+    }
+
+    fn compile_return_value(&mut self, value: Option<&Expr>) -> Result<()> {
+        if let Some(expr) = value {
+            let got = self.compile_expr(expr)?;
+            if self.ret_type.is_float() {
+                if !got.is_float() {
+                    self.asm.cvtsi2sd_xmm0_rax();
+                }
+                if self.ret_type == PolyType::F32 {
+                    self.asm.cvtsd2ss_xmm0();
+                }
+            } else if got.is_float() {
+                self.asm.cvttsd2si_rax_xmm0();
+            }
+        }
+        Ok(())
+    }
+
+    /// Pass 1: Check if `cond` is a parity / bitmask zero check `(x % 2^s == 0)` or `(x & mask == 0)`
+    /// (exact for all signed i64 including negative & i64::MIN!). Returns `(inner_expr, mask_i32, is_eq_zero)`.
+    fn match_bitmask_zero_cond<'b>(&self, cond: &'b Expr) -> Option<(&'b Expr, i32, bool)> {
+        let Expr::BinOp { op, lhs, rhs } = cond else {
+            return None;
+        };
+        let is_eq_zero = match op {
+            BinOp::Eq => true,
+            BinOp::Ne => false,
+            _ => return None,
+        };
+        let candidate = match (lhs.as_ref(), rhs.as_ref()) {
+            (other, Expr::IntLit { value: 0 }) | (Expr::IntLit { value: 0 }, other) => other,
+            _ => return None,
+        };
+        if let Expr::BinOp {
+            op: inner_op,
+            lhs: il,
+            rhs: ir,
+        } = candidate
+        {
+            match (inner_op, il.as_ref(), ir.as_ref()) {
+                (BinOp::Mod | BinOp::PyMod, x, Expr::IntLit { value: k })
+                    if !self.expr_may_be_float(x)
+                        && *k > 1
+                        && (*k as u64).is_power_of_two()
+                        && *k <= (1i64 << 30) =>
+                {
+                    return Some((x, (*k - 1) as i32, is_eq_zero));
+                }
+                (BinOp::BitAnd, x, Expr::IntLit { value: m })
+                | (BinOp::BitAnd, Expr::IntLit { value: m }, x)
+                    if !self.expr_may_be_float(x) && *m >= 0 && i32::try_from(*m).is_ok() =>
+                {
+                    return Some((x, *m as i32, is_eq_zero));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Emit EFLAGS for an integer/bitmask condition if possible, returning `(CmpFlagCc, clobbered_rax)`.
+    /// When `clobbered_rax == false`, `RAX` is completely untouched (crucial for branchless CMOVcc!).
+    fn try_emit_cond_flags(&mut self, cond: &Expr) -> Result<Option<(CmpFlagCc, bool)>> {
+        // Case A: `(x % 2^s == 0)` or `(x & mask == 0)` -> `test reg, mask`
+        if let Some((x, mask, is_eq_zero)) = self.match_bitmask_zero_cond(cond) {
+            let cc = if is_eq_zero { CmpFlagCc::Eq } else { CmpFlagCc::Ne };
+            if let Some(rx) = self.local_int_reg(x) {
+                self.asm.test_r64_imm32(rx, mask);
+                return Ok(Some((cc, false)));
+            }
+            let xt = self.compile_expr(x)?;
+            if xt.is_float() {
+                return Err(PolyglotError::CodegenError(
+                    "internal float/int mismatch in bitmask condition".into(),
+                ));
+            }
+            self.asm.test_r64_imm32(Reg64::Rax, mask);
+            return Ok(Some((cc, true)));
+        }
+
+        // Case B: Direct integer comparison `lhs <cmp> rhs`
+        if let Expr::BinOp { op, lhs, rhs } = cond {
+            if let Some(cc) = CmpFlagCc::from_binop(*op) {
+                if !self.expr_may_be_float(lhs) && !self.expr_may_be_float(rhs) {
+                    // B1: `reg <cmp> imm32` (zero moves, doesn't touch RAX!)
+                    if let (Some(rl), Expr::IntLit { value: imm }) =
+                        (self.local_int_reg(lhs), rhs.as_ref())
+                    {
+                        if let Ok(imm32) = i32::try_from(*imm) {
+                            if imm32 == 0 && matches!(cc, CmpFlagCc::Eq | CmpFlagCc::Ne) {
+                                self.asm.test_r64_r64(rl, rl);
+                            } else {
+                                self.asm.cmp_r64_imm32(rl, imm32);
+                            }
+                            return Ok(Some((cc, false)));
+                        }
+                    }
+                    // B2: `imm32 <cmp> reg`
+                    if let (Expr::IntLit { value: imm }, Some(rr)) =
+                        (lhs.as_ref(), self.local_int_reg(rhs))
+                    {
+                        if let Ok(imm32) = i32::try_from(*imm) {
+                            self.asm.cmp_r64_imm32(rr, imm32);
+                            return Ok(Some((cc.flip(), false)));
+                        }
+                    }
+                    // B3: `reg <cmp> reg` (zero moves, doesn't touch RAX!)
+                    if let (Some(rl), Some(rr)) =
+                        (self.local_int_reg(lhs), self.local_int_reg(rhs))
+                    {
+                        self.asm.cmp_r64_r64(rl, rr);
+                        return Ok(Some((cc, false)));
+                    }
+                    // B4: `expr <cmp> imm32`
+                    if let Expr::IntLit { value: imm } = rhs.as_ref() {
+                        if let Ok(imm32) = i32::try_from(*imm) {
+                            let lt = self.compile_expr(lhs)?;
+                            if lt.is_float() {
+                                return Err(PolyglotError::CodegenError(
+                                    "internal float/int mismatch in cmp fastpath".into(),
+                                ));
+                            }
+                            if imm32 == 0 && matches!(cc, CmpFlagCc::Eq | CmpFlagCc::Ne) {
+                                self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                            } else {
+                                self.asm.cmp_r64_imm32(Reg64::Rax, imm32);
+                            }
+                            return Ok(Some((cc, true)));
+                        }
+                    }
+                    // B5: `expr <cmp> reg`
+                    if let Some(rr) = self.local_int_reg(rhs) {
+                        let lt = self.compile_expr(lhs)?;
+                        if lt.is_float() {
+                            return Err(PolyglotError::CodegenError(
+                                "internal float/int mismatch in cmp-reg fastpath".into(),
+                            ));
+                        }
+                        self.asm.cmp_r64_r64(Reg64::Rax, rr);
+                        return Ok(Some((cc, true)));
+                    }
+                }
+            }
+        }
+
+        // Case C: Integer register truthiness `if x`
+        if let Some(rx) = self.local_int_reg(cond) {
+            self.asm.test_r64_r64(rx, rx);
+            return Ok(Some((CmpFlagCc::Ne, false)));
+        }
+
+        Ok(None)
+    }
+
+    /// Pass 1: Fused compare-and-branch (emits `cmp/test` + `jcc` directly, skipping `setcc; movzx; test`).
+    fn compile_branch_if_false(&mut self, cond: &Expr) -> Result<usize> {
+        if let Some((cc, _)) = self.try_emit_cond_flags(cond)? {
+            return Ok(self.asm.jcc_rel32_placeholder(cc.jcc_if_false()));
+        }
+        // Fused IEEE-754 NaN-safe float comparison branch: `a < b`, `a <= b`, `a > b`, `a >= b`
+        if let Expr::BinOp { op, lhs, rhs } = cond {
+            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                && (self.expr_may_be_float(lhs) || self.expr_may_be_float(rhs))
+            {
+                if let (Some(xl), Some(xr)) =
+                    (self.local_float_xmm(lhs), self.local_float_xmm(rhs))
+                {
+                    match op {
+                        BinOp::Lt => {
+                            // true iff xr > xl (CF=0 && ZF=0 -> ja); false -> jbe (0x86)
+                            self.asm.ucomisd_xmm(xr, xl);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x86));
+                        }
+                        BinOp::Le => {
+                            // true iff xr >= xl (CF=0 -> jae); false -> jb (0x82)
+                            self.asm.ucomisd_xmm(xr, xl);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x82));
+                        }
+                        BinOp::Gt => {
+                            self.asm.ucomisd_xmm(xl, xr);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x86));
+                        }
+                        BinOp::Ge => {
+                            self.asm.ucomisd_xmm(xl, xr);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x82));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.compile_cond_to_rax(cond)?;
+        self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+        Ok(self.asm.jcc_rel32_placeholder(0x84))
+    }
+
+    /// Pass 1: Direct in-place register assignment fast-paths (`x = x + 1`, `x = x + y`, `x = y`, `x = imm`).
+    fn try_compile_inplace_assign(&mut self, name: &str, value: &Expr) -> Result<bool> {
+        let Some(&(loc, target_ty)) = self.locals.get(name) else {
+            return Ok(false);
+        };
+        if let LocalLoc::Reg(rx) = loc {
+            if !target_ty.is_float() {
+                // x = imm
+                if let Expr::IntLit { value: imm } = value {
+                    self.asm.mov_r64_imm64(rx, *imm as u64);
+                    return Ok(true);
+                }
+                // x = y (reg-to-reg)
+                if let Some(ry) = self.local_int_reg(value) {
+                    self.asm.mov_r64_r64(rx, ry);
+                    return Ok(true);
+                }
+                // x = x OP imm32 / x = x OP y (in-place!)
+                if let Expr::BinOp { op, lhs, rhs } = value {
+                    let lhs_is_x = matches!(lhs.as_ref(), Expr::Var { name: n } if n == name);
+                    let rhs_is_x = matches!(rhs.as_ref(), Expr::Var { name: n } if n == name);
+                    if lhs_is_x {
+                        if let Expr::IntLit { value: imm } = rhs.as_ref() {
+                            if let Ok(imm32) = i32::try_from(*imm) {
+                                match op {
+                                    BinOp::Add => {
+                                        self.asm.add_r64_imm32(rx, imm32);
+                                        return Ok(true);
+                                    }
+                                    BinOp::Sub => {
+                                        self.asm.sub_r64_imm32(rx, imm32);
+                                        return Ok(true);
+                                    }
+                                    BinOp::BitAnd => {
+                                        self.asm.alu_r64_imm32(4, rx, imm32);
+                                        return Ok(true);
+                                    }
+                                    BinOp::BitOr => {
+                                        self.asm.alu_r64_imm32(1, rx, imm32);
+                                        return Ok(true);
+                                    }
+                                    BinOp::BitXor => {
+                                        self.asm.alu_r64_imm32(6, rx, imm32);
+                                        return Ok(true);
+                                    }
+                                    BinOp::Shl if (0..64).contains(&imm32) => {
+                                        self.asm.shift_r64_imm8(4, rx, imm32 as u8);
+                                        return Ok(true);
+                                    }
+                                    BinOp::Shr if (0..64).contains(&imm32) => {
+                                        self.asm.shift_r64_imm8(7, rx, imm32 as u8);
+                                        return Ok(true);
+                                    }
+                                    BinOp::UShr if (0..64).contains(&imm32) => {
+                                        self.asm.shift_r64_imm8(5, rx, imm32 as u8);
+                                        return Ok(true);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(ry) = self.local_int_reg(rhs) {
+                            match op {
+                                BinOp::Add => {
+                                    self.asm.add_r64_r64(rx, ry);
+                                    return Ok(true);
+                                }
+                                BinOp::Sub => {
+                                    self.asm.sub_r64_r64(rx, ry);
+                                    return Ok(true);
+                                }
+                                BinOp::Mul => {
+                                    self.asm.imul_r64_r64(rx, ry);
+                                    return Ok(true);
+                                }
+                                BinOp::BitAnd => {
+                                    self.asm.and_r64_r64(rx, ry);
+                                    return Ok(true);
+                                }
+                                BinOp::BitOr => {
+                                    self.asm.or_r64_r64(rx, ry);
+                                    return Ok(true);
+                                }
+                                BinOp::BitXor => {
+                                    self.asm.xor_r64_r64(rx, ry);
+                                    return Ok(true);
+                                }
+                                _ => {}
+                            }
+                        }
+                        // x = x + expr (where expr is non-float, e.g. `acc = acc + fib(n - 1)`!)
+                        if matches!(op, BinOp::Add | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                            && !self.expr_may_be_float(rhs)
+                        {
+                            let rt = self.compile_expr(rhs)?;
+                            if rt.is_float() {
+                                return Err(PolyglotError::CodegenError(
+                                    "internal float/int mismatch in in-place assign".into(),
+                                ));
+                            }
+                            match op {
+                                BinOp::Add => self.asm.add_r64_r64(rx, Reg64::Rax),
+                                BinOp::BitAnd => self.asm.and_r64_r64(rx, Reg64::Rax),
+                                BinOp::BitOr => self.asm.or_r64_r64(rx, Reg64::Rax),
+                                BinOp::BitXor => self.asm.xor_r64_r64(rx, Reg64::Rax),
+                                _ => unreachable!(),
+                            }
+                            return Ok(true);
+                        }
+                    } else if rhs_is_x
+                        && matches!(op, BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                    {
+                        if let Some(ry) = self.local_int_reg(lhs) {
+                            match op {
+                                BinOp::Add => self.asm.add_r64_r64(rx, ry),
+                                BinOp::Mul => self.asm.imul_r64_r64(rx, ry),
+                                BinOp::BitAnd => self.asm.and_r64_r64(rx, ry),
+                                BinOp::BitOr => self.asm.or_r64_r64(rx, ry),
+                                BinOp::BitXor => self.asm.xor_r64_r64(rx, ry),
+                                _ => unreachable!(),
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        // Pass 3: Direct in-place XMM float accumulation `acc = acc + expr` / `acc = acc - expr`
+        if let LocalLoc::Xmm(xx) = loc {
+            if target_ty.is_float() {
+                if let Expr::BinOp { op, lhs, rhs } = value {
+                    if matches!(lhs.as_ref(), Expr::Var { name: n } if n == name)
+                        && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                    {
+                        let rt = self.compile_expr(rhs)?;
+                        if !rt.is_float() {
+                            self.asm.cvtsi2sd_xmm0_rax();
+                        }
+                        match op {
+                            BinOp::Add => self.asm.addsd_xmm(xx, 0),
+                            BinOp::Sub => self.asm.subsd_xmm(xx, 0),
+                            BinOp::Mul => self.asm.mulsd_xmm(xx, 0),
+                            BinOp::Div => self.asm.divsd_xmm(xx, 0),
+                            _ => unreachable!(),
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Pass 5: 4-Wide AVX2 + FMA auto-vectorization for inner `ForRange` loops over
+    /// `PtrF64` / `PtrI64` with step == 1 and contiguous `a[i]` indexing.
+    fn try_compile_avx2_for_range(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        step: Option<&Expr>,
+        body: &[Stmt],
+    ) -> Result<bool> {
+        if !avx2_fma_supported() || body.len() != 1 || expr_var_uses(end, var) > 0 {
+            return Ok(false);
+        }
+        if let Some(st) = step {
+            if !matches!(st, Expr::IntLit { value: 1 }) {
+                return Ok(false);
+            }
+        }
+
+        // Helper: match `Expr::Index { base: Var(arr), index: Var(var) }`
+        let match_idx = |e: &Expr| -> Option<String> {
+            if let Expr::Index { base, index } = e {
+                if let (Expr::Var { name: arr }, Expr::Var { name: idx }) =
+                    (base.as_ref(), index.as_ref())
+                {
+                    if idx == var {
+                        return Some(arr.clone());
+                    }
+                }
+            }
+            None
+        };
+
+        enum VecPattern {
+            DotF64 {
+                acc: String,
+                a: String,
+                b: String,
+            },
+            SumF64 {
+                acc: String,
+                a: String,
+            },
+            SumI64 {
+                acc: String,
+                a: String,
+            },
+            MapF64 {
+                out: String,
+                a: String,
+                b: String,
+                alpha: Option<String>,
+                is_mul: bool,
+            },
+        }
+
+        let pat = match &body[0] {
+            Stmt::Assign { name: acc, value } => {
+                let Some(&(_, acc_ty)) = self.locals.get(acc) else {
+                    return Ok(false);
+                };
+                if let Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                } = value
+                {
+                    let other = if matches!(lhs.as_ref(), Expr::Var { name: n } if n == acc) {
+                        Some(rhs.as_ref())
+                    } else if matches!(rhs.as_ref(), Expr::Var { name: n } if n == acc) {
+                        Some(lhs.as_ref())
+                    } else {
+                        None
+                    };
+                    if let Some(term) = other {
+                        if acc_ty.is_float() {
+                            if let Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: ml,
+                                rhs: mr,
+                            } = term
+                            {
+                                if let (Some(a), Some(b)) = (match_idx(ml), match_idx(mr)) {
+                                    let a_ok = matches!(
+                                        self.locals.get(&a),
+                                        Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                                    );
+                                    let b_ok = matches!(
+                                        self.locals.get(&b),
+                                        Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                                    );
+                                    if a_ok && b_ok && a != var && b != var {
+                                        Some(VecPattern::DotF64 {
+                                            acc: acc.clone(),
+                                            a,
+                                            b,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else if let Some(a) = match_idx(term) {
+                                if matches!(
+                                    self.locals.get(&a),
+                                    Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                                ) && a != var
+                                {
+                                    Some(VecPattern::SumF64 {
+                                        acc: acc.clone(),
+                                        a,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else if acc_ty == PolyType::I64 {
+                            if let Some(a) = match_idx(term) {
+                                if matches!(
+                                    self.locals.get(&a),
+                                    Some(&(LocalLoc::Reg(_), PolyType::PtrI64))
+                                ) && a != var
+                                    && acc != var
+                                {
+                                    Some(VecPattern::SumI64 {
+                                        acc: acc.clone(),
+                                        a,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Stmt::IndexAssign {
+                array: out,
+                index,
+                value,
+            } => {
+                if !matches!(index, Expr::Var { name: idx } if idx == var)
+                    || !matches!(
+                        self.locals.get(out),
+                        Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                    )
+                {
+                    None
+                } else if let Expr::BinOp {
+                    op: BinOp::Add | BinOp::Mul,
+                    lhs,
+                    rhs,
+                } = value
+                {
+                    let is_mul = matches!(value, Expr::BinOp { op: BinOp::Mul, .. });
+                    if let (Some(a), Some(b)) = (match_idx(lhs), match_idx(rhs)) {
+                        let ok = matches!(
+                            self.locals.get(&a),
+                            Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                        ) && matches!(
+                            self.locals.get(&b),
+                            Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                        );
+                        if ok && out != var && a != var && b != var {
+                            Some(VecPattern::MapF64 {
+                                out: out.clone(),
+                                a,
+                                b,
+                                alpha: None,
+                                is_mul,
+                            })
+                        } else {
+                            None
+                        }
+                    } else if !is_mul {
+                        // Match DAXPY: `alpha * a[i] + b[i]` or `b[i] + alpha * a[i]`
+                        let match_daxpy = |mul_side: &Expr, add_side: &Expr| -> Option<VecPattern> {
+                            let b = match_idx(add_side)?;
+                            let Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: ml,
+                                rhs: mr,
+                            } = mul_side
+                            else {
+                                return None;
+                            };
+                            let (alpha_name, a) = match (ml.as_ref(), mr.as_ref()) {
+                                (Expr::Var { name: al }, idx_e) => (al.clone(), match_idx(idx_e)?),
+                                (idx_e, Expr::Var { name: al }) => (al.clone(), match_idx(idx_e)?),
+                                _ => return None,
+                            };
+                            let a_ok = matches!(
+                                self.locals.get(&a),
+                                Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                            );
+                            let b_ok = matches!(
+                                self.locals.get(&b),
+                                Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                            );
+                            let al_ok = matches!(
+                                self.locals.get(&alpha_name),
+                                Some(&(_, ty)) if ty.is_float()
+                            );
+                            if a_ok
+                                && b_ok
+                                && al_ok
+                                && out != var
+                                && a != var
+                                && b != var
+                                && alpha_name != var
+                            {
+                                Some(VecPattern::MapF64 {
+                                    out: out.clone(),
+                                    a,
+                                    b,
+                                    alpha: Some(alpha_name),
+                                    is_mul: false,
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        match_daxpy(lhs, rhs).or_else(|| match_daxpy(rhs, lhs))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let Some(pat) = pat else {
+            return Ok(false);
+        };
+
+        let var_loc = self.alloc_local(var, PolyType::I64);
+        let LocalLoc::Reg(idx_reg) = var_loc else {
+            return Ok(false);
+        };
+
+        // Evaluate start -> idx_reg; end -> Rdi
+        let st_ty = self.compile_expr(start)?;
+        if st_ty.is_float() {
+            self.asm.cvttsd2si_rax_xmm0();
+        }
+        self.asm.mov_r64_r64(idx_reg, Reg64::Rax);
+
+        let end_ty = self.compile_expr(end)?;
+        if end_ty.is_float() {
+            self.asm.cvttsd2si_rax_xmm0();
+        }
+        self.asm.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
+
+        // If idx >= end, exit immediately
+        self.asm.cmp_r64_r64(idx_reg, Reg64::Rdi);
+        let jge_done = self.asm.jcc_rel32_placeholder(0x8D);
+
+        // rdi = exact unsigned trip count = end - idx (>= 1, zero signed overflow!)
+        self.asm.sub_r64_r64(Reg64::Rdi, idx_reg);
+
+        match pat {
+            VecPattern::DotF64 { acc, a, b } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(rb), _) = self.locals[&b] else {
+                    unreachable!()
+                };
+
+                // rcx = trip >> 2 (number of 4-wide chunks)
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2); // shr rcx, 2
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                self.asm.vxorpd_ymm(0, 0, 0);
+                let vec_head = self.asm.pos();
+                self.asm.vmovupd_load_indexed(1, ra, idx_reg);
+                self.asm.vmovupd_load_indexed(2, rb, idx_reg);
+                self.asm.vfmadd231pd_ymm(0, 1, 2);
+                self.asm.add_r64_imm32(idx_reg, 4);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec, vec_head);
+
+                self.asm.hsum_ymm0_f64_to_xmm0();
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+
+                let tail_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3); // and rdi, 3
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f64(0, ra, idx_reg);
+                self.asm.load_indexed_f64(1, rb, idx_reg);
+                self.asm.mulsd_xmm(0, 1);
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::SumF64 { acc, a } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                self.asm.vxorpd_ymm(0, 0, 0);
+                let vec_head = self.asm.pos();
+                self.asm.vmovupd_load_indexed(1, ra, idx_reg);
+                self.asm.vaddpd_ymm(0, 0, 1);
+                self.asm.add_r64_imm32(idx_reg, 4);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec, vec_head);
+
+                self.asm.hsum_ymm0_f64_to_xmm0();
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+
+                let tail_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f64(0, ra, idx_reg);
+                match acc_loc {
+                    LocalLoc::Xmm(xa) => self.asm.addsd_xmm(xa, 0),
+                    _ => {
+                        self.load_local_xmm(1, acc_loc);
+                        self.asm.addsd_xmm(0, 1);
+                        self.store_local_xmm(acc_loc, 0);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::SumI64 { acc, a } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                self.asm.vpxor_ymm(0, 0, 0);
+                let vec_head = self.asm.pos();
+                self.asm.vmovdqu_load_indexed(1, ra, idx_reg);
+                self.asm.vpaddq_ymm(0, 0, 1);
+                self.asm.add_r64_imm32(idx_reg, 4);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec, vec_head);
+
+                self.asm.hsum_ymm0_i64_to_rax();
+                match acc_loc {
+                    LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
+                    _ => {
+                        self.load_local_r64(Reg64::Rdx, acc_loc);
+                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                        self.store_local_r64(acc_loc, Reg64::Rax);
+                    }
+                }
+
+                let tail_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_i64(Reg64::Rax, ra, idx_reg);
+                match acc_loc {
+                    LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
+                    _ => {
+                        self.load_local_r64(Reg64::Rdx, acc_loc);
+                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                        self.store_local_r64(acc_loc, Reg64::Rax);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::MapF64 {
+                out,
+                a,
+                b,
+                alpha,
+                is_mul,
+            } => {
+                let (LocalLoc::Reg(rout), _) = self.locals[&out] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(rb), _) = self.locals[&b] else {
+                    unreachable!()
+                };
+                let alpha_loc = alpha.as_ref().map(|an| self.locals[an].0);
+
+                // Unconditional runtime aliasing guard: verify `out` does not partially
+                // overlap `a` or `b` within 32 bytes (`0 < out - src < 32` breaks forward 4-wide vectorization).
+                let mut alias_fallback_patches = Vec::new();
+                for &src in &[ra, rb] {
+                    if src != rout {
+                        // rax = (out - src) as u64; if rax != 0 && rax < 32 -> scalar fallback
+                        self.asm.mov_r64_r64(Reg64::Rax, rout);
+                        self.asm.sub_r64_r64(Reg64::Rax, src);
+                        self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                        let jz_exact = self.asm.jcc_rel32_placeholder(0x84);
+                        self.asm.cmp_r64_imm32(Reg64::Rax, 32);
+                        alias_fallback_patches.push(self.asm.jcc_rel32_placeholder(0x82)); // jb scalar
+                        let ok_pos = self.asm.pos();
+                        self.asm.patch_rel32(jz_exact, ok_pos);
+                    }
+                }
+
+                // rcx = trip >> 2
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                if let Some(aloc) = alpha_loc {
+                    self.load_local_xmm(3, aloc);
+                    self.asm.vbroadcastsd_ymm_xmm(3, 3);
+                }
+
+                let vec_head = self.asm.pos();
+                self.asm.vmovupd_load_indexed(0, ra, idx_reg);
+                self.asm.vmovupd_load_indexed(1, rb, idx_reg);
+                if alpha_loc.is_some() {
+                    // ymm1 = ymm3 * ymm0 + ymm1 (alpha * a[i] + b[i])
+                    self.asm.vfmadd231pd_ymm(1, 3, 0);
+                    self.asm.vmovupd_store_indexed(rout, idx_reg, 1);
+                } else if is_mul {
+                    self.asm.vmulpd_ymm(0, 0, 1);
+                    self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
+                } else {
+                    self.asm.vaddpd_ymm(0, 0, 1);
+                    self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
+                }
+                self.asm.add_r64_imm32(idx_reg, 4);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec, vec_head);
+                self.asm.vzeroupper();
+
+                let tail_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3); // and rdi, 3
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                // Shared scalar tail (also target for runtime aliasing fallback with full `rdi` trip!)
+                let scalar_entry = self.asm.pos();
+                for p in alias_fallback_patches {
+                    self.asm.patch_rel32(p, scalar_entry);
+                }
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f64(0, ra, idx_reg);
+                self.asm.load_indexed_f64(1, rb, idx_reg);
+                if let Some(aloc) = alpha_loc {
+                    self.load_local_xmm(2, aloc);
+                    self.asm.mulsd_xmm(0, 2);
+                    self.asm.addsd_xmm(0, 1);
+                } else if is_mul {
+                    self.asm.mulsd_xmm(0, 1);
+                } else {
+                    self.asm.addsd_xmm(0, 1);
+                }
+                self.asm.store_indexed_f64(rout, idx_reg, 0);
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+        }
+        Ok(true)
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<()> {
@@ -969,11 +3301,26 @@ impl<'a> FnCompiler<'a> {
                 let expr_ty = self.infer_expr_type(init);
                 let final_ty = ty.unwrap_or(expr_ty);
                 let slot = self.alloc_local(name, final_ty);
+                if let (LocalLoc::Reg(rx), Expr::IntLit { value: imm }) = (slot, init) {
+                    if !final_ty.is_float() {
+                        self.asm.mov_r64_imm64(rx, *imm as u64);
+                        return Ok(());
+                    }
+                }
+                if let (LocalLoc::Reg(rx), Some(ry)) = (slot, self.local_int_reg(init)) {
+                    if !final_ty.is_float() {
+                        self.asm.mov_r64_r64(rx, ry);
+                        return Ok(());
+                    }
+                }
                 let got_ty = self.compile_expr(init)?;
                 self.coerce_and_store(slot, got_ty, final_ty);
                 Ok(())
             }
             Stmt::Assign { name, value } => {
+                if self.try_compile_inplace_assign(name, value)? {
+                    return Ok(());
+                }
                 let got_ty = self.compile_expr(value)?;
                 let (slot, target_ty) = if let Some((s, t)) = self.locals.get(name) {
                     (*s, *t)
@@ -992,47 +3339,92 @@ impl<'a> FnCompiler<'a> {
                 let (arr_loc, arr_ty) = *self.locals.get(array).ok_or_else(|| {
                     PolyglotError::CodegenError(format!("unknown array variable '{array}'"))
                 })?;
+                // Zero-spill fast path when array & index are both in GP registers!
+                if let (LocalLoc::Reg(rb), Some(ri)) = (arr_loc, self.local_int_reg(index)) {
+                    let val_ty = self.compile_expr(value)?;
+                    match arr_ty {
+                        PolyType::PtrI64 => {
+                            if val_ty.is_float() {
+                                self.asm.cvttsd2si_rax_xmm0();
+                            }
+                            self.asm.store_indexed_i64(rb, ri, Reg64::Rax);
+                        }
+                        PolyType::PtrI32 => {
+                            if val_ty.is_float() {
+                                self.asm.cvttsd2si_rax_xmm0();
+                            }
+                            self.asm.store_indexed_i32(rb, ri, Reg64::Rax);
+                        }
+                        PolyType::PtrU8 => {
+                            if val_ty.is_float() {
+                                self.asm.cvttsd2si_rax_xmm0();
+                            }
+                            self.asm.store_indexed_u8(rb, ri, Reg64::Rax);
+                        }
+                        PolyType::PtrF64 => {
+                            if !val_ty.is_float() {
+                                self.asm.cvtsi2sd_xmm0_rax();
+                            }
+                            self.asm.store_indexed_f64(rb, ri, 0);
+                        }
+                        PolyType::PtrF32 => {
+                            if !val_ty.is_float() {
+                                self.asm.cvtsi2sd_xmm0_rax();
+                            }
+                            self.asm.cvtsd2ss_xmm0();
+                            self.asm.store_indexed_f32(rb, ri, 0);
+                        }
+                        other => {
+                            return Err(PolyglotError::CodegenError(format!(
+                                "zero-legacy x86_64 backend does not yet support index store on {other:?}"
+                            )));
+                        }
+                    }
+                    return Ok(());
+                }
+
                 let idx_ty = self.compile_expr(index)?;
                 if idx_ty.is_float() {
                     self.asm.cvttsd2si_rax_xmm0();
                 }
-                let idx_slot = self.alloc_slot();
+                let idx_slot = self.alloc_temp_slot();
                 self.asm.store_rbp_r64(idx_slot, Reg64::Rax);
 
                 let val_ty = self.compile_expr(value)?;
                 self.load_local_r64(Reg64::Rdx, arr_loc);
                 self.asm.load_rbp_r64(Reg64::Rcx, idx_slot);
+                self.free_temp_slot(idx_slot);
                 match arr_ty {
                     PolyType::PtrI64 => {
                         if val_ty.is_float() {
                             self.asm.cvttsd2si_rax_xmm0();
                         }
-                        self.asm.emit(&[0x48, 0x89, 0x04, 0xCA]); // mov [rdx + rcx*8], rax
+                        self.asm.store_indexed_i64(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
                     }
                     PolyType::PtrI32 => {
                         if val_ty.is_float() {
                             self.asm.cvttsd2si_rax_xmm0();
                         }
-                        self.asm.emit(&[0x89, 0x04, 0x8A]); // mov [rdx + rcx*4], eax
+                        self.asm.store_indexed_i32(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
                     }
                     PolyType::PtrU8 => {
                         if val_ty.is_float() {
                             self.asm.cvttsd2si_rax_xmm0();
                         }
-                        self.asm.emit(&[0x88, 0x04, 0x0A]); // mov [rdx + rcx*1], al
+                        self.asm.store_indexed_u8(Reg64::Rdx, Reg64::Rcx, Reg64::Rax);
                     }
                     PolyType::PtrF64 => {
                         if !val_ty.is_float() {
                             self.asm.cvtsi2sd_xmm0_rax();
                         }
-                        self.asm.emit(&[0xF2, 0x0F, 0x11, 0x04, 0xCA]); // movsd [rdx + rcx*8], xmm0
+                        self.asm.store_indexed_f64(Reg64::Rdx, Reg64::Rcx, 0);
                     }
                     PolyType::PtrF32 => {
                         if !val_ty.is_float() {
                             self.asm.cvtsi2sd_xmm0_rax();
                         }
                         self.asm.cvtsd2ss_xmm0();
-                        self.asm.emit(&[0xF3, 0x0F, 0x11, 0x04, 0x8A]); // movss [rdx + rcx*4], xmm0
+                        self.asm.store_indexed_f32(Reg64::Rdx, Reg64::Rcx, 0);
                     }
                     other => {
                         return Err(PolyglotError::CodegenError(format!(
@@ -1047,9 +3439,7 @@ impl<'a> FnCompiler<'a> {
                 then_body,
                 else_body,
             } => {
-                self.compile_cond_to_rax(cond)?;
-                self.asm.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-                let jz_else = self.asm.jcc_rel32_placeholder(0x84); // jz else
+                let jz_else = self.compile_branch_if_false(cond)?;
                 for s in then_body {
                     self.compile_stmt(s)?;
                 }
@@ -1070,9 +3460,7 @@ impl<'a> FnCompiler<'a> {
             }
             Stmt::While { cond, body } => {
                 let loop_head = self.asm.pos();
-                self.compile_cond_to_rax(cond)?;
-                self.asm.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-                let jz_exit = self.asm.jcc_rel32_placeholder(0x84);
+                let jz_exit = self.compile_branch_if_false(cond)?;
                 self.loops.push(LoopCtx {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
@@ -1100,6 +3488,11 @@ impl<'a> FnCompiler<'a> {
                 step,
                 body,
             } => {
+                // Pass 5: Try 4-wide AVX2+FMA auto-vectorization on inner contiguous loops
+                if self.try_compile_avx2_for_range(var, start, end, step.as_ref(), body)? {
+                    return Ok(());
+                }
+
                 let var_loc = self.alloc_local(var, PolyType::I64);
                 let st_ty = self.compile_expr(start)?;
                 if st_ty.is_float() {
@@ -1107,14 +3500,133 @@ impl<'a> FnCompiler<'a> {
                 }
                 self.store_local_r64(var_loc, Reg64::Rax);
 
+                // Pass 1: Constant positive step fast path (no runtime step sign-check or step stack slot!)
+                let const_pos_step: Option<i32> = match step {
+                    None => Some(1),
+                    Some(Expr::IntLit { value: s }) if *s > 0 && i32::try_from(*s).is_ok() => {
+                        Some(*s as i32)
+                    }
+                    _ => None,
+                };
+                if let Some(step_imm) = const_pos_step {
+                    enum EndBound {
+                        Imm(i32),
+                        Reg(Reg64),
+                        Slot(i32),
+                    }
+                    let mut body_mutated = HashSet::new();
+                    collect_mutated_vars(body, &mut body_mutated);
+                    let bound = if let Expr::IntLit { value: e } = end {
+                        if let Ok(e32) = i32::try_from(*e) {
+                            EndBound::Imm(e32)
+                        } else {
+                            let end_slot = self.alloc_temp_slot();
+                            self.asm.mov_r64_imm64(Reg64::Rax, *e as u64);
+                            self.asm.store_rbp_r64(end_slot, Reg64::Rax);
+                            EndBound::Slot(end_slot)
+                        }
+                    } else if let Expr::Var { name: ename } = end {
+                        if !body_mutated.contains(ename) {
+                            if let Some(rend) = self.local_int_reg(end) {
+                                EndBound::Reg(rend)
+                            } else {
+                                let end_ty = self.compile_expr(end)?;
+                                if end_ty.is_float() {
+                                    self.asm.cvttsd2si_rax_xmm0();
+                                }
+                                let end_slot = self.alloc_temp_slot();
+                                self.asm.store_rbp_r64(end_slot, Reg64::Rax);
+                                EndBound::Slot(end_slot)
+                            }
+                        } else {
+                            let end_ty = self.compile_expr(end)?;
+                            if end_ty.is_float() {
+                                self.asm.cvttsd2si_rax_xmm0();
+                            }
+                            let end_slot = self.alloc_temp_slot();
+                            self.asm.store_rbp_r64(end_slot, Reg64::Rax);
+                            EndBound::Slot(end_slot)
+                        }
+                    } else {
+                        let end_ty = self.compile_expr(end)?;
+                        if end_ty.is_float() {
+                            self.asm.cvttsd2si_rax_xmm0();
+                        }
+                        let end_slot = self.alloc_temp_slot();
+                        self.asm.store_rbp_r64(end_slot, Reg64::Rax);
+                        EndBound::Slot(end_slot)
+                    };
+
+                    let loop_head = self.asm.pos();
+                    match (var_loc, &bound) {
+                        (LocalLoc::Reg(rv), EndBound::Imm(e32)) => {
+                            self.asm.cmp_r64_imm32(rv, *e32);
+                        }
+                        (LocalLoc::Reg(rv), EndBound::Reg(rend)) => {
+                            self.asm.cmp_r64_r64(rv, *rend);
+                        }
+                        (LocalLoc::Reg(rv), EndBound::Slot(eslot)) => {
+                            self.asm.load_rbp_r64(Reg64::Rcx, *eslot);
+                            self.asm.cmp_r64_r64(rv, Reg64::Rcx);
+                        }
+                        (_, EndBound::Imm(e32)) => {
+                            self.load_local_r64(Reg64::Rax, var_loc);
+                            self.asm.cmp_r64_imm32(Reg64::Rax, *e32);
+                        }
+                        (_, EndBound::Reg(rend)) => {
+                            self.load_local_r64(Reg64::Rax, var_loc);
+                            self.asm.cmp_r64_r64(Reg64::Rax, *rend);
+                        }
+                        (_, EndBound::Slot(eslot)) => {
+                            self.load_local_r64(Reg64::Rax, var_loc);
+                            self.asm.load_rbp_r64(Reg64::Rcx, *eslot);
+                            self.asm.cmp_r64_r64(Reg64::Rax, Reg64::Rcx);
+                        }
+                    }
+                    let jge_exit = self.asm.jcc_rel32_placeholder(0x8D);
+
+                    self.loops.push(LoopCtx {
+                        break_patches: Vec::new(),
+                        continue_patches: Vec::new(),
+                    });
+                    for s in body {
+                        self.compile_stmt(s)?;
+                    }
+                    let ctx = self.loops.pop().unwrap();
+                    let step_pos = self.asm.pos();
+                    for cp in ctx.continue_patches {
+                        self.asm.patch_rel32(cp, step_pos);
+                    }
+                    match var_loc {
+                        LocalLoc::Reg(rv) => self.asm.add_r64_imm32(rv, step_imm),
+                        _ => {
+                            self.load_local_r64(Reg64::Rax, var_loc);
+                            self.asm.add_r64_imm32(Reg64::Rax, step_imm);
+                            self.store_local_r64(var_loc, Reg64::Rax);
+                        }
+                    }
+                    let jmp_back = self.asm.jmp_rel32_placeholder();
+                    self.asm.patch_rel32(jmp_back, loop_head);
+
+                    let exit_pos = self.asm.pos();
+                    self.asm.patch_rel32(jge_exit, exit_pos);
+                    for bp in ctx.break_patches {
+                        self.asm.patch_rel32(bp, exit_pos);
+                    }
+                    if let EndBound::Slot(eslot) = bound {
+                        self.free_temp_slot(eslot);
+                    }
+                    return Ok(());
+                }
+
                 let end_ty = self.compile_expr(end)?;
                 if end_ty.is_float() {
                     self.asm.cvttsd2si_rax_xmm0();
                 }
-                let end_slot = self.alloc_slot();
+                let end_slot = self.alloc_temp_slot();
                 self.asm.store_rbp_r64(end_slot, Reg64::Rax);
 
-                let step_slot = self.alloc_slot();
+                let step_slot = self.alloc_temp_slot();
                 if let Some(st_expr) = step {
                     let s_ty = self.compile_expr(st_expr)?;
                     if s_ty.is_float() {
@@ -1127,20 +3639,17 @@ impl<'a> FnCompiler<'a> {
                 }
 
                 let loop_head = self.asm.pos();
-                // Check step direction: if step >= 0 exit when var >= end; if step < 0 exit when var <= end
                 self.asm.load_rbp_r64(Reg64::Rdx, step_slot);
                 self.load_local_r64(Reg64::Rax, var_loc);
                 self.asm.load_rbp_r64(Reg64::Rcx, end_slot);
-                self.asm.emit(&[0x48, 0x85, 0xD2]); // test rdx, rdx
+                self.asm.test_r64_r64(Reg64::Rdx, Reg64::Rdx);
                 let jns_pos = self.asm.jcc_rel32_placeholder(0x89); // jns pos_step
-                // Negative step: exit if rax <= rcx
-                self.asm.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                self.asm.cmp_r64_r64(Reg64::Rax, Reg64::Rcx);
                 let jle_exit = self.asm.jcc_rel32_placeholder(0x8E);
                 let jmp_body = self.asm.jmp_rel32_placeholder();
                 let pos_step_pos = self.asm.pos();
                 self.asm.patch_rel32(jns_pos, pos_step_pos);
-                // Positive step: exit if rax >= rcx
-                self.asm.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                self.asm.cmp_r64_r64(Reg64::Rax, Reg64::Rcx);
                 let jge_exit = self.asm.jcc_rel32_placeholder(0x8D);
                 let body_pos = self.asm.pos();
                 self.asm.patch_rel32(jmp_body, body_pos);
@@ -1159,7 +3668,7 @@ impl<'a> FnCompiler<'a> {
                 }
                 self.load_local_r64(Reg64::Rax, var_loc);
                 self.asm.load_rbp_r64(Reg64::Rcx, step_slot);
-                self.asm.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                self.asm.add_r64_r64(Reg64::Rax, Reg64::Rcx);
                 self.store_local_r64(var_loc, Reg64::Rax);
                 let jmp_back = self.asm.jmp_rel32_placeholder();
                 self.asm.patch_rel32(jmp_back, loop_head);
@@ -1170,6 +3679,8 @@ impl<'a> FnCompiler<'a> {
                 for bp in ctx.break_patches {
                     self.asm.patch_rel32(bp, exit_pos);
                 }
+                self.free_temp_slot(step_slot);
+                self.free_temp_slot(end_slot);
                 Ok(())
             }
             Stmt::Break => {
@@ -1189,20 +3700,9 @@ impl<'a> FnCompiler<'a> {
                 Ok(())
             }
             Stmt::Return { value } => {
-                if let Some(expr) = value {
-                    let got = self.compile_expr(expr)?;
-                    if self.ret_type.is_float() {
-                        if !got.is_float() {
-                            self.asm.cvtsi2sd_xmm0_rax();
-                        }
-                        if self.ret_type == PolyType::F32 {
-                            self.asm.cvtsd2ss_xmm0();
-                        }
-                    } else if got.is_float() {
-                        self.asm.cvttsd2si_rax_xmm0();
-                    }
-                }
-                self.emit_epilogue();
+                self.compile_return_value(value.as_ref())?;
+                let p = self.asm.jmp_rel32_placeholder();
+                self.return_patches.push(p);
                 Ok(())
             }
             Stmt::ExprStmt { expr } => {
@@ -1220,13 +3720,7 @@ impl<'a> FnCompiler<'a> {
             if !got_ty.is_float() {
                 self.asm.cvtsi2sd_xmm0_rax();
             }
-            match loc {
-                LocalLoc::Stack(slot) => self.asm.store_rbp_xmm(slot, 0),
-                LocalLoc::Reg(r) => {
-                    self.asm.movq_rax_xmm0();
-                    self.asm.mov_r64_r64(r, Reg64::Rax);
-                }
-            }
+            self.store_local_xmm(loc, 0);
         } else {
             if got_ty.is_float() {
                 self.asm.cvttsd2si_rax_xmm0();
@@ -1239,14 +3733,196 @@ impl<'a> FnCompiler<'a> {
         let ty = self.compile_expr(cond)?;
         if ty.is_float() {
             // IEEE-754 truthiness: xmm0 != 0.0 || isnan(xmm0) => ZF=0 || PF=1
-            self.asm.emit(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1, xmm1
-            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+            self.asm.xorpd_xmm(1, 1);
+            self.asm.ucomisd_xmm(0, 1);
             self.asm.emit(&[0x0F, 0x95, 0xC0]); // setne al
             self.asm.emit(&[0x0F, 0x9A, 0xC2]); // setp dl
             self.asm.emit(&[0x08, 0xD0]); // or al, dl
             self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
         }
         Ok(())
+    }
+
+    /// Pass 1: Match `k * reg + c` (or `c + k * reg`, `k * reg - c`) for 1-instruction `lea`!
+    fn try_compile_lea_affine(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
+        if !matches!(op, BinOp::Add | BinOp::Sub) {
+            return false;
+        }
+        let (mul_side, disp_i64) = match (op, lhs, rhs) {
+            (BinOp::Add, m, Expr::IntLit { value: c }) => (m, *c),
+            (BinOp::Add, Expr::IntLit { value: c }, m) => (m, *c),
+            (BinOp::Sub, m, Expr::IntLit { value: c }) => (m, c.wrapping_neg()),
+            _ => return false,
+        };
+        let Ok(disp) = i32::try_from(disp_i64) else {
+            return false;
+        };
+        // Match `k * reg` or `reg * k` for k in {2, 3, 5, 9}
+        if let Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: ml,
+            rhs: mr,
+        } = mul_side
+        {
+            let pair = match (ml.as_ref(), mr.as_ref()) {
+                (Expr::IntLit { value: k }, r) => self.local_int_reg(r).map(|reg| (*k, reg)),
+                (r, Expr::IntLit { value: k }) => self.local_int_reg(r).map(|reg| (*k, reg)),
+                _ => None,
+            };
+            if let Some((k, reg)) = pair {
+                let scale_bits = match k {
+                    2 => Some(0u8),
+                    3 => Some(1u8),
+                    5 => Some(2u8),
+                    9 => Some(3u8),
+                    _ => None,
+                };
+                if let Some(sb) = scale_bits {
+                    self.asm.lea_r64_sib_disp(Reg64::Rax, reg, reg, sb, disp);
+                    return true;
+                }
+            }
+        }
+        // Match `reg + reg2 + disp` or `reg + disp` -> 1-instruction `lea`!
+        if let Some(reg) = self.local_int_reg(mul_side) {
+            // `lea rax, [reg + disp]` using `mov + add`? No, `lea` directly avoids modifying `reg`!
+            let r = reg as u8;
+            let rex = 0x48 | ((r >> 3) & 1);
+            if let Ok(d8) = i8::try_from(disp) {
+                if (r & 7) == 4 {
+                    // R12 needs SIB byte [r12 + disp8]
+                    self.asm.emit(&[rex, 0x8D, 0x44, 0x24, d8 as u8]);
+                } else {
+                    self.asm.emit(&[rex, 0x8D, 0x40 | (r & 7), d8 as u8]);
+                }
+            } else if (r & 7) == 4 {
+                self.asm.emit(&[rex, 0x8D, 0x84, 0x24]);
+                self.asm.emit_i32(disp);
+            } else {
+                self.asm.emit(&[rex, 0x8D, 0x80 | (r & 7)]);
+                self.asm.emit_i32(disp);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Pass 4: Branchless `CMOVcc` lowering for pure non-trapping integer `Expr::Select`.
+    fn try_compile_cmov_select(
+        &mut self,
+        cond: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+    ) -> Result<Option<PolyType>> {
+        if !is_pure_nontrapping_expr(cond)
+            || !is_pure_nontrapping_expr(then_expr)
+            || !is_pure_nontrapping_expr(else_expr)
+            || self.expr_may_be_float(then_expr)
+            || self.expr_may_be_float(else_expr)
+            || expr_contains_select(then_expr)
+            || expr_contains_select(else_expr)
+            || expr_contains_select(cond)
+        {
+            return Ok(None);
+        }
+
+        // Special exact fast path: `(x % 2 == 0) ? x / 2 : else_expr`
+        // Whenever `(x & 1) == 0`, C truncating `x / 2` == `x >> 1` for ALL signed i64 (including i64::MIN!).
+        let even_div2_reg: Option<Reg64> = if let Some((cx, 1, true)) =
+            self.match_bitmask_zero_cond(cond)
+        {
+            if let Expr::Var { name: cname } = cx {
+                if let Expr::BinOp {
+                    op: BinOp::Div | BinOp::FloorDiv,
+                    lhs,
+                    rhs: rhs_lit,
+                } = then_expr
+                {
+                    if matches!(lhs.as_ref(), Expr::Var { name: ln } if ln == cname)
+                        && matches!(rhs_lit.as_ref(), Expr::IntLit { value: 2 })
+                    {
+                        self.local_int_reg(cx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 1. Compute `then_expr` into RSI (clobbers only RAX/RCX/RDX)
+        let t1 = if let Some(rx) = even_div2_reg {
+            self.asm.mov_r64_r64(Reg64::Rsi, rx);
+            self.asm.shift_r64_imm8(7, Reg64::Rsi, 1); // sar rsi, 1
+            PolyType::I64
+        } else {
+            let t = self.compile_expr(then_expr)?;
+            if t.is_float() {
+                return Err(PolyglotError::CodegenError(
+                    "internal float/int mismatch in CMOVcc then_expr".into(),
+                ));
+            }
+            self.asm.mov_r64_r64(Reg64::Rsi, Reg64::Rax);
+            t
+        };
+
+        // 2. Compute `else_expr` into RAX (pure non-trapping -> never touches RSI or RDI)
+        let t2 = self.compile_expr(else_expr)?;
+        if t2.is_float() {
+            return Err(PolyglotError::CodegenError(
+                "internal float/int mismatch in CMOVcc else_expr".into(),
+            ));
+        }
+
+        // 3. Emit flags for `cond` (save RAX -> RDI first ONLY if cond may touch RAX!)
+        // Check first if `cond` can emit flags without touching RAX (direct reg/imm/bitmask).
+        let cond_needs_rax = match cond {
+            _ if self
+                .match_bitmask_zero_cond(cond)
+                .map_or(false, |(x, _, _)| self.local_int_reg(x).is_some()) =>
+            {
+                false
+            }
+            Expr::BinOp { op, lhs, rhs }
+                if CmpFlagCc::from_binop(*op).is_some()
+                    && !self.expr_may_be_float(lhs)
+                    && !self.expr_may_be_float(rhs) =>
+            {
+                let direct_ri = self.local_int_reg(lhs).is_some()
+                    && matches!(rhs.as_ref(), Expr::IntLit { value } if i32::try_from(*value).is_ok());
+                let direct_ir = self.local_int_reg(rhs).is_some()
+                    && matches!(lhs.as_ref(), Expr::IntLit { value } if i32::try_from(*value).is_ok());
+                let direct_rr =
+                    self.local_int_reg(lhs).is_some() && self.local_int_reg(rhs).is_some();
+                !(direct_ri || direct_ir || direct_rr)
+            }
+            _ => self.local_int_reg(cond).is_none(),
+        };
+
+        if cond_needs_rax {
+            self.asm.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
+        }
+        let cc = if let Some((c, clob_rax)) = self.try_emit_cond_flags(cond)? {
+            debug_assert!(!clob_rax || cond_needs_rax);
+            c
+        } else {
+            self.compile_cond_to_rax(cond)?;
+            self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+            CmpFlagCc::Ne
+        };
+        if cond_needs_rax {
+            // `mov` preserves EFLAGS!
+            self.asm.mov_r64_r64(Reg64::Rax, Reg64::Rdi);
+        }
+        // 4. Branchless select: if cond is true, RAX = RSI (then_val), else keep RAX (else_val)!
+        self.asm
+            .cmovcc_r64_r64(cc.cmov_if_true(), Reg64::Rax, Reg64::Rsi);
+        Ok(Some(t1))
     }
 
     /// Evaluates `expr`, placing int/ptr/bool result in `RAX` or float result in `XMM0`.
@@ -1257,8 +3933,12 @@ impl<'a> FnCompiler<'a> {
                 Ok(PolyType::I64)
             }
             Expr::FloatLit { value } => {
-                self.asm.mov_r64_imm64(Reg64::Rax, value.to_bits());
-                self.asm.movq_xmm0_rax();
+                if value.to_bits() == 0 {
+                    self.asm.xorpd_xmm(0, 0);
+                } else {
+                    self.asm.mov_r64_imm64(Reg64::Rax, value.to_bits());
+                    self.asm.movq_xmm0_rax();
+                }
                 Ok(PolyType::F64)
             }
             Expr::BoolLit { value } => {
@@ -1271,13 +3951,7 @@ impl<'a> FnCompiler<'a> {
                     PolyglotError::CodegenError(format!("unknown variable '{name}'"))
                 })?;
                 if ty.is_float() {
-                    match loc {
-                        LocalLoc::Stack(slot) => self.asm.load_rbp_xmm(0, slot),
-                        LocalLoc::Reg(r) => {
-                            self.asm.mov_r64_r64(Reg64::Rax, r);
-                            self.asm.movq_xmm0_rax();
-                        }
-                    }
+                    self.load_local_xmm(0, loc);
                     Ok(PolyType::F64)
                 } else {
                     self.load_local_r64(Reg64::Rax, loc);
@@ -1291,7 +3965,7 @@ impl<'a> FnCompiler<'a> {
                         if ty.is_float() {
                             self.asm.movq_rax_xmm0();
                             self.asm.mov_r64_imm64(Reg64::Rcx, 0x8000_0000_0000_0000);
-                            self.asm.emit(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                            self.asm.xor_r64_r64(Reg64::Rax, Reg64::Rcx);
                             self.asm.movq_xmm0_rax();
                             Ok(PolyType::F64)
                         } else {
@@ -1301,16 +3975,15 @@ impl<'a> FnCompiler<'a> {
                     }
                     UnaryOp::Not => {
                         if ty.is_float() {
-                            // IEEE-754 `!x`: true iff x == 0.0 && !isnan(x) => ZF=1 && PF=0
-                            self.asm.emit(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1, xmm1
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                            self.asm.xorpd_xmm(1, 1);
+                            self.asm.ucomisd_xmm(0, 1);
                             self.asm.emit(&[0x0F, 0x94, 0xC0]); // sete al
                             self.asm.emit(&[0x0F, 0x9B, 0xC2]); // setnp dl
                             self.asm.emit(&[0x20, 0xD0]); // and al, dl
                             self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
                         } else {
-                            self.asm.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-                            self.asm.emit(&[0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]); // sete al; movzx rax, al
+                            self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                            self.asm.emit(&[0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
                         }
                         Ok(PolyType::Bool)
                     }
@@ -1324,35 +3997,42 @@ impl<'a> FnCompiler<'a> {
                 // Short-circuit logical And / Or
                 if matches!(op, BinOp::And | BinOp::Or) {
                     self.compile_cond_to_rax(lhs)?;
-                    self.asm.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-                    let short_cc = if *op == BinOp::And { 0x84 } else { 0x85 }; // jz / jnz
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let short_cc = if *op == BinOp::And { 0x84 } else { 0x85 };
                     let j_short = self.asm.jcc_rel32_placeholder(short_cc);
                     self.compile_cond_to_rax(rhs)?;
-                    self.asm.emit(&[0x48, 0x85, 0xC0]);
-                    self.asm.emit(&[0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]); // setne al; movzx
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    self.asm.emit(&[0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
                     let j_done = self.asm.jmp_rel32_placeholder();
                     let short_pos = self.asm.pos();
                     self.asm.patch_rel32(j_short, short_pos);
-                    self.asm.mov_r64_imm64(
-                        Reg64::Rax,
-                        if *op == BinOp::And { 0 } else { 1 },
-                    );
+                    self.asm
+                        .mov_r64_imm64(Reg64::Rax, if *op == BinOp::And { 0 } else { 1 });
                     let done_pos = self.asm.pos();
                     self.asm.patch_rel32(j_done, done_pos);
                     return Ok(PolyType::Bool);
                 }
 
+                // Pass 1: 1-instruction `lea` for `k*reg + c` (e.g. `3*x + 1`) and `reg +/- c`
+                if !self.expr_may_be_float(lhs)
+                    && !self.expr_may_be_float(rhs)
+                    && self.try_compile_lea_affine(*op, lhs, rhs)
+                {
+                    return Ok(PolyType::I64);
+                }
+
                 // Zero-spill fast path for integer BinOp with i32 immediate RHS (or commutative LHS like `3 * x`)
                 let imm_fast = match (lhs.as_ref(), rhs.as_ref()) {
                     (_, Expr::IntLit { value: imm })
-                        if !self.expr_may_be_float(lhs)
-                            && i32::try_from(*imm).is_ok() =>
+                        if !self.expr_may_be_float(lhs) && i32::try_from(*imm).is_ok() =>
                     {
                         Some((lhs.as_ref(), *imm as i32))
                     }
                     (Expr::IntLit { value: imm }, _)
-                        if matches!(op, BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
-                            && !self.expr_may_be_float(rhs)
+                        if matches!(
+                            op,
+                            BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                        ) && !self.expr_may_be_float(rhs)
                             && i32::try_from(*imm).is_ok() =>
                     {
                         Some((rhs.as_ref(), *imm as i32))
@@ -1388,132 +4068,230 @@ impl<'a> FnCompiler<'a> {
                             ));
                         }
                         match op {
-                                BinOp::Add => {
-                                    self.asm.emit(&[0x48, 0x05]); // add rax, imm32
-                                    self.asm.emit_i32(imm);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Sub => {
-                                    self.asm.emit(&[0x48, 0x2D]); // sub rax, imm32
-                                    self.asm.emit_i32(imm);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Mul => {
-                                    if imm == 3 {
-                                        self.asm.emit(&[0x48, 0x8D, 0x04, 0x40]); // lea rax, [rax + rax*2]
-                                    } else if imm == 5 {
-                                        self.asm.emit(&[0x48, 0x8D, 0x04, 0x80]); // lea rax, [rax + rax*4]
-                                    } else if imm == 9 {
-                                        self.asm.emit(&[0x48, 0x8D, 0x04, 0xC0]); // lea rax, [rax + rax*8]
-                                    } else {
-                                        self.asm.emit(&[0x48, 0x69, 0xC0]); // imul rax, rax, imm32
-                                        self.asm.emit_i32(imm);
-                                    }
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::BitAnd => {
-                                    self.asm.emit(&[0x48, 0x25]); // and rax, imm32
-                                    self.asm.emit_i32(imm);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::BitOr => {
-                                    self.asm.emit(&[0x48, 0x0D]); // or rax, imm32
-                                    self.asm.emit_i32(imm);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::BitXor => {
-                                    self.asm.emit(&[0x48, 0x35]); // xor rax, imm32
-                                    self.asm.emit_i32(imm);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Shl => {
-                                    self.asm.emit(&[0x48, 0xC1, 0xE0, imm as u8]);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Shr => {
-                                    self.asm.emit(&[0x48, 0xC1, 0xF8, imm as u8]);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::UShr => {
-                                    self.asm.emit(&[0x48, 0xC1, 0xE8, imm as u8]);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::FloorDiv => {
-                                    // Two's-complement arithmetic shift == exact Python floor division by 2^s for all i64
-                                    let s = (imm as u32).trailing_zeros() as u8;
-                                    self.asm.emit(&[0x48, 0xC1, 0xF8, s]); // sar rax, s
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::PyMod => {
-                                    // Two's-complement bitmask == exact Python floor modulo by 2^s for all i64
-                                    let mask = imm - 1;
-                                    self.asm.emit(&[0x48, 0x25]); // and rax, (2^s - 1)
-                                    self.asm.emit_i32(mask);
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Div => {
-                                    // Exact branchless C truncating division by 2^s for all i64 (including negative & i64::MIN):
-                                    // bias = (x < 0) ? (2^s - 1) : 0; return (x + bias) >> s
-                                    let s = (imm as u32).trailing_zeros() as u8;
-                                    self.asm.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-                                    if s == 1 {
-                                        self.asm.emit(&[0x48, 0xC1, 0xEA, 63]); // shr rdx, 63
-                                        self.asm.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
-                                        self.asm.emit(&[0x48, 0xD1, 0xF8]); // sar rax, 1
-                                    } else {
-                                        self.asm.emit(&[0x48, 0xC1, 0xFA, 63]); // sar rdx, 63
-                                        self.asm.emit(&[0x48, 0x81, 0xE2]); // and rdx, (2^s - 1)
-                                        self.asm.emit_i32(imm - 1);
-                                        self.asm.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
-                                        self.asm.emit(&[0x48, 0xC1, 0xF8, s]); // sar rax, s
-                                    }
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Mod => {
-                                    // Exact branchless C truncating remainder by 2^s for all i64:
-                                    // bias = (x < 0) ? (2^s - 1) : 0; return ((x + bias) & (2^s - 1)) - bias
-                                    let s = (imm as u32).trailing_zeros() as u8;
-                                    let mask = imm - 1;
-                                    self.asm.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-                                    if s == 1 {
-                                        self.asm.emit(&[0x48, 0xC1, 0xEA, 63]); // shr rdx, 63
-                                    } else {
-                                        self.asm.emit(&[0x48, 0xC1, 0xFA, 63]); // sar rdx, 63
-                                        self.asm.emit(&[0x48, 0x81, 0xE2]); // and rdx, mask
-                                        self.asm.emit_i32(mask);
-                                    }
-                                    self.asm.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
-                                    self.asm.emit(&[0x48, 0x25]); // and rax, mask
-                                    self.asm.emit_i32(mask);
-                                    self.asm.emit(&[0x48, 0x29, 0xD0]); // sub rax, rdx
-                                    return Ok(PolyType::I64);
-                                }
-                                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                                    self.asm.emit(&[0x48, 0x3D]); // cmp rax, imm32
-                                    self.asm.emit_i32(imm);
-                                    let cc = match op {
-                                        BinOp::Eq => 0x94,
-                                        BinOp::Ne => 0x95,
-                                        BinOp::Lt => 0x9C,
-                                        BinOp::Le => 0x9E,
-                                        BinOp::Gt => 0x9F,
-                                        BinOp::Ge => 0x9D,
-                                        _ => unreachable!(),
-                                    };
-                                    self.asm.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                                    return Ok(PolyType::Bool);
-                                }
-                                _ => {
-                                    return Err(PolyglotError::CodegenError(format!(
-                                        "internal error: unhandled op {op:?} in immediate fastpath"
-                                    )));
-                                }
+                            BinOp::Add => {
+                                self.asm.add_r64_imm32(Reg64::Rax, imm);
+                                return Ok(PolyType::I64);
                             }
+                            BinOp::Sub => {
+                                self.asm.sub_r64_imm32(Reg64::Rax, imm);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Mul => {
+                                if imm == 3 {
+                                    self.asm.lea_r64_sib_disp(Reg64::Rax, Reg64::Rax, Reg64::Rax, 1, 0);
+                                } else if imm == 5 {
+                                    self.asm.lea_r64_sib_disp(Reg64::Rax, Reg64::Rax, Reg64::Rax, 2, 0);
+                                } else if imm == 9 {
+                                    self.asm.lea_r64_sib_disp(Reg64::Rax, Reg64::Rax, Reg64::Rax, 3, 0);
+                                } else {
+                                    self.asm.emit(&[0x48, 0x69, 0xC0]); // imul rax, rax, imm32
+                                    self.asm.emit_i32(imm);
+                                }
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::BitAnd => {
+                                self.asm.alu_r64_imm32(4, Reg64::Rax, imm);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::BitOr => {
+                                self.asm.alu_r64_imm32(1, Reg64::Rax, imm);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::BitXor => {
+                                self.asm.alu_r64_imm32(6, Reg64::Rax, imm);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Shl => {
+                                self.asm.shift_r64_imm8(4, Reg64::Rax, imm as u8);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Shr => {
+                                self.asm.shift_r64_imm8(7, Reg64::Rax, imm as u8);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::UShr => {
+                                self.asm.shift_r64_imm8(5, Reg64::Rax, imm as u8);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::FloorDiv => {
+                                let s = (imm as u32).trailing_zeros() as u8;
+                                self.asm.shift_r64_imm8(7, Reg64::Rax, s);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::PyMod => {
+                                let mask = imm - 1;
+                                self.asm.alu_r64_imm32(4, Reg64::Rax, mask);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Div => {
+                                let s = (imm as u32).trailing_zeros() as u8;
+                                self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+                                if s == 1 {
+                                    self.asm.shift_r64_imm8(5, Reg64::Rdx, 63);
+                                    self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                    self.asm.shift_r64_imm8(7, Reg64::Rax, 1);
+                                } else {
+                                    self.asm.shift_r64_imm8(7, Reg64::Rdx, 63);
+                                    self.asm.alu_r64_imm32(4, Reg64::Rdx, imm - 1);
+                                    self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                    self.asm.shift_r64_imm8(7, Reg64::Rax, s);
+                                }
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Mod => {
+                                let s = (imm as u32).trailing_zeros() as u8;
+                                let mask = imm - 1;
+                                self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+                                if s == 1 {
+                                    self.asm.shift_r64_imm8(5, Reg64::Rdx, 63);
+                                } else {
+                                    self.asm.shift_r64_imm8(7, Reg64::Rdx, 63);
+                                    self.asm.alu_r64_imm32(4, Reg64::Rdx, mask);
+                                }
+                                self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                self.asm.alu_r64_imm32(4, Reg64::Rax, mask);
+                                self.asm.sub_r64_r64(Reg64::Rax, Reg64::Rdx);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge => {
+                                self.asm.cmp_r64_imm32(Reg64::Rax, imm);
+                                let cc = match op {
+                                    BinOp::Eq => 0x94,
+                                    BinOp::Ne => 0x95,
+                                    BinOp::Lt => 0x9C,
+                                    BinOp::Le => 0x9E,
+                                    BinOp::Gt => 0x9F,
+                                    BinOp::Ge => 0x9D,
+                                    _ => unreachable!(),
+                                };
+                                self.asm.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                                return Ok(PolyType::Bool);
+                            }
+                            _ => {
+                                return Err(PolyglotError::CodegenError(format!(
+                                    "internal error: unhandled op {op:?} in immediate fastpath"
+                                )));
+                            }
+                        }
                     }
                 }
 
+                // Pass 1: Zero-spill fast path for integer `lhs OP reg_rhs`!
+                if let Some(rr) = self.local_int_reg(rhs) {
+                    if !self.expr_may_be_float(lhs) {
+                        let lt = self.compile_expr(lhs)?;
+                        if lt.is_float() {
+                            return Err(PolyglotError::CodegenError(
+                                "internal float/int mismatch in reg-rhs fastpath".into(),
+                            ));
+                        }
+                        match op {
+                            BinOp::Add => {
+                                self.asm.add_r64_r64(Reg64::Rax, rr);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Sub => {
+                                self.asm.sub_r64_r64(Reg64::Rax, rr);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Mul => {
+                                self.asm.imul_r64_r64(Reg64::Rax, rr);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::BitAnd => {
+                                self.asm.and_r64_r64(Reg64::Rax, rr);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::BitOr => {
+                                self.asm.or_r64_r64(Reg64::Rax, rr);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::BitXor => {
+                                self.asm.xor_r64_r64(Reg64::Rax, rr);
+                                return Ok(PolyType::I64);
+                            }
+                            BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge => {
+                                self.asm.cmp_r64_r64(Reg64::Rax, rr);
+                                let cc = match op {
+                                    BinOp::Eq => 0x94,
+                                    BinOp::Ne => 0x95,
+                                    BinOp::Lt => 0x9C,
+                                    BinOp::Le => 0x9E,
+                                    BinOp::Gt => 0x9F,
+                                    BinOp::Ge => 0x9D,
+                                    _ => unreachable!(),
+                                };
+                                self.asm.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                                return Ok(PolyType::Bool);
+                            }
+                            _ => {
+                                // Div/Mod/Shift with register RHS: move rr -> rcx, no stack spill!
+                                self.asm.mov_r64_r64(Reg64::Rcx, rr);
+                                return self.emit_int_binop_rax_rcx(*op);
+                            }
+                        }
+                    }
+                }
+
+                // Pass 3: Zero-spill fast path for float `lhs OP xmm_rhs` (and `a[i] OP b[i]`)!
+                if let Some(xr) = self.local_float_xmm(rhs) {
+                    let lt = self.compile_expr(lhs)?;
+                    if !lt.is_float() {
+                        self.asm.cvtsi2sd_xmm0_rax();
+                    }
+                    return self.emit_float_binop_xmm0_xmm(*op, xr);
+                }
+                if let Expr::Index { base, index } = rhs.as_ref() {
+                    if let (Some(rb), Some(ri)) =
+                        (self.local_int_reg(base), self.local_int_reg(index))
+                    {
+                        let base_ty = self.infer_expr_type(base);
+                        if matches!(base_ty, PolyType::PtrF64 | PolyType::PtrF32) {
+                            let lt = self.compile_expr(lhs)?;
+                            if !lt.is_float() {
+                                self.asm.cvtsi2sd_xmm0_rax();
+                            }
+                            if base_ty == PolyType::PtrF64 {
+                                self.asm.load_indexed_f64(1, rb, ri);
+                            } else {
+                                self.asm.load_indexed_f32(1, rb, ri);
+                                self.asm.sse2_xmm_xmm(0xF3, 0x5A, 1, 1); // cvtss2sd xmm1, xmm1
+                            }
+                            return self.emit_float_binop_xmm0_xmm(*op, 1);
+                        }
+                        if matches!(base_ty, PolyType::PtrI64 | PolyType::PtrI32 | PolyType::PtrU8)
+                            && !self.expr_may_be_float(lhs)
+                        {
+                            let lt = self.compile_expr(lhs)?;
+                            if lt.is_float() {
+                                return Err(PolyglotError::CodegenError(
+                                    "internal float/int mismatch in indexed rhs fastpath".into(),
+                                ));
+                            }
+                            match base_ty {
+                                PolyType::PtrI64 => self.asm.load_indexed_i64(Reg64::Rcx, rb, ri),
+                                PolyType::PtrI32 => self.asm.load_indexed_i32(Reg64::Rcx, rb, ri),
+                                PolyType::PtrU8 => self.asm.load_indexed_u8(Reg64::Rcx, rb, ri),
+                                _ => unreachable!(),
+                            }
+                            return self.emit_int_binop_rax_rcx(*op);
+                        }
+                    }
+                }
+
+                // General compound BinOp using reusable temp stack slot
                 let lt = self.compile_expr(lhs)?;
-                let lhs_slot = self.alloc_slot();
+                let lhs_slot = self.alloc_temp_slot();
                 if lt.is_float() {
                     self.asm.store_rbp_xmm(lhs_slot, 0);
                 } else {
@@ -1522,181 +4300,44 @@ impl<'a> FnCompiler<'a> {
                 let rt = self.compile_expr(rhs)?;
 
                 if lt.is_float() || rt.is_float() {
-                    // Put lhs in xmm0, rhs in xmm1
                     if !rt.is_float() {
                         self.asm.cvtsi2sd_xmm0_rax();
                     }
-                    // movapd xmm1, xmm0
-                    self.asm.emit(&[0x66, 0x0F, 0x28, 0xC8]);
+                    self.asm.movapd_xmm(1, 0);
                     if lt.is_float() {
                         self.asm.load_rbp_xmm(0, lhs_slot);
                     } else {
                         self.asm.load_rbp_r64(Reg64::Rax, lhs_slot);
                         self.asm.cvtsi2sd_xmm0_rax();
                     }
-                    match op {
-                        BinOp::Add => {
-                            self.asm.emit(&[0xF2, 0x0F, 0x58, 0xC1]); // addsd xmm0, xmm1
-                            Ok(PolyType::F64)
-                        }
-                        BinOp::Sub => {
-                            self.asm.emit(&[0xF2, 0x0F, 0x5C, 0xC1]); // subsd xmm0, xmm1
-                            Ok(PolyType::F64)
-                        }
-                        BinOp::Mul => {
-                            self.asm.emit(&[0xF2, 0x0F, 0x59, 0xC1]); // mulsd xmm0, xmm1
-                            Ok(PolyType::F64)
-                        }
-                        BinOp::Div => {
-                            self.asm.emit(&[0xF2, 0x0F, 0x5E, 0xC1]); // divsd xmm0, xmm1
-                            Ok(PolyType::F64)
-                        }
-                        BinOp::Eq => {
-                            // IEEE-754 NaN-safe Eq: ZF=1 && PF=0
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                            self.asm.emit(&[0x0F, 0x94, 0xC0]); // sete al
-                            self.asm.emit(&[0x0F, 0x9B, 0xC2]); // setnp dl
-                            self.asm.emit(&[0x20, 0xD0]); // and al, dl
-                            self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
-                            Ok(PolyType::Bool)
-                        }
-                        BinOp::Ne => {
-                            // IEEE-754 NaN-safe Ne: ZF=0 || PF=1
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                            self.asm.emit(&[0x0F, 0x95, 0xC0]); // setne al
-                            self.asm.emit(&[0x0F, 0x9A, 0xC2]); // setp dl
-                            self.asm.emit(&[0x08, 0xD0]); // or al, dl
-                            self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
-                            Ok(PolyType::Bool)
-                        }
-                        BinOp::Lt => {
-                            // IEEE-754 NaN-safe Lt: swap to ucomisd xmm1, xmm0 + seta (CF=0 && ZF=0)
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
-                            self.asm.emit(&[0x0F, 0x97, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                            Ok(PolyType::Bool)
-                        }
-                        BinOp::Le => {
-                            // IEEE-754 NaN-safe Le: swap to ucomisd xmm1, xmm0 + setae (CF=0)
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
-                            self.asm.emit(&[0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                            Ok(PolyType::Bool)
-                        }
-                        BinOp::Gt => {
-                            // IEEE-754 NaN-safe Gt: ucomisd xmm0, xmm1 + seta (CF=0 && ZF=0)
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                            self.asm.emit(&[0x0F, 0x97, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                            Ok(PolyType::Bool)
-                        }
-                        BinOp::Ge => {
-                            // IEEE-754 NaN-safe Ge: ucomisd xmm0, xmm1 + setae (CF=0)
-                            self.asm.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                            self.asm.emit(&[0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                            Ok(PolyType::Bool)
-                        }
-                        other => Err(PolyglotError::CodegenError(format!(
-                            "unsupported float binary op {other:?}"
-                        ))),
-                    }
+                    self.free_temp_slot(lhs_slot);
+                    self.emit_float_binop_xmm0_xmm(*op, 1)
                 } else {
-                    // Integer op: lhs -> rax, rhs -> rcx
                     self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
                     self.asm.load_rbp_r64(Reg64::Rax, lhs_slot);
-                    match op {
-                        BinOp::Add => {
-                            self.asm.emit(&[0x48, 0x01, 0xC8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Sub => {
-                            self.asm.emit(&[0x48, 0x29, 0xC8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Mul => {
-                            self.asm.emit(&[0x48, 0x0F, 0xAF, 0xC1]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Div => {
-                            self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Mod => {
-                            self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                            self.asm.mov_r64_r64(Reg64::Rax, Reg64::Rdx);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::FloorDiv => {
-                            // Python floor div: if rem != 0 && (rem ^ rcx) < 0 { quot -= 1 }
-                            self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                            self.asm.emit(&[0x48, 0x85, 0xD2]); // test rdx, rdx
-                            let jz_ok = self.asm.jcc_rel32_placeholder(0x84);
-                            self.asm.emit(&[0x48, 0x31, 0xCA]); // xor rdx, rcx
-                            self.asm.emit(&[0x48, 0x85, 0xD2]); // test rdx, rdx
-                            let jns_ok = self.asm.jcc_rel32_placeholder(0x89);
-                            self.asm.emit(&[0x48, 0x83, 0xE8, 0x01]); // sub rax, 1
-                            let done = self.asm.pos();
-                            self.asm.patch_rel32(jz_ok, done);
-                            self.asm.patch_rel32(jns_ok, done);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::PyMod => {
-                            // Python floor mod: if rem != 0 && (rem ^ rcx) < 0 { rem += rcx }
-                            self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                            self.asm.mov_r64_r64(Reg64::Rax, Reg64::Rdx);
-                            self.asm.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-                            let jz_ok = self.asm.jcc_rel32_placeholder(0x84);
-                            self.asm.emit(&[0x48, 0x31, 0xCA]); // xor rdx, rcx
-                            self.asm.emit(&[0x48, 0x85, 0xD2]); // test rdx, rdx
-                            let jns_ok = self.asm.jcc_rel32_placeholder(0x89);
-                            self.asm.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
-                            let done = self.asm.pos();
-                            self.asm.patch_rel32(jz_ok, done);
-                            self.asm.patch_rel32(jns_ok, done);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::BitAnd => {
-                            self.asm.emit(&[0x48, 0x21, 0xC8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::BitOr => {
-                            self.asm.emit(&[0x48, 0x09, 0xC8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::BitXor => {
-                            self.asm.emit(&[0x48, 0x31, 0xC8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Shl => {
-                            self.asm.emit(&[0x48, 0xD3, 0xE0]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Shr => {
-                            self.asm.emit(&[0x48, 0xD3, 0xF8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::UShr => {
-                            self.asm.emit(&[0x48, 0xD3, 0xE8]);
-                            Ok(PolyType::I64)
-                        }
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                            self.asm.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
-                            let cc = match op {
-                                BinOp::Eq => 0x94,
-                                BinOp::Ne => 0x95,
-                                BinOp::Lt => 0x9C,
-                                BinOp::Le => 0x9E,
-                                BinOp::Gt => 0x9F,
-                                BinOp::Ge => 0x9D,
-                                _ => unreachable!(),
-                            };
-                            self.asm.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                            Ok(PolyType::Bool)
-                        }
-                        BinOp::And | BinOp::Or => unreachable!(),
-                    }
+                    self.free_temp_slot(lhs_slot);
+                    self.emit_int_binop_rax_rcx(*op)
                 }
             }
             Expr::Index { base, index } => {
+                // Pass 3: Zero-spill direct indexed load `[rb + ri*scale]` when base & index are in GP regs!
+                if let (Some(rb), Some(ri)) = (self.local_int_reg(base), self.local_int_reg(index))
+                {
+                    let base_ty = self.infer_expr_type(base);
+                    return self.emit_indexed_load(base_ty, rb, ri);
+                }
+                // Zero-spill when base is in GP reg and index is any expression
+                if let Some(rb) = self.local_int_reg(base) {
+                    let base_ty = self.infer_expr_type(base);
+                    let idx_ty = self.compile_expr(index)?;
+                    if idx_ty.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    return self.emit_indexed_load(base_ty, rb, Reg64::Rax);
+                }
+
                 let base_ty = self.compile_expr(base)?;
-                let base_slot = self.alloc_slot();
+                let base_slot = self.alloc_temp_slot();
                 self.asm.store_rbp_r64(base_slot, Reg64::Rax);
                 let idx_ty = self.compile_expr(index)?;
                 if idx_ty.is_float() {
@@ -1704,34 +4345,13 @@ impl<'a> FnCompiler<'a> {
                 }
                 self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
                 self.asm.load_rbp_r64(Reg64::Rdx, base_slot);
-                match base_ty {
-                    PolyType::PtrI64 => {
-                        self.asm.emit(&[0x48, 0x8B, 0x04, 0xCA]); // mov rax, [rdx + rcx*8]
-                        Ok(PolyType::I64)
-                    }
-                    PolyType::PtrI32 => {
-                        self.asm.emit(&[0x48, 0x63, 0x04, 0x8A]); // movsxd rax, dword [rdx + rcx*4]
-                        Ok(PolyType::I64)
-                    }
-                    PolyType::PtrU8 => {
-                        self.asm.emit(&[0x48, 0x0F, 0xB6, 0x04, 0x0A]); // movzx rax, byte [rdx + rcx*1]
-                        Ok(PolyType::I64)
-                    }
-                    PolyType::PtrF64 => {
-                        self.asm.emit(&[0xF2, 0x0F, 0x10, 0x04, 0xCA]); // movsd xmm0, [rdx + rcx*8]
-                        Ok(PolyType::F64)
-                    }
-                    PolyType::PtrF32 => {
-                        self.asm.emit(&[0xF3, 0x0F, 0x10, 0x04, 0x8A]); // movss xmm0, [rdx + rcx*4]
-                        self.asm.cvtss2sd_xmm0();
-                        Ok(PolyType::F64)
-                    }
-                    other => Err(PolyglotError::CodegenError(format!(
-                        "zero-legacy x86_64 backend cannot index {other:?}"
-                    ))),
-                }
+                self.free_temp_slot(base_slot);
+                self.emit_indexed_load(base_ty, Reg64::Rdx, Reg64::Rcx)
             }
-            Expr::Cast { expr: inner, target } => {
+            Expr::Cast {
+                expr: inner,
+                target,
+            } => {
                 let src = self.compile_expr(inner)?;
                 if target.is_float() && !src.is_float() {
                     self.asm.cvtsi2sd_xmm0_rax();
@@ -1748,9 +4368,11 @@ impl<'a> FnCompiler<'a> {
                 then_expr,
                 else_expr,
             } => {
-                self.compile_cond_to_rax(cond)?;
-                self.asm.emit(&[0x48, 0x85, 0xC0]);
-                let jz_else = self.asm.jcc_rel32_placeholder(0x84);
+                // Pass 4: Try zero-branch CMOVcc lowering first!
+                if let Some(ty) = self.try_compile_cmov_select(cond, then_expr, else_expr)? {
+                    return Ok(ty);
+                }
+                let jz_else = self.compile_branch_if_false(cond)?;
                 let t1 = self.compile_expr(then_expr)?;
                 let jmp_done = self.asm.jmp_rel32_placeholder();
                 let else_pos = self.asm.pos();
@@ -1775,15 +4397,14 @@ impl<'a> FnCompiler<'a> {
                     if t.is_float() {
                         self.asm.movq_rax_xmm0();
                         self.asm.mov_r64_imm64(Reg64::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
-                        self.asm.emit(&[0x48, 0x21, 0xC8]);
+                        self.asm.and_r64_r64(Reg64::Rax, Reg64::Rcx);
                         self.asm.movq_xmm0_rax();
                         return Ok(PolyType::F64);
                     }
-                    // Branchless i64 abs: rcx = rax >> 63; rax = (rax ^ rcx) - rcx
                     self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
-                    self.asm.emit(&[0x48, 0xC1, 0xF9, 63]); // sar rcx, 63
-                    self.asm.emit(&[0x48, 0x31, 0xC8]); // xor rax, rcx
-                    self.asm.emit(&[0x48, 0x29, 0xC8]); // sub rax, rcx
+                    self.asm.shift_r64_imm8(7, Reg64::Rcx, 63);
+                    self.asm.xor_r64_r64(Reg64::Rax, Reg64::Rcx);
+                    self.asm.sub_r64_r64(Reg64::Rax, Reg64::Rcx);
                     return Ok(PolyType::I64);
                 }
 
@@ -1803,45 +4424,66 @@ impl<'a> FnCompiler<'a> {
                         args.len()
                     )));
                 }
-                // Evaluate all args into temporary stack slots first
-                let mut arg_slots: Vec<(i32, PolyType)> = Vec::with_capacity(args.len());
-                for (arg, &pty) in args.iter().zip(param_tys.iter()) {
-                    let got = self.compile_expr(arg)?;
-                    let slot = self.alloc_slot();
-                    self.coerce_and_store(LocalLoc::Stack(slot), got, pty);
-                    arg_slots.push((slot, pty));
-                }
-                // Load args into System V AMD64 ABI registers (up to 6 int + 8 float)
-                let mut int_idx = 0usize;
-                let mut flt_idx = 0usize;
-                for (slot, pty) in arg_slots {
+
+                // Pass 2: Zero-spill fast path for 0-arg and 1-arg calls (huge win on recursive `fib(n-1)`!)
+                if args.len() == 1 {
+                    let got = self.compile_expr(&args[0])?;
+                    let pty = param_tys[0];
                     if pty.is_float() {
-                        if flt_idx >= 8 {
-                            return Err(PolyglotError::CodegenError(
-                                "zero-legacy x86_64 call supports up to 8 float args".into(),
-                            ));
+                        if !got.is_float() {
+                            self.asm.cvtsi2sd_xmm0_rax();
                         }
-                        self.asm.load_rbp_xmm(flt_idx as u8, slot);
                         if pty == PolyType::F32 {
-                            // Narrow f64 in xmmN -> f32 in xmmN to match System V AMD64 F32 callee ABI
-                            let r = flt_idx as u8;
-                            self.asm.emit(&[0xF2, 0x0F, 0x5A, 0xC0 | (r << 3) | r]);
+                            self.asm.cvtsd2ss_xmm0();
                         }
-                        flt_idx += 1;
                     } else {
-                        if int_idx >= 6 {
-                            return Err(PolyglotError::CodegenError(
-                                "zero-legacy x86_64 call supports up to 6 integer/ptr args".into(),
-                            ));
+                        if got.is_float() {
+                            self.asm.cvttsd2si_rax_xmm0();
                         }
-                        self.asm.load_rbp_r64(ARG_INT_REGS[int_idx], slot);
-                        int_idx += 1;
+                        self.asm.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
+                    }
+                } else if !args.is_empty() {
+                    let mut arg_slots: Vec<(i32, PolyType)> = Vec::with_capacity(args.len());
+                    for (arg, &pty) in args.iter().zip(param_tys.iter()) {
+                        let got = self.compile_expr(arg)?;
+                        let slot = self.alloc_temp_slot();
+                        self.coerce_and_store(LocalLoc::Stack(slot), got, pty);
+                        arg_slots.push((slot, pty));
+                    }
+                    let mut int_idx = 0usize;
+                    let mut flt_idx = 0usize;
+                    for &(slot, pty) in &arg_slots {
+                        if pty.is_float() {
+                            if flt_idx >= 8 {
+                                return Err(PolyglotError::CodegenError(
+                                    "zero-legacy x86_64 call supports up to 8 float args".into(),
+                                ));
+                            }
+                            self.asm.load_rbp_xmm(flt_idx as u8, slot);
+                            if pty == PolyType::F32 {
+                                let r = flt_idx as u8;
+                                self.asm.emit(&[0xF2, 0x0F, 0x5A, 0xC0 | (r << 3) | r]);
+                            }
+                            flt_idx += 1;
+                        } else {
+                            if int_idx >= 6 {
+                                return Err(PolyglotError::CodegenError(
+                                    "zero-legacy x86_64 call supports up to 6 integer/ptr args"
+                                        .into(),
+                                ));
+                            }
+                            self.asm.load_rbp_r64(ARG_INT_REGS[int_idx], slot);
+                            int_idx += 1;
+                        }
+                    }
+                    for &(slot, _) in arg_slots.iter().rev() {
+                        self.free_temp_slot(slot);
                     }
                 }
+
                 let patch = self.asm.call_rel32_placeholder();
-                self.call_patches.push((patch, callee.clone()));
+                self.local_call_patches.push((patch, callee.clone()));
                 if ret_ty == PolyType::F32 {
-                    // Promote F32 return value in xmm0 back to uniform internal f64
                     self.asm.cvtss2sd_xmm0();
                     return Ok(PolyType::F64);
                 }
@@ -1850,6 +4492,187 @@ impl<'a> FnCompiler<'a> {
             other => Err(PolyglotError::CodegenError(format!(
                 "zero-legacy x86_64 backend does not yet support expression {other:?}"
             ))),
+        }
+    }
+
+    fn emit_indexed_load(&mut self, base_ty: PolyType, base: Reg64, idx: Reg64) -> Result<PolyType> {
+        match base_ty {
+            PolyType::PtrI64 => {
+                self.asm.load_indexed_i64(Reg64::Rax, base, idx);
+                Ok(PolyType::I64)
+            }
+            PolyType::PtrI32 => {
+                self.asm.load_indexed_i32(Reg64::Rax, base, idx);
+                Ok(PolyType::I64)
+            }
+            PolyType::PtrU8 => {
+                self.asm.load_indexed_u8(Reg64::Rax, base, idx);
+                Ok(PolyType::I64)
+            }
+            PolyType::PtrF64 => {
+                self.asm.load_indexed_f64(0, base, idx);
+                Ok(PolyType::F64)
+            }
+            PolyType::PtrF32 => {
+                self.asm.load_indexed_f32(0, base, idx);
+                self.asm.cvtss2sd_xmm0();
+                Ok(PolyType::F64)
+            }
+            other => Err(PolyglotError::CodegenError(format!(
+                "zero-legacy x86_64 backend cannot index {other:?}"
+            ))),
+        }
+    }
+
+    fn emit_float_binop_xmm0_xmm(&mut self, op: BinOp, rhs_xmm: u8) -> Result<PolyType> {
+        match op {
+            BinOp::Add => {
+                self.asm.addsd_xmm(0, rhs_xmm);
+                Ok(PolyType::F64)
+            }
+            BinOp::Sub => {
+                self.asm.subsd_xmm(0, rhs_xmm);
+                Ok(PolyType::F64)
+            }
+            BinOp::Mul => {
+                self.asm.mulsd_xmm(0, rhs_xmm);
+                Ok(PolyType::F64)
+            }
+            BinOp::Div => {
+                self.asm.divsd_xmm(0, rhs_xmm);
+                Ok(PolyType::F64)
+            }
+            BinOp::Eq => {
+                self.asm.ucomisd_xmm(0, rhs_xmm);
+                self.asm.emit(&[0x0F, 0x94, 0xC0]); // sete al
+                self.asm.emit(&[0x0F, 0x9B, 0xC2]); // setnp dl
+                self.asm.emit(&[0x20, 0xD0]); // and al, dl
+                self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
+                Ok(PolyType::Bool)
+            }
+            BinOp::Ne => {
+                self.asm.ucomisd_xmm(0, rhs_xmm);
+                self.asm.emit(&[0x0F, 0x95, 0xC0]); // setne al
+                self.asm.emit(&[0x0F, 0x9A, 0xC2]); // setp dl
+                self.asm.emit(&[0x08, 0xD0]); // or al, dl
+                self.asm.emit(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
+                Ok(PolyType::Bool)
+            }
+            BinOp::Lt => {
+                self.asm.ucomisd_xmm(rhs_xmm, 0);
+                self.asm.emit(&[0x0F, 0x97, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                Ok(PolyType::Bool)
+            }
+            BinOp::Le => {
+                self.asm.ucomisd_xmm(rhs_xmm, 0);
+                self.asm.emit(&[0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                Ok(PolyType::Bool)
+            }
+            BinOp::Gt => {
+                self.asm.ucomisd_xmm(0, rhs_xmm);
+                self.asm.emit(&[0x0F, 0x97, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                Ok(PolyType::Bool)
+            }
+            BinOp::Ge => {
+                self.asm.ucomisd_xmm(0, rhs_xmm);
+                self.asm.emit(&[0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                Ok(PolyType::Bool)
+            }
+            other => Err(PolyglotError::CodegenError(format!(
+                "unsupported float binary op {other:?}"
+            ))),
+        }
+    }
+
+    fn emit_int_binop_rax_rcx(&mut self, op: BinOp) -> Result<PolyType> {
+        match op {
+            BinOp::Add => {
+                self.asm.add_r64_r64(Reg64::Rax, Reg64::Rcx);
+                Ok(PolyType::I64)
+            }
+            BinOp::Sub => {
+                self.asm.sub_r64_r64(Reg64::Rax, Reg64::Rcx);
+                Ok(PolyType::I64)
+            }
+            BinOp::Mul => {
+                self.asm.imul_r64_r64(Reg64::Rax, Reg64::Rcx);
+                Ok(PolyType::I64)
+            }
+            BinOp::Div => {
+                self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+                Ok(PolyType::I64)
+            }
+            BinOp::Mod => {
+                self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]);
+                self.asm.mov_r64_r64(Reg64::Rax, Reg64::Rdx);
+                Ok(PolyType::I64)
+            }
+            BinOp::FloorDiv => {
+                self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]);
+                self.asm.test_r64_r64(Reg64::Rdx, Reg64::Rdx);
+                let jz_ok = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.xor_r64_r64(Reg64::Rdx, Reg64::Rcx);
+                self.asm.test_r64_r64(Reg64::Rdx, Reg64::Rdx);
+                let jns_ok = self.asm.jcc_rel32_placeholder(0x89);
+                self.asm.sub_r64_imm32(Reg64::Rax, 1);
+                let done = self.asm.pos();
+                self.asm.patch_rel32(jz_ok, done);
+                self.asm.patch_rel32(jns_ok, done);
+                Ok(PolyType::I64)
+            }
+            BinOp::PyMod => {
+                self.asm.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]);
+                self.asm.mov_r64_r64(Reg64::Rax, Reg64::Rdx);
+                self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                let jz_ok = self.asm.jcc_rel32_placeholder(0x84);
+                self.asm.xor_r64_r64(Reg64::Rdx, Reg64::Rcx);
+                self.asm.test_r64_r64(Reg64::Rdx, Reg64::Rdx);
+                let jns_ok = self.asm.jcc_rel32_placeholder(0x89);
+                self.asm.add_r64_r64(Reg64::Rax, Reg64::Rcx);
+                let done = self.asm.pos();
+                self.asm.patch_rel32(jz_ok, done);
+                self.asm.patch_rel32(jns_ok, done);
+                Ok(PolyType::I64)
+            }
+            BinOp::BitAnd => {
+                self.asm.and_r64_r64(Reg64::Rax, Reg64::Rcx);
+                Ok(PolyType::I64)
+            }
+            BinOp::BitOr => {
+                self.asm.or_r64_r64(Reg64::Rax, Reg64::Rcx);
+                Ok(PolyType::I64)
+            }
+            BinOp::BitXor => {
+                self.asm.xor_r64_r64(Reg64::Rax, Reg64::Rcx);
+                Ok(PolyType::I64)
+            }
+            BinOp::Shl => {
+                self.asm.emit(&[0x48, 0xD3, 0xE0]);
+                Ok(PolyType::I64)
+            }
+            BinOp::Shr => {
+                self.asm.emit(&[0x48, 0xD3, 0xF8]);
+                Ok(PolyType::I64)
+            }
+            BinOp::UShr => {
+                self.asm.emit(&[0x48, 0xD3, 0xE8]);
+                Ok(PolyType::I64)
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.asm.cmp_r64_r64(Reg64::Rax, Reg64::Rcx);
+                let cc = match op {
+                    BinOp::Eq => 0x94,
+                    BinOp::Ne => 0x95,
+                    BinOp::Lt => 0x9C,
+                    BinOp::Le => 0x9E,
+                    BinOp::Gt => 0x9F,
+                    BinOp::Ge => 0x9D,
+                    _ => unreachable!(),
+                };
+                self.asm.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                Ok(PolyType::Bool)
+            }
+            BinOp::And | BinOp::Or => unreachable!(),
         }
     }
 }
@@ -1873,26 +4696,28 @@ pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact
     let mut total_regs_allocated = 0usize;
 
     for f in &opt_mod.functions {
-        // Align each function entry to 16 bytes with NOPs (0x90)
         while asm.pos() % 16 != 0 {
             asm.emit(&[0x90]);
         }
         let start_off = asm.pos();
         symbols.insert(f.name.clone(), start_off);
-        let reg_plan = plan_register_allocations(f, &fn_sigs);
+        let (reg_plan, is_leaf) = plan_register_allocations(f, &fn_sigs);
         total_regs_allocated += reg_plan.len();
         let mut fc = FnCompiler {
-            asm: &mut asm,
+            asm: X86Asm::default(),
             fn_sigs: &fn_sigs,
-            call_patches: &mut call_patches,
+            local_call_patches: Vec::new(),
+            return_patches: Vec::new(),
             reg_plan,
-            saved_callee_regs: Vec::new(),
             locals: HashMap::new(),
             next_slot: 0,
+            free_temp_slots: Vec::new(),
+            has_stack_args: false,
+            is_leaf,
             loops: Vec::new(),
             ret_type: f.ret_type,
         };
-        fc.compile_fn(f)?;
+        fc.compile_fn_into(f, &mut asm, &mut call_patches)?;
     }
 
     for (patch_at, callee) in call_patches {
@@ -2196,6 +5021,146 @@ export function weightedSum(n: number): number {
                 assert_eq!(py_fdiv8(x), x.div_euclid(8), "py_fdiv8({x})");
                 assert_eq!(py_mod8(x), x.rem_euclid(8), "py_mod8({x})");
             }
+        }
+    }
+
+    #[test]
+    fn test_zero_llvm_passes_1_to_5_cmov_tre_licm_inline_and_avx2_fma() {
+        // 1. Pass 1 + Pass 4: Collatz with branchless CMOVcc + LEA 3*x+1 + fused compare-and-branch
+        //    + Pass 2: Tiny-callee inlining + TRE fib(32) + leaf zero-frame multi-param
+        //    + Pass 3: Leaf XMM float regs + Pass 5: 4-wide AVX2/FMA dot, sum_f64, sum_i64, daxpy (with alias check)
+        let py = r#"
+def add_one(v: int) -> int:
+    return v + 1
+
+def fib(n: int) -> int:
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+def collatz_max(limit: int) -> int:
+    best_steps: int = 0
+    for n in range(1, limit + 1):
+        x: int = n
+        steps: int = 0
+        while x != 1:
+            x = x // 2 if x % 2 == 0 else 3 * x + 1
+            steps = add_one(steps)
+        if steps > best_steps:
+            best_steps = steps
+    return best_steps
+
+def cmov_signed_edge(x: int) -> int:
+    return x // 2 if x % 2 == 0 else 3 * x + 1
+
+def sum_f64(a: list[float], n: int) -> float:
+    acc: float = 0.0
+    for i in range(n):
+        acc = acc + a[i]
+    return acc
+
+def sum_i64(a: list[int], n: int) -> int:
+    acc: int = 0
+    for i in range(n):
+        acc = acc + a[i]
+    return acc
+
+def dot_f64(a: list[float], b: list[float], n: int) -> float:
+    acc: float = 0.0
+    for i in range(n):
+        acc = acc + a[i] * b[i]
+    return acc
+
+def daxpy_f64(out: list[float], a: list[float], b: list[float], n: int, alpha: float) -> float:
+    for i in range(n):
+        out[i] = alpha * a[i] + b[i]
+    return out[0]
+
+def leaf_many_params(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int) -> int:
+    return p0 + p1 * 2 + p2 * 3 + p3 * 4 + p4 * 5 + p5 * 6
+
+def licm_check(n: int, a: int, b: int) -> int:
+    acc: int = 0
+    for i in range(n):
+        inv: int = a * 3 + b
+        acc = acc + inv + i
+    return acc
+"#;
+        let m = parse_python("passes_1_to_5", py).expect("parse python");
+        let art = compile_module_to_x86_64(&m).expect("compile passes 1-5");
+        assert!(art.external_tools_invoked.is_empty());
+        let jit = NativeJitModule::from_artifact(&art).expect("jit map");
+
+        unsafe {
+            let fib: extern "C" fn(i64) -> i64 = jit.get_fn("fib").unwrap();
+            assert_eq!(fib(0), 0);
+            assert_eq!(fib(1), 1);
+            assert_eq!(fib(2), 1);
+            assert_eq!(fib(10), 55);
+            assert_eq!(fib(32), 2178309);
+
+            let collatz_max: extern "C" fn(i64) -> i64 = jit.get_fn("collatz_max").unwrap();
+            assert_eq!(collatz_max(1000), 178);
+
+            let cmov_signed: extern "C" fn(i64) -> i64 = jit.get_fn("cmov_signed_edge").unwrap();
+            for x in [0i64, 1, -1, 2, -2, -4, -7, 100, i64::MIN] {
+                let want = if x.rem_euclid(2) == 0 { x.div_euclid(2) } else { x.wrapping_mul(3).wrapping_add(1) };
+                assert_eq!(cmov_signed(x), want, "cmov_signed({x})");
+            }
+
+            let sum_f64: extern "C" fn(*const f64, i64) -> f64 = jit.get_fn("sum_f64").unwrap();
+            let sum_i64: extern "C" fn(*const i64, i64) -> i64 = jit.get_fn("sum_i64").unwrap();
+            let dot_f64: extern "C" fn(*const f64, *const f64, i64) -> f64 = jit.get_fn("dot_f64").unwrap();
+            let daxpy_f64: extern "C" fn(*mut f64, *const f64, *const f64, i64, f64) -> f64 =
+                jit.get_fn("daxpy_f64").unwrap();
+
+            // Test every tail remainder class: 0, 1, 2, 3, 4, 5, 7, 8, 9, 131
+            for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 131] {
+                let af: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5 - 3.0).collect();
+                let bf: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + 1.5).collect();
+                let ai: Vec<i64> = (0..n).map(|i| (i as i64) * 7 - 50).collect();
+
+                let want_sf: f64 = af.iter().sum();
+                let got_sf = sum_f64(af.as_ptr(), n as i64);
+                assert!((got_sf - want_sf).abs() < 1e-9, "sum_f64(n={n}): got={got_sf} want={want_sf}");
+
+                let want_si: i64 = ai.iter().sum();
+                let got_si = sum_i64(ai.as_ptr(), n as i64);
+                assert_eq!(got_si, want_si, "sum_i64(n={n})");
+
+                let want_dot: f64 = af.iter().zip(bf.iter()).map(|(x, y)| x * y).sum();
+                let got_dot = dot_f64(af.as_ptr(), bf.as_ptr(), n as i64);
+                assert!((got_dot - want_dot).abs() < 1e-8, "dot_f64(n={n}): got={got_dot} want={want_dot}");
+
+                if n > 0 {
+                    let mut out = vec![0.0f64; n];
+                    let alpha = 2.5f64;
+                    let r0 = daxpy_f64(out.as_mut_ptr(), af.as_ptr(), bf.as_ptr(), n as i64, alpha);
+                    assert!((r0 - out[0]).abs() < 1e-12);
+                    for i in 0..n {
+                        let want = alpha * af[i] + bf[i];
+                        assert!((out[i] - want).abs() < 1e-11, "daxpy(n={n}, i={i})");
+                    }
+                }
+            }
+
+            // Runtime aliasing check: out = buf[1..], a = buf[0..] (8-byte forward overlap!)
+            // Must fall back to exact scalar loop instead of corrupting forward dependencies!
+            let mut buf = vec![1.0f64; 16];
+            let mut ref_buf = buf.clone();
+            let b_add = vec![2.0f64; 16];
+            let _ = daxpy_f64(buf.as_mut_ptr().add(1), buf.as_ptr(), b_add.as_ptr(), 12, 0.5);
+            for i in 0..12 {
+                ref_buf[i + 1] = 0.5 * ref_buf[i] + b_add[i];
+            }
+            for i in 0..16 {
+                assert!((buf[i] - ref_buf[i]).abs() < 1e-12, "aliased daxpy mismatch at {i}: got={} want={}", buf[i], ref_buf[i]);
+            }
+
+            let leaf_many: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
+                jit.get_fn("leaf_many_params").unwrap();
+            assert_eq!(leaf_many(1, 2, 3, 4, 5, 6), 1 + 4 + 9 + 16 + 25 + 36);
+
+            let licm: extern "C" fn(i64, i64, i64) -> i64 = jit.get_fn("licm_check").unwrap();
+            assert_eq!(licm(10, 4, 5), 10 * (4 * 3 + 5) + 45);
         }
     }
 }
