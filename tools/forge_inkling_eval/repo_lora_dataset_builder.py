@@ -186,6 +186,13 @@ CURATED_QA: list[tuple[str, str, str]] = [
         "Use the injected `[AUTO-ANCHOR SYMBOL MAP]` line numbers or run `rg -n 'def |fn |class |struct ' <file>` first, then jump directly with `sed -n '<start>,<end>p' <file>` and batch independent read/test shell commands in one turn.",
     ),
     (
+        "curated/smallmodel-unix-worker",
+        "In the Axon repo, which persistent worker serves small-model decisions over a Unix socket, and what does it auto-load?",
+        "`axon-smallmodel-worker.service` keeps a persistent newline-JSON Unix socket at `/run/axon-smallmodel.sock` (<5ms IPC). "
+        "`tools/forge_inkling_eval/axon_smallmodel_infer.py` connects to it first via `_run_via_unix_socket` and auto-loads "
+        "`jev_calibration.json` (RLCD temperature/label_bias calibration) from the served dir via `load_jev_calibration`.",
+    ),
+    (
         "curated/gpu0-queue",
         "How must GPU 0 training or cered -v50 benchmarks be scheduled on this host?",
         "Always wrap GPU 0 jobs in `python3 /home/cklaus/projects/aicoding/cere/ai-cere/scripts/live/gpu_queue.py --lock /home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock --class short -- timeout 580 ...` so `cere-native-g0` drains cleanly and GPU 1 (`cere-t4.service`) is never touched.",
@@ -899,6 +906,11 @@ class _SelfTest(unittest.TestCase):
                 if l.strip()
             }
             self.assertEqual(train_groups & val_groups, set())
+
+            # Verify the curated smallmodel-unix-worker tuple is curated and lands in train
+            curated_ids = [json.loads(l)["id"] for l in (out_dir / "repo_lora_train.jsonl").read_text().splitlines() if l.strip()]
+            self.assertIn("curated/smallmodel-unix-worker", curated_ids)
+            self.assertTrue(any(cid == "curated/smallmodel-unix-worker" for cid, _, _ in CURATED_QA))
 
             # Test incremental git-diff delta rebuild
             (repo / "tools" / "forge_inkling_eval" / "mod_0.py").write_text(
