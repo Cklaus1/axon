@@ -1,8 +1,8 @@
-# Axon Metal Specification (v0.1)
+# Axon Metal Specification (v0.2)
 
 **An AI- & RSI-Native, Typed, Machine-Verifiable Hardware ISA Language**
 
-*Status: Draft v0.1 — Grounded in `axon-polyglot` (`native_x86_64.rs`, `native_elf64.rs`, `native_rdna35.rs`, `kfd_aql.rs`, `native_ptx.rs`) and `axon-superopt` (`sass_ctrl_opt.rs`).*
+*Status: Draft v0.2 — Grounded in `axon-polyglot` (`native_x86_64.rs`, `native_ssa.rs`, `native_magic_div.rs`, `native_elf64.rs`, `native_rdna35.rs`, `kfd_aql.rs`, `native_ptx.rs`) and `axon-superopt` (`sass_ctrl_opt.rs`). v0.2 adds Vx-style residency/topology/Machine File capacity admission (`V13`), CuTe-style Layout Algebra (`V14`), Exo-style decoupled `schedule` directives, and Jasmin-style `@constant_time` taint verification (`V15`).*
 
 ---
 
@@ -34,8 +34,8 @@ Traditional assembly languages (x86 AT&T/Intel syntax, AMDGCN text asm, PTX/SASS
        PolyIR (High-Level) ──lowering──►  Axon Metal SSA-DAG (axon.metal.ir/1)
                                                   │
                                                   ▼
-                                   Static Metal Verifier (V1–V12)
-                              [Types · RegClass · Linear Tokens · ABI]
+                                   Static Metal Verifier (V1–V15)
+                          [Types · RegClass · Tokens · Residency · Layout · CT]
                                        │                    │
                                     REJECT                 PASS
                                 (structured diag)           │
@@ -52,6 +52,18 @@ Traditional assembly languages (x86 AT&T/Intel syntax, AMDGCN text asm, PTX/SASS
                                                             ▼
                                        Signed Receipt (`axon.metal.receipt/1`)
 ```
+
+### 2.1 Strict 3-Layer Boundary (Preventing Spec Bloat)
+
+To stay small, explicit, and formally verifiable while absorbing the strongest ideas across modern metal/kernel systems, Axon Metal enforces a strict 3-layer separation:
+
+1. **Layer 1 — Core Language & Verifier Spec (this document, `V1–V15`):** Only type-checked hardware invariants live here: typed register classes, structured control flow, linear async hazard tokens (`token<K>`), **Vx-style residency/topology & Machine File capacity admission (`V13`)**, **CuTe-style Layout Algebra (`V14`)**, **Exo-style deterministic `schedule` blocks**, **Jasmin-style `@constant_time` taint rules (`V15`)**, and `refines` proof-carrying promotion.
+2. **Layer 2 — `std::metal` Standard Library (built on Layer 1, NOT core grammar):**
+   - *ThunderKittens-style warp tiles* (`16×16` RDNA WMMA / Hopper tiles, `128×256` Blackwell `tcgen05` TMEM tiles, warp-specialized producer/consumer rings) are library types over `Layout<Shape, Stride, Swizzle>` + `warp_specialize`.
+   - *TileLang-style convenience* (`alloc_shared`, `alloc_fragment`, opt-in thread-to-tile layout inference) is thin sugar / optional lowering pass over explicit `@residency` + `Layout`.
+3. **Layer 3 — Compiler Backend & RSI Engine (implementation, NOT language spec):**
+   - *Helion-style compile-time IR heuristics* live in `axon-metal-opt` (sub-millisecond tile/unroll prior before hardware ABBA superopt).
+   - *QBE / Cranelift ISLE-style instruction-selection tables* live in `axon-metal-isel`, compiling `MetalOpSpec` definitions into fast zero-LLVM Rust matchers.
 
 ---
 
@@ -84,6 +96,8 @@ Attr        ::= "target" "=" StringLit
               | "features" "=" "[" StringLit ("," StringLit)* "]"
               | "refines" "=" Ident
               | "fast_math" "=" BoolLit
+              | "constant_time" "=" BoolLit
+              | "machine" "=" StringLit
               | "vgpr_limit" "=" IntLit
               | "sgpr_limit" "=" IntLit
               | "no_frame" "=" BoolLit ;
@@ -168,13 +182,36 @@ Asynchronous loads, matrix instructions, and hardware queues return a **linear t
 
 > *Concrete win already proved in Axon:* This exact rule set eliminates the two real RDNA 3.5 `s_waitcnt` / `shift_cse` hazards we caught during dual review of [native_rdna35.rs](file:///home/cklaus/projects/axon/crates/axon-polyglot/src/native_rdna35.rs), while allowing back-to-back `global_load_b64` instructions to overlap in flight before a single `s_waitcnt vmcnt(0)`.
 
+### 5.4 Layout Algebra (CuTe-Inspired Tile & Swizzle Typing)
+
+Shared memory (`smem`/`lds`), Blackwell Tensor Memory (`tmem`), and TMA/WMMA tiles carry an explicit compile-time **Layout Algebra** descriptor:
+
+```text
+LayoutType ::= Layout<Shape, Stride, Swizzle?>
+Swizzle    ::= swizzle<B, M, S>              // XOR bit-swizzle: offset ^ ((offset >> S) & ((1<<B)-1)) << M
+TilePtr    ::= ptr<AddrSpace, T, LayoutType>
+```
+
+- **Algebraic composition:** `compose(L1, L2)`, `tile_divide(L, TileShape)`, and `coalesce(L)` evaluate completely at compile time with zero runtime overhead.
+- **Static bank-conflict & alignment verification (`V14`):** The verifier evaluates lane-to-bank mappings across a 32-lane wave/warp (`bank = (byte_addr / 4) % 32`) and validates alignment requirements for `vmovupd` (32B), `TMA` (16B/128B swizzle atoms), `tcgen05`, and RDNA 3.5 `WMMA` at compile time.
+
+### 5.5 Constant-Time & Secret Taint Typing (Jasmin-Inspired)
+
+When a `@metal` item sets `constant_time = true`, sensitive inputs and derived values are wrapped in a zero-cost compile-time qualifier `secret<T>`:
+
+- **Taint propagation:** Any pure ALU operation reading a `secret<T>` produces a `secret<T>` (except explicit audited `declassify(x)`).
+- **Information-flow enforcement (`V15`):** A `secret<T>` value MUST NEVER appear in:
+  1. An `if`, `while`, `loop`, or `mask` condition (must use branchless `select` / `CMOVcc` / `v_cndmask`),
+  2. Any memory address offset (`load`/`store` index — prevents cache-timing side channels), or
+  3. Variable-latency hardware instructions (`idiv`, non-constant-time `div`).
+
 ---
 
-## 6. Memory Model, Scopes & Zero-Syscall Hardware Queues
+## 6. Memory Model, Scopes, Residency & Zero-Syscall Hardware Queues
 
 ### 6.1 Address Spaces & Ordering
 
-- **Address Spaces:** `global`, `lds` (RDNA) / `shared` (SASS), `stack`, `kernarg` (read-only uniform), `mmio` (volatile, never reordered or CSE'd).
+- **Address Spaces:** `global`, `lds` (RDNA) / `shared` (SASS), `tmem` (Blackwell Tensor Memory), `stack`, `kernarg` (read-only uniform), `mmio` (volatile, never reordered or CSE'd).
 - **Memory Orders:** `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`.
 - **Scopes:** `lane`, `wave`, `wg` (workgroup/CTA), `device`, `system` (host-coherent CPU+GPU unified memory, e.g., Strix Halo APU GTT).
 
@@ -187,6 +224,38 @@ To support zero-ROCm / zero-CUDA user-mode dispatch (matching [kfd_aql.rs](file:
 - `doorbell.ring(mmio_reg, new_wptr, tok_pub)` → consumes `tok_pub`, emits `SeqCst` + `_mm_sfence()` before volatile MMIO store (`pkt_idx + 1` on GFX11+ MES).
 
 Attempting to ring a doorbell without first publishing the packet header and issuing a store barrier is a **type error**.
+
+### 6.3 Typed Residency, Topology & Machine File Capacity Admission (Vx-Inspired)
+
+To eliminate host/device pointer bugs, discrete-vs-UMA transfer mistakes, and runtime LDS/CWSR/HBM allocation faults, Axon Metal elevates physical memory residency and node topology into the type system:
+
+- **Residency Qualifiers (`@residency`):** Every host-managed or cross-device buffer carries a physical residency domain:
+  `cpu_dram`, `gpu_vram(node)`, `gpu_gtt(node, coherent | uncached)`, `lds`, `smem`, or `tmem`.
+  Dereferencing a `gpu_vram(node)` pointer inside a `target = "x86_64"` function — or binding a `userptr` buffer to a GFX11 KFD `wptr` slot — is a **compile error**.
+- **Explicit Placement & Transfers:**
+  - `spawn on(Topology::GPU[0]) { ... }` binds kernel dispatch to a concrete node in the topology graph.
+  - `transfer<DstResidency>(src_buf)` performs an explicit DMA copy across discrete interconnects (e.g. PCIe Gen5 to RTX PRO 6000 `sm_120`) and returns a linear `token<dma>`.
+  - `view_coherent<DstResidency>(src_buf)` performs a zero-copy coherent alias *only* when the target Machine File proves hardware cache coherency between source and destination domains (e.g. Strix Halo `gfx1151` `cpu_dram ↔ gpu_gtt`).
+- **Declarative Machine File (`axon.metal.machine/1`):** Each deployment node supplies a small declarative JSON/TOML hardware descriptor verified at compile time (**Rule `V13`**):
+
+```json
+{
+  "schema": "axon.metal.machine/1",
+  "node": "evo_strix_halo_gfx1151",
+  "isa": "gfx1151",
+  "wave_size": 32,
+  "max_vgpr_per_wave": 256,
+  "max_sgpr_per_wave": 106,
+  "lds_bytes_per_wg": 65536,
+  "kfd_cwsr_bytes": 19185664,
+  "kfd_ctl_stack_bytes": 16384,
+  "kfd_debug_bytes": 24576,
+  "uma_coherent_gtt": true,
+  "interconnects": [{"from": "cpu_dram", "to": "gpu_gtt", "zero_copy": true}]
+}
+```
+
+Compile-time **Capacity Admission (`V13`)** statically checks total declared `lds`/`smem`/`tmem` bytes, VGPR/SGPR limits, CWSR backing sizes, and interconnect reachability before emitting a binary or enqueueing a dispatch.
 
 ---
 
@@ -219,6 +288,22 @@ let y = fma<f32>(a, x, b);
 ```
 
 Because `sched(...)` annotations are separated from the SSA dataflow graph, an RSI tuner (like `sass_ctrl_abba_tuner.py`) can safely search schedules while the static verifier guarantees barrier soundness and the ABBA oracle catches any hardware hazard fail-closed.
+
+### 7.2 Decoupled Schedule Directives (Exo-Inspired)
+
+Alongside low-level instruction-level `sched(...)` annotations, `@metal` kernels may attach an optional, deterministic **`schedule { ... }` block** that separates *how* a loop nest maps onto memory hierarchies from *what* math it computes:
+
+```axon
+schedule {
+    tile(k, 32);
+    stage_mem(a_tile, lds, layout = Layout<(16, 32), (32, 1), swizzle<3, 0, 3>>);
+    double_buffer(a_tile, stages = 2);
+    unroll(inner_k, 2, dual_accum = true);
+    warp_specialize(producer = 0..1, consumer = 1..4);
+}
+```
+
+Every `schedule` directive is a **pure, semantics-preserving rewrite** lowered deterministically into explicit `axon.metal.ir/1` nodes (explicit async loads, linear tokens, barriers, and layout offsets) *before* Static Verification (`V1–V15`). This gives RSI agents a small, high-leverage action space (mutating schedules without risking functional bugs) while keeping the lowered Metal IR 100% explicit.
 
 ---
 
@@ -264,9 +349,9 @@ Humans author `.axon` files using `@metal` syntax; AI and RSI agents operate dir
 
 ---
 
-## 9. Static Verifier Rules (Fail-Closed Invariants `V1–V12`)
+## 9. Static Verifier Rules (Fail-Closed Invariants `V1–V15`)
 
-Every `@metal` module MUST pass all 12 static checks before code emission; any failure returns a structured diagnostic `(rule_id, node_id, message)` that feeds directly back into the RSI agent's repair loop:
+Every `@metal` module MUST pass all 15 static checks before code emission; any failure returns a structured diagnostic `(rule_id, node_id, message)` that feeds directly back into the RSI agent's repair loop:
 
 | Rule | Check |
 |---|---|
@@ -282,6 +367,9 @@ Every `@metal` module MUST pass all 12 static checks before code emission; any f
 | **V10** | **RDNA 3.5 Hardware Contract (`gfx1151`):** 256-byte aligned kernel entry PC (`kernel_code_entry_byte_offset = 256`), VGPR/SGPR counts within `vgpr_limit`/`sgpr_limit` and granule-rounded in `COMPUTE_PGM_RSRC1`, `s_waitcnt_all` before `s_endpgm`. |
 | **V11** | **KFD Queue Contract (`gfx1151`):** `aql.publish_header` precedes `doorbell.ring`; `wptr` BO forbids `AQL_QUEUE_MEM`; `AQL_QUEUE_MEM` reserves `2 * ring_size` VA. |
 | **V12** | **Blackwell SASS Control Safety (`sm_120`):** Every `wr_bar`/`rd_bar` bit matches a legal barrier index `0..5`; stall counts stay within `[0, 15]`; modified control words require live `WrongAcc == 0` confirmation. |
+| **V13** | **Residency, Reachability & Capacity Admission (Vx-Inspired):** No cross-domain pointer dereference (`cpu_dram` vs `gpu_vram`); `view_coherent` requires Machine File `zero_copy == true`; static `lds`/`smem`/`tmem`, VGPR/SGPR, and KFD CWSR footprints fit within the target `axon.metal.machine/1` limits. |
+| **V14** | **Layout Algebra & Swizzle Legality (CuTe-Inspired):** Tile/buffer `Layout<Shape, Stride, Swizzle>` compositions are statically in-bounds, meet ISA alignment (`32B` AVX2, `16B/128B` TMA, WMMA/`tcgen05`), and satisfy declared zero-bank-conflict constraints on `lds`/`smem`. |
+| **V15** | **Constant-Time Information Flow (Jasmin-Inspired):** When `constant_time = true`, no `secret<T>` value flows into a branch/loop/`mask` condition, memory index/address, or variable-latency op (`idiv`) without explicit audited `declassify`. |
 
 ---
 
@@ -289,7 +377,7 @@ Every `@metal` module MUST pass all 12 static checks before code emission; any f
 
 When a `@metal` item specifies `refines = reference_fn`, Axon runs a mandatory 3-stage promotion gate:
 
-1. **Stage 1 — Static Verification (`V1–V12`):** Must pass with 0 findings.
+1. **Stage 1 — Static Verification (`V1–V15`):** Must pass with 0 findings.
 2. **Stage 2 — Equivalence Proof (`WrongAcc == 0`):**
    - **SMT Bit-Vector Proof (when tractable):** For loop-free / bounded blocks (`collatz_step`, `pow2` div/mod, `CMOVcc` selects, bit-hacks), translate both `reference_fn` and the `@metal` DAG via `MetalOpSpec.smt_semantics` and assert `UNSAT(ref(x) != metal(x))` across the full `i64` / IEEE-754 domain.
    - **Adversarial Differential Execution (always):** Execute both `reference_fn` and compiled `@metal` binary on live silicon across boundary corpora (`0, ±1, ±2, i64::MIN, i64::MAX, NaN, ±Inf, -0.0`, tail remainders `n ∈ {0,1,2,3,4,5,7,8,9,131}`, forward-aliased overlapping buffers) and require **`WrongAcc == 0`** (bit-exact for integer, ULP-bounded for `fast_math=true`).
@@ -382,15 +470,15 @@ kernel saxpy_sm120(x: ptr<global, f32>, y: ptr<global, f32>, a: f32, n: u32) {
 
 | Phase | Crate / Files | Deliverable | Est. LOC |
 |---|---|---|---|
-| **Phase 1: Core IR & Verifier** | `crates/axon-metal/src/{ir.rs, verify.rs, spec.rs}` | Canonical `axon.metal.ir/1` SSA-DAG structs, `MetalOpSpec` tables for `x86_64`/`gfx1151`/`sm_120`, full Static Verifier `V1–V12` with structured JSON diagnostics. | ~900 LOC |
-| **Phase 2: Surface Parser & PolyIR Bridge** | `crates/axon-metal/src/{parse.rs, lower.rs}` | `@metal` block parser in `axon-core` + lowering from `PolyIR` → `axon.metal.ir/1` (replaces direct AST-walking in `native_x86_64.rs` and `native_rdna35.rs`, unlocking flat SSA GVN/SROA/regalloc across all backends). | ~800 LOC |
+| **Phase 1: Core IR & Verifier** | `crates/axon-metal/src/{ir.rs, verify.rs, spec.rs, layout.rs, machine.rs}` | Canonical `axon.metal.ir/1` SSA-DAG structs, `MetalOpSpec` tables (compiled via ISLE-style matchers in `axon-metal-isel`), CuTe `Layout` algebra, `axon.metal.machine/1` admission, and full Static Verifier `V1–V15` with structured JSON diagnostics. | ~1,100 LOC |
+| **Phase 2: Surface Parser, Schedules & PolyIR Bridge** | `crates/axon-metal/src/{parse.rs, schedule.rs, lower.rs}`, `std::metal::tile` | `@metal` block parser, Exo-style deterministic `schedule` lowering, `std::metal::tile` (ThunderKittens/TileLang sugar), and lowering from `PolyIR` → `axon.metal.ir/1`. | ~950 LOC |
 | **Phase 3: Backend Codegen Unification** | `crates/axon-polyglot/src/{native_x86_64.rs, native_rdna35.rs, native_ptx.rs}`, `crates/axon-superopt/src/sass_ctrl_opt.rs` | Wire `X86Asm`, `Rdna35Asm`, `native_ptx`, and `sass_ctrl_opt` directly as `axon.metal.ir/1` emitters (zero LLVM, zero ROCm, zero `clang`/`lld`). | ~600 LOC |
-| **Phase 4: RSI Mutator & Proof Gate** | `crates/axon-superopt/src/metal_rsi.rs`, `tools/forge_inkling_eval/` | E-graph + typed DAG mutators, bit-vector SMT equivalence + adversarial fuzz oracle (`WrongAcc == 0`), interleaved ABBA hardware gate (`rdtsc` / KFD / `cuEvent`), and `axon.metal.receipt/1` ledger integration. | ~700 LOC |
+| **Phase 4: RSI Mutator, Heuristics & Proof Gate** | `crates/axon-superopt/src/metal_rsi.rs`, `tools/metalbench/` | Helion-style sub-ms IR config prior, e-graph + schedule/DAG mutators, bit-vector SMT equivalence + adversarial fuzz oracle (`WrongAcc == 0`), interleaved ABBA hardware gate (`rdtsc` / KFD / `cuEvent`), and `MetalBench` cross-silicon scoreboard. | ~800 LOC |
 
 ---
 
 ## 13. Summary of Non-Negotiable Guarantees
 
 1. **Zero external legacy toolchains** required on the compile/emit path (`external_tools_invoked == []`).
-2. **Zero raw-assembly UB** — register classes, async load tokens, memory scopes, `EXEC` reconvergence, and ABI frames are verified statically (`V1–V12`).
+2. **Zero raw-assembly UB** — register classes, async load tokens, memory residency/capacity, tile layouts, constant-time flow, `EXEC` reconvergence, and ABI frames are verified statically (`V1–V15`).
 3. **Zero silent regressions** — every AI/RSI-mutated `@metal` kernel must clear `WrongAcc == 0` + hardware ABBA speedup before promotion.
