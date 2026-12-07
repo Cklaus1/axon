@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use axon_metal::{
-    emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64, lower_poly_to_metal,
-    parse_metal_source, promote_refines_i64_x86_64, verify_module, MachineFile, MetalModule,
+    builtin_gym_tasks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
+    evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal, parse_metal_source,
+    promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module, MachineFile, MetalModule,
     TargetArch,
 };
 
@@ -51,6 +52,28 @@ enum Commands {
     },
     /// Print built-in `axon.metal.machine/1` hardware descriptors
     Machines,
+    /// Run in-process `axon-metal-evolve` DAG superopt + export `axon.metal.dpo_pair/1` JSONL
+    Evolve {
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        #[arg(long, default_value_t = 50000)]
+        bench_iters: usize,
+        #[arg(long)]
+        out_dpo_jsonl: Option<PathBuf>,
+    },
+    /// List built-in MetalGym RLVR silicon optimization tasks
+    GymTasks,
+    /// Score a candidate `@metal` file on a MetalGym RLVR task (outputs continuous reward JSON)
+    GymEval {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long, default_value_t = 10000)]
+        bench_iters: usize,
+    },
+    /// Benchmark zero-LLVM `@metal` hot-path kernels for RSI (spec-decode CT, 512d decision head, Q4_0 GEMV)
+    RsiBench,
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
 }
@@ -150,6 +173,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 MachineFile::blackwell_b200_sm100a(),
             ];
             println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        Commands::Evolve {
+            rounds,
+            bench_iters,
+            out_dpo_jsonl,
+        } => {
+            let naive_src = r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = false)
+fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let half: gp<i64> = sar(x, 1);
+    let c3: gp<i64> = 3;
+    let c1: gp<i64> = 1;
+    let t: gp<i64> = mul(x, c3);
+    let odd: gp<i64> = add(t, c1);
+    let is_even = test_zero(x, 1);
+    let res: gp<i64> = select(is_even, half, odd);
+    return res;
+}
+"#;
+            let seed = parse_metal_source("evolve_seed", naive_src)?;
+            let rep = evolve_i64_module(
+                &seed,
+                "collatz_step_evolve",
+                |x| if (x & 1) == 0 { x >> 1 } else { x.wrapping_mul(3).wrapping_add(1) },
+                rounds,
+                bench_iters,
+            )?;
+            if let Some(path) = out_dpo_jsonl {
+                use std::io::Write as _;
+                let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+                for pair in &rep.dpo_pairs {
+                    writeln!(f, "{}", serde_json::to_string(pair)?)?;
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::GymTasks => {
+            println!("{}", serde_json::to_string_pretty(&builtin_gym_tasks())?);
+        }
+        Commands::GymEval {
+            task,
+            candidate,
+            bench_iters,
+        } => {
+            let src = fs::read_to_string(&candidate)?;
+            let res = evaluate_gym_submission(&task, &src, bench_iters);
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::RsiBench => {
+            let rep = run_rsi_kernels_bench()?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Commands::SelfTest => {
             let src = r#"

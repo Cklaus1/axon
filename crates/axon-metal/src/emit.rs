@@ -144,6 +144,49 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         used_regs.push(r);
     }
 
+    // Precompute exact last-use node index for every SSA value so dead scratch registers
+    // are safely recycled back into `free_regs` (real liveness-based register allocation!).
+    let mut last_use: HashMap<String, usize> = HashMap::new();
+    for (idx, node) in k.body.iter().enumerate() {
+        let mut mark = |id: &str| {
+            last_use.insert(id.to_string(), idx);
+        };
+        match &node.op {
+            MetalOp::Add { lhs, rhs }
+            | MetalOp::Sub { lhs, rhs }
+            | MetalOp::Mul { lhs, rhs }
+            | MetalOp::BitAnd { lhs, rhs }
+            | MetalOp::BitOr { lhs, rhs }
+            | MetalOp::BitXor { lhs, rhs }
+            | MetalOp::Cmp { lhs, rhs, .. } => {
+                mark(lhs);
+                mark(rhs);
+            }
+            MetalOp::Sar { val, .. }
+            | MetalOp::Shl { val, .. }
+            | MetalOp::Shr { val, .. }
+            | MetalOp::LeaAffine { base: val, .. }
+            | MetalOp::VMov { val }
+            | MetalOp::Declassify { val } => mark(val),
+            MetalOp::Select { cond, then_val, else_val } => {
+                mark(cond);
+                mark(then_val);
+                mark(else_val);
+                // Keep any cmp operands live through Select too!
+                for prev in &k.body[..idx] {
+                    if prev.id == *cond {
+                        if let MetalOp::Cmp { lhs, rhs, .. } = &prev.op {
+                            mark(lhs);
+                            mark(rhs);
+                        }
+                    }
+                }
+            }
+            MetalOp::Return { value: Some(v) } => mark(v),
+            _ => {}
+        }
+    }
+
     // Build caller-saved scratch register pool strictly disjoint from live arg registers;
     // fail-closed on register exhaustion (never silently overwrite a live register!).
     let mut free_regs: Vec<Reg64> = TEMP_GP_POOL
@@ -151,19 +194,35 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         .copied()
         .filter(|r| !used_regs.contains(r))
         .collect();
-    let mut alloc_reg = |node_id: &str| -> Result<Reg64> {
-        free_regs.pop().ok_or_else(|| MetalError::EmitError {
-            target: "x86_64".into(),
-            msg: format!("x86_64 caller-saved register pool exhausted at node `{node_id}`"),
-        })
-    };
+    let mut reg_owner: Vec<(Reg64, String)> = Vec::new();
 
     if !k.no_frame {
         asm.push_r64(Reg64::Rbp);
         asm.mov_r64_r64(Reg64::Rbp, Reg64::Rsp);
     }
 
-    for node in &k.body {
+    for (idx, node) in k.body.iter().enumerate() {
+        // Recycle any scratch registers whose owning SSA value had its last use strictly before `idx`
+        let mut still_live = Vec::with_capacity(reg_owner.len());
+        for (r, owner) in reg_owner.drain(..) {
+            let lu = last_use.get(&owner).copied().unwrap_or(0);
+            if lu < idx {
+                if !free_regs.contains(&r) {
+                    free_regs.push(r);
+                }
+            } else {
+                still_live.push((r, owner));
+            }
+        }
+        reg_owner = still_live;
+        let mut alloc_reg = |node_id: &str| -> Result<Reg64> {
+            let r = free_regs.pop().ok_or_else(|| MetalError::EmitError {
+                target: "x86_64".into(),
+                msg: format!("x86_64 caller-saved register pool exhausted at node `{node_id}`"),
+            })?;
+            reg_owner.push((r, node_id.to_string()));
+            Ok(r)
+        };
         match &node.op {
             MetalOp::IntConst { value } => {
                 let dst = alloc_reg(&node.id)?;

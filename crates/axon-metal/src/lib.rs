@@ -8,12 +8,16 @@
 
 pub mod emit;
 pub mod error;
+pub mod evolve;
+pub mod gym;
 pub mod ir;
 pub mod layout;
 pub mod lower;
 pub mod machine;
 pub mod parse;
 pub mod rsi;
+pub mod rsi_kernels;
+pub mod sandbox;
 pub mod schedule;
 pub mod spec;
 pub mod std_tile;
@@ -21,6 +25,8 @@ pub mod verify;
 
 pub use emit::{emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64, MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission};
 pub use error::{MetalError, Result};
+pub use evolve::{apply_evolve_op, evolve_i64_module, EvolveOp, EvolveReport, MetalDpoPair};
+pub use gym::{builtin_gym_tasks, evaluate_gym_submission, GymStepResult, GymTaskSpec};
 pub use ir::{
     AddrSpace, CmpOp, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp,
     MetalParam, MetalType, PinSpec, RegClass, Residency, ScalarType, SchedMeta, TargetArch,
@@ -31,6 +37,8 @@ pub use lower::lower_poly_to_metal;
 pub use machine::{DispatchAdmissionReceipt, InterconnectRule, MachineFile, MemType, StaticResourceSummary};
 pub use parse::parse_metal_source;
 pub use rsi::{mutate_and_verify, promote_refines_i64_x86_64, select_heuristic_schedule, MetalReceipt, RsiMutation};
+pub use rsi_kernels::{run_rsi_kernels_bench, unpack_q4_0_blocks, RsiKernelBenchEntry, RsiKernelsReport, SPEC_DECODE_ACCEPT_METAL_SRC};
+pub use sandbox::{SandboxPolicy, VerifiedSandbox};
 pub use schedule::{apply_schedule_and_verify, parametric_fuzz_lengths, ScheduleDirective, ScheduledArtifact};
 pub use spec::{lower_memory_model, select_op_spec, MetalOpSpec};
 pub use verify::{verify_module, verify_module_strict, RuleId, VerifyDiagnostic, VerifyReport};
@@ -304,5 +312,79 @@ def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:
         assert!(sched_art.parametric_lengths.contains(&64));
         assert!(sched_art.parametric_lengths.contains(&63));
         assert!(sched_art.parametric_lengths.contains(&65));
+    }
+
+    #[test]
+    fn test_rsi_sandbox_evolve_dpo_metalgym_and_hot_kernels() {
+        // 1. Sandbox rejects external calls & non-constant-time when policy requires constant_time
+        let bad_call = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn escape(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let r: gp<i64> = system_shell(x);
+    return r;
+}
+"#;
+        let m_bad = parse_metal_source("escape", bad_call).unwrap();
+        assert!(VerifiedSandbox::compile(&m_bad, &SandboxPolicy::default()).is_err());
+
+        // 2. RSI hot-path kernels (spec_decode_accept_step CT V15, 512d decision head AVX2, Q4_0 1024d GEMV)
+        let rsi_rep = run_rsi_kernels_bench().expect("rsi kernels bench");
+        assert_eq!(rsi_rep.total_wrong_acc, 0);
+        assert_eq!(rsi_rep.kernels.len(), 3);
+        assert!(rsi_rep.kernels.iter().all(|k| k.external_tools_invoked.is_empty()));
+
+        // 3. axon-metal-evolve: evolve naive `mul(x, 3) + 1` with frame -> `lea_affine(x, 3, 1)` + `no_frame = true`!
+        let naive_src = r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = false)
+fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let half: gp<i64> = sar(x, 1);
+    let c3: gp<i64> = 3;
+    let c1: gp<i64> = 1;
+    let t: gp<i64> = mul(x, c3);
+    let odd: gp<i64> = add(t, c1);
+    let is_even = test_zero(x, 1);
+    let res: gp<i64> = select(is_even, half, odd);
+    return res;
+}
+"#;
+        let naive_mod = parse_metal_source("naive", naive_src).expect("parse naive");
+        let ev = evolve_i64_module(
+            &naive_mod,
+            "collatz_step_evolve",
+            |x| if (x & 1) == 0 { x >> 1 } else { x.wrapping_mul(3).wrapping_add(1) },
+            3,
+            20_000,
+        )
+        .expect("evolve");
+        assert!(ev.candidates_valid >= 1);
+        assert!(ev.dpo_pairs_harvested >= 1, "expected at least 1 DPO winner from mul->lea / no_frame");
+        assert!(ev.dpo_pairs.iter().all(|p| p.wrong_acc == 0));
+
+        // 4. MetalGym RLVR: all 4 builtin starter tasks clear V1-V15 + WrongAcc == 0 with reward >= 0.60,
+        //    while broken syntax scores 0.0 and V4 violation gets partial shaped reward in (0.05, 0.25)
+        for task in builtin_gym_tasks() {
+            let step = evaluate_gym_submission(&task.id, &task.starter_metal_src, 5_000);
+            assert!(step.parsed_ok, "task {} failed parse: {:?}", task.id, step.error);
+            assert!(step.passed_v1_v15, "task {} failed V1-V15: {:?}", task.id, step.diagnostics);
+            assert_eq!(step.wrong_acc, 0, "task {} wrong_acc != 0", task.id);
+            assert!(step.reward >= 0.60, "task {} reward too low: {}", task.id, step.reward);
+        }
+        let bad_parse = evaluate_gym_submission("collatz_step_x86", "@metal(broken", 100);
+        assert_eq!(bad_parse.reward, 0.0);
+        let bad_v4_src = r#"
+@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32)
+kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8), a: sgpr<f64> @kernarg(16), n: sgpr<u64> @kernarg(24)) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f64>(gid);
+        let (xv, t0) = load.global.async<f64>(x, off);
+        let t_st = store.global<f64>(y, off, xv);
+        await(t0, t_st);
+    }
+}
+"#;
+        let shaped = evaluate_gym_submission("evo_daxpy_gfx1151", bad_v4_src, 100);
+        assert!(shaped.parsed_ok && !shaped.passed_v1_v15);
+        assert!(shaped.reward > 0.05 && shaped.reward < 0.25);
     }
 }
