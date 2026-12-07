@@ -576,6 +576,43 @@ class OpenAIToolTranslationTests(unittest.TestCase):
             eng._record_tier_success("tier_2_megapc_5090_vllm")
             self.assertFalse(eng._is_tier_circuit_open("tier_2_megapc_5090_vllm"))
 
+    def test_openai_compatible_forwards_thinking_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = fr.FusenRouterEngine(
+                routing_log=Path(td) / "r.jsonl",
+                memo_db=Path(td) / "m.sqlite",
+            )
+            captured: list[dict] = []
+
+            def fake_request_bytes(method, url, body_bytes, hdrs, timeout_s=180.0):
+                captured.append(json.loads(body_bytes.decode("utf-8")))
+                resp = json.dumps({"choices": [{"message": {"content": "VERDICT: APPROVE"}, "finish_reason": "stop"}]}).encode("utf-8")
+                return 200, {}, resp
+
+            eng.http_pool.request_bytes = fake_request_bytes
+            code, _ct, _raw = eng._call_openai_compatible_and_adapt(
+                url="http://127.0.0.1:9999/v1/chat/completions",
+                model="Qwen/Qwen3.5-4B",
+                api_key="",
+                api_shape="openai",
+                clean_body={
+                    "model": "claude-fusen-local",
+                    "messages": [{"role": "user", "content": "review"}],
+                    "max_tokens": 256,
+                    "temperature": 0,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "reasoning": {"effort": "none"},
+                },
+                requested_model="claude-fusen-local",
+                trace_id="t-1",
+                tier="tier_2_megapc_5090_vllm",
+                is_stream=False,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0].get("chat_template_kwargs"), {"enable_thinking": False})
+            self.assertEqual(captured[0].get("reasoning"), {"effort": "none"})
+
 
 if __name__ == "__main__":
     unittest.main()

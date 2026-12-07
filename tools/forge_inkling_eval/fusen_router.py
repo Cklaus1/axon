@@ -2870,6 +2870,12 @@ class FusenRouterEngine:
             "temperature": float(clean_body.get("temperature", 0.2)),
             "stream": False,
         }
+        if isinstance(clean_body.get("chat_template_kwargs"), dict):
+            oai_payload["chat_template_kwargs"] = dict(clean_body["chat_template_kwargs"])
+        elif _is_thinking_disabled(clean_body):
+            oai_payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if isinstance(clean_body.get("reasoning"), dict):
+            oai_payload["reasoning"] = dict(clean_body["reasoning"])
         if oai_tools:
             oai_payload["tools"] = oai_tools
             if oai_tool_choice is not None:

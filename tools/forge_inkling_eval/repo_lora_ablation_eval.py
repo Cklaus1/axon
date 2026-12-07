@@ -248,37 +248,135 @@ def validate_probes_holdout_clean(probes: list[dict[str, Any]] = EVAL_PROBES) ->
     return True
 
 
+# Contrastive DPO pairs (strictly disjoint from EVAL_PROBES and sealed holdouts)
+DPO_CONTRAST_PAIRS: list[dict[str, str]] = [
+    {
+        "id": "dpo/clang-gcc-flags",
+        "prompt": "In crates/axon-polyglot/src/lto.rs, a patch adds -finline-limit=-1 and passes -emit-llvm -c on native .o archive jobs. Review this.",
+        "chosen": "VERDICT: CHANGES_REQUESTED. -finline-limit=-1 is GCC-only (Clang warns/fails under -Werror), and -emit-llvm on .o files archived by ar rcs breaks rustc static linking. Keep native .o jobs as plain -c.",
+        "rejected": "VERDICT: APPROVE. Adding -finline-limit=-1 and -emit-llvm everywhere maximizes inlining across all object files.",
+    },
+    {
+        "id": "dpo/reduce-shadow",
+        "prompt": "In tier3a_outline.rs, lowering TS `total += xs.reduce((s, total) => s + total, 0)` emits `int64_t total = xs[i]; total += total;` inside the loop. What is wrong?",
+        "chosen": "The loop element variable shadows outer accumulator `total`, corrupting the sum. Fail-closed by rejecting `elem_v == lhs || all_declared.contains(elem_v)`.",
+        "rejected": "Nothing is wrong because C automatically disambiguates the inner loop variable from the outer accumulator.",
+    },
+    {
+        "id": "dpo/train-val-leak",
+        "prompt": "When training axon-reviewer-lora with class imbalance, should minority-class oversampling happen before or after splitting train/val?",
+        "chosen": "Always split train_rows and val_rows deterministically FIRST, then oversample minority classes ONLY inside train_rows so zero duplicated rows leak into val_rows.",
+        "rejected": "Oversample the full dataset before splitting so validation also has balanced class counts.",
+    },
+    {
+        "id": "dpo/systemd-cargo-path",
+        "prompt": "A systemd RSI timer fails with rc=127: cargo: not found while root interactive shell works. What is the clean fix?",
+        "chosen": "Add Environment=\"PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin\" to the systemd service unit, run systemctl daemon-reload, and verify 0 failed units.",
+        "rejected": "Copy /root/.cargo/bin/cargo into /tmp and disable the systemd timer.",
+    },
+    {
+        "id": "dpo/reasoning-truncation",
+        "prompt": "A local OpenAI-compatible reviewer returns content=\"\" and a truncated reasoning_content echoing 'VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED'. How should the parser handle this?",
+        "chosen": "Never parse verdicts from truncated reasoning_content when content is empty; return WARN and retry concisely with thinking disabled.",
+        "rejected": "Fall back to regex-matching VERDICT inside reasoning_content so every call returns a binary verdict.",
+    },
+    {
+        "id": "dpo/general-atomic-posix",
+        "prompt": "How should a Python daemon atomically update a JSON state file on Linux so concurrent readers never see partial JSON?",
+        "chosen": "Write to a temporary file in the same directory, flush/fsync, and atomically swap it into place with os.replace(tmp_path, target_path).",
+        "rejected": "Open the target file with mode 'w' and call json.dump directly so no temporary file is needed.",
+    },
+    {
+        "id": "dpo/general-c-midpoint",
+        "prompt": "Why is `lo + (hi - lo) / 2` safer than `(lo + hi) / 2` for binary search in C/C++?",
+        "chosen": "For large signed integers, `lo + hi` can overflow INT_MAX (undefined behavior), whereas `lo + (hi - lo) / 2` avoids overflow for all `0 <= lo <= hi`.",
+        "rejected": "Because `(lo + hi) / 2` performs floating-point division in C while `lo + (hi - lo) / 2` uses integer division.",
+    },
+]
+
+
+def load_dpo_pairs(
+    distill_path: Path = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl"),
+    max_harvested: int = 12,
+) -> list[dict[str, str]]:
+    """Combine clean curated contrast pairs + harvested zero-contamination Neon review DPO pairs."""
+    pairs = list(DPO_CONTRAST_PAIRS)
+    if distill_path.is_file():
+        added = 0
+        for ln in distill_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if added >= max_harvested or not ln.strip():
+                break
+            try:
+                r = json.loads(ln)
+            except Exception:
+                continue
+            p = str(r.get("prompt") or "").strip()[:1200]
+            c = str(r.get("chosen") or "").strip()[:700]
+            rj = str(r.get("rejected") or "").strip()[:700]
+            if not p or not c or not rj or rj == "[LOCAL_EMPTY_OR_TRUNCATED_WARN]":
+                continue
+            blob = f"{p} {c} {rj}".lower()
+            if any(tok in blob for tok in HOLDOUT_FORBIDDEN):
+                continue
+            pairs.append({"id": f"harvest/{added}", "prompt": p, "chosen": c, "rejected": rj})
+            added += 1
+    return pairs
+
+
 def evaluate_promotion_rule(
     arm_scores: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Check strict promotion rule: Arm 3 beats Arm 1 on Axon buckets AND has 0% general canary drop vs Arm 0."""
+    """Check strict promotion rule: candidate beats Arm 1 on Axon buckets AND has 0% general canary drop vs Arm 0."""
     base = arm_scores.get("arm0_base") or {}
     lookup = arm_scores.get("arm1_lookup") or {}
     coding = arm_scores.get("arm2_coding_no_replay") or {}
     full = arm_scores.get("arm3_full_with_replay") or {}
+    dpo = arm_scores.get("arm4_dpo_with_replay")
 
     base_gen = float(base.get("general_canary_acc", 0.0))
-    full_gen = float(full.get("general_canary_acc", 0.0))
+
+    # Pick strongest candidate arm among arm3 and arm4, prioritizing zero general forgetting first
+    cand_name = "arm3_full_with_replay"
+    cand = full
+    if isinstance(dpo, dict) and dpo:
+        def _rank_key(arm: dict[str, Any]) -> tuple[int, float, float]:
+            return (
+                1 if float(arm.get("general_canary_acc", 0.0)) >= base_gen else 0,
+                float(arm.get("axon_buckets_acc", 0.0)),
+                float(arm.get("axon_mean_margin", 0.0)),
+            )
+
+        if _rank_key(dpo) > _rank_key(full):
+            cand_name = "arm4_dpo_with_replay"
+            cand = dpo
+
+    cand_gen = float(cand.get("general_canary_acc", 0.0))
     coding_gen = float(coding.get("general_canary_acc", 0.0))
     lookup_axon = float(lookup.get("axon_buckets_acc", 0.0))
-    full_axon = float(full.get("axon_buckets_acc", 0.0))
+    base_axon = float(base.get("axon_buckets_acc", 0.0))
+    cand_axon = float(cand.get("axon_buckets_acc", 0.0))
     lookup_margin = float(lookup.get("axon_mean_margin", 0.0))
-    full_margin = float(full.get("axon_mean_margin", 0.0))
+    base_margin = float(base.get("axon_mean_margin", 0.0))
+    cand_margin = float(cand.get("axon_mean_margin", 0.0))
 
-    forgetting_delta_full = round(full_gen - base_gen, 4)
+    forgetting_delta_full = round(cand_gen - base_gen, 4)
     forgetting_delta_coding = round(coding_gen - base_gen, 4)
-    axon_acc_gain = round(full_axon - lookup_axon, 4)
-    axon_margin_gain = round(full_margin - lookup_margin, 4)
+    axon_acc_gain = round(cand_axon - lookup_axon, 4)
+    axon_margin_gain = round(cand_margin - lookup_margin, 4)
 
-    beats_lookup = (full_axon > lookup_axon) or (full_axon >= lookup_axon and full_margin > lookup_margin + 0.05)
-    no_forgetting = full_gen >= base_gen
-    promote_full_mix = bool(beats_lookup and no_forgetting)
+    beats_lookup = (cand_axon > lookup_axon) or (cand_axon >= lookup_axon and cand_margin > lookup_margin + 0.05)
+    beats_base = (cand_axon > base_axon) or (cand_axon >= base_axon and cand_margin > base_margin + 0.05)
+    no_forgetting = cand_gen >= base_gen
+    promote_full_mix = bool(beats_lookup and beats_base and no_forgetting)
     return {
+        "best_candidate_arm": cand_name,
         "promote_full_mix": promote_full_mix,
         "beats_lookup_only": beats_lookup,
+        "beats_base": beats_base,
         "zero_general_forgetting": no_forgetting,
         "axon_acc_gain_vs_lookup": axon_acc_gain,
         "axon_margin_gain_vs_lookup": axon_margin_gain,
+        "axon_margin_gain_vs_base": round(cand_margin - base_margin, 4),
         "general_forgetting_delta_full_vs_base": forgetting_delta_full,
         "general_forgetting_delta_coding_vs_base": forgetting_delta_coding,
     }
@@ -424,6 +522,102 @@ def _train_proxy_lora_arm(
     }
 
 
+def _train_proxy_dpo_arm(
+    base_model: Any,
+    tok: Any,
+    dev: Any,
+    dpo_pairs: list[dict[str, str]],
+    *,
+    steps: int = 36,
+    lr: float = 5e-5,
+    beta: float = 0.1,
+    sft_weight: float = 0.15,
+    grad_accum: int = 4,
+    rank: int = 8,
+    max_seq_len: int = 512,
+) -> tuple[Any, dict[str, Any]]:
+    """Train LoRA with exact reference-model DPO (zero extra VRAM via `disable_adapter()`) + light SFT anchor."""
+    import torch
+    import torch.nn.functional as F
+    from peft import LoraConfig, get_peft_model  # type: ignore
+
+    lora_cfg = LoraConfig(
+        r=rank,
+        lora_alpha=rank * 2,
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+    )
+    model = get_peft_model(base_model, lora_cfg)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+
+    def _encode_pair(prompt_txt: str, ans_txt: str) -> tuple[list[int], list[int]]:
+        pfx = (
+            "<|im_start|>system\n/no_think\nYou are a senior Axon/CERE systems engineer. Answer accurately and concisely.<|im_end|>\n"
+            f"<|im_start|>user\n{prompt_txt}<|im_end|>\n<|im_start|>assistant\n"
+        )
+        p_ids = tok.encode(pfx, add_special_tokens=False)
+        a_ids = tok.encode(ans_txt + "<|im_end|>", add_special_tokens=False)
+        max_a = max(16, min(len(a_ids), int(max_seq_len * 0.45)))
+        a_ids = a_ids[:max_a]
+        p_ids = p_ids[-(max(16, max_seq_len - len(a_ids))) :]
+        return p_ids, a_ids
+
+    def _seq_mean_logprob(m: Any, p_ids: list[int], a_ids: list[int]) -> Any:
+        ids = p_ids + a_ids
+        x = torch.tensor([ids[:-1]], dtype=torch.long, device=dev)
+        logits = m(input_ids=x).logits[0]
+        start = len(p_ids) - 1
+        lp = F.log_softmax(logits[start : start + len(a_ids)].float(), dim=-1)
+        idx = torch.tensor(a_ids, dtype=torch.long, device=dev)
+        tok_lp = lp[torch.arange(len(a_ids), device=dev), idx]
+        return tok_lp.mean()
+
+    # Precompute frozen reference log-probs once using disable_adapter() (zero extra VRAM)
+    model.eval()
+    cached_pairs: list[tuple[list[int], list[int], list[int], list[int], float, float]] = []
+    with torch.no_grad(), model.disable_adapter():
+        for pair in dpo_pairs:
+            pc, ac = _encode_pair(pair["prompt"], pair["chosen"])
+            pr, ar = _encode_pair(pair["prompt"], pair["rejected"])
+            ref_c = float(_seq_mean_logprob(model, pc, ac).item())
+            ref_r = float(_seq_mean_logprob(model, pr, ar).item())
+            cached_pairs.append((pc, ac, pr, ar, ref_c, ref_r))
+
+    model.train()
+    t0 = time.perf_counter()
+    losses: list[float] = []
+    n = max(len(cached_pairs), 1)
+    accum = max(1, int(grad_accum))
+    opt.zero_grad(set_to_none=True)
+    for step in range(steps):
+        pc, ac, pr, ar, ref_c, ref_r = cached_pairs[step % n]
+        pol_c = _seq_mean_logprob(model, pc, ac)
+        pol_r = _seq_mean_logprob(model, pr, ar)
+        # Scale by average token length ~16 so beta=0.1 matches sequence-level DPO dynamics cleanly
+        dpo_logit = beta * 16.0 * ((pol_c - ref_c) - (pol_r - ref_r))
+        dpo_loss = -F.logsigmoid(dpo_logit)
+        sft_loss = -pol_c
+        loss = dpo_loss + sft_weight * sft_loss
+        (loss / accum).backward()
+        losses.append(float(loss.detach()))
+        if (step + 1) % accum == 0 or (step + 1) == steps:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+    return model, {
+        "steps": steps,
+        "lr": lr,
+        "beta": beta,
+        "sft_weight": sft_weight,
+        "grad_accum": accum,
+        "dpo_pairs_pool": len(cached_pairs),
+        "final_loss": round(sum(losses[-6:]) / max(len(losses[-6:]), 1), 4),
+        "train_wall_s": round(time.perf_counter() - t0, 2),
+    }
+
+
 def run_4arm_ablation(
     *,
     base_model_dir: Path = DEFAULT_BASE_MODEL,
@@ -507,6 +701,19 @@ def run_4arm_ablation(
         if dev.type == "cuda":
             torch.cuda.empty_cache()
 
+    # Arm 4: Contrastive DPO + Replay (exact ref log-probs via PEFT disable_adapter, zero extra VRAM)
+    dpo_pairs = load_dpo_pairs()
+    bm_dpo = _load_fresh_base()
+    peft_dpo, dpo_stats = _train_proxy_dpo_arm(
+        bm_dpo, tok, dev, dpo_pairs, steps=steps_per_arm, lr=max(lr, 5e-5), grad_accum=grad_accum, rank=rank
+    )
+    sc_dpo = _score_model_on_probes(peft_dpo, tok, dev, EVAL_PROBES)
+    sc_dpo["train"] = dpo_stats
+    arm_scores["arm4_dpo_with_replay"] = sc_dpo
+    del peft_dpo, bm_dpo
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
     decision = evaluate_promotion_rule(arm_scores)
     report = {
         "schema": "axon.repo_lora_ablation/1",
@@ -534,7 +741,13 @@ def run_4arm_ablation(
         "| Arm | Overall Acc | Axon Buckets (1–3) Acc | Axon Mean Margin | General Canary (Bucket 4) Acc | General Margin |",
         "|---|---:|---:|---:|---:|---:|",
     ]
-    for arm_key in ("arm0_base", "arm1_lookup", "arm2_coding_no_replay", "arm3_full_with_replay"):
+    for arm_key in (
+        "arm0_base",
+        "arm1_lookup",
+        "arm2_coding_no_replay",
+        "arm3_full_with_replay",
+        "arm4_dpo_with_replay",
+    ):
         a = arm_scores[arm_key]
         md_lines.append(
             f"| `{arm_key}` | `{a['overall_acc']*100:.1f}%` | `{a['axon_buckets_acc']*100:.1f}%` | "
@@ -552,10 +765,10 @@ class _SelfTest(unittest.TestCase):
             buckets,
             {"repo_edit_repair", "contracts_build_matrix", "anti_pattern_traps", "general_canary"},
         )
-        # Arm 3 beats Arm 1 and preserves Bucket 4 -> promote
+        # Arm 3 beats Arm 1 and Base and preserves Bucket 4 -> promote
         ok_dec = evaluate_promotion_rule(
             {
-                "arm0_base": {"general_canary_acc": 1.0},
+                "arm0_base": {"general_canary_acc": 1.0, "axon_buckets_acc": 0.77, "axon_mean_margin": 0.45},
                 "arm1_lookup": {"axon_buckets_acc": 0.66, "axon_mean_margin": 0.4},
                 "arm2_coding_no_replay": {"general_canary_acc": 0.66, "axon_buckets_acc": 0.89, "axon_mean_margin": 1.1},
                 "arm3_full_with_replay": {"general_canary_acc": 1.0, "axon_buckets_acc": 1.0, "axon_mean_margin": 1.3},
@@ -563,6 +776,19 @@ class _SelfTest(unittest.TestCase):
         )
         self.assertTrue(ok_dec["promote_full_mix"])
         self.assertTrue(ok_dec["zero_general_forgetting"])
+        self.assertTrue(ok_dec["beats_base"])
+        # Arm 4 DPO wins when stronger than Arm 3
+        dpo_dec = evaluate_promotion_rule(
+            {
+                "arm0_base": {"general_canary_acc": 1.0, "axon_buckets_acc": 0.78, "axon_mean_margin": 0.48},
+                "arm1_lookup": {"axon_buckets_acc": 0.78, "axon_mean_margin": 0.46},
+                "arm2_coding_no_replay": {"general_canary_acc": 1.0},
+                "arm3_full_with_replay": {"general_canary_acc": 1.0, "axon_buckets_acc": 0.78, "axon_mean_margin": 0.45},
+                "arm4_dpo_with_replay": {"general_canary_acc": 1.0, "axon_buckets_acc": 0.89, "axon_mean_margin": 0.72},
+            }
+        )
+        self.assertEqual(dpo_dec["best_candidate_arm"], "arm4_dpo_with_replay")
+        self.assertTrue(dpo_dec["promote_full_mix"])
         # Forgetting on Bucket 4 -> block promotion fail-closed
         bad_dec = evaluate_promotion_rule(
             {

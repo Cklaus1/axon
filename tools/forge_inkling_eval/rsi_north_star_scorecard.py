@@ -35,6 +35,7 @@ DEFAULT_OUT_JSON = DEFAULT_FORGE_DIR / "telemetry" / "RSI_NORTH_STAR_SCORECARD.j
 DEFAULT_OUT_MD = DEFAULT_FORGE_DIR / "telemetry" / "RSI_NORTH_STAR_SCORECARD.md"
 DEFAULT_HISTORY_JSONL = DEFAULT_FORGE_DIR / "telemetry" / "rsi_north_star_history.jsonl"
 TRAINBENCH_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/TRAINBENCH_REPORT.json")
+SPEC_DECODE_BENCH_PATH = Path("/var/lib/axon-forge/telemetry/spec_decode_bench_latest.json")
 
 
 def _now_et() -> str:
@@ -68,6 +69,22 @@ def _parse_trainbench_report(report_path: Path = TRAINBENCH_REPORT_PATH) -> dict
         "training_speedup_kpi": speedup_vs_baseline,
         "current_median_tokens_per_s": current_median,
         "baseline_median_tokens_per_s": baseline_median,
+    }
+
+
+def _parse_spec_decode_bench(report_path: Path = SPEC_DECODE_BENCH_PATH) -> dict[str, Any]:
+    """Parse spec_decode_bench_latest.json and extract lossless speculative decoding KPIs."""
+    doc = _read_json(report_path)
+    if not isinstance(doc, dict):
+        return {"present": False}
+    return {
+        "present": True,
+        "wall_speedup_x": doc.get("wall_speedup_x"),
+        "spec_tok_s": doc.get("spec_tok_s") or doc.get("spec_nokv_tok_s"),
+        "baseline_kv_tok_s": doc.get("baseline_kv_tok_s"),
+        "target_forward_reduction_x": doc.get("target_forward_reduction_x"),
+        "draft_acceptance_rate": doc.get("draft_acceptance_rate"),
+        "wrong_acc": doc.get("wrong_acc"),
     }
 
 
@@ -392,12 +409,14 @@ def collect_north_star_scorecard(
     check_live_http: bool = True,
 ) -> dict[str, Any]:
     tb_path = trainbench_path if trainbench_path is not None else (forge_dir / "telemetry" / "TRAINBENCH_REPORT.json")
+    sd_path = forge_dir / "telemetry" / "spec_decode_bench_latest.json"
     kpis = {
         "compilebench": _compute_compilebench_kpi(compilebench_dir),
         "harnessbench": _compute_harnessbench_kpi(forge_dir),
         "local_resolution": _compute_local_resolution_kpi(forge_dir, check_live_http=check_live_http),
         "promotion_velocity": _compute_promotion_velocity_kpi(axon_repo, forge_dir),
         "trainbench_training_speedup": _parse_trainbench_report(tb_path),
+        "spec_decode": _parse_spec_decode_bench(sd_path),
     }
     trends = _compute_history_deltas(kpis, forge_dir / "telemetry" / "rsi_north_star_history.jsonl")
     return {
@@ -422,6 +441,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
     lr = k["local_resolution"]
     pv = k["promotion_velocity"]
     tb = k.get("trainbench_training_speedup") or {}
+    sd = k.get("spec_decode") or {}
     tr = card.get("trends_7d") or {}
     lines = [
         "# Axon & CERE RSI North-Star Weekly Compound Scorecard",
@@ -435,8 +455,13 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `{_fmt_delta(tr.get('local_resolution_delta_pct'), '%')}` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
         f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `{_fmt_delta(tr.get('commits_7d_delta'))}` | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
         f"| TrainBench Training Speedup KPI | `speedup_vs_baseline={tb.get('training_speedup_kpi')}`x `current_median={tb.get('current_median_tokens_per_s')}` tok/s | `{_fmt_delta(tr.get('trainbench_speedup_delta'), 'x')}` | `baseline_median={tb.get('baseline_median_tokens_per_s')}` tok/s |",
-        "",
     ]
+    if sd.get("present"):
+        lines.append(
+            f"| Speculative Decode Speedup KPI | `wall={sd.get('wall_speedup_x')}`x (`{sd.get('spec_tok_s')}` tok/s) | `—` | "
+            f"`fwd_red={sd.get('target_forward_reduction_x')}x` `accept={sd.get('draft_acceptance_rate')}` `WrongAcc==0: {sd.get('wrong_acc') == 0}` |"
+        )
+    lines.append("")
     return "\n".join(lines)
 
 

@@ -292,17 +292,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.execute and doc["queue"]:
         top = doc["queue"][0]
+        # Delegate fail-closed ephemeral git worktree isolation + clean apply-on-approve to axon_rsi_dispatch.py
         cmd = [
             sys.executable,
             str(Path(__file__).resolve().parent / "axon_rsi_dispatch.py"),
             "--repo",
             str(args.axon_repo),
+            "--worktree",
             "--best-of-n",
             str(args.best_of_n),
             "--test-cmd",
-            "cargo test -p axon-polyglot --lib",
+            "env PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin cargo test -p axon-polyglot --lib",
             "--task",
-            build_dispatch_task(top),
+            build_dispatch_task(top) + " NEVER pass GCC-only flags like -finline-limit or emit -emit-llvm into native .o archive files.",
         ]
         for tf in top["target_files"]:
             cmd.extend(["--file", tf])
