@@ -69,12 +69,90 @@ def verify_spec_step_exact(
     return emitted[:remaining_budget], accepted
 
 
+def _has_linear_attention_layers(past: Any) -> bool:
+    if past is None:
+        return False
+    return any(hasattr(lyr, "recurrent_states") for lyr in (getattr(past, "layers", None) or ()))
+
+
+def _clone_state_container(container: Any) -> Any:
+    if isinstance(container, dict):
+        return {k: (v.clone() if hasattr(v, "clone") else v) for k, v in container.items()}
+    if isinstance(container, list):
+        return [v.clone() if hasattr(v, "clone") else v for v in container]
+    return container.clone() if hasattr(container, "clone") else container
+
+
+def _restore_state_container(dst: Any, src: Any, *, in_place: bool) -> Any:
+    if isinstance(dst, dict) and isinstance(src, dict):
+        for k, v in src.items():
+            if in_place and k in dst and hasattr(dst[k], "copy_") and hasattr(v, "clone"):
+                dst[k].copy_(v)
+            else:
+                dst[k] = v.clone() if hasattr(v, "clone") else v
+        return dst
+    if isinstance(dst, list) and isinstance(src, list):
+        for idx, v in enumerate(src):
+            if in_place and idx < len(dst) and hasattr(dst[idx], "copy_") and hasattr(v, "clone"):
+                dst[idx].copy_(v)
+            elif idx < len(dst):
+                dst[idx] = v.clone() if hasattr(v, "clone") else v
+        return dst
+    if in_place and hasattr(dst, "copy_") and hasattr(src, "clone"):
+        dst.copy_(src)
+        return dst
+    return src.clone() if hasattr(src, "clone") else src
+
+
+def _snapshot_linear_states(past: Any) -> list[tuple[int, Any, Any, Any]]:
+    """Clone tiny GatedDeltaNet recurrent & conv states before a speculative verify step so rejected drafts roll back bit-exact."""
+    snap: list[tuple[int, Any, Any, Any]] = []
+    for idx, lyr in enumerate(getattr(past, "layers", None) or ()):
+        if hasattr(lyr, "recurrent_states") and hasattr(lyr, "conv_states"):
+            recs = _clone_state_container(lyr.recurrent_states)
+            convs = _clone_state_container(lyr.conv_states)
+            prevs = _clone_state_container(getattr(lyr, "has_previous_state", None))
+            snap.append((idx, recs, convs, prevs))
+    return snap
+
+
+def _restore_linear_states(past: Any, snap: list[tuple[int, Any, Any, Any]]) -> None:
+    layers = getattr(past, "layers", None) or ()
+    for idx, recs, convs, prevs in snap:
+        lyr = layers[idx]
+        lyr.recurrent_states = _restore_state_container(lyr.recurrent_states, recs, in_place=True)
+        lyr.conv_states = _restore_state_container(lyr.conv_states, convs, in_place=False)
+        if prevs is not None and hasattr(lyr, "has_previous_state"):
+            lyr.has_previous_state = _restore_state_container(lyr.has_previous_state, prevs, in_place=False)
+
+
+def _crop_attention_only(past: Any, tokens_to_remove: int) -> None:
+    """Crop attention KV layers by `-tokens_to_remove` (leaving restored linear states untouched)."""
+    if tokens_to_remove <= 0:
+        return
+    for lyr in getattr(past, "layers", None) or ():
+        if hasattr(lyr, "recurrent_states"):
+            continue
+        if hasattr(lyr, "crop"):
+            lyr.crop(-tokens_to_remove)
+
+
 def _crop_cache_if_supported(past: Any, cand_len: int, keep_len: int) -> Any:
-    """Safely truncate HF DynamicCache/HybridCache from `cand_len` back to `keep_len` (Transformers 5.x negative-delta API)."""
+    """Safely truncate pure-attention HF DynamicCache from `cand_len` back to `keep_len` (never corrupts linear recurrent states)."""
     if past is None:
         return None
     tokens_to_remove = int(cand_len) - int(keep_len)
     if tokens_to_remove < 0:
+        return None
+    if _has_linear_attention_layers(past):
+        # Hybrid GatedDeltaNet caches cannot crop recurrent_states via HF `.crop()`; only valid when 0 tokens removed!
+        if tokens_to_remove == 0:
+            if hasattr(past, "crop"):
+                try:
+                    past.crop(0)
+                except Exception:
+                    pass
+            return past
         return None
     is_v5_cache = hasattr(past, "activate_past_recording")
     if tokens_to_remove == 0 and not is_v5_cache:
@@ -150,15 +228,6 @@ def run_spec_decode_benchmark(
         draft_wall_s = 0.0
         kv_used = False
         past = None
-        if use_kv_verify:
-            try:
-                from transformers.cache_utils import DynamicCache  # type: ignore
-
-                past = DynamicCache(config=teacher.config)
-                if hasattr(past, "activate_past_recording"):
-                    past.activate_past_recording()
-            except Exception:
-                past = None
         cached_len = 0
         t0 = time.perf_counter()
         while ids.shape[1] < target_len:
@@ -181,27 +250,38 @@ def run_spec_decode_benchmark(
             draft_wall_s += time.perf_counter() - td0
 
             cand = torch.cat([ids] + drafted_t, dim=1)
+            linear_snap = None
+            used_incremental = False
             if use_kv_verify and past is not None and cached_len > 0 and cached_len == ids.shape[1] - 1:
-                # Verify only the last accepted token + cur_k drafted tokens using cached KV/DeltaNet prefix
+                # Snapshot tiny GatedDeltaNet recurrent/conv states before verify so rejected drafts roll back bit-exact
+                if _has_linear_attention_layers(past):
+                    linear_snap = _snapshot_linear_states(past)
                 verify_inp = cand[:, cached_len:]
                 out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
                 past = out.past_key_values
                 t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
                 kv_used = True
+                used_incremental = True
             else:
-                if use_kv_verify and past is None:
-                    try:
-                        from transformers.cache_utils import DynamicCache  # type: ignore
-
-                        past = DynamicCache(config=teacher.config)
-                        if hasattr(past, "activate_past_recording"):
-                            past.activate_past_recording()
-                    except Exception:
-                        past = None
-                out = teacher(input_ids=cand, past_key_values=past, use_cache=use_kv_verify)
-                past = out.past_key_values if use_kv_verify else None
-                base = ids.shape[1] - 1
-                t_preds = out.logits[:, base : base + cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                # Prefill prompt[:-1] cleanly first so `past` holds exact prefix state before speculative verify
+                if use_kv_verify and ids.shape[1] > 1:
+                    pref_out = teacher(input_ids=ids[:, :-1], use_cache=True)
+                    target_calls += 1
+                    past = pref_out.past_key_values
+                    cached_len = ids.shape[1] - 1
+                    if _has_linear_attention_layers(past):
+                        linear_snap = _snapshot_linear_states(past)
+                    verify_inp = cand[:, cached_len:]
+                    out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
+                    past = out.past_key_values
+                    t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                    kv_used = True
+                    used_incremental = True
+                else:
+                    out = teacher(input_ids=cand, use_cache=False)
+                    past = None
+                    base = ids.shape[1] - 1
+                    t_preds = out.logits[:, base : base + cur_k + 1, :].argmax(dim=-1)[0].tolist()
             target_calls += 1
 
             emitted, accepted = verify_spec_step_exact(drafted_ids, t_preds, rem)
@@ -210,11 +290,25 @@ def run_spec_decode_benchmark(
             new_t = torch.tensor([emitted], dtype=torch.long, device=dev)
             new_len = ids.shape[1] + len(emitted)
             ids = torch.cat([ids, new_t], dim=1)
-            if use_kv_verify and past is not None:
-                # Keep KV/linear cache strictly aligned to prefix before final newly emitted token
+            if use_kv_verify and past is not None and ids.shape[1] < target_len:
                 keep = new_len - 1
-                past = _crop_cache_if_supported(past, cand.shape[1], keep)
-                cached_len = keep if past is not None else 0
+                if used_incremental and linear_snap is not None:
+                    if keep == cand.shape[1]:
+                        # All drafted tokens accepted: recurrent + KV cache already exact at `keep`!
+                        cached_len = keep
+                    else:
+                        # Roll back recurrent/conv + attention KV to `cached_len`, then replay only accepted tokens
+                        _restore_linear_states(past, linear_snap)
+                        _crop_attention_only(past, cand.shape[1] - cached_len)
+                        replay_inp = ids[:, cached_len:keep]
+                        if replay_inp.shape[1] > 0:
+                            r_out = teacher(input_ids=replay_inp, past_key_values=past, use_cache=True)
+                            target_calls += 1
+                            past = r_out.past_key_values
+                        cached_len = keep
+                else:
+                    past = _crop_cache_if_supported(past, cand.shape[1], keep)
+                    cached_len = keep if past is not None else 0
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         return ids[:, :target_len], time.perf_counter() - t0, target_calls, acc_total, draft_total, draft_wall_s, kv_used
@@ -287,8 +381,9 @@ def run_spec_decode_benchmark(
         "peak_vram_mib": peak_vram,
         "rows": rows,
     }
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if report["wrong_acc"] == 0:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return report
 
 
@@ -345,6 +440,66 @@ class _SelfTest(unittest.TestCase):
         fc4 = _FakeV4Cache()
         self.assertIs(_crop_cache_if_supported(fc4, cand_len=20, keep_len=20), fc4)
         self.assertEqual(fc4.calls, [])
+
+        # Verify hybrid GatedDeltaNet linear state snapshot & bit-exact restore
+        class _FakeTensor:
+            def __init__(self, val: int) -> None:
+                self.val = val
+
+            def clone(self) -> "_FakeTensor":
+                return _FakeTensor(self.val)
+
+            def copy_(self, other: "_FakeTensor") -> None:
+                self.val = other.val
+
+        class _FakeLinLayer:
+            def __init__(self) -> None:
+                self.recurrent_states = {0: _FakeTensor(7)}
+                self.conv_states = {0: _FakeTensor(11)}
+                self.has_previous_state = {0: True}
+
+        class _FakeAttnLayer:
+            def __init__(self) -> None:
+                self.cropped: list[int] = []
+
+            def crop(self, n: int) -> None:
+                self.cropped.append(n)
+
+        class _FakeHybridCache:
+            def __init__(self) -> None:
+                self.layers = [_FakeLinLayer(), _FakeAttnLayer()]
+
+        hc = _FakeHybridCache()
+        self.assertTrue(_has_linear_attention_layers(hc))
+        snap = _snapshot_linear_states(hc)
+        hc.layers[0].recurrent_states[0].val = 999
+        hc.layers[0].conv_states[0].val = 888
+        _restore_linear_states(hc, snap)
+        _crop_attention_only(hc, 3)
+        self.assertEqual(hc.layers[0].recurrent_states[0].val, 7)
+        self.assertEqual(hc.layers[0].conv_states[0].val, 11)
+        self.assertEqual(hc.layers[1].cropped, [-3])
+
+        # Also verify bare-tensor / bare-bool state attributes roll back cleanly
+        class _BareLinLayer:
+            def __init__(self) -> None:
+                self.recurrent_states = _FakeTensor(3)
+                self.conv_states = _FakeTensor(5)
+                self.has_previous_state = False
+
+        class _BareCache:
+            def __init__(self) -> None:
+                self.layers = [_BareLinLayer()]
+
+        bc = _BareCache()
+        bsnap = _snapshot_linear_states(bc)
+        bc.layers[0].recurrent_states.val = 99
+        bc.layers[0].conv_states.val = 88
+        bc.layers[0].has_previous_state = True
+        _restore_linear_states(bc, bsnap)
+        self.assertEqual(bc.layers[0].recurrent_states.val, 3)
+        self.assertEqual(bc.layers[0].conv_states.val, 5)
+        self.assertFalse(bc.layers[0].has_previous_state)
 
 
 def main(argv: list[str] | None = None) -> int:
