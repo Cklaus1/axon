@@ -524,6 +524,7 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "samples": ((cal or {}).get("live_smallmodel_shadow") or {}).get("samples"),
             "ece": ((cal or {}).get("live_smallmodel_shadow") or {}).get("ece"),
             "brier_score": ((cal or {}).get("live_smallmodel_shadow") or {}).get("brier_score"),
+            "roc_auc": ((cal or {}).get("live_smallmodel_shadow") or {}).get("roc_auc"),
             "max_cov_2pct_risk": ((cal or {}).get("live_smallmodel_shadow") or {}).get("max_coverage_at_2pct_risk_pct"),
         },
         "edit_precision_bench": {
@@ -712,7 +713,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
     cal = k.get("calibration_bench") or {}
     if cal.get("present"):
         lines.append(
-            f"| CalibrationBench Epistemic KPI | `ECE={cal.get('ece')}` `Brier={cal.get('brier_score')}` | `—` | "
+            f"| CalibrationBench Epistemic KPI | `ECE={cal.get('ece')}` `Brier={cal.get('brier_score')}` `AUC={cal.get('roc_auc')}` | `—` | "
             f"`samples={cal.get('samples')}` `cov@<=2%risk={cal.get('max_cov_2pct_risk')}%` |"
         )
     edp = k.get("edit_precision_bench") or {}

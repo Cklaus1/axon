@@ -463,7 +463,8 @@ def _parse_fusen_mode_py(model_id: str) -> str:
 _DOMAIN_SYSTEMS_RE = re.compile(
     r"\b(?:compiler|llvm|rustc|axon|kernel|cuda|blackwell|sm120|nvfp4|security|exploit|vulnerability"
     r"|pentest|harness|micode|rsi|editswap|weightlab|loopgate|fusen|reverse[\s-]+engineering"
-    r"|syscall|ebpf|assembly|wasm)\b",
+    r"|syscall|ebpf|assembly|wasm|avx2|avx512|avx512f|simd|evex|zmm|microkernel|rdna|gfx1151"
+    r"|kfd|aql|cwsr|ssrf|injection|lto|raft|consensus|deadlock|cryptography|modular)\b",
     re.IGNORECASE,
 )
 _DOMAIN_WEB_RE = re.compile(
@@ -1768,7 +1769,9 @@ _LOOP_GEAR_FAILURE_RE = re.compile(
 )
 _LOOP_GEAR_CODING_HINT_RE = re.compile(
     r"(?:```|\.(?:py|rs|ts|tsx|js|jsx|cu|cuh|cpp|cc|h|hpp|go|java|sh|toml|yaml|json)\b|"
-    r"\b(?:implement|write|fix|debug|refactor|optimize|compile|build|test|parse|function|class|def|fn|struct|impl|sql|regex|algorithm)\b)",
+    r"\b(?:src|crates|tools|lib|bin|tests?)/|"
+    r"\b(?:implement|write|fix|debug|refactor|optimize|compile|build|test|parse|function|class|def|fn|struct|impl|sql|regex|algorithm"
+    r"|callers?|references?|usages?|grep|symbol|stacktrace|patch|diff|merge|rebase)\b)",
     re.I,
 )
 

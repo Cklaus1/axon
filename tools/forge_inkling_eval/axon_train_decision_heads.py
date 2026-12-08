@@ -110,6 +110,21 @@ def load_router_labeled_examples(
     return examples
 
 
+def _extract_reviewer_inference_text(raw_prompt: str) -> str:
+    """Strip static system-prompt boilerplate so training matches `shadow_prescreen_diff` input format."""
+    txt = raw_prompt or ""
+    low = txt.lower()
+    sum_idx = low.find("test summary:")
+    diff_idx = low.find("git diff:")
+    if diff_idx >= 0:
+        summary = ""
+        if 0 <= sum_idx < diff_idx:
+            summary = txt[sum_idx + len("test summary:") : diff_idx].strip()
+        diff_body = txt[diff_idx + len("git diff:") :].strip()
+        return f"summary: {summary[:400]}\ndiff:\n{diff_body[:1500]}"
+    return txt[:1900]
+
+
 def load_reviewer_labeled_examples(
     distill_path: Path = DEFAULT_DISTILL_PATH,
     repo_root: Path = DEFAULT_AXON_REPO,
@@ -123,31 +138,35 @@ def load_reviewer_labeled_examples(
             try:
                 d = json.loads(ln)
                 nv = str(d.get("neon_verdict") or "").upper()
-                prompt = str(d.get("prompt") or "")[:600]
+                sample = _extract_reviewer_inference_text(str(d.get("prompt") or ""))
+                if not sample.strip():
+                    continue
                 if nv == "CHANGES_REQUESTED":
-                    examples.append((prompt, 1))
+                    examples.append((sample, 1))
                 elif nv == "APPROVE":
-                    examples.append((prompt, 0))
+                    examples.append((sample, 0))
             except ValueError:
                 continue
-    # Supplement from clean repo snippets & real failure tasks without trivial prefix templates
-    tools_dir = repo_root / "tools" / "forge_inkling_eval"
-    if tools_dir.is_dir():
-        for p in sorted(tools_dir.glob("*.py"))[:20]:
-            try:
-                src = p.read_text(encoding="utf-8", errors="replace")[:350]
-                examples.append((src, 0))
-            except OSError:
-                continue
-    if DEFAULT_FAILURES_PATH.is_file():
-        for ln in DEFAULT_FAILURES_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[:25]:
-            if not ln.strip():
-                continue
-            try:
-                d = json.loads(ln)
-                examples.append((f"{d.get('description', '')}\n{str(d.get('signal', ''))[:240]}", 1))
-            except ValueError:
-                continue
+    # Only fall back to synthetic supplements when real Neon-labeled reviews are scarce (<20),
+    # preventing distribution-shift shortcuts between repo headers and diff prompts.
+    if len(examples) < 20:
+        tools_dir = repo_root / "tools" / "forge_inkling_eval"
+        if tools_dir.is_dir():
+            for p in sorted(tools_dir.glob("*.py"))[:20]:
+                try:
+                    src = p.read_text(encoding="utf-8", errors="replace")[:350]
+                    examples.append((f"summary: clean file\ndiff:\n{src}", 0))
+                except OSError:
+                    continue
+        if DEFAULT_FAILURES_PATH.is_file():
+            for ln in DEFAULT_FAILURES_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[:25]:
+                if not ln.strip():
+                    continue
+                try:
+                    d = json.loads(ln)
+                    examples.append((f"summary: failure\ndiff:\n{d.get('description', '')}\n{str(d.get('signal', ''))[:240]}", 1))
+                except ValueError:
+                    continue
     return examples
 
 
@@ -282,13 +301,39 @@ def train_decision_head_model(
 
     model.eval()
     with torch.no_grad():
-        va_logits = model.forward_decision(x_va)
-        va_probs = F.softmax(va_logits.float(), dim=-1)
+        va_logits = model.forward_decision(x_va).float()
+        va_probs = F.softmax(va_logits, dim=-1)
         p1 = va_probs[:, 1].cpu().tolist()
         preds = va_logits.argmax(dim=-1).cpu().tolist()
         y_true = y_va.cpu().tolist()
-        va_loss = round(float(F.cross_entropy(va_logits.float(), y_va, weight=class_w).item()), 5)
+        va_loss = round(float(F.cross_entropy(va_logits, y_va, weight=class_w).item()), 5)
 
+        # Fit post-hoc temperature scaling on validation logits to minimize NLL (calibration!)
+        best_temp = 1.0
+        best_nll = float("inf")
+        for step in range(5, 61):
+            t_cand = step / 10.0
+            nll = float(F.cross_entropy(va_logits / t_cand, y_va).item())
+            if nll < best_nll:
+                best_nll = nll
+                best_temp = t_cand
+        cal_probs = F.softmax(va_logits / best_temp, dim=-1)
+        p1_cal = cal_probs[:, 1].cpu().tolist()
+
+    def _ece(probs: list[float], ys: list[int], bins: int = 10) -> float:
+        n = len(probs)
+        if not n:
+            return 0.0
+        err = 0.0
+        for b in range(bins):
+            lo, hi = b / bins, (b + 1) / bins
+            bkt = [(p, y) for p, y in zip(probs, ys) if (lo <= p < hi) or (b == bins - 1 and p == 1.0)]
+            if bkt:
+                err += (len(bkt) / n) * abs(sum(y for _, y in bkt) / len(bkt) - sum(p for p, _ in bkt) / len(bkt))
+        return round(err, 4)
+
+    val_ece_raw = _ece(p1, y_true)
+    val_ece_cal = _ece(p1_cal, y_true)
     acc = round(sum(1 for a, b in zip(y_true, preds) if a == b) / float(len(y_true)), 5)
     f1 = compute_binary_f1(y_true, preds)
     auc = compute_binary_roc_auc(y_true, p1)
@@ -319,6 +364,9 @@ def train_decision_head_model(
         "val_accuracy": acc,
         "val_f1": f1,
         "val_roc_auc": auc,
+        "calibration_temperature": round(best_temp, 2),
+        "val_ece_raw": val_ece_raw,
+        "val_ece_calibrated": val_ece_cal,
         "warm_decision_ms": infer_ms,
         "generated_tokens": 0,
         "ts_et": _now_et(),

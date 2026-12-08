@@ -71,7 +71,8 @@ _GEMINI_MODEL_RE = re.compile(
 _DOMAIN_SYSTEMS_RE = re.compile(
     r"\b(?:compiler|llvm|rustc|axon|kernel|cuda|blackwell|sm120|nvfp4|security|exploit|vulnerability"
     r"|pentest|harness|micode|rsi|editswap|weightlab|loopgate|fusen|reverse[\s-]+engineering"
-    r"|syscall|ebpf|assembly|wasm)\b",
+    r"|syscall|ebpf|assembly|wasm|avx2|avx512|avx512f|simd|evex|zmm|microkernel|rdna|gfx1151"
+    r"|kfd|aql|cwsr|ssrf|injection|lto|raft|consensus|deadlock|cryptography|modular)\b",
     re.IGNORECASE,
 )
 _DOMAIN_WEB_RE = re.compile(
@@ -292,6 +293,10 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
         case 'a':
             if (wlen == 4 && eq_ci(w, "axon", 4)) return 1;
             if (wlen == 8 && eq_ci(w, "assembly", 8)) return 1;
+            if (wlen == 4 && eq_ci(w, "avx2", 4)) return 1;
+            if (wlen == 6 && eq_ci(w, "avx512", 6)) return 1;
+            if (wlen == 7 && eq_ci(w, "avx512f", 7)) return 1;
+            if (wlen == 3 && eq_ci(w, "aql", 3)) return 1;
             break;
         case 'b':
             if (wlen == 9 && eq_ci(w, "blackwell", 9)) return 1;
@@ -299,12 +304,16 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
         case 'c':
             if (wlen == 8 && eq_ci(w, "compiler", 8)) return 1;
             if (wlen == 4 && eq_ci(w, "cuda", 4)) return 1;
+            if (wlen == 4 && eq_ci(w, "cwsr", 4)) return 1;
+            if (wlen == 9 && eq_ci(w, "consensus", 9)) return 1;
+            if (wlen == 12 && eq_ci(w, "cryptography", 12)) return 1;
             if (!found_web) {
                 if (wlen == 3 && eq_ci(w, "css", 3)) found_web = 1;
                 else if (wlen == 4 && eq_ci(w, "crud", 4)) found_web = 1;
             }
             break;
         case 'd':
+            if (wlen == 8 && eq_ci(w, "deadlock", 8)) return 1;
             if (!found_web) {
                 if (wlen == 6 && eq_ci(w, "django", 6)) found_web = 1;
                 else if (wlen == 9 && eq_ci(w, "dashboard", 9)) found_web = 1;
@@ -314,6 +323,7 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
             if (wlen == 7 && eq_ci(w, "exploit", 7)) return 1;
             if (wlen == 8 && eq_ci(w, "editswap", 8)) return 1;
             if (wlen == 4 && eq_ci(w, "ebpf", 4)) return 1;
+            if (wlen == 4 && eq_ci(w, "evex", 4)) return 1;
             if (!found_web && wlen == 7 && eq_ci(w, "express", 7)) found_web = 1;
             break;
         case 'f':
@@ -323,16 +333,24 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
                 else if (wlen == 7 && eq_ci(w, "fastapi", 7)) found_web = 1;
             }
             break;
+        case 'g':
+            if (wlen == 7 && eq_ci(w, "gfx1151", 7)) return 1;
+            break;
         case 'h':
             if (wlen == 7 && eq_ci(w, "harness", 7)) return 1;
             if (!found_web && wlen == 4 && eq_ci(w, "html", 4)) found_web = 1;
             break;
+        case 'i':
+            if (wlen == 9 && eq_ci(w, "injection", 9)) return 1;
+            break;
         case 'k':
             if (wlen == 6 && eq_ci(w, "kernel", 6)) return 1;
+            if (wlen == 3 && eq_ci(w, "kfd", 3)) return 1;
             break;
         case 'l':
             if (wlen == 4 && eq_ci(w, "llvm", 4)) return 1;
             if (wlen == 8 && eq_ci(w, "loopgate", 8)) return 1;
+            if (wlen == 3 && eq_ci(w, "lto", 3)) return 1;
             if (!found_web && wlen == 7 && eq_ci(w, "landing", 7)) {
                 if (match_next_word_after_ws(s, len, wend, 0, "page", 4)) {
                     found_web = 1;
@@ -341,6 +359,8 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
             break;
         case 'm':
             if (wlen == 6 && eq_ci(w, "micode", 6)) return 1;
+            if (wlen == 11 && eq_ci(w, "microkernel", 11)) return 1;
+            if (wlen == 7 && eq_ci(w, "modular", 7)) return 1;
             break;
         case 'n':
             if (wlen == 5 && eq_ci(w, "nvfp4", 5)) return 1;
@@ -363,6 +383,8 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
         case 'r':
             if (wlen == 5 && eq_ci(w, "rustc", 5)) return 1;
             if (wlen == 3 && eq_ci(w, "rsi", 3)) return 1;
+            if (wlen == 4 && eq_ci(w, "rdna", 4)) return 1;
+            if (wlen == 4 && eq_ci(w, "raft", 4)) return 1;
             if (wlen == 7 && eq_ci(w, "reverse", 7)) {
                 if (match_next_word_after_ws(s, len, wend, 1, "engineering", 11)) {
                     return 1;
@@ -381,6 +403,8 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
             if (wlen == 5 && eq_ci(w, "sm120", 5)) return 1;
             if (wlen == 8 && eq_ci(w, "security", 8)) return 1;
             if (wlen == 7 && eq_ci(w, "syscall", 7)) return 1;
+            if (wlen == 4 && eq_ci(w, "simd", 4)) return 1;
+            if (wlen == 4 && eq_ci(w, "ssrf", 4)) return 1;
             if (!found_web) {
                 if (wlen == 6 && eq_ci(w, "svelte", 6)) found_web = 1;
                 else if (wlen == 3 && eq_ci(w, "sql", 3)) {
@@ -414,6 +438,9 @@ int32_t fusen_classify_domain_c(const uint8_t *s, size_t len) {
         case 'w':
             if (wlen == 9 && eq_ci(w, "weightlab", 9)) return 1;
             if (wlen == 4 && eq_ci(w, "wasm", 4)) return 1;
+            break;
+        case 'z':
+            if (wlen == 3 && eq_ci(w, "zmm", 3)) return 1;
             break;
         default:
             break;

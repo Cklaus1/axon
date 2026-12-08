@@ -295,12 +295,23 @@ def classify_content_decision(
     import torch
     import torch.nn.functional as F
 
+    temp = 1.0
+    try:
+        mpath = (served_dir / model_type).resolve() / "metrics.json"
+        if mpath.is_file():
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            t_raw = mdata.get("calibration_temperature")
+            if isinstance(t_raw, (int, float)) and not isinstance(t_raw, bool) and 0.25 <= float(t_raw) <= 10.0:
+                temp = float(t_raw)
+    except Exception:
+        temp = 1.0
+
     ids_list = encode_text_tokens(text, cfg, max_tokens=max_tokens) or [10]
     dev = torch.device(device)
     x = torch.tensor([ids_list], dtype=torch.long, device=dev)
     with torch.no_grad():
         logits = model.forward_decision(x)
-        probs = F.softmax(logits.float(), dim=-1)[0].tolist()
+        probs = F.softmax(logits.float() / temp, dim=-1)[0].tolist()
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     best_idx = int(max(range(len(probs)), key=lambda i: probs[i]))

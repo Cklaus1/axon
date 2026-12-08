@@ -26,14 +26,31 @@ def _now_et() -> str:
     return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def compute_roc_auc(samples: list[tuple[float, int]]) -> float | None:
+    """Exact binary ROC-AUC via Mann-Whitney U statistic."""
+    pos = [p for p, y in samples if y == 1]
+    neg = [p for p, y in samples if y == 0]
+    if not pos or not neg:
+        return None
+    wins = 0.0
+    for ps in pos:
+        for ns in neg:
+            if ps > ns:
+                wins += 1.0
+            elif ps == ns:
+                wins += 0.5
+    return round(wins / float(len(pos) * len(neg)), 4)
+
+
 def compute_calibration_metrics(samples: list[tuple[float, int]], num_bins: int = 10) -> dict[str, Any]:
-    """Compute ECE, Brier score, and optimal selective auto-approve threshold for (p_approve, y_true)."""
+    """Compute ECE, Brier score, ROC-AUC, and optimal selective auto-approve threshold for (p_approve, y_true)."""
     n = len(samples)
     if n == 0:
         return {
             "samples": 0,
             "brier_score": None,
             "ece": None,
+            "roc_auc": None,
             "max_coverage_at_2pct_risk_pct": None,
             "recommended_approve_threshold": None,
         }
@@ -69,6 +86,7 @@ def compute_calibration_metrics(samples: list[tuple[float, int]], num_bins: int 
         "samples": n,
         "brier_score": round(brier, 4),
         "ece": round(ece, 4),
+        "roc_auc": compute_roc_auc(samples),
         "max_coverage_at_2pct_risk_pct": round(best_cov * 100.0, 2),
         "recommended_approve_threshold": best_thr,
     }
@@ -154,7 +172,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             f"- **Updated (ET):** `{report['ts_et']}`",
             f"- **Calibration Math Canary:** `{'PASS' if report['canary']['pass'] else 'FAIL'}`",
-            f"- **Live SmallModel Shadow:** samples=`{live['samples']}` ECE=`{live['ece']}` Brier=`{live['brier_score']}` max_cov@<=2%risk=`{live['max_coverage_at_2pct_risk_pct']}%` thr=`{live['recommended_approve_threshold']}`",
+            f"- **Live SmallModel Shadow:** samples=`{live['samples']}` ECE=`{live['ece']}` Brier=`{live['brier_score']}` AUC=`{live.get('roc_auc')}` max_cov@<=2%risk=`{live['max_coverage_at_2pct_risk_pct']}%` thr=`{live['recommended_approve_threshold']}`",
             "",
         ]
     )

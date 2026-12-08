@@ -49,7 +49,8 @@ class TestRsiBenches(unittest.TestCase):
             out = Path(td)
             rep = rtrb.run_router_bench(routing_log=out / "none.jsonl", out_dir=out)
             self.assertTrue(rep["gate_pass"], rep)
-            self.assertGreaterEqual(rep["corpus"]["trivial_accuracy_pct"], 90.0)
+            self.assertEqual(rep["corpus"]["trivial_accuracy_pct"], 100.0)
+            self.assertEqual(rep["corpus"]["mean_counterfactual_regret"], 0.0)
             self.assertGreaterEqual(rep["payload_optimizers"]["total_reduction_pct"], 5.0)
             self.assertTrue((out / "ROUTER_BENCH_REPORT.json").is_file())
 
@@ -227,6 +228,7 @@ class TestRsiBenches(unittest.TestCase):
             rep = calb.run_calibration_bench(history_path=hist, out_dir=out)
             self.assertTrue(rep["gate_pass"], rep)
             self.assertEqual(rep["live_smallmodel_shadow"]["samples"], 3)
+            self.assertEqual(rep["live_smallmodel_shadow"]["roc_auc"], 1.0)
             self.assertLess(rep["live_smallmodel_shadow"]["ece"], 0.15)
             self.assertGreater(rep["live_smallmodel_shadow"]["max_coverage_at_2pct_risk_pct"], 50.0)
             self.assertTrue((out / "CALIBRATION_BENCH_REPORT.json").is_file())
