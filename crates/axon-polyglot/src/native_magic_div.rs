@@ -93,6 +93,47 @@ pub fn eval_signed_magic_div(x: i64, m: SignedMagic64) -> i64 {
 /// for input dividend in `RAX` and constant divisor `m.divisor`. Result returned in `RAX`.
 /// Clobbers `RAX, RCX, RDX, RDI` (never touches `RSI`, `RBX`, `R8..R15` — safe inside `CMOVcc`!).
 pub fn emit_signed_magic_div_mod(asm: &mut X86Asm, op: BinOp, m: SignedMagic64) {
+    // Fast path for Mersenne modulus `d = 2^31 - 1 = 0x7FFFFFFF` (`Mod` / `PyMod`):
+    // For any `0 <= x < 2^61`, two bit-folds `(x & M) + (x >> 31)` reduce `x` into `[0, M + 1]`
+    // in 6 cycles (vs 11 cycles for 128-bit `imul` + `imul d`), followed by a branchless `cmovae`
+    // conditional subtract. Negative `x` or `x >= 2^61` falls through to exact Granlund–Montgomery.
+    if matches!(op, BinOp::Mod | BinOp::PyMod) && m.divisor == 0x7FFF_FFFF {
+        asm.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
+        asm.shift_r64_imm8(5, Reg64::Rcx, 61); // shr rcx, 61 -> non-zero iff x < 0 or x >= 2^61
+        asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+        let jnz_slow = asm.jcc_rel32_placeholder(0x85);
+
+        // Fold 1: t = (x & 0x7fffffff) + (x >> 31), strictly < 3 * 2^30 < 2^32
+        asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+        asm.shift_r64_imm8(5, Reg64::Rdx, 31);
+        asm.alu_r64_imm32(4, Reg64::Rax, 0x7FFF_FFFF);
+        asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+
+        // Fold 2: r = (t & 0x7fffffff) + (t >> 31), strictly <= 2^31 = M + 1
+        asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+        asm.shift_r64_imm8(5, Reg64::Rdx, 31);
+        asm.alu_r64_imm32(4, Reg64::Rax, 0x7FFF_FFFF);
+        asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+
+        // Branchless reduce: if r >= M { r -= M }
+        asm.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
+        asm.sub_r64_imm32(Reg64::Rcx, 0x7FFF_FFFF);
+        asm.cmp_r64_imm32(Reg64::Rax, 0x7FFF_FFFF);
+        asm.cmovcc_r64_r64(0x43, Reg64::Rax, Reg64::Rcx); // cmovae rax, rcx
+        let jmp_done = asm.jmp_rel32_placeholder();
+
+        let slow_pos = asm.pos();
+        asm.patch_rel32(jnz_slow, slow_pos);
+        emit_signed_magic_div_mod_core(asm, op, m);
+        let done_pos = asm.pos();
+        asm.patch_rel32(jmp_done, done_pos);
+        return;
+    }
+
+    emit_signed_magic_div_mod_core(asm, op, m);
+}
+
+fn emit_signed_magic_div_mod_core(asm: &mut X86Asm, op: BinOp, m: SignedMagic64) {
     // Save original dividend `x` in RDI
     asm.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
     asm.mov_r64_imm64(Reg64::Rcx, m.multiplier as u64);
@@ -115,8 +156,14 @@ pub fn emit_signed_magic_div_mod(asm: &mut X86Asm, op: BinOp, m: SignedMagic64) 
         BinOp::Div => {}
         BinOp::Mod => {
             // rem = x - q * d
-            asm.mov_r64_imm64(Reg64::Rcx, m.divisor as u64);
-            asm.imul_r64_r64(Reg64::Rcx, Reg64::Rax);
+            if let Ok(d32) = i32::try_from(m.divisor) {
+                // Single-instruction `imul rcx, rax, imm32` (`48 69 C8 <imm32>`)
+                asm.emit(&[0x48, 0x69, 0xC8]);
+                asm.emit_i32(d32);
+            } else {
+                asm.mov_r64_imm64(Reg64::Rcx, m.divisor as u64);
+                asm.imul_r64_r64(Reg64::Rcx, Reg64::Rax);
+            }
             asm.mov_r64_r64(Reg64::Rax, Reg64::Rdi);
             asm.sub_r64_r64(Reg64::Rax, Reg64::Rcx);
         }
