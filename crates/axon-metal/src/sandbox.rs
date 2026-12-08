@@ -219,9 +219,15 @@ impl VerifiedSandbox {
 
     /// Execute a verified 3-argument `fn(gp<i64|u64>, gp<i64|u64>, gp<i64|u64>) -> i64|u64` inside the sandbox.
     pub fn call_i64_3(&self, fn_name: &str, a0: i64, a1: i64, a2: i64) -> Result<i64> {
+        let f = self.get_i64_3_fn(fn_name)?;
+        Ok(f(a0, a1, a2))
+    }
+
+    /// Resolve a signature-verified 3-argument function pointer for tight ABBA benchmarking loops.
+    pub fn get_i64_3_fn(&self, fn_name: &str) -> Result<extern "C" fn(i64, i64, i64) -> i64> {
         self.require_sig(fn_name, 3)?;
         let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { self.jit.get_fn(fn_name)? };
-        Ok(f(a0, a1, a2))
+        Ok(f)
     }
 }
 

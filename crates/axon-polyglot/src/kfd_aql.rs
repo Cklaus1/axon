@@ -930,17 +930,11 @@ impl KfdAqlDevice {
         }
         let ring_bytes = ring_packets * std::mem::size_of::<HsaKernelDispatchPacket>();
         // Match verified Linux 7.0 GFX11 (`gfx1151`) ROCr/KFD queue BO layout:
-        //  - AQL ring: USERPTR (0xd6000004) or GTT coherent executable
-        //  - wptr/rptr page: dedicated GTT BO (`0x96000002`), wptr at +0x38, rptr at +0x80
+        //  - AQL ring: 2x-aliased GTT (`KFD_GFX11_AQL_RING_BO_FLAGS`, `AQL_QUEUE_MEM`)
+        //  - wptr/rptr page: dedicated GTT BO (`KFD_GFX11_MES_WPTR_BO_FLAGS`), wptr at +0x38, rptr at +0x80
         //  - EOP buffer: VRAM executable (`0xd0000001`), CWSR: GTT (`0x90000002`)
         //  - Doorbell BO: allocated & GPUVM-mapped (`0x94000008`) after CREATE_QUEUE!
-        let ring_flags = KFD_IOC_ALLOC_MEM_FLAGS_USERPTR
-            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
-            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
-            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
-        let ring_bo = self.alloc_userptr_bo(ring_bytes, ring_flags)?;
+        let ring_bo = self.alloc_mapped_bo(ring_bytes, KFD_GFX11_AQL_RING_BO_FLAGS, true)?;
         let wptr_rptr_bo = self.alloc_mapped_bo(4096, KFD_GFX11_MES_WPTR_BO_FLAGS, false)?;
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -1258,6 +1252,7 @@ impl KfdAqlQueue {
         );
         let wptr = &*((self.wptr_rptr_bo.va_addr + 0x38) as *const AtomicU64);
         let rptr = &*((self.wptr_rptr_bo.va_addr + 0x80) as *const AtomicU64);
+        let use_mes_wptr_doorbell = self.gfx_target_version >= 110_000;
         let idx = submit_aql_packet_and_ring_doorbell_with_mode(
             self.ring_bo.as_mut_ptr::<HsaKernelDispatchPacket>(),
             self.ring_packets,
@@ -1265,7 +1260,7 @@ impl KfdAqlQueue {
             rptr,
             self.doorbell_reg,
             &pkt,
-            false,
+            use_mes_wptr_doorbell,
         )?;
         let t0 = std::time::Instant::now();
         while sig.value.load(Ordering::Acquire) > 0 {

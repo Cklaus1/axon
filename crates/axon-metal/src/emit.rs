@@ -697,13 +697,33 @@ pub fn emit_metal_ptx(
             ptx.push_str(&format!("    .param {ptx_ty} param_{}{comma}\n", p.name));
         }
         ptx.push_str(") {\n");
-        ptx.push_str("    .reg .u32 %tid, %ctaid, %ntid;\n");
-        ptx.push_str("    .reg .u64 %gid;\n");
-        ptx.push_str("    mov.u32 %tid, %tid.x;\n");
-        ptx.push_str("    mov.u32 %ctaid, %ctaid.x;\n");
-        ptx.push_str("    mov.u32 %ntid, %ntid.x;\n");
-        ptx.push_str("    mad.wide.u32 %gid, %ctaid, %ntid, %tid;\n");
-        emit_ptx_notes(&k.body, &mut ptx);
+        ptx.push_str("    .reg .pred %p_mask;\n");
+        ptx.push_str("    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n");
+        ptx.push_str("    .reg .u64 %gid, %tid64, %addr_tmp;\n");
+        let mut ptx_reg_types: HashMap<String, &'static str> = HashMap::new();
+        for p in &k.params {
+            let ptx_ty = match p.ty.strip_secret() {
+                crate::ir::MetalType::Scalar(crate::ir::ScalarType::F64) => ".f64",
+                crate::ir::MetalType::Scalar(crate::ir::ScalarType::F32) => ".f32",
+                crate::ir::MetalType::Scalar(crate::ir::ScalarType::U32 | crate::ir::ScalarType::I32) => ".u32",
+                _ => ".u64",
+            };
+            ptx_reg_types.insert(p.name.clone(), ptx_ty);
+            ptx.push_str(&format!("    .reg {ptx_ty} %v_{};\n", p.name));
+        }
+        collect_ptx_vreg_decls(&k.body, &mut ptx_reg_types, &mut ptx);
+        for p in &k.params {
+            let ptx_ty = ptx_reg_types[&p.name];
+            ptx.push_str(&format!("    ld.param{ptx_ty} %v_{}, [param_{}];\n", p.name, p.name));
+        }
+        ptx.push_str("    mov.u32 %r_tid, %tid.x;\n");
+        ptx.push_str("    mov.u32 %r_ctaid, %ctaid.x;\n");
+        ptx.push_str("    mov.u32 %r_ntid, %ntid.x;\n");
+        ptx.push_str("    cvt.u64.u32 %tid64, %r_tid;\n");
+        ptx.push_str("    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n");
+        let mut cmp_preds: HashMap<String, (CmpOp, String, String)> = HashMap::new();
+        emit_ptx_body(&k.body, &ptx_reg_types, &mut cmp_preds, &mut ptx);
+        ptx.push_str("L_EXIT:\n");
         ptx.push_str("    ret;\n}\n\n");
     }
 
@@ -719,7 +739,57 @@ pub fn emit_metal_ptx(
     })
 }
 
-fn emit_ptx_notes(nodes: &[MetalNode], ptx: &mut String) {
+fn metal_ty_to_ptx(ty: Option<&crate::ir::MetalType>) -> &'static str {
+    match ty.map(|t| t.strip_secret()) {
+        Some(crate::ir::MetalType::Scalar(crate::ir::ScalarType::F64)) => ".f64",
+        Some(crate::ir::MetalType::Scalar(crate::ir::ScalarType::F32)) => ".f32",
+        Some(crate::ir::MetalType::Scalar(crate::ir::ScalarType::U32 | crate::ir::ScalarType::I32)) => ".u32",
+        _ => ".u64",
+    }
+}
+
+fn collect_ptx_vreg_decls(
+    nodes: &[MetalNode],
+    reg_types: &mut HashMap<String, &'static str>,
+    ptx: &mut String,
+) {
+    for n in nodes {
+        match &n.op {
+            MetalOp::GidX
+            | MetalOp::IndexBytes { .. }
+            | MetalOp::Load { .. }
+            | MetalOp::Fma { .. }
+            | MetalOp::Add { .. }
+            | MetalOp::Sub { .. }
+            | MetalOp::Mul { .. } => {
+                if !reg_types.contains_key(&n.id) {
+                    let pty = metal_ty_to_ptx(n.ty.as_ref());
+                    reg_types.insert(n.id.clone(), pty);
+                    ptx.push_str(&format!("    .reg {pty} %v_{};\n", n.id));
+                }
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                collect_ptx_vreg_decls(body, reg_types, ptx);
+                collect_ptx_vreg_decls(else_body, reg_types, ptx);
+            }
+            MetalOp::If { then_body, else_body, .. } => {
+                collect_ptx_vreg_decls(then_body, reg_types, ptx);
+                collect_ptx_vreg_decls(else_body, reg_types, ptx);
+            }
+            MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+                collect_ptx_vreg_decls(body, reg_types, ptx);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_ptx_body(
+    nodes: &[MetalNode],
+    reg_types: &HashMap<String, &'static str>,
+    cmp_preds: &mut HashMap<String, (CmpOp, String, String)>,
+    ptx: &mut String,
+) {
     for n in nodes {
         if let Some(sc) = &n.sched {
             ptx.push_str(&format!(
@@ -728,6 +798,55 @@ fn emit_ptx_notes(nodes: &[MetalNode], ptx: &mut String) {
             ));
         }
         match &n.op {
+            MetalOp::GidX => {
+                ptx.push_str(&format!("    mov.u64 %v_{}, %gid;\n", n.id));
+            }
+            MetalOp::Cmp { pred, lhs, rhs } => {
+                cmp_preds.insert(n.id.clone(), (*pred, lhs.clone(), rhs.clone()));
+            }
+            MetalOp::IndexBytes { idx, elem } => {
+                let shift = match elem.byte_size() {
+                    8 => 3,
+                    4 => 2,
+                    2 => 1,
+                    _ => 0,
+                };
+                if shift == 0 {
+                    ptx.push_str(&format!("    mov.u64 %v_{}, %v_{idx};\n", n.id));
+                } else {
+                    ptx.push_str(&format!("    shl.b64 %v_{}, %v_{idx}, {shift};\n", n.id));
+                }
+            }
+            MetalOp::Load { base, byte_off, .. } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f32");
+                ptx.push_str(&format!("    add.u64 %addr_tmp, %v_{base}, %v_{byte_off};\n"));
+                ptx.push_str(&format!("    ld.global{pty} %v_{}, [%addr_tmp];\n", n.id));
+            }
+            MetalOp::Store { base, byte_off, val, .. } => {
+                let pty = reg_types.get(val).copied().unwrap_or(".f32");
+                ptx.push_str(&format!("    add.u64 %addr_tmp, %v_{base}, %v_{byte_off};\n"));
+                ptx.push_str(&format!("    st.global{pty} [%addr_tmp], %v_{val};\n"));
+            }
+            MetalOp::Fma { a, b, c } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f32");
+                ptx.push_str(&format!("    fma.rn{pty} %v_{}, %v_{a}, %v_{b}, %v_{c};\n", n.id));
+            }
+            MetalOp::Add { lhs, rhs } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f32");
+                ptx.push_str(&format!("    add{pty} %v_{}, %v_{lhs}, %v_{rhs};\n", n.id));
+            }
+            MetalOp::Sub { lhs, rhs } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f32");
+                ptx.push_str(&format!("    sub{pty} %v_{}, %v_{lhs}, %v_{rhs};\n", n.id));
+            }
+            MetalOp::Mul { lhs, rhs } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f32");
+                if pty == ".f32" || pty == ".f64" {
+                    ptx.push_str(&format!("    mul{pty} %v_{}, %v_{lhs}, %v_{rhs};\n", n.id));
+                } else {
+                    ptx.push_str(&format!("    mul.lo{pty} %v_{}, %v_{lhs}, %v_{rhs};\n", n.id));
+                }
+            }
             MetalOp::FenceProxyAsync { .. } => {
                 ptx.push_str("    fence.proxy.async.shared::cta;\n");
             }
@@ -742,16 +861,20 @@ fn emit_ptx_notes(nodes: &[MetalNode], ptx: &mut String) {
             MetalOp::MmaSync { .. } => {
                 ptx.push_str("    // mma.sync.aligned.m16n8k16\n");
             }
-            MetalOp::Mask { body, else_body, .. } => {
-                emit_ptx_notes(body, ptx);
-                emit_ptx_notes(else_body, ptx);
+            MetalOp::Mask { cond, body, else_body } => {
+                if let Some((CmpOp::Lt, lhs, rhs)) = cmp_preds.get(cond) {
+                    ptx.push_str(&format!("    setp.ge.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
+                    ptx.push_str("    @%p_mask bra L_EXIT;\n");
+                }
+                emit_ptx_body(body, reg_types, cmp_preds, ptx);
+                emit_ptx_body(else_body, reg_types, cmp_preds, ptx);
             }
             MetalOp::If { then_body, else_body, .. } => {
-                emit_ptx_notes(then_body, ptx);
-                emit_ptx_notes(else_body, ptx);
+                emit_ptx_body(then_body, reg_types, cmp_preds, ptx);
+                emit_ptx_body(else_body, reg_types, cmp_preds, ptx);
             }
             MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
-                emit_ptx_notes(body, ptx);
+                emit_ptx_body(body, reg_types, cmp_preds, ptx);
             }
             _ => {}
         }

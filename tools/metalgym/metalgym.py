@@ -48,7 +48,7 @@ class MetalGymEnv:
         )
         return json.loads(res.stdout)
 
-    def step(self, task_id: str, candidate_metal_src: str) -> dict[str, Any]:
+    def step(self, task_id: str, candidate_metal_src: str, *, live_gpu0: bool = False) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="metalgym_") as td:
             cand_path = os.path.join(td, "candidate.metal")
             with open(cand_path, "w", encoding="utf-8") as f:
@@ -68,7 +68,29 @@ class MetalGymEnv:
                 text=True,
                 check=True,
             )
-            return json.loads(res.stdout)
+            out = json.loads(res.stdout)
+            if live_gpu0 and out.get("passed_v1_v15") and task_id in ("saxpy_sm120", "rmsnorm_scale_sm120"):
+                emit_p = subprocess.run(
+                    [self.metal_bin, "emit", "--target", "sm_120", cand_path],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                emitted = json.loads(emit_p.stdout)
+                entry_fn = (emitted.get("kernels") or [task_id])[0]
+                import gpu0_sm120_bench  # noqa: PLC0415
+
+                gpu_rep = gpu0_sm120_bench.bench_sm120_fma_kernel(emitted["ptx_text"], entry_fn)
+                out["gpu0_live"] = gpu_rep
+                out["wrong_acc"] = int(gpu_rep["wrong_acc"])
+                if gpu_rep["wrong_acc"] != 0:
+                    out["reward"] = 0.20
+                else:
+                    # Reward live GPU 0 execution + effective bandwidth bonus (up to +0.35 across 0..2000 GB/s)
+                    bw = float(gpu_rep.get("effective_bw_gb_s", 0.0))
+                    bw_bonus = min(0.35, max(0.0, bw / 2500.0))
+                    out["reward"] = round(0.85 + bw_bonus, 4)
+            return out
 
     def harvest_dpo(self, out_jsonl: str | None = None, rounds: int = 3) -> dict[str, Any]:
         cmd = [

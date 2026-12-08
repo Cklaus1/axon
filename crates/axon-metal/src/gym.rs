@@ -8,6 +8,7 @@
 //!   - `+clamp(0.30 * log2(speedup_x), -0.10, 0.50)` : interleaved hardware ABBA speedup bonus!
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +87,75 @@ fn affine_mix_ct(x: gp<i64> @reg(rdi)) -> gp<i64> {
             .into(),
         },
         GymTaskSpec {
+            id: "spec_decode_accept_ct_x86".into(),
+            target: TargetArch::X86_64,
+            entry_fn: "spec_decode_accept_step".into(),
+            description: "V15 constant-time branchless speculative-decoding rejection-sampling step: (u * q <= p) ? 1 : 0".into(),
+            require_constant_time: true,
+            starter_metal_src: crate::rsi_kernels::SPEC_DECODE_ACCEPT_METAL_SRC.trim().into(),
+        },
+        GymTaskSpec {
+            id: "swiglu_gate_approx_x86".into(),
+            target: TargetArch::X86_64,
+            entry_fn: "swiglu_gate_q8".into(),
+            description: "Branchless fixed-point SwiGLU/ReLU-squared gate: max(0, x) * ((x >> 1) + 1)".into(),
+            require_constant_time: false,
+            starter_metal_src: r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = true, refines = swiglu_gate_q8)
+fn swiglu_gate_q8(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let zero: gp<i64> = 0;
+    let sign: gp<i64> = shr(x, 63);
+    let non_neg = test_zero(sign, 1);
+    let relu_x: gp<i64> = select(non_neg, x, zero);
+    let half: gp<i64> = sar(x, 1);
+    let one: gp<i64> = 1;
+    let scale: gp<i64> = add(half, one);
+    let out: gp<i64> = mul(relu_x, scale);
+    return out;
+}
+"#
+            .trim()
+            .into(),
+        },
+        GymTaskSpec {
+            id: "topk_threshold_ct_x86".into(),
+            target: TargetArch::X86_64,
+            entry_fn: "topk_sae_gate_ct".into(),
+            description: "V15 constant-time TopK-SAE activation gate: (x >= 16) ? x : 0 using branchless CMOV".into(),
+            require_constant_time: true,
+            starter_metal_src: r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], constant_time = true, no_frame = true, refines = topk_sae_gate)
+fn topk_sae_gate_ct(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let thresh: gp<i64> = 16;
+    let zero: gp<i64> = 0;
+    let diff: gp<i64> = sub(x, thresh);
+    let sign: gp<i64> = shr(diff, 63);
+    let keep = test_zero(sign, 1);
+    let out: gp<i64> = select(keep, x, zero);
+    return out;
+}
+"#
+            .trim()
+            .into(),
+        },
+        GymTaskSpec {
+            id: "lora_rank_scale_x86".into(),
+            target: TargetArch::X86_64,
+            entry_fn: "lora_scale_step".into(),
+            description: "Fixed-point LoRA residual scale (alpha/rank = 2): (x * 9 + 4) >> 2 using LEA + SAR".into(),
+            require_constant_time: false,
+            starter_metal_src: r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true, refines = lora_scale_step)
+fn lora_scale_step(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let scaled: gp<i64> = lea_affine(x, 9, 4);
+    let out: gp<i64> = sar(scaled, 2);
+    return out;
+}
+"#
+            .trim()
+            .into(),
+        },
+        GymTaskSpec {
             id: "evo_daxpy_gfx1151".into(),
             target: TargetArch::Gfx1151,
             entry_fn: "evo_daxpy_metal".into(),
@@ -101,6 +171,30 @@ kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @ker
         let (yv, t1) = load.global.async<f64>(y, off);
         await(t0, t1);
         let out: vgpr<f64> = fma<f64>(a, xv, yv);
+        let t_st = store.global<f64>(y, off, out);
+        await(t_st);
+    }
+}
+"#
+            .trim()
+            .into(),
+        },
+        GymTaskSpec {
+            id: "evo_rmsnorm_sq_gfx1151".into(),
+            target: TargetArch::Gfx1151,
+            entry_fn: "evo_rmsnorm_sq_metal".into(),
+            description: "Zero-ROCm AMD RDNA 3.5 RMSNorm square-and-scale kernel with 64-bit offsets and vscnt store drain".into(),
+            require_constant_time: false,
+            starter_metal_src: r#"
+@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32, vgpr_limit = 24, machine = "evo_strix_halo_gfx1151")
+kernel evo_rmsnorm_sq_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8), inv_rms: sgpr<f64> @kernarg(16), n: sgpr<u64> @kernarg(24)) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f64>(gid);
+        let (xv, t0) = load.global.async<f64>(x, off);
+        let (yv, t1) = load.global.async<f64>(y, off);
+        await(t0, t1);
+        let out: vgpr<f64> = fma<f64>(inv_rms, xv, yv);
         let t_st = store.global<f64>(y, off, out);
         await(t_st);
     }
@@ -129,6 +223,33 @@ kernel saxpy_sm120(x: ptr<global, f32>, y: ptr<global, f32>, a: sgpr<f32>, n: sg
         sched(stall = 6, yield_hint = false)
         let out: vgpr<f32> = fma<f32>(a, xv, yv);
         let t_st = store.global<f32>(y, off, out);
+        await(t_st);
+    }
+}
+"#
+            .trim()
+            .into(),
+        },
+        GymTaskSpec {
+            id: "rmsnorm_scale_sm120".into(),
+            target: TargetArch::Sm120,
+            entry_fn: "rmsnorm_scale_sm120".into(),
+            description: "Workstation Blackwell sm_120 RMSNorm affine scale kernel with SASS sched(...) and V13 no-TMEM guarantee".into(),
+            require_constant_time: false,
+            starter_metal_src: r#"
+@metal(target = "sm_120", abi = "sass_kernel", wave = 32, machine = "rtx_pro_6000_sm120")
+kernel rmsnorm_scale_sm120(x: ptr<global, f32>, w: ptr<global, f32>, inv_rms: sgpr<f32>, n: sgpr<u64>) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f32>(gid);
+        sched(stall = 1, wr_bar = 0)
+        let (xv, t0) = load.global.async<f32>(x, off);
+        sched(stall = 1, wr_bar = 1)
+        let (wv, t1) = load.global.async<f32>(w, off);
+        await(t0, t1);
+        sched(stall = 6, yield_hint = false)
+        let out: vgpr<f32> = fma<f32>(inv_rms, xv, wv);
+        let t_st = store.global<f32>(w, off, out);
         await(t_st);
     }
 }
@@ -228,6 +349,90 @@ pub fn evaluate_gym_submission(
                 }
             };
             let emitted_code_bytes = sb.emission.artifact.code.len();
+            if task_id == "spec_decode_accept_ct_x86" {
+                let mut wrong = 0usize;
+                let cases = [
+                    (0i64, 10i64, 0i64),
+                    (100, 500, 50_000),
+                    (101, 500, 50_000),
+                    (500, 500, 250_000),
+                    (999, 1000, 500_000),
+                    (1000, 1000, 1_000_000),
+                ];
+                for &(u, q, p) in &cases {
+                    let want = if u.wrapping_mul(q) <= p { 1i64 } else { 0i64 };
+                    match sb.call_i64_3(&task.entry_fn, u, q, p) {
+                        Ok(got) if got == want => {}
+                        _ => wrong += 1,
+                    }
+                }
+                if wrong != 0 {
+                    return GymStepResult {
+                        schema: "axon.metalgym.step/1".into(),
+                        task_id: task_id.to_string(),
+                        parsed_ok: true,
+                        passed_v1_v15: true,
+                        wrong_acc: wrong,
+                        speedup_x: 0.0,
+                        reward: 0.20,
+                        code_bytes: emitted_code_bytes,
+                        diagnostics: Vec::new(),
+                        error: Some(format!("spec_decode_accept_step WrongAcc={wrong}")),
+                        external_tools_invoked: Vec::new(),
+                    };
+                }
+                let iters = bench_iters.max(1000);
+                #[inline(never)]
+                fn ref_spec_decode(u: i64, q: i64, p: i64) -> i64 {
+                    i64::from(u.wrapping_mul(q) <= p)
+                }
+                let run_ref = |sink: &mut i64| -> u64 {
+                    let t0 = Instant::now();
+                    let mut acc = 0i64;
+                    for i in 0..iters {
+                        let u = (i % 1000) as i64;
+                        acc ^= ref_spec_decode(std::hint::black_box(u), 500, 250_000);
+                    }
+                    *sink ^= acc;
+                    t0.elapsed().as_nanos() as u64
+                };
+                let jit_fn = sb.get_i64_3_fn(&task.entry_fn).ok();
+                let run_jit = |sink: &mut i64| -> u64 {
+                    let Some(f) = jit_fn else {
+                        return u64::MAX;
+                    };
+                    let t0 = Instant::now();
+                    let mut acc = 0i64;
+                    for i in 0..iters {
+                        let u = (i % 1000) as i64;
+                        acc ^= f(std::hint::black_box(u), 500, 250_000);
+                    }
+                    *sink ^= acc;
+                    t0.elapsed().as_nanos() as u64
+                };
+                let mut sink = 0i64;
+                let a1 = run_ref(&mut sink);
+                let b1 = run_jit(&mut sink);
+                let b2 = run_jit(&mut sink);
+                let a2 = run_ref(&mut sink);
+                std::hint::black_box(sink);
+                let speedup_x = ((a1 + a2).max(1) as f64) / ((b1 + b2).max(1) as f64);
+                let bonus = (0.30 * speedup_x.max(0.05).log2()).clamp(-0.10, 0.50);
+                let reward = (0.70 + bonus).clamp(0.25, 1.20);
+                return GymStepResult {
+                    schema: "axon.metalgym.step/1".into(),
+                    task_id: task_id.to_string(),
+                    parsed_ok: true,
+                    passed_v1_v15: true,
+                    wrong_acc: 0,
+                    speedup_x: (speedup_x * 1000.0).round() / 1000.0,
+                    reward: (reward * 10000.0).round() / 10000.0,
+                    code_bytes: emitted_code_bytes,
+                    diagnostics: Vec::new(),
+                    error: None,
+                    external_tools_invoked: sb.emission.artifact.external_tools_invoked.clone(),
+                };
+            }
             let ref_fn: fn(i64) -> i64 = match task_id {
                 "collatz_step_x86" => |x| {
                     if (x & 1) == 0 {
@@ -240,6 +445,12 @@ pub fn evaluate_gym_submission(
                     let y = x.wrapping_mul(5).wrapping_add(11);
                     y.wrapping_add(y >> 3)
                 },
+                "swiglu_gate_approx_x86" => |x| {
+                    let relu = if x >= 0 { x } else { 0 };
+                    relu.wrapping_mul((x >> 1).wrapping_add(1))
+                },
+                "topk_threshold_ct_x86" => |x| if x >= 16 { x } else { 0 },
+                "lora_rank_scale_x86" => |x| x.wrapping_mul(9).wrapping_add(4) >> 2,
                 _ => |x| x,
             };
             match promote_refines_i64_x86_64(

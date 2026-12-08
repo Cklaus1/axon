@@ -9,6 +9,7 @@
 pub mod emit;
 pub mod error;
 pub mod evolve;
+pub mod ffi;
 pub mod gym;
 pub mod ir;
 pub mod layout;
@@ -417,5 +418,42 @@ kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @ker
         let shaped = evaluate_gym_submission("evo_daxpy_gfx1151", bad_v4_src, 100);
         assert!(shaped.parsed_ok && !shaped.passed_v1_v15);
         assert!(shaped.reward > 0.05 && shaped.reward < 0.25);
+
+        // 5. Wave-2 checks: 10 MetalGym v2 tasks, C-ABI FFI kernels, and pow2->shift + shift+add->LEA rewrites
+        assert_eq!(builtin_gym_tasks().len(), 10);
+        assert_eq!(ffi::axon_metal_rsi_ready(), 1);
+        assert_eq!(ffi::axon_metal_spec_decode_accept_ct(100, 500, 50_000), 1);
+        assert_eq!(ffi::axon_metal_spec_decode_accept_ct(101, 500, 50_000), 0);
+        let w = [0.25f64, -0.5, 0.75, 1.0];
+        let h = [1.0f64, 2.0, 3.0, 4.0];
+        let mut logits = [0.0f64; 1];
+        let bias = [0.1f64];
+        unsafe {
+            assert_eq!(
+                ffi::axon_metal_linear_logits_f64(w.as_ptr(), bias.as_ptr(), h.as_ptr(), 1, 4, logits.as_mut_ptr()),
+                0
+            );
+        }
+        assert!((logits[0] - (0.25 - 1.0 + 2.25 + 4.0 + 0.1)).abs() < 1e-12);
+
+        let pow2_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn pow2_affine(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c8: gp<i64> = 8;
+    let c5: gp<i64> = 5;
+    let t: gp<i64> = mul(x, c8);
+    let out: gp<i64> = add(t, c5);
+    return out;
+}
+"#;
+        let m_p2 = parse_metal_source("pow2", pow2_src).unwrap();
+        let (m_shl, h1) = apply_evolve_op(&m_p2, &EvolveOp::StrengthReduceMulPow2ToShift).unwrap();
+        assert_eq!(h1, 1);
+        let (m_lea, h2) = apply_evolve_op(&m_shl, &EvolveOp::FuseShiftAddToLea).unwrap();
+        assert_eq!(h2, 1);
+        let sb_lea = VerifiedSandbox::compile(&m_lea, &SandboxPolicy::default()).unwrap();
+        for x in [-10i64, 0, 7, 42] {
+            assert_eq!(sb_lea.call_i64("pow2_affine", x).unwrap(), x * 8 + 5);
+        }
     }
 }

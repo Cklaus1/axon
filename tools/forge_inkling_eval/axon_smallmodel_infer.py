@@ -33,6 +33,49 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axon_train_smallmodel as axon_sm  # noqa: E402
 
+_METAL_ACCEL_DIR = Path(__file__).resolve().parent.parent / "metalgym"
+if _METAL_ACCEL_DIR.is_dir() and str(_METAL_ACCEL_DIR) not in sys.path:
+    sys.path.insert(0, str(_METAL_ACCEL_DIR))
+try:
+    import metal_rsi_accel as _metal_rsi_accel  # noqa: E402
+except Exception:
+    _metal_rsi_accel = None  # type: ignore[assignment]
+
+
+def metal_score_latent_head(
+    hidden: list[float],
+    weight_rows: list[list[float]],
+    bias: list[float] | None = None,
+    labels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Zero-LLVM `@metal` AVX2+FMA fast-path for scoring a latent decision head on CPU (zero GPU 1 load)."""
+    t0 = time.perf_counter()
+    if _metal_rsi_accel is not None:
+        accel = _metal_rsi_accel.get_metal_rsi_accel()
+        logits = accel.linear_logits(weight_rows, hidden, bias=bias)
+        backend = "axon_metal_avx2_cdylib" if accel.available else "python_fallback"
+    else:
+        logits = [
+            sum(float(r[i]) * float(hidden[i]) for i in range(len(hidden)))
+            + (float(bias[c]) if bias is not None else 0.0)
+            for c, r in enumerate(weight_rows)
+        ]
+        backend = "python_fallback"
+    max_l = max(logits) if logits else 0.0
+    exps = [math.exp(max(-60.0, min(60.0, v - max_l))) for v in logits]
+    denom = sum(exps) or 1.0
+    probs = [e / denom for e in exps]
+    lbls = list(labels) if labels else [f"class_{i}" for i in range(len(probs))]
+    best_idx = max(range(len(probs)), key=lambda i: probs[i]) if probs else 0
+    return {
+        "available": True,
+        "backend": backend,
+        "decision": lbls[best_idx] if best_idx < len(lbls) else f"class_{best_idx}",
+        "confidence": round(float(probs[best_idx]), 5) if probs else 0.0,
+        "probs": {lbls[i] if i < len(lbls) else f"class_{i}": round(float(p), 5) for i, p in enumerate(probs)},
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 4),
+    }
+
 DEFAULT_SERVED_DIR = Path("/var/lib/axon-forge/smallmodel_served")
 DEFAULT_TORCH_VENV_PYTHON = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python")
 DEFAULT_UNIX_SOCKET = Path("/run/axon-smallmodel.sock")

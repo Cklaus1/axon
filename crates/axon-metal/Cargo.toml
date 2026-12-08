@@ -6,6 +6,9 @@ authors = ["cklaus"]
 license = "MIT"
 description = "Axon Metal v0.3: AI- & RSI-Native Typed Hardware ISA IR, V1-V15 Static Verifier, CuTe Layout Algebra, Machine File Admission, and Zero-LLVM Multi-Target Emitters (x86_64, gfx1151, sm_120, sm_100a)"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 axon-polyglot = { path = "../axon-polyglot" }
 clap = { version = "4", features = ["derive"] }

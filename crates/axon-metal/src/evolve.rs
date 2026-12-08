@@ -20,6 +20,10 @@ use crate::sandbox::{SandboxPolicy, VerifiedSandbox};
 pub enum EvolveOp {
     /// Replace `mul(x, 3|5|9)` (+ optional `add(_, c)`) with 1-cycle `LeaAffine(x, mul, c)`.
     StrengthReduceMulToLea,
+    /// Replace `mul(x, 2^k)` (`k in 1..=62`) with 1-cycle `Shl(x, k)`.
+    StrengthReduceMulPow2ToShift,
+    /// Fuse `shl(x, 1|2|3)` followed by `add(_, c)` into 1-cycle `LeaAffine(x, 2|4|8, c)`.
+    FuseShiftAddToLea,
     /// Enable `no_frame = true` on leaf functions (eliminates `push rbp; mov rbp, rsp; pop rbp`).
     EliminateLeafFrame,
     /// Fuse `mul(a, b) + c` -> `fma(a, b, c)`.
@@ -89,7 +93,115 @@ pub fn apply_evolve_op(module: &MetalModule, op: &EvolveOp) -> Result<(MetalModu
             let _ = crate::verify::verify_module_strict(&next, None, false)?;
             Ok((next, hits))
         }
+        EvolveOp::StrengthReduceMulPow2ToShift => {
+            let mut next = module.clone();
+            let mut hits = 0usize;
+            for k in &mut next.kernels {
+                hits += strength_reduce_mul_pow2_to_shift(&mut k.body);
+            }
+            let _ = crate::verify::verify_module_strict(&next, None, false)?;
+            Ok((next, hits))
+        }
+        EvolveOp::FuseShiftAddToLea => {
+            let mut next = module.clone();
+            let mut hits = 0usize;
+            for k in &mut next.kernels {
+                hits += fuse_shift_add_to_lea(&mut k.body);
+            }
+            let _ = crate::verify::verify_module_strict(&next, None, false)?;
+            Ok((next, hits))
+        }
     }
+}
+
+fn prune_dead_int_consts(nodes: &mut Vec<MetalNode>) {
+    let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for n in nodes.iter() {
+        collect_used_ids(&n.op, &mut used_ids);
+    }
+    nodes.retain(|n| !matches!(n.op, MetalOp::IntConst { .. }) || used_ids.contains(&n.id));
+}
+
+fn strength_reduce_mul_pow2_to_shift(nodes: &mut Vec<MetalNode>) -> usize {
+    let mut consts: HashMap<String, i64> = HashMap::new();
+    for n in nodes.iter() {
+        if let MetalOp::IntConst { value } = n.op {
+            consts.insert(n.id.clone(), value);
+        }
+    }
+    let mut hits = 0usize;
+    for n in nodes.iter_mut() {
+        let repl = match &n.op {
+            MetalOp::Mul { lhs, rhs } => {
+                if let Some(&k) = consts.get(rhs) {
+                    if k > 1 && (k as u64).is_power_of_two() {
+                        Some((lhs.clone(), (k as u64).trailing_zeros() as u8))
+                    } else {
+                        None
+                    }
+                } else if let Some(&k) = consts.get(lhs) {
+                    if k > 1 && (k as u64).is_power_of_two() {
+                        Some((rhs.clone(), (k as u64).trailing_zeros() as u8))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((val, shift)) = repl {
+            n.op = MetalOp::Shl { val, shift };
+            hits += 1;
+        }
+    }
+    if hits > 0 {
+        prune_dead_int_consts(nodes);
+    }
+    hits
+}
+
+fn fuse_shift_add_to_lea(nodes: &mut Vec<MetalNode>) -> usize {
+    let mut consts: HashMap<String, i64> = HashMap::new();
+    for n in nodes.iter() {
+        if let MetalOp::IntConst { value } = n.op {
+            consts.insert(n.id.clone(), value);
+        }
+    }
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while i + 1 < nodes.len() {
+        let shl_match = match &nodes[i].op {
+            MetalOp::Shl { val, shift } if matches!(*shift, 1 | 2 | 3) => {
+                Some((val.clone(), 1i64 << *shift))
+            }
+            _ => None,
+        };
+        if let Some((base, mul_k)) = shl_match {
+            let tid = nodes[i].id.clone();
+            let add_c = match &nodes[i + 1].op {
+                MetalOp::Add { lhs, rhs } if lhs == &tid => consts.get(rhs).copied(),
+                MetalOp::Add { lhs, rhs } if rhs == &tid => consts.get(lhs).copied(),
+                _ => None,
+            };
+            if let Some(c) = add_c {
+                if i32::try_from(c).is_ok()
+                    && !nodes[i + 2..].iter().any(|n| node_uses_id(&n.op, &tid))
+                {
+                    nodes[i + 1].op = MetalOp::LeaAffine { base, mul: mul_k, add: c };
+                    nodes.remove(i);
+                    hits += 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if hits > 0 {
+        prune_dead_int_consts(nodes);
+    }
+    hits
 }
 
 fn strength_reduce_mul_add_to_lea(nodes: &mut Vec<MetalNode>) -> usize {
@@ -298,6 +410,8 @@ where
 
     let ops = [
         ("strength_reduce_mul_to_lea", EvolveOp::StrengthReduceMulToLea),
+        ("strength_reduce_mul_pow2_to_shift", EvolveOp::StrengthReduceMulPow2ToShift),
+        ("fuse_shift_add_to_lea", EvolveOp::FuseShiftAddToLea),
         ("eliminate_leaf_frame", EvolveOp::EliminateLeafFrame),
     ];
 

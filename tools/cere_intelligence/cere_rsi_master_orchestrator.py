@@ -333,8 +333,25 @@ def discover_rsi_engines(repo_root: Path | None = None) -> dict[str, Any]:
             "module": f"tools.forge_inkling_eval.{fname[:-3]}",
         }
 
+    metal_specs = (
+        ("metalgym.py", root / "tools" / "metalgym" / "metalgym.py", "tools.metalgym.metalgym"),
+        ("metal_rsi_accel.py", root / "tools" / "metalgym" / "metal_rsi_accel.py", "tools.metalgym.metal_rsi_accel"),
+        ("gpu0_sm120_bench.py", root / "tools" / "metalgym" / "gpu0_sm120_bench.py", "tools.metalgym.gpu0_sm120_bench"),
+        ("metal_rlvr_closed_loop.py", root / "tools" / "metalgym" / "metal_rlvr_closed_loop.py", "tools.metalgym.metal_rlvr_closed_loop"),
+        ("metal_autopromote.py", root / "tools" / "metalgym" / "metal_autopromote.py", "tools.metalgym.metal_autopromote"),
+        ("evo_metal_harvester.py", root / "tools" / "metalbench" / "evo_metal_harvester.py", "tools.metalbench.evo_metal_harvester"),
+    )
+    metal_engines: dict[str, dict[str, Any]] = {}
+    for fname, fpath, modname in metal_specs:
+        metal_engines[fname] = {
+            "path": str(fpath),
+            "available": fpath.is_file(),
+            "module": modname,
+        }
+
     cere_avail = sum(1 for item in cere_engines.values() if item["available"])
     forge_avail = sum(1 for item in forge_engines.values() if item["available"])
+    metal_avail = sum(1 for item in metal_engines.values() if item["available"])
 
     return {
         "repo_root": str(root),
@@ -342,8 +359,11 @@ def discover_rsi_engines(repo_root: Path | None = None) -> dict[str, Any]:
         "cere_intelligence_available": cere_avail,
         "forge_rsi_total": len(forge_engines),
         "forge_rsi_available": forge_avail,
+        "metal_rsi_total": len(metal_engines),
+        "metal_rsi_available": metal_avail,
         "cere_intelligence": cere_engines,
         "forge_inkling_eval": forge_engines,
+        "metal_rsi": metal_engines,
     }
 
 
