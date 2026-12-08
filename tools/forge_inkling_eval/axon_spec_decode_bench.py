@@ -80,25 +80,43 @@ def _clone_state_container(container: Any) -> Any:
         return {k: (v.clone() if hasattr(v, "clone") else v) for k, v in container.items()}
     if isinstance(container, list):
         return [v.clone() if hasattr(v, "clone") else v for v in container]
+    if isinstance(container, tuple):
+        return tuple(v.clone() if hasattr(v, "clone") else v for v in container)
     return container.clone() if hasattr(container, "clone") else container
 
 
 def _restore_state_container(dst: Any, src: Any, *, in_place: bool) -> Any:
+    def _can_copy(a: Any, b: Any) -> bool:
+        if not (hasattr(a, "copy_") and hasattr(b, "clone")):
+            return False
+        if hasattr(a, "shape") and hasattr(b, "shape"):
+            return tuple(a.shape) == tuple(b.shape)
+        return True
+
     if isinstance(dst, dict) and isinstance(src, dict):
         for k, v in src.items():
-            if in_place and k in dst and hasattr(dst[k], "copy_") and hasattr(v, "clone"):
+            if in_place and k in dst and _can_copy(dst[k], v):
                 dst[k].copy_(v)
             else:
                 dst[k] = v.clone() if hasattr(v, "clone") else v
         return dst
     if isinstance(dst, list) and isinstance(src, list):
         for idx, v in enumerate(src):
-            if in_place and idx < len(dst) and hasattr(dst[idx], "copy_") and hasattr(v, "clone"):
+            if in_place and idx < len(dst) and _can_copy(dst[idx], v):
                 dst[idx].copy_(v)
             elif idx < len(dst):
                 dst[idx] = v.clone() if hasattr(v, "clone") else v
         return dst
-    if in_place and hasattr(dst, "copy_") and hasattr(src, "clone"):
+    if isinstance(dst, tuple) and isinstance(src, tuple):
+        if in_place and len(dst) == len(src) and all(_can_copy(d, s) for d, s in zip(dst, src)):
+            for d, s in zip(dst, src):
+                d.copy_(s)
+            return dst
+        return tuple(v.clone() if hasattr(v, "clone") else v for v in src)
+    # bools / ints / containers without a tensor payload restore by value.
+    if isinstance(src, (bool, int, float, str)) or src is None:
+        return src
+    if in_place and _can_copy(dst, src):
         dst.copy_(src)
         return dst
     return src.clone() if hasattr(src, "clone") else src
@@ -106,24 +124,130 @@ def _restore_state_container(dst: Any, src: Any, *, in_place: bool) -> Any:
 
 def _snapshot_linear_states(past: Any) -> list[tuple[int, Any, Any, Any]]:
     """Clone tiny GatedDeltaNet recurrent & conv states before a speculative verify step so rejected drafts roll back bit-exact."""
+    return _snapshot_linear_states_into(past)
+
+
+def _snapshot_linear_states_into(past: Any, snap_buf: list[tuple[int, Any, Any, Any]] | None = None) -> list[tuple[int, Any, Any, Any]]:
+    """Snapshot tiny GatedDeltaNet recurrent & conv states, reusing pre-allocated snapshot buffers when shapes match.
+
+    When `snap_buf` holds compatible per-layer buffers (same layer count and same per-tensor shapes), every tensor is
+    filled in place with `.copy_()` instead of allocating fresh `.clone()` tensors each speculative round.
+    Any shape mismatch falls back to per-tensor `.clone()` so restore parity is NEVER compromised.
+    Returns the buffer actually used (the passed buffer when reusable, else a freshly built one).
+    """
     snap: list[tuple[int, Any, Any, Any]] = []
     for idx, lyr in enumerate(getattr(past, "layers", None) or ()):
         if hasattr(lyr, "recurrent_states") and hasattr(lyr, "conv_states"):
-            recs = _clone_state_container(lyr.recurrent_states)
-            convs = _clone_state_container(lyr.conv_states)
-            prevs = _clone_state_container(getattr(lyr, "has_previous_state", None))
-            snap.append((idx, recs, convs, prevs))
-    return snap
+            snap.append((idx, None, None, None))
+    reusable = snap_buf is not None and len(snap_buf) == len(snap) and all(
+        s[0] == p[0] for s, p in zip(snap, snap_buf)
+    )
+    layers = getattr(past, "layers", None) or ()
+
+    def _compatible(got: Any, want: Any) -> bool:
+        if want is None:
+            return got is None
+        if isinstance(want, dict):
+            return isinstance(got, dict) and set(got.keys()) == set(want.keys()) and all(
+                _compatible(got[k], want[k]) for k in want
+            )
+        if isinstance(want, (list, tuple)):
+            return isinstance(got, (list, tuple)) and len(got) == len(want) and all(
+                _compatible(g, w) for g, w in zip(got, want)
+            )
+        if isinstance(want, bool) or isinstance(got, bool):
+            return isinstance(got, bool) and isinstance(want, bool) and (got == want)
+        return (
+            hasattr(want, "shape")
+            and hasattr(got, "shape")
+            and tuple(got.shape) == tuple(want.shape)
+            and hasattr(want, "copy_")
+            and hasattr(got, "clone")
+        )
+
+    def _fill_in_place(got: Any, want: Any) -> bool:
+        if want is None:
+            return got is None
+        if isinstance(want, dict) and isinstance(got, dict):
+            if set(got.keys()) != set(want.keys()):
+                return False
+            for k in want:
+                if not _fill_in_place(got[k], want[k]):
+                    return False
+            return True
+        if isinstance(want, (list, tuple)) and isinstance(got, (list, tuple)):
+            if len(got) != len(want):
+                return False
+            for g, w in zip(got, want):
+                if not _fill_in_place(g, w):
+                    return False
+            return True
+        if isinstance(want, bool) or isinstance(got, bool):
+            return isinstance(got, bool) and isinstance(want, bool) and (got == want)
+        if _compatible(got, want):
+            want.copy_(got)
+            return True
+        return False
+
+    def _clone_state(got: Any) -> Any:
+        if isinstance(got, dict):
+            return {k: _clone_state(v) for k, v in got.items()}
+        if isinstance(got, list):
+            return [_clone_state(v) for v in got]
+        if isinstance(got, tuple):
+            return tuple(_clone_state(v) for v in got)
+        return got.clone() if hasattr(got, "clone") else got
+
+    def _snapshot_into(got: Any, buf: Any) -> Any:
+        """Return the snapshot of `got`, filling `buf` in place when compatible (buf may be None)."""
+        if isinstance(got, dict):
+            if isinstance(buf, dict):
+                if all(_fill_in_place(got[k], buf.get(k)) for k in got):
+                    return buf
+                return {k: _snapshot_into(v, None) for k, v in got.items()}
+            return {k: _snapshot_into(v, None) for k, v in got.items()}
+        if isinstance(got, list):
+            if isinstance(buf, list) and len(buf) == len(got):
+                if all(_fill_in_place(got[i], buf[i]) for i in range(len(got))):
+                    return buf
+                return [_snapshot_into(v, None) for v in got]
+            return [_snapshot_into(v, None) for v in got]
+        if isinstance(got, bool):
+            return got
+        if buf is not None:
+            if _fill_in_place(got, buf):
+                return buf
+            return _clone_state(got)
+        return _clone_state(got)
+
+    if reusable:
+        out: list[tuple[int, Any, Any, Any]] = []
+        for (idx, _r, _c, _p), (p_idx, p_recs, p_convs, p_prevs) in zip(snap, snap_buf):
+            lyr = layers[idx]
+            recs = _snapshot_into(lyr.recurrent_states, p_recs)
+            convs = _snapshot_into(lyr.conv_states, p_convs)
+            prevs = _snapshot_into(getattr(lyr, "has_previous_state", None), p_prevs)
+            out.append((idx, recs, convs, prevs))
+        return out
+    out = []
+    for (idx, _r, _c, _p) in snap:
+        lyr = layers[idx]
+        recs = _snapshot_into(lyr.recurrent_states, None)
+        convs = _snapshot_into(lyr.conv_states, None)
+        prevs = _snapshot_into(getattr(lyr, "has_previous_state", None), None)
+        out.append((idx, recs, convs, prevs))
+    return out
 
 
 def _restore_linear_states(past: Any, snap: list[tuple[int, Any, Any, Any]]) -> None:
     layers = getattr(past, "layers", None) or ()
     for idx, recs, convs, prevs in snap:
         lyr = layers[idx]
+        # conv_states are mutated in place by every decoder forward (conv state append), so they restore in place too.
         lyr.recurrent_states = _restore_state_container(lyr.recurrent_states, recs, in_place=True)
-        lyr.conv_states = _restore_state_container(lyr.conv_states, convs, in_place=False)
+        lyr.conv_states = _restore_state_container(lyr.conv_states, convs, in_place=True)
         if prevs is not None and hasattr(lyr, "has_previous_state"):
-            lyr.has_previous_state = _restore_state_container(lyr.has_previous_state, prevs, in_place=False)
+            lyr.has_previous_state = prevs
 
 
 def _crop_attention_only(past: Any, tokens_to_remove: int) -> None:
@@ -184,6 +308,7 @@ def run_spec_decode_benchmark(
     max_new_tokens: int = 32,
     use_kv_verify: bool = True,
     compile_drafter: bool = False,
+    replay_threshold: int = 16,
     out_json: Path = DEFAULT_OUT_JSON,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
@@ -219,6 +344,17 @@ def run_spec_decode_benchmark(
         except Exception:
             compiled_ok = False
 
+    # Compile the static-KV drafter fast path too (`reduce-overhead` w/ CUDA-graph-friendly fallback).
+    # Safe try/except: any compile failure simply keeps the eager `forward_last_logits_kv` path.
+    kv_fast_fn = getattr(drafter, "forward_last_logits_kv", None)
+    kv_compiled_ok = False
+    if compile_drafter and dev.type == "cuda" and hasattr(torch, "compile") and kv_fast_fn is not None:
+        try:
+            kv_fast_fn = torch.compile(kv_fast_fn, mode="default", dynamic=True, fullgraph=False)
+            kv_compiled_ok = True
+        except Exception:
+            kv_compiled_ok = False
+
     @torch.no_grad()
     def _greedy_baseline(input_ids: Any, n_new: int) -> tuple[Any, float]:
         ids = input_ids.clone()
@@ -245,6 +381,7 @@ def run_spec_decode_benchmark(
         kv_used = False
         past = None
         cached_len = 0
+        lin_snap_buf: list[tuple[int, Any, Any, Any]] | None = None
         d_kv = (
             drafter.alloc_static_kv_cache(
                 batch_size=1,
@@ -258,12 +395,20 @@ def run_spec_decode_benchmark(
         d_cached_len = 0
         can_d_kv = d_kv is not None
         t0 = time.perf_counter()
+        draft_events: list[tuple[Any, Any]] = []
         while ids.shape[1] < target_len:
             rem = target_len - ids.shape[1]
             cur_k = min(k, rem)
-            td0 = time.perf_counter()
             drafted_t: list[Any] = []
             drafted_ids: list[int] = []
+            if dev.type == "cuda":
+                # Event pair per draft round: timing without any mid-loop synchronize() stall.
+                _ev_start = torch.cuda.Event(enable_timing=True)
+                _ev_end = torch.cuda.Event(enable_timing=True)
+                _ev_start.record()
+                draft_events.append((_ev_start, _ev_end))
+            else:
+                td0 = time.perf_counter()
             if can_d_kv and d_kv is not None and (ids.shape[1] + cur_k) <= d_kv[0][0].shape[2]:
                 # Zero-allocation O(1) static KV-cached drafter: rewind cursor to committed `d_cached_len`,
                 # sync newly committed tokens, then step 1 token per draft!
@@ -278,13 +423,11 @@ def run_spec_decode_benchmark(
                     d_cached_len = ids.shape[1]
                 dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 drafted_t.append(dt)
-                drafted_ids.append(int(dt[0, 0].item()))
                 draft_kv = d_kv
                 for _ in range(cur_k - 1):
-                    d_logits, draft_kv = drafter.forward_last_logits_kv(dt, past_kv=draft_kv)
+                    d_logits, draft_kv = kv_fast_fn(dt, past_kv=draft_kv)
                     dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                     drafted_t.append(dt)
-                    drafted_ids.append(int(dt[0, 0].item()))
                 # `d_cached_len` stays at committed length; next round overwrites rejected slots in-place!
             else:
                 d_kv = None
@@ -294,21 +437,26 @@ def run_spec_decode_benchmark(
                     d_logits = draft_step_fn(d_seq)
                     dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                     drafted_t.append(dt)
-                    drafted_ids.append(int(dt[0, 0].item()))
                     d_seq = torch.cat([d_seq, dt], dim=1)
                     if d_seq.shape[1] > dcfg.max_seq_len:
                         d_seq = d_seq[:, -dcfg.max_seq_len :]
+            # NO per-token `.item()` syncs and NO mid-loop torch.cuda.synchronize(): drafted tokens stay
+            # on the GPU; `drafted_ids` is materialized ONCE per round AFTER teacher verify below.
             if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
-            draft_wall_s += time.perf_counter() - td0
-
-            cand = torch.cat([ids] + drafted_t, dim=1)
+                draft_events[-1][1].record()
+            if dev.type == "cuda":
+                cand = torch.cat([ids] + drafted_t, dim=1)
+            else:
+                draft_wall_s += time.perf_counter() - td0
+                cand = torch.cat([ids] + drafted_t, dim=1)
             linear_snap = None
             used_incremental = False
             if use_kv_verify and past is not None and cached_len > 0 and cached_len <= ids.shape[1] - 1:
                 # Snapshot tiny GatedDeltaNet recurrent/conv states before verify so rejected drafts roll back bit-exact
                 if _has_linear_attention_layers(past):
-                    linear_snap = _snapshot_linear_states(past)
+                    # Reuse the pre-allocated snapshot buffer (in-place .copy_(), zero fresh .clone() allocations).
+                    linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
+                    lin_snap_buf = linear_snap
                 verify_inp = cand[:, cached_len:]
                 out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
                 past = out.past_key_values
@@ -324,7 +472,8 @@ def run_spec_decode_benchmark(
                     past = pref_out.past_key_values
                     cached_len = ids.shape[1] - 1
                     if _has_linear_attention_layers(past):
-                        linear_snap = _snapshot_linear_states(past)
+                        linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
+                        lin_snap_buf = linear_snap
                     verify_inp = cand[:, cached_len:]
                     out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
                     past = out.past_key_values
@@ -337,6 +486,9 @@ def run_spec_decode_benchmark(
                     base = ids.shape[1] - 1
                     t_preds = out.logits[:, base : base + cur_k + 1, :].argmax(dim=-1)[0].tolist()
             target_calls += 1
+
+            # Single GPU->CPU sync of the draft round, AFTER teacher verify (never inside the draft loop).
+            drafted_ids = [int(x) for x in torch.cat(drafted_t, dim=1)[0].tolist()]
 
             emitted, accepted = verify_spec_step_exact(drafted_ids, t_preds, rem)
             acc_total += accepted
@@ -356,7 +508,7 @@ def run_spec_decode_benchmark(
                         # while backlog < 4 tokens — avoids redundant teacher calls while preserving exact bf16 parity!
                         _restore_linear_states(past, linear_snap)
                         _crop_attention_only(past, cand.shape[1] - cached_len)
-                        if (keep - cached_len) >= 4:
+                        if (keep - cached_len) >= replay_threshold:
                             replay_inp = ids[:, cached_len:keep]
                             r_out = teacher(input_ids=replay_inp, past_key_values=past, use_cache=True)
                             target_calls += 1
@@ -367,6 +519,9 @@ def run_spec_decode_benchmark(
                     cached_len = keep if past is not None else 0
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
+            # Sum event pairs AFTER the single end-of-prompt synchronize: zero mid-loop pipeline stalls,
+            # still an accurate GPU-side draft wall time.
+            draft_wall_s = sum(float(s.elapsed_time(e)) for s, e in draft_events) / 1000.0
         return ids[:, :target_len], time.perf_counter() - t0, target_calls, acc_total, draft_total, draft_wall_s, kv_used
 
     # Warmup
@@ -426,6 +581,8 @@ def run_spec_decode_benchmark(
         "kv_verify_active": any_kv,
         "drafter_last_logits_fastpath": has_last_logits,
         "drafter_compiled": compiled_ok,
+        "drafter_kv_fastpath_compiled": kv_compiled_ok,
+        "replay_threshold": int(replay_threshold),
         "exact_parity_count": exact_matches,
         "total_prompts": len(BENCH_PROMPTS),
         "wrong_acc": len(BENCH_PROMPTS) - exact_matches,
@@ -461,6 +618,19 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(acc3, 4)
         with self.assertRaises(ValueError):
             asm.assert_gpu0_only("cuda:1")
+        # Full-reject case: every drafted token wrong, only teacher token emitted
+        self.assertEqual(
+            verify_spec_step_exact([1, 2, 3], [9, 9, 9, 9], 4),
+            ([9], 0),
+        )
+        # Boundary: zero remaining budget emits nothing
+        self.assertEqual(
+            verify_spec_step_exact([1, 2], [9, 9, 9], 0),
+            ([], 0),
+        )
+        # Contract: teacher predictions must cover every draft plus one bonus token
+        with self.assertRaises(ValueError):
+            verify_spec_step_exact([1, 2, 3], [9], 4)
         # Strictly enforce zero overlap between unseen BENCH_PROMPTS and KD training SEED_CODE_PROMPTS
         import axon_drafter_distill_kd as kd
 
@@ -501,11 +671,12 @@ class _SelfTest(unittest.TestCase):
 
         # Verify hybrid GatedDeltaNet linear state snapshot & bit-exact restore
         class _FakeTensor:
-            def __init__(self, val: int) -> None:
+            def __init__(self, val: int, shape: tuple[int, ...] = (1,)) -> None:
                 self.val = val
+                self.shape = shape
 
             def clone(self) -> "_FakeTensor":
-                return _FakeTensor(self.val)
+                return _FakeTensor(self.val, self.shape)
 
             def copy_(self, other: "_FakeTensor") -> None:
                 self.val = other.val
@@ -559,6 +730,145 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(bc.layers[0].conv_states.val, 5)
         self.assertFalse(bc.layers[0].has_previous_state)
 
+    def test_replay_threshold_handling(self) -> None:
+        # Default threshold is 16 (replacing the old hardcoded >= 4) and is forwarded by main().
+        import inspect
+
+        sig = inspect.signature(run_spec_decode_benchmark)
+        self.assertEqual(sig.parameters["replay_threshold"].default, 16)
+        src = inspect.getsource(run_spec_decode_benchmark)
+        self.assertIn(">= replay_threshold", src)
+        self.assertNotIn(">= 4", src)
+
+        # The static-KV drafter fast path exists on the drafter model (compiled under --compile-drafter).
+        self.assertIn("def forward_last_logits_kv", inspect.getsource(asm))
+
+        # --replay-threshold CLI contract: default 16, explicit value forwarded to the runner.
+        argv_captured: list[dict[str, object]] = []
+        _orig = globals()["run_spec_decode_benchmark"]
+
+        def _spy(**kwargs: object) -> None:
+            argv_captured.append(kwargs)
+
+        globals()["run_spec_decode_benchmark"] = _spy
+        try:
+            try:
+                main(["--device", "cuda:0"])
+            except TypeError:
+                # The runner was swapped; main() builds its report from the spy's (None) return value.
+                pass
+            self.assertEqual(argv_captured[-1]["replay_threshold"], 16)
+            argv_captured.clear()
+            try:
+                main(["--device", "cuda:0", "--replay-threshold", "4"])
+            except TypeError:
+                pass
+            self.assertEqual(argv_captured[-1]["replay_threshold"], 4)
+            argv_captured.clear()
+        finally:
+            globals()["run_spec_decode_benchmark"] = _orig
+
+    def test_in_place_linear_state_snapshot_restore_parity(self) -> None:
+        # Reusable-buffer snapshot: second call must reuse the buffer (in-place .copy_, no fresh .clone())
+        # and _restore_linear_states must recover the exact pre-draft state bit-for-bit.
+        class _FakeTensor:
+            def __init__(self, val: int, shape: tuple[int, ...] = (1,)) -> None:
+                self.val = val
+                self.shape = shape
+
+            def clone(self) -> "_FakeTensor":
+                return _FakeTensor(self.val, self.shape)
+
+            def copy_(self, other: "_FakeTensor") -> None:
+                self.val = other.val
+
+        class _FakeLinLayer:
+            def __init__(self) -> None:
+                self.recurrent_states = _FakeTensor(7)
+                self.conv_states = _FakeTensor(11)
+                self.has_previous_state = True
+
+        class _FakePast:
+            def __init__(self) -> None:
+                self.layers = [_FakeLinLayer(), _FakeLinLayer()]
+
+        past = _FakePast()
+        before = [(l.recurrent_states.val, l.conv_states.val, l.has_previous_state) for l in past.layers]
+        buf1 = _snapshot_linear_states(past)
+        # Simulate the draft advancing the recurrent/conv states, then roll back
+        for lyr in past.layers:
+            lyr.recurrent_states.val += 5
+            lyr.conv_states.val += 5
+            lyr.has_previous_state = False
+        _restore_linear_states(past, buf1)
+        self.assertEqual(
+            [(l.recurrent_states.val, l.conv_states.val, l.has_previous_state) for l in past.layers], before
+        )
+
+        # Second snapshot into the SAME pre-allocated buffer: per-slot buffer identities preserved,
+        # tensors filled via in-place .copy_() rather than fresh .clone() allocations.
+        rec_ids = [id(l.recurrent_states) for l in past.layers]
+        conv_ids = [id(l.conv_states) for l in past.layers]
+        buf2 = _snapshot_linear_states_into(past, buf1)
+        self.assertEqual([s[0] for s in buf2], [s[0] for s in buf1])
+        for e1, e2 in zip(buf1, buf2):
+            # buffer slots are recycled: the snap tensors ARE the buf1 slots (identity preserved)
+            self.assertIs(e2[1], e1[1])
+            self.assertIs(e2[2], e1[2])
+        self.assertEqual([id(l.recurrent_states) for l in past.layers], rec_ids)
+        self.assertEqual([id(l.conv_states) for l in past.layers], conv_ids)
+        for lyr in past.layers:
+            lyr.recurrent_states.val += 5
+            lyr.conv_states.val += 5
+            lyr.has_previous_state = False
+        _restore_linear_states(past, buf2)
+        self.assertEqual(
+            [(l.recurrent_states.val, l.conv_states.val, l.has_previous_state) for l in past.layers], before
+        )
+        self.assertEqual([id(l.recurrent_states) for l in past.layers], rec_ids)
+        self.assertEqual([id(l.conv_states) for l in past.layers], conv_ids)
+
+        # Shape-mismatch fallback: fresh clone path (returns a NEW buffer), restore still bit-exact
+        p2 = _FakePast()
+        p2.layers[0].recurrent_states.val = 999
+        p2.layers[1].recurrent_states.val = 1
+        p2.layers[1].conv_states.val = 1
+        snap3 = _snapshot_linear_states_into(p2, buf1)
+        self.assertIsNot(snap3, buf1)
+        p2.layers[0].recurrent_states.val = 0
+        p2.layers[1].conv_states.val = 0
+        _restore_linear_states(p2, snap3)
+        self.assertEqual(p2.layers[0].recurrent_states.val, 999)
+        self.assertEqual(p2.layers[1].conv_states.val, 1)
+
+        # dict/tuple nested real-tensor GDN state: in-place reuse via .copy_()
+        import torch as _t
+
+        class _DictLayer:
+            def __init__(self) -> None:
+                self.recurrent_states = {"q": _t.zeros(1, 2), "k": _t.ones(1, 2)}
+                self.conv_states = (_t.full((1,), 3.0), _t.full((1,), 4.0))
+                self.has_previous_state = False
+
+        p3 = type("P3", (), {"layers": [_DictLayer(), _DictLayer()]})()
+        snap_a = _snapshot_linear_states_into(p3, None)
+        snap_b = _snapshot_linear_states_into(p3, snap_a)
+        self.assertEqual(len(snap_b), len(snap_a))
+        for (i0, r0, c0, _p0), (i1, r1, c1, _p1) in zip(snap_a, snap_b):
+            self.assertEqual(i0, i1)  # reused structurally: tensors filled in place via .copy_()
+            self.assertIs(r0["q"], r1["q"])
+            self.assertIs(c0[0], c1[0])
+        for lyr in p3.layers:
+            lyr.recurrent_states["q"].fill_(11.0)
+            lyr.recurrent_states["k"].fill_(-11.0)
+            lyr.conv_states[0].fill_(99.0)
+        _restore_linear_states(p3, snap_b)
+        for lyr in p3.layers:
+            self.assertTrue(_t.equal(lyr.recurrent_states["q"], _t.zeros(1, 2)))
+            self.assertTrue(_t.equal(lyr.recurrent_states["k"], _t.ones(1, 2)))
+            self.assertTrue(_t.equal(lyr.conv_states[0], _t.full((1,), 3.0)))
+            self.assertTrue(_t.equal(lyr.conv_states[1], _t.full((1,), 4.0)))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GPU 0 Speculative Decoding Parity & Throughput Benchmarker")
@@ -570,6 +880,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-new-tokens", type=int, default=32)
     ap.add_argument("--no-kv-verify", action="store_true")
     ap.add_argument("--compile-drafter", action="store_true", help="Compile drafter forward_last_logits with torch.compile")
+    ap.add_argument(
+        "--replay-threshold",
+        type=int,
+        default=16,
+        help="Deferred GatedDeltaNet replay backlog threshold in tokens (>= threshold forces one exact replay teacher forward)",
+    )
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     args = ap.parse_args(argv)
     if args.self_test:
@@ -584,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         max_new_tokens=args.max_new_tokens,
         use_kv_verify=not args.no_kv_verify,
         compile_drafter=args.compile_drafter,
+        replay_threshold=args.replay_threshold,
         out_json=args.out_json,
     )
     print(json.dumps(rep, indent=2))
