@@ -599,4 +599,55 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
         let props = u16::from_le_bytes([arts[0].kfd_kernel_object_bytes[56], arts[0].kfd_kernel_object_bytes[57]]);
         assert_eq!(props, 0x0408);
     }
+
+    #[test]
+    fn test_wave5_sm120_all_eight_ai_kernels_and_guards() {
+        let specs: [(&str, u32, u32, &str, &[&str]); 12] = [
+            ("saxpy", 1, 1, "saxpy_v1_sm120", &[".version 8.7", ".target sm_120", "fma.rn.f32"]),
+            ("saxpy", 4, 1, "saxpy_v4_sm120", &["ld.global.v4.f32", "st.global.v4.f32"]),
+            ("saxpy_v4", 4, 2, "saxpy_v4_sm120", &["ld.global.v4.f32", "add.u64 %ax, %ax, 16;"]),
+            ("rmsnorm", 1, 1, "fused_rmsnorm_sm120", &["shfl.sync.bfly.b32", "rsqrt.approx.f32", "param_w"]),
+            ("rmsnorm_noweight", 1, 1, "fused_rmsnorm_noweight_sm120", &["shfl.sync.bfly.b32", "rsqrt.approx.f32"]),
+            ("fused_rmsnorm_noweight", 1, 1, "fused_rmsnorm_noweight_sm120", &["rsqrt.approx.f32"]),
+            ("softmax", 1, 1, "fused_softmax_sm120", &["shfl.sync.bfly.b32", "ex2.approx.f32", "rcp.approx.f32"]),
+            ("swiglu", 1, 1, "fused_swiglu_sm120", &["ex2.approx.f32", "rcp.approx.f32"]),
+            ("swiglu_v4", 4, 1, "fused_swiglu_v4_sm120", &["ld.global.v4.f32", "st.global.v4.f32", "ex2.approx.f32"]),
+            ("fused_swiglu_v4", 4, 1, "fused_swiglu_v4_sm120", &["ld.global.v4.f32", "st.global.v4.f32"]),
+            (
+                "cross_entropy_fwd",
+                1,
+                1,
+                "fused_cross_entropy_fwd_sm120",
+                &["s_max[4]", "s_sum[4]", "bar.sync 0;", "lg2.approx.f32", "param_ignore_index", "L_ZERO_LOSS:"],
+            ),
+            (
+                "cross_entropy_bwd",
+                1,
+                1,
+                "fused_cross_entropy_bwd_sm120",
+                &["param_grad_logits", "param_ignore_index", "ex2.approx.f32", "or.pred %p_ign", "L_ZERO:"],
+            ),
+        ];
+        for (kind, vw, ur, entry, needles) in specs {
+            let art = emit_sm120_ai_kernel_ptx(kind, vw, ur).expect("emit sm_120 Wave-5 kernel");
+            assert_eq!(art.target, "sm_120");
+            assert_eq!(art.kernels, vec![entry.to_string()]);
+            assert!(art.external_tools_invoked.is_empty());
+            for needle in needles {
+                assert!(
+                    art.ptx_text.contains(needle),
+                    "kernel `{kind}` ({entry}) missing expected PTX token `{needle}`"
+                );
+            }
+        }
+        // Aliases for cross_entropy
+        assert_eq!(
+            emit_sm120_ai_kernel_ptx("fused_cross_entropy_fwd", 1, 1).unwrap().ptx_sha256,
+            emit_sm120_ai_kernel_ptx("cross_entropy_fwd", 1, 1).unwrap().ptx_sha256
+        );
+        assert_eq!(
+            emit_sm120_ai_kernel_ptx("fused_cross_entropy_bwd", 1, 1).unwrap().ptx_sha256,
+            emit_sm120_ai_kernel_ptx("cross_entropy_bwd", 1, 1).unwrap().ptx_sha256
+        );
+    }
 }

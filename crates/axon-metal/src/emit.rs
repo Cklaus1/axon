@@ -1589,7 +1589,7 @@ L_EXIT:\n\
             );
             ("fused_swiglu_sm120".to_string(), s)
         }
-        "swiglu_v4" => {
+        "swiglu_v4" | "fused_swiglu_v4" => {
             // Wave-5 #2: 128-bit vectorized `v4` Blackwell sm_120 fused SwiGLU (4 elements/thread!)
             let s = String::from(
                 "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, 128-bit v4 fused SwiGLU)\n\
@@ -1637,7 +1637,7 @@ L_EXIT:\n\
             );
             ("fused_swiglu_v4_sm120".to_string(), s)
         }
-        "rmsnorm_noweight" => {
+        "rmsnorm_noweight" | "fused_rmsnorm_noweight" => {
             // Wave-5 #2: Weightless single-launch warp-shuffle RMSNorm for `axon_train_smallmodel.py` `_rms_norm(x, eps)`
             let s = String::from(
                 "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, weightless fused RMSNorm)\n\
@@ -1708,7 +1708,7 @@ L_EXIT:\n\
             );
             ("fused_rmsnorm_noweight_sm120".to_string(), s)
         }
-        "cross_entropy_fwd" => {
+        "cross_entropy_fwd" | "fused_cross_entropy_fwd" => {
             // Wave-5 #1: Fused 4-warp (128-thread) Online-Softmax Cross-Entropy / GRPO Per-Token Log-Prob!
             // Zero `[B*T, V]` softmax tensor materialized in HBM! Writes `loss[row]` and `lse[row]`.
             let s = String::from(
@@ -1841,7 +1841,7 @@ L_DONE:\n\
             );
             ("fused_cross_entropy_fwd_sm120".to_string(), s)
         }
-        "cross_entropy_bwd" => {
+        "cross_entropy_bwd" | "fused_cross_entropy_bwd" => {
             // Wave-5 #1: Fused Cross-Entropy Backward (128 threads/row, zero softmax HBM intermediate!)
             let s = String::from(
                 "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, fused Cross-Entropy Backward)\n\
