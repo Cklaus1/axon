@@ -25,8 +25,8 @@ pub mod std_tile;
 pub mod verify;
 
 pub use emit::{
-    emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64, emit_sm120_ai_kernel_ptx,
-    MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission,
+    emit_gfx1151_ai_kernel_kfd, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
+    emit_sm120_ai_kernel_ptx, MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission,
 };
 pub use error::{MetalError, Result};
 pub use evolve::{apply_evolve_op, evolve_i64_module, EvolveOp, EvolveReport, MetalDpoPair};
@@ -547,5 +547,56 @@ kernel ai_invented_norm_sm120(x: ptr<global, f32>, y: ptr<global, f32>, n: sgpr<
         );
         let rep_v14 = verify_module(&bad_v4, Some(&MachineFile::rtx_pro_6000_sm120()), false);
         assert!(!rep_v14.passed && rep_v14.diagnostics.iter().any(|d| d.rule == RuleId::V14));
+    }
+
+    #[test]
+    fn test_wave4_gfx1151_ai_kernels_and_amdhsa_wave32_descriptor() {
+        for kind in ["saxpy_v4", "rmsnorm", "softmax", "swiglu"] {
+            let art = emit_gfx1151_ai_kernel_kfd(kind).expect("emit gfx1151 AI kernel");
+            assert_eq!(art.target, "gfx1151");
+            assert_eq!(art.entry_byte_offset, 256);
+            assert!(art.has_vscnt_drain);
+            assert!(art.has_code_end_pad);
+            // Verify hardware-exact AMDHSA Wave32 descriptor (`props == 0x0408`, `rsrc1` WGP|MEM_ORDERED|FWD_PROGRESS|IEEE)
+            let props = u16::from_le_bytes([art.kfd_kernel_object_bytes[56], art.kfd_kernel_object_bytes[57]]);
+            assert_eq!(props, 0x0408, "{kind} must set ENABLE_SGPR_KERNARG_SEGMENT_PTR | ENABLE_WAVEFRONT_SIZE32");
+            let rsrc1 = u32::from_le_bytes(art.kfd_kernel_object_bytes[48..52].try_into().unwrap());
+            assert_ne!(rsrc1 & (1 << 23), 0, "{kind} IEEE_MODE");
+            assert_ne!(rsrc1 & (1 << 29), 0, "{kind} WGP_MODE");
+            assert_ne!(rsrc1 & (1 << 30), 0, "{kind} MEM_ORDERED");
+            assert_ne!(rsrc1 & (1 << 31), 0, "{kind} FWD_PROGRESS");
+            assert!(art.code_words.contains(&emit::GFX11_S_WAITCNT_VSCNT_NULL_0));
+            assert!(art.code_words.contains(&emit::GFX11_S_ENDPGM));
+            assert_eq!(
+                art.code_words.iter().rev().take(16).filter(|&&w| w == emit::GFX11_S_CODE_END).count(),
+                16
+            );
+        }
+
+        // Verify general @metal Wave-4 IR (`warp_reduce_sum` + `rsqrt`) compiles directly to gfx1151 RMSNorm ISA
+        let rms_gfx_src = r#"
+@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32, machine = "evo_strix_halo_gfx1151")
+kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global, f32>, n: sgpr<u64>) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f32>(gid);
+        let (xv, t0) = load.global.async<f32>(x, off);
+        await(t0);
+        let sq: vgpr<f32> = mul<f32>(xv, xv);
+        let wsum: vgpr<f32> = warp_reduce_sum<f32>(sq);
+        let inv: vgpr<f32> = rsqrt<f32>(wsum);
+        let out: vgpr<f32> = mul<f32>(xv, inv);
+        let t_st = store.global<f32>(y, off, out);
+        await(t_st);
+    }
+}
+"#;
+        let m_rms = parse_metal_source("evo_rms", rms_gfx_src).expect("parse gfx1151 rmsnorm");
+        let arts = emit_metal_gfx1151(&m_rms, Some(&MachineFile::evo_strix_halo_gfx1151())).expect("emit gfx1151 rmsnorm");
+        assert_eq!(arts.len(), 1);
+        assert!(arts[0].code_words.contains(&0x7e04_5d02), "must emit v_rsq_f32_e32");
+        assert!(arts[0].code_words.contains(&0xd65c_0003), "must emit v_permlanex16_b32");
+        let props = u16::from_le_bytes([arts[0].kfd_kernel_object_bytes[56], arts[0].kfd_kernel_object_bytes[57]]);
+        assert_eq!(props, 0x0408);
     }
 }

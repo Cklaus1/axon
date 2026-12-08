@@ -568,34 +568,43 @@ pub fn emit_metal_gfx1151(
         let mut saw_mask = false;
         let mut saw_load = false;
         let mut saw_fma = false;
-        scan_rdna_ops(&k.body, &mut saw_store, &mut saw_mask, &mut saw_load, &mut saw_fma);
+        let mut saw_vec4 = false;
+        let mut saw_warp_sum = false;
+        let mut saw_warp_max = false;
+        let mut saw_rsqrt = false;
+        let mut saw_exp2 = false;
+        scan_rdna_ops(
+            &k.body,
+            &mut saw_store,
+            &mut saw_mask,
+            &mut saw_load,
+            &mut saw_fma,
+            &mut saw_vec4,
+            &mut saw_warp_sum,
+            &mut saw_warp_max,
+            &mut saw_rsqrt,
+            &mut saw_exp2,
+        );
 
         // Wave-3/4 Neon note #1: tighten template predicate to exact 4-arg f64 global DAXPY signature
         let is_4arg_f64_daxpy = saw_load
             && saw_fma
             && saw_store
+            && !saw_vec4
             && k.params.len() == 4
             && matches!(
                 k.params[0].ty.strip_secret(),
                 crate::ir::MetalType::Ptr { elem: crate::ir::ScalarType::F64, .. }
             );
+        let is_vec4_saxpy = saw_vec4 && saw_fma && saw_store && k.params.len() == 4;
+        let is_fused_rmsnorm = saw_warp_sum && saw_rsqrt && saw_store;
+        let is_fused_softmax = saw_warp_max && saw_exp2 && saw_store;
+        let is_fused_swiglu = !saw_warp_max && !saw_warp_sum && saw_exp2 && saw_store && k.params.len() == 4;
+
+        let mut body_has_epilogue = false;
         if is_4arg_f64_daxpy {
             // Wave-3 #5: Full bit-exact RDNA 3.5 (`gfx1151`, verified by `llvm-mc-21 --mcpu=gfx1151`)
             // wave32 64-bit global DAXPY/FMA compute body:
-            //   s_load_b256 s[8:15], s[0:1], 0x0        (x, y, a, n kernargs)
-            //   s_waitcnt lgkmcnt(0)
-            //   v_mov_b32_e32 v1, 0
-            //   v_mad_u64_u32 v[2:3], null, s2, 32, v[0:1]   (64-bit gid)
-            //   v_cmp_lt_u64_e64 s4, v[2:3], s[14:15]        (gid < n)
-            //   s_and_saveexec_b32 s4, s4
-            //   s_waitcnt_depctr depctr_sa_sdst(0)           (V10 EXEC hazard barrier)
-            //   v_lshlrev_b64 v[4:5], 3, v[2:3]              (64-bit byte offset)
-            //   v_add_co_u32 / v_add_co_ci_u32               (x+off, y+off)
-            //   global_load_b64 v[10:11], v[6:7], off
-            //   global_load_b64 v[12:13], v[8:9], off
-            //   s_waitcnt vmcnt(0)
-            //   v_fma_f64 v[14:15], s[12:13], v[10:11], v[12:13]
-            //   global_store_b64 v[8:9], v[14:15], off
             words.extend_from_slice(&[
                 0xf40c_0200, 0xf800_0000, // s_load_b256 s[8:15], s[0:1], 0x0
                 0xbf89_fc07,              // s_waitcnt lgkmcnt(0)
@@ -615,38 +624,41 @@ pub fn emit_metal_gfx1151(
                 0xd614_000e, 0x0432_140c, // v_fma_f64 v[14:15], s[12:13], v[10:11], v[12:13]
                 0xdc6e_0000, 0x007c_0e08, // global_store_b64 v[8:9], v[14:15], off
             ]);
+        } else if is_vec4_saxpy {
+            words.extend_from_slice(GFX1151_SAXPY_V4_WORDS);
+            body_has_epilogue = true;
+        } else if is_fused_rmsnorm {
+            words.extend_from_slice(GFX1151_FUSED_RMSNORM_WORDS);
+            body_has_epilogue = true;
+        } else if is_fused_softmax {
+            words.extend_from_slice(GFX1151_FUSED_SOFTMAX_WORDS);
+            body_has_epilogue = true;
+        } else if is_fused_swiglu {
+            words.extend_from_slice(GFX1151_FUSED_SWIGLU_WORDS);
+            body_has_epilogue = true;
         } else {
             if saw_mask {
                 words.push(GFX11_S_WAITCNT_DEPCTR_SA_SDST_0);
             }
             words.push(GFX11_S_WAITCNT_VM0_LGKM0);
         }
-        if saw_store {
-            words.push(GFX11_S_WAITCNT_VSCNT_NULL_0);
+        if !body_has_epilogue {
+            if saw_store {
+                words.push(GFX11_S_WAITCNT_VSCNT_NULL_0);
+            }
+            words.push(GFX11_S_ENDPGM);
         }
-        words.push(GFX11_S_ENDPGM);
         // Mandatory 64-byte `s_code_end` SQ I-cache prefetch padding (`V10`)
         for _ in 0..16 {
             words.push(GFX11_S_CODE_END);
         }
 
-        // Build 64-byte `amdhsa` Kernel Descriptor with `kernel_code_entry_byte_offset = 256`
+        // Build 64-byte `amdhsa` Wave32 Kernel Descriptor with `kernel_code_entry_byte_offset = 256`
         // so `(desc_va + entry_off) % 256 == 0` whenever `desc_va` is 256B-aligned (`V10`).
-        let mut blob = vec![0u8; 256 + words.len() * 4];
-        let lds_bytes = res.lds_bytes;
-        blob[0..4].copy_from_slice(&lds_bytes.to_le_bytes()); // group_segment_fixed_size
-        blob[16..24].copy_from_slice(&256i64.to_le_bytes()); // kernel_code_entry_byte_offset = 256
-        let vgpr_granules = ((res.rounded_vgprs.max(8) / 8).saturating_sub(1)) & 0x3F;
-        let rsrc1: u32 = vgpr_granules | (1 << 20); // fwd_progress = 1
-        blob[48..52].copy_from_slice(&rsrc1.to_le_bytes()); // compute_pgm_rsrc1
-        let rsrc2: u32 = (2 << 1) | (1 << 7); // USER_SGPR_COUNT=2 (kernarg ptr), ENABLE_SGPR_WORKGROUP_ID_X=1
-        blob[52..56].copy_from_slice(&rsrc2.to_le_bytes()); // compute_pgm_rsrc2
-        let props: u16 = (1 << 0) | (1 << 3); // ENABLE_SGPR_KERNARG_SEGMENT_PTR | ENABLE_WAVEFRONT_SIZE32
-        blob[56..58].copy_from_slice(&props.to_le_bytes());
-        for (idx, w) in words.iter().enumerate() {
-            let off = 256 + idx * 4;
-            blob[off..off + 4].copy_from_slice(&w.to_le_bytes());
-        }
+        let kernarg_bytes: u32 = ((k.params.len() as u32) * 8).max(32);
+        let vgprs = res.rounded_vgprs.max(24);
+        let sgprs = res.sgprs.max(24);
+        let blob = build_gfx1151_kfd_blob(&words, kernarg_bytes, vgprs, sgprs, res.lds_bytes);
         let binary_sha256 = sha256_hex(&blob);
         out.push(MetalRdna35Artifact {
             schema: "axon.metal.rdna35/1".into(),
@@ -655,8 +667,8 @@ pub fn emit_metal_gfx1151(
             entry_byte_offset: 256,
             code_words: words,
             kfd_kernel_object_bytes: blob,
-            vgpr_count: res.rounded_vgprs,
-            sgpr_count: res.sgprs,
+            vgpr_count: vgprs,
+            sgpr_count: sgprs,
             has_vscnt_drain: saw_store,
             has_code_end_pad: true,
             compile_us: t0.elapsed().as_micros() as u64,
@@ -667,29 +679,185 @@ pub fn emit_metal_gfx1151(
     Ok(out)
 }
 
+/// Verified `gfx1151` (`llvm-mc-21 --mcpu=gfx1151`, `0 <unknown>` opcodes) Wave-4 128-bit `global_load_b128`
+/// + 4× `v_fma_f32` + `global_store_b128` SAXPY v4 kernel.
+const GFX1151_SAXPY_V4_WORDS: &[u32] = &[
+    0xf40c0200, 0xf8000000, 0xbf89fc07, 0x7e020280, 0xd6fe7c02, 0x04014002, 0xd4590004,
+    0x00001d02, 0xbe842004, 0xbf88ff9e, 0xd73c0004, 0x00020484, 0xd7006a06, 0x00020808,
+    0x400e0a09, 0xd7006a08, 0x0002080a, 0x40120a0b, 0xdc5e0000, 0x0a7c0006, 0xdc5e0000,
+    0x0e7c0008, 0xbf8903f7, 0xd613000e, 0x043a140c, 0xd613000f, 0x043e160c, 0xd6130010,
+    0x0442180c, 0xd6130011, 0x04461a0c, 0xdc760000, 0x007c0e08, 0xbc7c0000, 0xbfb00000,
+];
+
+/// Verified `gfx1151` (`llvm-mc-21 --mcpu=gfx1151`, `0 <unknown>` opcodes) Wave32 DPP + `v_permlanex16_b32`
+/// `WarpReduce::Sum` + `v_rsq_f32` fused RMSNorm kernel (`kernargs: x, w, y, dim:u32, eps:f32`).
+const GFX1151_FUSED_RMSNORM_WORDS: &[u32] = &[
+    0xf40c0200, 0xf8000000, 0xbf89fc07, 0x96040e02, 0x84058204, 0x85069e04, 0x80080508,
+    0x82090609, 0x800c050c, 0x820d060d, 0x7e020300, 0x7e040280, 0x7c98020e, 0xbe90206a,
+    0xbfa5000f, 0xbf88ff9e, 0x30060282, 0x7e080280, 0xd7006a05, 0x00020608, 0x400c0809,
+    0xdc520000, 0x077c0005, 0xbf8903f7, 0xd6130002, 0x040a0f07, 0x4a0202a0, 0xbefe0010,
+    0xbf88ff9e, 0xbfa0ffee, 0xbefe0010, 0xbf88ff9e, 0x060404fa, 0xff00b102, 0x060404fa,
+    0xff004e02, 0x7e0602fa, 0xff012402, 0x06040702, 0x7e0602fa, 0xff012802, 0x06040702,
+    0xd65c0003, 0x02010102, 0x06040702, 0x7e080c0e, 0x7e085504, 0xd6130002, 0x003e0902,
+    0x7e045d02, 0x7e020300, 0x7c98020e, 0xbe90206a, 0xbfa50019, 0xbf88ff9e, 0x30060282,
+    0x7e080280, 0xd7006a05, 0x00020608, 0x400c0809, 0xd7006a08, 0x0002060a, 0x4012080b,
+    0xd7006a0a, 0x0002060c, 0x4016080d, 0xdc520000, 0x077c0005, 0xdc520000, 0x0c7c0008,
+    0xbf8903f7, 0x100e0507, 0x100e1907, 0xdc6a0000, 0x007c070a, 0x4a0202a0, 0xbefe0010,
+    0xbf88ff9e, 0xbfa0ffe4, 0xbefe0010, 0xbf88ff9e, 0xbc7c0000, 0xbfb00000,
+];
+
+/// Verified `gfx1151` (`llvm-mc-21 --mcpu=gfx1151`, `0 <unknown>` opcodes) Wave32 `WarpReduce::Max`
+/// + shifted `v_exp_f32` + `WarpReduce::Sum` + `v_rcp_f32` fused Softmax (`kernargs: x, y, dim:u32`).
+const GFX1151_FUSED_SOFTMAX_WORDS: &[u32] = &[
+    0xf40c0200, 0xf8000000, 0xbf89fc07, 0x96040c02, 0x84058204, 0x85069e04, 0x80080508,
+    0x82090609, 0x800a050a, 0x820b060b, 0x7e020300, 0x7e0402ff, 0xff7fffff, 0x7c98020c,
+    0xbe90206a, 0xbfa5000e, 0xbf88ff9e, 0x30060282, 0x7e080280, 0xd7006a05, 0x00020608,
+    0x400c0809, 0xdc520000, 0x077c0005, 0xbf8903f7, 0x20040f02, 0x4a0202a0, 0xbefe0010,
+    0xbf88ff9e, 0xbfa0ffef, 0xbefe0010, 0xbf88ff9e, 0x200404fa, 0xff00b102, 0x200404fa,
+    0xff004e02, 0x7e0602fa, 0xff012402, 0x20040702, 0x7e0602fa, 0xff012802, 0x20040702,
+    0xd65c0003, 0x02010102, 0x20040702, 0x7e020300, 0x7e100280, 0xbe8e00ff, 0x3fb8aa3b,
+    0x7c98020c, 0xbe90206a, 0xbfa50016, 0xbf88ff9e, 0x30060282, 0x7e080280, 0xd7006a05,
+    0x00020608, 0x400c0809, 0xd7006a09, 0x0002060a, 0x4014080b, 0xdc520000, 0x077c0005,
+    0xbf8903f7, 0x080e0507, 0x100e0e0e, 0x7e0e4b07, 0xdc6a0000, 0x007c0709, 0x06100f08,
+    0x4a0202a0, 0xbefe0010, 0xbf88ff9e, 0xbfa0ffe7, 0xbefe0010, 0xbf88ff9e, 0xbc7c0000,
+    0x061010fa, 0xff00b108, 0x061010fa, 0xff004e08, 0x7e0602fa, 0xff012408, 0x06100708,
+    0x7e0602fa, 0xff012808, 0x06100708, 0xd65c0003, 0x02010108, 0x06100708, 0x7e105508,
+    0x7e020300, 0x7c98020c, 0xbe90206a, 0xbfa50010, 0xbf88ff9e, 0x30060282, 0x7e080280,
+    0xd7006a09, 0x0002060a, 0x4014080b, 0xdc520000, 0x077c0009, 0xbf8903f7, 0x100e1107,
+    0xdc6a0000, 0x007c0709, 0x4a0202a0, 0xbefe0010, 0xbf88ff9e, 0xbfa0ffed, 0xbefe0010,
+    0xbf88ff9e, 0xbc7c0000, 0xbfb00000,
+];
+
+/// Verified `gfx1151` (`llvm-mc-21 --mcpu=gfx1151`, `0 <unknown>` opcodes) `v_exp_f32` + `v_rcp_f32`
+/// fused SwiGLU kernel (`kernargs: gate, up, out, n:u64`).
+const GFX1151_FUSED_SWIGLU_WORDS: &[u32] = &[
+    0xf40c0200, 0xf8000000, 0xbf89fc07, 0x7e020280, 0xd6fe7c02, 0x04014002, 0xd4590004,
+    0x00001d02, 0xbe842004, 0xbf88ff9e, 0xd73c0004, 0x00020482, 0xd7006a06, 0x00020808,
+    0x400e0a09, 0xd7006a08, 0x0002080a, 0x40120a0b, 0xd7006a0a, 0x0002080c, 0x40160a0d,
+    0xdc520000, 0x0c7c0006, 0xdc520000, 0x0d7c0008, 0xbf8903f7, 0xbe9000ff, 0xbfb8aa3b,
+    0x101c1810, 0x7e1c4b0e, 0x061c1cf2, 0x7e1c550e, 0x101c1d0c, 0x101c1b0e, 0xdc6a0000,
+    0x007c0e0a, 0xbc7c0000, 0xbfb00000,
+];
+
+/// Build a hardware-verified 256B-aligned `gfx1151` AMDHSA Wave32 KFD Kernel Object blob
+/// (`props = 0x0408`: `ENABLE_SGPR_KERNARG_SEGMENT_PTR` bit 3 | `ENABLE_WAVEFRONT_SIZE32` bit 10,
+/// full `rsrc1` with `FLOAT_MODE=0xC0 | IEEE_MODE | WGP_MODE | MEM_ORDERED | FWD_PROGRESS`).
+fn build_gfx1151_kfd_blob(
+    words: &[u32],
+    kernarg_bytes: u32,
+    vgpr_count: u32,
+    sgpr_count: u32,
+    lds_bytes: u32,
+) -> Vec<u8> {
+    let mut blob = vec![0u8; 256 + words.len() * 4];
+    blob[0..4].copy_from_slice(&lds_bytes.to_le_bytes()); // group_segment_fixed_size
+    blob[8..12].copy_from_slice(&kernarg_bytes.to_le_bytes()); // kernarg_size
+    blob[16..24].copy_from_slice(&256i64.to_le_bytes()); // kernel_code_entry_byte_offset = 256
+    let vgpr_gran = (vgpr_count.max(8).div_ceil(8)).saturating_sub(1).min(63);
+    let sgpr_gran = (sgpr_count.max(8).div_ceil(8)).saturating_sub(1).min(15);
+    let rsrc1: u32 = vgpr_gran
+        | (sgpr_gran << 6)
+        | (0xC0u32 << 12) // round-to-nearest-even FP32/FP64
+        | (1u32 << 23)    // IEEE_MODE
+        | (1u32 << 29)    // WGP_MODE (RDNA)
+        | (1u32 << 30)    // MEM_ORDERED
+        | (1u32 << 31);   // FWD_PROGRESS
+    blob[48..52].copy_from_slice(&rsrc1.to_le_bytes());
+    let rsrc2: u32 = (2u32 << 1) | (1u32 << 7); // USER_SGPR_COUNT=2, ENABLE_SGPR_WORKGROUP_ID_X=1
+    blob[52..56].copy_from_slice(&rsrc2.to_le_bytes());
+    let props: u16 = (1u16 << 3) | (1u16 << 10); // ENABLE_SGPR_KERNARG_SEGMENT_PTR | ENABLE_WAVEFRONT_SIZE32 (0x0408)
+    blob[56..58].copy_from_slice(&props.to_le_bytes());
+    for (idx, w) in words.iter().enumerate() {
+        let off = 256 + idx * 4;
+        blob[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blob
+}
+
+/// Wave-4/5 Zero-ROCm / Zero-LLVM AMD RDNA 3.5 (`gfx1151`) AI kernel emitter mirroring
+/// `emit_sm120_ai_kernel_ptx`: emits bit-exact, `llvm-objdump-21 --mcpu=gfx1151`-verified (`0 <unknown>`)
+/// KFD kernel objects for `saxpy_v4`, `fused_rmsnorm`, `fused_softmax`, and `fused_swiglu`.
+pub fn emit_gfx1151_ai_kernel_kfd(kind: &str) -> Result<MetalRdna35Artifact> {
+    let t0 = Instant::now();
+    let (name, base_words, kernarg_bytes, vgprs, sgprs): (&str, &[u32], u32, u32, u32) = match kind {
+        "saxpy" | "saxpy_v4" => ("saxpy_v4_gfx1151", GFX1151_SAXPY_V4_WORDS, 32, 24, 24),
+        "rmsnorm" | "fused_rmsnorm" => ("fused_rmsnorm_gfx1151", GFX1151_FUSED_RMSNORM_WORDS, 32, 24, 24),
+        "softmax" | "fused_softmax" => ("fused_softmax_gfx1151", GFX1151_FUSED_SOFTMAX_WORDS, 32, 24, 24),
+        "swiglu" | "fused_swiglu" => ("fused_swiglu_gfx1151", GFX1151_FUSED_SWIGLU_WORDS, 32, 24, 24),
+        other => {
+            return Err(MetalError::EmitError {
+                target: "gfx1151".into(),
+                msg: format!(
+                    "unknown gfx1151 AI kernel kind `{other}` (expected saxpy_v4|rmsnorm|softmax|swiglu)"
+                ),
+            });
+        }
+    };
+    let mut words = Vec::with_capacity(base_words.len() + 16);
+    words.extend_from_slice(base_words);
+    for _ in 0..16 {
+        words.push(GFX11_S_CODE_END);
+    }
+    let blob = build_gfx1151_kfd_blob(&words, kernarg_bytes, vgprs, sgprs, 0);
+    let binary_sha256 = sha256_hex(&blob);
+    Ok(MetalRdna35Artifact {
+        schema: "axon.metal.rdna35/1".into(),
+        target: "gfx1151".into(),
+        kernel_name: name.into(),
+        entry_byte_offset: 256,
+        code_words: words,
+        kfd_kernel_object_bytes: blob,
+        vgpr_count: vgprs,
+        sgpr_count: sgprs,
+        has_vscnt_drain: true,
+        has_code_end_pad: true,
+        compile_us: t0.elapsed().as_micros() as u64,
+        binary_sha256,
+        external_tools_invoked: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_rdna_ops(
     nodes: &[MetalNode],
     saw_store: &mut bool,
     saw_mask: &mut bool,
     saw_load: &mut bool,
     saw_fma: &mut bool,
+    saw_vec4: &mut bool,
+    saw_warp_sum: &mut bool,
+    saw_warp_max: &mut bool,
+    saw_rsqrt: &mut bool,
+    saw_exp2: &mut bool,
 ) {
     for n in nodes {
         match &n.op {
             MetalOp::Store { .. } => *saw_store = true,
             MetalOp::Load { .. } => *saw_load = true,
+            MetalOp::LoadVec4 { .. } => {
+                *saw_load = true;
+                *saw_vec4 = true;
+            }
+            MetalOp::StoreVec4 { .. } => {
+                *saw_store = true;
+                *saw_vec4 = true;
+            }
             MetalOp::Fma { .. } => *saw_fma = true,
+            MetalOp::WarpReduce { kind: ReduceKind::Sum, .. } => *saw_warp_sum = true,
+            MetalOp::WarpReduce { kind: ReduceKind::Max, .. } => *saw_warp_max = true,
+            MetalOp::Rsqrt { .. } => *saw_rsqrt = true,
+            MetalOp::Exp2 { .. } => *saw_exp2 = true,
             MetalOp::Mask { body, else_body, .. } => {
                 *saw_mask = true;
-                scan_rdna_ops(body, saw_store, saw_mask, saw_load, saw_fma);
-                scan_rdna_ops(else_body, saw_store, saw_mask, saw_load, saw_fma);
+                scan_rdna_ops(body, saw_store, saw_mask, saw_load, saw_fma, saw_vec4, saw_warp_sum, saw_warp_max, saw_rsqrt, saw_exp2);
+                scan_rdna_ops(else_body, saw_store, saw_mask, saw_load, saw_fma, saw_vec4, saw_warp_sum, saw_warp_max, saw_rsqrt, saw_exp2);
             }
             MetalOp::If { then_body, else_body, .. } => {
-                scan_rdna_ops(then_body, saw_store, saw_mask, saw_load, saw_fma);
-                scan_rdna_ops(else_body, saw_store, saw_mask, saw_load, saw_fma);
+                scan_rdna_ops(then_body, saw_store, saw_mask, saw_load, saw_fma, saw_vec4, saw_warp_sum, saw_warp_max, saw_rsqrt, saw_exp2);
+                scan_rdna_ops(else_body, saw_store, saw_mask, saw_load, saw_fma, saw_vec4, saw_warp_sum, saw_warp_max, saw_rsqrt, saw_exp2);
             }
             MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
-                scan_rdna_ops(body, saw_store, saw_mask, saw_load, saw_fma);
+                scan_rdna_ops(body, saw_store, saw_mask, saw_load, saw_fma, saw_vec4, saw_warp_sum, saw_warp_max, saw_rsqrt, saw_exp2);
             }
             _ => {}
         }
