@@ -1,29 +1,11 @@
 #!/usr/bin/env python3
 """smallmodel_arch_bench: 50M Frontier-Inspired Small-Model Architecture Benchmark & Leaderboard.
 
-Benchmarks 7 frontier-inspired ~50M-parameter decoder architectures on the Axon repo corpus under
-identical training conditions (same seed, same train/val batches, WSD schedule, AdamW + optional
-Muon) and emits a ranked leaderboard (best_val_loss ascending, ties by wall_s) plus fastest_to_target
-and fastest_decode winners.
-
-Architectures:
-  - axon_dense_baseline : RoPE + QK-Norm + ReLU^2 MLP + U-Net mirrored skips + low-rank Value
-                          Embeddings + Logit Softcap (30.0) + zero-init output projections.
-  - qwen4_gdn_hc        : 3:1 GatedDeltaNet (fla.layers.GatedDeltaNet on CUDA when available, else
-                          causal gated depthwise Conv1d + linear fallback) : Full Causal Attention +
-                          4-stream Hyper-Connections + SwiGLU.
-  - deepseek_mla_moe    : Multi-Head Latent Attention (compressed KV latent rank=n_embd//4, RoPE on
-                          Q/K) + Fine-Grained MoE (8 routed experts top-2 + 1 shared expert,
-                          SwiGLU, auxiliary-loss-free router-bias balancing).
-  - gemma4_swa_ve       : alternating 3:1 Sliding-Window (W=min(256, seq_len//2)) : Global
-                          Attention + low-rank VE + Logit Softcap + SwiGLU + QK-Norm.
-  - looped_depth_l2     : weight-tied looped middle block (L=2 recurrent passes) with
-                          depth-conditioned RMSNorm + learnable residual gate alpha (init 0.1) +
-                          RoPE + QK-Norm + SwiGLU.
-  - axon_mtp2           : axon_dense_baseline + MTP-2 auxiliary next-next-token head (loss_t1 +
-                          0.3*loss_t2; reports standard t+1 val_loss and mtp2_val_acc).
-  - axon_frontier_synth : 4-stream HC + 3:1 GDN:QSA(full) + Fine-Grained MoE (8E top-2 + shared) +
-                          low-rank VE + Logit Softcap + MTP-2 auxiliary head.
+Benchmarks historical, unmodified frontier-baseline, and inspired-iteration ~50M-parameter decoder
+architectures on the Axon repo corpus under identical training conditions (same seed, same train/val
+batches, WSD schedule, μP width-scaled LR, AdamW + optional Muon) using composable data-driven
+``ArchSpec`` toggles, 1-factor ablation (``--ablate``), evolutionary search (``--evolve``), 2x-length
+long-context probes, analytical KV bandwidth, and a 3-point scaling ladder (15M -> 50M -> 150M).
 
 STRICT SAFETY:
   - GPU 0 ONLY. ``assert_gpu0_only`` raises ValueError for ``cuda:1``, ``gpu1``, ``cere-t4``,
@@ -35,8 +17,9 @@ STRICT SAFETY:
 
 Usage:
   python3 smallmodel_arch_bench.py --self-test
-  python3 smallmodel_arch_bench.py --profile frontier-50m --archs axon_dense_baseline,qwen4_gdn_hc
-  python3 smallmodel_arch_bench.py --profile smoke --device cuda:0 --write --json
+  python3 smallmodel_arch_bench.py --profile frontier-50m --device cuda:0 --archs all --write
+  python3 smallmodel_arch_bench.py --profile frontier-50m --device cuda:0 --ablate qwen4_concept_gdn_hc
+  python3 smallmodel_arch_bench.py --profile frontier-50m --device cuda:0 --evolve --evolve-budget 6
 """
 from __future__ import annotations
 
@@ -75,17 +58,163 @@ FORBIDDEN_WRITE_PATHS = (
 )
 REFERENCE_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "trainbench_track_b_baseline.json"
 
-ARCH_NAMES = (
-    "nanogpt_vanilla",
-    "axon_dense_baseline",
-    "qwen4_gdn_hc",
-    "deepseek_mla_moe",
-    "gemma4_swa_ve",
-    "looped_depth_l2",
-    "axon_mtp2",
-    "concept_patch_hnet",
-    "axon_frontier_synth",
-)
+@dataclasses.dataclass(frozen=True)
+class ArchSpec:
+    """Data-driven composable architecture specification with orthogonal feature toggles."""
+    name: str
+    category: str = "inspired_iteration"  # historical | frontier_baseline | inspired_iteration | evolved
+    attn_type: str = "mha"                # mha | gqa | swa | mla | gdn_3to1 | gdn_pure
+    pos_emb: str = "rope"                 # learned | rope
+    norm_type: str = "rmsnorm"            # layernorm | rmsnorm
+    qk_norm: bool = True
+    mlp_type: str = "swiglu"              # gelu | relu2 | swiglu | moe_8e2 | moe_8e2_shared
+    residual_type: str = "standard"       # standard | unet_skip | hc4
+    value_embed: bool = False
+    logit_softcap: float | None = None
+    zero_init_out: bool = False
+    mtp_heads: int = 1                    # 1 | 2
+    loop_passes: int = 1                  # 1 | 2
+    concept_patch: int = 1                # 1 | 4
+    optimizer: str = "muon_adamw"         # adamw | muon_adamw
+
+    def toggle_signature(self) -> tuple[Any, ...]:
+        """Canonical hashable tuple of all architectural toggles (excluding name/category)."""
+        return (
+            self.attn_type, self.pos_emb, self.norm_type, self.qk_norm,
+            self.mlp_type, self.residual_type, self.value_embed, self.logit_softcap,
+            self.zero_init_out, self.mtp_heads, self.loop_passes, self.concept_patch,
+            self.optimizer,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+# Valid toggle domains for CLI parsing, ablation, and evolutionary search.
+TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
+    "attn_type": ("mha", "gqa", "swa", "mla", "gdn_3to1", "gdn_pure"),
+    "pos_emb": ("learned", "rope"),
+    "norm_type": ("layernorm", "rmsnorm"),
+    "qk_norm": (False, True),
+    "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared"),
+    "residual_type": ("standard", "unet_skip", "hc4"),
+    "value_embed": (False, True),
+    "logit_softcap": (None, 30.0),
+    "zero_init_out": (False, True),
+    "mtp_heads": (1, 2),
+    "loop_passes": (1, 2),
+    "concept_patch": (1, 4),
+    "optimizer": ("adamw", "muon_adamw"),
+}
+
+# Baseline value each toggle reverts to during 1-factor ablation (`--ablate`).
+ABLATION_BASELINE_VALUES: dict[str, Any] = {
+    "attn_type": "mha",
+    "pos_emb": "learned",
+    "norm_type": "layernorm",
+    "qk_norm": False,
+    "mlp_type": "swiglu",
+    "residual_type": "standard",
+    "value_embed": False,
+    "logit_softcap": None,
+    "zero_init_out": False,
+    "mtp_heads": 1,
+    "loop_passes": 1,
+    "concept_patch": 1,
+    "optimizer": "adamw",
+}
+
+ARCH_PRESETS: dict[str, ArchSpec] = {
+    # --- Historical baseline (1) ---
+    "nanogpt_vanilla": ArchSpec(
+        name="nanogpt_vanilla", category="historical",
+        attn_type="mha", pos_emb="learned", norm_type="layernorm", qk_norm=False,
+        mlp_type="gelu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="adamw",
+    ),
+    # --- Unmodified Frontier Baselines (7) ---
+    "llama3_dense_gqa": ArchSpec(
+        name="llama3_dense_gqa", category="frontier_baseline",
+        attn_type="gqa", pos_emb="rope", norm_type="rmsnorm", qk_norm=False,
+        mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="adamw",
+    ),
+    "qwen3_dense_qknorm": ArchSpec(
+        name="qwen3_dense_qknorm", category="frontier_baseline",
+        attn_type="gqa", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="adamw",
+    ),
+    "qwen4_gdn_hc": ArchSpec(
+        name="qwen4_gdn_hc", category="frontier_baseline",
+        attn_type="gdn_3to1", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "deepseek_mla_moe": ArchSpec(
+        name="deepseek_mla_moe", category="frontier_baseline",
+        attn_type="mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "gemma4_swa_ve": ArchSpec(
+        name="gemma4_swa_ve", category="frontier_baseline",
+        attn_type="swa", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="standard", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "mixtral_sparse_moe": ArchSpec(
+        name="mixtral_sparse_moe", category="frontier_baseline",
+        attn_type="gqa", pos_emb="rope", norm_type="rmsnorm", qk_norm=False,
+        mlp_type="moe_8e2", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="adamw",
+    ),
+    "pure_gdn_linear": ArchSpec(
+        name="pure_gdn_linear", category="frontier_baseline",
+        attn_type="gdn_pure", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    # --- Inspired Iterations (6) ---
+    "axon_dense_baseline": ArchSpec(
+        name="axon_dense_baseline", category="inspired_iteration",
+        attn_type="mha", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="relu2", residual_type="unet_skip", value_embed=True, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "looped_depth_l2": ArchSpec(
+        name="looped_depth_l2", category="inspired_iteration",
+        attn_type="mha", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=2, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "axon_mtp2": ArchSpec(
+        name="axon_mtp2", category="inspired_iteration",
+        attn_type="mha", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="relu2", residual_type="standard", value_embed=False, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "concept_patch_hnet": ArchSpec(
+        name="concept_patch_hnet", category="inspired_iteration",
+        attn_type="mha", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=4, optimizer="muon_adamw",
+    ),
+    "axon_frontier_synth": ArchSpec(
+        name="axon_frontier_synth", category="inspired_iteration",
+        attn_type="gdn_3to1", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "qwen4_concept_gdn_hc": ArchSpec(
+        name="qwen4_concept_gdn_hc", category="inspired_iteration",
+        attn_type="gdn_3to1", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=2, loop_passes=1, concept_patch=4, optimizer="muon_adamw",
+    ),
+}
+
+ARCH_NAMES = tuple(ARCH_PRESETS.keys())
 
 
 def _now_et() -> str:
@@ -308,35 +437,49 @@ def _gelu_mlp(x: Any, fc: Any, proj: Any, relu2: bool) -> Any:
 
 
 class CausalSelfAttention(_MODULE_BASE):
-    """Full causal attention with optional QK-Norm, RoPE, sliding window, and low-rank VE mixing."""
+    """Causal attention supporting MHA, GQA, sliding window, QK-Norm, RoPE, and low-rank VE mixing."""
 
-    def __init__(self, n_embd: int, n_head: int, use_qk_norm: bool = True, use_rope: bool = True):
+    def __init__(self, n_embd: int, n_head: int, n_kv_heads: int | None = None,
+                 use_qk_norm: bool = True, use_rope: bool = True):
         super().__init__()
-        import torch
         import torch.nn as nn
         self.n_head = n_head
+        self.n_kv_heads = n_head if n_kv_heads is None else max(1, min(n_head, n_kv_heads))
+        while self.n_head % self.n_kv_heads != 0 and self.n_kv_heads > 1:
+            self.n_kv_heads -= 1
         self.head_dim = n_embd // n_head
+        self.kv_dim = self.n_kv_heads * self.head_dim
         self.use_qk_norm = use_qk_norm
         self.use_rope = use_rope
-        self.qkv = nn.Linear(n_embd, 3 * n_embd, bias=False)
+        self.q_proj = nn.Linear(n_embd, n_embd, bias=False)
+        self.k_proj = nn.Linear(n_embd, self.kv_dim, bias=False)
+        self.v_proj = nn.Linear(n_embd, self.kv_dim, bias=False)
         self.o_proj = nn.Linear(n_embd, n_embd, bias=False)
 
     def forward(self, x: Any, window: int | None = None, ve_embed: Any = None) -> Any:
         import torch
         import torch.nn.functional as F
         B, T, C = x.shape
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
-        q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         if ve_embed is not None:
-            v = 0.5 * v + 0.5 * ve_embed.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+            ve = ve_embed.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+            if self.n_kv_heads < self.n_head:
+                group = self.n_head // self.n_kv_heads
+                ve = ve.view(B, self.n_kv_heads, group, T, self.head_dim).mean(dim=2)
+            v = 0.5 * v + 0.5 * ve
         if self.use_qk_norm:
-            q = _rms_norm(q, torch.ones(self.head_dim, device=q.device, dtype=q.dtype))
-            k = _rms_norm(k, torch.ones(self.head_dim, device=k.device, dtype=k.dtype))
+            ones = torch.ones(self.head_dim, device=q.device, dtype=q.dtype)
+            q = _rms_norm(q, ones)
+            k = _rms_norm(k, ones)
         if self.use_rope:
             cos, sin = _rope_cos_sin(T, self.head_dim, x.device, q.dtype)
             q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.n_kv_heads < self.n_head:
+            rep = self.n_head // self.n_kv_heads
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
         if window is not None and window < T:
             pos = torch.arange(T, device=x.device)
             mask = (pos[:, None] >= pos[None, :]) & ((pos[:, None] - pos[None, :]) < window)
@@ -345,39 +488,6 @@ class CausalSelfAttention(_MODULE_BASE):
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.o_proj(y)
-
-
-class Block(_MODULE_BASE):
-    """Pre-norm attention + MLP residual block (the workhorse for most archs)."""
-
-    def __init__(self, cfg: Profile, mlp_kind: str, window: int | None = None,
-                 relu2: bool = False, use_qk_norm: bool = True, use_rope: bool = True,
-                 use_layernorm: bool = False):
-        super().__init__()
-        import torch.nn as nn
-        self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, use_qk_norm=use_qk_norm, use_rope=use_rope)
-        self.ln1 = nn.LayerNorm(cfg.n_embd) if use_layernorm else RMSNorm(cfg.n_embd)
-        self.ln2 = nn.LayerNorm(cfg.n_embd) if use_layernorm else RMSNorm(cfg.n_embd)
-        self.mlp_kind = mlp_kind
-        self.window = window
-        self.relu2 = relu2
-        if mlp_kind == "swiglu":
-            inter = int((cfg.n_embd * 8) // 3)
-            inter = max(64, (inter + 63) // 64 * 64)
-            self.w1 = nn.Linear(cfg.n_embd, inter, bias=False)  # gate
-            self.w3 = nn.Linear(cfg.n_embd, inter, bias=False)  # up
-            self.w2 = nn.Linear(inter, cfg.n_embd, bias=False)  # down
-        else:
-            self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
-            self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
-
-    def forward(self, x: Any, ve_embed: Any = None) -> Any:
-        x = x + self.attn(self.ln1(x), window=self.window, ve_embed=ve_embed)
-        if self.mlp_kind == "swiglu":
-            x = x + _swiglu_inner(self.ln2(x), self.w1.weight, self.w3.weight, self.w2.weight)
-        else:
-            x = x + _gelu_mlp(self.ln2(x), self.fc.weight, self.proj.weight, self.relu2)
-        return x
 
 
 class GatedDeltaNet(_MODULE_BASE):
@@ -410,7 +520,7 @@ class GatedDeltaNet(_MODULE_BASE):
                 layer_idx=layer_idx,
             )
         else:
-            self.in_proj = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)  # q,k,v
+            self.in_proj = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
             self.conv = nn.Conv1d(cfg.n_embd, cfg.n_embd, kernel_size=4, groups=cfg.n_embd,
                                   padding=3, bias=False)
             self.gate = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
@@ -423,63 +533,41 @@ class GatedDeltaNet(_MODULE_BASE):
             res = self.inner(x)
             return res[0] if isinstance(res, tuple) else res
         qkv = self.in_proj(x)
-        q, k, v = qkv.chunk(3, dim=-1)
-        # causal gated depthwise conv over the value stream
+        q, _k, v = qkv.chunk(3, dim=-1)
         vc = self.conv(v.transpose(1, 2))[..., :T].transpose(1, 2)
         gate = torch.sigmoid(self.gate(x))
-        y = self.out(q * (vc * gate))
-        return y
-
-
-class GDNBlock(_MODULE_BASE):
-    """GatedDeltaNet (linear attention) + SwiGLU MLP, pre-norm, optional MoE MLP."""
-
-    def __init__(self, cfg: Profile, use_cuda: bool, moe: bool = False, layer_idx: int = 0):
-        super().__init__()
-        import torch.nn as nn
-        self.ln1 = RMSNorm(cfg.n_embd)
-        self.gdn = GatedDeltaNet(cfg, use_cuda, layer_idx=layer_idx)
-        self.ln2 = RMSNorm(cfg.n_embd)
-        self.moe = FineGrainedMoE(cfg) if moe else None
-        if not moe:
-            inter = int((cfg.n_embd * 8) // 3)
-            inter = max(64, (inter + 63) // 64 * 64)
-            self.w1 = nn.Linear(cfg.n_embd, inter, bias=False)
-            self.w3 = nn.Linear(cfg.n_embd, inter, bias=False)
-            self.w2 = nn.Linear(inter, cfg.n_embd, bias=False)
-
-    def forward(self, x: Any) -> Any:
-        x = x + self.gdn(self.ln1(x))
-        if self.moe is not None:
-            x = x + self.moe(self.ln2(x))
-        else:
-            x = x + _swiglu_inner(self.ln2(x), self.w1.weight, self.w3.weight, self.w2.weight)
-        return x
+        return self.out(q * (vc * gate))
 
 
 class FineGrainedMoE(_MODULE_BASE):
-    """8 fine-grained routed experts (top-2) + 1 always-active shared expert, SwiGLU, aux-loss-free bias."""
+    """8 fine-grained routed experts (top-2) + optional always-active shared expert, SwiGLU, aux-loss-free bias."""
 
-    def __init__(self, cfg: Profile, n_experts: int = 8, top_k: int = 2):
+    def __init__(self, cfg: Profile, n_experts: int = 8, top_k: int = 2, use_shared: bool = True):
         super().__init__()
         import torch
         import torch.nn as nn
         self.cfg = cfg
         self.n_experts = n_experts
         self.top_k = top_k
-        self.expert_inter = cfg.n_embd
+        self.use_shared = use_shared
+        self.expert_inter = cfg.n_embd if use_shared else max(cfg.n_embd, int(cfg.n_embd * 1.5))
         self.shared_inter = cfg.n_embd * 2
         self.gate = nn.Linear(cfg.n_embd, n_experts, bias=False)
-        self.register_buffer("bias", torch.zeros(n_experts))  # aux-loss-free balancing bias
+        self.register_buffer("bias", torch.zeros(n_experts))
         self._w1 = nn.ParameterList([
             nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
         self._w3 = nn.ParameterList([
             nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
         self._w2 = nn.ParameterList([
             nn.Parameter(torch.randn(cfg.n_embd, self.expert_inter) * 0.02) for _ in range(n_experts)])
-        self.shared_w1 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
-        self.shared_w3 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
-        self.shared_w2 = nn.Parameter(torch.randn(cfg.n_embd, self.shared_inter) * 0.02)
+        if use_shared:
+            self.shared_w1 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
+            self.shared_w3 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
+            self.shared_w2 = nn.Parameter(torch.randn(cfg.n_embd, self.shared_inter) * 0.02)
+        else:
+            self.shared_w1 = None
+            self.shared_w3 = None
+            self.shared_w2 = None
 
     def forward(self, x: Any) -> Any:
         import torch
@@ -491,7 +579,10 @@ class FineGrainedMoE(_MODULE_BASE):
         _, topk_idx = torch.topk(sel_logits, self.top_k, dim=-1)
         topk_val = raw_logits.gather(1, topk_idx)
         topk_w = F.softmax(topk_val, dim=-1)
-        out = _swiglu_inner(flat, self.shared_w1, self.shared_w3, self.shared_w2)
+        if self.use_shared and self.shared_w1 is not None:
+            out = _swiglu_inner(flat, self.shared_w1, self.shared_w3, self.shared_w2)
+        else:
+            out = torch.zeros_like(flat)
         counts = torch.zeros(self.n_experts, device=flat.device, dtype=torch.float32)
         for e in range(self.n_experts):
             mask = (topk_idx == e)
@@ -512,15 +603,17 @@ class FineGrainedMoE(_MODULE_BASE):
 
 
 class MLABlock(_MODULE_BASE):
-    """Multi-Head Latent Attention: compressed KV latent (rank=n_embd//4) with RoPE on Q/K."""
+    """Multi-Head Latent Attention: compressed KV latent (rank=n_embd//4) with optional QK-Norm & RoPE."""
 
-    def __init__(self, cfg: Profile):
+    def __init__(self, cfg: Profile, use_qk_norm: bool = True, use_rope: bool = True):
         super().__init__()
         import torch.nn as nn
         self.cfg = cfg
         self.n_head = cfg.n_head
         self.head_dim = cfg.n_embd // cfg.n_head
         self.latent_rank = max(1, cfg.n_embd // 4)
+        self.use_qk_norm = use_qk_norm
+        self.use_rope = use_rope
         self.w_dq = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
         self.w_dqk = nn.Linear(cfg.n_embd, self.latent_rank, bias=False)
         self.w_uk = nn.Linear(self.latent_rank, cfg.n_embd, bias=False)
@@ -535,46 +628,146 @@ class MLABlock(_MODULE_BASE):
         latent = self.w_dqk(h)
         k = self.w_uk(latent).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         v = self.w_uv(latent).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        cos, sin = _rope_cos_sin(T, self.head_dim, h.device, q.dtype)
-        q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.use_qk_norm:
+            ones = torch.ones(self.head_dim, device=q.device, dtype=q.dtype)
+            q = _rms_norm(q, ones)
+            k = _rms_norm(k, ones)
+        if self.use_rope:
+            cos, sin = _rope_cos_sin(T, self.head_dim, h.device, q.dtype)
+            q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.w_o(y)
 
 
-class MLAMoEBlock(_MODULE_BASE):
-    """MLA attention + Fine-Grained MoE SwiGLU, single pre-norm."""
+def _make_norm(norm_type: str, dim: int) -> Any:
+    import torch.nn as nn
+    return nn.LayerNorm(dim) if norm_type == "layernorm" else RMSNorm(dim)
 
-    def __init__(self, cfg: Profile):
+
+class ComposableBlock(_MODULE_BASE):
+    """Fully composable pre-norm block built purely from ArchSpec toggles (any mixer x any MLP)."""
+
+    def __init__(self, cfg: Profile, spec: ArchSpec, layer_idx: int, total_layers: int,
+                 use_cuda: bool = False, force_global_attn: bool = False):
         super().__init__()
-        self.ln1 = RMSNorm(cfg.n_embd)
-        self.mla = MLABlock(cfg)
-        self.ln2 = RMSNorm(cfg.n_embd)
-        self.moe = FineGrainedMoE(cfg)
+        import torch.nn as nn
+        self.ln1 = _make_norm(spec.norm_type, cfg.n_embd)
+        self.ln2 = _make_norm(spec.norm_type, cfg.n_embd)
+        self.window: int | None = None
+        self.mixer_kind: str = "mha"
+        self.attn: CausalSelfAttention | None = None
+        self.gdn: GatedDeltaNet | None = None
+        self.mla: MLABlock | None = None
 
-    def forward(self, x: Any) -> Any:
-        x = x + self.mla(self.ln1(x))
-        x = x + self.moe(self.ln2(x))
+        use_rope = (spec.pos_emb == "rope")
+        gqa_kv = max(1, cfg.n_head // 4) if cfg.n_head >= 4 else max(1, cfg.n_head // 2)
+
+        if force_global_attn:
+            self.mixer_kind = "gqa" if spec.attn_type == "gqa" else "mha"
+            kv_h = gqa_kv if self.mixer_kind == "gqa" else cfg.n_head
+            self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=kv_h,
+                                            use_qk_norm=spec.qk_norm, use_rope=use_rope)
+        elif spec.attn_type == "gdn_pure":
+            self.mixer_kind = "gdn"
+            self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+        elif spec.attn_type == "gdn_3to1":
+            is_attn = (layer_idx % 4 == 0) or (layer_idx == total_layers - 1)
+            if is_attn:
+                self.mixer_kind = "mha"
+                self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
+                                                use_qk_norm=spec.qk_norm, use_rope=use_rope)
+            else:
+                self.mixer_kind = "gdn"
+                self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+        elif spec.attn_type == "mla":
+            self.mixer_kind = "mla"
+            self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=use_rope)
+        elif spec.attn_type == "swa":
+            self.mixer_kind = "swa"
+            w = min(256, max(16, cfg.seq_len // 2))
+            self.window = w if (layer_idx % 4 != 3) else None
+            self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
+                                            use_qk_norm=spec.qk_norm, use_rope=use_rope)
+        elif spec.attn_type == "gqa":
+            self.mixer_kind = "gqa"
+            self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+                                            use_qk_norm=spec.qk_norm, use_rope=use_rope)
+        else:  # mha
+            self.mixer_kind = "mha"
+            self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
+                                            use_qk_norm=spec.qk_norm, use_rope=use_rope)
+
+        # Composable MLP / MoE
+        self.mlp_type = spec.mlp_type
+        self.moe: FineGrainedMoE | None = None
+        if spec.mlp_type == "moe_8e2_shared":
+            self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True)
+        elif spec.mlp_type == "moe_8e2":
+            self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=False)
+        elif spec.mlp_type == "swiglu":
+            inter = int((cfg.n_embd * 8) // 3)
+            inter = max(64, (inter + 63) // 64 * 64)
+            self.w1 = nn.Linear(cfg.n_embd, inter, bias=False)
+            self.w3 = nn.Linear(cfg.n_embd, inter, bias=False)
+            self.w2 = nn.Linear(inter, cfg.n_embd, bias=False)
+        else:  # gelu or relu2
+            self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
+            self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
+
+    def forward(self, x: Any, ve_embed: Any = None) -> Any:
+        h1 = self.ln1(x)
+        if self.gdn is not None:
+            x = x + self.gdn(h1)
+        elif self.mla is not None:
+            x = x + self.mla(h1)
+        elif self.attn is not None:
+            x = x + self.attn(h1, window=self.window, ve_embed=ve_embed)
+        h2 = self.ln2(x)
+        if self.moe is not None:
+            x = x + self.moe(h2)
+        elif self.mlp_type == "swiglu":
+            x = x + _swiglu_inner(h2, self.w1.weight, self.w3.weight, self.w2.weight)
+        else:
+            x = x + _gelu_mlp(h2, self.fc.weight, self.proj.weight, relu2=(self.mlp_type == "relu2"))
         return x
+
+    def kv_bytes_per_tok(self, n_embd: int) -> int:
+        """Exact analytical BF16 KV cache bytes per token for this layer at long context."""
+        if self.gdn is not None:
+            return 0  # O(1) constant recurrent state
+        if self.mla is not None:
+            return 2 * max(1, self.mla.latent_rank)  # single compressed KV latent
+        if self.attn is not None:
+            if self.window is not None:
+                return 0  # bounded O(W) sliding-window ring buffer
+            return 4 * self.attn.n_kv_heads * self.attn.head_dim  # K + V in BF16 (2 bytes each)
+        return 0
 
 
 class ConceptPatchBackbone(_MODULE_BASE):
-    """Hierarchical Concept-Patch (H-Net/BLT-style) strictly causal stride-4 concept backbone.
+    """Hierarchical Concept-Patch (H-Net/BLT-style) strictly causal stride-P concept backbone.
 
-    Compresses completed causal patches of `patch_size=4` tokens into concept vectors, runs deep
-    causal Transformer layers at 4x shorter sequence length, and injects only PAST completed
-    concept representations (strictly shifted by 1 patch -> zero future token leakage!) back into
-    the local token decoder.
+    Compresses completed causal patches of `patch_size` tokens into concept vectors, runs deep
+    causal blocks at P-times shorter sequence length, and injects only PAST completed concept
+    representations (strictly shifted by 1 patch -> zero future token leakage!) back into the
+    local token decoder.
     """
 
-    def __init__(self, cfg: Profile, n_concept_layers: int, patch_size: int = 4):
+    def __init__(self, cfg: Profile, spec: ArchSpec, n_concept_layers: int,
+                 patch_size: int = 4, use_cuda: bool = False):
         super().__init__()
+        import torch
         import torch.nn as nn
         self.patch_size = patch_size
         self.pool_proj = nn.Linear(cfg.n_embd * patch_size, cfg.n_embd, bias=False)
-        self.concept_blocks = nn.ModuleList([Block(cfg, mlp_kind="swiglu") for _ in range(max(1, n_concept_layers))])
+        n_c = max(1, n_concept_layers)
+        self.concept_blocks = nn.ModuleList([
+            ComposableBlock(cfg, spec, layer_idx=i, total_layers=n_c,
+                            use_cuda=use_cuda, force_global_attn=True)
+            for i in range(n_c)
+        ])
         self.unpool_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
-        import torch
         self.concept_gate = nn.Parameter(torch.tensor(0.5))
 
     def forward(self, x: Any) -> Any:
@@ -584,20 +777,16 @@ class ConceptPatchBackbone(_MODULE_BASE):
         n_full = T // P
         if n_full < 1:
             return x
-        # Compress each completed patch [0..P-1], [P..2P-1], ... into one concept token
         chunks = x[:, : n_full * P, :].reshape(B, n_full, P * C)
         concepts = self.pool_proj(chunks)
         for blk in self.concept_blocks:
             concepts = blk(concepts)
-        # Strictly causal shift: tokens in patch k (positions k*P .. (k+1)*P-1) may ONLY see
-        # concepts from patches <= k-1 (never patch k itself, avoiding future-within-patch leakage!)
         shifted = torch.zeros((B, n_full, C), device=x.device, dtype=concepts.dtype)
         if n_full > 1:
             shifted[:, 1:, :] = self.unpool_proj(concepts[:, :-1, :])
         up = shifted.unsqueeze(2).expand(B, n_full, P, C).reshape(B, n_full * P, C)
         out = x.clone()
         out[:, : n_full * P, :] = out[:, : n_full * P, :] + self.concept_gate.to(x.dtype) * up.to(x.dtype)
-        # Tail tokens after n_full*P can safely attend to the last completed concept (n_full - 1)
         if n_full * P < T:
             last_c = self.unpool_proj(concepts[:, -1:, :]).to(x.dtype)
             out[:, n_full * P :, :] = out[:, n_full * P :, :] + self.concept_gate.to(x.dtype) * last_c
@@ -614,41 +803,45 @@ def _init_weights(model: Any, std: float = 0.02) -> None:
 
 
 # ----------------------------------------------------------------------------------
-# Unified model
+# Unified data-driven model (built purely from ArchSpec toggles)
 # ----------------------------------------------------------------------------------
 class SmallArchModel(_MODULE_BASE):
-    """Unified 50M frontier-inspired small LM. `arch` selects the specialization."""
+    """Unified composable ~50M small LM driven purely by `ArchSpec` toggles."""
 
-    def __init__(self, cfg: Profile, arch: str, use_cuda: bool = False):
+    def __init__(self, cfg: Profile, arch_or_spec: str | ArchSpec, use_cuda: bool = False):
         import torch
         import torch.nn as nn
         super().__init__()
+        if isinstance(arch_or_spec, ArchSpec):
+            spec = arch_or_spec
+        elif arch_or_spec in ARCH_PRESETS:
+            spec = ARCH_PRESETS[arch_or_spec]
+        else:
+            raise ValueError(f"unknown arch {arch_or_spec!r}; valid: {list(ARCH_PRESETS)}")
+
         self.cfg = cfg
-        self.arch = arch
+        self.spec = spec
+        self.arch = spec.name
         self.use_cuda = use_cuda
         self.n_layer = cfg.n_layer
         self.n_head = cfg.n_head
         self.n_embd = cfg.n_embd
         self.vocab_size = cfg.vocab_size
         self.head_dim = cfg.n_embd // cfg.n_head
-        self.is_vanilla = arch == "nanogpt_vanilla"
-        self.use_softcap = arch in ("axon_dense_baseline", "gemma4_swa_ve", "axon_mtp2",
-                                    "axon_frontier_synth")
-        self.softcap = 30.0 if self.use_softcap else None
-        self.use_mtp = arch in ("axon_mtp2", "axon_frontier_synth")
-        self.use_hc = arch in ("qwen4_gdn_hc", "axon_frontier_synth")
-        self.use_ve = arch in ("axon_dense_baseline", "gemma4_swa_ve", "axon_frontier_synth")
-        self.use_unet = arch == "axon_dense_baseline"
-        self.use_moe = arch in ("deepseek_mla_moe", "axon_frontier_synth")
-        self.use_loop = arch == "looped_depth_l2"
-        self.use_concept = arch == "concept_patch_hnet"
+
+        self.softcap = spec.logit_softcap
+        self.use_mtp = spec.mtp_heads > 1
+        self.use_hc = (spec.residual_type == "hc4")
+        self.use_unet = (spec.residual_type == "unet_skip")
+        self.use_ve = spec.value_embed
+        self.use_loop = spec.loop_passes > 1
+        self.use_concept = spec.concept_patch > 1
 
         self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
-        self.wpe = nn.Embedding(cfg.seq_len + 4, cfg.n_embd) if self.is_vanilla else None
-        self.ln_final = nn.LayerNorm(cfg.n_embd) if self.is_vanilla else RMSNorm(cfg.n_embd)
+        self.wpe = nn.Embedding(cfg.seq_len + 4, cfg.n_embd) if spec.pos_emb == "learned" else None
+        self.ln_final = _make_norm(spec.norm_type, cfg.n_embd)
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
-        # Value embeddings (low-rank): token -> rank -> emb, mixed into V of early/late layers.
         self.ve_embeds: nn.ModuleList | None = None
         if self.use_ve:
             rank = max(1, cfg.n_embd // 4)
@@ -657,94 +850,85 @@ class SmallArchModel(_MODULE_BASE):
                 nn.Linear(rank, cfg.n_embd, bias=False),
             ])
 
-        self.half = cfg.n_layer // 2
-        self.skip_weights = nn.Parameter(torch.ones(self.half)) if self.use_unet and self.half > 0 else None
-
         self.blocks = nn.ModuleList()
         self.loop_blocks = nn.ModuleList()
         self.post_blocks = nn.ModuleList()
         self.concept_backbone: ConceptPatchBackbone | None = None
         self._build_blocks()
 
-        # Hyper-Connections: learnable 4-stream mixing + dynamic inject weights, near-identity init.
+        self.half = len(self.blocks) // 2
+        self.skip_weights = nn.Parameter(torch.ones(self.half)) if self.use_unet and self.half > 0 else None
+
         if self.use_hc:
             self.hc_mix = nn.Parameter(torch.eye(4) * 0.9 + torch.full((4, 4), 0.025))
             self.hc_inject = nn.Parameter(torch.zeros(4))
 
-        # Looped depth: depth-conditioned RMSNorm + residual gate (shared across loop passes).
         if self.use_loop:
-            self.loop_norms = nn.ModuleList([RMSNorm(cfg.n_embd) for _ in range(2)])
+            self.loop_norms = nn.ModuleList([
+                _make_norm(spec.norm_type, cfg.n_embd) for _ in range(spec.loop_passes)
+            ])
             self.loop_alpha = nn.Parameter(torch.full((1,), 0.25))
 
-        # MTP-2 auxiliary next-next-token head.
         if self.use_mtp:
             self.mtp_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
         _init_weights(self)
-        if self.use_softcap:
-            nn.init.zeros_(self.lm_head.weight)  # zero-init output projection (dense/MTP family)
+        if spec.zero_init_out:
+            nn.init.zeros_(self.lm_head.weight)
 
     def _build_blocks(self) -> None:
         cfg = self.cfg
+        spec = self.spec
         n = self.n_layer
-        if self.arch == "nanogpt_vanilla":
-            for _ in range(n):
-                self.blocks.append(Block(cfg, mlp_kind="gelu", relu2=False,
-                                         use_qk_norm=False, use_rope=False, use_layernorm=True))
-        elif self.arch in ("axon_dense_baseline", "axon_mtp2"):
-            for _ in range(n):
-                self.blocks.append(Block(cfg, mlp_kind="gelu", relu2=True))
-        elif self.arch == "gemma4_swa_ve":
-            w = min(256, cfg.seq_len // 2)
-            for i in range(n):
-                window = w if (i % 4 != 3) else None  # 3:1 SWA : global
-                self.blocks.append(Block(cfg, mlp_kind="swiglu", window=window))
-        elif self.arch == "looped_depth_l2":
+        # Partition the n_layer budget cleanly (never double-building layers).
+        if self.use_loop and self.use_concept:
+            n_pre = max(1, n // 4)
+            n_post = max(1, n // 4)
+            rem = max(2, n - n_pre - n_post)
+            n_loop = max(1, rem // 2)
+            n_con = max(1, rem - n_loop)
+            for i in range(n_pre):
+                self.blocks.append(ComposableBlock(cfg, spec, i, n, use_cuda=self.use_cuda))
+            for i in range(n_loop):
+                self.loop_blocks.append(ComposableBlock(cfg, spec, n_pre + i, n, use_cuda=self.use_cuda))
+            self.concept_backbone = ConceptPatchBackbone(
+                cfg, spec, n_concept_layers=n_con, patch_size=spec.concept_patch, use_cuda=self.use_cuda
+            )
+            for i in range(n_post):
+                self.post_blocks.append(ComposableBlock(cfg, spec, n - n_post + i, n, use_cuda=self.use_cuda))
+        elif self.use_loop:
             n_pre = max(1, n // 4)
             n_post = max(1, n // 4)
             n_mid = max(1, n - n_pre - n_post)
-            for _ in range(n_pre):
-                self.blocks.append(Block(cfg, mlp_kind="swiglu"))
-            for _ in range(n_mid):
-                self.loop_blocks.append(Block(cfg, mlp_kind="swiglu"))
-            for _ in range(n_post):
-                self.post_blocks.append(Block(cfg, mlp_kind="swiglu"))
-        elif self.arch == "concept_patch_hnet":
+            for i in range(n_pre):
+                self.blocks.append(ComposableBlock(cfg, spec, i, n, use_cuda=self.use_cuda))
+            for i in range(n_mid):
+                self.loop_blocks.append(ComposableBlock(cfg, spec, n_pre + i, n, use_cuda=self.use_cuda))
+            for i in range(n_post):
+                self.post_blocks.append(ComposableBlock(cfg, spec, n_pre + n_mid + i, n, use_cuda=self.use_cuda))
+        elif self.use_concept:
             n_enc = max(1, n // 4)
             n_dec = max(1, n // 4)
             n_con = max(1, n - n_enc - n_dec)
-            for _ in range(n_enc):
-                self.blocks.append(Block(cfg, mlp_kind="swiglu"))
-            self.concept_backbone = ConceptPatchBackbone(cfg, n_concept_layers=n_con, patch_size=4)
-            for _ in range(n_dec):
-                self.post_blocks.append(Block(cfg, mlp_kind="swiglu"))
-        elif self.arch in ("qwen4_gdn_hc", "axon_frontier_synth"):
-            moe = self.use_moe
-            for i in range(n):
-                is_attn = (i % 4 == 0) or (i == n - 1)  # 3:1 GDN : full attention
-                if is_attn:
-                    self.blocks.append(Block(cfg, mlp_kind="swiglu"))
-                else:
-                    self.blocks.append(GDNBlock(cfg, use_cuda=self.use_cuda, moe=moe, layer_idx=i))
-        elif self.arch == "deepseek_mla_moe":
-            for _ in range(n):
-                self.blocks.append(MLAMoEBlock(cfg))
+            for i in range(n_enc):
+                self.blocks.append(ComposableBlock(cfg, spec, i, n, use_cuda=self.use_cuda))
+            self.concept_backbone = ConceptPatchBackbone(
+                cfg, spec, n_concept_layers=n_con, patch_size=spec.concept_patch, use_cuda=self.use_cuda
+            )
+            for i in range(n_dec):
+                self.post_blocks.append(ComposableBlock(cfg, spec, n_enc + n_con + i, n, use_cuda=self.use_cuda))
         else:
-            raise ValueError(f"unknown arch {self.arch!r}")
+            for i in range(n):
+                self.blocks.append(ComposableBlock(cfg, spec, i, n, use_cuda=self.use_cuda))
 
     def _ve_for_layer(self, layer_idx: int, ids: Any) -> Any:
         if self.ve_embeds is None:
             return None
         emb, up = self.ve_embeds
-        n_ve = max(1, min(3, self.half))
-        which = None
-        if layer_idx < n_ve:
-            which = layer_idx
-        elif (self.n_layer - 1 - layer_idx) < n_ve:
-            which = self.n_layer - 1 - layer_idx
-        if which is None:
-            return None
-        return up(emb(ids))
+        n_ve = max(1, min(3, max(1, self.n_layer // 2)))
+        if layer_idx < n_ve or (self.n_layer - 1 - layer_idx) < n_ve:
+            return up(emb(ids))
+        return None
 
     def _apply_softcap(self, logits: Any) -> Any:
         if self.softcap is None:
@@ -755,15 +939,12 @@ class SmallArchModel(_MODULE_BASE):
 
     def _hyper_connect(self, x: Any) -> Any:
         import torch
-        # 4-stream Hyper-Connections: replicate to 4 streams, mix across the stream axis with a
-        # learnable (near-identity) matrix plus a dynamic per-stream inject weight.
         B, T, C = x.shape
-        streams = x.unsqueeze(1).expand(B, 4, T, C)          # [B,4(stream),T,C]
-        # mixed[b,o,t,c] = sum_i hc_mix[i,o] * streams[b,i,t,c]  (contract input stream i -> output o)
-        mixed = torch.einsum("bits,io->bots", streams, self.hc_mix)  # [B,4,T,C]
+        streams = x.unsqueeze(1).expand(B, 4, T, C)
+        mixed = torch.einsum("bits,io->bots", streams, self.hc_mix)
         inject = self.hc_inject.view(1, 4, 1, 1)
         mixed = mixed + inject * streams
-        return mixed.mean(dim=1)                            # collapse to [B,T,C]
+        return mixed.mean(dim=1)
 
     def forward(self, ids: Any, targets: Any = None) -> dict[str, Any]:
         import torch
@@ -773,7 +954,7 @@ class SmallArchModel(_MODULE_BASE):
         if self.wpe is not None:
             pos = torch.arange(T, device=ids.device).clamp(max=self.wpe.num_embeddings - 1)
             x = x + self.wpe(pos)[None, :, :]
-        elif not self.is_vanilla:
+        elif self.spec.norm_type == "rmsnorm":
             x = self.ln_final(x)
 
         skips: list[Any] = []
@@ -781,28 +962,27 @@ class SmallArchModel(_MODULE_BASE):
             if self.use_unet and self.skip_weights is not None and idx >= self.half and skips:
                 x = x + self.skip_weights[idx - self.half] * skips.pop()
             ve_embed = self._ve_for_layer(idx, ids) if self.use_ve else None
-            if isinstance(blk, (GDNBlock, MLAMoEBlock)):
-                x = blk(x)
-            else:
-                x = blk(x, ve_embed=ve_embed)
+            x = blk(x, ve_embed=ve_embed)
             if self.use_unet and self.skip_weights is not None and idx < self.half:
                 skips.append(x)
 
         if self.use_loop and len(self.loop_blocks) > 0:
             h = x
-            for loop_i in range(2):
+            for loop_i in range(self.spec.loop_passes):
                 h_in = self.loop_norms[loop_i](h)
                 h_step = h_in
                 for lblk in self.loop_blocks:
                     h_step = lblk(h_step)
                 h = h + self.loop_alpha.to(h.dtype) * (h_step - h_in)
             x = h
-            for pblk in self.post_blocks:
-                x = pblk(x)
-        elif self.use_concept and self.concept_backbone is not None:
+
+        if self.use_concept and self.concept_backbone is not None:
             x = self.concept_backbone(x)
-            for pblk in self.post_blocks:
-                x = pblk(x)
+
+        for p_idx, pblk in enumerate(self.post_blocks):
+            layer_idx = self.n_layer - len(self.post_blocks) + p_idx
+            ve_embed = self._ve_for_layer(layer_idx, ids) if self.use_ve else None
+            x = pblk(x, ve_embed=ve_embed)
 
         if self.use_hc:
             x = self._hyper_connect(x)
@@ -813,12 +993,11 @@ class SmallArchModel(_MODULE_BASE):
         if targets is not None:
             out["loss"] = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
         if self.use_mtp and targets is not None:
-            # next-next-token head: `targets` is already shifted by +1 (`t+1`), so shift by -1 targets `t+2`.
             mtp_logits = self._apply_softcap(self.mtp_head(x_norm))
             out["mtp_logits"] = mtp_logits
             tgt2 = torch.roll(targets, shifts=-1, dims=1)
             valid = torch.ones_like(tgt2, dtype=torch.bool)
-            valid[:, -1:] = False  # last position has no t+2 target
+            valid[:, -1:] = False
             mtp_loss = F.cross_entropy(
                 mtp_logits.reshape(-1, mtp_logits.shape[-1]), tgt2.reshape(-1),
                 reduction="none").view(B, T)
@@ -841,38 +1020,27 @@ class SmallArchModel(_MODULE_BASE):
         return total, active, non_emb, active_non_emb
 
     def analytical_kv_bytes_per_tok(self) -> int:
-        """Analytical BF16 KV cache bytes per token at long context (100K+ regime)."""
-        # BF16 = 2 bytes; standard attention stores K and V = 4 * n_embd bytes per layer per token.
-        # GDN layers have constant O(1) recurrent state (0 growing KV bytes/tok).
-        # MLA stores a single compressed latent of dim n_embd//4 = 2 * (n_embd//4) bytes/tok.
-        # SWA layers have bounded O(W) ring buffer (counted as 0 unbounded KV growth; global layers count full).
-        # ConceptPatch runs concept attention at 1/4 token rate.
+        """Exact analytical BF16 KV cache bytes per token at long context (100K+ regime)."""
         e = self.cfg.n_embd
         kv_bytes = 0
         for blk in self.blocks:
-            if isinstance(blk, GDNBlock):
-                continue
-            if isinstance(blk, MLAMoEBlock):
-                kv_bytes += 2 * max(1, e // 4)
-            elif isinstance(blk, Block):
-                if blk.window is None:
-                    kv_bytes += 4 * e
-        for _ in self.loop_blocks:
-            kv_bytes += 4 * e
-        for _ in self.post_blocks:
-            kv_bytes += 4 * e
+            kv_bytes += blk.kv_bytes_per_tok(e)
+        for blk in self.loop_blocks:
+            kv_bytes += blk.kv_bytes_per_tok(e)
+        for blk in self.post_blocks:
+            kv_bytes += blk.kv_bytes_per_tok(e)
         if self.concept_backbone is not None:
             p = max(1, self.concept_backbone.patch_size)
-            kv_bytes += (len(self.concept_backbone.concept_blocks) * 4 * e) // p
+            c_kv = sum(blk.kv_bytes_per_tok(e) for blk in self.concept_backbone.concept_blocks)
+            kv_bytes += c_kv // p
         return int(kv_bytes)
 
     def non_emb_flops_per_tok(self) -> float:
         """Analytical forward+backward non-embedding FLOPs per token (~6 * active_non_emb + attention)."""
         _, _, _, active_non_emb = self.count_params()
-        # Looped depth executes loop_blocks twice per token
         loop_extra = 0
         if self.use_loop and len(self.loop_blocks) > 0:
-            loop_extra = sum(p.numel() for p in self.loop_blocks.parameters())
+            loop_extra = sum(p.numel() for p in self.loop_blocks.parameters()) * (self.spec.loop_passes - 1)
         eff_params = active_non_emb + loop_extra
         return float(6 * eff_params + 12 * self.n_layer * self.cfg.seq_len * self.cfg.n_embd)
 
@@ -1086,7 +1254,7 @@ def _decode_ms_per_tok(model: SmallArchModel, device: str, steps: int = 16) -> f
     return (dt / steps) * 1000.0
 
 
-def run_arch(arch: str, cfg: Profile, device: str, split: Split, seed: int,
+def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Split, seed: int,
              use_muon: bool = True) -> dict[str, Any]:
     import torch
     assert_gpu0_only(device)
@@ -1098,9 +1266,11 @@ def run_arch(arch: str, cfg: Profile, device: str, split: Split, seed: int,
         torch.cuda.manual_seed_all(seed)
     torch.manual_seed(seed)
 
-    model = SmallArchModel(cfg, arch, use_cuda=device.startswith("cuda")).to(device)
+    spec = arch_or_spec if isinstance(arch_or_spec, ArchSpec) else ARCH_PRESETS[arch_or_spec]
+    arch = spec.name
+    model = SmallArchModel(cfg, spec, use_cuda=device.startswith("cuda")).to(device)
     total_params, active_params, non_emb_params, active_non_emb_params = model.count_params()
-    eff_muon = use_muon and (arch != "nanogpt_vanilla")
+    eff_muon = use_muon and (spec.optimizer == "muon_adamw")
     # μP width scaling (Tensor Programs V): scale base LR inversely with width relative to 512
     mup_base_lr = 1.5e-3 * (512.0 / float(max(64, cfg.n_embd)))
 
@@ -1179,13 +1349,20 @@ def run_arch(arch: str, cfg: Profile, device: str, split: Split, seed: int,
     train_ne_flops = ne_flops_tok * float(max(1, tokens_seen))
     long_ctx_bpb, long_ctx_len = _eval_long_context_probe(model, split.val, cfg, device, split.bytes_per_token)
     long_ctx_retention = (val_bpb / long_ctx_bpb) if (math.isfinite(long_ctx_bpb) and long_ctx_bpb > 0) else None
-    # Scale-fair Pareto score (higher is better): rewards low BPB, low KV bandwidth, and low active FLOPs
     dense_kv_ref = float(max(1, 4 * cfg.n_layer * cfg.n_embd))
     kv_factor = dense_kv_ref / float(max(kv_bytes_tok, 4 * cfg.n_embd))
-    scale_pareto = round((1.0 / max(0.1, val_bpb)) * (1.0 + 0.15 * math.log2(max(1.0, kv_factor))) * (1.0 if (long_ctx_retention is None or not math.isfinite(long_ctx_retention)) else min(1.05, max(0.7, long_ctx_retention))), 5)
+    scale_pareto = round(
+        (1.0 / max(0.1, val_bpb))
+        * (1.0 + 0.15 * math.log2(max(1.0, kv_factor)))
+        * (1.0 if (long_ctx_retention is None or not math.isfinite(long_ctx_retention))
+           else min(1.05, max(0.7, long_ctx_retention))),
+        5,
+    )
 
     return {
         "arch": arch,
+        "category": spec.category,
+        "spec": spec.to_dict(),
         "profile": cfg.name,
         "device": device,
         "total_params": total_params,
@@ -1222,6 +1399,209 @@ def run_arch(arch: str, cfg: Profile, device: str, split: Split, seed: int,
 
 
 # ----------------------------------------------------------------------------------
+# Data-driven toggle parsing, 1-factor ablation, and evolutionary architecture sweep
+# ----------------------------------------------------------------------------------
+def _coerce_toggle_value(key: str, raw: Any) -> Any:
+    if key not in TOGGLE_SPACE:
+        raise ValueError(f"unknown toggle {key!r}; valid: {sorted(TOGGLE_SPACE)}")
+    domain = TOGGLE_SPACE[key]
+    if raw in domain:
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("none", "null", "off", ""):
+        if None in domain:
+            return None
+    if s in ("true", "1", "yes"):
+        if True in domain:
+            return True
+    if s in ("false", "0", "no"):
+        if False in domain:
+            return False
+    for cand in domain:
+        if cand is None:
+            continue
+        if isinstance(cand, bool):
+            continue
+        if isinstance(cand, int) and s.isdigit() and int(s) == cand:
+            return cand
+        if isinstance(cand, float):
+            try:
+                if abs(float(s) - cand) < 1e-6:
+                    return cand
+            except ValueError:
+                pass
+        if isinstance(cand, str) and s == cand.lower():
+            return cand
+    raise ValueError(f"invalid value {raw!r} for toggle {key!r}; valid: {domain}")
+
+
+def apply_toggle_overrides(base: ArchSpec, overrides: dict[str, Any], name: str | None = None) -> ArchSpec:
+    cleaned = {k: _coerce_toggle_value(k, v) for k, v in overrides.items()
+               if k not in ("name", "category")}
+    if name is not None:
+        cleaned["name"] = name
+    if "category" in overrides:
+        cleaned["category"] = str(overrides["category"])
+    return dataclasses.replace(base, **cleaned)
+
+
+def run_ablation(
+    base_spec: ArchSpec,
+    cfg: Profile,
+    device: str,
+    split: Split,
+    seed: int,
+    use_muon: bool = True,
+    base_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """1-factor marginal attribution: toggle each non-baseline feature off one at a time."""
+    if base_row is None:
+        print(f"[ablate:{cfg.name}] training base {base_spec.name} on {device} ...", flush=True)
+        base_row = run_arch(base_spec, cfg, device, split, seed, use_muon=use_muon)
+    base_loss = float(base_row["best_val_loss"])
+    base_bpb = float(base_row["val_bpb"])
+    base_kv = int(base_row["kv_bytes_per_tok"])
+    base_pareto = float(base_row["scale_pareto_score"])
+
+    factors: list[dict[str, Any]] = []
+    for key, off_val in ABLATION_BASELINE_VALUES.items():
+        cur_val = getattr(base_spec, key)
+        if cur_val == off_val:
+            continue
+        abl_name = f"{base_spec.name}__no_{key}"
+        abl_spec = dataclasses.replace(base_spec, name=abl_name, category="ablation", **{key: off_val})
+        print(f"[ablate:{cfg.name}] {key}: {cur_val!r} -> {off_val!r} ...", flush=True)
+        row = run_arch(abl_spec, cfg, device, split, seed, use_muon=use_muon)
+        # Positive delta_loss_when_removed means removing this feature HURT loss -> feature HELPED!
+        d_loss = float(row["best_val_loss"]) - base_loss
+        d_bpb = float(row["val_bpb"]) - base_bpb
+        d_kv = int(row["kv_bytes_per_tok"]) - base_kv
+        d_pareto = float(row["scale_pareto_score"]) - base_pareto
+        verdict = "HELPED" if d_loss > 0.002 else ("HURT" if d_loss < -0.002 else "NEUTRAL")
+        factors.append({
+            "toggle": key,
+            "base_value": cur_val,
+            "ablated_value": off_val,
+            "ablated_val_loss": round(float(row["best_val_loss"]), 4),
+            "delta_val_loss_when_removed": round(d_loss, 4),
+            "delta_val_bpb_when_removed": round(d_bpb, 4),
+            "delta_kv_bytes_when_removed": d_kv,
+            "delta_pareto_when_removed": round(d_pareto, 5),
+            "verdict": verdict,
+        })
+    factors.sort(key=lambda f: -f["delta_val_loss_when_removed"])
+    return {
+        "base_arch": base_spec.name,
+        "base_val_loss": round(base_loss, 4),
+        "base_val_bpb": round(base_bpb, 4),
+        "base_kv_bytes_per_tok": base_kv,
+        "base_scale_pareto": base_pareto,
+        "factors": factors,
+    }
+
+
+def run_evolution(
+    seed_rows: list[dict[str, Any]],
+    cfg: Profile,
+    device: str,
+    split: Split,
+    seed: int,
+    budget: int = 6,
+    use_muon: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Data-driven evolutionary sweep: mutate & crossover top ArchSpecs under strict tuple dedup."""
+    import random
+    rng = random.Random(seed + 9973)
+    pool: list[tuple[float, ArchSpec, dict[str, Any]]] = []
+    seen_sigs: set[tuple[Any, ...]] = set()
+    for r in seed_rows:
+        sp_dict = r.get("spec")
+        if isinstance(sp_dict, dict):
+            sp = ArchSpec(**sp_dict)
+        elif r["arch"] in ARCH_PRESETS:
+            sp = ARCH_PRESETS[r["arch"]]
+        else:
+            continue
+        seen_sigs.add(sp.toggle_signature())
+        pool.append((float(r["best_val_loss"]), sp, r))
+    pool.sort(key=lambda item: item[0])
+    if not pool:
+        return [], {"budget": budget, "evaluated": 0, "candidates": []}
+
+    toggle_keys = list(TOGGLE_SPACE.keys())
+    evolved_rows: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
+
+    for gen_idx in range(1, max(0, budget) + 1):
+        parents = pool[: min(3, len(pool))]
+        child_spec: ArchSpec | None = None
+        lineage = ""
+        for _attempt in range(48):
+            if len(parents) >= 2 and (gen_idx % 2 == 0):
+                # Uniform crossover between top-2 parents + 1 mutation
+                _, p1, _ = parents[0]
+                _, p2, _ = parents[rng.randrange(1, len(parents))]
+                kw: dict[str, Any] = {}
+                for k in toggle_keys:
+                    kw[k] = getattr(p1 if rng.random() < 0.6 else p2, k)
+                mk = rng.choice(toggle_keys)
+                alts = [v for v in TOGGLE_SPACE[mk] if v != kw[mk]]
+                if alts:
+                    kw[mk] = rng.choice(alts)
+                cand = ArchSpec(name=f"evolved_g{gen_idx}", category="evolved", **kw)
+                lineage = f"xover({p1.name},{p2.name})+mut({mk}={kw[mk]})"
+            else:
+                # 1-to-2 toggle mutation from a top parent
+                _, p1, _ = parents[0 if rng.random() < 0.7 else rng.randrange(len(parents))]
+                n_mut = 1 if rng.random() < 0.65 else 2
+                mks = rng.sample(toggle_keys, k=n_mut)
+                kw = {k: getattr(p1, k) for k in toggle_keys}
+                desc_parts = []
+                for mk in mks:
+                    alts = [v for v in TOGGLE_SPACE[mk] if v != kw[mk]]
+                    if alts:
+                        kw[mk] = rng.choice(alts)
+                        desc_parts.append(f"{mk}={kw[mk]}")
+                cand = ArchSpec(name=f"evolved_g{gen_idx}", category="evolved", **kw)
+                lineage = f"mut({p1.name}: {','.join(desc_parts)})"
+            sig = cand.toggle_signature()
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                child_spec = cand
+                break
+        if child_spec is None:
+            break
+        print(f"[evolve:{cfg.name}] #{gen_idx}/{budget} {child_spec.name} ({lineage}) ...", flush=True)
+        row = run_arch(child_spec, cfg, device, split, seed, use_muon=use_muon)
+        row["lineage"] = lineage
+        evolved_rows.append(row)
+        pool.append((float(row["best_val_loss"]), child_spec, row))
+        pool.sort(key=lambda item: item[0])
+        history.append({
+            "name": child_spec.name,
+            "lineage": lineage,
+            "best_val_loss": round(float(row["best_val_loss"]), 4),
+            "val_bpb": round(float(row["val_bpb"]), 4),
+            "kv_bytes_per_tok": int(row["kv_bytes_per_tok"]),
+            "scale_pareto_score": float(row["scale_pareto_score"]),
+            "beat_best_seed": float(row["best_val_loss"]) < float(seed_rows[0]["best_val_loss"])
+            if seed_rows else False,
+        })
+
+    best_seed_loss = min(float(r["best_val_loss"]) for r in seed_rows)
+    for h in history:
+        h["beat_best_seed"] = h["best_val_loss"] < round(best_seed_loss, 4)
+    return evolved_rows, {
+        "budget": budget,
+        "evaluated": len(evolved_rows),
+        "best_seed_val_loss": round(best_seed_loss, 4),
+        "best_evolved_arch": min(evolved_rows, key=lambda r: r["best_val_loss"])["arch"] if evolved_rows else None,
+        "best_evolved_val_loss": round(min(float(r["best_val_loss"]) for r in evolved_rows), 4) if evolved_rows else None,
+        "candidates": history,
+    }
+
+
+# ----------------------------------------------------------------------------------
 # Leaderboard rendering + atomic write
 # ----------------------------------------------------------------------------------
 def _check_forbidden_write(path: Path) -> None:
@@ -1252,17 +1632,18 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
     ]
     if meta.get("winners"):
         w = meta["winners"]
-        ftt = w.get("fastest_to_target")
-        fdc = w.get("fastest_decode")
         lines += [
-            f"- **fastest_to_target**: `{ftt if ftt else '—'}`",
-            f"- **fastest_decode**: `{fdc if fdc else '—'}`",
+            f"- **fastest_to_target**: `{w.get('fastest_to_target') or '—'}`",
+            f"- **fastest_decode**: `{w.get('fastest_decode') or '—'}`",
+            f"- **best_scale_pareto**: `{w.get('best_scale_pareto') or '—'}`",
+            f"- **best_frontier_baseline**: `{w.get('best_frontier_baseline') or '—'}`",
+            f"- **best_inspired_or_evolved**: `{w.get('best_inspired_or_evolved') or '—'}`",
             "",
         ]
     lines += [
-        "| rank | arch | best_val_loss | val_bpb | 2x_ctx_bpb | kv B/tok | pareto | t2t (s) | tok/s | "
+        "| rank | arch | category | best_val_loss | val_bpb | 2x_ctx_bpb | kv B/tok | pareto | t2t (s) | tok/s | "
         "decode ms | active non-emb | total params | mtp2_acc | wall_s |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for i, r in enumerate(rows, 1):
         t2t = r.get("time_to_target_val_loss_s")
@@ -1270,8 +1651,9 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
         lcb = r.get("long_ctx_bpb")
         lcb_s = f"{lcb:.4f}" if isinstance(lcb, (int, float)) else "—"
         ane = r.get("active_non_emb_params", r["active_params"])
+        cat = r.get("category", "inspired_iteration")
         lines.append(
-            f"| {i} | `{r['arch']}` | {r['best_val_loss']:.4f} | {r['val_bpb']:.4f} | "
+            f"| {i} | `{r['arch']}` | {cat} | {r['best_val_loss']:.4f} | {r['val_bpb']:.4f} | "
             f"{lcb_s} | {r.get('kv_bytes_per_tok', 0):,} | {r.get('scale_pareto_score', 0.0):.4f} | "
             f"{t2t_s} | {r['tokens_per_s']:.0f} | {r['decode_ms_per_tok']:.2f} | "
             f"{ane:,} | {r['total_params']:,} | {r['mtp2_val_acc']:.3f} | {r['wall_s']:.2f} |")
@@ -1292,6 +1674,37 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
             p50 = f"{pts['frontier-50m']:.4f}" if "frontier-50m" in pts else "—"
             p150 = f"{pts['scale-150m']:.4f}" if "scale-150m" in pts else "—"
             lines.append(f"| `{arch_k}` | {p15} | {p50} | {p150} | `{a_s}` |")
+    abl = meta.get("ablation")
+    if isinstance(abl, dict) and abl.get("factors"):
+        lines += [
+            "",
+            f"## 1-Factor Component Ablation (`{abl['base_arch']}`, base loss `{abl['base_val_loss']:.4f}`)",
+            "",
+            "| toggle | base -> ablated | ablated loss | Δloss if removed | ΔBPB | ΔKV B/tok | impact |",
+            "|---|---|---:|---:|---:|---:|---|",
+        ]
+        for f in abl["factors"]:
+            lines.append(
+                f"| `{f['toggle']}` | `{f['base_value']}` -> `{f['ablated_value']}` | "
+                f"{f['ablated_val_loss']:.4f} | {f['delta_val_loss_when_removed']:+.4f} | "
+                f"{f['delta_val_bpb_when_removed']:+.4f} | {f['delta_kv_bytes_when_removed']:+,} | "
+                f"**{f['verdict']}** |"
+            )
+    evo = meta.get("evolution")
+    if isinstance(evo, dict) and evo.get("candidates"):
+        lines += [
+            "",
+            f"## Evolutionary ArchSpec Sweep (budget={evo['budget']}, best seed={evo['best_seed_val_loss']:.4f})",
+            "",
+            "| candidate | lineage | val_loss | val_bpb | kv B/tok | pareto | beat seed? |",
+            "|---|---|---:|---:|---:|---:|---|",
+        ]
+        for c in evo["candidates"]:
+            lines.append(
+                f"| `{c['name']}` | `{c['lineage']}` | {c['best_val_loss']:.4f} | {c['val_bpb']:.4f} | "
+                f"{c['kv_bytes_per_tok']:,} | {c['scale_pareto_score']:.4f} | "
+                f"{'YES' if c['beat_best_seed'] else 'no'} |"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -1303,6 +1716,12 @@ def _compute_winners(rows: list[dict[str, Any]]) -> dict[str, str]:
         winners["fastest_to_target"] = min(t2t, key=lambda r: r["time_to_target_val_loss_s"])["arch"]
     winners["fastest_decode"] = min(rows, key=lambda r: r["decode_ms_per_tok"])["arch"]
     winners["best_scale_pareto"] = max(rows, key=lambda r: r.get("scale_pareto_score", 0.0))["arch"]
+    fb = [r for r in rows if r.get("category") == "frontier_baseline"]
+    if fb:
+        winners["best_frontier_baseline"] = min(fb, key=lambda r: (r["best_val_loss"], r["wall_s"]))["arch"]
+    ii = [r for r in rows if r.get("category") in ("inspired_iteration", "evolved")]
+    if ii:
+        winners["best_inspired_or_evolved"] = min(ii, key=lambda r: (r["best_val_loss"], r["wall_s"]))["arch"]
     return winners
 
 
@@ -1318,13 +1737,16 @@ def build_leaderboard(rows: list[dict[str, Any]], meta: dict[str, Any]) -> dict[
 # ----------------------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------------------
-def _resolve_archs(spec: str) -> list[str]:
+def _resolve_archs(spec: str, category: str | None = None) -> list[str]:
     if spec in ("all", "", None):
-        return list(ARCH_NAMES)
-    out = [a.strip() for a in spec.split(",") if a.strip()]
-    bad = [a for a in out if a not in ARCH_NAMES]
-    if bad:
-        raise ValueError(f"unknown arch(s): {bad}; valid: {list(ARCH_NAMES)}")
+        out = list(ARCH_NAMES)
+    else:
+        out = [a.strip() for a in spec.split(",") if a.strip()]
+        bad = [a for a in out if a not in ARCH_PRESETS]
+        if bad:
+            raise ValueError(f"unknown arch(s): {bad}; valid: {list(ARCH_NAMES)}")
+    if category and category != "all":
+        out = [a for a in out if ARCH_PRESETS[a].category == category]
     return out
 
 
@@ -1346,13 +1768,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--seq-len", type=int, default=None)
     ap.add_argument("--archs", default="all", help="comma-separated arch names or 'all'")
+    ap.add_argument("--category", choices=("all", "historical", "frontier_baseline", "inspired_iteration"),
+                    default="all", help="optional preset category filter")
+    ap.add_argument("--toggle", action="append", default=[],
+                    help="repeatable key=val override to evaluate a custom ArchSpec (e.g. attn_type=gdn_3to1)")
+    ap.add_argument("--spec-json", default=None,
+                    help="JSON dict of ArchSpec overrides to evaluate alongside --archs")
+    ap.add_argument("--ablate", default=None,
+                    help="preset name to run 1-factor component ablation on")
+    ap.add_argument("--evolve", action="store_true",
+                    help="run evolutionary ArchSpec mutation/crossover sweep from top evaluated models")
+    ap.add_argument("--evolve-budget", type=int, default=6,
+                    help="number of evolutionary candidates to evaluate (default 6)")
     ap.add_argument("--corpus-mode", choices=("byte", "bpe"), default="byte")
     ap.add_argument("--tokenizer-path", default=None)
     ap.add_argument("--out-dir", default=str(DEFAULT_TELEMETRY_DIR))
     ap.add_argument("--repo-root", default=str(DEFAULT_AXON_REPO))
     ap.add_argument("--no-muon", action="store_true", help="disable Muon (AdamW only)")
     ap.add_argument("--scaling-ladder", action="store_true",
-                    help="run 3-point scaling ladder (scale-15m -> frontier-50m -> scale-150m) on top-3 winners")
+                    help="run 3-point scaling ladder (scale-15m -> frontier-50m -> scale-150m) on top-K winners")
     ap.add_argument("--ladder-top-k", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--write", action="store_true", help="atomically write leaderboard files")
@@ -1371,27 +1805,60 @@ def main(argv: list[str] | None = None) -> int:
     if args.seq_len is not None:
         cfg = dataclasses.replace(cfg, seq_len=args.seq_len)
 
-    archs = _resolve_archs(args.archs)
+    archs = _resolve_archs(args.archs, category=args.category)
     raw = load_corpus(Path(args.repo_root))
     split = build_split(raw, cfg, args.corpus_mode,
                         Path(args.tokenizer_path) if args.tokenizer_path else None)
 
+    specs_to_run: list[ArchSpec] = [ARCH_PRESETS[a] for a in archs]
+    if args.spec_json or args.toggle:
+        ov: dict[str, Any] = json.loads(args.spec_json) if args.spec_json else {}
+        for kv in args.toggle:
+            if "=" not in kv:
+                raise ValueError(f"--toggle must be key=val, got {kv!r}")
+            k, v = kv.split("=", 1)
+            ov[k.strip()] = v.strip()
+        base_name = str(ov.pop("base", "qwen4_gdn_hc"))
+        base_sp = ARCH_PRESETS[base_name] if base_name in ARCH_PRESETS else ArchSpec(name="custom_spec")
+        custom_name = str(ov.pop("name", "custom_spec"))
+        specs_to_run.append(apply_toggle_overrides(base_sp, ov, name=custom_name))
+
     rows: list[dict[str, Any]] = []
-    for arch in archs:
-        print(f"[{args.profile}] training {arch} on {args.device} ...", flush=True)
-        rows.append(run_arch(arch, cfg, args.device, split, args.seed, use_muon=not args.no_muon))
+    for sp in specs_to_run:
+        print(f"[{args.profile}] training {sp.name} ({sp.category}) on {args.device} ...", flush=True)
+        rows.append(run_arch(sp, cfg, args.device, split, args.seed, use_muon=not args.no_muon))
+
+    evolution_report: dict[str, Any] | None = None
+    if args.evolve and rows:
+        evo_rows, evolution_report = run_evolution(
+            rows, cfg, args.device, split, args.seed,
+            budget=args.evolve_budget, use_muon=not args.no_muon,
+        )
+        rows.extend(evo_rows)
+
+    ablation_report: dict[str, Any] | None = None
+    if args.ablate:
+        if args.ablate not in ARCH_PRESETS:
+            raise ValueError(f"unknown --ablate preset {args.ablate!r}; valid: {list(ARCH_NAMES)}")
+        existing = next((r for r in rows if r["arch"] == args.ablate), None)
+        ablation_report = run_ablation(
+            ARCH_PRESETS[args.ablate], cfg, args.device, split, args.seed,
+            use_muon=not args.no_muon, base_row=existing,
+        )
 
     scaling_ladder: dict[str, Any] = {}
-    if args.scaling_ladder:
+    if args.scaling_ladder and rows:
         ranked_pre = sorted(rows, key=lambda r: (r["best_val_loss"], r["wall_s"]))
-        top_archs = [r["arch"] for r in ranked_pre[: max(1, args.ladder_top_k)]]
-        by_arch_50m = {r["arch"]: r for r in rows}
-        for arch in top_archs:
+        top_rows = ranked_pre[: max(1, args.ladder_top_k)]
+        by_arch = {r["arch"]: r for r in rows}
+        for tr in top_rows:
+            arch = tr["arch"]
+            sp = ArchSpec(**tr["spec"]) if isinstance(tr.get("spec"), dict) else ARCH_PRESETS[arch]
             pts: list[tuple[float, float]] = []
             by_prof: dict[str, float] = {}
             for pname in ("scale-15m", "frontier-50m", "scale-150m"):
-                if pname == cfg.name and arch in by_arch_50m:
-                    res_p = by_arch_50m[arch]
+                if pname == cfg.name and arch in by_arch:
+                    res_p = by_arch[arch]
                 else:
                     pcfg = PROFILES[pname]
                     if args.steps is not None:
@@ -1399,7 +1866,7 @@ def main(argv: list[str] | None = None) -> int:
                     psplit = build_split(raw, pcfg, args.corpus_mode,
                                          Path(args.tokenizer_path) if args.tokenizer_path else None)
                     print(f"[ladder:{pname}] training {arch} on {args.device} ...", flush=True)
-                    res_p = run_arch(arch, pcfg, args.device, psplit, args.seed, use_muon=not args.no_muon)
+                    res_p = run_arch(sp, pcfg, args.device, psplit, args.seed, use_muon=not args.no_muon)
                 by_prof[pname] = round(float(res_p["val_bpb"]), 4)
                 pts.append((float(res_p["train_non_emb_flops"]), float(res_p["val_bpb"])))
             fit = _fit_scaling_exponent(pts)
@@ -1412,6 +1879,8 @@ def main(argv: list[str] | None = None) -> int:
         "corpus_sha256": split.corpus_sha256,
         "seed": args.seed,
         "scaling_ladder": scaling_ladder if scaling_ladder else None,
+        "ablation": ablation_report,
+        "evolution": evolution_report,
         "reference_baseline": "trainbench_track_b_baseline.json (read-only)"
         if _load_reference_baseline() else None,
     }
@@ -1436,8 +1905,6 @@ def main(argv: list[str] | None = None) -> int:
 # Hermetic self-test
 # ----------------------------------------------------------------------------------
 def _run_self_test() -> int:
-    import torch
-
     # 1) GPU-1 refusal
     for bad in ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308", "cuda:2"):
         try:
@@ -1456,8 +1923,8 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all archs, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    cfg = Profile("selftest", n_layer=4, n_head=2, n_embd=64, seq_len=64, vocab_size=64,
+    # 3) all 14 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
     split = build_split(raw, cfg, "byte")
@@ -1465,6 +1932,7 @@ def _run_self_test() -> int:
 
     device = "cpu"
     rows: list[dict[str, Any]] = []
+    by_name: dict[str, dict[str, Any]] = {}
     for arch in ARCH_NAMES:
         r = run_arch(arch, cfg, device, split, seed=7, use_muon=True)
         assert math.isfinite(r["best_val_loss"]), f"{arch}: non-finite best_val_loss"
@@ -1472,18 +1940,46 @@ def _run_self_test() -> int:
         assert r["wrong_acc"] == 0.0, f"{arch}: wrong_acc != 0"
         assert r["active_params"] <= r["total_params"], f"{arch}: active > total"
         assert r["active_non_emb_params"] <= r["non_emb_params"], f"{arch}: active_non_emb > non_emb"
-        if arch in ("deepseek_mla_moe", "axon_frontier_synth"):
+        if ARCH_PRESETS[arch].mlp_type.startswith("moe_"):
             assert r["active_params"] < r["total_params"], f"{arch}: sparse MoE active should be < total"
         rows.append(r)
+        by_name[arch] = r
 
-    # 4) leaderboard generation inside a tempdir (no /var/lib/axon-forge writes)
+    # 4) exact analytical KV invariants (MHA > GQA > MLA > pure GDN == 0)
+    assert by_name["nanogpt_vanilla"]["kv_bytes_per_tok"] == 4 * cfg.n_layer * cfg.n_embd
+    assert by_name["llama3_dense_gqa"]["kv_bytes_per_tok"] < by_name["nanogpt_vanilla"]["kv_bytes_per_tok"]
+    assert by_name["pure_gdn_linear"]["kv_bytes_per_tok"] == 0
+    assert by_name["deepseek_mla_moe"]["kv_bytes_per_tok"] < by_name["nanogpt_vanilla"]["kv_bytes_per_tok"]
+
+    # 5) custom toggle override + loop&concept combined safety
+    custom = apply_toggle_overrides(
+        ARCH_PRESETS["qwen4_gdn_hc"],
+        {"loop_passes": 2, "concept_patch": 4, "mtp_heads": 2},
+        name="custom_loop_concept",
+    )
+    r_cust = run_arch(custom, cfg, device, split, seed=7, use_muon=True)
+    assert math.isfinite(r_cust["best_val_loss"]) and r_cust["wrong_acc"] == 0.0
+
+    # 6) 1-factor ablation + evolutionary sweep (tuple dedup check)
+    abl = run_ablation(ARCH_PRESETS["qwen4_gdn_hc"], cfg, device, split, seed=7,
+                       use_muon=True, base_row=by_name["qwen4_gdn_hc"])
+    assert len(abl["factors"]) >= 3, "ablation should test multiple non-baseline toggles"
+
+    evo_rows, evo_rep = run_evolution(rows[:4], cfg, device, split, seed=7, budget=2, use_muon=True)
+    assert len(evo_rows) == 2 and evo_rep["evaluated"] == 2
+    sigs = [ArchSpec(**r["spec"]).toggle_signature() for r in rows[:4] + evo_rows]
+    assert len(sigs) == len(set(sigs)), "evolution produced duplicate toggle_signature!"
+
+    # 7) leaderboard generation inside a tempdir (no /var/lib/axon-forge writes)
     with tempfile.TemporaryDirectory() as td:
         meta = {"profile": "selftest", "device": "cpu", "corpus_mode": "byte",
-                "corpus_sha256": split.corpus_sha256, "seed": 7}
-        board = build_leaderboard(rows, meta)
-        # ranking invariant: best_val_loss ascending
+                "corpus_sha256": split.corpus_sha256, "seed": 7,
+                "ablation": abl, "evolution": evo_rep}
+        board = build_leaderboard(rows + evo_rows, meta)
         vals = [r["best_val_loss"] for r in board["leaderboard"]]
         assert vals == sorted(vals), "leaderboard not sorted by best_val_loss"
+        assert "best_frontier_baseline" in board["meta"]["winners"]
+        assert "best_inspired_or_evolved" in board["meta"]["winners"]
         out_dir = Path(td)
         _atomic_write_text(out_dir / "SMALLMODEL_ARCH_LEADERBOARD.json",
                            json.dumps(board, indent=2, default=str))
@@ -1491,11 +1987,10 @@ def _run_self_test() -> int:
                            render_leaderboard_md(board["leaderboard"], board["meta"]))
         assert (out_dir / "SMALLMODEL_ARCH_LEADERBOARD.json").is_file()
         assert (out_dir / "SMALLMODEL_ARCH_LEADERBOARD.md").is_file()
-        # JSON round-trips
         rt = json.loads((out_dir / "SMALLMODEL_ARCH_LEADERBOARD.json").read_text())
-        assert len(rt["leaderboard"]) == len(ARCH_NAMES)
+        assert len(rt["leaderboard"]) == len(ARCH_NAMES) + len(evo_rows)
 
-    print(f"self-test OK: GPU-1 refusal + {len(ARCH_NAMES)} archs CPU smoke + invariants + tempdir leaderboard")
+    print(f"self-test OK: GPU-1 refusal + {len(ARCH_NAMES)} composable presets + KV invariants + ablation + evolution + tempdir leaderboard")
     return 0
 
 
