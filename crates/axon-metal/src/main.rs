@@ -78,7 +78,7 @@ enum Commands {
     /// Benchmark zero-LLVM `@metal` hot-path kernels for RSI (spec-decode CT, 512d decision head, Q4_0 GEMV)
     RsiBench,
     /// Emit zero-LLVM Blackwell `sm_120` vectorized (`v4`) or warp-shuffle fused AI kernels
-    /// (`saxpy|rmsnorm|rmsnorm_noweight|softmax|softmax_v4|swiglu|swiglu_v4|cross_entropy_fwd|cross_entropy_bwd|cross_entropy_bwd_v4`)
+    /// (`saxpy|rmsnorm|rmsnorm_v4|rmsnorm_noweight|softmax|softmax_v4|swiglu|swiglu_v4|cross_entropy_fwd|cross_entropy_fwd_v4|cross_entropy_bwd|cross_entropy_bwd_v4`)
     EmitSm120Kernel {
         #[arg(long)]
         kind: String,

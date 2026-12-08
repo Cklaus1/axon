@@ -2358,10 +2358,403 @@ L_DONE:\n\
             );
             ("fused_cross_entropy_bwd_v4_sm120".to_string(), s)
         }
+        "cross_entropy_fwd_v4" | "fused_cross_entropy_fwd_v4" => {
+            // Wave-5 v4: 8-warp (256-thread) 128-bit v4 fused Cross-Entropy Forward (zero [N, V] softmax HBM buffer!)
+            // Includes scalar tail for `vocab % 4 != 0`, alignment fallback, and `ignore_index` / OOB target guard.
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, 8-warp 128-bit v4 fused Cross-Entropy Forward)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_cross_entropy_fwd_v4_sm120(\n\
+    .param .u64 param_logits,\n\
+    .param .u64 param_targets,\n\
+    .param .u64 param_loss,\n\
+    .param .u64 param_lse,\n\
+    .param .u32 param_vocab,\n\
+    .param .s64 param_ignore_index\n\
+) {\n\
+    .shared .align 4 .f32 s_max[8];\n\
+    .shared .align 4 .f32 s_sum[8];\n\
+    .reg .pred %p_loop, %p_lane0, %p_t0, %p_ign, %p_oob_tgt, %p_aln;\n\
+    .reg .u32 %r_tid, %lane, %warp, %row, %vocab, %vocab4, %i, %soff;\n\
+    .reg .s64 %tgt, %ign;\n\
+    .reg .u64 %plog, %ptgt, %ploss, %plse, %row_off, %elem_off, %al, %at, %ao, %as, %tgt_u64, %sbase, %soff64, %saddr, %aln_rem;\n\
+    .reg .f32 %mx, %sum, %sh, %t0, %t1, %v0, %v1, %v2, %v3;\n\
+    .reg .f32 %m0, %m1, %m2, %m3, %m4, %m5, %m6, %m7;\n\
+    .reg .f32 %log2e, %ln2, %lg2, %lse_val, %tgt_logit, %loss_val;\n\
+    ld.param.u64 %plog, [param_logits];\n\
+    ld.param.u64 %ptgt, [param_targets];\n\
+    ld.param.u64 %ploss, [param_loss];\n\
+    ld.param.u64 %plse, [param_lse];\n\
+    ld.param.u32 %vocab, [param_vocab];\n\
+    ld.param.s64 %ign, [param_ignore_index];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    and.b32 %lane, %r_tid, 31;\n\
+    shr.u32 %warp, %r_tid, 5;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %row_off, %row, %vocab;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %plog, %plog, %row_off;\n\
+    setp.eq.u32 %p_lane0, %lane, 0;\n\
+    shl.b32 %soff, %warp, 2;\n\
+    cvt.u64.u32 %soff64, %soff;\n\
+    mov.f32 %log2e, 0f3FB8AA3B;\n\
+    and.b64 %aln_rem, %plog, 15;\n\
+    setp.eq.u64 %p_aln, %aln_rem, 0;\n\
+    and.b32 %vocab4, %vocab, 0xfffffffc;\n\
+    mov.f32 %mx, 0fFF7FFFFF;\n\
+    @!%p_aln bra L_S_MAX_INIT;\n\
+    shl.b32 %i, %r_tid, 2;\n\
+L_V4_MAX:\n\
+    setp.ge.u32 %p_loop, %i, %vocab4;\n\
+    @%p_loop bra L_V4_MAX_TAIL;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%al];\n\
+    max.f32 %t0, %v0, %v1; max.f32 %t1, %v2, %v3; max.f32 %t0, %t0, %t1; max.f32 %mx, %mx, %t0;\n\
+    add.u32 %i, %i, 1024;\n\
+    bra L_V4_MAX;\n\
+L_V4_MAX_TAIL:\n\
+    add.u32 %i, %vocab4, %r_tid;\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_WMAX;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v0, [%al];\n\
+    max.f32 %mx, %mx, %v0;\n\
+    bra L_WMAX;\n\
+L_S_MAX_INIT:\n\
+    mov.u32 %i, %r_tid;\n\
+L_S_MAX:\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_WMAX;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v0, [%al];\n\
+    max.f32 %mx, %mx, %v0;\n\
+    add.u32 %i, %i, 256;\n\
+    bra L_S_MAX;\n\
+L_WMAX:\n\
+    shfl.sync.bfly.b32 %sh, %mx, 16, 31, 0xffffffff; max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 8, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 4, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 2, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 1, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    mov.u64 %sbase, s_max;\n\
+    add.u64 %saddr, %sbase, %soff64;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %mx;\n\
+    bar.sync 0;\n\
+    ld.shared.f32 %m0, [s_max];      ld.shared.f32 %m1, [s_max + 4];\n\
+    ld.shared.f32 %m2, [s_max + 8];  ld.shared.f32 %m3, [s_max + 12];\n\
+    ld.shared.f32 %m4, [s_max + 16]; ld.shared.f32 %m5, [s_max + 20];\n\
+    ld.shared.f32 %m6, [s_max + 24]; ld.shared.f32 %m7, [s_max + 28];\n\
+    max.f32 %m0, %m0, %m1; max.f32 %m2, %m2, %m3; max.f32 %m4, %m4, %m5; max.f32 %m6, %m6, %m7;\n\
+    max.f32 %m0, %m0, %m2; max.f32 %m4, %m4, %m6; max.f32 %mx, %m0, %m4;\n\
+    mov.f32 %sum, 0f00000000;\n\
+    @!%p_aln bra L_S_SUM_INIT;\n\
+    shl.b32 %i, %r_tid, 2;\n\
+L_V4_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %vocab4;\n\
+    @%p_loop bra L_V4_SUM_TAIL;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%al];\n\
+    sub.f32 %v0, %v0, %mx; mul.f32 %v0, %v0, %log2e; ex2.approx.f32 %v0, %v0;\n\
+    sub.f32 %v1, %v1, %mx; mul.f32 %v1, %v1, %log2e; ex2.approx.f32 %v1, %v1;\n\
+    sub.f32 %v2, %v2, %mx; mul.f32 %v2, %v2, %log2e; ex2.approx.f32 %v2, %v2;\n\
+    sub.f32 %v3, %v3, %mx; mul.f32 %v3, %v3, %log2e; ex2.approx.f32 %v3, %v3;\n\
+    add.f32 %t0, %v0, %v1; add.f32 %t1, %v2, %v3; add.f32 %t0, %t0, %t1; add.f32 %sum, %sum, %t0;\n\
+    add.u32 %i, %i, 1024;\n\
+    bra L_V4_SUM;\n\
+L_V4_SUM_TAIL:\n\
+    add.u32 %i, %vocab4, %r_tid;\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_WSUM;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v0, [%al];\n\
+    sub.f32 %v0, %v0, %mx; mul.f32 %v0, %v0, %log2e; ex2.approx.f32 %v0, %v0;\n\
+    add.f32 %sum, %sum, %v0;\n\
+    bra L_WSUM;\n\
+L_S_SUM_INIT:\n\
+    mov.u32 %i, %r_tid;\n\
+L_S_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_WSUM;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v0, [%al];\n\
+    sub.f32 %v0, %v0, %mx; mul.f32 %v0, %v0, %log2e; ex2.approx.f32 %v0, %v0;\n\
+    add.f32 %sum, %sum, %v0;\n\
+    add.u32 %i, %i, 256;\n\
+    bra L_S_SUM;\n\
+L_WSUM:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff; add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    mov.u64 %sbase, s_sum;\n\
+    add.u64 %saddr, %sbase, %soff64;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %sum;\n\
+    bar.sync 0;\n\
+    setp.ne.u32 %p_t0, %r_tid, 0;\n\
+    @%p_t0 bra L_DONE;\n\
+    ld.shared.f32 %m0, [s_sum];      ld.shared.f32 %m1, [s_sum + 4];\n\
+    ld.shared.f32 %m2, [s_sum + 8];  ld.shared.f32 %m3, [s_sum + 12];\n\
+    ld.shared.f32 %m4, [s_sum + 16]; ld.shared.f32 %m5, [s_sum + 20];\n\
+    ld.shared.f32 %m6, [s_sum + 24]; ld.shared.f32 %m7, [s_sum + 28];\n\
+    add.f32 %m0, %m0, %m1; add.f32 %m2, %m2, %m3; add.f32 %m4, %m4, %m5; add.f32 %m6, %m6, %m7;\n\
+    add.f32 %m0, %m0, %m2; add.f32 %m4, %m4, %m6; add.f32 %sum, %m0, %m4;\n\
+    lg2.approx.f32 %lg2, %sum;\n\
+    mov.f32 %ln2, 0f3F317218;\n\
+    fma.rn.f32 %lse_val, %lg2, %ln2, %mx;\n\
+    mul.wide.u32 %elem_off, %row, 4;\n\
+    add.u64 %as, %plse, %elem_off;\n\
+    st.global.f32 [%as], %lse_val;\n\
+    mul.wide.u32 %elem_off, %row, 8;\n\
+    add.u64 %at, %ptgt, %elem_off;\n\
+    ld.global.s64 %tgt, [%at];\n\
+    mul.wide.u32 %elem_off, %row, 4;\n\
+    add.u64 %ao, %ploss, %elem_off;\n\
+    setp.eq.s64 %p_ign, %tgt, %ign;\n\
+    @%p_ign bra L_ZERO_LOSS;\n\
+    cvt.u64.u32 %tgt_u64, %vocab;\n\
+    setp.ge.u64 %p_oob_tgt, %tgt, %tgt_u64;\n\
+    @%p_oob_tgt bra L_ZERO_LOSS;\n\
+    shl.b64 %elem_off, %tgt, 2;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %tgt_logit, [%al];\n\
+    sub.f32 %loss_val, %lse_val, %tgt_logit;\n\
+    st.global.f32 [%ao], %loss_val;\n\
+    bra L_DONE;\n\
+L_ZERO_LOSS:\n\
+    mov.f32 %loss_val, 0f00000000;\n\
+    st.global.f32 [%ao], %loss_val;\n\
+L_DONE:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_cross_entropy_fwd_v4_sm120".to_string(), s)
+        }
+        "rmsnorm_v4" | "fused_rmsnorm_v4" => {
+            // Wave-5 v4: 4-warp (128-thread) pipelined register-cached 128-bit v4 fused RMSNorm!
+            // Single read of x for dim <= 2048, v4 2-pass for dim > 2048, plus scalar fallback.
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, 4-warp 128-bit v4 fused RMSNorm)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_rmsnorm_v4_sm120(\n\
+    .param .u64 param_x,\n\
+    .param .u64 param_w,\n\
+    .param .u64 param_y,\n\
+    .param .u32 param_dim,\n\
+    .param .f32 param_eps\n\
+) {\n\
+    .shared .align 4 .f32 s_sum[4];\n\
+    .reg .pred %p_ok, %p_v4, %p_reg, %p_loop, %p_lane0, %p_r0, %p_r1, %p_r2, %p_r3;\n\
+    .reg .u32 %r_tid, %lane, %warp, %row, %dim, %n4, %i, %soff, %rem;\n\
+    .reg .u64 %px, %pw, %py, %row_off, %elem_off, %ax, %aw, %ay, %sbase, %soff64, %saddr, %align_or, %align_rem;\n\
+    .reg .f32 %eps, %sum, %sh, %fdim, %mean, %inv_rms, %m0, %m1, %m2, %m3;\n\
+    .reg .f32 %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3;\n\
+    .reg .f32 %c0, %c1, %c2, %c3, %d0, %d1, %d2, %d3;\n\
+    .reg .f32 %w0, %w1, %w2, %w3;\n\
+    ld.param.u64 %px, [param_x];\n\
+    ld.param.u64 %pw, [param_w];\n\
+    ld.param.u64 %py, [param_y];\n\
+    ld.param.u32 %dim, [param_dim];\n\
+    ld.param.f32 %eps, [param_eps];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    and.b32 %lane, %r_tid, 31;\n\
+    shr.u32 %warp, %r_tid, 5;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %row_off, %row, %dim;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %px, %px, %row_off;\n\
+    add.u64 %py, %py, %row_off;\n\
+    setp.eq.u32 %p_lane0, %lane, 0;\n\
+    shl.b32 %soff, %warp, 2;\n\
+    cvt.u64.u32 %soff64, %soff;\n\
+    mov.u64 %sbase, s_sum;\n\
+    add.u64 %saddr, %sbase, %soff64;\n\
+    or.b64 %align_or, %px, %pw;\n\
+    or.b64 %align_or, %align_or, %py;\n\
+    and.b64 %align_rem, %align_or, 15;\n\
+    setp.eq.u64 %p_ok, %align_rem, 0;\n\
+    and.b32 %rem, %dim, 3;\n\
+    setp.eq.u32 %p_v4, %rem, 0;\n\
+    and.pred %p_v4, %p_v4, %p_ok;\n\
+    @!%p_v4 bra L_SCALAR;\n\
+    shr.u32 %n4, %dim, 2;\n\
+    setp.le.u32 %p_reg, %n4, 512;\n\
+    @!%p_reg bra L_V4_LARGE;\n\
+    mov.f32 %sum, 0f00000000;\n\
+    setp.lt.u32 %p_r0, %r_tid, %n4;\n\
+    add.u32 %i, %r_tid, 128; setp.lt.u32 %p_r1, %i, %n4;\n\
+    add.u32 %i, %r_tid, 256; setp.lt.u32 %p_r2, %i, %n4;\n\
+    add.u32 %i, %r_tid, 384; setp.lt.u32 %p_r3, %i, %n4;\n\
+    mul.wide.u32 %elem_off, %r_tid, 16;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    @%p_r0 ld.global.v4.f32 {%a0, %a1, %a2, %a3}, [%ax];\n\
+    @%p_r1 ld.global.v4.f32 {%b0, %b1, %b2, %b3}, [%ax + 2048];\n\
+    @%p_r2 ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%ax + 4096];\n\
+    @%p_r3 ld.global.v4.f32 {%d0, %d1, %d2, %d3}, [%ax + 6144];\n\
+    @!%p_r0 bra L_REG_RED;\n\
+    fma.rn.f32 %sum, %a0, %a0, %sum; fma.rn.f32 %sum, %a1, %a1, %sum;\n\
+    fma.rn.f32 %sum, %a2, %a2, %sum; fma.rn.f32 %sum, %a3, %a3, %sum;\n\
+    @!%p_r1 bra L_REG_RED;\n\
+    fma.rn.f32 %sum, %b0, %b0, %sum; fma.rn.f32 %sum, %b1, %b1, %sum;\n\
+    fma.rn.f32 %sum, %b2, %b2, %sum; fma.rn.f32 %sum, %b3, %b3, %sum;\n\
+    @!%p_r2 bra L_REG_RED;\n\
+    fma.rn.f32 %sum, %c0, %c0, %sum; fma.rn.f32 %sum, %c1, %c1, %sum;\n\
+    fma.rn.f32 %sum, %c2, %c2, %sum; fma.rn.f32 %sum, %c3, %c3, %sum;\n\
+    @!%p_r3 bra L_REG_RED;\n\
+    fma.rn.f32 %sum, %d0, %d0, %sum; fma.rn.f32 %sum, %d1, %d1, %sum;\n\
+    fma.rn.f32 %sum, %d2, %d2, %sum; fma.rn.f32 %sum, %d3, %d3, %sum;\n\
+L_REG_RED:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff; add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %sum;\n\
+    bar.sync 0;\n\
+    ld.shared.f32 %m0, [s_sum]; ld.shared.f32 %m1, [s_sum + 4];\n\
+    ld.shared.f32 %m2, [s_sum + 8]; ld.shared.f32 %m3, [s_sum + 12];\n\
+    add.f32 %sum, %m0, %m1; add.f32 %m2, %m2, %m3; add.f32 %sum, %sum, %m2;\n\
+    cvt.rn.f32.u32 %fdim, %dim;\n\
+    div.approx.f32 %mean, %sum, %fdim;\n\
+    add.f32 %mean, %mean, %eps;\n\
+    rsqrt.approx.f32 %inv_rms, %mean;\n\
+    @!%p_r0 bra L_EXIT;\n\
+    add.u64 %aw, %pw, %elem_off;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%aw];\n\
+    mul.f32 %a0, %a0, %inv_rms; mul.f32 %a0, %a0, %w0;\n\
+    mul.f32 %a1, %a1, %inv_rms; mul.f32 %a1, %a1, %w1;\n\
+    mul.f32 %a2, %a2, %inv_rms; mul.f32 %a2, %a2, %w2;\n\
+    mul.f32 %a3, %a3, %inv_rms; mul.f32 %a3, %a3, %w3;\n\
+    st.global.v4.f32 [%ay], {%a0, %a1, %a2, %a3};\n\
+    @!%p_r1 bra L_EXIT;\n\
+    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%aw + 2048];\n\
+    mul.f32 %b0, %b0, %inv_rms; mul.f32 %b0, %b0, %w0;\n\
+    mul.f32 %b1, %b1, %inv_rms; mul.f32 %b1, %b1, %w1;\n\
+    mul.f32 %b2, %b2, %inv_rms; mul.f32 %b2, %b2, %w2;\n\
+    mul.f32 %b3, %b3, %inv_rms; mul.f32 %b3, %b3, %w3;\n\
+    st.global.v4.f32 [%ay + 2048], {%b0, %b1, %b2, %b3};\n\
+    @!%p_r2 bra L_EXIT;\n\
+    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%aw + 4096];\n\
+    mul.f32 %c0, %c0, %inv_rms; mul.f32 %c0, %c0, %w0;\n\
+    mul.f32 %c1, %c1, %inv_rms; mul.f32 %c1, %c1, %w1;\n\
+    mul.f32 %c2, %c2, %inv_rms; mul.f32 %c2, %c2, %w2;\n\
+    mul.f32 %c3, %c3, %inv_rms; mul.f32 %c3, %c3, %w3;\n\
+    st.global.v4.f32 [%ay + 4096], {%c0, %c1, %c2, %c3};\n\
+    @!%p_r3 bra L_EXIT;\n\
+    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%aw + 6144];\n\
+    mul.f32 %d0, %d0, %inv_rms; mul.f32 %d0, %d0, %w0;\n\
+    mul.f32 %d1, %d1, %inv_rms; mul.f32 %d1, %d1, %w1;\n\
+    mul.f32 %d2, %d2, %inv_rms; mul.f32 %d2, %d2, %w2;\n\
+    mul.f32 %d3, %d3, %inv_rms; mul.f32 %d3, %d3, %w3;\n\
+    st.global.v4.f32 [%ay + 6144], {%d0, %d1, %d2, %d3};\n\
+    bra L_EXIT;\n\
+L_V4_LARGE:\n\
+    mov.f32 %sum, 0f00000000;\n\
+    mov.u32 %i, %r_tid;\n\
+L_V4_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %n4;\n\
+    @%p_loop bra L_V4_RED;\n\
+    mul.wide.u32 %elem_off, %i, 16;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    ld.global.v4.f32 {%a0, %a1, %a2, %a3}, [%ax];\n\
+    fma.rn.f32 %sum, %a0, %a0, %sum; fma.rn.f32 %sum, %a1, %a1, %sum;\n\
+    fma.rn.f32 %sum, %a2, %a2, %sum; fma.rn.f32 %sum, %a3, %a3, %sum;\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_V4_SUM;\n\
+L_V4_RED:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff; add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %sum;\n\
+    bar.sync 0;\n\
+    ld.shared.f32 %m0, [s_sum]; ld.shared.f32 %m1, [s_sum + 4];\n\
+    ld.shared.f32 %m2, [s_sum + 8]; ld.shared.f32 %m3, [s_sum + 12];\n\
+    add.f32 %sum, %m0, %m1; add.f32 %m2, %m2, %m3; add.f32 %sum, %sum, %m2;\n\
+    cvt.rn.f32.u32 %fdim, %dim;\n\
+    div.approx.f32 %mean, %sum, %fdim;\n\
+    add.f32 %mean, %mean, %eps;\n\
+    rsqrt.approx.f32 %inv_rms, %mean;\n\
+    mov.u32 %i, %r_tid;\n\
+L_V4_SCALE:\n\
+    setp.ge.u32 %p_loop, %i, %n4;\n\
+    @%p_loop bra L_EXIT;\n\
+    mul.wide.u32 %elem_off, %i, 16;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    add.u64 %aw, %pw, %elem_off;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.v4.f32 {%a0, %a1, %a2, %a3}, [%ax];\n\
+    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%aw];\n\
+    mul.f32 %a0, %a0, %inv_rms; mul.f32 %a0, %a0, %w0;\n\
+    mul.f32 %a1, %a1, %inv_rms; mul.f32 %a1, %a1, %w1;\n\
+    mul.f32 %a2, %a2, %inv_rms; mul.f32 %a2, %a2, %w2;\n\
+    mul.f32 %a3, %a3, %inv_rms; mul.f32 %a3, %a3, %w3;\n\
+    st.global.v4.f32 [%ay], {%a0, %a1, %a2, %a3};\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_V4_SCALE;\n\
+L_SCALAR:\n\
+    mov.f32 %sum, 0f00000000;\n\
+    mov.u32 %i, %r_tid;\n\
+L_S_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_S_RED;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    ld.global.f32 %a0, [%ax];\n\
+    fma.rn.f32 %sum, %a0, %a0, %sum;\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_S_SUM;\n\
+L_S_RED:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff; add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %sum;\n\
+    bar.sync 0;\n\
+    ld.shared.f32 %m0, [s_sum]; ld.shared.f32 %m1, [s_sum + 4];\n\
+    ld.shared.f32 %m2, [s_sum + 8]; ld.shared.f32 %m3, [s_sum + 12];\n\
+    add.f32 %sum, %m0, %m1; add.f32 %m2, %m2, %m3; add.f32 %sum, %sum, %m2;\n\
+    cvt.rn.f32.u32 %fdim, %dim;\n\
+    div.approx.f32 %mean, %sum, %fdim;\n\
+    add.f32 %mean, %mean, %eps;\n\
+    rsqrt.approx.f32 %inv_rms, %mean;\n\
+    mov.u32 %i, %r_tid;\n\
+L_S_SCALE:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_EXIT;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    add.u64 %aw, %pw, %elem_off;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.f32 %a0, [%ax];\n\
+    ld.global.f32 %w0, [%aw];\n\
+    mul.f32 %a0, %a0, %inv_rms; mul.f32 %a0, %a0, %w0;\n\
+    st.global.f32 [%ay], %a0;\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_S_SCALE;\n\
+L_EXIT:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_rmsnorm_v4_sm120".to_string(), s)
+        }
         other => {
             return Err(MetalError::EmitError {
                 target: "sm_120".into(),
-                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|rmsnorm_noweight|softmax|softmax_v4|swiglu|swiglu_v4|cross_entropy_fwd|cross_entropy_bwd|cross_entropy_bwd_v4)"),
+                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|rmsnorm_v4|rmsnorm_noweight|softmax|softmax_v4|swiglu|swiglu_v4|cross_entropy_fwd|cross_entropy_fwd_v4|cross_entropy_bwd|cross_entropy_bwd_v4)"),
             });
         }
     };

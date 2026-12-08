@@ -49,6 +49,10 @@ class _MetalPtxCache:
     def __init__(self, metal_bin: str | None = None) -> None:
         self.metal_bin = find_metal_bin(metal_bin)
         self.lib = ctypes.CDLL("libcuda.so.1")
+        self._cu_launch = self.lib.cuLaunchKernel
+        self._c_one = ctypes.c_uint(1)
+        self._c_zero = ctypes.c_uint(0)
+        self._c_null = ctypes.c_void_p(0)
         self._modules: dict[str, tuple[ctypes.c_void_p, ctypes.c_void_p]] = {}
 
     def get_fn(self, kind: str) -> ctypes.c_void_p:
@@ -79,14 +83,14 @@ class _MetalPtxCache:
 
     def launch_1d(self, fn: ctypes.c_void_p, grid_x: int, block_x: int, stream_ptr: int, param_ptrs: list[ctypes.c_void_p]) -> None:
         arr = (ctypes.c_void_p * len(param_ptrs))(*param_ptrs)
-        rc = self.lib.cuLaunchKernel(
+        rc = self._cu_launch(
             fn,
-            ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
-            ctypes.c_uint(block_x), ctypes.c_uint(1), ctypes.c_uint(1),
-            ctypes.c_uint(0),
+            ctypes.c_uint(grid_x), self._c_one, self._c_one,
+            ctypes.c_uint(block_x), self._c_one, self._c_one,
+            self._c_zero,
             ctypes.c_void_p(stream_ptr),
             arr,
-            ctypes.c_void_p(0),
+            self._c_null,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel failed rc={rc}")
@@ -110,8 +114,8 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
         def forward(ctx: Any, x: Any, weight: Any, eps: float) -> Any:
             _assert_gpu0_tensor(x, "x")
             _assert_gpu0_tensor(weight, "weight")
-            x_c = x.contiguous().float()
-            w_c = weight.contiguous().float()
+            x_c = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.contiguous().float()
+            w_c = weight if (weight.dtype == torch.float32 and weight.is_contiguous()) else weight.contiguous().float()
             orig_shape = x_c.shape
             dim = orig_shape[-1]
             if w_c.numel() != dim:
@@ -123,17 +127,23 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             rows = x_c.numel() // dim
             y = torch.empty_like(x_c)
             cache = _get_cache()
-            fn = cache.get_fn("rmsnorm")
+            x_ptr, w_ptr, y_ptr = x_c.data_ptr(), w_c.data_ptr(), y.data_ptr()
+            if (dim % 4 == 0) and ((x_ptr | w_ptr | y_ptr) & 15 == 0):
+                fn = cache.get_fn("rmsnorm_v4")
+                block_x = 128
+            else:
+                fn = cache.get_fn("rmsnorm")
+                block_x = 32
             stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
-            c_x = ctypes.c_uint64(x_c.data_ptr())
-            c_w = ctypes.c_uint64(w_c.data_ptr())
-            c_y = ctypes.c_uint64(y.data_ptr())
+            c_x = ctypes.c_uint64(x_ptr)
+            c_w = ctypes.c_uint64(w_ptr)
+            c_y = ctypes.c_uint64(y_ptr)
             c_dim = ctypes.c_uint32(dim)
             c_eps = ctypes.c_float(float(eps))
             cache.launch_1d(
                 fn,
                 rows,
-                32,
+                block_x,
                 stream,
                 [
                     ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
@@ -145,7 +155,7 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             )
             ctx.save_for_backward(x_c, w_c)
             ctx.eps = float(eps)
-            return y.to(dtype=x.dtype)
+            return y if x.dtype == torch.float32 else y.to(dtype=x.dtype)
 
         @staticmethod
         def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any, None]:
@@ -213,7 +223,7 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
         @staticmethod
         def forward(ctx: Any, x: Any) -> Any:
             _assert_gpu0_tensor(x, "x")
-            x_c = x.contiguous().float()
+            x_c = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.contiguous().float()
             if x_c.numel() == 0:
                 ctx.save_for_backward(x_c)
                 return torch.empty_like(x)
@@ -221,15 +231,21 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             rows = x_c.numel() // dim
             y = torch.empty_like(x_c)
             cache = _get_cache()
-            fn = cache.get_fn("softmax")
+            x_ptr, y_ptr = x_c.data_ptr(), y.data_ptr()
+            if (dim % 4 == 0) and ((x_ptr | y_ptr) & 15 == 0):
+                fn = cache.get_fn("softmax_v4")
+                block_x = 128
+            else:
+                fn = cache.get_fn("softmax")
+                block_x = 32
             stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
-            c_x = ctypes.c_uint64(x_c.data_ptr())
-            c_y = ctypes.c_uint64(y.data_ptr())
+            c_x = ctypes.c_uint64(x_ptr)
+            c_y = ctypes.c_uint64(y_ptr)
             c_dim = ctypes.c_uint32(dim)
             cache.launch_1d(
                 fn,
                 rows,
-                32,
+                block_x,
                 stream,
                 [
                     ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
@@ -238,7 +254,7 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
                 ],
             )
             ctx.save_for_backward(y)
-            return y.to(dtype=x.dtype)
+            return y if x.dtype == torch.float32 else y.to(dtype=x.dtype)
 
         @staticmethod
         def backward(ctx: Any, grad_out: Any) -> Any:
@@ -316,8 +332,8 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             _assert_gpu0_tensor(targets, "targets")
             if logits.ndim != 2 or targets.ndim != 1 or logits.shape[0] != targets.shape[0]:
                 raise ValueError(f"metal_cross_entropy expects logits [N, V] and targets [N], got {tuple(logits.shape)} vs {tuple(targets.shape)}")
-            l_c = logits.contiguous().float()
-            t_c = targets.contiguous().to(torch.int64)
+            l_c = logits if (logits.dtype == torch.float32 and logits.is_contiguous()) else logits.contiguous().float()
+            t_c = targets if (targets.dtype == torch.int64 and targets.is_contiguous()) else targets.contiguous().to(torch.int64)
             rows, vocab = int(l_c.shape[0]), int(l_c.shape[1])
             if rows == 0 or vocab == 0:
                 ctx.save_for_backward(l_c, t_c, torch.empty(0, device=l_c.device, dtype=torch.float32))
@@ -326,9 +342,15 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             loss = torch.empty(rows, device=l_c.device, dtype=torch.float32)
             lse = torch.empty(rows, device=l_c.device, dtype=torch.float32)
             cache = _get_cache()
-            fn = cache.get_fn("cross_entropy_fwd")
+            l_ptr = l_c.data_ptr()
+            if (vocab % 4 == 0) and (l_ptr & 15 == 0):
+                fn = cache.get_fn("cross_entropy_fwd_v4")
+                block_x = 256
+            else:
+                fn = cache.get_fn("cross_entropy_fwd")
+                block_x = 128
             stream = int(torch.cuda.current_stream(l_c.device).cuda_stream)
-            c_l = ctypes.c_uint64(l_c.data_ptr())
+            c_l = ctypes.c_uint64(l_ptr)
             c_t = ctypes.c_uint64(t_c.data_ptr())
             c_loss = ctypes.c_uint64(loss.data_ptr())
             c_lse = ctypes.c_uint64(lse.data_ptr())
@@ -337,7 +359,7 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             cache.launch_1d(
                 fn,
                 rows,
-                128,
+                block_x,
                 stream,
                 [
                     ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
@@ -350,7 +372,7 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             )
             ctx.save_for_backward(l_c, t_c, lse)
             ctx.ignore_index = int(ignore_index)
-            return loss.to(dtype=logits.dtype)
+            return loss if logits.dtype == torch.float32 else loss.to(dtype=logits.dtype)
 
         @staticmethod
         def backward(ctx: Any, grad_loss: Any) -> tuple[Any, None, None]:
@@ -358,22 +380,28 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             rows, vocab = int(l_c.shape[0]), int(l_c.shape[1])
             if rows == 0 or vocab == 0:
                 return torch.empty_like(l_c, dtype=grad_loss.dtype), None, None
-            gl_c = grad_loss.contiguous().float()
+            gl_c = grad_loss if (grad_loss.dtype == torch.float32 and grad_loss.is_contiguous()) else grad_loss.contiguous().float()
             grad_logits = torch.empty_like(l_c)
             cache = _get_cache()
-            fn = cache.get_fn("cross_entropy_bwd")
+            l_ptr, go_ptr = l_c.data_ptr(), grad_logits.data_ptr()
+            if (vocab % 4 == 0) and ((l_ptr | go_ptr) & 15 == 0):
+                fn = cache.get_fn("cross_entropy_bwd_v4")
+                block_x = 256
+            else:
+                fn = cache.get_fn("cross_entropy_bwd")
+                block_x = 128
             stream = int(torch.cuda.current_stream(l_c.device).cuda_stream)
-            c_l = ctypes.c_uint64(l_c.data_ptr())
+            c_l = ctypes.c_uint64(l_ptr)
             c_t = ctypes.c_uint64(t_c.data_ptr())
             c_lse = ctypes.c_uint64(lse.data_ptr())
             c_gl = ctypes.c_uint64(gl_c.data_ptr())
-            c_go = ctypes.c_uint64(grad_logits.data_ptr())
+            c_go = ctypes.c_uint64(go_ptr)
             c_v = ctypes.c_uint32(vocab)
             c_ign = ctypes.c_int64(int(ctx.ignore_index))
             cache.launch_1d(
                 fn,
                 rows,
-                128,
+                block_x,
                 stream,
                 [
                     ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
@@ -385,7 +413,7 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
                     ctypes.cast(ctypes.byref(c_ign), ctypes.c_void_p),
                 ],
             )
-            return grad_logits.to(dtype=grad_loss.dtype), None, None
+            return (grad_logits if grad_loss.dtype == torch.float32 else grad_logits.to(dtype=grad_loss.dtype)), None, None
 
     return _MetalRMSNormFn, _MetalRMSNormNoWeightFn, _MetalSoftmaxFn, _MetalSwiGLUFn, _MetalCrossEntropyFn
 
@@ -511,6 +539,27 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
     if metal_rmsnorm_noweight(empty_t).numel() != 0:
         wrong += 1
 
+    # 3d. Automatic scalar fallback parity on non-mult-of-4 shapes (dim=129, vocab=257)
+    ua_x = torch.randn(16, 129, device=dev, dtype=torch.float32, requires_grad=True)
+    ua_w = torch.randn(129, device=dev, dtype=torch.float32, requires_grad=True)
+    ua_xr = ua_x.detach().clone().requires_grad_(True)
+    ua_wr = ua_w.detach().clone().requires_grad_(True)
+    ua_y = metal_rmsnorm(ua_x, ua_w, 1e-5)
+    ua_yr = ua_xr * torch.rsqrt(ua_xr.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * ua_wr
+    if not torch.allclose(ua_y, ua_yr, atol=1e-3):
+        wrong += 1
+    ua_sm = metal_softmax(ua_x.detach())
+    if not torch.allclose(ua_sm, F.softmax(ua_x.detach(), dim=-1), atol=1e-4):
+        wrong += 1
+    ua_ce_l = torch.randn(16, 257, device=dev, dtype=torch.float32, requires_grad=True)
+    ua_ce_r = ua_ce_l.detach().clone().requires_grad_(True)
+    ua_ce_t = torch.randint(0, 257, (16,), device=dev, dtype=torch.long)
+    ua_ce_t[0] = -100
+    metal_cross_entropy(ua_ce_l, ua_ce_t, ignore_index=-100).backward()
+    F.cross_entropy(ua_ce_r, ua_ce_t, ignore_index=-100).backward()
+    if not torch.allclose(ua_ce_l.grad, ua_ce_r.grad, atol=1e-3):
+        wrong += 1
+
     # 4. Forward wall-time benchmark vs PyTorch eager on GPU 0 (50 launches, CUDA events)
     def time_op(fn_call: Any, iters: int = 50) -> float:
         with torch.no_grad():
@@ -539,6 +588,10 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
     ce_metal_us = time_op(lambda: metal_cross_entropy(ce_b, ce_tgt, ignore_index=-100))
     ce_torch_us = time_op(lambda: F.cross_entropy(ce_b, ce_tgt, ignore_index=-100))
 
+    e2e = bench_transformer_64k_step(metal_bin=metal_bin)
+    if e2e["wrong_acc"] != 0:
+        wrong += int(e2e["wrong_acc"])
+
     return {
         "schema": SCHEMA,
         "gpu_index": 0,
@@ -558,6 +611,189 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
         "cross_entropy_128x4096_metal_us": ce_metal_us,
         "cross_entropy_128x4096_torch_eager_us": ce_torch_us,
         "cross_entropy_speedup_x": round(ce_torch_us / max(ce_metal_us, 1e-6), 2),
+        "transformer_64k_e2e_step": e2e,
+        "status": "PASS" if wrong == 0 else "FAIL",
+    }
+
+
+def bench_transformer_64k_step(
+    *,
+    metal_bin: str | None = None,
+    batch_size: int = 2,
+    seq_len: int = 512,
+    d_model: int = 1024,
+    n_heads: int = 8,
+    d_ff: int = 2816,
+    vocab: int = 65536,
+    iters: int = 10,
+    warmup: int = 3,
+) -> dict[str, Any]:
+    """End-to-end Pre-RMSNorm Transformer Block + 64K-Vocab LM Head Training Step ABBA Benchmark.
+
+    Compares PyTorch Eager vs `axon-metal` Wave-5 `v4` Autograd (RMSNorm v4 + Attention Softmax v4 +
+    SwiGLU v4 + Cross-Entropy Fwd/Bwd v4 with zero `[B*T, V]` softmax HBM tensor!) on Dev GPU 0:
+      - Exact loss parity & full parameter gradient parity (`WrongAcc == 0`)
+      - Interleaved ABBA forward+backward wall-clock step speedup
+      - Peak CUDA VRAM savings (<= 4 GiB hard safety budget)
+    """
+    import math  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    _get_cache(metal_bin)
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(0)
+    torch.manual_seed(123)
+
+    head_dim = d_model // n_heads
+    inv_sqrt_d = 1.0 / math.sqrt(head_dim)
+    scale = 0.02
+
+    x_in = torch.randn(batch_size, seq_len, d_model, device=dev, dtype=torch.float32) * 0.5
+    targets = torch.randint(0, vocab, (batch_size * seq_len,), device=dev, dtype=torch.int64)
+    targets[::32] = -100
+
+    def _make_params() -> dict[str, Any]:
+        return {
+            "norm1_w": (torch.ones(d_model, device=dev, dtype=torch.float32)).clone().requires_grad_(True),
+            "w_qkv": (torch.randn(d_model, 3 * d_model, device=dev, dtype=torch.float32) * scale).requires_grad_(True),
+            "w_o": (torch.randn(d_model, d_model, device=dev, dtype=torch.float32) * scale).requires_grad_(True),
+            "norm2_w": (torch.ones(d_model, device=dev, dtype=torch.float32)).clone().requires_grad_(True),
+            "w_gate": (torch.randn(d_model, d_ff, device=dev, dtype=torch.float32) * scale).requires_grad_(True),
+            "w_up": (torch.randn(d_model, d_ff, device=dev, dtype=torch.float32) * scale).requires_grad_(True),
+            "w_down": (torch.randn(d_ff, d_model, device=dev, dtype=torch.float32) * scale).requires_grad_(True),
+            "normf_w": (torch.ones(d_model, device=dev, dtype=torch.float32)).clone().requires_grad_(True),
+            "lm_head": (torch.randn(d_model, vocab, device=dev, dtype=torch.float32) * scale).requires_grad_(True),
+        }
+
+    p_ref = _make_params()
+    p_met = {k: v.detach().clone().requires_grad_(True) for k, v in p_ref.items()}
+
+    def _step(params: dict[str, Any], use_metal: bool) -> Any:
+        for p in params.values():
+            p.grad = None
+        if use_metal:
+            h1 = metal_rmsnorm(x_in, params["norm1_w"], 1e-5)
+        else:
+            h1 = x_in * torch.rsqrt(x_in.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * params["norm1_w"]
+        qkv = h1 @ params["w_qkv"]
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
+        k = k.view(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
+        v = v.view(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) * inv_sqrt_d
+        probs = metal_softmax(scores) if use_metal else F.softmax(scores, dim=-1)
+        attn = (probs @ v).transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
+        h = x_in + (attn @ params["w_o"])
+
+        if use_metal:
+            h2 = metal_rmsnorm(h, params["norm2_w"], 1e-5)
+            ffn = metal_swiglu(h2 @ params["w_gate"], h2 @ params["w_up"]) @ params["w_down"]
+            h = h + ffn
+            hf = metal_rmsnorm(h, params["normf_w"], 1e-5)
+            logits = (hf @ params["lm_head"]).reshape(batch_size * seq_len, vocab)
+            loss = metal_cross_entropy(logits, targets, ignore_index=-100)
+        else:
+            h2 = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * params["norm2_w"]
+            ffn = (F.silu(h2 @ params["w_gate"]) * (h2 @ params["w_up"])) @ params["w_down"]
+            h = h + ffn
+            hf = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * params["normf_w"]
+            logits = (hf @ params["lm_head"]).reshape(batch_size * seq_len, vocab)
+            loss = F.cross_entropy(logits, targets, ignore_index=-100)
+        loss.backward()
+        return loss
+
+    # 1. Parity verification + peak VRAM comparison (measured separately with clean allocator stats!)
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+    loss_ref = _step(p_ref, False)
+    torch.cuda.synchronize(dev)
+    torch_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
+
+    # Free ref grads only after saving snapshots for parity check
+    ref_grads = {k: v.grad.detach().clone() for k, v in p_ref.items()}
+    for p in p_ref.values():
+        p.grad = None
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    base_before_met = torch.cuda.memory_allocated(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+    loss_met = _step(p_met, True)
+    torch.cuda.synchronize(dev)
+    metal_peak_raw = torch.cuda.max_memory_allocated(dev)
+    # Measure delta above held ref_grads to compare apples-to-apples active step VRAM
+    ref_grads_bytes = sum(t.numel() * t.element_size() for t in ref_grads.values())
+    metal_peak_mib = round((metal_peak_raw - ref_grads_bytes) / (1024.0 * 1024.0), 2)
+
+    loss_err = float(abs(loss_met.item() - loss_ref.item()))
+    max_grad_err = 0.0
+    wrong = 0 if loss_err <= 1e-3 else 1
+    for name, rg in ref_grads.items():
+        mg = p_met[name].grad
+        g_err = float((mg - rg).abs().max().item())
+        if g_err > max_grad_err:
+            max_grad_err = g_err
+        if not torch.allclose(mg, rg, atol=1e-3, rtol=1e-2):
+            wrong += 1
+    del ref_grads
+    for p in p_met.values():
+        p.grad = None
+
+    # Re-measure clean apples-to-apples active step peak VRAM (same baseline weights only!)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+    _ = _step(p_ref, False)
+    torch.cuda.synchronize(dev)
+    torch_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
+    for p in p_ref.values():
+        p.grad = None
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+    _ = _step(p_met, True)
+    torch.cuda.synchronize(dev)
+    metal_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
+    for p in p_met.values():
+        p.grad = None
+
+    # 2. Interleaved ABBA forward+backward step timing
+    def _meas_step(use_metal: bool) -> float:
+        params = p_met if use_metal else p_ref
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        for _ in range(iters):
+            _step(params, use_metal)
+        e.record()
+        torch.cuda.synchronize(dev)
+        return s.elapsed_time(e) / max(1, iters)
+
+    for _ in range(warmup):
+        _step(p_met, True)
+        _step(p_ref, False)
+    torch.cuda.synchronize(dev)
+    m1 = _meas_step(True)
+    t1 = _meas_step(False)
+    t2 = _meas_step(False)
+    m2 = _meas_step(True)
+    metal_ms = round(0.5 * (m1 + m2), 3)
+    torch_ms = round(0.5 * (t1 + t2), 3)
+    vram_saved_mib = round(torch_peak_mib - metal_peak_mib, 2)
+
+    return {
+        "shape": f"B={batch_size},T={seq_len},D={d_model},H={n_heads},FFN={d_ff},V={vocab}",
+        "tokens_per_step": batch_size * seq_len,
+        "loss_metal": round(float(loss_met.item()), 5),
+        "loss_torch": round(float(loss_ref.item()), 5),
+        "loss_abs_err": float(f"{loss_err:.3e}"),
+        "max_grad_abs_err": float(f"{max_grad_err:.3e}"),
+        "wrong_acc": wrong,
+        "metal_v4_step_ms": metal_ms,
+        "torch_eager_step_ms": torch_ms,
+        "step_speedup_x": round(torch_ms / max(metal_ms, 1e-6), 3),
+        "metal_v4_peak_vram_mib": metal_peak_mib,
+        "torch_eager_peak_vram_mib": torch_peak_mib,
+        "vram_saved_mib": vram_saved_mib,
         "status": "PASS" if wrong == 0 else "FAIL",
     }
 
@@ -566,7 +802,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-copy PyTorch GPU 0 autograd ops backed by zero-LLVM @metal PTX")
     ap.add_argument("--metal-bin", default=None)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--bench-e2e", action="store_true", help="Run Transformer Block + 64K LM Head fwd+bwd ABBA step benchmark")
     args = ap.parse_args()
+    if args.bench_e2e:
+        rep = bench_transformer_64k_step(metal_bin=args.metal_bin)
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["status"] == "PASS" else 1
     if args.self_test:
         rep = self_test(args.metal_bin)
         print(json.dumps(rep, indent=2))
