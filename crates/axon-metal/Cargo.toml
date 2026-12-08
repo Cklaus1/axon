@@ -9,6 +9,16 @@ description = "Axon Metal v0.3: AI- & RSI-Native Typed Hardware ISA IR, V1-V15 S
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[[bin]]
+name = "axon-metal"
+path = "src/main.rs"
+
+# Drop-in `cc` accelerator. Deliberately dependency-light: no `clap`, no `thiserror`
+# — startup must stay under 0.5ms so the Python-shim ~16ms interpreter boot is gone.
+[[bin]]
+name = "axon-cc"
+path = "src/bin/axon_cc.rs"
+
 [dependencies]
 axon-polyglot = { path = "../axon-polyglot" }
 clap = { version = "4", features = ["derive"] }
