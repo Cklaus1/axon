@@ -229,7 +229,28 @@ def _get_axon_model_class():
     import torch.nn as nn
     import torch.nn.functional as F
 
+    _metal_ops = None
+    try:
+        _mg_dir = Path(__file__).resolve().parent.parent / "metalgym"
+        if _mg_dir.is_dir() and str(_mg_dir) not in sys.path:
+            sys.path.insert(0, str(_mg_dir))
+        import torch_metal_ops as _metal_ops  # noqa: PLC0415
+    except Exception:
+        _metal_ops = None
+
     def _rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        if (
+            _metal_ops is not None
+            and x.is_cuda
+            and x.device.index == 0
+            and x.numel() > 0
+            and x.shape[-1] >= 64
+            and not torch.compiler.is_compiling()
+        ):
+            try:
+                return _metal_ops.metal_rmsnorm_noweight(x, eps)
+            except Exception:
+                pass
         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
 
     def _apply_rope_cached(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:

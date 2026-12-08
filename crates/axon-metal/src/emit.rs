@@ -766,6 +766,7 @@ pub fn emit_metal_ptx(
         ptx.push_str(") {\n");
         ptx.push_str("    .reg .pred %p_mask;\n");
         ptx.push_str("    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n");
+        ptx.push_str("    .reg .b32 %active_mask;\n");
         ptx.push_str("    .reg .u64 %gid, %tid64, %addr_tmp;\n");
         ptx.push_str("    .reg .f32 %sh_tmp;\n");
         let mut ptx_reg_types: HashMap<String, &'static str> = HashMap::new();
@@ -791,7 +792,7 @@ pub fn emit_metal_ptx(
         ptx.push_str("    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n");
         let mut cmp_preds: HashMap<String, (CmpOp, String, String)> = HashMap::new();
         let mut lbl_seq = 0usize;
-        emit_ptx_body(&k.body, &ptx_reg_types, &mut cmp_preds, &mut lbl_seq, &mut ptx);
+        emit_ptx_body(&k.body, &ptx_reg_types, &mut cmp_preds, &mut lbl_seq, &mut ptx)?;
         ptx.push_str("    ret;\n}\n\n");
     }
 
@@ -870,7 +871,7 @@ fn emit_ptx_body(
     cmp_preds: &mut HashMap<String, (CmpOp, String, String)>,
     lbl_seq: &mut usize,
     ptx: &mut String,
-) {
+) -> Result<()> {
     for n in nodes {
         if let Some(sc) = &n.sched {
             ptx.push_str(&format!(
@@ -933,10 +934,13 @@ fn emit_ptx_body(
                     ReduceKind::Sum => "add.f32",
                     ReduceKind::Max => "max.f32",
                 };
+                // Wave-4 Neon fix #1: query `activemask.b32` so WarpReduce inside a divergent
+                // `mask (gid < n)` block never deadlocks on Volta+/Blackwell when `n % 32 != 0`.
+                ptx.push_str("    activemask.b32 %active_mask;\n");
                 ptx.push_str(&format!("    mov.f32 %v_{}, %v_{val};\n", n.id));
                 for lane_delta in [16u32, 8, 4, 2, 1] {
                     ptx.push_str(&format!(
-                        "    shfl.sync.bfly.b32 %sh_tmp, %v_{}, {lane_delta}, 31, 0xffffffff;\n",
+                        "    shfl.sync.bfly.b32 %sh_tmp, %v_{}, {lane_delta}, 31, %active_mask;\n",
                         n.id
                     ));
                     ptx.push_str(&format!("    {op_str} %v_{}, %v_{}, %sh_tmp;\n", n.id, n.id));
@@ -998,11 +1002,11 @@ fn emit_ptx_body(
                         ptx.push_str(&format!("    @%p_mask bra {else_lbl};\n"));
                     }
                 }
-                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx);
+                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx)?;
                 if !else_body.is_empty() {
                     ptx.push_str(&format!("    bra {end_lbl};\n"));
                     ptx.push_str(&format!("{else_lbl}:\n"));
-                    emit_ptx_body(else_body, reg_types, cmp_preds, lbl_seq, ptx);
+                    emit_ptx_body(else_body, reg_types, cmp_preds, lbl_seq, ptx)?;
                 }
                 ptx.push_str(&format!("{end_lbl}:\n"));
             }
@@ -1028,40 +1032,49 @@ fn emit_ptx_body(
                         ptx.push_str(&format!("    @%p_mask bra {else_lbl};\n"));
                     }
                 }
-                emit_ptx_body(then_body, reg_types, cmp_preds, lbl_seq, ptx);
+                emit_ptx_body(then_body, reg_types, cmp_preds, lbl_seq, ptx)?;
                 if !else_body.is_empty() {
                     ptx.push_str(&format!("    bra {end_lbl};\n"));
                     ptx.push_str(&format!("{else_lbl}:\n"));
-                    emit_ptx_body(else_body, reg_types, cmp_preds, lbl_seq, ptx);
+                    emit_ptx_body(else_body, reg_types, cmp_preds, lbl_seq, ptx)?;
                 }
                 ptx.push_str(&format!("{end_lbl}:\n"));
             }
             MetalOp::Loop { cond, body, .. } | MetalOp::WhileMask { cond, body } => {
+                // Wave-4 Neon fix #3: fail closed if `cond` has no known Cmp predicate (prevents infinite PTX loop)
+                let Some((pred, lhs, rhs)) = cmp_preds.get(cond).cloned() else {
+                    return Err(MetalError::EmitError {
+                        target: "sm_120".into(),
+                        msg: format!(
+                            "Loop/WhileMask at `{}` requires a prior Cmp predicate for `{cond}`",
+                            n.id
+                        ),
+                    });
+                };
                 *lbl_seq += 1;
                 let id = *lbl_seq;
                 let head_lbl = format!("L_LOOP_HEAD_{id}");
                 let end_lbl = format!("L_LOOP_END_{id}");
                 ptx.push_str(&format!("{head_lbl}:\n"));
-                if let Some((pred, lhs, rhs)) = cmp_preds.get(cond).cloned() {
-                    let inv_pred = match pred {
-                        CmpOp::Lt => "ge",
-                        CmpOp::Le => "gt",
-                        CmpOp::Gt => "le",
-                        CmpOp::Ge => "lt",
-                        CmpOp::Eq => "ne",
-                        CmpOp::Ne => "eq",
-                        CmpOp::TestZero => "ne",
-                    };
-                    ptx.push_str(&format!("    setp.{inv_pred}.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
-                    ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
-                }
-                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx);
+                let inv_pred = match pred {
+                    CmpOp::Lt => "ge",
+                    CmpOp::Le => "gt",
+                    CmpOp::Gt => "le",
+                    CmpOp::Ge => "lt",
+                    CmpOp::Eq => "ne",
+                    CmpOp::Ne => "eq",
+                    CmpOp::TestZero => "ne",
+                };
+                ptx.push_str(&format!("    setp.{inv_pred}.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
+                ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
+                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx)?;
                 ptx.push_str(&format!("    bra {head_lbl};\n"));
                 ptx.push_str(&format!("{end_lbl}:\n"));
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// Wave-3 #2: Emit real zero-LLVM Blackwell `sm_120` vectorized (`v4`) and warp-shuffle fused
@@ -1408,10 +1421,340 @@ L_EXIT:\n\
             );
             ("fused_swiglu_sm120".to_string(), s)
         }
+        "swiglu_v4" => {
+            // Wave-5 #2: 128-bit vectorized `v4` Blackwell sm_120 fused SwiGLU (4 elements/thread!)
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, 128-bit v4 fused SwiGLU)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_swiglu_v4_sm120(\n\
+    .param .u64 param_gate,\n\
+    .param .u64 param_up,\n\
+    .param .u64 param_out,\n\
+    .param .u64 param_n4\n\
+) {\n\
+    .reg .pred %p_oob;\n\
+    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n\
+    .reg .u64 %gid, %tid64, %off, %pg, %pu, %po, %ag, %au, %ao, %n4;\n\
+    .reg .f32 %g0, %g1, %g2, %g3, %u0, %u1, %u2, %u3, %o0, %o1, %o2, %o3;\n\
+    .reg .f32 %t, %e, %den, %sig, %neg_log2e, %one;\n\
+    ld.param.u64 %pg, [param_gate];\n\
+    ld.param.u64 %pu, [param_up];\n\
+    ld.param.u64 %po, [param_out];\n\
+    ld.param.u64 %n4, [param_n4];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    mov.u32 %r_ctaid, %ctaid.x;\n\
+    mov.u32 %r_ntid, %ntid.x;\n\
+    cvt.u64.u32 %tid64, %r_tid;\n\
+    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n\
+    setp.ge.u64 %p_oob, %gid, %n4;\n\
+    @%p_oob bra L_EXIT;\n\
+    shl.b64 %off, %gid, 4;\n\
+    add.u64 %ag, %pg, %off;\n\
+    add.u64 %au, %pu, %off;\n\
+    add.u64 %ao, %po, %off;\n\
+    ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%ag];\n\
+    ld.global.v4.f32 {%u0, %u1, %u2, %u3}, [%au];\n\
+    mov.f32 %neg_log2e, 0fBFB8AA3B;\n\
+    mov.f32 %one, 0f3F800000;\n\
+    mul.f32 %t, %g0, %neg_log2e; ex2.approx.f32 %e, %t; add.f32 %den, %one, %e; rcp.approx.f32 %sig, %den; mul.f32 %o0, %g0, %sig; mul.f32 %o0, %o0, %u0;\n\
+    mul.f32 %t, %g1, %neg_log2e; ex2.approx.f32 %e, %t; add.f32 %den, %one, %e; rcp.approx.f32 %sig, %den; mul.f32 %o1, %g1, %sig; mul.f32 %o1, %o1, %u1;\n\
+    mul.f32 %t, %g2, %neg_log2e; ex2.approx.f32 %e, %t; add.f32 %den, %one, %e; rcp.approx.f32 %sig, %den; mul.f32 %o2, %g2, %sig; mul.f32 %o2, %o2, %u2;\n\
+    mul.f32 %t, %g3, %neg_log2e; ex2.approx.f32 %e, %t; add.f32 %den, %one, %e; rcp.approx.f32 %sig, %den; mul.f32 %o3, %g3, %sig; mul.f32 %o3, %o3, %u3;\n\
+    st.global.v4.f32 [%ao], {%o0, %o1, %o2, %o3};\n\
+L_EXIT:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_swiglu_v4_sm120".to_string(), s)
+        }
+        "rmsnorm_noweight" => {
+            // Wave-5 #2: Weightless single-launch warp-shuffle RMSNorm for `axon_train_smallmodel.py` `_rms_norm(x, eps)`
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, weightless fused RMSNorm)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_rmsnorm_noweight_sm120(\n\
+    .param .u64 param_x,\n\
+    .param .u64 param_y,\n\
+    .param .u32 param_dim,\n\
+    .param .f32 param_eps\n\
+) {\n\
+    .reg .pred %p_loop;\n\
+    .reg .u32 %lane, %row, %dim, %i;\n\
+    .reg .u64 %px, %py, %row_off, %elem_off, %ax, %ay;\n\
+    .reg .f32 %eps, %sum, %xv, %yv, %sh, %fdim, %mean, %inv_rms;\n\
+    ld.param.u64 %px, [param_x];\n\
+    ld.param.u64 %py, [param_y];\n\
+    ld.param.u32 %dim, [param_dim];\n\
+    ld.param.f32 %eps, [param_eps];\n\
+    mov.u32 %lane, %tid.x;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %row_off, %row, %dim;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %px, %px, %row_off;\n\
+    add.u64 %py, %py, %row_off;\n\
+    mov.f32 %sum, 0f00000000;\n\
+    mov.u32 %i, %lane;\n\
+L_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_REDUCE;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    fma.rn.f32 %sum, %xv, %xv, %sum;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_SUM;\n\
+L_REDUCE:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    cvt.rn.f32.u32 %fdim, %dim;\n\
+    div.approx.f32 %mean, %sum, %fdim;\n\
+    add.f32 %mean, %mean, %eps;\n\
+    rsqrt.approx.f32 %inv_rms, %mean;\n\
+    mov.u32 %i, %lane;\n\
+L_SCALE:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_EXIT;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    mul.f32 %yv, %xv, %inv_rms;\n\
+    st.global.f32 [%ay], %yv;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_SCALE;\n\
+L_EXIT:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_rmsnorm_noweight_sm120".to_string(), s)
+        }
+        "cross_entropy_fwd" => {
+            // Wave-5 #1: Fused 4-warp (128-thread) Online-Softmax Cross-Entropy / GRPO Per-Token Log-Prob!
+            // Zero `[B*T, V]` softmax tensor materialized in HBM! Writes `loss[row]` and `lse[row]`.
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, 4-warp fused Online Cross-Entropy)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_cross_entropy_fwd_sm120(\n\
+    .param .u64 param_logits,\n\
+    .param .u64 param_targets,\n\
+    .param .u64 param_loss,\n\
+    .param .u64 param_lse,\n\
+    .param .u32 param_vocab,\n\
+    .param .s64 param_ignore_index\n\
+) {\n\
+    .shared .align 4 .f32 s_max[4];\n\
+    .shared .align 4 .f32 s_sum[4];\n\
+    .reg .pred %p_loop, %p_lane0, %p_t0, %p_ign, %p_oob_tgt;\n\
+    .reg .u32 %r_tid, %lane, %warp, %row, %vocab, %i, %soff;\n\
+    .reg .s64 %tgt, %ign;\n\
+    .reg .u64 %plog, %ptgt, %ploss, %plse, %row_off, %elem_off, %al, %at, %ao, %as, %tgt_u64, %sbase, %soff64, %saddr;\n\
+    .reg .f32 %mx, %sum, %v, %sh, %m0, %m1, %m2, %m3, %s0, %s1, %s2, %s3;\n\
+    .reg .f32 %log2e, %ln2, %ev, %lg2, %lse_val, %tgt_logit, %loss_val;\n\
+    ld.param.u64 %plog, [param_logits];\n\
+    ld.param.u64 %ptgt, [param_targets];\n\
+    ld.param.u64 %ploss, [param_loss];\n\
+    ld.param.u64 %plse, [param_lse];\n\
+    ld.param.u32 %vocab, [param_vocab];\n\
+    ld.param.s64 %ign, [param_ignore_index];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    and.b32 %lane, %r_tid, 31;\n\
+    shr.u32 %warp, %r_tid, 5;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %row_off, %row, %vocab;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %plog, %plog, %row_off;\n\
+    mov.f32 %mx, 0fFF7FFFFF;\n\
+    mov.u32 %i, %r_tid;\n\
+L_MAX:\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_WMAX;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v, [%al];\n\
+    max.f32 %mx, %mx, %v;\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_MAX;\n\
+L_WMAX:\n\
+    shfl.sync.bfly.b32 %sh, %mx, 16, 31, 0xffffffff; max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 8, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 4, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 2, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 1, 31, 0xffffffff;  max.f32 %mx, %mx, %sh;\n\
+    setp.eq.u32 %p_lane0, %lane, 0;\n\
+    shl.b32 %soff, %warp, 2;\n\
+    cvt.u64.u32 %soff64, %soff;\n\
+    mov.u64 %sbase, s_max;\n\
+    add.u64 %saddr, %sbase, %soff64;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %mx;\n\
+    bar.sync 0;\n\
+    ld.shared.f32 %m0, [s_max];\n\
+    ld.shared.f32 %m1, [s_max + 4];\n\
+    ld.shared.f32 %m2, [s_max + 8];\n\
+    ld.shared.f32 %m3, [s_max + 12];\n\
+    max.f32 %mx, %m0, %m1;\n\
+    max.f32 %m2, %m2, %m3;\n\
+    max.f32 %mx, %mx, %m2;\n\
+    mov.f32 %sum, 0f00000000;\n\
+    mov.f32 %log2e, 0f3FB8AA3B;\n\
+    mov.u32 %i, %r_tid;\n\
+L_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_WSUM;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v, [%al];\n\
+    sub.f32 %ev, %v, %mx;\n\
+    mul.f32 %ev, %ev, %log2e;\n\
+    ex2.approx.f32 %ev, %ev;\n\
+    add.f32 %sum, %sum, %ev;\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_SUM;\n\
+L_WSUM:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff; add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;  add.f32 %sum, %sum, %sh;\n\
+    mov.u64 %sbase, s_sum;\n\
+    add.u64 %saddr, %sbase, %soff64;\n\
+    @%p_lane0 st.shared.f32 [%saddr], %sum;\n\
+    bar.sync 0;\n\
+    setp.ne.u32 %p_t0, %r_tid, 0;\n\
+    @%p_t0 bra L_DONE;\n\
+    ld.shared.f32 %s0, [s_sum];\n\
+    ld.shared.f32 %s1, [s_sum + 4];\n\
+    ld.shared.f32 %s2, [s_sum + 8];\n\
+    ld.shared.f32 %s3, [s_sum + 12];\n\
+    add.f32 %sum, %s0, %s1;\n\
+    add.f32 %s2, %s2, %s3;\n\
+    add.f32 %sum, %sum, %s2;\n\
+    lg2.approx.f32 %lg2, %sum;\n\
+    mov.f32 %ln2, 0f3F317218;\n\
+    fma.rn.f32 %lse_val, %lg2, %ln2, %mx;\n\
+    mul.wide.u32 %elem_off, %row, 4;\n\
+    add.u64 %as, %plse, %elem_off;\n\
+    st.global.f32 [%as], %lse_val;\n\
+    mul.wide.u32 %elem_off, %row, 8;\n\
+    add.u64 %at, %ptgt, %elem_off;\n\
+    ld.global.s64 %tgt, [%at];\n\
+    mul.wide.u32 %elem_off, %row, 4;\n\
+    add.u64 %ao, %ploss, %elem_off;\n\
+    setp.eq.s64 %p_ign, %tgt, %ign;\n\
+    @%p_ign bra L_ZERO_LOSS;\n\
+    cvt.u64.u32 %tgt_u64, %vocab;\n\
+    setp.ge.u64 %p_oob_tgt, %tgt, %tgt_u64;\n\
+    @%p_oob_tgt bra L_ZERO_LOSS;\n\
+    shl.b64 %elem_off, %tgt, 2;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %tgt_logit, [%al];\n\
+    sub.f32 %loss_val, %lse_val, %tgt_logit;\n\
+    st.global.f32 [%ao], %loss_val;\n\
+    bra L_DONE;\n\
+L_ZERO_LOSS:\n\
+    mov.f32 %loss_val, 0f00000000;\n\
+    st.global.f32 [%ao], %loss_val;\n\
+L_DONE:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_cross_entropy_fwd_sm120".to_string(), s)
+        }
+        "cross_entropy_bwd" => {
+            // Wave-5 #1: Fused Cross-Entropy Backward (128 threads/row, zero softmax HBM intermediate!)
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-5 (ZERO LLVM, ZERO nvcc, fused Cross-Entropy Backward)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_cross_entropy_bwd_sm120(\n\
+    .param .u64 param_logits,\n\
+    .param .u64 param_targets,\n\
+    .param .u64 param_lse,\n\
+    .param .u64 param_grad_loss,\n\
+    .param .u64 param_grad_logits,\n\
+    .param .u32 param_vocab,\n\
+    .param .s64 param_ignore_index\n\
+) {\n\
+    .reg .pred %p_loop, %p_ign, %p_oob_tgt, %p_hit;\n\
+    .reg .u32 %r_tid, %row, %vocab, %i;\n\
+    .reg .s64 %tgt, %ign, %i64;\n\
+    .reg .u64 %plog, %ptgt, %plse, %pgl, %pout, %row_off, %elem_off, %al, %ao, %tgt_u64;\n\
+    .reg .f32 %lse_val, %gl, %v, %ev, %g, %log2e, %one;\n\
+    ld.param.u64 %plog, [param_logits];\n\
+    ld.param.u64 %ptgt, [param_targets];\n\
+    ld.param.u64 %plse, [param_lse];\n\
+    ld.param.u64 %pgl, [param_grad_loss];\n\
+    ld.param.u64 %pout, [param_grad_logits];\n\
+    ld.param.u32 %vocab, [param_vocab];\n\
+    ld.param.s64 %ign, [param_ignore_index];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %elem_off, %row, 8;\n\
+    add.u64 %al, %ptgt, %elem_off;\n\
+    ld.global.s64 %tgt, [%al];\n\
+    mul.wide.u32 %elem_off, %row, 4;\n\
+    add.u64 %al, %plse, %elem_off;\n\
+    ld.global.f32 %lse_val, [%al];\n\
+    add.u64 %al, %pgl, %elem_off;\n\
+    ld.global.f32 %gl, [%al];\n\
+    setp.eq.s64 %p_ign, %tgt, %ign;\n\
+    cvt.u64.u32 %tgt_u64, %vocab;\n\
+    setp.ge.u64 %p_oob_tgt, %tgt, %tgt_u64;\n\
+    or.pred %p_ign, %p_ign, %p_oob_tgt;\n\
+    mul.wide.u32 %row_off, %row, %vocab;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %plog, %plog, %row_off;\n\
+    add.u64 %pout, %pout, %row_off;\n\
+    mov.f32 %log2e, 0f3FB8AA3B;\n\
+    mov.f32 %one, 0f3F800000;\n\
+    mov.u32 %i, %r_tid;\n\
+L_BWD:\n\
+    setp.ge.u32 %p_loop, %i, %vocab;\n\
+    @%p_loop bra L_DONE;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ao, %pout, %elem_off;\n\
+    @%p_ign bra L_ZERO;\n\
+    add.u64 %al, %plog, %elem_off;\n\
+    ld.global.f32 %v, [%al];\n\
+    sub.f32 %ev, %v, %lse_val;\n\
+    mul.f32 %ev, %ev, %log2e;\n\
+    ex2.approx.f32 %ev, %ev;\n\
+    cvt.s64.u32 %i64, %i;\n\
+    setp.eq.s64 %p_hit, %i64, %tgt;\n\
+    @%p_hit sub.f32 %ev, %ev, %one;\n\
+    mul.f32 %g, %ev, %gl;\n\
+    st.global.f32 [%ao], %g;\n\
+    bra L_NEXT;\n\
+L_ZERO:\n\
+    mov.f32 %g, 0f00000000;\n\
+    st.global.f32 [%ao], %g;\n\
+L_NEXT:\n\
+    add.u32 %i, %i, 128;\n\
+    bra L_BWD;\n\
+L_DONE:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_cross_entropy_bwd_sm120".to_string(), s)
+        }
         other => {
             return Err(MetalError::EmitError {
                 target: "sm_120".into(),
-                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|softmax|swiglu)"),
+                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|rmsnorm_noweight|softmax|swiglu|swiglu_v4|cross_entropy_fwd|cross_entropy_bwd)"),
             });
         }
     };

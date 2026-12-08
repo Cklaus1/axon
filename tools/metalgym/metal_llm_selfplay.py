@@ -187,6 +187,16 @@ def _build_selfplay_episodes(tasks_by_id: dict[str, dict[str, Any]]) -> list[dic
         bad_sched = t["starter_metal_src"].replace("sched(stall = 1, wr_bar = 0)\n        ", "")
         episodes.append({"task": t, "initial_src": bad_sched, "kind": "sm120_blackwell_live"})
 
+    if "holdout_ct_clamp_x86" in tasks_by_id:
+        t = tasks_by_id["holdout_ct_clamp_x86"]
+        bad_holdout = t["starter_metal_src"].replace(", constant_time = true", "")
+        episodes.append({"task": t, "initial_src": bad_holdout, "kind": "holdout_v3_ct_clamp"})
+
+    if "holdout_warp_norm_sm120" in tasks_by_id:
+        t = tasks_by_id["holdout_warp_norm_sm120"]
+        bad_v4_gpu = t["starter_metal_src"].replace("await(t0);\n        ", "")
+        episodes.append({"task": t, "initial_src": bad_v4_gpu, "kind": "holdout_v3_warp_norm"})
+
     return episodes
 
 

@@ -422,8 +422,8 @@ kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @ker
         assert!(shaped.parsed_ok && !shaped.passed_v1_v15);
         assert!(shaped.reward > 0.05 && shaped.reward < 0.25);
 
-        // 5. Wave-2 checks: 10 MetalGym v2 tasks, C-ABI FFI kernels, and pow2->shift + shift+add->LEA rewrites
-        assert_eq!(builtin_gym_tasks().len(), 10);
+        // 5. Wave-2/5 checks: 12 MetalGym v3 tasks (including 2 held-out tasks), C-ABI FFI kernels, and pow2->shift + shift+add->LEA rewrites
+        assert_eq!(builtin_gym_tasks().len(), 12);
         assert_eq!(ffi::axon_metal_rsi_ready(), 1);
         assert_eq!(ffi::axon_metal_spec_decode_accept_ct(100, 500, 50_000), 1);
         assert_eq!(ffi::axon_metal_spec_decode_accept_ct(101, 500, 50_000), 0);
@@ -508,10 +508,27 @@ kernel ai_invented_norm_sm120(x: ptr<global, f32>, y: ptr<global, f32>, n: sgpr<
 "#;
         let m_custom = parse_metal_source("ai_invented", custom_fused_src).expect("parse general AI IR");
         let ptx_custom = emit_metal_ptx(&m_custom, Some(&MachineFile::rtx_pro_6000_sm120())).expect("emit general AI PTX");
+        assert!(ptx_custom.ptx_text.contains("activemask.b32 %active_mask;"));
         assert!(ptx_custom.ptx_text.contains("shfl.sync.bfly.b32"));
         assert!(ptx_custom.ptx_text.contains("rsqrt.approx.f32"));
         assert!(ptx_custom.ptx_text.contains("ex2.approx.f32"));
         assert!(ptx_custom.ptx_text.contains("L_MASK_END_1:"));
+
+        // Wave-5 checks: v4 SwiGLU, weightless RMSNorm, fused 4-warp Cross-Entropy fwd+bwd, and Loop missing-cond fail-closed
+        assert!(emit_sm120_ai_kernel_ptx("swiglu_v4", 4, 1).unwrap().ptx_text.contains("ld.global.v4.f32"));
+        assert!(emit_sm120_ai_kernel_ptx("rmsnorm_noweight", 1, 1).unwrap().ptx_text.contains("fused_rmsnorm_noweight_sm120"));
+        assert!(emit_sm120_ai_kernel_ptx("cross_entropy_fwd", 1, 1).unwrap().ptx_text.contains("fused_cross_entropy_fwd_sm120"));
+        assert!(emit_sm120_ai_kernel_ptx("cross_entropy_bwd", 1, 1).unwrap().ptx_text.contains("fused_cross_entropy_bwd_sm120"));
+        let mut bad_loop = m_custom.clone();
+        bad_loop.kernels[0].body.push(MetalNode::new(
+            "inf_loop",
+            MetalOp::Loop {
+                cond: "missing_cmp".into(),
+                iter_tokens: Vec::new(),
+                body: Vec::new(),
+            },
+        ));
+        assert!(emit_metal_ptx(&bad_loop, Some(&MachineFile::rtx_pro_6000_sm120())).is_err());
 
         // Verify V14 rejects misaligned LoadVec4 (< 16B)
         let mut bad_v4 = m_custom.clone();

@@ -257,6 +257,52 @@ kernel rmsnorm_scale_sm120(x: ptr<global, f32>, w: ptr<global, f32>, inv_rms: sg
             .trim()
             .into(),
         },
+        GymTaskSpec {
+            id: "holdout_warp_norm_sm120".into(),
+            target: TargetArch::Sm120,
+            entry_fn: "holdout_warp_norm_sm120".into(),
+            description: "[Holdout v3] Blackwell sm_120 fused warp_reduce_sum + rsqrt + exp2 normalization kernel (activemask safe)".into(),
+            require_constant_time: false,
+            starter_metal_src: r#"
+@metal(target = "sm_120", abi = "sass_kernel", wave = 32, machine = "rtx_pro_6000_sm120")
+kernel holdout_warp_norm_sm120(x: ptr<global, f32>, y: ptr<global, f32>, n: sgpr<u64>) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f32>(gid);
+        let (xv, t0) = load.global.async<f32>(x, off);
+        await(t0);
+        let sq: vgpr<f32> = mul<f32>(xv, xv);
+        let wsum: vgpr<f32> = warp_reduce_sum<f32>(sq);
+        let inv: vgpr<f32> = rsqrt<f32>(wsum);
+        let out: vgpr<f32> = mul<f32>(xv, inv);
+        let t_st = store.global<f32>(y, off, out);
+        await(t_st);
+    }
+}
+"#
+            .trim()
+            .into(),
+        },
+        GymTaskSpec {
+            id: "holdout_ct_clamp_x86".into(),
+            target: TargetArch::X86_64,
+            entry_fn: "holdout_ct_clamp".into(),
+            description: "[Holdout v3] V15 constant-time branchless clamp to >= 0 + affine mix: max(0, x) * 5 + 3".into(),
+            require_constant_time: true,
+            starter_metal_src: r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], constant_time = true, no_frame = true, refines = ct_clamp)
+fn holdout_ct_clamp(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let zero: gp<i64> = 0;
+    let sign: gp<i64> = shr(x, 63);
+    let non_neg = test_zero(sign, 1);
+    let clamped: gp<i64> = select(non_neg, x, zero);
+    let out: gp<i64> = lea_affine(clamped, 5, 3);
+    return out;
+}
+"#
+            .trim()
+            .into(),
+        },
     ]
 }
 
@@ -451,6 +497,7 @@ pub fn evaluate_gym_submission(
                 },
                 "topk_threshold_ct_x86" => |x| if x >= 16 { x } else { 0 },
                 "lora_rank_scale_x86" => |x| x.wrapping_mul(9).wrapping_add(4) >> 2,
+                "holdout_ct_clamp_x86" => |x| (if x >= 0 { x } else { 0 }).wrapping_mul(5).wrapping_add(3),
                 _ => |x| x,
             };
             match promote_refines_i64_x86_64(
