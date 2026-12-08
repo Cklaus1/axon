@@ -958,6 +958,50 @@ class TestCereMath(Base):
         self.assertEqual(up.results[0]["status"], "failed_health")
         self.assertEqual(up.last_shas["cere_math"], OLD)
 
+    def test_selfbench_defers_under_high_host_load_when_wrong_acc_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "baseline.json"
+            base.write_text("{}", encoding="utf-8")
+            reg_payload = json.dumps({
+                "snapshot": {"benchmarks": [{"bench_id": "axon_compile_big", "wrong_acc": 0, "correctness_ok": True, "verdict": "REGRESSED", "delta_pct": 120.0}]},
+                "comparison": {"overall_verdict": "REGRESSED", "counts": {"REGRESSED": 1}, "rows": [{"bench_id": "axon_compile_big", "wrong_acc": 0, "correctness_ok": True, "verdict": "REGRESSED", "delta_pct": 120.0}]},
+            })
+            fake_runner = lambda _argv, **_kw: {"ok": False, "rc": 1, "stdout": reg_payload, "stderr": ""}
+            ok, info = eau.run_axon_selfbench_gate(
+                baseline_path=base,
+                runner=fake_runner,
+                loadavg_fn=lambda: (24.0, 20.0, 16.0),
+            )
+            self.assertFalse(ok)
+            self.assertEqual(info["status"], "deferred_host_load")
+            self.assertEqual(info["host_load1"], 24.0)
+
+            # Under quiet load, the same regression fails closed as failed_regression
+            ok_q, info_q = eau.run_axon_selfbench_gate(
+                baseline_path=base,
+                runner=fake_runner,
+                loadavg_fn=lambda: (1.0, 1.0, 1.0),
+            )
+            self.assertFalse(ok_q)
+            self.assertEqual(info_q["status"], "failed_regression")
+
+    def test_selfbench_never_defers_wrong_acc_even_under_high_host_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "baseline.json"
+            base.write_text("{}", encoding="utf-8")
+            wa_payload = json.dumps({
+                "snapshot": {"benchmarks": [{"bench_id": "axon_vm_core_programs", "wrong_acc": 1, "correctness_ok": False, "verdict": "FAILED_CORRECTNESS"}]},
+                "comparison": {"overall_verdict": "FAILED_CORRECTNESS", "counts": {"FAILED_CORRECTNESS": 1}, "rows": [{"bench_id": "axon_vm_core_programs", "wrong_acc": 1, "correctness_ok": False, "verdict": "FAILED_CORRECTNESS"}]},
+            })
+            fake_runner = lambda _argv, **_kw: {"ok": False, "rc": 1, "stdout": wa_payload, "stderr": ""}
+            ok, info = eau.run_axon_selfbench_gate(
+                baseline_path=base,
+                runner=fake_runner,
+                loadavg_fn=lambda: (32.0, 32.0, 32.0),
+            )
+            self.assertFalse(ok)
+            self.assertEqual(info["status"], "failed_wrong_acc")
+
 
 if __name__ == "__main__":
     unittest.main()

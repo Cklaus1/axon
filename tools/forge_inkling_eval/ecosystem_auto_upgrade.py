@@ -516,6 +516,7 @@ def run_axon_selfbench_gate(
     selfbench_script: Path = SELFBENCH_SCRIPT,
     timeout: int = 600,
     confirm_borderline_retry: bool = True,
+    loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Run `tools/axon_selfbench/axon_selfbench.py --compare` as a hard deployment gate.
 
@@ -658,9 +659,10 @@ def run_axon_selfbench_gate(
         # Borderline (5%..10%) regressions under concurrent host load with WrongAcc == 0
         # get one higher-trial confirmation run (trials=5) before triggering rollback.
         # Real regressions still fail closed; WrongAcc != 0 NEVER retries.
+        is_live_runner = runner is None or runner is default_runner
         borderline = (
             confirm_borderline_retry
-            and runner is None
+            and is_live_runner
             and not wrong_acc_failures
             and bool(regressed)
             and all(
@@ -677,7 +679,33 @@ def run_axon_selfbench_gate(
                 selfbench_script=selfbench_script,
                 timeout=timeout,
                 confirm_borderline_retry=False,
+                loadavg_fn=loadavg_fn,
             )
+        # Under heavy concurrent host CPU saturation (e.g., cargo builds at Nice=0 starving
+        # Nice=15 selfbench), defer safely with rollback rather than false-alarming failed_selfbench.
+        # WrongAcc != 0 has already failed closed above and NEVER defers.
+        eff_load_fn = loadavg_fn if loadavg_fn is not None else (os.getloadavg if is_live_runner else None)
+        if eff_load_fn is not None and not wrong_acc_failures:
+            try:
+                load1 = float(eff_load_fn()[0])
+            except (OSError, IndexError, TypeError, ValueError):
+                load1 = 0.0
+            load_thresh = max(8.0, float(os.cpu_count() or 8) * 0.25)
+            if load1 >= load_thresh:
+                return False, {
+                    "ok": False,
+                    "status": "deferred_host_load",
+                    "suite": suite,
+                    "trials": int(trials),
+                    "baseline_path": str(baseline),
+                    "rc": int(res.get("rc", 1)),
+                    "overall_verdict": overall or "REGRESSED",
+                    "wrong_acc_failures": wrong_acc_failures,
+                    "regressed": regressed,
+                    "counts": counts,
+                    "host_load1": round(load1, 2),
+                    "load_threshold": round(load_thresh, 2),
+                }
         return False, {
             "ok": False,
             "status": "failed_regression",
@@ -1409,6 +1437,17 @@ class AutoUpgrader:
                 rolled = _rollback_compiler()
                 sb_status = str(sb_info.get("status") or "failed_selfbench")
                 sb_verdict = str(sb_info.get("overall_verdict") or sb_status)
+                if sb_status == "deferred_host_load":
+                    self._record(
+                        comp.name,
+                        "deferred_busy",
+                        head,
+                        f"axon-selfbench deferred under high host CPU load ({sb_info.get('host_load1')}); rolled {rolled}",
+                        t0,
+                        rolled=rolled,
+                        selfbench=sb_info,
+                    )
+                    return
                 self._record(
                     comp.name,
                     "failed_selfbench",
