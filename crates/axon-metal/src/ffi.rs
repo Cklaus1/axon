@@ -260,3 +260,149 @@ pub unsafe extern "C" fn axon_metal_q4_0_gemv_f64(
     let unpacked = unpack_q4_0_blocks(p_slice, s_slice);
     (rt.dot_fn)(unpacked.as_ptr(), act, unpacked.len() as i64)
 }
+
+#[inline]
+unsafe fn dot_f32_unrolled(a: *const f32, b: *const f32, n: usize) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        s0 += (*a.add(i)) * (*b.add(i));
+        s1 += (*a.add(i + 1)) * (*b.add(i + 1));
+        s2 += (*a.add(i + 2)) * (*b.add(i + 2));
+        s3 += (*a.add(i + 3)) * (*b.add(i + 3));
+        i += 4;
+    }
+    let mut acc = (s0 + s1) + (s2 + s3);
+    while i < n {
+        acc += (*a.add(i)) * (*b.add(i));
+        i += 1;
+    }
+    acc
+}
+
+/// Zero-copy `f32` multi-class linear head (`out_logits[c] = dot(w_rows[c], h) + bias[c]`).
+///
+/// # Safety
+/// Caller must pass valid contiguous buffers matching `(n_classes, dim)`.
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_linear_logits_f32(
+    w_rows: *const f32,
+    bias: *const f32,
+    h: *const f32,
+    n_classes: usize,
+    dim: usize,
+    out_logits: *mut f32,
+) -> i32 {
+    if n_classes == 0 {
+        return 0;
+    }
+    if out_logits.is_null() || (dim > 0 && (w_rows.is_null() || h.is_null())) {
+        return -1;
+    }
+    for c in 0..n_classes {
+        let dot = if dim == 0 {
+            0.0f32
+        } else {
+            dot_f32_unrolled(w_rows.add(c * dim), h, dim)
+        };
+        let b = if bias.is_null() { 0.0f32 } else { *bias.add(c) };
+        *out_logits.add(c) = dot + b;
+    }
+    0
+}
+
+/// Zero-copy `f32` batch cosine similarity for NumPy/TKG embedding arrays (`rows x dim`).
+///
+/// # Safety
+/// Caller must pass valid contiguous `f32` buffers matching `(rows, dim)`.
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_batch_cosine_f32(
+    query: *const f32,
+    corpus: *const f32,
+    rows: usize,
+    dim: usize,
+    out_scores: *mut f32,
+) -> i32 {
+    if rows == 0 {
+        return 0;
+    }
+    if out_scores.is_null() || (dim > 0 && (query.is_null() || corpus.is_null())) {
+        return -1;
+    }
+    let q_norm = if dim == 0 {
+        0.0f32
+    } else {
+        dot_f32_unrolled(query, query, dim).sqrt()
+    };
+    for r in 0..rows {
+        if dim == 0 || q_norm == 0.0 {
+            *out_scores.add(r) = 0.0;
+            continue;
+        }
+        let row_ptr = corpus.add(r * dim);
+        let r_norm = dot_f32_unrolled(row_ptr, row_ptr, dim).sqrt();
+        if r_norm == 0.0 {
+            *out_scores.add(r) = 0.0;
+        } else {
+            let dot = dot_f32_unrolled(query, row_ptr, dim);
+            *out_scores.add(r) = dot / (q_norm * r_norm);
+        }
+    }
+    0
+}
+
+/// Zero-copy `f32` TopK-SAE encoder (`pre_l = dot(w_enc[l], x) + b_enc[l]`, returning exact top-`k`
+/// indices and values, optionally shifting non-positive top-k rows by `-min + 1e-5` when `positive_shift != 0`
+/// to match `CanonicalTopKSAE.encode_sparse` bit-for-bit!).
+///
+/// # Safety
+/// Caller must pass valid contiguous buffers matching `(in_dim, n_latents, k)`.
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_topk_sae_encode_f32(
+    x: *const f32,
+    w_enc: *const f32,
+    b_enc: *const f32,
+    in_dim: usize,
+    n_latents: usize,
+    k: usize,
+    positive_shift: i32,
+    out_idx: *mut u32,
+    out_val: *mut f32,
+) -> i32 {
+    if k == 0 || n_latents == 0 {
+        return 0;
+    }
+    if out_idx.is_null() || out_val.is_null() || (in_dim > 0 && (x.is_null() || w_enc.is_null())) {
+        return -1;
+    }
+    let mut acts: Vec<(u32, f32)> = Vec::with_capacity(n_latents);
+    for l in 0..n_latents {
+        let dot = if in_dim == 0 {
+            0.0f32
+        } else {
+            dot_f32_unrolled(w_enc.add(l * in_dim), x, in_dim)
+        };
+        let b = if b_enc.is_null() { 0.0f32 } else { *b_enc.add(l) };
+        let v = dot + b;
+        if positive_shift != 0 || v > 0.0 {
+            acts.push((l as u32, v));
+        }
+    }
+    let take = acts.len().min(k);
+    if take == 0 {
+        return 0;
+    }
+    acts.select_nth_unstable_by(take - 1, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top = &mut acts[..take];
+    top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let min_sel = top.iter().map(|t| t.1).fold(f32::INFINITY, f32::min);
+    let need_shift = positive_shift != 0 && min_sel <= 0.0f32;
+    for (i, &(idx, val)) in top.iter().enumerate() {
+        *out_idx.add(i) = idx;
+        *out_val.add(i) = if need_shift { val - min_sel + 1e-5f32 } else { val };
+    }
+    take as i32
+}

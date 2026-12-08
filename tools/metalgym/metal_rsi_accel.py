@@ -16,6 +16,7 @@ Gracefully falls back to pure-Python reference implementations when `libaxon_met
 from __future__ import annotations
 
 import argparse
+import array
 import ctypes
 import json
 import math
@@ -90,6 +91,38 @@ def _load_metal_cdll(lib_path: str | None = None) -> tuple[ctypes.CDLL | None, s
                 ctypes.c_size_t,
             ]
             lib.axon_metal_q4_0_gemv_f64.restype = ctypes.c_double
+
+            lib.axon_metal_linear_logits_f32.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.axon_metal_linear_logits_f32.restype = ctypes.c_int32
+
+            lib.axon_metal_batch_cosine_f32.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.axon_metal_batch_cosine_f32.restype = ctypes.c_int32
+
+            lib.axon_metal_topk_sae_encode_f32.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.axon_metal_topk_sae_encode_f32.restype = ctypes.c_int32
             return lib, p
         except OSError:
             continue
@@ -209,6 +242,95 @@ class MetalRsiAccel:
         acts.sort(key=lambda t: (-t[1], t[0]))
         return acts[:k]
 
+    def batch_cosine_f64_buffer(
+        self,
+        query_buf: array.array,
+        corpus_flat_buf: array.array,
+        rows: int,
+        dim: int,
+    ) -> array.array:
+        """Zero-copy C-ABI batch cosine over contiguous `array('d')` buffers (zero per-element Python marshaling)."""
+        out = array.array("d", [0.0]) * rows
+        if self._lib is not None and rows > 0 and dim > 0:
+            q_ptr = ctypes.cast(query_buf.buffer_info()[0], ctypes.POINTER(ctypes.c_double))
+            c_ptr = ctypes.cast(corpus_flat_buf.buffer_info()[0], ctypes.POINTER(ctypes.c_double))
+            o_ptr = ctypes.cast(out.buffer_info()[0], ctypes.POINTER(ctypes.c_double))
+            rc = int(self._lib.axon_metal_batch_cosine_f64(q_ptr, c_ptr, rows, dim, o_ptr))
+            if rc == 0:
+                return out
+        # Pure Python fallback
+        corpus_rows = [corpus_flat_buf[r * dim : (r + 1) * dim] for r in range(rows)]
+        return array.array("d", self.batch_cosine(query_buf, corpus_rows))
+
+    def batch_cosine_f32_numpy(self, query_np: Any, corpus_np: Any) -> Any:
+        """Zero-copy C-ABI batch cosine directly on contiguous `np.float32` arrays."""
+        import numpy as np  # noqa: PLC0415
+
+        q = np.ascontiguousarray(query_np, dtype=np.float32)
+        c = np.ascontiguousarray(corpus_np, dtype=np.float32)
+        rows, dim = int(c.shape[0]), int(c.shape[1])
+        out = np.empty(rows, dtype=np.float32)
+        if self._lib is not None and rows > 0 and dim > 0:
+            rc = int(
+                self._lib.axon_metal_batch_cosine_f32(
+                    q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    rows,
+                    dim,
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+            )
+            if rc == 0:
+                return out
+        qn = float(np.linalg.norm(q))
+        cn = np.linalg.norm(c, axis=1)
+        denom = np.where((qn == 0.0) | (cn == 0.0), 1.0, qn * cn)
+        return np.where((qn == 0.0) | (cn == 0.0), 0.0, (c @ q) / denom).astype(np.float32)
+
+    def topk_sae_encode_f32_numpy(
+        self,
+        x_np: Any,
+        w_enc_np: Any,
+        b_enc_np: Any | None,
+        k: int,
+        *,
+        positive_shift: bool = True,
+    ) -> tuple[Any, Any]:
+        """Zero-copy C-ABI `f32` TopK-SAE encoder directly on contiguous `np.float32` arrays."""
+        import numpy as np  # noqa: PLC0415
+
+        x = np.ascontiguousarray(x_np, dtype=np.float32)
+        w = np.ascontiguousarray(w_enc_np, dtype=np.float32)
+        b = np.ascontiguousarray(b_enc_np, dtype=np.float32) if b_enc_np is not None else None
+        n_latents, in_dim = int(w.shape[0]), int(w.shape[1])
+        k_eff = min(int(k), n_latents)
+        out_idx = np.zeros(k_eff, dtype=np.uint32)
+        out_val = np.zeros(k_eff, dtype=np.float32)
+        if self._lib is not None and k_eff > 0 and in_dim > 0:
+            cnt = int(
+                self._lib.axon_metal_topk_sae_encode_f32(
+                    x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    w.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    b.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if b is not None else None,
+                    in_dim,
+                    n_latents,
+                    k_eff,
+                    1 if positive_shift else 0,
+                    out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    out_val.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+            )
+            if cnt >= 0:
+                return out_idx[:cnt].astype(np.int64), out_val[:cnt]
+        pre = w @ x + (b if b is not None else 0.0)
+        idx = np.argpartition(pre, -k_eff)[-k_eff:]
+        order = np.argsort(-pre[idx], kind="stable")
+        idx = idx[order]
+        vals = pre[idx].astype(np.float32)
+        if positive_shift and vals.size > 0 and float(np.min(vals)) <= 0.0:
+            vals = (vals - np.min(vals) + np.float32(1e-5)).astype(np.float32)
+        return idx.astype(np.int64), vals
+
     def q4_0_gemv(self, packed: bytes | bytearray, scales: Sequence[float], act: Sequence[float]) -> float:
         n_blocks = len(scales)
         if n_blocks == 0:
@@ -266,16 +388,37 @@ def self_test(lib_path: str | None = None) -> dict[str, Any]:
     if any(abs(a - b) > 1e-9 for a, b in zip(got_l, ref_l)):
         wrong += 1
 
-    # 3. Batch cosine (TKG retrieval)
-    corpus = [[((r * 7 + i) % 23 - 11) * 0.05 for i in range(dim)] for r in range(64)]
+    # 3. Batch cosine (zero-copy array('d') buffer vs Python — eliminates per-element ctypes marshaling!)
+    corpus = [[((r * 7 + i) % 23 - 11) * 0.05 for i in range(dim)] for r in range(256)]
+    q_arr = array.array("d", h)
+    c_arr = array.array("d", (v for row in corpus for v in row))
     t0 = time.perf_counter()
-    got_cos = accel.batch_cosine(h, corpus)
-    metal_ms = (time.perf_counter() - t0) * 1000.0
+    got_cos_zc = accel.batch_cosine_f64_buffer(q_arr, c_arr, len(corpus), dim)
+    metal_zc_ms = (time.perf_counter() - t0) * 1000.0
     t1 = time.perf_counter()
     ref_cos = py_ref.batch_cosine(h, corpus)
     py_ms = (time.perf_counter() - t1) * 1000.0
-    if any(abs(a - b) > 1e-9 for a, b in zip(got_cos, ref_cos)):
+    if any(abs(a - b) > 1e-9 for a, b in zip(got_cos_zc, ref_cos)):
         wrong += 1
+
+    # 3b. Zero-copy f32 NumPy TopK-SAE parity check if numpy is installed
+    numpy_f32_ok = None
+    try:
+        import numpy as np  # noqa: PLC0415
+
+        rng = np.random.default_rng(7)
+        x32 = rng.standard_normal(128).astype(np.float32)
+        w32 = rng.standard_normal((256, 128)).astype(np.float32)
+        b32 = rng.standard_normal(256).astype(np.float32) * 0.1
+        g_idx, g_val = accel.topk_sae_encode_f32_numpy(x32, w32, b32, k=16, positive_shift=True)
+        r_idx, r_val = py_ref.topk_sae_encode_f32_numpy(x32, w32, b32, k=16, positive_shift=True)
+        if not (np.array_equal(g_idx, r_idx) and np.allclose(g_val, r_val, atol=1e-4)):
+            wrong += 1
+            numpy_f32_ok = False
+        else:
+            numpy_f32_ok = True
+    except Exception:
+        numpy_f32_ok = None
 
     # 4. TopK-SAE encoder
     b_enc = [(r % 5 - 2) * 0.1 for r in range(len(corpus))]
@@ -299,8 +442,10 @@ def self_test(lib_path: str | None = None) -> dict[str, Any]:
         "native_cdylib_loaded": accel.available,
         "lib_path": accel.lib_path,
         "wrong_acc": wrong,
-        "batch_cosine_64x128_metal_ms": round(metal_ms, 4),
-        "batch_cosine_64x128_py_ms": round(py_ms, 4),
+        "batch_cosine_256x128_metal_zerocopy_ms": round(metal_zc_ms, 4),
+        "batch_cosine_256x128_py_ms": round(py_ms, 4),
+        "zerocopy_speedup_x": round(py_ms / max(metal_zc_ms, 1e-6), 2),
+        "numpy_f32_topk_sae_verified": numpy_f32_ok,
         "status": "PASS" if (wrong == 0 and accel.available) else "FAIL",
     }
 

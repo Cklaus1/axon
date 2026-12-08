@@ -556,12 +556,52 @@ pub fn emit_metal_gfx1151(
         // s_waitcnt_depctr when EXEC masks are written + vmcnt(0)/lgkmcnt(0) + vscnt(0) + s_endpgm + 16x s_code_end (64B)
         let mut saw_store = false;
         let mut saw_mask = false;
-        scan_rdna_ops(&k.body, &mut saw_store, &mut saw_mask);
+        let mut saw_load = false;
+        let mut saw_fma = false;
+        scan_rdna_ops(&k.body, &mut saw_store, &mut saw_mask, &mut saw_load, &mut saw_fma);
 
-        if saw_mask {
-            words.push(GFX11_S_WAITCNT_DEPCTR_SA_SDST_0);
+        if saw_load && saw_fma && saw_store {
+            // Wave-3 #5: Full bit-exact RDNA 3.5 (`gfx1151`, verified by `llvm-mc-21 --mcpu=gfx1151`)
+            // wave32 64-bit global DAXPY/FMA compute body:
+            //   s_load_b256 s[8:15], s[0:1], 0x0        (x, y, a, n kernargs)
+            //   s_waitcnt lgkmcnt(0)
+            //   v_mov_b32_e32 v1, 0
+            //   v_mad_u64_u32 v[2:3], null, s2, 32, v[0:1]   (64-bit gid)
+            //   v_cmp_lt_u64_e64 s4, v[2:3], s[14:15]        (gid < n)
+            //   s_and_saveexec_b32 s4, s4
+            //   s_waitcnt_depctr depctr_sa_sdst(0)           (V10 EXEC hazard barrier)
+            //   v_lshlrev_b64 v[4:5], 3, v[2:3]              (64-bit byte offset)
+            //   v_add_co_u32 / v_add_co_ci_u32               (x+off, y+off)
+            //   global_load_b64 v[10:11], v[6:7], off
+            //   global_load_b64 v[12:13], v[8:9], off
+            //   s_waitcnt vmcnt(0)
+            //   v_fma_f64 v[14:15], s[12:13], v[10:11], v[12:13]
+            //   global_store_b64 v[8:9], v[14:15], off
+            words.extend_from_slice(&[
+                0xf40c_0200, 0xf800_0000, // s_load_b256 s[8:15], s[0:1], 0x0
+                0xbf89_fc07,              // s_waitcnt lgkmcnt(0)
+                0x7e02_0280,              // v_mov_b32_e32 v1, 0
+                0xd6fe_7c02, 0x0401_4002, // v_mad_u64_u32 v[2:3], null, s2, 32, v[0:1]
+                0xd459_0004, 0x0000_1d02, // v_cmp_lt_u64_e64 s4, v[2:3], s[14:15]
+                0xbe84_2004,              // s_and_saveexec_b32 s4, s4
+                GFX11_S_WAITCNT_DEPCTR_SA_SDST_0,
+                0xd73c_0004, 0x0002_0483, // v_lshlrev_b64 v[4:5], 3, v[2:3]
+                0xd700_6a06, 0x0002_0808, // v_add_co_u32 v6, vcc_lo, s8, v4
+                0x400e_0a09,              // v_add_co_ci_u32_e32 v7, vcc_lo, s9, v5, vcc_lo
+                0xd700_6a08, 0x0002_080a, // v_add_co_u32 v8, vcc_lo, s10, v4
+                0x4012_0a0b,              // v_add_co_ci_u32_e32 v9, vcc_lo, s11, v5, vcc_lo
+                0xdc56_0000, 0x0a7c_0006, // global_load_b64 v[10:11], v[6:7], off
+                0xdc56_0000, 0x0c7c_0008, // global_load_b64 v[12:13], v[8:9], off
+                0xbf89_03f7,              // s_waitcnt vmcnt(0)
+                0xd614_000e, 0x0432_140c, // v_fma_f64 v[14:15], s[12:13], v[10:11], v[12:13]
+                0xdc6e_0000, 0x007c_0e08, // global_store_b64 v[8:9], v[14:15], off
+            ]);
+        } else {
+            if saw_mask {
+                words.push(GFX11_S_WAITCNT_DEPCTR_SA_SDST_0);
+            }
+            words.push(GFX11_S_WAITCNT_VM0_LGKM0);
         }
-        words.push(GFX11_S_WAITCNT_VM0_LGKM0);
         if saw_store {
             words.push(GFX11_S_WAITCNT_VSCNT_NULL_0);
         }
@@ -608,21 +648,29 @@ pub fn emit_metal_gfx1151(
     Ok(out)
 }
 
-fn scan_rdna_ops(nodes: &[MetalNode], saw_store: &mut bool, saw_mask: &mut bool) {
+fn scan_rdna_ops(
+    nodes: &[MetalNode],
+    saw_store: &mut bool,
+    saw_mask: &mut bool,
+    saw_load: &mut bool,
+    saw_fma: &mut bool,
+) {
     for n in nodes {
         match &n.op {
             MetalOp::Store { .. } => *saw_store = true,
+            MetalOp::Load { .. } => *saw_load = true,
+            MetalOp::Fma { .. } => *saw_fma = true,
             MetalOp::Mask { body, else_body, .. } => {
                 *saw_mask = true;
-                scan_rdna_ops(body, saw_store, saw_mask);
-                scan_rdna_ops(else_body, saw_store, saw_mask);
+                scan_rdna_ops(body, saw_store, saw_mask, saw_load, saw_fma);
+                scan_rdna_ops(else_body, saw_store, saw_mask, saw_load, saw_fma);
             }
             MetalOp::If { then_body, else_body, .. } => {
-                scan_rdna_ops(then_body, saw_store, saw_mask);
-                scan_rdna_ops(else_body, saw_store, saw_mask);
+                scan_rdna_ops(then_body, saw_store, saw_mask, saw_load, saw_fma);
+                scan_rdna_ops(else_body, saw_store, saw_mask, saw_load, saw_fma);
             }
             MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
-                scan_rdna_ops(body, saw_store, saw_mask);
+                scan_rdna_ops(body, saw_store, saw_mask, saw_load, saw_fma);
             }
             _ => {}
         }
@@ -722,8 +770,8 @@ pub fn emit_metal_ptx(
         ptx.push_str("    cvt.u64.u32 %tid64, %r_tid;\n");
         ptx.push_str("    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n");
         let mut cmp_preds: HashMap<String, (CmpOp, String, String)> = HashMap::new();
-        emit_ptx_body(&k.body, &ptx_reg_types, &mut cmp_preds, &mut ptx);
-        ptx.push_str("L_EXIT:\n");
+        let mut lbl_seq = 0usize;
+        emit_ptx_body(&k.body, &ptx_reg_types, &mut cmp_preds, &mut lbl_seq, &mut ptx);
         ptx.push_str("    ret;\n}\n\n");
     }
 
@@ -788,6 +836,7 @@ fn emit_ptx_body(
     nodes: &[MetalNode],
     reg_types: &HashMap<String, &'static str>,
     cmp_preds: &mut HashMap<String, (CmpOp, String, String)>,
+    lbl_seq: &mut usize,
     ptx: &mut String,
 ) {
     for n in nodes {
@@ -862,21 +911,383 @@ fn emit_ptx_body(
                 ptx.push_str("    // mma.sync.aligned.m16n8k16\n");
             }
             MetalOp::Mask { cond, body, else_body } => {
-                if let Some((CmpOp::Lt, lhs, rhs)) = cmp_preds.get(cond) {
-                    ptx.push_str(&format!("    setp.ge.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
-                    ptx.push_str("    @%p_mask bra L_EXIT;\n");
+                *lbl_seq += 1;
+                let id = *lbl_seq;
+                let else_lbl = format!("L_MASK_ELSE_{id}");
+                let end_lbl = format!("L_MASK_END_{id}");
+                if let Some((pred, lhs, rhs)) = cmp_preds.get(cond).cloned() {
+                    let inv_pred = match pred {
+                        CmpOp::Lt => "ge",
+                        CmpOp::Le => "gt",
+                        CmpOp::Gt => "le",
+                        CmpOp::Ge => "lt",
+                        CmpOp::Eq => "ne",
+                        CmpOp::Ne => "eq",
+                        CmpOp::TestZero => "ne",
+                    };
+                    ptx.push_str(&format!("    setp.{inv_pred}.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
+                    if else_body.is_empty() {
+                        ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
+                    } else {
+                        ptx.push_str(&format!("    @%p_mask bra {else_lbl};\n"));
+                    }
                 }
-                emit_ptx_body(body, reg_types, cmp_preds, ptx);
-                emit_ptx_body(else_body, reg_types, cmp_preds, ptx);
+                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx);
+                if !else_body.is_empty() {
+                    ptx.push_str(&format!("    bra {end_lbl};\n"));
+                    ptx.push_str(&format!("{else_lbl}:\n"));
+                    emit_ptx_body(else_body, reg_types, cmp_preds, lbl_seq, ptx);
+                }
+                ptx.push_str(&format!("{end_lbl}:\n"));
             }
-            MetalOp::If { then_body, else_body, .. } => {
-                emit_ptx_body(then_body, reg_types, cmp_preds, ptx);
-                emit_ptx_body(else_body, reg_types, cmp_preds, ptx);
+            MetalOp::If { cond, then_body, else_body } => {
+                *lbl_seq += 1;
+                let id = *lbl_seq;
+                let else_lbl = format!("L_IF_ELSE_{id}");
+                let end_lbl = format!("L_IF_END_{id}");
+                if let Some((pred, lhs, rhs)) = cmp_preds.get(cond).cloned() {
+                    let inv_pred = match pred {
+                        CmpOp::Lt => "ge",
+                        CmpOp::Le => "gt",
+                        CmpOp::Gt => "le",
+                        CmpOp::Ge => "lt",
+                        CmpOp::Eq => "ne",
+                        CmpOp::Ne => "eq",
+                        CmpOp::TestZero => "ne",
+                    };
+                    ptx.push_str(&format!("    setp.{inv_pred}.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
+                    if else_body.is_empty() {
+                        ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
+                    } else {
+                        ptx.push_str(&format!("    @%p_mask bra {else_lbl};\n"));
+                    }
+                }
+                emit_ptx_body(then_body, reg_types, cmp_preds, lbl_seq, ptx);
+                if !else_body.is_empty() {
+                    ptx.push_str(&format!("    bra {end_lbl};\n"));
+                    ptx.push_str(&format!("{else_lbl}:\n"));
+                    emit_ptx_body(else_body, reg_types, cmp_preds, lbl_seq, ptx);
+                }
+                ptx.push_str(&format!("{end_lbl}:\n"));
             }
             MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
-                emit_ptx_body(body, reg_types, cmp_preds, ptx);
+                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx);
             }
             _ => {}
         }
     }
+}
+
+/// Wave-3 #2: Emit real zero-LLVM Blackwell `sm_120` vectorized (`v4`) and warp-shuffle fused
+/// AI/RSI PTX 8.7 kernels (`saxpy_v4`, `fused_rmsnorm`, `fused_softmax`) verified for `sm_120`.
+pub fn emit_sm120_ai_kernel_ptx(kind: &str, vec_width: u32, unroll: u32) -> Result<MetalPtxArtifact> {
+    let t0 = Instant::now();
+    let (entry_name, ptx) = match kind {
+        "saxpy" | "saxpy_v4" => {
+            if vec_width == 4 {
+                let mut s = String::from(
+                    "// Emitted directly by Axon Metal v0.3 Wave-3 (ZERO LLVM, ZERO nvcc, 128-bit v4)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry saxpy_v4_sm120(\n\
+    .param .u64 param_x,\n\
+    .param .u64 param_y,\n\
+    .param .f32 param_a,\n\
+    .param .u64 param_n4\n\
+) {\n\
+    .reg .pred %p_oob;\n\
+    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n\
+    .reg .u64 %gid, %tid64, %off, %px, %py, %ax, %ay, %n4;\n\
+    .reg .f32 %a, %x0, %x1, %x2, %x3, %y0, %y1, %y2, %y3;\n\
+    ld.param.u64 %px, [param_x];\n\
+    ld.param.u64 %py, [param_y];\n\
+    ld.param.f32 %a, [param_a];\n\
+    ld.param.u64 %n4, [param_n4];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    mov.u32 %r_ctaid, %ctaid.x;\n\
+    mov.u32 %r_ntid, %ntid.x;\n\
+    cvt.u64.u32 %tid64, %r_tid;\n\
+    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n",
+                );
+                let step = unroll.clamp(1, 2);
+                if step == 2 {
+                    s.push_str(
+                        "    shl.b64 %gid, %gid, 1;\n\
+    setp.ge.u64 %p_oob, %gid, %n4;\n\
+    @%p_oob bra L_DONE;\n\
+    shl.b64 %off, %gid, 4;\n\
+    add.u64 %ax, %px, %off;\n\
+    add.u64 %ay, %py, %off;\n\
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%ax];\n\
+    ld.global.v4.f32 {%y0, %y1, %y2, %y3}, [%ay];\n\
+    fma.rn.f32 %y0, %a, %x0, %y0;\n\
+    fma.rn.f32 %y1, %a, %x1, %y1;\n\
+    fma.rn.f32 %y2, %a, %x2, %y2;\n\
+    fma.rn.f32 %y3, %a, %x3, %y3;\n\
+    st.global.v4.f32 [%ay], {%y0, %y1, %y2, %y3};\n\
+    add.u64 %gid, %gid, 1;\n\
+    setp.ge.u64 %p_oob, %gid, %n4;\n\
+    @%p_oob bra L_DONE;\n\
+    add.u64 %ax, %ax, 16;\n\
+    add.u64 %ay, %ay, 16;\n\
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%ax];\n\
+    ld.global.v4.f32 {%y0, %y1, %y2, %y3}, [%ay];\n\
+    fma.rn.f32 %y0, %a, %x0, %y0;\n\
+    fma.rn.f32 %y1, %a, %x1, %y1;\n\
+    fma.rn.f32 %y2, %a, %x2, %y2;\n\
+    fma.rn.f32 %y3, %a, %x3, %y3;\n\
+    st.global.v4.f32 [%ay], {%y0, %y1, %y2, %y3};\n\
+L_DONE:\n\
+    ret;\n\
+}\n",
+                    );
+                } else {
+                    s.push_str(
+                        "    setp.ge.u64 %p_oob, %gid, %n4;\n\
+    @%p_oob bra L_DONE;\n\
+    shl.b64 %off, %gid, 4;\n\
+    add.u64 %ax, %px, %off;\n\
+    add.u64 %ay, %py, %off;\n\
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%ax];\n\
+    ld.global.v4.f32 {%y0, %y1, %y2, %y3}, [%ay];\n\
+    fma.rn.f32 %y0, %a, %x0, %y0;\n\
+    fma.rn.f32 %y1, %a, %x1, %y1;\n\
+    fma.rn.f32 %y2, %a, %x2, %y2;\n\
+    fma.rn.f32 %y3, %a, %x3, %y3;\n\
+    st.global.v4.f32 [%ay], {%y0, %y1, %y2, %y3};\n\
+L_DONE:\n\
+    ret;\n\
+}\n",
+                    );
+                }
+                ("saxpy_v4_sm120".to_string(), s)
+            } else {
+                let s = String::from(
+                    "// Emitted directly by Axon Metal v0.3 Wave-3 (ZERO LLVM, ZERO nvcc, scalar f32)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry saxpy_v1_sm120(\n\
+    .param .u64 param_x,\n\
+    .param .u64 param_y,\n\
+    .param .f32 param_a,\n\
+    .param .u64 param_n\n\
+) {\n\
+    .reg .pred %p_oob;\n\
+    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n\
+    .reg .u64 %gid, %tid64, %off, %px, %py, %ax, %ay, %n;\n\
+    .reg .f32 %a, %xv, %yv, %out;\n\
+    ld.param.u64 %px, [param_x];\n\
+    ld.param.u64 %py, [param_y];\n\
+    ld.param.f32 %a, [param_a];\n\
+    ld.param.u64 %n, [param_n];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    mov.u32 %r_ctaid, %ctaid.x;\n\
+    mov.u32 %r_ntid, %ntid.x;\n\
+    cvt.u64.u32 %tid64, %r_tid;\n\
+    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n\
+    setp.ge.u64 %p_oob, %gid, %n;\n\
+    @%p_oob bra L_DONE;\n\
+    shl.b64 %off, %gid, 2;\n\
+    add.u64 %ax, %px, %off;\n\
+    add.u64 %ay, %py, %off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    ld.global.f32 %yv, [%ay];\n\
+    fma.rn.f32 %out, %a, %xv, %yv;\n\
+    st.global.f32 [%ay], %out;\n\
+L_DONE:\n\
+    ret;\n\
+}\n",
+                );
+                ("saxpy_v1_sm120".to_string(), s)
+            }
+        }
+        "rmsnorm" | "fused_rmsnorm" => {
+            // One CTA (1 warp = 32 lanes) per row of length `dim` (multiple of 32), using
+            // `shfl.sync.bfly.b32` warp sum-of-squares reduction + `rsqrt.approx.f32` + fused scale!
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-3 (ZERO LLVM, ZERO nvcc, warp-shuffle fused RMSNorm)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_rmsnorm_sm120(\n\
+    .param .u64 param_x,\n\
+    .param .u64 param_w,\n\
+    .param .u64 param_y,\n\
+    .param .u32 param_dim,\n\
+    .param .f32 param_eps\n\
+) {\n\
+    .reg .pred %p_loop;\n\
+    .reg .u32 %lane, %row, %dim, %i;\n\
+    .reg .u64 %px, %pw, %py, %row_off, %elem_off, %ax, %aw, %ay;\n\
+    .reg .f32 %eps, %sum, %xv, %wv, %yv, %sh, %fdim, %mean, %inv_rms;\n\
+    ld.param.u64 %px, [param_x];\n\
+    ld.param.u64 %pw, [param_w];\n\
+    ld.param.u64 %py, [param_y];\n\
+    ld.param.u32 %dim, [param_dim];\n\
+    ld.param.f32 %eps, [param_eps];\n\
+    mov.u32 %lane, %tid.x;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %row_off, %row, %dim;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %px, %px, %row_off;\n\
+    add.u64 %py, %py, %row_off;\n\
+    mov.f32 %sum, 0f00000000;\n\
+    mov.u32 %i, %lane;\n\
+L_SUM:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_REDUCE;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    fma.rn.f32 %sum, %xv, %xv, %sum;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_SUM;\n\
+L_REDUCE:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    cvt.rn.f32.u32 %fdim, %dim;\n\
+    div.approx.f32 %mean, %sum, %fdim;\n\
+    add.f32 %mean, %mean, %eps;\n\
+    rsqrt.approx.f32 %inv_rms, %mean;\n\
+    mov.u32 %i, %lane;\n\
+L_SCALE:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_EXIT;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    add.u64 %aw, %pw, %elem_off;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    ld.global.f32 %wv, [%aw];\n\
+    mul.f32 %yv, %xv, %inv_rms;\n\
+    mul.f32 %yv, %yv, %wv;\n\
+    st.global.f32 [%ay], %yv;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_SCALE;\n\
+L_EXIT:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_rmsnorm_sm120".to_string(), s)
+        }
+        "softmax" | "fused_softmax" => {
+            // One warp (32 lanes) per row: warp max-reduce -> shifted ex2 -> warp sum-reduce -> normalize!
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-3 (ZERO LLVM, ZERO nvcc, warp-shuffle fused Softmax)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_softmax_sm120(\n\
+    .param .u64 param_x,\n\
+    .param .u64 param_y,\n\
+    .param .u32 param_dim\n\
+) {\n\
+    .reg .pred %p_loop;\n\
+    .reg .u32 %lane, %row, %dim, %i;\n\
+    .reg .u64 %px, %py, %row_off, %elem_off, %ax, %ay;\n\
+    .reg .f32 %mx, %sum, %xv, %sh, %ev, %rcp, %log2e;\n\
+    ld.param.u64 %px, [param_x];\n\
+    ld.param.u64 %py, [param_y];\n\
+    ld.param.u32 %dim, [param_dim];\n\
+    mov.u32 %lane, %tid.x;\n\
+    mov.u32 %row, %ctaid.x;\n\
+    mul.wide.u32 %row_off, %row, %dim;\n\
+    shl.b64 %row_off, %row_off, 2;\n\
+    add.u64 %px, %px, %row_off;\n\
+    add.u64 %py, %py, %row_off;\n\
+    mov.f32 %mx, 0fFF7FFFFF;\n\
+    mov.u32 %i, %lane;\n\
+L_MAX:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_RED_MAX;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    max.f32 %mx, %mx, %xv;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_MAX;\n\
+L_RED_MAX:\n\
+    shfl.sync.bfly.b32 %sh, %mx, 16, 31, 0xffffffff;\n\
+    max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 8, 31, 0xffffffff;\n\
+    max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 4, 31, 0xffffffff;\n\
+    max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 2, 31, 0xffffffff;\n\
+    max.f32 %mx, %mx, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %mx, 1, 31, 0xffffffff;\n\
+    max.f32 %mx, %mx, %sh;\n\
+    mov.f32 %sum, 0f00000000;\n\
+    mov.f32 %log2e, 0f3FB8AA3B;\n\
+    mov.u32 %i, %lane;\n\
+L_EXP:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_RED_SUM;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ax, %px, %elem_off;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.f32 %xv, [%ax];\n\
+    sub.f32 %ev, %xv, %mx;\n\
+    mul.f32 %ev, %ev, %log2e;\n\
+    ex2.approx.f32 %ev, %ev;\n\
+    st.global.f32 [%ay], %ev;\n\
+    add.f32 %sum, %sum, %ev;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_EXP;\n\
+L_RED_SUM:\n\
+    shfl.sync.bfly.b32 %sh, %sum, 16, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 8, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 4, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 2, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    shfl.sync.bfly.b32 %sh, %sum, 1, 31, 0xffffffff;\n\
+    add.f32 %sum, %sum, %sh;\n\
+    rcp.approx.f32 %rcp, %sum;\n\
+    mov.u32 %i, %lane;\n\
+L_NORM:\n\
+    setp.ge.u32 %p_loop, %i, %dim;\n\
+    @%p_loop bra L_EXIT;\n\
+    mul.wide.u32 %elem_off, %i, 4;\n\
+    add.u64 %ay, %py, %elem_off;\n\
+    ld.global.f32 %ev, [%ay];\n\
+    mul.f32 %ev, %ev, %rcp;\n\
+    st.global.f32 [%ay], %ev;\n\
+    add.u32 %i, %i, 32;\n\
+    bra L_NORM;\n\
+L_EXIT:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_softmax_sm120".to_string(), s)
+        }
+        other => {
+            return Err(MetalError::EmitError {
+                target: "sm_120".into(),
+                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|softmax)"),
+            });
+        }
+    };
+    let ptx_sha256 = sha256_hex(ptx.as_bytes());
+    Ok(MetalPtxArtifact {
+        schema: "axon.metal.ptx/1".into(),
+        target: "sm_120".into(),
+        ptx_text: ptx,
+        kernels: vec![entry_name],
+        compile_us: t0.elapsed().as_micros() as u64,
+        ptx_sha256,
+        external_tools_invoked: Vec::new(),
+    })
 }

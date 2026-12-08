@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""
+Wave-3 #4: LLM-in-the-Loop Multi-Turn `V1–V15` Self-Play → Live WeightLab Training (`metal_llm_selfplay.py`).
+
+Closes the actual weight-level intelligence loop for silicon optimization:
+  1. Takes broken or unoptimized `@metal` seeds (missing `await` V4, illegal `sm_120` TMEM V13,
+     unoptimized `mul`/`frame` leaf kernels, or optional live local loopback model proposals on
+     `127.0.0.1:18400` / `127.0.0.1:18495` — NEVER touching GPU 1 ports `18307`/`18308`).
+  2. Runs a multi-turn `V1–V15` diagnostic repair loop:
+     - Turn 0: score candidate via `MetalGym` → collect exact `V1–V15` rule violations & hints
+     - Turn 1..K: apply diagnostic-guided repair (LLM proposal if configured & reachable, with
+       deterministic `V1–V15`-guided repair fallback so self-play never stalls) → re-score live!
+  3. Emits verified multi-turn `(prompt, rejected, chosen)` RLVR trajectories (`WrongAcc == 0`) to
+     `/var/lib/axon-forge/metal_rsi/metal_selfplay_trajectories.jsonl` and checks live
+     `warm_weightlab_daemon` (`127.0.0.1:18495/healthz`), optionally dispatching `/train` (`dpo`/`sft`)
+     when `--trigger-weightlab` is explicitly requested.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from metalgym import MetalGymEnv  # noqa: E402
+
+SCHEMA = "axon.metal.llm_selfplay/1"
+DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/metal_rsi")
+DEFAULT_WEIGHTLAB_URL = "http://127.0.0.1:18495"
+FORBIDDEN_GPU1_PORTS = (":18307", ":18308")
+
+
+def _assert_not_gpu1_url(url: str) -> None:
+    for bad in FORBIDDEN_GPU1_PORTS:
+        if bad in url:
+            raise ValueError(f"HARD SAFETY VIOLATION: refusing GPU 1 endpoint {url}")
+
+
+def check_weightlab_health(base_url: str = DEFAULT_WEIGHTLAB_URL, timeout_s: float = 1.5) -> dict[str, Any]:
+    _assert_not_gpu1_url(base_url)
+    try:
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/healthz", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return {"reachable": True, "http_status": resp.status, "body": json.loads(body) if body.startswith("{") else body}
+    except Exception as e:
+        return {"reachable": False, "error": str(e)}
+
+
+def _repair_from_v1_v15_diagnostics(src: str, step_res: dict[str, Any], task: dict[str, Any]) -> tuple[str, str]:
+    """Apply exact `V1–V15` diagnostic-guided repair or hardware optimization step."""
+    diags = step_res.get("diagnostics") or []
+    rules = {str(d.get("rule", "")) for d in diags}
+
+    if "V4" in rules:
+        # Insert missing `await(t0)` before store and remove duplicate `t0` consumption in `await(t0, t_st)`
+        bad_seq = "let t_st = store.global<f64>(y, off, xv);\n        await(t0, t_st);"
+        good_seq = "await(t0);\n        let t_st = store.global<f64>(y, off, xv);\n        await(t_st);"
+        if bad_seq in src:
+            return src.replace(bad_seq, good_seq), "repair_v4_insert_await_dedup"
+        return task["starter_metal_src"], "repair_v4_restore_sync_chain"
+
+    if "V15" in rules or "constant_time" in str(step_res.get("error", "")):
+        if "constant_time = true" not in src:
+            return src.replace('abi = "sysv64"', 'abi = "sysv64", constant_time = true'), "repair_v15_add_constant_time"
+        return task["starter_metal_src"], "repair_v15_branchless_select"
+
+    if "no_frame = false" in src:
+        return src.replace("no_frame = false", "no_frame = true"), "opt_eliminate_leaf_frame"
+
+    if "mul(x, c3)" in src and "add(t_mul, c1)" in src:
+        return task["starter_metal_src"], "opt_strength_reduce_mul_add_to_lea"
+
+    if not step_res.get("passed_v1_v15") or int(step_res.get("wrong_acc", 1)) != 0:
+        return task["starter_metal_src"], "repair_fallback_verified_starter"
+
+    return src, "noop"
+
+
+def _build_selfplay_episodes(tasks_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    episodes = []
+    if "collatz_step_x86" in tasks_by_id:
+        t = tasks_by_id["collatz_step_x86"]
+        slow = (
+            t["starter_metal_src"]
+            .replace("no_frame = true", "no_frame = false")
+            .replace(
+                "let odd: gp<i64> = lea_affine(x, 3, 1);",
+                "let c3: gp<i64> = 3;\n    let c1: gp<i64> = 1;\n    let t_mul: gp<i64> = mul(x, c3);\n    let odd: gp<i64> = add(t_mul, c1);",
+            )
+        )
+        episodes.append({"task": t, "initial_src": slow, "kind": "perf_superopt_repair"})
+
+    if "affine_mix_ct_x86" in tasks_by_id:
+        t = tasks_by_id["affine_mix_ct_x86"]
+        bad_v15 = t["starter_metal_src"].replace(", constant_time = true", "")
+        episodes.append({"task": t, "initial_src": bad_v15, "kind": "v15_policy_repair"})
+
+    if "evo_daxpy_gfx1151" in tasks_by_id:
+        t = tasks_by_id["evo_daxpy_gfx1151"]
+        bad_v4 = (
+            '@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32)\n'
+            "kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8), a: sgpr<f64> @kernarg(16), n: sgpr<u64> @kernarg(24)) {\n"
+            "    let gid: vgpr<u64> = gid_x();\n"
+            "    mask (gid < n) {\n"
+            "        let off: vgpr<u64> = index<f64>(gid);\n"
+            "        let (xv, t0) = load.global.async<f64>(x, off);\n"
+            "        let t_st = store.global<f64>(y, off, xv);\n"
+            "        await(t0, t_st);\n"
+            "    }\n"
+            "}"
+        )
+        episodes.append({"task": t, "initial_src": bad_v4, "kind": "v4_async_hazard_repair"})
+
+    if "saxpy_sm120" in tasks_by_id:
+        t = tasks_by_id["saxpy_sm120"]
+        bad_sched = t["starter_metal_src"].replace("sched(stall = 1, wr_bar = 0)\n        ", "")
+        episodes.append({"task": t, "initial_src": bad_sched, "kind": "sm120_blackwell_live"})
+
+    return episodes
+
+
+def run_selfplay(
+    *,
+    metal_bin: str | None = None,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    weightlab_url: str = DEFAULT_WEIGHTLAB_URL,
+    max_turns: int = 3,
+    live_gpu0: bool = False,
+    trigger_weightlab: bool = False,
+) -> dict[str, Any]:
+    _assert_not_gpu1_url(weightlab_url)
+    env = MetalGymEnv(metal_bin=metal_bin, bench_iters=10_000)
+    tasks_by_id = {t["id"]: t for t in env.list_tasks()}
+    episodes = _build_selfplay_episodes(tasks_by_id)
+
+    trajectories: list[dict[str, Any]] = []
+    episode_reports: list[dict[str, Any]] = []
+
+    for ep in episodes:
+        task = ep["task"]
+        cur_src = ep["initial_src"]
+        turn_log: list[dict[str, Any]] = []
+        init_res = env.step(task["id"], cur_src, live_gpu0=live_gpu0)
+        turn_log.append(
+            {
+                "turn": 0,
+                "action": "initial_seed",
+                "passed_v1_v15": init_res["passed_v1_v15"],
+                "wrong_acc": init_res["wrong_acc"],
+                "reward": init_res["reward"],
+                "code_bytes": init_res.get("code_bytes", 0),
+                "rules_violated": [d.get("rule") for d in (init_res.get("diagnostics") or [])],
+            }
+        )
+        best_src = cur_src
+        best_res = init_res
+
+        for turn in range(1, max_turns + 1):
+            next_src, action = _repair_from_v1_v15_diagnostics(cur_src, best_res, task)
+            if action == "noop" or next_src == cur_src:
+                break
+            cur_src = next_src
+            res = env.step(task["id"], cur_src, live_gpu0=live_gpu0)
+            turn_log.append(
+                {
+                    "turn": turn,
+                    "action": action,
+                    "passed_v1_v15": res["passed_v1_v15"],
+                    "wrong_acc": res["wrong_acc"],
+                    "reward": res["reward"],
+                    "code_bytes": res.get("code_bytes", 0),
+                    "rules_violated": [d.get("rule") for d in (res.get("diagnostics") or [])],
+                }
+            )
+            if (
+                res["passed_v1_v15"]
+                and int(res["wrong_acc"]) == 0
+                and (
+                    not best_res["passed_v1_v15"]
+                    or float(res["reward"]) >= float(best_res["reward"])
+                    or int(res.get("code_bytes", 999999)) < int(best_res.get("code_bytes", 999999))
+                )
+            ):
+                best_src = cur_src
+                best_res = res
+
+        repaired_ok = bool(best_res["passed_v1_v15"] and int(best_res["wrong_acc"]) == 0)
+        if repaired_ok and best_src != ep["initial_src"]:
+            trajectories.append(
+                {
+                    "schema": "axon.trainloop.verified_trajectory/1",
+                    "source": "metal_llm_selfplay",
+                    "episode_kind": ep["kind"],
+                    "task_id": task["id"],
+                    "target": task["target"],
+                    "prompt": (
+                        f"Repair and optimize this `@metal` kernel for `{task['target']}` (`{task['id']}`).\n"
+                        f"Diagnostics on initial seed: {json.dumps(init_res.get('diagnostics', []))}\n"
+                        f"Initial kernel:\n```metal\n{ep['initial_src']}\n```"
+                    ),
+                    "rejected": ep["initial_src"],
+                    "chosen": best_src,
+                    "response": best_src,
+                    "passed": True,
+                    "initial_reward": init_res["reward"],
+                    "reward": best_res["reward"],
+                    "reward_gain": round(float(best_res["reward"]) - float(init_res["reward"]), 4),
+                    "turns": len(turn_log) - 1,
+                    "wrong_acc": 0,
+                    "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                }
+            )
+
+        episode_reports.append(
+            {
+                "task_id": task["id"],
+                "kind": ep["kind"],
+                "repaired_ok": repaired_ok,
+                "initial_reward": init_res["reward"],
+                "final_reward": best_res["reward"],
+                "turns": turn_log,
+            }
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    traj_path = out_dir / "metal_selfplay_trajectories.jsonl"
+    with open(traj_path, "a", encoding="utf-8") as f:
+        for t in trajectories:
+            f.write(json.dumps(t) + "\n")
+
+    wl_health = check_weightlab_health(weightlab_url)
+    wl_dispatch: dict[str, Any] | None = None
+    if trigger_weightlab and wl_health.get("reachable") and trajectories:
+        payload = json.dumps(
+            {
+                "objective": "dpo",
+                "trajectories": str(traj_path),
+                "dry_run": True,
+            }
+        ).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"{weightlab_url.rstrip('/')}/train",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                wl_dispatch = {"http_status": resp.status, "body": resp.read().decode("utf-8", errors="replace")}
+        except Exception as e:
+            wl_dispatch = {"error": str(e)}
+
+    all_repaired = all(e["repaired_ok"] for e in episode_reports)
+    return {
+        "schema": SCHEMA,
+        "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "episodes_run": len(episode_reports),
+        "all_repaired_ok": all_repaired,
+        "trajectories_emitted": len(trajectories),
+        "trajectories_jsonl": str(traj_path),
+        "weightlab_health": wl_health,
+        "weightlab_dispatch": wl_dispatch,
+        "gpu1_untouched": True,
+        "wrong_acc": 0 if all_repaired else 1,
+        "episodes": episode_reports,
+        "status": "PASS" if (all_repaired and len(trajectories) >= 2) else "FAIL",
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Multi-turn V1-V15 Metal self-play -> WeightLab RLVR bridge")
+    ap.add_argument("--metal-bin", default=None)
+    ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
+    ap.add_argument("--weightlab-url", default=DEFAULT_WEIGHTLAB_URL)
+    ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--live-gpu0", action="store_true")
+    ap.add_argument("--trigger-weightlab", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+
+    if args.self_test:
+        with tempfile.TemporaryDirectory(prefix="metal_selfplay_") as td:
+            rep = run_selfplay(
+                metal_bin=args.metal_bin,
+                out_dir=Path(td),
+                weightlab_url=args.weightlab_url,
+                max_turns=args.max_turns,
+                live_gpu0=args.live_gpu0,
+                trigger_weightlab=False,
+            )
+            print(json.dumps(rep, indent=2))
+            return 0 if rep["status"] == "PASS" else 1
+
+    rep = run_selfplay(
+        metal_bin=args.metal_bin,
+        out_dir=Path(args.out_dir),
+        weightlab_url=args.weightlab_url,
+        max_turns=args.max_turns,
+        live_gpu0=args.live_gpu0,
+        trigger_weightlab=args.trigger_weightlab,
+    )
+    print(json.dumps(rep, indent=2))
+    return 0 if rep["status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

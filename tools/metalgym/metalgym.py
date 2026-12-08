@@ -78,6 +78,9 @@ class MetalGymEnv:
                 )
                 emitted = json.loads(emit_p.stdout)
                 entry_fn = (emitted.get("kernels") or [task_id])[0]
+                _mg_dir = os.path.dirname(os.path.abspath(__file__))
+                if _mg_dir not in sys.path:
+                    sys.path.insert(0, _mg_dir)
                 import gpu0_sm120_bench  # noqa: PLC0415
 
                 gpu_rep = gpu0_sm120_bench.bench_sm120_fma_kernel(emitted["ptx_text"], entry_fn)

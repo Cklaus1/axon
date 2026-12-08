@@ -24,7 +24,10 @@ pub mod spec;
 pub mod std_tile;
 pub mod verify;
 
-pub use emit::{emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64, MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission};
+pub use emit::{
+    emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64, emit_sm120_ai_kernel_ptx,
+    MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission,
+};
 pub use error::{MetalError, Result};
 pub use evolve::{apply_evolve_op, evolve_i64_module, EvolveOp, EvolveReport, MetalDpoPair};
 pub use gym::{builtin_gym_tasks, evaluate_gym_submission, GymStepResult, GymTaskSpec};
@@ -455,5 +458,30 @@ fn pow2_affine(x: gp<i64> @reg(rdi)) -> gp<i64> {
         for x in [-10i64, 0, 7, 42] {
             assert_eq!(sb_lea.call_i64("pow2_affine", x).unwrap(), x * 8 + 5);
         }
+
+        // 6. Wave-3 checks: f32 C-ABI zero-copy kernels, Blackwell v4/RMSNorm/Softmax PTX, and full RDNA 3.5 gfx1151 compute body
+        let q32 = [1.0f32, 0.0, 0.0, 0.0];
+        let c32 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut sc32 = [0.0f32; 2];
+        unsafe {
+            assert_eq!(ffi::axon_metal_batch_cosine_f32(q32.as_ptr(), c32.as_ptr(), 2, 4, sc32.as_mut_ptr()), 0);
+        }
+        assert!((sc32[0] - 1.0).abs() < 1e-6 && sc32[1].abs() < 1e-6);
+
+        let ptx_v4 = emit_sm120_ai_kernel_ptx("saxpy", 4, 2).unwrap();
+        assert!(ptx_v4.ptx_text.contains("ld.global.v4.f32"));
+        let ptx_rms = emit_sm120_ai_kernel_ptx("rmsnorm", 1, 1).unwrap();
+        assert!(ptx_rms.ptx_text.contains("shfl.sync.bfly.b32") && ptx_rms.ptx_text.contains("rsqrt.approx.f32"));
+        let ptx_sm = emit_sm120_ai_kernel_ptx("softmax", 1, 1).unwrap();
+        assert!(ptx_sm.ptx_text.contains("ex2.approx.f32") && ptx_sm.ptx_text.contains("rcp.approx.f32"));
+
+        let daxpy_task = builtin_gym_tasks().into_iter().find(|t| t.id == "evo_daxpy_gfx1151").unwrap();
+        let daxpy_mod = parse_metal_source("evo_daxpy", &daxpy_task.starter_metal_src).unwrap();
+        let rdna = emit_metal_gfx1151(&daxpy_mod, Some(&MachineFile::evo_strix_halo_gfx1151())).unwrap();
+        // Verify full RDNA 3.5 compute opcodes are emitted (s_load_b256 + v_fma_f64 + global_store_b64 + vscnt + endpgm)
+        assert!(rdna[0].code_words.contains(&0xf40c_0200));
+        assert!(rdna[0].code_words.contains(&0xd614_000e));
+        assert!(rdna[0].code_words.contains(&0xdc6e_0000));
+        assert!(rdna[0].code_words.contains(&emit::GFX11_S_WAITCNT_VSCNT_NULL_0));
     }
 }

@@ -339,6 +339,8 @@ def discover_rsi_engines(repo_root: Path | None = None) -> dict[str, Any]:
         ("gpu0_sm120_bench.py", root / "tools" / "metalgym" / "gpu0_sm120_bench.py", "tools.metalgym.gpu0_sm120_bench"),
         ("metal_rlvr_closed_loop.py", root / "tools" / "metalgym" / "metal_rlvr_closed_loop.py", "tools.metalgym.metal_rlvr_closed_loop"),
         ("metal_autopromote.py", root / "tools" / "metalgym" / "metal_autopromote.py", "tools.metalgym.metal_autopromote"),
+        ("evolve_gpu0.py", root / "tools" / "metalgym" / "evolve_gpu0.py", "tools.metalgym.evolve_gpu0"),
+        ("metal_llm_selfplay.py", root / "tools" / "metalgym" / "metal_llm_selfplay.py", "tools.metalgym.metal_llm_selfplay"),
         ("evo_metal_harvester.py", root / "tools" / "metalbench" / "evo_metal_harvester.py", "tools.metalbench.evo_metal_harvester"),
     )
     metal_engines: dict[str, dict[str, Any]] = {}

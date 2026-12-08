@@ -8,9 +8,9 @@ use clap::{Parser, Subcommand};
 
 use axon_metal::{
     builtin_gym_tasks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
-    evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal, parse_metal_source,
-    promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module, MachineFile, MetalModule,
-    TargetArch,
+    emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal,
+    parse_metal_source, promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module,
+    MachineFile, MetalModule, TargetArch,
 };
 
 #[derive(Parser, Debug)]
@@ -74,6 +74,15 @@ enum Commands {
     },
     /// Benchmark zero-LLVM `@metal` hot-path kernels for RSI (spec-decode CT, 512d decision head, Q4_0 GEMV)
     RsiBench,
+    /// Emit zero-LLVM Blackwell `sm_120` vectorized (`v4`) or warp-shuffle fused AI kernels (`saxpy|rmsnorm|softmax`)
+    EmitSm120Kernel {
+        #[arg(long)]
+        kind: String,
+        #[arg(long, default_value_t = 4)]
+        vec_width: u32,
+        #[arg(long, default_value_t = 1)]
+        unroll: u32,
+    },
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
 }
@@ -224,6 +233,14 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
         Commands::RsiBench => {
             let rep = run_rsi_kernels_bench()?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::EmitSm120Kernel {
+            kind,
+            vec_width,
+            unroll,
+        } => {
+            let art = emit_sm120_ai_kernel_ptx(&kind, vec_width, unroll)?;
+            println!("{}", serde_json::to_string_pretty(&art)?);
         }
         Commands::SelfTest => {
             let src = r#"

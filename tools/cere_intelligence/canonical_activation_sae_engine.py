@@ -2400,6 +2400,36 @@ class TopKSparseAutoencoder:
         )
         return idx, vals.astype(np.float32)
 
+    def encode_sparse_metal(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Zero-copy `@metal` C-ABI (`libaxon_metal.so`) Top-K sparse encoder (CPU fast-path, zero GPU 1 load)."""
+        x32 = np.asarray(x, dtype=np.float32)
+        if x32.ndim != 2 or self.k_active >= self.d_dict:
+            return self.encode_sparse(x32)
+        try:
+            metal_dir = Path(__file__).resolve().parent.parent / "metalgym"
+            if str(metal_dir) not in sys.path:
+                sys.path.insert(0, str(metal_dir))
+            import metal_rsi_accel  # noqa: PLC0415
+
+            accel = metal_rsi_accel.get_metal_rsi_accel()
+            if not accel.available:
+                return self.encode_sparse(x32)
+            xc = np.ascontiguousarray(x32 - self.b_dec[None, :], dtype=np.float32)
+            w_enc = np.ascontiguousarray(self.W_enc, dtype=np.float32)
+            b_enc = np.ascontiguousarray(self.b_enc, dtype=np.float32)
+            n_rows = int(xc.shape[0])
+            idx_out = np.empty((n_rows, self.k_active), dtype=np.int64)
+            val_out = np.empty((n_rows, self.k_active), dtype=np.float32)
+            for r in range(n_rows):
+                ri, rv = accel.topk_sae_encode_f32_numpy(
+                    xc[r], w_enc, b_enc, self.k_active, positive_shift=True
+                )
+                idx_out[r] = ri
+                val_out[r] = rv
+            return idx_out, val_out
+        except Exception:
+            return self.encode_sparse(x32)
+
     def encode(self, x: np.ndarray) -> np.ndarray:
         """Return dense ``[N, d_dict]`` latent activation matrix with exact ``L0 == k_active``."""
         idx, vals = self.encode_sparse(x)
