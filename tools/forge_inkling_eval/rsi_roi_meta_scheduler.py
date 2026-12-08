@@ -142,7 +142,26 @@ def _extract_loop_metrics(
         elif loop_name == "axon_superopt_worker":
             gain += float(r.get("wins_new") or r.get("verified_wins") or 0) * 3.0
         elif loop_name == "axon_gpu_superopt_worker":
-            gain += float(r.get("wins_promoted") or r.get("dapo_written") or 0) * 4.0
+            dapo_app = r.get("dapo_append") if isinstance(r.get("dapo_append"), dict) else {}
+            appended = float(dapo_app.get("appended_new") or 0)
+            promoted_or_dapo = float(r.get("wins_promoted") or r.get("dapo_written") or 0)
+            accepted = (
+                float(r.get("candidates_accepted") or 0)
+                if str(r.get("status") or "") == "completed_verified" and int(r.get("wrong_acc_rejections") or 0) == 0
+                else 0.0
+            )
+            gain += (promoted_or_dapo + appended) * 4.0 + (
+                accepted * 0.5 if promoted_or_dapo == 0 and appended == 0 else 0.0
+            )
+        elif loop_name == "axon_metal_rsi":
+            if int(r.get("wrong_acc") or 0) == 0 and str(r.get("status") or "") == "PASS":
+                im = r.get("intake_merge") if isinstance(r.get("intake_merge"), dict) else {}
+                ap = r.get("autopromote") if isinstance(r.get("autopromote"), dict) else {}
+                hv4 = r.get("holdout_v4_from_scratch") if isinstance(r.get("holdout_v4_from_scratch"), dict) else {}
+                gain += float(im.get("added") or 0) * 1.5
+                if ap.get("promoted") is True:
+                    gain += 3.0
+                gain += float(hv4.get("passed_count") or 0) * 2.0
         elif loop_name == "axon_superopt_pr_factory":
             if str(r.get("status") or "") in ("pr_opened", "merged"):
                 gain += 5.0
@@ -205,8 +224,8 @@ def compute_roi_schedule(
     ts_et = now.astimezone(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
     tdir = Path(telemetry_dir)
 
-    def _recent(fname: str, filt: Any = None) -> list[dict[str, Any]]:
-        rows = _read_jsonl(tdir / fname)
+    def _recent_path(path: Path, filt: Any = None) -> list[dict[str, Any]]:
+        rows = _read_jsonl(path)
         out = []
         for r in rows:
             ts = _parse_ts(r)
@@ -217,11 +236,15 @@ def compute_roi_schedule(
             out.append(r)
         return out
 
+    def _recent(fname: str, filt: Any = None) -> list[dict[str, Any]]:
+        return _recent_path(tdir / fname, filt=filt)
+
     loop_specs: list[tuple[str, list[dict[str, Any]], int, bool]] = [
         ("loopgate_rsi_fast", _recent("rsi_cycle_ledger.jsonl", lambda r: r.get("mode") == "fast"), 30, False),
         ("loopgate_rsi_nightly", _recent("rsi_cycle_ledger.jsonl", lambda r: r.get("mode") == "nightly"), 180, True),
         ("axon_superopt_worker", _recent("superopt_worker_ledger.jsonl"), 180, False),
         ("axon_gpu_superopt_worker", _recent("gpu_superopt_worker_ledger.jsonl"), 1440, True),
+        ("axon_metal_rsi", _recent_path(tdir.parent / "metal_rsi" / "compounding_history.jsonl"), 60, True),
         ("axon_superopt_pr_factory", _recent("superopt_pr_factory_ledger.jsonl"), 360, False),
         ("cere_math_rsi", _recent("cere_math_rsi_ledger.jsonl"), 180, False),
         ("axon_looped_v5_rsi", _recent("looped_rsi_ledger.jsonl"), 180, True),
@@ -337,6 +360,17 @@ class _SelfTest(unittest.TestCase):
                 json.dumps({"ts_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "wall_ms": 2000, "pairs_emitted": 6}) + "\n",
                 encoding="utf-8",
             )
+            # Verified GPU superopt worker (schema uses candidates_accepted + dapo_append)
+            (tmp / "gpu_superopt_worker_ledger.jsonl").write_text(
+                json.dumps({
+                    "ts_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "status": "completed_verified",
+                    "candidates_accepted": 8,
+                    "wrong_acc_rejections": 0,
+                    "dapo_append": {"appended_new": 0},
+                }) + "\n",
+                encoding="utf-8",
+            )
             mem = tmp / "meminfo"
             mem.write_text("MemAvailable: 60000000 kB\nSwapTotal: 8000000 kB\nSwapFree: 4000000 kB\n", encoding="utf-8")
             sched = compute_roi_schedule(telemetry_dir=tmp, now_utc=now, meminfo_path=mem)
@@ -344,6 +378,9 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(by_name["cere_math_rsi"]["directive"], "backoff_saturated")
             self.assertEqual(by_name["on_policy_rlvr"]["directive"], "boost")
             self.assertGreater(by_name["on_policy_rlvr"]["ucb_priority"], by_name["cere_math_rsi"]["ucb_priority"])
+            self.assertGreater(by_name["axon_gpu_superopt_worker"]["total_verified_gain"], 0.0)
+            self.assertEqual(by_name["axon_gpu_superopt_worker"]["zero_gain_streak"], 0)
+            self.assertIn("axon_metal_rsi", by_name)
 
 
 def main(argv: list[str] | None = None) -> int:
