@@ -132,33 +132,66 @@ def compute_arch_hash(cfg: axon_sm.AxonSmallModelConfig) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+def _read_tail_aligned(p: Path, limit: int) -> bytes:
+    """Read up to the last `limit` bytes of a file via seek (O(limit) RAM), aligned past any partial leading line."""
+    with p.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        if size <= limit:
+            fh.seek(0)
+            return fh.read()
+        fh.seek(size - limit)
+        tail = fh.read(limit)
+    nl = tail.find(b"\n")
+    if 0 <= nl < len(tail) - 1:
+        tail = tail[nl + 1 :]
+    return tail
+
+
 def collect_spec_corpus(spec: SmallModelSpec, repo_root: Path = DEFAULT_AXON_REPO, max_bytes: int = 400_000) -> bytes:
-    """Assemble deterministic corpus bytes for `spec` from its configured sources."""
+    """Assemble deterministic corpus bytes for `spec` from its configured sources.
+
+    Append-only `.jsonl`/`.log` sources are tail-sampled via seek within their per-source budget so
+    new harvested telemetry/RLVR pairs always advance `corpus_sha256` instead of freezing at byte 400k.
+    """
+    n_sources = max(1, len(spec.corpus_paths))
+    per_source_cap = max(4096, max_bytes // n_sources)
     buf = bytearray()
     for raw_p in spec.corpus_paths:
         p = Path(raw_p)
         if p.is_file():
             try:
-                buf.extend(p.read_bytes())
+                if p.suffix.lower() in (".jsonl", ".log"):
+                    chunk = _read_tail_aligned(p, per_source_cap)
+                else:
+                    with p.open("rb") as fh:
+                        chunk = fh.read(per_source_cap)
+                buf.extend(chunk)
                 buf.append(10)
             except OSError:
                 continue
         elif p.is_dir():
+            dir_buf = bytearray()
             for child in sorted(p.rglob("*")):
                 if not child.is_file() or child.suffix not in (".py", ".rs", ".ts", ".jsonl", ".md"):
                     continue
                 try:
-                    buf.extend(child.read_bytes())
-                    buf.append(10)
+                    if child.suffix.lower() == ".jsonl":
+                        dir_buf.extend(_read_tail_aligned(child, per_source_cap))
+                    else:
+                        with child.open("rb") as fh:
+                            dir_buf.extend(fh.read(per_source_cap))
+                    dir_buf.append(10)
                 except OSError:
                     continue
-                if len(buf) >= max_bytes:
-                    break
-        if len(buf) >= max_bytes:
-            break
-    if len(buf) < 4096:
-        buf.extend(axon_sm.load_byte_corpus(repo_root=repo_root, max_bytes=max_bytes))
-    return bytes(buf[:max_bytes])
+                if len(dir_buf) >= per_source_cap * 2:
+                    dir_buf = dir_buf[-per_source_cap:]
+            buf.extend(dir_buf[-per_source_cap:] if len(dir_buf) > per_source_cap else dir_buf)
+    if len(buf) < min(4096, max_bytes):
+        need = max(0, max_bytes - len(buf))
+        if need > 0:
+            buf.extend(axon_sm.load_byte_corpus(repo_root=repo_root, max_bytes=need)[:need])
+    return bytes(buf[-max_bytes:]) if len(buf) > max_bytes else bytes(buf)
 
 
 def load_registry(served_dir: Path = DEFAULT_SERVED_DIR) -> dict[str, Any]:
@@ -529,6 +562,112 @@ def run_smallmodel_rsi_cycle(
             results.append(rec)
             continue
 
+        # Detect specialist served models (decision heads or teacher-vocab drafters) before running
+        # generic byte-LM updates so we retrain decision heads via the supervised trainer instead of
+        # wasting GPU cycles on a candidate blocked by `check_promotion_compatibility`.
+        served_cfg_doc: dict[str, Any] = {}
+        served_symlink = served_dir / mtype
+        if served_symlink.exists():
+            try:
+                cfg_p = served_symlink.resolve() / "config.json"
+                if cfg_p.is_file():
+                    served_cfg_doc = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                served_cfg_doc = {}
+
+        if int(served_cfg_doc.get("num_decision_classes") or 0) > 0 and raw_bytes_override is None:
+            import axon_train_decision_heads as adh  # local supervised decision-head trainer
+
+            dh_spec_map = {
+                "axon-small-router": (("fast_local", "deep_escalation"), adh.load_router_labeled_examples, "smoke"),
+                "axon-small-reviewer": (("APPROVE", "CHANGES_REQUESTED"), adh.load_reviewer_labeled_examples, "smoke"),
+            }
+            if mtype not in dh_spec_map:
+                rec["action"] = "skip"
+                rec["gate_reason"] = "specialist_head_preserved"
+                results.append(rec)
+                continue
+            dh_labels, dh_loader, dh_preset = dh_spec_map[mtype]
+            dh_examples = dh_loader()
+            if not dh_examples or len({lbl for _, lbl in dh_examples}) < 2:
+                rec["action"] = "skip"
+                rec["gate_reason"] = f"insufficient_decision_head_examples:{len(dh_examples)}"
+                results.append(rec)
+                continue
+            # Read incumbent val_roc_auc from registry or served metrics.json so we NEVER regress
+            prev_auc = 0.0
+            if entry and isinstance(entry.get("val_roc_auc"), (int, float)):
+                prev_auc = float(entry["val_roc_auc"])
+            else:
+                try:
+                    mp = served_symlink.resolve() / "metrics.json"
+                    if mp.is_file():
+                        mdoc = json.loads(mp.read_text(encoding="utf-8"))
+                        if isinstance(mdoc.get("val_roc_auc"), (int, float)):
+                            prev_auc = float(mdoc["val_roc_auc"])
+                except (OSError, ValueError):
+                    prev_auc = 0.0
+            dh_tag = f"{mtype}_decision_head_{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}"
+            dh_cand = runs_dir / dh_tag
+            # Warm-start router from served smoke checkpoint; reviewer trains fresh to avoid stale bias
+            dh_base = served_symlink.resolve() if (served_symlink.is_dir() and mtype == "axon-small-router") else None
+            dh_res = adh.train_decision_head_model(
+                model_type=mtype,
+                examples=dh_examples,
+                labels=dh_labels,
+                device=device,
+                preset=dh_preset,
+                epochs=12,
+                save_dir=dh_cand,
+                base_ckpt_dir=dh_base,
+            )
+            dh_auc = float(dh_res.get("val_roc_auc") or 0.0)
+            min_required_auc = max(0.70, prev_auc)
+            compat_ok, compat_reason = check_promotion_compatibility(served_symlink, dh_cand)
+            should_promote = compat_ok and math.isfinite(dh_auc) and dh_auc >= min_required_auc
+            rec["action"] = "decision_head_retrain"
+            rec["compat_ok"] = compat_ok
+            rec["compat_reason"] = compat_reason
+            rec["val_roc_auc"] = dh_auc
+            rec["prev_val_roc_auc"] = prev_auc
+            rec["min_required_auc"] = min_required_auc
+            rec["examples_count"] = len(dh_examples)
+            rec["candidate_dir"] = str(dh_cand)
+            if should_promote:
+                _atomic_swap_symlink(served_symlink, dh_cand)
+                new_entry = dict(entry or {})
+                new_entry.update({
+                    "model_type": mtype,
+                    "fusen_hook": spec.fusen_hook,
+                    "preset": dh_preset,
+                    "update_mode": "decision_head",
+                    "arch_hash": arch_hash,
+                    "corpus_sha256": corpus_sha,
+                    "corpus_bytes": len(raw),
+                    "val_roc_auc": dh_auc,
+                    "promoted_run_dir": str(dh_cand),
+                    "served_symlink": str(served_symlink),
+                    "last_action": "decision_head_retrain",
+                    "last_promoted_et": _now_et(),
+                    "consecutive_non_improving_updates": 0,
+                })
+                models_reg[mtype] = new_entry
+                rec["promoted"] = True
+            else:
+                if entry is not None:
+                    entry["consecutive_non_improving_updates"] = int(entry.get("consecutive_non_improving_updates") or 0) + 1
+                    entry["last_rejected_et"] = _now_et()
+                    models_reg[mtype] = entry
+                rec["promoted"] = False
+            results.append(rec)
+            continue
+
+        if int(served_cfg_doc.get("vocab_size") or 0) >= 100_000 and cfg.vocab_size < int(served_cfg_doc.get("vocab_size") or 0):
+            rec["action"] = "skip"
+            rec["gate_reason"] = f"teacher_vocab_preserved:{served_cfg_doc.get('vocab_size')}"
+            results.append(rec)
+            continue
+
         run_tag = f"{mtype}_{action}_{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}"
         cand_dir = runs_dir / run_tag
         prof = axon_sm.SMALLMODEL_PRESETS[preset]
@@ -709,6 +848,64 @@ class _SelfTest(unittest.TestCase):
 
             ok3, _ = check_promotion_compatibility(link_rev, cur_rev)
             self.assertTrue(ok3)
+
+    def test_collect_spec_corpus_tails_large_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jl = root / "distill.jsonl"
+            code = root / "reviewer.py"
+            code.write_text("def review(): return True\n", encoding="utf-8")
+            # Write > 10KB of lines into append-only jsonl and test with max_bytes=8192
+            lines = [json.dumps({"id": i, "pad": "x" * 120}) for i in range(120)]
+            jl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            spec = SmallModelSpec(
+                model_type="test-rev",
+                preset="smoke",
+                update_mode="continual_ft",
+                fusen_hook="test",
+                description="test",
+                scratch_steps=2,
+                incremental_steps=1,
+                corpus_paths=(str(jl), str(code)),
+            )
+            c1 = collect_spec_corpus(spec, repo_root=root, max_bytes=8192)
+            sha1 = hashlib.sha256(c1).hexdigest()
+            self.assertIn(b"def review():", c1)
+            # Append a new record: tail-sampling MUST advance sha256 and include the new record
+            with jl.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"id": 999999, "pad": "fresh_pair"}) + "\n")
+            c2 = collect_spec_corpus(spec, repo_root=root, max_bytes=8192)
+            sha2 = hashlib.sha256(c2).hexdigest()
+            self.assertNotEqual(sha1, sha2)
+            self.assertIn(b"fresh_pair", c2)
+
+    def test_teacher_vocab_preserved_skips_before_training(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs = root / "runs"
+            served = root / "served"
+            hist = root / "history.jsonl"
+            teacher_dir = runs / "axon-small-drafter-kl108"
+            teacher_dir.mkdir(parents=True)
+            (teacher_dir / "config.json").write_text(
+                json.dumps({"num_decision_classes": 0, "vocab_size": 248320}), encoding="utf-8"
+            )
+            served.mkdir(parents=True)
+            (served / "axon-small-drafter").symlink_to(teacher_dir)
+            r = run_smallmodel_rsi_cycle(
+                ["axon-small-drafter"],
+                device="cpu",
+                runs_dir=runs,
+                served_dir=served,
+                history_path=hist,
+                override_preset="smoke",
+                override_steps=2,
+                raw_bytes_override=b"def x(): return 1\n" * 300,
+            )
+            res0 = r["results"][0]
+            self.assertEqual(res0["action"], "skip")
+            self.assertIn("teacher_vocab_preserved:248320", res0["gate_reason"])
+            self.assertFalse(res0["promoted"])
 
     def test_end_to_end_scratch_promote_and_lora_update_cpu(self) -> None:
         import importlib.util
