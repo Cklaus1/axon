@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use axon_polyglot::{BinOp, Expr, PolyFunction, PolyModule, PolyType, Stmt};
+use axon_polyglot::{BinOp, Expr, PolyFunction, PolyModule, PolyType, Stmt, UnaryOp};
 
 use crate::error::{MetalError, Result};
 use crate::ir::{
@@ -206,21 +206,71 @@ impl LowerCtx {
                 }
                 Ok((ld_id, ld_ty, ld_cls))
             }
+            Expr::UnaryOp { op, expr: inner } => {
+                let (v_id, v_ty, v_cls) = self.lower_expr(inner, out)?;
+                if v_ty.is_float() || matches!(v_ty.strip_secret(), MetalType::Ptr { .. }) {
+                    return Err(err_unsupported(
+                        self.target,
+                        &format!("unary operator {op:?} on {v_ty:?}"),
+                    ));
+                }
+                let const_cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Gp };
+                match op {
+                    UnaryOp::Neg => {
+                        let z_id = self.fresh("ic");
+                        out.push(
+                            MetalNode::new(z_id.clone(), MetalOp::IntConst { value: 0 })
+                                .with_ty(v_ty.clone(), const_cls),
+                        );
+                        let id = self.fresh("neg");
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::Sub { lhs: z_id, rhs: v_id })
+                                .with_ty(v_ty.clone(), v_cls),
+                        );
+                        Ok((id, v_ty, v_cls))
+                    }
+                    UnaryOp::BitNot => {
+                        let m1_id = self.fresh("ic");
+                        out.push(
+                            MetalNode::new(m1_id.clone(), MetalOp::IntConst { value: -1 })
+                                .with_ty(v_ty.clone(), const_cls),
+                        );
+                        let id = self.fresh("bnot");
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::BitXor { lhs: v_id, rhs: m1_id })
+                                .with_ty(v_ty.clone(), v_cls),
+                        );
+                        Ok((id, v_ty, v_cls))
+                    }
+                    UnaryOp::Not => Err(err_unsupported(self.target, "unary operator Not")),
+                }
+            }
             Expr::BinOp { op, lhs, rhs } => {
                 // Shifts only lower when the RHS is a constant `u8` shift amount; a
                 // variable shift amount has no IR representation here and MUST NOT
                 // silently degrade to `Add`/`IntConst(0)`.
-                let shift_imm = match op {
-                    BinOp::Shl | BinOp::Shr => Self::const_shift(rhs),
-                    _ => None,
-                };
-                if matches!(op, BinOp::Shl | BinOp::Shr) && shift_imm.is_none() {
-                    return Err(MetalError::EmitError {
-                        target: format!("{:?}", self.target),
-                        msg: format!(
-                            "unsupported shift `{op:?}` with non-constant shift amount in polyglot lowering"
-                        ),
-                    });
+                if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) {
+                    let Some(shift) = Self::const_shift(rhs) else {
+                        return Err(MetalError::EmitError {
+                            target: format!("{:?}", self.target),
+                            msg: format!(
+                                "unsupported shift `{op:?}` with non-constant shift amount in polyglot lowering"
+                            ),
+                        });
+                    };
+                    let (l_id, l_ty, l_cls) = self.lower_expr(lhs, out)?;
+                    if l_ty.is_float() {
+                        return Err(err_unsupported(self.target, &format!("float shift {op:?}")));
+                    }
+                    let id = self.fresh("sh");
+                    let mop = match op {
+                        BinOp::Shl => MetalOp::Shl { val: l_id, shift },
+                        BinOp::Shr => MetalOp::Sar { val: l_id, shift },
+                        BinOp::UShr => MetalOp::Shr { val: l_id, shift },
+                        _ => unreachable!(),
+                    };
+                    out.push(MetalNode::new(id.clone(), mop).with_ty(l_ty.clone(), l_cls));
+                    return Ok((id, l_ty, l_cls));
                 }
                 let (l_id, l_ty, l_cls) = self.lower_expr(lhs, out)?;
                 let (r_id, _r_ty, r_cls) = self.lower_expr(rhs, out)?;
@@ -245,9 +295,6 @@ impl LowerCtx {
                     BinOp::BitAnd => (MetalOp::BitAnd { lhs: l_id, rhs: r_id }, l_ty, out_cls),
                     BinOp::BitOr => (MetalOp::BitOr { lhs: l_id, rhs: r_id }, l_ty, out_cls),
                     BinOp::BitXor => (MetalOp::BitXor { lhs: l_id, rhs: r_id }, l_ty, out_cls),
-                    // Constant-shift only: `MetalOp::Shl`/`Sar` carry a `u8` immediate.
-                    BinOp::Shl => (MetalOp::Shl { val: l_id, shift: shift_imm.unwrap_or(0) }, l_ty, out_cls),
-                    BinOp::Shr => (MetalOp::Sar { val: l_id, shift: shift_imm.unwrap_or(0) }, l_ty, out_cls),
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
                         let pred = match op {
                             BinOp::Lt => CmpOp::Lt,
@@ -264,9 +311,10 @@ impl LowerCtx {
                             if self.target.is_gpu() { RegClass::Pred } else { RegClass::Flags },
                         )
                     }
-                    BinOp::UShr | BinOp::And | BinOp::Or => {
+                    BinOp::And | BinOp::Or => {
                         return Err(err_unsupported(self.target, &format!("binary operator {op:?}")));
                     }
+                    BinOp::Shl | BinOp::Shr | BinOp::UShr => unreachable!(),
                 };
                 out.push(MetalNode::new(id.clone(), mop).with_ty(mty.clone(), fcls));
                 Ok((id, mty, fcls))
@@ -766,11 +814,47 @@ def shr_const(x: int) -> int:
         let err_msg = format!("{}", res.unwrap_err());
         assert!(err_msg.contains("ghost"), "error must name the variable, got: {err_msg}");
 
-        // Unsupported BinOp (UShr)
+        // Unsupported BinOp (logical And) and variable-shift UShr must fail closed
         let poly_func = PolyFunction {
-            name: "ushr_fn".into(),
+            name: "and_fn".into(),
             source_lang: axon_polyglot::SourceLang::Python,
-            params: vec![axon_polyglot::Param::new("x", PolyType::I64)],
+            params: vec![
+                axon_polyglot::Param::new("x", PolyType::I64),
+                axon_polyglot::Param::new("y", PolyType::I64),
+            ],
+            ret_type: PolyType::Bool,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::And,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::Var { name: "y".into() }),
+                }),
+            }],
+        };
+        let mod_ = PolyModule {
+            name: "and_mod".into(),
+            functions: vec![poly_func],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        assert!(
+            lower_poly_to_metal(&mod_, TargetArch::X86_64, None).is_err(),
+            "logical And must fail closed"
+        );
+
+        // Variable-shift UShr must fail closed
+        let var_ushr = PolyFunction {
+            name: "var_ushr".into(),
+            source_lang: axon_polyglot::SourceLang::Python,
+            params: vec![
+                axon_polyglot::Param::new("x", PolyType::I64),
+                axon_polyglot::Param::new("s", PolyType::I64),
+            ],
             ret_type: PolyType::I64,
             noalias: false,
             pure: false,
@@ -780,20 +864,201 @@ def shr_const(x: int) -> int:
                 value: Some(Expr::BinOp {
                     op: BinOp::UShr,
                     lhs: Box::new(Expr::Var { name: "x".into() }),
-                    rhs: Box::new(Expr::IntLit { value: 1 }),
+                    rhs: Box::new(Expr::Var { name: "s".into() }),
                 }),
             }],
         };
-        let mod_ = PolyModule {
-            name: "ushr_mod".into(),
-            functions: vec![poly_func],
+        let var_ushr_mod = PolyModule {
+            name: "var_ushr_mod".into(),
+            functions: vec![var_ushr],
             externs: vec![],
             structs: vec![],
             enums: vec![],
         };
         assert!(
-            lower_poly_to_metal(&mod_, TargetArch::X86_64, None).is_err(),
-            "UShr must fail closed"
+            lower_poly_to_metal(&var_ushr_mod, TargetArch::X86_64, None).is_err(),
+            "variable-shift UShr must fail closed"
         );
+
+        // Float UnaryOp::Neg must fail closed
+        let flt_neg = PolyFunction {
+            name: "flt_neg".into(),
+            source_lang: axon_polyglot::SourceLang::Python,
+            params: vec![axon_polyglot::Param::new("x", PolyType::F64)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                }),
+            }],
+        };
+        let flt_neg_mod = PolyModule {
+            name: "flt_neg_mod".into(),
+            functions: vec![flt_neg],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        assert!(
+            lower_poly_to_metal(&flt_neg_mod, TargetArch::X86_64, None).is_err(),
+            "float UnaryOp::Neg must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_wave3b_lower_emit_and_jit_unary_ushr_if_and_arrays() {
+        use crate::emit::emit_metal_x86_64;
+        use axon_polyglot::NativeJitModule;
+
+        // 1. Unary Neg + BitNot + constant UShr: ((x >>> 3) ^ ~(-y))
+        let f_unary = PolyFunction {
+            name: "unary_ushr".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![
+                axon_polyglot::Param::new("x", PolyType::I64),
+                axon_polyglot::Param::new("y", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::BitXor,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::UShr,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::IntLit { value: 3 }),
+                    }),
+                    rhs: Box::new(Expr::UnaryOp {
+                        op: UnaryOp::BitNot,
+                        expr: Box::new(Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(Expr::Var { name: "y".into() }),
+                        }),
+                    }),
+                }),
+            }],
+        };
+
+        // 2. Conditional If with early returns: abs_diff(a, b)
+        let f_abs_diff = PolyFunction {
+            name: "abs_diff".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![
+                axon_polyglot::Param::new("a", PolyType::I64),
+                axon_polyglot::Param::new("b", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Gt,
+                    lhs: Box::new(Expr::Var { name: "a".into() }),
+                    rhs: Box::new(Expr::Var { name: "b".into() }),
+                },
+                then_body: vec![Stmt::Return {
+                    value: Some(Expr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                }],
+                else_body: vec![Stmt::Return {
+                    value: Some(Expr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(Expr::Var { name: "b".into() }),
+                        rhs: Box::new(Expr::Var { name: "a".into() }),
+                    }),
+                }],
+            }],
+        };
+
+        // 3. Guarded array Load + Store: if i < n { out[i] = a[i] * 3 + 1; }
+        let f_arr = PolyFunction {
+            name: "scale_elem".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![
+                axon_polyglot::Param::new("out", PolyType::PtrI64),
+                axon_polyglot::Param::new("a", PolyType::PtrI64),
+                axon_polyglot::Param::new("i", PolyType::I64),
+                axon_polyglot::Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Lt,
+                    lhs: Box::new(Expr::Var { name: "i".into() }),
+                    rhs: Box::new(Expr::Var { name: "n".into() }),
+                },
+                then_body: vec![Stmt::IndexAssign {
+                    array: "out".into(),
+                    index: Expr::Var { name: "i".into() },
+                    value: Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Index {
+                                base: Box::new(Expr::Var { name: "a".into() }),
+                                index: Box::new(Expr::Var { name: "i".into() }),
+                            }),
+                            rhs: Box::new(Expr::IntLit { value: 3 }),
+                        }),
+                        rhs: Box::new(Expr::IntLit { value: 1 }),
+                    },
+                }],
+                else_body: vec![],
+            }],
+        };
+
+        let poly_mod = PolyModule {
+            name: "wave3b_mod".into(),
+            functions: vec![f_unary, f_abs_diff, f_arr],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (metal_mod, rep) = lower_poly_to_metal(&poly_mod, TargetArch::X86_64, None)
+            .expect("lower_poly_to_metal should succeed and pass V1-V15");
+        assert!(rep.passed, "V1-V15 verification must pass");
+
+        let emitted = emit_metal_x86_64(&metal_mod, None)
+            .expect("emit_metal_x86_64 should emit all 3 kernels");
+        let jit = NativeJitModule::from_artifact(&emitted.artifact).expect("jit");
+        unsafe {
+            let unary_ushr: extern "C" fn(i64, i64) -> i64 = jit.get_fn("unary_ushr").unwrap();
+            for (x, y) in [(-16i64, 5i64), (0x1234_5678, -99), (i64::MIN, 1), (0, 0)] {
+                let want = (((x as u64) >> 3) as i64) ^ !(y.wrapping_neg());
+                assert_eq!(unary_ushr(x, y), want, "unary_ushr({x}, {y})");
+            }
+
+            let abs_diff: extern "C" fn(i64, i64) -> i64 = jit.get_fn("abs_diff").unwrap();
+            assert_eq!(abs_diff(10, 3), 7);
+            assert_eq!(abs_diff(3, 10), 7);
+            assert_eq!(abs_diff(-5, 4), 9);
+            assert_eq!(abs_diff(42, 42), 0);
+
+            let scale_elem: extern "C" fn(*mut i64, *const i64, i64, i64) =
+                jit.get_fn("scale_elem").unwrap();
+            let a = [10i64, -4, 7, 100];
+            let mut out = [999i64; 4];
+            for idx in 0..5i64 {
+                scale_elem(out.as_mut_ptr(), a.as_ptr(), idx, 4);
+            }
+            assert_eq!(out, [31, -11, 22, 301]);
+        }
     }
 }

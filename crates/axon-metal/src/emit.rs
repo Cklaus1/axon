@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{MetalError, Result};
 use crate::ir::{
-    CmpOp, MetalKernel, MetalModule, MetalNode, MetalOp, ReduceKind, TargetArch,
+    AddrSpace, CmpOp, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, ReduceKind,
+    ScalarType, TargetArch,
 };
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
@@ -187,11 +188,25 @@ fn mark_op_uses(
         MetalOp::Load { base, byte_off, .. } | MetalOp::LoadVec4 { base, byte_off, .. } => {
             mark(base);
             mark(byte_off);
+            for prev in body_prefix {
+                if prev.id == *byte_off {
+                    if let MetalOp::IndexBytes { idx: elem_idx, .. } = &prev.op {
+                        mark(elem_idx);
+                    }
+                }
+            }
         }
         MetalOp::Store { base, byte_off, val, .. } => {
             mark(base);
             mark(byte_off);
             mark(val);
+            for prev in body_prefix {
+                if prev.id == *byte_off {
+                    if let MetalOp::IndexBytes { idx: elem_idx, .. } = &prev.op {
+                        mark(elem_idx);
+                    }
+                }
+            }
         }
         MetalOp::StoreVec4 { base, byte_off, vals, .. } => {
             mark(base);
@@ -236,6 +251,14 @@ fn mark_op_uses(
         }
         MetalOp::If { cond, then_body, else_body } => {
             mark(cond);
+            for prev in body_prefix {
+                if prev.id == *cond {
+                    if let MetalOp::Cmp { lhs, rhs, .. } = &prev.op {
+                        mark(lhs);
+                        mark(rhs);
+                    }
+                }
+            }
             for n in then_body.iter().chain(else_body.iter()) {
                 mark_op_uses(&n.op, idx, body_prefix, last_use);
             }
@@ -265,9 +288,10 @@ fn mark_op_uses(
 }
 
 fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
-    // Map SSA value ID -> physical GP register (and fused flag comparison table)
+    // Map SSA value ID -> physical GP register (and fused flag comparison / IndexBytes tables)
     let mut reg_map: HashMap<String, Reg64> = HashMap::new();
     let mut cmp_map: HashMap<String, (CmpOp, Reg64, Reg64)> = HashMap::new();
+    let mut index_bytes_map: HashMap<String, (Reg64, ScalarType)> = HashMap::new();
     let mut used_regs: Vec<Reg64> = Vec::new();
 
     for (i, p) in k.params.iter().enumerate() {
@@ -280,13 +304,6 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         let r = SYSV_ARG_REGS[i];
         reg_map.insert(p.name.clone(), r);
         used_regs.push(r);
-    }
-
-    // Precompute exact last-use node index for every SSA value so dead scratch registers
-    // are safely recycled back into `free_regs` (exhaustive over every `MetalOp`).
-    let mut last_use: HashMap<String, usize> = HashMap::new();
-    for (idx, node) in k.body.iter().enumerate() {
-        mark_op_uses(&node.op, idx, &k.body[..idx], &mut last_use);
     }
 
     // Build caller-saved scratch register pool strictly disjoint from live arg registers;
@@ -303,10 +320,56 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         asm.mov_r64_r64(Reg64::Rbp, Reg64::Rsp);
     }
 
-    for (idx, node) in k.body.iter().enumerate() {
+    let outer_pinned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    emit_x86_nodes(
+        &k.body,
+        k.no_frame,
+        asm,
+        &mut reg_map,
+        &mut cmp_map,
+        &mut index_bytes_map,
+        &mut free_regs,
+        &mut reg_owner,
+        &outer_pinned,
+    )?;
+
+    // Ensure void / fall-through kernels always emit a clean return epilogue.
+    if !matches!(k.body.last().map(|n| &n.op), Some(MetalOp::Return { .. })) {
+        if !k.no_frame {
+            asm.pop_r64(Reg64::Rbp);
+        }
+        asm.ret();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_x86_nodes(
+    nodes: &[MetalNode],
+    no_frame: bool,
+    asm: &mut X86Asm,
+    reg_map: &mut HashMap<String, Reg64>,
+    cmp_map: &mut HashMap<String, (CmpOp, Reg64, Reg64)>,
+    index_bytes_map: &mut HashMap<String, (Reg64, ScalarType)>,
+    free_regs: &mut Vec<Reg64>,
+    reg_owner: &mut Vec<(Reg64, String)>,
+    outer_pinned: &std::collections::HashSet<String>,
+) -> Result<()> {
+    // Precompute exact last-use node index for every SSA value in this block so dead scratch
+    // registers are safely recycled back into `free_regs` (while outer-live values stay pinned).
+    let mut last_use: HashMap<String, usize> = HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        mark_op_uses(&node.op, idx, &nodes[..idx], &mut last_use);
+    }
+
+    for (idx, node) in nodes.iter().enumerate() {
         // Recycle any scratch registers whose owning SSA value had its last use strictly before `idx`
         let mut still_live = Vec::with_capacity(reg_owner.len());
         for (r, owner) in reg_owner.drain(..) {
+            if outer_pinned.contains(&owner) {
+                still_live.push((r, owner));
+                continue;
+            }
             let lu = last_use.get(&owner).copied().unwrap_or(0);
             if lu < idx {
                 if !free_regs.contains(&r) {
@@ -316,7 +379,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                 still_live.push((r, owner));
             }
         }
-        reg_owner = still_live;
+        *reg_owner = still_live;
         let mut alloc_reg = |node_id: &str| -> Result<Reg64> {
             let r = free_regs.pop().ok_or_else(|| MetalError::EmitError {
                 target: "x86_64".into(),
@@ -332,76 +395,76 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Add { lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, lr);
                 asm.add_r64_r64(dst, rr);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Sub { lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, lr);
                 asm.sub_r64_r64(dst, rr);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Mul { lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, lr);
                 asm.imul_r64_r64(dst, rr);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitAnd { lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, lr);
                 asm.and_r64_r64(dst, rr);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitOr { lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, lr);
                 asm.or_r64_r64(dst, rr);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitXor { lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, lr);
                 asm.xor_r64_r64(dst, rr);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Sar { val, shift } => {
-                let sr = get_reg(&reg_map, val)?;
+                let sr = get_reg(reg_map, val)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, sr);
                 asm.shift_r64_imm8(7, dst, *shift); // sar dst, imm8
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Shl { val, shift } => {
-                let sr = get_reg(&reg_map, val)?;
+                let sr = get_reg(reg_map, val)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, sr);
                 asm.shift_r64_imm8(4, dst, *shift); // shl dst, imm8
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Shr { val, shift } => {
-                let sr = get_reg(&reg_map, val)?;
+                let sr = get_reg(reg_map, val)?;
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, sr);
                 asm.shift_r64_imm8(5, dst, *shift); // shr dst, imm8
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::LeaAffine { base, mul, add } => {
-                let br = get_reg(&reg_map, base)?;
+                let br = get_reg(reg_map, base)?;
                 let dst = alloc_reg(&node.id)?;
                 let disp = i32::try_from(*add).map_err(|_| MetalError::EmitError {
                     target: "x86_64".into(),
@@ -428,16 +491,92 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                 }
                 reg_map.insert(node.id.clone(), dst);
             }
+            MetalOp::IndexBytes { idx: elem_idx, elem } => {
+                let ir = get_reg(reg_map, elem_idx)?;
+                // Record scaled SIB operand for zero-overhead fused Load/Store indexing.
+                index_bytes_map.insert(node.id.clone(), (ir, *elem));
+            }
+            MetalOp::Load {
+                base,
+                byte_off,
+                space,
+                async_op,
+                ..
+            } => {
+                if *space != AddrSpace::Global || *async_op {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: format!("unsupported Load space={space:?} async={async_op} in direct metal x86_64 emitter"),
+                    });
+                }
+                let br = get_reg(reg_map, base)?;
+                let &(ir, elem) = index_bytes_map.get(byte_off).ok_or_else(|| MetalError::EmitError {
+                    target: "x86_64".into(),
+                    msg: format!("Load byte_off `{byte_off}` must come from IndexBytes in direct metal x86_64 emitter"),
+                })?;
+                if let Some(MetalType::Scalar(ty_elem)) = node.ty.as_ref().map(|t| t.strip_secret()) {
+                    if *ty_elem != elem {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("Load elem type mismatch: IndexBytes={elem:?} vs node.ty={ty_elem:?}"),
+                        });
+                    }
+                }
+                let dst = alloc_reg(&node.id)?;
+                match elem {
+                    ScalarType::I64 | ScalarType::U64 => asm.load_indexed_i64(dst, br, ir),
+                    ScalarType::I32 => asm.load_indexed_i32(dst, br, ir),
+                    ScalarType::U8 | ScalarType::Bool => asm.load_indexed_u8(dst, br, ir),
+                    other => {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("unsupported Load scalar type {other:?} in direct metal x86_64 emitter"),
+                        });
+                    }
+                }
+                reg_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::Store {
+                base,
+                byte_off,
+                val,
+                space,
+                ..
+            } => {
+                if *space != AddrSpace::Global {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: format!("unsupported Store space={space:?} in direct metal x86_64 emitter"),
+                    });
+                }
+                let br = get_reg(reg_map, base)?;
+                let vr = get_reg(reg_map, val)?;
+                let &(ir, elem) = index_bytes_map.get(byte_off).ok_or_else(|| MetalError::EmitError {
+                    target: "x86_64".into(),
+                    msg: format!("Store byte_off `{byte_off}` must come from IndexBytes in direct metal x86_64 emitter"),
+                })?;
+                match elem {
+                    ScalarType::I64 | ScalarType::U64 => asm.store_indexed_i64(br, ir, vr),
+                    ScalarType::I32 | ScalarType::U32 => asm.store_indexed_i32(br, ir, vr),
+                    ScalarType::U8 | ScalarType::Bool => asm.store_indexed_u8(br, ir, vr),
+                    other => {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("unsupported Store scalar type {other:?} in direct metal x86_64 emitter"),
+                        });
+                    }
+                }
+            }
             MetalOp::Cmp { pred, lhs, rhs } => {
-                let lr = get_reg(&reg_map, lhs)?;
-                let rr = get_reg(&reg_map, rhs)?;
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
                 // Flag-only comparison: intentionally NOT inserted into `reg_map` so any
-                // unsupported non-Select consumer fails cleanly via `get_reg`.
+                // unsupported non-Select/non-If consumer fails cleanly via `get_reg`.
                 cmp_map.insert(node.id.clone(), (*pred, lr, rr));
             }
             MetalOp::Select { cond, then_val, else_val } => {
-                let tr = get_reg(&reg_map, then_val)?;
-                let er = get_reg(&reg_map, else_val)?;
+                let tr = get_reg(reg_map, then_val)?;
+                let er = get_reg(reg_map, else_val)?;
                 // Allocate a fresh register strictly disjoint from `tr`, `er`, `cond`, and cmp operands
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_r64(dst, er);
@@ -473,15 +612,102 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                         }
                     }
                 } else {
-                    let cr = get_reg(&reg_map, cond)?;
+                    let cr = get_reg(reg_map, cond)?;
                     asm.test_r64_r64(cr, cr);
                     0x45u8 // cmovne (cond != 0)
                 };
                 asm.cmovcc_r64_r64(cmov_cc, dst, tr);
                 reg_map.insert(node.id.clone(), dst);
             }
+            MetalOp::If { cond, then_body, else_body } => {
+                let jcc_false = if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
+                    match pred {
+                        CmpOp::TestZero => {
+                            asm.test_r64_r64(lr, rr);
+                            0x85u8 // jne (false when ZF==0)
+                        }
+                        CmpOp::Eq => {
+                            asm.cmp_r64_r64(lr, rr);
+                            0x85 // jne
+                        }
+                        CmpOp::Ne => {
+                            asm.cmp_r64_r64(lr, rr);
+                            0x84 // je
+                        }
+                        CmpOp::Lt => {
+                            asm.cmp_r64_r64(lr, rr);
+                            0x8D // jge
+                        }
+                        CmpOp::Le => {
+                            asm.cmp_r64_r64(lr, rr);
+                            0x8F // jg
+                        }
+                        CmpOp::Gt => {
+                            asm.cmp_r64_r64(lr, rr);
+                            0x8E // jle
+                        }
+                        CmpOp::Ge => {
+                            asm.cmp_r64_r64(lr, rr);
+                            0x8C // jl
+                        }
+                    }
+                } else {
+                    let cr = get_reg(reg_map, cond)?;
+                    asm.test_r64_r64(cr, cr);
+                    0x84u8 // je (false when cond == 0)
+                };
+                let j_else = asm.jcc_rel32_placeholder(jcc_false);
+                // Pin every outer-owned register while lowering branches so inner recycling
+                // never clobbers a value live after the `If` or in `else_body`.
+                let mut branch_pinned = outer_pinned.clone();
+                for (_, owner) in reg_owner.iter() {
+                    branch_pinned.insert(owner.clone());
+                }
+                let mut then_reg_map = reg_map.clone();
+                let mut then_cmp_map = cmp_map.clone();
+                let mut then_idx_map = index_bytes_map.clone();
+                let mut then_free = free_regs.clone();
+                let mut then_owner = reg_owner.clone();
+                emit_x86_nodes(
+                    then_body,
+                    no_frame,
+                    asm,
+                    &mut then_reg_map,
+                    &mut then_cmp_map,
+                    &mut then_idx_map,
+                    &mut then_free,
+                    &mut then_owner,
+                    &branch_pinned,
+                )?;
+                if else_body.is_empty() {
+                    let end_pos = asm.pos();
+                    asm.patch_rel32(j_else, end_pos);
+                } else {
+                    let j_end = asm.jmp_rel32_placeholder();
+                    let else_pos = asm.pos();
+                    asm.patch_rel32(j_else, else_pos);
+                    let mut else_reg_map = reg_map.clone();
+                    let mut else_cmp_map = cmp_map.clone();
+                    let mut else_idx_map = index_bytes_map.clone();
+                    let mut else_free = free_regs.clone();
+                    let mut else_owner = reg_owner.clone();
+                    emit_x86_nodes(
+                        else_body,
+                        no_frame,
+                        asm,
+                        &mut else_reg_map,
+                        &mut else_cmp_map,
+                        &mut else_idx_map,
+                        &mut else_free,
+                        &mut else_owner,
+                        &branch_pinned,
+                    )?;
+                    let end_pos = asm.pos();
+                    asm.patch_rel32(j_end, end_pos);
+                }
+            }
             MetalOp::VMov { val } | MetalOp::Declassify { val } => {
-                let sr = get_reg(&reg_map, val)?;
+                let sr = get_reg(reg_map, val)?;
                 reg_map.insert(node.id.clone(), sr);
             }
             MetalOp::VZeroUpper => {
@@ -489,12 +715,12 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
             }
             MetalOp::Return { value } => {
                 if let Some(v) = value {
-                    let vr = get_reg(&reg_map, v)?;
+                    let vr = get_reg(reg_map, v)?;
                     if vr != Reg64::Rax {
                         asm.mov_r64_r64(Reg64::Rax, vr);
                     }
                 }
-                if !k.no_frame {
+                if !no_frame {
                     asm.pop_r64(Reg64::Rbp);
                 }
                 asm.ret();
