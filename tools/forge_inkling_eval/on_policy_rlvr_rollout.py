@@ -54,6 +54,8 @@ UTC_TZ = dt.timezone.utc
 
 DEFAULT_STUDENT_URL = "http://127.0.0.1:18485/v1/chat/completions"
 DEFAULT_STUDENT_MODEL = "Inkling-2-Mini"
+FALLBACK_GPU0_URL = "http://127.0.0.1:18309/v1/chat/completions"
+FALLBACK_GPU0_MODEL = "Qwen4-35B-A3B"
 DEFAULT_CLIENT_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
 DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/on_policy_rlvr_dapo.jsonl")
 DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/on_policy_rlvr_ledger.jsonl")
@@ -63,6 +65,7 @@ DEFAULT_SELFPLAY_DIR = Path("/var/lib/axon-forge/looped_coder_data/repo_selfplay
 FORBIDDEN_PROD_PATTERNS = (":18307", "cere-t4", "prod-t4", "gpu1")
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py|rust|rs)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 def now_timestamps() -> tuple[str, str]:
@@ -78,8 +81,11 @@ def validate_student_url(url: str) -> None:
 
 
 def extract_code_block(text: str) -> str:
-    m = _CODE_FENCE_RE.search(text or "")
-    return (m.group(1) if m else (text or "")).strip()
+    raw = text or ""
+    cleaned = _THINK_RE.sub("", raw).strip()
+    target = cleaned if cleaned else raw
+    m = _CODE_FENCE_RE.search(target)
+    return (m.group(1) if m else target).strip()
 
 
 def load_bearer_headers(token_file: Path = DEFAULT_CLIENT_TOKEN_FILE) -> dict[str, str]:
@@ -341,7 +347,15 @@ def run_on_policy_rollout_cycle(
         }
 
     headers = load_bearer_headers()
-    call_chat = chat_fn or (lambda url, payload: default_chat_http(url, payload, headers=headers))
+    active_url = student_url
+    active_model = student_model
+    used_fallback = False
+
+    def _default_call_chat(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        hdrs = headers if ":18485" in url else {}
+        return default_chat_http(url, payload, headers=hdrs)
+
+    call_chat = chat_fn or _default_call_chat
     verify = verifier_fn or verify_python_candidate_code
 
     emitted_pairs: list[dict[str, Any]] = []
@@ -350,8 +364,12 @@ def run_on_policy_rollout_cycle(
     total_rollouts = 0
     total_passes = 0
     total_wrong_acc = 0
+    total_http_errors = 0
+    student_unreachable = False
 
     for task in selected:
+        if student_unreachable:
+            break
         tid = str(task.get("task_id") or "task")
         prompt = str(task.get("prompt") or "")
         vis_t = str(task.get("visible_tests") or "pass")
@@ -364,13 +382,14 @@ def run_on_policy_rollout_cycle(
             final_resp = ""
             final_ver: dict[str, Any] = {"passed": False, "wrong_accepted": False, "error": "no_attempt"}
             turns_used = 0
+            had_http_err = False
             for turn in range(1, max(1, int(max_turns)) + 1):
                 turns_used = turn
                 try:
                     resp = call_chat(
-                        student_url,
+                        active_url,
                         {
-                            "model": student_model,
+                            "model": active_model,
                             "messages": messages,
                             "temperature": temp,
                             "max_tokens": 2048,
@@ -378,8 +397,37 @@ def run_on_policy_rollout_cycle(
                     )
                     content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
                 except Exception as exc:
-                    final_ver = {"passed": False, "wrong_accepted": False, "error": f"http_err: {exc}"[:160]}
-                    break
+                    # If primary GPU 0 Inkling-dev (:18485) is paused (e.g. HTTP 503), fall back
+                    # cleanly to live GPU 0 Qwen4 (:18309, strictly validated non-GPU1) once.
+                    if chat_fn is None and not used_fallback and active_url == DEFAULT_STUDENT_URL:
+                        try:
+                            validate_student_url(FALLBACK_GPU0_URL)
+                            resp = _default_call_chat(
+                                FALLBACK_GPU0_URL,
+                                {
+                                    "model": FALLBACK_GPU0_MODEL,
+                                    "messages": messages,
+                                    "temperature": temp,
+                                    "max_tokens": 2048,
+                                },
+                            )
+                            active_url = FALLBACK_GPU0_URL
+                            active_model = FALLBACK_GPU0_MODEL
+                            used_fallback = True
+                            content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                        except Exception as fb_exc:
+                            had_http_err = True
+                            total_http_errors += 1
+                            final_ver = {"passed": False, "wrong_accepted": False, "error": f"http_err: {fb_exc}"[:160]}
+                            student_unreachable = True
+                            break
+                    else:
+                        had_http_err = True
+                        total_http_errors += 1
+                        final_ver = {"passed": False, "wrong_accepted": False, "error": f"http_err: {exc}"[:160]}
+                        if total_http_errors >= 2 and total_rollouts == 0:
+                            student_unreachable = True
+                        break
                 final_resp = content
                 code = extract_code_block(content)
                 final_ver = verify(candidate_code=code, visible_tests=vis_t, hidden_tests=hid_t)
@@ -396,6 +444,12 @@ def run_on_policy_rollout_cycle(
                         ),
                     }
                 )
+
+            if had_http_err:
+                # Transport errors are NOT student failures; never poison frontier_state.json!
+                if student_unreachable:
+                    break
+                continue
 
             total_rollouts += 1
             if final_ver.get("passed") and not final_ver.get("wrong_accepted"):
@@ -429,6 +483,9 @@ def run_on_policy_rollout_cycle(
                     "wrong_accepted": bool(final_ver.get("wrong_accepted")),
                 }
             )
+
+        if not group_rollouts:
+            continue
 
         grpo = compute_grpo_dapo_group_advantages(group_rollouts)
         groups_summary.append(
@@ -482,12 +539,16 @@ def run_on_policy_rollout_cycle(
             for row in emitted_pairs:
                 fh.write(json.dumps(row, sort_keys=True) + "\n")
 
+    cycle_status = "skipped_student_unreachable" if (total_rollouts == 0 and total_http_errors > 0) else "ok"
     cycle = {
         "schema": SCHEMA_LEDGER,
-        "status": "ok",
+        "status": cycle_status,
         "ts_utc": ts_utc,
         "ts_et": ts_et,
-        "student_model": student_model,
+        "student_model": active_model,
+        "student_url": active_url,
+        "used_gpu0_fallback": used_fallback,
+        "http_errors": total_http_errors,
         "tasks_evaluated": len(selected),
         "total_rollouts": total_rollouts,
         "total_passes": total_passes,
@@ -565,6 +626,39 @@ class _SelfTest(unittest.TestCase):
             self.assertGreater(pair["chosen_advantage"], 0.0)
             self.assertLess(pair["rejected_advantage"], 0.0)
             self.assertEqual(pair["turns_used"], 2)
+
+    def test_http_error_does_not_poison_frontier_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="onpol_err_test_") as td:
+            tmp = Path(td)
+
+            def err_chat(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+                raise RuntimeError("HTTP Error 503: Service Unavailable")
+
+            task = {
+                "task_id": "toy_unreachable",
+                "prompt": "Write def f(): return 1",
+                "visible_tests": "assert f() == 1",
+                "hidden_tests": "assert f() == 1",
+            }
+            res = run_on_policy_rollout_cycle(
+                tasks=[task],
+                group_size=2,
+                max_turns=1,
+                out_jsonl=tmp / "onpol.jsonl",
+                ledger_path=tmp / "ledger.jsonl",
+                report_path=tmp / "REPORT.md",
+                selfplay_dir=tmp / "sp",
+                chat_fn=err_chat,
+            )
+            self.assertEqual(res["status"], "skipped_student_unreachable")
+            self.assertEqual(res["total_rollouts"], 0)
+            self.assertGreaterEqual(res["http_errors"], 1)
+            f_state = json.loads((tmp / "sp" / "frontier_state.json").read_text())
+            self.assertEqual(f_state.get("tasks", {}), {})
+
+    def test_extract_code_block_strips_think(self) -> None:
+        reply = "<think>draft:\n```python\ndef bad(): return 0\n```\n</think>\n```python\ndef ok(): return 1\n```"
+        self.assertEqual(extract_code_block(reply), "def ok(): return 1")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -34,13 +34,17 @@ from metalgym import MetalGymEnv  # noqa: E402
 SCHEMA = "axon.metal.llm_selfplay/1"
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/metal_rsi")
 DEFAULT_WEIGHTLAB_URL = "http://127.0.0.1:18495"
-DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:18496/v1/chat/completions"
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:18309/v1/chat/completions"
+DEFAULT_LOCAL_LLM_MODEL = "Qwen4-35B-A3B"
 FORBIDDEN_GPU1_PORTS = (":18307", ":18308")
 
 
 def _extract_metal_code_block(text: str) -> str | None:
-    if "```" in text:
-        parts = text.split("```")
+    import re
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+    src = cleaned if cleaned else (text or "")
+    if "```" in src:
+        parts = src.split("```")
         for i in range(1, len(parts), 2):
             block = parts[i]
             lines = block.splitlines()
@@ -49,9 +53,9 @@ def _extract_metal_code_block(text: str) -> str | None:
             block = block.strip()
             if "@metal(" in block:
                 return block
-    idx = text.find("@metal(")
+    idx = src.find("@metal(")
     if idx >= 0:
-        return text[idx:].strip()
+        return src[idx:].strip()
     return None
 
 
@@ -76,7 +80,7 @@ def propose_via_local_llm(
     )
     payload = json.dumps(
         {
-            "model": "local",
+            "model": DEFAULT_LOCAL_LLM_MODEL,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.1,
             "max_tokens": 384,
@@ -494,7 +498,7 @@ def run_holdout_v4_from_scratch(
         )
         payload = json.dumps(
             {
-                "model": "local",
+                "model": DEFAULT_LOCAL_LLM_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.1,
                 "max_tokens": 448,

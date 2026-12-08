@@ -205,6 +205,7 @@ def _drain_idle_inkling_gpu0(should_drain: bool, *, wait_s: float = 20.0):
 def check_gpu0_busy_for_looped(
     *,
     max_used_mib: float = 24000.0,
+    min_free_mib: float = 24000.0,
     max_util_pct: float = 60.0,
     allow_idle_inkling: bool = False,
     max_idle_inkling_util_pct: float = 10.0,
@@ -224,7 +225,7 @@ def check_gpu0_busy_for_looped(
         pass
     try:
         r = subprocess.run(
-            ["nvidia-smi", "-i", "0", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "-i", "0", "--query-gpu=memory.used,utilization.gpu,memory.free", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -235,8 +236,19 @@ def check_gpu0_busy_for_looped(
             if len(parts) >= 2:
                 mem_mb = float(parts[0])
                 util = float(parts[1])
+                free_mb = float(parts[2]) if len(parts) >= 3 else None
                 if util >= max_util_pct:
                     return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
+                if free_mb is not None:
+                    if free_mb >= min_free_mib:
+                        return False, f"idle_vram_headroom ({free_mb:.0f} MiB free >= {min_free_mib:.0f} MiB)"
+                    if (
+                        allow_idle_inkling
+                        and util < max_idle_inkling_util_pct
+                        and _gpu0_only_inkling_processes()
+                    ):
+                        return False, f"idle_inkling_drainable ({mem_mb:.0f} MiB, util={util:.1f}%)"
+                    return True, f"gpu0_vram_busy ({free_mb:.0f} MiB free < {min_free_mib:.0f} MiB; used={mem_mb:.0f} MiB)"
                 if mem_mb > max_used_mib:
                     if (
                         allow_idle_inkling

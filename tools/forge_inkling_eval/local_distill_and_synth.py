@@ -416,6 +416,7 @@ def distill_pairs(
     st.setdefault("pairs_emitted", 0)
     st.setdefault("last_error", None)
     errs: list[str] = []
+    consec_student_err = 0
     for t in tasks:
         if len(out) >= max_pairs:
             break
@@ -441,8 +442,15 @@ def distill_pairs(
         s_raw = ask_model(student, t["prompt"], http_fn, err_out=errs)
         if s_raw is None:
             st["student_err"] += 1
+            consec_student_err += 1
             st["last_error"] = errs[-1] if errs else "student_transport_error"
+            if consec_student_err >= 2:
+                # Circuit-break when student endpoint (GPU 0 :18485) is down/paused so we
+                # never burn dozens of wasted GPU 1 teacher calls on :18307.
+                st["student_circuit_open"] = True
+                break
             continue
+        consec_student_err = 0
         st["student_ok"] += 1
         if attempted_ids is not None:
             attempted_ids.append(dtid)
@@ -750,6 +758,32 @@ def run_self_test() -> dict[str, Any]:
         checks["teacher_unverified_advances_attempted"] = (
             int(r_unv1.get("distill_stats", {}).get("teacher_unverified", 0)) >= 1
             and int(r_unv2.get("distill_candidates", -1)) == 0
+        )
+
+        # Fifth check: student endpoint errors circuit-break after 2 failures (protects GPU 1 teacher!).
+        out4 = tmp / "dpo4.jsonl"
+        teacher_calls = {"n": 0}
+        def cb_http(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+            if ":18307" in url:
+                teacher_calls["n"] += 1
+                return {"choices": [{"message": {"content": good_py}}]}
+            raise RuntimeError("HTTP Error 503: Inkling is not accepting requests")
+
+        fake_tasks = [
+            {"task_id": f"synth-cb-{i}", "lang": "py", "prompt": "fix", "diagnostic": "err"}
+            for i in range(6)
+        ]
+        cb_stats: dict[str, Any] = {}
+        distill_pairs(
+            fake_tasks,
+            http_fn=cb_http,
+            verifier=lambda _l, _c: True,
+            max_pairs=6,
+            max_attempts=6,
+            stats=cb_stats,
+        )
+        checks["student_err_circuit_breaks_at_2"] = (
+            cb_stats.get("student_circuit_open") is True and teacher_calls["n"] == 2
         )
     return {"ok": all(checks.values()), "checks": checks}
 
