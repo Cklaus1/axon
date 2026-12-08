@@ -94,7 +94,8 @@ class ArchSpec:
 # Valid toggle domains for CLI parsing, ablation, and evolutionary search.
 TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "attn_type": ("mha", "gqa", "swa", "swa_gqa", "mla", "gdn_3to1", "gdn_pure",
-                  "dsa_mla", "swa_1to1_sink", "mamba2_hybrid", "kda_mla"),
+                  "dsa_mla", "swa_1to1_sink", "mamba2_hybrid", "kda_mla",
+                  "mamba2_mla", "mamba2_gdn_gqa"),
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
@@ -108,6 +109,7 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "loop_passes": (1, 2),
     "concept_patch": (1, 4),
     "optimizer": ("adamw", "muon_adamw"),
+    "use_engram": (False, True),
 }
 
 # Baseline value each toggle reverts to during 1-factor ablation (`--ablate`).
@@ -298,6 +300,43 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         mlp_type="moe_8e2_shared_relu2", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
+    ),
+    # --- Nemo+ (Nemotron-3 Mamba2-MoE) inspired variations (6) ---
+    "nemo_hc4_ve_mtp": ArchSpec(
+        name="nemo_hc4_ve_mtp", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemo_ergo_relu2_nope": ArchSpec(
+        name="nemo_ergo_relu2_nope", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_relu2", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemo_kimi_mla_768kv": ArchSpec(
+        name="nemo_kimi_mla_768kv", category="inspired_iteration",
+        attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemo_trihybrid_mamba_gdn": ArchSpec(
+        name="nemo_trihybrid_mamba_gdn", category="inspired_iteration",
+        attn_type="mamba2_gdn_gqa", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemo_zero_expert": ArchSpec(
+        name="nemo_zero_expert", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemo_concept_patch4": ArchSpec(
+        name="nemo_concept_patch4", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=4, optimizer="muon_adamw",
     ),
 }
 
@@ -910,8 +949,32 @@ class ComposableBlock(_MODULE_BASE):
             is_gqa = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
             if is_gqa:
                 self.mixer_kind = "gqa"
+                rope = use_rope and not use_rope_nope
                 self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
-                                                use_qk_norm=spec.qk_norm, use_rope=use_rope)
+                                                use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                self.mixer_kind = "mamba2"
+                self.mamba2 = Mamba2SSMBlock(cfg)
+        elif spec.attn_type == "mamba2_mla":
+            # Nemo+ Kimi-MLA hybrid: 3:1 Mamba-2 SSM : Global MLA (768 KV B/tok at d=512; respects rope_nope).
+            is_mla = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+            if is_mla:
+                self.mixer_kind = "mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                self.mixer_kind = "mamba2"
+                self.mamba2 = Mamba2SSMBlock(cfg)
+        elif spec.attn_type == "mamba2_gdn_gqa":
+            # Nemo+ Tri-Hybrid (2:1:1 Mamba-2 SSM : GatedDeltaNet : Global GQA; respects rope_nope).
+            if (layer_idx % 4 == 3) or (layer_idx == total_layers - 1):
+                self.mixer_kind = "gqa"
+                rope = use_rope and not use_rope_nope
+                self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+                                                use_qk_norm=spec.qk_norm, use_rope=rope)
+            elif layer_idx % 4 == 2:
+                self.mixer_kind = "gdn"
+                self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
             else:
                 self.mixer_kind = "mamba2"
                 self.mamba2 = Mamba2SSMBlock(cfg)
@@ -2571,7 +2634,15 @@ def _run_self_test() -> int:
         "scale-150m not iso-token with scale-15m")
     assert PROFILES["frontier-50m-bpe"].name == "frontier-50m-bpe", "frontier-50m-bpe profile missing"
 
-    # 9) OptBench CPU smoke on 1 preset (top_k=1 -> full 4-point grid, all finite)
+    # 9) Nemo+ KV invariant: mamba2_mla (768 B/tok at 50M) strictly < nemotron3_mamba2_moe (1,536 B/tok)
+    _m_nemo = SmallArchModel(PROFILES["frontier-50m"], ARCH_PRESETS["nemotron3_mamba2_moe"], use_cuda=False)
+    _m_nmla = SmallArchModel(PROFILES["frontier-50m"], ARCH_PRESETS["nemo_kimi_mla_768kv"], use_cuda=False)
+    assert _m_nmla.analytical_kv_bytes_per_tok() < _m_nemo.analytical_kv_bytes_per_tok(), (
+        f"Expected nemo_kimi_mla_768kv KV < nemotron3_mamba2_moe KV, got "
+        f"{_m_nmla.analytical_kv_bytes_per_tok()} vs {_m_nemo.analytical_kv_bytes_per_tok()}"
+    )
+
+    # 10) OptBench CPU smoke on 1 preset (top_k=1 -> full 4-point grid, all finite)
     ob = run_opt_bench([ARCH_PRESETS["llama3_dense_gqa"]], cfg, device, split, seed=7,
                        use_muon=True, top_k=1)
     assert set(ob["results"]) == {"llama3_dense_gqa"}, "opt_bench missing the single tested arch"
