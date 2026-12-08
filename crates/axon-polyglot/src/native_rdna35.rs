@@ -694,6 +694,19 @@ impl Rdna35Asm {
         );
     }
 
+    /// `v_max_f32_dpp vdst, vsrc0, vsrc1 <dpp_ctrl> row_mask:0xf bank_mask:0xf` (VOP2 op 0x10 DPP16)
+    pub fn v_max_f32_dpp(&mut self, vdst: u8, vsrc0: u8, vsrc1: u8, dpp_ctrl: u16) {
+        let dw0 = (0x10u32 << 25) | 0xFAu32 | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9);
+        let dw1 = 0xFF00_0000u32 | (((dpp_ctrl as u32) & 0x1FF) << 8) | (vsrc0 as u32);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `v_cmp_eq_f32_e64 sdst, src0, src1` (VOP3 op 0x012)
+    pub fn v_cmp_eq_f32(&mut self, sdst: u8, src0: u16, src1: u16) {
+        self.emit_vop3(0x012, sdst, src0, src1, 0, 0);
+    }
+
     /// `v_exp_f32_e32 vdst, src0` (VOP1 op 0x25: base-2 exponential 2^src0)
     pub fn v_exp_f32(&mut self, vdst: u8, src0: u16) {
         self.emit(0x7E00_4A00u32 | ((vdst as u32) << 17) | ((src0 as u32) & 0x1FF));
@@ -6803,6 +6816,12 @@ pub fn build_rdna35_nvfp4_moe_dn_grouped_dyn_kernel(name: &str) -> Rdna35KernelA
 ///   +0x18: expert_table_va  (u64; [256, 64 B]: gu_w, gu_sc, dn_w, dn_sc, gu_gs, dn_gs)
 ///   +0x20: m                (u32) | +0x24: actual_m (u32)
 ///   +0x28: has_sh_gate      (u32) | +0x2C: norm_topk (u32)
+/// Build parallel 4-wave Wave32-DPP GPU MoE Router Top-8 + Deduplication + Descriptor Generator
+/// (`qwen4_router_topk_m`): processes all `actual_m <= 4` tokens in PARALLEL across 4 Wave32s (`wg_x = 128`)
+/// using zero-LDS Wave32 DPP `v_max_f32_dpp` reductions, 32-lane register-parallel expert deduplication,
+/// and 32-lane parallel `expert_table` loads + GU/DN/Combine descriptor stores (~10x faster than serial Lane-0!).
+///
+/// Grid: `wg_x = 128`, `grid_x = 128`, `lds_bytes = 4096`.
 pub fn build_rdna35_router_topk_m_kernel(name: &str) -> Rdna35KernelArtifact {
     let t0 = Instant::now();
     let mut asm = Rdna35Asm::default();
@@ -6812,8 +6831,8 @@ pub fn build_rdna35_router_topk_m_kernel(name: &str) -> Rdna35KernelArtifact {
     asm.s_load_b64(6, 0, 8);   // s[6:7]   = x_bo_va
     asm.s_load_b64(8, 0, 16);  // s[8:9]   = meta_bo_va
     asm.s_load_b64(10, 0, 24); // s[10:11] = expert_table_va
-    asm.s_load_b32(12, 0, 32); // s12      = m
-    asm.s_load_b32(13, 0, 36); // s13      = actual_m
+    asm.s_load_b32(12, 0, 32); // s12      = m (1..=4)
+    asm.s_load_b32(13, 0, 36); // s13      = actual_m (1..=m)
     asm.s_load_b32(14, 0, 40); // s14      = has_sh_gate
     asm.s_load_b32(15, 0, 44); // s15      = norm_topk
     asm.s_waitcnt_lgkm0();
@@ -6826,57 +6845,45 @@ pub fn build_rdna35_router_topk_m_kernel(name: &str) -> Rdna35KernelArtifact {
     asm.s_mov_b32_imm(28, (126.0f32).to_bits());
     asm.s_mov_b32_imm(29, (-1.442_695_04f32).to_bits()); // -log2(e)
 
-    // v1 = lane * 32 (byte off for 2 x b128), v2 = lane * 4 (LDS byte off), v3 = lane * 8 (base eid)
-    asm.v_lshlrev_b32(1, src_inline_int(5).unwrap(), 0);
-    asm.v_lshlrev_b32(2, src_inline_int(2).unwrap(), 0);
-    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 0);
+    // s18 = wave = r (0..3), v0 = lane (0..31)
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_readfirstlane_b32(18, 1); // s18 = wave = r
+    asm.v_and_b32(0, src_inline_int(31).unwrap(), 0);
+    asm.v_lshlrev_b32(1, src_inline_int(5).unwrap(), 0); // v1 = lane * 32
+    asm.v_lshlrev_b32(2, src_inline_int(2).unwrap(), 0); // v2 = lane * 4
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 0); // v3 = lane * 8 (base eid)
 
-    // s[16:17] = y_bo_va + Y_ROUTER_OFF * 4 (262144 * 4 = 1_048_576 B)
-    asm.s_add_u32_imm(16, 4, 1_048_576);
+    // =========================================================================
+    // Phase 1: All waves r = 0..actual_m-1 compute Softmax + Top-8 + sh_scale[r] IN PARALLEL!
+    // =========================================================================
+    asm.s_cmp_ge_u32(18, 13);
+    let br_skip_p1 = asm.s_cbranch_scc1_placeholder();
+
+    // s[16:17] = y_bo_va + 1_048_576 + r * 1024
+    asm.s_lshl_b32(22, 18, 10);
+    asm.s_add_u32_imm(22, 22, 1_048_576);
+    asm.s_add_u32(16, 4, 22);
     asm.s_addc_u32(17, 5, 128);
-    // s[32:33] = y_bo_va + Y_SH_GATE_OFF * 4 (278528 * 4 = 1_114_112 B)
-    asm.s_add_u32_imm(32, 4, 1_114_112);
-    asm.s_addc_u32(33, 5, 128);
-
-    // =========================================================================
-    // Phase 1: For r = 0..actual_m -> Softmax + Top-8 + sh_scale[r]
-    // =========================================================================
-    asm.s_mov_b32_imm(18, 0); // r = 0
-    let loop_r_top = asm.word_pos();
-
-    // Load 8 router logits per lane (32 lanes x 8 = 256 experts!)
     asm.global_load_b128(4, 1, 16, 0);
     asm.global_load_b128(8, 1, 16, 16);
-    asm.s_add_u32_imm(16, 16, 1024);
-    asm.s_addc_u32(17, 17, 128);
     asm.s_waitcnt_vm0();
 
-    // Local max across v4..v11 -> v12, store to LDS[0 + lane*4]
+    // Local max across v4..v11 -> v12, then ZERO-LDS Wave32 DPP max!
     asm.v_max_f32(12, src_vgpr(4), 5);
     for i in 6u8..12u8 {
         asm.v_max_f32(12, src_vgpr(12), i);
     }
-    asm.ds_store_b32(2, 12, 0);
-    asm.s_waitcnt_lgkm0();
+    asm.v_max_f32_dpp(12, 12, 12, 0x00B1);
+    asm.v_max_f32_dpp(12, 12, 12, 0x004E);
+    asm.v_max_f32_dpp(12, 12, 12, 0x0164);
+    asm.v_max_f32_dpp(12, 12, 12, 0x0168);
+    asm.v_permlanex16_b32(13, 12, 24, 25);
+    asm.v_max_f32(13, src_vgpr(13), 12); // v13 = global max_r across all 256 experts!
 
-    // Lane 0 finds global max across 32 lanes -> broadcasts via s20
-    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
-    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
-    asm.v_mov_b32_imm(13, (-1e30f32).to_bits());
-    asm.v_mov_b32_imm(14, 0);
-    for l in 0u16..32u16 {
-        asm.ds_load_b32(15, 14, l * 4);
-        asm.s_waitcnt_lgkm0();
-        asm.v_max_f32(13, src_vgpr(13), 15);
-    }
-    asm.v_readfirstlane_b32(20, 13); // s20 = max_r
-    asm.s_mov_b32(126, 30);          // restore all 32 lanes
-
-    // exp(v[4+i] - max_r) + sum across 8 regs + Wave32 DPP butterfly sum -> inv_sum in v12
+    // Softmax: exp(v[4+i] - max_r) + Wave32 DPP sum -> inv_sum in v12
     asm.v_mov_b32_imm(12, 0);
-    asm.v_mov_b32(13, src_sgpr(20)); // v13 = max_r
     for i in 4u8..12u8 {
-        asm.v_sub_f32(i, src_vgpr(i), 13); // v[i] - max_r
+        asm.v_sub_f32(i, src_vgpr(i), 13);
         asm.v_mul_f32(i, src_sgpr(26), i);
         asm.v_max_f32(i, src_sgpr(27), i);
         asm.v_exp_f32(i, src_vgpr(i));
@@ -6888,57 +6895,56 @@ pub fn build_rdna35_router_topk_m_kernel(name: &str) -> Rdna35KernelArtifact {
     asm.v_add_f32_dpp(12, 12, 12, 0x0168);
     asm.v_permlanex16_b32(13, 12, 24, 25);
     asm.v_add_f32(12, src_vgpr(13), 12);
-    asm.v_rcp_f32(12, src_vgpr(12)); // v12 = 1 / sum_exp
+    asm.v_rcp_f32(12, src_vgpr(12));
     for i in 4u8..12u8 {
-        asm.v_mul_f32(i, src_vgpr(12), i); // v4..v11 = softmax probs!
+        asm.v_mul_f32(i, src_vgpr(12), i);
     }
 
-    // Top-8 selection (s = 0..7): all 32 lanes hold probs v4..v11 in registers!
-    asm.s_mov_b32_imm(19, 0); // s = 0
-    asm.s_mov_b32_imm(21, 0); // top_sum accumulator (f32 bits in s21)
+    // Zero-LDS Wave32 DPP Top-8 loop (s19 = 0..8, s21 = top_sum)
+    asm.s_mov_b32_imm(19, 0);
+    asm.s_mov_b32_imm(21, 0);
     let loop_s_top = asm.word_pos();
 
-    // Each lane finds local (best_p=v12, best_eid=v13) across v4..v11 (strict '>' keeps lowest eid!)
+    // Local (best_p=v12, best_eid=v13) across v4..v11 (strict '>' preserves lowest eid!)
     asm.v_mov_b32(12, src_vgpr(4));
-    asm.v_mov_b32(13, src_vgpr(3)); // base_eid + 0
+    asm.v_mov_b32(13, src_vgpr(3));
     for k in 1u8..8u8 {
         asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(4 + k), src_vgpr(12));
         asm.v_cndmask_b32(12, src_vgpr(12), src_vgpr(4 + k), SRC_VCC_LO as u8);
         asm.v_add_nc_u32(14, src_inline_int(k as i32).unwrap(), 3);
         asm.v_cndmask_b32(13, src_vgpr(13), src_vgpr(14), SRC_VCC_LO as u8);
     }
-    asm.ds_store_b32(2, 12, 0);   // LDS[0 + lane*4] = lane best_p
-    asm.ds_store_b32(2, 13, 128); // LDS[128 + lane*4] = lane best_eid
-    asm.s_waitcnt_lgkm0();
+    // Wave32 DPP global max_p -> v14
+    asm.v_mov_b32(14, src_vgpr(12));
+    asm.v_max_f32_dpp(14, 14, 14, 0x00B1);
+    asm.v_max_f32_dpp(14, 14, 14, 0x004E);
+    asm.v_max_f32_dpp(14, 14, 14, 0x0164);
+    asm.v_max_f32_dpp(14, 14, 14, 0x0168);
+    asm.v_permlanex16_b32(15, 14, 24, 25);
+    asm.v_max_f32(14, src_vgpr(15), 14);
+    // Lowest lane matching max_p = exact lowest eid!
+    asm.v_cmp_eq_f32(SRC_VCC_LO as u8, src_vgpr(12), src_vgpr(14));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.v_readfirstlane_b32(20, 13); // s20 = winner_eid
+    asm.v_readfirstlane_b32(23, 12); // s23 = winner_p
+    asm.s_mov_b32(126, 30);
 
-    // Lane 0 scans 32 lane winners -> picks global (best_p=v12, best_eid=v13), saves to LDS[256..] & LDS[512..]
+    // Lane 0 stores winner to LDS[256..] & LDS[512..] and accumulates s21 += s23
     asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
     asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
-    asm.v_mov_b32_imm(12, (-1.0f32).to_bits());
-    asm.v_mov_b32_imm(13, 0);
-    asm.v_mov_b32_imm(14, 0);
-    for l in 0u16..32u16 {
-        asm.ds_load_b32(15, 14, l * 4);
-        asm.ds_load_b32(16, 14, 128 + l * 4);
-        asm.s_waitcnt_lgkm0();
-        asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(15), src_vgpr(12));
-        asm.v_cndmask_b32(12, src_vgpr(12), src_vgpr(15), SRC_VCC_LO as u8);
-        asm.v_cndmask_b32(13, src_vgpr(13), src_vgpr(16), SRC_VCC_LO as u8);
-    }
-    // dst_off = (r * 8 + s) * 4
     asm.s_lshl_b32(22, 18, 3);
     asm.s_add_u32(22, 22, 19);
     asm.s_lshl_b32(22, 22, 2);
     asm.v_mov_b32(15, src_sgpr(22));
-    asm.ds_store_b32(15, 13, 256); // top_ids[r*8 + s]
-    asm.ds_store_b32(15, 12, 512); // top_w[r*8 + s]
-    asm.v_add_f32(16, src_sgpr(21), 12);
-    asm.v_readfirstlane_b32(21, 16); // s21 = top_sum
-    asm.v_readfirstlane_b32(20, 13); // s20 = winner_eid
-    asm.s_waitcnt_lgkm0();
+    asm.v_mov_b32(16, src_sgpr(20));
+    asm.v_mov_b32(17, src_sgpr(23));
+    asm.ds_store_b32(15, 16, 256); // top_ids[r*8 + s]
+    asm.ds_store_b32(15, 17, 512); // top_w[r*8 + s]
+    asm.v_add_f32(17, src_sgpr(21), 17);
+    asm.v_readfirstlane_b32(21, 17);
     asm.s_mov_b32(126, 30);
 
-    // Mask out winner_eid across all 32 lanes' v4..v11 (-1.0f)
+    // Mask out winner_eid across all 32 lanes
     asm.v_mov_b32_imm(15, (-1.0f32).to_bits());
     for k in 0u8..8u8 {
         if k == 0 {
@@ -6955,285 +6961,1231 @@ pub fn build_rdna35_router_topk_m_kernel(name: &str) -> Rdna35KernelArtifact {
     asm.s_cmp_lt_u32(19, 22);
     let br_s = asm.s_cbranch_scc1_placeholder();
     asm.patch_sopp_branch(br_s, loop_s_top).expect("router s loop fits i16");
+    asm.s_waitcnt_lgkm0();
 
-    // Lane 0: normalize top_w[r*8..r*8+8] (if norm_topk != 0) & compute sh_scale[r] -> LDS[1792 + r*4]
-    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
-    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    // Parallel 8-lane normalization of top_w[r*8..+8] (ZERO loop!)
     asm.s_mov_b32_imm(22, 0);
     asm.s_cmp_eq_u32(15, 22);
     let br_skip_norm = asm.s_cbranch_scc1_placeholder();
-    asm.v_rcp_f32(12, src_sgpr(21)); // inv_top_sum
-    asm.s_lshl_b32(22, 18, 5);       // r * 32 B
-    asm.v_mov_b32(14, src_sgpr(22));
-    for s in 0u16..8u16 {
-        asm.ds_load_b32(15, 14, 512 + s * 4);
-        asm.s_waitcnt_lgkm0();
-        asm.v_mul_f32(15, src_vgpr(12), 15);
-        asm.ds_store_b32(14, 15, 512 + s * 4);
-    }
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(0), src_inline_int(8).unwrap());
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.v_rcp_f32(12, src_sgpr(21));
+    asm.s_lshl_b32(22, 18, 5); // r * 32
+    asm.v_add_nc_u32(14, src_sgpr(22), 2); // r*32 + lane*4
+    asm.ds_load_b32(15, 14, 512);
+    asm.s_waitcnt_lgkm0();
+    asm.v_mul_f32(15, src_vgpr(12), 15);
+    asm.ds_store_b32(14, 15, 512);
+    asm.s_mov_b32(126, 30);
     let lbl_after_norm = asm.word_pos();
     asm.patch_sopp_branch(br_skip_norm, lbl_after_norm).expect("router norm fits i16");
 
-    // sh_scale[r] = has_sh_gate ? sigmoid(y_bo[Y_SH_GATE_OFF + r * 8]) : 1.0f
+    // Lane 0 computes sh_scale[r] -> LDS[1792 + r*4]
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
     asm.v_mov_b32(15, SRC_ONE_F32);
     asm.s_mov_b32_imm(22, 0);
     asm.s_cmp_eq_u32(14, 22);
     let br_no_sg = asm.s_cbranch_scc1_placeholder();
-    asm.s_lshl_b32(22, 18, 5); // r * 8 * 4 = r * 32 B
-    asm.v_mov_b32(14, src_sgpr(22));
+    asm.s_lshl_b32(22, 18, 5); // r * 32
+    asm.s_add_u32_imm(22, 22, 1_114_112); // Y_SH_GATE_OFF * 4 + r * 32
+    asm.s_add_u32(32, 4, 22);
+    asm.s_addc_u32(33, 5, 128);
+    asm.v_mov_b32_imm(14, 0);
     asm.global_load_b32(16, 14, 32, 0);
     asm.s_waitcnt_vm0();
     emit_sigmoid_hw(&mut asm, 16, 15, 29, 27, 28);
     let lbl_after_sg = asm.word_pos();
     asm.patch_sopp_branch(br_no_sg, lbl_after_sg).expect("router sg fits i16");
-    asm.s_lshl_b32(22, 18, 2); // r * 4 B
+    asm.s_lshl_b32(22, 18, 2); // r * 4
     asm.v_mov_b32(14, src_sgpr(22));
-    asm.ds_store_b32(14, 15, 1792); // LDS[1792 + r*4] = sh_scale[r]
-    asm.s_waitcnt_lgkm0();
+    asm.ds_store_b32(14, 15, 1792);
     asm.s_mov_b32(126, 30);
 
-    asm.s_add_u32_imm(18, 18, 1);
-    asm.s_cmp_lt_u32(18, 13);
-    let br_r = asm.s_cbranch_scc1_placeholder();
-    asm.patch_sopp_branch(br_r, loop_r_top).expect("router r loop fits i16");
+    let lbl_p1_barrier = asm.word_pos();
+    asm.patch_sopp_branch(br_skip_p1, lbl_p1_barrier).expect("router skip_p1 fits i16");
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
 
     // =========================================================================
-    // Phase 2 (Lane 0 only): Deduplicate actual_m*8 hits -> write meta_bo!
+    // Phase 2 (Wave 0 ONLY): 32-lane register-parallel dedup + parallel desc writes!
     // =========================================================================
-    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
-    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.s_mov_b32_imm(22, 0);
+    asm.s_cmp_eq_u32(18, 22);
+    let br_not_w0 = asm.s_cbranch_scc0_placeholder();
 
-    // 2a. Dedup loop over h = 0 .. actual_m * 8 (r = h >> 3, s = h & 7)
-    asm.s_mov_b32_imm(20, 0); // s20 = n_chunks
-    asm.s_mov_b32_imm(18, 0); // s18 = h (0 .. actual_m * 8)
-    asm.s_lshl_b32(23, 13, 3); // s23 = actual_m * 8
+    // 2a. Register-parallel dedup across all 32 lanes (v20=eid, v21=cnt, v22=rpack)
+    asm.v_mov_b32_imm(20, 0xFFFF_FFFF);
+    asm.v_mov_b32_imm(21, 0);
+    asm.v_mov_b32_imm(22, 0);
+    asm.s_mov_b32_imm(20, 0);    // s20 = n_chunks
+    asm.s_mov_b32_imm(18, 0);    // s18 = h (0..actual_m*8)
+    asm.s_lshl_b32(23, 13, 3);   // s23 = actual_m * 8
+
     let loop_h_top = asm.word_pos();
-
-    // Load eid = LDS[256 + h * 4] -> s19
     asm.s_lshl_b32(22, 18, 2);
     asm.v_mov_b32(14, src_sgpr(22));
-    asm.ds_load_b32(15, 14, 256);
+    asm.ds_load_b32(15, 14, 256); // all lanes load same eid (1 LDS broadcast!)
     asm.s_waitcnt_lgkm0();
     asm.v_readfirstlane_b32(19, 15); // s19 = eid
 
-    // Scan u = 0..n_chunks for matching eid with cnt < 4
-    asm.s_mov_b32_imm(21, 0); // s21 = u
-    asm.s_cmp_lt_u32(21, 20);
-    let br_no_scan = asm.s_cbranch_scc0_placeholder();
-    let loop_u_top = asm.word_pos();
-    asm.s_lshl_b32(22, 21, 2);
-    asm.v_mov_b32(14, src_sgpr(22));
-    asm.ds_load_b32(15, 14, 768);  // chunk_eid[u]
-    asm.ds_load_b32(16, 14, 1024); // chunk_cnt[u]
-    asm.s_waitcnt_lgkm0();
-    asm.v_readfirstlane_b32(34, 15);
-    asm.v_readfirstlane_b32(35, 16);
-    asm.s_cmp_eq_u32(34, 19);
-    let br_u_miss1 = asm.s_cbranch_scc0_placeholder();
-    asm.s_mov_b32_imm(36, 4);
-    asm.s_cmp_lt_u32(35, 36);
-    let br_u_hit = asm.s_cbranch_scc1_placeholder();
-    let lbl_u_next = asm.word_pos();
-    asm.patch_sopp_branch(br_u_miss1, lbl_u_next).expect("router u_miss1 fits i16");
-    asm.s_add_u32_imm(21, 21, 1);
-    asm.s_cmp_lt_u32(21, 20);
-    let br_u_cont = asm.s_cbranch_scc1_placeholder();
-    asm.patch_sopp_branch(br_u_cont, loop_u_top).expect("router u_cont fits i16");
+    // Compute r = h >> 3 -> s37
+    asm.v_mov_b32(15, src_sgpr(18));
+    asm.v_lshrrev_b32(15, src_inline_int(3).unwrap(), 15);
+    asm.v_readfirstlane_b32(37, 15); // s37 = r
 
-    // Not found -> create new chunk at u = n_chunks (s21 == s20), cnt = 0, rpack = 0
+    // Check all 32 lanes in 1 cycle: v20 == s19?
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_sgpr(19), src_vgpr(20));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    let br_new_chunk = asm.s_cbranch_execz_placeholder();
+
+    // Matched existing chunk lane u!
+    asm.v_readfirstlane_b32(34, 0);  // s34 = u
+    asm.v_readfirstlane_b32(35, 21); // s35 = c (old cnt)
+    asm.s_lshl_b32(36, 35, 3);       // c * 8
+    asm.v_mov_b32(16, src_sgpr(37)); // r
+    asm.v_lshlrev_b32(16, src_sgpr(36), 16);
+    asm.v_or_b32(22, src_vgpr(16), 22); // rpack |= r << (c*8)
+    asm.v_add_nc_u32(21, src_inline_int(1).unwrap(), 21); // cnt += 1
+    asm.s_mov_b32(126, 30);
+    let br_after_dedup = asm.s_branch_placeholder();
+
+    // New chunk at lane u = s20!
     let lbl_new_chunk = asm.word_pos();
-    asm.patch_sopp_branch(br_no_scan, lbl_new_chunk).expect("router no_scan fits i16");
-    asm.s_lshl_b32(22, 21, 2);
-    asm.v_mov_b32(14, src_sgpr(22));
-    asm.v_mov_b32(15, src_sgpr(19)); // eid
-    asm.v_mov_b32_imm(16, 0);
-    asm.ds_store_b32(14, 15, 768);  // chunk_eid[u] = eid
-    asm.ds_store_b32(14, 16, 1024); // chunk_cnt[u] = 0
-    asm.ds_store_b32(14, 16, 1280); // chunk_rpack[u] = 0
-    asm.s_waitcnt_lgkm0();
-    asm.s_add_u32_imm(20, 20, 1);
-    asm.s_mov_b32_imm(35, 0); // c = 0
+    asm.patch_sopp_branch(br_new_chunk, lbl_new_chunk).expect("router new_chunk fits i16");
+    asm.s_mov_b32(126, 30);
+    asm.s_mov_b32(34, 20); // s34 = u = n_chunks
+    asm.s_mov_b32_imm(35, 0); // s35 = c = 0
+    asm.s_add_u32_imm(20, 20, 1); // n_chunks += 1
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_sgpr(34), src_vgpr(0));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.v_mov_b32(20, src_sgpr(19)); // eid
+    asm.v_mov_b32_imm(21, 1);        // cnt = 1
+    asm.v_mov_b32(22, src_sgpr(37)); // rpack = r
+    asm.s_mov_b32(126, 30);
 
-    // Append (r = h >> 3) into chunk u at slot c (s35)
-    let lbl_append = asm.word_pos();
-    asm.patch_sopp_branch(br_u_hit, lbl_append).expect("router u_hit fits i16");
-    asm.s_lshl_b32(22, 21, 2);
-    asm.v_mov_b32(14, src_sgpr(22));
-    asm.ds_load_b32(15, 14, 1280); // old rpack
-    asm.s_waitcnt_lgkm0();
-    // shift = c * 8; r = h >> 3 -> new_rpack = old_rpack | (r << (c * 8))
-    asm.s_lshl_b32(36, 35, 3); // s36 = c * 8
-    asm.v_mov_b32(16, src_sgpr(18));
-    asm.v_lshrrev_b32(16, src_inline_int(3).unwrap(), 16); // v16 = r
-    asm.v_lshlrev_b32(16, src_sgpr(36), 16);               // v16 = r << (c * 8)
-    asm.v_or_b32(15, src_vgpr(16), 15);
-    asm.ds_store_b32(14, 15, 1280);
-    asm.s_add_u32_imm(36, 35, 1); // c + 1
-    asm.v_mov_b32(16, src_sgpr(36));
-    asm.ds_store_b32(14, 16, 1024);
-    // Record hit_uc[h] = (u << 4) | c in LDS[1536 + h*4]
-    asm.s_lshl_b32(36, 21, 4);
+    let lbl_rec_hit = asm.word_pos();
+    asm.patch_sopp_branch(br_after_dedup, lbl_rec_hit).expect("router after_dedup fits i16");
+    // Lane 0 stores hit_uc[h] = (u << 4) | c to LDS[1536 + h*4]
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(36, 34, 4);
     asm.s_add_u32(36, 36, 35);
     asm.v_mov_b32(16, src_sgpr(36));
-    asm.s_lshl_b32(22, 18, 2);
-    asm.v_mov_b32(14, src_sgpr(22));
     asm.ds_store_b32(14, 16, 1536);
-    asm.s_waitcnt_lgkm0();
+    asm.s_mov_b32(126, 30);
 
     asm.s_add_u32_imm(18, 18, 1);
     asm.s_cmp_lt_u32(18, 23);
     let br_h = asm.s_cbranch_scc1_placeholder();
     asm.patch_sopp_branch(br_h, loop_h_top).expect("router h loop fits i16");
 
-    // 2b. Write meta_bo[0] = n_chunks (s20) + GU descs (+4096) + DN descs (+8192)
+    // Store chunk cnts to LDS[1024 + lane*4], then Lane 0 computes prefix sums + stores meta_bo[0] = n_chunks!
+    asm.ds_store_b32(2, 21, 1024);
+    asm.s_waitcnt_lgkm0();
+
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(0));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
     asm.v_mov_b32_imm(14, 0);
     asm.v_mov_b32(15, src_sgpr(20));
-    asm.global_store_b32(14, 15, 8, 0);
-
-    // s[32:33] = meta_bo + 4096 (GU desc cursor), s[34:35] = meta_bo + 8192 (DN desc cursor)
-    asm.s_add_u32_imm(32, 8, 4096);
-    asm.s_addc_u32(33, 9, 128);
-    asm.s_add_u32_imm(34, 8, 8192);
-    asm.s_addc_u32(35, 9, 128);
-    asm.s_mov_b32_imm(21, 65_536); // s21 = x_dn_cur_bytes (+64 KiB in x_bo)
-    asm.s_mov_b32_imm(22, 0);      // s22 = y_dn_cur_f32 (0 in y_bo)
-    asm.s_mov_b32_imm(18, 0);      // s18 = u (0..n_chunks)
-    let loop_desc_top = asm.word_pos();
-
-    asm.s_lshl_b32(23, 18, 2);
-    asm.v_mov_b32(14, src_sgpr(23));
-    asm.ds_load_b32(15, 14, 768);  // eid
-    asm.ds_load_b32(16, 14, 1024); // cnt
-    asm.ds_load_b32(17, 14, 1280); // rpack
-    asm.v_mov_b32(18, src_sgpr(22));
-    asm.ds_store_b32(14, 18, 1824); // chunk_y_off[u] = y_dn_cur_f32
-    asm.s_waitcnt_lgkm0();
-    asm.v_readfirstlane_b32(19, 15); // s19 = eid
-    asm.v_readfirstlane_b32(23, 16); // s23 = cnt
-    asm.v_readfirstlane_b32(38, 17); // s38 = rpack
-
-    // Load 48 B expert_table[eid] from s[10:11] + eid * 64
-    asm.s_lshl_b32(36, 19, 6);
+    asm.global_store_b32(14, 15, 8, 0); // meta_bo[0] = n_chunks
+    asm.s_mov_b32_imm(21, 65_536); // x_dn_cur_bytes
+    asm.s_mov_b32_imm(22, 0);      // y_dn_cur_f32
+    asm.s_mov_b32_imm(18, 0);      // u = 0..n_chunks
+    let loop_pfx = asm.word_pos();
+    asm.s_lshl_b32(36, 18, 2);
     asm.v_mov_b32(14, src_sgpr(36));
-    asm.global_load_b128(4, 14, 10, 0);  // v4..v7   = gu_w, gu_sc
-    asm.global_load_b128(8, 14, 10, 16); // v8..v11  = dn_w, dn_sc
-    asm.global_load_b64(12, 14, 10, 32); // v12..v13 = gu_gs, dn_gs
-    asm.s_waitcnt_vm0();
-
-    // Compute x_dn_va = x_bo_va + x_dn_cur_bytes -> s[36:37], y_dn_va = y_bo_va + y_dn_cur_f32*4 -> s[40:41]
-    asm.s_add_u32(36, 6, 21);
-    asm.s_addc_u32(37, 7, 128);
-    asm.s_lshl_b32(39, 22, 2);
-    asm.s_add_u32(40, 4, 39);
-    asm.s_addc_u32(41, 5, 128);
-
-    // Store 48 B GU desc at s[32:33]
-    asm.v_mov_b32_imm(14, 0);
-    asm.global_store_b128(14, 4, 32, 0);
-    asm.v_mov_b32(16, src_sgpr(6));  // x_bo_va lo
-    asm.v_mov_b32(17, src_sgpr(7));  // x_bo_va hi
-    asm.v_mov_b32(18, src_sgpr(36)); // x_dn_va lo
-    asm.v_mov_b32(19, src_sgpr(37)); // x_dn_va hi
-    asm.global_store_b128(14, 16, 32, 16);
-    asm.v_mov_b32(20, src_vgpr(12)); // gu_gs
-    asm.v_mov_b32(21, src_sgpr(38)); // rpack
-    asm.v_mov_b32(22, src_sgpr(23)); // cnt
-    asm.v_mov_b32_imm(23, 0);
-    asm.global_store_b128(14, 20, 32, 32);
-
-    // Store 48 B DN desc at s[34:35]
-    asm.global_store_b128(14, 8, 34, 0);
-    asm.v_mov_b32(16, src_sgpr(36)); // x_dn_va lo
-    asm.v_mov_b32(17, src_sgpr(37)); // x_dn_va hi
-    asm.v_mov_b32(18, src_sgpr(40)); // y_dn_va lo
-    asm.v_mov_b32(19, src_sgpr(41)); // y_dn_va hi
-    asm.global_store_b128(14, 16, 34, 16);
-    asm.v_mov_b32(20, src_vgpr(13)); // dn_gs
-    asm.v_mov_b32_imm(21, 0x0302_0100);
-    asm.v_mov_b32(22, src_sgpr(23)); // cnt
-    asm.v_mov_b32_imm(23, 0);
-    asm.global_store_b128(14, 20, 34, 32);
-
-    // Advance cursors: s[32:33] += 48, s[34:35] += 48, x_dn_cur += cnt*1024, y_dn_cur += cnt*2048
-    asm.s_add_u32_imm(32, 32, 48);
-    asm.s_addc_u32(33, 33, 128);
-    asm.s_add_u32_imm(34, 34, 48);
-    asm.s_addc_u32(35, 35, 128);
-    asm.s_lshl_b32(36, 23, 10);
-    asm.s_add_u32(21, 21, 36);
-    asm.s_lshl_b32(36, 23, 11);
-    asm.s_add_u32(22, 22, 36);
-
+    asm.ds_load_b32(15, 14, 1024); // cnt[u]
+    asm.v_mov_b32(16, src_sgpr(22));
+    asm.v_mov_b32(17, src_sgpr(21));
+    asm.ds_store_b32(14, 16, 1824); // chunk_y_off[u]
+    asm.ds_store_b32(14, 17, 1952); // chunk_x_off[u]
+    asm.s_waitcnt_lgkm0();
+    asm.v_readfirstlane_b32(36, 15); // cnt
+    asm.s_lshl_b32(37, 36, 10);
+    asm.s_add_u32(21, 21, 37);
+    asm.s_lshl_b32(37, 36, 11);
+    asm.s_add_u32(22, 22, 37);
     asm.s_add_u32_imm(18, 18, 1);
     asm.s_cmp_lt_u32(18, 20);
-    let br_desc = asm.s_cbranch_scc1_placeholder();
-    asm.patch_sopp_branch(br_desc, loop_desc_top).expect("router desc loop fits i16");
+    let br_pfx = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_pfx, loop_pfx).expect("router pfx fits i16");
+    asm.s_waitcnt_lgkm0();
+    asm.s_mov_b32(126, 30);
 
-    // 2c. Write m x 128 B MoeCombineM descriptors at meta_bo + 2048 + r * 128
+    // 2b. 32-LANE PARALLEL expert_table loads + GU/DN descriptor stores!
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(0), src_sgpr(20));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.ds_load_b32(23, 2, 1952); // v23 = x_dn_off_bytes
+    asm.ds_load_b32(24, 2, 1824); // v24 = y_dn_off_f32
+    asm.v_lshlrev_b32(25, src_inline_int(6).unwrap(), 20); // eid * 64
+    asm.global_load_b128(4, 25, 10, 0);   // v4..v7 = gu_w, gu_sc
+    asm.global_load_b128(8, 25, 10, 16);  // v8..v11 = dn_w, dn_sc
+    asm.global_load_b64(12, 25, 10, 32);  // v12..v13 = gu_gs, dn_gs
+    // Precompute desc_off = lane * 48 -> v26 while loads are in flight!
+    asm.v_lshlrev_b32(26, src_inline_int(5).unwrap(), 0);
+    asm.v_lshlrev_b32(27, src_inline_int(4).unwrap(), 0);
+    asm.v_add_nc_u32(26, src_vgpr(26), 27);
+    asm.s_add_u32_imm(32, 8, 4096); // meta_bo + 4096 (GU)
+    asm.s_addc_u32(33, 9, 128);
+    asm.s_add_u32_imm(34, 8, 8192); // meta_bo + 8192 (DN)
+    asm.s_addc_u32(35, 9, 128);
+    asm.s_add_u32_imm(36, 7, 1);    // x_bo_va_hi + 1
+    asm.s_add_u32_imm(37, 5, 1);    // y_bo_va_hi + 1
+    asm.s_waitcnt_lgkm0();
+    asm.s_waitcnt_vm0();
+
+    // Exact 64-bit x_dn_va = x_bo_va + v23 -> v[28:29]
+    asm.v_add_nc_u32(28, src_sgpr(6), 23);
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(28), src_vgpr(23));
+    asm.v_cndmask_b32(29, src_sgpr(7), src_sgpr(36), SRC_VCC_LO as u8);
+    // Exact 64-bit y_dn_va = y_bo_va + (v24 << 2) -> v[30:31]
+    asm.v_lshlrev_b32(24, src_inline_int(2).unwrap(), 24);
+    asm.v_add_nc_u32(30, src_sgpr(4), 24);
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(30), src_vgpr(24));
+    asm.v_cndmask_b32(31, src_sgpr(5), src_sgpr(37), SRC_VCC_LO as u8);
+
+    // Parallel 48 B GU desc store
+    asm.global_store_b128(26, 4, 32, 0);
+    asm.v_mov_b32(16, src_sgpr(6));
+    asm.v_mov_b32(17, src_sgpr(7));
+    asm.v_mov_b32(18, src_vgpr(28));
+    asm.v_mov_b32(19, src_vgpr(29));
+    asm.global_store_b128(26, 16, 32, 16);
+    asm.v_mov_b32(16, src_vgpr(12)); // gu_gs
+    asm.v_mov_b32(17, src_vgpr(22)); // rpack
+    asm.v_mov_b32(18, src_vgpr(21)); // cnt
+    asm.v_mov_b32_imm(19, 0);
+    asm.global_store_b128(26, 16, 32, 32);
+
+    // Parallel 48 B DN desc store
+    asm.global_store_b128(26, 8, 34, 0);
+    asm.v_mov_b32(16, src_vgpr(28));
+    asm.v_mov_b32(17, src_vgpr(29));
+    asm.v_mov_b32(18, src_vgpr(30));
+    asm.v_mov_b32(19, src_vgpr(31));
+    asm.global_store_b128(26, 16, 34, 16);
+    asm.v_mov_b32(16, src_vgpr(13)); // dn_gs
+    asm.v_mov_b32_imm(17, 0x0302_0100);
+    asm.v_mov_b32(18, src_vgpr(21)); // cnt
+    asm.v_mov_b32_imm(19, 0);
+    asm.global_store_b128(26, 16, 34, 32);
+    asm.s_mov_b32(126, 30);
+
+    // 2c. 32-LANE PARALLEL MoeCombineM descriptor stores at meta_bo + 2048 + r*128!
     asm.s_add_u32_imm(32, 8, 2048);
     asm.s_addc_u32(33, 9, 128);
-    asm.s_mov_b32_imm(18, 0); // r = 0..m
-    let loop_comb_top = asm.word_pos();
-
-    // rr = min(r, actual_m - 1)
-    asm.s_mov_b32(19, 18);
-    asm.s_cmp_lt_u32(18, 13);
-    let br_rr_ok = asm.s_cbranch_scc1_placeholder();
-    asm.s_add_u32_imm(19, 13, 0xFFFF_FFFF); // actual_m - 1
-    let lbl_rr_ok = asm.word_pos();
-    asm.patch_sopp_branch(br_rr_ok, lbl_rr_ok).expect("router rr fits i16");
-
-    // Write 8 routed y_offs (+0..+31) and 8 routed weights (+32..+63)
-    asm.s_mov_b32_imm(21, 0); // s = 0..8
-    let loop_cs_top = asm.word_pos();
-    asm.s_lshl_b32(22, 19, 3);
-    asm.s_add_u32(22, 22, 21); // rr*8 + s
-    asm.s_lshl_b32(22, 22, 2); // * 4
-    asm.v_mov_b32(14, src_sgpr(22));
-    asm.ds_load_b32(15, 14, 1536); // hit_uc = (u << 4) | c
-    asm.ds_load_b32(16, 14, 512);  // top_w
+    asm.s_lshl_b32(36, 12, 3); // m * 8
+    asm.s_add_u32_imm(37, 13, 0xFFFF_FFFF); // actual_m - 1
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(0), src_sgpr(36));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    // r = lane >> 3 (v14), s = lane & 7 (v15), rr = min(r, actual_m - 1) (v16)
+    asm.v_lshrrev_b32(14, src_inline_int(3).unwrap(), 0);
+    asm.v_and_b32(15, src_inline_int(7).unwrap(), 0);
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(14), src_sgpr(13));
+    asm.v_cndmask_b32(16, src_sgpr(37), src_vgpr(14), SRC_VCC_LO as u8);
+    // h_idx = (rr << 3) | s -> * 4
+    asm.v_lshlrev_b32(16, src_inline_int(3).unwrap(), 16);
+    asm.v_or_b32(16, src_vgpr(15), 16);
+    asm.v_lshlrev_b32(16, src_inline_int(2).unwrap(), 16);
+    asm.ds_load_b32(17, 16, 1536); // hit_uc
+    asm.ds_load_b32(18, 16, 512);  // top_w
     asm.s_waitcnt_lgkm0();
-    asm.v_lshrrev_b32(17, src_inline_int(4).unwrap(), 15); // u
-    asm.v_lshlrev_b32(17, src_inline_int(2).unwrap(), 17); // u * 4
-    asm.ds_load_b32(18, 17, 1824); // chunk_y_off[u]
-    asm.v_and_b32(15, src_inline_int(15).unwrap(), 15); // c
-    asm.v_lshlrev_b32(15, src_inline_int(11).unwrap(), 15); // c * 2048
+    asm.v_lshrrev_b32(19, src_inline_int(4).unwrap(), 17); // u
+    asm.v_lshlrev_b32(19, src_inline_int(2).unwrap(), 19); // u * 4
+    asm.ds_load_b32(20, 19, 1824); // chunk_y_off[u]
+    asm.v_and_b32(17, src_inline_int(15).unwrap(), 17); // c
+    asm.v_lshlrev_b32(17, src_inline_int(11).unwrap(), 17); // c * 2048
     asm.s_waitcnt_lgkm0();
-    asm.v_add_nc_u32(18, src_vgpr(18), 15); // y_off = chunk_y_off[u] + c * 2048
-    asm.s_lshl_b32(23, 21, 2); // s * 4
-    asm.v_mov_b32(14, src_sgpr(23));
-    asm.global_store_b32(14, 18, 32, 0);
-    asm.global_store_b32(14, 16, 32, 32);
+    asm.v_add_nc_u32(20, src_vgpr(20), 17); // y_off
+    // comb_off = (r << 7) + (s << 2)
+    asm.v_lshlrev_b32(14, src_inline_int(7).unwrap(), 14);
+    asm.v_lshlrev_b32(15, src_inline_int(2).unwrap(), 15);
+    asm.v_add_nc_u32(14, src_vgpr(14), 15);
+    asm.global_store_b32(14, 20, 32, 0);
+    asm.global_store_b32(14, 18, 32, 32);
+    asm.s_mov_b32(126, 30);
 
-    asm.s_add_u32_imm(21, 21, 1);
-    asm.s_mov_b32_imm(22, 8);
-    asm.s_cmp_lt_u32(21, 22);
-    let br_cs = asm.s_cbranch_scc1_placeholder();
-    asm.patch_sopp_branch(br_cs, loop_cs_top).expect("router cs loop fits i16");
-
-    // Write sh_y_off (+64) = 294912 + rr*2048 and sh_scale (+68) = LDS[1792 + rr*4]
-    asm.s_lshl_b32(22, 19, 11);
-    asm.s_add_u32_imm(22, 22, 294_912); // Y_SH_DN_OFF + rr * 2048
-    asm.v_mov_b32(15, src_sgpr(22));
-    asm.s_lshl_b32(23, 19, 2);
-    asm.v_mov_b32(14, src_sgpr(23));
-    asm.ds_load_b32(16, 14, 1792); // sh_scale[rr]
+    // Parallel lanes 0..m-1 store sh_y_off (+64) and sh_scale (+68)
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(0), src_sgpr(12));
+    asm.s_and_saveexec_b32(30, SRC_VCC_LO as u8);
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(0), src_sgpr(13));
+    asm.v_cndmask_b32(16, src_sgpr(37), src_vgpr(0), SRC_VCC_LO as u8); // rr
+    asm.v_lshlrev_b32(17, src_inline_int(11).unwrap(), 16); // rr * 2048
+    asm.s_mov_b32_imm(36, 294_912);
+    asm.v_add_nc_u32(17, src_sgpr(36), 17); // Y_SH_DN_OFF + rr*2048
+    asm.v_lshlrev_b32(16, src_inline_int(2).unwrap(), 16); // rr * 4
+    asm.ds_load_b32(18, 16, 1792); // sh_scale[rr]
+    asm.v_lshlrev_b32(14, src_inline_int(7).unwrap(), 0); // r * 128
     asm.s_waitcnt_lgkm0();
-    asm.v_mov_b32_imm(14, 0);
-    asm.global_store_b32(14, 15, 32, 64);
-    asm.global_store_b32(14, 16, 32, 68);
-
-    asm.s_add_u32_imm(32, 32, 128);
-    asm.s_addc_u32(33, 33, 128);
-    asm.s_add_u32_imm(18, 18, 1);
-    asm.s_cmp_lt_u32(18, 12);
-    let br_comb = asm.s_cbranch_scc1_placeholder();
-    asm.patch_sopp_branch(br_comb, loop_comb_top).expect("router comb loop fits i16");
-
+    asm.global_store_b32(14, 17, 32, 64);
+    asm.global_store_b32(14, 18, 32, 68);
     asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_not_w0, exit_pos).expect("router not_w0 fits i16");
     asm.s_endpgm();
 
     finalize_rdna35_artifact_lds(name, asm, 64, 32, 48, 4096, false, t0)
+}
+
+/// Build a Split-K 4-row (`M = 4` verify batch) INT4 (`K % (split_k * 512) == 0`, BF16 scales)
+/// decode GEMV kernel with 1 KiB LDS signed-INT4 Byte-LUT + in-WG LDS Split-K reduction
+/// (`split_k in {4, 8}`: `rows_per_wg = 8 / split_k`, ZERO extra kernel, ZERO atomics!).
+///
+/// - `sk4` (`split_k = 4`, 2 rows/WG, `K % 2048 == 0`): 4x more WGs on `out_proj` (`1024 WGs`), `shared.gu` (`512 WGs`), `qkvz` (`6144 WGs`).
+/// - `sk8` (`split_k = 8`, 1 row/WG,  `K % 4096 == 0`): 8x more WGs on `hc.down` (`256 WGs` across all 40 CUs vs 32 WGs!).
+///
+/// Grid: `wg_x = 256`, `grid_x = ((n + rows_per_wg - 1) / rows_per_wg) * 256`, `lds_bytes = 1280`.
+/// Kernarg (64 bytes): identical to `qwen4_int4_gemv_m4`.
+pub fn build_rdna35_int4_gemv_m4_sk_kernel(name: &str, split_k: u32) -> Rdna35KernelArtifact {
+    assert!(split_k == 4 || split_k == 8, "split_k must be 4 or 8");
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+    let sk_shift: u8 = if split_k == 8 { 3 } else { 2 };
+    let rows_per_wg: u32 = 8 / split_k;
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5]   = x0_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = wq4_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9]   = sc_ptr (u16 BF16)
+    asm.s_load_b64(10, 0, 24); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 32); // s12      = n
+    asm.s_load_b32(13, 0, 40); // s13      = k
+
+    // 1 KiB LDS signed-INT4 BF16x2 Byte-LUT at LDS[0..1023] (overlaps s_load!)
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+    asm.v_bfe_i32(20, src_vgpr(0), 0, 4);
+    asm.v_cvt_f32_i32(20, src_vgpr(20));
+    asm.v_bfe_i32(21, src_vgpr(0), 4, 4);
+    asm.v_cvt_f32_i32(21, src_vgpr(21));
+    asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20));
+    asm.v_lshlrev_b32(23, src_inline_int(2).unwrap(), 0);
+    asm.ds_store_b32(23, 22, 0);
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
+
+    // wave = tid >> 5 (s14), lane = tid & 31 (v2)
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1); // s14 = wave (0..7)
+
+    // local_row = wave >> sk_shift (s34), k_slice = wave & (split_k - 1) (s35)
+    asm.v_lshrrev_b32(3, src_inline_int(sk_shift as i32).unwrap(), 1);
+    asm.v_readfirstlane_b32(34, 3); // s34 = local_row (0 for sk8; 0..1 for sk4)
+    asm.v_and_b32(3, src_inline_int((split_k - 1) as i32).unwrap(), 1);
+    asm.v_readfirstlane_b32(35, 3); // s35 = k_slice (0..split_k-1)
+
+    // col = wgid_x * rows_per_wg + local_row (s15)
+    if rows_per_wg == 2 {
+        asm.s_lshl_b32(15, 2, 1);
+        asm.s_add_u32(15, 15, 34);
+    } else {
+        asm.s_mov_b32(15, 2);
+    }
+    // WG-uniform guard: wgid_x * rows_per_wg >= n -> all waves exit cleanly before 2nd s_barrier!
+    if rows_per_wg == 2 {
+        asm.s_lshl_b32(16, 2, 1);
+        asm.s_cmp_ge_u32(16, 12);
+    } else {
+        asm.s_cmp_ge_u32(15, 12);
+    }
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // k_chunk = k >> sk_shift (s36), k_start = k_slice * k_chunk (s37)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(sk_shift as i32).unwrap(), 3);
+    asm.v_readfirstlane_b32(36, 3); // s36 = k_chunk (mult 512)
+    asm.s_mul_i32(37, 35, 36);      // s37 = k_start
+
+    // wq4_ptr += col * (k / 2) + (k_start / 2)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+    asm.v_mov_b32(3, src_sgpr(37));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_add_u32(6, 6, 18);
+    asm.s_addc_u32(7, 7, 128);
+
+    // sc_ptr += col * (k / 16) + (k_start / 16)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(4).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 17);
+    asm.v_mov_b32(3, src_sgpr(37));
+    asm.v_lshrrev_b32(3, src_inline_int(4).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_add_u32(8, 8, 18);
+    asm.s_addc_u32(9, 9, 128);
+
+    // x0..x3 pointers: base + k_start * 2, stride = s21 = k * 2
+    asm.s_lshl_b32(18, 37, 1);
+    asm.s_add_u32(4, 4, 18);
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_lshl_b32(21, 13, 1);
+    asm.s_add_u32(28, 4, 21);
+    asm.s_addc_u32(29, 5, 128);
+    asm.s_add_u32(30, 28, 21);
+    asm.s_addc_u32(31, 29, 128);
+    asm.s_add_u32(32, 30, 21);
+    asm.s_addc_u32(33, 31, 128);
+
+    // Per-lane offsets
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(5).unwrap(), 2);
+    asm.v_and_b32(17, src_inline_int(30).unwrap(), 2);
+
+    for r in 0u8..4u8 {
+        asm.v_mov_b32_imm(32 + r, 0);
+    }
+    asm.s_mov_b32_imm(19, 0);
+
+    let loop_top = asm.word_pos();
+    asm.global_load_b64(4, 3, 6, 0);
+    asm.global_load_u16(18, 17, 8, 0);
+    asm.global_load_b128(8, 16, 4, 0);
+    asm.global_load_b128(12, 16, 4, 16);
+    asm.global_load_b128(36, 16, 28, 0);
+    asm.global_load_b128(40, 16, 28, 16);
+    asm.global_load_b128(44, 16, 30, 0);
+    asm.global_load_b128(48, 16, 30, 16);
+    asm.global_load_b128(52, 16, 32, 0);
+    asm.global_load_b128(56, 16, 32, 16);
+    asm.s_add_u32_imm(6, 6, 256);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(8, 8, 32);
+    asm.s_addc_u32(9, 9, 128);
+    for x_s in [4u8, 28u8, 30u8, 32u8] {
+        asm.s_add_u32_imm(x_s, x_s, 1024);
+        asm.s_addc_u32(x_s + 1, x_s + 1, 128);
+    }
+    asm.s_add_u32_imm(19, 19, 512);
+    asm.s_waitcnt_vm0();
+    asm.v_lshlrev_b32(18, src_inline_int(16).unwrap(), 18);
+
+    for w_idx in 0u8..2u8 {
+        let w_reg = 4 + w_idx;
+        for p in 0u8..4u8 {
+            let w_dst = 20 + w_idx * 4 + p;
+            if p == 0 {
+                asm.v_and_b32_imm(w_dst, 0xFF, w_reg);
+            } else {
+                asm.v_bfe_u32(w_dst, src_vgpr(w_reg), p * 8, 8);
+            }
+            asm.v_lshlrev_b32(w_dst, src_inline_int(2).unwrap(), w_dst);
+            asm.ds_load_b32(w_dst, w_dst, 0);
+        }
+    }
+
+    let dot_regs = [19u8, 60u8, 61u8, 62u8];
+    let x_bases = [8u8, 36u8, 44u8, 52u8];
+    for &dr in &dot_regs {
+        asm.v_mov_b32_imm(dr, 0);
+    }
+    asm.s_waitcnt_lgkm0();
+    for i in 0u8..8u8 {
+        for r in 0usize..4usize {
+            asm.v_dot2_f32_bf16(dot_regs[r], 20 + i, x_bases[r] + i, dot_regs[r]);
+        }
+    }
+    for r in 0usize..4usize {
+        asm.v_fma_f32(32 + r as u8, src_vgpr(dot_regs[r]), src_vgpr(18), src_vgpr(32 + r as u8));
+    }
+
+    asm.s_cmp_lt_u32(19, 36);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("int4_m4_sk loop fits i16");
+
+    // Wave32 butterfly sum on v[32..35]
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for r in 0u8..4u8 {
+        let acc = 32 + r;
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(30, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(30), acc);
+    }
+
+    // Lane 0 of each wave writes v[32..35] -> LDS[1024 + wave * 16]
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(16, 14, 4); // wave * 16
+    asm.v_mov_b32(30, src_sgpr(16));
+    asm.ds_store_b128(30, 32, 1024);
+    asm.s_mov_b32(126, 24);
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
+
+    // Only waves with k_slice == 0 (s35 == 0) AND col < n reduce split_k partials and store y[r*n + col]
+    asm.s_mov_b32_imm(16, 0);
+    asm.s_cmp_eq_u32(35, 16);
+    let br_not_leader = asm.s_cbranch_scc0_placeholder();
+    asm.s_cmp_ge_u32(15, 12);
+    let br_col_oob = asm.s_cbranch_scc1_placeholder();
+
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    // Base LDS offset for this local_row: wave * 16 (since k_slice == 0, wave == local_row * split_k)
+    asm.s_lshl_b32(16, 14, 4);
+    asm.v_mov_b32(30, src_sgpr(16));
+    // v[32..35] already holds partial 0; load & accumulate partials 1..split_k
+    for s in 1u16..(split_k as u16) {
+        asm.ds_load_b128(36, 30, 1024 + s * 16);
+        asm.s_waitcnt_lgkm0();
+        for r in 0u8..4u8 {
+            asm.v_add_f32(32 + r, src_vgpr(36 + r), 32 + r);
+        }
+    }
+    asm.s_lshl_b32(25, 15, 2); // col * 4
+    asm.v_mov_b32(30, src_sgpr(25));
+    asm.s_lshl_b32(25, 12, 2); // n * 4
+    for r in 0u8..4u8 {
+        asm.global_store_b32(30, 32 + r, 10, 0);
+        if r < 3 {
+            asm.s_add_u32(10, 10, 25);
+            asm.s_addc_u32(11, 11, 128);
+        }
+    }
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("int4_m4_sk exit fits i16");
+    asm.patch_sopp_branch(br_not_leader, exit_pos).expect("int4_m4_sk leader fits i16");
+    asm.patch_sopp_branch(br_col_oob, exit_pos).expect("int4_m4_sk oob fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact_lds(name, asm, 64, 64, 48, 1280, false, t0)
+}
+
+/// Build a 4-rows/wave (32 rows/WG), 4-token (`M = 4`), `K = 256` INT4 GEMV kernel with 1 KiB LDS
+/// signed-INT4 BF16x2 Byte-LUT + coalesced `global_store_b128` (`qwen4_int4_k256_gemv_m4_r4`):
+/// tailored for `hc.up` `[8192, 256]` (80x/verify step -> 4x fewer x loads, 4x fewer WGs, ZERO K-loop!).
+///
+/// Grid: `wg_x = 256`, `grid_x = ((n + 31) / 32) * 256`, `lds_bytes = 1024`.
+/// Requires `k == 256` and `n % 4 == 0`. Kernarg (64 bytes): identical to `qwen4_int4_k256_gemv_m4`.
+pub fn build_rdna35_int4_k256_gemv_m4_r4_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5]   = x0_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = wq4_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9]   = sc_ptr (u16 BF16)
+    asm.s_load_b64(10, 0, 24); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 32); // s12      = n (mult 4)
+    asm.s_load_b32(13, 0, 40); // s13      = k (256)
+
+    // 1 KiB LDS signed-INT4 BF16x2 Byte-LUT
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+    asm.v_bfe_i32(20, src_vgpr(0), 0, 4);
+    asm.v_cvt_f32_i32(20, src_vgpr(20));
+    asm.v_bfe_i32(21, src_vgpr(0), 4, 4);
+    asm.v_cvt_f32_i32(21, src_vgpr(21));
+    asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20));
+    asm.v_lshlrev_b32(23, src_inline_int(2).unwrap(), 0);
+    asm.ds_store_b32(23, 22, 0);
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
+
+    // col0 = (wgid_x * 8 + wave) * 4 (s15)
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14);
+    asm.s_lshl_b32(15, 15, 2); // s15 = col0
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // wq4 += col0 * 128, sc += col0 * 16
+    asm.s_lshl_b32(16, 15, 7);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_lshl_b32(16, 15, 4);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 128);
+
+    // x0..x3 pointers (stride = 512 B for K=256)
+    asm.s_add_u32_imm(28, 4, 512);
+    asm.s_addc_u32(29, 5, 128);
+    asm.s_add_u32_imm(30, 28, 512);
+    asm.s_addc_u32(31, 29, 128);
+    asm.s_add_u32_imm(32, 30, 512);
+    asm.s_addc_u32(33, 31, 128);
+
+    // Per-lane offsets: v3 = lane*4 (w), v1 = lane*16 (8 BF16s), v0 = (lane>>2)*2 (bf16 sc)
+    asm.v_lshlrev_b32(3, src_inline_int(2).unwrap(), 2);
+    asm.v_lshlrev_b32(1, src_inline_int(4).unwrap(), 2);
+    asm.v_lshrrev_b32(0, src_inline_int(2).unwrap(), 2);
+    asm.v_lshlrev_b32(0, src_inline_int(1).unwrap(), 0);
+
+    // Issue ALL 12 loads (4 x rows + 4 w rows + 4 sc rows) BEFORE ONE single s_waitcnt_vm0()!
+    asm.global_load_b128(8, 1, 4, 0);   // x0: v[8..11]
+    asm.global_load_b128(12, 1, 28, 0); // x1: v[12..15]
+    asm.global_load_b128(16, 1, 30, 0); // x2: v[16..19]
+    asm.global_load_b128(20, 1, 32, 0); // x3: v[20..23]
+    for rr in 0u8..4u8 {
+        asm.global_load_b32(4 + rr, 3, 6, (rr as i16) * 128);
+        asm.global_load_u16(24 + rr, 0, 8, (rr as i16) * 16);
+    }
+    asm.s_waitcnt_vm0();
+
+    // Process 4 output rows rr=0..3 -> accumulators in v[32 + r*4 + rr] (contiguous per token r!)
+    let x_bases = [8u8, 12u8, 16u8, 20u8];
+    let dot_regs = [48u8, 49u8, 50u8, 51u8];
+    for rr in 0u8..4u8 {
+        let w_reg = 4 + rr;
+        let sc_reg = 24 + rr;
+        for p in 0u8..4u8 {
+            let dst = 28 + p;
+            if p == 0 {
+                asm.v_and_b32_imm(dst, 0xFF, w_reg);
+            } else {
+                asm.v_bfe_u32(dst, src_vgpr(w_reg), p * 8, 8);
+            }
+            asm.v_lshlrev_b32(dst, src_inline_int(2).unwrap(), dst);
+            asm.ds_load_b32(dst, dst, 0);
+        }
+        asm.v_lshlrev_b32(sc_reg, src_inline_int(16).unwrap(), sc_reg);
+        for &dr in &dot_regs {
+            asm.v_mov_b32_imm(dr, 0);
+        }
+        asm.s_waitcnt_lgkm0();
+        for p in 0u8..4u8 {
+            for r in 0usize..4usize {
+                asm.v_dot2_f32_bf16(dot_regs[r], 28 + p, x_bases[r] + p, dot_regs[r]);
+            }
+        }
+        for r in 0usize..4usize {
+            asm.v_mul_f32(32 + (r as u8) * 4 + rr, src_vgpr(dot_regs[r]), sc_reg);
+        }
+    }
+
+    // Wave32 butterfly sum on all 16 accumulators v[32..47]
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for acc in 32u8..48u8 {
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(52, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(52), acc);
+    }
+
+    // Lane 0 stores 4 x coalesced global_store_b128 for [col0..col0+4] across r = 0..4!
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2); // col0 * 4
+    asm.v_mov_b32(52, src_sgpr(25));
+    asm.s_lshl_b32(25, 12, 2); // n * 4
+    for r in 0u8..4u8 {
+        asm.global_store_b128(52, 32 + r * 4, 10, 0);
+        if r < 3 {
+            asm.s_add_u32(10, 10, 25);
+            asm.s_addc_u32(11, 11, 128);
+        }
+    }
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("int4_k256_m4_r4 exit fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact_lds(name, asm, 64, 56, 48, 1024, false, t0)
+}
+
+/// Build a 2-rows/wave (`M = 1`, 16 rows/WG) INT4 (`K % 512 == 0`, BF16 scales) decode GEMV kernel
+/// with 1 KiB LDS signed-INT4 BF16x2 Byte-LUT + coalesced `global_store_b64` (`qwen4_int4_gemv_r2`):
+/// tailored for `hot_lm_head` `[65554, 2048]` (3x/verify step) and `lm_head` M=1 prefill tail (32 VGPRs)!
+///
+/// Grid: `wg_x = 256`, `grid_x = ((n + 15) / 16) * 256`, `lds_bytes = 1024`.
+/// Requires `n % 2 == 0` and `k % 512 == 0`. Kernarg (56 bytes): identical to `qwen4_int4_gemv`.
+pub fn build_rdna35_int4_gemv_r2_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5]   = x_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = wq4_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9]   = sc_ptr
+    asm.s_load_b64(10, 0, 24); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 32); // s12      = n (even)
+    asm.s_load_b32(13, 0, 40); // s13      = k (mult 512)
+
+    // 1 KiB LDS signed-INT4 BF16x2 Byte-LUT
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+    asm.v_bfe_i32(20, src_vgpr(0), 0, 4);
+    asm.v_cvt_f32_i32(20, src_vgpr(20));
+    asm.v_bfe_i32(21, src_vgpr(0), 4, 4);
+    asm.v_cvt_f32_i32(21, src_vgpr(21));
+    asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20));
+    asm.v_lshlrev_b32(23, src_inline_int(2).unwrap(), 0);
+    asm.ds_store_b32(23, 22, 0);
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
+
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14);
+    asm.s_lshl_b32(15, 15, 1); // s15 = col0
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+    asm.s_add_u32(28, 6, 18);
+    asm.s_addc_u32(29, 7, 128);
+
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(4).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 17);
+    asm.s_add_u32(30, 8, 18);
+    asm.s_addc_u32(31, 9, 128);
+
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(5).unwrap(), 2);
+    asm.v_and_b32(17, src_inline_int(30).unwrap(), 2);
+
+    asm.v_mov_b32_imm(28, 0); // acc0
+    asm.v_mov_b32_imm(29, 0); // acc1
+    asm.s_mov_b32_imm(19, 0);
+
+    let loop_top = asm.word_pos();
+    asm.global_load_b64(4, 3, 6, 0);
+    asm.global_load_b64(6, 3, 28, 0);
+    asm.global_load_u16(18, 17, 8, 0);
+    asm.global_load_u16(19, 17, 30, 0);
+    asm.global_load_b128(8, 16, 4, 0);
+    asm.global_load_b128(12, 16, 4, 16);
+    asm.s_add_u32_imm(6, 6, 256);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(28, 28, 256);
+    asm.s_addc_u32(29, 29, 128);
+    asm.s_add_u32_imm(8, 8, 32);
+    asm.s_addc_u32(9, 9, 128);
+    asm.s_add_u32_imm(30, 30, 32);
+    asm.s_addc_u32(31, 31, 128);
+    asm.s_add_u32_imm(4, 4, 1024);
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_add_u32_imm(19, 19, 512);
+    asm.s_waitcnt_vm0();
+    asm.v_lshlrev_b32(18, src_inline_int(16).unwrap(), 18);
+    asm.v_lshlrev_b32(19, src_inline_int(16).unwrap(), 19);
+
+    for (w_base, sc_v, acc_v) in [(4u8, 18u8, 28u8), (6u8, 19u8, 29u8)] {
+        for w_idx in 0u8..2u8 {
+            let w_reg = w_base + w_idx;
+            for p in 0u8..4u8 {
+                let dst = 20 + w_idx * 4 + p;
+                if p == 0 {
+                    asm.v_and_b32_imm(dst, 0xFF, w_reg);
+                } else {
+                    asm.v_bfe_u32(dst, src_vgpr(w_reg), p * 8, 8);
+                }
+                asm.v_lshlrev_b32(dst, src_inline_int(2).unwrap(), dst);
+                asm.ds_load_b32(dst, dst, 0);
+            }
+        }
+        asm.v_mov_b32_imm(30, 0);
+        asm.s_waitcnt_lgkm0();
+        for i in 0u8..8u8 {
+            asm.v_dot2_f32_bf16(30, 20 + i, 8 + i, 30);
+        }
+        asm.v_fma_f32(acc_v, src_vgpr(30), src_vgpr(sc_v), src_vgpr(acc_v));
+    }
+
+    asm.s_cmp_lt_u32(19, 13);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("int4_r2 loop fits i16");
+
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for acc in [28u8, 29u8] {
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(30, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(30), acc);
+    }
+
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2);
+    asm.v_mov_b32(30, src_sgpr(25));
+    asm.global_store_b64(30, 28, 10, 0);
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("int4_r2 exit fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact_lds(name, asm, 32, 32, 48, 1024, false, t0)
+}
+
+/// Build GPU-router-driven ONE-dispatch grouped multi-expert NVFP4 MoE `gate_up + SwiGLU` (`N=1024, K=2048`)
+/// kernel (`qwen4_nvfp4_moe_gu_swiglu_grouped_dyn`): identical to `qwen4_nvfp4_moe_gu_swiglu_grouped`
+/// except kernarg `+0x08` is `count_ptr (*const u32)` loaded coherently BEFORE the LDS LUT prologue
+/// for ~5 ns early-exit on unused chunks (zero CPU sync across all 39 post-PLE layers!).
+///
+/// Grid: `wg_x = 256`, `grid_x = max_chunks * 64 * 256`, `lds_bytes = 2048`.
+pub fn build_rdna35_nvfp4_moe_gu_swiglu_grouped_dyn_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0); // s[4:5] = desc_ptr
+    asm.s_load_b64(6, 0, 8); // s[6:7] = count_ptr
+    asm.s_waitcnt_lgkm0();
+
+    asm.v_mov_b32_imm(1, 0);
+    asm.global_load_b32(2, 1, 6, 0);
+    asm.v_mov_b32(1, src_sgpr(2));
+    asm.v_lshrrev_b32(3, src_inline_int(6).unwrap(), 1);
+    asm.v_readfirstlane_b32(16, 3); // s16 = chunk_idx = wgid_x >> 6
+    asm.s_waitcnt_vm0();
+    asm.v_readfirstlane_b32(13, 2); // s13 = n_chunks
+    asm.s_cmp_ge_u32(16, 13);
+    let br_exit0 = asm.s_cbranch_scc1_placeholder();
+    asm.v_and_b32_imm(3, 63, 1);
+    asm.v_readfirstlane_b32(17, 3); // s17 = tile (0..63)
+
+    emit_nvfp4_lds_lut_prologue(&mut asm);
+
+    asm.s_lshl_b32(18, 16, 5);
+    asm.s_lshl_b32(19, 16, 4);
+    asm.s_add_u32(18, 18, 19);
+    asm.v_mov_b32(3, src_sgpr(18));
+    asm.global_load_b128(4, 3, 4, 0);
+    asm.global_load_b128(8, 3, 4, 16);
+    asm.global_load_b128(12, 3, 4, 32);
+
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 17, 3);
+    asm.s_add_u32(15, 15, 14); // s15 = col (0..511)
+    asm.s_waitcnt_vm0();
+
+    asm.v_readfirstlane_b32(6, 4);
+    asm.v_readfirstlane_b32(7, 5);
+    asm.v_readfirstlane_b32(8, 6);
+    asm.v_readfirstlane_b32(9, 7);
+    asm.v_readfirstlane_b32(36, 8);
+    asm.v_readfirstlane_b32(37, 9);
+    asm.v_readfirstlane_b32(10, 10);
+    asm.v_readfirstlane_b32(11, 11);
+    asm.v_readfirstlane_b32(26, 12);
+    asm.v_readfirstlane_b32(27, 13);
+    asm.v_readfirstlane_b32(12, 14);
+
+    asm.s_lshl_b32(16, 15, 11);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_lshl_b32(16, 15, 8);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 128);
+
+    let x_s_pairs = [4u8, 28u8, 30u8, 32u8];
+    for r in 0..4usize {
+        asm.v_bfe_u32(3, src_sgpr(27), (r as u8) * 8, 8);
+        asm.v_readfirstlane_b32(16, 3);
+        asm.s_lshl_b32(17, 16, 12);
+        asm.s_add_u32(x_s_pairs[r], 36, 17);
+        asm.s_addc_u32(x_s_pairs[r] + 1, 37, 128);
+    }
+
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(5).unwrap(), 2);
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    asm.s_mov_b32_imm(13, 2048);
+
+    let mut done_branches = Vec::new();
+    let emit_gu_swiglu_m = |asm: &mut Rdna35Asm, m: usize, done_branches: &mut Vec<usize>| {
+        let x_v_bases = [8u8, 36u8, 44u8, 52u8];
+        for r in 0..m {
+            asm.v_mov_b32_imm(32 + r as u8, 0);
+            asm.v_mov_b32_imm(60 + r as u8, 0);
+        }
+        asm.s_mov_b32_imm(19, 0);
+
+        let loop_top = asm.word_pos();
+        asm.global_load_b64(4, 3, 6, 0);
+        asm.global_load_b64(6, 3, 6, 1024);
+        asm.global_load_u8(18, 2, 8, 0);
+        asm.global_load_u8(19, 2, 8, 128);
+        for r in 0..m {
+            asm.global_load_b128(x_v_bases[r], 16, x_s_pairs[r], 0);
+            asm.global_load_b128(x_v_bases[r] + 4, 16, x_s_pairs[r], 16);
+        }
+        asm.s_add_u32_imm(6, 6, 256);
+        asm.s_addc_u32(7, 7, 128);
+        asm.s_add_u32_imm(8, 8, 32);
+        asm.s_addc_u32(9, 9, 128);
+        for r in 0..m {
+            asm.s_add_u32_imm(x_s_pairs[r], x_s_pairs[r], 1024);
+            asm.s_addc_u32(x_s_pairs[r] + 1, x_s_pairs[r] + 1, 128);
+        }
+        asm.s_add_u32_imm(19, 19, 512);
+        asm.s_waitcnt_vm0();
+
+        for (w_base, sc_v, acc_base) in [(4u8, 18u8, 32u8), (6u8, 19u8, 60u8)] {
+            for w_idx in 0u8..2u8 {
+                let w_reg = w_base + w_idx;
+                for p in 0u8..4u8 {
+                    let dst = 20 + w_idx * 4 + p;
+                    if p == 0 {
+                        asm.v_and_b32_imm(dst, 0xFF, w_reg);
+                    } else {
+                        asm.v_bfe_u32(dst, src_vgpr(w_reg), p * 8, 8);
+                    }
+                    asm.v_lshlrev_b32(dst, src_inline_int(2).unwrap(), dst);
+                    asm.ds_load_b32(dst, dst, 0);
+                }
+            }
+            asm.v_lshlrev_b32(sc_v, src_inline_int(2).unwrap(), sc_v);
+            asm.ds_load_b32(sc_v, sc_v, 1024);
+            for r in 0..m {
+                asm.v_mov_b32_imm(28 + r as u8, 0);
+            }
+            asm.s_waitcnt_lgkm0();
+
+            for i in 0u8..8u8 {
+                for r in 0..m {
+                    asm.v_dot2_f32_bf16(28 + r as u8, 20 + i, x_v_bases[r] + i, 28 + r as u8);
+                }
+            }
+            for r in 0..m {
+                asm.v_fma_f32(
+                    acc_base + r as u8,
+                    src_vgpr(28 + r as u8),
+                    src_vgpr(sc_v),
+                    src_vgpr(acc_base + r as u8),
+                );
+            }
+        }
+
+        asm.s_cmp_lt_u32(19, 13);
+        let br_loop = asm.s_cbranch_scc1_placeholder();
+        asm.patch_sopp_branch(br_loop, loop_top).expect("gu_swi_dyn loop fits i16");
+
+        for r in 0..m {
+            for acc in [32 + r as u8, 60 + r as u8] {
+                asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+                asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+                asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+                asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+                asm.v_permlanex16_b32(27, acc, 22, 23);
+                asm.v_add_f32(acc, src_vgpr(27), acc);
+                asm.v_mul_f32(acc, src_sgpr(26), acc);
+            }
+        }
+
+        asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+        asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+        asm.s_mov_b32_imm(16, (-1.442_695_04f32).to_bits());
+        asm.s_mov_b32_imm(17, (-126.0f32).to_bits());
+        asm.s_mov_b32_imm(18, (126.0f32).to_bits());
+        asm.s_mov_b32_imm(20, 0x7FFF);
+        asm.s_mov_b32_imm(21, 0xFFFF_0000);
+        asm.s_lshl_b32(25, 15, 1);
+        asm.v_mov_b32(28, src_sgpr(25));
+        for r in 0..m {
+            asm.v_mov_b32(20, src_vgpr(32 + r as u8));
+            asm.v_mov_b32(21, src_vgpr(60 + r as u8));
+            emit_bf16_rne(asm, 20, 22, 20, 21);
+            emit_bf16_rne(asm, 21, 22, 20, 21);
+            emit_sigmoid_hw(asm, 20, 23, 16, 17, 18);
+            asm.v_mul_f32(20, src_vgpr(20), 23);
+            asm.v_mul_f32(20, src_vgpr(20), 21);
+            emit_bf16_rne(asm, 20, 22, 20, 21);
+            asm.v_lshrrev_b32(20, src_inline_int(16).unwrap(), 20);
+            asm.global_store_b16(28, 20, 10, 0);
+            if r + 1 < m {
+                asm.s_add_u32_imm(10, 10, 1024);
+                asm.s_addc_u32(11, 11, 128);
+            }
+        }
+        asm.s_waitcnt_all();
+        done_branches.push(asm.s_branch_placeholder());
+    };
+
+    asm.s_mov_b32_imm(16, 1);
+    asm.s_cmp_eq_u32(12, 16);
+    let br_not1 = asm.s_cbranch_scc0_placeholder();
+    emit_gu_swiglu_m(&mut asm, 1, &mut done_branches);
+    let lbl_c2 = asm.word_pos();
+    asm.patch_sopp_branch(br_not1, lbl_c2).expect("gu_swi_dyn br_not1 fits i16");
+
+    asm.s_mov_b32_imm(16, 2);
+    asm.s_cmp_eq_u32(12, 16);
+    let br_not2 = asm.s_cbranch_scc0_placeholder();
+    emit_gu_swiglu_m(&mut asm, 2, &mut done_branches);
+    let lbl_c3 = asm.word_pos();
+    asm.patch_sopp_branch(br_not2, lbl_c3).expect("gu_swi_dyn br_not2 fits i16");
+
+    asm.s_mov_b32_imm(16, 3);
+    asm.s_cmp_eq_u32(12, 16);
+    let br_not3 = asm.s_cbranch_scc0_placeholder();
+    emit_gu_swiglu_m(&mut asm, 3, &mut done_branches);
+    let lbl_c4 = asm.word_pos();
+    asm.patch_sopp_branch(br_not3, lbl_c4).expect("gu_swi_dyn br_not3 fits i16");
+
+    emit_gu_swiglu_m(&mut asm, 4, &mut done_branches);
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit0, exit_pos).expect("gu_swi_dyn exit0 fits i16");
+    for br in done_branches {
+        asm.patch_sopp_branch(br, exit_pos).expect("gu_swi_dyn done fits i16");
+    }
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact_lds(name, asm, 32, 64, 48, 2048, false, t0)
+}
+
+/// Build GPU-fused batched Argmax + Runner-Up kernel (`qwen4_argmax_top2_m`):
+/// scans `[m, vocab]` FP32 logits directly in GPU L2/MALL (eliminating 4.8 MB CPU GTT scan/step!)
+/// and writes `m` x 16-byte `[best_id: u32, ru_id: u32, best_val: f32, ru_val: f32]` records.
+///
+/// Grid: `wg_x = 256` (8 Wave32s, 1 WG per row), `grid_x = m * 256`, `lds_bytes = 256`.
+/// Kernarg (32 bytes):
+///   +0x00: logits_ptr (*const f32, [m, vocab])
+///   +0x08: out_ptr    (*mut u32,   [m, 4])
+///   +0x10: vocab      (u32)
+///   +0x14: m          (u32)
+pub fn build_rdna35_argmax_top2_m_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5] = logits_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7] = out_ptr
+    asm.s_load_b32(8, 0, 16);  // s8     = vocab
+    asm.s_load_b32(9, 0, 20);  // s9     = m
+    asm.s_waitcnt_lgkm0();
+
+    // row = wgid_x (s2)
+    asm.s_cmp_ge_u32(2, 9);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // logits_row = logits_ptr + row * vocab * 4
+    asm.s_mul_i32(10, 2, 8);
+    asm.s_mul_hi_u32(11, 2, 8);
+    asm.s_lshl_b64(10, 10, 2);
+    asm.s_add_u32(4, 4, 10);
+    asm.s_addc_u32(5, 5, 11);
+
+    // out_row = out_ptr + row * 16
+    asm.s_lshl_b32(10, 2, 4);
+    asm.s_add_u32(6, 6, 10);
+    asm.s_addc_u32(7, 7, 128);
+
+    // v1 = wave (0..7), v2 = lane (0..31)
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+
+    // Initialize local top-2: v10 = best_val (-inf), v11 = best_id (0), v12 = ru_val (-inf), v13 = ru_id (0)
+    asm.v_mov_b32_imm(10, 0xFF80_0000); // -inf
+    asm.v_mov_b32_imm(11, 0);
+    asm.v_mov_b32_imm(12, 0xFF80_0000); // -inf
+    asm.v_mov_b32_imm(13, 0);
+
+    // Main coalesced vectorized scan: 4 elements/thread/iter = 1024 elements/WG/iter!
+    // s12 = vocab & !1023 (full 1024-elem chunks)
+    asm.s_mov_b32_imm(12, !1023u32);
+    asm.v_mov_b32(3, src_sgpr(8));
+    asm.v_and_b32(3, src_sgpr(12), 3);
+    asm.v_readfirstlane_b32(12, 3); // s12 = vec_end
+
+    // v3 = tid * 4 (element idx), v4 = tid * 16 (byte off)
+    asm.v_lshlrev_b32(3, src_inline_int(2).unwrap(), 0);
+    asm.v_lshlrev_b32(4, src_inline_int(4).unwrap(), 0);
+    asm.s_mov_b32_imm(13, 0); // s13 = base = 0
+    asm.s_cmp_lt_u32(13, 12);
+    let br_skip_vec = asm.s_cbranch_scc0_placeholder();
+
+    let loop_vec = asm.word_pos();
+    asm.global_load_b128(16, 4, 4, 0);
+    asm.s_add_u32_imm(4, 4, 4096);
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_waitcnt_vm0();
+    for k in 0u8..4u8 {
+        let val_v = 16 + k;
+        let id_v = 20u8;
+        if k == 0 {
+            asm.v_mov_b32(id_v, src_vgpr(3));
+        } else {
+            asm.v_add_nc_u32(id_v, src_inline_int(k as i32).unwrap(), 3);
+        }
+        // Strict gt for best: if val > best -> ru = best; best = val; else if val > ru -> ru = val
+        asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(val_v), src_vgpr(10));
+        asm.v_cndmask_b32(12, src_vgpr(12), src_vgpr(10), SRC_VCC_LO as u8);
+        asm.v_cndmask_b32(13, src_vgpr(13), src_vgpr(11), SRC_VCC_LO as u8);
+        asm.v_cndmask_b32(10, src_vgpr(10), src_vgpr(val_v), SRC_VCC_LO as u8);
+        asm.v_cndmask_b32(11, src_vgpr(11), src_vgpr(id_v), SRC_VCC_LO as u8);
+        // Else if val > ru AND id != best_id
+        asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(val_v), src_vgpr(12));
+        asm.v_cmp_eq_u32(18, src_vgpr(id_v), src_vgpr(11)); // s18 = (id == best_id)
+        asm.v_cndmask_b32(21, src_vgpr(12), src_vgpr(val_v), SRC_VCC_LO as u8);
+        asm.v_cndmask_b32(22, src_vgpr(13), src_vgpr(id_v), SRC_VCC_LO as u8);
+        asm.v_cndmask_b32(12, src_vgpr(21), src_vgpr(12), 18);
+        asm.v_cndmask_b32(13, src_vgpr(22), src_vgpr(13), 18);
+    }
+    // Advance v3 += 1024, s13 += 1024
+    asm.s_mov_b32_imm(16, 1024);
+    asm.v_add_nc_u32(3, src_sgpr(16), 3);
+    asm.s_add_u32_imm(13, 13, 1024);
+    asm.s_cmp_lt_u32(13, 12);
+    let br_vec = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_vec, loop_vec).expect("argmax vec loop fits i16");
+
+    // Tail elements: s13 .. vocab (stride 256 per iter, 1 elem/thread)
+    let lbl_tail = asm.word_pos();
+    asm.patch_sopp_branch(br_skip_vec, lbl_tail).expect("argmax skip_vec fits i16");
+    // v3 = s13 + tid
+    asm.v_add_nc_u32(3, src_sgpr(13), 0);
+    let loop_tail = asm.word_pos();
+    asm.s_cmp_lt_u32(13, 8);
+    let br_tail_done = asm.s_cbranch_scc0_placeholder();
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(3), src_sgpr(8));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.v_lshlrev_b32(4, src_inline_int(2).unwrap(), 0); // tid * 4
+    asm.global_load_b32(16, 4, 4, 0);
+    asm.s_waitcnt_vm0();
+    asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(16), src_vgpr(10));
+    asm.v_cndmask_b32(12, src_vgpr(12), src_vgpr(10), SRC_VCC_LO as u8);
+    asm.v_cndmask_b32(13, src_vgpr(13), src_vgpr(11), SRC_VCC_LO as u8);
+    asm.v_cndmask_b32(10, src_vgpr(10), src_vgpr(16), SRC_VCC_LO as u8);
+    asm.v_cndmask_b32(11, src_vgpr(11), src_vgpr(3), SRC_VCC_LO as u8);
+    asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(16), src_vgpr(12));
+    asm.v_cmp_eq_u32(18, src_vgpr(3), src_vgpr(11));
+    asm.v_cndmask_b32(21, src_vgpr(12), src_vgpr(16), SRC_VCC_LO as u8);
+    asm.v_cndmask_b32(22, src_vgpr(13), src_vgpr(3), SRC_VCC_LO as u8);
+    asm.v_cndmask_b32(12, src_vgpr(21), src_vgpr(12), 18);
+    asm.v_cndmask_b32(13, src_vgpr(22), src_vgpr(13), 18);
+    asm.s_mov_b32(126, 24);
+    asm.s_add_u32_imm(4, 4, 1024);
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_mov_b32_imm(16, 256);
+    asm.v_add_nc_u32(3, src_sgpr(16), 3);
+    asm.s_add_u32_imm(13, 13, 256);
+    let br_tail = asm.s_branch_placeholder();
+    asm.patch_sopp_branch(br_tail, loop_tail).expect("argmax tail loop fits i16");
+
+    let lbl_reduce = asm.word_pos();
+    asm.patch_sopp_branch(br_tail_done, lbl_reduce).expect("argmax tail_done fits i16");
+
+    // Wave32 Top-2 reduction using Wave32 DPP v_max_f32_dpp!
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    // 1. Find wave best across v10
+    asm.v_mov_b32(16, src_vgpr(10));
+    asm.v_max_f32_dpp(16, 16, 16, 0x00B1);
+    asm.v_max_f32_dpp(16, 16, 16, 0x004E);
+    asm.v_max_f32_dpp(16, 16, 16, 0x0164);
+    asm.v_max_f32_dpp(16, 16, 16, 0x0168);
+    asm.v_permlanex16_b32(17, 16, 22, 23);
+    asm.v_max_f32(16, src_vgpr(17), 16); // v16 = wave_best_val
+    // Winner lane = lowest lane with v10 == wave_best_val (if multiple, lowest id wins -> check exact id? Since tid*4 increases with lane, lowest lane has lowest id!)
+    asm.v_cmp_eq_f32(SRC_VCC_LO as u8, src_vgpr(10), src_vgpr(16));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.v_readfirstlane_b32(20, 11); // s20 = wave_best_id
+    asm.v_readfirstlane_b32(21, 10); // s21 = wave_best_val
+    asm.s_mov_b32(126, 24);
+    // Replace winner's v10 with its own v12 (ru) so runner-up across all 32 lanes is max(v10_adjusted)!
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_vgpr(11), src_sgpr(20));
+    asm.v_cndmask_b32(10, src_vgpr(10), src_vgpr(12), SRC_VCC_LO as u8);
+    asm.v_cndmask_b32(11, src_vgpr(11), src_vgpr(13), SRC_VCC_LO as u8);
+    // 2. Find wave runner-up across updated v10
+    asm.v_mov_b32(16, src_vgpr(10));
+    asm.v_max_f32_dpp(16, 16, 16, 0x00B1);
+    asm.v_max_f32_dpp(16, 16, 16, 0x004E);
+    asm.v_max_f32_dpp(16, 16, 16, 0x0164);
+    asm.v_max_f32_dpp(16, 16, 16, 0x0168);
+    asm.v_permlanex16_b32(17, 16, 22, 23);
+    asm.v_max_f32(16, src_vgpr(17), 16); // v16 = wave_ru_val
+    asm.v_cmp_eq_f32(SRC_VCC_LO as u8, src_vgpr(10), src_vgpr(16));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.v_readfirstlane_b32(26, 11); // s26 = wave_ru_id
+    asm.v_readfirstlane_b32(27, 10); // s27 = wave_ru_val
+    asm.s_mov_b32(126, 24);
+
+    // Lane 0 of each of 8 waves writes [best_id, ru_id, best_val, ru_val] -> LDS[wave * 16]
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.v_mov_b32(16, src_sgpr(20));
+    asm.v_mov_b32(17, src_sgpr(26));
+    asm.v_mov_b32(18, src_sgpr(21));
+    asm.v_mov_b32(19, src_sgpr(27));
+    asm.s_lshl_b32(16, 14, 4);
+    asm.v_mov_b32(20, src_sgpr(16));
+    asm.ds_store_b128(20, 16, 0);
+    asm.s_mov_b32(126, 24);
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
+
+    // Wave 0 Lane 0 reduces all 8 waves' (best, ru) -> stores 16 B to out_row!
+    asm.s_mov_b32_imm(16, 0);
+    asm.s_cmp_eq_u32(14, 16);
+    let br_not_w0 = asm.s_cbranch_scc0_placeholder();
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.v_mov_b32_imm(10, 0xFF80_0000); // g_best_val
+    asm.v_mov_b32_imm(11, 0);           // g_best_id
+    asm.v_mov_b32_imm(12, 0xFF80_0000); // g_ru_val
+    asm.v_mov_b32_imm(13, 0);           // g_ru_id
+    asm.v_mov_b32_imm(20, 0);
+    for w in 0u16..8u16 {
+        asm.ds_load_b128(16, 20, w * 16); // v16=bid, v17=ruid, v18=bval, v19=ruval
+        asm.s_waitcnt_lgkm0();
+        for (val_v, id_v) in [(18u8, 16u8), (19u8, 17u8)] {
+            asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(val_v), src_vgpr(10));
+            asm.v_cndmask_b32(12, src_vgpr(12), src_vgpr(10), SRC_VCC_LO as u8);
+            asm.v_cndmask_b32(13, src_vgpr(13), src_vgpr(11), SRC_VCC_LO as u8);
+            asm.v_cndmask_b32(10, src_vgpr(10), src_vgpr(val_v), SRC_VCC_LO as u8);
+            asm.v_cndmask_b32(11, src_vgpr(11), src_vgpr(id_v), SRC_VCC_LO as u8);
+            asm.v_cmp_gt_f32(SRC_VCC_LO as u8, src_vgpr(val_v), src_vgpr(12));
+            asm.v_cmp_eq_u32(18, src_vgpr(id_v), src_vgpr(11));
+            asm.v_cndmask_b32(21, src_vgpr(12), src_vgpr(val_v), SRC_VCC_LO as u8);
+            asm.v_cndmask_b32(22, src_vgpr(13), src_vgpr(id_v), SRC_VCC_LO as u8);
+            asm.v_cndmask_b32(12, src_vgpr(21), src_vgpr(12), 18);
+            asm.v_cndmask_b32(13, src_vgpr(22), src_vgpr(13), 18);
+        }
+    }
+    asm.v_mov_b32(16, src_vgpr(11)); // best_id
+    asm.v_mov_b32(17, src_vgpr(13)); // ru_id
+    asm.v_mov_b32(18, src_vgpr(10)); // best_val
+    asm.v_mov_b32(19, src_vgpr(12)); // ru_val
+    asm.v_mov_b32_imm(20, 0);
+    asm.global_store_b128(20, 16, 6, 0);
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("argmax exit fits i16");
+    asm.patch_sopp_branch(br_not_w0, exit_pos).expect("argmax not_w0 fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact_lds(name, asm, 32, 32, 32, 256, false, t0)
 }
 
 #[cfg(test)]
@@ -7344,6 +8296,12 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
         let router_topk = build_rdna35_router_topk_m_kernel("qwen4_router_topk_m");
         let hc_comb_rms = build_rdna35_hc_combine_rmsnorm_m_kernel("qwen4_hc_combine_rmsnorm_m");
         let hc_up_silu_m4 = build_rdna35_hc_up_silu_m4_kernel("qwen4_hc_up_silu_m4");
+        let int4_m4_sk4 = build_rdna35_int4_gemv_m4_sk_kernel("qwen4_int4_gemv_m4_sk4", 4);
+        let int4_m4_sk8 = build_rdna35_int4_gemv_m4_sk_kernel("qwen4_int4_gemv_m4_sk8", 8);
+        let int4_k256_m4_r4 = build_rdna35_int4_k256_gemv_m4_r4_kernel("qwen4_int4_k256_gemv_m4_r4");
+        let int4_r2 = build_rdna35_int4_gemv_r2_kernel("qwen4_int4_gemv_r2");
+        let nvfp4_gu_swi_dyn = build_rdna35_nvfp4_moe_gu_swiglu_grouped_dyn_kernel("qwen4_nvfp4_moe_gu_swiglu_grouped_dyn");
+        let argmax_top2_m = build_rdna35_argmax_top2_m_kernel("qwen4_argmax_top2_m");
         for a in [
             &gemv, &wmma, &wmma_lds, &mxfp8, &int4, &int4_k256, &int4_m4, &int4_k256_m4, &bf16_m4,
             &nvfp4, &nvfp4_m2, &nvfp4_m4, &gdn_ssm, &hc_rms, &hc_silu, &hc_coll, &hc_comb,
@@ -7351,6 +8309,7 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
             &int4_m4_r2, &nvfp4_gu_grp, &nvfp4_dn_grp, &gdn_conv_m, &gdn_prep_m, &gdn_post_m,
             &qsa_rope_kv, &qsa_gqa, &nvfp4_gu_swi, &nvfp4_dn_dyn, &router_topk,
             &hc_comb_rms, &hc_up_silu_m4,
+            &int4_m4_sk4, &int4_m4_sk8, &int4_k256_m4_r4, &int4_r2, &nvfp4_gu_swi_dyn, &argmax_top2_m,
         ] {
             assert!(a.external_tools_invoked.is_empty());
             assert_eq!(*a.instruction_words.last().unwrap(), 0xBFB0_0000);
@@ -7461,6 +8420,12 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
                 ("router_topk", &router_topk, &["global_load_b128", "v_max_f32", "v_exp_f32", "v_cmp_gt_f32", "ds_store_b32", "global_store_b128", "s_endpgm"][..]),
                 ("hc_comb_rms", &hc_comb_rms, &["global_load_b128", "v_dot2_f32_bf16", "v_rsq_f32", "global_store_b128", "global_store_b64", "s_endpgm"][..]),
                 ("hc_up_silu_m4", &hc_up_silu_m4, &["ds_store_b32", "ds_load_b32", "global_load_u16", "v_exp_f32", "v_dot2_f32_bf16", "s_endpgm"][..]),
+                ("int4_m4_sk4", &int4_m4_sk4, &["ds_store_b32", "ds_store_b128", "ds_load_b128", "v_dot2_f32_bf16", "s_endpgm"][..]),
+                ("int4_m4_sk8", &int4_m4_sk8, &["ds_store_b32", "ds_store_b128", "ds_load_b128", "v_dot2_f32_bf16", "s_endpgm"][..]),
+                ("int4_k256_m4_r4", &int4_k256_m4_r4, &["ds_store_b32", "ds_load_b32", "v_dot2_f32_bf16", "global_store_b128", "s_endpgm"][..]),
+                ("int4_r2", &int4_r2, &["ds_store_b32", "ds_load_b32", "v_dot2_f32_bf16", "global_store_b64", "s_endpgm"][..]),
+                ("nvfp4_gu_swi_dyn", &nvfp4_gu_swi_dyn, &["ds_store_b32", "ds_load_b32", "v_dot2_f32_bf16", "v_exp_f32", "global_store_b16", "s_endpgm"][..]),
+                ("argmax_top2_m", &argmax_top2_m, &["global_load_b128", "v_max_f32_dpp", "v_cmp_eq_f32", "ds_store_b128", "global_store_b128", "s_endpgm"][..]),
                 (
                     "nvfp4",
                     &nvfp4,
