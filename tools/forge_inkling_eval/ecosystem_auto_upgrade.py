@@ -170,6 +170,10 @@ def default_runner(argv: list[str], cwd: str | None = None,
     missing = [d for d in CARGO_BIN_DIRS if d not in path.split(os.pathsep)]
     if missing:
         full_env["PATH"] = os.pathsep.join(missing + ([path] if path else []))
+    # Inside PrivateTmp=yes systemd units, auto-spawning sccache orphans a daemon whose
+    # private /tmp gets unmounted on unit exit, breaking subsequent host cargo builds.
+    if full_env.get("INVOCATION_ID") and "RUSTC_WRAPPER" not in full_env:
+        full_env["RUSTC_WRAPPER"] = ""
     try:
         p = subprocess.run(argv, cwd=cwd, env=full_env, capture_output=True,
                            text=True, timeout=timeout)

@@ -1002,6 +1002,14 @@ class TestCereMath(Base):
             self.assertFalse(ok)
             self.assertEqual(info["status"], "failed_wrong_acc")
 
+    def test_default_runner_disables_rustc_wrapper_inside_systemd_private_tmp(self):
+        res = eau.default_runner(
+            [sys.executable, "-c", "import os; print(repr(os.environ.get('RUSTC_WRAPPER')))"],
+            env={"INVOCATION_ID": "test-systemd-unit-id"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stdout"].strip(), "''")
+
 
 if __name__ == "__main__":
     unittest.main()
