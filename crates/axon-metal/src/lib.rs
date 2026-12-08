@@ -685,5 +685,24 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
         for tok in ["s_sum[4]", "ld.global.v4.f32", "st.global.v4.f32", "rsqrt.approx.f32", "L_V4_LARGE:", "L_SCALAR:"] {
             assert!(rms_v4.ptx_text.contains(tok), "rmsnorm_v4 missing `{tok}`");
         }
+        // Wave-4A backward & optimizer v4 kernels
+        let swi_bwd = emit_sm120_ai_kernel_ptx("swiglu_bwd_v4", 4, 1).expect("emit swiglu_bwd_v4");
+        assert_eq!(swi_bwd.kernels, vec!["fused_swiglu_bwd_v4_sm120".to_string()]);
+        assert_eq!(swi_bwd.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_swiglu_bwd_v4", 4, 1).unwrap().ptx_sha256);
+        for tok in ["ld.global.v4.f32", "st.global.v4.f32", "ex2.approx.f32", "L_TAIL_LOOP:", "L_SCALAR:"] {
+            assert!(swi_bwd.ptx_text.contains(tok), "swiglu_bwd_v4 missing `{tok}`");
+        }
+        let rms_bwd = emit_sm120_ai_kernel_ptx("rmsnorm_bwd_v4", 4, 1).expect("emit rmsnorm_bwd_v4");
+        assert_eq!(rms_bwd.kernels, vec!["fused_rmsnorm_bwd_v4_sm120".to_string()]);
+        assert_eq!(rms_bwd.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_rmsnorm_bwd_v4", 4, 1).unwrap().ptx_sha256);
+        for tok in ["s_x2[4]", "s_gwx[4]", "red.global.add.f32", "L_REG_FLUSH_DW:", "L_LARGE_ROW:", "L_SCALAR_ROW:"] {
+            assert!(rms_bwd.ptx_text.contains(tok), "rmsnorm_bwd_v4 missing `{tok}`");
+        }
+        let adamw = emit_sm120_ai_kernel_ptx("adamw_v4", 4, 1).expect("emit adamw_v4");
+        assert_eq!(adamw.kernels, vec!["fused_adamw_v4_sm120".to_string()]);
+        assert_eq!(adamw.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_adamw_v4", 4, 1).unwrap().ptx_sha256);
+        for tok in ["ld.global.v4.f32", "st.global.v4.f32", "sqrt.approx.f32", "param_bc1_inv", "L_TAIL_LOOP:", "L_SCALAR:"] {
+            assert!(adamw.ptx_text.contains(tok), "adamw_v4 missing `{tok}`");
+        }
     }
 }

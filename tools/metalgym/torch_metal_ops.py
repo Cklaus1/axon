@@ -162,14 +162,41 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             x_c, w_c = ctx.saved_tensors
             if x_c.numel() == 0:
                 return torch.empty_like(grad_out), torch.zeros_like(w_c, dtype=grad_out.dtype), None
-            eps = ctx.eps
-            go = grad_out.float()
-            inv_rms = torch.rsqrt(x_c.pow(2).mean(dim=-1, keepdim=True) + eps)
-            x_norm = x_c * inv_rms
-            grad_w = (go * x_norm).reshape(-1, x_c.shape[-1]).sum(dim=0)
-            go_w = go * w_c
-            mean_dot = (go_w * x_norm).mean(dim=-1, keepdim=True)
-            grad_x = (go_w - x_norm * mean_dot) * inv_rms
+            go = grad_out if (grad_out.dtype == torch.float32 and grad_out.is_contiguous()) else grad_out.contiguous().float()
+            dim = x_c.shape[-1]
+            rows = x_c.numel() // dim
+            grad_x = torch.empty_like(x_c)
+            grad_w = torch.zeros_like(w_c)
+            cache = _get_cache()
+            fn = cache.get_fn("rmsnorm_bwd_v4")
+            stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+            grid_x = min(rows, 256)
+            c_go = ctypes.c_uint64(go.data_ptr())
+            c_x = ctypes.c_uint64(x_c.data_ptr())
+            c_w = ctypes.c_uint64(w_c.data_ptr())
+            c_dx = ctypes.c_uint64(grad_x.data_ptr())
+            c_dw = ctypes.c_uint64(grad_w.data_ptr())
+            c_rows = ctypes.c_uint32(rows)
+            c_dim = ctypes.c_uint32(dim)
+            c_eps = ctypes.c_float(float(ctx.eps))
+            cache.launch_1d(
+                fn,
+                grid_x,
+                128,
+                stream,
+                [
+                    ctypes.cast(ctypes.byref(c_go), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_w), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_dx), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_dw), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_rows), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                ],
+            )
+            if grad_out.dtype == torch.float32:
+                return grad_x, grad_w, None
             return grad_x.to(dtype=grad_out.dtype), grad_w.to(dtype=grad_out.dtype), None
 
     class _MetalRMSNormNoWeightFn(torch.autograd.Function):
@@ -314,13 +341,41 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
         @staticmethod
         def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any]:
             g_c, u_c = ctx.saved_tensors
-            if g_c.numel() == 0:
+            n = g_c.numel()
+            if n == 0:
                 return torch.empty_like(grad_out), torch.empty_like(grad_out)
-            go = grad_out.float()
-            sig = torch.sigmoid(g_c)
-            silu = g_c * sig
-            grad_up = go * silu
-            grad_gate = go * u_c * (sig + silu * (1.0 - sig))
+            go = grad_out if (grad_out.dtype == torch.float32 and grad_out.is_contiguous()) else grad_out.contiguous().float()
+            grad_gate = torch.empty_like(g_c)
+            grad_up = torch.empty_like(u_c)
+            cache = _get_cache()
+            fn = cache.get_fn("swiglu_bwd_v4")
+            stream = int(torch.cuda.current_stream(g_c.device).cuda_stream)
+            go_p, g_p, u_p, dg_p, du_p = go.data_ptr(), g_c.data_ptr(), u_c.data_ptr(), grad_gate.data_ptr(), grad_up.data_ptr()
+            aligned = ((go_p | g_p | u_p | dg_p | du_p) & 15) == 0
+            block_x = 256
+            grid_x = max(1, ((n // 4) + block_x - 1) // block_x) if aligned else (n + block_x - 1) // block_x
+            c_go = ctypes.c_uint64(go_p)
+            c_g = ctypes.c_uint64(g_p)
+            c_u = ctypes.c_uint64(u_p)
+            c_dg = ctypes.c_uint64(dg_p)
+            c_du = ctypes.c_uint64(du_p)
+            c_n = ctypes.c_uint64(n)
+            cache.launch_1d(
+                fn,
+                grid_x,
+                block_x,
+                stream,
+                [
+                    ctypes.cast(ctypes.byref(c_go), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_u), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_dg), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_du), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_n), ctypes.c_void_p),
+                ],
+            )
+            if grad_out.dtype == torch.float32:
+                return grad_gate, grad_up
             return grad_gate.to(dtype=grad_out.dtype), grad_up.to(dtype=grad_out.dtype)
 
     class _MetalCrossEntropyFn(torch.autograd.Function):
@@ -455,6 +510,113 @@ def metal_cross_entropy(logits: Any, targets: Any, *, ignore_index: int = -100, 
     return per_tok.sum() / valid.to(dtype=per_tok.dtype)
 
 
+class MetalAdamW:
+    """Wave-4A Zero-LLVM Blackwell sm_120 128-bit `v4` Fused Decoupled AdamW Optimizer (GPU 0 ONLY).
+
+    Updates `(param, exp_avg, exp_avg_sq)` in-place in ONE single `fused_adamw_v4_sm120` kernel launch
+    per FP32 contiguous parameter tensor (matching `torch.optim.AdamW` mathematically, `WrongAcc == 0`).
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        metal_bin: str | None = None,
+    ) -> None:
+        self.params = list(params)
+        self.lr = float(lr)
+        self.beta1 = float(betas[0])
+        self.beta2 = float(betas[1])
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.metal_bin = metal_bin
+        self.state: dict[int, dict[str, Any]] = {}
+        self._step_count = 0
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for p in self.params:
+            if set_to_none:
+                p.grad = None
+            elif p.grad is not None:
+                p.grad.zero_()
+
+    def step(self) -> None:
+        import math  # noqa: PLC0415
+        import torch  # noqa: PLC0415
+
+        self._step_count += 1
+        bc1_inv = 1.0 / (1.0 - (self.beta1 ** self._step_count))
+        bc2_sqrt_inv = 1.0 / math.sqrt(1.0 - (self.beta2 ** self._step_count))
+        cache = _get_cache(self.metal_bin)
+        fn = cache.get_fn("adamw_v4")
+
+        c_lr = ctypes.c_float(self.lr)
+        c_b1 = ctypes.c_float(self.beta1)
+        c_b2 = ctypes.c_float(self.beta2)
+        c_eps = ctypes.c_float(self.eps)
+        c_wd = ctypes.c_float(self.weight_decay)
+        c_bc1i = ctypes.c_float(bc1_inv)
+        c_bc2si = ctypes.c_float(bc2_sqrt_inv)
+        block_x = 256
+
+        with torch.no_grad():
+            for p in self.params:
+                g = p.grad
+                if g is None:
+                    continue
+                _assert_gpu0_tensor(p, "param")
+                _assert_gpu0_tensor(g, "grad")
+                n = p.numel()
+                if n == 0:
+                    continue
+                pid = id(p)
+                st = self.state.get(pid)
+                if st is None:
+                    st = {
+                        "exp_avg": torch.zeros_like(p, dtype=torch.float32),
+                        "exp_avg_sq": torch.zeros_like(p, dtype=torch.float32),
+                    }
+                    self.state[pid] = st
+                m_buf = st["exp_avg"]
+                v_buf = st["exp_avg_sq"]
+                g_c = g if (g.dtype == torch.float32 and g.is_contiguous()) else g.contiguous().float()
+                p_c = p if (p.dtype == torch.float32 and p.is_contiguous()) else p.contiguous().float()
+                p_ptr, g_ptr, m_ptr, v_ptr = p_c.data_ptr(), g_c.data_ptr(), m_buf.data_ptr(), v_buf.data_ptr()
+                aligned = ((p_ptr | g_ptr | m_ptr | v_ptr) & 15) == 0
+                grid_x = max(1, ((n // 4) + block_x - 1) // block_x) if aligned else (n + block_x - 1) // block_x
+                stream = int(torch.cuda.current_stream(p_c.device).cuda_stream)
+                c_p = ctypes.c_uint64(p_ptr)
+                c_g = ctypes.c_uint64(g_ptr)
+                c_m = ctypes.c_uint64(m_ptr)
+                c_v = ctypes.c_uint64(v_ptr)
+                c_n = ctypes.c_uint64(n)
+                cache.launch_1d(
+                    fn,
+                    grid_x,
+                    block_x,
+                    stream,
+                    [
+                        ctypes.cast(ctypes.byref(c_p), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_m), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_n), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_lr), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_b1), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_b2), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_wd), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_bc1i), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_bc2si), ctypes.c_void_p),
+                    ],
+                )
+                if p_c is not p:
+                    p.copy_(p_c)
+
+
 def self_test(metal_bin: str | None = None) -> dict[str, Any]:
     import torch  # noqa: PLC0415
     import torch.nn.functional as F  # noqa: PLC0415
@@ -559,6 +721,22 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
     F.cross_entropy(ua_ce_r, ua_ce_t, ignore_index=-100).backward()
     if not torch.allclose(ua_ce_l.grad, ua_ce_r.grad, atol=1e-3):
         wrong += 1
+
+    # 3e. Multi-step MetalAdamW vs torch.optim.AdamW parity (aligned + non-mult-of-4 tail)
+    for n_opt in (65536, 1027):
+        p0 = torch.randn(n_opt, device=dev, dtype=torch.float32)
+        pm = p0.clone().requires_grad_(True)
+        pr = p0.clone().requires_grad_(True)
+        opt_m = MetalAdamW([pm], lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, metal_bin=metal_bin)
+        opt_r = torch.optim.AdamW([pr], lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, fused=False)
+        for _ in range(4):
+            g_opt = torch.randn(n_opt, device=dev, dtype=torch.float32) * 0.1
+            pm.grad = g_opt.clone()
+            pr.grad = g_opt.clone()
+            opt_m.step()
+            opt_r.step()
+        if not torch.allclose(pm.detach(), pr.detach(), atol=1e-5, rtol=1e-5):
+            wrong += 1
 
     # 4. Forward wall-time benchmark vs PyTorch eager on GPU 0 (50 launches, CUDA events)
     def time_op(fn_call: Any, iters: int = 50) -> float:
@@ -668,10 +846,11 @@ def bench_transformer_64k_step(
 
     p_ref = _make_params()
     p_met = {k: v.detach().clone().requires_grad_(True) for k, v in p_ref.items()}
+    opt_ref = torch.optim.AdamW(list(p_ref.values()), lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, fused=False)
+    opt_met = MetalAdamW(list(p_met.values()), lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, metal_bin=metal_bin)
 
-    def _step(params: dict[str, Any], use_metal: bool) -> Any:
-        for p in params.values():
-            p.grad = None
+    def _step(params: dict[str, Any], opt: Any, use_metal: bool, do_opt: bool = True) -> Any:
+        opt.zero_grad(set_to_none=True)
         if use_metal:
             h1 = metal_rmsnorm(x_in, params["norm1_w"], 1e-5)
         else:
@@ -701,31 +880,19 @@ def bench_transformer_64k_step(
             logits = (hf @ params["lm_head"]).reshape(batch_size * seq_len, vocab)
             loss = F.cross_entropy(logits, targets, ignore_index=-100)
         loss.backward()
+        if do_opt:
+            opt.step()
         return loss
 
-    # 1. Parity verification + peak VRAM comparison (measured separately with clean allocator stats!)
+    # 1. Exact loss, gradient, and post-AdamW-update parameter parity (fwd + bwd + AdamW.step())
     torch.cuda.synchronize(dev)
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats(dev)
-    loss_ref = _step(p_ref, False)
-    torch.cuda.synchronize(dev)
-    torch_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
-
-    # Free ref grads only after saving snapshots for parity check
+    loss_ref = _step(p_ref, opt_ref, False, do_opt=False)
     ref_grads = {k: v.grad.detach().clone() for k, v in p_ref.items()}
-    for p in p_ref.values():
-        p.grad = None
+    opt_ref.step()
     torch.cuda.synchronize(dev)
-    torch.cuda.empty_cache()
-    base_before_met = torch.cuda.memory_allocated(dev)
-    torch.cuda.reset_peak_memory_stats(dev)
-    loss_met = _step(p_met, True)
-    torch.cuda.synchronize(dev)
-    metal_peak_raw = torch.cuda.max_memory_allocated(dev)
-    # Measure delta above held ref_grads to compare apples-to-apples active step VRAM
-    ref_grads_bytes = sum(t.numel() * t.element_size() for t in ref_grads.values())
-    metal_peak_mib = round((metal_peak_raw - ref_grads_bytes) / (1024.0 * 1024.0), 2)
 
+    loss_met = _step(p_met, opt_met, True, do_opt=False)
+    torch.cuda.synchronize(dev)
     loss_err = float(abs(loss_met.item() - loss_ref.item()))
     max_grad_err = 0.0
     wrong = 0 if loss_err <= 1e-3 else 1
@@ -737,40 +904,48 @@ def bench_transformer_64k_step(
         if not torch.allclose(mg, rg, atol=1e-3, rtol=1e-2):
             wrong += 1
     del ref_grads
-    for p in p_met.values():
-        p.grad = None
+    opt_met.step()
+    torch.cuda.synchronize(dev)
+    max_param_err = 0.0
+    for name in p_ref:
+        pe = float((p_met[name].detach() - p_ref[name].detach()).abs().max().item())
+        if pe > max_param_err:
+            max_param_err = pe
+        if not torch.allclose(p_met[name].detach(), p_ref[name].detach(), atol=1e-4, rtol=1e-3):
+            wrong += 1
 
-    # Re-measure clean apples-to-apples active step peak VRAM (same baseline weights only!)
+    # 2. Clean apples-to-apples active peak VRAM (fwd + bwd + AdamW.step(), state initialized)
+    opt_ref.zero_grad(set_to_none=True)
+    opt_met.zero_grad(set_to_none=True)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(dev)
-    _ = _step(p_ref, False)
+    _ = _step(p_ref, opt_ref, False, do_opt=True)
     torch.cuda.synchronize(dev)
     torch_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
-    for p in p_ref.values():
-        p.grad = None
+    opt_ref.zero_grad(set_to_none=True)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(dev)
-    _ = _step(p_met, True)
+    _ = _step(p_met, opt_met, True, do_opt=True)
     torch.cuda.synchronize(dev)
     metal_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
-    for p in p_met.values():
-        p.grad = None
+    opt_met.zero_grad(set_to_none=True)
 
-    # 2. Interleaved ABBA forward+backward step timing
+    # 3. Interleaved ABBA full training step timing (fwd + bwd + AdamW.step())
     def _meas_step(use_metal: bool) -> float:
         params = p_met if use_metal else p_ref
+        opt = opt_met if use_metal else opt_ref
         s = torch.cuda.Event(enable_timing=True)
         e = torch.cuda.Event(enable_timing=True)
         s.record()
         for _ in range(iters):
-            _step(params, use_metal)
+            _step(params, opt, use_metal, do_opt=True)
         e.record()
         torch.cuda.synchronize(dev)
         return s.elapsed_time(e) / max(1, iters)
 
     for _ in range(warmup):
-        _step(p_met, True)
-        _step(p_ref, False)
+        _step(p_met, opt_met, True, do_opt=True)
+        _step(p_ref, opt_ref, False, do_opt=True)
     torch.cuda.synchronize(dev)
     m1 = _meas_step(True)
     t1 = _meas_step(False)
@@ -783,10 +958,12 @@ def bench_transformer_64k_step(
     return {
         "shape": f"B={batch_size},T={seq_len},D={d_model},H={n_heads},FFN={d_ff},V={vocab}",
         "tokens_per_step": batch_size * seq_len,
+        "includes_adamw_step": True,
         "loss_metal": round(float(loss_met.item()), 5),
         "loss_torch": round(float(loss_ref.item()), 5),
         "loss_abs_err": float(f"{loss_err:.3e}"),
         "max_grad_abs_err": float(f"{max_grad_err:.3e}"),
+        "max_param_abs_err": float(f"{max_param_err:.3e}"),
         "wrong_acc": wrong,
         "metal_v4_step_ms": metal_ms,
         "torch_eager_step_ms": torch_ms,
