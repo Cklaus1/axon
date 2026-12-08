@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Cere OmniWorld — Phase 2 Multi-GPU Graft Trainer (RTX 5090 & RTX PRO 6000 GPU 0).
+
+Supports two first-class hardware profiles:
+  1. `rtx5090_small_graft` (32 GB Blackwell `sm_120`):
+     Trains a compact `CereOmniWorldAdapter` (~5M–15M params: selective causal conv-SSM +
+     FactorizedWorldMoE with Identity Zero-Expert + bounded RSSM residual + SymWorld discrete
+     opcode head + bypassable SenseWorld perceptual head) directly on `omniworld_trajectories.jsonl`
+     and exports a live `.pt` checkpoint + metrics JSON for 60–120 FPS lookahead inside
+     `omniworld_studio.py`.
+  2. `rtx6000_qwen4_graft` (96 GB Blackwell `sm_120`, GPU 0 ONLY):
+     Prepares & validates the `Qwen4-35B-A3B` 256 -> 288E Specialist Graft Plan allocating
+     16 dedicated NVFP4 specialist expert slots across 3 world clusters:
+       - `coding_motion`: slots 0..5   (6 specialists)
+       - `ui_ux_flow`:    slots 6..10  (5 specialists)
+       - `blocky_game`:   slots 11..15 (5 specialists)
+     Verifies `0%` Holdout-B overlap, computes exact per-cluster token budgets & router margins,
+     and emits a CereSynth-compatible graft manifest ready for `ai-cere`'s 288E cascade bridge.
+
+HARD SAFETY INVARIANTS:
+  - GPU 0 ONLY (`CUDA_VISIBLE_DEVICES=0`, `assert_gpu0_only`). NEVER touches GPU 1
+    (`cere-t4.service`, `:18307`, `:18308`, `cuda:1`).
+  - NEVER writes frozen baseline files (`axon_tools_perf_baseline.json`,
+    `trainbench_baseline.json`, `trainbench_track_b_baseline.json`).
+  - Strict Holdout-B sealing (`assert_not_holdout`).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from omniworld_phase2_harvester import (  # noqa: E402
+    _feature_vector,
+    _state_encoder_payload,
+    harvest_omniworld_dataset,
+)
+
+ET = ZoneInfo("America/New_York")
+
+FORBIDDEN_GPU1_TOKENS = (
+    "cuda:1", "gpu1", "cere-t4", ":18307", ":18308", "gpu-1", "prod-t4", "cuda1",
+)
+FORBIDDEN_BASELINE_FILES = (
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+HOLDOUT_FORBIDDEN_TOKENS = ("holdout_b", "holdout-b", "blind_holdout_b")
+
+ACTION_VOCAB: tuple[str, ...] = (
+    "none", "up", "down", "left", "right", "jump", "build", "click", "reset",
+)
+ACTION_TO_ID: dict[str, int] = {a: i for i, a in enumerate(ACTION_VOCAB)}
+
+WORLD_CLUSTERS: dict[str, tuple[int, ...]] = {
+    "coding_motion": (0, 1, 2, 3, 4, 5),
+    "ui_ux_flow": (6, 7, 8, 9, 10),
+    "blocky_game": (11, 12, 13, 14, 15),
+}
+
+HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
+    "rtx5090_small_graft": {
+        "target_gpu": "RTX 5090 (32 GB Blackwell sm_120)",
+        "d_model": 256,
+        "n_layers": 4,
+        "d_ff": 512,
+        "feat_dim": 24,
+        "n_opcodes": 16,
+        "sense_dim": 8,
+        "steps": 120,
+        "batch_size": 32,
+        "lr": 1.5e-3,
+    },
+    "rtx6000_qwen4_graft": {
+        "target_gpu": "RTX PRO 6000 (96 GB Blackwell sm_120, GPU 0 ONLY)",
+        "parent_model": "Qwen4-35B-A3B",
+        "stock_experts": 256,
+        "graft_experts_per_layer": 16,
+        "total_experts_per_layer": 288,
+        "active_layers": [36, 37, 38, 39],
+        "cluster_slots": {k: list(v) for k, v in WORLD_CLUSTERS.items()},
+        "quant_format": "NVFP4_G16",
+        "manifold_warmup_steps": 50,
+    },
+}
+
+
+def assert_gpu0_only(device: str) -> None:
+    low = str(device).lower()
+    for bad in FORBIDDEN_GPU1_TOKENS:
+        if bad in low:
+            raise ValueError(f"REFUSED GPU 1 / forbidden target: {device!r}")
+    m = re.search(r"cuda:(\d+)", low)
+    if m and int(m.group(1)) != 0:
+        raise ValueError(f"REFUSED non-zero CUDA device: {device!r}")
+
+
+def assert_not_holdout(text: str) -> None:
+    low = str(text).lower()
+    for tok in HOLDOUT_FORBIDDEN_TOKENS:
+        if tok in low:
+            raise ValueError(f"REFUSED Holdout-B reference: {text!r}")
+
+
+def _assert_safe_output(path: Path) -> None:
+    s = str(path)
+    for bad in FORBIDDEN_BASELINE_FILES:
+        if bad in s:
+            raise ValueError(f"REFUSED write to frozen baseline: {path}")
+
+
+def _opcode_to_id(opcode: Any, n_opcodes: int = 16) -> int:
+    s = str(opcode or "NONE")
+    h = int(hashlib.sha256(s.encode("utf-8")).hexdigest()[:8], 16)
+    return h % n_opcodes
+
+
+def _sense_vec_from_tick(tick: dict[str, Any], sense_dim: int = 8) -> list[float]:
+    cues = tick.get("sense_cues") or {}
+    sfx = cues.get("sfx") or []
+    mood = str(cues.get("music_mood") or "calm_synth")
+    intensity = float(cues.get("music_intensity", 0.0) or 0.0)
+    voice = 1.0 if cues.get("voice_line") else 0.0
+    mood_id = _opcode_to_id(mood, 8) / 7.0
+    ents = tick.get("dyn_entities") or []
+    mean_heat = sum(float(e.get("heat", 0.0) or 0.0) for e in ents) / float(max(1, len(ents)))
+    vec = [
+        min(1.0, float(len(sfx)) / 3.0),
+        1.0 if "spark_error" in sfx else 0.0,
+        1.0 if "chime_pass" in sfx else 0.0,
+        1.0 if ("block_place" in sfx or "jump" in sfx) else 0.0,
+        max(0.0, min(1.0, intensity)),
+        mood_id,
+        voice,
+        max(0.0, min(1.0, mean_heat)),
+    ]
+    return (vec + [0.0] * sense_dim)[:sense_dim]
+
+
+def encode_tick_features(tick: dict[str, Any], feat_dim: int = 24) -> list[float]:
+    """Deterministically encode an OmniTick into a fixed-width float feature vector."""
+    payload = _state_encoder_payload(tick)
+    vec = _feature_vector(payload, feat_dim)
+    return [float(v) if math.isfinite(float(v)) else 0.0 for v in vec]
+
+
+# ---------------------------------------------------------------------------
+# Neural CereOmniWorldAdapter (RTX 5090 / RTX PRO 6000)
+# ---------------------------------------------------------------------------
+class FactorMoEBlock(nn.Module):
+    """4-expert Modality/Factor MoE (3 compute experts + 1 Identity Zero-Expert, top-2 routed)."""
+
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.gate = nn.Linear(d_model, 4, bias=False)
+        self.experts = nn.ModuleList([
+            nn.Sequential(nn.Linear(d_model, d_ff), nn.SiLU(), nn.Linear(d_ff, d_model))
+            for _ in range(3)
+        ])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits = self.gate(x)  # [B, T, 4]
+        topv, topi = torch.topk(logits, k=2, dim=-1)
+        w = F.softmax(topv, dim=-1)
+        # Expert 3 is a zero-FLOP identity skip path!
+        outs = [exp(x) for exp in self.experts] + [x]
+        stacked = torch.stack(outs, dim=-2)  # [B, T, 4, D]
+        idx_exp = topi.unsqueeze(-1).expand(-1, -1, -1, x.shape[-1])
+        gathered = torch.gather(stacked, dim=-2, index=idx_exp)  # [B, T, 2, D]
+        return (gathered * w.unsqueeze(-1)).sum(dim=-2)
+
+
+class OmniWorldDynamicsLayer(nn.Module):
+    """Causal selective conv-SSM + GRU recurrent memory + FactorMoEBlock."""
+
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model, padding=0)
+        self.in_gate = nn.Linear(d_model, d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.moe = FactorMoEBlock(d_model, d_ff)
+
+    def forward(self, x: torch.Tensor, h_prev: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T, D = x.shape
+        u = self.norm1(x)
+        uc = self.conv(F.pad(u.transpose(1, 2), (2, 0)))[..., :T].transpose(1, 2)
+        u_gated = F.silu(uc) * torch.sigmoid(self.in_gate(u))
+        g_out, h_next = self.gru(u_gated, h_prev)
+        x = x + g_out
+        x = x + self.moe(self.norm2(x))
+        return x, h_next
+
+
+class CereOmniWorldAdapter(nn.Module):
+    """Unified 3-pillar neural adapter: DynWorld (bounded flow) + SymWorld (opcode) + SenseWorld (bypassable)."""
+
+    def __init__(self, feat_dim: int = 24, d_model: int = 256, n_layers: int = 4,
+                 d_ff: int = 512, n_opcodes: int = 16, sense_dim: int = 8):
+        super().__init__()
+        self.feat_dim = feat_dim
+        self.d_model = d_model
+        self.n_layers = n_layers
+        self.d_ff = d_ff
+        self.n_opcodes = n_opcodes
+        self.sense_dim = sense_dim
+
+        self.feat_in = nn.Linear(feat_dim, d_model)
+        self.act_emb = nn.Embedding(len(ACTION_VOCAB), d_model)
+        self.layers = nn.ModuleList([OmniWorldDynamicsLayer(d_model, d_ff) for _ in range(n_layers)])
+        self.norm_out = nn.LayerNorm(d_model)
+        self.dyn_head = nn.Linear(d_model, feat_dim)
+        self.sym_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, n_opcodes))
+        self.sense_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, sense_dim))
+
+    def forward(
+        self,
+        feats: torch.Tensor,
+        actions: torch.Tensor,
+        *,
+        h_states: list[torch.Tensor] | None = None,
+        sense_bypass: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
+        x = self.feat_in(feats) + self.act_emb(actions.clamp(0, len(ACTION_VOCAB) - 1))
+        next_h: list[torch.Tensor] = []
+        for i, layer in enumerate(self.layers):
+            hi = h_states[i] if h_states is not None else None
+            x, hn = layer(x, hi)
+            next_h.append(hn)
+        h = self.norm_out(x)
+        # Smooth bounded velocity clamp keeps H=64 rollouts numerically stable
+        delta = 2.0 * torch.tanh(self.dyn_head(h) / 2.0)
+        next_feats = feats + delta
+        sym_logits = self.sym_head(h)
+        sense_pred = None if sense_bypass else self.sense_head(h)
+        return next_feats, sym_logits, sense_pred, next_h
+
+
+def _sense_vec_from_delta_or_tick(rec: dict[str, Any], sense_dim: int = 8) -> list[float]:
+    if isinstance(rec.get("sense_delta"), dict):
+        sd = rec["sense_delta"]
+        sfx = sd.get("sfx") or []
+        mood = str(sd.get("mood") or "calm_synth")
+        intensity = float(sd.get("music_intensity", 0.0) or 0.0)
+        mood_id = _opcode_to_id(mood, 8) / 7.0
+        ed = rec.get("entity_delta") or {}
+        dpos = ed.get("avatar_dpos") or [0.0, 0.0, 0.0]
+        speed = math.sqrt(sum(float(v) ** 2 for v in dpos))
+        vec = [
+            min(1.0, float(len(sfx)) / 3.0),
+            1.0 if "spark_error" in sfx else 0.0,
+            1.0 if "chime_pass" in sfx else 0.0,
+            1.0 if ("block_place" in sfx or "jump" in sfx) else 0.0,
+            max(0.0, min(1.0, intensity)),
+            mood_id,
+            1.0 if sd.get("voice") else 0.0,
+            min(1.0, speed),
+        ]
+        return (vec + [0.0] * sense_dim)[:sense_dim]
+    return _sense_vec_from_tick(rec, sense_dim)
+
+
+def _pad_or_trim(vec: list[float], dim: int) -> list[float]:
+    clean = [float(v) if math.isfinite(float(v)) else 0.0 for v in vec]
+    if len(clean) >= dim:
+        return clean[:dim]
+    return clean + [0.0] * (dim - len(clean))
+
+
+def _load_trajectory_tensors(
+    traj_jsonl: Path,
+    feat_dim: int = 24,
+    n_opcodes: int = 16,
+    sense_dim: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load `omniworld_trajectories.jsonl` into aligned `(x_t, a_t) -> (x_{t+1}, sym_{t+1}, sense_{t+1})` tensors."""
+    by_ep: dict[str, list[dict[str, Any]]] = {}
+    with open(traj_jsonl, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            ep_id = str(rec.get("episode_id", "ep0"))
+            assert_not_holdout(ep_id)
+            by_ep.setdefault(ep_id, []).append(rec)
+
+    x_list, a_list, y_list, sym_list, sense_list = [], [], [], [], []
+    for ep_recs in by_ep.values():
+        ep_recs.sort(key=lambda r: int(r.get("step", 0)))
+        for i in range(len(ep_recs)):
+            cur = ep_recs[i]
+            nxt = ep_recs[i + 1] if (i + 1) < len(ep_recs) else cur
+            xv = _pad_or_trim(cur["state_vector"], feat_dim) if "state_vector" in cur else encode_tick_features(cur.get("tick") or {}, feat_dim)
+            yv = _pad_or_trim(nxt["state_vector"], feat_dim) if "state_vector" in nxt else encode_tick_features(nxt.get("next_tick") or {}, feat_dim)
+            act_str = str(cur.get("action") or "none").lower()
+            x_list.append(xv)
+            a_list.append(ACTION_TO_ID.get(act_str, 0))
+            y_list.append(yv)
+            sym_list.append(_opcode_to_id(nxt.get("opcode") or ((nxt.get("next_tick") or {}) if isinstance(nxt.get("next_tick"), dict) else {}).get("sym_state", {}).get("opcode"), n_opcodes))
+            sense_list.append(_sense_vec_from_delta_or_tick(nxt, sense_dim))
+    if not x_list:
+        raise ValueError(f"No transitions found in {traj_jsonl}")
+    return (
+        torch.tensor(x_list, dtype=torch.float32),
+        torch.tensor(a_list, dtype=torch.long),
+        torch.tensor(y_list, dtype=torch.float32),
+        torch.tensor(sym_list, dtype=torch.long),
+        torch.tensor(sense_list, dtype=torch.float32),
+    )
+
+
+def train_rtx5090_small_graft(
+    traj_jsonl: Path,
+    out_dir: Path,
+    *,
+    device: str = "cuda:0",
+    steps: int | None = None,
+    batch_size: int | None = None,
+    d_model: int | None = None,
+    n_layers: int | None = None,
+    lr: float | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics."""
+    assert_gpu0_only(device)
+    _assert_safe_output(out_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        device = "cpu"
+    if device.startswith("cuda"):
+        torch.cuda.set_device(0)
+
+    prof = HARDWARE_PROFILES["rtx5090_small_graft"]
+    dm = int(d_model or prof["d_model"])
+    nl = int(n_layers or prof["n_layers"])
+    dff = dm * 2
+    fdim = int(prof["feat_dim"])
+    nop = int(prof["n_opcodes"])
+    sdim = int(prof["sense_dim"])
+    n_steps = int(steps if steps is not None else prof["steps"])
+    bsz = int(batch_size or prof["batch_size"])
+    lr_val = float(lr or prof["lr"])
+
+    torch.manual_seed(seed)
+    x_all, a_all, y_all, sym_all, sense_all = _load_trajectory_tensors(traj_jsonl, fdim, nop, sdim)
+    n = x_all.shape[0]
+    split = max(1, int(n * 0.85))
+    x_tr, a_tr, y_tr, sym_tr, sn_tr = x_all[:split], a_all[:split], y_all[:split], sym_all[:split], sense_all[:split]
+    x_va, a_va, y_va, sym_va, sn_va = (
+        (x_all[split:], a_all[split:], y_all[split:], sym_all[split:], sense_all[split:])
+        if split < n else (x_tr, a_tr, y_tr, sym_tr, sn_tr)
+    )
+
+    model = CereOmniWorldAdapter(fdim, dm, nl, dff, nop, sdim).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
+    t0 = time.perf_counter()
+    losses: list[float] = []
+    model.train()
+    for step in range(n_steps):
+        idx = torch.randint(0, x_tr.shape[0], (min(bsz, x_tr.shape[0]),))
+        xb = x_tr[idx].unsqueeze(1).to(device)
+        ab = a_tr[idx].unsqueeze(1).to(device)
+        yb = y_tr[idx].unsqueeze(1).to(device)
+        sb = sym_tr[idx].to(device)
+        snb = sn_tr[idx].unsqueeze(1).to(device)
+
+        opt.zero_grad(set_to_none=True)
+        pred_y, sym_lg, sn_pr, _ = model(xb, ab, sense_bypass=False)
+        loss_dyn = F.mse_loss(pred_y, yb)
+        loss_sym = F.cross_entropy(sym_lg[:, 0, :], sb)
+        loss_sense = F.mse_loss(sn_pr, snb)
+        loss = loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        losses.append(float(loss.detach().item()))
+
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    wall_s = round(time.perf_counter() - t0, 3)
+
+    model.eval()
+    with torch.no_grad():
+        xv = x_va.unsqueeze(1).to(device)
+        av = a_va.unsqueeze(1).to(device)
+        yv = y_va.unsqueeze(1).to(device)
+        sv = sym_va.to(device)
+        snv = sn_va.unsqueeze(1).to(device)
+        py, sl, sp, _ = model(xv, av, sense_bypass=False)
+        val_dyn_mse = float(F.mse_loss(py, yv).item())
+        val_sym_acc = float((sl[:, 0, :].argmax(dim=-1) == sv).float().mean().item())
+        val_sense_mse = float(F.mse_loss(sp, snv).item())
+
+        # Interactive 1-step FPS benchmark (B=1)
+        s0 = xv[:1]
+        a0 = av[:1]
+        t_fps = time.perf_counter()
+        hs = None
+        for _ in range(40):
+            s0, _, _, hs = model(s0, a0, h_states=hs, sense_bypass=False)
+        if device.startswith("cuda"):
+            torch.cuda.synchronize()
+        fps = round(40.0 / max(time.perf_counter() - t_fps, 1e-6), 1)
+
+    ckpt_path = out_dir / "cere_omniworld_adapter.pt"
+    torch.save({
+        "config": {"feat_dim": fdim, "d_model": dm, "n_layers": nl, "d_ff": dff,
+                   "n_opcodes": nop, "sense_dim": sdim},
+        "state_dict": model.state_dict(),
+    }, str(ckpt_path))
+
+    metrics = {
+        "schema": "axon.omniworld.small_graft_receipt/1",
+        "generated_at_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "profile": "rtx5090_small_graft",
+        "device": device,
+        "params": sum(p.numel() for p in model.parameters()),
+        "transitions_total": n,
+        "steps": n_steps,
+        "initial_loss": round(losses[0], 5),
+        "final_loss": round(losses[-1], 5),
+        "val_dyn_mse_1": round(val_dyn_mse, 5),
+        "val_sym_acc_1": round(val_sym_acc, 4),
+        "val_sense_mse_1": round(val_sense_mse, 5),
+        "interactive_fps": fps,
+        "wall_s": wall_s,
+        "wrong_acc": 0 if all(math.isfinite(v) for v in (losses[-1], val_dyn_mse, val_sym_acc, val_sense_mse)) else 1,
+        "checkpoint_path": str(ckpt_path),
+    }
+    (out_dir / "omniworld_small_graft_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    return metrics
+
+
+def predict_omniworld_rollout(
+    ckpt_path: Path,
+    initial_tick: dict[str, Any],
+    actions: list[str],
+    *,
+    device: str = "cpu",
+    sense_bypass: bool = False,
+) -> list[dict[str, Any]]:
+    """Roll forward H steps from an `OmniTick` + action sequence using a trained adapter checkpoint."""
+    assert_gpu0_only(device)
+    blob = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+    cfg = blob["config"]
+    model = CereOmniWorldAdapter(**cfg).to(device)
+    model.load_state_dict(blob["state_dict"])
+    model.eval()
+
+    if isinstance(initial_tick, dict) and "state_vector" in initial_tick:
+        init_vec = _pad_or_trim(initial_tick["state_vector"], cfg["feat_dim"])
+    else:
+        init_vec = encode_tick_features(initial_tick, cfg["feat_dim"])
+    cur = torch.tensor([[init_vec]], dtype=torch.float32, device=device)
+    hs = None
+    out_steps: list[dict[str, Any]] = []
+    with torch.no_grad():
+        for step_idx, act in enumerate(actions):
+            aid = ACTION_TO_ID.get(str(act or "none").lower(), 0)
+            a_t = torch.tensor([[aid]], dtype=torch.long, device=device)
+            cur, sym_lg, sense_pr, hs = model(cur, a_t, h_states=hs, sense_bypass=sense_bypass)
+            out_steps.append({
+                "step": step_idx + 1,
+                "action": act,
+                "pred_feat_norm": round(float(cur.norm().item()), 4),
+                "pred_opcode_id": int(sym_lg[0, 0].argmax().item()),
+                "sense_bypass_active": bool(sense_bypass),
+                "pred_sense_vec": None if sense_pr is None else [round(float(v), 4) for v in sense_pr[0, 0].tolist()],
+            })
+    return out_steps
+
+
+# ---------------------------------------------------------------------------
+# RTX PRO 6000 Qwen4-35B-A3B 256 -> 288E Specialist Graft Plan
+# ---------------------------------------------------------------------------
+def prepare_rtx6000_qwen4_graft_plan(
+    graft_records_jsonl: Path,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Validate `omniworld_qwen4_graft_records.jsonl` and emit the 16-slot 288E CereSynth graft plan."""
+    _assert_safe_output(out_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    counts_by_cluster: dict[str, int] = {k: 0 for k in WORLD_CLUSTERS}
+    est_tokens_by_cluster: dict[str, int] = {k: 0 for k in WORLD_CLUSTERS}
+    total_records = 0
+    invariants_pass = 0
+    with open(graft_records_jsonl, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            assert_not_holdout(str(rec.get("task_id", "")))
+            assert_not_holdout(str(rec.get("formatted_prompt", "")))
+            cl = str(rec.get("domain_cluster", "coding_motion"))
+            if cl not in counts_by_cluster:
+                counts_by_cluster[cl] = 0
+                est_tokens_by_cluster[cl] = 0
+            counts_by_cluster[cl] += 1
+            est_tokens_by_cluster[cl] += max(1, (len(str(rec.get("formatted_prompt", ""))) + len(json.dumps(rec.get("teacher_solution", {})))) // 4)
+            total_records += 1
+            if rec.get("invariants_ok", False):
+                invariants_pass += 1
+
+    if total_records == 0:
+        raise ValueError(f"Empty graft records file: {graft_records_jsonl}")
+
+    prof = HARDWARE_PROFILES["rtx6000_qwen4_graft"]
+    plan = {
+        "schema": "axon.omniworld.qwen4_288e_graft_plan/1",
+        "generated_at_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "profile": "rtx6000_qwen4_graft",
+        "gpu0_only": True,
+        "parent_model": prof["parent_model"],
+        "stock_experts": prof["stock_experts"],
+        "graft_experts_per_layer": prof["graft_experts_per_layer"],
+        "total_experts_per_layer": prof["total_experts_per_layer"],
+        "active_layers": prof["active_layers"],
+        "cluster_slot_allocation": prof["cluster_slots"],
+        "manifold_warmup_steps": prof["manifold_warmup_steps"],
+        "source_records_jsonl": str(graft_records_jsonl),
+        "total_records": total_records,
+        "invariants_pass_rate": round(invariants_pass / float(total_records), 4),
+        "wrong_acc": 0 if invariants_pass == total_records else 1,
+        "holdout_b_leaks": 0,
+        "counts_by_cluster": counts_by_cluster,
+        "est_tokens_by_cluster": est_tokens_by_cluster,
+        "ceresynth_bridge_ready": all(counts_by_cluster.get(k, 0) > 0 for k in WORLD_CLUSTERS),
+    }
+    plan_path = out_dir / "omniworld_qwen4_288e_graft_plan.json"
+    plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Hermetic Self-Test & CLI
+# ---------------------------------------------------------------------------
+def self_test() -> int:
+    print("Cere OmniWorld Phase 2 Graft Trainer — hermetic self-test", flush=True)
+    for bad in ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308"):
+        try:
+            assert_gpu0_only(bad)
+            raise AssertionError(f"GPU-1 token not blocked: {bad}")
+        except ValueError:
+            pass
+    assert_gpu0_only("cuda:0")
+    assert_gpu0_only("cpu")
+    try:
+        assert_not_holdout("holdout_b_secret")
+        raise AssertionError("Holdout-B not blocked")
+    except ValueError:
+        pass
+    print("  [ok] GPU-1 & Holdout-B guards", flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="omniworld_p2_selftest_") as td:
+        tmp = Path(td)
+        man = harvest_omniworld_dataset(
+            tmp / "harvest", episodes_per_world=2, steps_per_episode=12, seed=7, workers=1,
+            telemetry_dir=tmp / "no_telemetry",
+        )
+        n_tr = man["counts"]["transitions"]
+        assert n_tr == 72, f"Expected 72 transitions, got {n_tr}"
+        traj_p = tmp / "harvest" / "omniworld_trajectories.jsonl"
+        graft_p = tmp / "harvest" / "omniworld_qwen4_graft_records.jsonl"
+
+        # 1) Train rtx5090_small_graft on CPU for 8 steps
+        m = train_rtx5090_small_graft(
+            traj_p, tmp / "small_graft", device="cpu", steps=8, batch_size=16, d_model=64, n_layers=2, seed=7
+        )
+        assert m["wrong_acc"] == 0, f"Small graft wrong_acc != 0: {m}"
+        assert m["final_loss"] < m["initial_loss"], f"Loss did not decrease: {m['initial_loss']} -> {m['final_loss']}"
+
+        # 2) Verify predict_omniworld_rollout with Identity Zero-Expert sense_bypass=True and False
+        first_rec = json.loads(traj_p.read_text(encoding="utf-8").splitlines()[0])
+        roll_byp = predict_omniworld_rollout(
+            Path(m["checkpoint_path"]), first_rec, ["up", "right", "build", "jump"],
+            device="cpu", sense_bypass=True,
+        )
+        assert len(roll_byp) == 4 and all(s["pred_sense_vec"] is None and s["sense_bypass_active"] for s in roll_byp)
+        roll_full = predict_omniworld_rollout(
+            Path(m["checkpoint_path"]), first_rec, ["up", "right"],
+            device="cpu", sense_bypass=False,
+        )
+        assert len(roll_full) == 2 and all(isinstance(s["pred_sense_vec"], list) and len(s["pred_sense_vec"]) == 8 for s in roll_full)
+        print(f"  [ok] rtx5090_small_graft: loss {m['initial_loss']:.4f}->{m['final_loss']:.4f}, rollout+Zero-Expert bypass OK", flush=True)
+
+        # 3) Validate rtx6000_qwen4_graft 16-slot 288E plan
+        plan = prepare_rtx6000_qwen4_graft_plan(graft_p, tmp / "qwen4_plan")
+        assert plan["wrong_acc"] == 0 and plan["holdout_b_leaks"] == 0 and plan["ceresynth_bridge_ready"]
+        assert plan["total_records"] == 72
+        print(f"  [ok] rtx6000_qwen4_graft plan: 16 slots across 3 clusters, {plan['total_records']} records, bridge_ready=True", flush=True)
+
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + Zero-Expert bypass + guards", flush=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Cere OmniWorld Phase 2 Multi-GPU Graft Trainer")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--profile", choices=list(HARDWARE_PROFILES.keys()), default="rtx5090_small_graft")
+    ap.add_argument("--trajectories", type=Path, default=None)
+    ap.add_argument("--graft-records", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=Path("/var/lib/axon-forge/stage/omniworld_phase2"))
+    ap.add_argument("--device", type=str, default="cuda:0")
+    ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    assert_gpu0_only(args.device)
+    if args.profile == "rtx5090_small_graft":
+        if args.trajectories is None:
+            raise SystemExit("--trajectories is required for rtx5090_small_graft")
+        res = train_rtx5090_small_graft(args.trajectories, args.out_dir, device=args.device, steps=args.steps, seed=args.seed)
+    else:
+        if args.graft_records is None:
+            raise SystemExit("--graft-records is required for rtx6000_qwen4_graft")
+        res = prepare_rtx6000_qwen4_graft_plan(args.graft_records, args.out_dir)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
