@@ -288,34 +288,54 @@ def _call_local_fusen_reviewer(
     t0 = time.perf_counter()
     clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
-    def _invoke(diff_slice: str, sys_msg: str, max_tok: int) -> tuple[str, str, str]:
+    def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False) -> tuple[str, str, str]:
         user_content = (
             f"{REVIEW_RUBRIC}\n\n"
             f"static pre-check findings: {static_note}\n"
             f"test summary: {summary}\n\n"
             f"git diff:\n{diff_slice}"
         )
-        payload = {
-            "model": model,
-            "temperature": 0,
-            "max_tokens": max_tok,
-            "reasoning_effort": "none",
-            "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [
-                {"role": "system", "content": f"/no_think\n{sys_msg}"},
-                {"role": "user", "content": user_content},
-            ],
-        }
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={
+        if enable_thinking:
+            sys_content = sys_msg
+            payload: dict[str, Any] = {
+                "model": model,
+                "temperature": 0,
+                "max_tokens": max_tok,
+                "chat_template_kwargs": {"enable_thinking": True},
+                "messages": [
+                    {"role": "system", "content": sys_content},
+                    {"role": "user", "content": user_content},
+                ],
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": "Bearer any-key",
+            }
+        else:
+            sys_content = f"/no_think\n{sys_msg}"
+            payload = {
+                "model": model,
+                "temperature": 0,
+                "max_tokens": max_tok,
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [
+                    {"role": "system", "content": sys_content},
+                    {"role": "user", "content": user_content},
+                ],
+            }
+            headers = {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "Authorization": "Bearer any-key",
                 "x-trainloop-think": "off",
-            },
+            }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers=headers,
         )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             doc = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -330,16 +350,24 @@ def _call_local_fusen_reviewer(
         return raw_reason, ndv.VERDICT_WARN, str(doc.get("model") or model)
 
     try:
+        # Attempt 1: adversarial bug-hunting pass. Thinking is enabled for larger diffs so the
+        # local model can actually reason about logic before committing to a verdict.
+        use_thinking = len(diff_text) >= 4000
+        max_tok = 2048 if use_thinking else 768
         text, verdict, used_model = _invoke(
             clipped_diff,
             (
-                "Be brief (<=6 lines, no chain-of-thought). Only output VERDICT: CHANGES_REQUESTED if you cite a "
-                "concrete blocking correctness, security, data-loss, or safety-invariant bug in the diff (or "
-                "VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff truncation; "
-                "if VERIFY_OK=TRUE and no concrete blocking bug is found, state 'No blocking issues.' and end with "
+                "You are an adversarial bug hunter reviewing this diff. VERIFY_OK=TRUE does NOT guarantee "
+                "untested paths are bug-free. Before outputting VERDICT: APPROVE, actively check for: "
+                "logic/off-by-one bugs, parser-boundary bugs, dropped code or state, register/liveness bugs, "
+                "missing edge-case tests, and unrelated file scope creep. Only output VERDICT: CHANGES_REQUESTED "
+                "if you cite a concrete blocking correctness, security, data-loss, or safety-invariant bug "
+                "(or VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff "
+                "truncation; if no concrete blocking bug is found, state 'No blocking issues.' and end with "
                 "VERDICT: APPROVE."
             ),
-            768,
+            max_tok,
+            enable_thinking=use_thinking,
         )
         if not text or verdict == ndv.VERDICT_WARN:
             # 1 fast concise retry with generous token headroom so local Qwen never clips before VERDICT

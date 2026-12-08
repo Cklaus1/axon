@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -789,6 +790,64 @@ def save_smallmodel_checkpoint(
     }
 
 
+def _load_safetensors_state_dict(path: Path, device: str = "cpu") -> dict[str, Any]:
+    """Load a HuggingFace `.safetensors` file into a `{name: torch.Tensor}` dict.
+
+    Prefers the `safetensors` package; falls back to a pure-stdlib+torch parser of the
+    standard binary format (8-byte little-endian header length, JSON header, contiguous
+    tensor data) so system Python without `safetensors` installed can still load
+    checkpoints (e.g. `dual_code_reviewer.py`'s small-model shadow prescreener).
+    """
+    try:
+        from safetensors.torch import load_file  # type: ignore
+
+        return load_file(str(path), device=device)
+    except ImportError:
+        pass
+
+    import torch
+
+    _ST_DTYPE_MAP: dict[str, Any] = {
+        "F32": torch.float32,
+        "F64": torch.float64,
+        "F16": torch.float16,
+        "BF16": torch.bfloat16,
+        "I64": torch.int64,
+        "I32": torch.int32,
+        "I16": torch.int16,
+        "I8": torch.int8,
+        "U8": torch.uint8,
+        "BOOL": torch.bool,
+    }
+    raw = path.read_bytes()
+    if len(raw) < 8:
+        raise ValueError(f"{path}: truncated safetensors file (missing 8-byte header length)")
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    if 8 + header_len > len(raw):
+        raise ValueError(f"{path}: safetensors header length {header_len} exceeds file size {len(raw)}")
+    header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    data_start = 8 + header_len
+    out: dict[str, Any] = {}
+    for name, meta in header.items():
+        if name == "__metadata__":
+            continue
+        dtype_name = str(meta.get("dtype", ""))
+        if dtype_name not in _ST_DTYPE_MAP:
+            raise ValueError(f"{path}: unsupported safetensors dtype {dtype_name!r} for tensor {name!r}")
+        dt = _ST_DTYPE_MAP[dtype_name]
+        shape = [int(d) for d in meta.get("shape", [])]
+        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+        if start < 0 or end < start or data_start + end > len(raw):
+            raise ValueError(f"{path}: tensor {name!r} data offsets [{start}, {end}) out of bounds")
+        slice_bytes = raw[data_start + start : data_start + end]
+        if len(slice_bytes) == 0:
+            out[name] = torch.empty(shape, dtype=dt)
+        else:
+            # bytearray copy: avoids PyTorch's non-writable-buffer warning on read-only bytes slices
+            out[name] = torch.frombuffer(bytearray(slice_bytes), dtype=dt).reshape(shape).clone().to(device)
+    return out
+
+
 def load_smallmodel_checkpoint(save_dir: Path, device: str = "cpu"):
     """Reload an exported AxonSmallModel checkpoint from `save_dir`."""
     import torch
@@ -804,9 +863,7 @@ def load_smallmodel_checkpoint(save_dir: Path, device: str = "cpu"):
     st_path = save_dir / "model.safetensors"
     pt_path = save_dir / "model.pt"
     if st_path.is_file():
-        from safetensors.torch import load_file  # type: ignore
-
-        tensors = load_file(str(st_path), device=device)
+        tensors = _load_safetensors_state_dict(st_path, device=device)
     elif pt_path.is_file():
         tensors = torch.load(str(pt_path), map_location=device, weights_only=True)
     else:
