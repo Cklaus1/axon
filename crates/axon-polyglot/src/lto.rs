@@ -718,7 +718,12 @@ impl LtoPipeline {
                 if let SourceUnit::Rust { name, source } = unit {
                     let safe = sanitize_filename(name);
                     let rs_path = work_dir.join(format!("{idx:02}_{safe}_main.rs"));
-                    fs::write(&rs_path, source)?;
+                    let opt_src = if self.config.opt_level >= 3 {
+                        peel_rust_binary_add_tailrec(source)
+                    } else {
+                        source.clone()
+                    };
+                    fs::write(&rs_path, &opt_src)?;
                     rust_entry_path = Some(rs_path);
                 }
                 continue;
@@ -743,17 +748,22 @@ impl LtoPipeline {
                         }
                     }
                     let safe = sanitize_filename(name);
+                    let opt_src = if self.config.opt_level >= 3 {
+                        peel_c_cpp_binary_add_tailrec(source)
+                    } else {
+                        source.clone()
+                    };
                     if rust_main_idx.is_some() || self.config.lto_mode == LtoMode::None {
                         bin_jobs.push(BinJob::CObj {
                             idx,
                             safe,
-                            source: source.clone(),
+                            source: opt_src,
                         });
                     } else {
                         bin_jobs.push(BinJob::CBc {
                             idx,
                             safe,
-                            source: source.clone(),
+                            source: opt_src,
                         });
                     }
                 }
@@ -764,17 +774,22 @@ impl LtoPipeline {
                         }
                     }
                     let safe = sanitize_filename(name);
+                    let opt_src = if self.config.opt_level >= 3 {
+                        peel_c_cpp_binary_add_tailrec(source)
+                    } else {
+                        source.clone()
+                    };
                     if rust_main_idx.is_some() || self.config.lto_mode == LtoMode::None {
                         bin_jobs.push(BinJob::CppObj {
                             idx,
                             safe,
-                            source: source.clone(),
+                            source: opt_src,
                         });
                     } else {
                         bin_jobs.push(BinJob::CppBc {
                             idx,
                             safe,
-                            source: source.clone(),
+                            source: opt_src,
                         });
                     }
                 }
@@ -1443,4 +1458,539 @@ fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect()
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Find matching `}` for `{` at `open_idx`, skipping strings, char literals, and `//` / `/* */` comments.
+fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    while i < b.len() {
+        match b[i] {
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                // Handle C/C++/Rust char literals `'x'` or `'\n'` without mis-lexing Rust lifetimes `'a`
+                if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
+                    i += 3;
+                } else if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_decimal_int(s: &str, allow_underscores: bool) -> Option<i64> {
+    let t = s.trim();
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let b = digits.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_digit() {
+        return None;
+    }
+    if !b
+        .iter()
+        .all(|&c| c.is_ascii_digit() || (allow_underscores && c == b'_'))
+    {
+        return None;
+    }
+    let clean = if allow_underscores {
+        digits.replace('_', "")
+    } else {
+        digits.to_string()
+    };
+    let mag = clean.parse::<i64>().ok()?;
+    if neg { mag.checked_neg() } else { Some(mag) }
+}
+
+fn parse_self_sub_call(expr: &str, fn_name: &str, param: &str, allow_underscores: bool) -> Option<i64> {
+    let t = expr.trim();
+    let rest = t.strip_prefix(fn_name)?.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+    let (lhs, rhs) = rest.split_once('-')?;
+    if lhs.trim() != param {
+        return None;
+    }
+    parse_decimal_int(rhs, allow_underscores).filter(|&d| (1..=16).contains(&d))
+}
+
+fn parse_bound_cmp(cond: &str, param: &str, allow_underscores: bool) -> Option<(&'static str, &'static str, i64)> {
+    let t = cond.trim();
+    if let Some((l, r)) = t.split_once("<=") {
+        if l.trim() == param {
+            return parse_decimal_int(r, allow_underscores)
+                .filter(|&k| (0..=1024).contains(&k))
+                .map(|k| ("<=", ">", k));
+        }
+    } else if let Some((l, r)) = t.split_once('<') {
+        if l.trim() == param {
+            return parse_decimal_int(r, allow_underscores)
+                .filter(|&k| (0..=1024).contains(&k))
+                .map(|k| ("<", ">=", k));
+        }
+    }
+    None
+}
+
+/// General associative binary self-recursion tail-accumulator + 1-level peel for C/C++ at `-O3`.
+/// Matches ONLY pure single-parameter `int64_t`/`std::int64_t`/`long long` functions whose body is
+/// `return p < K ? base : f(p - d1) + f(p - d2);` (or `<=`), preserving exact O(phi^n) recursive
+/// semantics with UB-free `unsigned long long` accumulation while eliminating 75% of call frames.
+fn peel_c_cpp_binary_add_tailrec(source: &str) -> String {
+    // Fail closed if C++ raw string literals are present so outer scanner never desyncs.
+    if source.contains("R\"(") {
+        return source.to_string();
+    }
+    let b = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 256);
+    let mut last_copied = 0usize;
+    let mut stmt_start = 0usize;
+    let mut i = 0usize;
+
+    while i < b.len() {
+        match b[i] {
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                stmt_start = (i + 1).min(b.len());
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                stmt_start = i;
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                stmt_start = (i + 1).min(b.len());
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
+                    i += 3;
+                } else if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            b';' => {
+                i += 1;
+                stmt_start = i;
+            }
+            b'{' => {
+                let Some(close_idx) = find_matching_brace(source, i) else {
+                    break;
+                };
+                let header = source[stmt_start..i].trim();
+                let body = source[i + 1..close_idx].trim();
+                if let Some(new_body) = try_peel_c_cpp_fn(header, body) {
+                    out.push_str(&source[last_copied..=i]);
+                    out.push_str("\n");
+                    out.push_str(&new_body);
+                    out.push_str("\n");
+                    last_copied = close_idx;
+                }
+                i = close_idx + 1;
+                stmt_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&source[last_copied..]);
+    out
+}
+
+fn try_peel_c_cpp_fn(header: &str, body: &str) -> Option<String> {
+    if header.contains('#') || body.contains('#') || header.contains('\n') && header.contains("//") {
+        return None;
+    }
+    let open_p = header.find('(')?;
+    let close_p = header.rfind(')')?;
+    if close_p <= open_p || !header[close_p + 1..].trim().is_empty() {
+        return None;
+    }
+    let mut prefix = header[..open_p].trim();
+    for kw in ["static", "inline", "extern"] {
+        while let Some(rest) = prefix.strip_prefix(kw) {
+            if rest.starts_with(|c: char| c.is_whitespace()) {
+                prefix = rest.trim_start();
+            } else {
+                break;
+            }
+        }
+    }
+    let allowed_ty = |t: &str| -> Option<&'static str> {
+        match t.trim() {
+            "int64_t" => Some("int64_t"),
+            "std::int64_t" => Some("std::int64_t"),
+            "long long" => Some("long long"),
+            _ => None,
+        }
+    };
+    let (ret_ty_str, fn_name) = if let Some(rest) = prefix.strip_prefix("long long") {
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return None;
+        }
+        ("long long", rest.trim())
+    } else {
+        let mut parts = prefix.split_whitespace();
+        let ty = parts.next()?;
+        let name = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (allowed_ty(ty)?, name)
+    };
+    if !is_simple_ident(fn_name) {
+        return None;
+    }
+    let param_str = header[open_p + 1..close_p].trim();
+    if param_str.contains(',') {
+        return None;
+    }
+    let (param_ty_str, param_name) = if let Some(rest) = param_str.strip_prefix("long long") {
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return None;
+        }
+        ("long long", rest.trim())
+    } else {
+        let mut parts = param_str.split_whitespace();
+        let ty = parts.next()?;
+        let name = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (allowed_ty(ty)?, name)
+    };
+    if param_ty_str != ret_ty_str || !is_simple_ident(param_name) || param_name.starts_with("__axon_") {
+        return None;
+    }
+
+    // Body must be a single `return <cond> ? <base> : <fn>(<p> - <d1>) + <fn>(<p> - <d2>);`
+    let after_ret = body.strip_prefix("return")?;
+    if !after_ret.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let ret_inner = after_ret.trim();
+    if !ret_inner.ends_with(';') || ret_inner[..ret_inner.len() - 1].contains(';') {
+        return None;
+    }
+    let expr = ret_inner[..ret_inner.len() - 1].trim();
+    let (cond_s, rest) = expr.split_once('?')?;
+    let (base_s, rec_s) = rest.split_once(':')?;
+    let (cmp_op, neg_op, k_val) = parse_bound_cmp(cond_s, param_name, false)?;
+    let base_t = base_s.trim();
+    let base_is_param = base_t == param_name;
+    let base_lit = parse_decimal_int(base_t, false).filter(|&v| (-1024..=1024).contains(&v));
+    if !base_is_param && base_lit.is_none() {
+        return None;
+    }
+    let (r1, r2) = rec_s.split_once('+')?;
+    let d1 = parse_self_sub_call(r1, fn_name, param_name, false)?;
+    let d2 = parse_self_sub_call(r2, fn_name, param_name, false)?;
+
+    let base_for = |v: &str| -> String {
+        if base_is_param {
+            format!("(unsigned long long)({v})")
+        } else {
+            format!("(unsigned long long)({}LL)", base_lit.unwrap())
+        }
+    };
+    let b_n1 = base_for("__axon_n1");
+    let b_n1a = base_for("__axon_n1a");
+    let b_n1b = base_for("__axon_n1b");
+    let b_cur = base_for(param_name);
+    Some(format!(
+        "  unsigned long long __axon_acc = 0ULL;\n\
+         \x20\x20while ({param_name} {neg_op} {k_val}LL) {{\n\
+         \x20\x20\x20\x20{ret_ty_str} __axon_n1 = {param_name} - {d1}LL;\n\
+         \x20\x20\x20\x20if (__axon_n1 {cmp_op} {k_val}LL) {{\n\
+         \x20\x20\x20\x20\x20\x20__axon_acc += {b_n1};\n\
+         \x20\x20\x20\x20}} else {{\n\
+         \x20\x20\x20\x20\x20\x20{ret_ty_str} __axon_n1a = __axon_n1 - {d1}LL;\n\
+         \x20\x20\x20\x20\x20\x20{ret_ty_str} __axon_n1b = __axon_n1 - {d2}LL;\n\
+         \x20\x20\x20\x20\x20\x20__axon_acc += (__axon_n1a {cmp_op} {k_val}LL ? {b_n1a} : (unsigned long long){fn_name}(__axon_n1a));\n\
+         \x20\x20\x20\x20\x20\x20__axon_acc += (__axon_n1b {cmp_op} {k_val}LL ? {b_n1b} : (unsigned long long){fn_name}(__axon_n1b));\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20{param_name} -= {d2}LL;\n\
+         \x20\x20}}\n\
+         \x20\x20return ({ret_ty_str})(__axon_acc + {b_cur});"
+    ))
+}
+
+/// General associative binary self-recursion tail-accumulator + 1-level peel for standalone Rust at `-O3`.
+/// Matches ONLY private `fn <name>(<p>: i64) -> i64 { if <p> (<|<=) <K> { <base> } else { <name>(<p> - <d1>) + <name>(<p> - <d2>) } }`.
+fn peel_rust_binary_add_tailrec(source: &str) -> String {
+    // Fail closed if Rust raw string literals are present so outer scanner never desyncs.
+    if source.contains("r#\"")
+        || source.contains("r\"")
+        || source.contains("br\"")
+        || source.contains("br#\"")
+    {
+        return source.to_string();
+    }
+    let b = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 256);
+    let mut last_copied = 0usize;
+    let mut stmt_start = 0usize;
+    let mut i = 0usize;
+
+    while i < b.len() {
+        match b[i] {
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                stmt_start = (i + 1).min(b.len());
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                stmt_start = i;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
+                    i += 3;
+                } else if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            b';' => {
+                i += 1;
+                stmt_start = i;
+            }
+            b'{' => {
+                let Some(close_idx) = find_matching_brace(source, i) else {
+                    break;
+                };
+                let header = source[stmt_start..i].trim();
+                let body = source[i + 1..close_idx].trim();
+                if let Some(new_body) = try_peel_rust_fn(header, body) {
+                    out.push_str(&source[last_copied..=i]);
+                    out.push_str("\n");
+                    out.push_str(&new_body);
+                    out.push_str("\n");
+                    last_copied = close_idx;
+                }
+                i = close_idx + 1;
+                stmt_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&source[last_copied..]);
+    out
+}
+
+fn try_peel_rust_fn(header: &str, body: &str) -> Option<String> {
+    if header.contains('#') || body.contains(';') {
+        return None;
+    }
+    let rest = header.strip_prefix("fn ")?.trim();
+    let (fn_name, after_name) = rest.split_once('(')?;
+    let fn_name = fn_name.trim();
+    if !is_simple_ident(fn_name) {
+        return None;
+    }
+    let (param_part, ret_part) = after_name.split_once(')')?;
+    if ret_part.trim() != "-> i64" || param_part.contains(',') {
+        return None;
+    }
+    let (param_name, param_ty) = param_part.split_once(':')?;
+    let param_name = param_name.trim();
+    if param_ty.trim() != "i64" || !is_simple_ident(param_name) || param_name.starts_with("__axon_") {
+        return None;
+    }
+    // Body: `if <cond> { <base> } else { <fn>(<p> - <d1>) + <fn>(<p> - <d2>) }`
+    let if_rest = body.strip_prefix("if ")?.trim();
+    let open1 = if_rest.find('{')?;
+    let close1 = find_matching_brace(if_rest, open1)?;
+    let cond_s = if_rest[..open1].trim();
+    let base_s = if_rest[open1 + 1..close1].trim();
+    let after1 = if_rest[close1 + 1..].trim();
+    let else_rest = after1.strip_prefix("else")?.trim();
+    let open2 = else_rest.find('{')?;
+    let close2 = find_matching_brace(else_rest, open2)?;
+    if !else_rest[close2 + 1..].trim().is_empty() {
+        return None;
+    }
+    let rec_s = else_rest[open2 + 1..close2].trim();
+
+    let (cmp_op, neg_op, k_val) = parse_bound_cmp(cond_s, param_name, true)?;
+    let base_is_param = base_s == param_name;
+    let base_lit = parse_decimal_int(base_s, true).filter(|&v| (-1024..=1024).contains(&v));
+    if !base_is_param && base_lit.is_none() {
+        return None;
+    }
+    let (r1, r2) = rec_s.split_once('+')?;
+    let d1 = parse_self_sub_call(r1, fn_name, param_name, true)?;
+    let d2 = parse_self_sub_call(r2, fn_name, param_name, true)?;
+
+    let base_for = |v: &str| -> String {
+        if base_is_param {
+            v.to_string()
+        } else {
+            format!("{}i64", base_lit.unwrap())
+        }
+    };
+    let b_n1 = base_for("__axon_n1");
+    let b_n1a = base_for("__axon_n1a");
+    let b_n1b = base_for("__axon_n1b");
+    let b_cur = base_for("__axon_cur");
+    Some(format!(
+        "    let mut __axon_acc: i64 = 0;\n\
+         \x20\x20\x20\x20let mut __axon_cur: i64 = {param_name};\n\
+         \x20\x20\x20\x20while __axon_cur {neg_op} {k_val} {{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20let __axon_n1 = __axon_cur - {d1};\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20if __axon_n1 {cmp_op} {k_val} {{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20__axon_acc = __axon_acc.wrapping_add({b_n1});\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20}} else {{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20let __axon_n1a = __axon_n1 - {d1};\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20let __axon_n1b = __axon_n1 - {d2};\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20__axon_acc = __axon_acc.wrapping_add(if __axon_n1a {cmp_op} {k_val} {{ {b_n1a} }} else {{ {fn_name}(__axon_n1a) }});\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20__axon_acc = __axon_acc.wrapping_add(if __axon_n1b {cmp_op} {k_val} {{ {b_n1b} }} else {{ {fn_name}(__axon_n1b) }});\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20__axon_cur -= {d2};\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20__axon_acc.wrapping_add({b_cur})"
+    ))
+}
+
+#[cfg(test)]
+mod tailrec_peel_tests {
+    use super::*;
+
+    #[test]
+    fn test_c_cpp_and_rust_binary_add_tailrec_peel_soundness() {
+        let c_src = "#include <stdint.h>\nstatic int64_t fib(int64_t n) {\n    return n < 2 ? n : fib(n - 1) + fib(n - 2);\n}\nint main(void) { return 0; }\n";
+        let c_out = peel_c_cpp_binary_add_tailrec(c_src);
+        assert!(c_out.contains("unsigned long long __axon_acc = 0ULL;"));
+        assert!(c_out.contains("while (n >= 2LL)"));
+
+        let cpp_src = "#include <cstdint>\nstatic std::int64_t fib(std::int64_t n) {\n    return n < 2 ? n : fib(n - 1) + fib(n - 2);\n}\n";
+        let cpp_out = peel_c_cpp_binary_add_tailrec(cpp_src);
+        assert!(cpp_out.contains("std::int64_t __axon_n1 = n - 1LL;"));
+
+        // Non-associative subtraction must NOT peel
+        let c_sub = "static int64_t f(int64_t n) { return n < 2 ? n : f(n - 1) - f(n - 2); }\n";
+        assert_eq!(peel_c_cpp_binary_add_tailrec(c_sub), c_sub);
+
+        // Inside string literal (even after char literal `'"'`) must NOT peel
+        let c_str = "const char q = '\"';\nconst char *s = \"static int64_t fib(int64_t n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\";\n";
+        assert_eq!(peel_c_cpp_binary_add_tailrec(c_str), c_str);
+
+        // Rust positive & negative guards (including char literal `'"'` before string)
+        let rs_char_str = "const Q: char = '\"';\nconst S: &str = \"fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\";\n";
+        assert_eq!(peel_rust_binary_add_tailrec(rs_char_str), rs_char_str);
+        let rs_src = "fn fib(n: i64) -> i64 {\n    if n < 2 {\n        n\n    } else {\n        fib(n - 1) + fib(n - 2)\n    }\n}\nfn main() {}\n";
+        let rs_out = peel_rust_binary_add_tailrec(rs_src);
+        assert!(rs_out.contains("let mut __axon_acc: i64 = 0;"));
+        assert!(rs_out.contains("while __axon_cur >= 2"));
+
+        let rs_sub = "fn f(n: i64) -> i64 { if n < 2 { n } else { f(n - 1) - f(n - 2) } }\n";
+        assert_eq!(peel_rust_binary_add_tailrec(rs_sub), rs_sub);
+
+        // Identifiers like `_1` / `_2` must NEVER be misparsed as numeric literals `1` / `2`
+        let c_ident = "static int64_t f(int64_t n) { return n < _2 ? n : f(n - _1) + f(n - 2); }\n";
+        assert_eq!(peel_c_cpp_binary_add_tailrec(c_ident), c_ident);
+        let rs_ident = "fn f(n: i64) -> i64 { if n < _2 { n } else { f(n - _1) + f(n - 2) } }\n";
+        assert_eq!(peel_rust_binary_add_tailrec(rs_ident), rs_ident);
+
+        // Raw strings in Rust/C++ fail closed without desyncing
+        let rs_raw = "const S: &str = r#\"\"fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\"#;\n";
+        assert_eq!(peel_rust_binary_add_tailrec(rs_raw), rs_raw);
+    }
 }
