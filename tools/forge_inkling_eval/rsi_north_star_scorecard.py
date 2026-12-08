@@ -281,7 +281,7 @@ def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True)
                 obj = json.loads(ln)
                 if obj.get("event") == "micode_run":
                     micode_total += 1
-                    if obj.get("micode_local_resolved"):
+                    if obj.get("local_resolved"):
                         micode_local_resolved += 1
             except Exception:
                 continue
@@ -643,7 +643,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         "|---|---:|---:|---|",
         f"| 1. CompileBench Geomean Speedup | `{cb.get('geomean_speedup_vs_ref')}`x | `{_fmt_delta(tr.get('compilebench_geomean_delta'), 'x')}` | `by_lang={cb.get('by_language')}` |",
         f"| 2. HarnessBench Pass@1 & Efficiency | `pass@1={hb.get('pass_at_1')}` / `tok={hb.get('tokens_per_pass')}` / `turns={hb.get('mean_turns')}` | `{_fmt_delta(tr.get('pass_at_1_delta'))}` | `buckets={hb.get('archetype_buckets')}` |",
-        f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `{_fmt_delta(tr.get('local_resolution_delta_pct'), '%')}` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
+        f"| 3. Local-Resolution Rate | `{lr.get('local_resolution_rate_pct')}%` | `{_fmt_delta(tr.get('local_resolution_delta_pct'), '%')}` | `dispatch={lr.get('dispatch_local_resolved')}/{lr.get('dispatch_total')}` `micode={lr.get('micode_local_resolved')}/{lr.get('micode_total')}` `neon_esc={lr.get('neon_escalations_total')}` |",
         f"| 4. Verified RSI Promotion Velocity (7d) | `{pv.get('axon_commits_7d')}` commits / `{pv.get('superopt_verified_entries')}` superopt | `{_fmt_delta(tr.get('commits_7d_delta'))}` | `WrongAcc==0: {pv.get('wrong_acc_zero')}` |",
         f"| TrainBench Training Speedup KPI | `speedup_vs_baseline={tb.get('training_speedup_kpi')}`x `current_median={tb.get('current_median_tokens_per_s')}` tok/s | `{_fmt_delta(tr.get('trainbench_speedup_delta'), 'x')}` | `baseline_median={tb.get('baseline_median_tokens_per_s')}` tok/s |",
     ]
@@ -937,13 +937,13 @@ class _SelfTest(unittest.TestCase):
                 + json.dumps({"local_resolved": False}) + "\n",
                 encoding="utf-8",
             )
-            # 3 micode_run rows: 2 micode_local_resolved, 1 not
+            # 3 micode_run rows: 2 local_resolved, 1 not
             micode_rows = [
-                {"event": "micode_run", "micode_local_resolved": True},
-                {"event": "micode_run", "micode_local_resolved": True},
-                {"event": "micode_run", "micode_local_resolved": False},
+                {"event": "micode_run", "local_resolved": True},
+                {"event": "micode_run", "local_resolved": True},
+                {"event": "micode_run", "local_resolved": False},
                 # non-micode_run row should be ignored
-                {"event": "other_event", "micode_local_resolved": True},
+                {"event": "other_event", "local_resolved": True},
             ]
             (forge / "telemetry" / "micode_first_receipts.jsonl").write_text(
                 "\n".join(json.dumps(r) for r in micode_rows) + "\n",
