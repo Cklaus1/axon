@@ -30,6 +30,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import sys
 import tempfile
 import time
@@ -1298,6 +1299,46 @@ class _SelfTest(unittest.TestCase):
                 skv_logits, skv = reloaded.forward_last_logits_kv(seq[:, 11:12], past_kv=skv)
                 self.assertEqual(skv[0][2], 12)
                 self.assertTrue(torch.allclose(ref_logits, skv_logits, atol=1e-5))
+
+    def test_gated_deltanet_flag_trains_on_cpu_without_nameerror(self) -> None:
+        import importlib.util
+
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+
+        # HybridGDNMixer instantiates fla's GatedDeltaNet whenever `fla` is importable, but its
+        # forward raises RuntimeError on CPU. Temporarily block only `fla`/`fla.layers` without
+        # mutating other sys.modules entries (e.g. lazily imported torch submodules).
+        synthetic = b"def gdn_test(x: int) -> int:\n    return x * 2 + 1\n" * 64
+        saved_triton_cache = os.environ.get("TRITON_CACHE_DIR")
+        saved_fla = {k: sys.modules.get(k) for k in ("fla", "fla.layers")}
+        os.environ.pop("TRITON_CACHE_DIR", None)
+        sys.modules["fla"] = None  # type: ignore[assignment]
+        sys.modules["fla.layers"] = None  # type: ignore[assignment]
+        try:
+            res = train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                steps=2,
+                batch_size=2,
+                seq_len=32,
+                raw_bytes=synthetic,
+                use_gated_deltanet=True,
+                use_compile=False,
+            )
+            observed_triton_cache = os.environ.get("TRITON_CACHE_DIR")
+        finally:
+            for k, v in saved_fla.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            if saved_triton_cache is None:
+                os.environ.pop("TRITON_CACHE_DIR", None)
+            else:
+                os.environ["TRITON_CACHE_DIR"] = saved_triton_cache
+        self.assertTrue(any(f.startswith("hybrid_gdn(") for f in res["active_features"]))
+        self.assertEqual(observed_triton_cache, "/var/cache/axon-triton")
 
 
 def main(argv: list[str] | None = None) -> int:
