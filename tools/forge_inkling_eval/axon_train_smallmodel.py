@@ -914,6 +914,7 @@ def train_axon_smallmodel(
     use_fp8_linear: bool = False,
     grad_ckpt: bool = False,
     tie_embeddings: bool = False,
+    muon_lr: float | None = None,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -1099,6 +1100,9 @@ def train_axon_smallmodel(
 
     # Scale AdamW embedding/head LR down gently for large BPE vocabularies (>10K) so rare code tokens converge cleanly
     base_other_lr = 3e-3 if (used_tokenizer_path is not None and cfg.vocab_size > 10000) else 1e-2
+
+    # GDN recurrent gate projections benefit from a smaller NorMuon LR than standard attention.
+    eff_muon_lr = muon_lr if muon_lr is not None else (0.025 if use_gated_deltanet else 0.045)
     opt_other = torch.optim.AdamW(
         other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0, fused=(dev.type == "cuda")
     )
@@ -1168,7 +1172,7 @@ def train_axon_smallmodel(
         # WSD schedule: constant for 75%, linear decay to 0.1x for final 25%
         decay_start = max(1, int(steps_i * 0.75))
         scale = 1.0 if s < decay_start else max(0.1, 1.0 - (s - decay_start + 1) / max(1, steps_i - decay_start))
-        lr_m = 0.045 * scale
+        lr_m = eff_muon_lr * scale
         for g_opt in opt_other.param_groups:
             g_opt["lr"] = base_other_lr * scale
 
@@ -1272,6 +1276,7 @@ def train_axon_smallmodel(
         "target_val_loss": tgt_val,
         "time_to_target_val_loss_s": time_to_target_s,
         "peak_vram_mib": peak_vram,
+        "muon_lr": eff_muon_lr,
         "corpus_sha256": corpus_digest,
         "trace_path": str(trace_path),
         "val_curve": val_curve,
@@ -1440,6 +1445,34 @@ class _SelfTest(unittest.TestCase):
         sys.modules["fla"] = None  # type: ignore[assignment]
         sys.modules["fla.layers"] = None  # type: ignore[assignment]
         try:
+            # Default NorMuon LR selection: GDN -> 0.025, standard attention -> 0.045.
+            res_gdn = train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                steps=2,
+                batch_size=2,
+                seq_len=32,
+                raw_bytes=synthetic,
+                use_gated_deltanet=True,
+                use_swiglu=True,
+                use_compile=False,
+            )
+            self.assertAlmostEqual(res_gdn["muon_lr"], 0.025)
+            self.assertTrue(math.isfinite(res_gdn["final_val_loss"]))
+
+            res_attn = train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                steps=2,
+                batch_size=2,
+                seq_len=32,
+                raw_bytes=synthetic,
+                use_gated_deltanet=False,
+                use_compile=False,
+            )
+            self.assertAlmostEqual(res_attn["muon_lr"], 0.045)
+            self.assertTrue(math.isfinite(res_attn["final_val_loss"]))
+
             cfg = AxonSmallModelConfig(
                 vocab_size=256,
                 n_layer=4,
@@ -1515,6 +1548,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fp8", action="store_true", help="Enable Blackwell F.scaled_mm FP8 linear projections")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation gradient checkpointing for 350M / long context")
     ap.add_argument("--tie-embeddings", action="store_true", help="Tie lm_head.weight to wte.weight (saves ~127M params on 248K BPE)")
+    ap.add_argument("--muon-lr", type=float, default=None, help="Base NorMuon learning rate (default: 0.045, or 0.025 when --hybrid-gdn)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -1549,6 +1583,7 @@ def main(argv: list[str] | None = None) -> int:
         use_fp8_linear=args.fp8,
         grad_ckpt=args.grad_ckpt,
         tie_embeddings=args.tie_embeddings,
+        muon_lr=args.muon_lr,
     )
     print(json.dumps(out, indent=2))
     return 0
