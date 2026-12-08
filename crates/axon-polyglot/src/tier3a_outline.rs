@@ -1437,6 +1437,27 @@ fn lower_py_pure_int_helper(block: &str, module_const_names: &BTreeSet<String>) 
 /// numeric list comprehensions, `bytearray`, dynamic `list[int]`, typed void `list[int]` helpers,
 /// and pure typed integer helpers). Returns `None` on any unsupported Python construct so callers
 /// fall back safely to CPython (`WrongAcc == 0`).
+fn py_line_has_ident(s: &str, ident: &str) -> bool {
+    let bytes = s.as_bytes();
+    let ib = ident.as_bytes();
+    if ib.is_empty() || ib.len() > bytes.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + ib.len() <= bytes.len() {
+        if &bytes[i..i + ib.len()] == ib {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let right_ok = i + ib.len() == bytes.len()
+                || !(bytes[i + ib.len()].is_ascii_alphanumeric() || bytes[i + ib.len()] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Option<String> {
     let module_consts = extract_python_module_scalar_constants(dynamic_python_src);
     let defs = extract_python_top_level_defs(dynamic_python_src);
@@ -1622,6 +1643,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
     let mut float_arrays: BTreeSet<String> = BTreeSet::new();
     let mut array_lens: BTreeMap<String, String> = BTreeMap::new();
     let mut int_arrays: BTreeSet<String> = BTreeSet::new();
+    let mut nonneg_int_arrays: BTreeSet<String> = BTreeSet::new();
     let mut growable_int_arrays: BTreeSet<String> = BTreeSet::new();
     let mut byte_arrays: BTreeSet<String> = BTreeSet::new();
     let mut declared_scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
@@ -1674,7 +1696,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
     let mut expect_child_indent = false;
     let mut loop_counter = 0usize;
 
-    for raw in &desugared {
+    for (line_idx, raw) in desugared.iter().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1872,9 +1894,36 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                                     let sl_v = format!("__axon_sl_{}", loop_counter + 1);
                                     loop_counter += 2;
                                     let elem_ty = if is_f_arr { "double" } else { "int64_t" };
-                                    c_out.push_str(&format!(
-                                        "{pad}for (size_t {idx_v} = 0, {sl_v} = (size_t)({len_c}); {idx_v} < {sl_v}; {idx_v}++) {{ {elem_ty} {iv} = {arr_name}[{idx_v}]; {lhs_trim} += ({elem_c}); }}\n"
-                                    ));
+                                    // Fast-path for immutable non-negative `list(range(N))` modulo:
+                                    // when `x >= 0` and `m > 0`, Python floored `x % m` is identical
+                                    // to unsigned `(uint64_t)x % (uint64_t)m` with zero sign-fixup branch.
+                                    let mut emitted_nonneg_mod = false;
+                                    if !is_f_arr && nonneg_int_arrays.contains(arr_name) {
+                                        if let Some((ml, mr)) = elem_e.trim().split_once('%') {
+                                            let ml = ml.trim();
+                                            let mr = mr.trim();
+                                            if ml == iv
+                                                && mr != iv
+                                                && is_valid_py_ident(mr)
+                                                && int_vars.contains(mr)
+                                                && !float_vars.contains(mr)
+                                            {
+                                                let mv = format!("__axon_modv_{loop_counter}");
+                                                loop_counter += 1;
+                                                c_out.push_str(&format!(
+                                                    "{pad}{{ int64_t {mv} = {mr}; if ({mv} > 0) {{ uint64_t {mv}_u = (uint64_t){mv}; \
+                                                     for (size_t {idx_v} = 0, {sl_v} = (size_t)({len_c}); {idx_v} < {sl_v}; {idx_v}++) {{ {lhs_trim} += (int64_t)((uint64_t){arr_name}[{idx_v}] % {mv}_u); }} }} \
+                                                     else {{ for (size_t {idx_v} = 0, {sl_v} = (size_t)({len_c}); {idx_v} < {sl_v}; {idx_v}++) {{ int64_t {iv} = {arr_name}[{idx_v}]; {lhs_trim} += ({elem_c}); }} }} }}\n"
+                                                ));
+                                                emitted_nonneg_mod = true;
+                                            }
+                                        }
+                                    }
+                                    if !emitted_nonneg_mod {
+                                        c_out.push_str(&format!(
+                                            "{pad}for (size_t {idx_v} = 0, {sl_v} = (size_t)({len_c}); {idx_v} < {sl_v}; {idx_v}++) {{ {elem_ty} {iv} = {arr_name}[{idx_v}]; {lhs_trim} += ({elem_c}); }}\n"
+                                        ));
+                                    }
                                     handled_aug = true;
                                     break;
                                 }
@@ -1948,7 +1997,8 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                     "{pad}{{ int64_t {lv} = ({st_c}), {sv} = ({stop_c}), {stv} = ({step_c}); \
                      if ({lv} < 0 || {stv} <= 0 || {sv} < 0 || (size_t){sv} != {len_c}) return 1; \
                      size_t {lv}_u = (size_t){lv}, {sv}_u = (size_t){sv}, {stv}_u = (size_t){stv}; \
-                     for (; {lv}_u < {sv}_u; ) {{ {arr}[{lv}_u] = 0; if ({sv}_u - {lv}_u <= {stv}_u) break; {lv}_u += {stv}_u; }} }}\n"
+                     if ({sv}_u <= SIZE_MAX - {stv}_u) {{ for (; {lv}_u < {sv}_u; {lv}_u += {stv}_u) {{ {arr}[{lv}_u] = 0; }} }} \
+                     else {{ for (; {lv}_u < {sv}_u; ) {{ {arr}[{lv}_u] = 0; if ({sv}_u - {lv}_u <= {stv}_u) break; {lv}_u += {stv}_u; }} }} }}\n"
                 ));
                 continue;
             }
@@ -2021,6 +2071,53 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                 loop_counter += 1;
                 int_arrays.insert(lhs.to_string());
                 growable_int_arrays.insert(lhs.to_string());
+                // Strict allowlist: mark `list(range(N))` as provably immutable & non-negative
+                // ONLY if every other occurrence of `lhs` in `main` is a strictly read-only
+                // iteration (`for v in lhs:` or `acc += sum(expr for v in lhs)` where neither
+                // `acc`, `v`, nor `expr` references `lhs`). Any reassignment, aliasing,
+                // subscripting, method call, or argument passing conservatively disables it.
+                let is_readonly_nonneg = desugared.iter().enumerate().all(|(idx, l)| {
+                    if idx == line_idx {
+                        return true;
+                    }
+                    let lt = l.trim();
+                    if lt.is_empty() || lt.starts_with('#') || !py_line_has_ident(lt, lhs) {
+                        return true;
+                    }
+                    // Allow `for <v> in <lhs>:`
+                    if let Some(rest) = lt.strip_prefix("for ").and_then(|s| s.strip_suffix(':')) {
+                        if let Some((v, iter_e)) = rest.split_once(" in ") {
+                            let vt = v.trim();
+                            if (vt == "_" || is_valid_py_ident(vt)) && vt != lhs && iter_e.trim() == lhs {
+                                return true;
+                            }
+                        }
+                    }
+                    // Allow `<acc> += sum(<elem> for <v> in <lhs>)`
+                    if let Some((acc_raw, rhs_raw)) = lt.split_once("+=") {
+                        let acc_t = acc_raw.trim();
+                        if is_valid_py_ident(acc_t) && acc_t != lhs {
+                            if let Some(inner) = rhs_raw.trim().strip_prefix("sum(").and_then(|s| s.strip_suffix(')')) {
+                                if let Some((elem_e, rest)) = inner.split_once(" for ") {
+                                    if let Some((iv, iter_e)) = rest.split_once(" in ") {
+                                        let ivt = iv.trim();
+                                        if is_valid_py_ident(ivt)
+                                            && ivt != lhs
+                                            && iter_e.trim() == lhs
+                                            && !py_line_has_ident(elem_e, lhs)
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false
+                });
+                if is_readonly_nonneg {
+                    nonneg_int_arrays.insert(lhs.to_string());
+                }
                 array_lens.insert(lhs.to_string(), len_var.clone());
                 declared_scopes.last_mut().unwrap().insert(lhs.to_string());
                 alloc_arrays.push(lhs.to_string());
@@ -4120,5 +4217,85 @@ main();
 "#;
         let c_sec = try_lower_ts_numeric_compute_to_c(ts_sec_read).expect("should still lower safely");
         assert!(!c_sec.contains("__axon_unchecked_swap(a, i, j);"));
+    }
+
+    #[test]
+    fn test_py_nonneg_mod_and_sieve_soundness() {
+        // 1. Immutable list(range(N)) allows branchless unsigned modulo fast-path when m > 0
+        let py_ro = r#"
+N = 100
+def main() -> None:
+    xs = list(range(N))
+    total = 0
+    for rep in range(3):
+        m = rep + 7
+        total += sum(x % m for x in xs)
+    print(total)
+"#;
+        let c_ro = try_lower_python_numeric_array_main_to_c(py_ro).expect("ro arr-sum should lower");
+        assert!(c_ro.contains("(uint64_t)xs["));
+        assert!(c_ro.contains("__axon_mod(")); // m <= 0 fallback preserved
+
+        // 2. Mutated list(range(N)) (xs[0] = -5) MUST NOT emit unsigned modulo cast
+        let py_mut = r#"
+N = 100
+def main() -> None:
+    xs = list(range(N))
+    xs[0] = -5
+    total = 0
+    m = 7
+    total += sum(x % m for x in xs)
+    print(total)
+"#;
+        let c_mut = try_lower_python_numeric_array_main_to_c(py_mut).expect("mutated arr-sum should lower");
+        assert!(!c_mut.contains("(uint64_t)xs["));
+
+        // 3. Escaped via no-space helper call foo(1,xs) MUST NOT emit unsigned modulo cast
+        let py_esc = r#"
+N = 100
+def touch(k: int, arr: list[int]) -> None:
+    arr[0] = -k
+def main() -> None:
+    xs = list(range(N))
+    touch(1,xs)
+    total = 0
+    m = 7
+    total += sum(x % m for x in xs)
+    print(total)
+"#;
+        if let Some(c_esc) = try_lower_python_numeric_array_main_to_c(py_esc) {
+            assert!(!c_esc.contains("(uint64_t)xs["));
+        }
+
+        // 4. Appended negative value MUST NOT emit unsigned modulo cast
+        let py_app = r#"
+N = 100
+def main() -> None:
+    xs = list(range(N))
+    xs.append(-3)
+    total = 0
+    m = 7
+    total += sum(x % m for x in xs)
+    print(total)
+"#;
+        let c_app = try_lower_python_numeric_array_main_to_c(py_app).expect("appended arr-sum should lower");
+        assert!(!c_app.contains("(uint64_t)xs["));
+
+        // 5. Sieve slice zero-fill hoists SIZE_MAX overflow check out of inner loop
+        let py_sieve = r#"
+LIMIT = 1000
+def main() -> None:
+    flags = bytearray([1]) * (LIMIT + 1)
+    flags[0] = flags[1] = 0
+    i = 2
+    while i * i <= LIMIT:
+        if flags[i]:
+            start = i * i
+            flags[start::i] = bytes(len(range(start, LIMIT + 1, i)))
+        i += 1
+    print(flags.count(1))
+"#;
+        let c_sieve = try_lower_python_numeric_array_main_to_c(py_sieve).expect("sieve should lower");
+        assert!(c_sieve.contains("SIZE_MAX -"));
     }
 }
