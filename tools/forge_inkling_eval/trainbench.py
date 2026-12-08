@@ -664,6 +664,9 @@ def run_track_b_scratch_benchmark(
         repo_root=repo_root,
         peer_name="axon-train-smallmodel-gdn",
         use_gated_deltanet=True,
+        gdn_ratio=0,
+        use_swiglu=True,
+        use_zero_init_out=False,
     )
     val_gain = round(vanilla["final_val_loss"] - speedrun["final_val_loss"], 5)
     val_gain_mod = round(modern["final_val_loss"] - speedrun["final_val_loss"], 5)
@@ -872,7 +875,7 @@ def render_trainbench_markdown(report: dict[str, Any]) -> str:
             )
         if g:
             lines.append(
-                f"| **`axon-train-smallmodel-gdn` (CERE 3:1 GDN Hybrid)** | **`{g.get('params', '—')}`** | **`{g.get('tokens_per_s')} / {g.get('peak_tokens_per_s', g.get('tokens_per_s'))}`** | **`{g.get('mfu_pct', 0.0)}%`** | **`{g.get('initial_val_loss')} -> {g.get('final_val_loss')}`** | **`{g.get('val_bpb')}`** | {_ttt(g)} | **`{g.get('peak_vram_mib', 0.0)} MiB`** | `{g.get('wall_s')}s` |"
+                f"| **`axon-train-smallmodel-gdn` (CERE Pure-GDN + SwiGLU)** | **`{g.get('params', '—')}`** | **`{g.get('tokens_per_s')} / {g.get('peak_tokens_per_s', g.get('tokens_per_s'))}`** | **`{g.get('mfu_pct', 0.0)}%`** | **`{g.get('initial_val_loss')} -> {g.get('final_val_loss')}`** | **`{g.get('val_bpb')}`** | {_ttt(g)} | **`{g.get('peak_vram_mib', 0.0)} MiB`** | `{g.get('wall_s')}s` |"
             )
         lines.extend([
             "",
