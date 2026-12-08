@@ -1734,6 +1734,9 @@ pub fn compile_typescript_program(
                 && target.params.iter().all(|p| is_scalar_cabi_type(&p.ty))
             {
                 let mut parsed = outline_plan.module.clone();
+                if can_specialize_ts_module_to_i64(&parsed, &call_args) {
+                    specialize_ts_module_to_i64(&mut parsed);
+                }
                 let renamed: BTreeSet<String> = parsed.functions.iter().map(|f| f.name.clone()).collect();
                 for f in &mut parsed.functions {
                     f.name = format!("__axon_ts_{}", f.name);
@@ -1741,6 +1744,11 @@ pub fn compile_typescript_program(
                         rewrite_callees_stmt(st, &renamed, "__axon_ts_");
                     }
                 }
+                let specialized_target = parsed
+                    .functions
+                    .iter()
+                    .find(|f| f.name == format!("__axon_ts_{entry_fn}"))
+                    .unwrap_or(target);
                 let c_ty = |t: &PolyType| -> &'static str {
                     match t {
                         PolyType::Bool => "bool",
@@ -1751,11 +1759,11 @@ pub fn compile_typescript_program(
                         _ => "int64_t",
                     }
                 };
-                let ret_c = c_ty(&target.ret_type);
-                let param_sig = if target.params.is_empty() {
+                let ret_c = c_ty(&specialized_target.ret_type);
+                let param_sig = if specialized_target.params.is_empty() {
                     "void".to_string()
                 } else {
-                    target
+                    specialized_target
                         .params
                         .iter()
                         .map(|p| c_ty(&p.ty))
@@ -1763,7 +1771,7 @@ pub fn compile_typescript_program(
                         .join(", ")
                 };
                 let arg_list = call_args.join(", ");
-                let print_stmt = match target.ret_type {
+                let print_stmt = match specialized_target.ret_type {
                     PolyType::Bool => format!(
                         "bool r = __axon_ts_{entry_fn}({arg_list});\n    printf(\"%s\\n\", r ? \"true\" : \"false\");"
                     ),
@@ -1907,4 +1915,171 @@ pub fn compile_typescript_program(
         outlined_native_functions: Vec::new(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+fn ts_expr_is_pure_int_safe(expr: &crate::ir::Expr, local_fns: &BTreeSet<String>) -> bool {
+    use crate::ir::{BinOp, Expr, UnaryOp};
+    match expr {
+        Expr::IntLit { value } => value.abs() <= 1024,
+        Expr::BoolLit { .. } | Expr::Var { .. } => true,
+        Expr::BinOp { op, lhs, rhs } => {
+            matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::And
+                    | BinOp::Or
+            ) && ts_expr_is_pure_int_safe(lhs, local_fns)
+                && ts_expr_is_pure_int_safe(rhs, local_fns)
+        }
+        Expr::UnaryOp { op, expr } => {
+            matches!(op, UnaryOp::Neg | UnaryOp::Not) && ts_expr_is_pure_int_safe(expr, local_fns)
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            ts_expr_is_pure_int_safe(cond, local_fns)
+                && ts_expr_is_pure_int_safe(then_expr, local_fns)
+                && ts_expr_is_pure_int_safe(else_expr, local_fns)
+        }
+        Expr::Call { callee, args } => {
+            local_fns.contains(callee) && args.iter().all(|a| ts_expr_is_pure_int_safe(a, local_fns))
+        }
+        _ => false,
+    }
+}
+
+fn ts_count_calls_and_verify_decreasing(
+    expr: &crate::ir::Expr,
+    fn_name: &str,
+    param_name: &str,
+    call_count: &mut usize,
+) -> bool {
+    use crate::ir::{BinOp, Expr};
+    match expr {
+        Expr::Call { callee, args } => {
+            *call_count += 1;
+            if callee != fn_name || args.len() != 1 {
+                return false;
+            }
+            // Every recursive call must strictly decrease the single parameter by a positive constant
+            // (`p - k` with `k >= 1`), bounding recursion depth by `|arg|`.
+            matches!(
+                &args[0],
+                Expr::BinOp {
+                    op: BinOp::Sub,
+                    lhs,
+                    rhs,
+                } if matches!(lhs.as_ref(), Expr::Var { name } if name == param_name)
+                    && matches!(rhs.as_ref(), Expr::IntLit { value } if *value >= 1 && *value <= 16)
+            )
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            ts_count_calls_and_verify_decreasing(lhs, fn_name, param_name, call_count)
+                && ts_count_calls_and_verify_decreasing(rhs, fn_name, param_name, call_count)
+        }
+        Expr::UnaryOp { expr, .. } => {
+            ts_count_calls_and_verify_decreasing(expr, fn_name, param_name, call_count)
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            // Condition must not contain recursive calls; branches may recurse with bounded fan-out.
+            let mut cond_calls = 0usize;
+            if !ts_count_calls_and_verify_decreasing(cond, fn_name, param_name, &mut cond_calls)
+                || cond_calls != 0
+            {
+                return false;
+            }
+            ts_count_calls_and_verify_decreasing(then_expr, fn_name, param_name, call_count)
+                && ts_count_calls_and_verify_decreasing(else_expr, fn_name, param_name, call_count)
+        }
+        _ => true,
+    }
+}
+
+fn ts_fn_body_is_provably_bounded_i64(f: &crate::ir::PolyFunction, local_fns: &BTreeSet<String>) -> bool {
+    use crate::ir::Stmt;
+    // Disallow `while` loops (unbounded doubling could overflow i64/f64 precision).
+    // Allow strictly single-return or branch-only bodies whose recursive fan-out is <= 2
+    // with strictly decreasing parameter (`p - k`, k >= 1), so for `|arg| <= 40` and base `<= 1024`,
+    // every value satisfies `|v| <= 1024 * 2^40 = 2^50 < 2^53` (bit-exact in both i64 and IEEE-754 f64).
+    if f.body.len() != 1 {
+        return false;
+    }
+    let Stmt::Return { value: Some(ret_expr) } = &f.body[0] else {
+        return false;
+    };
+    if !ts_expr_is_pure_int_safe(ret_expr, local_fns) {
+        return false;
+    }
+    if f.params.len() != 1 {
+        return false;
+    }
+    let mut call_count = 0usize;
+    if !ts_count_calls_and_verify_decreasing(ret_expr, &f.name, &f.params[0].name, &mut call_count) {
+        return false;
+    }
+    call_count <= 2
+}
+
+fn can_specialize_ts_module_to_i64(module: &PolyModule, call_args: &[String]) -> bool {
+    if module.functions.len() != 1 || call_args.len() != 1 {
+        return false;
+    }
+    let f = &module.functions[0];
+    let has_any_f64 = f.ret_type == PolyType::F64 || f.params.iter().any(|p| p.ty == PolyType::F64);
+    if !has_any_f64 {
+        return false;
+    }
+    // `|arg| <= 40` with fan-out <= 2 and base <= 1024 proves `|val| <= 2^50 < 2^53` (no UB, bit-exact f64).
+    let arg_ok = call_args[0]
+        .trim()
+        .replace('_', "")
+        .parse::<i64>()
+        .map_or(false, |v| v >= 0 && v <= 40);
+    if !arg_ok {
+        return false;
+    }
+    let local_fns: BTreeSet<String> = module.functions.iter().map(|fn_ir| fn_ir.name.clone()).collect();
+    matches!(f.ret_type, PolyType::F64 | PolyType::I64 | PolyType::Bool)
+        && f.params
+            .iter()
+            .all(|p| matches!(p.ty, PolyType::F64 | PolyType::I64 | PolyType::Bool))
+        && ts_fn_body_is_provably_bounded_i64(f, &local_fns)
+}
+
+fn specialize_ts_stmts_to_i64(stmts: &mut [crate::ir::Stmt]) {
+    use crate::ir::{PolyType, Stmt};
+    for st in stmts {
+        match st {
+            Stmt::VarDecl { ty, .. } => {
+                if *ty == Some(PolyType::F64) {
+                    *ty = Some(PolyType::I64);
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                specialize_ts_stmts_to_i64(then_body);
+                specialize_ts_stmts_to_i64(else_body);
+            }
+            Stmt::While { body, .. } => specialize_ts_stmts_to_i64(body),
+            _ => {}
+        }
+    }
+}
+
+fn specialize_ts_module_to_i64(module: &mut PolyModule) {
+    for f in &mut module.functions {
+        if f.ret_type == PolyType::F64 {
+            f.ret_type = PolyType::I64;
+        }
+        for p in &mut f.params {
+            if p.ty == PolyType::F64 {
+                p.ty = PolyType::I64;
+            }
+        }
+        specialize_ts_stmts_to_i64(&mut f.body);
+    }
 }
