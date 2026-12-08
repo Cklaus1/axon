@@ -1102,6 +1102,8 @@ def check_cere_math_perf_regressions(
 
 DEFAULT_HARNESSBENCH_DIR = Path("/home/cklaus/projects/aicoding/harnessbench")
 DEFAULT_COMPILEBENCH_DIR = Path("/home/cklaus/projects/aicoding/compilebench")
+# Intentionally frozen snapshots excluded from daily harness-upgrade.ts auto-upgrades.
+FROZEN_HARNESSBENCH_PINS = frozenset({"open-claude-code"})
 
 
 def check_harnessbench_pin_freshness(
@@ -1113,10 +1115,11 @@ def check_harnessbench_pin_freshness(
 ) -> dict[str, Any]:
     """Detect HarnessBench pins stuck on patch-conflict/build-fail or stale > max_stale_days."""
     if harnessbench_dir is None or not harnessbench_dir.is_dir():
-        return {"present": False, "stale_pins": [], "conflicted": []}
+        return {"present": False, "stale_pins": [], "frozen_pins": [], "conflicted": []}
     pins_path = harnessbench_dir / "harness-pins.json"
     log_path = harnessbench_dir / ".bench-scratch" / "harness-upgrade.log"
     stale_pins: list[dict[str, Any]] = []
+    frozen_pins: list[str] = []
     conflicted: list[dict[str, Any]] = []
 
     if pins_path.is_file():
@@ -1127,6 +1130,9 @@ def check_harnessbench_pin_freshness(
         if isinstance(pins, dict):
             for name, info in sorted(pins.items()):
                 if not isinstance(info, dict):
+                    continue
+                if bool(info.get("frozen")) or name in FROZEN_HARNESSBENCH_PINS:
+                    frozen_pins.append(name)
                     continue
                 promoted_raw = str(info.get("promotedAt") or "").strip()
                 if not promoted_raw:
@@ -1182,7 +1188,7 @@ def check_harnessbench_pin_freshness(
                 recommended_action="Run `harnessbench/bin/harness-upgrade-cron.sh` to refresh stale harness pins.",
             )
         )
-    return {"present": True, "stale_pins": stale_pins, "conflicted": conflicted}
+    return {"present": True, "stale_pins": stale_pins, "frozen_pins": frozen_pins, "conflicted": conflicted}
 
 
 def check_compilebench_freshness(
@@ -2098,6 +2104,8 @@ class _WatchdogSelfTest(unittest.TestCase):
                     {
                         "micode": {"sha": "90752b1e", "promotedAt": "2026-12-05T20:00:00Z"},
                         "codex": {"sha": "7924f954", "promotedAt": "2026-11-14T08:00:00Z"},
+                        "open-claude-code": {"sha": "5b1db554", "promotedAt": "2026-10-01T00:00:00Z"},
+                        "legacy-frozen": {"sha": "12345678", "promotedAt": "2026-10-01T00:00:00Z", "frozen": True},
                     }
                 ),
                 encoding="utf-8",
@@ -2117,6 +2125,8 @@ class _WatchdogSelfTest(unittest.TestCase):
             self.assertIn("harnessbench-pins-stale", fids)
             self.assertIn("compilebench-latest-full-missing", fids)
             self.assertEqual(len(hb_res["conflicted"]), 1)
+            self.assertEqual([s["harness"] for s in hb_res["stale_pins"]], ["codex"])
+            self.assertEqual(hb_res["frozen_pins"], ["legacy-frozen", "open-claude-code"])
             self.assertFalse(cb_res["exists"])
 
 
