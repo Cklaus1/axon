@@ -291,8 +291,19 @@ def train_decision_head_model(
     xs_tr, y_tr = _encode_items(train_ex)
     xs_va, y_va = _encode_items(val_ex)
 
+    # Inverse-frequency class-balanced weighting: rare-class examples get proportionally
+    # higher CE weight so gradient contributions balance across classes. Generalised to
+    # `num_classes = len(labels)` so non-binary heads don't crash on weight-size mismatch.
+    num_classes = len(labels)
+    counts = [sum(1 for _, lbl in train_ex if lbl == c) for c in range(num_classes)]
+    class_weights = torch.tensor(
+        [len(train_ex) / (float(num_classes) * max(cnt, 1)) for cnt in counts],
+        dtype=torch.float32,
+        device=dev,
+    )
+
     # Fine-tune backbone at 0.1x lr + decision_head at full lr (fast, stable JEPA probing).
-    # Unweighted CE preserves class base rates; AdamW weight_decay=0.05 per calibration runs.
+    # Class-balanced CE counters skewed label priors; AdamW weight_decay=0.05 per calibration runs.
     head_params = list(model.decision_head.parameters())
     head_ids = {id(p) for p in head_params}
     backbone_params = [p for p in model.parameters() if id(p) not in head_ids]
@@ -334,7 +345,8 @@ def train_decision_head_model(
             x_one = torch.tensor([ids], dtype=torch.long, device=dev)
             y_one = torch.tensor([int(y_tr[int(mi)].item())], dtype=torch.long, device=dev)
             logits = model.forward_decision(x_one)
-            loss = F.cross_entropy(logits.float(), y_one) / float(chunk_len)
+            # Use reduction="sum" because batch size is N=1; default "mean" divides by w[y] and cancels class_weights.
+            loss = F.cross_entropy(logits.float(), y_one, weight=class_weights, reduction="sum") / float(chunk_len)
             loss.backward()
             if (i_micro + 1) % accum_steps == 0 or i_micro + 1 == n_train:
                 opt.step()
@@ -436,6 +448,7 @@ def train_decision_head_model(
         "val_accuracy": acc,
         "val_f1": f1,
         "val_roc_auc": auc,
+        "class_weights": [round(float(w), 4) for w in class_weights.tolist()],
         "calibration_temperature": round(best_temp, 2),
         "calibration_bias": [0.0, round(best_bias, 2)] if len(labels) == 2 else [0.0] * len(labels),
         "val_ece_raw": val_ece_raw,
