@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
-    compile_module_to_ptx, compile_module_to_rdna35, compile_module_to_x86_64,
+    compile_c_program, compile_module_to_ptx, compile_module_to_rdna35, compile_module_to_x86_64,
     compile_python_program, compile_rust_workspace, compile_typescript_program,
     discover_c_project_in_dir, emit_direct_ptx, emit_llvm_ir, find_workspace_root, gc_cache,
     inspect_cache, optimize_crate_function_inplace_with_extra, optimize_tier3c1_auto,
@@ -644,6 +644,47 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     println!(
                         "Built {} ({}) -> {} [lang={}, outlined={}, bytes={}, wall={:.2}ms]",
                         rec.bin_name.as_deref().unwrap_or("ts_app"),
+                        rec.mode,
+                        rec.output_path.display(),
+                        rec.language,
+                        rec.outlined_native_functions.len(),
+                        rec.artifact_bytes,
+                        rec.wall_ms
+                    );
+                }
+                return Ok(());
+            }
+
+            // 2c. Full standalone C program dispatch (`--bin` with a single `.c` input)
+            if bin
+                && inputs.len() == 1
+                && inputs[0].is_file()
+                && inputs[0]
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("c"))
+                    .unwrap_or(false)
+                && !dyn_runtime
+            {
+                let full_opts = FullProgramOptions {
+                    opt_level,
+                    lto_mode: parsed_lto_mode,
+                    march_native: !portable,
+                    package,
+                    bin_name,
+                    pgo_auto,
+                    cache_dir: cdir,
+                    c_include_dirs: include_dirs,
+                    c_link_libs: link_libs,
+                    c_extra_flags: c_flags,
+                };
+                let rec = compile_c_program(&inputs, output.as_deref(), &full_opts)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                } else {
+                    println!(
+                        "Built {} ({}) -> {} [lang={}, outlined={}, bytes={}, wall={:.2}ms]",
+                        rec.bin_name.as_deref().unwrap_or("c_app"),
                         rec.mode,
                         rec.output_path.display(),
                         rec.language,
