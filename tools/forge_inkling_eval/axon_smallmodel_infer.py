@@ -297,6 +297,8 @@ def classify_content_decision(
     import torch.nn.functional as F
 
     temp = 1.0
+    bias_list: list[float] | None = None
+    n_classes = int(getattr(model.decision_head, "out_features", None) or (len(cfg.decision_labels) if cfg.decision_labels else 0))
     try:
         mpath = (served_dir / model_type).resolve() / "metrics.json"
         if mpath.is_file():
@@ -304,15 +306,33 @@ def classify_content_decision(
             t_raw = mdata.get("calibration_temperature")
             if isinstance(t_raw, (int, float)) and not isinstance(t_raw, bool) and 0.25 <= float(t_raw) <= 10.0:
                 temp = float(t_raw)
+            b_raw = mdata.get("calibration_bias")
+            if (
+                isinstance(b_raw, list)
+                and (n_classes <= 0 or len(b_raw) == n_classes)
+                and all(
+                    isinstance(b, (int, float))
+                    and not isinstance(b, bool)
+                    and math.isfinite(float(b))
+                    and -10.0 <= float(b) <= 10.0
+                    for b in b_raw
+                )
+            ):
+                bias_list = [float(b) for b in b_raw]
     except Exception:
         temp = 1.0
+        bias_list = None
 
     ids_list = encode_text_tokens(text, cfg, max_tokens=max_tokens) or [10]
     dev = torch.device(device)
     x = torch.tensor([ids_list], dtype=torch.long, device=dev)
     with torch.no_grad():
         logits = model.forward_decision(x)
-        probs = F.softmax(logits.float() / temp, dim=-1)[0].tolist()
+        if bias_list is not None and len(bias_list) == logits.shape[-1]:
+            bias_tensor = torch.tensor(bias_list, dtype=torch.float32, device=dev)
+        else:
+            bias_tensor = torch.zeros(int(logits.shape[-1]), dtype=torch.float32, device=dev)
+        probs = F.softmax((logits.float() + bias_tensor) / temp, dim=-1)[0].tolist()
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     best_idx = int(max(range(len(probs)), key=lambda i: probs[i]))
@@ -943,6 +963,116 @@ class _SelfTest(unittest.TestCase):
                 self.assertIsNone(load_jev_calibration(Path(td)))
             ping = _handle_rpc_payload({"op": "ping"}, default_served_dir=Path(td))
             self.assertTrue(ping.get("ok"))
+
+    def test_calibration_bias_affects_classify_content_decision(self) -> None:
+        if not _torch_available():
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            served = root / "served"
+            ckpt = root / "run1"
+            synthetic = b"def fast_loop(n):\n    return sum(range(n))\n" * 120
+            axon_sm.train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                steps=4,
+                batch_size=4,
+                seq_len=64,
+                raw_bytes=synthetic,
+                save_dir=ckpt,
+                trace_path=root / "trace.jsonl",
+                use_compile=False,
+            )
+            served.mkdir(parents=True, exist_ok=True)
+            mtype = "axon-small-router"
+            (served / mtype).symlink_to(ckpt)
+            # Train a 2-class decision head onto the smoke checkpoint and save it
+            ex = (
+                [(f"simple local print hello {i}", 0) for i in range(16)]
+                + [(f"CRITICAL SEGFAULT CUDA OOM KERNEL {i}", 1) for i in range(16)]
+            )
+            dckpt = root / "decision_ckpt"
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import axon_train_decision_heads as axon_dh  # noqa: E402
+
+            tRes = axon_dh.train_decision_head_model(
+                model_type=mtype,
+                examples=ex,
+                labels=("fast_local", "deep_escalation"),
+                device="cpu",
+                preset="smoke",
+                epochs=8,
+                max_seq_len=64,
+                save_dir=dckpt,
+            )
+            self.assertIn("calibration_bias", tRes)
+            (served / mtype).unlink()
+            (served / mtype).symlink_to(dckpt)
+            text = "CRITICAL SEGFAULT CUDA OOM KERNEL 99"
+
+            # Zero the decision head and persist it to the checkpoint weights so that every
+            # cache reload keeps logits at 0 for both classes (deterministic, non-saturating):
+            # p = softmax((logit + bias) / temp) with logit == 0.
+            _model_loaded, _cfg_loaded = axon_sm.load_smallmodel_checkpoint(dckpt, device="cpu")
+            self.assertEqual(int(_cfg_loaded.num_decision_classes), 2)
+            with torch.no_grad():
+                for p_ in _model_loaded.decision_head.parameters():
+                    p_.zero_()
+            _wpath = dckpt / "model.safetensors"
+            if _wpath.is_file():
+                from safetensors.torch import save_file  # type: ignore
+
+                save_file(_model_loaded.state_dict(), str(_wpath), metadata={"format": "axon-smallmodel-v1", "tied": str(_cfg_loaded.tie_embeddings)})
+            else:
+                torch.save(_model_loaded.state_dict(), str(dckpt / "model.pt"))
+            clear_model_cache()
+
+            def _probs_with_bias(bias_json: object) -> dict[str, float]:
+                mpath = dckpt / "metrics.json"
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                mdata["calibration_temperature"] = 1.0  # isolate the bias effect from trained temp
+                if bias_json is None:
+                    mdata.pop("calibration_bias", None)
+                else:
+                    mdata["calibration_bias"] = bias_json
+                mpath.write_text(json.dumps(mdata), encoding="utf-8")
+                clear_model_cache()
+                res = classify_content_decision(mtype, text, served_dir=served, device="cpu")
+                self.assertTrue(res["available"])
+                return res["probs"]
+
+            # Baseline: logits 0, temp 1 -> uniform probs
+            base = _probs_with_bias(None)
+            self.assertAlmostEqual(base["fast_local"], 0.5, places=5)
+            self.assertAlmostEqual(base["deep_escalation"], 0.5, places=5)
+
+            # Valid bias [0, 2.0]: p1 = softmax([0, 2]) -> expect exact values
+            shifted = _probs_with_bias([0.0, 2.0])
+            import math as _math
+
+            z0, z1 = 0.0, 2.0
+            m_ = max(z0, z1)
+            e0, e1 = _math.exp(z0 - m_), _math.exp(z1 - m_)
+            self.assertAlmostEqual(shifted["fast_local"], e0 / (e0 + e1), places=5)
+            self.assertAlmostEqual(shifted["deep_escalation"], e1 / (e0 + e1), places=5)
+            self.assertGreater(shifted["deep_escalation"], base["deep_escalation"])
+            self.assertLess(shifted["fast_local"], base["fast_local"])
+
+            # Invalid bias values are safely ignored (identical to no-bias baseline)
+            for bad in (
+                [0.0],  # wrong length
+                [0.0, 2.0, 4.0],  # wrong length (too many)
+                [False, 2.0],  # bool element
+                [0.0, float("nan")],  # non-finite
+                [0.0, float("inf")],  # non-finite
+                [0.0, 11.0],  # out-of-range
+                [0.0, -11.0],  # out-of-range
+                "nonsense",  # not a list
+            ):
+                ignored = _probs_with_bias(bad)
+                self.assertEqual(ignored, base, f"bad bias {bad!r} should be ignored")
 
     def test_live_scoring_ranking_and_drafting_cpu(self) -> None:
         if not _torch_available():

@@ -274,64 +274,114 @@ def train_decision_head_model(
     model = model.to(dev)
     eff_len = min(max_seq_len, cfg.max_seq_len)
 
-    def _encode_batch(items: list[tuple[str, int]]) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_items(items: list[tuple[str, int]]) -> tuple[list[list[int]], torch.Tensor]:
+        # Variable-length unpadded encoding: `forward_decision` mean-pools over actual positions,
+        # and `classify_content_decision` never zero-pads, so padding at train time would shift
+        # pooled logits at inference. Fall back to [10] for empty encodings.
         xs: list[list[int]] = []
         ys: list[int] = []
         for txt, y in items:
             ids = sm_inf.encode_text_tokens(txt, cfg, max_tokens=eff_len)
             if not ids:
                 ids = [10]
-            if len(ids) < eff_len:
-                ids = ids + [0] * (eff_len - len(ids))
             xs.append(ids[:eff_len])
             ys.append(int(y))
-        return torch.tensor(xs, dtype=torch.long, device=dev), torch.tensor(ys, dtype=torch.long, device=dev)
+        return xs, torch.tensor(ys, dtype=torch.long, device=dev)
 
-    x_tr, y_tr = _encode_batch(train_ex)
-    x_va, y_va = _encode_batch(val_ex)
+    xs_tr, y_tr = _encode_items(train_ex)
+    xs_va, y_va = _encode_items(val_ex)
 
-    # Class-balanced CE weights
-    n0 = max(1, int((y_tr == 0).sum().item()))
-    n1 = max(1, int((y_tr == 1).sum().item()))
-    class_w = torch.tensor([len(y_tr) / (2.0 * n0), len(y_tr) / (2.0 * n1)], device=dev, dtype=torch.float32)
-
-    # Fine-tune backbone at 0.1x lr + decision_head at full lr (fast, stable JEPA probing)
+    # Fine-tune backbone at 0.1x lr + decision_head at full lr (fast, stable JEPA probing).
+    # Unweighted CE preserves class base rates; AdamW weight_decay=0.05 per calibration runs.
     head_params = list(model.decision_head.parameters())
     head_ids = {id(p) for p in head_params}
     backbone_params = [p for p in model.parameters() if id(p) not in head_ids]
     opt = torch.optim.AdamW(
-        [{"params": head_params, "lr": lr, "weight_decay": 0.01}, {"params": backbone_params, "lr": lr * 0.15, "weight_decay": 0.01}]
+        [{"params": head_params, "lr": lr, "weight_decay": 0.05}, {"params": backbone_params, "lr": lr * 0.15, "weight_decay": 0.05}]
     )
+
+    def _eval_unpadded() -> tuple[list[float], list[list[float]], float]:
+        """Evaluate all validation items unpadded; returns (per-item p1 probs, all logits, CE loss)."""
+        model.eval()
+        logits_list: list[list[float]] = []
+        probs_list: list[float] = []
+        loss_sum = 0.0
+        with torch.no_grad():
+            for ids, y in zip(xs_va, y_va.tolist()):
+                x_one = torch.tensor([ids], dtype=torch.long, device=dev)
+                lg = model.forward_decision(x_one).float()
+                loss_sum += float(F.cross_entropy(lg, torch.tensor([y], dtype=torch.long, device=dev)).item())
+                lg_list = lg[0].tolist()
+                logits_list.append(lg_list)
+                probs_list.append(F.softmax(lg, dim=-1)[0, 1].item() if lg.shape[-1] > 1 else 0.0)
+        va_loss = round(loss_sum / max(1, len(xs_va)), 5)
+        return probs_list, logits_list, va_loss
 
     torch.manual_seed(seed)
     t0 = time.perf_counter()
-    bsz = min(16, len(train_ex))
-    model.train()
+    accum_steps = min(8, len(train_ex))
+    best_state: dict[str, Any] | None = None
+    best_key: tuple[float, float] | None = None
+    n_train = len(train_ex)
     for _ in range(epochs):
-        perm = torch.randperm(x_tr.shape[0], device=dev)
-        for i0 in range(0, x_tr.shape[0], bsz):
-            idx = perm[i0 : i0 + bsz]
-            logits = model.forward_decision(x_tr[idx])
-            loss = F.cross_entropy(logits.float(), y_tr[idx], weight=class_w)
+        model.train()
+        perm = torch.randperm(n_train, device=dev).tolist()
+        opt.zero_grad(set_to_none=True)
+        for i_micro, mi in enumerate(perm):
+            chunk_start = (i_micro // accum_steps) * accum_steps
+            chunk_len = min(accum_steps, n_train - chunk_start)
+            ids = xs_tr[int(mi)]
+            x_one = torch.tensor([ids], dtype=torch.long, device=dev)
+            y_one = torch.tensor([int(y_tr[int(mi)].item())], dtype=torch.long, device=dev)
+            logits = model.forward_decision(x_one)
+            loss = F.cross_entropy(logits.float(), y_one) / float(chunk_len)
             loss.backward()
-            opt.step()
-            opt.zero_grad(set_to_none=True)
+            if (i_micro + 1) % accum_steps == 0 or i_micro + 1 == n_train:
+                opt.step()
+                opt.zero_grad(set_to_none=True)
 
+        # Per-epoch validation + best-checkpoint tracking on (val_roc_auc, -val_loss)
+        p1_ep, _, va_loss_ep = _eval_unpadded()
+        y_true_ep = y_va.cpu().tolist()
+        auc_ep = compute_binary_roc_auc(y_true_ep, p1_ep)
+        key = (auc_ep, -va_loss_ep)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_state is not None:
+        model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     train_s = round(time.perf_counter() - t0, 3)
 
-    model.eval()
-    with torch.no_grad():
-        va_logits = model.forward_decision(x_va).float()
-        va_probs = F.softmax(va_logits, dim=-1)
-        p1 = va_probs[:, 1].cpu().tolist()
-        preds = va_logits.argmax(dim=-1).cpu().tolist()
-        y_true = y_va.cpu().tolist()
-        va_loss = round(float(F.cross_entropy(va_logits, y_va, weight=class_w).item()), 5)
+    p1_raw, logits_list, va_loss = _eval_unpadded()
+    y_true = y_va.cpu().tolist()
+    va_logits = torch.tensor(logits_list, dtype=torch.float32, device=dev)
+    y_va = y_va.to(dev)
+    preds = va_logits.argmax(dim=-1).cpu().tolist()
 
-        # Fit post-hoc temperature scaling on validation logits to minimize NLL (calibration!)
+    # Fit post-hoc temperature scaling on validation logits to minimize NLL (calibration!)
+    if len(labels) == 2:
+        # 2-parameter Platt calibration: temperature + class-1 logit bias (unweighted CE).
         best_temp = 1.0
+        best_bias = 0.0
+        best_nll = float("inf")
+        bias_vec = torch.tensor([0.0, 1.0], dtype=torch.float32, device=dev)
+        for t_step in range(5, 61):
+            t_cand = t_step / 10.0
+            for b_step in range(-20, 21):
+                b_cand = b_step / 10.0
+                nll = float(F.cross_entropy((va_logits + b_cand * bias_vec) / t_cand, y_va).item())
+                if nll < best_nll:
+                    best_nll = nll
+                    best_temp = t_cand
+                    best_bias = b_cand
+        cal_probs = F.softmax((va_logits + best_bias * bias_vec) / best_temp, dim=-1)
+        p1_cal = cal_probs[:, 1].cpu().tolist()
+    else:
+        best_temp = 1.0
+        best_bias = 0.0
         best_nll = float("inf")
         for step in range(5, 61):
             t_cand = step / 10.0
@@ -340,7 +390,7 @@ def train_decision_head_model(
                 best_nll = nll
                 best_temp = t_cand
         cal_probs = F.softmax(va_logits / best_temp, dim=-1)
-        p1_cal = cal_probs[:, 1].cpu().tolist()
+        p1_cal = cal_probs[:, 1].cpu().tolist() if cal_probs.shape[-1] > 1 else [0.0] * len(y_true)
 
     def _ece(probs: list[float], ys: list[int], bins: int = 10) -> float:
         n = len(probs)
@@ -354,14 +404,14 @@ def train_decision_head_model(
                 err += (len(bkt) / n) * abs(sum(y for _, y in bkt) / len(bkt) - sum(p for p, _ in bkt) / len(bkt))
         return round(err, 4)
 
-    val_ece_raw = _ece(p1, y_true)
+    val_ece_raw = _ece(p1_raw, y_true)
     val_ece_cal = _ece(p1_cal, y_true)
     acc = round(sum(1 for a, b in zip(y_true, preds) if a == b) / float(len(y_true)), 5)
     f1 = compute_binary_f1(y_true, preds)
-    auc = compute_binary_roc_auc(y_true, p1)
+    auc = compute_binary_roc_auc(y_true, p1_raw)
 
     # Measure warm single-sample zero-token latency
-    sample_x = x_va[:1]
+    sample_x = torch.tensor([xs_va[0]], dtype=torch.long, device=dev)
     with torch.no_grad():
         for _ in range(5):
             _ = model.forward_decision(sample_x)
@@ -387,6 +437,7 @@ def train_decision_head_model(
         "val_f1": f1,
         "val_roc_auc": auc,
         "calibration_temperature": round(best_temp, 2),
+        "calibration_bias": [0.0, round(best_bias, 2)] if len(labels) == 2 else [0.0] * len(labels),
         "val_ece_raw": val_ece_raw,
         "val_ece_calibrated": val_ece_cal,
         "warm_decision_ms": infer_ms,
@@ -440,6 +491,9 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertGreaterEqual(res["val_roc_auc"], 0.80)
             self.assertEqual(res["generated_tokens"], 0)
+            self.assertIn("calibration_bias", res)
+            self.assertEqual(len(res["calibration_bias"]), 2)
+            self.assertTrue(all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in res["calibration_bias"]))
             (served / "axon-small-router").symlink_to(ckpt)
             sm_inf.clear_model_cache()
             pred = sm_inf.classify_content_decision(
