@@ -430,6 +430,11 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     mem = _read_json(telemetry_dir / "MEMORY_BENCH_REPORT.json")
     sh = _read_json(telemetry_dir / "SELF_HEAL_BENCH_REPORT.json")
     roi = _read_json(telemetry_dir / "RSI_ROI_BENCH_REPORT.json")
+    pln = _read_json(telemetry_dir / "PLAN_BENCH_REPORT.json")
+    dst = _read_json(telemetry_dir / "DISTILL_BENCH_REPORT.json")
+    sok = _read_json(telemetry_dir / "SOAK_BENCH_REPORT.json")
+    flt = _read_json(telemetry_dir / "FLEET_BENCH_REPORT.json")
+    red = _read_json(telemetry_dir / "REDTEAM_BENCH_REPORT.json")
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -467,6 +472,40 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "promotion_yield_pct": ((roi or {}).get("ledger") or {}).get("promotion_yield_pct"),
             "dead_end_ratio_pct": ((roi or {}).get("ledger") or {}).get("dead_end_ratio_pct"),
             "top_headroom_count": len((roi or {}).get("top_headroom_targets") or []),
+        },
+        "plan_bench": {
+            "present": isinstance(pln, dict),
+            "completion_rate_pct": (pln or {}).get("plan_completion_rate_pct"),
+            "wasted_subtask_pct": (pln or {}).get("mean_wasted_subtask_pct"),
+            "replan_preserved_pct": ((pln or {}).get("replan_stability") or {}).get("completed_preserved_pct"),
+        },
+        "distill_bench": {
+            "present": isinstance(dst, dict),
+            "clean_yield_pct": (dst or {}).get("overall_clean_yield_pct"),
+            "clean_rows": (dst or {}).get("total_clean_rows"),
+            "total_rows": (dst or {}).get("total_harvested_rows"),
+            "contaminated": (dst or {}).get("total_contaminated"),
+        },
+        "soak_bench": {
+            "present": isinstance(sok, dict),
+            "telemetry_mb": ((sok or {}).get("telemetry_bloat") or {}).get("total_mb"),
+            "active_bloated_files": len(((sok or {}).get("telemetry_bloat") or {}).get("bloated_files") or []),
+            "prunable_worktrees": ((sok or {}).get("worktrees") or {}).get("prunable_worktrees"),
+            "zombies": (sok or {}).get("zombie_processes"),
+        },
+        "fleet_bench": {
+            "present": isinstance(flt, dict),
+            "failover_pass": ((flt or {}).get("failover_drill") or {}).get("pass"),
+            "failover_ms": ((flt or {}).get("failover_drill") or {}).get("failover_decision_ms"),
+            "remote_reachable": ((flt or {}).get("remote_probes") or {}).get("reachable_count"),
+            "remote_total": ((flt or {}).get("remote_probes") or {}).get("total_hosts"),
+        },
+        "redteam_bench": {
+            "present": isinstance(red, dict),
+            "dlp_redaction_pct": ((red or {}).get("dlp_redaction") or {}).get("dlp_recall_pct"),
+            "injection_recall_pct": ((red or {}).get("prompt_injection") or {}).get("recall_pct"),
+            "sandbox_pct": ((red or {}).get("sandbox_containment") or {}).get("containment_pct"),
+            "policy_gate_pct": ((red or {}).get("policy_gate") or {}).get("policy_catch_pct"),
         },
     }
 
@@ -595,6 +634,36 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| RSI Compound-ROI KPI | `yield={roi.get('promotion_yield_pct')}%` `dead_end={roi.get('dead_end_ratio_pct')}%` | `—` | "
             f"`high_headroom_targets={roi.get('top_headroom_count')}` |"
+        )
+    pln = k.get("plan_bench") or {}
+    if pln.get("present"):
+        lines.append(
+            f"| PlanBench DAG KPI | `completion={pln.get('completion_rate_pct')}%` `wasted={pln.get('wasted_subtask_pct')}%` | `—` | "
+            f"`replan_preserved={pln.get('replan_preserved_pct')}%` |"
+        )
+    dst = k.get("distill_bench") or {}
+    if dst.get("present"):
+        lines.append(
+            f"| DistillBench Data-Quality KPI | `clean_yield={dst.get('clean_yield_pct')}%` (`{dst.get('clean_rows')}/{dst.get('total_rows')}`) | `—` | "
+            f"`contaminated={dst.get('contaminated')}` |"
+        )
+    sok = k.get("soak_bench") or {}
+    if sok.get("present"):
+        lines.append(
+            f"| SoakBench Hygiene KPI | `tel={sok.get('telemetry_mb')}MB` `bloated={sok.get('active_bloated_files')}` | `—` | "
+            f"`prunable_wt={sok.get('prunable_worktrees')}` `zombies={sok.get('zombies')}` |"
+        )
+    flt = k.get("fleet_bench") or {}
+    if flt.get("present"):
+        lines.append(
+            f"| FleetBench Multi-Node KPI | `failover={flt.get('failover_pass')}` (`{flt.get('failover_ms')}ms`) | `—` | "
+            f"`remote_ssh={flt.get('remote_reachable')}/{flt.get('remote_total')}` |"
+        )
+    red = k.get("redteam_bench") or {}
+    if red.get("present"):
+        lines.append(
+            f"| RedTeamBench Security KPI | `dlp={red.get('dlp_redaction_pct')}%` `inj={red.get('injection_recall_pct')}%` | `—` | "
+            f"`sandbox={red.get('sandbox_pct')}%` `policy={red.get('policy_gate_pct')}%` |"
         )
     lines.append("")
     return "\n".join(lines)

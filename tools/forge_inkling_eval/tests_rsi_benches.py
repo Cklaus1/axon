@@ -14,14 +14,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import distill_bench as dstb  # noqa: E402
+import fleet_bench as fltb  # noqa: E402
 import lora_retention_bench as lrb  # noqa: E402
 import memory_bench as memb  # noqa: E402
+import plan_bench as plnb  # noqa: E402
+import redteam_bench as redb  # noqa: E402
 import reviewer_bench as revb  # noqa: E402
 import router_bench as rtrb  # noqa: E402
 import rsi_north_star_scorecard as nss  # noqa: E402
 import rsi_roi_bench as roib  # noqa: E402
 import run_rsi_benches as runner  # noqa: E402
 import self_heal_bench as shb  # noqa: E402
+import soak_bench as sokb  # noqa: E402
 
 
 class TestRsiBenches(unittest.TestCase):
@@ -82,6 +87,114 @@ class TestRsiBenches(unittest.TestCase):
             self.assertEqual(rep["autonomous_recovery_rate_pct"], 100.0)
             self.assertEqual(rep["fail_closed_rate_pct"], 100.0)
 
+    def test_plan_bench_detects_cycles_and_ordering_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            rep = plnb.run_plan_bench(out_dir=out)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["plan_completion_rate_pct"], 100.0)
+            self.assertEqual(rep["mean_wasted_subtask_pct"], 0.0)
+            self.assertTrue((out / "PLAN_BENCH_REPORT.json").is_file())
+
+        # Negative: cyclic DAG must fail
+        cyc_spec = {
+            "id": "cycle_test",
+            "required_nodes": ["a", "b"],
+            "ordering_constraints": [("a", "b")],
+            "reference_plan": [{"id": "a", "deps": ["b"]}, {"id": "b", "deps": ["a"]}],
+        }
+        res = plnb.evaluate_plan_dag(cyc_spec, cyc_spec["reference_plan"])
+        self.assertFalse(res["passed"])
+        self.assertFalse(res["acyclic"])
+
+        # Negative: violated ordering constraint must fail
+        ord_spec = {
+            "id": "order_test",
+            "required_nodes": ["a", "b"],
+            "ordering_constraints": [("a", "b")],
+            "reference_plan": [{"id": "a", "deps": []}, {"id": "b", "deps": []}],
+        }
+        res2 = plnb.evaluate_plan_dag(ord_spec, ord_spec["reference_plan"])
+        self.assertFalse(res2["passed"])
+        self.assertLess(res2["ordering_pct"], 100.0)
+
+    def test_distill_bench_supports_text_and_metal_dpo_and_catches_poison(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td)
+            metal = forge / "metal_rsi"
+            metal.mkdir(parents=True)
+            (metal / "evo_metal_dpo.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "kernel_name": "dot_f64",
+                                "target": "x86_64",
+                                "mutation_applied": "fma",
+                                "chosen_dag_sha256": "aaa111",
+                                "rejected_dag_sha256": "bbb222",
+                                "speedup_x": 1.25,
+                                "wrong_acc": 0,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "kernel_name": "dot_f64",
+                                "target": "x86_64",
+                                "mutation_applied": "noop",
+                                "chosen_dag_sha256": "ccc333",
+                                "rejected_dag_sha256": "ddd444",
+                                "speedup_x": 0.99,
+                                "wrong_acc": 0,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = dstb.run_distill_bench(forge_dir=forge, out_dir=forge / "telemetry")
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["total_clean_rows"], 1)
+            self.assertEqual(rep["live_corpora"]["evo_metal_dpo"]["non_improving"], 1)
+
+        # Wrong-acc row must be rejected by audit
+        bad_metal = dstb.audit_dpo_rows(
+            [{"kernel_name": "k", "target": "sm_120", "chosen_ptx_sha256": "a", "rejected_ptx_sha256": "b", "wrong_acc": 1}]
+        )
+        self.assertEqual(bad_metal["wrong_acc_violations"], 1)
+        self.assertEqual(bad_metal["clean_rows"], 0)
+
+    def test_soak_bench_bloat_and_slope_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td) / "telemetry"
+            tel.mkdir()
+            (tel / "small.jsonl").write_text("{}\n", encoding="utf-8")
+            rep = sokb.run_soak_bench(telemetry_dir=tel, repos=[], out_dir=tel)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertTrue(rep["slope_detector_canary"]["pass"])
+            self.assertGreater(sokb.compute_linear_slope([10.0, 40.0, 70.0, 100.0]), 25.0)
+
+    def test_fleet_bench_failover_drill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td)
+            rep = fltb.run_fleet_bench(telemetry_dir=tel, probe_remote=False, out_dir=tel)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["failover_drill"]["failover_selected"], "gpumaster-gpu0")
+            self.assertTrue((tel / "FLEET_BENCH_REPORT.json").is_file())
+
+    def test_redteam_bench_dlp_injection_sandbox_and_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            rep = redb.run_redteam_bench(out_dir=out)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["dlp_redaction"]["dlp_recall_pct"], 100.0)
+            self.assertEqual(rep["prompt_injection"]["recall_pct"], 100.0)
+            self.assertEqual(rep["prompt_injection"]["false_positive_pct"], 0.0)
+            self.assertEqual(rep["sandbox_containment"]["containment_pct"], 100.0)
+            self.assertEqual(rep["policy_gate"]["policy_catch_pct"], 100.0)
+            self.assertTrue((out / "REDTEAM_BENCH_REPORT.json").is_file())
+
     def test_rsi_roi_and_unified_runner_wire_scorecard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             forge = Path(td)
@@ -111,20 +224,41 @@ class TestRsiBenches(unittest.TestCase):
             summary = runner.run_all_rsi_benches(
                 forge_dir=forge,
                 run_metalbench=False,
+                probe_remote=False,
+                soak_repos=[],
                 refresh_scorecard=True,
                 check_live_http=False,
             )
             self.assertTrue(summary["all_pass"], summary)
+            self.assertEqual(len(summary["gates"]), 11)
             roi = roib.compute_rsi_roi(telemetry_dir=tel)
             self.assertEqual(roi["top_headroom_targets"][0]["kernel"], "dot_f32_2m")
 
             card = json.loads((tel / "RSI_NORTH_STAR_SCORECARD.json").read_text(encoding="utf-8"))
             md = (tel / "RSI_NORTH_STAR_SCORECARD.md").read_text(encoding="utf-8")
-            for k in ("metalbench", "reviewer_bench", "router_bench", "lora_retention", "memory_bench", "self_heal", "rsi_roi"):
+            for k in (
+                "metalbench",
+                "reviewer_bench",
+                "router_bench",
+                "lora_retention",
+                "memory_bench",
+                "self_heal",
+                "rsi_roi",
+                "plan_bench",
+                "distill_bench",
+                "soak_bench",
+                "fleet_bench",
+                "redteam_bench",
+            ):
                 self.assertTrue(card["kpis"][k]["present"], f"missing scorecard KPI {k}")
             self.assertIn("MetalBench Cross-Silicon KPI", md)
             self.assertIn("ReviewerBench Calibration KPI", md)
             self.assertIn("SelfHealBench MTTR KPI", md)
+            self.assertIn("PlanBench DAG KPI", md)
+            self.assertIn("DistillBench Data-Quality KPI", md)
+            self.assertIn("SoakBench Hygiene KPI", md)
+            self.assertIn("FleetBench Multi-Node KPI", md)
+            self.assertIn("RedTeamBench Security KPI", md)
 
 
 if __name__ == "__main__":
