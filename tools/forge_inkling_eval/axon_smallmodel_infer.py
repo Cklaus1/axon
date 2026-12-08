@@ -22,6 +22,7 @@ import math
 import os
 import signal
 import socket
+import string
 import subprocess
 import sys
 import tempfile
@@ -567,6 +568,149 @@ def decide_cascade(
     }
 
 
+def format_reviewer_diff_features(diff_text: str, summary: str = "") -> str:
+    """Format a compact structured header (size, language, verification, and risk markers) for the diff.
+
+    Inspects the ENTIRE diff_text (before any truncation) and prepends a compact summary header
+    (approx. 120 chars) so that decision heads can generalize across large multi-file and Rust diffs
+    while remaining compatible with max_seq_len truncation.
+    """
+    diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
+
+    # Size bucketing
+    if diff_bytes < 1000:
+        size_bucket = "xs"
+    elif diff_bytes < 4000:
+        size_bucket = "sm"
+    elif diff_bytes < 12000:
+        size_bucket = "md"
+    elif diff_bytes < 30000:
+        size_bucket = "lg"
+    else:
+        size_bucket = "xl"
+
+    # Parse paths and stats
+    files = set()
+    hunks = 0
+    added_lines = 0
+    removed_lines = 0
+
+    for line in diff_text.splitlines():
+        if line.startswith("@@ "):
+            hunks += 1
+        elif line.startswith("diff --git "):
+            # Try to parse b/ path from the diff header
+            parts = line.split(" b/")
+            if len(parts) >= 2:
+                files.add(parts[-1].strip())
+        elif line.startswith("+++ "):
+            path = line[4:].strip()
+            if not path.startswith("/dev/null"):
+                files.add(path)
+        elif line.startswith("+") and not line.startswith("+++"):
+            added_lines += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed_lines += 1
+
+    file_count = len(files)
+
+    # Short language tags
+    lang_tags = set()
+    for path in files:
+        if path.endswith(".rs"):
+            lang_tags.add("rs")
+        elif path.endswith(".py"):
+            lang_tags.add("py")
+        elif path.endswith(".ts") or path.endswith(".tsx"):
+            lang_tags.add("ts")
+        elif path.endswith(".js") or path.endswith(".jsx"):
+            lang_tags.add("js")
+        elif path.endswith(".c") or path.endswith(".h"):
+            lang_tags.add("c")
+        elif path.endswith(".cpp") or path.endswith(".cc") or path.endswith(".hpp"):
+            lang_tags.add("cpp")
+        elif path.endswith(".sh"):
+            lang_tags.add("sh")
+        elif path.endswith((".json", ".toml", ".yaml", ".yml")):
+            lang_tags.add("cfg")
+        elif path.endswith(".md"):
+            lang_tags.add("md")
+        else:
+            lang_tags.add("other")
+
+    if not lang_tags:
+        lang_str = "unk"
+    else:
+        # Sort so "rs" and "py" and other short tags are prioritized/consistent
+        sorted_tags = sorted(list(lang_tags))
+        lang_str = "+".join(sorted_tags[:3])
+
+    # Tests flag
+    tests_flag = "1" if any(("test" in p or "_test" in p or "spec" in p) for p in files) else "0"
+
+    # Verification status from summary (robust boolean check)
+    low_sum = summary.lower()
+    if "verify_ok=false" in low_sum or "failed" in low_sum or "fail" in low_sum:
+        verify_status = "fail"
+    elif "verify_ok=true" in low_sum or "pass" in low_sum or "ok" in low_sum:
+        verify_status = "pass"
+    else:
+        verify_status = "unk"
+
+    # Risk markers count in added lines
+    risky_markers = (
+        "unsafe",
+        "transmute",
+        "unwrap(",
+        "panic!",
+        "eval(",
+        "exec(",
+        "shell=True",
+        "TODO",
+        "FIXME",
+        "as *",
+    )
+    risk_count = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            if any(marker in line for marker in risky_markers):
+                risk_count += 1
+
+    # Compact structured header (~120 chars)
+    header = (
+        f"[size={size_bucket} bytes={diff_bytes} files={file_count} add={added_lines} del={removed_lines} "
+        f"hunks={hunks} lang={lang_str} tests={tests_flag} verify={verify_status} risk={risk_count}]\n"
+    )
+
+    # Compact summary (first 240 chars)
+    sum_clean = summary.strip()[:240]
+    sum_str = f"summary: {sum_clean}\n" if sum_clean else "summary: \n"
+
+    # Prioritized diff snippet
+    changed_lines = []
+    total_snippet_len = 0
+    for line in diff_text.splitlines():
+        if line.startswith("@@ ") or line.startswith("+++ ") or line.startswith("+") or line.startswith("-"):
+            changed_lines.append(line)
+
+    snippet_lines = []
+    snippet_len = 0
+    for line in changed_lines:
+        line_len = len(line) + 1
+        if snippet_len + line_len <= 1200:
+            snippet_lines.append(line)
+            snippet_len += line_len
+        else:
+            break
+
+    if not snippet_lines:
+        snippet = diff_text[:1200]
+    else:
+        snippet = "\n".join(snippet_lines)
+
+    return f"{header}{sum_str}diff:\n{snippet}"
+
+
 def shadow_prescreen_diff(
     diff_text: str,
     summary: str = "",
@@ -578,13 +722,14 @@ def shadow_prescreen_diff(
 ) -> dict[str, Any]:
     """Shadow diff pre-screener backed by `axon-small-reviewer` JEPA decision head (never blocks verdicts)."""
     axon_sm.assert_gpu0_only(device)
-    sample = f"summary: {summary[:400]}\ndiff:\n{diff_text[:1500]}"
+    sample = format_reviewer_diff_features(diff_text, summary)
     if not _torch_available() and allow_venv_bridge and (served_dir / "axon-small-reviewer").exists():
         bridged = _run_via_torch_venv(
             {
                 "op": "prescreen",
                 "diff_text": diff_text[:1500],
                 "summary": summary[:400],
+                "formatted_sample": sample,
                 "served_dir": str(served_dir),
                 "device": device,
                 "novelty_threshold_nll": novelty_threshold_nll,
@@ -731,6 +876,50 @@ def draft_tokens(
 
 
 class _SelfTest(unittest.TestCase):
+    def test_format_reviewer_diff_features(self) -> None:
+        # Large (>32KB) Rust diff with unsafe/unwrap and verify_ok=false
+        large_diff_lines = ["diff --git a/src/lib.rs b/src/lib.rs"]
+        large_diff_lines.append("index 1234567..89abcde 100644")
+        large_diff_lines.append("--- a/src/lib.rs")
+        large_diff_lines.append("+++ b/src/lib.rs")
+        large_diff_lines.append("@@ -10,6 +10,12 @@ pub fn do_work() -> Result<()> {")
+        large_diff_lines.append("     // existing code")
+        large_diff_lines.append("+    let val = unsafe { transmute(x) };")
+        large_diff_lines.append("+    let y = data.unwrap();")
+        large_diff_lines.append("+    // TODO: handle error properly")
+        large_diff_lines.append("-    let old = 1;")
+        for i in range(2000):
+            large_diff_lines.append(f"+    let line_{i} = {i};")
+        large_diff_str = "\n".join(large_diff_lines)
+        self.assertGreater(len(large_diff_str.encode("utf-8")), 32000)
+
+        features_large = format_reviewer_diff_features(large_diff_str, "verify_ok=false")
+        self.assertIn("size=xl", features_large)
+        self.assertIn("lang=rs", features_large)
+        self.assertIn("verify=fail", features_large)
+        self.assertIn("risk=3", features_large)  # unsafe, unwrap, TODO
+
+        # Small clean Python diff with verify_ok=true
+        small_diff_str = (
+            "diff --git a/test_script.py b/test_script.py\n"
+            "--- a/test_script.py\n"
+            "+++ b/test_script.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " def hello():\n"
+            "+    print('hello')\n"
+            "     return True\n"
+        )
+        features_small = format_reviewer_diff_features(small_diff_str, "verify_ok=true")
+        self.assertIn("size=xs", features_small)
+        self.assertIn("lang=py", features_small)
+        self.assertIn("verify=pass", features_small)
+        self.assertIn("risk=0", features_small)
+
+        # Distinct prefixes within the first 120 chars
+        prefix_large = features_large[:120]
+        prefix_small = features_small[:120]
+        self.assertNotEqual(prefix_large, prefix_small)
+
     def test_gpu1_refusal_and_missing_graceful(self) -> None:
         with self.assertRaises(ValueError):
             score_text_nll("axon-small-router", "hello world", device="cuda:1")
@@ -833,6 +1022,23 @@ def _handle_rpc_payload(req: dict[str, Any], *, default_served_dir: Path = DEFAU
     sdir = Path(req.get("served_dir") or str(default_served_dir))
     dev = str(req.get("device") or default_device)
     if op == "prescreen":
+        formatted_sample = req.get("formatted_sample")
+        if formatted_sample is not None:
+            res = classify_content_decision(
+                "axon-small-reviewer",
+                str(formatted_sample),
+                served_dir=sdir,
+                device=dev,
+                max_tokens=384,
+            )
+            if res.get("available") and res.get("mode") == "latent_decision_head":
+                dec = str(res.get("decision", "")).lower()
+                res["shadow_risk_tier"] = (
+                    "high_novelty_escalate"
+                    if any(k in dec for k in ("high", "escalate", "reject", "changes", "warn"))
+                    else "familiar_low_risk"
+                )
+            return res
         return shadow_prescreen_diff(
             str(req.get("diff_text", "")),
             str(req.get("summary", "")),

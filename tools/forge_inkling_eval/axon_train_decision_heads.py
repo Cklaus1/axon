@@ -143,7 +143,7 @@ def _extract_reviewer_inference_text(raw_prompt: str) -> str:
         if 0 <= sum_idx < diff_idx:
             summary = txt[sum_idx + len("test summary:") : diff_idx].strip()
         diff_body = txt[diff_idx + len("git diff:") :].strip()
-        return f"summary: {summary[:400]}\ndiff:\n{diff_body[:1500]}"
+        return sm_inf.format_reviewer_diff_features(diff_body, summary)
     return txt[:1900]
 
 
@@ -399,6 +399,17 @@ def train_decision_head_model(
 
 
 class _SelfTest(unittest.TestCase):
+    def test_extract_reviewer_inference_text_features(self) -> None:
+        raw_prompt = "Some prompt header...\n\ntest summary: verify_ok=true\n\ngit diff:\n+def test_a():\n+    pass\n"
+        extracted = _extract_reviewer_inference_text(raw_prompt)
+        diff_body = "+def test_a():\n+    pass"
+        expected = sm_inf.format_reviewer_diff_features(diff_body, "verify_ok=true")
+        self.assertEqual(extracted, expected)
+        self.assertIn("size=xs", extracted)
+        self.assertIn("lang=unk", extracted)
+        self.assertIn("verify=pass", extracted)
+        self.assertIn("risk=0", extracted)
+
     def test_roc_auc_and_f1_exact(self) -> None:
         self.assertEqual(compute_binary_roc_auc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]), 1.0)
         self.assertEqual(compute_binary_roc_auc([0, 1], [0.5, 0.5]), 0.5)
@@ -478,10 +489,10 @@ def main(argv: list[str] | None = None) -> int:
     ts = datetime.now(ET).strftime("%Y%m%dT%H%M%S")
     out: dict[str, Any] = {"ts_et": _now_et(), "device": args.device, "models": {}}
     jobs = [
-        ("axon-small-router", ("fast_local", "deep_escalation"), load_router_labeled_examples(), "smoke"),
-        ("axon-small-reviewer", ("APPROVE", "CHANGES_REQUESTED"), load_reviewer_labeled_examples(), "smoke"),
+        ("axon-small-router", ("fast_local", "deep_escalation"), load_router_labeled_examples(), "smoke", 128),
+        ("axon-small-reviewer", ("APPROVE", "CHANGES_REQUESTED"), load_reviewer_labeled_examples(), "smoke", 256),
     ]
-    for mtype, labels, examples, preset in jobs:
+    for mtype, labels, examples, preset, max_seq_len in jobs:
         save_dir = DEFAULT_RUNS_DIR / f"{mtype}_decision_head_{ts}"
         served_link = DEFAULT_SERVED_DIR / mtype
         base_dir = served_link.resolve() if (served_link.is_dir() and preset == "smoke" and mtype == "axon-small-router") else None
@@ -494,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
             epochs=args.epochs,
             save_dir=save_dir,
             base_ckpt_dir=base_dir,
+            max_seq_len=max_seq_len,
         )
         promoted = False
         if args.promote and res["val_roc_auc"] >= 0.70:

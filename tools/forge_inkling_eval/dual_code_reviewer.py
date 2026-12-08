@@ -518,12 +518,12 @@ def run_dual_review(
     smallmodel_shadow: dict[str, Any] | None = None
     if smallmodel_fn is not None:
         try:
-            smallmodel_shadow = smallmodel_fn(diff_text, summary)
+            smallmodel_shadow = smallmodel_fn(diff_text, effective_summary)
         except Exception:
             smallmodel_shadow = None
     elif local_fn is None and _sm_infer is not None:
         try:
-            smallmodel_shadow = _sm_infer.shadow_prescreen_diff(diff_text, summary)
+            smallmodel_shadow = _sm_infer.shadow_prescreen_diff(diff_text, effective_summary)
         except Exception:
             smallmodel_shadow = None
 
