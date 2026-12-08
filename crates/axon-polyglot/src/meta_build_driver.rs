@@ -301,6 +301,9 @@ pub struct MetaBuildReceipt {
     #[serde(default)]
     pub meta_exec_cache_hits: usize,
     pub wall_ms: f64,
+    /// Per-phase timing breakdown in milliseconds (lightweight, no GPU/baseline impact).
+    #[serde(default)]
+    pub phase_ms: BTreeMap<String, f64>,
 }
 
 /// Unified polyglot content-addressed build driver.
@@ -347,11 +350,13 @@ impl MetaBuildDriver {
         explicit_output: Option<&Path>,
     ) -> Result<MetaBuildReceipt> {
         let t0 = Instant::now();
+        let mut phase_ms: BTreeMap<String, f64> = BTreeMap::new();
         let mut graph = base_graph.clone();
         let mut meta_receipt_digests = Vec::new();
         let mut meta_cache_hits = 0usize;
 
         // 1. Run compile-time `forge.meta.execute` steps (if any) and inject lowered IR & generated code!
+        let t_meta_exec = Instant::now();
         if !meta_steps.is_empty() {
             let meta_cache = self.cache_dir.join("meta_exec_cache");
             fs::create_dir_all(&meta_cache)?;
@@ -408,6 +413,7 @@ impl MetaBuildDriver {
                 }
             }
         }
+        phase_ms.insert("meta_exec_ms".into(), t_meta_exec.elapsed().as_secs_f64() * 1000.0);
 
         let mut superopt_lock_hits = 0usize;
         let mut superopt_substituted_fns: Vec<String> = Vec::new();
@@ -677,7 +683,10 @@ impl MetaBuildDriver {
             }
         }
 
+        let t_topo = Instant::now();
         let order = graph.topo_sort()?;
+        phase_ms.insert("topo_ms".into(), t_topo.elapsed().as_secs_f64() * 1000.0);
+        let t_digest = Instant::now();
         let mode_salt = (if emit_executable { 128u8 } else { 0u8 })
             ^ (if self.lto_config.march_native { 64u8 } else { 0u8 })
             ^ (self.lto_config.lto_mode.tag() << 4)
@@ -693,6 +702,7 @@ impl MetaBuildDriver {
                 digest = hex[..32].to_string();
             }
         }
+        phase_ms.insert("digest_ms".into(), t_digest.elapsed().as_secs_f64() * 1000.0);
 
         fs::create_dir_all(&self.cache_dir)?;
         let entry_dir = self.cache_dir.join(&digest);
@@ -721,6 +731,10 @@ impl MetaBuildDriver {
                     cached.meta_exec_receipt_digests = meta_receipt_digests;
                     cached.meta_exec_cache_hits = meta_cache_hits;
                     cached.wall_ms = (t0.elapsed().as_micros() as f64) / 1000.0;
+                    // Record per-phase breakdown on cache hit
+                    let mut hit_phases = phase_ms.clone();
+                    hit_phases.insert("cache_lookup_ms".into(), t_digest.elapsed().as_secs_f64() * 1000.0);
+                    cached.phase_ms = hit_phases;
                     return Ok(cached);
                 }
             }
@@ -771,11 +785,13 @@ impl MetaBuildDriver {
             lto_cfg.unit_cache_dir = Some(self.cache_dir.join("unit_bc_cache"));
         }
         let pipeline = LtoPipeline::new(lto_cfg);
+        let t_lto_link = Instant::now();
         let artifact = if emit_executable {
             pipeline.compile_and_link_executable(&units, &work_dir, &cached_artifact)?
         } else {
             pipeline.compile_and_link(&units, &work_dir, &cached_artifact)?
         };
+        phase_ms.insert("lto_link_ms".into(), t_lto_link.elapsed().as_secs_f64() * 1000.0);
         // Remove temporary per-build scratch copies (unit_bc_cache retains reusable units).
         let _ = fs::remove_dir_all(&work_dir);
 
@@ -815,6 +831,7 @@ impl MetaBuildDriver {
             meta_exec_receipt_digests: meta_receipt_digests,
             meta_exec_cache_hits: meta_cache_hits,
             wall_ms: (t0.elapsed().as_micros() as f64) / 1000.0,
+            phase_ms,
         };
         let _ = fs::write(&receipt_path, serde_json::to_string_pretty(&receipt)?);
         Ok(receipt)
@@ -1075,4 +1092,118 @@ pub fn gc_cache(cache_dir: &Path, max_bytes: u64) -> Result<CacheGcReport> {
         removed_entries: removed,
         remaining_bytes: cur,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify that `MetaBuildReceipt` serializes and deserializes `phase_ms` correctly.
+    /// This is a lightweight unit test — no GPU, no baseline, no external toolchain needed.
+    #[test]
+    fn test_phase_ms_serialization_roundtrip() {
+        let mut phase_ms = BTreeMap::new();
+        phase_ms.insert("meta_exec_ms".into(), 12.5);
+        phase_ms.insert("topo_ms".into(), 0.3);
+        phase_ms.insert("digest_ms".into(), 1.1);
+        phase_ms.insert("cache_lookup_ms".into(), 0.05);
+        phase_ms.insert("lto_link_ms".into(), 45.0);
+
+        let receipt = MetaBuildReceipt {
+            graph_name: "test_graph".into(),
+            content_digest: "abc123".into(),
+            cache_hit: false,
+            emit_executable: true,
+            topo_order: vec!["a".into(), "b".into()],
+            highest_tier: CapabilityTier::Tier3C2ProtocolFastPath,
+            so_path: "/tmp/test.so".into(),
+            exported_symbols_count: 2,
+            unit_cache_hits: 0,
+            unit_cache_misses: 2,
+            superopt_lock_hits: 0,
+            superopt_substituted_fns: vec![],
+            superopt_tickets_emitted: 0,
+            meta_exec_receipt_digests: vec![],
+            meta_exec_cache_hits: 0,
+            wall_ms: 60.0,
+            phase_ms: phase_ms.clone(),
+        };
+
+        // Serialize to JSON
+        let json = serde_json::to_string(&receipt).expect("serialize");
+        assert!(json.contains("phase_ms"), "JSON must contain phase_ms key");
+        assert!(json.contains("meta_exec_ms"), "JSON must contain meta_exec_ms");
+
+        // Deserialize back
+        let deserialized: MetaBuildReceipt = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(deserialized.phase_ms, phase_ms);
+        assert_eq!(deserialized.phase_ms.len(), 5);
+        assert!((deserialized.phase_ms["meta_exec_ms"] - 12.5).abs() < 1e-10);
+        assert!((deserialized.phase_ms["topo_ms"] - 0.3).abs() < 1e-10);
+        assert!((deserialized.phase_ms["digest_ms"] - 1.1).abs() < 1e-10);
+        assert!((deserialized.phase_ms["cache_lookup_ms"] - 0.05).abs() < 1e-10);
+        assert!((deserialized.phase_ms["lto_link_ms"] - 45.0).abs() < 1e-10);
+    }
+
+    /// Verify that `phase_ms` defaults to empty when absent from JSON (backward compat).
+    #[test]
+    fn test_phase_ms_backward_compat() {
+        let json = r#"{
+            "graph_name": "legacy",
+            "content_digest": "def456",
+            "cache_hit": false,
+            "emit_executable": false,
+            "topo_order": [],
+            "highest_tier": "tier3_c2_protocol_fast_path",
+            "so_path": "/tmp/legacy.so",
+            "exported_symbols_count": 0,
+            "unit_cache_hits": 0,
+            "unit_cache_misses": 0,
+            "superopt_lock_hits": 0,
+            "superopt_substituted_fns": [],
+            "superopt_tickets_emitted": 0,
+            "meta_exec_receipt_digests": [],
+            "meta_exec_cache_hits": 0,
+            "wall_ms": 10.0
+        }"#;
+
+        let receipt: MetaBuildReceipt = serde_json::from_str(json).expect("deserialize legacy");
+        assert!(receipt.phase_ms.is_empty(), "Legacy receipt without phase_ms should deserialize to empty map");
+    }
+
+    /// Functional test: cold build populates phase_ms with non-negative keys
+    /// including digest_ms and lto_link_ms. Cache hit records cache_lookup_ms.
+    #[test]
+    fn test_phase_ms_populated_on_cold_build_and_cache_hit() {
+        let tmp = std::env::temp_dir().join(format!("axon_phase_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let driver = MetaBuildDriver::new(&tmp);
+
+        let mut graph = MetaBuildGraph::new("phase_test");
+        graph.add_node(
+            "fib",
+            BuildUnitSpec::C {
+                source: "long fib(long n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }\nint main(void) { return (int)fib(10); }".into(),
+            },
+            vec![],
+        );
+
+        // Cold build
+        let receipt = driver.build_with_options(&graph, &[], true, None).unwrap();
+        assert!(!receipt.phase_ms.is_empty(), "phase_ms must be populated on cold build");
+        for (key, val) in &receipt.phase_ms {
+            assert!(*val >= 0.0, "phase_ms[{}] = {} must be non-negative", key, val);
+        }
+        assert!(receipt.phase_ms.contains_key("digest_ms"), "cold build must have digest_ms");
+        assert!(receipt.phase_ms.contains_key("lto_link_ms"), "cold build must have lto_link_ms");
+        assert!(receipt.phase_ms.contains_key("meta_exec_ms"), "cold build must have meta_exec_ms");
+        assert!(receipt.phase_ms.contains_key("topo_ms"), "cold build must have topo_ms");
+
+        // Cache hit — second build with same graph should hit cache
+        let receipt2 = driver.build_with_options(&graph, &[], true, None).unwrap();
+        assert!(receipt2.cache_hit, "second build should be a cache hit");
+        assert!(receipt2.phase_ms.contains_key("cache_lookup_ms"), "cache hit must record cache_lookup_ms");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

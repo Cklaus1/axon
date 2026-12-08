@@ -69,6 +69,8 @@ pub struct FullProgramReceipt {
     pub bin_name: Option<String>,
     pub outlined_native_functions: Vec<String>,
     pub wall_ms: f64,
+    #[serde(default)]
+    pub phase_ms: std::collections::BTreeMap<String, f64>,
 }
 
 fn sha256_file_hex(path: &Path) -> Result<(String, u64)> {
@@ -466,6 +468,8 @@ pub fn compile_rust_workspace(
     }
 
     let (artifact_sha256, artifact_bytes) = sha256_file_hex(&final_output)?;
+    let mut phase_ms = std::collections::BTreeMap::new();
+    phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
     Ok(FullProgramReceipt {
         language: "rust".into(),
         mode: "rust_cargo_workspace".into(),
@@ -481,6 +485,7 @@ pub fn compile_rust_workspace(
         bin_name: Some(selected_bin),
         outlined_native_functions: Vec::new(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        phase_ms: phase_ms,
     })
 }
 
@@ -601,6 +606,7 @@ pub fn compile_c_program(
         bin_name: Some(default_stem.into()),
         outlined_native_functions: Vec::new(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        phase_ms: { let mut m = std::collections::BTreeMap::new(); m.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0); m },
     })
 }
 
@@ -1061,6 +1067,8 @@ pub fn compile_python_program(
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."))
                         .to_path_buf();
+                    let mut phase_ms = std::collections::BTreeMap::new();
+                    phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
                     return Ok(FullProgramReceipt {
                         language: "python".into(),
                         mode: "python_pure_native".into(),
@@ -1076,6 +1084,7 @@ pub fn compile_python_program(
                         bin_name: Some(stem.into()),
                         outlined_native_functions: vec!["main".into()],
                         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        phase_ms,
                     });
                 }
             }
@@ -1118,6 +1127,8 @@ pub fn compile_python_program(
                 } else {
                     lowered_fns
                 };
+                let mut phase_ms = std::collections::BTreeMap::new();
+                phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
                 return Ok(FullProgramReceipt {
                     language: "python".into(),
                     mode: "python_pure_native_compute".into(),
@@ -1133,6 +1144,7 @@ pub fn compile_python_program(
                     bin_name: Some(stem.into()),
                     outlined_native_functions,
                     wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    phase_ms,
                 });
             }
         }
@@ -1636,6 +1648,8 @@ const int AXON_PY_DISABLE_SITE = {disable_site};
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
+    let mut phase_ms = std::collections::BTreeMap::new();
+    phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
     Ok(FullProgramReceipt {
         language: "python".into(),
         mode: if outlined_names.is_empty() {
@@ -1655,6 +1669,7 @@ const int AXON_PY_DISABLE_SITE = {disable_site};
         bin_name: Some(stem.into()),
         outlined_native_functions: outlined_names,
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        phase_ms,
     })
 }
 
@@ -1844,6 +1859,8 @@ pub fn compile_typescript_program(
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."))
                         .to_path_buf();
+                    let mut phase_ms = std::collections::BTreeMap::new();
+                    phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
                     return Ok(FullProgramReceipt {
                         language: "typescript".into(),
                         mode: "ts_pure_native".into(),
@@ -1859,6 +1876,7 @@ pub fn compile_typescript_program(
                         bin_name: Some(stem.into()),
                         outlined_native_functions: outlined_names.into_iter().collect(),
                         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        phase_ms,
                     });
                 }
             }
@@ -1889,6 +1907,8 @@ pub fn compile_typescript_program(
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf();
+                let mut phase_ms = std::collections::BTreeMap::new();
+                phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
                 return Ok(FullProgramReceipt {
                     language: "typescript".into(),
                     mode: "ts_pure_native_compute".into(),
@@ -1904,6 +1924,7 @@ pub fn compile_typescript_program(
                     bin_name: Some(stem.into()),
                     outlined_native_functions: vec!["main".into()],
                     wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    phase_ms,
                 });
             }
         }
@@ -1932,6 +1953,8 @@ pub fn compile_typescript_program(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
+    let mut phase_ms = std::collections::BTreeMap::new();
+    phase_ms.insert("compile_ms".into(), t0.elapsed().as_secs_f64() * 1000.0);
     Ok(FullProgramReceipt {
         language: "typescript".into(),
         mode: "ts_bun_compiled".into(),
@@ -1947,6 +1970,7 @@ pub fn compile_typescript_program(
         bin_name: Some(stem.into()),
         outlined_native_functions: Vec::new(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        phase_ms,
     })
 }
 
@@ -2252,5 +2276,96 @@ fn specialize_ts_module_to_i64(module: &mut PolyModule) {
             }
         }
         specialize_ts_stmts_to_i64(&mut f.body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify that `compile_c_program` populates `phase_ms` with non-negative keys.
+    #[test]
+    fn test_phase_ms_populated_on_c_compile() {
+        let tmp = std::env::temp_dir().join(format!("axon_fp_c_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let c_path = tmp.join("main.c");
+        fs::write(&c_path, "int main(void) { return 0; }\n").unwrap();
+
+        let opts = FullProgramOptions {
+            cache_dir: tmp.join("cache"),
+            ..Default::default()
+        };
+
+        let receipt = compile_c_program(&[c_path], None, &opts).unwrap();
+        assert!(
+            !receipt.phase_ms.is_empty(),
+            "phase_ms must be populated after C compile"
+        );
+        for (key, val) in &receipt.phase_ms {
+            assert!(*val >= 0.0, "phase_ms[{}] = {} must be non-negative", key, val);
+        }
+        assert!(receipt.phase_ms.contains_key("compile_ms"), "C compile must have compile_ms");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Verify that `FullProgramReceipt` serializes and deserializes `phase_ms` correctly.
+    #[test]
+    fn test_phase_ms_serialization_roundtrip() {
+        let mut phase_ms = std::collections::BTreeMap::new();
+        phase_ms.insert("discover_ms".into(), 1.2);
+        phase_ms.insert("compile_ms".into(), 45.0);
+        phase_ms.insert("hash_ms".into(), 0.5);
+
+        let receipt = FullProgramReceipt {
+            language: "c".into(),
+            mode: "c_native_lto".into(),
+            source_root: "/tmp".into(),
+            output_path: "/tmp/a.out".into(),
+            artifact_sha256: "abc".into(),
+            artifact_bytes: 1024,
+            opt_level: 3,
+            lto_mode: "full".into(),
+            march_native: true,
+            profile: None,
+            package: None,
+            bin_name: None,
+            outlined_native_functions: vec![],
+            wall_ms: 50.0,
+            phase_ms: phase_ms.clone(),
+        };
+
+        let json = serde_json::to_string(&receipt).expect("serialize");
+        assert!(json.contains("phase_ms"), "JSON must contain phase_ms key");
+
+        let deserialized: FullProgramReceipt = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(deserialized.phase_ms, phase_ms);
+        assert_eq!(deserialized.phase_ms.len(), 3);
+    }
+
+    /// Verify that `phase_ms` defaults to empty when absent from JSON (backward compat).
+    #[test]
+    fn test_phase_ms_backward_compat() {
+        let json = r#"{
+            "language": "c",
+            "mode": "c_native_lto",
+            "source_root": "/tmp",
+            "output_path": "/tmp/a.out",
+            "artifact_sha256": "abc",
+            "artifact_bytes": 1024,
+            "opt_level": 3,
+            "lto_mode": "full",
+            "march_native": true,
+            "outlined_native_functions": [],
+            "wall_ms": 10.0
+        }"#;
+
+        let receipt: FullProgramReceipt = serde_json::from_str(json).expect("deserialize legacy");
+        assert!(
+            receipt.phase_ms.is_empty(),
+            "Legacy receipt without phase_ms should deserialize to empty map"
+        );
     }
 }

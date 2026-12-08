@@ -803,6 +803,13 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     receipt.meta_exec_receipt_digests.len(),
                     receipt.wall_ms
                 );
+                if !receipt.phase_ms.is_empty() {
+                    let mut parts: Vec<String> = Vec::new();
+                    for (k, v) in &receipt.phase_ms {
+                        parts.push(format!("{}={:.2}", k, v));
+                    }
+                    println!("  phases: {}", parts.join(", "));
+                }
             }
         }
         Commands::Tier3c1Superopt {
