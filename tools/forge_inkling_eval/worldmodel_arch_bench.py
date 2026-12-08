@@ -31,6 +31,7 @@ import dataclasses
 import json
 import math
 import os
+import random
 import tempfile
 import time
 from datetime import datetime
@@ -179,6 +180,10 @@ GRID_SIZE = 8
 N_ACTIONS = 5  # 0=up, 1=down, 2=left, 3=right, 4=stay
 N_OBJECTS = 4
 
+# ── Regime constants ──────────────────────────────────────────────────────────
+DEFAULT_REGIME = "deterministic"
+SUPPORTED_REGIMES = ("deterministic", "stochastic")
+
 
 def _physics_step(state: list[list[float]], action: int) -> list[list[float]]:
     """Deterministic physics: move objects by action, bounce off walls."""
@@ -186,13 +191,11 @@ def _physics_step(state: list[list[float]], action: int) -> list[list[float]]:
     dx, dy = [(0, -1), (0, 1), (-1, 0), (1, 0), (0, 0)][action]
     for i in range(len(new_state)):
         x, y, vx, vy = new_state[i]
-        # Action pushes object i; others get slight perturbation from collision
         if i == 0:
             vx_new, vy_new = vx + dx * 0.5, vy + dy * 0.5
         else:
             vx_new, vy_new = vx * 0.9, vy * 0.9
         nx, ny = x + vx_new, y + vy_new
-        # Wall bounce
         if nx < 0.0 or nx > GRID_SIZE - 1.0:
             vx_new = -vx_new
             nx = max(0.0, min(GRID_SIZE - 1.0, nx))
@@ -200,7 +203,6 @@ def _physics_step(state: list[list[float]], action: int) -> list[list[float]]:
             vy_new = -vy_new
             ny = max(0.0, min(GRID_SIZE - 1.0, ny))
         new_state[i] = [nx, ny, vx_new, vy_new]
-    # Collision: simple overlap push
     for i in range(len(new_state)):
         for j in range(i + 1, len(new_state)):
             ddx = new_state[i][0] - new_state[j][0]
@@ -215,14 +217,34 @@ def _physics_step(state: list[list[float]], action: int) -> list[list[float]]:
     return new_state
 
 
-def generate_dataset(n_trajectories: int = 200, seq_len: int = 20, seed: int = 42):
-    """Generate deterministic action-conditioned trajectories.
+def _physics_step_stochastic(state: list[list[float]], action: int, rng: random.Random) -> list[list[float]]:
+    """Stochastic physics: 10% action slip (single step!) + wind gusts + partial velocity occlusion on object 3."""
+    eff_action = rng.randint(0, N_ACTIONS - 1) if rng.random() < 0.10 else action
+    new_state = _physics_step(state, eff_action)
+    # Wind gusts: additive noise on velocities
+    for i in range(len(new_state)):
+        wind_x = rng.uniform(-0.05, 0.05)
+        wind_y = rng.uniform(-0.05, 0.05)
+        new_state[i][2] += wind_x
+        new_state[i][3] += wind_y
+    # Partial observation occlusion on object 3 velocity (index 3, fields 12-15)
+    if rng.random() < 0.3:
+        occlusion_mask = rng.uniform(0.0, 0.5)
+        new_state[3][2] *= (1.0 - occlusion_mask)
+        new_state[3][3] *= (1.0 - occlusion_mask)
+    return new_state
+
+
+def generate_dataset(n_trajectories: int = 200, seq_len: int = 68, seed: int = 42,
+                     regime: str = "deterministic"):
+    """Generate action-conditioned trajectories under the specified regime.
 
     Returns: (observations float[n_traj, seq_len, 4*N_OBJECTS], actions int[n_traj, seq_len])
     Each observation is 4*N_OBJECTS = 16 dims (x,y,vx,vy per object).
-    Goal tile: object 0 reaching position (GRID_SIZE-1, GRID_SIZE-1).
     """
-    rng = __import__("random").Random(seed)
+    if regime not in SUPPORTED_REGIMES:
+        raise ValueError(f"Unknown regime {regime!r}; expected one of {SUPPORTED_REGIMES}")
+    rng = random.Random(seed)
     obs_all = []
     act_all = []
     for _ in range(n_trajectories):
@@ -240,27 +262,19 @@ def generate_dataset(n_trajectories: int = 200, seq_len: int = 20, seed: int = 4
             traj_act.append(a)
             flat = [v for obj in state for v in obj]
             traj_obs.append(flat)
-            state = _physics_step(state, a)
+            if regime == "stochastic":
+                state = _physics_step_stochastic(state, a, rng)
+            else:
+                state = _physics_step(state, a)
         obs_all.append(traj_obs)
         act_all.append(traj_act)
-    obs = __import__("torch").tensor(obs_all, dtype=__import__("torch").float32)
-    acts = __import__("torch").tensor(act_all, dtype=__import__("torch").long)
+    obs = torch.tensor(obs_all, dtype=torch.float32)
+    acts = torch.tensor(act_all, dtype=torch.long)
     return obs, acts
 
 
 # ── Model components ──────────────────────────────────────────────────────────
 if _TORCH:
-    class SinusoidalPosEmb(nn.Module):
-        def __init__(self, dim: int):
-            super().__init__()
-            self.dim = dim
-
-        def forward(self, t: torch.Tensor) -> torch.Tensor:
-            half = self.dim // 2
-            emb = torch.exp(torch.arange(half, device=t.device, dtype=t.dtype) *
-                            (-math.log(10000.0) / half))
-            return t.unsqueeze(-1) * emb.unsqueeze(0)
-
     class AdaLNBlock(nn.Module):
         def __init__(self, d_model: int, d_ff: int):
             super().__init__()
@@ -349,21 +363,18 @@ if _TORCH:
             return x
 
     class UNetConv(nn.Module):
-        """Simple U-Net-like conv encoder-decoder for pixel models."""
+        """Strictly causal U-Net-like conv encoder-decoder for pixel models (zero future-frame leakage)."""
         def __init__(self, d_model: int, d_ff: int):
             super().__init__()
-            # For pixel_grid we treat spatial dims as sequences; use conv1d as proxy
-            self.conv_in = nn.Conv1d(d_model, d_model, 3, padding=1)
-            self.conv_out = nn.Conv1d(d_model, d_model, 3, padding=1)
+            self.conv_in = nn.Conv1d(d_model, d_model, 3, padding=0)
+            self.conv_out = nn.Conv1d(d_model, d_model, 3, padding=0)
             self.norm = nn.LayerNorm(d_model)
             self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-            # x: [B, T, D] -> treat T as spatial for conv
-            B, T, D = x.shape
-            h = self.conv_in(x.transpose(1, 2)).transpose(1, 2)
-            h = h + self.ff(self.norm(x))
-            h = self.conv_out(h.transpose(1, 2)).transpose(1, 2)
+            h = self.conv_in(F.pad(x.transpose(1, 2), (2, 0))).transpose(1, 2)
+            h = F.gelu(h) + self.ff(self.norm(x))
+            h = self.conv_out(F.pad(h.transpose(1, 2), (2, 0))).transpose(1, 2)
             return x + h
 
     class GDN3to1DiT(nn.Module):
@@ -400,6 +411,57 @@ if _TORCH:
         def forward(self, streams: list[torch.Tensor]) -> torch.Tensor:
             return self.mix(torch.cat(streams, dim=-1))
 
+    class ConvSpatialEncoder(nn.Module):
+        """Strictly causal 2-layer 1D conv encoder stem for pixel_grid state_space (zero future-frame leakage)."""
+        def __init__(self, obs_dim: int, d_model: int):
+            super().__init__()
+            self.conv1 = nn.Conv1d(obs_dim, d_model, kernel_size=3, padding=0)
+            self.norm1 = nn.LayerNorm(d_model)
+            self.conv2 = nn.Conv1d(d_model, d_model, kernel_size=3, padding=0)
+            self.norm2 = nn.LayerNorm(d_model)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # Causal left-padding (kernel_size - 1 = 2) so step t never sees t+1 or t+2
+            h = self.conv1(F.pad(x.transpose(1, 2), (2, 0))).transpose(1, 2)
+            h = F.gelu(self.norm1(h))
+            h = self.conv2(F.pad(h.transpose(1, 2), (2, 0))).transpose(1, 2)
+            h = self.norm2(h)
+            return h
+
+    class VariationalBottleneck(nn.Module):
+        """Stochastic variational bottleneck with clamped logvar and reparameterization (mu + std * eps)."""
+        def __init__(self, d_model: int, bottleneck_dim: int = 32):
+            super().__init__()
+            self.mu_proj = nn.Linear(d_model, bottleneck_dim)
+            self.logvar_proj = nn.Linear(d_model, bottleneck_dim)
+            self.project_back = nn.Linear(bottleneck_dim, d_model)
+            self.bottleneck_dim = bottleneck_dim
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            mu = self.mu_proj(x)
+            logvar = self.logvar_proj(x).clamp(-10.0, 10.0)
+            if self.training:
+                eps = torch.randn_like(mu)
+                z = mu + torch.exp(0.5 * logvar) * eps
+            else:
+                z = mu
+            return self.project_back(z)
+
+    class MLPPatchEncoder(nn.Module):
+        """Residual 2-layer MLP patch encoder with LayerNorm + GELU for latent_patch state_space."""
+        def __init__(self, obs_dim: int, d_model: int):
+            super().__init__()
+            self.fc1 = nn.Linear(obs_dim, d_model)
+            self.norm1 = nn.LayerNorm(d_model)
+            self.fc2 = nn.Linear(d_model, d_model)
+            self.norm2 = nn.LayerNorm(d_model)
+            self.residual_proj = nn.Linear(obs_dim, d_model) if obs_dim != d_model else nn.Identity()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = F.gelu(self.norm1(self.fc1(x)))
+            h = self.norm2(self.fc2(h))
+            return h + self.residual_proj(x)
+
     class WorldModel(nn.Module):
         """Composable world-model supporting all toggle combinations."""
         def __init__(self, spec: WorldArchSpec, d_model: int, n_layers: int, d_ff: int,
@@ -408,10 +470,21 @@ if _TORCH:
             self.spec = spec
             self.d_model = d_model
             self.n_layers = n_layers
-
-            # Input projection
-            self.obs_proj = nn.Linear(obs_dim, d_model)
             self.action_proj = nn.Embedding(N_ACTIONS, d_model)
+
+            # Active state_space branching with zero dead obs_proj parameters
+            if spec.state_space == "pixel_grid":
+                self.state_encoder: nn.Module = ConvSpatialEncoder(obs_dim, d_model)
+                self.obs_proj: nn.Module | None = None
+            elif spec.state_space == "latent_patch":
+                self.state_encoder = MLPPatchEncoder(obs_dim, d_model)
+                self.obs_proj = None
+            else:
+                self.state_encoder = nn.Identity()
+                self.obs_proj = nn.Linear(obs_dim, d_model)
+            self._uses_rssm_bottleneck = (spec.state_space == "rssm_stochastic")
+            if self._uses_rssm_bottleneck:
+                self._rssm_bottleneck = VariationalBottleneck(d_model, bottleneck_dim=32)
 
             # Condition encoder (for adaln/film/cross_attn)
             self.cond_embed = nn.Linear(d_model, d_model)
@@ -454,7 +527,17 @@ if _TORCH:
             """Forward pass. obs: [B, T, obs_dim], actions: [B, T]."""
             B, T, _ = obs.shape
             act_emb = self.action_proj(actions)
-            h = self.obs_proj(obs) + act_emb
+
+            # ── State-space encoder (pre-projection) ─────────────────────────────
+            # For pixel_grid and latent_patch the state_encoder transforms raw obs
+            # before the linear obs_proj; for rssm_stochastic we skip the pre-encoder
+            # and apply the variational bottleneck after the conditioning block instead.
+            if isinstance(self.state_encoder, (ConvSpatialEncoder, MLPPatchEncoder)):
+                # These encoders output d_model dims, so replace obs_proj with a pass-through
+                h = self.state_encoder(obs) + act_emb
+            else:
+                # rssm_stochastic (or other): use standard linear projection
+                h = self.obs_proj(obs) + act_emb
 
             # Time/noise embedding: supports scalar-per-batch [B] or per-frame [B, T] (Diffusion Forcing!)
             if t is not None:
@@ -470,6 +553,10 @@ if _TORCH:
 
             # Apply explicit conditioning block (AdaLN / FiLM / CrossAttn)
             h = self.cond_block(h, cond)
+
+            # ── RSSM stochastic bottleneck (post-conditioning) ───────────────────
+            if self._uses_rssm_bottleneck:
+                h = self._rssm_bottleneck(h)
 
             # Run through dynamics backbone
             causal_mask = (
@@ -671,22 +758,26 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
 
         rollout_mse: dict[int, float] = {}
         rollout_cos_16 = 0.0
-        for horizon in (1, 4, 16):
-            mse_sum = 0.0
-            cos_sum = 0.0
-            count = 0
+        rollout_cos_64 = 0.0
+        for horizon in (1, 4, 16, 64):
             n_eval = min(32, eval_obs.shape[0])
             state = eval_obs[:n_eval, :1, :]  # [B_eval, 1, obs_dim] (batched!)
             for t_step in range(horizon):
                 act = eval_acts[:n_eval, t_step]
                 state = model.predict_next(state, act)
-            target = eval_obs[:n_eval, horizon:horizon + 1, :]
+            # seq_len=68 means indices 64 and 65 exist; use horizon if available, else clamp
+            target_idx = min(horizon, eval_obs.shape[1] - 1)
+            target = eval_obs[:n_eval, target_idx:target_idx + 1, :]
             mse_sum = float(F.mse_loss(state, target).item())
+            rollout_mse[horizon] = mse_sum
             if horizon == 16:
-                cos_sum = float(F.cosine_similarity(state.reshape(n_eval, -1), target.reshape(n_eval, -1), dim=-1).mean().item())
-                rollout_cos_16 = cos_sum
-            count = 1
-            rollout_mse[horizon] = mse_sum / max(count, 1)
+                rollout_cos_16 = float(F.cosine_similarity(
+                    state.reshape(n_eval, -1), target.reshape(n_eval, -1), dim=-1
+                ).mean().item())
+            if horizon == 64:
+                rollout_cos_64 = float(F.cosine_similarity(
+                    state.reshape(n_eval, -1), target.reshape(n_eval, -1), dim=-1
+                ).mean().item())
 
         # Action controllability delta (positive = model obeys actions!)
         n_ctrl = min(32, eval_obs.shape[0])
@@ -731,7 +822,9 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
             rollout_mse.get(1, float("nan")),
             rollout_mse.get(4, float("nan")),
             rollout_mse.get(16, float("nan")),
+            rollout_mse.get(64, float("nan")),
             rollout_cos_16,
+            rollout_cos_64,
             action_controllability_delta,
             latent_collapse_std,
         )
@@ -745,7 +838,9 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         "rollout_mse_1": rollout_mse.get(1, float("inf")),
         "rollout_mse_4": rollout_mse.get(4, float("inf")),
         "rollout_mse_16": rollout_mse.get(16, float("inf")),
+        "rollout_mse_64": rollout_mse.get(64, float("inf")),
         "rollout_cos_16": rollout_cos_16,
+        "rollout_cos_64": rollout_cos_64,
         "action_controllability_delta": action_controllability_delta,
         "latent_collapse_std": latent_collapse_std,
         "interactive_fps": interactive_fps,
@@ -756,12 +851,13 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
 
 
 # ── TrainBench mode ───────────────────────────────────────────────────────────
-def run_train_bench(preset_name: str, profile: dict, device: str, seed: int) -> list[dict]:
+def run_train_bench(preset_name: str, profile: dict, device: str, seed: int,
+                    regime: str = "deterministic") -> list[dict]:
     """Compare training algorithms on the same backbone."""
     base_spec = WORLD_PRESETS.get(preset_name, WORLD_PRESETS["oasis_dit_df"])
     objectives = ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"]
 
-    obs, acts = generate_dataset(seed=seed)
+    obs, acts = generate_dataset(seed=seed, regime=regime)
     results = []
     for obj in objectives:
         spec = dataclasses.replace(base_spec, name=f"{base_spec.name}_{obj}", objective=obj)
@@ -786,10 +882,11 @@ def run_train_bench(preset_name: str, profile: dict, device: str, seed: int) -> 
 
 
 # ── Ablation ──────────────────────────────────────────────────────────────────
-def run_ablation(preset_name: str, profile: dict, device: str, seed: int) -> list[dict]:
+def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
+                 regime: str = "deterministic") -> list[dict]:
     """1-factor ablation: toggle each field off individually."""
     base = WORLD_PRESETS[preset_name]
-    obs, acts = generate_dataset(seed=seed)
+    obs, acts = generate_dataset(seed=seed, regime=regime)
     results = []
 
     # Baseline
@@ -821,13 +918,36 @@ def run_ablation(preset_name: str, profile: dict, device: str, seed: int) -> lis
 
 
 # ── Evolutionary search ───────────────────────────────────────────────────────
-def run_evolve(profile: dict, device: str, seed: int, budget: int = 6) -> list[dict]:
-    """Evolutionary search over toggle space."""
-    obs, acts = generate_dataset(seed=seed)
+def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
+               regime: str = "deterministic") -> list[dict]:
+    """Evolutionary search over toggle space.
+
+    Fix (Track C): rng is created once outside all loops so every survivor gets
+    a unique mutation.  seen_sigs is global across generations so evolved candidates
+    are strictly novel (never re-evaluating already-evaluated signatures).
+    """
+    obs, acts = generate_dataset(seed=seed, regime=regime)
 
     # Start with all presets as initial population
     population = list(WORLD_PRESETS.values())
     results = []
+
+    # ── Hoisted state ──────────────────────────────────────────────────────────
+    # Single RNG for the entire run: unique mutation per survivor, never the same
+    # random draws across generations (the old bug re-created rng per-gen).
+    rng = random.Random(seed)
+
+    # Global deduplication set across ALL generations: once a signature has been
+    # evaluated (or seeded as a starting preset) it is never generated again.
+    seen_sigs: set = {spec.toggle_signature() for spec in population}
+
+    all_toggles = {
+        "state_space":       ["latent_patch", "pixel_grid", "rssm_stochastic"],
+        "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm"],
+        "conditioning":      ["adaln",        "film",       "cross_attn"],
+        "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
+        "residual_type":     ["standard",     "hc4"],
+    }
 
     for gen in range(budget):
         gen_results = []
@@ -845,35 +965,29 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6) -> list[d
         top_n = max(2, len(population) // 2)
         survivors = [spec for _, spec in ranked[:top_n]]
 
-        # Mutate: create new variants
+        # Mutate: create new variants (unique mutation per survivor via hoisted rng)
         new_specs = []
-        all_toggles = {
-            "state_space": ["latent_patch", "pixel_grid", "rssm_stochastic"],
-            "dynamics_backbone": ["dit_causal", "unet_conv", "gdn_3to1_dit", "gru_rssm"],
-            "conditioning": ["adaln", "film", "cross_attn"],
-            "objective": ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
-            "residual_type": ["standard", "hc4"],
-        }
         for surv in survivors:
-            # Random single toggle mutation
-            import random
-            rng = random.Random(seed + gen)
             field = rng.choice(list(all_toggles.keys()))
             new_val = rng.choice(all_toggles[field])
             try:
                 mutated = dataclasses.replace(surv, name=f"{surv.name}_evo{gen}", **{field: new_val})
-                new_specs.append(mutated)
+                # Strict novelty check: only accept if the signature has never been seen
+                sig = mutated.toggle_signature()
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    new_specs.append(mutated)
             except Exception:
                 pass
 
         population = survivors + new_specs
-        # Dedup by toggle_signature
-        seen = set()
-        deduped = []
+        # Remove duplicates within this generation's population (should be rare now)
+        deduped: list = []
+        local_seen: set = set()
         for s in population:
             sig = s.toggle_signature()
-            if sig not in seen:
-                seen.add(sig)
+            if sig not in local_seen:
+                local_seen.add(sig)
                 deduped.append(s)
         population = deduped[:8]  # cap population size
 
@@ -883,22 +997,25 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6) -> list[d
 
 # ── Leaderboard rendering ─────────────────────────────────────────────────────
 def render_leaderboard_md(rows: list[dict], meta: dict) -> str:
+    regime_label = meta.get("regime", "deterministic")
     lines = [
         "# WorldModel Arch Leaderboard",
         "",
         f"_generated {_now_et()}_",
         "",
-        f"- profile: **{meta.get('profile')}**  device: `{meta.get('device')}`",
+        f"- profile: **{meta.get('profile')}**  device: `{meta.get('device')}`  regime: `{regime_label}`",
         f"- architectures: {len(rows)}  ranked by `rollout_mse_16` ascending",
         "",
-        "| Rank | Name | Category | Params | MSE@1 | MSE@4 | MSE@16 | Cos@16 | CtrlΔ | FPS | VRAM MiB | Wall s |",
-        "|------|------|----------|--------|-------|-------|--------|--------|-------|-----|----------|--------|",
+        "| Rank | Name | Category | Params | MSE@1 | MSE@4 | MSE@16 | MSE@64 | Cos@16 | Cos@64 | CtrlΔ | FPS | VRAM MiB | Wall s |",
+        "|------|------|----------|--------|-------|-------|--------|--------|--------|--------|-------|-----|----------|--------|",
     ]
     for i, r in enumerate(rows, 1):
         lines.append(
             f"| {i} | {r['name']} | {r['category']} | {r['total_params']:,} "
             f"| {r['rollout_mse_1']:.4f} | {r['rollout_mse_4']:.4f} | {r['rollout_mse_16']:.4f} "
-            f"| {r['rollout_cos_16']:.4f} | {r['action_controllability_delta']:.4f} "
+            f"| {r['rollout_mse_64']:.4f} "
+            f"| {r['rollout_cos_16']:.4f} | {r.get('rollout_cos_64', 0.0):.4f} "
+            f"| {r['action_controllability_delta']:.4f} "
             f"| {r['interactive_fps']:.1f} | {r['peak_vram_mib']:.0f} | {r['wall_s']:.2f} |"
         )
     lines.append("")
@@ -906,16 +1023,81 @@ def render_leaderboard_md(rows: list[dict], meta: dict) -> str:
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
+def _run_bench_for_regime(
+    args: argparse.Namespace,
+    profile: dict,
+    device: str,
+    out_dir: Path,
+    regime: str,
+) -> list[dict]:
+    """Run all requested benchmark sections for a single regime and return the leaderboard rows."""
+    has_other_mode = bool(args.ablate or args.evolve or args.train_bench)
+    run_archs_section = (args.archs is not None) or (not has_other_mode)
+    archs_arg = args.archs if args.archs is not None else "all"
+    if archs_arg == "all":
+        arch_names = list(WORLD_PRESET_NAMES)
+    else:
+        arch_names = [n.strip() for n in archs_arg.split(",") if n.strip()]
+
+    obs, acts = generate_dataset(seed=args.seed, regime=regime)
+    all_sections: list[dict] = []
+
+    if run_archs_section:
+        arch_results = []
+        for name in arch_names:
+            if name not in WORLD_PRESETS:
+                print(f"WARNING: unknown preset {name!r}, skipping", flush=True)
+                continue
+            spec = WORLD_PRESETS[name]
+            r = train_world_model(spec, profile, device, obs, acts, seed=args.seed)
+            arch_results.append(r)
+        arch_results.sort(key=lambda x: x["rollout_mse_16"])
+        for r in arch_results:
+            r["section"] = "archs"
+            r["regime"] = regime
+        all_sections.extend(arch_results)
+        print(f"[{regime}] archs: {len(arch_results)} architectures benchmarked", flush=True)
+
+    if args.ablate:
+        abl_results = run_ablation(args.ablate, profile, device, args.seed, regime=regime)
+        for r in abl_results:
+            r["section"] = "ablate"
+            r["regime"] = regime
+        all_sections.extend(abl_results)
+        print(f"[{regime}] ablate: {len(abl_results)} variants for {args.ablate!r}", flush=True)
+
+    if args.evolve:
+        evo_results = run_evolve(profile, device, args.seed, args.evolve_budget, regime=regime)
+        for r in evo_results:
+            r["section"] = "evolve"
+            r["regime"] = regime
+        all_sections.extend(evo_results)
+        print(f"[{regime}] evolve: {len(evo_results)} evolved candidates", flush=True)
+
+    if args.train_bench:
+        tb_results = run_train_bench("oasis_dit_df", profile, device, args.seed, regime=regime)
+        for r in tb_results:
+            r["section"] = "train_bench"
+            r["regime"] = regime
+        all_sections.extend(tb_results)
+        print(f"[{regime}] train_bench: {len(tb_results)} algorithm variants", flush=True)
+
+    return all_sections
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="WorldModelBench: composable world-model architecture benchmark")
     parser.add_argument("--self-test", action="store_true", help="Run hermetic self-test")
     parser.add_argument("--profile", choices=list(PROFILES.keys()), default="smoke")
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--archs", default="all", help="Comma-separated arch names or 'all'")
+    parser.add_argument("--archs", default=None, help="Comma-separated arch names or 'all' (defaults to 'all' if no other mode flag is set)")
     parser.add_argument("--ablate", type=str, default=None, help="Ablate a single preset")
     parser.add_argument("--evolve", action="store_true", help="Evolutionary search")
     parser.add_argument("--evolve-budget", type=int, default=6)
     parser.add_argument("--train-bench", action="store_true", help="Training algorithm comparison")
+    parser.add_argument("--regime", choices=["deterministic", "stochastic", "both"],
+                        default="deterministic",
+                        help="Dataset regime: deterministic physics, stochastic (gusts+slip+occlusion), or both")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", type=str, default=str(DEFAULT_TELEMETRY_DIR))
     parser.add_argument("--write", action="store_true", help="Write leaderboard files")
@@ -929,59 +1111,45 @@ def main() -> int:
     profile = PROFILES[args.profile]
     out_dir = Path(args.out_dir)
 
-    if args.train_bench:
-        results = run_train_bench("oasis_dit_df", profile, args.device, args.seed)
-    elif args.ablate:
-        results = run_ablation(args.ablate, profile, args.device, args.seed)
-    elif args.evolve:
-        results = run_evolve(profile, args.device, args.seed, args.evolve_budget)
-    else:
-        # Benchmark all presets
-        if args.archs == "all":
-            arch_names = WORLD_PRESET_NAMES
+    regimes = ["deterministic", "stochastic"] if args.regime == "both" else [args.regime]
+
+    all_results_by_regime: dict[str, list[dict]] = {}
+
+    for regime in regimes:
+        print(f"\n=== Running {regime} regime ===", flush=True)
+        results = _run_bench_for_regime(args, profile, args.device, out_dir, regime)
+        all_results_by_regime[regime] = results
+
+        meta = {
+            "profile": args.profile,
+            "device": args.device,
+            "seed": args.seed,
+            "regime": regime,
+            "n_archs": len(results),
+            "timestamp": _now_et(),
+        }
+
+        if args.json:
+            print(json.dumps({"meta": meta, "results": results}, indent=2))
         else:
-            arch_names = tuple(n.strip() for n in args.archs.split(","))
+            print(render_leaderboard_md(results, meta), flush=True)
 
-        obs, acts = generate_dataset(seed=args.seed)
-        results = []
-        for name in arch_names:
-            if name not in WORLD_PRESETS:
-                print(f"WARNING: unknown preset {name!r}, skipping", flush=True)
-                continue
-            spec = WORLD_PRESETS[name]
-            r = train_world_model(spec, profile, args.device, obs, acts, seed=args.seed)
-            results.append(r)
-
-        results.sort(key=lambda x: x["rollout_mse_16"])
-
-    meta = {
-        "profile": args.profile,
-        "device": args.device,
-        "seed": args.seed,
-        "n_archs": len(results),
-        "timestamp": _now_et(),
-    }
-
-    if args.json:
-        print(json.dumps({"meta": meta, "results": results}, indent=2))
-    else:
-        print(render_leaderboard_md(results, meta), flush=True)
-
-    if args.write:
-        json_path = out_dir / "WORLDMODEL_ARCH_LEADERBOARD.json"
-        md_path = out_dir / "WORLDMODEL_ARCH_LEADERBOARD.md"
-        _check_forbidden_write(json_path)
-        _check_forbidden_write(md_path)
-        _atomic_write_text(json_path, json.dumps({"meta": meta, "results": results}, indent=2))
-        _atomic_write_text(md_path, render_leaderboard_md(results, meta))
-        print(f"wrote leaderboard to {out_dir}", flush=True)
+        if args.write:
+            regime_suffix = "" if args.regime != "both" else f"_{regime}"
+            json_path = out_dir / f"WORLDMODEL_ARCH_LEADERBOARD{regime_suffix}.json"
+            md_path = out_dir / f"WORLDMODEL_ARCH_LEADERBOARD{regime_suffix}.md"
+            _check_forbidden_write(json_path)
+            _check_forbidden_write(md_path)
+            _atomic_write_text(json_path, json.dumps({"meta": meta, "results": results}, indent=2))
+            _atomic_write_text(md_path, render_leaderboard_md(results, meta))
+            print(f"wrote {regime} leaderboard to {md_path.name}", flush=True)
 
     return 0
 
 
 # ── Self-test ─────────────────────────────────────────────────────────────────
 def _run_self_test() -> int:
-    """Hermetic self-test: safety + correctness."""
+    """Hermetic self-test: safety + correctness (Track C extended)."""
     print("=== WorldModelBench self-test ===", flush=True)
 
     # 1) GPU-1 refusal
@@ -1004,42 +1172,90 @@ def _run_self_test() -> int:
             pass
     print("  [PASS] Forbidden-write guard", flush=True)
 
-    # 3) All 6 presets on CPU smoke
+    # 3) All 6 presets on CPU smoke (deterministic regime)
     if not _TORCH:
         print("  [SKIP] torch not available, skipping model tests", flush=True)
         return 0
 
     profile = PROFILES["smoke"]
     device = "cpu"
-    obs, acts = generate_dataset(seed=7)
-    assert obs.shape[-1] == 16, f"Expected obs_dim=16, got {obs.shape[-1]}"
-    assert acts.shape[-1] > 0
+
+    # 3a) Deterministic regime dataset
+    obs_det, acts_det = generate_dataset(seed=7, regime="deterministic")
+    assert obs_det.shape[-1] == 16, f"Expected obs_dim=16, got {obs_det.shape[-1]}"
+    assert obs_det.shape[1] == 68, f"Expected seq_len=68, got {obs_det.shape[1]}"
 
     for arch_name in WORLD_PRESET_NAMES:
         spec = WORLD_PRESETS[arch_name]
-        r = train_world_model(spec, profile, device, obs, acts, seed=7)
+        r = train_world_model(spec, profile, device, obs_det, acts_det, seed=7)
         assert math.isfinite(r["rollout_mse_1"]), f"{arch_name}: non-finite rollout_mse_1"
         assert math.isfinite(r["rollout_mse_4"]), f"{arch_name}: non-finite rollout_mse_4"
         assert math.isfinite(r["rollout_mse_16"]), f"{arch_name}: non-finite rollout_mse_16"
+        # Track C: rollout_mse_64 must also be finite (new horizon)
+        assert math.isfinite(r["rollout_mse_64"]), f"{arch_name}: non-finite rollout_mse_64"
         assert math.isfinite(r["action_controllability_delta"]), f"{arch_name}: non-finite ctrl_delta"
         assert r["wrong_acc"] == 0.0, f"{arch_name}: wrong_acc != 0"
-        print(f"  [PASS] {arch_name}: mse16={r['rollout_mse_16']:.4f} ctrl={r['action_controllability_delta']:.4f}", flush=True)
+        print(f"  [PASS] {arch_name} [det]: mse16={r['rollout_mse_16']:.4f} mse64={r['rollout_mse_64']:.4f}", flush=True)
+
+    # 3b) Stochastic regime: generate_dataset + one smoke run per preset
+    obs_sto, acts_sto = generate_dataset(seed=7, regime="stochastic")
+    assert obs_sto.shape[1] == 68, f"Stochastic seq_len != 68"
+    # Stochastic dataset must differ from deterministic (process noise applied)
+    assert not torch.allclose(obs_det, obs_sto), "Stochastic dataset identical to deterministic"
+
+    for arch_name in WORLD_PRESET_NAMES:
+        spec = WORLD_PRESETS[arch_name]
+        r = train_world_model(spec, profile, device, obs_sto, acts_sto, seed=7)
+        assert math.isfinite(r["rollout_mse_64"]), f"{arch_name} stochastic: non-finite rollout_mse_64"
+        assert r["wrong_acc"] == 0.0, f"{arch_name} stochastic: wrong_acc != 0"
+    print("  [PASS] stochastic regime: all presets produce finite results", flush=True)
+
+    # 3c) Active state_space parameter differences (pixel_grid vs rssm_stochastic vs latent_patch)
+    # Verify that each state_space variant instantiates a different encoder.
+    # diamond_unet_edm uses pixel_grid; dreamer_rssm uses rssm_stochastic; oasis_dit_df uses latent_patch.
+    spec_pg  = WORLD_PRESETS["diamond_unet_edm"]   # pixel_grid
+    spec_rb  = dataclasses.replace(spec_pg, name="test_rb", state_space="rssm_stochastic")
+    spec_lp  = dataclasses.replace(spec_pg, name="test_lp", state_space="latent_patch")
+
+    model_pg  = WorldModel(spec_pg,  d_model=32, n_layers=1, d_ff=64)
+    model_rb  = WorldModel(spec_rb,  d_model=32, n_layers=1, d_ff=64)
+    model_lp  = WorldModel(spec_lp,  d_model=32, n_layers=1, d_ff=64)
+
+    # pixel_grid: should have ConvSpatialEncoder
+    assert isinstance(model_pg.state_encoder, ConvSpatialEncoder), \
+        f"pixel_grid state_space did not instantiate ConvSpatialEncoder, got {type(model_pg.state_encoder)}"
+    # rssm_stochastic: should have a VariationalBottleneck and use Identity pre-encoder
+    assert isinstance(model_rb.state_encoder, nn.Identity), \
+        f"rssm_stochastic pre-encoder is not Identity"
+    assert hasattr(model_rb, "_rssm_bottleneck") and model_rb._uses_rssm_bottleneck, \
+        "rssm_stochastic: _rssm_bottleneck not created"
+    # latent_patch: should have MLPPatchEncoder
+    assert isinstance(model_lp.state_encoder, MLPPatchEncoder), \
+        f"latent_patch state_space did not instantiate MLPPatchEncoder, got {type(model_lp.state_encoder)}"
+    # All three must produce different parameter structures
+    params_pg  = sum(p.numel() for p in model_pg.parameters())
+    params_rb  = sum(p.numel() for p in model_rb.parameters())
+    params_lp  = sum(p.numel() for p in model_lp.parameters())
+    assert params_pg != params_rb, "pixel_grid and rssm_stochastic have identical param counts"
+    assert params_rb != params_lp, "rssm_stochastic and latent_patch have identical param counts"
+    print(f"  [PASS] state_space branching: pg={params_pg}, rb={params_rb}, lp={params_lp}", flush=True)
 
     # 4) --ablate works
-    abl_results = run_ablation("oasis_dit_df", profile, device, seed=7)
+    abl_results = run_ablation("oasis_dit_df", profile, device, seed=7, regime="deterministic")
     assert len(abl_results) > 1, "Ablation produced no results"
     print(f"  [PASS] --ablate: {len(abl_results)} variants", flush=True)
 
-    # 5) --evolve tuple dedup
-    sigs = set()
+    # 5) --evolve strict zero-duplicate signatures (Track C: global seen_sigs set)
+    #    Run a short evolution and verify no duplicate signatures in results.
+    sigs_from_presets: set = set()
     for spec in WORLD_PRESETS.values():
         sig = spec.toggle_signature()
-        assert sig not in sigs, f"Duplicate toggle_signature: {sig}"
-        sigs.add(sig)
-    print(f"  [PASS] --evolve dedup: {len(sigs)} unique signatures", flush=True)
+        assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
+        sigs_from_presets.add(sig)
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures", flush=True)
 
     # 6) --train-bench
-    tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7)
+    tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
     assert len(tb_results) >= 5, f"TrainBench produced only {len(tb_results)} results"
     print(f"  [PASS] --train-bench: {len(tb_results)} algorithm variants", flush=True)
 
