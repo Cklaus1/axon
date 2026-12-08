@@ -257,6 +257,11 @@ def collect_ecosystem_health(
     hdr0 = {"Authorization": f"Bearer {tok_path.read_text().strip()}"} if tok_path.is_file() else {}
     with ledger.span(tr, "cere", "probe_gpu0_inkling") as s:
         cere_g0 = _probe_http("http://127.0.0.1:18485/v1/models", headers=hdr0)
+        if not cere_g0["ok"]:
+            # GPU 0 also serves native Qwen4 on :18309 when inkling-dev (:18485) is stopped
+            cere_g0_qwen = _probe_http("http://127.0.0.1:18309/v1/models")
+            if cere_g0_qwen["ok"]:
+                cere_g0 = {**cere_g0_qwen, "endpoint": "18309"}
         s["status"] = "ok" if cere_g0["ok"] else "degraded"
     with ledger.span(tr, "cere", "probe_gpu1_prod_healthz") as s:
         cere_g1 = _probe_http("http://127.0.0.1:18307/healthz")
@@ -288,12 +293,16 @@ def collect_ecosystem_health(
             forge_ok = pr.returncode == 0
             s["status"] = "ok" if forge_ok else "error"
 
-    # 5. MiCode Code Mode bridge & verifier presence
-    micode_bridge = Path("/home/cklaus/projects/aicoding/micode/crates/micode-verify/src/code_mode_bridge.rs")
+    # 5. MiCode Code Mode v2 (run_code.rs) / legacy bridge & LoopGate assembly wiring
+    micode_bridge_v2 = Path("/home/cklaus/projects/aicoding/micode/crates/micode-core/src/tools/run_code.rs")
+    micode_bridge_legacy = Path("/home/cklaus/projects/aicoding/micode/crates/micode-verify/src/code_mode_bridge.rs")
     micode_assembly = Path("/home/cklaus/projects/aicoding/micode/crates/micode/src/assembly.rs")
+    assembly_txt = micode_assembly.read_text(encoding="utf-8", errors="ignore") if micode_assembly.is_file() else ""
     micode_health = {
-        "code_mode_bridge_present": micode_bridge.is_file(),
-        "assembly_hook_wired": micode_assembly.is_file() and "run_code_mode_gate_and_record" in micode_assembly.read_text(encoding="utf-8", errors="ignore"),
+        "code_mode_bridge_present": micode_bridge_v2.is_file() or micode_bridge_legacy.is_file(),
+        "assembly_hook_wired": bool(
+            assembly_txt and ("LoopGateMcpClient" in assembly_txt or "run_code_mode_gate_and_record" in assembly_txt)
+        ),
     }
 
     # 6. MicroVM host readiness
