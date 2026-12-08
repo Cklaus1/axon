@@ -275,11 +275,66 @@ print(json.dumps(summary, indent=2))
 """
 
 
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+
+
 def run_cmd(cmd: list[str], timeout_s: int | None = None) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"cmd failed ({proc.returncode}): {' '.join(cmd)}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
     return proc
+
+
+def ensure_evo_vulkan_service(
+    evo_host: str,
+    *,
+    ledger: Any,
+    trace_id: str,
+    start_timeout_s: int = 150,
+) -> tuple[bool, bool, str | None]:
+    """Start `cere-evo.service` on demand for the optional Vulkan teacher sweep.
+
+    Returns `(vulkan_ready, started_vulkan, error_msg)`.
+    If startup fails (e.g. missing/stale model artifact preflight refusal) or times out
+    (e.g. `ExecStartPost=wait-ready` waiting after a fast preflight exit), stops the
+    stuck unit cleanly and degrades gracefully so the pure-CPU federated primitive sync
+    and zero-trust bundle import still complete.
+    """
+    try:
+        st = subprocess.run(
+            ["ssh", *SSH_OPTS, evo_host, "systemctl is-active cere-evo.service"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return False, False, f"is-active probe timed out: {exc}"[:300]
+
+    if st.stdout.strip() == "active":
+        return True, False, None
+
+    try:
+        with ledger.span(trace_id, "evo", "start_vulkan_service"):
+            run_cmd(
+                ["ssh", *SSH_OPTS, evo_host, "sudo -n systemctl start cere-evo.service"],
+                timeout_s=start_timeout_s,
+            )
+        return True, True, None
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        err = str(exc).strip()[:300]
+        with ledger.span(trace_id, "evo", "cleanup_failed_vulkan_service", meta={"error": err}):
+            try:
+                subprocess.run(
+                    ["ssh", *SSH_OPTS, evo_host, "sudo -n systemctl stop cere-evo.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                pass
+        return False, False, err
 
 
 def verify_and_import_bundles(
@@ -383,44 +438,42 @@ def main() -> int:
 
     # 1. Stage binary & scripts onto evo:/var/lib/axon-forge-evo/
     with ledger.span(trace_id, "evo", "stage_worker_scripts"):
-        run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, "mkdir -p /var/lib/axon-forge-evo/bin /var/lib/axon-forge-evo/scripts /var/lib/axon-forge-evo/bundles"])
-        run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(args.forge_intel), f"{args.evo_host}:/var/lib/axon-forge-evo/bin/forge-intel"])
-        run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "oracle_synthesizer.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/oracle_synthesizer.py"])
-        run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(HERE / "run_eval.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/run_eval.py"])
+        run_cmd(["ssh", *SSH_OPTS, args.evo_host, "mkdir -p /var/lib/axon-forge-evo/bin /var/lib/axon-forge-evo/scripts /var/lib/axon-forge-evo/bundles"], timeout_s=60)
+        run_cmd(["scp", "-q", *SSH_OPTS, str(args.forge_intel), f"{args.evo_host}:/var/lib/axon-forge-evo/bin/forge-intel"], timeout_s=120)
+        run_cmd(["scp", "-q", *SSH_OPTS, str(HERE / "oracle_synthesizer.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/oracle_synthesizer.py"], timeout_s=60)
+        run_cmd(["scp", "-q", *SSH_OPTS, str(HERE / "run_eval.py"), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/run_eval.py"], timeout_s=60)
         hard_tasks = HERE / "hard_frontier_tasks.json"
         if hard_tasks.is_file():
-            run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(hard_tasks), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/hard_frontier_tasks.json"])
+            run_cmd(["scp", "-q", *SSH_OPTS, str(hard_tasks), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/hard_frontier_tasks.json"], timeout_s=60)
         # Improvement #18: Sync async GPU 0 failure queue to evo for prioritized overnight teacher draining!
         evo_queue = Path("/var/lib/axon-forge/queues/evo_teacher_queue.jsonl")
         if evo_queue.is_file() and evo_queue.stat().st_size > 0:
-            run_cmd(["scp", "-q", "-o", "BatchMode=yes", str(evo_queue), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/evo_teacher_queue.jsonl"])
+            run_cmd(["scp", "-q", *SSH_OPTS, str(evo_queue), f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/evo_teacher_queue.jsonl"], timeout_s=60)
 
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
             tf.write(REMOTE_WORKER_PY)
             local_worker = tf.name
         try:
-            run_cmd(["scp", "-q", "-o", "BatchMode=yes", local_worker, f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/worker.py"])
+            run_cmd(["scp", "-q", *SSH_OPTS, local_worker, f"{args.evo_host}:/var/lib/axon-forge-evo/scripts/worker.py"], timeout_s=60)
         finally:
             os.unlink(local_worker)
 
     # 2. Run on evo strictly under `flock -n /tmp/cere-gpu.lock` (or `cere-evo.service`'s own lock) AND hard cutoff before 07:25Z!
+    use_vulkan_teacher = bool(args.with_vulkan_teacher)
     started_vulkan = False
+    vulkan_start_error: str | None = None
     try:
         if args.with_vulkan_teacher and args.start_evo_vulkan:
-            # Check if cere-evo.service is already active; if not, start it (acquires /tmp/cere-gpu.lock + waits /readyz)
-            st = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", args.evo_host, "systemctl is-active cere-evo.service"],
-                capture_output=True,
-                text=True,
-                check=False,
+            vulkan_ready, started_vulkan, vulkan_start_error = ensure_evo_vulkan_service(
+                args.evo_host,
+                ledger=ledger,
+                trace_id=trace_id,
             )
-            if st.stdout.strip() != "active":
-                with ledger.span(trace_id, "evo", "start_vulkan_service"):
-                    run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, "sudo -n systemctl start cere-evo.service"], timeout_s=300)
-                started_vulkan = True
+            if not vulkan_ready:
+                use_vulkan_teacher = False
 
-        teacher_flag = " --with-vulkan-teacher" if args.with_vulkan_teacher else ""
-        if args.with_vulkan_teacher and started_vulkan:
+        teacher_flag = " --with-vulkan-teacher" if use_vulkan_teacher else ""
+        if use_vulkan_teacher and started_vulkan:
             # cere-evo.service itself holds /tmp/cere-gpu.lock while serving; load CERE_TOKEN_TRAINLOOP from /etc/cere/cere-evo.env securely on evo
             remote_cmd = (
                 f"chmod +x /var/lib/axon-forge-evo/bin/forge-intel && "
@@ -433,15 +486,15 @@ def main() -> int:
                 f"timeout {budget_s} flock -n /tmp/cere-gpu.lock "
                 f"python3 /var/lib/axon-forge-evo/scripts/worker.py{teacher_flag}"
             )
-        with ledger.span(trace_id, "evo", "remote_island_sweep", meta={"vulkan_teacher": args.with_vulkan_teacher, "started_vulkan": started_vulkan}):
-            proc = run_cmd(["ssh", "-o", "BatchMode=yes", args.evo_host, remote_cmd], timeout_s=budget_s + 30)
+        with ledger.span(trace_id, "evo", "remote_island_sweep", meta={"vulkan_teacher": use_vulkan_teacher, "started_vulkan": started_vulkan}):
+            proc = run_cmd(["ssh", *SSH_OPTS, args.evo_host, remote_cmd], timeout_s=budget_s + 30)
             evo_summary = json.loads(proc.stdout)
     finally:
         if started_vulkan:
             # Always stop cere-evo.service cleanly so evo's Radeon 8060S & /tmp/cere-gpu.lock are 100% free!
             with ledger.span(trace_id, "evo", "stop_vulkan_service"):
                 subprocess.run(
-                    ["ssh", "-o", "BatchMode=yes", args.evo_host, "sudo -n systemctl stop cere-evo.service"],
+                    ["ssh", *SSH_OPTS, args.evo_host, "sudo -n systemctl stop cere-evo.service"],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -450,9 +503,9 @@ def main() -> int:
 
     # 3. Pull emitted FederatedSkillBundle JSONs (and any verified Vulkan teacher JSONL) back to gpumaster inbox
     with ledger.span(trace_id, "evo", "pull_and_verify_bundles"):
-        run_cmd(["scp", "-q", "-o", "BatchMode=yes", f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/*.json", str(args.inbox) + "/"])
+        run_cmd(["scp", "-q", *SSH_OPTS, f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/*.json", str(args.inbox) + "/"], timeout_s=60)
         if evo_summary.get("vulkan_teacher", {}).get("verified_trajectories", 0) > 0:
-            run_cmd(["scp", "-q", "-o", "BatchMode=yes", f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/evo_teacher_trajectories.jsonl", str(args.inbox) + "/"])
+            run_cmd(["scp", "-q", *SSH_OPTS, f"{args.evo_host}:/var/lib/axon-forge-evo/bundles/evo_teacher_trajectories.jsonl", str(args.inbox) + "/"], timeout_s=60)
 
         # 4. Zero-trust verify & import into gpumaster's axon-loop ledger!
         imported = verify_and_import_bundles(
@@ -462,18 +515,16 @@ def main() -> int:
             args.campaign_id,
             args.inbox,
         )
-    print(
-        json.dumps(
-            {
-                "status": "evo_federated_sync_ok",
-                "utc": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "evo_summary": evo_summary,
-                "gpumaster_imported_count": len(imported),
-                "imported_capabilities": [e["capability"] for e in imported],
-            },
-            indent=2,
-        )
-    )
+    out_summary: dict[str, Any] = {
+        "status": "evo_federated_sync_ok",
+        "utc": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "evo_summary": evo_summary,
+        "gpumaster_imported_count": len(imported),
+        "imported_capabilities": [e["capability"] for e in imported],
+    }
+    if vulkan_start_error is not None:
+        out_summary["vulkan_start_error"] = vulkan_start_error
+    print(json.dumps(out_summary, indent=2))
     return 0
 
 
