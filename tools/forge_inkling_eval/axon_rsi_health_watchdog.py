@@ -103,6 +103,7 @@ MONITORED_LOOPS: tuple[dict[str, Any], ...] = (
             r"\bwritten[=:]\s*0\b",
             r'"distill"\s*:\s*0\b.*"student_err"\s*:\s*[1-9]\d*\b',
         ],
+        "ignore_patterns": [r'"written"\s*:\s*[1-9]\d*\b'],
     },
     {
         "service": "loopgate-rsi-fast.service",

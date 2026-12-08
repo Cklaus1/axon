@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import signal
@@ -28,6 +29,7 @@ import evo_kfd_offload as evo_offload  # noqa: E402
 
 SCHEMA = "axon.evo_metal_harvester/1"
 DEFAULT_STATE_DIR = Path("/var/lib/axon-forge/metal_rsi")
+DEFAULT_DURABLE_INTAKE_PATH = Path("/var/lib/axon-forge/trainloop-intake/metal_rsi_verified_rlvr.jsonl")
 EVO_SEED_KINDS = ("collatz", "affine", "lora_scale", "pow2_affine", "pow2_quad", "topk_clamp")
 
 
@@ -54,10 +56,94 @@ def _load_seen_keys(dpo_jsonl: Path) -> set[tuple[str, str]]:
     return seen
 
 
+def _sync_evo_dpo_to_intake(dpo_jsonl: Path, intake_path: Path) -> dict[str, Any]:
+    """Atomically append deduplicated, non-holdout, `WrongAcc == 0` Evo DPO pairs into durable RLVR intake."""
+    if not dpo_jsonl.is_file():
+        return {"added": 0, "skipped_duplicate": 0}
+    intake_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = intake_path.with_suffix(".lock")
+    added = 0
+    skipped_dup = 0
+    with open(lock_path, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            seen_ids: set[str] = set()
+            if intake_path.is_file():
+                for ln in intake_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        tid = json.loads(ln).get("task_id")
+                        if tid:
+                            seen_ids.add(str(tid))
+                    except Exception:
+                        continue
+            to_append: list[dict[str, Any]] = []
+            for ln in dpo_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                if int(rec.get("wrong_acc", 1)) != 0:
+                    continue
+                kname = str(rec.get("kernel_name") or "metal_kernel")
+                if kname.startswith("holdout_") or "holdout" in kname.lower():
+                    continue
+                c_sha = str(rec.get("chosen_dag_sha256") or "")[:12]
+                r_sha = str(rec.get("rejected_dag_sha256") or "")[:12]
+                if not c_sha or not r_sha:
+                    continue
+                uniq_tid = f"evo-metal-{kname}-{c_sha}-{r_sha}"
+                if uniq_tid in seen_ids:
+                    skipped_dup += 1
+                    continue
+                seen_ids.add(uniq_tid)
+                target = str(rec.get("target") or "x86_64")
+                mut = str(rec.get("mutation_applied") or "superopt")
+                chosen_s = json.dumps(rec.get("chosen_dag") or {}, sort_keys=True)
+                rejected_s = json.dumps(rec.get("rejected_dag") or {}, sort_keys=True)
+                prompt = (
+                    f"Optimize Axon Metal IR kernel `{kname}` for target `{target}` "
+                    f"(verified mutation `{mut}`, preserve WrongAcc == 0):\n{rejected_s}"
+                )
+                to_append.append(
+                    {
+                        "bucket": f"evo_metal_rsi:{target}",
+                        "chosen": chosen_s,
+                        "failed_code": rejected_s,
+                        "hard_outcome_verified": True,
+                        "model_id": "evo-metal-harvester",
+                        "outcome_kind": f"evo_metal_superopt:{mut}",
+                        "prompt": prompt,
+                        "rejected": rejected_s,
+                        "source": "evo_metal_harvester",
+                        "split": "train",
+                        "task_id": uniq_tid,
+                        "verified": True,
+                        "verified_fix": chosen_s,
+                        "wrong_acc": 0,
+                        "wrong_accepted": False,
+                    }
+                )
+            if to_append:
+                with open(intake_path, "a", encoding="utf-8") as fout:
+                    for row in to_append:
+                        fout.write(json.dumps(row, sort_keys=True) + "\n")
+                added = len(to_append)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return {"added": added, "skipped_duplicate": skipped_dup, "intake_path": str(intake_path)}
+
+
 def run_harvester(
     *,
     evo_host: str = "evo",
     state_dir: Path = DEFAULT_STATE_DIR,
+    intake_path: Path = DEFAULT_DURABLE_INTAKE_PATH,
     cycles: int = 1,
     interval_sec: float = 30.0,
     rounds: int = 3,
@@ -86,6 +172,7 @@ def run_harvester(
     new_pairs_total = 0
     total_wrong_acc = 0
     last_rep: dict[str, Any] = {}
+    last_intake_sync: dict[str, Any] = {}
 
     infinite = cycles <= 0
     while not stop_requested and (infinite or completed_cycles < cycles):
@@ -128,6 +215,8 @@ def run_harvester(
                         added_this_cycle += 1
             new_pairs_total += added_this_cycle
             completed_cycles += 1
+            intake_sync = _sync_evo_dpo_to_intake(dpo_jsonl, intake_path)
+            last_intake_sync = intake_sync
 
             status = {
                 "schema": SCHEMA,
@@ -140,6 +229,7 @@ def run_harvester(
                 "unique_dpo_pairs_total": len(seen),
                 "total_wrong_acc": total_wrong_acc,
                 "dpo_jsonl": str(dpo_jsonl),
+                "intake_sync": intake_sync,
                 "last_seed_kind": seed_kind,
                 "last_cycle_kfd": rep.get("kfd_probe"),
                 "last_cycle_evolve": rep.get("evolve_summary"),
@@ -161,6 +251,7 @@ def run_harvester(
         "unique_dpo_pairs_total": len(seen),
         "total_wrong_acc": total_wrong_acc,
         "dpo_jsonl": str(dpo_jsonl),
+        "intake_sync": last_intake_sync,
         "status_json": str(status_json),
         "last_cycle_evolve": last_rep.get("evolve_summary"),
         "status": "PASS" if (total_wrong_acc == 0 and bool(last_rep.get("reachable", False))) else "FAIL",
@@ -185,6 +276,7 @@ def main() -> int:
             rep = run_harvester(
                 evo_host=args.evo_host,
                 state_dir=Path(td),
+                intake_path=Path(td) / "metal_rsi_verified_rlvr.jsonl",
                 cycles=1,
                 rounds=2,
                 bench_iters=10_000,

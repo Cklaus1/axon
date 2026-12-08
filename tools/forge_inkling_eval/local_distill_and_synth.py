@@ -32,6 +32,7 @@ from typing import Any, Callable
 SCHEMA = "forge.local_distill/1"
 DEFAULT_OUT = Path("/var/lib/axon-forge/trainloop-intake/local_distill_dpo.jsonl")
 DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
+DEFAULT_INKLING_STATUS_PATH = Path("/run/cere-inkling-dev/status.json")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEACHER = {"url": "http://127.0.0.1:18307/v1/chat/completions", "model": "Qwen3.8-Flash-Next"}
 STUDENT = {"url": "http://127.0.0.1:18485/v1/chat/completions", "model": "Inkling-2-Mini"}
@@ -86,6 +87,21 @@ def default_run_cmd(cmd: list[str], timeout_s: float = CHECK_TIMEOUT_S, cwd: str
         return {"returncode": 127, "stdout": "", "stderr": str(exc)[:300], "elapsed_ms": 0.0}
 
 
+def _student_inkling_stopped(
+    student_url: str,
+    *,
+    status_path: Path = DEFAULT_INKLING_STATUS_PATH,
+) -> bool:
+    """Return True if local GPU 0 Inkling-dev (:18485) is explicitly stopped (avoids wasted GPU 1 teacher calls)."""
+    if not (student_url.startswith("http://127.0.0.1:18485/") or student_url.startswith("http://localhost:18485/")):
+        return False
+    if not status_path.is_file():
+        return False
+    try:
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+        return isinstance(doc, dict) and str(doc.get("state") or "").lower() == "stopped"
+    except (OSError, ValueError):
+        return False
 def load_student_auth_headers(
     url: str,
     *,
@@ -614,6 +630,8 @@ def run(
             summary["skipped"].append("distill_blackout_07:00Z-10:00Z")
         elif dry_run:
             summary["skipped"].append("distill_dry_run")
+        elif http_fn is default_http_json and _student_inkling_stopped(STUDENT["url"]):
+            summary["skipped"].append("student_inkling_stopped")
         else:
             d_stats: dict[str, Any] = {}
             newly_attempted: list[str] = []
@@ -784,6 +802,12 @@ def run_self_test() -> dict[str, Any]:
         )
         checks["student_err_circuit_breaks_at_2"] = (
             cb_stats.get("student_circuit_open") is True and teacher_calls["n"] == 2
+        )
+        st_stopped = tmp / "inkling_stopped.json"
+        st_stopped.write_text(json.dumps({"state": "stopped"}), encoding="utf-8")
+        checks["student_stopped_preflight_detects_stopped"] = (
+            _student_inkling_stopped(STUDENT["url"], status_path=st_stopped) is True
+            and _student_inkling_stopped(TEACHER["url"], status_path=st_stopped) is False
         )
     return {"ok": all(checks.values()), "checks": checks}
 
