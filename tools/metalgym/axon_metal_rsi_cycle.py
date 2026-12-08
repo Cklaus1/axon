@@ -179,13 +179,17 @@ def run_cycle(
     live_gpu0: bool = True,
 ) -> dict[str, Any]:
     state_dir.mkdir(parents=True, exist_ok=True)
-    ts_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    cycle_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    ts_utc = now_dt.isoformat()
+    cycle_id = now_dt.strftime("%Y%m%dT%H%M%SZ")
+    # Cycle-seeded parametric rotation across all 10 non-holdout tasks so every hourly run harvests fresh pairs
+    cycle_seed = int(now_dt.timestamp() // 60) % 100_000 + 1
 
     with tempfile.TemporaryDirectory(prefix="metal_cycle_") as td:
         sp = metal_llm_selfplay.run_selfplay(
             out_dir=Path(td),
             use_live_llm=use_live_llm,
+            seed=cycle_seed,
             live_gpu0=live_gpu0,
             trigger_weightlab=False,
         )

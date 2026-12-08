@@ -418,6 +418,19 @@ def collect_north_star_scorecard(
         "trainbench_training_speedup": _parse_trainbench_report(tb_path),
         "spec_decode": _parse_spec_decode_bench(sd_path),
     }
+    metal_cycle = _read_json(forge_dir / "metal_rsi" / "latest_cycle.json")
+    metal_evo = _read_json(forge_dir / "metal_rsi" / "evo_harvester_status.json")
+    kpis["metal_rsi"] = {
+        "present": bool(metal_cycle or metal_evo),
+        "holdout_v3_pass_at_1": ((metal_cycle or {}).get("holdout_v3") or {}).get("turn1_live_llm_pass_at_1"),
+        "saxpy_v4_gb_s": (((metal_cycle or {}).get("gpu0_evolve") or {}).get("saxpy_winner") or {}).get("effective_bw_gb_s"),
+        "smallmodel_gpu0_step_ms": ((metal_cycle or {}).get("smallmodel_gpu0_step") or {}).get("step_ms"),
+        "evo_dpo_pairs": (metal_evo or {}).get("unique_dpo_pairs_total"),
+        "wrong_acc_zero": (
+            int((metal_cycle or {}).get("wrong_acc", 0) or 0)
+            + int((metal_evo or {}).get("total_wrong_acc", 0) or 0)
+        ) == 0,
+    }
     trends = _compute_history_deltas(kpis, forge_dir / "telemetry" / "rsi_north_star_history.jsonl")
     return {
         "schema": "axon.rsi.north_star_scorecard/1",
@@ -460,6 +473,12 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| Speculative Decode Speedup KPI | `wall={sd.get('wall_speedup_x')}`x (`{sd.get('spec_tok_s')}` tok/s) | `—` | "
             f"`fwd_red={sd.get('target_forward_reduction_x')}x` `accept={sd.get('draft_acceptance_rate')}` `WrongAcc==0: {sd.get('wrong_acc') == 0}` |"
+        )
+    mr = k.get("metal_rsi") or {}
+    if mr.get("present"):
+        lines.append(
+            f"| Axon Metal Silicon RSI KPI | `holdout_v3={mr.get('holdout_v3_pass_at_1')}` `saxpy_v4={mr.get('saxpy_v4_gb_s')}GB/s` | `—` | "
+            f"`sm_step={mr.get('smallmodel_gpu0_step_ms')}ms` `evo_dpo={mr.get('evo_dpo_pairs')}` `WrongAcc==0: {mr.get('wrong_acc_zero')}` |"
         )
     lines.append("")
     return "\n".join(lines)

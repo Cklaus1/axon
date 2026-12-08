@@ -1514,6 +1514,97 @@ def atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def check_metal_rsi_health(
+    *,
+    forge_dir: Path,
+    now_utc: dt.datetime,
+    findings: list[Finding],
+    cycle_sla_hours: float = 3.0,
+    evo_sla_hours: float = 2.0,
+) -> dict[str, Any]:
+    """Monitor Axon Metal RSI hourly cycle and Evo 30m harvester for freshness, status, and WrongAcc==0."""
+    metal_dir = forge_dir / "metal_rsi"
+    if not metal_dir.is_dir():
+        return {"present": False, "skipped": True}
+    cycle_p = metal_dir / "latest_cycle.json"
+    evo_p = metal_dir / "evo_harvester_status.json"
+    out: dict[str, Any] = {"present": True, "cycle": None, "evo_harvester": None}
+
+    def _audit_status_file(path: Path, tag: str, sla_hours: float) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            findings.append(
+                Finding(
+                    finding_id=f"metal-rsi-{tag}-corrupt",
+                    category="metal_rsi",
+                    severity="high",
+                    unit_or_sink=str(path),
+                    summary=f"Axon Metal RSI status file corrupt: {exc}",
+                    evidence={"path": str(path)},
+                    recommended_action=f"Inspect and rerun {tag} service.",
+                )
+            )
+            return {"error": str(exc)}
+        age_h: float | None = None
+        ts_raw = doc.get("ts_utc")
+        if isinstance(ts_raw, str):
+            try:
+                ts_dt = dt.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                age_h = round((now_utc - ts_dt).total_seconds() / 3600.0, 2)
+            except Exception:
+                age_h = None
+        wrong_acc = int(doc.get("wrong_acc", doc.get("total_wrong_acc", 0)) or 0)
+        if wrong_acc != 0:
+            findings.append(
+                Finding(
+                    finding_id=f"metal-rsi-{tag}-wrong-acc",
+                    category="metal_rsi",
+                    severity="critical",
+                    unit_or_sink=str(path),
+                    summary=f"Axon Metal RSI `{tag}` reported wrong_acc={wrong_acc}",
+                    evidence={"path": str(path), "wrong_acc": wrong_acc},
+                    recommended_action=f"Investigate `{tag}` kernel verification immediately.",
+                )
+            )
+        if doc.get("status") == "FAIL" or doc.get("error"):
+            findings.append(
+                Finding(
+                    finding_id=f"metal-rsi-{tag}-failed",
+                    category="metal_rsi",
+                    severity="high",
+                    unit_or_sink=str(path),
+                    summary=f"Axon Metal RSI `{tag}` failed: {doc.get('error') or doc.get('status')}",
+                    evidence={"path": str(path), "status": doc.get("status"), "error": doc.get("error")},
+                    recommended_action=f"Inspect `journalctl -u {tag}.service -n 50`.",
+                )
+            )
+        if age_h is not None and age_h > sla_hours:
+            findings.append(
+                Finding(
+                    finding_id=f"metal-rsi-{tag}-stale",
+                    category="metal_rsi",
+                    severity="warn",
+                    unit_or_sink=str(path),
+                    summary=f"Axon Metal RSI `{tag}` telemetry stale ({age_h}h > {sla_hours}h SLA)",
+                    evidence={"path": str(path), "age_hours": age_h, "sla_hours": sla_hours},
+                    recommended_action=f"Check `systemctl status {tag}.timer`.",
+                )
+            )
+        return {
+            "ts_utc": ts_raw,
+            "age_hours": age_h,
+            "wrong_acc": wrong_acc,
+            "status": doc.get("status") or ("PASS" if not doc.get("error") else "FAIL"),
+        }
+
+    out["cycle"] = _audit_status_file(cycle_p, "axon-metal-rsi", cycle_sla_hours)
+    out["evo_harvester"] = _audit_status_file(evo_p, "evo-metal-harvester", evo_sla_hours)
+    return out
+
+
 def run_watchdog(
     *,
     forge_dir: Path = DEFAULT_FORGE_DIR,
@@ -1622,6 +1713,11 @@ def run_watchdog(
         health_url=weightlab_url,
         findings=findings,
     )
+    metal_rsi_health = check_metal_rsi_health(
+        forge_dir=forge_dir,
+        now_utc=now,
+        findings=findings,
+    )
 
     rlvr_contamination = check_rlvr_contamination_audit(forge_dir)
     if rlvr_contamination.get("status") == "alert" and not rlvr_contamination.get("skipped"):
@@ -1678,6 +1774,7 @@ def run_watchdog(
         "loopgate_nightly": loopgate_nightly,
         "auto_upgrade": auto_upgrade,
         "unit_failures": unit_failures,
+        "metal_rsi_health": metal_rsi_health,
         "superopt_lock": superopt_lock,
         "cere_math_rsi": cere_math_rsi,
         "harnessbench_freshness": harnessbench_freshness,

@@ -253,6 +253,18 @@ def collect_command_center(
     trainbench_info = _parse_trainbench_report(trainbench_report)
     dual_review_info = _read_json(forge_dir / "telemetry" / "dual_review_summary.json") or {"present": False}
     smallmodel_reg = _read_json(forge_dir / "smallmodel_served" / "registry.json") or {"models": {}}
+    metal_cycle = _read_json(forge_dir / "metal_rsi" / "latest_cycle.json")
+    metal_evo = _read_json(forge_dir / "metal_rsi" / "evo_harvester_status.json")
+    metal_rsi_info: dict[str, Any] = {
+        "present": bool(metal_cycle or metal_evo),
+        "cycle_id": (metal_cycle or {}).get("cycle_id"),
+        "holdout_v3_pass_at_1": ((metal_cycle or {}).get("holdout_v3") or {}).get("turn1_live_llm_pass_at_1"),
+        "saxpy_v4_gb_s": (((metal_cycle or {}).get("gpu0_evolve") or {}).get("saxpy_winner") or {}).get("effective_bw_gb_s"),
+        "smallmodel_step_ms": ((metal_cycle or {}).get("smallmodel_gpu0_step") or {}).get("step_ms"),
+        "evo_dpo_pairs": (metal_evo or {}).get("unique_dpo_pairs_total"),
+        "wrong_acc": int((metal_cycle or {}).get("wrong_acc", 0) or 0) + int((metal_evo or {}).get("total_wrong_acc", 0) or 0),
+        "status": (metal_cycle or {}).get("status") or ("PASS" if (metal_evo and not metal_evo.get("error")) else "MISSING"),
+    }
 
     # 6. Fusen Router tool-canary & WeightLab /metrics (read-only, GPU 0 only)
     router_info: dict[str, Any] = {"checked": False}
@@ -305,6 +317,7 @@ def collect_command_center(
         "trainbench": trainbench_info,
         "dual_review": dual_review_info,
         "smallmodels": smallmodel_reg,
+        "metal_rsi": metal_rsi_info,
     }
 
 
@@ -349,6 +362,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Dual Code Review (Fusen vs Neon) | `reviews={dr.get('total_reviews', 0)}` `agree={dr.get('agreement_rate_pct')}%` `false_approve={dr.get('false_approve_count', 0)}` `distill={dr.get('distill_pairs_harvested', 0)}` `grad={dr.get('ready_for_local_graduation', False)}` | `{'WARN' if (dr.get('false_approve_count') or 0) > 0 else ('OK' if dr.get('present') else 'INFO')}` |",
         f"| Repo-LoRA & Canary | `repo_lora_ex={rlo.get('example_count', '—')}` `canary={cg.get('decision', '—')}` | `{'ALERT' if (cg and cg.get('decision') != 'PROMOTE') else ('OK' if rlo else 'MISSING')}` |",
         f"| Axon Small Models | `served={len((snap.get('smallmodels') or {}).get('models') or {})}` `types={','.join(sorted(((snap.get('smallmodels') or {}).get('models') or {}).keys())) or 'none'}` | `{'OK' if ((snap.get('smallmodels') or {}).get('models')) else 'INFO'}` |",
+        f"| Axon Metal RSI (GPU 0 + Evo) | `holdout_v3={((snap.get('metal_rsi') or {}).get('holdout_v3_pass_at_1'))}` `saxpy_v4={((snap.get('metal_rsi') or {}).get('saxpy_v4_gb_s'))}GB/s` `sm_step={((snap.get('metal_rsi') or {}).get('smallmodel_step_ms'))}ms` `evo_dpo={((snap.get('metal_rsi') or {}).get('evo_dpo_pairs'))}` `wrong_acc={((snap.get('metal_rsi') or {}).get('wrong_acc', 0))}` | `{'OK' if ((snap.get('metal_rsi') or {}).get('present') and (snap.get('metal_rsi') or {}).get('wrong_acc', 0) == 0 and (snap.get('metal_rsi') or {}).get('status') == 'PASS') else ('ALERT' if (snap.get('metal_rsi') or {}).get('wrong_acc', 0) != 0 else 'INFO')}` |",
         "",
         f"- **RLVR Contamination & Causal Dispatch:** `clean={rl.get('clean')}` | `hits={rl.get('contamination_hits')}` | `causal_dispatched={cd.get('dispatched_count', cd.get('dispatched', '—'))}`",
         "",

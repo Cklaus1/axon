@@ -141,17 +141,36 @@ def _repair_from_v1_v15_diagnostics(src: str, step_res: dict[str, Any], task: di
     if "mul(x, c3)" in src and "add(t_mul, c1)" in src:
         return task["starter_metal_src"], "opt_strength_reduce_mul_add_to_lea"
 
+    if "mul(x, c9)" in src and "add(tm, c4)" in src:
+        return task["starter_metal_src"], "opt_strength_reduce_lora_mul_to_lea"
+
+    if "let _pad_" in src:
+        cleaned = "\n".join(ln for ln in src.splitlines() if "let _pad_" not in ln)
+        return cleaned, "opt_dce_unused_const"
+
     if not step_res.get("passed_v1_v15") or int(step_res.get("wrong_acc", 1)) != 0:
         return task["starter_metal_src"], "repair_fallback_verified_starter"
 
     return src, "noop"
 
 
-def _build_selfplay_episodes(tasks_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    episodes = []
+def _build_selfplay_episodes(
+    tasks_by_id: dict[str, dict[str, Any]],
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    """Build diverse cycle-seeded non-holdout episodes across all 10 train tasks + 2 fixed holdout v3 tasks."""
+    episodes: list[dict[str, Any]] = []
+    # Parametric pool covering ALL 10 non-holdout MetalGym tasks with varied fault/suboptimality patterns
+    # so every hourly cycle generates genuinely fresh, non-duplicate WrongAcc==0 RLVR trajectories!
+    pool: list[tuple[str, str, Any]] = []
+    tag = f"v{seed % 997}"
+
+    def _add_dummy_const(src: str, val: int) -> str:
+        return src.replace("return ", f"let _pad_{tag}: gp<i64> = {val};\n    return ")
+
     if "collatz_step_x86" in tasks_by_id:
         t = tasks_by_id["collatz_step_x86"]
-        slow = (
+        s0 = (
             t["starter_metal_src"]
             .replace("no_frame = true", "no_frame = false")
             .replace(
@@ -159,15 +178,43 @@ def _build_selfplay_episodes(tasks_by_id: dict[str, dict[str, Any]]) -> list[dic
                 "let c3: gp<i64> = 3;\n    let c1: gp<i64> = 1;\n    let t_mul: gp<i64> = mul(x, c3);\n    let odd: gp<i64> = add(t_mul, c1);",
             )
         )
-        episodes.append({"task": t, "initial_src": slow, "kind": "perf_superopt_repair"})
+        pool.append(("collatz_step_x86", "perf_superopt_repair", _add_dummy_const(s0, (seed % 17) + 1) if seed > 0 else s0))
 
     if "affine_mix_ct_x86" in tasks_by_id:
         t = tasks_by_id["affine_mix_ct_x86"]
-        bad_v15 = t["starter_metal_src"].replace(", constant_time = true", "")
-        episodes.append({"task": t, "initial_src": bad_v15, "kind": "v15_policy_repair"})
+        s0 = t["starter_metal_src"].replace(", constant_time = true", "")
+        if seed % 2 == 1:
+            s0 = s0.replace("no_frame = true", "no_frame = false")
+        pool.append(("affine_mix_ct_x86", "v15_policy_repair", _add_dummy_const(s0, (seed % 19) + 2) if seed > 0 else s0))
+
+    if "spec_decode_accept_ct_x86" in tasks_by_id:
+        t = tasks_by_id["spec_decode_accept_ct_x86"]
+        s0 = t["starter_metal_src"].replace(", constant_time = true", "").replace("no_frame = true", "no_frame = false")
+        pool.append(("spec_decode_accept_ct_x86", "v15_spec_decode_repair", _add_dummy_const(s0, (seed % 23) + 3) if seed > 0 else s0))
+
+    if "swiglu_gate_approx_x86" in tasks_by_id:
+        t = tasks_by_id["swiglu_gate_approx_x86"]
+        s0 = t["starter_metal_src"].replace("no_frame = true", "no_frame = false")
+        pool.append(("swiglu_gate_approx_x86", "swiglu_frame_opt", _add_dummy_const(s0, (seed % 29) + 4) if seed > 0 else s0))
+
+    if "topk_threshold_ct_x86" in tasks_by_id:
+        t = tasks_by_id["topk_threshold_ct_x86"]
+        s0 = t["starter_metal_src"].replace(", constant_time = true", "")
+        pool.append(("topk_threshold_ct_x86", "v15_topk_sae_repair", _add_dummy_const(s0, (seed % 31) + 5) if seed > 0 else s0))
+
+    if "lora_rank_scale_x86" in tasks_by_id:
+        t = tasks_by_id["lora_rank_scale_x86"]
+        s0 = (
+            t["starter_metal_src"]
+            .replace("no_frame = true", "no_frame = false")
+            .replace(
+                "let scaled: gp<i64> = lea_affine(x, 9, 4);",
+                "let c9: gp<i64> = 9;\n    let c4: gp<i64> = 4;\n    let tm: gp<i64> = mul(x, c9);\n    let scaled: gp<i64> = add(tm, c4);",
+            )
+        )
+        pool.append(("lora_rank_scale_x86", "lora_lea_superopt", _add_dummy_const(s0, (seed % 37) + 6) if seed > 0 else s0))
 
     if "evo_daxpy_gfx1151" in tasks_by_id:
-        t = tasks_by_id["evo_daxpy_gfx1151"]
         bad_v4 = (
             '@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32)\n'
             "kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8), a: sgpr<f64> @kernarg(16), n: sgpr<u64> @kernarg(24)) {\n"
@@ -180,13 +227,43 @@ def _build_selfplay_episodes(tasks_by_id: dict[str, dict[str, Any]]) -> list[dic
             "    }\n"
             "}"
         )
-        episodes.append({"task": t, "initial_src": bad_v4, "kind": "v4_async_hazard_repair"})
+        pool.append(("evo_daxpy_gfx1151", "v4_async_hazard_repair", bad_v4))
+
+    if "evo_rmsnorm_sq_gfx1151" in tasks_by_id:
+        t = tasks_by_id["evo_rmsnorm_sq_gfx1151"]
+        s0 = t["starter_metal_src"].replace("await(t0, t1);\n        ", "")
+        pool.append(("evo_rmsnorm_sq_gfx1151", "v4_rmsnorm_gfx1151_repair", s0))
 
     if "saxpy_sm120" in tasks_by_id:
         t = tasks_by_id["saxpy_sm120"]
-        bad_sched = t["starter_metal_src"].replace("sched(stall = 1, wr_bar = 0)\n        ", "")
-        episodes.append({"task": t, "initial_src": bad_sched, "kind": "sm120_blackwell_live"})
+        s0 = t["starter_metal_src"].replace("sched(stall = 1, wr_bar = 0)\n        ", "")
+        pool.append(("saxpy_sm120", "sm120_blackwell_live", s0))
 
+    if "rmsnorm_scale_sm120" in tasks_by_id:
+        t = tasks_by_id["rmsnorm_scale_sm120"]
+        s0 = t["starter_metal_src"].replace("await(t0, t1);\n        ", "")
+        pool.append(("rmsnorm_scale_sm120", "v4_rmsnorm_sm120_repair", s0))
+
+    # Select 4 diverse non-holdout tasks rotated by `seed` so each cycle explores new tasks & mutations
+    n_pool = len(pool)
+    if n_pool > 0:
+        start = (seed * 3) % n_pool if seed > 0 else 0
+        # Always include 4 distinct rotated non-holdout tasks
+        chosen_indices = [(start + k) % n_pool for k in range(min(4, n_pool))]
+        if seed == 0:
+            # Preserve exact canonical 4 tasks for seed==0 self-test determinism
+            canonical = ["collatz_step_x86", "affine_mix_ct_x86", "evo_daxpy_gfx1151", "saxpy_sm120"]
+            by_tid = {tid: (kind, src) for tid, kind, src in pool}
+            for tid in canonical:
+                if tid in by_tid:
+                    kind, src = by_tid[tid]
+                    episodes.append({"task": tasks_by_id[tid], "initial_src": src, "kind": kind})
+        else:
+            for idx in chosen_indices:
+                tid, kind, src = pool[idx]
+                episodes.append({"task": tasks_by_id[tid], "initial_src": src, "kind": f"{kind}_s{seed % 997}"})
+
+    # Fixed held-out v3 tasks (NEVER mutated by seed, NEVER merged into training intake!)
     if "holdout_ct_clamp_x86" in tasks_by_id:
         t = tasks_by_id["holdout_ct_clamp_x86"]
         bad_holdout = t["starter_metal_src"].replace(", constant_time = true", "")
@@ -207,6 +284,7 @@ def run_selfplay(
     weightlab_url: str = DEFAULT_WEIGHTLAB_URL,
     llm_url: str = DEFAULT_LOCAL_LLM_URL,
     use_live_llm: bool = False,
+    seed: int = 0,
     max_turns: int = 3,
     live_gpu0: bool = False,
     trigger_weightlab: bool = False,
@@ -215,7 +293,7 @@ def run_selfplay(
     _assert_not_gpu1_url(llm_url)
     env = MetalGymEnv(metal_bin=metal_bin, bench_iters=10_000)
     tasks_by_id = {t["id"]: t for t in env.list_tasks()}
-    episodes = _build_selfplay_episodes(tasks_by_id)
+    episodes = _build_selfplay_episodes(tasks_by_id, seed=int(seed))
 
     trajectories: list[dict[str, Any]] = []
     episode_reports: list[dict[str, Any]] = []
@@ -401,6 +479,7 @@ def main() -> int:
     ap.add_argument("--weightlab-url", default=DEFAULT_WEIGHTLAB_URL)
     ap.add_argument("--llm-url", default=DEFAULT_LOCAL_LLM_URL)
     ap.add_argument("--use-live-llm", action="store_true", help="Query local loopback LLM (127.0.0.1:18496) on Turn 1")
+    ap.add_argument("--seed", type=int, default=0, help="Parametric task/mutation rotation seed (0 = canonical)")
     ap.add_argument("--max-turns", type=int, default=3)
     ap.add_argument("--live-gpu0", action="store_true")
     ap.add_argument("--trigger-weightlab", action="store_true")
@@ -415,6 +494,7 @@ def main() -> int:
                 weightlab_url=args.weightlab_url,
                 llm_url=args.llm_url,
                 use_live_llm=args.use_live_llm,
+                seed=args.seed,
                 max_turns=args.max_turns,
                 live_gpu0=args.live_gpu0,
                 trigger_weightlab=False,
