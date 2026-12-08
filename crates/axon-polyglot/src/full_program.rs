@@ -19,6 +19,8 @@ use crate::ir::{Expr, PolyFunction, PolyModule, PolyType, Stmt};
 use crate::llvm_emit::emit_llvm_ir;
 use crate::lto::{default_llvm_profdata_path, LtoConfig, LtoMode, LtoPipeline, SourceUnit};
 use crate::tier3a_outline::{outline_python_hot_regions, outline_ts_hot_regions};
+use crate::ir::SourceLang;
+use crate::native_c_pp::parse_c_to_poly_module;
 
 /// Options controlling full-program compilation across Rust, Python, and C.
 #[derive(Debug, Clone)]
@@ -537,6 +539,289 @@ pub fn discover_c_project_in_dir(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBu
 
 /// Compile a full C program (single `.c`, multiple `.c` files, or directory of `.c` + `.h` files)
 /// into a standalone native Linux ELF binary with LLVM LTO + `-march=native`.
+
+/// Try to compile a `PolyModule` to a zero-LLVM static ELF64 executable.
+/// Returns `Some((elf_sha256, elf_bytes, compile_ms, elf_ms))` on success, `None` on any failure.
+fn try_emit_zero_llvm_elf(
+    module: &PolyModule,
+    entry_symbol: &str,
+    final_output: &Path,
+    print_i64_stdout: bool,
+) -> Option<(String, u64, f64, f64)> {
+    let t_compile = Instant::now();
+    let art = crate::native_x86_64::compile_module_to_x86_64(module).ok()?;
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+
+    let t_elf = Instant::now();
+    let receipt =
+        crate::native_elf64::write_static_elf64(&art, entry_symbol, final_output, print_i64_stdout)
+            .ok()?;
+    let elf_ms = t_elf.elapsed().as_secs_f64() * 1000.0;
+
+    Some((receipt.elf_sha256, receipt.elf_bytes as u64, compile_ms, elf_ms))
+}
+
+/// Strict fail-closed helper: parse a Python source that contains ONLY function definitions
+/// plus exactly one top-level `print(fn_name(int_arg, ...))` call.
+/// Returns `Some((fn_name, int_args, defs_only_source))` when the pattern matches.
+fn parse_py_pure_print_call(source: &str) -> Option<(String, Vec<i64>, String)> {
+    // Reject unsafe constructs anywhere in the source
+    for line in source.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.contains("import ")
+            || t.contains("from ")
+            || t.contains("class ")
+            || t.contains("open(")
+            || t.contains("try:")
+            || t.contains("raise ")
+            || t.contains("async def ")
+            || t.contains("await ")
+            || t.contains("if __name__")
+        {
+            return None;
+        }
+    }
+
+    // Collect top-level (non-indented, non-empty, non-comment) lines that are NOT def or @
+    let mut top_level_lines: Vec<&str> = Vec::new();
+    for line in source.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if !t.starts_with("def ") && !t.starts_with('@') {
+                top_level_lines.push(t);
+            }
+        }
+    }
+
+    // Must be exactly one top-level line
+    if top_level_lines.len() != 1 {
+        return None;
+    }
+    let stmt = top_level_lines[0].trim_end_matches(';').trim();
+
+    // Must match print(<fn_name>(<int_arg_1>, ...))
+    let inner = stmt.strip_prefix("print(")?.strip_suffix(')')?.trim();
+    let open = inner.find('(')?;
+    if !inner.ends_with(')') {
+        return None;
+    }
+    let fn_name = inner[..open].trim();
+    // fn_name must be a valid identifier
+    if fn_name.is_empty()
+        || !fn_name
+            .chars()
+            .next()
+            .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    if !fn_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+
+    let args_str = inner[open + 1..inner.len() - 1].trim();
+    let mut int_args = Vec::new();
+    if !args_str.is_empty() {
+        for part in args_str.split(',') {
+            let clean = part.trim().replace('_', "");
+            let v: i64 = clean.parse().ok()?;
+            int_args.push(v);
+        }
+    }
+
+    // Verify no print( inside any def body (indented lines after a def)
+    for line in source.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        // Check if this is an indented line (part of a def body)
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if t.contains("print(") {
+                return None;
+            }
+        }
+    }
+
+    // Build defs-only source (strip the top-level print line)
+    let defs_src: String = source
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                return true;
+            }
+            line.starts_with(' ')
+                || line.starts_with('\t')
+                || t.starts_with("def ")
+                || t.starts_with('@')
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Some((fn_name.to_string(), int_args, defs_src))
+}
+
+/// Strict fail-closed helper: try to compile a single C file to a zero-LLVM static ELF64.
+/// Only matches simple `int main(void) { printf("%ld\n", <expr>); return 0; }` patterns
+/// with at most `<stdio.h>`, `<stdint.h>`, `<stdbool.h>` includes.
+fn try_compile_c_zero_llvm(
+    c_file: &Path,
+    final_output: &Path,
+) -> Option<(String, u64, f64, f64)> {
+    let source = std::fs::read_to_string(c_file).ok()?;
+
+    // Check includes: only <stdio.h>, <stdint.h>, <stdbool.h> allowed
+    for line in source.lines() {
+        let t = line.trim();
+        if t.starts_with("#include") {
+            let header = t
+                .strip_prefix("#include")
+                .unwrap()
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>');
+            if header != "stdio.h" && header != "stdint.h" && header != "stdbool.h" {
+                return None;
+            }
+        }
+        // Reject other preprocessor directives
+        if t.starts_with("#define")
+            || t.starts_with("#undef")
+            || t.starts_with("#ifdef")
+            || t.starts_with("#ifndef")
+            || t.starts_with("#if")
+            || t.starts_with("#else")
+            || t.starts_with("#endif")
+            || t.starts_with("#pragma")
+        {
+            return None;
+        }
+    }
+
+    // Reject typedef, struct, static, extern
+    for line in source.lines() {
+        let t = line.trim();
+        if t.starts_with("typedef")
+            || t.starts_with("struct")
+            || t.starts_with("static")
+            || t.starts_with("extern")
+        {
+            return None;
+        }
+    }
+
+    // Strip #include lines
+    let stripped: String = source
+        .lines()
+        .filter(|line| !line.trim().starts_with("#include"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Match `int main(void) { printf("%ld\n", <expr>); return 0; }` (or `"%lld\n"`).
+    // Fail closed if anything precedes `printf(`, if there is more than one `printf(`,
+    // or if anything other than `return 0;` follows.
+    if stripped.matches("printf(").count() != 1 {
+        return None;
+    }
+    let main_marker = "int main(void)";
+    let main_pos = stripped.find(main_marker)?;
+    let brace_start = stripped[main_pos..].find('{')? + main_pos;
+    if !stripped[main_pos + main_marker.len()..brace_start]
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    // Find matching closing brace for `main` (fail closed on nested blocks inside main).
+    let brace_end = stripped[brace_start + 1..].find('}')? + brace_start + 1;
+    let body = &stripped[brace_start + 1..brace_end];
+    if body.contains('{') {
+        return None;
+    }
+
+    let printf_pos = body.find("printf(")?;
+    if !body[..printf_pos].trim().is_empty() {
+        return None;
+    }
+    let open_paren = printf_pos + "printf".len();
+    // Balanced parenthesis scan for `printf(...)` skipping string literals.
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut close_paren = None;
+    for (off, &b) in bytes[open_paren..].iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_paren = Some(open_paren + off);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
+    let printf_args = body[open_paren + 1..close_paren].trim();
+    let rest_after_fmt = printf_args
+        .strip_prefix("\"%ld\\n\"")
+        .or_else(|| printf_args.strip_prefix("\"%lld\\n\""))?
+        .trim();
+    let expr = rest_after_fmt.strip_prefix(',')?.trim();
+    if expr.is_empty() || expr.contains(',') {
+        return None;
+    }
+
+    // Require `; return 0;` and nothing else after `printf(...)`.
+    let after_call = body[close_paren + 1..].trim();
+    let after_semi = after_call.strip_prefix(';')?.trim();
+    let ret_val = after_semi
+        .strip_prefix("return")?
+        .trim()
+        .strip_suffix(';')?
+        .trim();
+    if ret_val != "0" {
+        return None;
+    }
+
+    // Preserve all helper functions before and after `main`, replacing only `main`.
+    let rewritten = format!(
+        "{}\nlong long __axon_zero_entry(void) {{ return (long long)({}); }}\n{}\n",
+        &stripped[..main_pos],
+        expr,
+        &stripped[brace_end + 1..]
+    );
+
+    let stem = c_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("c_app");
+
+    let parsed = parse_c_to_poly_module(stem, &rewritten, None).ok()?;
+
+    try_emit_zero_llvm_elf(&parsed, "__axon_zero_entry", final_output, true)
+}
+
 pub fn compile_c_program(
     c_files: &[PathBuf],
     output_bin: Option<&Path>,
@@ -577,6 +862,39 @@ pub fn compile_c_program(
     let final_output = output_bin
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(default_stem));
+
+    // Zero-LLVM fastpath for single-file C with no extra libs/flags
+    if c_files.len() == 1 && opts.c_link_libs.is_empty() && opts.c_extra_flags.is_empty() {
+        if let Some((elf_sha256, elf_bytes, compile_ms, elf_ms)) =
+            try_compile_c_zero_llvm(&c_files[0], &final_output)
+        {
+            let source_root = c_files[0]
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let mut phase_ms = std::collections::BTreeMap::new();
+            phase_ms.insert("zero_llvm_compile_ms".into(), compile_ms);
+            phase_ms.insert("zero_llvm_elf_ms".into(), elf_ms);
+            return Ok(FullProgramReceipt {
+                language: "c".into(),
+                mode: "c_zero_llvm_native".into(),
+                source_root,
+                output_path: final_output,
+                artifact_sha256: elf_sha256,
+                artifact_bytes: elf_bytes,
+                opt_level: opts.opt_level,
+                lto_mode: "zero_llvm".into(),
+                march_native: opts.march_native,
+                profile: None,
+                package: None,
+                bin_name: Some(default_stem.into()),
+                outlined_native_functions: Vec::new(),
+                wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                phase_ms,
+            });
+        }
+    }
 
     let work_dir = opts
         .cache_dir
@@ -1026,6 +1344,38 @@ pub fn compile_python_program(
                 .find(|f| f.name == "main" && f.params.is_empty())
                 .map(|f| f.ret_type.clone());
             if matches!(main_fn_ret, Some(PolyType::I64 | PolyType::I32)) {
+                // Zero-LLVM fastpath: try before LLVM LTO
+                if let Some((elf_sha256, elf_bytes, compile_ms, elf_ms)) =
+                    try_emit_zero_llvm_elf(&parsed, "main", &final_output, false)
+                {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    let source_root = py_file
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    let mut phase_ms = std::collections::BTreeMap::new();
+                    phase_ms.insert("zero_llvm_compile_ms".into(), compile_ms);
+                    phase_ms.insert("zero_llvm_elf_ms".into(), elf_ms);
+                    return Ok(FullProgramReceipt {
+                        language: "python".into(),
+                        mode: "python_zero_llvm_native".into(),
+                        source_root,
+                        output_path: final_output,
+                        artifact_sha256: elf_sha256,
+                        artifact_bytes: elf_bytes,
+                        opt_level: opts.opt_level,
+                        lto_mode: "zero_llvm".into(),
+                        march_native: opts.march_native,
+                        profile: None,
+                        package: None,
+                        bin_name: Some(stem.into()),
+                        outlined_native_functions: vec!["main".into()],
+                        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        phase_ms,
+                    });
+                }
+                // Fall through to LLVM LTO path
                 let renamed: BTreeSet<String> = ["main".to_string()].into_iter().collect();
                 for f in &mut parsed.functions {
                     if f.name == "main" {
@@ -1086,6 +1436,101 @@ pub fn compile_python_program(
                         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         phase_ms,
                     });
+                }
+            }
+        }
+    }
+
+    // Path A0: Pure native zero-LLVM via print(fn(args)) pattern
+    if let Some((entry_fn, int_args, defs_src)) = parse_py_pure_print_call(&source) {
+        let is_i64_entry = |m: &PolyModule| -> bool {
+            m.functions
+                .iter()
+                .find(|f| f.name == entry_fn && f.params.len() == int_args.len())
+                .map_or(false, |t| {
+                    matches!(t.ret_type, PolyType::I64 | PolyType::I32)
+                        && t.params
+                            .iter()
+                            .all(|p| matches!(p.ty, PolyType::I64 | PolyType::I32))
+                })
+        };
+        let parsed_opt = parse_python(stem, &defs_src)
+            .ok()
+            .filter(|m| is_i64_entry(m))
+            .or_else(|| {
+                let plan = outline_python_hot_regions(stem, &defs_src, false);
+                let all_outlined = !plan.module.functions.is_empty()
+                    && plan.functions.iter().all(|r| {
+                        matches!(
+                            r.disposition,
+                            crate::tier3a_outline::OutlineDisposition::OutlinedNative { .. }
+                        )
+                    });
+                (all_outlined && is_i64_entry(&plan.module)).then_some(plan.module)
+            });
+        if let Some(parsed) = parsed_opt {
+            if let Some(target) = parsed
+                .functions
+                .iter()
+                .find(|f| f.name == entry_fn && f.params.len() == int_args.len())
+            {
+                if matches!(target.ret_type, PolyType::I64 | PolyType::I32)
+                    && target.params.iter().all(|p| matches!(p.ty, PolyType::I64 | PolyType::I32))
+                {
+                    // Build synthetic __axon_zero_entry calling entry_fn with literal int args
+                    let call_args: Vec<Expr> = int_args
+                        .iter()
+                        .map(|v| Expr::IntLit { value: *v })
+                        .collect();
+                    let entry_fn_def = PolyFunction {
+                        name: "__axon_zero_entry".into(),
+                        source_lang: SourceLang::Python,
+                        params: Vec::new(),
+                        ret_type: PolyType::I64,
+                        noalias: false,
+                        pure: false,
+                        fast_math: false,
+                        gpu_kernel: false,
+                        body: vec![Stmt::Return {
+                            value: Some(Expr::Call {
+                                callee: entry_fn.clone(),
+                                args: call_args,
+                            }),
+                        }],
+                    };
+                    let mut zero_mod = parsed;
+                    zero_mod.functions.push(entry_fn_def);
+
+                    if let Some((elf_sha256, elf_bytes, compile_ms, elf_ms)) =
+                        try_emit_zero_llvm_elf(&zero_mod, "__axon_zero_entry", &final_output, true)
+                    {
+                        let _ = fs::remove_dir_all(&work_dir);
+                        let source_root = py_file
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf();
+                        let mut phase_ms = std::collections::BTreeMap::new();
+                        phase_ms.insert("zero_llvm_compile_ms".into(), compile_ms);
+                        phase_ms.insert("zero_llvm_elf_ms".into(), elf_ms);
+                        return Ok(FullProgramReceipt {
+                            language: "python".into(),
+                            mode: "python_zero_llvm_native".into(),
+                            source_root,
+                            output_path: final_output,
+                            artifact_sha256: elf_sha256,
+                            artifact_bytes: elf_bytes,
+                            opt_level: opts.opt_level,
+                            lto_mode: "zero_llvm".into(),
+                            march_native: opts.march_native,
+                            profile: None,
+                            package: None,
+                            bin_name: Some(stem.into()),
+                            outlined_native_functions: vec![entry_fn],
+                            wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            phase_ms,
+                        });
+                    }
                 }
             }
         }
@@ -1797,6 +2242,99 @@ pub fn compile_typescript_program(
                     .iter()
                     .find(|f| f.name == format!("__axon_ts_{entry_fn}"))
                     .unwrap_or(target);
+
+                // Zero-LLVM fastpath: skip LLVM entirely for pure integer-valued scalar TS calls
+                // (either already specialized to I64/I32, or pure non-div F64 arithmetic with
+                // small integer args where every result is guaranteed an exact i64).
+                let all_i64_sig = matches!(specialized_target.ret_type, PolyType::I64 | PolyType::I32)
+                    && specialized_target
+                        .params
+                        .iter()
+                        .all(|p| matches!(p.ty, PolyType::I64 | PolyType::I32));
+                let exact_int_f64_sig = !all_i64_sig
+                    && specialized_target.ret_type == PolyType::F64
+                    && specialized_target
+                        .params
+                        .iter()
+                        .all(|p| matches!(p.ty, PolyType::F64 | PolyType::I64 | PolyType::I32))
+                    && ts_module_has_only_int_exact_ops(&parsed);
+                if all_i64_sig || exact_int_f64_sig {
+                    let parsed_i64_args: Option<Vec<i64>> = call_args
+                        .iter()
+                        .map(|a| a.trim().parse::<i64>().ok())
+                        .collect();
+                    if let Some(args) = parsed_i64_args {
+                        let args_safe = all_i64_sig || args.iter().all(|&v| v.abs() <= 10_000);
+                        if args_safe {
+                            let mut zero_mod = parsed.clone();
+                            let call_expr = Expr::Call {
+                                callee: format!("__axon_ts_{entry_fn}"),
+                                args: args
+                                    .into_iter()
+                                    .zip(specialized_target.params.iter())
+                                    .map(|(v, p)| {
+                                        if p.ty.is_float() {
+                                            Expr::FloatLit { value: v as f64 }
+                                        } else {
+                                            Expr::IntLit { value: v }
+                                        }
+                                    })
+                                    .collect(),
+                            };
+                            let entry_def = PolyFunction {
+                                name: "__axon_zero_entry".into(),
+                                source_lang: SourceLang::TypeScript,
+                                params: Vec::new(),
+                                ret_type: specialized_target.ret_type,
+                                noalias: false,
+                                pure: false,
+                                fast_math: false,
+                                gpu_kernel: false,
+                                body: vec![Stmt::Return {
+                                    value: Some(call_expr),
+                                }],
+                            };
+                            zero_mod.functions.push(entry_def);
+
+                            if let Some((elf_sha256, elf_bytes, compile_ms, elf_ms)) =
+                                try_emit_zero_llvm_elf(
+                                    &zero_mod,
+                                    "__axon_zero_entry",
+                                    &final_output,
+                                    true,
+                                )
+                            {
+                                let _ = fs::remove_dir_all(&work_dir);
+                                let source_root = ts_file
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .to_path_buf();
+                                let mut phase_ms = std::collections::BTreeMap::new();
+                                phase_ms.insert("zero_llvm_compile_ms".into(), compile_ms);
+                                phase_ms.insert("zero_llvm_elf_ms".into(), elf_ms);
+                                return Ok(FullProgramReceipt {
+                                    language: "typescript".into(),
+                                    mode: "ts_zero_llvm_native".into(),
+                                    source_root,
+                                    output_path: final_output,
+                                    artifact_sha256: elf_sha256,
+                                    artifact_bytes: elf_bytes,
+                                    opt_level: opts.opt_level,
+                                    lto_mode: "zero_llvm".into(),
+                                    march_native: opts.march_native,
+                                    profile: None,
+                                    package: None,
+                                    bin_name: Some(stem.into()),
+                                    outlined_native_functions: outlined_names.into_iter().collect(),
+                                    wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                    phase_ms,
+                                });
+                            }
+                        }
+                    }
+                }
+
                 let c_ty = |t: &PolyType| -> &'static str {
                     match t {
                         PolyType::Bool => "bool",
@@ -2082,6 +2620,67 @@ fn ts_fn_body_is_provably_bounded_i64(f: &crate::ir::PolyFunction, local_fns: &B
     call_count <= 2
 }
 
+/// Returns true iff every expression in `module` preserves exact integer values (no division,
+/// no fractional float literals, no math builtins), so an `F64` result on small integer inputs
+/// is mathematically guaranteed to be an exact integer suitable for `print_i64_stdout`.
+fn ts_module_has_only_int_exact_ops(module: &PolyModule) -> bool {
+    use crate::ir::BinOp;
+    let local_fns: BTreeSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    fn expr_ok(e: &Expr, local_fns: &BTreeSet<&str>) -> bool {
+        match e {
+            Expr::IntLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => true,
+            Expr::FloatLit { value } => value.is_finite() && value.fract() == 0.0,
+            Expr::UnaryOp { expr, .. } => expr_ok(expr, local_fns),
+            Expr::BinOp { op, lhs, rhs } => {
+                !matches!(op, BinOp::Div | BinOp::Mod | BinOp::FloorDiv | BinOp::PyMod)
+                    && expr_ok(lhs, local_fns)
+                    && expr_ok(rhs, local_fns)
+            }
+            Expr::Select {
+                cond,
+                then_expr,
+                else_expr,
+            } => expr_ok(cond, local_fns) && expr_ok(then_expr, local_fns) && expr_ok(else_expr, local_fns),
+            Expr::Call { callee, args } => {
+                local_fns.contains(callee.as_str()) && args.iter().all(|a| expr_ok(a, local_fns))
+            }
+            _ => false,
+        }
+    }
+    fn stmts_ok(stmts: &[Stmt], local_fns: &BTreeSet<&str>) -> bool {
+        stmts.iter().all(|s| match s {
+            Stmt::VarDecl { init, .. } => expr_ok(init, local_fns),
+            Stmt::Assign { value, .. } => expr_ok(value, local_fns),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => expr_ok(cond, local_fns) && stmts_ok(then_body, local_fns) && stmts_ok(else_body, local_fns),
+            Stmt::While { cond, body } => expr_ok(cond, local_fns) && stmts_ok(body, local_fns),
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                expr_ok(start, local_fns)
+                    && expr_ok(end, local_fns)
+                    && step.as_ref().map_or(true, |st| expr_ok(st, local_fns))
+                    && stmts_ok(body, local_fns)
+            }
+            Stmt::Return { value } => value.as_ref().map_or(true, |v| expr_ok(v, local_fns)),
+            Stmt::Break | Stmt::Continue => true,
+            _ => false,
+        })
+    }
+    !module.functions.is_empty()
+        && module
+            .functions
+            .iter()
+            .all(|f| stmts_ok(&f.body, &local_fns))
+}
+
 fn can_specialize_ts_module_to_i64(module: &PolyModule, call_args: &[String]) -> bool {
     if module.functions.len() != 1 || call_args.len() != 1 {
         return false;
@@ -2298,7 +2897,8 @@ mod tests {
             ..Default::default()
         };
 
-        let receipt = compile_c_program(&[c_path], None, &opts).unwrap();
+        let out_bin = tmp.join("compute_bin");
+        let receipt = compile_c_program(&[c_path], Some(&out_bin), &opts).unwrap();
         assert!(
             !receipt.phase_ms.is_empty(),
             "phase_ms must be populated after C compile"
@@ -2343,6 +2943,85 @@ mod tests {
         let deserialized: FullProgramReceipt = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(deserialized.phase_ms, phase_ms);
         assert_eq!(deserialized.phase_ms.len(), 3);
+    }
+
+    /// Verify zero-LLVM fastpath for Python, TypeScript, and C (`compute(1000) -> 332833500`),
+    /// plus fail-closed fallback to LLVM LTO for unsupported multi-value `printf`.
+    #[test]
+    fn test_zero_llvm_fastpaths_python_ts_and_c() {
+        let tmp = std::env::temp_dir().join(format!("axon_zero_llvm_all_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let opts = FullProgramOptions {
+            cache_dir: tmp.join("cache"),
+            ..Default::default()
+        };
+
+        // 1. Python (untyped compute loop matching profile_metacompiler.py)
+        let py_path = tmp.join("compute.py");
+        fs::write(
+            &py_path,
+            "def compute(n):\n    total = 0\n    for i in range(n):\n        total += i * i\n    return total\n\nprint(compute(1000))\n",
+        )
+        .unwrap();
+        let py_bin = tmp.join("py_bin");
+        let py_rec = compile_python_program(&py_path, Some(&py_bin), &opts).unwrap();
+        assert_eq!(py_rec.mode, "python_zero_llvm_native", "got {}", py_rec.mode);
+        let py_out = std::process::Command::new(&py_rec.output_path)
+            .output()
+            .expect("run py_bin");
+        assert!(py_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&py_out.stdout).trim(), "332833500");
+
+        // 2. TypeScript
+        let ts_path = tmp.join("compute.ts");
+        fs::write(
+            &ts_path,
+            "function compute(n: number): number {\n    let total: number = 0;\n    for (let i: number = 0; i < n; i++) {\n        total += i * i;\n    }\n    return total;\n}\nconsole.log(String(compute(1000)));\n",
+        )
+        .unwrap();
+        let ts_bin = tmp.join("ts_bin");
+        let ts_rec = compile_typescript_program(&ts_path, Some(&ts_bin), &opts).unwrap();
+        assert_eq!(ts_rec.mode, "ts_zero_llvm_native", "got {}", ts_rec.mode);
+        let ts_out = std::process::Command::new(&ts_rec.output_path)
+            .output()
+            .expect("run ts_bin");
+        assert!(ts_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&ts_out.stdout).trim(), "332833500");
+
+        // 3. C single-file zero-LLVM
+        let c_path = tmp.join("compute.c");
+        fs::write(
+            &c_path,
+            "#include <stdio.h>\nlong compute(long n) {\n    long total = 0;\n    for (long i = 0; i < n; i++) total += i * i;\n    return total;\n}\nint main(void) { printf(\"%ld\\n\", compute(1000)); return 0; }\n",
+        )
+        .unwrap();
+        let c_bin = tmp.join("c_bin");
+        let c_rec = compile_c_program(&[c_path], Some(&c_bin), &opts).unwrap();
+        assert_eq!(c_rec.mode, "c_zero_llvm_native", "got {}", c_rec.mode);
+        let c_out = std::process::Command::new(&c_rec.output_path)
+            .output()
+            .expect("run c_bin");
+        assert!(c_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&c_out.stdout).trim(), "332833500");
+
+        // 4. C fail-closed fallback (multi-arg printf must use LLVM LTO, not zero-LLVM)
+        let c_fb = tmp.join("fallback.c");
+        fs::write(
+            &c_fb,
+            "#include <stdio.h>\nint main(void) { printf(\"%d %d\\n\", 7, 9); return 0; }\n",
+        )
+        .unwrap();
+        let fb_bin = tmp.join("fb_bin");
+        let fb_rec = compile_c_program(&[c_fb], Some(&fb_bin), &opts).unwrap();
+        assert_eq!(fb_rec.mode, "c_native_lto");
+        let fb_out = std::process::Command::new(&fb_rec.output_path)
+            .output()
+            .expect("run fb_bin");
+        assert!(fb_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&fb_out.stdout).trim(), "7 9");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     /// Verify that `phase_ms` defaults to empty when absent from JSON (backward compat).
