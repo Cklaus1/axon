@@ -101,9 +101,13 @@ def run_static_diff_checks(diff_text: str) -> dict[str, Any]:
             in_test_fn = False
 
         stripped = added.strip()
-        is_quoted_fixture = stripped.startswith(('"', "'", 'r"', "r'")) or " in low" in stripped or " in added" in stripped
-        if not is_quoted_fixture and re.search(r"systemctl\s+(restart|stop|reload|disable)\s+.*cere-t4", low):
+        is_quoted_fixture = stripped.startswith(('"', "'", 'r"', "r'")) or " in low" in stripped or " in added" in stripped or "re.search(" in stripped
+        if not is_quoted_fixture and re.search(r"systemctl[\s\"',]+(restart|stop|reload|disable)[\s\"',]+.*cere-t4", low):
             findings.append({"id": "gpu1-service-mutation", "severity": "blocking", "detail": stripped[:120]})
+        if not is_quoted_fixture and re.search(
+            r"(trainbench_baseline|trainbench_track_b_baseline|axon_tools_perf_baseline)\.json", low
+        ) and re.search(r"write_text|write_bytes|open\([^)]*['\"]w|json\.dump|shutil\.copy|mv\s+", low):
+            findings.append({"id": "frozen-baseline-mutation", "severity": "blocking", "detail": stripped[:120]})
         if not is_quoted_fixture and re.match(r"^#?\s*co-authored-by:", low):
             findings.append({"id": "coauthor-trailer", "severity": "blocking", "detail": stripped[:120]})
         if in_test_fn and not is_quoted_fixture and "/var/lib/axon-forge/" in added and "NONEXISTENT" not in added and "default" not in low:

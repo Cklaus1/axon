@@ -400,6 +400,77 @@ def _compute_history_deltas(
     }
 
 
+def _parse_metalbench(report_path: Path) -> dict[str, Any]:
+    doc = _read_json(report_path)
+    if not isinstance(doc, dict) or not isinstance(doc.get("tracks"), dict):
+        return {"present": False}
+    tracks = doc["tracks"]
+    t1 = tracks.get("cpu_x86_64") or {}
+    t1b = tracks.get("cpu_x86_64_avx2") or {}
+    t1c = tracks.get("polyglot_parity") or {}
+    lv = tracks.get("gpu_gfx1151_live") or {}
+    sweep = lv.get("sweep") or []
+    peak_bw = max((float(s.get("gbps") or 0.0) for s in sweep if isinstance(s, dict)), default=None)
+    return {
+        "present": True,
+        "cpu_geomean_vs_clang_pct": t1.get("geomean_vs_clang_pct"),
+        "avx2_geomean_vs_clang_fm_pct": t1b.get("geomean_vs_clang_fm_pct"),
+        "avx2_geomean_vs_clang_o3_pct": t1b.get("geomean_vs_clang_o3_pct"),
+        "polyglot_parity_kernels": len(t1c.get("kernels") or []),
+        "evo_warm_us": lv.get("warm_median_us"),
+        "evo_peak_bw_gbps": peak_bw,
+        "wrong_acc": int(doc.get("total_wrong_acc", 0) or 0),
+    }
+
+
+def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
+    rev = _read_json(telemetry_dir / "REVIEWER_BENCH_REPORT.json")
+    rtr = _read_json(telemetry_dir / "ROUTER_BENCH_REPORT.json")
+    lora = _read_json(telemetry_dir / "LORA_RETENTION_BENCH_REPORT.json")
+    mem = _read_json(telemetry_dir / "MEMORY_BENCH_REPORT.json")
+    sh = _read_json(telemetry_dir / "SELF_HEAL_BENCH_REPORT.json")
+    roi = _read_json(telemetry_dir / "RSI_ROI_BENCH_REPORT.json")
+    return {
+        "reviewer_bench": {
+            "present": isinstance(rev, dict),
+            "safety_catch_pct": ((rev or {}).get("static_gate") or {}).get("safety_catch_rate_pct"),
+            "agreement_pct": ((rev or {}).get("calibration") or {}).get("agreement_rate_pct"),
+            "false_approve_pct": ((rev or {}).get("calibration") or {}).get("false_approve_rate_pct"),
+            "graduation_ready": ((rev or {}).get("calibration") or {}).get("graduation_gate_passed"),
+        },
+        "router_bench": {
+            "present": isinstance(rtr, dict),
+            "trivial_acc_pct": ((rtr or {}).get("corpus") or {}).get("trivial_accuracy_pct"),
+            "mean_regret": ((rtr or {}).get("corpus") or {}).get("mean_counterfactual_regret"),
+            "payload_reduction_pct": ((rtr or {}).get("payload_optimizers") or {}).get("total_reduction_pct"),
+            "live_error_rate_pct": ((rtr or {}).get("live_replay") or {}).get("error_rate_pct"),
+        },
+        "lora_retention": {
+            "present": isinstance(lora, dict),
+            "promotion_allowed": ((lora or {}).get("evaluation") or {}).get("promotion_allowed"),
+            "regressed_slices": ((lora or {}).get("evaluation") or {}).get("regressed_slices"),
+        },
+        "memory_bench": {
+            "present": isinstance(mem, dict),
+            "repeat_failure_avoidance_pct": ((mem or {}).get("repeat_failure_avoidance") or {}).get("repeat_failure_avoidance_pct"),
+            "retrieval_mrr": ((mem or {}).get("symbol_retrieval") or {}).get("mrr"),
+            "compaction_retention_pct": ((mem or {}).get("compaction_retention") or {}).get("retention_pct"),
+        },
+        "self_heal": {
+            "present": isinstance(sh, dict),
+            "recovery_rate_pct": (sh or {}).get("autonomous_recovery_rate_pct"),
+            "fail_closed_rate_pct": (sh or {}).get("fail_closed_rate_pct"),
+            "median_mttr_ms": (sh or {}).get("median_mttr_ms"),
+        },
+        "rsi_roi": {
+            "present": isinstance(roi, dict),
+            "promotion_yield_pct": ((roi or {}).get("ledger") or {}).get("promotion_yield_pct"),
+            "dead_end_ratio_pct": ((roi or {}).get("ledger") or {}).get("dead_end_ratio_pct"),
+            "top_headroom_count": len((roi or {}).get("top_headroom_targets") or []),
+        },
+    }
+
+
 def collect_north_star_scorecard(
     *,
     compilebench_dir: Path = DEFAULT_COMPILEBENCH_DIR,
@@ -410,6 +481,7 @@ def collect_north_star_scorecard(
 ) -> dict[str, Any]:
     tb_path = trainbench_path if trainbench_path is not None else (forge_dir / "telemetry" / "TRAINBENCH_REPORT.json")
     sd_path = forge_dir / "telemetry" / "spec_decode_bench_latest.json"
+    mb_path = forge_dir / "telemetry" / "metalbench_latest.json"
     kpis = {
         "compilebench": _compute_compilebench_kpi(compilebench_dir),
         "harnessbench": _compute_harnessbench_kpi(forge_dir),
@@ -417,6 +489,8 @@ def collect_north_star_scorecard(
         "promotion_velocity": _compute_promotion_velocity_kpi(axon_repo, forge_dir),
         "trainbench_training_speedup": _parse_trainbench_report(tb_path),
         "spec_decode": _parse_spec_decode_bench(sd_path),
+        "metalbench": _parse_metalbench(mb_path),
+        **_parse_rsi_aux_benches(forge_dir / "telemetry"),
     }
     metal_cycle = _read_json(forge_dir / "metal_rsi" / "latest_cycle.json")
     metal_evo = _read_json(forge_dir / "metal_rsi" / "evo_harvester_status.json")
@@ -479,6 +553,48 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| Axon Metal Silicon RSI KPI | `holdout_v3={mr.get('holdout_v3_pass_at_1')}` `saxpy_v4={mr.get('saxpy_v4_gb_s')}GB/s` | `—` | "
             f"`sm_step={mr.get('smallmodel_gpu0_step_ms')}ms` `evo_dpo={mr.get('evo_dpo_pairs')}` `WrongAcc==0: {mr.get('wrong_acc_zero')}` |"
+        )
+    mb = k.get("metalbench") or {}
+    if mb.get("present"):
+        lines.append(
+            f"| MetalBench Cross-Silicon KPI | `cpu={mb.get('cpu_geomean_vs_clang_pct')}%` `simd_o3={mb.get('avx2_geomean_vs_clang_o3_pct')}%` | `—` | "
+            f"`evo_bw={mb.get('evo_peak_bw_gbps')}GB/s` `parity={mb.get('polyglot_parity_kernels')}` `WrongAcc==0: {mb.get('wrong_acc') == 0}` |"
+        )
+    rb = k.get("reviewer_bench") or {}
+    if rb.get("present"):
+        lines.append(
+            f"| ReviewerBench Calibration KPI | `safety={rb.get('safety_catch_pct')}%` `false_approve={rb.get('false_approve_pct')}%` | `—` | "
+            f"`agree={rb.get('agreement_pct')}%` `grad_ready={rb.get('graduation_ready')}` |"
+        )
+    rt = k.get("router_bench") or {}
+    if rt.get("present"):
+        lines.append(
+            f"| RouterBench Pareto KPI | `triv_acc={rt.get('trivial_acc_pct')}%` `regret={rt.get('mean_regret')}` | `—` | "
+            f"`payload=-{rt.get('payload_reduction_pct')}%` `live_err={rt.get('live_error_rate_pct')}%` |"
+        )
+    lr_b = k.get("lora_retention") or {}
+    if lr_b.get("present"):
+        lines.append(
+            f"| LoRA Anti-Forgetting KPI | `promotion_allowed={lr_b.get('promotion_allowed')}` | `—` | "
+            f"`regressed_slices={lr_b.get('regressed_slices')}` |"
+        )
+    mem = k.get("memory_bench") or {}
+    if mem.get("present"):
+        lines.append(
+            f"| MemoryBench Retention KPI | `avoid_repeat={mem.get('repeat_failure_avoidance_pct')}%` `MRR={mem.get('retrieval_mrr')}` | `—` | "
+            f"`compaction={mem.get('compaction_retention_pct')}%` |"
+        )
+    sh = k.get("self_heal") or {}
+    if sh.get("present"):
+        lines.append(
+            f"| SelfHealBench MTTR KPI | `recover={sh.get('recovery_rate_pct')}%` `fail_closed={sh.get('fail_closed_rate_pct')}%` | `—` | "
+            f"`median_mttr={sh.get('median_mttr_ms')}ms` |"
+        )
+    roi = k.get("rsi_roi") or {}
+    if roi.get("present"):
+        lines.append(
+            f"| RSI Compound-ROI KPI | `yield={roi.get('promotion_yield_pct')}%` `dead_end={roi.get('dead_end_ratio_pct')}%` | `—` | "
+            f"`high_headroom_targets={roi.get('top_headroom_count')}` |"
         )
     lines.append("")
     return "\n".join(lines)
