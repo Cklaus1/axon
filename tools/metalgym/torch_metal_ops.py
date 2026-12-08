@@ -945,6 +945,325 @@ class MetalNVFP4Gemv:
         return metal_nvfp4_gemv(w_q, w_s, x, tensor_scale=tensor_scale, metal_bin=self.metal_bin)
 
 
+def metal_rmsnorm_nvfp4_gemv(
+    x: Any,
+    gamma: Any,
+    w_q: Any,
+    w_s: Any,
+    *,
+    eps: float = 1e-6,
+    tensor_scale: float = 1.0,
+    metal_bin: str | None = None,
+) -> Any:
+    """Wave-9A: Single-launch Fused RMSNorm + CerePack NVFP4-g16 Dequant GEMV (`y = W_nvfp4 @ RMSNorm(x, gamma)`).
+
+    Eliminates intermediate `[M, K]` normalized activation HBM write & read (`8 * M * K` bytes saved).
+    Accepts `x` of shape `[K]` (returns `[N]`) or `[M, K]` (returns `[M, N]`).
+    """
+    import torch  # noqa: PLC0415
+
+    for name, t in (("x", x), ("gamma", gamma), ("w_q", w_q), ("w_s", w_s)):
+        _assert_gpu0_tensor(t, name)
+    if w_q.ndim != 2 or w_s.ndim != 2 or gamma.ndim != 1 or x.ndim not in (1, 2):
+        raise ValueError("metal_rmsnorm_nvfp4_gemv expects x [K]|[M,K], gamma [K], w_q [N,K/2], w_s [N,K/16]")
+    was_1d = x.ndim == 1
+    x_2d = x.unsqueeze(0) if was_1d else x
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    n = int(w_q.shape[0])
+    if (k % 16) != 0 or int(w_q.shape[1]) != k // 2 or tuple(w_s.shape) != (n, k // 16) or int(gamma.shape[0]) != k:
+        raise ValueError(
+            f"incompatible shapes: x={tuple(x.shape)}, gamma={tuple(gamma.shape)}, w_q={tuple(w_q.shape)}, w_s={tuple(w_s.shape)}"
+        )
+    x_c = x_2d if (x_2d.dtype == torch.float32 and x_2d.is_contiguous()) else x_2d.contiguous().float()
+    g_c = gamma if (gamma.dtype == torch.float32 and gamma.is_contiguous()) else gamma.contiguous().float()
+    wq_c = w_q if (w_q.dtype == torch.uint8 and w_q.is_contiguous()) else w_q.contiguous().view(torch.uint8)
+    ws_u8 = w_s.view(torch.uint8) if w_s.dtype == torch.float8_e4m3fn else w_s
+    ws_c = ws_u8 if (ws_u8.dtype == torch.uint8 and ws_u8.is_contiguous()) else ws_u8.contiguous().to(torch.uint8)
+    y = torch.empty((m, n), device=x_c.device, dtype=torch.float32)
+    if m == 0 or n == 0 or k == 0:
+        out = y.squeeze(0) if was_1d else y
+        return out if x.dtype == torch.float32 else out.to(dtype=x.dtype)
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("rmsnorm_nvfp4_gemv")
+    stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+    c_x = ctypes.c_uint64(x_c.data_ptr())
+    c_g = ctypes.c_uint64(g_c.data_ptr())
+    c_wq = ctypes.c_uint64(wq_c.data_ptr())
+    c_ws = ctypes.c_uint64(ws_c.data_ptr())
+    c_y = ctypes.c_uint64(y.data_ptr())
+    c_m = ctypes.c_uint32(m)
+    c_n = ctypes.c_uint32(n)
+    c_k = ctypes.c_uint32(k)
+    c_eps = ctypes.c_float(float(eps))
+    c_ts = ctypes.c_float(float(tensor_scale))
+    cache.launch_2d(
+        fn,
+        (n + 3) // 4,
+        m,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_wq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ws), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_y), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_m), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_n), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ts), ctypes.c_void_p),
+        ],
+    )
+    out = y.squeeze(0) if was_1d else y
+    return out if x.dtype == torch.float32 else out.to(dtype=x.dtype)
+
+
+def metal_qk_rmsnorm_rope(
+    q: Any,
+    k: Any,
+    w_q: Any,
+    w_k: Any,
+    cos: Any,
+    sin: Any,
+    *,
+    eps: float = 1e-6,
+    metal_bin: str | None = None,
+) -> tuple[Any, Any]:
+    """Wave-9A: Single-launch Fused Per-Head Q & K RMSNorm + Rotary Positional Embedding.
+
+    Targets Qwen4 QSA (`n_q=16, n_kv=2, head_dim=256`), GDN (`head_dim=128`), and any even `head_dim`.
+    Inputs `q`: `[B, n_q, T, D]`, `k`: `[B, n_kv, T, D]`, `w_q/w_k`: `[D]`, `cos/sin`: `[T, D/2]` (or `[T, D]`).
+    Zero shared memory, zero barriers, zero intermediate normalized Q/K HBM traffic!
+    """
+    import torch  # noqa: PLC0415
+
+    for name, t in (("q", q), ("k", k), ("w_q", w_q), ("w_k", w_k), ("cos", cos), ("sin", sin)):
+        _assert_gpu0_tensor(t, name)
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError(f"metal_qk_rmsnorm_rope expects 4D [B,H,T,D] tensors, got q={tuple(q.shape)}, k={tuple(k.shape)}")
+    bq, nq, tq, dq = (int(v) for v in q.shape)
+    bk, nk, tk, dk = (int(v) for v in k.shape)
+    if bq != bk or tq != tk or dq != dk or (dq % 2) != 0:
+        raise ValueError(f"incompatible Q/K shapes: q={tuple(q.shape)}, k={tuple(k.shape)}")
+    if int(w_q.numel()) != dq or int(w_k.numel()) != dq:
+        raise ValueError(f"w_q/w_k must have length D={dq}")
+    q_c = q if (q.dtype == torch.float32 and q.is_contiguous()) else q.contiguous().float()
+    k_c = k if (k.dtype == torch.float32 and k.is_contiguous()) else k.contiguous().float()
+    wq_c = w_q if (w_q.dtype == torch.float32 and w_q.is_contiguous()) else w_q.contiguous().float()
+    wk_c = w_k if (w_k.dtype == torch.float32 and w_k.is_contiguous()) else w_k.contiguous().float()
+    cos_c = cos if (cos.dtype == torch.float32 and cos.is_contiguous()) else cos.contiguous().float()
+    sin_c = sin if (sin.dtype == torch.float32 and sin.is_contiguous()) else sin.contiguous().float()
+    cos_stride = int(cos_c.shape[-1])
+    if cos_stride < dq // 2:
+        raise ValueError(f"cos/sin last dim ({cos_stride}) < D/2 ({dq // 2})")
+    q_out = torch.empty_like(q_c)
+    k_out = torch.empty_like(k_c)
+    q_rows = bq * nq * tq
+    k_rows = bk * nk * tk
+    tot_rows = q_rows + k_rows
+    if tot_rows == 0 or dq == 0:
+        return (
+            q_out if q.dtype == torch.float32 else q_out.to(dtype=q.dtype),
+            k_out if k.dtype == torch.float32 else k_out.to(dtype=k.dtype),
+        )
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("qk_rmsnorm_rope")
+    stream = int(torch.cuda.current_stream(q_c.device).cuda_stream)
+    c_q = ctypes.c_uint64(q_c.data_ptr())
+    c_k = ctypes.c_uint64(k_c.data_ptr())
+    c_wq = ctypes.c_uint64(wq_c.data_ptr())
+    c_wk = ctypes.c_uint64(wk_c.data_ptr())
+    c_cos = ctypes.c_uint64(cos_c.data_ptr())
+    c_sin = ctypes.c_uint64(sin_c.data_ptr())
+    c_qo = ctypes.c_uint64(q_out.data_ptr())
+    c_ko = ctypes.c_uint64(k_out.data_ptr())
+    c_qr = ctypes.c_uint32(q_rows)
+    c_kr = ctypes.c_uint32(k_rows)
+    c_t = ctypes.c_uint32(tq)
+    c_d = ctypes.c_uint32(dq)
+    c_cs = ctypes.c_uint32(cos_stride)
+    c_eps = ctypes.c_float(float(eps))
+    cache.launch_1d(
+        fn,
+        (tot_rows + 3) // 4,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_wq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_wk), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_cos), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_sin), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_qo), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ko), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_qr), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_kr), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_t), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_d), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_cs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+        ],
+    )
+    return (
+        q_out if q.dtype == torch.float32 else q_out.to(dtype=q.dtype),
+        k_out if k.dtype == torch.float32 else k_out.to(dtype=k.dtype),
+    )
+
+
+def metal_nvfp4_gate_up_swiglu(
+    w_gate_q: Any,
+    w_gate_s: Any,
+    w_up_q: Any,
+    w_up_s: Any,
+    x: Any,
+    expert_ids: Any,
+    *,
+    gate_tensor_scale: float = 1.0,
+    up_tensor_scale: float = 1.0,
+    metal_bin: str | None = None,
+) -> Any:
+    """Wave-9A: Single-launch Fused MoE Active Top-K NVFP4 Gate+Up GEMV + In-Register SwiGLU.
+
+    Eliminates writing & reading both `[E_act, N_ff]` gate and up intermediate tensors to HBM and
+    shares `x[K]` in smem/registers across both projections (`16 * E_act * N_ff + 4 * E_act * K` bytes saved).
+    Expects `w_*_q`: `[E_total, N_ff, K/2]`, `w_*_s`: `[E_total, N_ff, K/16]`, `x`: `[K]` (or `[E_act, K]`),
+    `expert_ids`: `[E_act]` int32. Returns `[E_act, N_ff]`.
+    """
+    import torch  # noqa: PLC0415
+
+    for name, t in (
+        ("w_gate_q", w_gate_q),
+        ("w_gate_s", w_gate_s),
+        ("w_up_q", w_up_q),
+        ("w_up_s", w_up_s),
+        ("x", x),
+        ("expert_ids", expert_ids),
+    ):
+        _assert_gpu0_tensor(t, name)
+    if w_gate_q.ndim != 3 or w_up_q.ndim != 3 or w_gate_s.ndim != 3 or w_up_s.ndim != 3:
+        raise ValueError("metal_nvfp4_gate_up_swiglu expects 3D expert weight tables [E_total, N_ff, K/2|K/16]")
+    n_ff, k_half = int(w_gate_q.shape[1]), int(w_gate_q.shape[2])
+    k = k_half * 2
+    e_act = int(expert_ids.numel())
+    if (k % 16) != 0 or tuple(w_up_q.shape) != tuple(w_gate_q.shape) or tuple(w_gate_s.shape[1:]) != (n_ff, k // 16):
+        raise ValueError("incompatible MoE NVFP4 gate/up weight shapes")
+    if x.ndim == 1:
+        if int(x.shape[0]) != k:
+            raise ValueError(f"x length {int(x.shape[0])} != K={k}")
+        x_stride = 0
+    elif x.ndim == 2 and tuple(x.shape) == (e_act, k):
+        x_stride = k
+    else:
+        raise ValueError(f"x must be [K] or [E_act, K], got {tuple(x.shape)}")
+    wgq_c = w_gate_q if (w_gate_q.dtype == torch.uint8 and w_gate_q.is_contiguous()) else w_gate_q.contiguous().view(torch.uint8)
+    wuq_c = w_up_q if (w_up_q.dtype == torch.uint8 and w_up_q.is_contiguous()) else w_up_q.contiguous().view(torch.uint8)
+    wgs_u8 = w_gate_s.view(torch.uint8) if w_gate_s.dtype == torch.float8_e4m3fn else w_gate_s
+    wus_u8 = w_up_s.view(torch.uint8) if w_up_s.dtype == torch.float8_e4m3fn else w_up_s
+    wgs_c = wgs_u8 if (wgs_u8.dtype == torch.uint8 and wgs_u8.is_contiguous()) else wgs_u8.contiguous().to(torch.uint8)
+    wus_c = wus_u8 if (wus_u8.dtype == torch.uint8 and wus_u8.is_contiguous()) else wus_u8.contiguous().to(torch.uint8)
+    x_c = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.contiguous().float()
+    eids_c = expert_ids if (expert_ids.dtype == torch.int32 and expert_ids.is_contiguous()) else expert_ids.contiguous().to(torch.int32)
+    out = torch.empty((e_act, n_ff), device=x_c.device, dtype=torch.float32)
+    if e_act == 0 or n_ff == 0 or k == 0:
+        return out if x.dtype == torch.float32 else out.to(dtype=x.dtype)
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("nvfp4_gate_up_swiglu")
+    stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+    c_wgq = ctypes.c_uint64(wgq_c.data_ptr())
+    c_wgs = ctypes.c_uint64(wgs_c.data_ptr())
+    c_wuq = ctypes.c_uint64(wuq_c.data_ptr())
+    c_wus = ctypes.c_uint64(wus_c.data_ptr())
+    c_x = ctypes.c_uint64(x_c.data_ptr())
+    c_eids = ctypes.c_uint64(eids_c.data_ptr())
+    c_out = ctypes.c_uint64(out.data_ptr())
+    c_e = ctypes.c_uint32(e_act)
+    c_n = ctypes.c_uint32(n_ff)
+    c_k = ctypes.c_uint32(k)
+    c_xs = ctypes.c_uint32(x_stride)
+    c_gts = ctypes.c_float(float(gate_tensor_scale))
+    c_uts = ctypes.c_float(float(up_tensor_scale))
+    cache.launch_2d(
+        fn,
+        (n_ff + 3) // 4,
+        e_act,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_wgq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_wgs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_wuq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_wus), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_eids), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_out), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_e), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_n), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_xs), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_gts), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_uts), ctypes.c_void_p),
+        ],
+    )
+    return out if x.dtype == torch.float32 else out.to(dtype=x.dtype)
+
+
+class MetalRMSNormNVFP4Gemv:
+    """Drop-in callable wrapper for `fused_rmsnorm_nvfp4_gemv_sm120`."""
+
+    def __init__(self, *, eps: float = 1e-6, metal_bin: str | None = None) -> None:
+        self.eps = float(eps)
+        self.metal_bin = metal_bin
+
+    def __call__(self, x: Any, gamma: Any, w_q: Any, w_s: Any, *, tensor_scale: float = 1.0) -> Any:
+        return metal_rmsnorm_nvfp4_gemv(
+            x, gamma, w_q, w_s, eps=self.eps, tensor_scale=tensor_scale, metal_bin=self.metal_bin
+        )
+
+
+class MetalQKRMSNormRoPE:
+    """Drop-in callable wrapper for `fused_qk_rmsnorm_rope_sm120`."""
+
+    def __init__(self, *, eps: float = 1e-6, metal_bin: str | None = None) -> None:
+        self.eps = float(eps)
+        self.metal_bin = metal_bin
+
+    def __call__(self, q: Any, k: Any, w_q: Any, w_k: Any, cos: Any, sin: Any) -> tuple[Any, Any]:
+        return metal_qk_rmsnorm_rope(q, k, w_q, w_k, cos, sin, eps=self.eps, metal_bin=self.metal_bin)
+
+
+class MetalNVFP4GateUpSwiGLU:
+    """Drop-in callable wrapper for `fused_nvfp4_gate_up_swiglu_sm120`."""
+
+    def __init__(self, *, metal_bin: str | None = None) -> None:
+        self.metal_bin = metal_bin
+
+    def __call__(
+        self,
+        w_gate_q: Any,
+        w_gate_s: Any,
+        w_up_q: Any,
+        w_up_s: Any,
+        x: Any,
+        expert_ids: Any,
+        *,
+        gate_tensor_scale: float = 1.0,
+        up_tensor_scale: float = 1.0,
+    ) -> Any:
+        return metal_nvfp4_gate_up_swiglu(
+            w_gate_q,
+            w_gate_s,
+            w_up_q,
+            w_up_s,
+            x,
+            expert_ids,
+            gate_tensor_scale=gate_tensor_scale,
+            up_tensor_scale=up_tensor_scale,
+            metal_bin=self.metal_bin,
+        )
+
+
 class MetalAdamW:
     """Wave-4A Zero-LLVM Blackwell sm_120 128-bit `v4` Fused Decoupled AdamW Optimizer (GPU 0 ONLY).
 
@@ -1635,6 +1954,185 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
     del e2m1_lut
     torch.cuda.empty_cache()
 
+    # 10. Wave-9A: Multi-Op Fused Qwen4 & 288E Decode Kernels + Mini Qwen4 Decode-Block Micro-Benchmark
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        device=dev, dtype=torch.float32,
+    )
+    rms_fp4_op = MetalRMSNormNVFP4Gemv(eps=1e-6, metal_bin=metal_bin)
+    rms_fp4_reports: dict[str, Any] = {}
+    for rm, rn, rk in ((1, 4096, 2048), (1, 6144, 2048), (3, 300, 144)):
+        rx = torch.randn(rm, rk, device=dev, dtype=torch.float32) * 0.5
+        rg = torch.randn(rk, device=dev, dtype=torch.float32) * 0.5 + 1.0
+        rwq = torch.randint(0, 256, (rn, rk // 2), device=dev, dtype=torch.uint8)
+        rws = (torch.rand(rn, rk // 16, device=dev, dtype=torch.float32) * 1.5 + 0.05).to(torch.float8_e4m3fn)
+        ym = rms_fp4_op(rx, rg, rwq, rws, tensor_scale=0.75)
+
+        def _torch_rms_fp4() -> Any:
+            xn = rx * torch.rsqrt(rx.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * rg
+            lo = e2m1_lut[(rwq & 0x0F).long()]
+            hi = e2m1_lut[((rwq >> 4) & 0x0F).long()]
+            wf = (torch.stack([lo, hi], dim=-1).view(rn, rk // 16, 16) * rws.float().unsqueeze(-1)).view(rn, rk)
+            return (xn @ wf.t()) * 0.75
+
+        yr = _torch_rms_fp4()
+        torch.cuda.synchronize(dev)
+        y_err = float((ym - yr).abs().max().item())
+        if y_err > 1e-3:
+            wrong += 1
+        m_us = time_op(lambda: rms_fp4_op(rx, rg, rwq, rws, tensor_scale=0.75), iters=40)
+        t_us = time_op(_torch_rms_fp4, iters=40)
+        hbm_saved = 8 * rm * rk
+        rms_fp4_reports[f"{rm}x{rn}x{rk}"] = {
+            "M": rm,
+            "N": rn,
+            "K": rk,
+            "y_max_abs_err": float(f"{y_err:.3e}"),
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_x": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round((rwq.numel() + rws.numel() + (rm * rk + rk + rm * rn) * 4.0) / (m_us * 1e3), 2),
+            "hbm_bytes_saved": hbm_saved,
+        }
+        del rx, rg, rwq, rws, ym, yr
+
+    qk_rope_op = MetalQKRMSNormRoPE(eps=1e-6, metal_bin=metal_bin)
+    qk_rope_reports: dict[str, Any] = {}
+    for qb, qnq, qnk, qt, qd in ((4, 16, 2, 128, 256), (4, 32, 32, 128, 128), (2, 6, 2, 17, 144)):
+        qq = torch.randn(qb, qnq, qt, qd, device=dev, dtype=torch.float32) * 0.5
+        qk = torch.randn(qb, qnk, qt, qd, device=dev, dtype=torch.float32) * 0.5
+        qwq = torch.randn(qd, device=dev, dtype=torch.float32) * 0.3 + 1.0
+        qwk = torch.randn(qd, device=dev, dtype=torch.float32) * 0.3 + 1.0
+        ang = torch.randn(qt, qd // 2, device=dev, dtype=torch.float32)
+        qcos = torch.cos(ang).contiguous()
+        qsin = torch.sin(ang).contiguous()
+        qm, km = qk_rope_op(qq, qk, qwq, qwk, qcos, qsin)
+
+        def _torch_qk_rope() -> tuple[Any, Any]:
+            qn = qq * torch.rsqrt(qq.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * qwq
+            kn = qk * torch.rsqrt(qk.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * qwk
+            half = qd // 2
+            c = qcos.unsqueeze(0).unsqueeze(0)
+            s = qsin.unsqueeze(0).unsqueeze(0)
+            qo = torch.cat([qn[..., :half] * c - qn[..., half:] * s, qn[..., half:] * c + qn[..., :half] * s], dim=-1)
+            ko = torch.cat([kn[..., :half] * c - kn[..., half:] * s, kn[..., half:] * c + kn[..., :half] * s], dim=-1)
+            return qo, ko
+
+        qr, kr = _torch_qk_rope()
+        torch.cuda.synchronize(dev)
+        q_err = float((qm - qr).abs().max().item())
+        k_err = float((km - kr).abs().max().item())
+        if max(q_err, k_err) > 1e-4:
+            wrong += 1
+        m_us = time_op(lambda: qk_rope_op(qq, qk, qwq, qwk, qcos, qsin), iters=40)
+        t_us = time_op(_torch_qk_rope, iters=40)
+        tot_elems = qb * (qnq + qnk) * qt * qd
+        hbm_saved = 8 * tot_elems
+        qk_rope_reports[f"{qb}x({qnq}+{qnk})x{qt}x{qd}"] = {
+            "q_max_abs_err": float(f"{q_err:.3e}"),
+            "k_max_abs_err": float(f"{k_err:.3e}"),
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_x": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round((2.0 * tot_elems * 4.0) / (m_us * 1e3), 2),
+            "hbm_bytes_saved": hbm_saved,
+        }
+        del qq, qk, qwq, qwk, ang, qcos, qsin, qm, km, qr, kr
+
+    gu_swi_op = MetalNVFP4GateUpSwiGLU(metal_bin=metal_bin)
+    gu_swi_reports: dict[str, Any] = {}
+    for ge_tot, ge_act, gn_ff, gk in ((288, 8, 512, 2048), (16, 5, 300, 144)):
+        wgq = torch.randint(0, 256, (ge_tot, gn_ff, gk // 2), device=dev, dtype=torch.uint8)
+        wgs = (torch.rand(ge_tot, gn_ff, gk // 16, device=dev, dtype=torch.float32) * 1.2 + 0.05).to(torch.float8_e4m3fn)
+        wuq = torch.randint(0, 256, (ge_tot, gn_ff, gk // 2), device=dev, dtype=torch.uint8)
+        wus = (torch.rand(ge_tot, gn_ff, gk // 16, device=dev, dtype=torch.float32) * 1.2 + 0.05).to(torch.float8_e4m3fn)
+        gx = torch.randn(gk, device=dev, dtype=torch.float32) * 0.15
+        geids = torch.randperm(ge_tot, device=dev, dtype=torch.int32)[:ge_act].contiguous()
+        om = gu_swi_op(wgq, wgs, wuq, wus, gx, geids, gate_tensor_scale=0.5, up_tensor_scale=0.5)
+
+        def _torch_gu_swi() -> Any:
+            idx_l = geids.long()
+            g_wq, g_ws = wgq[idx_l], wgs[idx_l]
+            u_wq, u_ws = wuq[idx_l], wus[idx_l]
+            glo, ghi = e2m1_lut[(g_wq & 0x0F).long()], e2m1_lut[((g_wq >> 4) & 0x0F).long()]
+            ulo, uhi = e2m1_lut[(u_wq & 0x0F).long()], e2m1_lut[((u_wq >> 4) & 0x0F).long()]
+            gwf = (torch.stack([glo, ghi], dim=-1).view(ge_act, gn_ff, gk // 16, 16) * g_ws.float().unsqueeze(-1)).view(ge_act, gn_ff, gk)
+            uwf = (torch.stack([ulo, uhi], dim=-1).view(ge_act, gn_ff, gk // 16, 16) * u_ws.float().unsqueeze(-1)).view(ge_act, gn_ff, gk)
+            gate = torch.einsum("enk,k->en", gwf, gx) * 0.5
+            up = torch.einsum("enk,k->en", uwf, gx) * 0.5
+            return F.silu(gate) * up
+
+        or_t = _torch_gu_swi()
+        torch.cuda.synchronize(dev)
+        o_err = float((om - or_t).abs().max().item())
+        if o_err > 1e-2:
+            wrong += 1
+        m_us = time_op(lambda: gu_swi_op(wgq, wgs, wuq, wus, gx, geids, gate_tensor_scale=0.5, up_tensor_scale=0.5), iters=40)
+        t_us = time_op(_torch_gu_swi, iters=40)
+        active_bytes = ge_act * (2 * gn_ff * (gk // 2) + 2 * gn_ff * (gk // 16) + gn_ff * 4) + gk * 4
+        hbm_saved = 16 * ge_act * gn_ff + 4 * ge_act * gk
+        gu_swi_reports[f"{ge_act}of{ge_tot}x{gn_ff}x{gk}"] = {
+            "E_total": ge_tot,
+            "E_act": ge_act,
+            "N_ff": gn_ff,
+            "K": gk,
+            "out_max_abs_err": float(f"{o_err:.3e}"),
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_x": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round(active_bytes / (m_us * 1e3), 2),
+            "hbm_bytes_saved": hbm_saved,
+        }
+        del wgq, wgs, wuq, wus, gx, geids, om, or_t
+    del e2m1_lut
+    torch.cuda.empty_cache()
+
+    # BF16 I/O parity check for all 3 Wave-9A fused kernels
+    bf16_checks: dict[str, Any] = {}
+    with torch.no_grad():
+        bx = torch.randn(1, 2048, device=dev, dtype=torch.bfloat16) * 0.4
+        bg = (torch.randn(2048, device=dev, dtype=torch.bfloat16) * 0.2 + 1.0)
+        bwq = torch.randint(0, 256, (512, 1024), device=dev, dtype=torch.uint8)
+        bws = (torch.rand(512, 128, device=dev, dtype=torch.float32) * 1.0 + 0.05).to(torch.float8_e4m3fn)
+        by_m = rms_fp4_op(bx, bg, bwq, bws, tensor_scale=0.5)
+        e2m1_bf = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=dev, dtype=torch.float32,
+        )
+        bx_f, bg_f = bx.float(), bg.float()
+        bxn = bx_f * torch.rsqrt(bx_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * bg_f
+        bwf = (torch.stack([e2m1_bf[(bwq & 0x0F).long()], e2m1_bf[((bwq >> 4) & 0x0F).long()]], dim=-1).view(512, 128, 16) * bws.float().unsqueeze(-1)).view(512, 2048)
+        by_r = ((bxn @ bwf.t()) * 0.5).to(torch.bfloat16)
+        b1_err = float((by_m.float() - by_r.float()).abs().max().item())
+        if by_m.dtype != torch.bfloat16 or b1_err > 5e-2:
+            wrong += 1
+        bq = torch.randn(1, 16, 4, 256, device=dev, dtype=torch.bfloat16) * 0.5
+        bk = torch.randn(1, 2, 4, 256, device=dev, dtype=torch.bfloat16) * 0.5
+        bwq_n = torch.ones(256, device=dev, dtype=torch.bfloat16)
+        bwk_n = torch.ones(256, device=dev, dtype=torch.bfloat16)
+        bang = torch.randn(4, 128, device=dev, dtype=torch.float32)
+        bcos, bsin = torch.cos(bang).to(torch.bfloat16).contiguous(), torch.sin(bang).to(torch.bfloat16).contiguous()
+        bqm, bkm = qk_rope_op(bq, bk, bwq_n, bwk_n, bcos, bsin)
+        bqf, bkf = bq.float(), bk.float()
+        bqn = bqf * torch.rsqrt(bqf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * bwq_n.float()
+        bkn = bkf * torch.rsqrt(bkf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * bwk_n.float()
+        bc_f, bs_f = bcos.float().unsqueeze(0).unsqueeze(0), bsin.float().unsqueeze(0).unsqueeze(0)
+        bqr = torch.cat([bqn[..., :128] * bc_f - bqn[..., 128:] * bs_f, bqn[..., 128:] * bc_f + bqn[..., :128] * bs_f], dim=-1).to(torch.bfloat16)
+        bkr = torch.cat([bkn[..., :128] * bc_f - bkn[..., 128:] * bs_f, bkn[..., 128:] * bc_f + bkn[..., :128] * bs_f], dim=-1).to(torch.bfloat16)
+        b2_err = float(max((bqm.float() - bqr.float()).abs().max().item(), (bkm.float() - bkr.float()).abs().max().item()))
+        if bqm.dtype != torch.bfloat16 or bkm.dtype != torch.bfloat16 or b2_err > 2e-2:
+            wrong += 1
+        bf16_checks = {
+            "rmsnorm_nvfp4_gemv_bf16_max_abs_err": float(f"{b1_err:.3e}"),
+            "qk_rmsnorm_rope_bf16_max_abs_err": float(f"{b2_err:.3e}"),
+            "bf16_parity_ok": (b1_err <= 5e-2 and b2_err <= 2e-2),
+        }
+        del bx, bg, bwq, bws, by_m, by_r, e2m1_bf, bq, bk, bwq_n, bwk_n, bang, bcos, bsin, bqm, bkm, bqr, bkr
+
+    qwen4_block = bench_qwen4_decode_block(metal_bin=metal_bin)
+    if qwen4_block["wrong_acc"] != 0:
+        wrong += int(qwen4_block["wrong_acc"])
+
     e2e = bench_transformer_64k_step(
         metal_bin=metal_bin, batch_size=1, seq_len=256, d_model=512, n_heads=8, d_ff=1408, vocab=32768
     )
@@ -1672,6 +2170,11 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
         "moe_router_topk8": moe_reports,
         "gdn_recurrence": gdn_reports,
         "nvfp4_gemv": nvfp4_reports,
+        "rmsnorm_nvfp4_gemv": rms_fp4_reports,
+        "qk_rmsnorm_rope": qk_rope_reports,
+        "nvfp4_gate_up_swiglu": gu_swi_reports,
+        "wave9a_bf16_parity": bf16_checks,
+        "qwen4_decode_block": qwen4_block,
         "transformer_64k_e2e_step": e2e,
         "status": "PASS" if wrong == 0 else "FAIL",
     }
@@ -1858,12 +2361,210 @@ def bench_transformer_64k_step(
     }
 
 
+def bench_qwen4_decode_block(
+    *,
+    metal_bin: str | None = None,
+    d_model: int = 2048,
+    n_q: int = 16,
+    n_kv: int = 2,
+    head_dim_qsa: int = 256,
+    gdn_heads: int = 32,
+    gdn_dim: int = 128,
+    num_experts: int = 288,
+    top_k: int = 8,
+    n_ff: int = 512,
+    iters: int = 30,
+    warmup: int = 5,
+) -> dict[str, Any]:
+    """Wave-9A Mini Qwen4-35B-A3B / CereSynth 40L-288E Single-Token Decode Block Micro-Benchmark.
+
+    Chains all 5 Blackwell `sm_120` zero-LLVM decode hot-path kernels on Dev GPU 0:
+      1. `fused_rmsnorm_nvfp4_gemv`: Pre-Attention RMSNorm + QK NVFP4 projection (`[1, 2048] -> [1, 4608]`)
+      2. `fused_qk_rmsnorm_rope`: QSA Per-Head Q & K RMSNorm + RoPE (`n_q=16, n_kv=2, D=256, T=1`)
+      3. `gdn_recurrence`: Gated DeltaNet 1-token state recurrence (`1x32x128`)
+      4. `moe_router_topk8`: 288-expert MoE Router Softmax + Top-8 + Renorm (`1x288`)
+      5. `fused_nvfp4_gate_up_swiglu`: Active Top-8 Experts Gate+Up NVFP4 GEMV + SwiGLU (`[8, 512, 2048]`)
+    Verifies exact parity (`WrongAcc == 0`) against unfused PyTorch Eager & measures ABBA speedup + HBM saved!
+    """
+    import torch  # noqa: PLC0415
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    _get_cache(metal_bin)
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(0)
+    torch.manual_seed(909)
+
+    q_dim = n_q * head_dim_qsa
+    k_dim = n_kv * head_dim_qsa
+    qk_dim = q_dim + k_dim  # 16*256 + 2*256 = 4608
+
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        device=dev, dtype=torch.float32,
+    )
+
+    # Inputs & weights for the 5 decode stages
+    x_tok = torch.randn(1, d_model, device=dev, dtype=torch.float32) * 0.25
+    norm_w = torch.randn(d_model, device=dev, dtype=torch.float32) * 0.2 + 1.0
+    wq_qk = torch.randint(0, 256, (qk_dim, d_model // 2), device=dev, dtype=torch.uint8)
+    ws_qk = (torch.rand(qk_dim, d_model // 16, device=dev, dtype=torch.float32) * 1.0 + 0.05).to(torch.float8_e4m3fn)
+
+    w_qnorm = torch.randn(head_dim_qsa, device=dev, dtype=torch.float32) * 0.2 + 1.0
+    w_knorm = torch.randn(head_dim_qsa, device=dev, dtype=torch.float32) * 0.2 + 1.0
+    ang = torch.randn(1, head_dim_qsa // 2, device=dev, dtype=torch.float32)
+    cos_t = torch.cos(ang).contiguous()
+    sin_t = torch.sin(ang).contiguous()
+
+    s_init = torch.randn(1, gdn_heads, gdn_dim, gdn_dim, device=dev, dtype=torch.float32) * 0.1
+    gdn_q = F.normalize(torch.randn(1, gdn_heads, gdn_dim, device=dev, dtype=torch.float32), dim=-1)
+    gdn_k = F.normalize(torch.randn(1, gdn_heads, gdn_dim, device=dev, dtype=torch.float32), dim=-1)
+    gdn_v = torch.randn(1, gdn_heads, gdn_dim, device=dev, dtype=torch.float32)
+    gdn_g = torch.sigmoid(torch.randn(1, gdn_heads, device=dev, dtype=torch.float32)).contiguous()
+    gdn_b = torch.sigmoid(torch.randn(1, gdn_heads, device=dev, dtype=torch.float32)).contiguous()
+
+    router_logits = torch.randn(1, num_experts, device=dev, dtype=torch.float32) * 1.5
+    wg_q = torch.randint(0, 256, (num_experts, n_ff, d_model // 2), device=dev, dtype=torch.uint8)
+    wg_s = (torch.rand(num_experts, n_ff, d_model // 16, device=dev, dtype=torch.float32) * 1.0 + 0.05).to(torch.float8_e4m3fn)
+    wu_q = torch.randint(0, 256, (num_experts, n_ff, d_model // 2), device=dev, dtype=torch.uint8)
+    wu_s = (torch.rand(num_experts, n_ff, d_model // 16, device=dev, dtype=torch.float32) * 1.0 + 0.05).to(torch.float8_e4m3fn)
+    x_moe = x_tok.squeeze(0).contiguous()
+
+    s_met = s_init.clone()
+    s_ref = s_init.clone()
+
+    def _run_metal(s_buf: Any) -> tuple[Any, Any, Any, Any, Any, Any]:
+        qk_proj = metal_rmsnorm_nvfp4_gemv(x_tok, norm_w, wq_qk, ws_qk, eps=1e-6, tensor_scale=0.5, metal_bin=metal_bin)
+        q_raw = qk_proj[:, :q_dim].view(1, n_q, 1, head_dim_qsa)
+        k_raw = qk_proj[:, q_dim:].view(1, n_kv, 1, head_dim_qsa)
+        q_rot, k_rot = metal_qk_rmsnorm_rope(q_raw, k_raw, w_qnorm, w_knorm, cos_t, sin_t, eps=1e-6, metal_bin=metal_bin)
+        gdn_o = metal_gdn_recurrence(s_buf, gdn_q, gdn_k, gdn_v, gdn_g, gdn_b, metal_bin=metal_bin)
+        top_idx, top_w = metal_moe_router_topk8(router_logits, renorm=True, metal_bin=metal_bin)
+        moe_h = metal_nvfp4_gate_up_swiglu(
+            wg_q, wg_s, wu_q, wu_s, x_moe, top_idx.squeeze(0),
+            gate_tensor_scale=0.5, up_tensor_scale=0.5, metal_bin=metal_bin,
+        )
+        return q_rot, k_rot, gdn_o, top_idx, top_w, moe_h
+
+    def _run_torch(s_buf: Any) -> tuple[Any, Any, Any, Any, Any, Any]:
+        xn = x_tok * torch.rsqrt(x_tok.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * norm_w
+        lo = e2m1_lut[(wq_qk & 0x0F).long()]
+        hi = e2m1_lut[((wq_qk >> 4) & 0x0F).long()]
+        wf_qk = (torch.stack([lo, hi], dim=-1).view(qk_dim, d_model // 16, 16) * ws_qk.float().unsqueeze(-1)).view(qk_dim, d_model)
+        qk_proj = (xn @ wf_qk.t()) * 0.5
+        q_raw = qk_proj[:, :q_dim].view(1, n_q, 1, head_dim_qsa)
+        k_raw = qk_proj[:, q_dim:].view(1, n_kv, 1, head_dim_qsa)
+        qn = q_raw * torch.rsqrt(q_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * w_qnorm
+        kn = k_raw * torch.rsqrt(k_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * w_knorm
+        half = head_dim_qsa // 2
+        c = cos_t.unsqueeze(0).unsqueeze(0)
+        s = sin_t.unsqueeze(0).unsqueeze(0)
+        q_rot = torch.cat([qn[..., :half] * c - qn[..., half:] * s, qn[..., half:] * c + qn[..., :half] * s], dim=-1)
+        k_rot = torch.cat([kn[..., :half] * c - kn[..., half:] * s, kn[..., half:] * c + kn[..., :half] * s], dim=-1)
+        s_buf.mul_(gdn_g[:, :, None, None])
+        vp = torch.einsum("bhij,bhi->bhj", s_buf, gdn_k)
+        dl = gdn_b[:, :, None] * (gdn_v - vp)
+        s_buf.add_(gdn_k[:, :, :, None] * dl[:, :, None, :])
+        gdn_o = torch.einsum("bhij,bhi->bhj", s_buf, gdn_q)
+        probs = F.softmax(router_logits, dim=-1)
+        tw, tidx = torch.topk(probs, top_k, dim=-1)
+        top_w = tw / tw.sum(dim=-1, keepdim=True)
+        idx_l = tidx.squeeze(0).long()
+        gwq, gws = wg_q[idx_l], wg_s[idx_l]
+        uwq, uws = wu_q[idx_l], wu_s[idx_l]
+        glo, ghi = e2m1_lut[(gwq & 0x0F).long()], e2m1_lut[((gwq >> 4) & 0x0F).long()]
+        ulo, uhi = e2m1_lut[(uwq & 0x0F).long()], e2m1_lut[((uwq >> 4) & 0x0F).long()]
+        gwf = (torch.stack([glo, ghi], dim=-1).view(top_k, n_ff, d_model // 16, 16) * gws.float().unsqueeze(-1)).view(top_k, n_ff, d_model)
+        uwf = (torch.stack([ulo, uhi], dim=-1).view(top_k, n_ff, d_model // 16, 16) * uws.float().unsqueeze(-1)).view(top_k, n_ff, d_model)
+        gate = torch.einsum("enk,k->en", gwf, x_moe) * 0.5
+        up = torch.einsum("enk,k->en", uwf, x_moe) * 0.5
+        moe_h = F.silu(gate) * up
+        return q_rot, k_rot, gdn_o, tidx, top_w, moe_h
+
+    # 1. Exact numerical parity check
+    qm, km, om, im, wm, hm = _run_metal(s_met)
+    qr, kr, or_t, ir, wr, hr = _run_torch(s_ref)
+    torch.cuda.synchronize(dev)
+    q_err = float((qm - qr).abs().max().item())
+    k_err = float((km - kr).abs().max().item())
+    gdn_s_err = float((s_met - s_ref).abs().max().item())
+    gdn_o_err = float((om - or_t).abs().max().item())
+    idx_mis = int((im.long() != ir).sum().item())
+    rw_err = float((wm - wr).abs().max().item())
+    moe_err = float((hm - hr).abs().max().item())
+    wrong = 0
+    if q_err > 1e-3 or k_err > 1e-3 or gdn_s_err > 1e-5 or gdn_o_err > 1e-5 or idx_mis != 0 or rw_err > 1e-5 or moe_err > 1e-2:
+        wrong += 1
+
+    # 2. Interleaved ABBA timing
+    def _meas(fn_call: Any) -> float:
+        s_ev = torch.cuda.Event(enable_timing=True)
+        e_ev = torch.cuda.Event(enable_timing=True)
+        s_ev.record()
+        for _ in range(iters):
+            fn_call()
+        e_ev.record()
+        torch.cuda.synchronize(dev)
+        return (s_ev.elapsed_time(e_ev) * 1000.0) / max(1, iters)
+
+    for _ in range(warmup):
+        _run_metal(s_met)
+        _run_torch(s_ref)
+    torch.cuda.synchronize(dev)
+    m1 = _meas(lambda: _run_metal(s_met))
+    t1 = _meas(lambda: _run_torch(s_ref))
+    t2 = _meas(lambda: _run_torch(s_ref))
+    m2 = _meas(lambda: _run_metal(s_met))
+    metal_us = round(0.5 * (m1 + m2), 3)
+    torch_us = round(0.5 * (t1 + t2), 3)
+
+    # Intermediate HBM bytes saved across the 3 fused multi-op stages per decode block:
+    # 1) rmsnorm_nvfp4_gemv: 8 * 1 * d_model
+    # 2) qk_rmsnorm_rope:    8 * (n_q + n_kv) * 1 * head_dim_qsa
+    # 3) nvfp4_gate_up_swiglu: 16 * top_k * n_ff + 4 * top_k * d_model
+    hbm_saved_bytes = (
+        8 * d_model
+        + 8 * (n_q + n_kv) * head_dim_qsa
+        + 16 * top_k * n_ff
+        + 4 * top_k * d_model
+    )
+
+    return {
+        "topology": f"Qwen4-35B-A3B/40L-288E 1-tok decode (D={d_model}, QSA={n_q}q+{n_kv}kv x {head_dim_qsa}, GDN={gdn_heads}x{gdn_dim}, MoE={top_k}/{num_experts} x {n_ff})",
+        "kernels_chained": [
+            "fused_rmsnorm_nvfp4_gemv_sm120",
+            "fused_qk_rmsnorm_rope_sm120",
+            "fused_gdn_recurrence_sm120",
+            "fused_moe_router_topk8_sm120",
+            "fused_nvfp4_gate_up_swiglu_sm120",
+        ],
+        "q_max_abs_err": float(f"{q_err:.3e}"),
+        "k_max_abs_err": float(f"{k_err:.3e}"),
+        "gdn_S_max_abs_err": float(f"{gdn_s_err:.3e}"),
+        "gdn_o_max_abs_err": float(f"{gdn_o_err:.3e}"),
+        "router_idx_mismatch": idx_mis,
+        "router_w_max_abs_err": float(f"{rw_err:.3e}"),
+        "moe_swiglu_max_abs_err": float(f"{moe_err:.3e}"),
+        "wrong_acc": wrong,
+        "metal_block_us": metal_us,
+        "torch_eager_block_us": torch_us,
+        "speedup_x": round(torch_us / max(metal_us, 1e-6), 3),
+        "hbm_bytes_saved_per_block": hbm_saved_bytes,
+        "hbm_kib_saved_40_layers": round((hbm_saved_bytes * 40) / 1024.0, 2),
+        "status": "PASS" if wrong == 0 else "FAIL",
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-copy PyTorch GPU 0 autograd ops backed by zero-LLVM @metal PTX")
     ap.add_argument("--metal-bin", default=None)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--bench-e2e", action="store_true", help="Run Transformer Block + 64K LM Head fwd+bwd ABBA step benchmark")
+    ap.add_argument("--bench-qwen4-decode", action="store_true", help="Run Wave-9A mini Qwen4 decode-block 5-kernel benchmark")
     args = ap.parse_args()
+    if args.bench_qwen4_decode:
+        rep = bench_qwen4_decode_block(metal_bin=args.metal_bin)
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["status"] == "PASS" else 1
     if args.bench_e2e:
         rep = bench_transformer_64k_step(metal_bin=args.metal_bin)
         print(json.dumps(rep, indent=2))

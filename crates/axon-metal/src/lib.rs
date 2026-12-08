@@ -743,5 +743,30 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
         for tok in ["s_e2m1[16]", "ld.global.v4.u32", "cvt.rn.f16x2.e4m3x2", "L_V4_LOOP:", "L_G16_LOOP:"] {
             assert!(fp4.ptx_text.contains(tok), "nvfp4_gemv missing `{tok}`");
         }
+        // Wave-9A Qwen4 & 288E multi-op fused zero-LLVM kernels (20/20 sweep)
+        let rms_fp4 = emit_sm120_ai_kernel_ptx("rmsnorm_nvfp4_gemv", 4, 1).expect("emit rmsnorm_nvfp4_gemv");
+        assert_eq!(rms_fp4.kernels, vec!["fused_rmsnorm_nvfp4_gemv_sm120".to_string()]);
+        assert!(rms_fp4.external_tools_invoked.is_empty());
+        assert_eq!(rms_fp4.target, "sm_120");
+        assert_eq!(rms_fp4.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_rmsnorm_nvfp4_gemv", 4, 1).unwrap().ptx_sha256);
+        for tok in [".version 8.7", ".target sm_120", "s_e2m1[16]", "s_x[4096]", "rsqrt.approx.f32", "cvt.rn.f16x2.e4m3x2", "ld.shared.v4.f32", "L_SMEM_V4_LOOP:", "L_GLOB_PATH:"] {
+            assert!(rms_fp4.ptx_text.contains(tok), "rmsnorm_nvfp4_gemv missing `{tok}`");
+        }
+        let qk_rope = emit_sm120_ai_kernel_ptx("qk_rmsnorm_rope", 4, 1).expect("emit qk_rmsnorm_rope");
+        assert_eq!(qk_rope.kernels, vec!["fused_qk_rmsnorm_rope_sm120".to_string()]);
+        assert!(qk_rope.external_tools_invoked.is_empty());
+        assert_eq!(qk_rope.target, "sm_120");
+        assert_eq!(qk_rope.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_qk_rmsnorm_rope", 4, 1).unwrap().ptx_sha256);
+        for tok in [".version 8.7", ".target sm_120", "L_D256:", "L_D128:", "L_GENERIC:", "ld.global.v4.f32", "ld.global.v2.f32", "shfl.sync.bfly.b32", "rsqrt.approx.f32"] {
+            assert!(qk_rope.ptx_text.contains(tok), "qk_rmsnorm_rope missing `{tok}`");
+        }
+        let gu_swi = emit_sm120_ai_kernel_ptx("nvfp4_gate_up_swiglu", 4, 1).expect("emit nvfp4_gate_up_swiglu");
+        assert_eq!(gu_swi.kernels, vec!["fused_nvfp4_gate_up_swiglu_sm120".to_string()]);
+        assert!(gu_swi.external_tools_invoked.is_empty());
+        assert_eq!(gu_swi.target, "sm_120");
+        assert_eq!(gu_swi.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_nvfp4_gate_up_swiglu", 4, 1).unwrap().ptx_sha256);
+        for tok in [".version 8.7", ".target sm_120", "s_e2m1[16]", "s_x[4096]", "cvt.rn.f16x2.e4m3x2", "ex2.approx.f32", "rcp.approx.f32", "L_SMEM_V4_LOOP:", "L_GLOB_PATH:"] {
+            assert!(gu_swi.ptx_text.contains(tok), "nvfp4_gate_up_swiglu missing `{tok}`");
+        }
     }
 }
