@@ -171,6 +171,21 @@ def _merge_verified_into_intake(
     return {"added": added, "skipped_holdout": skipped_holdout, "skipped_duplicate": skipped_dup}
 
 
+def _cere_nightly_gpu_active() -> bool:
+    """Return True if `cere-nightly-gpu.service` is currently active/activating on GPU 0."""
+    try:
+        p = subprocess.run(
+            ["systemctl", "is-active", "cere-nightly-gpu.service"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return p.stdout.strip() in ("active", "activating")
+    except Exception:
+        return False
+
+
 def run_cycle(
     *,
     state_dir: Path = DEFAULT_STATE_DIR,
@@ -185,12 +200,20 @@ def run_cycle(
     # Cycle-seeded parametric rotation across all 10 non-holdout tasks so every hourly run harvests fresh pairs
     cycle_seed = int(now_dt.timestamp() // 60) % 100_000 + 1
 
+    gpu0_deferred_reason: str | None = None
+    effective_live_gpu0 = bool(live_gpu0)
+    effective_live_llm = bool(use_live_llm)
+    if (effective_live_gpu0 or effective_live_llm) and _cere_nightly_gpu_active():
+        gpu0_deferred_reason = "cere_nightly_gpu_active"
+        effective_live_gpu0 = False
+        effective_live_llm = False
+
     with tempfile.TemporaryDirectory(prefix="metal_cycle_") as td:
         sp = metal_llm_selfplay.run_selfplay(
             out_dir=Path(td),
-            use_live_llm=use_live_llm,
+            use_live_llm=effective_live_llm,
             seed=cycle_seed,
-            live_gpu0=live_gpu0,
+            live_gpu0=effective_live_gpu0,
             trigger_weightlab=False,
         )
         intake_merge = (
@@ -199,17 +222,17 @@ def run_cycle(
             else {"added": 0, "skipped_holdout": 0, "skipped_duplicate": 0}
         )
 
-    gpu0_rep = evolve_gpu0.run_evolve_gpu0(out_dpo_jsonl=str(state_dir / "gpu0_dpo_pairs.jsonl")) if live_gpu0 else None
+    gpu0_rep = evolve_gpu0.run_evolve_gpu0(out_dpo_jsonl=str(state_dir / "gpu0_dpo_pairs.jsonl")) if effective_live_gpu0 else None
     promo_rep = metal_autopromote.run_autopromote(
         rounds=3,
         bench_iters=15_000,
         out_receipt=state_dir / "latest_promotion_receipt.json",
     )
-    sm_step = _bench_smallmodel_gpu0_step(iters=8) if live_gpu0 else {"available": False}
+    sm_step = _bench_smallmodel_gpu0_step(iters=8) if effective_live_gpu0 else {"available": False, "deferred_reason": gpu0_deferred_reason}
     holdout_v4 = (
-        metal_llm_selfplay.run_holdout_v4_from_scratch(live_gpu0=live_gpu0)
-        if use_live_llm
-        else {"count": 0, "passed_count": 0, "pass_at_1": None, "mean_reward": None, "tasks": []}
+        metal_llm_selfplay.run_holdout_v4_from_scratch(live_gpu0=effective_live_gpu0)
+        if effective_live_llm
+        else {"count": 0, "passed_count": 0, "pass_at_1": None, "mean_reward": None, "tasks": [], "deferred_reason": gpu0_deferred_reason}
     )
 
     # Separate held-out MetalGym v3 metrics from train tasks for honest 24-72h compounding tracking
@@ -236,6 +259,7 @@ def run_cycle(
         "cycle_id": cycle_id,
         "ts_utc": ts_utc,
         "gpu1_untouched": True,
+        "gpu0_deferred_reason": gpu0_deferred_reason,
         "wrong_acc": wrong_acc,
         "selfplay": {
             "episodes_run": sp.get("episodes_run"),

@@ -1684,11 +1684,15 @@ def make_handler(state: WarmWeightLabState):
 
         def _send(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                # Client timed out or closed the socket before reading the reply.
+                return
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[warm-weightlab] {self.address_string()} - {fmt % args}\n")
