@@ -26,20 +26,93 @@ fn is_rust_ident(s: &str) -> bool {
             .all(|&b| RUST_IDENT_CONT[b as usize] != 0)
 }
 
-fn strip_rust_comments(src: &str) -> Cow<'_, str> {
-    let bytes = src.as_bytes();
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_find_any(bytes: &[u8], start: usize, a: u8, b: u8, c: u8) -> usize {
+    use std::arch::x86_64::*;
     let len = bytes.len();
-    let mut i = 0usize;
-
-    // Fast path: scan for first comment start (`//` or `/*`) without allocating.
-    while i + 1 < len {
-        if bytes[i] == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
-            break;
+    let va = _mm256_set1_epi8(a as i8);
+    let vb = _mm256_set1_epi8(b as i8);
+    let vc = _mm256_set1_epi8(c as i8);
+    let mut i = start;
+    while i + 32 <= len {
+        // SAFETY: chunk fully inside the slice bounds.
+        let chunk = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i) };
+        let eqa = _mm256_cmpeq_epi8(chunk, va);
+        let eqb = _mm256_cmpeq_epi8(chunk, vb);
+        let eqc = _mm256_cmpeq_epi8(chunk, vc);
+        let m =
+            _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(eqa, eqb), eqc)) as u32;
+        if m != 0 {
+            return i + m.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    while i < len {
+        if bytes[i] == a || bytes[i] == b || bytes[i] == c {
+            return i;
         }
         i += 1;
     }
-    if i + 1 >= len {
-        return Cow::Borrowed(src);
+    len
+}
+
+/// SWAR/AVX2-accelerated finding of the next comment-relevant byte (`/`, `*`, or `\n`).
+/// Falls back to the 8-byte SWAR `swar_find_byte` scanning on non-x86_64 or non-AVX2 hosts.
+#[inline]
+fn find_comment_stop(bytes: &[u8], start: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_find_any(bytes, start, b'/', b'*', b'\n') };
+        }
+    }
+    // SWAR fallback (8 bytes at a time), still far above byte-by-byte scanning.
+    let len = bytes.len();
+    let mut i = start;
+    let end8 = len & !7usize;
+    while i + 8 <= end8 {
+        // SAFETY: i + 8 <= len
+        let word = u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(i) as *const [u8; 8]) });
+        let splat = 0x0101_0101_0101_0101u64;
+        let one = 0x0101_0101_0101_0101u64;
+        let hi = 0x8080_8080_8080_8080u64;
+        let match_mask = |byte: u8| -> u64 {
+            let x = word ^ (byte as u64).wrapping_mul(splat);
+            x.wrapping_sub(one) & !x & hi
+        };
+        let m = match_mask(b'/') | match_mask(b'*') | match_mask(b'\n');
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < len {
+        if bytes[i] == b'/' || bytes[i] == b'*' || bytes[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+fn strip_rust_comments(src: &str) -> Cow<'_, str> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+
+    // Fast path: jump straight to the first comment start (`//` or `/*`) using
+    // SWAR scanning for `/`, with zero allocation when no comment exists.
+    let mut i = 0usize;
+    loop {
+        let slash = crate::tier3c2_protocol_fastpath::swar_find_byte(bytes, i, b'/');
+        if slash + 1 >= len {
+            return Cow::Borrowed(src);
+        }
+        if bytes[slash + 1] == b'/' || bytes[slash + 1] == b'*' {
+            i = slash;
+            break;
+        }
+        i = slash + 1;
     }
 
     let mut out = String::with_capacity(len);
@@ -47,44 +120,58 @@ fn strip_rust_comments(src: &str) -> Cow<'_, str> {
     let mut chunk_start = i;
 
     while i < len {
-        if bytes[i] == b'/' && i + 1 < len {
-            let next = bytes[i + 1];
-            if next == b'/' {
-                if chunk_start < i {
-                    out.push_str(&src[chunk_start..i]);
-                }
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                chunk_start = i;
-                continue;
-            }
-            if next == b'*' {
-                if chunk_start < i {
-                    out.push_str(&src[chunk_start..i]);
-                }
-                i += 2;
-                let mut depth = 1usize;
-                while i + 1 < len && depth > 0 {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        if bytes[i] == b'\n' {
-                            out.push('\n');
-                        }
-                        i += 1;
-                    }
-                }
-                chunk_start = i;
-                continue;
-            }
+        let slash = crate::tier3c2_protocol_fastpath::swar_find_byte(bytes, i, b'/');
+        if slash + 1 >= len {
+            break;
         }
-        i += 1;
+        let next = bytes[slash + 1];
+        if next == b'/' {
+            if chunk_start < slash {
+                out.push_str(&src[chunk_start..slash]);
+            }
+            let nl = crate::tier3c2_protocol_fastpath::swar_find_byte(bytes, slash + 2, b'\n');
+            i = nl.min(len);
+            chunk_start = i;
+            continue;
+        }
+        if next == b'*' {
+            if chunk_start < slash {
+                out.push_str(&src[chunk_start..slash]);
+            }
+            i = slash + 2;
+            let mut depth = 1usize;
+            // Inside a block comment: discard all text except `\n` (preserving line numbers)
+            // and track nested `/*` / `*/` pairs.
+            while i + 1 < len && depth > 0 {
+                let stop = find_comment_stop(bytes, i);
+                if stop >= len {
+                    // Matches reference `while i + 1 < len`: stops at len - 1 on unclosed comment.
+                    i = len.saturating_sub(1);
+                    break;
+                }
+                if stop + 1 >= len {
+                    // Matches reference `while i + 1 < len`: stops before trailing single byte.
+                    i = stop;
+                    break;
+                }
+                let b = bytes[stop];
+                if b == b'\n' {
+                    out.push('\n');
+                    i = stop + 1;
+                } else if b == b'/' && bytes[stop + 1] == b'*' {
+                    depth += 1;
+                    i = stop + 2;
+                } else if b == b'*' && bytes[stop + 1] == b'/' {
+                    depth -= 1;
+                    i = stop + 2;
+                } else {
+                    i = stop + 1;
+                }
+            }
+            chunk_start = i;
+            continue;
+        }
+        i = slash + 1;
     }
 
     if chunk_start < len {
@@ -859,5 +946,124 @@ fn private_helper(x: i64) -> i64 { x }
         }
         assert_eq!(count, 2 * 64 * 20);
         assert!(t0.elapsed().as_secs_f64() < 5.0);
+    }
+}
+
+#[cfg(test)]
+mod strip_rust_comments_tests {
+    use super::*;
+
+    /// Byte-exact reference implementation (the pre-SWAR semantics) used as the
+    /// differential oracle for `strip_rust_comments`.
+    fn reference_strip(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i + 1 < len {
+            if bytes[i] == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+                break;
+            }
+            i += 1;
+        }
+        if i + 1 >= len {
+            return src.to_string();
+        }
+        let mut out = String::with_capacity(len);
+        out.push_str(&src[..i]);
+        let mut chunk_start = i;
+        while i < len {
+            if bytes[i] == b'/' && i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'/' {
+                    if chunk_start < i {
+                        out.push_str(&src[chunk_start..i]);
+                    }
+                    i += 2;
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    chunk_start = i;
+                    continue;
+                }
+                if next == b'*' {
+                    if chunk_start < i {
+                        out.push_str(&src[chunk_start..i]);
+                    }
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i + 1 < len && depth > 0 {
+                        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            if bytes[i] == b'\n' {
+                                out.push('\n');
+                            }
+                            i += 1;
+                        }
+                    }
+                    chunk_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if chunk_start < len {
+            out.push_str(&src[chunk_start..len]);
+        }
+        out
+    }
+
+    fn check(src: &str) {
+        let got = strip_rust_comments(src);
+        let want = reference_strip(src);
+        assert_eq!(&*got, want.as_str(), "mismatch for input: {src:?}");
+    }
+
+    #[test]
+    fn test_differential_against_reference() {
+        check("no comments here");
+        check("// line comment\nlet x = 1;");
+        check("/* block */ code");
+        check("a /* nested /* deeper */ still */ b");
+        check("/* trailing");
+        check("/*\nkeep newlines\n*/x");
+        check("x //\ny");
+        check("//");
+        check("/*/");
+        check("/**/x");
+        check("/*/y*/z");
+        check("let u = a / b / c; // div");
+        check("let m = /* inline */ x * y;");
+        check("/* lone * star */ ok");
+        check("/* lone / slash */ ok");
+        check("a / * b /* c */ d");
+        // Fast path only (no comment start at all)
+        check(&"x".repeat(1000));
+        // 32KB comment-free buffer
+        check(&("fn f() { let a = 1; }\n".repeat(1400)));
+        // 32KB+ buffer with comments near the end
+        let mut big = "let s = 0;\n".repeat(1400);
+        big.push_str("// tail comment\nlet t = 1;\n/* tail block */\n");
+        check(&big);
+    }
+
+    #[test]
+    fn test_no_comment_borrows() {
+        let src = "fn main() {}\n";
+        let out = strip_rust_comments(src);
+        assert!(matches!(out, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_strip_semantics_smoke() {
+        let src = "#[no_mangle] pub extern \"C\" fn add(a: i64, b: i64) -> i64 { /* body */ a + b }";
+        let stripped = strip_rust_comments(src);
+        let sigs = parse_rust_signatures(&stripped).expect("parse signatures");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].name, "add");
     }
 }

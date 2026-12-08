@@ -259,6 +259,210 @@ pub fn write_static_elf64(
     })
 }
 
+/// Emit a System V x86-64 relocatable ELF64 object file (`.o`, `ET_REL`) in memory.
+///
+/// Layout: 6 sections — `0: SHT_NULL`, `1: .text` (SHT_PROGBITS, `art.code`),
+/// `2: .note.GNU-stack` (empty, SHF_NONE), `3: .symtab` (SHT_SYMTAB, one `STB_GLOBAL|STT_FUNC`
+/// symbol per `art.symbols` entry sorted by offset), `4: .strtab`, `5: .shstrtab`.
+/// Section data is cleanly padded: 16-byte aligned `.text`, 8-byte aligned `.symtab`
+/// and section header table.
+pub fn build_relocatable_elf64_obj_bytes(art: &NativeX86Artifact) -> Result<Vec<u8>> {
+    // Symbols sorted by code offset, descending ties by name for determinism.
+    let mut syms: Vec<(&String, &usize)> = art.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, off) in &syms {
+        if **off >= art.code.len() {
+            return Err(PolyglotError::LinkError(format!(
+                "zero-legacy ELF64 .o emitter: symbol '{name}' offset {off} >= code len {}",
+                art.code.len()
+            )));
+        }
+    }
+
+    // --- Section name strings (.shstrtab): leading '\0' + null-terminated names ---
+    let mut shstr = vec![0u8];
+    macro_rules! push_name {
+        ($name:expr) => {
+            shstr.extend_from_slice($name.as_bytes());
+            shstr.push(0);
+        };
+    }
+    let off_text = shstr.len();
+    push_name!(".text");
+    let off_gnu_stack = shstr.len();
+    push_name!(".note.GNU-stack");
+    let off_symtab = shstr.len();
+    push_name!(".symtab");
+    let off_strtab = shstr.len();
+    push_name!(".strtab");
+    let off_shstrtab = shstr.len();
+    push_name!(".shstrtab");
+
+    // --- Symbol table strings (.strtab): leading '\0' + null-terminated symbol names ---
+    let mut strtab = vec![0u8];
+    let mut name_offs: Vec<u32> = Vec::with_capacity(syms.len());
+    for (name, _) in &syms {
+        name_offs.push(strtab.len() as u32);
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+    }
+
+    // Symbol table data: null symbol + one ELF64 Sym (24 bytes) per symbol.
+    let symtab_size = 24 * (syms.len() + 1); // 1 null symbol + 1 per symbol
+
+    // --- File layout ---
+    // Offsets: [ELF header 64][pad to 16][.text][pad to 16]
+    //          [.note.GNU-stack (0 bytes)][pad to 8][.symtab][strtab][shstrtab]
+    //          [pad to 8][section header table 6 * 64]
+    const EH: usize = ELF64_EHDR_SIZE;
+    let text_off = EH;
+    let text_end = text_off + art.code.len();
+    let gnu_stack_off = align_up(text_end, 16); // .note.GNU-stack is empty; zero bytes emitted
+    let symtab_off = align_up(gnu_stack_off, 8);
+    let strtab_off = symtab_off + symtab_size;
+    let shstrtab_off = strtab_off + strtab.len();
+    let shoff = align_up(shstrtab_off + shstr.len(), 8);
+    let total = shoff + 6 * 64;
+
+    let mut elf = Vec::with_capacity(total);
+
+    // --- ELF64 Header (64 bytes) ---
+    elf.extend_from_slice(&[
+        0x7F, b'E', b'L', b'F', // e_ident[0..4] magic
+        2,    // EI_CLASS = ELFCLASS64
+        1,    // EI_DATA = ELFDATA2LSB
+        1,    // EI_VERSION = EV_CURRENT
+        0,    // EI_OSABI = ELFOSABI_NONE (SysV)
+        0, 0, 0, 0, 0, 0, 0, 0, // padding
+    ]);
+    elf.extend_from_slice(&1u16.to_le_bytes()); // e_type = ET_REL
+    elf.extend_from_slice(&62u16.to_le_bytes()); // e_machine = EM_X86_64
+    elf.extend_from_slice(&1u32.to_le_bytes()); // e_version = 1
+    elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry = 0 (relocatable)
+    elf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff = 0 (no program headers)
+    elf.extend_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+    elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags = 0
+    elf.extend_from_slice(&(EH as u16).to_le_bytes()); // e_ehsize = 64
+    elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize = 0
+    elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum = 0
+    elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+    elf.extend_from_slice(&6u16.to_le_bytes()); // e_shnum = 6
+    elf.extend_from_slice(&5u16.to_le_bytes()); // e_shstrndx = 5
+    debug_assert_eq!(elf.len(), EH);
+
+    // Pad 64 -> 128 for 16-byte-aligned .text
+    while elf.len() < text_off {
+        elf.push(0);
+    }
+    // --- Section 1: .text ---
+    elf.extend_from_slice(&art.code);
+    while elf.len() < gnu_stack_off {
+        elf.push(0);
+    }
+    // --- Section 2: .note.GNU-stack (zero bytes, size 0) ---
+    debug_assert_eq!(elf.len(), gnu_stack_off);
+    while elf.len() < symtab_off {
+        elf.push(0);
+    }
+    // --- Section 3: .symtab ---
+    debug_assert_eq!(elf.len(), symtab_off);
+    // Null symbol
+    elf.resize(symtab_off + 24, 0);
+    for (i, (_, off)) in syms.iter().enumerate() {
+        let st_size: u64 = if i + 1 < syms.len() {
+            (*syms[i + 1].1 - **off) as u64
+        } else {
+            (art.code.len() - **off) as u64
+        };
+        elf.extend_from_slice(&name_offs[i].to_le_bytes()); // st_name (4 bytes)
+        elf.extend_from_slice(&[0x12]);                     // st_info = STB_GLOBAL(1) << 4 | STT_FUNC(2)
+        elf.extend_from_slice(&[0x00]);                     // st_other = 0 (STV_DEFAULT), 1 byte
+        elf.extend_from_slice(&1u16.to_le_bytes());         // st_shndx = 1 (.text)
+        elf.extend_from_slice(&(**off as u64).to_le_bytes()); // st_value = offset
+        elf.extend_from_slice(&st_size.to_le_bytes());      // st_size
+        debug_assert_eq!(elf.len(), symtab_off + 24 * (i + 2));
+    }
+    // --- Section 4: .strtab ---
+    debug_assert_eq!(elf.len(), strtab_off);
+    elf.extend_from_slice(&strtab);
+    // --- Section 5: .shstrtab ---
+    debug_assert_eq!(elf.len(), shstrtab_off);
+    elf.extend_from_slice(&shstr);
+    // Pad to 8-byte-aligned section header table
+    while elf.len() < shoff {
+        elf.push(0);
+    }
+    debug_assert_eq!(elf.len(), shoff);
+
+    // --- Section header table: 6 * 64 bytes ---
+    let mut sh = |sh_name: u32, sh_type: u32, sh_flags: u64, sh_addr: u64, sh_offset: u64, sh_size: u64, sh_link: u32, sh_info: u32, sh_align: u64, sh_entsize: u64| {
+        elf.extend_from_slice(&sh_name.to_le_bytes());
+        elf.extend_from_slice(&sh_type.to_le_bytes());
+        elf.extend_from_slice(&sh_flags.to_le_bytes());
+        elf.extend_from_slice(&sh_addr.to_le_bytes());
+        elf.extend_from_slice(&sh_offset.to_le_bytes());
+        elf.extend_from_slice(&sh_size.to_le_bytes());
+        elf.extend_from_slice(&sh_link.to_le_bytes());
+        elf.extend_from_slice(&sh_info.to_le_bytes());
+        elf.extend_from_slice(&sh_align.to_le_bytes());
+        elf.extend_from_slice(&sh_entsize.to_le_bytes());
+    };
+    // 0: SHT_NULL
+    sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // 1: .text — SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR (6), 16-byte align
+    sh(off_text as u32, 1, 6, 0, text_off as u64, art.code.len() as u64, 0, 0, 16, 0);
+    // 2: .note.GNU-stack — SHT_PROGBITS, no flags, empty (marks stack non-executable)
+    sh(off_gnu_stack as u32, 1, 0, 0, gnu_stack_off as u64, 0, 0, 0, 1, 0);
+    // 3: .symtab — SHT_SYMTAB, sh_link = 4 (.strtab), sh_info = 1 (first non-local index)
+    sh(off_symtab as u32, 2, 0, 0, symtab_off as u64, symtab_size as u64, 4, 1, 8, 24);
+    // 4: .strtab — SHT_STRTAB
+    sh(off_strtab as u32, 3, 0, 0, strtab_off as u64, strtab.len() as u64, 0, 0, 1, 0);
+    // 5: .shstrtab — SHT_STRTAB
+    sh(off_shstrtab as u32, 3, 0, 0, shstrtab_off as u64, shstr.len() as u64, 0, 0, 1, 0);
+    debug_assert_eq!(elf.len(), total);
+    Ok(elf)
+}
+
+#[inline]
+fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) / a * a
+}
+
+/// Write a zero-legacy relocatable ELF64 object file (`.o`) to disk and return its receipt.
+pub fn write_relocatable_elf64_obj(
+    art: &NativeX86Artifact,
+    output_path: &Path,
+) -> Result<ZeroLegacyReceipt> {
+    let t0 = Instant::now();
+    let elf = build_relocatable_elf64_obj_bytes(art)?;
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(output_path, &elf)?;
+
+    let mut sha_hex = String::with_capacity(64);
+    for b in Sha256::digest(&elf) {
+        sha_hex.push_str(&format!("{b:02x}"));
+    }
+
+    Ok(ZeroLegacyReceipt {
+        schema: "axon.zero_legacy_elf64_obj/1".into(),
+        module_name: art.module_name.clone(),
+        entry_symbol: String::new(),
+        output_path: output_path.display().to_string(),
+        elf_bytes: elf.len(),
+        elf_sha256: sha_hex,
+        code_sha256: art.code_sha256.clone(),
+        compile_us: art.compile_us,
+        link_us: t0.elapsed().as_micros() as u64,
+        opt_folds: art.opt_folds,
+        external_tools_invoked: Vec::new(),
+        dynamic_libs: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +504,60 @@ def main() -> int:
         let stdout = String::from_utf8_lossy(&run.stdout);
         // fib(15) = 610; 610 - 700 = -90 (exercises negative decimal formatting too!)
         assert_eq!(stdout.trim(), "-90");
+    }
+
+    #[test]
+    fn test_relocatable_elf64_obj_cc_link_and_run() {
+        let py = r#"
+def poly_mix(a: int, b: int) -> int:
+    return a * 7 + b * 3
+"#;
+        let m = parse_python("reloc_obj_test", py).expect("parse python");
+        let art = compile_module_to_x86_64(&m).expect("compile zero-llvm");
+        assert!(art.symbols.contains_key("poly_mix"));
+
+        let dir = std::env::temp_dir().join(format!("axon_rel_elf64_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir test dir");
+        let obj_path = dir.join("kernel.o");
+        let receipt = write_relocatable_elf64_obj(&art, &obj_path).expect("emit relocatable .o");
+        assert_eq!(receipt.schema, "axon.zero_legacy_elf64_obj/1");
+        assert!(receipt.external_tools_invoked.is_empty());
+        assert!(receipt.dynamic_libs.is_empty());
+
+        // Sanity: valid ELF64 relocatable object.
+        let raw = fs::read(&obj_path).expect("read .o");
+        assert_eq!(&raw[0..4], b"\x7fELF");
+        assert_eq!(u16::from_le_bytes([raw[16], raw[17]]), 1); // e_type = ET_REL
+        assert_eq!(u16::from_le_bytes([raw[18], raw[19]]), 62); // e_machine = EM_X86_64
+
+        // Link with a tiny C harness using the system C compiler and run it.
+        let harness = dir.join("harness.c");
+        fs::write(
+            &harness,
+            b"#include <stdio.h>\nint poly_mix(int a, int b);\nint main(void) { printf(\"%d\\n\", poly_mix(6, 9)); return 0; }\n",
+        )
+        .expect("write harness.c");
+        let bin_path = dir.join("harness_bin");
+        let link = Command::new("cc")
+            .arg("-O0")
+            .arg(&harness)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output();
+        let Ok(link) = link else { return }; // no C compiler on this host: skip link step
+        if !link.status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            panic!(
+                "cc link failed: {}",
+                String::from_utf8_lossy(&link.stderr)
+            );
+        }
+        let run = Command::new(&bin_path).output().expect("run linked binary");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(run.status.success(), "linked binary exited {:?}", run.status);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // 6 * 7 + 9 * 3 = 42 + 27 = 69
+        assert_eq!(stdout.trim(), "69");
     }
 }

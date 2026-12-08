@@ -470,6 +470,10 @@ fn collect_mutated_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
 }
 
 /// Compute immediate dominator tree children for `blocks` rooted at block 0.
+///
+/// Dominator sets are held in a flat contiguous `u64`-word bitset (`words = (n + 63) / 64`):
+/// intersection is a word-wise `&=`, set cardinality is `count_ones()`, and the fixpoint
+/// iteration performs zero per-iteration heap allocations.
 fn compute_dom_tree_children(blocks: &[SsaBlock]) -> Vec<Vec<BlockId>> {
     let n = blocks.len();
     if n == 0 {
@@ -510,46 +514,88 @@ fn compute_dom_tree_children(blocks: &[SsaBlock]) -> Vec<Vec<BlockId>> {
         }
     }
 
-    // Iterative dominator sets: dom[0] = {0}, dom[b] = {0..n} initially
-    let all_nodes: HashSet<BlockId> = (0..n).filter(|&i| reachable[i]).collect();
-    let mut dom: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
-    dom[0].insert(0);
-    for b in 1..n {
-        if reachable[b] {
-            dom[b] = all_nodes.clone();
+    // Iterative dominator sets as flat contiguous u64-word bitsets (zero per-iter heap allocs):
+    // dom[0] = {0}, dom[b] = reachable universe initially (for reachable b > 0).
+    let words = (n + 63) / 64;
+    let mut all_reachable: Vec<u64> = vec![0; words];
+    for (idx, &r) in reachable.iter().enumerate() {
+        if r {
+            all_reachable[idx / 64] |= 1u64 << (idx % 64);
         }
     }
+    let mut dom: Vec<u64> = vec![0; n * words];
+    dom[0] = 1;
+    for b in 1..n {
+        if reachable[b] {
+            dom[b * words..(b + 1) * words].copy_from_slice(&all_reachable);
+        }
+    }
+    let mut rpreds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for b in 1..n {
+        if reachable[b] {
+            rpreds[b] = preds[b].iter().copied().filter(|&p| reachable[p]).collect();
+        }
+    }
+
+    let mut new_dom: Vec<u64> = vec![0; words];
     let mut changed = true;
     while changed {
         changed = false;
         for b in 1..n {
-            if !reachable[b] {
+            if !reachable[b] || rpreds[b].is_empty() {
                 continue;
             }
-            let rpreds: Vec<BlockId> = preds[b].iter().copied().filter(|&p| reachable[p]).collect();
-            if rpreds.is_empty() {
-                continue;
+            // new_dom = dom[rpreds[0]] ∩ dom[rpreds[1]] ∩ ... , then add b
+            let p0 = rpreds[b][0];
+            new_dom.copy_from_slice(&dom[p0 * words..(p0 + 1) * words]);
+            for &p in &rpreds[b][1..] {
+                let dp = &dom[p * words..(p + 1) * words];
+                for (nw, &dw) in new_dom.iter_mut().zip(dp) {
+                    *nw &= dw;
+                }
             }
-            let mut new_dom = dom[rpreds[0]].clone();
-            for &p in &rpreds[1..] {
-                new_dom.retain(|d| dom[p].contains(d));
-            }
-            new_dom.insert(b);
-            if new_dom != dom[b] {
-                dom[b] = new_dom;
+            new_dom[b / 64] |= 1u64 << (b % 64);
+            let cur = &mut dom[b * words..(b + 1) * words];
+            if cur != new_dom.as_slice() {
+                cur.copy_from_slice(&new_dom);
                 changed = true;
             }
         }
     }
 
-    // Immediate dominator of b is the strict dominator with the largest dom-set size (dom[b].len() - 1)
+    // Precompute |dom[d]| via hardware popcount (count_ones)
+    let mut dom_len: Vec<u32> = vec![0; n];
+    for b in 0..n {
+        if reachable[b] {
+            dom_len[b] = dom[b * words..(b + 1) * words]
+                .iter()
+                .map(|&w| w.count_ones())
+                .sum();
+        }
+    }
+
+    // Immediate dominator of b is the strict dominator d ∈ dom[b] (d != b) with |dom[d]| == |dom[b]| - 1
     let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for b in 1..n {
         if !reachable[b] {
             continue;
         }
-        let target_len = dom[b].len().saturating_sub(1);
-        if let Some(&idom) = dom[b].iter().find(|&&d| d != b && dom[d].len() == target_len) {
+        let target_len = dom_len[b].saturating_sub(1);
+        let b_row = &dom[b * words..(b + 1) * words];
+        let mut idom: Option<BlockId> = None;
+        'outer: for (w_idx, &word_val) in b_row.iter().enumerate() {
+            let mut w = word_val;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                let d = w_idx * 64 + bit;
+                if d != b && d < n && dom_len[d] == target_len {
+                    idom = Some(d);
+                    break 'outer;
+                }
+                w &= w - 1;
+            }
+        }
+        if let Some(idom) = idom {
             children[idom].push(b);
         }
     }
@@ -2010,3 +2056,58 @@ def two_loops(a: list[int], b: list[int], n: int) -> int:
         assert_ne!(rec.winner_name, "bad_rejected");
     }
 }
+
+#[cfg(test)]
+mod dom_tree_tests {
+    use super::*;
+
+    fn blk(id: BlockId, term: SsaTerm) -> SsaBlock {
+        SsaBlock { id, insts: Vec::new(), term }
+    }
+
+    #[test]
+    fn test_dom_tree_diamond_and_loop() {
+        // Diamond + loop CFG rooted at block 0:
+        //   0 -> 1 (entry)
+        //   1 -> 2 / 3 (branch)          diamond join:
+        //   2 -> 4, 3 -> 4               4 -> 5 (loop header), 4 -> 8 (exit)
+        //   5 -> 6 / 7 (loop branch)     6 -> 5 (backedge), 7 -> 8
+        //   8 -> Return
+        let blocks = vec![
+            blk(0, SsaTerm::Jump(1)),
+            blk(1, SsaTerm::Branch { cond: 0, then_bb: 2, else_bb: 3 }),
+            blk(2, SsaTerm::Jump(4)),
+            blk(3, SsaTerm::Jump(4)),
+            blk(4, SsaTerm::Branch { cond: 0, then_bb: 5, else_bb: 8 }),
+            blk(5, SsaTerm::Branch { cond: 0, then_bb: 6, else_bb: 7 }),
+            blk(6, SsaTerm::Jump(5)),
+            blk(7, SsaTerm::Jump(8)),
+            blk(8, SsaTerm::Return(None)),
+        ];
+        let children = compute_dom_tree_children(&blocks);
+        // Dominator tree:
+        //   idom(1)=0, idom(2)=idom(3)=idom(4)=1, idom(5)=4,
+        //   idom(6)=idom(7)=5, idom(8)=4  (dom(8) = {0,1,4,8}, strict doms 1 and 4 both of size 3,
+        //   first in ascending scan wins — matches the original HashSet-scan output)
+        let expected = vec![
+            vec![1],   // 0
+            vec![2, 3, 4], // 1
+            vec![],    // 2
+            vec![],    // 3
+            vec![5, 8], // 4
+            vec![6, 7], // 5
+            vec![],    // 6
+            vec![],    // 7
+            vec![],    // 8
+        ];
+        assert_eq!(children, expected);
+    }
+
+    #[test]
+    fn test_dom_tree_single_and_empty() {
+        assert!(compute_dom_tree_children(&[]).is_empty());
+        let only = vec![blk(0, SsaTerm::Return(None))];
+        assert_eq!(compute_dom_tree_children(&only), vec![Vec::<BlockId>::new()]);
+    }
+}
+
