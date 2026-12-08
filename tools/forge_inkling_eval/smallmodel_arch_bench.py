@@ -260,11 +260,11 @@ PROFILES: dict[str, Profile] = {
     "smoke": Profile("smoke", n_layer=4, n_head=4, n_embd=128, seq_len=128, vocab_size=256,
                      batch_size=4, steps=8, target_val_loss=4.5),
     "scale-15m": Profile("scale-15m", n_layer=8, n_head=6, n_embd=384, seq_len=512, vocab_size=16384,
-                         batch_size=8, steps=100, target_val_loss=2.6),
+                         batch_size=8, steps=120, target_val_loss=2.6),
     "frontier-50m": Profile("frontier-50m", n_layer=12, n_head=8, n_embd=512, seq_len=512,
                             vocab_size=32768, batch_size=8, steps=120, target_val_loss=2.5),
     "scale-150m": Profile("scale-150m", n_layer=16, n_head=12, n_embd=768, seq_len=512,
-                          vocab_size=32768, batch_size=4, steps=100, target_val_loss=2.4),
+                          vocab_size=32768, batch_size=4, steps=240, target_val_loss=2.4),
 }
 
 
@@ -1272,7 +1272,7 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
     total_params, active_params, non_emb_params, active_non_emb_params = model.count_params()
     eff_muon = use_muon and (spec.optimizer == "muon_adamw")
     # μP width scaling (Tensor Programs V): scale base LR inversely with width relative to 512
-    mup_base_lr = 1.5e-3 * (512.0 / float(max(64, cfg.n_embd)))
+    mup_base_lr = 1.5e-3 * (512.0 / float(max(64, cfg.n_embd))) ** 0.5
 
     train_batches = make_batches(split.train, cfg.seq_len, cfg.batch_size, device, True, seed)
     val_batches = make_batches(split.val, cfg.seq_len, cfg.batch_size, device, False, seed)
@@ -1322,7 +1322,9 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
                 if p.grad is not None:
                     upd = _muon_update(p.grad, muon_bufs[name])
                     with torch.no_grad():
-                        p.data.add_(upd, alpha=-lr * 0.05)
+                        p.data.mul_(1.0 - lr * 0.05)
+                        scale = max(1.0, (p.shape[0] / max(1, p.shape[1])) ** 0.5)
+                        p.data.add_(upd, alpha=-lr * 2.5 * scale)
             if model.use_hc:
                 sn = model.project_hc_spectral_norm(1.25)
                 if sn > max_hc_sn:
@@ -1989,6 +1991,16 @@ def _run_self_test() -> int:
         assert (out_dir / "SMALLMODEL_ARCH_LEADERBOARD.md").is_file()
         rt = json.loads((out_dir / "SMALLMODEL_ARCH_LEADERBOARD.json").read_text())
         assert len(rt["leaderboard"]) == len(ARCH_NAMES) + len(evo_rows)
+
+    # 8) iso-token scaling ladder: all three profiles must train on identical token counts
+    _s15 = PROFILES["scale-15m"]
+    _f50 = PROFILES["frontier-50m"]
+    _s150 = PROFILES["scale-150m"]
+    _iso = _s15.batch_size * _s15.steps * _s15.seq_len
+    assert _f50.batch_size * _f50.steps * _f50.seq_len == _iso, (
+        "frontier-50m not iso-token with scale-15m")
+    assert _s150.batch_size * _s150.steps * _s150.seq_len == _iso, (
+        "scale-150m not iso-token with scale-15m")
 
     print(f"self-test OK: GPU-1 refusal + {len(ARCH_NAMES)} composable presets + KV invariants + ablation + evolution + tempdir leaderboard")
     return 0
