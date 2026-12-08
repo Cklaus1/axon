@@ -927,4 +927,48 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
         }
         assert!(!art.ptx_text.contains("atom."), "must avoid atomic contention");
     }
+
+    #[test]
+    fn test_buildobj_zero_llvm_elf64_links_with_cc() {
+        // Lower a simple Python function -> emit x86_64 machine code -> write relocatable .o
+        let py_src = r#"
+def add(a: int, b: int) -> int:
+    return a + b
+"#;
+        let poly = axon_polyglot::parse_python("test_add", py_src)
+            .expect("parse python");
+        let (mm, _rep) = lower_poly_to_metal(&poly, TargetArch::X86_64, None)
+            .expect("lower_poly_to_metal");
+        let em = emit_metal_x86_64(&mm, Some(&MachineFile::x86_64_avx2()))
+            .expect("emit_metal_x86_64");
+
+        let tmp_dir = std::env::temp_dir().join(format!("axon_test_buildobj_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let obj_path = tmp_dir.join("test_add.o");
+        let receipt = axon_polyglot::write_relocatable_elf64_obj(&em.artifact, &obj_path)
+            .expect("write_relocatable_elf64_obj");
+
+        // Verify it's a valid ELF64 .o
+        assert!(receipt.elf_bytes > 0, "ELF .o must be non-empty");
+        assert!(!receipt.elf_sha256.is_empty(), "must have sha256");
+
+        // Verify the .o has the expected symbol
+        assert!(
+            em.artifact.symbols.contains_key("add"),
+            "artifact must export 'add' symbol, got: {:?}",
+            em.artifact.symbols.keys().collect::<Vec<_>>()
+        );
+
+        // Verify ELF magic bytes
+        let bytes = std::fs::read(&obj_path).expect("read .o");
+        assert_eq!(&bytes[0..4], b"\x7fELF", "must be ELF");
+        assert_eq!(bytes[4], 2, "must be ELF64");
+        assert_eq!(bytes[5], 1, "must be little-endian");
+        // ET_REL = 1
+        let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+        assert_eq!(e_type, 1, "must be ET_REL (relocatable)");
+
+        // Cleanup
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

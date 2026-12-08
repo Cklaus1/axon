@@ -2,7 +2,8 @@
 //! `gfx1151`, `sm_120`, `sm_100a`), inspect Machine Files, and run end-to-end self-test.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 
@@ -11,6 +12,9 @@ use axon_metal::{
     emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal,
     parse_metal_source, promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module,
     MachineFile, MetalModule, TargetArch,
+};
+use axon_polyglot::{
+    compile_module_to_x86_64, write_relocatable_elf64_obj, write_static_elf64, SourceUnit,
 };
 
 #[derive(Parser, Debug)]
@@ -87,6 +91,30 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         unroll: u32,
     },
+    /// Build a relocatable ELF64 .o from a `.py`/`.ts`/`.c`/`.json` source via zero-LLVM lowering
+    BuildObj {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Print JSON receipt
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a standalone zero-glibc ELF64 executable from a `.py`/`.ts`/`.c`/`.json` source
+    BuildBin {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Entry symbol name (defaults to "main" or first symbol)
+        #[arg(long)]
+        entry: Option<String>,
+        /// Print the i64 return value of the entry function to stdout
+        #[arg(long)]
+        print_i64: bool,
+        /// Print JSON receipt
+        #[arg(long)]
+        json: bool,
+    },
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
 }
@@ -98,6 +126,28 @@ fn load_metal_module(path: &PathBuf) -> Result<MetalModule, Box<dyn std::error::
     } else {
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("metal_mod");
         Ok(parse_metal_source(name, &text)?)
+    }
+}
+
+/// Convert a `SourceUnit` into a `PolyModule` using the same parsing logic as `LowerPoly`.
+fn source_unit_to_poly(
+    unit: SourceUnit,
+    input_path: &Path,
+) -> Result<axon_polyglot::PolyModule, Box<dyn std::error::Error>> {
+    match unit {
+        SourceUnit::Python { name, source } => Ok(axon_polyglot::parse_python(&name, &source)?),
+        SourceUnit::TypeScript { name, source } => {
+            Ok(axon_polyglot::parse_typescript(&name, &source)?)
+        }
+        SourceUnit::C { name, source } => {
+            Ok(axon_polyglot::parse_c_to_poly_module(
+                &name,
+                &source,
+                input_path.parent(),
+            )?)
+        }
+        SourceUnit::PolyIr(m) => Ok(m),
+        other => Err(format!("unsupported source unit: {other:?}").into()),
     }
 }
 
@@ -326,6 +376,119 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
         } => {
             let art = emit_sm120_ai_kernel_ptx(&kind, vec_width, unroll)?;
             println!("{}", serde_json::to_string_pretty(&art)?);
+        }
+        Commands::BuildObj {
+            input,
+            output,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let unit = SourceUnit::from_file(&input)?;
+            let poly = source_unit_to_poly(unit, &input)?;
+
+            // Try axon-metal pipeline first, fall back to axon-polyglot
+            let (art, backend) =
+                match lower_poly_to_metal(&poly, TargetArch::X86_64, None)
+                    .and_then(|(mm, _)| emit_metal_x86_64(&mm, Some(&MachineFile::x86_64_avx2())))
+                {
+                    Ok(em) => (em.artifact, "axon_metal_v15"),
+                    Err(_) => {
+                        let a = compile_module_to_x86_64(&poly)?;
+                        (a, "axon_polyglot_x86_64")
+                    }
+                };
+
+            let receipt = write_relocatable_elf64_obj(&art, &output)?;
+
+            if json {
+                let out = serde_json::json!({
+                    "schema": "axon.metal.build_obj/1",
+                    "backend": backend,
+                    "input": input.display().to_string(),
+                    "output": receipt.output_path,
+                    "elf_bytes": receipt.elf_bytes,
+                    "elf_sha256": receipt.elf_sha256,
+                    "code_sha256": receipt.code_sha256,
+                    "compile_us": receipt.compile_us,
+                    "link_us": receipt.link_us,
+                    "wall_ms": t0.elapsed().as_millis(),
+                    "symbols": art.symbols.keys().collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "wrote {} ({} bytes, backend={backend}, sha256={})",
+                    receipt.output_path,
+                    receipt.elf_bytes,
+                    receipt.elf_sha256,
+                );
+            }
+        }
+        Commands::BuildBin {
+            input,
+            output,
+            entry,
+            print_i64,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let unit = SourceUnit::from_file(&input)?;
+            let poly = source_unit_to_poly(unit, &input)?;
+
+            // Try axon-metal pipeline first, fall back to axon-polyglot
+            let (art, backend) =
+                match lower_poly_to_metal(&poly, TargetArch::X86_64, None)
+                    .and_then(|(mm, _)| emit_metal_x86_64(&mm, Some(&MachineFile::x86_64_avx2())))
+                {
+                    Ok(em) => (em.artifact, "axon_metal_v15"),
+                    Err(_) => {
+                        let a = compile_module_to_x86_64(&poly)?;
+                        (a, "axon_polyglot_x86_64")
+                    }
+                };
+
+            // Determine entry symbol
+            let entry_sym = entry.unwrap_or_else(|| {
+                if let Some(off) = art.symbols.get("main") {
+                    let _ = off;
+                    "main".to_string()
+                } else {
+                    art.symbols
+                        .keys()
+                        .min()
+                        .cloned()
+                        .unwrap_or_else(|| "main".to_string())
+                }
+            });
+
+            let receipt = write_static_elf64(&art, &entry_sym, &output, print_i64)?;
+
+            if json {
+                let out = serde_json::json!({
+                    "schema": "axon.metal.build_bin/1",
+                    "backend": backend,
+                    "input": input.display().to_string(),
+                    "output": receipt.output_path,
+                    "entry_symbol": entry_sym,
+                    "elf_bytes": receipt.elf_bytes,
+                    "elf_sha256": receipt.elf_sha256,
+                    "code_sha256": receipt.code_sha256,
+                    "compile_us": receipt.compile_us,
+                    "link_us": receipt.link_us,
+                    "wall_ms": t0.elapsed().as_millis(),
+                    "print_i64": print_i64,
+                    "symbols": art.symbols.keys().collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "wrote {} ({} bytes, entry={}, backend={backend}, sha256={})",
+                    receipt.output_path,
+                    receipt.elf_bytes,
+                    entry_sym,
+                    receipt.elf_sha256,
+                );
+            }
         }
         Commands::SelfTest => {
             let src = r#"
