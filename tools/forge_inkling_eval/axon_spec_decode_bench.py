@@ -308,7 +308,7 @@ def run_spec_decode_benchmark(
     max_new_tokens: int = 32,
     use_kv_verify: bool = True,
     compile_drafter: bool = False,
-    replay_threshold: int = 16,
+    replay_threshold: int = 6,
     out_json: Path = DEFAULT_OUT_JSON,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
@@ -731,11 +731,11 @@ class _SelfTest(unittest.TestCase):
         self.assertFalse(bc.layers[0].has_previous_state)
 
     def test_replay_threshold_handling(self) -> None:
-        # Default threshold is 16 (replacing the old hardcoded >= 4) and is forwarded by main().
+        # Default threshold is 6 (replacing the old hardcoded >= 4) and is forwarded by main().
         import inspect
 
         sig = inspect.signature(run_spec_decode_benchmark)
-        self.assertEqual(sig.parameters["replay_threshold"].default, 16)
+        self.assertEqual(sig.parameters["replay_threshold"].default, 6)
         src = inspect.getsource(run_spec_decode_benchmark)
         self.assertIn(">= replay_threshold", src)
         self.assertNotIn(">= 4", src)
@@ -743,7 +743,7 @@ class _SelfTest(unittest.TestCase):
         # The static-KV drafter fast path exists on the drafter model (compiled under --compile-drafter).
         self.assertIn("def forward_last_logits_kv", inspect.getsource(asm))
 
-        # --replay-threshold CLI contract: default 16, explicit value forwarded to the runner.
+        # --replay-threshold CLI contract: default 6, explicit value forwarded to the runner.
         argv_captured: list[dict[str, object]] = []
         _orig = globals()["run_spec_decode_benchmark"]
 
@@ -757,7 +757,7 @@ class _SelfTest(unittest.TestCase):
             except TypeError:
                 # The runner was swapped; main() builds its report from the spy's (None) return value.
                 pass
-            self.assertEqual(argv_captured[-1]["replay_threshold"], 16)
+            self.assertEqual(argv_captured[-1]["replay_threshold"], 6)
             argv_captured.clear()
             try:
                 main(["--device", "cuda:0", "--replay-threshold", "4"])
@@ -883,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--replay-threshold",
         type=int,
-        default=16,
+        default=6,
         help="Deferred GatedDeltaNet replay backlog threshold in tokens (>= threshold forces one exact replay teacher forward)",
     )
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
