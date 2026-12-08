@@ -156,7 +156,12 @@ class AxonSmallModelConfig:
     decision_labels: tuple[str, ...] = ()
     # CERE-aligned hybrid GatedDeltaNet (fla 0.6.0, 3:1 GDN:FullAttn) & optional Blackwell FP8 Linear
     use_gated_deltanet: bool = False
+    # SmallModelArchBench #1 winners (Track B): `gdn_ratio=0` -> pure GatedDeltaNet on every layer
+    # (`pure_gdn`); nonzero keeps hybrid cadence (every `gdn_ratio`-th layer stays full attention).
     gdn_ratio: int = 4
+    # SwiGLU MLP (SmallModelArchBench winner MLP shape): default False so existing
+    # checkpoints/presets load identically (keeps the ReLU^2/GELU `fc`/`proj` path).
+    use_swiglu: bool = False
     use_fp8_linear: bool = False
     grad_ckpt: bool = False
 
@@ -210,7 +215,12 @@ class AxonSmallModelConfig:
         if self.logit_softcap is not None:
             feats.append(f"logit_softcap={self.logit_softcap}")
         if self.use_gated_deltanet:
-            feats.append(f"hybrid_gdn(ratio={self.gdn_ratio})")
+            if self.gdn_ratio == 0:
+                feats.append("pure_gdn")
+            else:
+                feats.append(f"hybrid_gdn(ratio={self.gdn_ratio})")
+        if self.use_swiglu:
+            feats.append("swiglu")
         if self.use_fp8_linear:
             feats.append("fp8_scaled_mm")
         feats.append(f"chunked_ce(c={self.chunk_ce_size})")
@@ -443,12 +453,25 @@ def _get_axon_model_class():
         def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
             self.use_relu_squared = cfg.use_relu_squared
-            self.fc = _MaybeFP8Linear(cfg.n_embd, 4 * cfg.n_embd, cfg.use_fp8_linear)
-            self.proj = _MaybeFP8Linear(4 * cfg.n_embd, cfg.n_embd, cfg.use_fp8_linear)
-            if cfg.use_zero_init_out:
-                nn.init.zeros_(self.proj.weight)
+            self.use_swiglu = cfg.use_swiglu
+            if cfg.use_swiglu:
+                # SmallModelArchBench #1 winner MLP shape: SwiGLU with a 64-multiple
+                # hidden size (~8/3 * n_embd) instead of the ReLU^2/GELU 4x expansion.
+                inter = max(64, (int((cfg.n_embd * 8) // 3) + 63) // 64 * 64)
+                self.w1 = _MaybeFP8Linear(cfg.n_embd, inter, cfg.use_fp8_linear)
+                self.w3 = _MaybeFP8Linear(cfg.n_embd, inter, cfg.use_fp8_linear)
+                self.w2 = _MaybeFP8Linear(inter, cfg.n_embd, cfg.use_fp8_linear)
+                if cfg.use_zero_init_out:
+                    nn.init.zeros_(self.w2.weight)
+            else:
+                self.fc = _MaybeFP8Linear(cfg.n_embd, 4 * cfg.n_embd, cfg.use_fp8_linear)
+                self.proj = _MaybeFP8Linear(4 * cfg.n_embd, cfg.n_embd, cfg.use_fp8_linear)
+                if cfg.use_zero_init_out:
+                    nn.init.zeros_(self.proj.weight)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.use_swiglu:
+                return self.w2(F.silu(self.w3(x)) * self.w1(x))
             h = self.fc(x)
             h = F.relu(h).square() if self.use_relu_squared else F.gelu(h)
             return self.proj(h)
@@ -456,7 +479,9 @@ def _get_axon_model_class():
     class Block(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool, layer_idx: int) -> None:
             super().__init__()
-            use_gdn = cfg.use_gated_deltanet and ((layer_idx + 1) % max(2, cfg.gdn_ratio) != 0)
+            use_gdn = cfg.use_gated_deltanet and (
+                cfg.gdn_ratio == 0 or ((layer_idx + 1) % max(2, cfg.gdn_ratio) != 0)
+            )
             self.attn = HybridGDNMixer(cfg, layer_idx=layer_idx) if use_gdn else CausalSelfAttn(cfg, has_ve=has_ve)
             self.mlp = MLP(cfg)
 
@@ -827,6 +852,8 @@ def train_axon_smallmodel(
     use_compile: bool = True,
     use_gated_deltanet: bool = False,
     gdn_ratio: int = 4,
+    use_swiglu: bool = False,
+    use_zero_init_out: bool | None = None,
     use_fp8_linear: bool = False,
     grad_ckpt: bool = False,
     tie_embeddings: bool = False,
@@ -905,9 +932,11 @@ def train_axon_smallmodel(
         tokenizer_path=used_tokenizer_path,
         use_gated_deltanet=use_gated_deltanet,
         gdn_ratio=gdn_ratio,
+        use_swiglu=use_swiglu,
         use_fp8_linear=use_fp8_linear,
         grad_ckpt=grad_ckpt,
         tie_embeddings=tie_embeddings,
+        **({"use_zero_init_out": use_zero_init_out} if use_zero_init_out is not None else {}),
     )
     cfg.validate_specialist_scope()
     if shard_mm is not None:
@@ -1340,6 +1369,68 @@ class _SelfTest(unittest.TestCase):
         self.assertTrue(any(f.startswith("hybrid_gdn(") for f in res["active_features"]))
         self.assertEqual(observed_triton_cache, "/var/cache/axon-triton")
 
+    def test_swiglu_pure_gdn_forward_backward_cpu(self) -> None:
+        """SmallModelArchBench #1 winners: use_swiglu=True + gdn_ratio=0 (pure GDN) runs a clean
+        CPU forward/backward step with finite loss and no zero-init-wrong-acc artifacts."""
+        import importlib.util
+
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        synthetic = b"def swiglu_pure_gdn(x: int) -> int:\n    return x * 2 + 1\n" * 64
+        saved_fla = {k: sys.modules.get(k) for k in ("fla", "fla.layers")}
+        sys.modules["fla"] = None  # type: ignore[assignment]
+        sys.modules["fla.layers"] = None  # type: ignore[assignment]
+        try:
+            cfg = AxonSmallModelConfig(
+                vocab_size=256,
+                n_layer=4,
+                n_head=4,
+                n_embd=128,
+                max_seq_len=64,
+                ve_rank=32,
+                chunk_ce_size=128,
+                use_gated_deltanet=True,
+                gdn_ratio=0,  # pure GatedDeltaNet on every layer
+                use_swiglu=True,
+            )
+            feats = cfg.active_features()
+            self.assertIn("swiglu", feats)
+            self.assertIn("pure_gdn", feats)
+            self.assertNotIn("hybrid_gdn", " ".join(feats))
+
+            torch.manual_seed(1337)
+            model = build_axon_smallmodel(cfg)
+            # SwiGLU MLP shape must exist (and the legacy fc/proj path must not) on every block.
+            for blk in model.blocks:
+                self.assertTrue(hasattr(blk.mlp, "w1") and hasattr(blk.mlp, "w2") and hasattr(blk.mlp, "w3"))
+                self.assertFalse(hasattr(blk.mlp, "fc"))
+            # gdn_ratio=0 -> every layer is a GDN mixer (CPU fallback path, no fla on CPU).
+            for blk in model.blocks:
+                self.assertTrue(hasattr(blk.attn, "in_proj"))  # HybridGDNMixer CPU fallback
+
+            ids = torch.randint(0, cfg.vocab_size, (2, 32))
+            logits, loss = model(ids, ids)
+            self.assertIsNone(logits)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            # WrongAcc == 0: no NaN/Inf anywhere in parameter grads after the backward step.
+            grad_acc = sum(
+                int((~torch.isfinite(p.grad)).sum().item()) for p in model.parameters() if p.grad is not None
+            )
+            self.assertEqual(grad_acc, 0)
+            # WrongAcc == 0 on the forward pass too: logits/loss finite before the step.
+            with torch.no_grad():
+                lg, _ = model(ids, ids, return_logits=True)
+                self.assertTrue(torch.isfinite(lg).all().item())
+        finally:
+            for k, v in saved_fla.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
@@ -1361,7 +1452,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trace-path", type=Path, default=None)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--hybrid-gdn", action="store_true", help="Enable CERE-aligned 3:1 GatedDeltaNet (fla) hybrid layers")
-    ap.add_argument("--gdn-ratio", type=int, default=4)
+    ap.add_argument("--gdn-ratio", type=int, default=4, help="GDN layer cadence (0 = pure GatedDeltaNet on every layer)")
+    ap.add_argument("--swiglu", action="store_true", help="Enable SmallModelArchBench #1 winner SwiGLU MLP")
+    ap.add_argument("--no-zero-init-out", action="store_true", help="Disable zero-initialized output projections")
     ap.add_argument("--fp8", action="store_true", help="Enable Blackwell F.scaled_mm FP8 linear projections")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation gradient checkpointing for 350M / long context")
     ap.add_argument("--tie-embeddings", action="store_true", help="Tie lm_head.weight to wte.weight (saves ~127M params on 248K BPE)")
@@ -1394,6 +1487,8 @@ def main(argv: list[str] | None = None) -> int:
         use_compile=not args.no_compile,
         use_gated_deltanet=args.hybrid_gdn,
         gdn_ratio=args.gdn_ratio,
+        use_swiglu=args.swiglu,
+        use_zero_init_out=(False if args.no_zero_init_out else None),
         use_fp8_linear=args.fp8,
         grad_ckpt=args.grad_ckpt,
         tie_embeddings=args.tie_embeddings,
