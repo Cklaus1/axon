@@ -769,4 +769,162 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
             assert!(gu_swi.ptx_text.contains(tok), "nvfp4_gate_up_swiglu missing `{tok}`");
         }
     }
+
+    fn assert_valid_sm120_ptx_structure(ptx: &str, entry_symbol: &str) {
+        assert!(ptx.contains(".version 8.7"), "{entry_symbol}: missing .version 8.7");
+        assert!(ptx.contains(".target sm_120"), "{entry_symbol}: missing .target sm_120");
+        assert!(ptx.contains(".address_size 64"), "{entry_symbol}: missing .address_size 64");
+        assert!(
+            ptx.contains(&format!(".visible .entry {entry_symbol}(")),
+            "{entry_symbol}: missing exact .visible .entry symbol"
+        );
+        // Balanced braces & parentheses across full PTX module
+        let mut brace_depth: i32 = 0;
+        let mut paren_depth: i32 = 0;
+        for ch in ptx.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth -= 1;
+                    assert!(brace_depth >= 0, "{entry_symbol}: unmatched closing `}}`");
+                }
+                '(' => paren_depth += 1,
+                ')' => {
+                    paren_depth -= 1;
+                    assert!(paren_depth >= 0, "{entry_symbol}: unmatched closing `)`");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(brace_depth, 0, "{entry_symbol}: unbalanced `{{}}`");
+        assert_eq!(paren_depth, 0, "{entry_symbol}: unbalanced `()`");
+
+        // Validate `.reg` / `.shared` declarations and ensure every `bra L_*;` target is defined
+        let mut reg_decls = 0usize;
+        let mut shared_decls = 0usize;
+        let mut defined_labels = std::collections::HashSet::new();
+        let mut referenced_labels = Vec::new();
+        for line in ptx.lines() {
+            let t = line.trim();
+            if t.starts_with(".reg ") {
+                assert!(t.ends_with(';'), "{entry_symbol}: malformed .reg decl `{t}`");
+                reg_decls += 1;
+            }
+            if t.starts_with(".shared ") {
+                assert!(t.ends_with(';'), "{entry_symbol}: malformed .shared decl `{t}`");
+                shared_decls += 1;
+            }
+            if t.ends_with(':') && !t.starts_with("//") {
+                defined_labels.insert(t.trim_end_matches(':').to_string());
+            }
+            for stmt in t.split(';') {
+                let st = stmt.trim();
+                if let Some(pos) = st.find("bra ") {
+                    let target = st[pos + 4..].trim();
+                    if !target.is_empty() {
+                        referenced_labels.push(target.to_string());
+                    }
+                }
+            }
+        }
+        assert!(reg_decls >= 5, "{entry_symbol}: expected >=5 .reg declarations, got {reg_decls}");
+        assert!(shared_decls >= 2, "{entry_symbol}: expected >=2 .shared declarations, got {shared_decls}");
+        assert!(!referenced_labels.is_empty(), "{entry_symbol}: expected branch targets");
+        for lbl in referenced_labels {
+            assert!(
+                defined_labels.contains(&lbl),
+                "{entry_symbol}: branch to undefined label `{lbl}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave9i_fused_nvfp4_moe_down_weighted_reduce_sm120() {
+        let art = emit_sm120_ai_kernel_ptx("nvfp4_moe_down_weighted_reduce", 4, 1)
+            .expect("emit nvfp4_moe_down_weighted_reduce");
+        assert_eq!(art.target, "sm_120");
+        assert_eq!(art.kernels, vec!["fused_nvfp4_moe_down_weighted_reduce_sm120".to_string()]);
+        assert!(art.external_tools_invoked.is_empty(), "must be zero-LLVM / zero external tools");
+        assert_eq!(
+            art.ptx_sha256,
+            emit_sm120_ai_kernel_ptx("fused_nvfp4_moe_down_weighted_reduce", 4, 1)
+                .unwrap()
+                .ptx_sha256
+        );
+        assert_valid_sm120_ptx_structure(&art.ptx_text, "fused_nvfp4_moe_down_weighted_reduce_sm120");
+        for tok in [
+            "s_e2m1[16]",
+            "s_h[4096]",
+            "p_weights",
+            "p_residual",
+            "p_E_act",
+            "p_D",
+            "p_K_ff",
+            "cvt.rn.f16x2.e4m3x2",
+            "ld.global.v4.u32",
+            "ld.global.v2.u32",
+            "ld.shared.v4.f32",
+            "fma.rn.f32 %f_tot, %f_acc, %f_ew, %f_tot;",
+            "shfl.sync.bfly.b32",
+            "L_EXPERT_LOOP:",
+            "L_SMEM_V4_LOOP:",
+            "L_SMEM_G16_LOOP:",
+            "L_GLOB_V4_LOOP:",
+            "L_GLOB_G16_LOOP:",
+            "L_STORE:",
+        ] {
+            assert!(
+                art.ptx_text.contains(tok),
+                "nvfp4_moe_down_weighted_reduce missing `{tok}`"
+            );
+        }
+        // Confirm zero atomic contention (no atom.*/red.* instructions)
+        assert!(!art.ptx_text.contains("atom."), "must avoid atomic contention");
+        assert!(!art.ptx_text.contains("red.global"), "must avoid global atomic reductions");
+    }
+
+    #[test]
+    fn test_wave9i_fused_rmsnorm_lm_head_argmax_sm120() {
+        let art = emit_sm120_ai_kernel_ptx("rmsnorm_lm_head_argmax", 4, 1)
+            .expect("emit rmsnorm_lm_head_argmax");
+        assert_eq!(art.target, "sm_120");
+        assert_eq!(art.kernels, vec!["fused_rmsnorm_lm_head_argmax_sm120".to_string()]);
+        assert!(art.external_tools_invoked.is_empty(), "must be zero-LLVM / zero external tools");
+        for alias in ["fused_rmsnorm_lm_head_argmax", "rmsnorm_lm_head_nvfp4", "fused_rmsnorm_lm_head_nvfp4"] {
+            assert_eq!(
+                art.ptx_sha256,
+                emit_sm120_ai_kernel_ptx(alias, 4, 1).unwrap().ptx_sha256,
+                "alias `{alias}` must emit identical PTX"
+            );
+        }
+        assert_valid_sm120_ptx_structure(&art.ptx_text, "fused_rmsnorm_lm_head_argmax_sm120");
+        for tok in [
+            "s_e2m1[16]",
+            "s_sum[4]",
+            "s_bval[4]",
+            "s_bidx[4]",
+            "s_x[4096]",
+            "p_partial_vals",
+            "p_partial_idxs",
+            "p_logits",
+            "rsqrt.approx.f32",
+            "cvt.rn.f16x2.e4m3x2",
+            "ld.global.v4.u32",
+            "ld.shared.v4.f32",
+            "%nctaid.x",
+            "L_ROW_LOOP:",
+            "L_SMEM_V4_LOOP:",
+            "L_GLOB_PATH:",
+            "L_BLOCK_ARGMAX:",
+            "L_W0_SHFL:",
+            "shfl.sync.bfly.b32 %f_ov, %f_bval, 2, 31, 0xffffffff;",
+            "shfl.sync.bfly.b32 %r_oi, %r_bidx, 1, 31, 0xffffffff;",
+        ] {
+            assert!(
+                art.ptx_text.contains(tok),
+                "rmsnorm_lm_head_argmax missing `{tok}`"
+            );
+        }
+        assert!(!art.ptx_text.contains("atom."), "must avoid atomic contention");
+    }
 }

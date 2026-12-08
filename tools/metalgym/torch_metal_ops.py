@@ -1264,6 +1264,267 @@ class MetalNVFP4GateUpSwiGLU:
         )
 
 
+def metal_nvfp4_moe_down_weighted_reduce(
+    w_down_q: Any,
+    w_down_s: Any,
+    h: Any,
+    expert_ids: Any,
+    expert_weights: Any,
+    residual: Any | None = None,
+    *,
+    tensor_scale: float = 1.0,
+    metal_bin: str | None = None,
+) -> Any:
+    """Wave-9I/9J: Single-launch Fused MoE Active Top-K NVFP4 Down GEMV + Weighted Reduce + Residual Add.
+
+    Computes `y[j] = (residual[j] if residual else 0) + tensor_scale * sum_{e=0..E_act-1} w[e] * down_e(h[e])[j]`
+    entirely in registers across all active experts per output channel (zero `[E_act, D]` HBM intermediate,
+    zero atomic contention, ready for Wave-9J GPU-0 sweep).
+    Expects `w_down_q`: `[E_total, D, K_ff/2]`, `w_down_s`: `[E_total, D, K_ff/16]`, `h`: `[E_act, K_ff]`,
+    `expert_ids`: `[E_act]` int32, `expert_weights`: `[E_act]` fp32, optional `residual`: `[D]`. Returns `[D]`.
+    """
+    import torch  # noqa: PLC0415
+
+    checks: list[tuple[str, Any]] = [
+        ("w_down_q", w_down_q),
+        ("w_down_s", w_down_s),
+        ("h", h),
+        ("expert_ids", expert_ids),
+        ("expert_weights", expert_weights),
+    ]
+    if residual is not None:
+        checks.append(("residual", residual))
+    for name, t in checks:
+        _assert_gpu0_tensor(t, name)
+    if w_down_q.ndim != 3 or w_down_s.ndim != 3:
+        raise ValueError("metal_nvfp4_moe_down_weighted_reduce expects 3D weights [E_total, D, K_ff/2|K_ff/16]")
+    d_out, k_half = int(w_down_q.shape[1]), int(w_down_q.shape[2])
+    k_ff = k_half * 2
+    e_act = int(expert_ids.numel())
+    if (k_ff % 16) != 0 or tuple(w_down_s.shape[1:]) != (d_out, k_ff // 16):
+        raise ValueError("incompatible MoE NVFP4 down weight shapes")
+    if h.ndim != 2 or tuple(h.shape) != (e_act, k_ff):
+        raise ValueError(f"h must have shape [{e_act}, {k_ff}], got {tuple(h.shape)}")
+    if int(expert_weights.numel()) != e_act:
+        raise ValueError(f"expert_weights length {int(expert_weights.numel())} != E_act={e_act}")
+    if residual is not None and int(residual.numel()) != d_out:
+        raise ValueError(f"residual length {int(residual.numel())} != D={d_out}")
+
+    wq_c = w_down_q if (w_down_q.dtype == torch.uint8 and w_down_q.is_contiguous()) else w_down_q.contiguous().view(torch.uint8)
+    ws_u8 = w_down_s.view(torch.uint8) if w_down_s.dtype == torch.float8_e4m3fn else w_down_s
+    ws_c = ws_u8 if (ws_u8.dtype == torch.uint8 and ws_u8.is_contiguous()) else ws_u8.contiguous().to(torch.uint8)
+    h_c = h if (h.dtype == torch.float32 and h.is_contiguous()) else h.contiguous().float()
+    eids_c = expert_ids if (expert_ids.dtype == torch.int32 and expert_ids.is_contiguous()) else expert_ids.contiguous().to(torch.int32)
+    ew_c = expert_weights if (expert_weights.dtype == torch.float32 and expert_weights.is_contiguous()) else expert_weights.contiguous().float()
+    res_c = None
+    if residual is not None:
+        res_c = residual if (residual.dtype == torch.float32 and residual.is_contiguous()) else residual.contiguous().float()
+    out = torch.empty((d_out,), device=h_c.device, dtype=torch.float32)
+    if e_act == 0 or d_out == 0 or k_ff == 0:
+        if res_c is not None and d_out > 0:
+            out.copy_(res_c.view(d_out))
+        elif d_out > 0:
+            out.zero_()
+        return out if h.dtype == torch.float32 else out.to(dtype=h.dtype)
+
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("nvfp4_moe_down_weighted_reduce")
+    stream = int(torch.cuda.current_stream(h_c.device).cuda_stream)
+    c_wq = ctypes.c_uint64(wq_c.data_ptr())
+    c_ws = ctypes.c_uint64(ws_c.data_ptr())
+    c_h = ctypes.c_uint64(h_c.data_ptr())
+    c_eids = ctypes.c_uint64(eids_c.data_ptr())
+    c_ew = ctypes.c_uint64(ew_c.data_ptr())
+    c_res = ctypes.c_uint64(res_c.data_ptr() if res_c is not None else 0)
+    c_out = ctypes.c_uint64(out.data_ptr())
+    c_e = ctypes.c_uint32(e_act)
+    c_d = ctypes.c_uint32(d_out)
+    c_k = ctypes.c_uint32(k_ff)
+    c_ts = ctypes.c_float(float(tensor_scale))
+    cache.launch_1d(
+        fn,
+        (d_out + 3) // 4,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_wq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ws), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_h), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_eids), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ew), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_res), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_out), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_e), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_d), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ts), ctypes.c_void_p),
+        ],
+    )
+    return out if h.dtype == torch.float32 else out.to(dtype=h.dtype)
+
+
+def metal_rmsnorm_lm_head_argmax(
+    x: Any,
+    gamma: Any,
+    w_q: Any,
+    w_s: Any,
+    *,
+    eps: float = 1e-6,
+    tensor_scale: float = 1.0,
+    return_logits: bool = False,
+    grid_x: int | None = None,
+    metal_bin: str | None = None,
+) -> tuple[Any, Any] | tuple[Any, Any, Any]:
+    """Wave-9I/9J: Single-launch Fused Final RMSNorm + NVFP4-g16 LM Head + Blockwise Argmax.
+
+    For greedy decode (`return_logits=False`), avoids streaming the full `[M, V]` (e.g. `248,320`) logits
+    vector to HBM by emitting only `[M, grid_x]` blockwise `(max_val, max_idx)` pairs (`~4 KiB` vs `~993 KiB`),
+    followed by a tiny stage-2 reduction across `grid_x` blocks (ready for Wave-9J GPU-0 sweep).
+    When `return_logits=True`, also writes full `[M, V]` logits in the exact same pass.
+    """
+    import torch  # noqa: PLC0415
+
+    for name, t in (("x", x), ("gamma", gamma), ("w_q", w_q), ("w_s", w_s)):
+        _assert_gpu0_tensor(t, name)
+    was_1d = x.ndim == 1
+    x_2d = x.unsqueeze(0) if was_1d else x
+    if x_2d.ndim != 2:
+        raise ValueError(f"metal_rmsnorm_lm_head_argmax expects 1D/2D x, got {tuple(x.shape)}")
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    v = int(w_q.shape[0])
+    if (k % 16) != 0 or int(gamma.numel()) != k or tuple(w_q.shape) != (v, k // 2) or tuple(w_s.shape) != (v, k // 16):
+        raise ValueError(f"incompatible shapes: x={tuple(x_2d.shape)}, gamma={tuple(gamma.shape)}, w_q={tuple(w_q.shape)}, w_s={tuple(w_s.shape)}")
+
+    x_c = x_2d if (x_2d.dtype == torch.float32 and x_2d.is_contiguous()) else x_2d.contiguous().float()
+    g_c = gamma if (gamma.dtype == torch.float32 and gamma.is_contiguous()) else gamma.contiguous().float()
+    wq_c = w_q if (w_q.dtype == torch.uint8 and w_q.is_contiguous()) else w_q.contiguous().view(torch.uint8)
+    ws_u8 = w_s.view(torch.uint8) if w_s.dtype == torch.float8_e4m3fn else w_s
+    ws_c = ws_u8 if (ws_u8.dtype == torch.uint8 and ws_u8.is_contiguous()) else ws_u8.contiguous().to(torch.uint8)
+
+    gx = int(grid_x) if grid_x is not None else min(max(1, (v + 3) // 4), 512)
+    gx = max(1, gx)
+    partial_vals = torch.empty((m, gx), device=x_c.device, dtype=torch.float32)
+    partial_idxs = torch.empty((m, gx), device=x_c.device, dtype=torch.int32)
+    logits = torch.empty((m, v), device=x_c.device, dtype=torch.float32) if return_logits else None
+
+    if m > 0 and v > 0 and k > 0:
+        cache = _get_cache(metal_bin)
+        fn = cache.get_fn("rmsnorm_lm_head_argmax")
+        stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+        c_x = ctypes.c_uint64(x_c.data_ptr())
+        c_g = ctypes.c_uint64(g_c.data_ptr())
+        c_wq = ctypes.c_uint64(wq_c.data_ptr())
+        c_ws = ctypes.c_uint64(ws_c.data_ptr())
+        c_pv = ctypes.c_uint64(partial_vals.data_ptr())
+        c_pi = ctypes.c_uint64(partial_idxs.data_ptr())
+        c_log = ctypes.c_uint64(logits.data_ptr() if logits is not None else 0)
+        c_m = ctypes.c_uint32(m)
+        c_v = ctypes.c_uint32(v)
+        c_k = ctypes.c_uint32(k)
+        c_eps = ctypes.c_float(float(eps))
+        c_ts = ctypes.c_float(float(tensor_scale))
+        cache.launch_2d(
+            fn,
+            gx,
+            m,
+            128,
+            stream,
+            [
+                ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_wq), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_ws), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_pv), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_pi), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_log), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_m), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                ctypes.cast(ctypes.byref(c_ts), ctypes.c_void_p),
+            ],
+        )
+
+    if gx == 1:
+        best_val = partial_vals.squeeze(-1)
+        best_idx = partial_idxs.squeeze(-1)
+    else:
+        best_blk = partial_vals.argmax(dim=-1, keepdim=True)
+        best_val = partial_vals.gather(-1, best_blk).squeeze(-1)
+        best_idx = partial_idxs.gather(-1, best_blk).squeeze(-1)
+
+    if was_1d:
+        best_val = best_val.squeeze(0)
+        best_idx = best_idx.squeeze(0)
+        if logits is not None:
+            logits = logits.squeeze(0)
+    if return_logits:
+        assert logits is not None
+        out_log = logits if x.dtype == torch.float32 else logits.to(dtype=x.dtype)
+        return best_val, best_idx, out_log
+    return best_val, best_idx
+
+
+class MetalNVFP4MoEDownWeightedReduce:
+    """Drop-in callable wrapper for `fused_nvfp4_moe_down_weighted_reduce_sm120` (ready for Wave-9J GPU-0 sweep)."""
+
+    def __init__(self, *, metal_bin: str | None = None) -> None:
+        self.metal_bin = metal_bin
+
+    def __call__(
+        self,
+        w_down_q: Any,
+        w_down_s: Any,
+        h: Any,
+        expert_ids: Any,
+        expert_weights: Any,
+        residual: Any | None = None,
+        *,
+        tensor_scale: float = 1.0,
+    ) -> Any:
+        return metal_nvfp4_moe_down_weighted_reduce(
+            w_down_q,
+            w_down_s,
+            h,
+            expert_ids,
+            expert_weights,
+            residual,
+            tensor_scale=tensor_scale,
+            metal_bin=self.metal_bin,
+        )
+
+
+class MetalRMSNormLMHeadArgmax:
+    """Drop-in callable wrapper for `fused_rmsnorm_lm_head_argmax_sm120` (ready for Wave-9J GPU-0 sweep)."""
+
+    def __init__(self, *, eps: float = 1e-6, grid_x: int | None = None, metal_bin: str | None = None) -> None:
+        self.eps = float(eps)
+        self.grid_x = grid_x
+        self.metal_bin = metal_bin
+
+    def __call__(
+        self,
+        x: Any,
+        gamma: Any,
+        w_q: Any,
+        w_s: Any,
+        *,
+        tensor_scale: float = 1.0,
+        return_logits: bool = False,
+    ) -> tuple[Any, Any] | tuple[Any, Any, Any]:
+        return metal_rmsnorm_lm_head_argmax(
+            x,
+            gamma,
+            w_q,
+            w_s,
+            eps=self.eps,
+            tensor_scale=tensor_scale,
+            return_logits=return_logits,
+            grid_x=self.grid_x,
+            metal_bin=self.metal_bin,
+        )
+
+
 class MetalAdamW:
     """Wave-4A Zero-LLVM Blackwell sm_120 128-bit `v4` Fused Decoupled AdamW Optimizer (GPU 0 ONLY).
 
