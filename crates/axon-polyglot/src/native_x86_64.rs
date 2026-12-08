@@ -2077,6 +2077,194 @@ impl X86Asm {
         self.vaddpd_ymm(0, 0, 1);
     }
 
+    /// `vmovupd [base + idx*8 + disp_64x*64], zmm{src}` (AVX-512F 512-bit store, `disp8*64`).
+    pub fn vmovupd_zmm_store_indexed_disp64(
+        &mut self,
+        base: Reg64,
+        idx: Reg64,
+        src_zmm: u8,
+        disp_64x: i8,
+    ) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_evex((src_zmm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 1, 0, 2, 1);
+        self.emit(&[0x11]);
+        self.emit_sib_indexed_disp(src_zmm, base, idx, 3, disp_64x);
+    }
+
+    /// `vbroadcastsd zmm{dst}, xmm{src}` (AVX-512F broadcast 64-bit double to 8 lanes).
+    pub fn vbroadcastsd_zmm_xmm(&mut self, dst_zmm: u8, src_xmm: u8) {
+        self.emit_evex((dst_zmm >> 3) & 1, 0, (src_xmm >> 3) & 1, 2, 1, 0, 2, 1);
+        self.emit(&[0x19, 0xC0 | ((dst_zmm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    /// `vfmadd231pd zmm{dst}, zmm{a}, zmm{b}` (`dst = a * b + dst`, 8x f64).
+    pub fn vfmadd231pd_zmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.emit_evex((dst >> 3) & 1, 0, (b >> 3) & 1, 2, 1, a, 2, 1);
+        self.emit(&[0xB8, 0xC0 | ((dst & 7) << 3) | (b & 7)]);
+    }
+
+    /// `vmulpd zmm{dst}, zmm{s1}, zmm{s2}` (8x f64 mul).
+    pub fn vmulpd_zmm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_evex((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 1, s1, 2, 1);
+        self.emit(&[0x59, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vmaxpd ymm{dst}, ymm{s1}, ymm{s2}` (4x f64 max).
+    pub fn vmaxpd_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0x5F, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vminpd ymm{dst}, ymm{s1}, ymm{s2}` (4x f64 min).
+    pub fn vminpd_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0x5D, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vmaxpd zmm{dst}, zmm{s1}, zmm{s2}` (8x f64 max).
+    pub fn vmaxpd_zmm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_evex((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 1, s1, 2, 1);
+        self.emit(&[0x5F, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vminpd zmm{dst}, zmm{s1}, zmm{s2}` (8x f64 min).
+    pub fn vminpd_zmm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_evex((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 1, s1, 2, 1);
+        self.emit(&[0x5D, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vcvtps2pd zmm{dst}, ymmword [base + idx*4 + disp_32x*32]` (8x f32 -> 8x f64, TupleType HV `disp8*32`).
+    pub fn vcvtps2pd_zmm_load_indexed_disp32(
+        &mut self,
+        dst_zmm: u8,
+        base: Reg64,
+        idx: Reg64,
+        disp_32x: i8,
+    ) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_evex((dst_zmm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 2, 0);
+        self.emit(&[0x5A]);
+        self.emit_sib_indexed_disp(dst_zmm, base, idx, 2, disp_32x);
+    }
+
+    /// `vpmovsxdq zmm{dst}, ymmword [base + idx*4 + disp_32x*32]` (8x i32 -> 8x i64, TupleType HVM `disp8*32`).
+    pub fn vpmovsxdq_zmm_load_indexed_disp32(
+        &mut self,
+        dst_zmm: u8,
+        base: Reg64,
+        idx: Reg64,
+        disp_32x: i8,
+    ) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_evex((dst_zmm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 2, 0, 0, 2, 1);
+        self.emit(&[0x25]);
+        self.emit_sib_indexed_disp(dst_zmm, base, idx, 2, disp_32x);
+    }
+
+    /// `vpaddq zmm{dst}, zmm{s1}, zmm{s2}` (8x i64 add).
+    pub fn vpaddq_zmm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_evex((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 1, s1, 2, 1);
+        self.emit(&[0xD4, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// Fold 8x i64 lanes in `zmm0` into 4x i64 lanes in `ymm0` (clobbers `ymm1`).
+    pub fn fold_zmm0_to_ymm0_i64(&mut self) {
+        // vextracti64x4 ymm1, zmm0, 1 (`EVEX.512.66.0F3A.W1 3B /r 01`)
+        self.emit_evex(0, 0, 0, 3, 1, 0, 2, 1);
+        self.emit(&[0x3B, 0xC1, 0x01]);
+        self.vpaddq_ymm(0, 0, 1);
+    }
+
+    /// `movq xmm{dst}, rax`
+    pub fn movq_xmm_rax(&mut self, dst_xmm: u8) {
+        let rex = 0x48 | if dst_xmm >= 8 { 0x04 } else { 0 };
+        self.emit(&[0x66, rex, 0x0F, 0x6E, 0xC0 | ((dst_xmm & 7) << 3)]);
+    }
+
+    fn emit_modrm_base(&mut self, reg: u8, base: Reg64) {
+        let b = base as u8;
+        let r = reg & 7;
+        match b & 7 {
+            4 => self.emit(&[0x00 | (r << 3) | 4, 0x24]),
+            5 => self.emit(&[0x40 | (r << 3) | 5, 0x00]),
+            low => self.emit(&[0x00 | (r << 3) | low]),
+        }
+    }
+
+    /// `vmovupd zmm{dst}, [base]` (AVX-512F 512-bit unaligned load).
+    pub fn vmovupd_zmm_load_base(&mut self, dst_zmm: u8, base: Reg64) {
+        let b = base as u8;
+        self.emit_evex((dst_zmm >> 3) & 1, 0, (b >> 3) & 1, 1, 1, 0, 2, 1);
+        self.emit(&[0x10]);
+        self.emit_modrm_base(dst_zmm, base);
+    }
+
+    /// `vmovupd [base], zmm{src}` (AVX-512F 512-bit unaligned store).
+    pub fn vmovupd_zmm_store_base(&mut self, base: Reg64, src_zmm: u8) {
+        let b = base as u8;
+        self.emit_evex((src_zmm >> 3) & 1, 0, (b >> 3) & 1, 1, 1, 0, 2, 1);
+        self.emit(&[0x11]);
+        self.emit_modrm_base(src_zmm, base);
+    }
+
+    /// `vbroadcastsd zmm{dst}, qword [base + idx*8]` (AVX-512F broadcast load).
+    pub fn vbroadcastsd_zmm_mem_indexed(&mut self, dst_zmm: u8, base: Reg64, idx: Reg64) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_evex((dst_zmm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 2, 1, 0, 2, 1);
+        self.emit(&[0x19]);
+        self.emit_sib_indexed(dst_zmm, base, idx, 3);
+    }
+
+    /// `vmovdqu ymm{dst}, [base + idx]` (AVX2 32-byte unaligned load, scale 1).
+    pub fn vmovdqu_load_u8_indexed(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((dst_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 2);
+        self.emit(&[0x6F]);
+        self.emit_sib_indexed(dst_ymm, base, idx, 0);
+    }
+
+    /// `vmovdqu [base + idx], ymm{src}` (AVX2 32-byte unaligned store, scale 1).
+    pub fn vmovdqu_store_u8_indexed(&mut self, base: Reg64, idx: Reg64, src_ymm: u8) {
+        let b = base as u8;
+        let x = idx as u8;
+        self.emit_vex3((src_ymm >> 3) & 1, (x >> 3) & 1, (b >> 3) & 1, 1, 0, 0, 1, 2);
+        self.emit(&[0x7F]);
+        self.emit_sib_indexed(src_ymm, base, idx, 0);
+    }
+
+    /// `vpbroadcastb ymm{dst}, xmm{src}` (AVX2 broadcast low byte to 32 bytes).
+    pub fn vpbroadcastb_ymm_xmm(&mut self, dst_ymm: u8, src_xmm: u8) {
+        self.emit_vex3((dst_ymm >> 3) & 1, 0, (src_xmm >> 3) & 1, 2, 0, 0, 1, 1);
+        self.emit(&[0x78, 0xC0 | ((dst_ymm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    /// `vpcmpeqb ymm{dst}, ymm{s1}, ymm{s2}` (AVX2 32x byte equality).
+    pub fn vpcmpeqb_ymm(&mut self, dst: u8, s1: u8, s2: u8) {
+        self.emit_vex3((dst >> 3) & 1, 0, (s2 >> 3) & 1, 1, 0, s1, 1, 1);
+        self.emit(&[0x74, 0xC0 | ((dst & 7) << 3) | (s2 & 7)]);
+    }
+
+    /// `vpmovmskb eax, ymm{src}` (extract 32 sign bits to eax).
+    pub fn vpmovmskb_eax_ymm(&mut self, src_ymm: u8) {
+        self.emit_vex3(0, 0, (src_ymm >> 3) & 1, 1, 0, 0, 1, 1);
+        self.emit(&[0xD7, 0xC0 | (src_ymm & 7)]);
+    }
+
+    /// `not eax` (32-bit bitwise invert, zero-extends to rax).
+    pub fn not_eax(&mut self) {
+        self.emit(&[0xF7, 0xD0]);
+    }
+
+    /// `popcnt eax, eax` (count set bits in eax, zero-extends to rax).
+    pub fn popcnt_eax_eax(&mut self) {
+        self.emit(&[0xF3, 0x0F, 0xB8, 0xC0]);
+    }
+
     pub fn vmovdqu_load_indexed_disp(&mut self, dst_ymm: u8, base: Reg64, idx: Reg64, disp: i8) {
         let b = base as u8;
         let x = idx as u8;
@@ -3029,8 +3217,12 @@ impl<'a> FnCompiler<'a> {
                 }
                 ended_with_return = true;
             } else {
-                let gemm_done =
-                    self.try_compile_avx2_gemm_transposed(stmt, &func.body[idx + 1..])?;
+                let gemm_done = match self
+                    .try_compile_avx2_gemm_transposed(stmt, &func.body[idx + 1..])?
+                {
+                    Some(p) => Some(p),
+                    None => self.try_compile_avx512_gemm_nt(stmt, &func.body[idx + 1..])?,
+                };
                 self.compile_stmt(stmt)?;
                 if let Some(done_patch) = gemm_done {
                     let done_pos = self.asm.pos();
@@ -3945,6 +4137,345 @@ impl<'a> FnCompiler<'a> {
         Ok(Some(done_patch))
     }
 
+    /// Pass 5c: 4x8 register-blocked AVX-512F non-transposed GEMM microkernel (`C[i,j] = sum_k A[i,k]*B[k,j]`).
+    /// Interchanges `k` and `j` across 4 rows of `A` and 8 contiguous columns of `B` (4 FMAs per B load!),
+    /// guarded by `n > 0 && n <= 1_000_000 && (n & 7) == 0 && non-overlapping(C, A, B)`.
+    fn try_compile_avx512_gemm_nt(
+        &mut self,
+        stmt: &Stmt,
+        rest_stmts: &[Stmt],
+    ) -> Result<Option<usize>> {
+        if !avx512f_supported() {
+            return Ok(None);
+        }
+        let free_ymms = self.free_scratch_ymms();
+        if free_ymms.len() < 6 {
+            return Ok(None);
+        }
+
+        // Match outer: `for i in range(0, n)`
+        let Stmt::ForRange {
+            var: i_var,
+            start: Expr::IntLit { value: 0 },
+            end: Expr::Var { name: n_var },
+            step: i_step,
+            body: i_body,
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        if i_step.as_ref().map_or(false, |st| !matches!(st, Expr::IntLit { value: 1 }))
+            || i_body.len() != 2
+        {
+            return Ok(None);
+        }
+        let row_off_var = match &i_body[0] {
+            Stmt::VarDecl {
+                name,
+                init: Expr::BinOp { op: BinOp::Mul, lhs, rhs },
+                ..
+            } if matches!((lhs.as_ref(), rhs.as_ref()),
+                (Expr::Var { name: a }, Expr::Var { name: b })
+                if (a == i_var && b == n_var) || (a == n_var && b == i_var)
+            ) =>
+            {
+                name.clone()
+            }
+            _ => return Ok(None),
+        };
+
+        // Match middle: `for j in range(0, n)` with `[acc = 0.0, for k in range(0, n) { ... }, c[row + j] = acc]`
+        let Stmt::ForRange {
+            var: j_var,
+            start: Expr::IntLit { value: 0 },
+            end: Expr::Var { name: n_var2 },
+            step: j_step,
+            body: j_body,
+        } = &i_body[1]
+        else {
+            return Ok(None);
+        };
+        if n_var2 != n_var
+            || j_var == i_var
+            || j_var == n_var
+            || j_var == &row_off_var
+            || j_step.as_ref().map_or(false, |st| !matches!(st, Expr::IntLit { value: 1 }))
+            || j_body.len() != 3
+        {
+            return Ok(None);
+        }
+        let acc_var = match &j_body[0] {
+            Stmt::VarDecl {
+                name,
+                init: Expr::FloatLit { value },
+                ..
+            } if *value == 0.0 => name.clone(),
+            _ => return Ok(None),
+        };
+        let Stmt::ForRange {
+            var: k_var,
+            start: Expr::IntLit { value: 0 },
+            end: Expr::Var { name: n_var3 },
+            step: k_step,
+            body: k_body,
+        } = &j_body[1]
+        else {
+            return Ok(None);
+        };
+        if n_var3 != n_var
+            || k_step.as_ref().map_or(false, |st| !matches!(st, Expr::IntLit { value: 1 }))
+            || k_body.len() != 1
+        {
+            return Ok(None);
+        }
+
+        // Match `a[row + k]` and `b[k * n + j]`
+        let match_a = |e: &Expr| -> Option<String> {
+            let Expr::Index { base, index } = e else { return None };
+            let Expr::Var { name: arr } = base.as_ref() else { return None };
+            let Expr::BinOp { op: BinOp::Add, lhs, rhs } = index.as_ref() else { return None };
+            let ok = matches!((lhs.as_ref(), rhs.as_ref()),
+                (Expr::Var { name: u }, Expr::Var { name: v })
+                if (u == &row_off_var && v == k_var) || (u == k_var && v == &row_off_var)
+            );
+            if ok { Some(arr.clone()) } else { None }
+        };
+        let match_b = |e: &Expr| -> Option<String> {
+            let Expr::Index { base, index } = e else { return None };
+            let Expr::Var { name: arr } = base.as_ref() else { return None };
+            let Expr::BinOp { op: BinOp::Add, lhs, rhs } = index.as_ref() else { return None };
+            let is_kn = |x: &Expr| {
+                matches!(x, Expr::BinOp { op: BinOp::Mul, lhs: ml, rhs: mr }
+                    if matches!((ml.as_ref(), mr.as_ref()),
+                        (Expr::Var { name: u }, Expr::Var { name: v })
+                        if (u == k_var && v == n_var) || (u == n_var && v == k_var)))
+            };
+            let ok = (is_kn(lhs.as_ref()) && matches!(rhs.as_ref(), Expr::Var { name } if name == j_var))
+                || (is_kn(rhs.as_ref()) && matches!(lhs.as_ref(), Expr::Var { name } if name == j_var));
+            if ok { Some(arr.clone()) } else { None }
+        };
+        let (a_var, b_var) = match &k_body[0] {
+            Stmt::Assign {
+                name,
+                value: Expr::BinOp { op: BinOp::Add, lhs, rhs },
+            } if name == &acc_var => {
+                let prod = match (lhs.as_ref(), rhs.as_ref()) {
+                    (Expr::Var { name: v }, other) if v == &acc_var => other,
+                    (other, Expr::Var { name: v }) if v == &acc_var => other,
+                    _ => return Ok(None),
+                };
+                let Expr::BinOp { op: BinOp::Mul, lhs: ml, rhs: mr } = prod else {
+                    return Ok(None);
+                };
+                if let (Some(a), Some(b)) = (match_a(ml), match_b(mr)) {
+                    (a, b)
+                } else if let (Some(a), Some(b)) = (match_a(mr), match_b(ml)) {
+                    (a, b)
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        };
+        let c_var = match &j_body[2] {
+            Stmt::IndexAssign {
+                array,
+                index: Expr::BinOp { op: BinOp::Add, lhs, rhs },
+                value: Expr::Var { name: v },
+            } if v == &acc_var
+                && matches!((lhs.as_ref(), rhs.as_ref()),
+                    (Expr::Var { name: u }, Expr::Var { name: w })
+                    if (u == &row_off_var && w == j_var) || (u == j_var && w == &row_off_var)
+                ) =>
+            {
+                array.clone()
+            }
+            _ => return Ok(None),
+        };
+
+        let (Some(&(LocalLoc::Reg(ra), PolyType::PtrF64)), Some(&(LocalLoc::Reg(rb), PolyType::PtrF64)), Some(&(LocalLoc::Reg(rc), PolyType::PtrF64)), Some(&(LocalLoc::Reg(rn), n_ty))) = (
+            self.locals.get(&a_var),
+            self.locals.get(&b_var),
+            self.locals.get(&c_var),
+            self.locals.get(n_var),
+        ) else {
+            return Ok(None);
+        };
+        if !n_ty.is_int() || a_var == c_var || b_var == c_var {
+            return Ok(None);
+        }
+        let loop_locals = [i_var.as_str(), j_var.as_str(), k_var.as_str(), row_off_var.as_str(), acc_var.as_str()];
+        if loop_locals.iter().any(|v| self.locals.contains_key(*v)) {
+            return Ok(None);
+        }
+        // Conservative check: none of the loop-local names appear in rest_stmts
+        for s in rest_stmts {
+            if let Stmt::Return { value: Some(e) } = s {
+                if loop_locals.iter().any(|v| expr_var_uses(e, v) > 0) {
+                    return Ok(None);
+                }
+            } else if !matches!(s, Stmt::Return { value: None }) {
+                return Ok(None);
+            }
+        }
+
+        // Guard: `n > 0 && n <= 1_000_000 && (n & 7) == 0 && non-overlapping(c, a, b)`
+        let mut fallback_patches: Vec<usize> = Vec::new();
+        self.asm.cmp_r64_imm32(rn, 0);
+        fallback_patches.push(self.asm.jcc_rel32_placeholder(0x8E));
+        self.asm.cmp_r64_imm32(rn, 1_000_000);
+        fallback_patches.push(self.asm.jcc_rel32_placeholder(0x8F));
+        self.asm.test_r64_imm32(rn, 7);
+        fallback_patches.push(self.asm.jcc_rel32_placeholder(0x85));
+
+        self.asm.mov_r64_r64(Reg64::Rax, rn);
+        self.asm.imul_r64_r64(Reg64::Rax, rn);
+        self.asm.shift_r64_imm8(4, Reg64::Rax, 3); // bytes = n * n * 8
+        for ptr_reg in [ra, rb] {
+            self.asm.mov_r64_r64(Reg64::Rcx, ptr_reg);
+            self.asm.add_r64_r64(Reg64::Rcx, Reg64::Rax);
+            self.asm.cmp_r64_r64(rc, Reg64::Rcx);
+            let jae_ok = self.asm.jcc_rel32_placeholder(0x83);
+            self.asm.mov_r64_r64(Reg64::Rdx, rc);
+            self.asm.add_r64_r64(Reg64::Rdx, Reg64::Rax);
+            self.asm.cmp_r64_r64(ptr_reg, Reg64::Rdx);
+            fallback_patches.push(self.asm.jcc_rel32_placeholder(0x82));
+            let ok_pos = self.asm.pos();
+            self.asm.patch_rel32(jae_ok, ok_pos);
+        }
+
+        let slot_b = self.alloc_temp_slot();
+        let slot_n = self.alloc_temp_slot();
+        let slot_stride = self.alloc_temp_slot();
+        let slot_i = self.alloc_temp_slot();
+        let slot_jbytes = self.alloc_temp_slot();
+        let slot_a0 = self.alloc_temp_slot();
+        let slot_c0 = self.alloc_temp_slot();
+        let save_r8 = self.alloc_temp_slot();
+        let save_r9 = self.alloc_temp_slot();
+        let save_r10 = self.alloc_temp_slot();
+        let save_r11 = self.alloc_temp_slot();
+
+        self.asm.store_rbp_r64(slot_b, rb);
+        self.asm.store_rbp_r64(slot_n, rn);
+        self.asm.store_rbp_r64(slot_a0, ra);
+        self.asm.store_rbp_r64(slot_c0, rc);
+        self.asm.mov_r64_r64(Reg64::Rax, rn);
+        self.asm.shift_r64_imm8(4, Reg64::Rax, 3); // stride = n * 8
+        self.asm.store_rbp_r64(slot_stride, Reg64::Rax);
+
+        self.asm.store_rbp_r64(save_r8, Reg64::R8);
+        self.asm.store_rbp_r64(save_r9, Reg64::R9);
+        self.asm.store_rbp_r64(save_r10, Reg64::R10);
+        self.asm.store_rbp_r64(save_r11, Reg64::R11);
+
+        let c0 = free_ymms[0];
+        let c1 = free_ymms[1];
+        let c2 = free_ymms[2];
+        let c3 = free_ymms[3];
+        let vb = free_ymms[4];
+        let va = free_ymms[5];
+
+        self.asm.load_rbp_r64(Reg64::R10, slot_n);
+        self.asm.load_rbp_r64(Reg64::R11, slot_stride);
+
+        // i = 0
+        self.asm.mov_r64_imm64(Reg64::Rax, 0);
+        self.asm.store_rbp_r64(slot_i, Reg64::Rax);
+
+        let i_head = self.asm.pos();
+        // Set R8 = a0, Rdx = a0 + stride, Rsi = a0 + 2*stride, Rdi = a0 + 3*stride
+        self.asm.load_rbp_r64(Reg64::R8, slot_a0);
+        self.asm.mov_r64_r64(Reg64::Rdx, Reg64::R8);
+        self.asm.add_r64_r64(Reg64::Rdx, Reg64::R11);
+        self.asm.mov_r64_r64(Reg64::Rsi, Reg64::Rdx);
+        self.asm.add_r64_r64(Reg64::Rsi, Reg64::R11);
+        self.asm.mov_r64_r64(Reg64::Rdi, Reg64::Rsi);
+        self.asm.add_r64_r64(Reg64::Rdi, Reg64::R11);
+
+        // j_bytes = 0
+        self.asm.mov_r64_imm64(Reg64::Rax, 0);
+        self.asm.store_rbp_r64(slot_jbytes, Reg64::Rax);
+
+        let j_head = self.asm.pos();
+        self.asm.vxorpd_ymm(c0, c0, c0);
+        self.asm.vxorpd_ymm(c1, c1, c1);
+        self.asm.vxorpd_ymm(c2, c2, c2);
+        self.asm.vxorpd_ymm(c3, c3, c3);
+
+        // R9 = B + j_bytes; Rcx = k = 0
+        self.asm.load_rbp_r64(Reg64::R9, slot_b);
+        self.asm.load_rbp_r64(Reg64::Rax, slot_jbytes);
+        self.asm.add_r64_r64(Reg64::R9, Reg64::Rax);
+        self.asm.mov_r64_imm64(Reg64::Rcx, 0);
+
+        self.asm.align_to(32);
+        let k_head = self.asm.pos();
+        self.asm.vmovupd_zmm_load_base(vb, Reg64::R9);
+        self.asm.vbroadcastsd_zmm_mem_indexed(va, Reg64::R8, Reg64::Rcx);
+        self.asm.vfmadd231pd_zmm(c0, va, vb);
+        self.asm.vbroadcastsd_zmm_mem_indexed(va, Reg64::Rdx, Reg64::Rcx);
+        self.asm.vfmadd231pd_zmm(c1, va, vb);
+        self.asm.vbroadcastsd_zmm_mem_indexed(va, Reg64::Rsi, Reg64::Rcx);
+        self.asm.vfmadd231pd_zmm(c2, va, vb);
+        self.asm.vbroadcastsd_zmm_mem_indexed(va, Reg64::Rdi, Reg64::Rcx);
+        self.asm.vfmadd231pd_zmm(c3, va, vb);
+        self.asm.add_r64_r64(Reg64::R9, Reg64::R11);
+        self.asm.add_r64_imm32(Reg64::Rcx, 1);
+        self.asm.cmp_r64_r64(Reg64::Rcx, Reg64::R10);
+        let jb_k = self.asm.jcc_rel32_placeholder(0x82);
+        self.asm.patch_rel32(jb_k, k_head);
+
+        // Store 4 rows of 8 doubles to C[i..i+3, j..j+8] using R9 as c_ptr
+        self.asm.load_rbp_r64(Reg64::R9, slot_c0);
+        self.asm.load_rbp_r64(Reg64::Rax, slot_jbytes);
+        self.asm.add_r64_r64(Reg64::R9, Reg64::Rax);
+        self.asm.vmovupd_zmm_store_base(Reg64::R9, c0);
+        self.asm.add_r64_r64(Reg64::R9, Reg64::R11);
+        self.asm.vmovupd_zmm_store_base(Reg64::R9, c1);
+        self.asm.add_r64_r64(Reg64::R9, Reg64::R11);
+        self.asm.vmovupd_zmm_store_base(Reg64::R9, c2);
+        self.asm.add_r64_r64(Reg64::R9, Reg64::R11);
+        self.asm.vmovupd_zmm_store_base(Reg64::R9, c3);
+
+        // j_bytes += 64; if j_bytes < stride goto j_head
+        self.asm.add_r64_imm32(Reg64::Rax, 64);
+        self.asm.store_rbp_r64(slot_jbytes, Reg64::Rax);
+        self.asm.cmp_r64_r64(Reg64::Rax, Reg64::R11);
+        let jb_j = self.asm.jcc_rel32_placeholder(0x82);
+        self.asm.patch_rel32(jb_j, j_head);
+
+        // Advance a0, c0 by 4 * stride; i += 4; if i < n goto i_head
+        self.asm.mov_r64_r64(Reg64::Rax, Reg64::R11);
+        self.asm.shift_r64_imm8(4, Reg64::Rax, 2); // 4 * stride
+        self.asm.load_rbp_r64(Reg64::Rcx, slot_a0);
+        self.asm.add_r64_r64(Reg64::Rcx, Reg64::Rax);
+        self.asm.store_rbp_r64(slot_a0, Reg64::Rcx);
+        self.asm.load_rbp_r64(Reg64::Rcx, slot_c0);
+        self.asm.add_r64_r64(Reg64::Rcx, Reg64::Rax);
+        self.asm.store_rbp_r64(slot_c0, Reg64::Rcx);
+
+        self.asm.load_rbp_r64(Reg64::Rax, slot_i);
+        self.asm.add_r64_imm32(Reg64::Rax, 4);
+        self.asm.store_rbp_r64(slot_i, Reg64::Rax);
+        self.asm.cmp_r64_r64(Reg64::Rax, Reg64::R10);
+        let jb_i = self.asm.jcc_rel32_placeholder(0x82);
+        self.asm.patch_rel32(jb_i, i_head);
+
+        self.asm.vzeroupper();
+        self.asm.load_rbp_r64(Reg64::R8, save_r8);
+        self.asm.load_rbp_r64(Reg64::R9, save_r9);
+        self.asm.load_rbp_r64(Reg64::R10, save_r10);
+        self.asm.load_rbp_r64(Reg64::R11, save_r11);
+
+        let done_patch = self.asm.jmp_rel32_placeholder();
+        let fallback_pos = self.asm.pos();
+        for p in fallback_patches {
+            self.asm.patch_rel32(p, fallback_pos);
+        }
+        Ok(Some(done_patch))
+    }
+
     /// Pass 5: 4-Wide AVX2 + FMA auto-vectorization for inner `ForRange` loops over
     /// `PtrF64` / `PtrI64` with step == 1 and contiguous `a[i]` indexing.
     fn try_compile_avx2_for_range(
@@ -3955,7 +4486,7 @@ impl<'a> FnCompiler<'a> {
         step: Option<&Expr>,
         body: &[Stmt],
     ) -> Result<bool> {
-        if !avx2_fma_supported() || body.len() != 1 || expr_var_uses(end, var) > 0 {
+        if !avx2_fma_supported() || (body.len() != 1 && body.len() != 4) || expr_var_uses(end, var) > 0 {
             return Ok(false);
         }
         if let Some(st) = step {
@@ -3964,8 +4495,16 @@ impl<'a> FnCompiler<'a> {
             }
         }
 
-        // Helper: match `arr[var]` OR `arr[off_var + var]` / `arr[var + off_var]` (for matmul row-dot!)
-        let match_idx_with_off = |e: &Expr| -> Option<(String, Option<String>)> {
+        // Helper: match `arr[var]` OR `arr[off_var + var]` / `arr[var + off_var]`
+        // (unwrapping widening casts like `(double)a[i]` or `(int64_t)a[i]`).
+        let match_idx_with_off = |mut e: &Expr| -> Option<(String, Option<String>)> {
+            while let Expr::Cast {
+                expr: inner,
+                target: PolyType::F64 | PolyType::I64,
+            } = e
+            {
+                e = inner.as_ref();
+            }
             let Expr::Index { base, index } = e else {
                 return None;
             };
@@ -4026,9 +4565,101 @@ impl<'a> FnCompiler<'a> {
                 alpha: Option<String>,
                 is_mul: bool,
             },
+            ReluClampF64 {
+                out: String,
+                src: String,
+                lo: f64,
+                hi: f64,
+            },
+            FillU8 {
+                arr: String,
+                val: u8,
+            },
+            CountNonZeroU8 {
+                acc: String,
+                arr: String,
+            },
         }
 
-        let pat = match &body[0] {
+        let pat = if body.len() == 4 {
+            // Match `v = src[i]; if (v < lo) v = lo; if (v > hi) v = hi; out[i] = v;`
+            let as_f64_lit = |e: &Expr| -> Option<f64> {
+                match e {
+                    Expr::FloatLit { value } => Some(*value),
+                    Expr::IntLit { value } => Some(*value as f64),
+                    _ => None,
+                }
+            };
+            let match_clamp_if = |st: &Stmt, vname: &str, expect_op: BinOp| -> Option<f64> {
+                let Stmt::If {
+                    cond: Expr::BinOp { op, lhs, rhs },
+                    then_body,
+                    else_body,
+                } = st
+                else {
+                    return None;
+                };
+                if *op != expect_op || !else_body.is_empty() || then_body.len() != 1 {
+                    return None;
+                }
+                if !matches!(lhs.as_ref(), Expr::Var { name } if name == vname) {
+                    return None;
+                }
+                let bound = as_f64_lit(rhs.as_ref())?;
+                if let Stmt::Assign { name, value } = &then_body[0] {
+                    if name == vname && as_f64_lit(value) == Some(bound) {
+                        return Some(bound);
+                    }
+                }
+                None
+            };
+            let v_init = match &body[0] {
+                Stmt::VarDecl { name, init, .. } if !self.locals.contains_key(name) => {
+                    match_idx(init).map(|src| (name.clone(), src))
+                }
+                _ => None,
+            };
+            if let (
+                Some((vname, src)),
+                Stmt::IndexAssign {
+                    array: out,
+                    index,
+                    value: Expr::Var { name: out_v },
+                },
+            ) = (v_init, &body[3])
+            {
+                if out_v == &vname
+                    && matches!(index, Expr::Var { name: idx } if idx == var)
+                    && matches!(self.locals.get(&src), Some(&(LocalLoc::Reg(_), PolyType::PtrF64)))
+                    && matches!(self.locals.get(out), Some(&(LocalLoc::Reg(_), PolyType::PtrF64)))
+                    && src != var
+                    && out != var
+                {
+                    if let (Some(lo), Some(hi)) = (
+                        match_clamp_if(&body[1], &vname, BinOp::Lt),
+                        match_clamp_if(&body[2], &vname, BinOp::Gt),
+                    ) {
+                        if lo <= hi {
+                            Some(VecPattern::ReluClampF64 {
+                                out: out.clone(),
+                                src,
+                                lo,
+                                hi,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            match &body[0] {
             Stmt::Assign { name: acc, value } => {
                 let Some(&(_, acc_ty)) = self.locals.get(acc) else {
                     return Ok(false);
@@ -4155,12 +4786,25 @@ impl<'a> FnCompiler<'a> {
                 index,
                 value,
             } => {
-                if !matches!(index, Expr::Var { name: idx } if idx == var)
-                    || !matches!(
-                        self.locals.get(out),
-                        Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
-                    )
+                if !matches!(index, Expr::Var { name: idx } if idx == var) {
+                    None
+                } else if matches!(
+                    self.locals.get(out),
+                    Some(&(LocalLoc::Reg(_), PolyType::PtrU8))
+                ) && out != var
                 {
+                    if let Expr::IntLit { value: iv } = value {
+                        Some(VecPattern::FillU8 {
+                            arr: out.clone(),
+                            val: (*iv & 0xFF) as u8,
+                        })
+                    } else {
+                        None
+                    }
+                } else if !matches!(
+                    self.locals.get(out),
+                    Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                ) {
                     None
                 } else if let Expr::BinOp {
                     op: BinOp::Add | BinOp::Mul,
@@ -4244,7 +4888,49 @@ impl<'a> FnCompiler<'a> {
                     None
                 }
             }
+            Stmt::If {
+                cond: Expr::BinOp { op: BinOp::Ne, lhs, rhs },
+                then_body,
+                else_body,
+            } if else_body.is_empty() && then_body.len() == 1 => {
+                let arr_opt = if matches!(rhs.as_ref(), Expr::IntLit { value: 0 }) {
+                    match_idx(lhs.as_ref())
+                } else if matches!(lhs.as_ref(), Expr::IntLit { value: 0 }) {
+                    match_idx(rhs.as_ref())
+                } else {
+                    None
+                };
+                if let (
+                    Some(arr),
+                    Stmt::Assign {
+                        name: acc,
+                        value: Expr::BinOp { op: BinOp::Add, lhs: al, rhs: ar },
+                    },
+                ) = (arr_opt, &then_body[0])
+                {
+                    let is_inc1 = (matches!(al.as_ref(), Expr::Var { name } if name == acc)
+                        && matches!(ar.as_ref(), Expr::IntLit { value: 1 }))
+                        || (matches!(ar.as_ref(), Expr::Var { name } if name == acc)
+                            && matches!(al.as_ref(), Expr::IntLit { value: 1 }));
+                    if is_inc1
+                        && arr != var
+                        && acc != var
+                        && matches!(self.locals.get(&arr), Some(&(LocalLoc::Reg(_), PolyType::PtrU8)))
+                        && matches!(self.locals.get(acc), Some(&(_, PolyType::I64)))
+                    {
+                        Some(VecPattern::CountNonZeroU8 {
+                            acc: acc.clone(),
+                            arr,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             _ => None,
+            }
         };
 
         let Some(pat) = pat else {
@@ -4485,30 +5171,93 @@ impl<'a> FnCompiler<'a> {
                     unreachable!()
                 };
 
-                // 2x-unrolled 8-wide F32->F64 widening AVX2+FMA (`vcvtps2pd` + `vfmadd231pd`)
-                // Preserves full IEEE-754 f64 accumulation precision while hiding 4-cycle FMA latency!
-                self.asm.vxorpd_ymm(0, 0, 0);
-                self.asm.vxorpd_ymm(3, 3, 3);
-                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
-                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3); // shr rcx, 3 (8 f32/iter)
-                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
-                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+                let free_ymms = self.free_scratch_ymms();
+                let extra_accs: Vec<u8> = free_ymms.iter().copied().filter(|&r| r >= 4).collect();
+                if avx512f_supported() && extra_accs.len() >= 2 {
+                    // AVX-512F 4x-unrolled 32-wide F32->F64 widening ZMM+FMA (`vcvtps2pd` + `vfmadd231pd`)!
+                    let acc2 = extra_accs[0];
+                    let acc3 = extra_accs[1];
+                    self.asm.vxorpd_ymm(0, 0, 0);
+                    self.asm.vxorpd_ymm(3, 3, 3);
+                    self.asm.vxorpd_ymm(acc2, acc2, acc2);
+                    self.asm.vxorpd_ymm(acc3, acc3, acc3);
 
-                let vec8_head = self.asm.pos();
-                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
-                self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 0);
-                self.asm.vfmadd231pd_ymm(0, 1, 2);
-                self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 16);
-                self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 16);
-                self.asm.vfmadd231pd_ymm(3, 1, 2);
-                self.asm.add_r64_imm32(idx_reg, 8);
-                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
-                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
-                self.asm.patch_rel32(jnz_vec8, vec8_head);
-                self.asm.vaddpd_ymm(0, 0, 3);
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 5); // shr rcx, 5 (32 f32/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_rem16 = self.asm.jcc_rel32_placeholder(0x84);
 
-                let vec4_pos = self.asm.pos();
-                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                    self.asm.align_to(32);
+                    let vec32_head = self.asm.pos();
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 0);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 0);
+                    self.asm.vfmadd231pd_zmm(0, 1, 2);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 1);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 1);
+                    self.asm.vfmadd231pd_zmm(3, 1, 2);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 2);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 2);
+                    self.asm.vfmadd231pd_zmm(acc2, 1, 2);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 3);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 3);
+                    self.asm.vfmadd231pd_zmm(acc3, 1, 2);
+                    self.asm.add_r64_imm32(idx_reg, 32);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec32 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec32, vec32_head);
+                    self.asm.vaddpd_zmm(0, 0, 3);
+                    self.asm.vaddpd_zmm(acc2, acc2, acc3);
+                    self.asm.vaddpd_zmm(0, 0, acc2);
+
+                    let rem16_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem16, rem16_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 16);
+                    let jz_rem8 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 0);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 0);
+                    self.asm.vfmadd231pd_zmm(0, 1, 2);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 1);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 1);
+                    self.asm.vfmadd231pd_zmm(0, 1, 2);
+                    self.asm.add_r64_imm32(idx_reg, 16);
+
+                    let rem8_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem8, rem8_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 8);
+                    let jz_fold = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(1, ra, idx_reg, 0);
+                    self.asm.vcvtps2pd_zmm_load_indexed_disp32(2, rb, idx_reg, 0);
+                    self.asm.vfmadd231pd_zmm(0, 1, 2);
+                    self.asm.add_r64_imm32(idx_reg, 8);
+
+                    let fold_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_fold, fold_pos);
+                    self.asm.fold_zmm0_to_ymm0_f64();
+                } else {
+                    // 2x-unrolled 8-wide F32->F64 widening AVX2+FMA (`vcvtps2pd` + `vfmadd231pd`)
+                    self.asm.vxorpd_ymm(0, 0, 0);
+                    self.asm.vxorpd_ymm(3, 3, 3);
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 3); // shr rcx, 3 (8 f32/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                    let vec8_head = self.asm.pos();
+                    self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
+                    self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 0);
+                    self.asm.vfmadd231pd_ymm(0, 1, 2);
+                    self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 16);
+                    self.asm.vcvtps2pd_load_indexed_disp(2, rb, idx_reg, 16);
+                    self.asm.vfmadd231pd_ymm(3, 1, 2);
+                    self.asm.add_r64_imm32(idx_reg, 8);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec8, vec8_head);
+                    self.asm.vaddpd_ymm(0, 0, 3);
+
+                    let vec4_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_vec4, vec4_pos);
+                }
                 self.asm.test_r64_imm32(Reg64::Rdi, 4);
                 let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
                 self.asm.vcvtps2pd_load_indexed_disp(1, ra, idx_reg, 0);
@@ -4936,27 +5685,84 @@ impl<'a> FnCompiler<'a> {
                     unreachable!()
                 };
 
-                // 2x-unrolled 8-wide I32 -> I64 sum via `vpmovsxdq` + `vpaddq` (ZERO 32-bit overflow!)
-                self.asm.vpxor_ymm(0, 0, 0);
-                self.asm.vpxor_ymm(3, 3, 3);
-                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
-                self.asm.shift_r64_imm8(5, Reg64::Rcx, 3);
-                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
-                let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+                let free_ymms = self.free_scratch_ymms();
+                let extra_accs: Vec<u8> = free_ymms.iter().copied().filter(|&r| r >= 4).collect();
+                if avx512f_supported() && extra_accs.len() >= 2 {
+                    // AVX-512F 4x-unrolled 32-wide I32->I64 widening ZMM sum (`vpmovsxdq` + `vpaddq`, ZERO overflow!)
+                    let acc2 = extra_accs[0];
+                    let acc3 = extra_accs[1];
+                    self.asm.vpxor_ymm(0, 0, 0);
+                    self.asm.vpxor_ymm(3, 3, 3);
+                    self.asm.vpxor_ymm(acc2, acc2, acc2);
+                    self.asm.vpxor_ymm(acc3, acc3, acc3);
 
-                let vec8_head = self.asm.pos();
-                self.asm.vpmovsxdq_load_indexed_disp(1, ra, idx_reg, 0);
-                self.asm.vpaddq_ymm(0, 0, 1);
-                self.asm.vpmovsxdq_load_indexed_disp(2, ra, idx_reg, 16);
-                self.asm.vpaddq_ymm(3, 3, 2);
-                self.asm.add_r64_imm32(idx_reg, 8);
-                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
-                let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
-                self.asm.patch_rel32(jnz_vec8, vec8_head);
-                self.asm.vpaddq_ymm(0, 0, 3);
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 5); // shr rcx, 5 (32 i32/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_rem16 = self.asm.jcc_rel32_placeholder(0x84);
 
-                let vec4_pos = self.asm.pos();
-                self.asm.patch_rel32(jz_vec4, vec4_pos);
+                    self.asm.align_to(32);
+                    let vec32_head = self.asm.pos();
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(1, ra, idx_reg, 0);
+                    self.asm.vpaddq_zmm(0, 0, 1);
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(2, ra, idx_reg, 1);
+                    self.asm.vpaddq_zmm(3, 3, 2);
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(1, ra, idx_reg, 2);
+                    self.asm.vpaddq_zmm(acc2, acc2, 1);
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(2, ra, idx_reg, 3);
+                    self.asm.vpaddq_zmm(acc3, acc3, 2);
+                    self.asm.add_r64_imm32(idx_reg, 32);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec32 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec32, vec32_head);
+                    self.asm.vpaddq_zmm(0, 0, 3);
+                    self.asm.vpaddq_zmm(acc2, acc2, acc3);
+                    self.asm.vpaddq_zmm(0, 0, acc2);
+
+                    let rem16_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem16, rem16_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 16);
+                    let jz_rem8 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(1, ra, idx_reg, 0);
+                    self.asm.vpaddq_zmm(0, 0, 1);
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(2, ra, idx_reg, 1);
+                    self.asm.vpaddq_zmm(0, 0, 2);
+                    self.asm.add_r64_imm32(idx_reg, 16);
+
+                    let rem8_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem8, rem8_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 8);
+                    let jz_fold = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vpmovsxdq_zmm_load_indexed_disp32(1, ra, idx_reg, 0);
+                    self.asm.vpaddq_zmm(0, 0, 1);
+                    self.asm.add_r64_imm32(idx_reg, 8);
+
+                    let fold_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_fold, fold_pos);
+                    self.asm.fold_zmm0_to_ymm0_i64();
+                } else {
+                    // 2x-unrolled 8-wide I32 -> I64 sum via `vpmovsxdq` + `vpaddq` (ZERO 32-bit overflow!)
+                    self.asm.vpxor_ymm(0, 0, 0);
+                    self.asm.vpxor_ymm(3, 3, 3);
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 3);
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_vec4 = self.asm.jcc_rel32_placeholder(0x84);
+
+                    let vec8_head = self.asm.pos();
+                    self.asm.vpmovsxdq_load_indexed_disp(1, ra, idx_reg, 0);
+                    self.asm.vpaddq_ymm(0, 0, 1);
+                    self.asm.vpmovsxdq_load_indexed_disp(2, ra, idx_reg, 16);
+                    self.asm.vpaddq_ymm(3, 3, 2);
+                    self.asm.add_r64_imm32(idx_reg, 8);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec8 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec8, vec8_head);
+                    self.asm.vpaddq_ymm(0, 0, 3);
+
+                    let vec4_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_vec4, vec4_pos);
+                }
                 self.asm.test_r64_imm32(Reg64::Rdi, 4);
                 let jz_reduce = self.asm.jcc_rel32_placeholder(0x84);
                 self.asm.vpmovsxdq_load_indexed_disp(1, ra, idx_reg, 0);
@@ -5015,57 +5821,114 @@ impl<'a> FnCompiler<'a> {
                 };
                 let alpha_loc = alpha.as_ref().map(|an| self.locals[an].0);
 
+                let use_zmm = avx512f_supported();
+                let alias_width: i32 = if use_zmm { 128 } else { 32 };
                 // Unconditional runtime aliasing guard: verify `out` does not partially
-                // overlap `a` or `b` within 32 bytes (`0 < out - src < 32` breaks forward 4-wide vectorization).
+                // overlap `a` or `b` within `alias_width` bytes (`0 < out - src < alias_width`).
                 let mut alias_fallback_patches = Vec::new();
                 for &src in &[ra, rb] {
                     if src != rout {
-                        // rax = (out - src) as u64; if rax != 0 && rax < 32 -> scalar fallback
                         self.asm.mov_r64_r64(Reg64::Rax, rout);
                         self.asm.sub_r64_r64(Reg64::Rax, src);
                         self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
                         let jz_exact = self.asm.jcc_rel32_placeholder(0x84);
-                        self.asm.cmp_r64_imm32(Reg64::Rax, 32);
+                        self.asm.cmp_r64_imm32(Reg64::Rax, alias_width);
                         alias_fallback_patches.push(self.asm.jcc_rel32_placeholder(0x82)); // jb scalar
                         let ok_pos = self.asm.pos();
                         self.asm.patch_rel32(jz_exact, ok_pos);
                     }
                 }
 
-                // rcx = trip >> 2
-                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
-                self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
-                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
-                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+                if use_zmm {
+                    // AVX-512F 2x-unrolled 16-wide ZMM DAXPY / MapF64!
+                    if let Some(aloc) = alpha_loc {
+                        self.load_local_xmm(3, aloc);
+                        self.asm.vbroadcastsd_zmm_xmm(3, 3);
+                    }
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 4); // shr rcx, 4 (16 f64/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_rem8 = self.asm.jcc_rel32_placeholder(0x84);
 
-                if let Some(aloc) = alpha_loc {
-                    self.load_local_xmm(3, aloc);
-                    self.asm.vbroadcastsd_ymm_xmm(3, 3);
-                }
+                    self.asm.align_to(32);
+                    let vec16_head = self.asm.pos();
+                    for chunk in 0..2i8 {
+                        self.asm.vmovupd_zmm_load_indexed_disp64(0, ra, idx_reg, chunk);
+                        self.asm.vmovupd_zmm_load_indexed_disp64(1, rb, idx_reg, chunk);
+                        if alpha_loc.is_some() {
+                            self.asm.vfmadd231pd_zmm(1, 3, 0);
+                            self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 1, chunk);
+                        } else if is_mul {
+                            self.asm.vmulpd_zmm(0, 0, 1);
+                            self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 0, chunk);
+                        } else {
+                            self.asm.vaddpd_zmm(0, 0, 1);
+                            self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 0, chunk);
+                        }
+                    }
+                    self.asm.add_r64_imm32(idx_reg, 16);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec16 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec16, vec16_head);
 
-                let vec_head = self.asm.pos();
-                self.asm.vmovupd_load_indexed(0, ra, idx_reg);
-                self.asm.vmovupd_load_indexed(1, rb, idx_reg);
-                if alpha_loc.is_some() {
-                    // ymm1 = ymm3 * ymm0 + ymm1 (alpha * a[i] + b[i])
-                    self.asm.vfmadd231pd_ymm(1, 3, 0);
-                    self.asm.vmovupd_store_indexed(rout, idx_reg, 1);
-                } else if is_mul {
-                    self.asm.vmulpd_ymm(0, 0, 1);
-                    self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
+                    let rem8_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem8, rem8_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 8);
+                    let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(0, ra, idx_reg, 0);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(1, rb, idx_reg, 0);
+                    if alpha_loc.is_some() {
+                        self.asm.vfmadd231pd_zmm(1, 3, 0);
+                        self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 1, 0);
+                    } else if is_mul {
+                        self.asm.vmulpd_zmm(0, 0, 1);
+                        self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 0, 0);
+                    } else {
+                        self.asm.vaddpd_zmm(0, 0, 1);
+                        self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 0, 0);
+                    }
+                    self.asm.add_r64_imm32(idx_reg, 8);
+
+                    let tail_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_tail, tail_pos);
+                    self.asm.vzeroupper();
+                    self.asm.alu_r64_imm32(4, Reg64::Rdi, 7); // and rdi, 7
                 } else {
-                    self.asm.vaddpd_ymm(0, 0, 1);
-                    self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
-                }
-                self.asm.add_r64_imm32(idx_reg, 4);
-                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
-                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
-                self.asm.patch_rel32(jnz_vec, vec_head);
-                self.asm.vzeroupper();
+                    // rcx = trip >> 2
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
 
-                let tail_pos = self.asm.pos();
-                self.asm.patch_rel32(jz_tail, tail_pos);
-                self.asm.alu_r64_imm32(4, Reg64::Rdi, 3); // and rdi, 3
+                    if let Some(aloc) = alpha_loc {
+                        self.load_local_xmm(3, aloc);
+                        self.asm.vbroadcastsd_ymm_xmm(3, 3);
+                    }
+
+                    let vec_head = self.asm.pos();
+                    self.asm.vmovupd_load_indexed(0, ra, idx_reg);
+                    self.asm.vmovupd_load_indexed(1, rb, idx_reg);
+                    if alpha_loc.is_some() {
+                        // ymm1 = ymm3 * ymm0 + ymm1 (alpha * a[i] + b[i])
+                        self.asm.vfmadd231pd_ymm(1, 3, 0);
+                        self.asm.vmovupd_store_indexed(rout, idx_reg, 1);
+                    } else if is_mul {
+                        self.asm.vmulpd_ymm(0, 0, 1);
+                        self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
+                    } else {
+                        self.asm.vaddpd_ymm(0, 0, 1);
+                        self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
+                    }
+                    self.asm.add_r64_imm32(idx_reg, 4);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec, vec_head);
+                    self.asm.vzeroupper();
+
+                    let tail_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_tail, tail_pos);
+                    self.asm.alu_r64_imm32(4, Reg64::Rdi, 3); // and rdi, 3
+                }
                 let jz_done = self.asm.jcc_rel32_placeholder(0x84);
 
                 // Shared scalar tail (also target for runtime aliasing fallback with full `rdi` trip!)
@@ -5086,6 +5949,222 @@ impl<'a> FnCompiler<'a> {
                     self.asm.addsd_xmm(0, 1);
                 }
                 self.asm.store_indexed_f64(rout, idx_reg, 0);
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::ReluClampF64 { out, src, lo, hi } => {
+                let (LocalLoc::Reg(rout), _) = self.locals[&out] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(rsrc), _) = self.locals[&src] else {
+                    unreachable!()
+                };
+
+                let use_zmm = avx512f_supported();
+                let alias_width: i32 = if use_zmm { 128 } else { 32 };
+                let mut alias_fallback_patches = Vec::new();
+                if rsrc != rout {
+                    self.asm.mov_r64_r64(Reg64::Rax, rout);
+                    self.asm.sub_r64_r64(Reg64::Rax, rsrc);
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let jz_exact = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.cmp_r64_imm32(Reg64::Rax, alias_width);
+                    alias_fallback_patches.push(self.asm.jcc_rel32_placeholder(0x82));
+                    let ok_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_exact, ok_pos);
+                }
+
+                // Load lo -> xmm2, hi -> xmm3
+                self.asm.mov_r64_imm64(Reg64::Rax, lo.to_bits());
+                self.asm.movq_xmm_rax(2);
+                self.asm.mov_r64_imm64(Reg64::Rax, hi.to_bits());
+                self.asm.movq_xmm_rax(3);
+
+                if use_zmm {
+                    self.asm.vbroadcastsd_zmm_xmm(2, 2);
+                    self.asm.vbroadcastsd_zmm_xmm(3, 3);
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 4); // shr rcx, 4 (16 f64/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_rem8 = self.asm.jcc_rel32_placeholder(0x84);
+
+                    self.asm.align_to(32);
+                    let vec16_head = self.asm.pos();
+                    self.asm.vmovupd_zmm_load_indexed_disp64(0, rsrc, idx_reg, 0);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(1, rsrc, idx_reg, 1);
+                    self.asm.vmaxpd_zmm(0, 2, 0);
+                    self.asm.vmaxpd_zmm(1, 2, 1);
+                    self.asm.vminpd_zmm(0, 3, 0);
+                    self.asm.vminpd_zmm(1, 3, 1);
+                    self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 0, 0);
+                    self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 1, 1);
+                    self.asm.add_r64_imm32(idx_reg, 16);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec16 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec16, vec16_head);
+
+                    let rem8_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem8, rem8_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 8);
+                    let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(0, rsrc, idx_reg, 0);
+                    self.asm.vmaxpd_zmm(0, 2, 0);
+                    self.asm.vminpd_zmm(0, 3, 0);
+                    self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 0, 0);
+                    self.asm.add_r64_imm32(idx_reg, 8);
+
+                    let tail_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_tail, tail_pos);
+                    self.asm.vzeroupper();
+                    self.asm.alu_r64_imm32(4, Reg64::Rdi, 7);
+                } else {
+                    self.asm.vbroadcastsd_ymm_xmm(2, 2);
+                    self.asm.vbroadcastsd_ymm_xmm(3, 3);
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 2);
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                    let vec_head = self.asm.pos();
+                    self.asm.vmovupd_load_indexed(0, rsrc, idx_reg);
+                    self.asm.vmaxpd_ymm(0, 2, 0);
+                    self.asm.vminpd_ymm(0, 3, 0);
+                    self.asm.vmovupd_store_indexed(rout, idx_reg, 0);
+                    self.asm.add_r64_imm32(idx_reg, 4);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec, vec_head);
+                    self.asm.vzeroupper();
+
+                    let tail_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_tail, tail_pos);
+                    self.asm.alu_r64_imm32(4, Reg64::Rdi, 3);
+                }
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                // Scalar tail (also runtime aliasing fallback)
+                let scalar_entry = self.asm.pos();
+                for p in alias_fallback_patches {
+                    self.asm.patch_rel32(p, scalar_entry);
+                }
+                self.asm.mov_r64_imm64(Reg64::Rax, lo.to_bits());
+                self.asm.movq_xmm_rax(2);
+                self.asm.mov_r64_imm64(Reg64::Rax, hi.to_bits());
+                self.asm.movq_xmm_rax(3);
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f64(0, rsrc, idx_reg);
+                self.asm.sse2_xmm_xmm(0xF2, 0x10, 1, 2); // movsd xmm1, xmm2
+                self.asm.sse2_xmm_xmm(0xF2, 0x5F, 1, 0); // maxsd xmm1, xmm0
+                self.asm.sse2_xmm_xmm(0xF2, 0x10, 0, 3); // movsd xmm0, xmm3
+                self.asm.sse2_xmm_xmm(0xF2, 0x5D, 0, 1); // minsd xmm0, xmm1
+                self.asm.store_indexed_f64(rout, idx_reg, 0);
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::FillU8 { arr, val } => {
+                let (LocalLoc::Reg(ra), _) = self.locals[&arr] else {
+                    unreachable!()
+                };
+                // 32-byte AVX2 `vmovdqu` store loop
+                self.asm.mov_r64_imm64(Reg64::Rax, val as u64);
+                self.asm.movq_xmm_rax(0);
+                self.asm.vpbroadcastb_ymm_xmm(0, 0);
+
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 5); // shr rcx, 5 (32 bytes/iter)
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                self.asm.align_to(32);
+                let vec_head = self.asm.pos();
+                self.asm.vmovdqu_store_u8_indexed(ra, idx_reg, 0);
+                self.asm.add_r64_imm32(idx_reg, 32);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec, vec_head);
+                self.asm.vzeroupper();
+
+                let tail_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 31);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                self.asm.mov_r64_imm64(Reg64::Rax, val as u64);
+                let tail_head = self.asm.pos();
+                self.asm.store_indexed_u8(ra, idx_reg, Reg64::Rax);
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::CountNonZeroU8 { acc, arr } => {
+                let (acc_loc, _) = self.locals[&acc];
+                let (LocalLoc::Reg(ra), _) = self.locals[&arr] else {
+                    unreachable!()
+                };
+                // 32-byte branchless AVX2 `vpcmpeqb` + `vpmovmskb` + `not` + `popcnt`!
+                self.asm.vpxor_ymm(0, 0, 0);
+                self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                self.asm.shift_r64_imm8(5, Reg64::Rcx, 5); // shr rcx, 5 (32 bytes/iter)
+                self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                self.asm.align_to(32);
+                let vec_head = self.asm.pos();
+                self.asm.vmovdqu_load_u8_indexed(1, ra, idx_reg);
+                self.asm.vpcmpeqb_ymm(1, 1, 0);
+                self.asm.vpmovmskb_eax_ymm(1);
+                self.asm.not_eax();
+                self.asm.popcnt_eax_eax();
+                match acc_loc {
+                    LocalLoc::Reg(racc) => self.asm.add_r64_r64(racc, Reg64::Rax),
+                    _ => {
+                        self.load_local_r64(Reg64::Rdx, acc_loc);
+                        self.asm.add_r64_r64(Reg64::Rax, Reg64::Rdx);
+                        self.store_local_r64(acc_loc, Reg64::Rax);
+                    }
+                }
+                self.asm.add_r64_imm32(idx_reg, 32);
+                self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_vec, vec_head);
+                self.asm.vzeroupper();
+
+                let tail_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_tail, tail_pos);
+                self.asm.alu_r64_imm32(4, Reg64::Rdi, 31);
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_u8(Reg64::Rax, ra, idx_reg);
+                self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                let jz_skip = self.asm.jcc_rel32_placeholder(0x84);
+                match acc_loc {
+                    LocalLoc::Reg(racc) => self.asm.add_r64_imm32(racc, 1),
+                    _ => {
+                        self.load_local_r64(Reg64::Rdx, acc_loc);
+                        self.asm.add_r64_imm32(Reg64::Rdx, 1);
+                        self.store_local_r64(acc_loc, Reg64::Rdx);
+                    }
+                }
+                let skip_pos = self.asm.pos();
+                self.asm.patch_rel32(jz_skip, skip_pos);
                 self.asm.add_r64_imm32(idx_reg, 1);
                 self.asm.sub_r64_imm32(Reg64::Rdi, 1);
                 let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);

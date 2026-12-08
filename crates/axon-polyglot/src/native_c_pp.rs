@@ -849,6 +849,71 @@ impl CParser {
                         Some(s)
                     };
                     let mut body = self.parse_stmt_or_block()?;
+                    // Lower canonical counted C/C++ `for (i = start; i < end; i += k)` loops into
+                    // `Stmt::ForRange` so the native x86_64 AVX2/AVX-512F auto-vectorizer and
+                    // register-blocked matmul kernel trigger identically for C, C++, Python, and TS!
+                    if let (Some(ref init_stmt), Some(ref step_stmt)) = (&init, &step) {
+                        let init_info = match init_stmt {
+                            Stmt::VarDecl {
+                                name,
+                                ty: None | Some(PolyType::I64 | PolyType::I32),
+                                init: start_e,
+                            } => Some((name.clone(), start_e.clone())),
+                            Stmt::Assign { name, value } => Some((name.clone(), value.clone())),
+                            _ => None,
+                        };
+                        if let Some((var, start_e)) = init_info {
+                            let cond_end = match &cond {
+                                Expr::BinOp {
+                                    op: BinOp::Lt,
+                                    lhs,
+                                    rhs,
+                                } if matches!(lhs.as_ref(), Expr::Var { name } if name == &var) => {
+                                    Some((**rhs).clone())
+                                }
+                                _ => None,
+                            };
+                            let step_const = match step_stmt {
+                                Stmt::Assign { name: sv, value } if sv == &var => match value {
+                                    Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs,
+                                        rhs,
+                                    } => match (lhs.as_ref(), rhs.as_ref()) {
+                                        (Expr::Var { name: v }, Expr::IntLit { value: k })
+                                            if v == &var && *k > 0 =>
+                                        {
+                                            Some(*k)
+                                        }
+                                        (Expr::IntLit { value: k }, Expr::Var { name: v })
+                                            if v == &var && *k > 0 =>
+                                        {
+                                            Some(*k)
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let (Some(end_e), Some(k)) = (cond_end, step_const) {
+                                let mut end_vars = Vec::new();
+                                collect_expr_vars(&end_e, &mut end_vars);
+                                if !expr_has_call_or_index(&end_e)
+                                    && !stmts_mutate_any(&body, &var, &end_vars)
+                                    && !stmts_have_loop_cf(&body)
+                                {
+                                    return Ok(Stmt::ForRange {
+                                        var,
+                                        start: start_e,
+                                        end: end_e,
+                                        step: if k == 1 { None } else { Some(Expr::int(k)) },
+                                        body,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     if let Some(st) = step {
                         // Ensure `continue;` inside this `for` body executes `step` before re-checking `cond`
                         // (without rewriting `continue;` inside nested inner loops).
@@ -1248,6 +1313,116 @@ pub fn parse_c_to_poly_module(
 }
 
 /// Rewrite direct `Stmt::Continue` inside a C `for`-loop body to execute `step` first (skipping inner loops).
+fn collect_expr_vars(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Var { name } => out.push(name.clone()),
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_expr_vars(lhs, out);
+            collect_expr_vars(rhs, out);
+        }
+        Expr::UnaryOp { expr: operand, .. } | Expr::Cast { expr: operand, .. } => {
+            collect_expr_vars(operand, out);
+        }
+        Expr::Index { base, index } => {
+            collect_expr_vars(base, out);
+            collect_expr_vars(index, out);
+        }
+        Expr::Select {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_vars(cond, out);
+            collect_expr_vars(then_expr, out);
+            collect_expr_vars(else_expr, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_expr_vars(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_has_call_or_index(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. } | Expr::Index { .. } => true,
+        Expr::BinOp { lhs, rhs, .. } => expr_has_call_or_index(lhs) || expr_has_call_or_index(rhs),
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => expr_has_call_or_index(expr),
+        Expr::Select {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_call_or_index(cond)
+                || expr_has_call_or_index(then_expr)
+                || expr_has_call_or_index(else_expr)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_mutate_any(stmts: &[Stmt], loop_var: &str, end_vars: &[String]) -> bool {
+    let matches_any = |n: &str| n == loop_var || end_vars.iter().any(|v| v == n);
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, .. } | Stmt::VarDecl { name, .. } => {
+                if matches_any(name) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { array, .. } => {
+                if matches_any(array) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_mutate_any(then_body, loop_var, end_vars)
+                    || stmts_mutate_any(else_body, loop_var, end_vars)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_mutate_any(body, loop_var, end_vars) {
+                    return true;
+                }
+            }
+            Stmt::ForRange { var, body, .. } => {
+                if matches_any(var) || stmts_mutate_any(body, loop_var, end_vars) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_have_loop_cf(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Break | Stmt::Continue => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_loop_cf(then_body) || stmts_have_loop_cf(else_body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn inject_step_before_continue(stmts: Vec<Stmt>, step: &Stmt) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
@@ -1358,6 +1533,124 @@ int64_t sum_odd(int64_t n) {
         unsafe {
             let f: extern "C" fn(i64) -> i64 = jit.get_fn("sum_odd").unwrap();
             assert_eq!(f(10), 25); // 1+3+5+7+9 = 25
+        }
+    }
+
+    #[test]
+    fn test_c_for_range_simd_kernels_and_tail_correctness() {
+        let c_src = r#"
+#include <stdint.h>
+double dot_f32_t(const float *a, const float *b, int64_t n) {
+    double acc = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        acc += (double)a[i] * (double)b[i];
+    }
+    return acc;
+}
+int64_t sum_i32_t(const int32_t *a, int64_t n) {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        acc += (int64_t)a[i];
+    }
+    return acc;
+}
+int64_t relu_t(const double *x, double *y, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        double v = x[i];
+        if (v < 0.0) v = 0.0;
+        if (v > 6.0) v = 6.0;
+        y[i] = v;
+    }
+    return n;
+}
+int64_t mm_nt_t(const double *a, const double *b, double *c, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        int64_t row = i * n;
+        for (int64_t j = 0; j < n; j++) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < n; k++) {
+                acc += a[row + k] * b[k * n + j];
+            }
+            c[row + j] = acc;
+        }
+    }
+    return n * n;
+}
+int64_t sieve_t(unsigned char *flags, int64_t n) {
+    for (int64_t i = 0; i < n; i++) flags[i] = 1;
+    flags[0] = 0;
+    flags[1] = 0;
+    for (int64_t p = 2; p * p < n; p++) {
+        if (flags[p] != 0) {
+            for (int64_t k = p * p; k < n; k = k + p) flags[k] = 0;
+        }
+    }
+    int64_t cnt = 0;
+    for (int64_t i = 2; i < n; i++) {
+        if (flags[i] != 0) cnt = cnt + 1;
+    }
+    return cnt;
+}
+int64_t mutated_idx_loop(int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += i;
+        if (i == 2) i = 5;
+    }
+    return s;
+}
+"#;
+        let m = parse_c_to_poly_module("c_simd_wave_a", c_src, None).expect("parse");
+        let art = compile_module_to_x86_64(&m).expect("compile");
+        let jit = NativeJitModule::from_artifact(&art).unwrap();
+        unsafe {
+            let dot_f32: extern "C" fn(*const f32, *const f32, i64) -> f64 =
+                jit.get_fn("dot_f32_t").unwrap();
+            let sum_i32: extern "C" fn(*const i32, i64) -> i64 =
+                jit.get_fn("sum_i32_t").unwrap();
+            let relu: extern "C" fn(*const f64, *mut f64, i64) -> i64 =
+                jit.get_fn("relu_t").unwrap();
+            let mm_nt: extern "C" fn(*const f64, *const f64, *mut f64, i64) -> i64 =
+                jit.get_fn("mm_nt_t").unwrap();
+            let sieve: extern "C" fn(*mut u8, i64) -> i64 = jit.get_fn("sieve_t").unwrap();
+            let mut_i: extern "C" fn(i64) -> i64 = jit.get_fn("mutated_idx_loop").unwrap();
+
+            // Non-multiple-of-32 tail (37 elements)
+            let af: Vec<f32> = (0..37).map(|i| (i as f32) * 0.5).collect();
+            let bf: Vec<f32> = (0..37).map(|i| (i as f32) - 10.0).collect();
+            let expected_dot: f64 = af.iter().zip(&bf).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+            assert!((dot_f32(af.as_ptr(), bf.as_ptr(), 37) - expected_dot).abs() < 1e-9);
+
+            let ai: Vec<i32> = (0..37).map(|i| i * 3 - 50).collect();
+            let expected_sum: i64 = ai.iter().map(|&x| x as i64).sum();
+            assert_eq!(sum_i32(ai.as_ptr(), 37), expected_sum);
+
+            let rx: Vec<f64> = (-5..32).map(|i| i as f64 * 0.5).collect();
+            let mut ry = vec![0.0f64; 37];
+            assert_eq!(relu(rx.as_ptr(), ry.as_mut_ptr(), 37), 37);
+            for (&x, &y) in rx.iter().zip(&ry) {
+                assert_eq!(y, x.clamp(0.0, 6.0));
+            }
+
+            // matmul_nt: n=8 (AVX-512F 4x8 fast path) AND n=5 (scalar fallback)
+            for n in [8usize, 5usize] {
+                let a: Vec<f64> = (0..n * n).map(|k| ((k % 7) as f64) - 2.0).collect();
+                let b: Vec<f64> = (0..n * n).map(|k| ((k % 5) as f64) + 0.5).collect();
+                let mut c = vec![0.0f64; n * n];
+                assert_eq!(mm_nt(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), n as i64), (n * n) as i64);
+                for i in 0..n {
+                    for j in 0..n {
+                        let ref_v: f64 = (0..n).map(|k| a[i * n + k] * b[k * n + j]).sum();
+                        assert!((c[i * n + j] - ref_v).abs() < 1e-9);
+                    }
+                }
+            }
+
+            let mut flags = vec![0u8; 1000];
+            assert_eq!(sieve(flags.as_mut_ptr(), 1000), 168); // 168 primes < 1000
+
+            // Mutated loop counter stays `While`: i=0,1,2(->5->6),6,7 -> 0+1+2+6+7 = 16
+            assert_eq!(mut_i(8), 16);
         }
     }
 }
