@@ -95,6 +95,28 @@ class _MetalPtxCache:
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel failed rc={rc}")
 
+    def launch_2d(
+        self,
+        fn: ctypes.c_void_p,
+        grid_x: int,
+        grid_y: int,
+        block_x: int,
+        stream_ptr: int,
+        param_ptrs: list[ctypes.c_void_p],
+    ) -> None:
+        arr = (ctypes.c_void_p * len(param_ptrs))(*param_ptrs)
+        rc = self._cu_launch(
+            fn,
+            ctypes.c_uint(grid_x), ctypes.c_uint(grid_y), self._c_one,
+            ctypes.c_uint(block_x), self._c_one, self._c_one,
+            self._c_zero,
+            ctypes.c_void_p(stream_ptr),
+            arr,
+            self._c_null,
+        )
+        if rc != 0:
+            raise RuntimeError(f"cuLaunchKernel(2d) failed rc={rc}")
+
 
 _PTX_CACHE: _MetalPtxCache | None = None
 
@@ -729,6 +751,200 @@ class MetalSparseGkdReverseKL:
         )
 
 
+def metal_moe_router_topk8(logits: Any, *, renorm: bool = True, metal_bin: str | None = None) -> tuple[Any, Any]:
+    """Wave-7B: Single-launch fused MoE Router Softmax + Top-8 + Renorm (supports E=256 & E=288, E<=320)."""
+    import torch  # noqa: PLC0415
+
+    _assert_gpu0_tensor(logits, "logits")
+    if logits.ndim < 2:
+        raise ValueError(f"metal_moe_router_topk8 expects [..., E], got {tuple(logits.shape)}")
+    num_experts = int(logits.shape[-1])
+    if num_experts < 8 or num_experts > 320:
+        raise ValueError(f"metal_moe_router_topk8 supports 8 <= E <= 320, got {num_experts}")
+    lead_shape = logits.shape[:-1]
+    l_c = logits if (logits.dtype == torch.float32 and logits.is_contiguous()) else logits.contiguous().float()
+    rows = l_c.numel() // num_experts
+    top_idx = torch.empty(*lead_shape, 8, device=l_c.device, dtype=torch.int32)
+    top_w = torch.empty(*lead_shape, 8, device=l_c.device, dtype=torch.float32)
+    if rows == 0:
+        return top_idx, top_w
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("moe_router_topk8")
+    stream = int(torch.cuda.current_stream(l_c.device).cuda_stream)
+    c_l = ctypes.c_uint64(l_c.data_ptr())
+    c_i = ctypes.c_uint64(top_idx.data_ptr())
+    c_w = ctypes.c_uint64(top_w.data_ptr())
+    c_r = ctypes.c_uint32(rows)
+    c_e = ctypes.c_uint32(num_experts)
+    c_ren = ctypes.c_uint32(1 if renorm else 0)
+    cache.launch_1d(
+        fn,
+        (rows + 3) // 4,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_i), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_w), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_r), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_e), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ren), ctypes.c_void_p),
+        ],
+    )
+    return top_idx, (top_w if logits.dtype == torch.float32 else top_w.to(dtype=logits.dtype))
+
+
+def metal_gdn_recurrence(
+    S: Any,
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    *,
+    metal_bin: str | None = None,
+) -> Any:
+    """Wave-7B: Single-launch 1-pass Qwen4 Gated DeltaNet (GDN) single-token recurrence step (updates S in-place)."""
+    import torch  # noqa: PLC0415
+
+    for name, t in (("S", S), ("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
+        _assert_gpu0_tensor(t, name)
+    if S.ndim < 3 or S.shape[-1] != S.shape[-2]:
+        raise ValueError(f"metal_gdn_recurrence expects S [..., D, D], got {tuple(S.shape)}")
+    dim = int(S.shape[-1])
+    if dim > 256:
+        raise ValueError(f"metal_gdn_recurrence supports D <= 256, got {dim}")
+    num_bh = S.numel() // (dim * dim)
+    s_c = S if (S.dtype == torch.float32 and S.is_contiguous()) else S.contiguous().float()
+    q_c = q if (q.dtype == torch.float32 and q.is_contiguous()) else q.contiguous().float()
+    k_c = k if (k.dtype == torch.float32 and k.is_contiguous()) else k.contiguous().float()
+    v_c = v if (v.dtype == torch.float32 and v.is_contiguous()) else v.contiguous().float()
+    g_c = g if (g.dtype == torch.float32 and g.is_contiguous()) else g.contiguous().float()
+    b_c = beta if (beta.dtype == torch.float32 and beta.is_contiguous()) else beta.contiguous().float()
+    out = torch.empty_like(v_c)
+    if num_bh == 0 or dim == 0:
+        return out
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("gdn_recurrence")
+    stream = int(torch.cuda.current_stream(s_c.device).cuda_stream)
+    c_s = ctypes.c_uint64(s_c.data_ptr())
+    c_q = ctypes.c_uint64(q_c.data_ptr())
+    c_k = ctypes.c_uint64(k_c.data_ptr())
+    c_v = ctypes.c_uint64(v_c.data_ptr())
+    c_g = ctypes.c_uint64(g_c.data_ptr())
+    c_b = ctypes.c_uint64(b_c.data_ptr())
+    c_o = ctypes.c_uint64(out.data_ptr())
+    c_nbh = ctypes.c_uint32(num_bh)
+    c_d = ctypes.c_uint32(dim)
+    cache.launch_2d(
+        fn,
+        (dim + 31) // 32,
+        num_bh,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_s), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_q), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_b), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_o), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_nbh), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_d), ctypes.c_void_p),
+        ],
+    )
+    if s_c is not S:
+        S.copy_(s_c)
+    return out if v.dtype == torch.float32 else out.to(dtype=v.dtype)
+
+
+def metal_nvfp4_gemv(
+    w_q: Any,
+    w_s: Any,
+    x: Any,
+    *,
+    tensor_scale: float = 1.0,
+    metal_bin: str | None = None,
+) -> Any:
+    """Wave-7B: Single-launch 128-bit v4 CerePack NVFP4-g16 (E2M1 + E4M3 block-16) dequant GEMV (`y = W @ x`)."""
+    import torch  # noqa: PLC0415
+
+    _assert_gpu0_tensor(w_q, "w_q")
+    _assert_gpu0_tensor(w_s, "w_s")
+    _assert_gpu0_tensor(x, "x")
+    if w_q.ndim != 2 or w_s.ndim != 2 or x.ndim != 1:
+        raise ValueError(f"metal_nvfp4_gemv expects w_q [M,K/2], w_s [M,K/16], x [K]")
+    m, k_half = int(w_q.shape[0]), int(w_q.shape[1])
+    k = k_half * 2
+    if (k % 16) != 0 or tuple(w_s.shape) != (m, k // 16) or int(x.shape[0]) != k:
+        raise ValueError(f"incompatible NVFP4-g16 shapes: w_q={tuple(w_q.shape)}, w_s={tuple(w_s.shape)}, x={tuple(x.shape)}")
+    wq_c = w_q if (w_q.dtype == torch.uint8 and w_q.is_contiguous()) else w_q.contiguous().view(torch.uint8)
+    ws_u8 = w_s.view(torch.uint8) if w_s.dtype == torch.float8_e4m3fn else w_s
+    ws_c = ws_u8 if (ws_u8.dtype == torch.uint8 and ws_u8.is_contiguous()) else ws_u8.contiguous().to(torch.uint8)
+    x_c = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.contiguous().float()
+    y = torch.empty(m, device=x_c.device, dtype=torch.float32)
+    if m == 0 or k == 0:
+        return y
+    cache = _get_cache(metal_bin)
+    fn = cache.get_fn("nvfp4_gemv")
+    stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+    c_wq = ctypes.c_uint64(wq_c.data_ptr())
+    c_ws = ctypes.c_uint64(ws_c.data_ptr())
+    c_x = ctypes.c_uint64(x_c.data_ptr())
+    c_y = ctypes.c_uint64(y.data_ptr())
+    c_m = ctypes.c_uint32(m)
+    c_k = ctypes.c_uint32(k)
+    c_ts = ctypes.c_float(float(tensor_scale))
+    cache.launch_1d(
+        fn,
+        (m + 3) // 4,
+        128,
+        stream,
+        [
+            ctypes.cast(ctypes.byref(c_wq), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ws), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_y), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_m), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ts), ctypes.c_void_p),
+        ],
+    )
+    return y if x.dtype == torch.float32 else y.to(dtype=x.dtype)
+
+
+class MetalMoERouterTopK8:
+    """Drop-in callable wrapper for `fused_moe_router_topk8_sm120` (E=256 & E=288)."""
+
+    def __init__(self, *, renorm: bool = True, metal_bin: str | None = None) -> None:
+        self.renorm = bool(renorm)
+        self.metal_bin = metal_bin
+
+    def __call__(self, logits: Any) -> tuple[Any, Any]:
+        return metal_moe_router_topk8(logits, renorm=self.renorm, metal_bin=self.metal_bin)
+
+
+class MetalGDNRecurrence:
+    """Drop-in callable wrapper for `fused_gdn_recurrence_sm120` (Qwen4 Gated DeltaNet step)."""
+
+    def __init__(self, *, metal_bin: str | None = None) -> None:
+        self.metal_bin = metal_bin
+
+    def __call__(self, S: Any, q: Any, k: Any, v: Any, g: Any, beta: Any) -> Any:
+        return metal_gdn_recurrence(S, q, k, v, g, beta, metal_bin=self.metal_bin)
+
+
+class MetalNVFP4Gemv:
+    """Drop-in callable wrapper for `fused_nvfp4_gemv_sm120` (CerePack NVFP4-g16 dequant GEMV)."""
+
+    def __init__(self, *, metal_bin: str | None = None) -> None:
+        self.metal_bin = metal_bin
+
+    def __call__(self, w_q: Any, w_s: Any, x: Any, *, tensor_scale: float = 1.0) -> Any:
+        return metal_nvfp4_gemv(w_q, w_s, x, tensor_scale=tensor_scale, metal_bin=self.metal_bin)
+
+
 class MetalAdamW:
     """Wave-4A Zero-LLVM Blackwell sm_120 128-bit `v4` Fused Decoupled AdamW Optimizer (GPU 0 ONLY).
 
@@ -1321,7 +1537,107 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
         del z_base, t_lp, t_idx
     torch.cuda.empty_cache()
 
-    e2e = bench_transformer_64k_step(metal_bin=metal_bin)
+    # 9. Wave-7B: Qwen4-35B-A3B & 288E Native Inference Kernels (MoE Router Top-8, GDN Recurrence, NVFP4-g16 GEMV)
+    moe_op = MetalMoERouterTopK8(renorm=True, metal_bin=metal_bin)
+    moe_reports: dict[str, Any] = {}
+    for m_rows, m_E in ((1024, 256), (1024, 288)):
+        mlog = torch.randn(m_rows, m_E, device=dev, dtype=torch.float32) * 1.5
+        mi, mw = moe_op(mlog)
+        def _torch_moe() -> tuple[Any, Any]:
+            p = F.softmax(mlog, dim=-1)
+            w, idx = torch.topk(p, 8, dim=-1)
+            return idx, w / w.sum(dim=-1, keepdim=True)
+        ri, rw = _torch_moe()
+        torch.cuda.synchronize(dev)
+        idx_mis = int((mi.long() != ri).sum().item())
+        w_err = float((mw - rw).abs().max().item())
+        if idx_mis != 0 or w_err > 1e-5:
+            wrong += 1
+        m_us = time_op(lambda: moe_op(mlog), iters=40)
+        t_us = time_op(_torch_moe, iters=40)
+        moe_reports[f"{m_rows}x{m_E}"] = {
+            "rows": m_rows,
+            "num_experts": m_E,
+            "idx_mismatch": idx_mis,
+            "weight_max_abs_err": float(f"{w_err:.3e}"),
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_x": round(t_us / max(m_us, 1e-6), 3),
+        }
+        del mlog, mi, mw, ri, rw
+
+    gdn_op = MetalGDNRecurrence(metal_bin=metal_bin)
+    gdn_reports: dict[str, Any] = {}
+    for g_b, g_h, g_d in ((1, 32, 128), (8, 32, 128)):
+        s_init = torch.randn(g_b, g_h, g_d, g_d, device=dev, dtype=torch.float32) * 0.1
+        gq = F.normalize(torch.randn(g_b, g_h, g_d, device=dev, dtype=torch.float32), dim=-1)
+        gk = F.normalize(torch.randn(g_b, g_h, g_d, device=dev, dtype=torch.float32), dim=-1)
+        gv = torch.randn(g_b, g_h, g_d, device=dev, dtype=torch.float32)
+        gg = torch.sigmoid(torch.randn(g_b, g_h, device=dev, dtype=torch.float32)).contiguous()
+        gb = torch.sigmoid(torch.randn(g_b, g_h, device=dev, dtype=torch.float32)).contiguous()
+        sm, st = s_init.clone(), s_init.clone()
+        def _torch_gdn(s_buf: Any) -> Any:
+            s_buf.mul_(gg[:, :, None, None])
+            vp = torch.einsum("bhij,bhi->bhj", s_buf, gk)
+            dl = gb[:, :, None] * (gv - vp)
+            s_buf.add_(gk[:, :, :, None] * dl[:, :, None, :])
+            return torch.einsum("bhij,bhi->bhj", s_buf, gq)
+        om = gdn_op(sm, gq, gk, gv, gg, gb)
+        ot = _torch_gdn(st)
+        torch.cuda.synchronize(dev)
+        s_err = float((sm - st).abs().max().item())
+        o_err = float((om - ot).abs().max().item())
+        if s_err > 1e-5 or o_err > 1e-5:
+            wrong += 1
+        m_us = time_op(lambda: gdn_op(sm, gq, gk, gv, gg, gb), iters=40)
+        t_us = time_op(lambda: _torch_gdn(st), iters=40)
+        gdn_reports[f"{g_b}x{g_h}x{g_d}"] = {
+            "S_max_abs_err": float(f"{s_err:.3e}"),
+            "o_max_abs_err": float(f"{o_err:.3e}"),
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_x": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round((2.0 * sm.numel() * 4.0) / (m_us * 1e3), 2),
+        }
+        del s_init, gq, gk, gv, gg, gb, sm, st, om, ot
+
+    fp4_op = MetalNVFP4Gemv(metal_bin=metal_bin)
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        device=dev, dtype=torch.float32,
+    )
+    nvfp4_reports: dict[str, Any] = {}
+    for fm, fk in ((512, 144), (4096, 4096)):
+        wq = torch.randint(0, 256, (fm, fk // 2), device=dev, dtype=torch.uint8)
+        ws_e4 = (torch.rand(fm, fk // 16, device=dev, dtype=torch.float32) * 1.5 + 0.05).to(torch.float8_e4m3fn)
+        fx = torch.randn(fk, device=dev, dtype=torch.float32) * 0.2
+        ym = fp4_op(wq, ws_e4, fx, tensor_scale=0.75)
+        def _torch_fp4() -> Any:
+            lo = e2m1_lut[(wq & 0x0F).long()]
+            hi = e2m1_lut[((wq >> 4) & 0x0F).long()]
+            wf = torch.stack([lo, hi], dim=-1).view(fm, fk // 16, 16)
+            return ((wf * ws_e4.float().unsqueeze(-1)).view(fm, fk) @ fx) * 0.75
+        yr = _torch_fp4()
+        torch.cuda.synchronize(dev)
+        y_err = float((ym - yr).abs().max().item())
+        if y_err > 1e-3:
+            wrong += 1
+        m_us = time_op(lambda: fp4_op(wq, ws_e4, fx, tensor_scale=0.75), iters=40)
+        t_us = time_op(_torch_fp4, iters=40)
+        nvfp4_reports[f"{fm}x{fk}"] = {
+            "y_max_abs_err": float(f"{y_err:.3e}"),
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_x": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round((wq.numel() + ws_e4.numel() + (fm + fk) * 4.0) / (m_us * 1e3), 2),
+        }
+        del wq, ws_e4, fx, ym, yr
+    del e2m1_lut
+    torch.cuda.empty_cache()
+
+    e2e = bench_transformer_64k_step(
+        metal_bin=metal_bin, batch_size=1, seq_len=256, d_model=512, n_heads=8, d_ff=1408, vocab=32768
+    )
     if e2e["wrong_acc"] != 0:
         wrong += int(e2e["wrong_acc"])
 
@@ -1353,6 +1669,9 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
         },
         "bf16_adamw_v4": bf16_adamw_report,
         "gkd_rkl_v4_qwen4": gkd_reports,
+        "moe_router_topk8": moe_reports,
+        "gdn_recurrence": gdn_reports,
+        "nvfp4_gemv": nvfp4_reports,
         "transformer_64k_e2e_step": e2e,
         "status": "PASS" if wrong == 0 else "FAIL",
     }

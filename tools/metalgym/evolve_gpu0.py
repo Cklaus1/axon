@@ -1107,9 +1107,10 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
     c_null = ctypes.c_void_p(0)
     cu_launch = lib.cuLaunchKernel
 
-    def make_launcher(fn: ctypes.c_void_p, grid_x: int, block_x: int, c_args: tuple[Any, ...]) -> Any:
+    def make_launcher(fn: ctypes.c_void_p, grid_x: int, block_x: int, c_args: tuple[Any, ...], grid_y: int = 1) -> Any:
         """Pre-pack cuLaunchKernel ctypes arguments outside timing loops to eliminate Python overhead."""
         c_gx = ctypes.c_uint(grid_x)
+        c_gy = ctypes.c_uint(grid_y)
         c_bx = ctypes.c_uint(block_x)
         c_stream = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
         ptrs = [ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in c_args]
@@ -1118,7 +1119,7 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
         def _launch() -> None:
             # Keep c_args alive in closure so pointers remain valid for cuLaunchKernel
             _ = c_args
-            rc = cu_launch(fn, c_gx, c_one, c_one, c_bx, c_one, c_one, c_zero, c_stream, arr, c_null)
+            rc = cu_launch(fn, c_gx, c_gy, c_one, c_bx, c_one, c_one, c_zero, c_stream, arr, c_null)
             if rc != 0:
                 raise RuntimeError(f"cuLaunchKernel failed rc={rc}")
 
@@ -1943,6 +1944,188 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
         }
         out["wrong_acc"] += w_gkd_all
 
+        # 12. Wave-7B Fused MoE Router Top-8 (E=256 & E=288 CereSynth topology!)
+        _, fn_moe = load_ptx("moe_router_topk8", 4, 1)
+        moe_shapes: dict[str, Any] = {}
+        w_moe_all = 0
+        for m_rows, m_E in ((1024, 256), (1024, 288)):
+            mlog = torch.randn(m_rows, m_E, device=dev, dtype=torch.float32) * 1.5
+            m_ti = torch.empty(m_rows, 8, device=dev, dtype=torch.int32)
+            m_tw = torch.empty(m_rows, 8, device=dev, dtype=torch.float32)
+            run_moe = make_launcher(
+                fn_moe, (m_rows + 3) // 4, 128,
+                (
+                    ctypes.c_uint64(mlog.data_ptr()), ctypes.c_uint64(m_ti.data_ptr()),
+                    ctypes.c_uint64(m_tw.data_ptr()), ctypes.c_uint32(m_rows),
+                    ctypes.c_uint32(m_E), ctypes.c_uint32(1),
+                ),
+            )
+            def _torch_moe() -> tuple[Any, Any]:
+                p = F.softmax(mlog, dim=-1)
+                w, idx = torch.topk(p, 8, dim=-1)
+                return idx, w / w.sum(dim=-1, keepdim=True)
+            run_moe()
+            torch.cuda.synchronize(dev)
+            ri, rw = _torch_moe()
+            idx_mis = int((m_ti.long() != ri).sum().item())
+            w_err = float((m_tw - rw).abs().max().item())
+            wm = 0 if (idx_mis == 0 and w_err <= 1e-5) else 1
+            w_moe_all += wm
+            m_us, t_us = abba_us(run_moe, _torch_moe, iters=30, warmup=5)
+            moe_shapes[f"{m_rows}x{m_E}"] = {
+                "rows": m_rows,
+                "num_experts": m_E,
+                "idx_mismatch": idx_mis,
+                "weight_max_abs_err": float(f"{w_err:.3e}"),
+                "metal_us": m_us,
+                "torch_eager_us": t_us,
+                "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+                "effective_bw_gb_s": round((m_rows * (m_E * 4.0 + 64.0)) / (m_us * 1e-6 * 1e9), 2),
+                "wrong_acc": wm,
+            }
+            del mlog, m_ti, m_tw, ri, rw
+        m288 = moe_shapes["1024x288"]
+        out["kernels"]["moe_router_topk8"] = {
+            "rows": 1024,
+            "num_experts": 288,
+            "block_x": 128,
+            "metal_us": m288["metal_us"],
+            "torch_eager_us": m288["torch_eager_us"],
+            "speedup_vs_torch_eager": m288["speedup_vs_torch_eager"],
+            "effective_bw_gb_s": m288["effective_bw_gb_s"],
+            "max_abs_err": m288["weight_max_abs_err"],
+            "shapes": moe_shapes,
+            "wrong_acc": w_moe_all,
+        }
+        out["wrong_acc"] += w_moe_all
+
+        # 13. Wave-7B Qwen4 Gated DeltaNet (GDN) Single-Token Recurrence (1-pass register-resident D=128)
+        _, fn_gdn = load_ptx("gdn_recurrence", 4, 1)
+        gdn_shapes: dict[str, Any] = {}
+        w_gdn_all = 0
+        for g_b, g_h, g_d in ((1, 32, 128), (8, 32, 128)):
+            s_init = torch.randn(g_b, g_h, g_d, g_d, device=dev, dtype=torch.float32) * 0.1
+            gq = F.normalize(torch.randn(g_b, g_h, g_d, device=dev, dtype=torch.float32), dim=-1)
+            gk = F.normalize(torch.randn(g_b, g_h, g_d, device=dev, dtype=torch.float32), dim=-1)
+            gv = torch.randn(g_b, g_h, g_d, device=dev, dtype=torch.float32)
+            gg = torch.sigmoid(torch.randn(g_b, g_h, device=dev, dtype=torch.float32)).contiguous()
+            gb = torch.sigmoid(torch.randn(g_b, g_h, device=dev, dtype=torch.float32)).contiguous()
+            sm, st = s_init.clone(), s_init.clone()
+            om = torch.empty(g_b, g_h, g_d, device=dev, dtype=torch.float32)
+            nbh = g_b * g_h
+            run_gdn = make_launcher(
+                fn_gdn, (g_d + 31) // 32, 128,
+                (
+                    ctypes.c_uint64(sm.data_ptr()), ctypes.c_uint64(gq.data_ptr()),
+                    ctypes.c_uint64(gk.data_ptr()), ctypes.c_uint64(gv.data_ptr()),
+                    ctypes.c_uint64(gg.data_ptr()), ctypes.c_uint64(gb.data_ptr()),
+                    ctypes.c_uint64(om.data_ptr()), ctypes.c_uint32(nbh), ctypes.c_uint32(g_d),
+                ),
+                grid_y=nbh,
+            )
+            def _torch_gdn() -> Any:
+                st.mul_(gg[:, :, None, None])
+                vp = torch.einsum("bhij,bhi->bhj", st, gk)
+                dl = gb[:, :, None] * (gv - vp)
+                st.add_(gk[:, :, :, None] * dl[:, :, None, :])
+                return torch.einsum("bhij,bhi->bhj", st, gq)
+            run_gdn()
+            torch.cuda.synchronize(dev)
+            ot = _torch_gdn()
+            s_err = float((sm - st).abs().max().item())
+            o_err = float((om - ot).abs().max().item())
+            wg = 0 if (s_err <= 1e-5 and o_err <= 1e-5) else 1
+            w_gdn_all += wg
+            m_us, t_us = abba_us(run_gdn, _torch_gdn, iters=30, warmup=5)
+            gdn_shapes[f"{g_b}x{g_h}x{g_d}"] = {
+                "batch": g_b,
+                "heads": g_h,
+                "dim": g_d,
+                "S_max_abs_err": float(f"{s_err:.3e}"),
+                "o_max_abs_err": float(f"{o_err:.3e}"),
+                "metal_us": m_us,
+                "torch_eager_us": t_us,
+                "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+                "effective_bw_gb_s": round((2.0 * sm.numel() * 4.0) / (m_us * 1e-6 * 1e9), 2),
+                "wrong_acc": wg,
+            }
+            del s_init, gq, gk, gv, gg, gb, sm, st, om, ot
+        g8 = gdn_shapes["8x32x128"]
+        out["kernels"]["gdn_recurrence"] = {
+            "shape": "8x32x128x128",
+            "block_x": 128,
+            "metal_us": g8["metal_us"],
+            "torch_eager_us": g8["torch_eager_us"],
+            "speedup_vs_torch_eager": g8["speedup_vs_torch_eager"],
+            "effective_bw_gb_s": g8["effective_bw_gb_s"],
+            "max_abs_err": g8["o_max_abs_err"],
+            "S_max_abs_err": g8["S_max_abs_err"],
+            "o_max_abs_err": g8["o_max_abs_err"],
+            "shapes": gdn_shapes,
+            "wrong_acc": w_gdn_all,
+        }
+        out["wrong_acc"] += w_gdn_all
+
+        # 14. Wave-7B CerePack NVFP4-g16 Dequant GEMV (E2M1 + E4M3 block-16, 4096x4096 + 512x144 tail)
+        _, fn_fp4 = load_ptx("nvfp4_gemv", 4, 1)
+        e2m1_lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=dev, dtype=torch.float32,
+        )
+        fp4_shapes: dict[str, Any] = {}
+        w_fp4_all = 0
+        for fm, fk in ((512, 144), (4096, 4096)):
+            wq = torch.randint(0, 256, (fm, fk // 2), device=dev, dtype=torch.uint8)
+            ws_e4 = (torch.rand(fm, fk // 16, device=dev, dtype=torch.float32) * 1.5 + 0.05).to(torch.float8_e4m3fn)
+            ws_u8 = ws_e4.view(torch.uint8).contiguous()
+            fx = torch.randn(fk, device=dev, dtype=torch.float32) * 0.2
+            fy = torch.empty(fm, device=dev, dtype=torch.float32)
+            run_fp4 = make_launcher(
+                fn_fp4, (fm + 3) // 4, 128,
+                (
+                    ctypes.c_uint64(wq.data_ptr()), ctypes.c_uint64(ws_u8.data_ptr()),
+                    ctypes.c_uint64(fx.data_ptr()), ctypes.c_uint64(fy.data_ptr()),
+                    ctypes.c_uint32(fm), ctypes.c_uint32(fk), ctypes.c_float(0.75),
+                ),
+            )
+            def _torch_fp4() -> Any:
+                lo = e2m1_lut[(wq & 0x0F).long()]
+                hi = e2m1_lut[((wq >> 4) & 0x0F).long()]
+                wf = torch.stack([lo, hi], dim=-1).view(fm, fk // 16, 16)
+                return ((wf * ws_e4.float().unsqueeze(-1)).view(fm, fk) @ fx) * 0.75
+            run_fp4()
+            torch.cuda.synchronize(dev)
+            ry = _torch_fp4()
+            y_err = float((fy - ry).abs().max().item())
+            wf_ok = 0 if y_err <= 1e-3 else 1
+            w_fp4_all += wf_ok
+            m_us, t_us = abba_us(run_fp4, _torch_fp4, iters=30, warmup=5)
+            fp4_shapes[f"{fm}x{fk}"] = {
+                "M": fm,
+                "K": fk,
+                "y_max_abs_err": float(f"{y_err:.3e}"),
+                "metal_us": m_us,
+                "torch_eager_us": t_us,
+                "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+                "effective_bw_gb_s": round((wq.numel() + ws_u8.numel() + (fm + fk) * 4.0) / (m_us * 1e-6 * 1e9), 2),
+                "wrong_acc": wf_ok,
+            }
+            del wq, ws_e4, ws_u8, fx, fy, ry
+        del e2m1_lut
+        f4k = fp4_shapes["4096x4096"]
+        out["kernels"]["nvfp4_gemv"] = {
+            "shape": "4096x4096",
+            "block_x": 128,
+            "metal_us": f4k["metal_us"],
+            "torch_eager_us": f4k["torch_eager_us"],
+            "speedup_vs_torch_eager": f4k["speedup_vs_torch_eager"],
+            "effective_bw_gb_s": f4k["effective_bw_gb_s"],
+            "max_abs_err": f4k["y_max_abs_err"],
+            "shapes": fp4_shapes,
+            "wrong_acc": w_fp4_all,
+        }
+        out["wrong_acc"] += w_fp4_all
+
         out["peak_vram_mib"] = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
         return out
     finally:
@@ -2099,6 +2282,7 @@ def run_evolve_gpu0(
                 "exp_avg_max_abs_err", "exp_avg_sq_max_abs_err",
                 "fwd_max_abs_err", "bwd_max_abs_err", "bf16_param_max_abs_err", "master_param_max_abs_err",
                 "loss_abs_err", "grad_max_abs_err", "hbm_saved_mib", "shapes",
+                "num_experts", "S_max_abs_err", "o_max_abs_err",
             ):
                 if extra in info:
                     rep[extra] = info[extra]
@@ -2110,6 +2294,9 @@ def run_evolve_gpu0(
     rope_v4 = _wave4a_summary("rope_v4", "rope_v4")
     bf16_adamw_v4 = _wave4a_summary("bf16_adamw_v4", "bf16_adamw_v4")
     gkd_rkl_v4 = _wave4a_summary("gkd_rkl_v4", "gkd_rkl_v4")
+    moe_router_topk8 = _wave4a_summary("moe_router_topk8", "moe_router_topk8")
+    gdn_recurrence = _wave4a_summary("gdn_recurrence", "gdn_recurrence")
+    nvfp4_gemv = _wave4a_summary("nvfp4_gemv", "nvfp4_gemv")
 
     dpo_pairs = []
     if winner["ptx_sha256"] != baseline["ptx_sha256"] or winner["block_x"] != baseline["block_x"]:
@@ -2276,13 +2463,20 @@ def run_evolve_gpu0(
             "bf16_adamw_v4": bf16_adamw_v4.get("speedup_vs_torch_eager", 0.0),
             "gkd_rkl_v4": gkd_rkl_v4.get("speedup_vs_torch_eager", 0.0),
         }
+        wave7b_map = {
+            "moe_router_topk8": moe_router_topk8.get("speedup_vs_torch_eager", 0.0),
+            "gdn_recurrence": gdn_recurrence.get("speedup_vs_torch_eager", 0.0),
+            "nvfp4_gemv": nvfp4_gemv.get("speedup_vs_torch_eager", 0.0),
+        }
         all_11 = {**sweep_map, **wave4a_map}
         all_14 = {**all_11, **wave4b_map}
+        all_17 = {**all_14, **wave7b_map}
         pytorch_sweep = {
             "all_8_gt_1x": all(float(v) > 1.0 for v in sweep_map.values()),
             "all_11_gt_1x": all(float(v) > 1.0 for v in all_11.values()),
             "all_14_gt_1x": all(float(v) > 1.0 for v in all_14.values()),
-            "speedups_vs_torch_eager": all_14,
+            "all_17_gt_1x": all(float(v) > 1.0 for v in all_17.values()),
+            "speedups_vs_torch_eager": all_17,
         }
 
     ts_utc, ts_et = _now_timestamps()
@@ -2315,6 +2509,9 @@ def run_evolve_gpu0(
         "fused_rope_v4": rope_v4,
         "fused_bf16_adamw_v4": bf16_adamw_v4,
         "fused_gkd_rkl_v4": gkd_rkl_v4,
+        "fused_moe_router_topk8": moe_router_topk8,
+        "fused_gdn_recurrence": gdn_recurrence,
+        "fused_nvfp4_gemv": nvfp4_gemv,
         "pytorch_eager_sweep": pytorch_sweep,
         "torch_eager_oracle": {
             "available": bool(torch_oracle.get("available")),

@@ -724,5 +724,24 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
         for tok in ["smem[784]", "ld.global.v4.f32", "st.global.v4.f32", "red.global.add.f32", "L_P1_V4:", "L_P2_V4:", "L_OVER64_LOOP:"] {
             assert!(gkd.ptx_text.contains(tok), "gkd_rkl_v4 missing `{tok}`");
         }
+        // Wave-7B Qwen4-35B-A3B & 288E inference kernels (17/17 sweep)
+        let moe = emit_sm120_ai_kernel_ptx("moe_router_topk8", 4, 1).expect("emit moe_router_topk8");
+        assert_eq!(moe.kernels, vec!["fused_moe_router_topk8_sm120".to_string()]);
+        assert_eq!(moe.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_moe_router_topk8", 4, 1).unwrap().ptx_sha256);
+        for tok in ["shfl.sync.bfly.b32", "st.global.v4.u32", "st.global.v4.f32", "p_num_experts", "p_renorm"] {
+            assert!(moe.ptx_text.contains(tok), "moe_router_topk8 missing `{tok}`");
+        }
+        let gdn = emit_sm120_ai_kernel_ptx("gdn_recurrence", 4, 1).expect("emit gdn_recurrence");
+        assert_eq!(gdn.kernels, vec!["fused_gdn_recurrence_sm120".to_string()]);
+        assert_eq!(gdn.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_gdn_recurrence", 4, 1).unwrap().ptx_sha256);
+        for tok in ["s_k[256]", "s_q[256]", "s_part[128]", "ld.shared.v4.f32", "L_GENERIC:"] {
+            assert!(gdn.ptx_text.contains(tok), "gdn_recurrence missing `{tok}`");
+        }
+        let fp4 = emit_sm120_ai_kernel_ptx("nvfp4_gemv", 4, 1).expect("emit nvfp4_gemv");
+        assert_eq!(fp4.kernels, vec!["fused_nvfp4_gemv_sm120".to_string()]);
+        assert_eq!(fp4.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_nvfp4_gemv", 4, 1).unwrap().ptx_sha256);
+        for tok in ["s_e2m1[16]", "ld.global.v4.u32", "cvt.rn.f16x2.e4m3x2", "L_V4_LOOP:", "L_G16_LOOP:"] {
+            assert!(fp4.ptx_text.contains(tok), "nvfp4_gemv missing `{tok}`");
+        }
     }
 }
