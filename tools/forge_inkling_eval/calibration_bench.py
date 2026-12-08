@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -138,14 +139,71 @@ def extract_live_shadow_samples(history_path: Path) -> list[tuple[float, int]]:
     return out
 
 
+def extract_live_shadow_samples_by_version(
+    history_path: Path,
+) -> tuple[list[tuple[float, int]], str | None, list[tuple[float, int]]]:
+    """Parse dual_review_history.jsonl and return (all_samples, latest_version, latest_version_samples).
+
+    *all_samples* is the full list of valid (p_approve, y_true) pairs.
+    *latest_version* is the ``smallmodel_shadow.version`` of the most recent valid
+    receipt whose version string is non-empty (or ``None`` if no receipt carries one).
+    *latest_version_samples* is the subset of samples produced by that version.
+    """
+    if not history_path.is_file():
+        return [], None, []
+    all_samples: list[tuple[float, int]] = []
+    latest_version: str | None = None
+    entries: list[tuple[float, int, str | None]] = []
+    for ln in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        shadow = obj.get("smallmodel_shadow")
+        neon_v = str(obj.get("neon_verdict") or "").upper()
+        if not isinstance(shadow, dict) or not shadow.get("available"):
+            continue
+        if neon_v not in ("APPROVE", "CHANGES_REQUESTED"):
+            continue
+        probs = shadow.get("probs") or {}
+        if "APPROVE" not in probs:
+            continue
+        try:
+            p_app = max(0.0, min(1.0, float(probs["APPROVE"])))
+        except (TypeError, ValueError):
+            continue
+        y_true = 1 if neon_v == "APPROVE" else 0
+        all_samples.append((p_app, y_true))
+        ver = shadow.get("version")
+        if not (isinstance(ver, str) and ver):
+            ver = None
+        entries.append((p_app, y_true, ver))
+
+    # Determine the latest non-empty version.
+    for _p, _y, ver in entries:
+        if ver is not None:
+            latest_version = ver
+
+    if latest_version is not None:
+        latest_version_samples = [(p, y) for p, y, v in entries if v == latest_version]
+    else:
+        latest_version_samples = []
+
+    return all_samples, latest_version, latest_version_samples
+
+
 def run_calibration_bench(
     *,
     history_path: Path = DEFAULT_TELEMETRY_DIR / "dual_review_history.jsonl",
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
     canary = run_calibration_canary()
-    live_samples = extract_live_shadow_samples(history_path)
+    all_samples, latest_version, latest_samples = extract_live_shadow_samples_by_version(history_path)
+    live_samples = all_samples
     live_metrics = compute_calibration_metrics(live_samples)
+    active_metrics = compute_calibration_metrics(latest_samples)
     gate_pass = bool(canary["pass"])
     report = {
         "schema": "axon.calibration_bench.report/1",
@@ -154,6 +212,11 @@ def run_calibration_bench(
         "live_smallmodel_shadow": {
             "present": len(live_samples) > 0,
             **live_metrics,
+        },
+        "active_version_smallmodel_shadow": {
+            "present": len(latest_samples) > 0,
+            "version": latest_version,
+            **active_metrics,
         },
         "gate_pass": gate_pass,
     }
@@ -166,16 +229,83 @@ def run_calibration_bench(
 
 def render_markdown(report: dict[str, Any]) -> str:
     live = report["live_smallmodel_shadow"]
-    return "\n".join(
-        [
-            "# CalibrationBench Report",
-            "",
-            f"- **Updated (ET):** `{report['ts_et']}`",
-            f"- **Calibration Math Canary:** `{'PASS' if report['canary']['pass'] else 'FAIL'}`",
-            f"- **Live SmallModel Shadow:** samples=`{live['samples']}` ECE=`{live['ece']}` Brier=`{live['brier_score']}` AUC=`{live.get('roc_auc')}` max_cov@<=2%risk=`{live['max_coverage_at_2pct_risk_pct']}%` thr=`{live['recommended_approve_threshold']}`",
-            "",
-        ]
-    )
+    lines = [
+        "# CalibrationBench Report",
+        "",
+        f"- **Updated (ET):** `{report['ts_et']}`",
+        f"- **Calibration Math Canary:** `{'PASS' if report['canary']['pass'] else 'FAIL'}`",
+        f"- **Live SmallModel Shadow:** samples=`{live['samples']}` ECE=`{live['ece']}` Brier=`{live['brier_score']}` AUC=`{live.get('roc_auc')}` max_cov@<=2%risk=`{live['max_coverage_at_2pct_risk_pct']}%` thr=`{live['recommended_approve_threshold']}`",
+    ]
+    av = report.get("active_version_smallmodel_shadow")
+    if av and av.get("present"):
+        lines.append(
+            f"- **Active Version SmallModel Shadow:** version=`{av['version']}` samples=`{av['samples']}` ECE=`{av['ece']}` Brier=`{av['brier_score']}` AUC=`{av.get('roc_auc')}` max_cov@<=2%risk=`{av['max_coverage_at_2pct_risk_pct']}%` thr=`{av['recommended_approve_threshold']}`"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _selftest() -> int:
+    import sys
+    import unittest
+
+    class TestCalibrationBench(unittest.TestCase):
+        def test_mixed_versions_separate_cleanly(self) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                hist = Path(td) / "dual_review_history.jsonl"
+                rows = [
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.8}, "version": "v1"}, "neon_verdict": "APPROVE"},
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.3}, "version": "v1"}, "neon_verdict": "CHANGES_REQUESTED"},
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.9}, "version": "v2"}, "neon_verdict": "APPROVE"},
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.7}, "version": "v2"}, "neon_verdict": "APPROVE"},
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.6}, "version": ""}, "neon_verdict": "APPROVE"},
+                ]
+                hist.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                all_s, latest_ver, latest_s = extract_live_shadow_samples_by_version(hist)
+                self.assertEqual(len(all_s), 5)
+                self.assertEqual(latest_ver, "v2")
+                self.assertEqual(len(latest_s), 2)
+                self.assertEqual(latest_s, [(0.9, 1), (0.7, 1)])
+
+        def test_no_version_returns_none(self) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                hist = Path(td) / "dual_review_history.jsonl"
+                rows = [
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.8}}, "neon_verdict": "APPROVE"},
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.3}}, "neon_verdict": "CHANGES_REQUESTED"},
+                ]
+                hist.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                all_s, latest_ver, latest_s = extract_live_shadow_samples_by_version(hist)
+                self.assertEqual(len(all_s), 2)
+                self.assertIsNone(latest_ver)
+                self.assertEqual(latest_s, [])
+
+        def test_missing_file_returns_empty(self) -> None:
+            all_s, latest_ver, latest_s = extract_live_shadow_samples_by_version(Path("/nonexistent/path.jsonl"))
+            self.assertEqual(all_s, [])
+            self.assertIsNone(latest_ver)
+            self.assertEqual(latest_s, [])
+
+        def test_run_calibration_bench_includes_active_version(self) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                hist = Path(td) / "dual_review_history.jsonl"
+                rows = [
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.9}, "version": "v2"}, "neon_verdict": "APPROVE"},
+                    {"smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.1}, "version": "v2"}, "neon_verdict": "CHANGES_REQUESTED"},
+                ]
+                hist.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                report = run_calibration_bench(history_path=hist)
+                av = report["active_version_smallmodel_shadow"]
+                self.assertTrue(av["present"])
+                self.assertEqual(av["version"], "v2")
+                self.assertEqual(av["samples"], 2)
+                md = render_markdown(report)
+                self.assertIn("Active Version SmallModel Shadow", md)
+                self.assertIn("v2", md)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCalibrationBench)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -183,7 +313,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--history", type=Path, default=DEFAULT_TELEMETRY_DIR / "dual_review_history.jsonl")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help="Run hermetic unit tests")
     args = ap.parse_args(argv)
+    if args.selftest:
+        return _selftest()
     rep = run_calibration_bench(history_path=args.history, out_dir=args.out_dir)
     if args.json:
         print(json.dumps(rep, indent=2))

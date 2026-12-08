@@ -269,6 +269,23 @@ def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True)
             except Exception:
                 continue
 
+    # Also read micode_first_receipts.jsonl for MiCode local resolution stats
+    micode_p = forge_dir / "telemetry" / "micode_first_receipts.jsonl"
+    micode_local_resolved = 0
+    micode_total = 0
+    if micode_p.is_file():
+        for ln in micode_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+                if obj.get("event") == "micode_run":
+                    micode_total += 1
+                    if obj.get("micode_local_resolved"):
+                        micode_local_resolved += 1
+            except Exception:
+                continue
+
     fusen_total = 0
     neon_escalations = 0
     if check_live_http:
@@ -287,8 +304,11 @@ def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True)
         except Exception:
             pass
 
-    if dispatch_total > 0:
-        rate = round((local_ok / dispatch_total) * 100.0, 2)
+    combined_total = dispatch_total + micode_total
+    combined_local = local_ok + micode_local_resolved
+
+    if combined_total > 0:
+        rate = round((combined_local / combined_total) * 100.0, 2)
     elif fusen_total + neon_escalations > 0:
         if fusen_total > 0:
             rate = round((fusen_total / (fusen_total + neon_escalations)) * 100.0, 2)
@@ -302,6 +322,8 @@ def _compute_local_resolution_kpi(forge_dir: Path, check_live_http: bool = True)
         "local_resolution_rate_pct": rate,
         "dispatch_local_resolved": local_ok,
         "dispatch_total": dispatch_total,
+        "micode_local_resolved": micode_local_resolved,
+        "micode_total": micode_total,
         "fusen_requests_total": fusen_total,
         "neon_escalations_total": neon_escalations,
     }
@@ -526,6 +548,10 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "brier_score": ((cal or {}).get("live_smallmodel_shadow") or {}).get("brier_score"),
             "roc_auc": ((cal or {}).get("live_smallmodel_shadow") or {}).get("roc_auc"),
             "max_cov_2pct_risk": ((cal or {}).get("live_smallmodel_shadow") or {}).get("max_coverage_at_2pct_risk_pct"),
+            "active_version": ((cal or {}).get("active_version_smallmodel_shadow") or {}).get("version"),
+            "active_samples": ((cal or {}).get("active_version_smallmodel_shadow") or {}).get("samples"),
+            "active_ece": ((cal or {}).get("active_version_smallmodel_shadow") or {}).get("ece"),
+            "active_auc": ((cal or {}).get("active_version_smallmodel_shadow") or {}).get("roc_auc"),
         },
         "edit_precision_bench": {
             "present": isinstance(edp, dict),
@@ -712,9 +738,12 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         )
     cal = k.get("calibration_bench") or {}
     if cal.get("present"):
+        active_extra = ""
+        if cal.get("active_samples") and cal["active_samples"] > 0:
+            active_extra = f" `active_ECE={cal.get('active_ece')}` `active_AUC={cal.get('active_auc')}`"
         lines.append(
             f"| CalibrationBench Epistemic KPI | `ECE={cal.get('ece')}` `Brier={cal.get('brier_score')}` `AUC={cal.get('roc_auc')}` | `—` | "
-            f"`samples={cal.get('samples')}` `cov@<=2%risk={cal.get('max_cov_2pct_risk')}%` |"
+            f"`samples={cal.get('samples')}` `cov@<=2%risk={cal.get('max_cov_2pct_risk')}%`{active_extra} |"
         )
     edp = k.get("edit_precision_bench") or {}
     if edp.get("present"):
@@ -875,8 +904,13 @@ class _SelfTest(unittest.TestCase):
             root = Path(td)
             forge = root / "forge"
             (forge / "telemetry").mkdir(parents=True)
-            # Override TRAINBENCH_REPORT_PATH to a non-existent file for hermetic testing
-            import rsi_north_star_scorecard as mod
+            # Patch the module-level default via the imported module object so the
+            # test is robust whether this file is run as a script (--self-test) or
+            # imported as a package (python3 -m unittest ...).
+            try:
+                import tools.forge_inkling_eval.rsi_north_star_scorecard as mod
+            except ModuleNotFoundError:
+                import rsi_north_star_scorecard as mod
             orig_path = mod.TRAINBENCH_REPORT_PATH
             mod.TRAINBENCH_REPORT_PATH = forge / "telemetry" / "NONEXISTENT.json"
             try:
@@ -891,6 +925,87 @@ class _SelfTest(unittest.TestCase):
                 mod.TRAINBENCH_REPORT_PATH = orig_path
             md = render_scorecard_markdown(card)
             self.assertIn("TrainBench Training Speedup KPI", md)
+
+    def test_micode_first_receipts_integration(self) -> None:
+        """Verify _compute_local_resolution_kpi reads micode_first_receipts.jsonl and combines with dispatch."""
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td)
+            (forge / "telemetry").mkdir(parents=True)
+            # 2 dispatch rows: 1 local_resolved
+            (forge / "telemetry" / "rsi_dispatch_history.jsonl").write_text(
+                json.dumps({"local_resolved": True}) + "\n"
+                + json.dumps({"local_resolved": False}) + "\n",
+                encoding="utf-8",
+            )
+            # 3 micode_run rows: 2 micode_local_resolved, 1 not
+            micode_rows = [
+                {"event": "micode_run", "micode_local_resolved": True},
+                {"event": "micode_run", "micode_local_resolved": True},
+                {"event": "micode_run", "micode_local_resolved": False},
+                # non-micode_run row should be ignored
+                {"event": "other_event", "micode_local_resolved": True},
+            ]
+            (forge / "telemetry" / "micode_first_receipts.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in micode_rows) + "\n",
+                encoding="utf-8",
+            )
+            card = _compute_local_resolution_kpi(forge, check_live_http=False)
+            # combined: (1 + 2) / (2 + 3) = 60.0%
+            self.assertEqual(card["local_resolution_rate_pct"], 60.0)
+            self.assertEqual(card["dispatch_local_resolved"], 1)
+            self.assertEqual(card["dispatch_total"], 2)
+            self.assertEqual(card["micode_local_resolved"], 2)
+            self.assertEqual(card["micode_total"], 3)
+
+    def test_active_version_smallmodel_shadow_rendering(self) -> None:
+        """Verify _parse_rsi_aux_benches extracts active_version_smallmodel_shadow fields and renders them."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            (forge / "mode_selector_model.json").write_text(
+                json.dumps({"buckets": {"git_ops": {"shell": {"pass_rate": 0.9, "tokens_per_pass": 1200}}}}),
+                encoding="utf-8",
+            )
+            cal_report = {
+                "live_smallmodel_shadow": {
+                    "present": True,
+                    "samples": 10,
+                    "ece": 0.05,
+                    "brier_score": 0.12,
+                    "roc_auc": 0.88,
+                    "max_coverage_at_2pct_risk_pct": 45.0,
+                    "recommended_approve_threshold": 0.8,
+                },
+                "active_version_smallmodel_shadow": {
+                    "present": True,
+                    "version": "v2",
+                    "samples": 6,
+                    "ece": 0.03,
+                    "brier_score": 0.08,
+                    "roc_auc": 0.92,
+                    "max_coverage_at_2pct_risk_pct": 50.0,
+                    "recommended_approve_threshold": 0.85,
+                },
+            }
+            (forge / "telemetry" / "CALIBRATION_BENCH_REPORT.json").write_text(
+                json.dumps(cal_report), encoding="utf-8"
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            cal_kpi = card["kpis"]["calibration_bench"]
+            self.assertTrue(cal_kpi["present"])
+            self.assertEqual(cal_kpi["active_version"], "v2")
+            self.assertEqual(cal_kpi["active_samples"], 6)
+            self.assertEqual(cal_kpi["active_ece"], 0.03)
+            self.assertEqual(cal_kpi["active_auc"], 0.92)
+            md = render_scorecard_markdown(card)
+            self.assertIn("active_ECE=0.03", md)
+            self.assertIn("active_AUC=0.92", md)
 
 
 def main(argv: list[str] | None = None) -> int:
