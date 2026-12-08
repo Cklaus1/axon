@@ -45,6 +45,33 @@ MAX_DIFF_CHARS = 24000
 MAX_ERROR_CHARS = 4000
 
 
+def _build_tool_env(base_env: dict[str, str] | None = None, extra_dirs: list[Path] | None = None) -> dict[str, str]:
+    """Return a PATH-augmented environment preserving existing PATH entries in exact order.
+
+    Appends existing directories from `extra_dirs` (defaults to common Rust/Go/Bun tool paths)
+    that are not already in PATH. Never removes or reorders existing PATH entries.
+    """
+    env = dict(base_env if base_env is not None else os.environ)
+    if extra_dirs is None:
+        extra_dirs = [
+            Path.home() / ".cargo" / "bin",
+            Path.home() / ".local" / "bin",
+            Path.home() / ".bun" / "bin",
+            Path.home() / "go" / "bin",
+            Path("/usr/local/go/bin"),
+        ]
+    path_str = env.get("PATH", "")
+    path_entries = [e for e in path_str.split(":") if e]
+    seen: set[str] = {str(Path(e)) for e in path_entries}
+    for d in extra_dirs:
+        d_str = str(d)
+        if d.is_dir() and d_str not in seen:
+            path_entries.append(d_str)
+            seen.add(d_str)
+    env["PATH"] = ":".join(path_entries)
+    return env
+
+
 def _now_et() -> str:
     return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
 
@@ -177,6 +204,7 @@ def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[b
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=_build_tool_env(),
         )
         tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip()[-MAX_ERROR_CHARS:]
         return cp.returncode == 0, tail
@@ -215,6 +243,7 @@ def _run_dual_review(
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=_build_tool_env(),
         )
         raw = cp.stdout.strip()
         start = raw.find("{")
@@ -256,6 +285,7 @@ def _default_invoke_micode(
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=_build_tool_env(),
         )
         return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
     except subprocess.TimeoutExpired:
@@ -765,10 +795,38 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                     forge_dir=forge,
                 )
 
+    def test_build_tool_env_preserves_path_order_skips_missing_and_dedups(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            extra_existing = root / "extra_bin"
+            extra_existing.mkdir()
+            extra_dup = root / "dup_bin"
+            extra_dup.mkdir()
+            extra_missing = root / "missing_bin"
+            base_path_entry = root / "base"
+            base_path_entry.mkdir()
+            base_env = {"PATH": f"{base_path_entry}:{extra_dup}"}
+            # extra_dup is already in PATH (as a duplicate entry) and must not be appended again
+            env = _build_tool_env(
+                base_env=base_env,
+                extra_dirs=[extra_existing, extra_dup, extra_missing],
+            )
+            # Existing PATH entries preserved in exact order, only new existing dirs appended
+            self.assertEqual(
+                env["PATH"].split(":"),
+                [str(base_path_entry), str(extra_dup), str(extra_existing)],
+            )
+            # Non-PATH variables untouched
+            self.assertNotIn("HOME", env)
+        # Default extra_dirs: nonexistent default dirs must never be injected
+        env2 = _build_tool_env(base_env={"PATH": "/usr/bin:/bin"})
+        self.assertFalse(str(extra_missing) in env2["PATH"])
+        self.assertTrue(env2["PATH"].startswith("/usr/bin:/bin"))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MiCode-first coding runner + DPO/SFT/Router-receipt harvester")
-    ap.add_argument("--selftest", action="store_true", help="Run hermetic unit tests")
+    ap.add_argument("--selftest", "--self-test", dest="selftest", action="store_true", help="Run hermetic unit tests")
     ap.add_argument("--forge-dir", type=Path, default=DEFAULT_FORGE_DIR)
     sub = ap.add_subparsers(dest="cmd")
 

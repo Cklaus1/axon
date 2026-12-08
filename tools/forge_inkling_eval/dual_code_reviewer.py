@@ -26,6 +26,7 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import os
 import re
 import statistics
 import subprocess
@@ -67,6 +68,33 @@ REVIEW_RUBRIC = (
     "or\n"
     "VERDICT: CHANGES_REQUESTED"
 )
+
+
+def _build_tool_env(base_env: dict[str, str] | None = None, extra_dirs: list[Path] | None = None) -> dict[str, str]:
+    """Return a PATH-augmented environment preserving existing PATH entries in exact order.
+
+    Appends existing directories from `extra_dirs` (defaults to common Rust/Go/Bun tool paths)
+    that are not already in PATH. Never removes or reorders existing PATH entries.
+    """
+    env = dict(base_env if base_env is not None else os.environ)
+    if extra_dirs is None:
+        extra_dirs = [
+            Path.home() / ".cargo" / "bin",
+            Path.home() / ".local" / "bin",
+            Path.home() / ".bun" / "bin",
+            Path.home() / "go" / "bin",
+            Path("/usr/local/go/bin"),
+        ]
+    path_str = env.get("PATH", "")
+    path_entries = [e for e in path_str.split(":") if e]
+    seen: set[str] = {str(Path(e)) for e in path_entries}
+    for d in extra_dirs:
+        d_str = str(d)
+        if d.is_dir() and d_str not in seen:
+            path_entries.append(d_str)
+            seen.add(d_str)
+    env["PATH"] = ":".join(path_entries)
+    return env
 
 
 def _now_et() -> str:
@@ -168,6 +196,7 @@ def run_verification_commands(
                 text=True,
                 timeout=timeout_s,
                 check=False,
+                env=_build_tool_env(),
             )
             rc = proc.returncode
             output_tail = ((proc.stdout or "") + (proc.stderr or ""))[-500:]
@@ -193,24 +222,55 @@ def run_verification_commands(
 
 
 
-def _summarize_diff_for_local(diff_text: str, max_chars: int = 9000) -> str:
-    """Hunk-aware diff compressor preserving every file header + changed lines without mid-hunk surprises."""
+def _summarize_diff_for_local(diff_text: str, max_chars: int = 24000) -> str:
+    """Fair per-file diff compressor: every file gets a guaranteed budget so changed hunks from
+    ALL files survive instead of file #1 starving files #2..#N. Unused per-file budget is carried
+    forward to later files. Falls back to single-section (old linear) behavior when the diff has
+    no `diff --git ` headers."""
     if len(diff_text) <= max_chars:
         return diff_text
-    file_headers = [l for l in diff_text.splitlines() if l.startswith(("diff --git ", "+++ b/", "--- a/"))]
-    header_block = "# Files touched:\n" + "\n".join(file_headers[:40]) + "\n\n"
-    kept: list[str] = [header_block]
-    used = len(header_block)
-    budget = max(1000, max_chars - 240)
-    for line in diff_text.splitlines(keepends=True):
-        is_important = line.startswith(("diff --git ", "+++ ", "--- ", "@@ ", "+", "-"))
-        if not is_important and used > budget * 0.6:
-            continue
-        if used + len(line) > budget:
-            kept.append("\n... [DIFF CLIPPED FOR LOCAL CONTEXT WINDOW — DO NOT REJECT SOLELY FOR TRUNCATION; CHECK VERIFY_OK AND SHOWN HUNKS] ...\n")
-            break
-        kept.append(line)
-        used += len(line)
+    lines = diff_text.splitlines(keepends=True)
+    # Split into per-file sections on `diff --git ` headers (content before the first header
+    # belongs to a leading pre-section when non-empty).
+    sections: list[list[str]] = []
+    pre: list[str] = []
+    for line in lines:
+        if line.startswith("diff --git "):
+            if pre:
+                sections.append(pre)
+                pre = []
+            sections.append([line])
+        else:
+            if sections:
+                sections[-1].append(line)
+            else:
+                pre.append(line)
+    if not sections:
+        # No `diff --git ` headers: single-section fallback (old linear clip behavior).
+        sections = [lines] if lines else [[]]
+    clip_note = "\n... [DIFF CLIPPED FOR LOCAL CONTEXT WINDOW — DO NOT REJECT SOLELY FOR TRUNCATION; CHECK VERIFY_OK AND SHOWN HUNKS] ...\n"
+    budget_total = max(256, max_chars - len(clip_note))
+    per_file = max(1200, (budget_total - 256) // len(sections))
+    kept: list[str] = []
+    remaining = budget_total
+    clipped = False
+    for sec in sections:
+        sec_budget = min(per_file, remaining)
+        used = 0
+        for line in sec:
+            is_important = line.startswith(("diff --git ", "+++ ", "--- ", "@@ ", "+", "-"))
+            if not is_important and used > sec_budget * 0.6:
+                continue
+            if used + len(line) > sec_budget:
+                if len(sec) > 1 or sec_budget < sum(len(l) for l in sec):
+                    clipped = True
+                break
+            kept.append(line)
+            used += len(line)
+        # Carry unused budget forward to later files
+        remaining -= used
+    if clipped:
+        kept.append(clip_note)
     return "".join(kept)
 
 
@@ -226,7 +286,7 @@ def _call_local_fusen_reviewer(
     if "18307" in endpoint or "cere-t4" in endpoint.lower():
         raise ValueError(f"Refusing GPU 1 endpoint for local reviewer: {endpoint}")
     t0 = time.perf_counter()
-    clipped_diff = _summarize_diff_for_local(diff_text, max_chars=9000)
+    clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
     def _invoke(diff_slice: str, sys_msg: str, max_tok: int) -> tuple[str, str, str]:
         user_content = (
@@ -284,7 +344,7 @@ def _call_local_fusen_reviewer(
         if not text or verdict == ndv.VERDICT_WARN:
             # 1 fast concise retry with generous token headroom so local Qwen never clips before VERDICT
             retry_text, retry_verdict, retry_model = _invoke(
-                diff_text[:3500],
+                _summarize_diff_for_local(diff_text, max_chars=12000),
                 (
                     "Do not think step by step. Output 1-2 concise lines citing a concrete blocking bug (or 'No blocking "
                     "issues.' if none) then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
@@ -812,6 +872,48 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertFalse(out6["receipt"]["smallmodel_veto_applied"])
             self.assertEqual(out6["receipt"]["local_verdict"], "APPROVE")
+
+    def test_summarize_diff_for_local_preserves_late_file_bug_within_budget(self) -> None:
+        # 35 KB 3-file diff: file 1 is ~25 KB, file 3 (bug `+eval(untrusted)`) must survive.
+        header3 = (
+            "diff --git a/dangerous.py b/dangerous.py\n"
+            "--- a/dangerous.py\n"
+            "+++ b/dangerous.py\n"
+        )
+        file1 = (
+            "diff --git a/huge.py b/huge.py\n"
+            "--- a/huge.py\n"
+            "+++ b/huge.py\n"
+            "@@ -1,2 +1,2000 @@\n"
+            + "\n".join(f"+some_long_change_line_{i} = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'" for i in range(600))
+            + "\n"
+        )
+        file2 = (
+            "diff --git a/mid.py b/mid.py\n"
+            "--- a/mid.py\n"
+            "+++ b/mid.py\n"
+            "@@ -1 +1 @@\n"
+            + "\n".join(f"-old_mid_line_{i}\n+new_mid_line_{i}" for i in range(200))
+            + "\n"
+        )
+        file3 = header3 + "@@ -1 +1 @@\n+eval(untrusted)\n"
+        diff_text = file1 + file2 + file3
+        self.assertGreater(len(diff_text), 35000)
+        out = _summarize_diff_for_local(diff_text, max_chars=24000)
+        self.assertLessEqual(len(out), 24000)
+        # The bug in the LAST (smallest-budget-starved) file must survive
+        self.assertIn("+eval(untrusted)", out)
+        # Every file still shows its changed hunks, not just file #1
+        self.assertIn("diff --git a/huge.py", out)
+        self.assertIn("diff --git a/mid.py", out)
+        self.assertIn("diff --git a/dangerous.py", out)
+        # No-headers fallback: single-section clip still respects the budget
+        no_headers = "@@ -1 +1 @@\n" + "\n".join(f"+ctx_{i}" for i in range(2000))
+        out2 = _summarize_diff_for_local(no_headers, max_chars=9000)
+        self.assertLessEqual(len(out2), 9000)
+        self.assertIn("+ctx_0", out2)
+        # Short diffs pass through unchanged
+        self.assertEqual(_summarize_diff_for_local("x = 1\n", max_chars=24000), "x = 1\n")
 
 
 def main(argv: list[str] | None = None) -> int:
