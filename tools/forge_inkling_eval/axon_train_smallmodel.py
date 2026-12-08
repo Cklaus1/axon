@@ -1041,7 +1041,7 @@ def train_axon_smallmodel(
         shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
 
     # Scale AdamW embedding/head LR down gently for large BPE vocabularies (>10K) so rare code tokens converge cleanly
-    base_other_lr = 3e-3 if cfg.vocab_size > 10000 else 1e-2
+    base_other_lr = 3e-3 if (used_tokenizer_path is not None and cfg.vocab_size > 10000) else 1e-2
     opt_other = torch.optim.AdamW(
         other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0, fused=(dev.type == "cuda")
     )
