@@ -372,12 +372,13 @@ def discover_rsi_engines(repo_root: Path | None = None) -> dict[str, Any]:
 
 def run_metal_rsi_stage(
     *,
-    repo_root: Path,
+    repo_root: Path | None = None,
     out_dir: Path,
     run_gpu0: bool = False,
 ) -> dict[str, Any]:
     """Wave-4 #4: Execute live Axon Metal RSI stage inside every orchestrator cycle (zero GPU 1 load)."""
-    metalgym_dir = repo_root / "tools" / "metalgym"
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    metalgym_dir = root / "tools" / "metalgym"
     if not metalgym_dir.is_dir():
         return {"available": False, "gpu1_untouched": True, "wrong_acc": 0}
     if str(metalgym_dir) not in sys.path:
