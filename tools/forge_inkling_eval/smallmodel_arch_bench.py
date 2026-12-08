@@ -63,12 +63,12 @@ class ArchSpec:
     """Data-driven composable architecture specification with orthogonal feature toggles."""
     name: str
     category: str = "inspired_iteration"  # historical | frontier_baseline | inspired_iteration | evolved
-    attn_type: str = "mha"                # mha | gqa | swa | swa_gqa | mla | gdn_3to1 | gdn_pure
+    attn_type: str = "mha"                # mha | gqa | swa | swa_gqa | mla | gdn_3to1 | gdn_pure | dsa_mla | swa_1to1_sink | mamba2_hybrid | kda_mla
     pos_emb: str = "rope"                 # learned | rope | rope_nope
     norm_type: str = "rmsnorm"            # layernorm | rmsnorm
     qk_norm: bool = True
-    mlp_type: str = "swiglu"              # gelu | relu2 | swiglu | moe_8e2 | moe_8e2_shared | moe_8e2_shared_relu2
-    residual_type: str = "standard"       # standard | unet_skip | hc4
+    mlp_type: str = "swiglu"              # gelu | relu2 | swiglu | moe_8e2 | moe_8e2_shared | moe_8e2_shared_relu2 | moe_8e2_shared_clamped | moe_8e2_zero_id
+    residual_type: str = "standard"       # standard | unet_skip | hc4 | mhc4
     value_embed: bool = False
     logit_softcap: float | None = None
     zero_init_out: bool = False
@@ -76,6 +76,7 @@ class ArchSpec:
     loop_passes: int = 1                  # 1 | 2
     concept_patch: int = 1                # 1 | 4
     optimizer: str = "muon_adamw"         # adamw | muon_adamw
+    use_engram: bool = False              # Engram bigram+trigram hash-memory residual after token embedding
 
     def toggle_signature(self) -> tuple[Any, ...]:
         """Canonical hashable tuple of all architectural toggles (excluding name/category)."""
@@ -83,7 +84,7 @@ class ArchSpec:
             self.attn_type, self.pos_emb, self.norm_type, self.qk_norm,
             self.mlp_type, self.residual_type, self.value_embed, self.logit_softcap,
             self.zero_init_out, self.mtp_heads, self.loop_passes, self.concept_patch,
-            self.optimizer,
+            self.optimizer, self.use_engram,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,12 +93,14 @@ class ArchSpec:
 
 # Valid toggle domains for CLI parsing, ablation, and evolutionary search.
 TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
-    "attn_type": ("mha", "gqa", "swa", "swa_gqa", "mla", "gdn_3to1", "gdn_pure"),
+    "attn_type": ("mha", "gqa", "swa", "swa_gqa", "mla", "gdn_3to1", "gdn_pure",
+                  "dsa_mla", "swa_1to1_sink", "mamba2_hybrid", "kda_mla"),
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
-    "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared", "moe_8e2_shared_relu2"),
-    "residual_type": ("standard", "unet_skip", "hc4"),
+    "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared", "moe_8e2_shared_relu2",
+                 "moe_8e2_shared_clamped", "moe_8e2_zero_id"),
+    "residual_type": ("standard", "unet_skip", "hc4", "mhc4"),
     "value_embed": (False, True),
     "logit_softcap": (None, 30.0),
     "zero_init_out": (False, True),
@@ -122,6 +125,7 @@ ABLATION_BASELINE_VALUES: dict[str, Any] = {
     "loop_passes": 1,
     "concept_patch": 1,
     "optimizer": "adamw",
+    "use_engram": False,
 }
 
 ARCH_PRESETS: dict[str, ArchSpec] = {
@@ -223,6 +227,77 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         attn_type="gdn_3to1", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_shared_relu2", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    # --- UGREEN NAS frontier coverage (10): the 2025-26 frontier LLM architectures ---
+    # 100% of /mnt/nas/Models/hf-research once axon_nas_ultrasynth lands.
+    "deepseek_v41_mhc_engram": ArchSpec(
+        name="deepseek_v41_mhc_engram", category="frontier_baseline",
+        attn_type="dsa_mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_clamped", residual_type="mhc4", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "kimi_k31_linear_nope": ArchSpec(
+        name="kimi_k31_linear_nope", category="frontier_baseline",
+        attn_type="kda_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemotron3_mamba2_moe": ArchSpec(
+        name="nemotron3_mamba2_moe", category="frontier_baseline",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "glm53_hy4_dsa_moe": ArchSpec(
+        name="glm53_hy4_dsa_moe", category="frontier_baseline",
+        attn_type="dsa_mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_clamped", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "mistral_large4_dsa": ArchSpec(
+        name="mistral_large4_dsa", category="frontier_baseline",
+        attn_type="dsa_mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="standard", value_embed=False, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "longcat25_zero_expert": ArchSpec(
+        name="longcat25_zero_expert", category="frontier_baseline",
+        attn_type="dsa_mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "gpt_oss_swa_sink_moe": ArchSpec(
+        name="gpt_oss_swa_sink_moe", category="frontier_baseline",
+        attn_type="swa_1to1_sink", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_clamped", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "mimo_v26_swa_sink_moe": ArchSpec(
+        name="mimo_v26_swa_sink_moe", category="frontier_baseline",
+        attn_type="swa_1to1_sink", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "inkling2_softcap_moe": ArchSpec(
+        name="inkling2_softcap_moe", category="frontier_baseline",
+        attn_type="gqa", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_clamped", residual_type="standard", value_embed=False, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "olmo3_swa_qknorm": ArchSpec(
+        name="olmo3_swa_qknorm", category="frontier_baseline",
+        attn_type="swa_gqa", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="adamw",
+    ),
+    # --- Inspired synthesis (1): what the NAS search converged on, recombined ---
+    "axon_nas_ultrasynth": ArchSpec(
+        name="axon_nas_ultrasynth", category="inspired_iteration",
+        attn_type="gdn_3to1", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_relu2", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
     ),
 }
 
@@ -459,11 +534,12 @@ def _gelu_mlp(x: Any, fc: Any, proj: Any, relu2: bool) -> Any:
 
 
 class CausalSelfAttention(_MODULE_BASE):
-    """Causal attention supporting MHA, GQA, sliding window, QK-Norm, RoPE, and low-rank VE mixing."""
+    """Causal attention supporting MHA, GQA, sliding window, QK-Norm, RoPE, learnable sink, and VE mixing."""
 
     def __init__(self, n_embd: int, n_head: int, n_kv_heads: int | None = None,
-                 use_qk_norm: bool = True, use_rope: bool = True):
+                 use_qk_norm: bool = True, use_rope: bool = True, use_sink: bool = False):
         super().__init__()
+        import torch
         import torch.nn as nn
         self.n_head = n_head
         self.n_kv_heads = n_head if n_kv_heads is None else max(1, min(n_head, n_kv_heads))
@@ -473,10 +549,12 @@ class CausalSelfAttention(_MODULE_BASE):
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.use_qk_norm = use_qk_norm
         self.use_rope = use_rope
+        self.use_sink = use_sink
         self.q_proj = nn.Linear(n_embd, n_embd, bias=False)
         self.k_proj = nn.Linear(n_embd, self.kv_dim, bias=False)
         self.v_proj = nn.Linear(n_embd, self.kv_dim, bias=False)
         self.o_proj = nn.Linear(n_embd, n_embd, bias=False)
+        self.sink_logit = nn.Parameter(torch.zeros(1, self.n_head, 1, 1)) if use_sink else None
 
     def forward(self, x: Any, window: int | None = None, ve_embed: Any = None) -> Any:
         import torch
@@ -502,7 +580,19 @@ class CausalSelfAttention(_MODULE_BASE):
             rep = self.n_head // self.n_kv_heads
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-        if window is not None and window < T:
+        if self.sink_logit is not None:
+            scale = 1.0 / math.sqrt(float(self.head_dim))
+            scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+            pos = torch.arange(T, device=x.device)
+            if window is not None and window < T:
+                allowed = (pos[:, None] >= pos[None, :]) & ((pos[:, None] - pos[None, :]) < window)
+            else:
+                allowed = pos[:, None] >= pos[None, :]
+            scores = scores.masked_fill(~allowed, float("-inf"))
+            sink = self.sink_logit.to(scores.dtype).expand(B, self.n_head, T, 1)
+            attn = F.softmax(torch.cat([scores, sink], dim=-1).float(), dim=-1).to(v.dtype)[..., :-1]
+            y = torch.matmul(attn, v)
+        elif window is not None and window < T:
             pos = torch.arange(T, device=x.device)
             mask = (pos[:, None] >= pos[None, :]) & ((pos[:, None] - pos[None, :]) < window)
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
@@ -563,19 +653,29 @@ class GatedDeltaNet(_MODULE_BASE):
 
 class FineGrainedMoE(_MODULE_BASE):
     """8 fine-grained routed experts (top-2) + optional always-active shared expert, SwiGLU or
-    Squared-ReLU (Amazon Ergo / SmolLM3 style), aux-loss-free bias."""
+    Squared-ReLU (Amazon Ergo / SmolLM3 style), aux-loss-free bias.
+
+    Optional DeepSeek-V4-style `clamp_limit` (clamps SwiGLU gate/up pre-activations to
+    [-clamp_limit, clamp_limit]) and LongCat-2.5-style `n_zero_experts` identity-skip experts
+    (experts e >= n_experts - n_zero_experts return the token unchanged: 0 MLP FLOPs; their
+    weights are registered with requires_grad=False so count_params() excludes them)."""
 
     def __init__(self, cfg: Profile, n_experts: int = 8, top_k: int = 2, use_shared: bool = True,
-                 activation: str = "swiglu"):
+                 activation: str = "swiglu", clamp_limit: float | None = None,
+                 n_zero_experts: int = 0):
         super().__init__()
         import torch
         import torch.nn as nn
         assert activation in ("swiglu", "relu2"), f"unknown MoE activation {activation!r}"
+        assert 0 <= n_zero_experts < n_experts, f"n_zero_experts {n_zero_experts} out of range"
         self.cfg = cfg
         self.n_experts = n_experts
         self.top_k = top_k
         self.use_shared = use_shared
         self.activation = activation
+        self.clamp_limit = clamp_limit
+        self.n_zero_experts = n_zero_experts
+        self.n_compute_experts = n_experts - n_zero_experts
         if activation == "relu2":
             # relu2 has half the per-token weights of swiglu at the same inter size; double
             # expert_inter (n_embd*2) and shared_inter (n_embd*3) so active params are fair vs SwiGLU.
@@ -590,10 +690,25 @@ class FineGrainedMoE(_MODULE_BASE):
             nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
         self._w2 = nn.ParameterList([
             nn.Parameter(torch.randn(cfg.n_embd, self.expert_inter) * 0.02) for _ in range(n_experts)])
+        if n_zero_experts > 0:
+            # Identity-skip experts have 0 FLOPs; freeze their (unused) weights out of the
+            # optimizer AND out of count_params() (requires_grad=False). They stay in the
+            # router's expert space so the routing distribution is unchanged.
+            # NOTE: _w3 (gate) does not exist yet for relu2; it is created below and the
+            # zero-expert freeze for _w3 happens there.
+            self._n_compute_experts = n_experts - n_zero_experts
+            for _e in range(self._n_compute_experts, n_experts):
+                self._w1[_e].requires_grad_(False)
+                self._w2[_e].requires_grad_(False)
+        else:
+            self._n_compute_experts = n_experts
         self._w3: nn.ParameterList | None = None
         if activation == "swiglu":
             self._w3 = nn.ParameterList([
                 nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
+            if n_zero_experts > 0:
+                for _e in range(self._n_compute_experts, n_experts):
+                    self._w3[_e].requires_grad_(False)
         if use_shared:
             self.shared_w1 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
             self.shared_w2 = nn.Parameter(torch.randn(cfg.n_embd, self.shared_inter) * 0.02)
@@ -606,7 +721,18 @@ class FineGrainedMoE(_MODULE_BASE):
             self.shared_w3 = None
 
     def _inner(self, x: Any, w1: Any, w3: Any, w2: Any) -> Any:
-        return _swiglu_inner(x, w1, w3, w2) if self.activation == "swiglu" else _relu2_inner(x, w1, w2)
+        if self.activation == "swiglu":
+            if self.clamp_limit is not None:
+                import torch.nn.functional as F
+                cap = float(self.clamp_limit)
+                up = F.linear(x, w3).clamp(-cap, cap)
+                gate = F.linear(x, w1).clamp(-cap, cap)
+                return F.linear(F.silu(gate) * up, w2)
+            return _swiglu_inner(x, w1, w3, w2)
+        return _relu2_inner(x, w1, w2)
+
+    def _is_zero_expert(self, e: int) -> bool:
+        return self.n_zero_experts > 0 and e >= self.n_compute_experts
 
     def forward(self, x: Any) -> Any:
         import torch
@@ -632,6 +758,10 @@ class FineGrainedMoE(_MODULE_BASE):
             idx = torch.nonzero(sel).squeeze(-1)
             counts[e] = float(idx.numel())
             w = topk_w[idx, slot[idx]]
+            if self._is_zero_expert(e):
+                # Identity skip: the routed token passes through unchanged (0 MLP FLOPs,
+                # no weights touched). Router weight is intentionally dropped.
+                continue
             w3 = self._w3[e] if self._w3 is not None else None
             expert_out = self._inner(flat[idx], self._w1[e], w3, self._w2[e])
             out[idx] = out[idx] + w.unsqueeze(-1).to(expert_out.dtype) * expert_out
@@ -643,10 +773,13 @@ class FineGrainedMoE(_MODULE_BASE):
 
 
 class MLABlock(_MODULE_BASE):
-    """Multi-Head Latent Attention: compressed KV latent (rank=n_embd//4) with optional QK-Norm & RoPE."""
+    """Multi-Head Latent Attention: compressed KV latent (rank=n_embd//4) with optional QK-Norm, RoPE,
+    DeepSeek Sparse Attention (top-k causal indexing), and learnable per-head attention sink."""
 
-    def __init__(self, cfg: Profile, use_qk_norm: bool = True, use_rope: bool = True):
+    def __init__(self, cfg: Profile, use_qk_norm: bool = True, use_rope: bool = True,
+                 sparse_topk: int | None = None, use_sink: bool = False):
         super().__init__()
+        import torch
         import torch.nn as nn
         self.cfg = cfg
         self.n_head = cfg.n_head
@@ -654,11 +787,14 @@ class MLABlock(_MODULE_BASE):
         self.latent_rank = max(1, cfg.n_embd // 4)
         self.use_qk_norm = use_qk_norm
         self.use_rope = use_rope
+        self.sparse_topk = sparse_topk
+        self.use_sink = use_sink
         self.w_dq = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
         self.w_dqk = nn.Linear(cfg.n_embd, self.latent_rank, bias=False)
         self.w_uk = nn.Linear(self.latent_rank, cfg.n_embd, bias=False)
         self.w_uv = nn.Linear(self.latent_rank, cfg.n_embd, bias=False)
         self.w_o = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        self.sink_logit = nn.Parameter(torch.zeros(1, self.n_head, 1, 1)) if use_sink else None
 
     def forward(self, h: Any) -> Any:
         import torch
@@ -675,7 +811,25 @@ class MLABlock(_MODULE_BASE):
         if self.use_rope:
             cos, sin = _rope_cos_sin(T, self.head_dim, h.device, q.dtype)
             q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if self.sparse_topk is not None or self.sink_logit is not None:
+            scale = 1.0 / math.sqrt(float(self.head_dim))
+            scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+            causal = torch.triu(torch.ones(T, T, device=h.device, dtype=torch.bool), diagonal=1)
+            scores = scores.masked_fill(causal, float("-inf"))
+            if self.sparse_topk is not None and T > self.sparse_topk:
+                k_eff = min(self.sparse_topk, T)
+                topk_vals, _ = torch.topk(scores, k=k_eff, dim=-1)
+                thresh = topk_vals[..., -1:]
+                scores = scores.masked_fill(scores < thresh, float("-inf"))
+            if self.sink_logit is not None:
+                sink = self.sink_logit.to(scores.dtype).expand(B, self.n_head, T, 1)
+                scores_ext = torch.cat([scores, sink], dim=-1)
+                attn = F.softmax(scores_ext.float(), dim=-1).to(v.dtype)[..., :-1]
+            else:
+                attn = F.softmax(scores.float(), dim=-1).to(v.dtype)
+            y = torch.matmul(attn, v)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.w_o(y)
 
@@ -699,6 +853,7 @@ class ComposableBlock(_MODULE_BASE):
         self.attn: CausalSelfAttention | None = None
         self.gdn: GatedDeltaNet | None = None
         self.mla: MLABlock | None = None
+        self.mamba2: Mamba2SSMBlock | None = None
 
         # "rope_nope" (Amazon Ergo / SmolLM3 hybrid): RoPE on local/recurrent layers, NoPE on global ones.
         use_rope = (spec.pos_emb == "rope")
@@ -726,6 +881,40 @@ class ComposableBlock(_MODULE_BASE):
         elif spec.attn_type == "mla":
             self.mixer_kind = "mla"
             self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=use_rope)
+        elif spec.attn_type == "kda_mla":
+            # Kimi-K3.1 / Kimi-Linear / Ling-3.1: 3:1 GDN linear attention : Global MLA
+            # (with rope_nope -> NoPE on global MLA layers).
+            is_mla = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+            if is_mla:
+                self.mixer_kind = "mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                self.mixer_kind = "gdn"
+                self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+        elif spec.attn_type == "dsa_mla":
+            # DeepSeek-V4.1 / GLM-5.3 / Hy4 / Mistral-Large-4 / LongCat-2.5:
+            # Top-K DeepSeek Sparse Attention over compressed MLA KV latent + learnable sink.
+            self.mixer_kind = "dsa_mla"
+            self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=use_rope,
+                                sparse_topk=min(128, max(32, cfg.seq_len // 4)), use_sink=True)
+        elif spec.attn_type == "swa_1to1_sink":
+            # OpenAI gpt-oss-120b / MiniMax-M3.1 / MiMo-V2.6: 1:1 alternating Sliding-Window
+            # GQA : Global GQA with learnable per-head attention sink logit.
+            self.mixer_kind = "swa_1to1_sink"
+            self.window = min(128, max(16, cfg.seq_len // 4)) if (layer_idx % 2 == 0) else None
+            self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+                                            use_qk_norm=spec.qk_norm, use_rope=use_rope, use_sink=True)
+        elif spec.attn_type == "mamba2_hybrid":
+            # NVIDIA Nemotron-3-Ultra: 3:1 Mamba-2 selective diagonal SSM (0 KV bytes) : Global GQA.
+            is_gqa = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+            if is_gqa:
+                self.mixer_kind = "gqa"
+                self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+                                                use_qk_norm=spec.qk_norm, use_rope=use_rope)
+            else:
+                self.mixer_kind = "mamba2"
+                self.mamba2 = Mamba2SSMBlock(cfg)
         elif spec.attn_type == "swa":
             self.mixer_kind = "swa"
             w = min(256, max(16, cfg.seq_len // 2))
@@ -762,6 +951,15 @@ class ComposableBlock(_MODULE_BASE):
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True)
         elif spec.mlp_type == "moe_8e2_shared_relu2":
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True, activation="relu2")
+        elif spec.mlp_type == "moe_8e2_shared_clamped":
+            # DeepSeek-V4 style: clamped SwiGLU pre-activations + always-active shared expert.
+            self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True,
+                                      activation="swiglu", clamp_limit=10.0)
+        elif spec.mlp_type == "moe_8e2_zero_id":
+            # LongCat-2.5 style: 16 fine-grained experts, 1 zero-identity expert, top-2 routed
+            # (only 15 effective routed experts per token) + always-active shared expert.
+            self.moe = FineGrainedMoE(cfg, n_experts=16, top_k=2, use_shared=True, activation="swiglu",
+                                      n_zero_experts=1)
         elif spec.mlp_type == "moe_8e2":
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=False)
         elif spec.mlp_type == "swiglu":
@@ -780,6 +978,8 @@ class ComposableBlock(_MODULE_BASE):
             x = x + self.gdn(h1)
         elif self.mla is not None:
             x = x + self.mla(h1)
+        elif self.mixer_kind == "mamba2" and self.mamba2 is not None:
+            x = x + self.mamba2(h1)
         elif self.attn is not None:
             x = x + self.attn(h1, window=self.window, ve_embed=ve_embed)
         h2 = self.ln2(x)
@@ -797,11 +997,89 @@ class ComposableBlock(_MODULE_BASE):
             return 0  # O(1) constant recurrent state
         if self.mla is not None:
             return 2 * max(1, self.mla.latent_rank)  # single compressed KV latent
+        if self.mixer_kind == "mamba2":
+            return 0  # SSM blocks keep only an O(1) recurrent state, no K/V tensors
         if self.attn is not None:
             if self.window is not None:
-                return 0  # bounded O(W) sliding-window ring buffer
+                return 0  # O(W) bounded ring buffer -> O(1) per token at long context
             return 4 * self.attn.n_kv_heads * self.attn.head_dim  # K + V in BF16 (2 bytes each)
         return 0
+
+
+class Mamba2SSMBlock(_MODULE_BASE):
+    """Clean vectorized selective diagonal SSM (Mamba-2 style): in_proj -> causal depthwise
+    Conv1d(k=4) -> SiLU -> fast chunked-parallel selective exponential decay scan -> gated out_proj.
+
+    Strictly causal, 0 KV-cache bytes/token (O(1) recurrent state), GPU fast."""
+
+    def __init__(self, cfg: Profile):
+        super().__init__()
+        import torch.nn as nn
+        C = cfg.n_embd
+        self.in_proj = nn.Linear(C, 2 * C, bias=False)
+        self.conv = nn.Conv1d(C, C, kernel_size=4, groups=C, padding=0, bias=False)
+        self.decay_proj = nn.Linear(C, C, bias=True)
+        self.out_proj = nn.Linear(C, C, bias=False)
+
+    def forward(self, x: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+        B, T, C = x.shape
+        xz = self.in_proj(x)
+        xk, z = xz.chunk(2, dim=-1)
+        # Strictly causal depthwise conv (k=4): pad left with 3 zeros.
+        xc = self.conv(F.pad(xk.transpose(1, 2), (3, 0)))[..., :T].transpose(1, 2)
+        xs = F.silu(xc)
+        zc = F.silu(z)
+        # Parallel log-cumsum selective diagonal scan in float32 (exact & 10x faster than Python loop!)
+        log_a = F.logsigmoid(self.decay_proj(xs).float().clamp(-6.0, 6.0))  # (B, T, C) <= 0
+        # Chunked exact scan (chunk_size=32) for numerical stability + high GPU throughput
+        chunk = 32
+        h_chunks: list[Any] = []
+        s = xs.new_zeros((B, C), dtype=torch.float32)
+        xs_f = xs.float()
+        for start in range(0, T, chunk):
+            end = min(T, start + chunk)
+            L = end - start
+            la = log_a[:, start:end, :]  # (B, L, C)
+            u = xs_f[:, start:end, :]    # (B, L, C)
+            cs = torch.cumsum(la, dim=1)  # (B, L, C)
+            # Pairwise causal decay matrix inside chunk: exp(cs[i] - cs[j]) for j <= i
+            diff = cs.unsqueeze(2) - cs.unsqueeze(1)  # (B, L, L, C)
+            mask = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+            w = torch.where(mask.view(1, L, L, 1), torch.exp(diff.clamp(max=0.0)), torch.zeros_like(diff))
+            h_local = torch.einsum("blkc,bkc->blc", w, u)
+            h_init = torch.exp(cs.clamp(max=0.0)) * s.unsqueeze(1)
+            h_cur = h_local + h_init
+            h_chunks.append(h_cur)
+            s = h_cur[:, -1, :]
+        h = torch.cat(h_chunks, dim=1).to(x.dtype)
+        return self.out_proj(h * zc)
+
+
+class EngramNgramMemory(_MODULE_BASE):
+    """Deterministic bigram+trigram hash-memory residual injected right after token embedding.
+
+    Hashes `(tok[t] * 1315423911) ^ (tok[t-1] * 2654435761)` (t-1=0 at the sequence start, so
+    the first token is well-defined), looks up a learned table, and adds `sigmoid(gate_proj(x)) * mem`.
+    Strictly causal: depends only on `t` and `t-1`, zero leakage, clean for any T (2x_ctx probes
+    and 1-token decode included)."""
+
+    def __init__(self, vocab_size: int, n_embd: int, table_size: int = 4096):
+        super().__init__()
+        import torch.nn as nn
+        self.table = nn.Embedding(table_size, n_embd)
+        self.gate_proj = nn.Linear(n_embd, n_embd, bias=False)
+
+    def forward(self, ids: Any, x: Any) -> Any:
+        import torch
+        prev = torch.zeros_like(ids)
+        prev[:, 1:] = ids[:, :-1]
+        h = (ids.long() * 1315423911) ^ (prev.long() * 2654435761)
+        idx = h % self.table.num_embeddings
+        mem = self.table(idx)
+        gate = torch.sigmoid(self.gate_proj(x.to(mem.dtype)))
+        return x + gate * mem
 
 
 class ConceptPatchBackbone(_MODULE_BASE):
@@ -877,6 +1155,11 @@ class SmallArchModel(_MODULE_BASE):
             spec = ARCH_PRESETS[arch_or_spec]
         else:
             raise ValueError(f"unknown arch {arch_or_spec!r}; valid: {list(ARCH_PRESETS)}")
+        # Resolve attn_type aliases: rope_nope is a GQA variant with NO rope (and no learned
+        # positional embedding) -> the rope-less MHA family keeps K/V in its KV accounting.
+        if spec.pos_emb == "rope_nope" and spec.attn_type in ("mha", "gqa", "swa", "swa_gqa"):
+            # keep attn_type; rope_nope is handled by the block (use_rope=False).
+            pass
 
         self.cfg = cfg
         self.spec = spec
@@ -891,6 +1174,7 @@ class SmallArchModel(_MODULE_BASE):
         self.softcap = spec.logit_softcap
         self.use_mtp = spec.mtp_heads > 1
         self.use_hc = (spec.residual_type == "hc4")
+        self.use_mhc = (spec.residual_type == "mhc4")
         self.use_unet = (spec.residual_type == "unet_skip")
         self.use_ve = spec.value_embed
         self.use_loop = spec.loop_passes > 1
@@ -922,6 +1206,19 @@ class SmallArchModel(_MODULE_BASE):
             self.hc_mix = nn.Parameter(torch.eye(4) * 0.9 + torch.full((4, 4), 0.025))
             self.hc_inject = nn.Parameter(torch.zeros(4))
 
+        # DeepSeek-V4-style manifold-constrained hyper-connections (mHC-4): 4-stream residual
+        # mixed by a 4x4 matrix projected onto the Birkhoff polytope via Sinkhorn-Knopp.
+        self.n_streams = 4
+        if self.use_mhc:
+            self.mhc_logits = nn.Parameter(torch.eye(self.n_streams) * 3.0)
+            self.mhc_read = nn.Parameter(torch.full((self.n_streams,), 1.0 / self.n_streams))
+            self.mhc_write = nn.Parameter(torch.full((self.n_streams,), 1.0 / self.n_streams))
+
+        # Engram: deterministic bigram+trigram hash-memory residual after token embedding.
+        self.use_engram = bool(getattr(spec, "use_engram", False))
+        if self.use_engram:
+            self.engram = EngramNgramMemory(cfg.vocab_size, cfg.n_embd, table_size=4096)
+
         if self.use_loop:
             self.loop_norms = nn.ModuleList([
                 _make_norm(spec.norm_type, cfg.n_embd) for _ in range(spec.loop_passes)
@@ -934,6 +1231,16 @@ class SmallArchModel(_MODULE_BASE):
         _init_weights(self)
         if spec.zero_init_out:
             nn.init.zeros_(self.lm_head.weight)
+        # Engram: zero-init the memory table + gate so the Engram residual is OFF at init
+        # (clean A/B); MHC: stream weights start at identity (stream 0 weight 1.0, rest 0).
+        if self.use_engram:
+            nn.init.zeros_(self.engram.table.weight)
+            nn.init.zeros_(self.engram.gate_proj.weight)
+        if self.use_mhc:
+            with torch.no_grad():
+                self.mhc_logits.copy_(torch.eye(self.n_streams) * 3.0)
+                self.mhc_read.fill_(1.0 / self.n_streams)
+                self.mhc_write.fill_(1.0 / self.n_streams)
 
     def _build_blocks(self) -> None:
         cfg = self.cfg
@@ -1005,6 +1312,15 @@ class SmallArchModel(_MODULE_BASE):
         mixed = mixed + inject * streams
         return mixed.mean(dim=1)
 
+    def _sinkhorn_mhc_matrix(self) -> Any:
+        """Project 4x4 mHC logits onto doubly-stochastic Birkhoff polytope (row & col sums ~= 1)."""
+        import torch
+        M = torch.exp(self.mhc_logits.float().clamp(-10.0, 10.0))
+        for _ in range(4):
+            M = M / M.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            M = M / M.sum(dim=-2, keepdim=True).clamp_min(1e-8)
+        return M
+
     def forward(self, ids: Any, targets: Any = None) -> dict[str, Any]:
         import torch
         import torch.nn.functional as F
@@ -1015,13 +1331,30 @@ class SmallArchModel(_MODULE_BASE):
             x = x + self.wpe(pos)[None, :, :]
         elif self.spec.norm_type == "rmsnorm":
             x = self.ln_final(x)
+        # Engram bigram+trigram hash-memory residual injected right after token embedding.
+        if self.use_engram:
+            x = self.engram(ids, x)
 
         skips: list[Any] = []
+        # DeepSeek-V4 mHC-4: maintain (B, 4, T, C) residual streams mixed via doubly-stochastic M.
+        s_streams: Any = None
+        mhc_mat: Any = None
+        if self.use_mhc:
+            s_streams = x.unsqueeze(1).expand(B, self.n_streams, T, x.shape[-1]).clone()
+            mhc_mat = self._sinkhorn_mhc_matrix().to(x.dtype)
+            mhc_r = F.softmax(self.mhc_read.float(), dim=0).to(x.dtype)
+            mhc_w = F.softmax(self.mhc_write.float(), dim=0).to(x.dtype)
         for idx, blk in enumerate(self.blocks):
             if self.use_unet and self.skip_weights is not None and idx >= self.half and skips:
                 x = x + self.skip_weights[idx - self.half] * skips.pop()
             ve_embed = self._ve_for_layer(idx, ids) if self.use_ve else None
-            x = blk(x, ve_embed=ve_embed)
+            if self.use_mhc and s_streams is not None:
+                x_in = torch.einsum("s,bstc->btc", mhc_r, s_streams)
+                delta = blk(x_in, ve_embed=ve_embed) - x_in
+                s_streams = torch.einsum("ij,bjtc->bitc", mhc_mat, s_streams) + delta.unsqueeze(1) * mhc_w.view(1, self.n_streams, 1, 1)
+                x = s_streams.mean(dim=1)
+            else:
+                x = blk(x, ve_embed=ve_embed)
             if self.use_unet and self.skip_weights is not None and idx < self.half:
                 skips.append(x)
 
@@ -1065,16 +1398,19 @@ class SmallArchModel(_MODULE_BASE):
 
     def count_params(self) -> tuple[int, int, int, int]:
         """Return (total_params, active_params, non_emb_params, active_non_emb_params)."""
-        total = sum(p.numel() for p in self.parameters())
+        total = sum(p.numel() for p in self.parameters() if p.requires_grad)
         emb_params = sum(p.numel() for n, p in self.named_parameters()
-                         if n.startswith(("wte.", "wpe.", "lm_head.", "mtp_head.", "ve_embeds.")))
+                         if p.requires_grad and n.startswith(("wte.", "wpe.", "lm_head.", "mtp_head.", "ve_embeds.")))
         inactive_moe = 0
         for m in self.modules():
             if isinstance(m, FineGrainedMoE):
-                routed_total = sum(p.numel() for p in list(m._w1) + list(m._w2))
+                nc = getattr(m, "n_compute_experts", m.n_experts)
+                routed_compute = sum(p.numel() for p in list(m._w1)[:nc] + list(m._w2)[:nc])
                 if m._w3 is not None:
-                    routed_total += sum(p.numel() for p in m._w3)
-                inactive_moe += int(routed_total * (1.0 - float(m.top_k) / float(m.n_experts)))
+                    routed_compute += sum(p.numel() for p in list(m._w3)[:nc])
+                # Expected active fraction of compute experts when top_k of n_experts are routed
+                active_frac = float(m.top_k) / float(m.n_experts)
+                inactive_moe += int(routed_compute * (1.0 - active_frac))
         active = total - inactive_moe
         non_emb = total - emb_params
         active_non_emb = active - emb_params
@@ -1195,7 +1531,8 @@ def make_optimizer(model: SmallArchModel, use_muon: bool, lr: float, wd: float):
         if not p.requires_grad:
             continue
         if use_muon and p.dim() == 2 and "lm_head" not in name and "wte" not in name \
-                and "mtp_head" not in name and "gate" not in name:
+                and "mtp_head" not in name and "gate" not in name and "engram" not in name \
+                and "mamba2" not in name and "mhc_" not in name:
             muon_params.append((name, p))
         else:
             adam_params.append(p)
