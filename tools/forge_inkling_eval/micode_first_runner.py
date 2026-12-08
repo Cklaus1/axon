@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""MiCode-First Coding Runner & Automatic DPO / SFT / Router-Receipt Harvester.
+
+Closes the ad-hoc `micode`-first RSI feedback loop:
+  1. DPO (`chosen` vs `rejected`): on local `micode` failure/stall + verified Neon fix,
+     writes a deduplicated `(prompt, chosen=verified_diff, rejected=micode_diff+error)` pair
+     to `/var/lib/axon-forge/trainloop-intake/micode_coding_dpo.jsonl`.
+  2. SFT / trajectory distillation: saves every verified (`verify_ok=True` & `approved=True`)
+     local win or Neon escalation fix to
+     `/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl`.
+  3. Router & Reviewer calibration: appends structured `local_resolved: true/false` receipts
+     to `/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl` so `axon-small-router`
+     learns directly from real pass/fail outcomes across coding domains.
+
+Fail-closed invariants:
+  - Never writes unverified (`verify_ok=False`) or unapproved (`approved=False`) chosen diffs.
+  - Rejects empty chosen diffs, identical `chosen == rejected` pairs, and duplicate SHA-256 keys.
+  - Never touches GPU 1 (`cere-t4.service`, `:18307`, `:18308`) or frozen baselines.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
+DEFAULT_MICODE_BIN = Path("/usr/local/bin/micode")
+DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/dual_code_reviewer.py")
+
+MAX_DIFF_CHARS = 24000
+MAX_ERROR_CHARS = 4000
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _sha256(*parts: str) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8", errors="replace"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except ValueError:
+            continue
+    return rows
+
+
+def _append_jsonl_dedup(path: Path, row: dict[str, Any], dedup_key: str) -> bool:
+    """Atomically append `row` to JSONL `path` under an exclusive flock if `dedup_key` is unseen."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = _load_jsonl(path)
+            seen = {str(r.get("dedup_key") or "") for r in existing}
+            if dedup_key in seen:
+                return False
+            row_out = dict(row)
+            row_out["dedup_key"] = dedup_key
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row_out, ensure_ascii=False) + "\n")
+            return True
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def paths_for_forge(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Path]:
+    return {
+        "dpo": forge_dir / "trainloop-intake" / "micode_coding_dpo.jsonl",
+        "sft": forge_dir / "trainloop-intake" / "micode_coding_sft.jsonl",
+        "receipts": forge_dir / "telemetry" / "micode_first_receipts.jsonl",
+        "pending_dir": forge_dir / "telemetry" / "micode_pending_escalations",
+    }
+
+
+def _git_changed_files(repo: Path) -> set[str]:
+    cp = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if cp.returncode != 0:
+        return set()
+    files: set[str] = set()
+    for ln in cp.stdout.splitlines():
+        if len(ln) >= 4:
+            path = ln[3:].strip()
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1].strip()
+            files.add(path)
+    return files
+
+
+def _git_untracked_files(repo: Path) -> set[str]:
+    cp = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if cp.returncode != 0:
+        return set()
+    return {ln.strip() for ln in cp.stdout.splitlines() if ln.strip()}
+
+
+def _git_diff_files(repo: Path, files: list[str] | None = None) -> str:
+    cmd = ["git", "-C", str(repo), "diff"]
+    if files:
+        cmd.append("--")
+        cmd.extend(files)
+    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    parts: list[str] = []
+    if cp.returncode == 0 and cp.stdout:
+        parts.append(cp.stdout)
+    # Include newly created untracked files so new-file tasks never produce empty diffs
+    untracked = _git_untracked_files(repo)
+    target_untracked = sorted(untracked & set(files)) if files else sorted(untracked)
+    for rel in target_untracked:
+        fpath = repo / rel
+        if not fpath.is_file():
+            continue
+        ucp = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--no-index", "/dev/null", rel],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        # `git diff --no-index` returns exit code 1 when files differ
+        if ucp.returncode in (0, 1) and ucp.stdout:
+            parts.append(ucp.stdout)
+    return "\n".join(parts)
+
+
+def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[bool, str]:
+    if not verify_cmd.strip():
+        return False, "empty verify_cmd (fail-closed)"
+    try:
+        cp = subprocess.run(
+            ["bash", "-lc", verify_cmd],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip()[-MAX_ERROR_CHARS:]
+        return cp.returncode == 0, tail
+    except subprocess.TimeoutExpired:
+        return False, f"verify_cmd timed out after {timeout_s}s"
+    except OSError as exc:
+        return False, f"verify_cmd failed to spawn: {exc}"
+
+
+def _run_dual_review(
+    diff_text: str,
+    verify_cmd: str,
+    *,
+    reviewer_script: Path = DEFAULT_DUAL_REVIEWER,
+    neon_effort: str = "low",
+    timeout_s: int = 240,
+) -> tuple[bool, str, dict[str, Any]]:
+    if not diff_text.strip():
+        return False, "CHANGES_REQUESTED", {"error": "empty diff"}
+    with tempfile.NamedTemporaryFile("w", suffix=".diff", delete=False, encoding="utf-8") as tf:
+        tf.write(diff_text)
+        diff_path = Path(tf.name)
+    try:
+        cp = subprocess.run(
+            [
+                sys.executable,
+                str(reviewer_script),
+                "--diff-file",
+                str(diff_path),
+                "--verify-cmd",
+                verify_cmd,
+                "--neon-effort",
+                neon_effort,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        raw = cp.stdout.strip()
+        start = raw.find("{")
+        if start < 0:
+            return False, "REVIEW_ERROR", {"error": (cp.stderr or raw)[-1000:]}
+        data = json.loads(raw[start:])
+        receipt = data.get("receipt") or {}
+        verdict = str(receipt.get("final_verdict") or "UNKNOWN").upper()
+        ok = bool(
+            verdict == "APPROVE"
+            and receipt.get("static_ok") is True
+            and receipt.get("verify_ok") is True
+        )
+        return ok, verdict, data
+    except Exception as exc:
+        return False, "REVIEW_ERROR", {"error": str(exc)}
+    finally:
+        try:
+            diff_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _default_invoke_micode(
+    prompt: str,
+    repo: Path,
+    timeout_s: int,
+    micode_bin: Path = DEFAULT_MICODE_BIN,
+    model: str | None = None,
+) -> tuple[int, str, str]:
+    cmd = [str(micode_bin), "exec", "--format", "jsonl"]
+    if model:
+        cmd.extend(["--model", model])
+    cmd.append(prompt)
+    try:
+        cp = subprocess.run(
+            cmd,
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+    except subprocess.TimeoutExpired:
+        return 124, "", f"micode timed out after {timeout_s}s"
+    except OSError as exc:
+        return 127, "", f"micode failed to launch: {exc}"
+
+
+def run_micode_first(
+    *,
+    prompt: str,
+    repo: Path,
+    verify_cmd: str,
+    domain: str = "coding",
+    files: list[str] | None = None,
+    max_attempts: int = 2,
+    timeout_s: int = 300,
+    dual_review: bool = False,
+    model: str | None = None,
+    forge_dir: Path = DEFAULT_FORGE_DIR,
+    micode_bin: Path = DEFAULT_MICODE_BIN,
+    invoke_fn: Callable[[str, Path, int], tuple[int, str, str]] | None = None,
+    verify_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+    review_fn: Callable[[str, str], tuple[bool, str, dict[str, Any]]] | None = None,
+    diff_fn: Callable[[Path, list[str] | None], str] | None = None,
+) -> dict[str, Any]:
+    """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
+    if not prompt.strip():
+        raise ValueError("prompt must be non-empty")
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    if timeout_s < 1:
+        raise ValueError("timeout_s must be >= 1")
+
+    p = paths_for_forge(forge_dir)
+    t0 = time.monotonic()
+    baseline_dirty = _git_changed_files(repo) if (files is None and diff_fn is None) else set()
+    invoker = invoke_fn or (lambda pr, rp, to: _default_invoke_micode(pr, rp, to, micode_bin=micode_bin, model=model))
+    verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
+    reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
+    differ = diff_fn or _git_diff_files
+
+    attempt_prompt = prompt
+    last_diff = ""
+    last_error = ""
+    last_review_verdict = "SKIPPED"
+    last_review_feedback = ""
+    verify_ok = False
+    review_ok = False
+    attempts_used = 0
+
+    for attempt in range(1, max_attempts + 1):
+        attempts_used = attempt
+        elapsed = time.monotonic() - t0
+        remaining = max(1, int(timeout_s - elapsed))
+        if elapsed >= timeout_s and attempt > 1:
+            last_error = f"total time budget {timeout_s}s exhausted before attempt {attempt}"
+            break
+
+        rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
+        if files is not None:
+            target_files = files
+        elif diff_fn is None:
+            now_dirty = _git_changed_files(repo)
+            newly_changed = sorted(now_dirty - baseline_dirty)
+            target_files = newly_changed if newly_changed else None
+        else:
+            target_files = None
+
+        last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
+        if rc != 0 and not last_diff.strip():
+            last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
+            attempt_prompt = (
+                f"{prompt}\n\nPrevious attempt {attempt} exited with rc={rc} and made no diff.\n"
+                f"Error:\n{last_error}\nFix cleanly and verify."
+            )
+            continue
+
+        verify_ok, verify_out = verifier(verify_cmd, repo)
+        if not verify_ok:
+            last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+            attempt_prompt = (
+                f"{prompt}\n\nPrevious attempt {attempt} failed verification (`{verify_cmd}`):\n"
+                f"{last_error}\nFix the failure cleanly without breaking existing behavior."
+            )
+            continue
+
+        if not last_diff.strip():
+            verify_ok = False
+            last_error = "verify passed but diff was empty"
+            continue
+
+        if dual_review:
+            review_ok, last_review_verdict, rev_data = reviewer(last_diff, verify_cmd)
+            if not review_ok:
+                last_review_feedback = str(
+                    rev_data.get("neon_response")
+                    or rev_data.get("local_response")
+                    or rev_data.get("error")
+                    or last_review_verdict
+                )[:MAX_ERROR_CHARS]
+                last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                attempt_prompt = (
+                    f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
+                    f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
+                )
+                continue
+        else:
+            review_ok = True
+            last_review_verdict = "BYPASSED"
+
+        break
+
+    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    local_resolved = bool(verify_ok and review_ok and last_diff.strip())
+    ts_et = _now_et()
+
+    if local_resolved:
+        sft_written = False
+        if last_review_verdict == "APPROVE":
+            sft_row = {
+                "schema": "axon.micode_coding_sft/1",
+                "ts_et": ts_et,
+                "source": "micode_local_win",
+                "domain": domain,
+                "repo": str(repo),
+                "prompt": prompt,
+                "response": last_diff,
+                "verify_cmd": verify_cmd,
+                "verify_ok": True,
+                "approved": True,
+                "attempts": attempts_used,
+                "latency_ms": latency_ms,
+                "wrong_acc": 0,
+            }
+            sft_written = _append_jsonl_dedup(p["sft"], sft_row, _sha256(prompt.strip(), last_diff.strip()))
+        receipt = {
+            "schema": "axon.micode_first_receipt/1",
+            "ts_et": ts_et,
+            "event": "micode_run",
+            "local_resolved": True,
+            "escalated": False,
+            "domain": domain,
+            "repo": str(repo),
+            "prompt": prompt[:2000],
+            "verify_ok": True,
+            "review_verdict": last_review_verdict,
+            "attempts": attempts_used,
+            "latency_ms": latency_ms,
+            "diff_chars": len(last_diff),
+            "sft_written": sft_written,
+        }
+        _append_jsonl(p["receipts"], receipt)
+        return {
+            "ok": True,
+            "local_resolved": True,
+            "attempts": attempts_used,
+            "latency_ms": latency_ms,
+            "review_verdict": last_review_verdict,
+            "sft_written": sft_written,
+            "receipt_path": str(p["receipts"]),
+        }
+
+    esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    p["pending_dir"].mkdir(parents=True, exist_ok=True)
+    pending_path = p["pending_dir"] / f"{esc_id}.json"
+    pending_obj = {
+        "schema": "axon.micode_pending_escalation/1",
+        "escalation_id": esc_id,
+        "ts_et": ts_et,
+        "status": "pending",
+        "domain": domain,
+        "repo": str(repo),
+        "files": files or [],
+        "prompt": prompt,
+        "verify_cmd": verify_cmd,
+        "rejected_diff": last_diff,
+        "verify_error": last_error,
+        "review_verdict": last_review_verdict,
+        "review_feedback": last_review_feedback,
+        "attempts": attempts_used,
+        "latency_ms": latency_ms,
+    }
+    pending_path.write_text(json.dumps(pending_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    receipt = {
+        "schema": "axon.micode_first_receipt/1",
+        "ts_et": ts_et,
+        "event": "micode_run",
+        "escalation_id": esc_id,
+        "local_resolved": False,
+        "escalated": True,
+        "domain": domain,
+        "repo": str(repo),
+        "prompt": prompt[:2000],
+        "verify_ok": verify_ok,
+        "review_verdict": last_review_verdict,
+        "attempts": attempts_used,
+        "latency_ms": latency_ms,
+        "diff_chars": len(last_diff),
+        "error_tail": last_error[:500],
+    }
+    _append_jsonl(p["receipts"], receipt)
+    return {
+        "ok": False,
+        "local_resolved": False,
+        "escalation_id": esc_id,
+        "pending_path": str(pending_path),
+        "attempts": attempts_used,
+        "latency_ms": latency_ms,
+        "review_verdict": last_review_verdict,
+        "error": last_error[:500],
+    }
+
+
+def record_escalation(
+    *,
+    chosen_diff: str,
+    verify_ok: bool,
+    approved: bool,
+    escalation_id: str | None = None,
+    prompt: str | None = None,
+    rejected_diff: str | None = None,
+    verify_error: str = "",
+    domain: str = "coding",
+    repo: str = "",
+    verify_cmd: str = "",
+    source: str = "micode_first_escalation",
+    forge_dir: Path = DEFAULT_FORGE_DIR,
+) -> dict[str, Any]:
+    """Fail-closed recorder for verified Neon escalations -> DPO + SFT + Router receipt."""
+    p = paths_for_forge(forge_dir)
+    pending_path: Path | None = None
+    pending_obj: dict[str, Any] = {}
+
+    if escalation_id:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", escalation_id) or escalation_id in (".", ".."):
+            raise ValueError(f"invalid escalation_id: {escalation_id!r}")
+        pending_root = p["pending_dir"].resolve()
+        candidate = (pending_root / f"{escalation_id}.json").resolve()
+        if candidate.parent != pending_root:
+            raise ValueError(f"path traversal blocked for escalation_id: {escalation_id!r}")
+        pending_path = candidate
+        if not pending_path.is_file():
+            raise FileNotFoundError(f"pending escalation not found: {pending_path}")
+        pending_obj = json.loads(pending_path.read_text(encoding="utf-8"))
+        prompt = prompt or str(pending_obj.get("prompt") or "")
+        if rejected_diff is None:
+            rejected_diff = str(pending_obj.get("rejected_diff") or "")
+        verify_error = verify_error or str(pending_obj.get("verify_error") or "")
+        domain = str(pending_obj.get("domain") or domain)
+        repo = str(pending_obj.get("repo") or repo)
+        verify_cmd = str(pending_obj.get("verify_cmd") or verify_cmd)
+
+    prompt_clean = (prompt or "").strip()
+    chosen_clean = (chosen_diff or "").strip()[:MAX_DIFF_CHARS]
+    rej_diff_clean = (rejected_diff or "").strip()[:MAX_DIFF_CHARS]
+    err_clean = (verify_error or "").strip()[:MAX_ERROR_CHARS]
+
+    if not verify_ok:
+        raise ValueError("fail-closed: cannot harvest escalation with verify_ok=False")
+    if not approved:
+        raise ValueError("fail-closed: cannot harvest escalation with approved=False (must pass Dual Review APPROVE)")
+    if not prompt_clean:
+        raise ValueError("fail-closed: prompt must be non-empty")
+    if not chosen_clean:
+        raise ValueError("fail-closed: chosen_diff must be non-empty")
+
+    if rej_diff_clean and err_clean:
+        rejected_payload = f"{rej_diff_clean}\n\n# FAILURE_DIAGNOSTIC:\n{err_clean}"
+    elif rej_diff_clean:
+        rejected_payload = rej_diff_clean
+    elif err_clean:
+        rejected_payload = f"# NO_DIFF_PRODUCED\n# FAILURE_DIAGNOSTIC:\n{err_clean}"
+    else:
+        raise ValueError("fail-closed: rejected_diff or verify_error must be non-empty")
+
+    if chosen_clean == rej_diff_clean or chosen_clean == rejected_payload.strip():
+        raise ValueError("fail-closed: chosen_diff is identical to rejected attempt")
+
+    ts_et = _now_et()
+    dpo_row = {
+        "schema": "axon.micode_coding_dpo/1",
+        "ts_et": ts_et,
+        "source": source,
+        "escalation_id": escalation_id,
+        "domain": domain,
+        "repo": repo,
+        "verify_cmd": verify_cmd,
+        "prompt": prompt_clean,
+        "chosen": chosen_clean,
+        "rejected": rejected_payload,
+        "verify_ok": True,
+        "approved": True,
+        "wrong_acc": 0,
+        "reward": 1.0,
+    }
+    dpo_key = _sha256(prompt_clean, chosen_clean, rejected_payload)
+    dpo_written = _append_jsonl_dedup(p["dpo"], dpo_row, dpo_key)
+
+    sft_row = {
+        "schema": "axon.micode_coding_sft/1",
+        "ts_et": ts_et,
+        "source": "neon_escalation",
+        "escalation_id": escalation_id,
+        "domain": domain,
+        "repo": repo,
+        "verify_cmd": verify_cmd,
+        "prompt": prompt_clean,
+        "response": chosen_clean,
+        "verify_ok": True,
+        "approved": True,
+        "wrong_acc": 0,
+    }
+    sft_key = _sha256(prompt_clean, chosen_clean)
+    sft_written = _append_jsonl_dedup(p["sft"], sft_row, sft_key)
+
+    receipt = {
+        "schema": "axon.micode_first_receipt/1",
+        "ts_et": ts_et,
+        "event": "escalation_resolved",
+        "escalation_id": escalation_id,
+        "local_resolved": False,
+        "escalated": True,
+        "escalated_resolved": True,
+        "domain": domain,
+        "repo": repo,
+        "prompt": prompt_clean[:2000],
+        "verify_ok": True,
+        "review_verdict": "APPROVE",
+        "dpo_written": dpo_written,
+        "sft_written": sft_written,
+    }
+    _append_jsonl(p["receipts"], receipt)
+
+    if pending_path is not None and pending_obj:
+        pending_obj["status"] = "resolved"
+        pending_obj["resolved_ts_et"] = ts_et
+        pending_obj["dpo_written"] = dpo_written
+        pending_path.write_text(json.dumps(pending_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    return {
+        "ok": True,
+        "escalation_id": escalation_id,
+        "dpo_written": dpo_written,
+        "sft_written": sft_written,
+        "dpo_path": str(p["dpo"]),
+        "sft_path": str(p["sft"]),
+        "receipt_path": str(p["receipts"]),
+    }
+
+
+def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
+    p = paths_for_forge(forge_dir)
+    dpo_rows = _load_jsonl(p["dpo"])
+    sft_rows = _load_jsonl(p["sft"])
+    receipts = _load_jsonl(p["receipts"])
+    run_receipts = [r for r in receipts if r.get("event") == "micode_run"]
+    local_wins = sum(1 for r in run_receipts if r.get("local_resolved") is True)
+    escalations = sum(1 for r in run_receipts if r.get("local_resolved") is False)
+    by_domain: dict[str, dict[str, int]] = {}
+    for r in run_receipts:
+        dom = str(r.get("domain") or "coding")
+        slot = by_domain.setdefault(dom, {"local_wins": 0, "escalations": 0})
+        if r.get("local_resolved"):
+            slot["local_wins"] += 1
+        else:
+            slot["escalations"] += 1
+    total_runs = local_wins + escalations
+    return {
+        "schema": "axon.micode_first_stats/1",
+        "ts_et": _now_et(),
+        "total_runs": total_runs,
+        "local_wins": local_wins,
+        "escalations": escalations,
+        "local_win_rate_pct": round(100.0 * local_wins / total_runs, 2) if total_runs else None,
+        "dpo_pairs": len(dpo_rows),
+        "sft_examples": len(sft_rows),
+        "by_domain": by_domain,
+    }
+
+
+class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_local_win_writes_sft_and_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            res = run_micode_first(
+                prompt="Fix off-by-one in parser.py",
+                repo=repo,
+                verify_cmd="pytest -q",
+                domain="compiler",
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=lambda pr, rp, to: (0, "ok", ""),
+                diff_fn=lambda rp, fl: "diff --git a/parser.py b/parser.py\n+return i + 1\n",
+                verify_fn=lambda vc, rp: (True, "1 passed"),
+                review_fn=lambda df, vc: (True, "APPROVE", {"receipt": {"final_verdict": "APPROVE"}}),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertTrue(res["sft_written"])
+            st = collect_stats(forge)
+            self.assertEqual(st["local_wins"], 1)
+            self.assertEqual(st["sft_examples"], 1)
+            self.assertEqual(st["dpo_pairs"], 0)
+            self.assertEqual(st["local_win_rate_pct"], 100.0)
+
+    def test_failure_then_escalation_writes_deduped_dpo_sft_and_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            calls = {"n": 0}
+
+            def fake_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                calls["n"] += 1
+                return 0, "edited", ""
+
+            fail_res = run_micode_first(
+                prompt="Add bounds check for nested lhs[lhs[idx]] in tier3a_outline.rs",
+                repo=repo,
+                verify_cmd="cargo test -p axon-polyglot --lib",
+                domain="compiler",
+                max_attempts=2,
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/tier3a.rs b/tier3a.rs\n+search_from = pos + repl.len();\n",
+                verify_fn=lambda vc, rp: (False, "assertion failed: nested self-index"),
+            )
+            self.assertFalse(fail_res["local_resolved"])
+            self.assertEqual(calls["n"], 2)
+            esc_id = fail_res["escalation_id"]
+            self.assertTrue(Path(fail_res["pending_path"]).is_file())
+
+            # Unverified / unapproved escalations must fail closed
+            with self.assertRaises(ValueError):
+                record_escalation(
+                    escalation_id=esc_id,
+                    chosen_diff="diff --git a/tier3a.rs b/tier3a.rs\n+search_from = pos + prefix_repl.len();\n",
+                    verify_ok=False,
+                    approved=True,
+                    forge_dir=forge,
+                )
+            with self.assertRaises(ValueError):
+                record_escalation(
+                    escalation_id=esc_id,
+                    chosen_diff="diff --git a/tier3a.rs b/tier3a.rs\n+search_from = pos + prefix_repl.len();\n",
+                    verify_ok=True,
+                    approved=False,
+                    forge_dir=forge,
+                )
+            # Identical chosen == rejected must fail closed
+            with self.assertRaises(ValueError):
+                record_escalation(
+                    escalation_id=esc_id,
+                    chosen_diff="diff --git a/tier3a.rs b/tier3a.rs\n+search_from = pos + repl.len();",
+                    verify_ok=True,
+                    approved=True,
+                    forge_dir=forge,
+                )
+
+            # Valid verified + approved escalation succeeds and deduplicates on retry
+            chosen = "diff --git a/tier3a.rs b/tier3a.rs\n+search_from = pos + prefix_repl.len();\n"
+            rec1 = record_escalation(
+                escalation_id=esc_id,
+                chosen_diff=chosen,
+                verify_ok=True,
+                approved=True,
+                forge_dir=forge,
+            )
+            self.assertTrue(rec1["dpo_written"])
+            self.assertTrue(rec1["sft_written"])
+            rec2 = record_escalation(
+                escalation_id=esc_id,
+                chosen_diff=chosen,
+                verify_ok=True,
+                approved=True,
+                forge_dir=forge,
+            )
+            self.assertFalse(rec2["dpo_written"])
+            self.assertFalse(rec2["sft_written"])
+
+            st = collect_stats(forge)
+            self.assertEqual(st["escalations"], 1)
+            self.assertEqual(st["dpo_pairs"], 1)
+            self.assertEqual(st["sft_examples"], 1)
+            self.assertEqual(st["by_domain"]["compiler"]["escalations"], 1)
+
+    def test_untracked_file_diff_and_path_traversal_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "new_mod.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+            diff = _git_diff_files(repo, ["new_mod.py"])
+            self.assertIn("new_mod.py", diff)
+            self.assertIn("return 42", diff)
+            with self.assertRaises(ValueError):
+                record_escalation(
+                    escalation_id="../escape",
+                    chosen_diff="diff --git a/x b/x\n+1\n",
+                    verify_ok=True,
+                    approved=True,
+                    forge_dir=forge,
+                )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="MiCode-first coding runner + DPO/SFT/Router-receipt harvester")
+    ap.add_argument("--selftest", action="store_true", help="Run hermetic unit tests")
+    ap.add_argument("--forge-dir", type=Path, default=DEFAULT_FORGE_DIR)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_run = sub.add_parser("run", help="Run micode first on a coding task with verify + optional dual review")
+    p_run.add_argument("--prompt", required=True)
+    p_run.add_argument("--repo", type=Path, required=True)
+    p_run.add_argument("--verify-cmd", required=True)
+    p_run.add_argument("--domain", default="coding")
+    p_run.add_argument("--files", nargs="*", default=None)
+    p_run.add_argument("--max-attempts", type=int, default=2)
+    p_run.add_argument("--timeout-s", type=int, default=300)
+    p_run.add_argument("--dual-review", action="store_true")
+    p_run.add_argument("--model", default=None)
+
+    p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
+    p_rec.add_argument("--escalation-id", default=None)
+    p_rec.add_argument("--prompt", default=None)
+    p_rec.add_argument("--rejected-diff-file", type=Path, default=None)
+    p_rec.add_argument("--verify-error", default="")
+    p_rec.add_argument("--chosen-diff-file", type=Path, required=True)
+    p_rec.add_argument("--domain", default="coding")
+    p_rec.add_argument("--repo", default="")
+    p_rec.add_argument("--verify-cmd", default="")
+    p_rec.add_argument("--verify-ok", action="store_true")
+    p_rec.add_argument("--approved", action="store_true")
+
+    sub.add_parser("stats", help="Print micode-first win rate and harvested corpus counts")
+
+    args = ap.parse_args(argv)
+    if args.selftest:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestMiCodeFirstRunner)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+
+    if args.cmd == "run":
+        out = run_micode_first(
+            prompt=args.prompt,
+            repo=args.repo,
+            verify_cmd=args.verify_cmd,
+            domain=args.domain,
+            files=args.files,
+            max_attempts=args.max_attempts,
+            timeout_s=args.timeout_s,
+            dual_review=args.dual_review,
+            model=args.model,
+            forge_dir=args.forge_dir,
+        )
+        print(json.dumps(out, indent=2))
+        return 0 if out["local_resolved"] else 2
+
+    if args.cmd == "record-escalation":
+        chosen = args.chosen_diff_file.read_text(encoding="utf-8", errors="replace")
+        rejected = (
+            args.rejected_diff_file.read_text(encoding="utf-8", errors="replace")
+            if args.rejected_diff_file and args.rejected_diff_file.is_file()
+            else None
+        )
+        out = record_escalation(
+            escalation_id=args.escalation_id,
+            prompt=args.prompt,
+            rejected_diff=rejected,
+            verify_error=args.verify_error,
+            chosen_diff=chosen,
+            verify_ok=args.verify_ok,
+            approved=args.approved,
+            domain=args.domain,
+            repo=args.repo,
+            verify_cmd=args.verify_cmd,
+            forge_dir=args.forge_dir,
+        )
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "stats":
+        print(json.dumps(collect_stats(args.forge_dir), indent=2))
+        return 0
+
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

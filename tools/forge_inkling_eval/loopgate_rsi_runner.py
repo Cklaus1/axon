@@ -1775,8 +1775,10 @@ DEFAULT_FUSEN_OUTCOME_URL = os.environ.get("FUSEN_OUTCOME_URL", "http://127.0.0.
 # Verifier-backed super-teacher pairs (WrongAcc==0 compiler curriculum, CPU/GPU superopt wins,
 # cere-math formal RLVR proofs) come FIRST ahead of pure teacher distillation.
 VERIFIER_SUPER_TEACHER_DPO = "verifier_backed_super_teacher_dpo.jsonl"
+MICODE_CODING_DPO = "micode_coding_dpo.jsonl"
 ALL_DPO_SOURCES = (
     VERIFIER_SUPER_TEACHER_DPO,
+    MICODE_CODING_DPO,
     "harvested_dpo_pairs.jsonl",
     "shadow_dpo_pairs.jsonl",
     "local_distill_dpo.jsonl",

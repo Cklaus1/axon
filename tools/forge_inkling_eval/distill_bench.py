@@ -170,6 +170,7 @@ def run_distill_bench(
         "evo_metal_dpo": forge_dir / "metal_rsi" / "evo_metal_dpo.jsonl",
         "gpu0_dpo_pairs": forge_dir / "metal_rsi" / "gpu0_dpo_pairs.jsonl",
         "dual_review_distill": forge_dir / "telemetry" / "dual_review_distill_pairs.jsonl",
+        "micode_coding_dpo": forge_dir / "trainloop-intake" / "micode_coding_dpo.jsonl",
     }
     corpora: dict[str, Any] = {}
     tot_rows = 0

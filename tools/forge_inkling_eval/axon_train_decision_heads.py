@@ -39,6 +39,7 @@ DEFAULT_RUNS_DIR = Path("/var/lib/axon-forge/smallmodel_runs")
 DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
 DEFAULT_DISTILL_PATH = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
 DEFAULT_FAILURES_PATH = Path("/var/lib/axon-forge/telemetry/live_failure_rlvr_tasks.jsonl")
+DEFAULT_MICODE_RECEIPTS_PATH = Path("/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl")
 
 
 def _now_et() -> str:
@@ -72,9 +73,30 @@ def compute_binary_f1(y_true: list[int], y_pred: list[int]) -> float:
 def load_router_labeled_examples(
     failures_path: Path = DEFAULT_FAILURES_PATH,
     repo_root: Path = DEFAULT_AXON_REPO,
+    micode_receipts_path: Path = DEFAULT_MICODE_RECEIPTS_PATH,
 ) -> list[tuple[str, int]]:
     """Build `(text, label)` pairs: 0=`fast_local`, 1=`deep_escalation`."""
     examples: list[tuple[str, int]] = []
+    seen_prompts: set[str] = set()
+    # Live MiCode-first pass/fail receipts teach the router directly from empirical outcomes
+    if micode_receipts_path.is_file():
+        for ln in micode_receipts_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+                if d.get("event") != "micode_run":
+                    continue
+                pr = str(d.get("prompt") or "").strip()
+                if len(pr) < 15 or pr in seen_prompts:
+                    continue
+                seen_prompts.add(pr)
+                if d.get("local_resolved") is True:
+                    examples.append((pr[:600], 0))
+                elif d.get("local_resolved") is False:
+                    examples.append((pr[:600], 1))
+            except ValueError:
+                continue
     # Class 1: raw failure descriptions (no format-prefix shortcut vs Class 0)
     if failures_path.is_file():
         for ln in failures_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -419,6 +441,25 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(pred["mode"], "latent_decision_head")
             self.assertEqual(pred["generated_tokens"], 0)
             self.assertIn(pred["decision"], ("fast_local", "deep_escalation"))
+
+    def test_load_router_ingests_micode_first_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            receipts = root / "micode_first_receipts.jsonl"
+            rows = [
+                {"event": "micode_run", "local_resolved": True, "domain": "python", "prompt": "Add argparse flag for json output in bench script"},
+                {"event": "micode_run", "local_resolved": False, "domain": "compiler", "prompt": "Emit AVX-512F 4x8 register-blocked GEMM kernel in native_x86_64.rs"},
+                {"event": "escalation_resolved", "local_resolved": False, "domain": "compiler", "prompt": "Should be ignored as non-run event"},
+            ]
+            receipts.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            ex = load_router_labeled_examples(
+                failures_path=root / "missing.jsonl",
+                repo_root=root / "empty_repo",
+                micode_receipts_path=receipts,
+            )
+            self.assertEqual(len(ex), 2)
+            labels = {lbl for _, lbl in ex}
+            self.assertEqual(labels, {0, 1})
 
 
 def main(argv: list[str] | None = None) -> int:

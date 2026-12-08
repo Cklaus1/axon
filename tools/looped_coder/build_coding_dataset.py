@@ -98,10 +98,55 @@ def main() -> int:
             "rejected": rejected,
         })
 
-    # 3. Direct / no-think concise coding examples from merged_concise_dpo.jsonl (for T=1 Direct Identity Loss!)
+    # 2b. Verified MiCode-first escalation DPO pairs (chosen verified Neon fix vs rejected local attempt)
+    for r in load_jsonl(INTAKE / "micode_coding_dpo.jsonl"):
+        if not (r.get("verify_ok") is True and r.get("approved") is True):
+            continue
+        prompt = str(r.get("prompt") or "").strip()
+        chosen = str(r.get("chosen") or "").strip()
+        rejected = str(r.get("rejected") or "").strip()
+        if len(prompt) < 15 or len(chosen) < 10 or not rejected or chosen == rejected:
+            continue
+        key = stable_hash(prompt + "\x00" + chosen[:300])
+        if key in seen:
+            continue
+        seen.add(key)
+        dapo_pairs.append({
+            "id": f"micode_dpo_{key}",
+            "source": str(r.get("source") or "micode_first_escalation"),
+            "bucket": str(r.get("domain") or "coding"),
+            "verified": True,
+            "mode": "think",
+            "prompt": prompt,
+            "chosen": chosen,
+            "rejected": rejected,
+        })
+
+    # 3. Direct / no-think concise coding examples from merged_concise_dpo.jsonl + verified micode_coding_sft.jsonl
     concise = load_jsonl(INTAKE / "merged_concise_dpo.jsonl")
     direct_rows: list[dict] = []
     seen_direct: set[str] = set()
+    for r in load_jsonl(INTAKE / "micode_coding_sft.jsonl"):
+        if not (r.get("verify_ok") is True and r.get("approved") is True):
+            continue
+        prompt_txt = str(r.get("prompt") or "").strip()
+        act_txt = str(r.get("response") or "").strip()
+        if len(prompt_txt) < 15 or len(act_txt) < 10:
+            continue
+        key = stable_hash(prompt_txt[:300])
+        if key in seen_direct:
+            continue
+        seen_direct.add(key)
+        direct_rows.append({
+            "id": f"micode_sft_{key}",
+            "source": str(r.get("source") or "micode_local_win"),
+            "domain": str(r.get("domain") or "coding_direct"),
+            "mode": "direct",
+            "reward": 1.0,
+            "prompt": prompt_txt,
+            "chosen": act_txt,
+            "rejected": "",
+        })
     for r in concise:
         prompt_txt = str(r.get("prompt") or "").strip()
         act_txt = str(r.get("chosen") or "").strip()

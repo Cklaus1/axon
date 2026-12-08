@@ -245,6 +245,8 @@ class MineFailureRecoveryDpoTests(unittest.TestCase):
 class BuildKlWoudTrainCmdTests(unittest.TestCase):
     def test_all_dpo_sources_defined(self) -> None:
         self.assertEqual(lrr.ALL_DPO_SOURCES, (
+            lrr.VERIFIER_SUPER_TEACHER_DPO,
+            lrr.MICODE_CODING_DPO,
             "harvested_dpo_pairs.jsonl",
             "shadow_dpo_pairs.jsonl",
             "local_distill_dpo.jsonl",
@@ -292,7 +294,8 @@ class BuildKlWoudTrainCmdTests(unittest.TestCase):
                 return {"returncode": 0, "stdout": '{"ok": true}', "stderr": ""}
 
             res = lrr.maybe_run_kl_woud_dpo_training(
-                cfg, run_cmd_fn=fake_cmd, trainer_path="/opt/inkling_woud_trainer.py")
+                cfg, run_cmd_fn=fake_cmd, trainer_path="/opt/inkling_woud_trainer.py",
+                out_dir=Path(td) / "kl_woud_out")
             self.assertTrue(res["ran"])
             self.assertEqual(sorted(Path(p).name for p in res["dpo_sources_used"]),
                              ["failure_recovery_dpo.jsonl", "harvested_dpo_pairs.jsonl"])
