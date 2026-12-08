@@ -316,12 +316,15 @@ def sanitize_qwen4_payload(
     target_model: str,
     api_shape: str = "openai",
 ) -> dict[str, Any]:
-    """Strip OpenAI-only fields (`reasoning_effort`, `store`) that CERE Qwen4 rejects with 400."""
-    payload = {k: v for k, v in body.items() if k not in ("reasoning_effort", "store")}
+    """Strip OpenAI-only fields (`reasoning`, `reasoning_effort`, `store`) that CERE Qwen4 rejects with 400."""
+    payload = {k: v for k, v in body.items() if k not in ("reasoning", "reasoning_effort", "store")}
     payload["model"] = target_model
     if api_shape == "anthropic" and payload.get("max_tokens") is None:
         payload["max_tokens"] = 4096
-    if str(body.get("reasoning_effort") or "").strip().lower() in ("none", "off", "minimal"):
+    effort = str(body.get("reasoning_effort") or "").strip().lower()
+    if not effort and isinstance(body.get("reasoning"), dict):
+        effort = str(body["reasoning"].get("effort") or "").strip().lower()
+    if effort in ("none", "off", "minimal"):
         ctk = (
             dict(payload.get("chat_template_kwargs") or {})
             if isinstance(payload.get("chat_template_kwargs"), dict)

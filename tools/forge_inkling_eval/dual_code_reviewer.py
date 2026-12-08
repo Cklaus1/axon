@@ -235,7 +235,7 @@ def _call_local_fusen_reviewer(
             "model": model,
             "temperature": 0,
             "max_tokens": max_tok,
-            "reasoning": {"effort": "none"},
+            "reasoning_effort": "none",
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": f"/no_think\n{sys_msg}"},

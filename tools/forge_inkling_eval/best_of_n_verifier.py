@@ -24,6 +24,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,25 @@ def _score_candidate(cand: dict[str, Any]) -> tuple[int, int, float, int]:
     )
 
 
+def _retarget_prompt_to_worktree(prompt: str, repo_dir: Path, wt_dir: Path) -> str:
+    """Rewrite absolute parent repo paths in anchored prompts so each worktree edits ONLY its own files."""
+    wt_s = str(wt_dir.resolve())
+    candidates: list[str] = []
+    for p in (repo_dir.resolve(), repo_dir):
+        s = str(p).rstrip("/")
+        if s and s not in candidates:
+            candidates.append(s)
+    candidates.sort(key=len, reverse=True)
+    out = prompt
+    for prefix in candidates:
+        out = re.sub(
+            re.escape(prefix) + r"(?=(?:/|\s|$|['\"`,;:\)\]]))",
+            lambda _m, rep=wt_s: rep,
+            out,
+        )
+    return out
+
+
 def _run_one_candidate(
     idx: int,
     *,
@@ -100,9 +120,10 @@ def _run_one_candidate(
     micode_bin: str,
     micode_model: str,
     exec_fn: Callable[[str, Path, int], tuple[int, str]] | None,
+    target_rel_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     hint = DOMAIN_DIVERSITY_HINTS[idx % len(DOMAIN_DIVERSITY_HINTS)]
-    prompt = f"{base_prompt}\n\n[CANDIDATE {idx + 1} STRATEGY]\n{hint}"
+    prompt = f"{base_prompt}\n\n[CANDIDATE {idx + 1} STRATEGY]\nWorking directory: {wt_dir} (edit ONLY files under {wt_dir}).\n{hint}"
     t0 = time.perf_counter()
     if exec_fn is not None:
         try:
@@ -111,6 +132,8 @@ def _run_one_candidate(
             rc, out = 1, f"exec_fn error: {exc}"
     else:
         env = dict(os.environ)
+        if Path("/root/.cargo/bin").is_dir() and "/root/.cargo/bin" not in env.get("PATH", ""):
+            env["PATH"] = f"/root/.cargo/bin:{env.get('PATH', '')}"
         env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:3456")
         env.setdefault("ANTHROPIC_API_KEY", "any-key")
         try:
@@ -128,6 +151,12 @@ def _run_one_candidate(
             rc, out = 124, "micode candidate timed out after 480s"
     exec_s = round(time.perf_counter() - t0, 2)
 
+    # Intent-to-add new target files so `git diff HEAD` captures newly created files inside worktree
+    if target_rel_paths:
+        existing_rels = [r for r in target_rel_paths if (wt_dir / r).is_file()]
+        if existing_rels:
+            subprocess.run(["git", "-C", str(wt_dir), "add", "-N", "--", *existing_rels], capture_output=True, check=False)
+
     # Extract git diff against HEAD inside this isolated worktree
     dproc = subprocess.run(["git", "-C", str(wt_dir), "diff", "HEAD"], capture_output=True, text=True, check=False)
     diff_text = dproc.stdout or ""
@@ -138,9 +167,12 @@ def _run_one_candidate(
     tests_ok = bool(diff_text.strip()) and rc == 0
     test_results: list[dict[str, Any]] = []
     if diff_text.strip() and rc == 0:
+        test_env = dict(os.environ)
+        if Path("/root/.cargo/bin").is_dir() and "/root/.cargo/bin" not in test_env.get("PATH", ""):
+            test_env["PATH"] = f"/root/.cargo/bin:{test_env.get('PATH', '')}"
         for cmd in test_cmds:
             try:
-                tp = subprocess.run(cmd, shell=True, cwd=str(wt_dir), capture_output=True, text=True, timeout=240, check=False)
+                tp = subprocess.run(cmd, shell=True, cwd=str(wt_dir), env=test_env, capture_output=True, text=True, timeout=240, check=False)
                 ok = tp.returncode == 0
                 tests_ok = tests_ok and ok
                 test_results.append({
@@ -213,17 +245,27 @@ def run_best_of_n(
                 raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
             worktrees.append(wt)
 
+        repo_resolved = repo_dir.resolve()
+        target_rel_paths: list[str] = []
+        for tf in target_files:
+            try:
+                target_rel_paths.append(str(Path(tf).resolve().relative_to(repo_resolved)))
+            except ValueError:
+                if not Path(tf).is_absolute():
+                    target_rel_paths.append(str(tf))
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
             futs = [
                 pool.submit(
                     _run_one_candidate,
                     idx,
                     wt_dir=worktrees[idx],
-                    base_prompt=anchored_prompt,
+                    base_prompt=_retarget_prompt_to_worktree(anchored_prompt, repo_dir, worktrees[idx]),
                     test_cmds=test_cmds,
                     micode_bin=micode_bin,
                     micode_model=micode_model,
                     exec_fn=exec_fn,
+                    target_rel_paths=target_rel_paths,
                 )
                 for idx in range(n)
             ]
@@ -353,6 +395,28 @@ class _SelfTest(unittest.TestCase):
             # Domain LoRA router picks specialist labels cleanly
             sel = select_domain_lora("Optimize Triton RMSNorm kernel", [Path("agent_lora_model.py")], adapters_root=root / "none")
             self.assertEqual(sel["preferred"], "axon-triton-lora")
+
+            # Absolute parent repo paths in anchored_prompt are rewritten to isolated worktree path
+            seen_prompts: list[str] = []
+            def capture_prompt(p: str, wt: Path, _idx: int) -> tuple[int, str]:
+                seen_prompts.append(p)
+                self.assertIn(str(wt.resolve() / "calc.py"), p)
+                self.assertNotIn(str(repo.resolve() / "calc.py"), p)
+                return 0, "ok"
+
+            run_best_of_n(
+                repo_dir=repo,
+                task="Verify prompt retargeting",
+                anchored_prompt=f"Edit {target.resolve()} cleanly",
+                target_files=[target],
+                test_cmds=["python3 test_calc.py"],
+                n=1,
+                exec_fn=capture_prompt,
+                apply_winner=False,
+                harvest_grpo=False,
+                history_path=None,
+            )
+            self.assertEqual(len(seen_prompts), 1)
 
 
 def main(argv: list[str] | None = None) -> int:

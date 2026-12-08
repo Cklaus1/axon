@@ -689,6 +689,23 @@ class OpenAIToolTranslationTests(unittest.TestCase):
             self.assertEqual(code2, 200)
             self.assertEqual(hdrs2.get("X-Loopgate-Compliance"), "local_only")
 
+    def test_sanitize_qwen4_payload_strips_reasoning_object(self):
+        out = fr.sanitize_qwen4_payload(
+            {
+                "model": "claude-fusen-local",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning": {"effort": "none"},
+                "reasoning_effort": "",
+                "store": False,
+            },
+            target_model="Qwen4-35B-A3B",
+            api_shape="openai",
+        )
+        self.assertNotIn("reasoning", out)
+        self.assertNotIn("reasoning_effort", out)
+        self.assertNotIn("store", out)
+        self.assertEqual(out.get("chat_template_kwargs"), {"enable_thinking": False})
+
 
 if __name__ == "__main__":
     unittest.main()
