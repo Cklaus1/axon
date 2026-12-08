@@ -2579,6 +2579,50 @@ def _run_torch_abba_oracle(metal_bin: str) -> dict[str, Any]:
     return {"available": False, "wrong_acc": 0, "kernels": {}}
 
 
+def _append_dedup_gpu0_dpo_pairs(out_dpo_jsonl: str | Path, dpo_pairs: list[dict[str, Any]]) -> int:
+    """Append only unique, WrongAcc==0, strictly improving (speedup_x > 1.0) GPU0 DPO pairs."""
+    out_path = Path(out_dpo_jsonl)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[tuple[str, str, str]] = set()
+    if out_path.is_file():
+        for ln in out_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+                seen.add(
+                    (
+                        str(rec.get("kernel_name", "")),
+                        str(rec.get("target", "")),
+                        str(rec.get("chosen_ptx_sha256", "")),
+                    )
+                )
+            except Exception:
+                continue
+    added = 0
+    with open(out_path, "a", encoding="utf-8") as f:
+        for p in dpo_pairs:
+            if int(p.get("wrong_acc", 1)) != 0:
+                continue
+            try:
+                if float(p.get("speedup_x", 0.0) or 0.0) <= 1.0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            c_sha = str(p.get("chosen_ptx_sha256", ""))
+            r_sha = str(p.get("rejected_ptx_sha256", ""))
+            if not c_sha or c_sha == r_sha:
+                continue
+            key = (str(p.get("kernel_name", "")), str(p.get("target", "")), c_sha)
+            if key in seen:
+                continue
+            seen.add(key)
+            f.write(json.dumps(p) + "\n")
+            added += 1
+    return added
+
+
 def run_evolve_gpu0(
     metal_bin: str | None = None,
     out_dpo_jsonl: str | None = None,
@@ -2829,10 +2873,7 @@ def run_evolve_gpu0(
             }
         )
     if out_dpo_jsonl and dpo_pairs:
-        Path(out_dpo_jsonl).parent.mkdir(parents=True, exist_ok=True)
-        with open(out_dpo_jsonl, "a", encoding="utf-8") as f:
-            for p in dpo_pairs:
-                f.write(json.dumps(p) + "\n")
+        _append_dedup_gpu0_dpo_pairs(out_dpo_jsonl, dpo_pairs)
 
     total_wrong = (
         sum(r["wrong_acc"] for r in results)

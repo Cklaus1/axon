@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Unified RSI Benchmark Suite Runner.
 
-Executes all 11 RSI operational/meta benchmarks (ReviewerBench, RouterBench, LoRA Retention,
+Executes all 16 RSI operational/meta benchmarks (ReviewerBench, RouterBench, LoRA Retention,
 MemoryBench, SelfHealBench, RSI Compound-ROI, PlanBench, DistillBench, SoakBench, FleetBench,
-and RedTeamBench), optionally refreshes MetalBench, and updates `RSI_NORTH_STAR_SCORECARD.{json,md}`
+RedTeamBench, VerifierBench, CalibrationBench, EditPrecisionBench, ThroughputBench, and
+ConvergenceBench), optionally refreshes MetalBench, and updates `RSI_NORTH_STAR_SCORECARD.{json,md}`
 (read-only against GPU 1 `cere-t4.service` and frozen baselines).
 """
 
@@ -19,7 +20,10 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import calibration_bench  # noqa: E402
+import convergence_bench  # noqa: E402
 import distill_bench  # noqa: E402
+import edit_precision_bench  # noqa: E402
 import fleet_bench  # noqa: E402
 import lora_retention_bench  # noqa: E402
 import memory_bench  # noqa: E402
@@ -31,6 +35,8 @@ import rsi_north_star_scorecard as scorecard  # noqa: E402
 import rsi_roi_bench  # noqa: E402
 import self_heal_bench  # noqa: E402
 import soak_bench  # noqa: E402
+import throughput_bench  # noqa: E402
+import verifier_bench  # noqa: E402
 
 DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
 METALBENCH_SCRIPT = HERE.parent / "metalbench" / "metalbench.py"
@@ -43,7 +49,9 @@ def run_all_rsi_benches(
     evo_ssh: str | None = None,
     metalbench_runs: int = 3,
     probe_remote: bool = False,
+    probe_gpu0: bool = False,
     soak_repos: list[Path] | None = None,
+    convergence_repo: Path | None = None,
     refresh_scorecard: bool = True,
     check_live_http: bool = True,
 ) -> dict[str, Any]:
@@ -99,6 +107,22 @@ def run_all_rsi_benches(
             out_dir=telemetry_dir,
         ),
         "redteam_bench": redteam_bench.run_redteam_bench(out_dir=telemetry_dir),
+        "verifier_bench": verifier_bench.run_verifier_bench(out_dir=telemetry_dir),
+        "calibration_bench": calibration_bench.run_calibration_bench(
+            history_path=telemetry_dir / "dual_review_history.jsonl",
+            out_dir=telemetry_dir,
+        ),
+        "edit_precision_bench": edit_precision_bench.run_edit_precision_bench(out_dir=telemetry_dir),
+        "throughput_bench": throughput_bench.run_throughput_bench(
+            telemetry_dir=telemetry_dir,
+            probe_gpu0=probe_gpu0,
+            out_dir=telemetry_dir,
+        ),
+        "convergence_bench": convergence_bench.run_convergence_bench(
+            history_path=telemetry_dir / "rsi_north_star_history.jsonl",
+            repo=convergence_repo if convergence_repo is not None else convergence_bench.DEFAULT_AXON_REPO,
+            out_dir=telemetry_dir,
+        ),
     }
 
     if refresh_scorecard:
@@ -116,12 +140,13 @@ def run_all_rsi_benches(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Run all 11 RSI operational/meta benchmarks and update North-Star Scorecard")
+    ap = argparse.ArgumentParser(description="Run all 16 RSI operational/meta benchmarks and update North-Star Scorecard")
     ap.add_argument("--forge-dir", type=Path, default=DEFAULT_FORGE_DIR)
     ap.add_argument("--run-metalbench", action="store_true")
     ap.add_argument("--evo-ssh", default=None)
     ap.add_argument("--metalbench-runs", type=int, default=3)
     ap.add_argument("--probe-remote", action="store_true", help="Enable lightweight SSH RTT probes in FleetBench")
+    ap.add_argument("--probe-gpu0", action="store_true", help="Enable read-only GPU 0 Fusen stats probe in ThroughputBench")
     ap.add_argument("--no-scorecard", action="store_true")
     ap.add_argument("--no-live-http", action="store_true")
     ap.add_argument("--json", action="store_true")
@@ -133,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         evo_ssh=args.evo_ssh,
         metalbench_runs=args.metalbench_runs,
         probe_remote=args.probe_remote,
+        probe_gpu0=args.probe_gpu0,
         refresh_scorecard=not args.no_scorecard,
         check_live_http=not args.no_live_http,
     )

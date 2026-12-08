@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""CalibrationBench: Epistemic Uncertainty, ECE, Brier Score, and Selective Risk-Coverage.
+
+Replays `dual_review_history.jsonl` (comparing `smallmodel_shadow` predicted APPROVE probabilities
+against Neon ground-truth verdicts) PLUS a deterministic calibration math canary:
+  - Expected Calibration Error (ECE, 10 bins)
+  - Brier Score (mean squared probability error)
+  - Risk-Coverage operating point: highest local auto-approve coverage achievable at <= 2% false-approve rate
+  - Optimal auto-approve confidence threshold recommendation
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def compute_calibration_metrics(samples: list[tuple[float, int]], num_bins: int = 10) -> dict[str, Any]:
+    """Compute ECE, Brier score, and optimal selective auto-approve threshold for (p_approve, y_true)."""
+    n = len(samples)
+    if n == 0:
+        return {
+            "samples": 0,
+            "brier_score": None,
+            "ece": None,
+            "max_coverage_at_2pct_risk_pct": None,
+            "recommended_approve_threshold": None,
+        }
+
+    brier = sum((p - y) ** 2 for p, y in samples) / n
+    ece = 0.0
+    for b in range(num_bins):
+        lo = b / num_bins
+        hi = (b + 1) / num_bins
+        bucket = [(p, y) for p, y in samples if (lo <= p < hi) or (b == num_bins - 1 and p == 1.0)]
+        if not bucket:
+            continue
+        avg_conf = sum(p for p, _ in bucket) / len(bucket)
+        avg_acc = sum(y for _, y in bucket) / len(bucket)
+        ece += (len(bucket) / n) * abs(avg_acc - avg_conf)
+
+    # Selective risk-coverage sweep for auto-approving when p_approve >= threshold
+    best_cov = 0.0
+    best_thr: float | None = None
+    for step in range(50, 100):
+        thr = step / 100.0
+        accepted = [(p, y) for p, y in samples if p >= thr]
+        if not accepted:
+            continue
+        false_approves = sum(1 for _, y in accepted if y == 0)
+        risk = false_approves / len(accepted)
+        cov = len(accepted) / n
+        if risk <= 0.02 and cov > best_cov:
+            best_cov = cov
+            best_thr = round(thr, 2)
+
+    return {
+        "samples": n,
+        "brier_score": round(brier, 4),
+        "ece": round(ece, 4),
+        "max_coverage_at_2pct_risk_pct": round(best_cov * 100.0, 2),
+        "recommended_approve_threshold": best_thr,
+    }
+
+
+def run_calibration_canary() -> dict[str, Any]:
+    """Verify calibration math cleanly distinguishes well-calibrated vs overconfident predictors."""
+    well_calibrated = [(0.9, 1)] * 9 + [(0.9, 0)] + [(0.1, 0)] * 9 + [(0.1, 1)]
+    overconfident = [(0.98, 0)] * 10 + [(0.02, 1)] * 10
+    good = compute_calibration_metrics(well_calibrated)
+    bad = compute_calibration_metrics(overconfident)
+    ok = (
+        good["ece"] is not None
+        and bad["ece"] is not None
+        and good["ece"] < 0.05
+        and bad["ece"] > 0.85
+        and good["brier_score"] < 0.12
+        and bad["brier_score"] > 0.9
+    )
+    return {"pass": ok, "well_calibrated": good, "overconfident": bad}
+
+
+def extract_live_shadow_samples(history_path: Path) -> list[tuple[float, int]]:
+    if not history_path.is_file():
+        return []
+    out: list[tuple[float, int]] = []
+    for ln in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        shadow = obj.get("smallmodel_shadow")
+        neon_v = str(obj.get("neon_verdict") or "").upper()
+        if not isinstance(shadow, dict) or not shadow.get("available"):
+            continue
+        if neon_v not in ("APPROVE", "CHANGES_REQUESTED"):
+            continue
+        probs = shadow.get("probs") or {}
+        if "APPROVE" not in probs:
+            continue
+        try:
+            p_app = max(0.0, min(1.0, float(probs["APPROVE"])))
+        except (TypeError, ValueError):
+            continue
+        y_true = 1 if neon_v == "APPROVE" else 0
+        out.append((p_app, y_true))
+    return out
+
+
+def run_calibration_bench(
+    *,
+    history_path: Path = DEFAULT_TELEMETRY_DIR / "dual_review_history.jsonl",
+    out_dir: Path | None = None,
+) -> dict[str, Any]:
+    canary = run_calibration_canary()
+    live_samples = extract_live_shadow_samples(history_path)
+    live_metrics = compute_calibration_metrics(live_samples)
+    gate_pass = bool(canary["pass"])
+    report = {
+        "schema": "axon.calibration_bench.report/1",
+        "ts_et": _now_et(),
+        "canary": canary,
+        "live_smallmodel_shadow": {
+            "present": len(live_samples) > 0,
+            **live_metrics,
+        },
+        "gate_pass": gate_pass,
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "CALIBRATION_BENCH_REPORT.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "CALIBRATION_BENCH_REPORT.md").write_text(render_markdown(report), encoding="utf-8")
+    return report
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    live = report["live_smallmodel_shadow"]
+    return "\n".join(
+        [
+            "# CalibrationBench Report",
+            "",
+            f"- **Updated (ET):** `{report['ts_et']}`",
+            f"- **Calibration Math Canary:** `{'PASS' if report['canary']['pass'] else 'FAIL'}`",
+            f"- **Live SmallModel Shadow:** samples=`{live['samples']}` ECE=`{live['ece']}` Brier=`{live['brier_score']}` max_cov@<=2%risk=`{live['max_coverage_at_2pct_risk_pct']}%` thr=`{live['recommended_approve_threshold']}`",
+            "",
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="CalibrationBench: epistemic calibration and risk-coverage benchmark")
+    ap.add_argument("--history", type=Path, default=DEFAULT_TELEMETRY_DIR / "dual_review_history.jsonl")
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    rep = run_calibration_bench(history_path=args.history, out_dir=args.out_dir)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(render_markdown(rep))
+    return 0 if rep["gate_pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

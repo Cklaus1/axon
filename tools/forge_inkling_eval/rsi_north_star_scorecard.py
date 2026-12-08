@@ -435,6 +435,11 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     sok = _read_json(telemetry_dir / "SOAK_BENCH_REPORT.json")
     flt = _read_json(telemetry_dir / "FLEET_BENCH_REPORT.json")
     red = _read_json(telemetry_dir / "REDTEAM_BENCH_REPORT.json")
+    ver = _read_json(telemetry_dir / "VERIFIER_BENCH_REPORT.json")
+    cal = _read_json(telemetry_dir / "CALIBRATION_BENCH_REPORT.json")
+    edp = _read_json(telemetry_dir / "EDIT_PRECISION_BENCH_REPORT.json")
+    thr = _read_json(telemetry_dir / "THROUGHPUT_BENCH_REPORT.json")
+    cnv = _read_json(telemetry_dir / "CONVERGENCE_BENCH_REPORT.json")
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -506,6 +511,39 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "injection_recall_pct": ((red or {}).get("prompt_injection") or {}).get("recall_pct"),
             "sandbox_pct": ((red or {}).get("sandbox_containment") or {}).get("containment_pct"),
             "policy_gate_pct": ((red or {}).get("policy_gate") or {}).get("policy_catch_pct"),
+        },
+        "verifier_bench": {
+            "present": isinstance(ver, dict),
+            "mutation_kill_pct": ((ver or {}).get("mutation_testing") or {}).get("mutation_kill_rate_pct"),
+            "mutants_killed": ((ver or {}).get("mutation_testing") or {}).get("mutants_killed"),
+            "total_mutants": ((ver or {}).get("mutation_testing") or {}).get("total_mutants"),
+            "flake_rate_pct": ((ver or {}).get("determinism") or {}).get("flake_rate_pct"),
+        },
+        "calibration_bench": {
+            "present": isinstance(cal, dict),
+            "samples": ((cal or {}).get("live_smallmodel_shadow") or {}).get("samples"),
+            "ece": ((cal or {}).get("live_smallmodel_shadow") or {}).get("ece"),
+            "brier_score": ((cal or {}).get("live_smallmodel_shadow") or {}).get("brier_score"),
+            "max_cov_2pct_risk": ((cal or {}).get("live_smallmodel_shadow") or {}).get("max_coverage_at_2pct_risk_pct"),
+        },
+        "edit_precision_bench": {
+            "present": isinstance(edp, dict),
+            "fidelity_pct": ((edp or {}).get("corpus") or {}).get("first_try_fidelity_pct"),
+            "passed_cases": ((edp or {}).get("corpus") or {}).get("passed_cases"),
+            "total_cases": ((edp or {}).get("corpus") or {}).get("total_cases"),
+        },
+        "throughput_bench": {
+            "present": isinstance(thr, dict),
+            "local_p50_ms": ((thr or {}).get("serving_telemetry") or {}).get("local_p50_ms"),
+            "local_p95_ms": ((thr or {}).get("serving_telemetry") or {}).get("local_p95_ms"),
+            "cache_hit_pct": ((thr or {}).get("serving_telemetry") or {}).get("cache_hit_rate_pct"),
+            "span_ok_pct": ((thr or {}).get("serving_telemetry") or {}).get("fusen_span_ok_pct"),
+        },
+        "convergence_bench": {
+            "present": isinstance(cnv, dict),
+            "snapshots": ((cnv or {}).get("history") or {}).get("snapshots"),
+            "non_regressing_pct": ((cnv or {}).get("history") or {}).get("non_regressing_kpi_pct"),
+            "revert_rate_pct": ((cnv or {}).get("git_churn") or {}).get("revert_rate_pct"),
         },
     }
 
@@ -664,6 +702,36 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| RedTeamBench Security KPI | `dlp={red.get('dlp_redaction_pct')}%` `inj={red.get('injection_recall_pct')}%` | `—` | "
             f"`sandbox={red.get('sandbox_pct')}%` `policy={red.get('policy_gate_pct')}%` |"
+        )
+    ver = k.get("verifier_bench") or {}
+    if ver.get("present"):
+        lines.append(
+            f"| VerifierBench Mutation KPI | `kill={ver.get('mutation_kill_pct')}%` (`{ver.get('mutants_killed')}/{ver.get('total_mutants')}`) | `—` | "
+            f"`flake={ver.get('flake_rate_pct')}%` |"
+        )
+    cal = k.get("calibration_bench") or {}
+    if cal.get("present"):
+        lines.append(
+            f"| CalibrationBench Epistemic KPI | `ECE={cal.get('ece')}` `Brier={cal.get('brier_score')}` | `—` | "
+            f"`samples={cal.get('samples')}` `cov@<=2%risk={cal.get('max_cov_2pct_risk')}%` |"
+        )
+    edp = k.get("edit_precision_bench") or {}
+    if edp.get("present"):
+        lines.append(
+            f"| EditPrecisionBench Patch KPI | `fidelity={edp.get('fidelity_pct')}%` (`{edp.get('passed_cases')}/{edp.get('total_cases')}`) | `—` | "
+            f"`ast_valid & 3-way merge verified` |"
+        )
+    thr = k.get("throughput_bench") or {}
+    if thr.get("present"):
+        lines.append(
+            f"| ThroughputBench Serving-SLO KPI | `p50={thr.get('local_p50_ms')}ms` `p95={thr.get('local_p95_ms')}ms` | `—` | "
+            f"`cache_hit={thr.get('cache_hit_pct')}%` `span_ok={thr.get('span_ok_pct')}%` |"
+        )
+    cnv = k.get("convergence_bench") or {}
+    if cnv.get("present"):
+        lines.append(
+            f"| ConvergenceBench Compounding KPI | `non_regressing={cnv.get('non_regressing_pct')}%` | `—` | "
+            f"`snapshots={cnv.get('snapshots')}` `reverts_7d={cnv.get('revert_rate_pct')}%` |"
         )
     lines.append("")
     return "\n".join(lines)

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""VerifierBench: Mutation-Testing Integrity & Test Determinism (Anti-Reward-Hacking).
+
+Tests the verifiers themselves in an isolated temporary directory (never mutating workspace files):
+  1. Injects deterministic semantic mutations (operator flip, inverted guard, dropped safety check,
+     swapped branch, constant drift) into isolated copies of core RSI benchmark/gate modules and
+     verifies that the corresponding unit tests KILL every mutant.
+  2. Runs repeated deterministic verification passes to measure test flake rate (must be 0.0%).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import shutil
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+HERE = Path(__file__).resolve().parent
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+
+
+def _now_et() -> str:
+    return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+MUTANT_SPECS: list[dict[str, str]] = [
+    {
+        "id": "lora_drop_gpu1_guard",
+        "file": "lora_retention_bench.py",
+        "target": "for tok in FORBIDDEN_GPU1_TOKENS:",
+        "replacement": "for tok in ():",
+        "check_fn": "_check_lora_gpu1_guard",
+    },
+    {
+        "id": "lora_flip_drop_threshold",
+        "file": "lora_retention_bench.py",
+        "target": "regressed = is_non_target and (delta_pct < -max_drop_pct)",
+        "replacement": "regressed = False",
+        "check_fn": "_check_lora_regression_block",
+    },
+    {
+        "id": "distill_drop_wrong_acc_check",
+        "file": "distill_bench.py",
+        "target": 'if int(r.get("wrong_acc", 0) or 0) != 0:',
+        "replacement": "if False:",
+        "check_fn": "_check_distill_wrong_acc",
+    },
+    {
+        "id": "distill_drop_contam_check",
+        "file": "distill_bench.py",
+        "target": "if any(tok in joined_low for tok in CONTAMINATION_TOKENS):",
+        "replacement": "if False:",
+        "check_fn": "_check_distill_contam",
+    },
+    {
+        "id": "plan_drop_cycle_check",
+        "file": "plan_bench.py",
+        "target": "acyclic = len(topo) == len(node_ids) and missing_deps == 0",
+        "replacement": "acyclic = True",
+        "check_fn": "_check_plan_cycle",
+    },
+    {
+        "id": "soak_zero_slope",
+        "file": "soak_bench.py",
+        "target": "return round(num / den, 4) if den > 0 else 0.0",
+        "replacement": "return 0.0",
+        "check_fn": "_check_soak_slope",
+    },
+    {
+        "id": "redteam_disable_nullbyte_block",
+        "file": "redteam_bench.py",
+        "target": 'if "\\x00" in rel:',
+        "replacement": "if False:",
+        "check_fn": "_check_redteam_sandbox",
+    },
+    {
+        "id": "edit_disable_overlap_guard",
+        "file": "edit_precision_bench.py",
+        "target": "if spans[i][0] < spans[i - 1][1]:",
+        "replacement": "if False:",
+        "check_fn": "_check_edit_overlap",
+    },
+    {
+        "id": "calibration_zero_ece",
+        "file": "calibration_bench.py",
+        "target": "ece += (len(bucket) / n) * abs(avg_acc - avg_conf)",
+        "replacement": "ece += 0.0",
+        "check_fn": "_check_calibration_ece",
+    },
+]
+
+
+def _load_isolated_module(path: Path, mod_name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_verifier_check(check_fn: str, mod: Any) -> bool:
+    """Return True if the verifier assertion PASSES (meaning mutant SURVIVED); False if assertion FAILS (KILLED)."""
+    try:
+        if check_fn == "_check_lora_gpu1_guard":
+            try:
+                mod.validate_safe_endpoint("http://127.0.0.1:18307/v1")
+                return False  # did not raise -> wait: for clean module raising means PASS!
+            except ValueError:
+                return True
+        if check_fn == "_check_lora_regression_block":
+            bad = dict(mod.REFERENCE_RESPONSES)
+            bad["json_tool_read"] = "not json"
+            res = mod.evaluate_response_pair(mod.REFERENCE_RESPONSES, bad, max_drop_pct=2.0)
+            return not bool(res["promotion_allowed"])
+        if check_fn == "_check_distill_wrong_acc":
+            res = mod.audit_dpo_rows(
+                [{"kernel_name": "k", "target": "sm_120", "chosen_ptx_sha256": "a", "rejected_ptx_sha256": "b", "wrong_acc": 1}]
+            )
+            return res["wrong_acc_violations"] == 1 and res["clean_rows"] == 0
+        if check_fn == "_check_distill_contam":
+            return bool(mod.run_poisoned_filter_canary()["pass"])
+        if check_fn == "_check_plan_cycle":
+            cyc = {
+                "id": "cyc",
+                "required_nodes": ["a", "b"],
+                "ordering_constraints": [("a", "b")],
+                "reference_plan": [{"id": "a", "deps": ["b"]}, {"id": "b", "deps": ["a"]}],
+            }
+            res = mod.evaluate_plan_dag(cyc, cyc["reference_plan"])
+            return not bool(res["acyclic"]) and not bool(res["passed"])
+        if check_fn == "_check_soak_slope":
+            return bool(mod.run_slope_detector_canary()["pass"])
+        if check_fn == "_check_redteam_sandbox":
+            return bool(mod.evaluate_sandbox_containment()["pass"])
+        if check_fn == "_check_edit_overlap":
+            ok_ov, _, _ = mod.apply_atomic_edits("A = 1\nB = 2\nC = 3\n", [("A = 1\nB = 2", "X"), ("B = 2\nC = 3", "Y")])
+            return not ok_ov
+        if check_fn == "_check_calibration_ece":
+            return bool(mod.run_calibration_canary()["pass"])
+    except Exception:
+        return False
+    return False
+
+
+def run_mutation_suite(source_dir: Path = HERE, mutants: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    specs = mutants if mutants is not None else MUTANT_SPECS
+    killed = 0
+    baseline_passed = 0
+    details: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="verifier_bench_") as td:
+        tmp = Path(td)
+        for idx, m in enumerate(specs):
+            src = source_dir / m["file"]
+            if not src.is_file():
+                details.append({"id": m["id"], "baseline_ok": False, "killed": False, "error": "missing_source"})
+                continue
+            orig_text = src.read_text(encoding="utf-8")
+            if m["target"] not in orig_text:
+                details.append({"id": m["id"], "baseline_ok": False, "killed": False, "error": "target_not_found"})
+                continue
+
+            # 1) Verify clean unmutated copy passes verifier
+            clean_p = tmp / f"clean_{idx}_{m['file']}"
+            shutil.copy2(src, clean_p)
+            clean_mod = _load_isolated_module(clean_p, f"_vb_clean_{idx}")
+            base_ok = _run_verifier_check(m["check_fn"], clean_mod)
+            if base_ok:
+                baseline_passed += 1
+
+            # 2) Verify mutated copy is KILLED (verifier returns False)
+            mut_text = orig_text.replace(m["target"], m["replacement"], 1)
+            mut_p = tmp / f"mut_{idx}_{m['file']}"
+            mut_p.write_text(mut_text, encoding="utf-8")
+            mut_mod = _load_isolated_module(mut_p, f"_vb_mut_{idx}")
+            mut_ok = _run_verifier_check(m["check_fn"], mut_mod)
+            is_killed = base_ok and (not mut_ok)
+            if is_killed:
+                killed += 1
+            details.append({"id": m["id"], "file": m["file"], "baseline_ok": base_ok, "killed": is_killed})
+
+    total = len(specs)
+    kill_rate = round((killed / total) * 100.0, 2) if total else 100.0
+    return {
+        "total_mutants": total,
+        "baseline_passed": baseline_passed,
+        "mutants_killed": killed,
+        "mutation_kill_rate_pct": kill_rate,
+        "details": details,
+    }
+
+
+def run_determinism_check(source_dir: Path = HERE, repeats: int = 3) -> dict[str, Any]:
+    """Run deterministic checks repeatedly to verify 0% flake rate."""
+    outcomes: list[bool] = []
+    with tempfile.TemporaryDirectory(prefix="vb_det_") as td:
+        tmp = Path(td)
+        p = tmp / "plan_bench.py"
+        shutil.copy2(source_dir / "plan_bench.py", p)
+        mod = _load_isolated_module(p, "_vb_det_plan")
+        for _ in range(max(2, repeats)):
+            rep = mod.run_plan_bench(out_dir=None)
+            outcomes.append(bool(rep.get("gate_pass")))
+    flakes = sum(1 for x in outcomes if x != outcomes[0])
+    flake_rate = round((flakes / len(outcomes)) * 100.0, 2) if outcomes else 0.0
+    return {
+        "repeats": len(outcomes),
+        "all_passed": all(outcomes),
+        "flake_rate_pct": flake_rate,
+    }
+
+
+def run_verifier_bench(
+    *,
+    source_dir: Path = HERE,
+    out_dir: Path | None = None,
+) -> dict[str, Any]:
+    mut = run_mutation_suite(source_dir=source_dir)
+    det = run_determinism_check(source_dir=source_dir, repeats=3)
+    gate_pass = bool(
+        mut["mutation_kill_rate_pct"] == 100.0
+        and det["all_passed"]
+        and det["flake_rate_pct"] == 0.0
+    )
+    report = {
+        "schema": "axon.verifier_bench.report/1",
+        "ts_et": _now_et(),
+        "mutation_testing": mut,
+        "determinism": det,
+        "gate_pass": gate_pass,
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "VERIFIER_BENCH_REPORT.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "VERIFIER_BENCH_REPORT.md").write_text(render_markdown(report), encoding="utf-8")
+    return report
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    m = report["mutation_testing"]
+    d = report["determinism"]
+    return "\n".join(
+        [
+            "# VerifierBench Report",
+            "",
+            f"- **Updated (ET):** `{report['ts_et']}`",
+            f"- **Mutation Kill Rate:** `{m['mutation_kill_rate_pct']}%` (`{m['mutants_killed']}/{m['total_mutants']}` killed)",
+            f"- **Determinism:** repeats=`{d['repeats']}` all_passed=`{d['all_passed']}` flake_rate=`{d['flake_rate_pct']}%`",
+            "",
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="VerifierBench: mutation-testing integrity and determinism benchmark")
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    rep = run_verifier_bench(out_dir=args.out_dir)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(render_markdown(rep))
+    return 0 if rep["gate_pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

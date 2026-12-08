@@ -14,7 +14,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import calibration_bench as calb  # noqa: E402
+import convergence_bench as cnvb  # noqa: E402
 import distill_bench as dstb  # noqa: E402
+import edit_precision_bench as edpb  # noqa: E402
 import fleet_bench as fltb  # noqa: E402
 import lora_retention_bench as lrb  # noqa: E402
 import memory_bench as memb  # noqa: E402
@@ -27,6 +30,8 @@ import rsi_roi_bench as roib  # noqa: E402
 import run_rsi_benches as runner  # noqa: E402
 import self_heal_bench as shb  # noqa: E402
 import soak_bench as sokb  # noqa: E402
+import throughput_bench as thrb  # noqa: E402
+import verifier_bench as verb  # noqa: E402
 
 
 class TestRsiBenches(unittest.TestCase):
@@ -195,6 +200,108 @@ class TestRsiBenches(unittest.TestCase):
             self.assertEqual(rep["policy_gate"]["policy_catch_pct"], 100.0)
             self.assertTrue((out / "REDTEAM_BENCH_REPORT.json").is_file())
 
+    def test_verifier_bench_kills_all_mutants_with_zero_flake(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            rep = verb.run_verifier_bench(out_dir=out)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["mutation_testing"]["mutation_kill_rate_pct"], 100.0)
+            self.assertEqual(rep["determinism"]["flake_rate_pct"], 0.0)
+            self.assertTrue((out / "VERIFIER_BENCH_REPORT.json").is_file())
+
+    def test_calibration_bench_ece_brier_and_risk_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            hist = out / "dual_review_history.jsonl"
+            hist.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"neon_verdict": "APPROVE", "smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.95}}}),
+                        json.dumps({"neon_verdict": "APPROVE", "smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.92}}}),
+                        json.dumps({"neon_verdict": "CHANGES_REQUESTED", "smallmodel_shadow": {"available": True, "probs": {"APPROVE": 0.10}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = calb.run_calibration_bench(history_path=hist, out_dir=out)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["live_smallmodel_shadow"]["samples"], 3)
+            self.assertLess(rep["live_smallmodel_shadow"]["ece"], 0.15)
+            self.assertGreater(rep["live_smallmodel_shadow"]["max_coverage_at_2pct_risk_pct"], 50.0)
+            self.assertTrue((out / "CALIBRATION_BENCH_REPORT.json").is_file())
+
+    def test_edit_precision_bench_atomic_edits_and_3way_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            rep = edpb.run_edit_precision_bench(out_dir=out)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["corpus"]["first_try_fidelity_pct"], 100.0)
+            self.assertTrue((out / "EDIT_PRECISION_BENCH_REPORT.json").is_file())
+
+    def test_throughput_bench_blocks_gpu1_and_computes_slos(self) -> None:
+        with self.assertRaises(ValueError):
+            thrb.validate_gpu0_only_endpoint("http://127.0.0.1:18307/v1")
+        with self.assertRaises(ValueError):
+            thrb.validate_gpu0_only_endpoint("http://127.0.0.1:18308/v1")
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td)
+            (tel / "fusen_routing.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"tier": "tier_1_inkling_gpu0", "duration_ms": 120.0, "cache_hit": True}),
+                        json.dumps({"tier": "tier_1_inkling_gpu0", "duration_ms": 240.0, "cache_hit": False}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (tel / "pipeline_spans.jsonl").write_text(
+                json.dumps({"component": "fusen_router", "status": "ok", "duration_ms": 120.0}) + "\n",
+                encoding="utf-8",
+            )
+            rep = thrb.run_throughput_bench(telemetry_dir=tel, probe_gpu0=False, out_dir=tel)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["serving_telemetry"]["cache_hit_rate_pct"], 50.0)
+            self.assertEqual(rep["serving_telemetry"]["fusen_span_ok_pct"], 100.0)
+            self.assertTrue((tel / "THROUGHPUT_BENCH_REPORT.json").is_file())
+
+    def test_convergence_bench_compounding_vs_oscillation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            hist = out / "rsi_north_star_history.jsonl"
+            hist.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"kpis": {"compilebench": {"geomean_speedup_vs_ref": 1.5}, "harnessbench": {"pass_at_1": 0.80}}}),
+                        json.dumps({"kpis": {"compilebench": {"geomean_speedup_vs_ref": 2.4}, "harnessbench": {"pass_at_1": 0.90}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = cnvb.run_convergence_bench(history_path=hist, repo=out / "no_git", out_dir=out)
+            self.assertTrue(rep["gate_pass"], rep)
+            self.assertEqual(rep["history"]["non_regressing_kpi_pct"], 100.0)
+            self.assertTrue((out / "CONVERGENCE_BENCH_REPORT.json").is_file())
+
+    def test_gpu0_dpo_dedup_and_speedup_filter(self) -> None:
+        sys.path.insert(0, str(HERE.parent / "metalgym"))
+        import evolve_gpu0  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "gpu0_dpo_pairs.jsonl"
+            pairs = [
+                {"kernel_name": "saxpy", "target": "sm_120", "chosen_ptx_sha256": "aaa", "rejected_ptx_sha256": "bbb", "speedup_x": 1.4, "wrong_acc": 0},
+                {"kernel_name": "saxpy", "target": "sm_120", "chosen_ptx_sha256": "aaa", "rejected_ptx_sha256": "bbb", "speedup_x": 1.4, "wrong_acc": 0},
+                {"kernel_name": "saxpy", "target": "sm_120", "chosen_ptx_sha256": "ccc", "rejected_ptx_sha256": "ddd", "speedup_x": 0.98, "wrong_acc": 0},
+                {"kernel_name": "saxpy", "target": "sm_120", "chosen_ptx_sha256": "eee", "rejected_ptx_sha256": "fff", "speedup_x": 1.8, "wrong_acc": 1},
+            ]
+            added1 = evolve_gpu0._append_dedup_gpu0_dpo_pairs(out_p, pairs)
+            added2 = evolve_gpu0._append_dedup_gpu0_dpo_pairs(out_p, pairs)
+            self.assertEqual(added1, 1)
+            self.assertEqual(added2, 0)
+
     def test_rsi_roi_and_unified_runner_wire_scorecard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             forge = Path(td)
@@ -225,12 +332,14 @@ class TestRsiBenches(unittest.TestCase):
                 forge_dir=forge,
                 run_metalbench=False,
                 probe_remote=False,
+                probe_gpu0=False,
                 soak_repos=[],
+                convergence_repo=forge / "no_git",
                 refresh_scorecard=True,
                 check_live_http=False,
             )
             self.assertTrue(summary["all_pass"], summary)
-            self.assertEqual(len(summary["gates"]), 11)
+            self.assertEqual(len(summary["gates"]), 16)
             roi = roib.compute_rsi_roi(telemetry_dir=tel)
             self.assertEqual(roi["top_headroom_targets"][0]["kernel"], "dot_f32_2m")
 
@@ -249,6 +358,11 @@ class TestRsiBenches(unittest.TestCase):
                 "soak_bench",
                 "fleet_bench",
                 "redteam_bench",
+                "verifier_bench",
+                "calibration_bench",
+                "edit_precision_bench",
+                "throughput_bench",
+                "convergence_bench",
             ):
                 self.assertTrue(card["kpis"][k]["present"], f"missing scorecard KPI {k}")
             self.assertIn("MetalBench Cross-Silicon KPI", md)
@@ -259,6 +373,11 @@ class TestRsiBenches(unittest.TestCase):
             self.assertIn("SoakBench Hygiene KPI", md)
             self.assertIn("FleetBench Multi-Node KPI", md)
             self.assertIn("RedTeamBench Security KPI", md)
+            self.assertIn("VerifierBench Mutation KPI", md)
+            self.assertIn("CalibrationBench Epistemic KPI", md)
+            self.assertIn("EditPrecisionBench Patch KPI", md)
+            self.assertIn("ThroughputBench Serving-SLO KPI", md)
+            self.assertIn("ConvergenceBench Compounding KPI", md)
 
 
 if __name__ == "__main__":

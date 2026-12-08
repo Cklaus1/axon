@@ -90,12 +90,18 @@ def _sync_evo_dpo_to_intake(dpo_jsonl: Path, intake_path: Path) -> dict[str, Any
                     continue
                 if int(rec.get("wrong_acc", 1)) != 0:
                     continue
+                if "speedup_x" in rec and rec["speedup_x"] is not None:
+                    try:
+                        if float(rec["speedup_x"]) <= 1.0:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
                 kname = str(rec.get("kernel_name") or "metal_kernel")
                 if kname.startswith("holdout_") or "holdout" in kname.lower():
                     continue
                 c_sha = str(rec.get("chosen_dag_sha256") or "")[:12]
                 r_sha = str(rec.get("rejected_dag_sha256") or "")[:12]
-                if not c_sha or not r_sha:
+                if not c_sha or not r_sha or c_sha == r_sha:
                     continue
                 uniq_tid = f"evo-metal-{kname}-{c_sha}-{r_sha}"
                 if uniq_tid in seen_ids:
@@ -202,10 +208,17 @@ def run_harvester(
                         rec = json.loads(line)
                         if int(rec.get("wrong_acc", 1)) != 0:
                             continue
-                        key = (
-                            str(rec.get("chosen_dag_sha256", "")),
-                            str(rec.get("rejected_dag_sha256", "")),
-                        )
+                        if "speedup_x" in rec and rec["speedup_x"] is not None:
+                            try:
+                                if float(rec["speedup_x"]) <= 1.0:
+                                    continue
+                            except (TypeError, ValueError):
+                                continue
+                        c_sha_full = str(rec.get("chosen_dag_sha256", ""))
+                        r_sha_full = str(rec.get("rejected_dag_sha256", ""))
+                        if not c_sha_full or c_sha_full == r_sha_full:
+                            continue
+                        key = (c_sha_full, r_sha_full)
                         if key in seen:
                             continue
                         seen.add(key)
