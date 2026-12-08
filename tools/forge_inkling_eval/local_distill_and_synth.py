@@ -43,6 +43,7 @@ MAX_SOURCE_BYTES = 6000
 
 _USE_RE = re.compile(r"^\s*use\s+", re.MULTILINE)
 _FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 CmdFn = Callable[..., dict[str, Any]]
 HttpFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
@@ -227,6 +228,44 @@ def _mut_unclosed_brace(lang: str, text: str) -> tuple[str, int] | None:
     return None
 
 
+def _mut_missing_return_arrow(lang: str, text: str) -> tuple[str, int] | None:
+    """Drop `-> ` return-type arrow in an Axon function signature."""
+    if lang != "ax":
+        return None
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        if re.match(r"\s*fn\s+\w+\([^)]*\)\s*->\s*\S+", ln):
+            lines[i] = ln.replace("->", "", 1)
+            return "\n".join(lines), i + 1
+    return None
+
+
+def _mut_missing_equals(lang: str, text: str) -> tuple[str, int] | None:
+    """Drop `=` in a `let` binding in Axon."""
+    if lang != "ax":
+        return None
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        m = re.match(r"(\s*let\s+(?:mut\s+)?\w+(?:\s*:\s*[^=]+)?)\s*=\s*(.+)$", ln)
+        if m:
+            lines[i] = f"{m.group(1)} {m.group(2)}"
+            return "\n".join(lines), i + 1
+    return None
+
+
+def _mut_wrong_bool_literal(lang: str, text: str) -> tuple[str, int] | None:
+    """Replace a typed boolean literal with an integer literal in Axon."""
+    if lang != "ax":
+        return None
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        m = re.match(r"(\s*let\s+(?:mut\s+)?\w+\s*:\s*bool\s*=\s*)(?:true|false)(\s*)$", ln)
+        if m:
+            lines[i] = f"{m.group(1)}42{m.group(2)}"
+            return "\n".join(lines), i + 1
+    return None
+
+
 MUTATIONS: tuple[tuple[str, Callable[[str, str], tuple[str, int] | None]], ...] = (
     ("missing_colon", _mut_missing_colon),
     ("type_mismatch", _mut_type_mismatch),
@@ -234,6 +273,9 @@ MUTATIONS: tuple[tuple[str, Callable[[str, str], tuple[str, int] | None]], ...] 
     ("wrong_return_literal", _mut_wrong_return_literal),
     ("unclosed_paren", _mut_unclosed_paren),
     ("unclosed_brace", _mut_unclosed_brace),
+    ("missing_return_arrow", _mut_missing_return_arrow),
+    ("missing_equals", _mut_missing_equals),
+    ("wrong_bool_literal", _mut_wrong_bool_literal),
 )
 
 
@@ -321,8 +363,10 @@ def generate_synth_records(
 
 def extract_code(text: str) -> str:
     text = text or ""
-    blocks = _FENCE_RE.findall(text)
-    body = blocks[-1] if blocks else text
+    cleaned = _THINK_RE.sub("", text).strip()
+    target = cleaned if cleaned else text
+    blocks = _FENCE_RE.findall(target)
+    body = blocks[-1] if blocks else target
     return body.strip("\n") + "\n" if body.strip() else ""
 
 
@@ -389,6 +433,10 @@ def distill_pairs(
         t_code = extract_code(t_raw)
         if not verifier(lang, t_code):
             st["teacher_unverified"] += 1
+            # Mark deterministic temperature=0.0 teacher failures as attempted so
+            # unverifiable tasks cannot deadlock the distillation queue forever.
+            if attempted_ids is not None:
+                attempted_ids.append(dtid)
             continue
         s_raw = ask_model(student, t["prompt"], http_fn, err_out=errs)
         if s_raw is None:
@@ -678,6 +726,30 @@ def run_self_test() -> dict[str, Any]:
         )
         checks["diagnostic_reason_on_student_err"] = (
             r_err["written"] == 0 and "student_endpoint_error" in str(r_err.get("reason") or "")
+        )
+
+        # Fourth check: <think> stripping + teacher_unverified must advance attempted_ids (no infinite retry loop).
+        think_reply = "<think>bad snippet:\n```py\ndef broken(:\n```\n</think>\n```py\n" + good_py + "```"
+        checks["extract_code_strips_think"] = extract_code(think_reply).strip() == good_py.strip()
+
+        out3 = tmp / "dpo3.jsonl"
+        run(mode="synth", max_pairs=2, out=out3, now=dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc), src_dirs=[src])
+        def unverified_teacher_http(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": "def still_broken(:\n"}}]}
+
+        r_unv1 = run(
+            mode="distill", max_pairs=2, out=out3,
+            now=dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc),
+            src_dirs=[src], http_fn=unverified_teacher_http,
+        )
+        r_unv2 = run(
+            mode="distill", max_pairs=2, out=out3,
+            now=dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc),
+            src_dirs=[src], http_fn=unverified_teacher_http,
+        )
+        checks["teacher_unverified_advances_attempted"] = (
+            int(r_unv1.get("distill_stats", {}).get("teacher_unverified", 0)) >= 1
+            and int(r_unv2.get("distill_candidates", -1)) == 0
         )
     return {"ok": all(checks.values()), "checks": checks}
 

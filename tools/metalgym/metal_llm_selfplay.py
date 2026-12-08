@@ -477,6 +477,7 @@ def run_holdout_v4_from_scratch(
     metal_bin: str | None = None,
     llm_url: str = DEFAULT_LOCAL_LLM_URL,
     live_gpu0: bool = False,
+    timeout_s: float = 45.0,
 ) -> dict[str, Any]:
     """Unsaturated Holdout v4 Benchmark: zero-shot synthesis of complete `@metal` kernels from spec ONLY (no starter code!)."""
     _assert_not_gpu1_url(llm_url)
@@ -508,7 +509,7 @@ def run_holdout_v4_from_scratch(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
                 content = (((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
                 gen_src = _extract_metal_code_block(content)

@@ -477,6 +477,7 @@ def check_gpu0_busy(
     gpu_info: dict[str, Any],
     *,
     max_used_mib: float = 24000.0,
+    min_free_mib: float = 24000.0,
     max_util_pct: float = 60.0,
     allow_preempt_inkling_dev: bool = False,
     inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH,
@@ -484,8 +485,10 @@ def check_gpu0_busy(
     """Dynamic GPU 0 contention guard (replaces hardcoded clock blackouts for local GPU 0 RSI).
 
     Returns `(True, reason)` if `cere-nightly-gpu.service` is active or GPU 0 VRAM/util indicates
-    another heavy workload owns the card; `(False, "idle")` otherwise. When
-    `allow_preempt_inkling_dev=True` and GPU 0 is only occupied by idle preemptible
+    another heavy workload owns the card; `(False, "idle")` otherwise. When `gpu_mem_free_mb` is
+    available and `>= min_free_mib` with low GPU utilization, returns `(False, "idle_vram_headroom ...")`
+    so high-VRAM GPUs (e.g. 98 GiB Blackwell with >50 GiB free) are not starved by a fixed used-VRAM cap.
+    When `allow_preempt_inkling_dev=True` and GPU 0 is only occupied by idle preemptible
     `cere-inkling-dev` (`util < max_util_pct`), returns `(False, "preemptible_cere_inkling_dev")`
     so bounded consolidation can acquire a `gpu_queue.py` preemption slot cleanly.
     """
@@ -499,6 +502,16 @@ def check_gpu0_busy(
     if util is not None and util >= max_util_pct:
         return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
     mem_mb = _safe_float(gpu_info.get("gpu_mem_mb"))
+    free_mb = _safe_float(gpu_info.get("gpu_mem_free_mb"))
+    if free_mb is not None:
+        if free_mb >= min_free_mib:
+            return False, f"idle_vram_headroom ({free_mb:.0f} MiB free >= {min_free_mib:.0f} MiB)"
+        if allow_preempt_inkling_dev and is_gpu0_only_preemptible_inkling_dev(
+            cmd_fn, inkling_status_path=inkling_status_path
+        ):
+            return False, "preemptible_cere_inkling_dev"
+        used_suffix = f"; used={mem_mb:.0f} MiB" if mem_mb is not None else ""
+        return True, f"gpu0_vram_busy ({free_mb:.0f} MiB free < {min_free_mib:.0f} MiB{used_suffix})"
     if mem_mb is not None and mem_mb > max_used_mib:
         if allow_preempt_inkling_dev and is_gpu0_only_preemptible_inkling_dev(
             cmd_fn, inkling_status_path=inkling_status_path
@@ -637,14 +650,20 @@ def _safe_int(val: Any) -> int | None:
 
 def query_gpu0_telemetry() -> dict[str, float | None]:
     """Safely query ONLY GPU 0 via `nvidia-smi -i 0`. NEVER touches GPU 1."""
-    empty = {"power_w": None, "gpu_mem_mb": None, "gpu_util_pct": None}
+    empty: dict[str, float | None] = {
+        "power_w": None,
+        "gpu_mem_mb": None,
+        "gpu_util_pct": None,
+        "gpu_mem_free_mb": None,
+        "gpu_mem_total_mb": None,
+    }
     try:
         proc = subprocess.run(
             [
                 "nvidia-smi",
                 "-i",
                 "0",
-                "--query-gpu=power.draw,memory.used,utilization.gpu",
+                "--query-gpu=power.draw,memory.used,utilization.gpu,memory.free,memory.total",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -662,6 +681,8 @@ def query_gpu0_telemetry() -> dict[str, float | None]:
             "power_w": _safe_float(parts[0]),
             "gpu_mem_mb": _safe_float(parts[1]),
             "gpu_util_pct": _safe_float(parts[2]),
+            "gpu_mem_free_mb": _safe_float(parts[3]) if len(parts) >= 4 else None,
+            "gpu_mem_total_mb": _safe_float(parts[4]) if len(parts) >= 5 else None,
         }
     except Exception:
         return empty
@@ -4392,6 +4413,22 @@ def run_self_test() -> dict[str, Any]:
     checks["gpu0_busy_without_preempt"] = busy_no_preempt is True
     checks["gpu0_preemptible_inkling_idle"] = (busy_preempt is False and reason_preempt == "preemptible_cere_inkling_dev")
     checks["gpu0_high_util_still_defers"] = busy_high_util is True
+    busy_headroom, reason_headroom = check_gpu0_busy(
+        fake_cmd,
+        {"gpu_mem_mb": 43605.0, "gpu_mem_free_mb": 53638.0, "gpu_util_pct": 1.0},
+        allow_preempt_inkling_dev=False,
+        inkling_status_path=missing_status,
+    )
+    busy_low_free, _ = check_gpu0_busy(
+        fake_cmd,
+        {"gpu_mem_mb": 85000.0, "gpu_mem_free_mb": 12000.0, "gpu_util_pct": 1.0},
+        allow_preempt_inkling_dev=False,
+        inkling_status_path=missing_status,
+    )
+    checks["gpu0_free_headroom_allows_consolidation"] = (
+        busy_headroom is False and reason_headroom.startswith("idle_vram_headroom")
+    )
+    checks["gpu0_low_free_still_defers"] = busy_low_free is True
 
     # 4. Pillar #2 cere-math editswap-gate: fail-soft missing binary, fail-closed on refusal/custody violation, live pass
     with tempfile.TemporaryDirectory(prefix="loopgate_editswap_selftest_") as td:

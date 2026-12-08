@@ -1320,7 +1320,7 @@ def check_weightlab_health(
     findings: list[Finding],
     timeout_s: float = 3.0,
 ) -> dict[str, Any]:
-    """Read-only probe of GPU 0 Warm WeightLab daemon `/health` endpoint."""
+    """Read-only probe of GPU 0 Warm WeightLab daemon `/healthz` endpoint."""
     if not health_url:
         return {"checked": False}
     import urllib.request
@@ -1336,7 +1336,7 @@ def check_weightlab_health(
                     category="weightlab_health",
                     severity="high",
                     unit_or_sink="axon-forge-warm-weightlab.service",
-                    summary=f"Warm WeightLab /health reported unhealthy status: {body}",
+                    summary=f"Warm WeightLab /healthz reported unhealthy status: {body}",
                     evidence={"url": health_url, "body": body},
                     recommended_action="Check `journalctl -u axon-forge-warm-weightlab.service -n 40` and restart if needed.",
                 )
@@ -1349,7 +1349,7 @@ def check_weightlab_health(
                 category="weightlab_health",
                 severity="warn",
                 unit_or_sink="axon-forge-warm-weightlab.service",
-                summary=f"Warm WeightLab /health unreachable: {str(exc)[:120]}",
+                summary=f"Warm WeightLab /healthz unreachable: {str(exc)[:120]}",
                 evidence={"url": health_url, "error": str(exc)[:200]},
                 recommended_action="Check `systemctl status axon-forge-warm-weightlab.service`.",
             )
@@ -1705,7 +1705,7 @@ def run_watchdog(
         findings=findings,
     )
     weightlab_url = (
-        os.environ.get("WEIGHTLAB_HEALTH_URL", "http://127.0.0.1:18495/health")
+        os.environ.get("WEIGHTLAB_HEALTH_URL", "http://127.0.0.1:18495/healthz")
         if forge_dir == DEFAULT_FORGE_DIR
         else None
     )
