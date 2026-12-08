@@ -2461,7 +2461,7 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             lwq = torch.randint(0, 256, (lm_v, lm_k // 2), device=dev, dtype=torch.uint8)
             lws_e4 = (torch.rand(lm_v, lm_k // 16, device=dev, dtype=torch.float32) * 1.2 + 0.05).to(torch.float8_e4m3fn)
             lws_u8 = lws_e4.view(torch.uint8).contiguous()
-            gx_lm = min(max(1, (lm_v + 3) // 4), 512)
+            gx_lm = min(max(1, (lm_v + 3) // 4), 1504)
             lpv = torch.empty((lm_m, gx_lm), device=dev, dtype=torch.float32)
             lpi = torch.empty((lm_m, gx_lm), device=dev, dtype=torch.int32)
             llog = torch.empty((lm_m, lm_v), device=dev, dtype=torch.float32) if write_log else None
