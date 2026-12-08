@@ -184,7 +184,15 @@ if '--with-vulkan-teacher' in sys.argv and (queue_file.is_file() or tasks_file.i
                     dev_tasks.append(t)
                     seen_ids.add(t['task_id'])
         dev_tasks = dev_tasks[:4]
-        client = run_eval.CereLiveClient(base_url='http://127.0.0.1:18350', model='Qwen3.8-Flash-Next', token=evo_token)
+        detected_model = 'Qwen4-35B-A3B'
+        try:
+            with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:18350/v1/models'), timeout=3.0) as rm:
+                m_data = json.loads(rm.read().decode('utf-8'))
+                if isinstance(m_data.get('data'), list) and m_data['data'] and m_data['data'][0].get('id'):
+                    detected_model = str(m_data['data'][0]['id'])
+        except Exception:
+            pass
+        client = run_eval.CereLiveClient(base_url='http://127.0.0.1:18350', model=detected_model, token=evo_token)
 
         def _solve_with_retry(idx_and_task):
             idx, t = idx_and_task
@@ -228,7 +236,7 @@ if '--with-vulkan-teacher' in sys.argv and (queue_file.is_file() or tasks_file.i
                             'task_id': t['task_id'],
                             'split': 'dev',
                             'bucket': t.get('bucket', 'hard_frontier'),
-                            'model_id': 'evo-vulkan-Qwen3.8-Flash-Next',
+                            'model_id': f'evo-kfd-{detected_model}',
                             'verified': True,
                             'wrong_accepted': False,
                             'attempts_used': attempt + 1,
@@ -285,24 +293,27 @@ def run_cmd(cmd: list[str], timeout_s: int | None = None) -> subprocess.Complete
     return proc
 
 
+DEFAULT_EVO_SERVICE = os.environ.get("EVO_SERVE_UNIT", "qwen4-evo.service")
+
+
 def ensure_evo_vulkan_service(
     evo_host: str,
     *,
     ledger: Any,
     trace_id: str,
     start_timeout_s: int = 150,
+    unit: str = DEFAULT_EVO_SERVICE,
 ) -> tuple[bool, bool, str | None]:
-    """Start `cere-evo.service` on demand for the optional Vulkan teacher sweep.
+    """Ensure the live Evo serving unit (`qwen4-evo.service` Zero-ROCm KFD by default) is active.
 
-    Returns `(vulkan_ready, started_vulkan, error_msg)`.
-    If startup fails (e.g. missing/stale model artifact preflight refusal) or times out
-    (e.g. `ExecStartPost=wait-ready` waiting after a fast preflight exit), stops the
-    stuck unit cleanly and degrades gracefully so the pure-CPU federated primitive sync
-    and zero-trust bundle import still complete.
+    Returns `(service_ready, started_by_worker, error_msg)`.
+    If `qwen4-evo.service` is already active, reuses it directly (`started_by_worker=False`)
+    so the 24/7 Zero-ROCm KFD service is never stopped on exit. If startup fails or times out,
+    stops the stuck unit cleanly and degrades gracefully so CPU federated sync still completes.
     """
     try:
         st = subprocess.run(
-            ["ssh", *SSH_OPTS, evo_host, "systemctl is-active cere-evo.service"],
+            ["ssh", *SSH_OPTS, evo_host, f"systemctl is-active {unit}"],
             capture_output=True,
             text=True,
             timeout=20,
@@ -315,18 +326,18 @@ def ensure_evo_vulkan_service(
         return True, False, None
 
     try:
-        with ledger.span(trace_id, "evo", "start_vulkan_service"):
+        with ledger.span(trace_id, "evo", "start_vulkan_service", meta={"unit": unit}):
             run_cmd(
-                ["ssh", *SSH_OPTS, evo_host, "sudo -n systemctl start cere-evo.service"],
+                ["ssh", *SSH_OPTS, evo_host, f"sudo -n systemctl start {unit}"],
                 timeout_s=start_timeout_s,
             )
         return True, True, None
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         err = str(exc).strip()[:300]
-        with ledger.span(trace_id, "evo", "cleanup_failed_vulkan_service", meta={"error": err}):
+        with ledger.span(trace_id, "evo", "cleanup_failed_vulkan_service", meta={"unit": unit, "error": err}):
             try:
                 subprocess.run(
-                    ["ssh", *SSH_OPTS, evo_host, "sudo -n systemctl stop cere-evo.service"],
+                    ["ssh", *SSH_OPTS, evo_host, f"sudo -n systemctl stop {unit}"],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -490,11 +501,11 @@ def main() -> int:
             proc = run_cmd(["ssh", *SSH_OPTS, args.evo_host, remote_cmd], timeout_s=budget_s + 30)
             evo_summary = json.loads(proc.stdout)
     finally:
-        if started_vulkan:
-            # Always stop cere-evo.service cleanly so evo's Radeon 8060S & /tmp/cere-gpu.lock are 100% free!
+        # Keep persistent 24/7 `qwen4-evo.service` running; only stop legacy on-demand `cere-evo.service`.
+        if started_vulkan and DEFAULT_EVO_SERVICE == "cere-evo.service":
             with ledger.span(trace_id, "evo", "stop_vulkan_service"):
                 subprocess.run(
-                    ["ssh", *SSH_OPTS, args.evo_host, "sudo -n systemctl stop cere-evo.service"],
+                    ["ssh", *SSH_OPTS, args.evo_host, f"sudo -n systemctl stop {DEFAULT_EVO_SERVICE}"],
                     capture_output=True,
                     text=True,
                     check=False,

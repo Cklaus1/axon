@@ -61,7 +61,7 @@ class EvoFederatedWorkerTests(unittest.TestCase):
         self.assertFalse(started)
         self.assertIsNotNone(err)
         self.assertIn("timed out", err)
-        self.assertTrue(any("systemctl stop cere-evo.service" in c[-1] for c in calls))
+        self.assertTrue(any("systemctl stop qwen4-evo.service" in c[-1] for c in calls))
         self.assertTrue(all("-o" in c and "ConnectTimeout=15" in c for c in calls))
         self.assertEqual(ledger.spans, ["start_vulkan_service", "cleanup_failed_vulkan_service"])
 
@@ -84,7 +84,11 @@ class EvoFederatedWorkerTests(unittest.TestCase):
         self.assertFalse(ready)
         self.assertFalse(started)
         self.assertIn("preflight failed", err or "")
-        self.assertTrue(any("systemctl stop cere-evo.service" in c[-1] for c in calls))
+        self.assertTrue(any("systemctl stop qwen4-evo.service" in c[-1] for c in calls))
+
+    def test_defaults_to_qwen4_evo_service(self) -> None:
+        self.assertEqual(efw.DEFAULT_EVO_SERVICE, "qwen4-evo.service")
+        self.assertIn("Qwen4-35B-A3B", efw.REMOTE_WORKER_PY)
 
 
 if __name__ == "__main__":
