@@ -103,11 +103,11 @@ class FusenRouterTests(unittest.TestCase):
             self.assertEqual(p["upstream_model"], "claude-qwen")
             self.assertEqual(p["tier"], "tier_2_qwen_local")
 
-            # 12K-char ops_parse_commit stays on GPU 0 Inkling with LOCAL Qwen fallback first;
+            # 12K-char ops_parse_commit stays on GPU 0 Qwen4 with LOCAL Qwen fallback first;
             # 80K-char (~20K tok) ops_parse_commit routes to 48-slot GPU 1 Qwen under FUSEN_LONG_PREFIX_GPU1_TOKENS=4000
             p = eng.select_target("claude-fusen", self._body(ops, 12_000), ops)
             self.assertEqual(p["upstream"], "gpu0_inkling")
-            self.assertEqual(p["upstream_model"], "Inkling-2-Mini")
+            self.assertEqual(p["upstream_model"], "Qwen4-35B-A3B")
             self.assertEqual(p["fallback_model"], "claude-qwen")
 
             p_long = eng.select_target("claude-fusen", self._body(ops, 80_000), ops)
@@ -245,7 +245,7 @@ class FusenRouterTests(unittest.TestCase):
                 self.assertTrue(tier.startswith("tier_0_wasm"), f"expected tier_0_wasm got {tier}")
                 self.assertIn("710/77", body["content"][0]["text"])
 
-                # 3. fusen-local dispatches to Inkling-2-Mini (and caches memo for 2nd call!)
+                # 3. fusen-local dispatches to GPU 0 Qwen4-35B-A3B (and caches memo for 2nd call!)
                 req_loc = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/messages",
                     data=json.dumps({"model": "fusen-local", "messages": [{"role": "user", "content": "Explain Python list comprehensions briefly"}]}).encode(),
@@ -254,9 +254,9 @@ class FusenRouterTests(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req_loc) as r:
                     body1 = json.loads(r.read())
-                    self.assertEqual(r.headers.get("X-Fusen-Target-Model"), "Inkling-2-Mini")
-                self.assertEqual(body1["content"][0]["text"], "served_by:Inkling-2-Mini")
-                self.assertIn("Inkling-2-Mini", FakeUpstream.seen_models)
+                    self.assertEqual(r.headers.get("X-Fusen-Target-Model"), "Qwen4-35B-A3B")
+                self.assertEqual(body1["content"][0]["text"], "served_by:Qwen4-35B-A3B")
+                self.assertIn("Qwen4-35B-A3B", FakeUpstream.seen_models)
             finally:
                 srv.shutdown()
                 srv.server_close()

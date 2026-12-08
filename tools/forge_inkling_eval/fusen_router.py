@@ -52,6 +52,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 AXON_ROOT = HERE.parent.parent
@@ -112,22 +113,35 @@ WAVE6_EXPLORE_EPSILON = 0.05
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18496
-DEFAULT_GPU0_URL = "http://127.0.0.1:18485"
+DEFAULT_GPU0_URL = "http://127.0.0.1:18309"
 DEFAULT_DECISION_URL = "http://127.0.0.1:18495"
 DEFAULT_AGY_BRIDGE_URL = "http://127.0.0.1:18498"
-DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
+DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/qwen4.token")
 DEFAULT_MEGAPC_URL = "http://127.0.0.1:18355"
 DEFAULT_MEGAPC_MODEL = "qwen3.5:35b"
 DEFAULT_MEGAPC_VISION_MODEL = "qwen2.5vl:7b"
 DEFAULT_MEGAPC_VISION_FALLBACK_MODEL = "gemma4:e4b"
 DEFAULT_MEGAPC_VLLM_URL = "http://100.119.214.115:11435"
-DEFAULT_MEGAPC_VLLM_MODEL = "Qwen/Qwen3.5-4B"
+DEFAULT_MEGAPC_VLLM_MODEL = "Qwen4-35B-A3B"
 DEFAULT_WHISPER_URL = "http://100.119.214.115:8882/v1/audio/transcriptions"
 DEFAULT_TTS_URL = "http://100.119.214.115:8881/v1/audio/speech"
 DEFAULT_EVO_URL = "http://127.0.0.1:18351"
 DEFAULT_GCP_URL = "http://127.0.0.1:18360"
 DEFAULT_GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 DEFAULT_GEMINI_ENV_FILE = Path("/etc/axon-fusen/gemini.env")
+DEFAULT_GEMINI_FLASH_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
+GEMINI_UPSTREAM_MODEL_MAP: dict[str, str] = {
+    "gemini-2.5-flash": DEFAULT_GEMINI_FLASH_MODEL,
+    "gemini-2.5-pro": DEFAULT_GEMINI_PRO_MODEL,
+    "claude-gemini-flash": DEFAULT_GEMINI_FLASH_MODEL,
+    "claude-gemini-pro": DEFAULT_GEMINI_PRO_MODEL,
+    "gemini-flash": DEFAULT_GEMINI_FLASH_MODEL,
+    "gemini-pro": DEFAULT_GEMINI_PRO_MODEL,
+}
+EVO_BLACKOUT_TZ = ZoneInfo("America/New_York")
+EVO_BLACKOUT_START_ET = (3, 50)  # 03:50 AM America/New_York
+EVO_BLACKOUT_END_ET = (7, 5)     # 07:05 AM America/New_York
 DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456"
 DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_ROUTING_LOG = Path("/var/lib/axon-forge/telemetry/fusen_routing.jsonl")
@@ -153,13 +167,13 @@ FUSEN_MODELS = [
     {
         "id": "fusen",
         "display_name": "Fusen (Auto-Cascade)",
-        "description": "Fusen World unified intelligence: WASM -> GPU0 Inkling -> GPU1/5090/evo Qwen -> Frontier auto-cascade",
+        "description": "Fusen World unified intelligence: WASM -> GPU0/GPU1/5090/Evo Qwen4-35B-A3B -> Frontier auto-cascade",
         "mode": "auto",
     },
     {
         "id": "fusen-fast",
         "display_name": "Fusen Fast (Local-First)",
-        "description": "Aggressive local-first speed lane (WASM + GPU0 Inkling + GPU1 Qwen3.8 + 5090; frontier only on failure)",
+        "description": "Aggressive local-first speed lane (WASM + GPU0/GPU1/5090 Qwen4-35B-A3B; frontier only on failure)",
         "mode": "fast",
     },
     {
@@ -171,7 +185,7 @@ FUSEN_MODELS = [
     {
         "id": "fusen-local",
         "display_name": "Fusen Local ($0 Private Fleet)",
-        "description": "100% private $0 cloud spend: WASM -> GPU0 Inkling -> GPU1 Qwen3.8 -> megapc RTX 5090 -> evo",
+        "description": "100% private $0 cloud spend: WASM -> GPU0 Qwen4-35B-A3B -> GPU1 Qwen4-35B-A3B -> RTX 5090 Qwen4-35B-A3B",
         "mode": "local",
     },
     {
@@ -243,10 +257,12 @@ _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$"
 # fail over to a 0-tool-call tier, and incompatible `output_config.effort` values are
 # normalized before hitting local servers.
 TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
-    "tier_1_gpu0_inkling": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
-    "tier_2_qwen_local": {"supports_tools": True, "max_ctx_tokens": 32768, "supports_effort_high": False},
-    "tier_2_megapc_5090_vllm": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
-    "tier_2_megapc_5090_vllm_hedged": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
+    "tier_1_gpu0_inkling": {"supports_tools": True, "max_ctx_tokens": 262144, "supports_effort_high": False},
+    "tier_1_inkling_gpu0": {"supports_tools": True, "max_ctx_tokens": 262144, "supports_effort_high": False},
+    "tier_1_inkling_local_only": {"supports_tools": True, "max_ctx_tokens": 262144, "supports_effort_high": False},
+    "tier_2_qwen_local": {"supports_tools": True, "max_ctx_tokens": 262144, "supports_effort_high": False},
+    "tier_2_megapc_5090_vllm": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
+    "tier_2_megapc_5090_vllm_hedged": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
     "tier_2_megapc_5090": {"supports_tools": True, "max_ctx_tokens": 65536, "supports_effort_high": False},
     "tier_2_megapc_5090_vision": {"supports_tools": False, "max_ctx_tokens": 32768, "supports_effort_high": False},
     "tier_2_cere_evo": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": False},
@@ -255,6 +271,78 @@ TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
     "tier_3_frontier": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
     "tier_3_agy_neon": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
 }
+
+
+class _EvoBlackoutError(RuntimeError):
+    """Raised when an Evo route is blocked inside the 03:50-07:05 AM ET blackout window."""
+
+
+def resolve_gemini_upstream_model(model_or_mode: str) -> str:
+    """Map client Gemini aliases (e.g. `gemini-2.5-flash`) to live upstream Gemini targets."""
+    raw = (model_or_mode or "").strip()
+    low = raw.lower()
+    if low in GEMINI_UPSTREAM_MODEL_MAP:
+        return GEMINI_UPSTREAM_MODEL_MAP[low]
+    if low in (DEFAULT_GEMINI_FLASH_MODEL, DEFAULT_GEMINI_PRO_MODEL):
+        return low
+    return raw or DEFAULT_GEMINI_FLASH_MODEL
+
+
+def is_evo_blackout_et(now: datetime | None = None) -> tuple[bool, dict[str, Any]]:
+    """Return `(in_blackout, meta)` for AMD Evo hard blackout [03:50, 07:05) America/New_York."""
+    if now is None:
+        dt_et = datetime.now(EVO_BLACKOUT_TZ)
+    elif now.tzinfo is None:
+        dt_et = now.replace(tzinfo=timezone.utc).astimezone(EVO_BLACKOUT_TZ)
+    else:
+        dt_et = now.astimezone(EVO_BLACKOUT_TZ)
+    hhmm = (dt_et.hour, dt_et.minute)
+    in_blackout = EVO_BLACKOUT_START_ET <= hhmm < EVO_BLACKOUT_END_ET
+    return in_blackout, {
+        "in_blackout": in_blackout,
+        "now_et": dt_et.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "window_et": "03:50-07:05 America/New_York",
+    }
+
+
+def cere_loop_gear_enabled() -> bool:
+    """Gate X-Cere-Loop-Gear behind FUSEN_CERE_LOOP_GEAR_ENABLED=1 (default 0 for Qwen4)."""
+    return os.environ.get("FUSEN_CERE_LOOP_GEAR_ENABLED", "0").strip() == "1"
+
+
+def sanitize_qwen4_payload(
+    body: dict[str, Any],
+    *,
+    target_model: str,
+    api_shape: str = "openai",
+) -> dict[str, Any]:
+    """Strip OpenAI-only fields (`reasoning_effort`, `store`) that CERE Qwen4 rejects with 400."""
+    payload = {k: v for k, v in body.items() if k not in ("reasoning_effort", "store")}
+    payload["model"] = target_model
+    if api_shape == "anthropic" and payload.get("max_tokens") is None:
+        payload["max_tokens"] = 4096
+    if str(body.get("reasoning_effort") or "").strip().lower() in ("none", "off", "minimal"):
+        ctk = (
+            dict(payload.get("chat_template_kwargs") or {})
+            if isinstance(payload.get("chat_template_kwargs"), dict)
+            else {}
+        )
+        ctk.setdefault("enable_thinking", False)
+        payload["chat_template_kwargs"] = ctk
+    return payload
+
+
+def filter_qwen_tee_headers(
+    incoming_headers: dict[str, str],
+    *,
+    loop_gear_enabled: bool | None = None,
+) -> dict[str, str]:
+    """Filter client headers before forwarding to GPU-1 Qwen4 tee (strip loop-gear unless enabled)."""
+    enabled = cere_loop_gear_enabled() if loop_gear_enabled is None else bool(loop_gear_enabled)
+    drop_hdrs = {"authorization", "x-api-key"}
+    if not enabled:
+        drop_hdrs.update({"x-cere-loop-gear", "x-cere-diag-code"})
+    return {k: v for k, v in incoming_headers.items() if k.lower() not in drop_hdrs}
 
 
 def tier_supports_tools(tier_name: str) -> bool:
@@ -1525,6 +1613,13 @@ class FleetLoadBalancer:
                         try:
                             j = json.loads(raw)
                             queue_depth = int(j.get("queue_depth") or j.get("num_requests_waiting") or 0)
+                            state_str = str(j.get("state") or "").strip().lower()
+                            if state_str in ("stopped", "stopping", "error", "unavailable"):
+                                ok = False
+                                err = f"state={state_str}"
+                            elif j.get("ready") is False:
+                                ok = False
+                                err = "ready=false"
                         except Exception:
                             pass
             except Exception as exc:
@@ -1737,6 +1832,8 @@ def _is_thinking_disabled(body: dict[str, Any]) -> bool:
         "off",
         "none",
     ):
+        return True
+    if str(body.get("reasoning_effort") or "").strip().lower() in ("none", "off", "minimal"):
         return True
     return False
 
@@ -2107,7 +2204,10 @@ class FusenRouterEngine:
         self.loopgate_url = loopgate_url.rstrip("/")
         # Zero-copy Rust tee proxy (:18308 -> cere-t4 :18307/:18317) for Tier-2 local Qwen (`claude-qwen`),
         # bypassing HAProxy :3456 + Node gateway :3459 + Python substitute-proxy :18400. Set empty to revert.
-        self.qwen_tee_url = os.environ.get("FUSEN_QWEN_TEE_URL", "http://127.0.0.1:18308").strip().rstrip("/")
+        # Only default to :18308 when targeting production Loopgate so hermetic tests using a mock
+        # loopgate_url never leak traffic to live GPU-1 unless explicitly configured.
+        default_tee = "http://127.0.0.1:18308" if self.loopgate_url == DEFAULT_LOOPGATE_URL else ""
+        self.qwen_tee_url = os.environ.get("FUSEN_QWEN_TEE_URL", default_tee).strip().rstrip("/")
         self.decision_url = decision_url.rstrip("/")
         self.agy_bridge_url = os.environ.get("FUSEN_AGY_BRIDGE_URL", DEFAULT_AGY_BRIDGE_URL).rstrip("/")
         self.forge_bin = forge_bin
@@ -2427,7 +2527,7 @@ class FusenRouterEngine:
                 "domain": domain,
                 "allow_cloud": True,
                 "upstream": "gpu0_inkling",
-                "upstream_model": "Inkling-2-Mini",
+                "upstream_model": "Qwen4-35B-A3B",
                 "fallback_model": "claude-sonnet-5-5",
                 "decision_gate": gate_meta,
             }
@@ -2484,6 +2584,12 @@ class FusenRouterEngine:
         adaptive max_tokens clamp (#80).
         """
         mode = parse_fusen_mode(model_id)
+        raw_model_low = (model_id or "").strip().lower()
+        if mode == "auto":
+            if raw_model_low in ("gemini-3.8-flash", "claude-gemini-3.8-flash"):
+                mode = "gemini-flash"
+            elif raw_model_low in ("gemini-3.1-pro-preview", "claude-gemini-3.1-pro-preview", "gemini-3.1-pro"):
+                mode = "gemini-pro"
         tools = body.get("tools") or []
         has_tools = bool(tools)
         has_images = _has_image_blocks(body)
@@ -2510,10 +2616,33 @@ class FusenRouterEngine:
                 plan["has_images"] = True
             if adaptive_cap is not None:
                 plan["adaptive_max_tokens"] = adaptive_cap
+            # Fast-skip unhealthy/stopped GPU-0 Tier-1 target with zero wasted retries
+            if plan.get("upstream") == "gpu0_inkling" and (
+                not self.load_balancer.is_healthy("gpu0_inkling")
+                or self._is_tier_circuit_open("tier_1_inkling_gpu0")
+            ):
+                if not plan.get("allow_cloud") or plan.get("mode") == "local":
+                    plan = {
+                        **plan,
+                        "tier": "tier_2_megapc_5090_vllm",
+                        "upstream": "megapc_5090_vllm",
+                        "upstream_model": self.megapc_vllm_model,
+                        "local_fallback": "megapc_5090",
+                        "reason": "gpu0_unhealthy_fast_skip",
+                    }
+                else:
+                    plan = {
+                        **plan,
+                        "tier": "tier_2_qwen_local",
+                        "upstream": "loopgate_qwen",
+                        "upstream_model": "claude-qwen",
+                        "fallback_model": plan.get("fallback_model") or "claude-sonnet-5-5",
+                        "reason": "gpu0_unhealthy_fast_skip",
+                    }
             return plan
 
         if mode in ("gemini-pro", "gemini-flash"):
-            g_model = "gemini-2.5-pro" if mode == "gemini-pro" else "gemini-2.5-flash"
+            g_model = resolve_gemini_upstream_model(mode)
             return _finalize(
                 {
                     "mode": mode,
@@ -2578,6 +2707,8 @@ class FusenRouterEngine:
             overloaded = self.load_balancer.active_streams("gpu0_inkling") >= self.load_balancer.overload_threshold
 
             def _pick_local() -> str:
+                if not self.load_balancer.is_healthy("gpu0_inkling"):
+                    return "megapc_5090_vllm"
                 if explicit_sid or overloaded:
                     return self.load_balancer.select_backend_for_session(session_key or prompt[:128], local_candidates)
                 return "gpu0_inkling"
@@ -2604,7 +2735,7 @@ class FusenRouterEngine:
                     "domain": cascade["domain"],
                     "allow_cloud": False,
                     "upstream": "gpu0_inkling",
-                    "upstream_model": "Inkling-2-Mini",
+                    "upstream_model": "Qwen4-35B-A3B",
                     "local_fallback": "megapc_5090_vllm",
                 }
             )
@@ -2633,7 +2764,7 @@ class FusenRouterEngine:
                     "domain": cascade["domain"],
                     "allow_cloud": False,
                     "upstream": "gpu0_inkling",
-                    "upstream_model": "Inkling-2-Mini",
+                    "upstream_model": "Qwen4-35B-A3B",
                     "fallback_model": "claude-qwen",
                     "local_fallback": "megapc_5090_vllm",
                     "plan_turn": p_turn,
@@ -2663,7 +2794,7 @@ class FusenRouterEngine:
                     "domain": cascade["domain"],
                     "allow_cloud": True,
                     "upstream": "gpu0_inkling",
-                    "upstream_model": "Inkling-2-Mini",
+                    "upstream_model": "Qwen4-35B-A3B",
                     "fallback_model": "claude-qwen",
                 }
             )
@@ -2676,7 +2807,7 @@ class FusenRouterEngine:
         except ValueError:
             long_prefix_gpu1_tok = 4000
 
-        # #88: Tier 2.5 `gemini-2.5-flash` long-context lane when est_chars > 120_000 & GEMINI_API_KEY configured
+        # #88: Tier 2.5 live `gemini-3.8-flash` long-context lane when est_chars > 120_000 & GEMINI_API_KEY configured
         if est_chars > DEFAULT_LONG_CONTEXT_CHARS and _load_gemini_api_key():
             return _finalize(
                 {
@@ -2686,7 +2817,7 @@ class FusenRouterEngine:
                     "domain": cascade["domain"],
                     "allow_cloud": True,
                     "upstream": "google_gemini",
-                    "upstream_model": "gemini-2.5-flash",
+                    "upstream_model": DEFAULT_GEMINI_FLASH_MODEL,
                     "fallback_model": "claude-sonnet-5-5",
                 }
             )
@@ -2735,7 +2866,7 @@ class FusenRouterEngine:
                     "domain": cascade["domain"],
                     "allow_cloud": True,
                     "upstream": "gpu0_inkling",
-                    "upstream_model": "Inkling-2-Mini",
+                    "upstream_model": "Qwen4-35B-A3B",
                     "fallback_model": "claude-qwen",
                 }
             )
@@ -2766,7 +2897,7 @@ class FusenRouterEngine:
                         "domain": cascade["domain"],
                         "allow_cloud": True,
                         "upstream": "gpu0_inkling",
-                        "upstream_model": "Inkling-2-Mini",
+                        "upstream_model": "Qwen4-35B-A3B",
                         "fallback_model": "claude-qwen",
                         "thompson": pick,
                     }
@@ -3020,8 +3151,8 @@ class FusenRouterEngine:
         ctype = resp_hdrs.get("content-type", "application/json")
         is_sse = "text/event-stream" in ctype.lower()
 
-        # #148: Fast-failover on 429/529 before committing headers to client
-        if status in (429, 529):
+        # #148: Fast-failover on 401/429/529 before committing headers to client
+        if status in (401, 429, 529):
             try:
                 err_body = resp.read(2048)
             except Exception:
@@ -3287,7 +3418,7 @@ class FusenRouterEngine:
         stream_writer: Any = None,
         response_headers: dict[str, str] | None = None,
     ) -> tuple[int, str, bytes, bool]:
-        up_payload = {**clean_body, "model": "Inkling-2-Mini"}
+        up_payload = sanitize_qwen4_payload(clean_body, target_model="Qwen4-35B-A3B", api_shape=api_shape)
         up_hdrs = {**trace_hdrs}
         if api_shape == "anthropic":
             up_hdrs["anthropic-version"] = incoming_headers.get("anthropic-version") or "2023-06-01"
@@ -3312,6 +3443,36 @@ class FusenRouterEngine:
                 timeout_s=180.0,
             )
             return code, ctype, raw, False
+
+    def _dispatch_evo(
+        self,
+        api_shape: str,
+        clean_body: dict[str, Any],
+        requested_model: str,
+        trace_id: str,
+        tier: str,
+        is_stream: bool,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[int, str, bytes]:
+        """Dispatch to AMD Evo (:18351) ONLY outside the hard 03:50-07:05 AM ET blackout."""
+        in_blackout, meta = is_evo_blackout_et(now)
+        if in_blackout:
+            raise _EvoBlackoutError(
+                f"Evo route blocked during blackout window {meta['window_et']} (now={meta['now_et']})"
+            )
+        evo_url = os.environ.get("FUSEN_EVO_URL", DEFAULT_EVO_URL).rstrip("/")
+        return self._call_openai_compatible_and_adapt(
+            url=f"{evo_url}/v1/chat/completions",
+            model="Qwen4-35B-A3B",
+            api_key="",
+            api_shape=api_shape,
+            clean_body=clean_body,
+            requested_model=requested_model,
+            trace_id=trace_id,
+            tier=tier,
+            is_stream=is_stream,
+        )
 
     def _dispatch_megapc_vllm(
         self,
@@ -3805,7 +3966,7 @@ class FusenRouterEngine:
                 "gpu0_inkling", "gpu1_cere_t4", "megapc_5090_vllm", "megapc_5090",
                 "megapc_5090_vision", "cere_vision", "evo_vllm", "loopgate_qwen",
             ):
-                plan = {**plan, "upstream": "gpu0_inkling", "tier": "tier_1_inkling_local_only", "upstream_model": "Inkling-2-Mini"}
+                plan = {**plan, "upstream": "gpu0_inkling", "tier": "tier_1_inkling_local_only", "upstream_model": "Qwen4-35B-A3B"}
         # Fast Neon (`agy-neon-bridge` :18498) escalation option before slow Sonnet/Opus:
         # tool-less Tier 3 auto turns (plan_arch, or >=2 local failures) go to agy --print
         # (pure text/plan) unless the caller opts out with `x-fusen-no-neon: 1`.
@@ -3915,9 +4076,10 @@ class FusenRouterEngine:
                         with self._lock:
                             self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + g_dlp_hits
                         gemini_extra_hdrs["X-Loopgate-DLP-Redacted"] = str(g_dlp_hits)
+                resolved_gemini_model = resolve_gemini_upstream_model(str(plan["upstream_model"]))
                 code, ctype, raw = self._call_openai_compatible_and_adapt(
                     url=DEFAULT_GEMINI_API_URL,
-                    model=plan["upstream_model"],
+                    model=resolved_gemini_model,
                     api_key=g_key,
                     api_shape=api_shape,
                     clean_body=gemini_body,
@@ -3931,15 +4093,52 @@ class FusenRouterEngine:
                         self.stats["tier2_5_gemini_flash"] += 1
                     else:
                         self.stats["tier3_gemini"] += 1
-                self._record_done(trace_id, requested_model, plan["tier"], plan["upstream_model"], t0)
+                self._record_done(trace_id, requested_model, plan["tier"], resolved_gemini_model, t0)
                 cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
                 return code, ctype, raw, {
                     fg.TRACE_HEADER_NAME: trace_id,
                     "X-Fusen-Tier": plan["tier"],
-                    "X-Fusen-Target-Model": plan["upstream_model"],
+                    "X-Fusen-Target-Model": resolved_gemini_model,
                     **cost_hdrs,
                     **gemini_extra_hdrs,
                 }
+
+            if plan["upstream"] == "evo_vllm":
+                evo_in_blackout, _evo_meta = is_evo_blackout_et()
+                if evo_in_blackout:
+                    self._record_failover_reason("evo_blackout_0350_0705_et")
+                    if not plan.get("allow_cloud"):
+                        plan = {
+                            **plan,
+                            "upstream": "gpu0_inkling",
+                            "tier": "tier_1_inkling_local_only",
+                            "upstream_model": "Qwen4-35B-A3B",
+                        }
+                    else:
+                        plan = {
+                            **plan,
+                            "upstream": "loopgate_qwen",
+                            "tier": "tier_2_qwen_local",
+                            "upstream_model": "claude-qwen",
+                        }
+                else:
+                    code, ctype, raw = self._dispatch_evo(
+                        api_shape=api_shape,
+                        clean_body=clean_body,
+                        requested_model=requested_model,
+                        trace_id=trace_id,
+                        tier=plan.get("tier") or "tier_2_cere_evo",
+                        is_stream=is_stream,
+                    )
+                    self._record_done(trace_id, requested_model, "tier_2_cere_evo", "evo/Qwen4-35B-A3B", t0)
+                    cost_hdrs = self._compute_cost_overlay("tier_2_cere_evo", orig_in_tokens, preprocess_tokens_saved)
+                    return code, ctype, raw, {
+                        fg.TRACE_HEADER_NAME: trace_id,
+                        "X-Fusen-Tier": "tier_2_cere_evo",
+                        "X-Fusen-Target-Model": "evo/Qwen4-35B-A3B",
+                        **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
+                        **cost_hdrs,
+                    }
 
             if plan["upstream"] == "megapc_5090_vision":
                 v_model = plan["upstream_model"]
@@ -4037,7 +4236,7 @@ class FusenRouterEngine:
                     or incoming_headers.get("x-fusen-hedge") == "1"
                 )
                 extra_out: dict[str, str] = {}
-                target_label = "Inkling-2-Mini"
+                target_label = str(plan.get("upstream_model") or "Qwen4-35B-A3B")
                 selected_tier = plan["tier"]
                 already_streamed = False
                 if hedge_enabled and not is_stream and self.load_balancer.should_hedge("gpu0_inkling", "megapc_5090_vllm"):
@@ -4075,7 +4274,7 @@ class FusenRouterEngine:
                         stream_writer=stream_writer if is_stream else None,
                         response_headers=stream_resp_hdrs,
                     )
-                    if not already_streamed and code in (429, 502, 503, 504, 529):
+                    if not already_streamed and code in (401, 429, 502, 503, 504, 529):
                         raise _UpstreamOverloadedError(code, raw.decode("utf-8", errors="ignore")[:160])
                     with self._lock:
                         self.stats["tier1_inkling_gpu0"] += 1
@@ -4111,10 +4310,11 @@ class FusenRouterEngine:
             if not plan["allow_cloud"] and not is_loopgate_qwen:
                 raise RuntimeError("fusen-local refused cloud dispatch")
             use_qwen_tee = bool(up_model == "claude-qwen" and self.qwen_tee_url)
+            loop_gear_enabled = cere_loop_gear_enabled()
             loop_gear: int | None = None
             loop_gear_hdrs: dict[str, str] = {}
             qwen_extra_hdrs = dict(trace_hdrs)
-            if is_loopgate_qwen or use_qwen_tee:
+            if loop_gear_enabled and (is_loopgate_qwen or use_qwen_tee):
                 task_mode_hdr = _hdr_ci(incoming_headers, "x-fusen-task-mode")
                 diag_hdr_raw = _hdr_ci(incoming_headers, "x-cere-diag-code")
                 in_repo_hdr = _hdr_ci(incoming_headers, "x-fusen-in-repo").lower() in ("1", "true", "yes")
@@ -4154,16 +4354,19 @@ class FusenRouterEngine:
                     self.stats[gear_key] = int(self.stats.get(gear_key, 0)) + 1
             if use_qwen_tee:
                 target_base_url = self.qwen_tee_url
-                up_payload = {**clean_body, "model": "Qwen3.8-Flash-Next"}
-                fwd_headers = {
-                    k: v
-                    for k, v in incoming_headers.items()
-                    if k.lower() not in ("authorization", "x-api-key")
-                }
+                up_payload = sanitize_qwen4_payload(clean_body, target_model="Qwen3.8-Flash-Next", api_shape=api_shape)
+                fwd_headers = filter_qwen_tee_headers(incoming_headers, loop_gear_enabled=loop_gear_enabled)
             else:
                 target_base_url = self.loopgate_url
                 up_payload = {**clean_body, "model": up_model}
-                fwd_headers = incoming_headers
+                if is_loopgate_qwen and not loop_gear_enabled:
+                    fwd_headers = {
+                        k: v
+                        for k, v in incoming_headers.items()
+                        if k.lower() not in ("x-cere-loop-gear", "x-cere-diag-code")
+                    }
+                else:
+                    fwd_headers = incoming_headers
             selected_tier = plan["tier"]
             extra_out: dict[str, str] = {**loop_gear_hdrs}
             if local_only_enforced:
@@ -4243,7 +4446,7 @@ class FusenRouterEngine:
                 if use_qwen_tee:
                     extra_out["X-Fusen-Qwen-Path"] = "loopgate-tee"
 
-            if code in (429, 529):
+            if code in (401, 429, 529):
                 raise _UpstreamOverloadedError(code, raw.decode("utf-8", errors="ignore")[:160])
 
             if up_model == "claude-qwen":
@@ -4359,13 +4562,13 @@ class FusenRouterEngine:
                 if is_overload:
                     self.stats["fast_failover_429_529"] += 1
 
-            # Build distinct failover candidates (Gemini + Qwen + Sonnet, avoiding exact failing upstream)
+            # Build distinct failover candidates (GPU-1 Qwen4 tee FIRST on 401/429/529, then live Gemini, then fallback)
             candidates: list[tuple[str, str]] = []
             g_key = _load_gemini_api_key()
-            if (is_overload or is_stall) and g_key and plan.get("upstream") != "google_gemini":
-                candidates.append(("google_gemini", "gemini-2.5-flash"))
             if (is_overload or is_stall) and plan.get("upstream_model") != "claude-qwen":
                 candidates.append(("loopgate", "claude-qwen"))
+            if (is_overload or is_stall) and g_key and plan.get("upstream") != "google_gemini":
+                candidates.append(("google_gemini", DEFAULT_GEMINI_FLASH_MODEL))
             fb_model = plan.get("fallback_model") or "claude-sonnet-5-5"
             if fb_model != plan.get("upstream_model") and ("loopgate", fb_model) not in candidates:
                 candidates.append(("loopgate", fb_model))
@@ -4384,19 +4587,28 @@ class FusenRouterEngine:
                             self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + fb_dlp_hits
                         dlp_hdrs["X-Loopgate-DLP-Redacted"] = str(fb_dlp_hits)
                 if kind == "google_gemini":
+                    resolved_mdl = resolve_gemini_upstream_model(mdl)
                     c_code, c_ctype, c_raw = self._call_openai_compatible_and_adapt(
                         url=DEFAULT_GEMINI_API_URL,
-                        model=mdl,
+                        model=resolved_mdl,
                         api_key=g_key,
                         api_shape=api_shape,
                         clean_body=cand_body,
                         requested_model=requested_model,
                         trace_id=trace_id,
-                        tier=f"failover_{mdl}",
+                        tier=f"failover_{resolved_mdl}",
                         is_stream=is_stream,
                     )
-                    return mdl, c_code, c_ctype, c_raw, False, dlp_hdrs
-                fb_payload = {**cand_body, "model": mdl}
+                    return resolved_mdl, c_code, c_ctype, c_raw, False, dlp_hdrs
+                fb_use_tee = bool(mdl == "claude-qwen" and self.qwen_tee_url)
+                if fb_use_tee:
+                    fb_url = f"{self.qwen_tee_url}{endpoint_suffix}"
+                    fb_payload = sanitize_qwen4_payload(cand_body, target_model="Qwen3.8-Flash-Next", api_shape=api_shape)
+                    fb_in_hdrs = filter_qwen_tee_headers(incoming_headers)
+                else:
+                    fb_url = f"{self.loopgate_url}{endpoint_suffix}"
+                    fb_payload = {**cand_body, "model": mdl}
+                    fb_in_hdrs = incoming_headers
                 fb_hdrs = {**trace_hdrs, "X-Fusen-Fallback-Reason": str(primary_exc)[:80]}
                 if allow_stream_pass and is_stream and stream_writer is not None and not stream_writer.headers_sent:
                     pre_cost = self._compute_cost_overlay(f"fallback_{mdl}", orig_in_tokens, preprocess_tokens_saved)
@@ -4405,13 +4617,14 @@ class FusenRouterEngine:
                         "X-Fusen-Tier": "fallback",
                         "X-Fusen-Target-Model": mdl,
                         "X-Fusen-Failover": failover_hdr,
+                        **({"X-Fusen-Qwen-Path": "loopgate-tee"} if fb_use_tee else {}),
                         **dlp_hdrs,
                         **pre_cost,
                     }
                     c_code, c_ctype, c_raw, c_streamed = self._forward_http_stream(
-                        f"{self.loopgate_url}{endpoint_suffix}",
+                        fb_url,
                         fb_payload,
-                        incoming_headers,
+                        fb_in_hdrs,
                         fb_hdrs,
                         stream_writer=stream_writer,
                         response_headers=s_hdrs,
@@ -4419,13 +4632,13 @@ class FusenRouterEngine:
                     )
                     return mdl, c_code, c_ctype, c_raw, c_streamed, s_hdrs
                 c_code, c_ctype, c_raw = self._forward_http(
-                    f"{self.loopgate_url}{endpoint_suffix}",
+                    fb_url,
                     fb_payload,
-                    incoming_headers,
+                    fb_in_hdrs,
                     fb_hdrs,
                     timeout_s=240.0,
                 )
-                if c_code in (429, 529):
+                if c_code in (401, 429, 529):
                     raise _UpstreamOverloadedError(c_code, c_raw.decode("utf-8", errors="ignore")[:120])
                 return mdl, c_code, c_ctype, c_raw, False, dlp_hdrs
 
@@ -4493,7 +4706,7 @@ class FusenRouterEngine:
             else:
                 txt = obj.get("choices", [{}])[0].get("message", {}).get("content", "")
             if txt and len(txt) < 4000:
-                self.memo.put(prompt, txt, enforce_readonly=True, metadata={"model": "Inkling-2-Mini"})
+                self.memo.put(prompt, txt, enforce_readonly=True, metadata={"model": "Qwen4-35B-A3B"})
         except Exception:
             pass
 
@@ -4722,7 +4935,7 @@ class FusenRouterEngine:
         profiles = {
             "trivial": {
                 "recommended_tier": "tier_1_inkling_gpu0",
-                "recommended_model": "Inkling-2-Mini",
+                "recommended_model": "Qwen4-35B-A3B",
                 "recommended_max_tokens": 512,
                 "recommended_beam_width": 1,
             },
@@ -4952,16 +5165,30 @@ class FusenRouterEngine:
             "evo_vulkan_tunnel": (f"{DEFAULT_EVO_URL}/readyz", {}),
             "gcp_rtx6000_tunnel": (f"{self.gcp_url}/readyz", {}),
         }
+        evo_blackout, evo_guard_meta = is_evo_blackout_et()
         nodes: dict[str, Any] = {}
         for name, (url, hdrs) in targets.items():
+            if name == "evo_vulkan_tunnel" and evo_blackout:
+                nodes[name] = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "evo_blackout_window_0350_0705_et",
+                    **evo_guard_meta,
+                }
+                continue
             t0 = time.perf_counter()
             try:
                 req = urllib.request.Request(url, headers=hdrs, method="GET")
                 with urllib.request.urlopen(req, timeout=2.0) as r:
                     raw = r.read(8192).decode("utf-8", errors="ignore")
                     info: Any = raw[:200]
+                    node_ok = 200 <= r.status < 300
                     try:
                         j = json.loads(raw)
+                        if isinstance(j, dict):
+                            st_val = str(j.get("state") or "").strip().lower()
+                            if st_val in ("stopped", "stopping", "error", "unavailable") or j.get("ready") is False:
+                                node_ok = False
                         if name == "gpu0_warm_weightlab_decision":
                             info = {
                                 "device": j.get("device"),
@@ -4978,7 +5205,7 @@ class FusenRouterEngine:
                             info = {k: j[k] for k in list(j.keys())[:5]}
                     except Exception:
                         pass
-                    nodes[name] = {"ok": 200 <= r.status < 300, "http": r.status, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "detail": info}
+                    nodes[name] = {"ok": node_ok, "http": r.status, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "detail": info}
             except Exception as exc:
                 nodes[name] = {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "error": str(exc)[:120]}
         with self._lock:
@@ -5120,6 +5347,7 @@ class FusenRouterEngine:
     def wave6_status(self) -> dict[str, Any]:
         """Additive Wave 6 status block for /v1/fusen/stats; never raises."""
         path = self._mode_selector_path()
+        evo_in_blackout, evo_et_meta = is_evo_blackout_et()
         evo: dict[str, Any]
         try:
             evo = EvoOffPeakScheduler().check() if EvoOffPeakScheduler is not None else {"available": False}
@@ -5130,6 +5358,11 @@ class FusenRouterEngine:
                 evo = {**evo, **EvoOffPeakScheduler().status(_as_utc(None))}
         except Exception:
             pass
+        if isinstance(evo, dict):
+            evo = {**evo, **evo_et_meta}
+            if evo_in_blackout:
+                evo["allowed"] = False
+                evo["auto_stop_required"] = True
         try:
             loaded = Path(path).is_file()
         except OSError:

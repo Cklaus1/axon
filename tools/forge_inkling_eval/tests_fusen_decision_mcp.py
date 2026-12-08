@@ -615,14 +615,14 @@ class TestFusenRouterMultimodalAndWeaponizedDecision(unittest.TestCase):
         self.assertEqual(ops_plan["phase"], "ops_parse_commit")
         self.assertEqual(ops_plan["adaptive_max_tokens"], fr.DEFAULT_OPS_MAX_TOKENS)
 
-        # #88 Tier 2.5 gemini-2.5-flash when est_chars > 120_000 and GEMINI_API_KEY configured
+        # #88 Tier 2.5 live gemini-3.8-flash when est_chars > 120_000 and GEMINI_API_KEY configured
         big_msg = "x" * 130_000
         big_body = {"model": "fusen", "messages": [{"role": "user", "content": big_msg}]}
         with mock.patch.object(fr, "_load_gemini_api_key", return_value="test-gemini-key"):
             big_plan = eng.select_target("fusen", big_body, "analyze this huge repo dump")
         self.assertEqual(big_plan["tier"], "tier_2_5_gemini_flash_longctx")
         self.assertEqual(big_plan["upstream"], "google_gemini")
-        self.assertEqual(big_plan["upstream_model"], "gemini-2.5-flash")
+        self.assertEqual(big_plan["upstream_model"], "gemini-3.8-flash")
 
         # #90 Singleflight deduplication: 4 concurrent identical non-streaming calls -> 1 upstream invocation
         upstream_calls = 0
