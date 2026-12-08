@@ -704,5 +704,25 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
         for tok in ["ld.global.v4.f32", "st.global.v4.f32", "sqrt.approx.f32", "param_bc1_inv", "L_TAIL_LOOP:", "L_SCALAR:"] {
             assert!(adamw.ptx_text.contains(tok), "adamw_v4 missing `{tok}`");
         }
+        // Wave-4B Qwen4 / CereSynth GKD+RoPE+BF16-AdamW v4 kernels
+        let rope = emit_sm120_ai_kernel_ptx("rope_v4", 4, 1).expect("emit rope_v4");
+        assert_eq!(rope.kernels, vec!["fused_rope_v4_sm120".to_string()]);
+        assert_eq!(rope.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_rope_v4", 4, 1).unwrap().ptx_sha256);
+        for tok in ["ld.global.v4.f32", "st.global.v4.f32", "p_sign", "p_cos_stride", "L_SCALAR:"] {
+            assert!(rope.ptx_text.contains(tok), "rope_v4 missing `{tok}`");
+        }
+        let bf16_adamw = emit_sm120_ai_kernel_ptx("bf16_adamw_v4", 4, 1).expect("emit bf16_adamw_v4");
+        assert_eq!(bf16_adamw.kernels, vec!["fused_bf16_adamw_v4_sm120".to_string()]);
+        assert_eq!(bf16_adamw.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_bf16_adamw_v4", 4, 1).unwrap().ptx_sha256);
+        for tok in ["ld.global.v2.u32", "cvt.rn.bf16x2.f32", "st.global.v2.b32", "cvt.rn.bf16.f32", "L_TAIL:", "L_SCALAR:"] {
+            assert!(bf16_adamw.ptx_text.contains(tok), "bf16_adamw_v4 missing `{tok}`");
+        }
+        let gkd = emit_sm120_ai_kernel_ptx("gkd_rkl_v4", 4, 1).expect("emit gkd_rkl_v4");
+        assert_eq!(gkd.kernels, vec!["fused_gkd_rkl_fwd_bwd_v4_sm120".to_string()]);
+        assert_eq!(gkd.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_gkd_rkl_v4", 4, 1).unwrap().ptx_sha256);
+        assert_eq!(gkd.ptx_sha256, emit_sm120_ai_kernel_ptx("fused_gkd_rkl_fwd_bwd_v4", 4, 1).unwrap().ptx_sha256);
+        for tok in ["smem[784]", "ld.global.v4.f32", "st.global.v4.f32", "red.global.add.f32", "L_P1_V4:", "L_P2_V4:", "L_OVER64_LOOP:"] {
+            assert!(gkd.ptx_text.contains(tok), "gkd_rkl_v4 missing `{tok}`");
+        }
     }
 }

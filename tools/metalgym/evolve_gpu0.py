@@ -1718,6 +1718,231 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
         out["wrong_acc"] += w_adamw
         del p_init, p_m, p_t, m_buf, v_buf, g_bench, opt_t
 
+        # 9. Wave-4B Fused RoPE v4 (fwd +sin & bwd -sin on [B=4, H=32, T=512, D=128])
+        _, fn_rope = load_ptx("rope_v4", 4, 1)
+        rb, rh, rt, rd = 4, 32, 512, 128
+        r_rows = rb * rh * rt
+        r_half = rd // 2
+        x_rope = torch.randn(rb, rh, rt, rd, device=dev, dtype=torch.float32)
+        ang_rope = torch.randn(rt, r_half, device=dev, dtype=torch.float32)
+        cos_rope = torch.cos(ang_rope).contiguous()
+        sin_rope = torch.sin(ang_rope).contiguous()
+        out_rope = torch.empty_like(x_rope)
+        grad_rope_in = torch.randn_like(x_rope)
+        grad_rope_out = torch.empty_like(x_rope)
+        gx_rope = ((r_rows * (r_half // 4)) + 255) // 256
+        run_rope_fwd = make_launcher(
+            fn_rope, gx_rope, 256,
+            (
+                ctypes.c_uint64(x_rope.data_ptr()), ctypes.c_uint64(cos_rope.data_ptr()),
+                ctypes.c_uint64(sin_rope.data_ptr()), ctypes.c_uint64(out_rope.data_ptr()),
+                ctypes.c_uint32(r_rows), ctypes.c_uint32(rt), ctypes.c_uint32(rd),
+                ctypes.c_uint32(r_half), ctypes.c_float(1.0),
+            ),
+        )
+        run_rope_bwd = make_launcher(
+            fn_rope, gx_rope, 256,
+            (
+                ctypes.c_uint64(grad_rope_in.data_ptr()), ctypes.c_uint64(cos_rope.data_ptr()),
+                ctypes.c_uint64(sin_rope.data_ptr()), ctypes.c_uint64(grad_rope_out.data_ptr()),
+                ctypes.c_uint32(r_rows), ctypes.c_uint32(rt), ctypes.c_uint32(rd),
+                ctypes.c_uint32(r_half), ctypes.c_float(-1.0),
+            ),
+        )
+
+        def _torch_rope(x_: Any, sign: float = 1.0) -> Any:
+            x1, x2 = x_[..., :r_half], x_[..., r_half:]
+            c = cos_rope[None, None, :, :]
+            s = sin_rope[None, None, :, :] * sign
+            return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+
+        run_rope_fwd()
+        run_rope_bwd()
+        torch.cuda.synchronize(dev)
+        ref_rf = _torch_rope(x_rope, 1.0)
+        ref_rb = _torch_rope(grad_rope_in, -1.0)
+        err_rf = float((out_rope - ref_rf).abs().max().item())
+        err_rb = float((grad_rope_out - ref_rb).abs().max().item())
+        w_rope = 0 if (err_rf <= 1e-5 and err_rb <= 1e-5) else 1
+        m_us, t_us = abba_us(run_rope_fwd, lambda: _torch_rope(x_rope, 1.0), iters=24, warmup=4)
+        out["kernels"]["rope_v4"] = {
+            "shape": f"{rb}x{rh}x{rt}x{rd}",
+            "block_x": 256,
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round(((2.0 * x_rope.numel() + 2.0 * cos_rope.numel()) * 4.0) / (m_us * 1e-6 * 1e9), 2),
+            "max_abs_err": float(f"{max(err_rf, err_rb):.3e}"),
+            "fwd_max_abs_err": float(f"{err_rf:.3e}"),
+            "bwd_max_abs_err": float(f"{err_rb:.3e}"),
+            "wrong_acc": w_rope,
+        }
+        out["wrong_acc"] += w_rope
+        del x_rope, ang_rope, cos_rope, sin_rope, out_rope, grad_rope_in, grad_rope_out, ref_rf, ref_rb
+
+        # 10. Wave-4B Mixed-Precision BF16 Param/Grad + FP32 Master Weights AdamW v4 (N=4_194_304, 5 steps)
+        _, fn_bf16 = load_ptx("bf16_adamw_v4", 4, 1)
+        mp_init = torch.randn(n_vec, device=dev, dtype=torch.float32)
+        bp_m = mp_init.to(torch.bfloat16).clone()
+        mp_m = bp_m.float().clone()
+        m_bf = torch.zeros(n_vec, device=dev, dtype=torch.float32)
+        v_bf = torch.zeros(n_vec, device=dev, dtype=torch.float32)
+        bp_t = bp_m.clone()
+        mp_t = mp_m.clone()
+        m_bft = torch.zeros(n_vec, device=dev, dtype=torch.float32)
+        v_bft = torch.zeros(n_vec, device=dev, dtype=torch.float32)
+        lr_b, b1_b, b2_b, eps_b, wd_b = 3e-4, 0.9, 0.95, 1e-8, 0.01
+        gx_bf = ((n_vec // 4) + 255) // 256
+        for st_i in range(1, 6):
+            g_bf = torch.randn(n_vec, device=dev, dtype=torch.bfloat16)
+            bc1_inv = 1.0 / (1.0 - (b1_b ** st_i))
+            bc2_si = 1.0 / math.sqrt(1.0 - (b2_b ** st_i))
+            launch_1d(
+                fn_bf16, gx_bf, 256,
+                (
+                    ctypes.c_uint64(bp_m.data_ptr()), ctypes.c_uint64(g_bf.data_ptr()),
+                    ctypes.c_uint64(mp_m.data_ptr()), ctypes.c_uint64(m_bf.data_ptr()),
+                    ctypes.c_uint64(v_bf.data_ptr()), ctypes.c_uint32(n_vec),
+                    ctypes.c_float(lr_b), ctypes.c_float(b1_b), ctypes.c_float(b2_b),
+                    ctypes.c_float(eps_b), ctypes.c_float(wd_b),
+                    ctypes.c_float(bc1_inv), ctypes.c_float(bc2_si),
+                ),
+            )
+            gf = g_bf.float()
+            m_bft.mul_(b1_b).add_(gf, alpha=1.0 - b1_b)
+            v_bft.mul_(b2_b).addcmul_(gf, gf, value=1.0 - b2_b)
+            den = v_bft.sqrt().mul_(bc2_si).add_(eps_b)
+            mp_t.mul_(1.0 - lr_b * wd_b).addcdiv_(m_bft, den, value=-lr_b * bc1_inv)
+            bp_t.copy_(mp_t.to(torch.bfloat16))
+        torch.cuda.synchronize(dev)
+        err_bp = float((bp_m.float() - bp_t.float()).abs().max().item())
+        err_mp = float((mp_m - mp_t).abs().max().item())
+        w_bf16 = 0 if (err_bp <= 1e-4 and err_mp <= 1e-5) else 1
+        g_bf_b = torch.randn(n_vec, device=dev, dtype=torch.bfloat16)
+        bc1_inv = 1.0 / (1.0 - b1_b)
+        bc2_si = 1.0 / math.sqrt(1.0 - b2_b)
+        run_bf16 = make_launcher(
+            fn_bf16, gx_bf, 256,
+            (
+                ctypes.c_uint64(bp_m.data_ptr()), ctypes.c_uint64(g_bf_b.data_ptr()),
+                ctypes.c_uint64(mp_m.data_ptr()), ctypes.c_uint64(m_bf.data_ptr()),
+                ctypes.c_uint64(v_bf.data_ptr()), ctypes.c_uint32(n_vec),
+                ctypes.c_float(lr_b), ctypes.c_float(b1_b), ctypes.c_float(b2_b),
+                ctypes.c_float(eps_b), ctypes.c_float(wd_b),
+                ctypes.c_float(bc1_inv), ctypes.c_float(bc2_si),
+            ),
+        )
+
+        def _torch_bf16_adamw() -> None:
+            gf = g_bf_b.float()
+            m_bft.mul_(b1_b).add_(gf, alpha=1.0 - b1_b)
+            v_bft.mul_(b2_b).addcmul_(gf, gf, value=1.0 - b2_b)
+            den = v_bft.sqrt().mul_(bc2_si).add_(eps_b)
+            mp_t.mul_(1.0 - lr_b * wd_b).addcdiv_(m_bft, den, value=-lr_b * bc1_inv)
+            bp_t.copy_(mp_t.to(torch.bfloat16))
+
+        m_us, t_us = abba_us(run_bf16, _torch_bf16_adamw, iters=24, warmup=4)
+        out["kernels"]["bf16_adamw_v4"] = {
+            "n": n_vec,
+            "block_x": 256,
+            "steps_verified": 5,
+            "metal_us": m_us,
+            "torch_eager_us": t_us,
+            "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+            "effective_bw_gb_s": round((28.0 * n_vec) / (m_us * 1e-6 * 1e9), 2),
+            "max_abs_err": float(f"{err_bp:.3e}"),
+            "bf16_param_max_abs_err": float(f"{err_bp:.3e}"),
+            "master_param_max_abs_err": float(f"{err_mp:.3e}"),
+            "wrong_acc": w_bf16,
+        }
+        out["wrong_acc"] += w_bf16
+        del mp_init, bp_m, mp_m, m_bf, v_bf, bp_t, mp_t, m_bft, v_bft, g_bf_b
+
+        # 11. Wave-4B 0-HBM-Softmax Sparse-Top-K GKD Reverse-KL + JSD v4 on REAL Qwen4 V=248,320, K=20
+        _, fn_gkd = load_ptx("gkd_rkl_v4", 4, 1)
+        gkd_shapes: dict[str, Any] = {}
+        w_gkd_all = 0
+        for g_b, g_v, g_k in ((16, 248320, 20), (64, 248320, 20)):
+            z_gkd = torch.randn(g_b, g_v, device=dev, dtype=torch.float32) * 2.0
+            tlp_gkd = F.log_softmax(torch.randn(g_b, g_k, device=dev, dtype=torch.float32) * 2.0, dim=-1).contiguous()
+            stride_k = g_v // g_k
+            tidx_gkd = (
+                torch.arange(g_k, device=dev, dtype=torch.int32).unsqueeze(0) * stride_k
+                + torch.randint(0, stride_k, (g_b, g_k), device=dev, dtype=torch.int32)
+            ).contiguous()
+            loss_gkd = torch.empty(g_b, device=dev, dtype=torch.float32)
+            grad_gkd = torch.empty_like(z_gkd)
+            gkd_bx = 1024
+            run_gkd = make_launcher(
+                fn_gkd, g_b, gkd_bx,
+                (
+                    ctypes.c_uint64(z_gkd.data_ptr()), ctypes.c_uint64(tidx_gkd.data_ptr()),
+                    ctypes.c_uint64(tlp_gkd.data_ptr()), ctypes.c_uint64(loss_gkd.data_ptr()),
+                    ctypes.c_uint64(grad_gkd.data_ptr()), ctypes.c_uint32(g_b),
+                    ctypes.c_uint32(g_v), ctypes.c_uint32(g_k),
+                    ctypes.c_float(0.5), ctypes.c_float(0.5), ctypes.c_float(1.0 / g_b),
+                ),
+            )
+
+            def _torch_gkd() -> tuple[Any, Any]:
+                with torch.enable_grad():
+                    zin = z_gkd.detach().requires_grad_(True)
+                    lpa = F.log_softmax(zin, dim=-1)
+                    lpk = lpa.gather(1, tidx_gkd.long())
+                    pk = lpk.exp()
+                    qk = tlp_gkd.exp()
+                    lmk = torch.logaddexp(lpk, tlp_gkd) - math.log(2.0)
+                    rkl = (pk * (lpk - tlp_gkd)).sum(dim=-1)
+                    jsd = 0.5 * (pk * (lpk - lmk) + qk * (tlp_gkd - lmk)).sum(dim=-1)
+                    loss = (0.5 * rkl + 0.5 * jsd).mean()
+                    loss.backward()
+                    return loss, zin.grad
+
+            run_gkd()
+            torch.cuda.synchronize(dev)
+            lr_t, gr_t = _torch_gkd()
+            err_gl = float(abs(loss_gkd.mean().item() - lr_t.item()))
+            err_gg = float((grad_gkd - gr_t).abs().max().item())
+            w_g = 0 if (err_gl <= 1e-5 and err_gg <= 1e-5) else 1
+            w_gkd_all += w_g
+            del lr_t, gr_t
+            m_us, t_us = abba_us(run_gkd, _torch_gkd, iters=12, warmup=3)
+            # HBM saved: fused writes only grad_gkd (0 intermediate softmax), torch materializes 3x [B,V]
+            saved_mib = round((2.0 * g_b * g_v * 4.0) / (1024.0 * 1024.0), 2)
+            gkd_shapes[f"{g_b}x{g_v}"] = {
+                "rows": g_b,
+                "vocab": g_v,
+                "top_k": g_k,
+                "block_x": gkd_bx,
+                "metal_us": m_us,
+                "torch_eager_us": t_us,
+                "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+                "effective_bw_gb_s": round((3.0 * g_b * g_v * 4.0) / (m_us * 1e-6 * 1e9), 2),
+                "loss_abs_err": float(f"{err_gl:.3e}"),
+                "grad_max_abs_err": float(f"{err_gg:.3e}"),
+                "hbm_saved_mib": saved_mib,
+                "wrong_acc": w_g,
+            }
+            del z_gkd, tlp_gkd, tidx_gkd, loss_gkd, grad_gkd
+        g64 = gkd_shapes["64x248320"]
+        out["kernels"]["gkd_rkl_v4"] = {
+            "rows": 64,
+            "vocab": 248320,
+            "top_k": 20,
+            "block_x": 1024,
+            "metal_us": g64["metal_us"],
+            "torch_eager_us": g64["torch_eager_us"],
+            "speedup_vs_torch_eager": g64["speedup_vs_torch_eager"],
+            "effective_bw_gb_s": g64["effective_bw_gb_s"],
+            "max_abs_err": g64["grad_max_abs_err"],
+            "loss_abs_err": g64["loss_abs_err"],
+            "grad_max_abs_err": g64["grad_max_abs_err"],
+            "hbm_saved_mib": g64["hbm_saved_mib"],
+            "shapes": gkd_shapes,
+            "wrong_acc": w_gkd_all,
+        }
+        out["wrong_acc"] += w_gkd_all
+
         out["peak_vram_mib"] = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
         return out
     finally:
@@ -1868,7 +2093,13 @@ def run_evolve_gpu0(
             rep["max_abs_err"] = info["max_abs_err"]
             rep["torch_eager_us"] = info["torch_eager_us"]
             rep["speedup_vs_torch_eager"] = info["speedup_vs_torch_eager"]
-            for extra in ("n", "rows", "dim", "grid_x", "block_x", "steps_verified", "d_gate_max_abs_err", "d_up_max_abs_err", "d_x_max_abs_err", "d_w_max_abs_err", "exp_avg_max_abs_err", "exp_avg_sq_max_abs_err"):
+            for extra in (
+                "n", "rows", "dim", "vocab", "top_k", "shape", "grid_x", "block_x", "steps_verified",
+                "d_gate_max_abs_err", "d_up_max_abs_err", "d_x_max_abs_err", "d_w_max_abs_err",
+                "exp_avg_max_abs_err", "exp_avg_sq_max_abs_err",
+                "fwd_max_abs_err", "bwd_max_abs_err", "bf16_param_max_abs_err", "master_param_max_abs_err",
+                "loss_abs_err", "grad_max_abs_err", "hbm_saved_mib", "shapes",
+            ):
                 if extra in info:
                     rep[extra] = info[extra]
         return rep
@@ -1876,6 +2107,9 @@ def run_evolve_gpu0(
     swiglu_bwd_v4 = _wave4a_summary("swiglu_bwd_v4", "swiglu_bwd_v4")
     rmsnorm_bwd_v4 = _wave4a_summary("rmsnorm_bwd_v4", "rmsnorm_bwd_v4")
     adamw_v4 = _wave4a_summary("adamw_v4", "adamw_v4")
+    rope_v4 = _wave4a_summary("rope_v4", "rope_v4")
+    bf16_adamw_v4 = _wave4a_summary("bf16_adamw_v4", "bf16_adamw_v4")
+    gkd_rkl_v4 = _wave4a_summary("gkd_rkl_v4", "gkd_rkl_v4")
 
     dpo_pairs = []
     if winner["ptx_sha256"] != baseline["ptx_sha256"] or winner["block_x"] != baseline["block_x"]:
@@ -2037,11 +2271,18 @@ def run_evolve_gpu0(
             "rmsnorm_bwd_v4": rmsnorm_bwd_v4.get("speedup_vs_torch_eager", 0.0),
             "adamw_v4": adamw_v4.get("speedup_vs_torch_eager", 0.0),
         }
+        wave4b_map = {
+            "rope_v4": rope_v4.get("speedup_vs_torch_eager", 0.0),
+            "bf16_adamw_v4": bf16_adamw_v4.get("speedup_vs_torch_eager", 0.0),
+            "gkd_rkl_v4": gkd_rkl_v4.get("speedup_vs_torch_eager", 0.0),
+        }
         all_11 = {**sweep_map, **wave4a_map}
+        all_14 = {**all_11, **wave4b_map}
         pytorch_sweep = {
             "all_8_gt_1x": all(float(v) > 1.0 for v in sweep_map.values()),
             "all_11_gt_1x": all(float(v) > 1.0 for v in all_11.values()),
-            "speedups_vs_torch_eager": all_11,
+            "all_14_gt_1x": all(float(v) > 1.0 for v in all_14.values()),
+            "speedups_vs_torch_eager": all_14,
         }
 
     ts_utc, ts_et = _now_timestamps()
@@ -2071,6 +2312,9 @@ def run_evolve_gpu0(
         "fused_cross_entropy_bwd": ce_bwd,
         "fused_cross_entropy_bwd_v4": ce_bwd_v4,
         "fused_adamw_v4": adamw_v4,
+        "fused_rope_v4": rope_v4,
+        "fused_bf16_adamw_v4": bf16_adamw_v4,
+        "fused_gkd_rkl_v4": gkd_rkl_v4,
         "pytorch_eager_sweep": pytorch_sweep,
         "torch_eager_oracle": {
             "available": bool(torch_oracle.get("available")),

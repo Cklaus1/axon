@@ -106,7 +106,7 @@ def _get_cache(metal_bin: str | None = None) -> _MetalPtxCache:
     return _PTX_CACHE
 
 
-def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
+def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     import torch  # noqa: PLC0415
 
     class _MetalRMSNormFn(torch.autograd.Function):
@@ -470,13 +470,188 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any]:
             )
             return (grad_logits if grad_loss.dtype == torch.float32 else grad_logits.to(dtype=grad_loss.dtype)), None, None
 
-    return _MetalRMSNormFn, _MetalRMSNormNoWeightFn, _MetalSoftmaxFn, _MetalSwiGLUFn, _MetalCrossEntropyFn
+    class _MetalRoPEFn(torch.autograd.Function):
+        """Wave-4B: Single-launch 128-bit v4 fused Rotary Position Embedding (fwd +sin, bwd -sin)."""
+
+        @staticmethod
+        def _launch(x_in: Any, cos_in: Any, sin_in: Any, sign: float) -> Any:
+            _assert_gpu0_tensor(x_in, "x")
+            _assert_gpu0_tensor(cos_in, "cos")
+            _assert_gpu0_tensor(sin_in, "sin")
+            if x_in.ndim < 2:
+                raise ValueError(f"metal_rope expects x with ndim >= 2 (..., T, D), got {tuple(x_in.shape)}")
+            x_c = x_in if (x_in.dtype == torch.float32 and x_in.is_contiguous()) else x_in.contiguous().float()
+            cos_c = cos_in if (cos_in.dtype == torch.float32 and cos_in.is_contiguous()) else cos_in.contiguous().float()
+            sin_c = sin_in if (sin_in.dtype == torch.float32 and sin_in.is_contiguous()) else sin_in.contiguous().float()
+            seq_len = int(x_c.shape[-2])
+            head_dim = int(x_c.shape[-1])
+            if (head_dim & 1) != 0:
+                raise ValueError(f"metal_rope requires even head_dim, got {head_dim}")
+            half_dim = head_dim // 2
+            cos_stride = int(cos_c.shape[-1])
+            if cos_stride < half_dim or sin_c.shape[-1] != cos_stride:
+                raise ValueError(f"metal_rope cos/sin last dim ({cos_stride}, {sin_c.shape[-1]}) incompatible with half_dim={half_dim}")
+            total_rows = x_c.numel() // head_dim
+            if total_rows == 0 or head_dim == 0:
+                return torch.empty_like(x_in)
+            out = torch.empty_like(x_c)
+            cache = _get_cache()
+            fn = cache.get_fn("rope_v4")
+            x_p, c_p, s_p, o_p = x_c.data_ptr(), cos_c.data_ptr(), sin_c.data_ptr(), out.data_ptr()
+            v4_ok = ((half_dim & 3) == 0) and ((cos_stride & 3) == 0) and (((x_p | c_p | s_p | o_p) & 15) == 0)
+            block_x = 256
+            if v4_ok:
+                tot_vecs = total_rows * (half_dim // 4)
+                grid_x = (tot_vecs + block_x - 1) // block_x
+            else:
+                grid_x = min(65535, max(1, (total_rows * half_dim + block_x - 1) // block_x))
+            stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+            c_x = ctypes.c_uint64(x_p)
+            c_cos = ctypes.c_uint64(c_p)
+            c_sin = ctypes.c_uint64(s_p)
+            c_o = ctypes.c_uint64(o_p)
+            c_rows = ctypes.c_uint32(total_rows)
+            c_seq = ctypes.c_uint32(seq_len)
+            c_dim = ctypes.c_uint32(head_dim)
+            c_cstr = ctypes.c_uint32(cos_stride)
+            c_sign = ctypes.c_float(float(sign))
+            cache.launch_1d(
+                fn,
+                grid_x,
+                block_x,
+                stream,
+                [
+                    ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_cos), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_sin), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_o), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_rows), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_seq), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_cstr), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_sign), ctypes.c_void_p),
+                ],
+            )
+            return out if x_in.dtype == torch.float32 else out.to(dtype=x_in.dtype)
+
+        @staticmethod
+        def forward(ctx: Any, x: Any, cos: Any, sin: Any) -> Any:
+            cos_c = cos if (cos.dtype == torch.float32 and cos.is_contiguous()) else cos.contiguous().float()
+            sin_c = sin if (sin.dtype == torch.float32 and sin.is_contiguous()) else sin.contiguous().float()
+            ctx.save_for_backward(cos_c, sin_c)
+            return _MetalRoPEFn._launch(x, cos_c, sin_c, 1.0)
+
+        @staticmethod
+        def backward(ctx: Any, grad_out: Any) -> tuple[Any, None, None]:
+            cos_c, sin_c = ctx.saved_tensors
+            return _MetalRoPEFn._launch(grad_out, cos_c, sin_c, -1.0), None, None
+
+    class _MetalSparseGkdReverseKLFn(torch.autograd.Function):
+        """Wave-4B: Single-launch 0-HBM-softmax Sparse-Top-K Reverse-KL + JSD over Qwen4 V=248,320."""
+
+        @staticmethod
+        def forward(
+            ctx: Any,
+            logits: Any,
+            topk_indices: Any,
+            topk_logprobs: Any,
+            rkl_weight: float,
+            jsd_weight: float,
+            reduction: str,
+        ) -> Any:
+            _assert_gpu0_tensor(logits, "logits")
+            _assert_gpu0_tensor(topk_indices, "topk_indices")
+            _assert_gpu0_tensor(topk_logprobs, "topk_logprobs")
+            if logits.ndim != 2 or topk_indices.ndim != 2 or topk_logprobs.ndim != 2:
+                raise ValueError("metal_sparse_gkd_reverse_kl expects 2D [B, V], [B, K], [B, K]")
+            rows, vocab = int(logits.shape[0]), int(logits.shape[1])
+            top_k = int(topk_indices.shape[1])
+            if topk_indices.shape[0] != rows or tuple(topk_logprobs.shape) != (rows, top_k):
+                raise ValueError("mismatched batch/top_k shapes for metal_sparse_gkd_reverse_kl")
+            l_c = logits if (logits.dtype == torch.float32 and logits.is_contiguous()) else logits.contiguous().float()
+            ti_c = topk_indices if (topk_indices.dtype == torch.int32 and topk_indices.is_contiguous()) else topk_indices.contiguous().to(torch.int32)
+            tl_c = topk_logprobs if (topk_logprobs.dtype == torch.float32 and topk_logprobs.is_contiguous()) else topk_logprobs.contiguous().float()
+            loss_rows = torch.empty(rows, device=l_c.device, dtype=torch.float32)
+            need_grad = bool(logits.requires_grad)
+            if need_grad:
+                grad_logits = torch.empty_like(l_c)
+                grad_ptr = grad_logits.data_ptr()
+                grad_scale = (1.0 / max(rows, 1)) if reduction == "mean" else 1.0
+            else:
+                grad_logits = None
+                grad_ptr = 0
+                grad_scale = 0.0
+            cache = _get_cache()
+            fn = cache.get_fn("gkd_rkl_v4")
+            block_x = 1024 if (vocab >= 65536 and rows <= 128) else 256
+            stream = int(torch.cuda.current_stream(l_c.device).cuda_stream)
+            c_l = ctypes.c_uint64(l_c.data_ptr())
+            c_ti = ctypes.c_uint64(ti_c.data_ptr())
+            c_tl = ctypes.c_uint64(tl_c.data_ptr())
+            c_lo = ctypes.c_uint64(loss_rows.data_ptr())
+            c_go = ctypes.c_uint64(grad_ptr)
+            c_rows = ctypes.c_uint32(rows)
+            c_v = ctypes.c_uint32(vocab)
+            c_k = ctypes.c_uint32(top_k)
+            c_rw = ctypes.c_float(float(rkl_weight))
+            c_jw = ctypes.c_float(float(jsd_weight))
+            c_gs = ctypes.c_float(float(grad_scale))
+            cache.launch_1d(
+                fn,
+                rows,
+                block_x,
+                stream,
+                [
+                    ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_ti), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_tl), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_lo), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_go), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_rows), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_k), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_rw), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_jw), ctypes.c_void_p),
+                    ctypes.cast(ctypes.byref(c_gs), ctypes.c_void_p),
+                ],
+            )
+            ctx.reduction = reduction
+            ctx.orig_dtype = logits.dtype
+            ctx.save_for_backward(grad_logits if grad_logits is not None else torch.empty(0, device=l_c.device))
+            if reduction == "none":
+                out_loss = loss_rows
+            elif reduction == "sum":
+                out_loss = loss_rows.sum()
+            else:
+                out_loss = loss_rows.mean()
+            return out_loss if logits.dtype == torch.float32 else out_loss.to(dtype=logits.dtype)
+
+        @staticmethod
+        def backward(ctx: Any, grad_out: Any) -> tuple[Any, None, None, None, None, None]:
+            (grad_logits,) = ctx.saved_tensors
+            if ctx.reduction == "none":
+                g = grad_logits.mul_(grad_out.to(dtype=torch.float32).unsqueeze(-1))
+            else:
+                g = grad_logits.mul_(grad_out.to(dtype=torch.float32))
+            if ctx.orig_dtype != torch.float32:
+                g = g.to(dtype=ctx.orig_dtype)
+            return g, None, None, None, None, None
+
+    return (
+        _MetalRMSNormFn,
+        _MetalRMSNormNoWeightFn,
+        _MetalSoftmaxFn,
+        _MetalSwiGLUFn,
+        _MetalCrossEntropyFn,
+        _MetalRoPEFn,
+        _MetalSparseGkdReverseKLFn,
+    )
 
 
-_OPS_CACHE: tuple[Any, Any, Any, Any, Any] | None = None
+_OPS_CACHE: tuple[Any, Any, Any, Any, Any, Any, Any] | None = None
 
 
-def _ops() -> tuple[Any, Any, Any, Any, Any]:
+def _ops() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     global _OPS_CACHE
     if _OPS_CACHE is None:
         _OPS_CACHE = _build_autograd_ops()
@@ -508,6 +683,50 @@ def metal_cross_entropy(logits: Any, targets: Any, *, ignore_index: int = -100, 
         return per_tok.sum()
     valid = (targets != int(ignore_index)).sum().clamp_min(1)
     return per_tok.sum() / valid.to(dtype=per_tok.dtype)
+
+
+def metal_rope(x: Any, cos: Any, sin: Any) -> Any:
+    """Fused 128-bit v4 Rotary Position Embedding (fwd +sin, bwd -sin)."""
+    return _ops()[5].apply(x, cos, sin)
+
+
+def metal_sparse_gkd_reverse_kl(
+    logits: Any,
+    topk_indices: Any,
+    topk_logprobs: Any,
+    *,
+    rkl_weight: float = 0.5,
+    jsd_weight: float = 0.5,
+    reduction: str = "mean",
+) -> Any:
+    """Single-launch 0-HBM-softmax Sparse-Top-K Reverse-KL + JSD over arbitrary vocab (Qwen4 248,320)."""
+    return _ops()[6].apply(logits, topk_indices, topk_logprobs, float(rkl_weight), float(jsd_weight), str(reduction))
+
+
+class MetalRoPE:
+    """Drop-in callable wrapper for `fused_rope_v4_sm120` (fwd +sin / bwd -sin)."""
+
+    def __call__(self, x: Any, cos: Any, sin: Any) -> Any:
+        return metal_rope(x, cos, sin)
+
+
+class MetalSparseGkdReverseKL:
+    """Drop-in callable wrapper for `fused_gkd_rkl_fwd_bwd_v4_sm120` (0-HBM-softmax Qwen4 GKD RKL+JSD)."""
+
+    def __init__(self, *, rkl_weight: float = 0.5, jsd_weight: float = 0.5, reduction: str = "mean") -> None:
+        self.rkl_weight = float(rkl_weight)
+        self.jsd_weight = float(jsd_weight)
+        self.reduction = str(reduction)
+
+    def __call__(self, logits: Any, topk_indices: Any, topk_logprobs: Any) -> Any:
+        return metal_sparse_gkd_reverse_kl(
+            logits,
+            topk_indices,
+            topk_logprobs,
+            rkl_weight=self.rkl_weight,
+            jsd_weight=self.jsd_weight,
+            reduction=self.reduction,
+        )
 
 
 class MetalAdamW:
@@ -615,6 +834,163 @@ class MetalAdamW:
                 )
                 if p_c is not p:
                     p.copy_(p_c)
+
+
+class MetalBF16AdamW:
+    """Wave-4B Zero-LLVM Blackwell sm_120 Mixed-Precision BF16 Param/Grad + FP32 Master Weights AdamW (GPU 0 ONLY).
+
+    For BF16 parameters, maintains FP32 `(master_param, exp_avg, exp_avg_sq)` and updates all 4 buffers
+    (FP32 master, FP32 moments, and round-to-nearest-even BF16 param) in ONE `fused_bf16_adamw_v4_sm120`
+    kernel launch. FP32 parameters seamlessly dispatch to `fused_adamw_v4_sm120`.
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        metal_bin: str | None = None,
+    ) -> None:
+        self.params = list(params)
+        self.lr = float(lr)
+        self.beta1 = float(betas[0])
+        self.beta2 = float(betas[1])
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.metal_bin = metal_bin
+        self.state: dict[int, dict[str, Any]] = {}
+        self._step_count = 0
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for p in self.params:
+            if set_to_none:
+                p.grad = None
+            elif p.grad is not None:
+                p.grad.zero_()
+
+    def step(self) -> None:
+        import math  # noqa: PLC0415
+        import torch  # noqa: PLC0415
+
+        self._step_count += 1
+        bc1_inv = 1.0 / (1.0 - (self.beta1 ** self._step_count))
+        bc2_sqrt_inv = 1.0 / math.sqrt(1.0 - (self.beta2 ** self._step_count))
+        cache = _get_cache(self.metal_bin)
+        fn_bf16 = cache.get_fn("bf16_adamw_v4")
+        fn_fp32 = cache.get_fn("adamw_v4")
+
+        c_lr = ctypes.c_float(self.lr)
+        c_b1 = ctypes.c_float(self.beta1)
+        c_b2 = ctypes.c_float(self.beta2)
+        c_eps = ctypes.c_float(self.eps)
+        c_wd = ctypes.c_float(self.weight_decay)
+        c_bc1i = ctypes.c_float(bc1_inv)
+        c_bc2si = ctypes.c_float(bc2_sqrt_inv)
+        block_x = 256
+
+        with torch.no_grad():
+            for p in self.params:
+                g = p.grad
+                if g is None:
+                    continue
+                _assert_gpu0_tensor(p, "param")
+                _assert_gpu0_tensor(g, "grad")
+                n = p.numel()
+                if n == 0:
+                    continue
+                pid = id(p)
+                st = self.state.get(pid)
+                if p.dtype == torch.bfloat16:
+                    if st is None:
+                        st = {
+                            "master_param": p.detach().float().contiguous().clone(),
+                            "exp_avg": torch.zeros(p.shape, device=p.device, dtype=torch.float32),
+                            "exp_avg_sq": torch.zeros(p.shape, device=p.device, dtype=torch.float32),
+                        }
+                        self.state[pid] = st
+                    mp_buf = st["master_param"]
+                    m_buf = st["exp_avg"]
+                    v_buf = st["exp_avg_sq"]
+                    p_c = p if p.is_contiguous() else p.contiguous()
+                    g_c = g if (g.dtype == torch.bfloat16 and g.is_contiguous()) else g.contiguous().to(torch.bfloat16)
+                    bp_ptr, bg_ptr = p_c.data_ptr(), g_c.data_ptr()
+                    mp_ptr, m_ptr, v_ptr = mp_buf.data_ptr(), m_buf.data_ptr(), v_buf.data_ptr()
+                    aligned = (((mp_ptr | m_ptr | v_ptr) & 15) == 0) and (((bp_ptr | bg_ptr) & 7) == 0)
+                    grid_x = max(1, ((n // 4) + block_x - 1) // block_x) if aligned else (n + block_x - 1) // block_x
+                    stream = int(torch.cuda.current_stream(p_c.device).cuda_stream)
+                    c_bp = ctypes.c_uint64(bp_ptr)
+                    c_bg = ctypes.c_uint64(bg_ptr)
+                    c_mp = ctypes.c_uint64(mp_ptr)
+                    c_m = ctypes.c_uint64(m_ptr)
+                    c_v = ctypes.c_uint64(v_ptr)
+                    c_n = ctypes.c_uint32(n)
+                    cache.launch_1d(
+                        fn_bf16,
+                        grid_x,
+                        block_x,
+                        stream,
+                        [
+                            ctypes.cast(ctypes.byref(c_bp), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_bg), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_mp), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_m), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_n), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_lr), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_b1), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_b2), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_wd), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_bc1i), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_bc2si), ctypes.c_void_p),
+                        ],
+                    )
+                    if p_c is not p:
+                        p.copy_(p_c)
+                else:
+                    if st is None:
+                        st = {
+                            "exp_avg": torch.zeros_like(p, dtype=torch.float32),
+                            "exp_avg_sq": torch.zeros_like(p, dtype=torch.float32),
+                        }
+                        self.state[pid] = st
+                    m_buf = st["exp_avg"]
+                    v_buf = st["exp_avg_sq"]
+                    g_c = g if (g.dtype == torch.float32 and g.is_contiguous()) else g.contiguous().float()
+                    p_c = p if (p.dtype == torch.float32 and p.is_contiguous()) else p.contiguous().float()
+                    p_ptr, g_ptr, m_ptr, v_ptr = p_c.data_ptr(), g_c.data_ptr(), m_buf.data_ptr(), v_buf.data_ptr()
+                    aligned = ((p_ptr | g_ptr | m_ptr | v_ptr) & 15) == 0
+                    grid_x = max(1, ((n // 4) + block_x - 1) // block_x) if aligned else (n + block_x - 1) // block_x
+                    stream = int(torch.cuda.current_stream(p_c.device).cuda_stream)
+                    c_p = ctypes.c_uint64(p_ptr)
+                    c_g = ctypes.c_uint64(g_ptr)
+                    c_m = ctypes.c_uint64(m_ptr)
+                    c_v = ctypes.c_uint64(v_ptr)
+                    c_n64 = ctypes.c_uint64(n)
+                    cache.launch_1d(
+                        fn_fp32,
+                        grid_x,
+                        block_x,
+                        stream,
+                        [
+                            ctypes.cast(ctypes.byref(c_p), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_m), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_n64), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_lr), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_b1), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_b2), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_wd), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_bc1i), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_bc2si), ctypes.c_void_p),
+                        ],
+                    )
+                    if p_c is not p:
+                        p.copy_(p_c)
 
 
 def self_test(metal_bin: str | None = None) -> dict[str, Any]:
@@ -766,6 +1142,185 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
     ce_metal_us = time_op(lambda: metal_cross_entropy(ce_b, ce_tgt, ignore_index=-100))
     ce_torch_us = time_op(lambda: F.cross_entropy(ce_b, ce_tgt, ignore_index=-100))
 
+    # 6. Wave-4B: MetalRoPE fwd+bwd parity + ABBA ([4, 32, 512, 128] & D=130 scalar fallback)
+    rope_op = MetalRoPE()
+    def _torch_rope_ref(x_: Any, cos_: Any, sin_: Any) -> Any:
+        hd = x_.shape[-1] // 2
+        x1, x2 = x_[..., :hd], x_[..., hd:]
+        c = cos_[None, None, :, :hd]
+        s = sin_[None, None, :, :hd]
+        return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+
+    rx_m = torch.randn(4, 32, 512, 128, device=dev, dtype=torch.float32, requires_grad=True)
+    rx_r = rx_m.detach().clone().requires_grad_(True)
+    r_ang = torch.randn(512, 64, device=dev, dtype=torch.float32)
+    r_cos, r_sin = torch.cos(r_ang).contiguous(), torch.sin(r_ang).contiguous()
+    r_go = torch.randn_like(rx_m)
+    ry_m = rope_op(rx_m, r_cos, r_sin)
+    ry_m.backward(r_go)
+    ry_r = _torch_rope_ref(rx_r, r_cos, r_sin)
+    ry_r.backward(r_go)
+    rope_fwd_err = float((ry_m.detach() - ry_r.detach()).abs().max().item())
+    rope_bwd_err = float((rx_m.grad - rx_r.grad).abs().max().item())
+    if rope_fwd_err > 1e-5 or rope_bwd_err > 1e-5:
+        wrong += 1
+    # Scalar fallback check (D=130 -> half=65)
+    rxs = torch.randn(2, 4, 32, 130, device=dev, dtype=torch.float32)
+    rcs = torch.cos(torch.randn(32, 65, device=dev))
+    rss = torch.sin(torch.randn(32, 65, device=dev))
+    if float((rope_op(rxs, rcs, rss) - _torch_rope_ref(rxs, rcs, rss)).abs().max().item()) > 1e-5:
+        wrong += 1
+    rx_b = rx_m.detach()
+    rope_m_us = time_op(lambda: rope_op(rx_b, r_cos, r_sin), iters=40)
+    rope_t_us = time_op(lambda: _torch_rope_ref(rx_b, r_cos, r_sin), iters=40)
+    del rx_m, rx_r, ry_m, ry_r, r_go, rx_b, rxs, rcs, rss
+
+    # 7. Wave-4B: MetalBF16AdamW 5-step parity (N=4,194,304 + tail N=1027) & ABBA
+    import math as _math  # noqa: PLC0415
+    bf16_adamw_report: dict[str, Any] = {}
+    for n_bf in (1027, 4_194_304):
+        p_init_f32 = torch.randn(n_bf, device=dev, dtype=torch.float32)
+        p_met_bf = p_init_f32.to(torch.bfloat16).clone().requires_grad_(True)
+        opt_bf = MetalBF16AdamW([p_met_bf], lr=3e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01, metal_bin=metal_bin)
+        # Initialize state from exact p_init_f32 so master weights match reference bit-for-bit
+        p_ref_bf = p_met_bf.detach().clone()
+        master_ref = p_ref_bf.float().clone()
+        m_ref = torch.zeros(n_bf, device=dev, dtype=torch.float32)
+        v_ref = torch.zeros(n_bf, device=dev, dtype=torch.float32)
+        for st_i in range(1, 6):
+            g_bf = torch.randn(n_bf, device=dev, dtype=torch.bfloat16)
+            p_met_bf.grad = g_bf
+            opt_bf.step()
+            bc1_i = 1.0 / (1.0 - (0.9 ** st_i))
+            bc2_si = 1.0 / _math.sqrt(1.0 - (0.95 ** st_i))
+            gf = g_bf.float()
+            m_ref.mul_(0.9).add_(gf, alpha=0.1)
+            v_ref.mul_(0.95).addcmul_(gf, gf, value=0.05)
+            den = v_ref.sqrt().mul_(bc2_si).add_(1e-8)
+            master_ref.mul_(1.0 - 3e-4 * 0.01).addcdiv_(m_ref, den, value=-3e-4 * bc1_i)
+            p_ref_bf.copy_(master_ref.to(torch.bfloat16))
+        torch.cuda.synchronize(dev)
+        bp_err = float((p_met_bf.detach().float() - p_ref_bf.float()).abs().max().item())
+        mp_err = float((opt_bf.state[id(p_met_bf)]["master_param"] - master_ref).abs().max().item())
+        if bp_err > 1e-4 or mp_err > 1e-5:
+            wrong += 1
+        if n_bf == 4_194_304:
+            g_bench = torch.randn(n_bf, device=dev, dtype=torch.bfloat16)
+            p_met_bf.grad = g_bench
+            def _torch_bf16_step() -> None:
+                gf = g_bench.float()
+                m_ref.mul_(0.9).add_(gf, alpha=0.1)
+                v_ref.mul_(0.95).addcmul_(gf, gf, value=0.05)
+                den = v_ref.sqrt().mul_(bc2_si).add_(1e-8)
+                master_ref.mul_(1.0 - 3e-4 * 0.01).addcdiv_(m_ref, den, value=-3e-4 * bc1_i)
+                p_ref_bf.copy_(master_ref.to(torch.bfloat16))
+            bf_m_us = time_op(lambda: opt_bf.step(), iters=40)
+            bf_t_us = time_op(_torch_bf16_step, iters=40)
+            bf16_adamw_report = {
+                "n": n_bf,
+                "steps_verified": 5,
+                "bf16_param_max_abs_err": float(f"{bp_err:.3e}"),
+                "master_param_max_abs_err": float(f"{mp_err:.3e}"),
+                "metal_us": bf_m_us,
+                "torch_eager_us": bf_t_us,
+                "speedup_x": round(bf_t_us / max(bf_m_us, 1e-6), 3),
+                "effective_bw_gb_s": round((n_bf * 28.0) / (bf_m_us * 1e3), 2),
+            }
+        del p_init_f32, p_met_bf, opt_bf, p_ref_bf, master_ref, m_ref, v_ref
+
+    # 8. Wave-4B: MetalSparseGkdReverseKL on REAL Qwen4 V=248,320, K=20 (B=16 & B=64) + HBM saved!
+    gkd_op = MetalSparseGkdReverseKL(rkl_weight=0.5, jsd_weight=0.5, reduction="mean")
+    gkd_reports: dict[str, Any] = {}
+    for g_b_rows, g_v, g_k in ((16, 248320, 20), (64, 248320, 20), (8, 50257, 20)):
+        torch.cuda.empty_cache()
+        z_base = torch.randn(g_b_rows, g_v, device=dev, dtype=torch.float32) * 2.0
+        t_lp = F.log_softmax(torch.randn(g_b_rows, g_k, device=dev, dtype=torch.float32) * 2.0, dim=-1).contiguous()
+        t_idx = torch.stack(
+            [torch.randperm(g_v, device=dev, dtype=torch.int32)[:g_k] for _ in range(g_b_rows)], dim=0
+        ).contiguous()
+
+        def _run_metal_gkd() -> tuple[Any, Any]:
+            z_in = z_base.detach().requires_grad_(True)
+            loss = gkd_op(z_in, t_idx, t_lp)
+            loss.backward()
+            return loss, z_in.grad
+
+        def _run_torch_gkd() -> tuple[Any, Any]:
+            z_in = z_base.detach().requires_grad_(True)
+            log_p_all = F.log_softmax(z_in, dim=-1)
+            lp_k = log_p_all.gather(1, t_idx.long())
+            p_k = lp_k.exp()
+            q_k = t_lp.exp()
+            lm_k = torch.logaddexp(lp_k, t_lp) - _math.log(2.0)
+            rkl = (p_k * (lp_k - t_lp)).sum(dim=-1)
+            jsd = 0.5 * (p_k * (lp_k - lm_k) + q_k * (t_lp - lm_k)).sum(dim=-1)
+            loss = (0.5 * rkl + 0.5 * jsd).mean()
+            loss.backward()
+            return loss, z_in.grad
+
+        lm_t, gm_t = _run_metal_gkd()
+        lr_t, gr_t = _run_torch_gkd()
+        torch.cuda.synchronize(dev)
+        g_loss_err = float(abs(lm_t.item() - lr_t.item()))
+        g_grad_err = float((gm_t - gr_t).abs().max().item())
+        if g_loss_err > 1e-5 or g_grad_err > 1e-5:
+            wrong += 1
+        del lm_t, gm_t, lr_t, gr_t
+
+        # Clean extra HBM measurement (peak delta during fwd+bwd)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+        base_m = torch.cuda.memory_allocated(dev)
+        _lm, _gm = _run_metal_gkd()
+        torch.cuda.synchronize(dev)
+        metal_extra_mib = round((torch.cuda.max_memory_allocated(dev) - base_m) / (1024.0 * 1024.0), 2)
+        del _lm, _gm
+
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+        base_t = torch.cuda.memory_allocated(dev)
+        _lt, _gt = _run_torch_gkd()
+        torch.cuda.synchronize(dev)
+        torch_extra_mib = round((torch.cuda.max_memory_allocated(dev) - base_t) / (1024.0 * 1024.0), 2)
+        del _lt, _gt
+
+        # Interleaved ABBA fwd+bwd timing
+        def _t_gkd(fn_c: Any, n_it: int = 16) -> float:
+            s_ev, e_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s_ev.record()
+            for _ in range(n_it):
+                fn_c()
+            e_ev.record()
+            torch.cuda.synchronize(dev)
+            return (s_ev.elapsed_time(e_ev) * 1000.0) / n_it
+
+        for _ in range(4):
+            _run_metal_gkd()
+            _run_torch_gkd()
+        torch.cuda.synchronize(dev)
+        gm1 = _t_gkd(_run_metal_gkd)
+        gt1 = _t_gkd(_run_torch_gkd)
+        gt2 = _t_gkd(_run_torch_gkd)
+        gm2 = _t_gkd(_run_metal_gkd)
+        g_m_us = round(0.5 * (gm1 + gm2), 2)
+        g_t_us = round(0.5 * (gt1 + gt2), 2)
+        gkd_reports[f"{g_b_rows}x{g_v}_k{g_k}"] = {
+            "rows": g_b_rows,
+            "vocab": g_v,
+            "top_k": g_k,
+            "loss_abs_err": float(f"{g_loss_err:.3e}"),
+            "grad_max_abs_err": float(f"{g_grad_err:.3e}"),
+            "metal_us": g_m_us,
+            "torch_eager_us": g_t_us,
+            "speedup_x": round(g_t_us / max(g_m_us, 1e-6), 3),
+            "effective_bw_gb_s": round((g_b_rows * g_v * 12.0) / (g_m_us * 1e3), 2),
+            "metal_extra_hbm_mib": metal_extra_mib,
+            "torch_extra_hbm_mib": torch_extra_mib,
+            "hbm_saved_mib": round(torch_extra_mib - metal_extra_mib, 2),
+        }
+        del z_base, t_lp, t_idx
+    torch.cuda.empty_cache()
+
     e2e = bench_transformer_64k_step(metal_bin=metal_bin)
     if e2e["wrong_acc"] != 0:
         wrong += int(e2e["wrong_acc"])
@@ -789,6 +1344,15 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
         "cross_entropy_128x4096_metal_us": ce_metal_us,
         "cross_entropy_128x4096_torch_eager_us": ce_torch_us,
         "cross_entropy_speedup_x": round(ce_torch_us / max(ce_metal_us, 1e-6), 2),
+        "rope_v4_4x32x512x128": {
+            "fwd_max_abs_err": float(f"{rope_fwd_err:.3e}"),
+            "bwd_max_abs_err": float(f"{rope_bwd_err:.3e}"),
+            "metal_us": rope_m_us,
+            "torch_eager_us": rope_t_us,
+            "speedup_x": round(rope_t_us / max(rope_m_us, 1e-6), 3),
+        },
+        "bf16_adamw_v4": bf16_adamw_report,
+        "gkd_rkl_v4_qwen4": gkd_reports,
         "transformer_64k_e2e_step": e2e,
         "status": "PASS" if wrong == 0 else "FAIL",
     }
