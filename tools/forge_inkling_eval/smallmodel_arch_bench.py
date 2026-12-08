@@ -265,6 +265,10 @@ PROFILES: dict[str, Profile] = {
                             vocab_size=32768, batch_size=8, steps=120, target_val_loss=2.5),
     "scale-150m": Profile("scale-150m", n_layer=16, n_head=12, n_embd=768, seq_len=512,
                           vocab_size=32768, batch_size=4, steps=240, target_val_loss=2.4),
+    # Longer-horizon Stage-2 BPE screening profile. Deliberately NOT iso-token with the
+    # scale-15m/frontier-50m/scale-150m ladder (that invariant is checked in _run_self_test).
+    "frontier-50m-bpe": Profile("frontier-50m-bpe", n_layer=12, n_head=8, n_embd=512, seq_len=512,
+                                vocab_size=32768, batch_size=8, steps=300, target_val_loss=4.0),
 }
 
 
@@ -1212,6 +1216,64 @@ def _eval_long_context_probe(
     return val_l / (math.log(2) * max(1e-6, bytes_per_token)), probe_len
 
 
+def _eval_retrieval_probe(model: SmallArchModel, cfg: Profile, device: str, seed: int) -> tuple[float, float]:
+    """Associative Recall / Induction-Head Retrieval Probe (16 synthetic sequences).
+
+    Each sequence: `[A B C D] ...max(16, seq_len//2) distractors... [A B C] D` — the model sees
+    the 4-token span, then a long gap of random distractors, then a cue of the first 3 tokens and
+    must predict the 4th. `induction_gain_nats` = loss(first D) - loss(second D): higher means the
+    model's next-token probability for the repeated token improved via in-context retrieval
+    (induction head). `induction_top1_acc` = fraction of 16 sequences where the second-occurrence
+    prediction is top-1 correct. Returns (nan, 0.0) if the probe cannot fit in seq_len.
+    """
+    import torch
+    import torch.nn.functional as F
+    import random as _random
+    span_len = 4
+    gap = max(16, cfg.seq_len // 2)
+    seq_total = span_len + gap + span_len + 1
+    if seq_total > cfg.seq_len:
+        return float("nan"), 0.0
+    rng = _random.Random(seed + 424243)
+    vocab = max(2, cfg.vocab_size)
+    gains: list[float] = []
+    hits = 0
+    model.eval()
+    with torch.no_grad():
+        with torch.autocast(device_type="cuda" if device.startswith("cuda") else "cpu",
+                            dtype=torch.bfloat16, enabled=device.startswith("cuda")):
+            for _ in range(16):
+                span = [rng.randrange(vocab) for _ in range(span_len)]
+                distractors = [rng.randrange(vocab) for _ in range(gap)]
+                cue = span[:3]
+                target = span[3]
+                ids = torch.tensor([span + distractors + cue + [target]],
+                                   dtype=torch.long, device=device)
+                logits = model(ids)["logits"][0]  # (T, V); logits[t] predicts token at t+1
+                # First occurrence of D: predicted after seeing [A, B, C], i.e. from
+                # logits[span_len - 2] (logits[2] sees ids[0:3] and predicts ids[3] = D).
+                # `logits[span_len - 1]` would instead be evaluated against a distractor.
+                loss_first = float(F.cross_entropy(logits[span_len - 2:span_len - 1],
+                                                  torch.tensor([target],
+                                                               device=device, dtype=torch.long)))
+                # Second occurrence of D: the cue [A, B, C] ends at index
+                # span_len + gap + len(cue) - 1 (the last token of the input before the
+                # appended target), so logits[cue_pos] predicts the repeated D. Indexing at
+                # cue[0] would wrongly predict cue[1].
+                cue_pos = span_len + gap + len(cue) - 1
+                loss_second = float(F.cross_entropy(logits[cue_pos:cue_pos + 1],
+                                                   torch.tensor([target], device=device,
+                                                                dtype=torch.long)))
+                top1_pred = int(logits[cue_pos].argmax())
+                if top1_pred == target:
+                    hits += 1
+                if math.isfinite(loss_first) and math.isfinite(loss_second):
+                    gains.append(loss_first - loss_second)
+    model.train()
+    gain = sum(gains) / len(gains) if gains else float("nan")
+    return gain, hits / 16.0
+
+
 def _fit_scaling_exponent(points: list[tuple[float, float]]) -> dict[str, Any]:
     """Fit power law val_bpb ~ A * C^(-alpha) via OLS on (log(C), log(val_bpb))."""
     valid = [(c, b) for c, b in points if c > 0 and b > 0 and math.isfinite(c) and math.isfinite(b)]
@@ -1255,7 +1317,7 @@ def _decode_ms_per_tok(model: SmallArchModel, device: str, steps: int = 16) -> f
 
 
 def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Split, seed: int,
-             use_muon: bool = True) -> dict[str, Any]:
+             use_muon: bool = True, lr_mult: float = 1.0) -> dict[str, Any]:
     import torch
     assert_gpu0_only(device)
     if device.startswith("cuda"):
@@ -1272,7 +1334,7 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
     total_params, active_params, non_emb_params, active_non_emb_params = model.count_params()
     eff_muon = use_muon and (spec.optimizer == "muon_adamw")
     # μP width scaling (Tensor Programs V): scale base LR inversely with width relative to 512
-    mup_base_lr = 1.5e-3 * (512.0 / float(max(64, cfg.n_embd))) ** 0.5
+    mup_base_lr = 1.5e-3 * (512.0 / float(max(64, cfg.n_embd))) ** 0.5 * max(0.0, float(lr_mult))
 
     train_batches = make_batches(split.train, cfg.seq_len, cfg.batch_size, device, True, seed)
     val_batches = make_batches(split.val, cfg.seq_len, cfg.batch_size, device, False, seed)
@@ -1350,6 +1412,11 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
     ne_flops_tok = model.non_emb_flops_per_tok()
     train_ne_flops = ne_flops_tok * float(max(1, tokens_seen))
     long_ctx_bpb, long_ctx_len = _eval_long_context_probe(model, split.val, cfg, device, split.bytes_per_token)
+    ind_gain, ind_top1 = _eval_retrieval_probe(model, cfg, device, seed)
+    if not math.isfinite(ind_gain):
+        ind_gain = float("nan")
+    if not (0.0 <= ind_top1 <= 1.0):
+        ind_top1 = 0.0
     long_ctx_retention = (val_bpb / long_ctx_bpb) if (math.isfinite(long_ctx_bpb) and long_ctx_bpb > 0) else None
     dense_kv_ref = float(max(1, 4 * cfg.n_layer * cfg.n_embd))
     kv_factor = dense_kv_ref / float(max(kv_bytes_tok, 4 * cfg.n_embd))
@@ -1383,6 +1450,8 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
         "long_ctx_bpb": round(long_ctx_bpb, 4) if math.isfinite(long_ctx_bpb) else None,
         "long_ctx_len": long_ctx_len,
         "long_ctx_retention": round(long_ctx_retention, 4) if long_ctx_retention is not None else None,
+        "induction_gain_nats": round(ind_gain, 4) if math.isfinite(ind_gain) else None,
+        "induction_top1_acc": round(ind_top1, 4) if math.isfinite(ind_top1) else None,
         "scale_pareto_score": scale_pareto,
         "bytes_per_token": split.bytes_per_token,
         "time_to_target_val_loss_s": t0_target if t0_target is not None else None,
@@ -1396,6 +1465,7 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
         "corpus_mode": split.mode_used,
         "seed": seed,
         "use_muon": eff_muon,
+        "lr_mult": float(lr_mult),
         "finished_at": _now_et(),
     }
 
@@ -1604,6 +1674,66 @@ def run_evolution(
 
 
 # ----------------------------------------------------------------------------------
+# Inner LR / optimizer fairness check (OptBench)
+# ----------------------------------------------------------------------------------
+OPT_BENCH_GRID: tuple[tuple[str, float], ...] = (
+    ("muon_adamw", 0.7),
+    ("muon_adamw", 1.0),
+    ("muon_adamw", 1.4),
+    ("adamw", 1.0),
+)
+
+
+def run_opt_bench(
+    top_specs: list[ArchSpec],
+    cfg: Profile,
+    device: str,
+    split: Split,
+    seed: int,
+    use_muon: bool = True,
+    top_k: int = 3,
+) -> dict[str, Any]:
+    """Fast inner LR/optimizer fairness check over the top-K evaluated architectures.
+
+    For each of the top-K specs (by `best_val_loss` of their seed run, ascending), sweep
+    OPT_BENCH_GRID `(optimizer, lr_mult)` points and report the best `(optimizer, lr_mult,
+    best_val_loss)` per architecture. `lr_mult` scales the μP base LR in `run_arch`.
+    """
+    # `top_specs` is expected in seed-run rank order (best_val_loss ascending); cap at top_k.
+    ranked = top_specs[: max(1, top_k)]
+    results: dict[str, Any] = {}
+    for spec in ranked:
+        best: dict[str, Any] | None = None
+        points: list[dict[str, Any]] = []
+        for opt_name, lr_mult in OPT_BENCH_GRID:
+            if opt_name == "adamw":
+                row_muon = False
+            elif opt_name == "muon_adamw":
+                row_muon = use_muon
+            else:
+                raise ValueError(f"unknown opt_bench optimizer {opt_name!r}")
+            # Pin the spec optimizer to the grid point: run_arch gates Muon on
+            # `spec.optimizer == "muon_adamw"`, so a spec whose declared optimizer disagrees
+            # with the grid label would silently run the wrong optimizer (e.g. an adamw spec
+            # under a "muon_adamw" grid point). dataclasses.replace keeps a fresh spec and
+            # leaves the caller's spec untouched.
+            grid_spec = dataclasses.replace(spec, optimizer=opt_name)
+            row = run_arch(grid_spec, cfg, device, split, seed, use_muon=row_muon, lr_mult=lr_mult)
+            pt = {
+                "optimizer": opt_name,
+                "lr_mult": lr_mult,
+                "best_val_loss": round(float(row["best_val_loss"]), 4),
+            }
+            points.append(pt)
+            if best is None or pt["best_val_loss"] < best["best_val_loss"]:
+                best = pt
+        results[spec.name] = {"best": best, "grid": points}
+        print(f"[opt-bench:{cfg.name}] {spec.name}: best={best['optimizer']} "
+              f"lr_mult={best['lr_mult']} loss={best['best_val_loss']:.4f}", flush=True)
+    return {"grid": [list(p) for p in OPT_BENCH_GRID], "results": results}
+
+
+# ----------------------------------------------------------------------------------
 # Leaderboard rendering + atomic write
 # ----------------------------------------------------------------------------------
 def _check_forbidden_write(path: Path) -> None:
@@ -1643,20 +1773,25 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
             "",
         ]
     lines += [
-        "| rank | arch | category | best_val_loss | val_bpb | 2x_ctx_bpb | kv B/tok | pareto | t2t (s) | tok/s | "
+        "| rank | arch | category | best_val_loss | val_bpb | 2x_ctx_bpb | ind_gain | ind_top1 | kv B/tok | pareto | t2t (s) | tok/s | "
         "decode ms | active non-emb | total params | mtp2_acc | wall_s |",
-        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for i, r in enumerate(rows, 1):
         t2t = r.get("time_to_target_val_loss_s")
         t2t_s = f"{t2t:.2f}" if t2t is not None else "—"
         lcb = r.get("long_ctx_bpb")
         lcb_s = f"{lcb:.4f}" if isinstance(lcb, (int, float)) else "—"
+        ind_g = r.get("induction_gain_nats")
+        ind_g_s = f"{ind_g:+.4f}" if isinstance(ind_g, (int, float)) else "—"
+        ind_a = r.get("induction_top1_acc")
+        ind_a_s = f"{ind_a:.3f}" if isinstance(ind_a, (int, float)) else "—"
         ane = r.get("active_non_emb_params", r["active_params"])
         cat = r.get("category", "inspired_iteration")
         lines.append(
             f"| {i} | `{r['arch']}` | {cat} | {r['best_val_loss']:.4f} | {r['val_bpb']:.4f} | "
-            f"{lcb_s} | {r.get('kv_bytes_per_tok', 0):,} | {r.get('scale_pareto_score', 0.0):.4f} | "
+            f"{lcb_s} | {ind_g_s} | {ind_a_s} | {r.get('kv_bytes_per_tok', 0):,} | "
+            f"{r.get('scale_pareto_score', 0.0):.4f} | "
             f"{t2t_s} | {r['tokens_per_s']:.0f} | {r['decode_ms_per_tok']:.2f} | "
             f"{ane:,} | {r['total_params']:,} | {r['mtp2_val_acc']:.3f} | {r['wall_s']:.2f} |")
     ladder = meta.get("scaling_ladder")
@@ -1706,6 +1841,26 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
                 f"| `{c['name']}` | `{c['lineage']}` | {c['best_val_loss']:.4f} | {c['val_bpb']:.4f} | "
                 f"{c['kv_bytes_per_tok']:,} | {c['scale_pareto_score']:.4f} | "
                 f"{'YES' if c['beat_best_seed'] else 'no'} |"
+            )
+    optb = meta.get("opt_bench")
+    if isinstance(optb, dict) and optb.get("results"):
+        lines += [
+            "",
+            "## OptBench (Inner LR / Optimizer Fairness Check)",
+            "",
+            "| arch | best optimizer | best lr_mult | best val_loss | grid (loss) |",
+            "|---|---|---:|---:|---|",
+        ]
+        for arch_k, info in optb["results"].items():
+            best = info.get("best") or {}
+            grid_s = ", ".join(
+                f"{p['optimizer']}/{p['lr_mult']:.1f}x={p['best_val_loss']:.4f}"
+                for p in info.get("grid", [])
+            )
+            lines.append(
+                f"| `{arch_k}` | `{best.get('optimizer', '—')}` | "
+                f"{best.get('lr_mult', 0.0):.1f} | {best.get('best_val_loss', float('nan')):.4f} | "
+                f"{grid_s} |"
             )
     lines.append("")
     return "\n".join(lines)
@@ -1782,6 +1937,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="run evolutionary ArchSpec mutation/crossover sweep from top evaluated models")
     ap.add_argument("--evolve-budget", type=int, default=6,
                     help="number of evolutionary candidates to evaluate (default 6)")
+    ap.add_argument("--opt-bench", action="store_true",
+                    help="run inner LR/optimizer fairness check on the top-K evaluated architectures")
+    ap.add_argument("--opt-top-k", type=int, default=3,
+                    help="number of top architectures to include in --opt-bench (default 3)")
     ap.add_argument("--corpus-mode", choices=("byte", "bpe"), default="byte")
     ap.add_argument("--tokenizer-path", default=None)
     ap.add_argument("--out-dir", default=str(DEFAULT_TELEMETRY_DIR))
@@ -1874,6 +2033,16 @@ def main(argv: list[str] | None = None) -> int:
             fit = _fit_scaling_exponent(pts)
             scaling_ladder[arch] = {"by_profile": by_prof, **fit}
 
+    opt_bench_report: dict[str, Any] | None = None
+    if args.opt_bench and rows:
+        ranked_pre_ob = sorted(rows, key=lambda r: (r["best_val_loss"], r["wall_s"]))
+        top_specs: list[ArchSpec] = []
+        for tr in ranked_pre_ob[: max(1, args.opt_top_k)]:
+            sp_ob = ArchSpec(**tr["spec"]) if isinstance(tr.get("spec"), dict) else ARCH_PRESETS[tr["arch"]]
+            top_specs.append(sp_ob)
+        opt_bench_report = run_opt_bench(top_specs, cfg, args.device, split, args.seed,
+                                         use_muon=not args.no_muon, top_k=args.opt_top_k)
+
     meta = {
         "profile": cfg.name,
         "device": args.device,
@@ -1883,6 +2052,7 @@ def main(argv: list[str] | None = None) -> int:
         "scaling_ladder": scaling_ladder if scaling_ladder else None,
         "ablation": ablation_report,
         "evolution": evolution_report,
+        "opt_bench": opt_bench_report,
         "reference_baseline": "trainbench_track_b_baseline.json (read-only)"
         if _load_reference_baseline() else None,
     }
@@ -1942,6 +2112,10 @@ def _run_self_test() -> int:
         assert r["wrong_acc"] == 0.0, f"{arch}: wrong_acc != 0"
         assert r["active_params"] <= r["total_params"], f"{arch}: active > total"
         assert r["active_non_emb_params"] <= r["non_emb_params"], f"{arch}: active_non_emb > non_emb"
+        _ig = r.get("induction_gain_nats")
+        _ia = r.get("induction_top1_acc")
+        assert (_ig is None or math.isfinite(_ig)), f"{arch}: non-finite induction_gain_nats"
+        assert (_ia is None or math.isfinite(_ia)), f"{arch}: non-finite induction_top1_acc"
         if ARCH_PRESETS[arch].mlp_type.startswith("moe_"):
             assert r["active_params"] < r["total_params"], f"{arch}: sparse MoE active should be < total"
         rows.append(r)
@@ -2001,8 +2175,20 @@ def _run_self_test() -> int:
         "frontier-50m not iso-token with scale-15m")
     assert _s150.batch_size * _s150.steps * _s150.seq_len == _iso, (
         "scale-150m not iso-token with scale-15m")
+    assert PROFILES["frontier-50m-bpe"].name == "frontier-50m-bpe", "frontier-50m-bpe profile missing"
 
-    print(f"self-test OK: GPU-1 refusal + {len(ARCH_NAMES)} composable presets + KV invariants + ablation + evolution + tempdir leaderboard")
+    # 9) OptBench CPU smoke on 1 preset (top_k=1 -> full 4-point grid, all finite)
+    ob = run_opt_bench([ARCH_PRESETS["llama3_dense_gqa"]], cfg, device, split, seed=7,
+                       use_muon=True, top_k=1)
+    assert set(ob["results"]) == {"llama3_dense_gqa"}, "opt_bench missing the single tested arch"
+    _ob = ob["results"]["llama3_dense_gqa"]
+    assert len(_ob["grid"]) == len(OPT_BENCH_GRID)
+    assert _ob["best"] is not None and _ob["best"]["best_val_loss"] == min(
+        p["best_val_loss"] for p in _ob["grid"]), "opt_bench best != min of grid"
+    for p in _ob["grid"]:
+        assert math.isfinite(p["best_val_loss"]), f"opt_bench non-finite loss at {p}"
+
+    print(f"self-test OK: GPU-1 refusal + {len(ARCH_NAMES)} composable presets + KV invariants + ablation + evolution + opt-bench + tempdir leaderboard")
     return 0
 
 
