@@ -5,7 +5,7 @@ Benchmarks ~5M-30M parameter world-model architectures on a deterministic proced
 dataset.  Mirrors aiworld/neuroworld repos (Oasis, Diamond, Cosmos, V-JEPA, Dreamer, Axon).
 
 Modes:
-  --archs       Benchmark all 6 WORLD_PRESETS ranked by rollout_mse_16.
+  --archs       Benchmark all 8 WORLD_PRESETS ranked by rollout_mse_16.
   --ablate      1-factor toggle ablation of a single preset.
   --evolve      Evolutionary search over toggle space.
   --train-bench Training-algorithm comparison on same backbone.
@@ -104,23 +104,24 @@ class WorldArchSpec:
     name: str
     category: str = "frontier_baseline"  # frontier_baseline | inspired_iteration | evolved
     state_space: str = "latent_patch"    # latent_patch | pixel_grid | rssm_stochastic
-    dynamics_backbone: str = "dit_causal"  # dit_causal | unet_conv | gdn_3to1_dit | gru_rssm
+    dynamics_backbone: str = "dit_causal"  # dit_causal | unet_conv | gdn_3to1_dit | gru_rssm | rssm_gdn_hybrid
     conditioning: str = "adaln"          # adaln | film | cross_attn
     objective: str = "diffusion_forcing"  # diffusion_forcing | flow_matching | edm_denoise | jepa_ema | kl_elbo
     residual_type: str = "standard"      # standard | hc4
     context_noise_aug: bool = False
     rollout_train_steps: int = 1
     optimizer: str = "adamw"            # adamw | muon_adamw
+    use_factor_moe: bool = False        # FactorizedWorldMoE replaces dense FFN in dynamics blocks
 
     def toggle_signature(self) -> tuple:
         return (
             self.state_space, self.dynamics_backbone, self.conditioning,
             self.objective, self.residual_type, self.context_noise_aug,
-            self.rollout_train_steps, self.optimizer,
+            self.rollout_train_steps, self.optimizer, self.use_factor_moe,
         )
 
 
-# ── 6 built-in WORLD_PRESETS ──────────────────────────────────────────────────
+# ── 8 built-in WORLD_PRESETS ──────────────────────────────────────────────────
 WORLD_PRESETS: dict[str, WorldArchSpec] = {
     "oasis_dit_df": WorldArchSpec(
         name="oasis_dit_df", category="frontier_baseline",
@@ -163,6 +164,22 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         conditioning="adaln", objective="flow_matching",
         residual_type="hc4", context_noise_aug=True,
         rollout_train_steps=2, optimizer="muon_adamw",
+    ),
+    "world_modality_moe": WorldArchSpec(
+        name="world_modality_moe", category="inspired_iteration",
+        state_space="latent_patch", dynamics_backbone="gdn_3to1_dit",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=2, optimizer="muon_adamw",
+        use_factor_moe=True,
+    ),
+    "axon_world_rssm_flow_moe": WorldArchSpec(
+        name="axon_world_rssm_flow_moe", category="evolved",
+        state_space="rssm_stochastic", dynamics_backbone="rssm_gdn_hybrid",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=2, optimizer="muon_adamw",
+        use_factor_moe=True,
     ),
 }
 
@@ -377,9 +394,57 @@ if _TORCH:
             h = self.conv_out(F.pad(h.transpose(1, 2), (2, 0))).transpose(1, 2)
             return x + h
 
+    class FactorizedWorldMoE(nn.Module):
+        """Modality/Factor MoE: 4 specialized factor experts with top-2 routing and
+        aux-loss-free bias balancing.
+
+        Experts: [0] visual/spatial, [1] kinematics/physics, [2] interaction/collision
+        are parameterized FFNs; [3] is a zero-FLOP identity expert for static
+        background (returns zeros — costs no compute). Replaces the dense FFN inside
+        dynamics blocks when spec.use_factor_moe=True.
+        """
+        def __init__(self, d_model: int, d_ff: int, n_experts: int = 4, top_k: int = 2):
+            super().__init__()
+            self.n_experts = n_experts
+            self.top_k = top_k
+            self.router = nn.Linear(d_model, n_experts, bias=False)
+            # Aux-loss-free load balancing: per-expert bias buffers (updated post-step)
+            self.register_buffer("bias", torch.zeros(n_experts))
+            # 3 real experts (visual/spatial, kinematics/physics, interaction/collision)
+            self.experts = nn.ModuleList([
+                nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)),
+                nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)),
+                nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)),
+            ])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """x: [B, T, D] -> [B, T, D]. Expert 3 is a zero-FLOP identity (returns 0)."""
+            B, T, D = x.shape
+            flat_x = x.reshape(-1, D)
+
+            # Routing logits include the balancing bias (DeepSeek-style bias-only balancing)
+            logits = self.router(flat_x) + self.bias
+            topk_vals, topk_idx = logits.topk(self.top_k, dim=-1)
+            gates = F.softmax(topk_vals, dim=-1).to(flat_x.dtype)
+
+            out = torch.zeros_like(flat_x)
+            for k in range(self.top_k):
+                expert_idx = topk_idx[:, k]
+                gate = gates[:, k:k + 1]
+                expert_out = torch.zeros_like(flat_x)
+                for e in range(self.n_experts):
+                    sel = (expert_idx == e)
+                    if not bool(sel.any()):
+                        continue
+                    if e < 3:
+                        expert_out[sel] = self.experts[e](flat_x[sel])
+                    # e == 3: zero-FLOP identity expert for static background -> contributes 0
+                out = out + gate * expert_out
+            return out.reshape(B, T, D)
+
     class GDN3to1DiT(nn.Module):
         """GDN 3-to-1 DiT: 3 attention heads collapse to 1 (linear attention proxy)."""
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
             super().__init__()
             self.norm1 = nn.LayerNorm(d_model)
             # 3 separate Q/K/V projections collapsed to 1
@@ -388,7 +453,10 @@ if _TORCH:
             self.q3 = nn.Linear(d_model, d_model)
             self.combine = nn.Linear(d_model * 3, d_model)
             self.norm2 = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            if use_factor_moe:
+                self.ff: nn.Module = FactorizedWorldMoE(d_model, d_ff)
+            else:
+                self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             q1 = self.q1(x)
@@ -400,6 +468,41 @@ if _TORCH:
             x = x + h
             x = x + self.ff(self.norm2(x))
             return x
+
+    class RSSM_GDN_Hybrid(nn.Module):
+        """RSSM-GDN Hybrid backbone: gdn_3to1_dit block fused with a lightweight GRU
+        recurrent memory cell over the latent state sequence, plus a smooth bounded
+        residual clamp delta = 2.0 * tanh(delta / 2.0) so H=64 autoregressive rollouts
+        never diverge (stochastic worlds included) while H=1..16 keeps Flow-Matching
+        sharpness (tanh is ~linear near 0).
+        """
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.gdn = GDN3to1DiT(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.gru = nn.GRUCell(d_model, d_model)
+            self.norm = nn.LayerNorm(d_model)
+            self.mem_proj = nn.Linear(d_model, d_model)
+            self.gamma = nn.Parameter(torch.zeros(d_model))  # learned memory-fusion gate
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            """x: [B, T, D], cond: [B, T, D] -> [B, T, D]. Strictly causal over T."""
+            B, T, D = x.shape
+            gdn_out = self.gdn(x, cond)  # spatial-temporal backbone
+
+            # GRU recurrent memory over the latent sequence (RSSM-style state)
+            h = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+            mem = []
+            for t in range(T):
+                h = self.gru(gdn_out[:, t, :], h)
+                mem.append(h)
+            mem = torch.stack(mem, dim=1)  # [B, T, D]
+
+            fused = gdn_out + torch.sigmoid(self.gamma) * self.mem_proj(mem)
+
+            # Smooth bounded velocity clamp: keeps |delta| <= 2 per dim (never diverges)
+            delta = fused - x
+            delta = 2.0 * torch.tanh(delta / 2.0)
+            return x + delta
 
     class HC4Residual(nn.Module):
         """HC4: 4-way hyper-connection residual."""
@@ -491,15 +594,20 @@ if _TORCH:
 
             # Backbone layers
             self.layers = nn.ModuleList()
+            self._uses_gru_rssm = False
             for _ in range(n_layers):
                 if spec.dynamics_backbone == "dit_causal":
                     self.layers.append(DiTCausalBlock(d_model, d_ff))
                 elif spec.dynamics_backbone == "unet_conv":
                     self.layers.append(UNetConv(d_model, d_ff))
                 elif spec.dynamics_backbone == "gdn_3to1_dit":
-                    self.layers.append(GDN3to1DiT(d_model, d_ff))
+                    self.layers.append(GDN3to1DiT(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
                 elif spec.dynamics_backbone == "gru_rssm":
                     self.layers.append(GRURSSM(d_model, d_ff))
+                    self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "rssm_gdn_hybrid":
+                    self.layers.append(RSSM_GDN_Hybrid(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True  # RSSM state is carried internally by each layer
 
             # Conditioning block (actively wired into forward & predict_next!)
             if spec.conditioning == "adaln":
@@ -516,6 +624,10 @@ if _TORCH:
 
             # HC4 residual (optional)
             self.hc4 = HC4Residual(d_model) if spec.residual_type == "hc4" else None
+
+            # Backbone-specific behavior flags
+            self._uses_gru_rssm = getattr(self, "_uses_gru_rssm", False)
+            self._uses_moe = spec.use_factor_moe and spec.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid")
 
             # Noise schedule embedding for diffusion / flow / EDM objectives
             self.t_emb_mlp = nn.Sequential(
@@ -569,6 +681,8 @@ if _TORCH:
                 if self.spec.dynamics_backbone == "dit_causal":
                     h = layer(h, cond, mask=causal_mask)
                 else:
+                    # gru_rssm and rssm_gdn_hybrid carry their own GRU/RSSM memory internally
+                    # (per-layer GRUCell over the T axis); no external state needed here.
                     h = layer(h, cond)
 
                 # HC4 residual stream mixing
@@ -585,8 +699,18 @@ if _TORCH:
             raw = self.forward(last_obs, act, t=t_zero)
             if self.spec.objective == "flow_matching":
                 # 1-step Euler integration of predicted velocity field
-                return last_obs + raw
-            return raw
+                nxt = last_obs + raw
+            else:
+                nxt = raw
+            # Smooth bounded velocity clamp on the closed-loop rollout: |delta| <= 2 per
+            # dim keeps H=64 autoregressive rollouts numerically bounded (rock-solid on
+            # stochastic worlds). Only active for rssm_gdn_hybrid so the 6 legacy presets
+            # stay bit-identical.
+            if self.spec.dynamics_backbone == "rssm_gdn_hybrid":
+                delta = nxt - last_obs
+                delta = 2.0 * torch.tanh(delta / 2.0)
+                nxt = last_obs + delta
+            return nxt
 
     class MuonAdamW(torch.optim.Optimizer):
         """Muon optimizer (quintic Newton-Schulz orthogonalization) for 2D params + AdamW for all other params."""
@@ -894,10 +1018,15 @@ def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
     results.append(r)
 
     # Ablate each toggle
-    toggles = {
+    toggles: dict[str, Any] = {
         "context_noise_aug": False,
         "rollout_train_steps": 1,
     }
+    if base.use_factor_moe:
+        toggles["use_factor_moe"] = False
+    if base.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid"):
+        # Ablate the spatial-temporal backbone down to the plain causal DiT
+        toggles["dynamics_backbone"] = "dit_causal"
     for field, ablated_val in toggles.items():
         current = getattr(base, field)
         if current != ablated_val:
@@ -943,10 +1072,11 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
 
     all_toggles = {
         "state_space":       ["latent_patch", "pixel_grid", "rssm_stochastic"],
-        "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm"],
+        "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm", "rssm_gdn_hybrid"],
         "conditioning":      ["adaln",        "film",       "cross_attn"],
         "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
         "residual_type":     ["standard",     "hc4"],
+        "use_factor_moe":    [True, False],
     }
 
     for gen in range(budget):
@@ -1172,7 +1302,7 @@ def _run_self_test() -> int:
             pass
     print("  [PASS] Forbidden-write guard", flush=True)
 
-    # 3) All 6 presets on CPU smoke (deterministic regime)
+    # 3) All 8 presets on CPU smoke (deterministic regime)
     if not _TORCH:
         print("  [SKIP] torch not available, skipping model tests", flush=True)
         return 0
@@ -1195,7 +1325,8 @@ def _run_self_test() -> int:
         assert math.isfinite(r["rollout_mse_64"]), f"{arch_name}: non-finite rollout_mse_64"
         assert math.isfinite(r["action_controllability_delta"]), f"{arch_name}: non-finite ctrl_delta"
         assert r["wrong_acc"] == 0.0, f"{arch_name}: wrong_acc != 0"
-        print(f"  [PASS] {arch_name} [det]: mse16={r['rollout_mse_16']:.4f} mse64={r['rollout_mse_64']:.4f}", flush=True)
+        assert r["latent_collapse_std"] > 0.0, f"{arch_name}: latent collapse (std == 0)"
+        print(f"  [PASS] {arch_name} [det]: mse16={r['rollout_mse_16']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
 
     # 3b) Stochastic regime: generate_dataset + one smoke run per preset
     obs_sto, acts_sto = generate_dataset(seed=7, regime="stochastic")
@@ -1206,9 +1337,13 @@ def _run_self_test() -> int:
     for arch_name in WORLD_PRESET_NAMES:
         spec = WORLD_PRESETS[arch_name]
         r = train_world_model(spec, profile, device, obs_sto, acts_sto, seed=7)
-        assert math.isfinite(r["rollout_mse_64"]), f"{arch_name} stochastic: non-finite rollout_mse_64"
+        for h in (1, 4, 16, 64):
+            mse_h = r[f"rollout_mse_{h}"]
+            assert math.isfinite(mse_h), f"{arch_name} stochastic: non-finite rollout_mse_{h}"
         assert r["wrong_acc"] == 0.0, f"{arch_name} stochastic: wrong_acc != 0"
-    print("  [PASS] stochastic regime: all presets produce finite results", flush=True)
+        assert r["latent_collapse_std"] > 0.0, f"{arch_name} stochastic: latent collapse (std == 0)"
+        print(f"  [PASS] {arch_name} [sto]: mse1={r['rollout_mse_1']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
+    print("  [PASS] stochastic regime: all 8 presets finite H=1,4,16,64 + non-collapsed std", flush=True)
 
     # 3c) Active state_space parameter differences (pixel_grid vs rssm_stochastic vs latent_patch)
     # Verify that each state_space variant instantiates a different encoder.
@@ -1240,6 +1375,37 @@ def _run_self_test() -> int:
     assert params_rb != params_lp, "rssm_stochastic and latent_patch have identical param counts"
     print(f"  [PASS] state_space branching: pg={params_pg}, rb={params_rb}, lp={params_lp}", flush=True)
 
+    # 3d) New toggles: use_factor_moe default False (legacy presets bit-identical),
+    #     rssm_gdn_hybrid backbone instantiation, and H=64 rollout bound on stochastic worlds.
+    assert WORLD_PRESETS["oasis_dit_df"].use_factor_moe is False, "legacy preset has use_factor_moe=True"
+    assert WORLD_PRESETS["axon_world_synth"].use_factor_moe is False, "axon_world_synth has use_factor_moe=True"
+    assert WORLD_PRESETS["world_modality_moe"].use_factor_moe is True
+    assert WORLD_PRESETS["axon_world_rssm_flow_moe"].use_factor_moe is True
+    assert WORLD_PRESETS["axon_world_rssm_flow_moe"].dynamics_backbone == "rssm_gdn_hybrid"
+
+    spec_moe = dataclasses.replace(WORLD_PRESETS["axon_world_synth"], name="t_moe", use_factor_moe=True)
+    spec_hyb = WORLD_PRESETS["axon_world_rssm_flow_moe"]
+    m_moe = WorldModel(spec_moe, d_model=32, n_layers=2, d_ff=64)
+    m_hyb = WorldModel(spec_hyb, d_model=32, n_layers=2, d_ff=64)
+    assert isinstance(m_moe.layers[0].ff, FactorizedWorldMoE), "use_factor_moe=True did not install FactorizedWorldMoE"
+    assert isinstance(m_hyb.layers[0], RSSM_GDN_Hybrid), "rssm_gdn_hybrid did not instantiate RSSM_GDN_Hybrid"
+    assert isinstance(m_hyb.layers[0].gdn.ff, FactorizedWorldMoE), "hybrid backbone missing FactorizedWorldMoE"
+    assert not isinstance(
+        WorldModel(WORLD_PRESETS["axon_world_synth"], d_model=32, n_layers=1, d_ff=64).layers[0].ff,
+        FactorizedWorldMoE), \
+        "legacy gdn_3to1_dit preset unexpectedly has FactorizedWorldMoE"
+
+    # H=64 bound check: hybrid rollout on the stochastic world stays finite and bounded
+    m_hyb.eval()
+    with torch.no_grad():
+        st = obs_sto[:8, :1, :]
+        for t_step in range(64):
+            st = m_hyb.predict_next(st, acts_sto[:8, t_step % acts_sto.shape[1]])
+        assert torch.isfinite(st).all(), "rssm_gdn_hybrid H=64 stochastic rollout diverged (non-finite)"
+        assert float(st.abs().max()) < 1e3, f"rssm_gdn_hybrid H=64 rollout unbounded: {float(st.abs().max())}"
+        assert float(st.std()) > 0.0, "rssm_gdn_hybrid H=64 rollout collapsed (std == 0)"
+    print("  [PASS] use_factor_moe + rssm_gdn_hybrid: MoE installed, H=64 bounded on stochastic", flush=True)
+
     # 4) --ablate works
     abl_results = run_ablation("oasis_dit_df", profile, device, seed=7, regime="deterministic")
     assert len(abl_results) > 1, "Ablation produced no results"
@@ -1252,7 +1418,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 8, f"Expected 8 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (8 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
