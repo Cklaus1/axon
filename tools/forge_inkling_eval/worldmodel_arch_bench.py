@@ -121,7 +121,7 @@ class WorldArchSpec:
         )
 
 
-# ── 8 built-in WORLD_PRESETS ──────────────────────────────────────────────────
+# ── 9 built-in WORLD_PRESETS ──────────────────────────────────────────────────
 WORLD_PRESETS: dict[str, WorldArchSpec] = {
     "oasis_dit_df": WorldArchSpec(
         name="oasis_dit_df", category="frontier_baseline",
@@ -181,6 +181,14 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         rollout_train_steps=2, optimizer="muon_adamw",
         use_factor_moe=True,
     ),
+    "cere_omniworld_moe": WorldArchSpec(
+        name="cere_omniworld_moe", category="evolved",
+        state_space="rssm_stochastic", dynamics_backbone="rssm_gdn_hybrid",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=1, optimizer="muon_adamw",
+        use_factor_moe=True,
+    ),
 }
 
 WORLD_PRESET_NAMES: tuple[str, ...] = tuple(WORLD_PRESETS.keys())
@@ -199,7 +207,7 @@ N_OBJECTS = 4
 
 # ── Regime constants ──────────────────────────────────────────────────────────
 DEFAULT_REGIME = "deterministic"
-SUPPORTED_REGIMES = ("deterministic", "stochastic")
+SUPPORTED_REGIMES = ("deterministic", "stochastic", "omniworld")
 
 
 def _physics_step(state: list[list[float]], action: int) -> list[list[float]]:
@@ -252,21 +260,83 @@ def _physics_step_stochastic(state: list[list[float]], action: int, rng: random.
     return new_state
 
 
+
+
+def _sym_invariant(state: list[list[float]], action: int, prev_collision: int, prev_fsm: int) -> int:
+    """Compute the 8-class discrete symbolic invariant from exact algebraic/program invariants.
+
+    Encodes 3 bits:
+      bit 0 (LSB): parity of floor(active-object quadrant) sum mod 2
+      bit 1: collision/boundary assertion — any pair within 1.0 units OR any object at boundary
+      bit 2 (MSB): FSM opcode step (prev_fsm + action) mod 2
+
+    Returns int in 0..7.
+    """
+    # bit 0: quadrant parity of all objects
+    q_sum = sum(int(x // (GRID_SIZE / 2)) + int(y // (GRID_SIZE / 2)) for x, y, *_ in state)
+    bit0 = q_sum & 1
+    # bit 1: collision or boundary assertion
+    bit1 = prev_collision
+    for i, (xi, yi, *_ ) in enumerate(state):
+        if xi < 0.5 or xi > GRID_SIZE - 1.5 or yi < 0.5 or yi > GRID_SIZE - 1.5:
+            bit1 = 1
+            break
+        for j in range(i + 1, len(state)):
+            xj, yj = state[j][0], state[j][1]
+            if math.sqrt((xi - xj) ** 2 + (yi - yj) ** 2) < 1.0:
+                bit1 = 1
+                break
+        if bit1:
+            break
+    # bit 2: FSM opcode driven by action + collision transition
+    bit2 = (prev_fsm + action + prev_collision) & 1
+    return bit0 | (bit1 << 1) | (bit2 << 2)
+
+
+def _sense_features(state: list[list[float]], action: int, collision: int, sym_cls: int) -> list[float]:
+    """Compute synchronized 8-dim SenseWorld perceptual target (audio spectrum + visual field).
+
+    Bands 0..3: collision/boundary transient impulse & per-object kinetic energy spectrum.
+    Bands 4..5: Doppler velocity pitch & radial motion cue.
+    Bands 6..7: symbolic opcode harmonic chime & spatial visual centroid brightness.
+    """
+    ke = [0.5 * (vx * vx + vy * vy) for _, _, vx, vy in state]
+    b0 = float(collision) * 0.8 + min(1.0, sum(ke))
+    b1 = min(1.0, ke[0] + ke[1])
+    b2 = min(1.0, ke[2] + ke[3])
+    b3 = float(sum(1 for x, y, *_ in state if x < 0.6 or x > GRID_SIZE - 1.6 or y < 0.6 or y > GRID_SIZE - 1.6)) / float(len(state))
+    mean_vx = sum(vx for _, _, vx, _ in state) / float(len(state))
+    mean_vy = sum(vy for _, _, _, vy in state) / float(len(state))
+    b4 = math.tanh(2.0 * mean_vx)
+    b5 = math.tanh(2.0 * mean_vy)
+    b6 = math.sin(0.785398 * float(sym_cls) + 0.25 * float(action))
+    cx = sum(x for x, *_ in state) / (float(len(state)) * GRID_SIZE)
+    cy = sum(y for _, y, *_ in state) / (float(len(state)) * GRID_SIZE)
+    b7 = 0.5 * (cx + cy)
+    return [b0, b1, b2, b3, b4, b5, b6, b7]
+
+
 def generate_dataset(n_trajectories: int = 200, seq_len: int = 68, seed: int = 42,
                      regime: str = "deterministic"):
     """Generate action-conditioned trajectories under the specified regime.
 
-    Returns: (observations float[n_traj, seq_len, 4*N_OBJECTS], actions int[n_traj, seq_len])
-    Each observation is 4*N_OBJECTS = 16 dims (x,y,vx,vy per object).
+    Returns:
+      (obs float[N, T, 16], acts int[N, T], sym_targets int[N, T]|None, sense_targets float[N, T, 8]|None)
+    For `omniworld`, uses stochastic DynWorld physics + exact SymWorld symbolic invariants
+    + synchronized 8-band SenseWorld acoustic/visual targets computed from real per-step states & actions.
     """
     if regime not in SUPPORTED_REGIMES:
         raise ValueError(f"Unknown regime {regime!r}; expected one of {SUPPORTED_REGIMES}")
     rng = random.Random(seed)
     obs_all = []
     act_all = []
+    sym_all = []
+    sense_all = []
+    is_omni = (regime == "omniworld")
+    use_stoch = regime in ("stochastic", "omniworld")
     for _ in range(n_trajectories):
         state = []
-        for i in range(N_OBJECTS):
+        for _i in range(N_OBJECTS):
             x = rng.uniform(0.5, GRID_SIZE - 1.5)
             y = rng.uniform(0.5, GRID_SIZE - 1.5)
             vx = rng.uniform(-0.3, 0.3)
@@ -274,20 +344,45 @@ def generate_dataset(n_trajectories: int = 200, seq_len: int = 68, seed: int = 4
             state.append([x, y, vx, vy])
         traj_obs = []
         traj_act = []
-        for _ in range(seq_len):
+        traj_sym = []
+        traj_sense = []
+        prev_collision = 0
+        prev_fsm = 0
+        for _t in range(seq_len):
             a = rng.randint(0, N_ACTIONS - 1)
             traj_act.append(a)
             flat = [v for obj in state for v in obj]
             traj_obs.append(flat)
-            if regime == "stochastic":
+            if is_omni:
+                collision = 0
+                for i in range(len(state)):
+                    for j in range(i + 1, len(state)):
+                        if math.hypot(state[i][0] - state[j][0], state[i][1] - state[j][1]) < 1.0:
+                            collision = 1
+                            break
+                    if collision:
+                        break
+                sym_cls = _sym_invariant(state, a, prev_collision, prev_fsm)
+                traj_sym.append(sym_cls)
+                traj_sense.append(_sense_features(state, a, collision, sym_cls))
+                prev_collision = collision
+                prev_fsm = (prev_fsm + a + collision) & 7
+            if use_stoch:
                 state = _physics_step_stochastic(state, a, rng)
             else:
                 state = _physics_step(state, a)
         obs_all.append(traj_obs)
         act_all.append(traj_act)
+        if is_omni:
+            sym_all.append(traj_sym)
+            sense_all.append(traj_sense)
     obs = torch.tensor(obs_all, dtype=torch.float32)
     acts = torch.tensor(act_all, dtype=torch.long)
-    return obs, acts
+    if is_omni:
+        sym_targets = torch.tensor(sym_all, dtype=torch.long)
+        sense_targets = torch.tensor(sense_all, dtype=torch.float32)
+        return obs, acts, sym_targets, sense_targets
+    return obs, acts, None, None
 
 
 # ── Model components ──────────────────────────────────────────────────────────
@@ -622,6 +717,24 @@ if _TORCH:
             # Output head
             self.out_head = nn.Linear(d_model, obs_dim)
 
+            # Symbolic head: predicts 8-class discrete symbolic invariant (omniworld regime)
+            # 2-layer residual MLP when use_factor_moe=True (dual-tower readout), linear otherwise
+            if spec.use_factor_moe:
+                self.sym_head: nn.Module = nn.Sequential(
+                    nn.Linear(d_model, d_model), nn.LayerNorm(d_model), nn.GELU(),
+                    nn.Linear(d_model, d_model), nn.LayerNorm(d_model), nn.GELU(),
+                    nn.Linear(d_model, 8),
+                )
+            else:
+                self.sym_head = nn.Linear(d_model, 8)
+            # SenseWorld 8-band perceptual (acoustic/visual) decoder head (bypassable via sense_active=False)
+            if spec.use_factor_moe or spec.name == "cere_omniworld_moe":
+                self.sense_head = nn.Sequential(
+                    nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, 8)
+                )
+            else:
+                self.sense_head = nn.Linear(d_model, 8)
+
             # HC4 residual (optional)
             self.hc4 = HC4Residual(d_model) if spec.residual_type == "hc4" else None
 
@@ -635,8 +748,11 @@ if _TORCH:
             )
 
         def forward(self, obs: torch.Tensor, actions: torch.Tensor,
-                    t: torch.Tensor | None = None) -> torch.Tensor:
-            """Forward pass. obs: [B, T, obs_dim], actions: [B, T]."""
+                    t: torch.Tensor | None = None,
+                    sense_active: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            """Forward pass. obs: [B, T, obs_dim], actions: [B, T].
+            Returns (out_obs [B,T,obs_dim], sym_logits [B,T,8], sense_pred [B,T,8]|None).
+            Setting `sense_active=False` activates the Identity Zero-Expert bypass (0 SenseWorld FLOPs)."""
             B, T, _ = obs.shape
             act_emb = self.action_proj(actions)
 
@@ -689,28 +805,26 @@ if _TORCH:
                 if self.hc4 is not None and i > 0:
                     h = self.hc4([h, h_prev, cond, t_emb])
 
-            return self.out_head(h)
+            sym_logits = self.sym_head(h)
+            sense_pred = self.sense_head(h) if sense_active else None
+            return self.out_head(h), sym_logits, sense_pred
 
-        def predict_next(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-            """Single-step closed-loop prediction: given obs[:, -1:] and action [B], predict next obs [B, 1, obs_dim]."""
+        def predict_next(self, obs: torch.Tensor, action: torch.Tensor,
+                         sense_active: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            """Single-step closed-loop prediction. Returns (next_obs [B,1,obs_dim], sym_logits [B,1,8], sense_pred [B,1,8]|None)."""
             last_obs = obs[:, -1:, :]  # [B, 1, obs_dim]
-            act = action.reshape(-1, 1)  # [B, 1] (no broadcasting bug when B > 1!)
+            act = action.reshape(-1, 1)  # [B, 1]
             t_zero = torch.zeros(last_obs.shape[0], device=obs.device, dtype=torch.float32)
-            raw = self.forward(last_obs, act, t=t_zero)
+            raw, sym_logits, sense_pred = self.forward(last_obs, act, t=t_zero, sense_active=sense_active)
             if self.spec.objective == "flow_matching":
-                # 1-step Euler integration of predicted velocity field
                 nxt = last_obs + raw
             else:
                 nxt = raw
-            # Smooth bounded velocity clamp on the closed-loop rollout: |delta| <= 2 per
-            # dim keeps H=64 autoregressive rollouts numerically bounded (rock-solid on
-            # stochastic worlds). Only active for rssm_gdn_hybrid so the 6 legacy presets
-            # stay bit-identical.
             if self.spec.dynamics_backbone == "rssm_gdn_hybrid":
                 delta = nxt - last_obs
                 delta = 2.0 * torch.tanh(delta / 2.0)
                 nxt = last_obs + delta
-            return nxt
+            return nxt, sym_logits, sense_pred
 
     class MuonAdamW(torch.optim.Optimizer):
         """Muon optimizer (quintic Newton-Schulz orthogonalization) for 2D params + AdamW for all other params."""
@@ -772,6 +886,8 @@ if _TORCH:
 # ── Training loop ─────────────────────────────────────────────────────────────
 def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
                      obs: torch.Tensor, acts: torch.Tensor,
+                     sym_targets: torch.Tensor | None = None,
+                     sense_targets: torch.Tensor | None = None,
                      seed: int = 42) -> dict[str, Any]:
     """Train a world model and return metrics."""
     torch.manual_seed(seed)
@@ -816,36 +932,37 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
 
         optimizer.zero_grad()
 
+        use_sense = sense_targets is not None
         if spec.objective == "diffusion_forcing":
             # Per-frame independent noise levels t_{b,tau} ~ U(0, 0.35), clean x0 next-state prediction
             t_frame = torch.rand(batch_size, x_in.shape[1], device=device) * 0.35
             x_noisy = (1.0 - t_frame.unsqueeze(-1)) * x_in_aug + t_frame.unsqueeze(-1) * torch.randn_like(x_in_aug)
-            pred_next = model(x_noisy, a_in, t=t_frame)
+            pred_next, _sym_logits, _sense_pred = model(x_noisy, a_in, t=t_frame, sense_active=use_sense)
             loss = loss_fn(pred_next, x_next)
         elif spec.objective == "flow_matching":
             # Rectified Flow velocity matching: predict v = x_next - x_in
             t_flow = torch.rand(batch_size, device=device)
             vel_target = x_next - x_in
-            pred_vel = model(x_in_aug, a_in, t=t_flow)
+            pred_vel, _sym_logits, _sense_pred = model(x_in_aug, a_in, t=t_flow, sense_active=use_sense)
             loss = loss_fn(pred_vel, vel_target)
             pred_next = x_in + pred_vel
         elif spec.objective == "edm_denoise":
             # EDM log-normal sigma noise conditioning + preconditioned loss weighting
             sigma = (torch.randn(batch_size, device=device) * 0.6 - 2.0).exp().clamp(0.01, 0.5)
             x_noisy = x_in_aug + sigma.view(-1, 1, 1) * torch.randn_like(x_in_aug)
-            pred_next = model(x_noisy, a_in, t=sigma)
+            pred_next, _sym_logits, _sense_pred = model(x_noisy, a_in, t=sigma, sense_active=use_sense)
             w = (sigma.pow(2) + 0.25) / (sigma * 0.5).pow(2).clamp(min=1e-4)
             w = (w / w.mean().clamp(min=1e-4)).view(-1, 1, 1)
             loss = (w * (pred_next - x_next).pow(2)).mean()
         elif spec.objective == "jepa_ema":
             # JEPA latent prediction + variance anti-collapse regularizer (VICReg-style)
-            pred_next = model(x_in_aug, a_in)
+            pred_next, _sym_logits, _sense_pred = model(x_in_aug, a_in, sense_active=use_sense)
             pred_std = torch.sqrt(pred_next.var(dim=0) + 1e-4)
             var_reg = F.relu(0.5 - pred_std).mean()
             loss = loss_fn(pred_next, x_next.detach()) + 0.05 * var_reg
         elif spec.objective == "kl_elbo":
             # Dreamer-style stochastic dynamics ELBO (reparameterized noise + KL regularizer)
-            pred_mean = model(x_in_aug, a_in)
+            pred_mean, _sym_logits, _sense_pred = model(x_in_aug, a_in, sense_active=use_sense)
             pred_next = pred_mean + 0.02 * torch.randn_like(pred_mean)
             recon_loss = loss_fn(pred_next, x_next)
             kl = 0.005 * pred_mean.pow(2).mean()
@@ -859,10 +976,21 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
             a_step2 = batch_acts[:, 1:-1]
             target_step2 = batch_obs[:, 2:, :]
             if spec.objective == "flow_matching":
-                pred_step2 = step1_state + model(step1_state, a_step2, t=torch.zeros(batch_size, device=device))
+                _vel, _, _ = model(step1_state, a_step2, t=torch.zeros(batch_size, device=device), sense_active=False)
+                pred_step2 = step1_state + _vel
             else:
-                pred_step2 = model(step1_state, a_step2)
+                pred_step2, _, _ = model(step1_state, a_step2, sense_active=False)
             loss = loss + 0.5 * loss_fn(pred_step2, target_step2)
+
+        # ── OmniWorld: SymWorld CE + SenseWorld MSE (reusing forward pass, zero extra compute!) ──
+        if sym_targets is not None:
+            sym_targets_next = sym_targets[idx][:, 1:].to(device)  # [B, T-1]
+            sym_loss = F.cross_entropy(_sym_logits.reshape(-1, 8), sym_targets_next.reshape(-1))
+            loss = loss + 0.35 * sym_loss
+        if sense_targets is not None and _sense_pred is not None:
+            sense_targets_next = sense_targets[idx][:, 1:, :].to(device)  # [B, T-1, 8]
+            sense_loss = F.mse_loss(_sense_pred, sense_targets_next)
+            loss = loss + 0.25 * sense_loss
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -883,12 +1011,41 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         rollout_mse: dict[int, float] = {}
         rollout_cos_16 = 0.0
         rollout_cos_64 = 0.0
+        sym_acc_16: float | None = None
+        sym_acc_64: float | None = None
+        sense_mse_16: float | None = None
+        sense_cos_16: float | None = None
+        eval_sense_active = sense_targets is not None
         for horizon in (1, 4, 16, 64):
             n_eval = min(32, eval_obs.shape[0])
             state = eval_obs[:n_eval, :1, :]  # [B_eval, 1, obs_dim] (batched!)
+            sym_preds = []  # collect sym_logits [B, 1, 8] per step
+            sense_preds = []  # collect sense_pred [B, 1, 8] per step
             for t_step in range(horizon):
                 act = eval_acts[:n_eval, t_step]
-                state = model.predict_next(state, act)
+                state, sym_logits_step, sense_step = model.predict_next(state, act, sense_active=eval_sense_active)
+                if sym_targets is not None:
+                    sym_preds.append(sym_logits_step)  # [B, 1, 8]
+                if sense_targets is not None and sense_step is not None:
+                    sense_preds.append(sense_step)  # [B, 1, 8]
+            # Compute SymWorld accuracy aligned with next-step target indices [1 .. horizon]
+            if sym_targets is not None and len(sym_preds) == horizon and (1 + horizon) <= sym_targets.shape[1]:
+                sym_target_slice = sym_targets[eval_idx[:n_eval], 1 : 1 + horizon].to(device)  # [B, horizon]
+                sym_pred_stack = torch.cat(sym_preds, dim=1)  # [B, horizon, 8]
+                sym_pred_classes = sym_pred_stack.argmax(dim=-1)  # [B, horizon]
+                sym_acc_h = float((sym_pred_classes == sym_target_slice).float().mean().item())
+                if horizon == 16:
+                    sym_acc_16 = sym_acc_h
+                elif horizon == 64:
+                    sym_acc_64 = sym_acc_h
+            # Compute SenseWorld perceptual audio/visual fidelity at H=16
+            if sense_targets is not None and horizon == 16 and len(sense_preds) == horizon and (1 + horizon) <= sense_targets.shape[1]:
+                sense_target_slice = sense_targets[eval_idx[:n_eval], 1 : 1 + horizon, :].to(device)  # [B, 16, 8]
+                sense_pred_stack = torch.cat(sense_preds, dim=1)  # [B, 16, 8]
+                sense_mse_16 = float(F.mse_loss(sense_pred_stack, sense_target_slice).item())
+                sense_cos_16 = float(F.cosine_similarity(
+                    sense_pred_stack.reshape(-1, 8), sense_target_slice.reshape(-1, 8), dim=-1
+                ).mean().item())
             # seq_len=68 means indices 64 and 65 exist; use horizon if available, else clamp
             target_idx = min(horizon, eval_obs.shape[1] - 1)
             target = eval_obs[:n_eval, target_idx:target_idx + 1, :]
@@ -909,19 +1066,21 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         act_true = eval_acts[:n_ctrl, 0]
         act_wrong = (act_true + 1) % N_ACTIONS
         target_next = eval_obs[:n_ctrl, 1:2, :]
-        mse_correct = float(F.mse_loss(model.predict_next(s0, act_true), target_next).item())
-        mse_wrong = float(F.mse_loss(model.predict_next(s0, act_wrong), target_next).item())
+        _pred_correct, _, _ = model.predict_next(s0, act_true, sense_active=False)
+        _pred_wrong, _, _ = model.predict_next(s0, act_wrong, sense_active=False)
+        mse_correct = float(F.mse_loss(_pred_correct, target_next).item())
+        mse_wrong = float(F.mse_loss(_pred_wrong, target_next).item())
         action_controllability_delta = mse_wrong - mse_correct
 
         # Latent collapse std (batched B=8 verifies multi-batch predict_next too!)
-        sample_out = model.predict_next(eval_obs[:min(8, eval_obs.shape[0]), :1, :], eval_acts[:min(8, eval_obs.shape[0]), 0])
+        sample_out, _, _ = model.predict_next(eval_obs[:min(8, eval_obs.shape[0]), :1, :], eval_acts[:min(8, eval_obs.shape[0]), 0], sense_active=eval_sense_active)
         latent_collapse_std = float(sample_out.std().item())
 
         # Interactive FPS (1-step closed-loop latency on B=1)
         s_fps = eval_obs[:1, :1, :]
         a_fps = eval_acts[:1, 0]
         for _ in range(4):
-            s_fps = model.predict_next(s_fps, a_fps)
+            s_fps, _, _ = model.predict_next(s_fps, a_fps, sense_active=eval_sense_active)
         if device.startswith("cuda"):
             torch.cuda.synchronize()
         n_fps_steps = 50
@@ -929,7 +1088,7 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         s_fps = eval_obs[:1, :1, :]
         for t_step in range(n_fps_steps):
             a_fps = eval_acts[:1, t_step % eval_acts.shape[1]]
-            s_fps = model.predict_next(s_fps, a_fps)
+            s_fps, _, _ = model.predict_next(s_fps, a_fps, sense_active=eval_sense_active)
         if device.startswith("cuda"):
             torch.cuda.synchronize()
         fps_elapsed = time.perf_counter() - fps_start
@@ -940,19 +1099,38 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         else:
             peak_vram_mib = 0.0
 
-    all_finite = all(
-        math.isfinite(v)
-        for v in (
-            rollout_mse.get(1, float("nan")),
-            rollout_mse.get(4, float("nan")),
-            rollout_mse.get(16, float("nan")),
-            rollout_mse.get(64, float("nan")),
-            rollout_cos_16,
-            rollout_cos_64,
-            action_controllability_delta,
-            latent_collapse_std,
-        )
-    )
+    _finite_vals = [
+        rollout_mse.get(1, float("nan")),
+        rollout_mse.get(4, float("nan")),
+        rollout_mse.get(16, float("nan")),
+        rollout_mse.get(64, float("nan")),
+        rollout_cos_16,
+        rollout_cos_64,
+        action_controllability_delta,
+        latent_collapse_std,
+    ]
+    if sym_acc_16 is not None:
+        _finite_vals.append(sym_acc_16)
+    if sym_acc_64 is not None:
+        _finite_vals.append(sym_acc_64)
+    if sense_mse_16 is not None:
+        _finite_vals.append(sense_mse_16)
+    if sense_cos_16 is not None:
+        _finite_vals.append(sense_cos_16)
+    all_finite = all(math.isfinite(v) for v in _finite_vals)
+
+    omni_extras: dict[str, Any] = {}
+    if sym_targets is not None:
+        omni_extras["sym_acc_16"] = sym_acc_16
+        omni_extras["sym_acc_64"] = sym_acc_64
+    if sense_targets is not None:
+        omni_extras["sense_audio_mse_16"] = sense_mse_16
+        omni_extras["sense_audio_cos_16"] = sense_cos_16
+    if sym_acc_16 is not None and sense_mse_16 is not None:
+        dyn_s = 1.0 / (1.0 + max(0.0, rollout_mse.get(16, 10.0)))
+        dyn64_s = 1.0 / (1.0 + max(0.0, rollout_mse.get(64, 10.0)))
+        sense_s = 1.0 / (1.0 + max(0.0, sense_mse_16))
+        omni_extras["omni_score"] = round(0.35 * dyn_s + 0.25 * dyn64_s + 0.20 * sym_acc_16 + 0.20 * sense_s, 4)
 
     return {
         "name": spec.name,
@@ -971,21 +1149,28 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         "peak_vram_mib": peak_vram_mib,
         "wall_s": wall_s,
         "wrong_acc": 0.0 if all_finite else 1.0,
+        **omni_extras,
     }
 
 
 # ── TrainBench mode ───────────────────────────────────────────────────────────
 def run_train_bench(preset_name: str, profile: dict, device: str, seed: int,
-                    regime: str = "deterministic") -> list[dict]:
+                    regime: str = "deterministic",
+                    sym_targets: "torch.Tensor | None" = None,
+                    sense_targets: "torch.Tensor | None" = None) -> list[dict]:
     """Compare training algorithms on the same backbone."""
     base_spec = WORLD_PRESETS.get(preset_name, WORLD_PRESETS["oasis_dit_df"])
     objectives = ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"]
 
-    obs, acts = generate_dataset(seed=seed, regime=regime)
+    obs, acts, sym_tb, sense_tb = generate_dataset(seed=seed, regime=regime)
+    if sym_targets is not None:
+        sym_tb = sym_targets
+    if sense_targets is not None:
+        sense_tb = sense_targets
     results = []
     for obj in objectives:
         spec = dataclasses.replace(base_spec, name=f"{base_spec.name}_{obj}", objective=obj)
-        r = train_world_model(spec, profile, device, obs, acts, seed=seed)
+        r = train_world_model(spec, profile, device, obs, acts, sym_targets=sym_tb, sense_targets=sense_tb, seed=seed)
         results.append(r)
 
     # Also test with/without context_noise_aug and rollout_train_steps
@@ -997,7 +1182,7 @@ def run_train_bench(preset_name: str, profile: dict, device: str, seed: int,
                 context_noise_aug=noise,
                 rollout_train_steps=rts,
             )
-            r = train_world_model(spec, profile, device, obs, acts, seed=seed)
+            r = train_world_model(spec, profile, device, obs, acts, sym_targets=sym_tb, sense_targets=sense_tb, seed=seed)
             results.append(r)
 
     # Rank by rollout_mse_16
@@ -1007,14 +1192,20 @@ def run_train_bench(preset_name: str, profile: dict, device: str, seed: int,
 
 # ── Ablation ──────────────────────────────────────────────────────────────────
 def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
-                 regime: str = "deterministic") -> list[dict]:
+                 regime: str = "deterministic",
+                 sym_targets: "torch.Tensor | None" = None,
+                 sense_targets: "torch.Tensor | None" = None) -> list[dict]:
     """1-factor ablation: toggle each field off individually."""
     base = WORLD_PRESETS[preset_name]
-    obs, acts = generate_dataset(seed=seed, regime=regime)
+    obs, acts, sym_abl, sense_abl = generate_dataset(seed=seed, regime=regime)
+    if sym_targets is not None:
+        sym_abl = sym_targets
+    if sense_targets is not None:
+        sense_abl = sense_targets
     results = []
 
     # Baseline
-    r = train_world_model(base, profile, device, obs, acts, seed=seed)
+    r = train_world_model(base, profile, device, obs, acts, sym_targets=sym_abl, sense_targets=sense_abl, seed=seed)
     results.append(r)
 
     # Ablate each toggle
@@ -1031,7 +1222,7 @@ def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
         current = getattr(base, field)
         if current != ablated_val:
             spec = dataclasses.replace(base, name=f"{base.name}_ablate_{field}", **{field: ablated_val})
-            r = train_world_model(spec, profile, device, obs, acts, seed=seed)
+            r = train_world_model(spec, profile, device, obs, acts, sym_targets=sym_abl, sense_targets=sense_abl, seed=seed)
             results.append(r)
 
     # Ablate objective alternatives
@@ -1039,7 +1230,7 @@ def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
     for alt in alt_objectives:
         if alt != base.objective:
             spec = dataclasses.replace(base, name=f"{base.name}_obj_{alt}", objective=alt)
-            r = train_world_model(spec, profile, device, obs, acts, seed=seed)
+            r = train_world_model(spec, profile, device, obs, acts, sym_targets=sym_abl, sense_targets=sense_abl, seed=seed)
             results.append(r)
 
     results.sort(key=lambda x: x["rollout_mse_16"])
@@ -1048,14 +1239,20 @@ def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
 
 # ── Evolutionary search ───────────────────────────────────────────────────────
 def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
-               regime: str = "deterministic") -> list[dict]:
+               regime: str = "deterministic",
+               sym_targets: "torch.Tensor | None" = None,
+               sense_targets: "torch.Tensor | None" = None) -> list[dict]:
     """Evolutionary search over toggle space.
 
     Fix (Track C): rng is created once outside all loops so every survivor gets
     a unique mutation.  seen_sigs is global across generations so evolved candidates
     are strictly novel (never re-evaluating already-evaluated signatures).
     """
-    obs, acts = generate_dataset(seed=seed, regime=regime)
+    obs, acts, sym_evo, sense_evo = generate_dataset(seed=seed, regime=regime)
+    if sym_targets is not None:
+        sym_evo = sym_targets
+    if sense_targets is not None:
+        sense_evo = sense_targets
 
     # Start with all presets as initial population
     population = list(WORLD_PRESETS.values())
@@ -1083,7 +1280,7 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
         gen_results = []
         gen_specs = []
         for spec in population:
-            r = train_world_model(spec, profile, device, obs, acts, seed=seed + gen)
+            r = train_world_model(spec, profile, device, obs, acts, sym_targets=sym_evo, sense_targets=sense_evo, seed=seed + gen)
             gen_results.append(r)
             gen_specs.append(spec)
 
@@ -1139,15 +1336,32 @@ def render_leaderboard_md(rows: list[dict], meta: dict) -> str:
         "| Rank | Name | Category | Params | MSE@1 | MSE@4 | MSE@16 | MSE@64 | Cos@16 | Cos@64 | CtrlΔ | FPS | VRAM MiB | Wall s |",
         "|------|------|----------|--------|-------|-------|--------|--------|--------|--------|-------|-----|----------|--------|",
     ]
+    is_omniworld = regime_label == "omniworld"
+    if is_omniworld:
+        lines[-2] = "| Rank | Name | Category | Params | MSE@1 | MSE@4 | MSE@16 | MSE@64 | Cos@16 | Cos@64 | CtrlΔ | Sym@16 | Sym@64 | SenseMSE@16 | SenseCos@16 | OmniScore | FPS | Wall s |"
+        lines[-1] = "|------|------|----------|--------|-------|-------|--------|--------|--------|--------|-------|--------|--------|-------------|-------------|-----------|-----|--------|"
     for i, r in enumerate(rows, 1):
-        lines.append(
-            f"| {i} | {r['name']} | {r['category']} | {r['total_params']:,} "
-            f"| {r['rollout_mse_1']:.4f} | {r['rollout_mse_4']:.4f} | {r['rollout_mse_16']:.4f} "
-            f"| {r['rollout_mse_64']:.4f} "
-            f"| {r['rollout_cos_16']:.4f} | {r.get('rollout_cos_64', 0.0):.4f} "
-            f"| {r['action_controllability_delta']:.4f} "
-            f"| {r['interactive_fps']:.1f} | {r['peak_vram_mib']:.0f} | {r['wall_s']:.2f} |"
-        )
+        if is_omniworld:
+            lines.append(
+                f"| {i} | {r['name']} | {r['category']} | {r['total_params']:,} "
+                f"| {r['rollout_mse_1']:.4f} | {r['rollout_mse_4']:.4f} | {r['rollout_mse_16']:.4f} "
+                f"| {r['rollout_mse_64']:.4f} "
+                f"| {r['rollout_cos_16']:.4f} | {r.get('rollout_cos_64', 0.0):.4f} "
+                f"| {r['action_controllability_delta']:.4f} "
+                f"| {r.get('sym_acc_16', 0.0):.4f} | {r.get('sym_acc_64', 0.0):.4f} "
+                f"| {r.get('sense_audio_mse_16', 0.0):.4f} | {r.get('sense_audio_cos_16', 0.0):.4f} "
+                f"| {r.get('omni_score', 0.0):.4f} "
+                f"| {r['interactive_fps']:.1f} | {r['wall_s']:.2f} |"
+            )
+        else:
+            lines.append(
+                f"| {i} | {r['name']} | {r['category']} | {r['total_params']:,} "
+                f"| {r['rollout_mse_1']:.4f} | {r['rollout_mse_4']:.4f} | {r['rollout_mse_16']:.4f} "
+                f"| {r['rollout_mse_64']:.4f} "
+                f"| {r['rollout_cos_16']:.4f} | {r.get('rollout_cos_64', 0.0):.4f} "
+                f"| {r['action_controllability_delta']:.4f} "
+                f"| {r['interactive_fps']:.1f} | {r['peak_vram_mib']:.0f} | {r['wall_s']:.2f} |"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -1169,7 +1383,7 @@ def _run_bench_for_regime(
     else:
         arch_names = [n.strip() for n in archs_arg.split(",") if n.strip()]
 
-    obs, acts = generate_dataset(seed=args.seed, regime=regime)
+    obs, acts, sym_targets, sense_targets = generate_dataset(seed=args.seed, regime=regime)
     all_sections: list[dict] = []
 
     if run_archs_section:
@@ -1179,7 +1393,7 @@ def _run_bench_for_regime(
                 print(f"WARNING: unknown preset {name!r}, skipping", flush=True)
                 continue
             spec = WORLD_PRESETS[name]
-            r = train_world_model(spec, profile, device, obs, acts, seed=args.seed)
+            r = train_world_model(spec, profile, device, obs, acts, sym_targets=sym_targets, sense_targets=sense_targets, seed=args.seed)
             arch_results.append(r)
         arch_results.sort(key=lambda x: x["rollout_mse_16"])
         for r in arch_results:
@@ -1189,7 +1403,7 @@ def _run_bench_for_regime(
         print(f"[{regime}] archs: {len(arch_results)} architectures benchmarked", flush=True)
 
     if args.ablate:
-        abl_results = run_ablation(args.ablate, profile, device, args.seed, regime=regime)
+        abl_results = run_ablation(args.ablate, profile, device, args.seed, regime=regime, sym_targets=sym_targets, sense_targets=sense_targets)
         for r in abl_results:
             r["section"] = "ablate"
             r["regime"] = regime
@@ -1197,7 +1411,7 @@ def _run_bench_for_regime(
         print(f"[{regime}] ablate: {len(abl_results)} variants for {args.ablate!r}", flush=True)
 
     if args.evolve:
-        evo_results = run_evolve(profile, device, args.seed, args.evolve_budget, regime=regime)
+        evo_results = run_evolve(profile, device, args.seed, args.evolve_budget, regime=regime, sym_targets=sym_targets, sense_targets=sense_targets)
         for r in evo_results:
             r["section"] = "evolve"
             r["regime"] = regime
@@ -1205,7 +1419,7 @@ def _run_bench_for_regime(
         print(f"[{regime}] evolve: {len(evo_results)} evolved candidates", flush=True)
 
     if args.train_bench:
-        tb_results = run_train_bench("oasis_dit_df", profile, device, args.seed, regime=regime)
+        tb_results = run_train_bench("oasis_dit_df", profile, device, args.seed, regime=regime, sym_targets=sym_targets, sense_targets=sense_targets)
         for r in tb_results:
             r["section"] = "train_bench"
             r["regime"] = regime
@@ -1225,9 +1439,9 @@ def main() -> int:
     parser.add_argument("--evolve", action="store_true", help="Evolutionary search")
     parser.add_argument("--evolve-budget", type=int, default=6)
     parser.add_argument("--train-bench", action="store_true", help="Training algorithm comparison")
-    parser.add_argument("--regime", choices=["deterministic", "stochastic", "both"],
+    parser.add_argument("--regime", choices=["deterministic", "stochastic", "omniworld", "both"],
                         default="deterministic",
-                        help="Dataset regime: deterministic physics, stochastic (gusts+slip+occlusion), or both")
+                        help="Dataset regime: deterministic physics, stochastic (gusts+slip+occlusion), omniworld (stochastic+symbolic), or both")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", type=str, default=str(DEFAULT_TELEMETRY_DIR))
     parser.add_argument("--write", action="store_true", help="Write leaderboard files")
@@ -1241,7 +1455,7 @@ def main() -> int:
     profile = PROFILES[args.profile]
     out_dir = Path(args.out_dir)
 
-    regimes = ["deterministic", "stochastic"] if args.regime == "both" else [args.regime]
+    regimes = ["deterministic", "stochastic", "omniworld"] if args.regime == "both" else [args.regime]
 
     all_results_by_regime: dict[str, list[dict]] = {}
 
@@ -1311,7 +1525,7 @@ def _run_self_test() -> int:
     device = "cpu"
 
     # 3a) Deterministic regime dataset
-    obs_det, acts_det = generate_dataset(seed=7, regime="deterministic")
+    obs_det, acts_det, _sym_det, _sense_det = generate_dataset(seed=7, regime="deterministic")
     assert obs_det.shape[-1] == 16, f"Expected obs_dim=16, got {obs_det.shape[-1]}"
     assert obs_det.shape[1] == 68, f"Expected seq_len=68, got {obs_det.shape[1]}"
 
@@ -1329,7 +1543,7 @@ def _run_self_test() -> int:
         print(f"  [PASS] {arch_name} [det]: mse16={r['rollout_mse_16']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
 
     # 3b) Stochastic regime: generate_dataset + one smoke run per preset
-    obs_sto, acts_sto = generate_dataset(seed=7, regime="stochastic")
+    obs_sto, acts_sto, _sym_sto, _sense_sto = generate_dataset(seed=7, regime="stochastic")
     assert obs_sto.shape[1] == 68, f"Stochastic seq_len != 68"
     # Stochastic dataset must differ from deterministic (process noise applied)
     assert not torch.allclose(obs_det, obs_sto), "Stochastic dataset identical to deterministic"
@@ -1400,11 +1614,27 @@ def _run_self_test() -> int:
     with torch.no_grad():
         st = obs_sto[:8, :1, :]
         for t_step in range(64):
-            st = m_hyb.predict_next(st, acts_sto[:8, t_step % acts_sto.shape[1]])
+            st, _, _ = m_hyb.predict_next(st, acts_sto[:8, t_step % acts_sto.shape[1]], sense_active=False)
         assert torch.isfinite(st).all(), "rssm_gdn_hybrid H=64 stochastic rollout diverged (non-finite)"
         assert float(st.abs().max()) < 1e3, f"rssm_gdn_hybrid H=64 rollout unbounded: {float(st.abs().max())}"
         assert float(st.std()) > 0.0, "rssm_gdn_hybrid H=64 rollout collapsed (std == 0)"
     print("  [PASS] use_factor_moe + rssm_gdn_hybrid: MoE installed, H=64 bounded on stochastic", flush=True)
+
+    # 3c) OmniWorld 3-pillar regime (SymWorld + DynWorld + SenseWorld) end-to-end smoke
+    obs_om, acts_om, sym_om, sense_om = generate_dataset(n_trajectories=40, seed=7, regime="omniworld")
+    assert sym_om is not None and sym_om.shape == (40, 68), f"Bad sym_om shape: {getattr(sym_om, 'shape', None)}"
+    assert sense_om is not None and sense_om.shape == (40, 68, 8), f"Bad sense_om shape: {getattr(sense_om, 'shape', None)}"
+    for arch_name in ("oasis_dit_df", "dreamer_rssm", "cere_omniworld_moe"):
+        spec = WORLD_PRESETS[arch_name]
+        r_om = train_world_model(spec, profile, device, obs_om, acts_om, sym_targets=sym_om, sense_targets=sense_om, seed=7)
+        assert r_om["wrong_acc"] == 0.0, f"{arch_name} [omniworld] wrong_acc != 0: {r_om}"
+        assert 0.0 <= r_om["sym_acc_16"] <= 1.0 and 0.0 <= r_om["sym_acc_64"] <= 1.0
+        assert math.isfinite(r_om["sense_audio_mse_16"]) and math.isfinite(r_om["sense_audio_cos_16"])
+        assert math.isfinite(r_om["omni_score"])
+    m_om = WorldModel(WORLD_PRESETS["cere_omniworld_moe"], d_model=32, n_layers=2, d_ff=64)
+    _o_byp, _sym_byp, _sense_byp = m_om.predict_next(obs_om[:4, :1, :], acts_om[:4, 0], sense_active=False)
+    assert _sense_byp is None, "Expected None sense_pred when sense_active=False (Identity Zero-Expert bypass)"
+    print("  [PASS] omniworld 3-pillar regime (SymWorld+DynWorld+SenseWorld) + Zero-Expert bypass", flush=True)
 
     # 4) --ablate works
     abl_results = run_ablation("oasis_dit_df", profile, device, seed=7, regime="deterministic")
@@ -1418,8 +1648,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 8, f"Expected 8 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (8 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 9, f"Expected 9 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (9 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
