@@ -1574,6 +1574,45 @@ impl X86Asm {
         self.emit(&[rex, 0x0F, 0xAF, modrm]);
     }
 
+    /// `imul dst, src, imm32` (uses 8-bit form `0x6B` when `imm` fits in `i8`, else `0x69`).
+    pub fn imul_r64_r64_imm32(&mut self, dst: Reg64, src: Reg64, imm: i32) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | ((s >> 3) & 1);
+        let modrm = 0xC0 | ((d & 7) << 3) | (s & 7);
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(&[rex, 0x6B, modrm, i8v as u8]);
+        } else {
+            self.emit(&[rex, 0x69, modrm]);
+            self.emit_i32(imm);
+        }
+    }
+
+    /// `lea dst, [base + disp]` (handles RSP/R12 SIB and RBP/R13 disp8 encodings cleanly).
+    pub fn lea_r64_base_disp(&mut self, dst: Reg64, base: Reg64, disp: i32) {
+        if disp == 0 {
+            self.mov_r64_r64(dst, base);
+            return;
+        }
+        let d = dst as u8;
+        let b = base as u8;
+        let rex = 0x48 | (((d >> 3) & 1) << 2) | ((b >> 3) & 1);
+        let needs_sib = (b & 7) == 4; // RSP / R12
+        if let Ok(d8) = i8::try_from(disp) {
+            self.emit(&[rex, 0x8D, 0x40 | ((d & 7) << 3) | (b & 7)]);
+            if needs_sib {
+                self.emit(&[0x24]);
+            }
+            self.emit(&[d8 as u8]);
+        } else {
+            self.emit(&[rex, 0x8D, 0x80 | ((d & 7) << 3) | (b & 7)]);
+            if needs_sib {
+                self.emit(&[0x24]);
+            }
+            self.emit_i32(disp);
+        }
+    }
+
     /// `cmovcc dst, src` (`cc`: 0x44=E, 0x45=NE, 0x4C=L, 0x4E=LE, 0x4F=G, 0x4D=GE).
     pub fn cmovcc_r64_r64(&mut self, cc: u8, dst: Reg64, src: Reg64) {
         let d = dst as u8;
@@ -2712,6 +2751,46 @@ fn plan_register_allocations(
     let min_weight = if is_leaf { 1 } else { 2 };
     let mut plan: HashMap<String, LocalLoc> = HashMap::new();
     if is_leaf {
+        // Fast path for pure single-return integer leaf functions (2..=6 int params, no Div/Mod/dynamic-shift/Index):
+        // Pin params directly to their incoming SysV ABI registers (Rdi, Rsi, Rdx, R10 for param 3 so Rcx stays scratch, R8, R9)
+        // so zero callee-saved registers are touched and 5/6 params need zero copy moves.
+        fn expr_needs_rdx_rcx_or_mem(e: &Expr) -> bool {
+            match e {
+                Expr::Index { .. } | Expr::Call { .. } => true,
+                Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => expr_needs_rdx_rcx_or_mem(expr),
+                Expr::Select { cond, then_expr, else_expr } => {
+                    expr_needs_rdx_rcx_or_mem(cond)
+                        || expr_needs_rdx_rcx_or_mem(then_expr)
+                        || expr_needs_rdx_rcx_or_mem(else_expr)
+                }
+                Expr::BinOp { op, lhs, rhs } => {
+                    matches!(op, BinOp::Div | BinOp::Mod)
+                        || (matches!(op, BinOp::Shl | BinOp::Shr) && !matches!(rhs.as_ref(), Expr::IntLit { .. }))
+                        || expr_needs_rdx_rcx_or_mem(lhs)
+                        || expr_needs_rdx_rcx_or_mem(rhs)
+                }
+                _ => false,
+            }
+        }
+        let pure_single_ret_leaf = func.body.len() == 1
+            && flt_param_count == 0
+            && (2..=6).contains(&int_param_count)
+            && matches!(&func.body[0], Stmt::Return { value: Some(v) } if !expr_needs_rdx_rcx_or_mem(v));
+        if pure_single_ret_leaf {
+            const LEAF_PARAM_REGS: [Reg64; 6] = [
+                Reg64::Rdi,
+                Reg64::Rsi,
+                Reg64::Rdx,
+                Reg64::R10,
+                Reg64::R8,
+                Reg64::R9,
+            ];
+            for (i, p) in func.params.iter().enumerate() {
+                plan.insert(p.name.clone(), LocalLoc::Reg(LEAF_PARAM_REGS[i]));
+            }
+            return (plan, is_leaf);
+        }
+
         // Avoid assigning caller-saved R8/R9 if incoming args arrive in R8/R9 (int_param_count >= 5/6)
         let int_pool: Vec<Reg64> = LEAF_INT_POOL
             .iter()
@@ -2828,6 +2907,7 @@ struct FnCompiler<'a> {
     free_temp_slots: Vec<i32>,
     has_stack_args: bool,
     is_leaf: bool,
+    scratch_save_used: bool,
     barrett_divisors: HashMap<String, (Reg64, i32)>,
     loops: Vec<LoopCtx>,
     ret_type: PolyType,
@@ -3502,6 +3582,41 @@ impl<'a> FnCompiler<'a> {
                         }
                         BinOp::Ge => {
                             self.asm.ucomisd_xmm(xl, xr);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x82));
+                        }
+                        _ => {}
+                    }
+                } else if self.local_float_xmm(rhs).is_some()
+                    || matches!(rhs.as_ref(), Expr::FloatLit { .. })
+                {
+                    let lt = self.compile_expr(lhs)?;
+                    if !lt.is_float() {
+                        self.asm.cvtsi2sd_xmm0_rax();
+                    }
+                    let xr = if let Some(xr) = self.local_float_xmm(rhs) {
+                        xr
+                    } else if let Expr::FloatLit { value: fv } = rhs.as_ref() {
+                        self.asm.mov_r64_imm64(Reg64::Rax, fv.to_bits());
+                        self.asm.movq_xmm_rax(1);
+                        1
+                    } else {
+                        unreachable!()
+                    };
+                    match op {
+                        BinOp::Lt => {
+                            self.asm.ucomisd_xmm(xr, 0);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x86));
+                        }
+                        BinOp::Le => {
+                            self.asm.ucomisd_xmm(xr, 0);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x82));
+                        }
+                        BinOp::Gt => {
+                            self.asm.ucomisd_xmm(0, xr);
+                            return Ok(self.asm.jcc_rel32_placeholder(0x86));
+                        }
+                        BinOp::Ge => {
+                            self.asm.ucomisd_xmm(0, xr);
                             return Ok(self.asm.jcc_rel32_placeholder(0x82));
                         }
                         _ => {}
@@ -7203,13 +7318,69 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
 
-                // Pass 3: Zero-spill fast path for float `lhs OP xmm_rhs` (and `a[i] OP b[i]`)!
+                // Pass 3: Zero-spill fast path for float `lhs OP xmm_rhs` / `lhs OP FloatLit` (and `a[i] OP b[i]`)!
                 if let Some(xr) = self.local_float_xmm(rhs) {
                     let lt = self.compile_expr(lhs)?;
                     if !lt.is_float() {
                         self.asm.cvtsi2sd_xmm0_rax();
                     }
                     return self.emit_float_binop_xmm0_xmm(*op, xr);
+                }
+                if let Expr::FloatLit { value: fv } = rhs.as_ref() {
+                    let lt = self.compile_expr(lhs)?;
+                    if !lt.is_float() {
+                        self.asm.cvtsi2sd_xmm0_rax();
+                    }
+                    self.asm.mov_r64_imm64(Reg64::Rax, fv.to_bits());
+                    self.asm.movq_xmm_rax(1);
+                    return self.emit_float_binop_xmm0_xmm(*op, 1);
+                }
+                // Zero-spill integer fast path: `lhs OP (var_reg * imm32)` (e.g. `a*3 + b*5 + c*7`)
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::BitXor | BinOp::BitOr | BinOp::BitAnd
+                ) && !self.expr_may_be_float(lhs)
+                {
+                    if let Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: ml,
+                        rhs: mr,
+                    } = rhs.as_ref()
+                    {
+                        let reg_mul: Option<(Reg64, i32)> =
+                            if let (Some(vr), Expr::IntLit { value: k }) =
+                                (self.local_int_reg(ml), mr.as_ref())
+                            {
+                                i32::try_from(*k).ok().map(|k32| (vr, k32))
+                            } else if let (Expr::IntLit { value: k }, Some(vr)) =
+                                (ml.as_ref(), self.local_int_reg(mr))
+                            {
+                                i32::try_from(*k).ok().map(|k32| (vr, k32))
+                            } else {
+                                None
+                            };
+                        if let Some((vr, k32)) = reg_mul {
+                            let lt = self.compile_expr(lhs)?;
+                            if lt.is_float() {
+                                return Err(PolyglotError::CodegenError(
+                                    "internal float/int mismatch in mul-rhs fastpath".into(),
+                                ));
+                            }
+                            match k32 {
+                                0 => self.asm.mov_r64_imm64(Reg64::Rcx, 0),
+                                1 => self.asm.mov_r64_r64(Reg64::Rcx, vr),
+                                3 => self.asm.lea_r64_sib_disp(Reg64::Rcx, vr, vr, 1, 0),
+                                5 => self.asm.lea_r64_sib_disp(Reg64::Rcx, vr, vr, 2, 0),
+                                9 => self.asm.lea_r64_sib_disp(Reg64::Rcx, vr, vr, 3, 0),
+                                k if k > 0 && (k & (k - 1)) == 0 => {
+                                    self.asm.mov_r64_r64(Reg64::Rcx, vr);
+                                    self.asm.shift_r64_imm8(4, Reg64::Rcx, k.trailing_zeros() as u8);
+                                }
+                                k => self.asm.imul_r64_r64_imm32(Reg64::Rcx, vr, k),
+                            }
+                            return self.emit_int_binop_rax_rcx(*op);
+                        }
+                    }
                 }
                 if let Expr::Index { base, index } = rhs.as_ref() {
                     if let (Some(rb), Some(ri)) =
@@ -7246,6 +7417,32 @@ impl<'a> FnCompiler<'a> {
                             }
                             return self.emit_int_binop_rax_rcx(*op);
                         }
+                    }
+                }
+
+                // Leaf zero-spill scratch-reg path for compound integer BinOp when R11 is free!
+                let r11_free = self.is_leaf
+                    && !self.scratch_save_used
+                    && !self.locals.values().any(|(loc, _)| matches!(*loc, LocalLoc::Reg(Reg64::R11)))
+                    && !self.reg_plan.values().any(|loc| matches!(*loc, LocalLoc::Reg(Reg64::R11)));
+                if r11_free && !self.expr_may_be_float(lhs) && !self.expr_may_be_float(rhs) {
+                    let lt = self.compile_expr(lhs)?;
+                    if !lt.is_float() {
+                        self.scratch_save_used = true;
+                        self.asm.mov_r64_r64(Reg64::R11, Reg64::Rax);
+                        let rt_res = self.compile_expr(rhs);
+                        self.scratch_save_used = false;
+                        let rt = rt_res?;
+                        if !rt.is_float() {
+                            self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
+                            self.asm.mov_r64_r64(Reg64::Rax, Reg64::R11);
+                            return self.emit_int_binop_rax_rcx(*op);
+                        }
+                        // Fallback if rhs surprisingly turned out float
+                        self.asm.movapd_xmm(1, 0);
+                        self.asm.mov_r64_r64(Reg64::Rax, Reg64::R11);
+                        self.asm.cvtsi2sd_xmm0_rax();
+                        return self.emit_float_binop_xmm0_xmm(*op, 1);
                     }
                 }
 
@@ -7403,6 +7600,77 @@ impl<'a> FnCompiler<'a> {
                         self.asm.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
                     }
                 } else if !args.is_empty() {
+                    // Pass 4: Zero-spill direct multi-arg integer call fast path (2..=6 I64/ptr args).
+                    // Because every source register is callee-saved, writing directly to ARG_INT_REGS[0..6]
+                    // can never clobber any subsequent argument's source register.
+                    let direct_int_ok = args.len() <= 6
+                        && param_tys
+                            .iter()
+                            .all(|t| !t.is_float() && !matches!(t, PolyType::I32 | PolyType::U32))
+                        && args.iter().all(|a| match a {
+                            Expr::IntLit { .. } => true,
+                            Expr::Var { .. } => self
+                                .local_int_reg(a)
+                                .map_or(false, is_callee_saved),
+                            Expr::BinOp { op, lhs, rhs } => {
+                                matches!(
+                                    op,
+                                    BinOp::Add
+                                        | BinOp::Sub
+                                        | BinOp::BitAnd
+                                        | BinOp::BitOr
+                                        | BinOp::BitXor
+                                ) && self.local_int_reg(lhs).map_or(false, is_callee_saved)
+                                    && matches!(rhs.as_ref(), Expr::IntLit { value: k } if i32::try_from(*k).is_ok())
+                            }
+                            _ => false,
+                        });
+                    if direct_int_ok {
+                        for (i, arg) in args.iter().enumerate() {
+                            let dst = ARG_INT_REGS[i];
+                            match arg {
+                                Expr::IntLit { value } => {
+                                    self.asm.mov_r64_imm64(dst, *value as u64);
+                                }
+                                Expr::Var { .. } => {
+                                    let src = self.local_int_reg(arg).unwrap();
+                                    self.asm.mov_r64_r64(dst, src);
+                                }
+                                Expr::BinOp { op, lhs, rhs } => {
+                                    let src = self.local_int_reg(lhs).unwrap();
+                                    let Expr::IntLit { value: k } = rhs.as_ref() else {
+                                        unreachable!()
+                                    };
+                                    let k32 = *k as i32;
+                                    match op {
+                                        BinOp::Add => self.asm.lea_r64_base_disp(dst, src, k32),
+                                        BinOp::Sub => {
+                                            if let Some(neg) = k32.checked_neg() {
+                                                self.asm.lea_r64_base_disp(dst, src, neg);
+                                            } else {
+                                                self.asm.mov_r64_r64(dst, src);
+                                                self.asm.sub_r64_imm32(dst, k32);
+                                            }
+                                        }
+                                        BinOp::BitAnd => {
+                                            self.asm.mov_r64_r64(dst, src);
+                                            self.asm.alu_r64_imm32(4, dst, k32);
+                                        }
+                                        BinOp::BitOr => {
+                                            self.asm.mov_r64_r64(dst, src);
+                                            self.asm.alu_r64_imm32(1, dst, k32);
+                                        }
+                                        BinOp::BitXor => {
+                                            self.asm.mov_r64_r64(dst, src);
+                                            self.asm.alu_r64_imm32(6, dst, k32);
+                                        }
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    } else {
                     let mut arg_slots: Vec<(i32, PolyType)> = Vec::with_capacity(args.len());
                     for (arg, &pty) in args.iter().zip(param_tys.iter()) {
                         let got = self.compile_expr(arg)?;
@@ -7438,6 +7706,7 @@ impl<'a> FnCompiler<'a> {
                     }
                     for &(slot, _) in arg_slots.iter().rev() {
                         self.free_temp_slot(slot);
+                    }
                     }
                 }
 
@@ -7674,6 +7943,7 @@ pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact
             free_temp_slots: Vec::new(),
             has_stack_args: false,
             is_leaf,
+            scratch_save_used: false,
             barrett_divisors: HashMap::new(),
             loops: Vec::new(),
             ret_type: f.ret_type,
@@ -8689,6 +8959,142 @@ def licm_check(n: int, a: int, b: int) -> int:
                     ref_inplace[idx]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_zero_llvm_leaf_6arg_frameless_and_nan_safe_float_lit_branch() {
+        use crate::ir::{Param, SourceLang};
+        let mut m = PolyModule::new("leaf_6arg_and_f64_branch");
+        // 6-arg pure leaf function (identical shape to MetalBench multi-fn-abi-10m)
+        m.functions.push(PolyFunction {
+            name: "poly6".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::I64),
+                Param::new("b", PolyType::I64),
+                Param::new("c", PolyType::I64),
+                Param::new("d", PolyType::I64),
+                Param::new("e", PolyType::I64),
+                Param::new("f", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::bin(
+                    BinOp::BitXor,
+                    Expr::bin(
+                        BinOp::Add,
+                        Expr::bin(
+                            BinOp::Add,
+                            Expr::bin(BinOp::Mul, Expr::var("a"), Expr::int(3)),
+                            Expr::bin(BinOp::Mul, Expr::var("b"), Expr::int(5)),
+                        ),
+                        Expr::bin(BinOp::Mul, Expr::var("c"), Expr::int(7)),
+                    ),
+                    Expr::bin(
+                        BinOp::Add,
+                        Expr::bin(
+                            BinOp::Add,
+                            Expr::bin(BinOp::Mul, Expr::var("d"), Expr::int(11)),
+                            Expr::bin(BinOp::Mul, Expr::var("e"), Expr::int(13)),
+                        ),
+                        Expr::bin(BinOp::Mul, Expr::var("f"), Expr::int(17)),
+                    ),
+                )),
+            }],
+        });
+        // Caller calling poly6(i, i+1, i+2, i+3, i+4, s & 255) in a loop
+        m.functions.push(PolyFunction {
+            name: "run_poly6".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::int(0) },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::int(0),
+                    end: Expr::var("n"),
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::bin(
+                            BinOp::Add,
+                            Expr::var("s"),
+                            Expr::Call {
+                                callee: "poly6".into(),
+                                args: vec![
+                                    Expr::var("i"),
+                                    Expr::bin(BinOp::Add, Expr::var("i"), Expr::int(1)),
+                                    Expr::bin(BinOp::Add, Expr::var("i"), Expr::int(2)),
+                                    Expr::bin(BinOp::Add, Expr::var("i"), Expr::int(3)),
+                                    Expr::bin(BinOp::Add, Expr::var("i"), Expr::int(4)),
+                                    Expr::bin(BinOp::BitAnd, Expr::var("s"), Expr::int(255)),
+                                ],
+                            },
+                        ),
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::var("s")) },
+            ],
+        });
+        // NaN-safe float comparison with FloatLit RHS (`(x + y) > 4.0`)
+        m.functions.push(PolyFunction {
+            name: "gt4".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("x", PolyType::F64),
+                Param::new("y", PolyType::F64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::If {
+                    cond: Expr::bin(
+                        BinOp::Gt,
+                        Expr::bin(BinOp::Add, Expr::var("x"), Expr::var("y")),
+                        Expr::float(4.0),
+                    ),
+                    then_body: vec![Stmt::Return { value: Some(Expr::int(1)) }],
+                    else_body: vec![Stmt::Return { value: Some(Expr::int(0)) }],
+                },
+            ],
+        });
+
+        let art = compile_module_to_x86_64(&m).expect("compile leaf_6arg_and_f64_branch");
+        // Verify poly6 is frameless (no `push rbp` = 0x55 at function entry!)
+        let poly6_off = art.symbols["poly6"];
+        assert_ne!(art.code[poly6_off], 0x55, "poly6 should be frameless (no push rbp)");
+
+        let jit = NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let run_poly6: extern "C" fn(i64) -> i64 = jit.get_fn("run_poly6").unwrap();
+            let mut want = 0i64;
+            for i in 0..1000i64 {
+                let (a, b, c, d, e, f) = (i, i + 1, i + 2, i + 3, i + 4, want & 255);
+                let p = (a.wrapping_mul(3).wrapping_add(b.wrapping_mul(5)).wrapping_add(c.wrapping_mul(7)))
+                    ^ (d.wrapping_mul(11).wrapping_add(e.wrapping_mul(13)).wrapping_add(f.wrapping_mul(17)));
+                want = want.wrapping_add(p);
+            }
+            assert_eq!(run_poly6(1000), want);
+
+            let gt4: extern "C" fn(f64, f64) -> i64 = jit.get_fn("gt4").unwrap();
+            assert_eq!(gt4(2.5, 2.0), 1);
+            assert_eq!(gt4(2.0, 2.0), 0);
+            assert_eq!(gt4(1.0, 2.0), 0);
+            assert_eq!(gt4(f64::NAN, 10.0), 0, "NaN > 4.0 must be false");
+            assert_eq!(gt4(10.0, f64::NAN), 0, "10.0 + NaN > 4.0 must be false");
         }
     }
 }
