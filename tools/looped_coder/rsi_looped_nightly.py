@@ -1874,8 +1874,10 @@ def run_nightly_cycle(
     )
 
     state = _load_rsi_state(state_path)
+    raw_mined_total = int(mine_summary.get("raw_mined_total") or len(pairs))
     prev_mined = int(state.get("last_mined_count", 0))
-    new_pairs_delta = max(0, len(pairs) - prev_mined)
+    prev_raw_mined = int(state.get("last_raw_mined_count", prev_mined))
+    new_pairs_delta = max(0, len(pairs) - prev_mined, raw_mined_total - prev_raw_mined)
 
     # Optional v5-ROI mode: refresh standalone repo symbol bank if torch/safetensors available
     repo_bank_info: dict[str, Any] | None = None
@@ -2026,6 +2028,7 @@ def run_nightly_cycle(
 
     if not dry_run:
         state["last_mined_count"] = len(pairs)
+        state["last_raw_mined_count"] = raw_mined_total
         state["last_cycle_ts"] = ts
         state["cycles"] = int(state.get("cycles", 0)) + 1
         _save_rsi_state(state_path, state)
@@ -2411,8 +2414,10 @@ def run_e2e_v5_rsi_pipeline(
         agy_dapo_path=agy_dapo_path,
     )
     state = _load_rsi_state(state_path)
+    raw_mined_total = int(mine_summary.get("raw_mined_total") or len(pairs))
     prev_mined = int(state.get("last_mined_count", 0))
-    new_pairs_delta = max(0, len(pairs) - prev_mined)
+    prev_raw_mined = int(state.get("last_raw_mined_count", prev_mined))
+    new_pairs_delta = max(0, len(pairs) - prev_mined, raw_mined_total - prev_raw_mined)
     if min_new_pairs > 0 and new_pairs_delta < min_new_pairs:
         rec = {
             "schema": SCHEMA_LOOPED_RSI,
@@ -2583,6 +2588,7 @@ def run_e2e_v5_rsi_pipeline(
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
     state["last_mined_count"] = len(pairs)
+    state["last_raw_mined_count"] = raw_mined_total
     state["last_cycle_ts"] = ts
     state["cycles"] = int(state.get("cycles", 0)) + 1
     _save_rsi_state(state_path, state)
