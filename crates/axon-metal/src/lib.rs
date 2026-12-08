@@ -640,7 +640,7 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
                 );
             }
         }
-        // Aliases for cross_entropy
+        // Aliases for cross_entropy & Wave-5 v4 winners (softmax_v4 + cross_entropy_bwd_v4)
         assert_eq!(
             emit_sm120_ai_kernel_ptx("fused_cross_entropy_fwd", 1, 1).unwrap().ptx_sha256,
             emit_sm120_ai_kernel_ptx("cross_entropy_fwd", 1, 1).unwrap().ptx_sha256
@@ -649,5 +649,23 @@ kernel evo_fused_rmsnorm(x: ptr<global, f32>, w: ptr<global, f32>, y: ptr<global
             emit_sm120_ai_kernel_ptx("fused_cross_entropy_bwd", 1, 1).unwrap().ptx_sha256,
             emit_sm120_ai_kernel_ptx("cross_entropy_bwd", 1, 1).unwrap().ptx_sha256
         );
+        let sm_v4 = emit_sm120_ai_kernel_ptx("softmax_v4", 4, 1).expect("emit softmax_v4");
+        assert_eq!(sm_v4.kernels, vec!["fused_softmax_v4_sm120".to_string()]);
+        assert_eq!(
+            sm_v4.ptx_sha256,
+            emit_sm120_ai_kernel_ptx("fused_softmax_v4", 4, 1).unwrap().ptx_sha256
+        );
+        for tok in ["s_max[4]", "s_sum[4]", "ld.global.v4.f32", "st.global.v4.f32", "L_SCALAR:"] {
+            assert!(sm_v4.ptx_text.contains(tok), "softmax_v4 missing `{tok}`");
+        }
+        let ce_bwd_v4 = emit_sm120_ai_kernel_ptx("cross_entropy_bwd_v4", 4, 1).expect("emit cross_entropy_bwd_v4");
+        assert_eq!(ce_bwd_v4.kernels, vec!["fused_cross_entropy_bwd_v4_sm120".to_string()]);
+        assert_eq!(
+            ce_bwd_v4.ptx_sha256,
+            emit_sm120_ai_kernel_ptx("fused_cross_entropy_bwd_v4", 4, 1).unwrap().ptx_sha256
+        );
+        for tok in ["ld.global.v4.f32", "st.global.v4.f32", "param_ignore_index", "L_TAIL_VALID:", "L_IGN_V4:", "L_SCALAR_VALID:"] {
+            assert!(ce_bwd_v4.ptx_text.contains(tok), "cross_entropy_bwd_v4 missing `{tok}`");
+        }
     }
 }

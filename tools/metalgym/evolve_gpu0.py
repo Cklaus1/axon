@@ -404,6 +404,75 @@ def verify_and_bench_fused_softmax(
             cu.close()
 
 
+def verify_and_bench_fused_softmax_v4(
+    metal_bin: str,
+    rows: int = 512,
+    dim: int = 512,
+    iters: int = 40,
+    cu: g0.CudaDriver | None = None,
+) -> dict[str, Any]:
+    art = emit_sm120(metal_bin, "softmax_v4", vec_width=4, unroll=1)
+    entry_fn = art["kernels"][0]
+    own_cu = cu is None
+    cu = cu or g0.CudaDriver()
+    mod = ctypes.c_void_p()
+    d_x = d_y = ctypes.c_uint64(0)
+    try:
+        mod, fn = cu.load_ptx_fn(art["ptx_text"], entry_fn)
+        total = rows * dim
+        h_x, _ax = _make_tiled_f32_array(total, [float(((i % 43) - 21) * 0.1) for i in range(43 * 32)])
+        h_y = (ctypes.c_float * total)()
+        d_x = cu.mem_alloc(total * 4)
+        d_y = cu.mem_alloc(total * 4)
+        cu.htod(d_x, h_x, total * 4)
+
+        c_dx, c_dy, c_dim = ctypes.c_uint64(d_x.value), ctypes.c_uint64(d_y.value), ctypes.c_uint32(dim)
+        params = [
+            ctypes.cast(ctypes.byref(c_dx), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_dy), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+        ]
+        cu.launch_1d(fn, rows, 128, params)
+        cu._check(cu.lib.cuCtxSynchronize(), "cuCtxSynchronize(softmax_v4 verify)")
+        cu.dtoh(h_y, d_y, total * 4)
+        wrong = 0
+        max_err = 0.0
+        for r in (0, 1, rows // 2, rows - 1):
+            base = r * dim
+            mx = max(h_x[base + j] for j in range(dim))
+            exps = [math.exp(h_x[base + j] - mx) for j in range(dim)]
+            s = sum(exps)
+            for j in (0, 15, 31, dim // 2, dim - 1):
+                want = exps[j] / s
+                err = abs(h_y[base + j] - want)
+                if err > max_err:
+                    max_err = err
+                if err > 1e-4:
+                    wrong += 1
+
+        per_launch_us = _time_driver_launches_us(cu, fn, rows, 128, params, iters=iters)
+        eff_bw_gbs = (2.0 * total * 4.0) / ((per_launch_us * 1e-6) * 1e9) if per_launch_us > 0 else 0.0
+        return {
+            "kernel": entry_fn,
+            "vec_width": 4,
+            "block_x": 128,
+            "rows": rows,
+            "dim": dim,
+            "wrong_acc": wrong,
+            "max_abs_err": float(f"{max_err:.3e}"),
+            "per_launch_us": round(per_launch_us, 3),
+            "effective_bw_gb_s": round(eff_bw_gbs, 2),
+            "ptx_sha256": art["ptx_sha256"],
+        }
+    finally:
+        cu.mem_free(d_x)
+        cu.mem_free(d_y)
+        if mod.value:
+            cu.lib.cuModuleUnload(mod)
+        if own_cu:
+            cu.close()
+
+
 def verify_and_bench_fused_swiglu(
     metal_bin: str,
     *,
@@ -641,6 +710,132 @@ def verify_and_bench_fused_cross_entropy(
             cu.close()
 
 
+def verify_and_bench_fused_cross_entropy_bwd_v4(
+    metal_bin: str,
+    rows: int = 128,
+    vocab: int = 32768,
+    ignore_index: int = -100,
+    block_x: int = 256,
+    iters: int = 30,
+    cu: g0.CudaDriver | None = None,
+) -> dict[str, Any]:
+    art_f = emit_sm120(metal_bin, "cross_entropy_fwd")
+    art_b = emit_sm120(metal_bin, "cross_entropy_bwd_v4", vec_width=4, unroll=1)
+    fn_f_name = art_f["kernels"][0]
+    fn_b_name = art_b["kernels"][0]
+    own_cu = cu is None
+    cu = cu or g0.CudaDriver()
+    mod_f = mod_b = ctypes.c_void_p()
+    d_l = d_t = d_loss = d_lse = d_gl = d_go = ctypes.c_uint64(0)
+    try:
+        mod_f, fn_f = cu.load_ptx_fn(art_f["ptx_text"], fn_f_name)
+        mod_b, fn_b = cu.load_ptx_fn(art_b["ptx_text"], fn_b_name)
+        total = rows * vocab
+        h_l, _al = _make_tiled_f32_array(total, [float(((i % 101) - 50) * 0.08) for i in range(101 * 64)])
+        h_t = (ctypes.c_int64 * rows)(
+            *[
+                ignore_index if (r in (0, 17, rows - 1)) else ((r * 997 + 13) % vocab)
+                for r in range(rows)
+            ]
+        )
+        valid_rows = sum(1 for r in range(rows) if h_t[r] != ignore_index)
+        gl_scale = 1.0 / max(1, valid_rows)
+        h_gl = (ctypes.c_float * rows)(*[gl_scale for _ in range(rows)])
+        h_go = (ctypes.c_float * total)()
+
+        d_l = cu.mem_alloc(total * 4)
+        d_t = cu.mem_alloc(rows * 8)
+        d_loss = cu.mem_alloc(rows * 4)
+        d_lse = cu.mem_alloc(rows * 4)
+        d_gl = cu.mem_alloc(rows * 4)
+        d_go = cu.mem_alloc(total * 4)
+        cu.htod(d_l, h_l, total * 4)
+        cu.htod(d_t, h_t, rows * 8)
+        cu.htod(d_gl, h_gl, rows * 4)
+
+        c_l = ctypes.c_uint64(d_l.value)
+        c_t = ctypes.c_uint64(d_t.value)
+        c_loss = ctypes.c_uint64(d_loss.value)
+        c_lse = ctypes.c_uint64(d_lse.value)
+        c_gl = ctypes.c_uint64(d_gl.value)
+        c_go = ctypes.c_uint64(d_go.value)
+        c_v = ctypes.c_uint32(vocab)
+        c_ign = ctypes.c_int64(ignore_index)
+
+        p_fwd = [
+            ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_t), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_loss), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_lse), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ign), ctypes.c_void_p),
+        ]
+        p_bwd = [
+            ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_t), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_lse), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_gl), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_go), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+            ctypes.cast(ctypes.byref(c_ign), ctypes.c_void_p),
+        ]
+
+        cu.launch_1d(fn_f, rows, 128, p_fwd)
+        cu.launch_1d(fn_b, rows, block_x, p_bwd)
+        cu._check(cu.lib.cuCtxSynchronize(), "cuCtxSynchronize(cross_entropy_bwd_v4 verify)")
+        cu.dtoh(h_go, d_go, total * 4)
+
+        wrong_b = 0
+        max_err_b = 0.0
+        ign_ok_b = True
+        for r in (0, 1, 17, rows // 2, rows - 2, rows - 1):
+            base = r * vocab
+            tgt = int(h_t[r])
+            if tgt == ignore_index:
+                for j in (0, 1, 127, vocab // 2, vocab - 1):
+                    if abs(h_go[base + j]) > 1e-6:
+                        wrong_b += 1
+                        ign_ok_b = False
+                continue
+            row_vals = [float(h_l[base + j]) for j in range(vocab)]
+            mx = max(row_vals)
+            s = sum(math.exp(v - mx) for v in row_vals)
+            lse_ref = mx + math.log(s)
+            for j in (0, tgt, 127, vocab // 2, vocab - 1):
+                prob = math.exp(row_vals[j] - lse_ref)
+                want_g = (prob - (1.0 if j == tgt else 0.0)) * gl_scale
+                eg = abs(h_go[base + j] - want_g)
+                max_err_b = max(max_err_b, eg)
+                if eg > 1e-4:
+                    wrong_b += 1
+
+        bwd_us = _time_driver_launches_us(cu, fn_b, rows, block_x, p_bwd, iters=iters)
+        bwd_bw = (2.0 * float(total * 4)) / ((bwd_us * 1e-6) * 1e9) if bwd_us > 0 else 0.0
+        return {
+            "kernel": fn_b_name,
+            "vec_width": 4,
+            "block_x": block_x,
+            "rows": rows,
+            "vocab": vocab,
+            "ignore_index": ignore_index,
+            "ignored_rows_verified": ign_ok_b,
+            "wrong_acc": wrong_b,
+            "max_abs_err": float(f"{max_err_b:.3e}"),
+            "per_launch_us": round(bwd_us, 3),
+            "effective_bw_gb_s": round(bwd_bw, 2),
+            "ptx_sha256": art_b["ptx_sha256"],
+        }
+    finally:
+        for buf in (d_l, d_t, d_loss, d_lse, d_gl, d_go):
+            cu.mem_free(buf)
+        if mod_f.value:
+            cu.lib.cuModuleUnload(mod_f)
+        if mod_b.value:
+            cu.lib.cuModuleUnload(mod_b)
+        if own_cu:
+            cu.close()
+
+
 def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
     """Full-tensor live Blackwell sm_120 PyTorch eager ABBA oracle (all 8 kernels, peak VRAM << 4 GiB)."""
     import torch  # noqa: PLC0415
@@ -672,18 +867,30 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
         loaded_mods.append(mod)
         return art, fn
 
-    def launch_1d(fn: ctypes.c_void_p, grid_x: int, block_x: int, c_args: tuple[Any, ...]) -> None:
-        stream = int(torch.cuda.current_stream(dev).cuda_stream)
+    c_one = ctypes.c_uint(1)
+    c_zero = ctypes.c_uint(0)
+    c_null = ctypes.c_void_p(0)
+    cu_launch = lib.cuLaunchKernel
+
+    def make_launcher(fn: ctypes.c_void_p, grid_x: int, block_x: int, c_args: tuple[Any, ...]) -> Any:
+        """Pre-pack cuLaunchKernel ctypes arguments outside timing loops to eliminate Python overhead."""
+        c_gx = ctypes.c_uint(grid_x)
+        c_bx = ctypes.c_uint(block_x)
+        c_stream = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
         ptrs = [ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in c_args]
         arr = (ctypes.c_void_p * len(ptrs))(*ptrs)
-        rc = lib.cuLaunchKernel(
-            fn,
-            ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
-            ctypes.c_uint(block_x), ctypes.c_uint(1), ctypes.c_uint(1),
-            ctypes.c_uint(0), ctypes.c_void_p(stream), arr, ctypes.c_void_p(0),
-        )
-        if rc != 0:
-            raise RuntimeError(f"cuLaunchKernel failed rc={rc}")
+
+        def _launch() -> None:
+            # Keep c_args alive in closure so pointers remain valid for cuLaunchKernel
+            _ = c_args
+            rc = cu_launch(fn, c_gx, c_one, c_one, c_bx, c_one, c_one, c_zero, c_stream, arr, c_null)
+            if rc != 0:
+                raise RuntimeError(f"cuLaunchKernel failed rc={rc}")
+
+        return _launch
+
+    def launch_1d(fn: ctypes.c_void_p, grid_x: int, block_x: int, c_args: tuple[Any, ...]) -> None:
+        make_launcher(fn, grid_x, block_x, c_args)()
 
     def abba_us(fn_a: Any, fn_b: Any, iters: int = 40, warmup: int = 6) -> tuple[float, float]:
         with torch.no_grad():
@@ -727,12 +934,13 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
         _, fn_sax_v4 = load_ptx("saxpy", 4, 1)
         n4 = n_vec // 4
         args_sax = (ctypes.c_uint64(x.data_ptr()), ctypes.c_uint64(y_m.data_ptr()), ctypes.c_float(alpha), ctypes.c_uint64(n4))
-        launch_1d(fn_sax_v4, (n4 + 511) // 512, 512, args_sax)
+        run_sax = make_launcher(fn_sax_v4, (n4 + 511) // 512, 512, args_sax)
+        run_sax()
         torch.cuda.synchronize(dev)
         err_sax = float((y_m - (alpha * x + y0)).abs().max().item())
         w_sax = 0 if err_sax <= 1e-4 else 1
         m_us, t_us = abba_us(
-            lambda: launch_1d(fn_sax_v4, (n4 + 511) // 512, 512, args_sax),
+            run_sax,
             lambda: torch.add(y0, x, alpha=alpha, out=y_t),
         )
         out["kernels"]["saxpy_v4"] = {
@@ -762,11 +970,12 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
                 args_r = (ctypes.c_uint64(xr.data_ptr()), ctypes.c_uint64(yr.data_ptr()), ctypes.c_uint32(d_rms), ctypes.c_float(eps))
                 ref_r = xr * torch.rsqrt(xr.pow(2).mean(dim=-1, keepdim=True) + eps)
                 t_fn = lambda: xr * torch.rsqrt(xr.pow(2).mean(dim=-1, keepdim=True) + eps)  # noqa: E731
-            launch_1d(fn_r, r_rms, 32, args_r)
+            run_r = make_launcher(fn_r, r_rms, 32, args_r)
+            run_r()
             torch.cuda.synchronize(dev)
             err_r = float((yr - ref_r).abs().max().item())
             w_r = 0 if err_r <= 1e-3 else 1
-            m_us, t_us = abba_us(lambda: launch_1d(fn_r, r_rms, 32, args_r), t_fn)
+            m_us, t_us = abba_us(run_r, t_fn)
             out["kernels"][k_name] = {
                 "rows": r_rms,
                 "dim": d_rms,
@@ -779,28 +988,48 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             }
             out["wrong_acc"] += w_r
 
-        # 3. Softmax (2048x1024)
+        # 3. Softmax v1 vs Softmax v4 (2048x1024 + extra shapes 512x512, 2048x2048, 1024x4096, 64x129)
         r_sm, d_sm = 2048, 1024
         xs = torch.randn(r_sm, d_sm, device=dev, dtype=torch.float32)
         ys = torch.empty_like(xs)
-        _, fn_sm = load_ptx("softmax", 1, 1)
-        args_sm = (ctypes.c_uint64(xs.data_ptr()), ctypes.c_uint64(ys.data_ptr()), ctypes.c_uint32(d_sm))
-        launch_1d(fn_sm, r_sm, 32, args_sm)
-        torch.cuda.synchronize(dev)
-        err_sm = float((ys - F.softmax(xs, dim=-1)).abs().max().item())
-        w_sm = 0 if err_sm <= 1e-4 else 1
-        m_us, t_us = abba_us(lambda: launch_1d(fn_sm, r_sm, 32, args_sm), lambda: F.softmax(xs, dim=-1))
-        out["kernels"]["softmax"] = {
-            "rows": r_sm,
-            "dim": d_sm,
-            "metal_us": m_us,
-            "torch_eager_us": t_us,
-            "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
-            "effective_bw_gb_s": round((2.0 * r_sm * d_sm * 4.0) / (m_us * 1e-6 * 1e9), 2),
-            "max_abs_err": float(f"{err_sm:.3e}"),
-            "wrong_acc": w_sm,
-        }
-        out["wrong_acc"] += w_sm
+        sm_ref = F.softmax(xs, dim=-1)
+        for sm_kind, sm_bx in (("softmax", 32), ("softmax_v4", 128)):
+            _, fn_sm = load_ptx(sm_kind, 4 if sm_kind == "softmax_v4" else 1, 1)
+            args_sm = (ctypes.c_uint64(xs.data_ptr()), ctypes.c_uint64(ys.data_ptr()), ctypes.c_uint32(d_sm))
+            run_sm = make_launcher(fn_sm, r_sm, sm_bx, args_sm)
+            run_sm()
+            torch.cuda.synchronize(dev)
+            err_sm = float((ys - sm_ref).abs().max().item())
+            w_sm = 0 if err_sm <= 1e-4 else 1
+            m_us, t_us = abba_us(run_sm, lambda: F.softmax(xs, dim=-1))
+            out["kernels"][sm_kind] = {
+                "rows": r_sm,
+                "dim": d_sm,
+                "block_x": sm_bx,
+                "metal_us": m_us,
+                "torch_eager_us": t_us,
+                "speedup_vs_torch_eager": round(t_us / max(m_us, 1e-6), 3),
+                "effective_bw_gb_s": round((2.0 * r_sm * d_sm * 4.0) / (m_us * 1e-6 * 1e9), 2),
+                "max_abs_err": float(f"{err_sm:.3e}"),
+                "wrong_acc": w_sm,
+            }
+            out["wrong_acc"] += w_sm
+            if sm_kind == "softmax_v4":
+                # Verify dim=512, 2048, 4096 and non-mult-of-4 dim=129 + -inf masking
+                for ex_r, ex_d in ((512, 512), (256, 2048), (128, 4096), (64, 129)):
+                    ex_x = torch.randn(ex_r, ex_d, device=dev, dtype=torch.float32)
+                    ex_x[0, 0] = float("-inf")
+                    ex_y = torch.empty_like(ex_x)
+                    ex_args = (ctypes.c_uint64(ex_x.data_ptr()), ctypes.c_uint64(ex_y.data_ptr()), ctypes.c_uint32(ex_d))
+                    launch_1d(fn_sm, ex_r, 128, ex_args)
+                    torch.cuda.synchronize(dev)
+                    ex_err = float((ex_y - F.softmax(ex_x, dim=-1)).abs().max().item())
+                    if (not bool(torch.isfinite(ex_y).all())) or ex_err > 1e-4:
+                        out["kernels"]["softmax_v4"]["wrong_acc"] += 1
+                        out["wrong_acc"] += 1
+        out["kernels"]["softmax_v4"]["speedup_vs_softmax"] = round(
+            out["kernels"]["softmax"]["metal_us"] / max(out["kernels"]["softmax_v4"]["metal_us"], 1e-6), 3
+        )
 
         # 4. SwiGLU scalar vs SwiGLU v4 (N=4_194_304)
         gate = torch.randn(n_vec, device=dev, dtype=torch.float32)
@@ -812,11 +1041,12 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             eff_n = n_vec // 4 if vw == 4 else n_vec
             gx = (eff_n + 255) // 256
             args_sw = (ctypes.c_uint64(gate.data_ptr()), ctypes.c_uint64(up.data_ptr()), ctypes.c_uint64(out_sw.data_ptr()), ctypes.c_uint64(eff_n))
-            launch_1d(fn_sw, gx, 256, args_sw)
+            run_sw = make_launcher(fn_sw, gx, 256, args_sw)
+            run_sw()
             torch.cuda.synchronize(dev)
             err_sw = float((out_sw - sw_ref).abs().max().item())
             w_sw = 0 if err_sw <= 1e-4 else 1
-            m_us, t_us = abba_us(lambda: launch_1d(fn_sw, gx, 256, args_sw), lambda: F.silu(gate) * up)
+            m_us, t_us = abba_us(run_sw, lambda: F.silu(gate) * up)
             out["kernels"][k_name] = {
                 "n": n_vec,
                 "vec_width": vw,
@@ -832,9 +1062,10 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             out["kernels"]["swiglu"]["metal_us"] / max(out["kernels"]["swiglu_v4"]["metal_us"], 1e-6), 3
         )
 
-        # 5. Cross-Entropy Fwd & Bwd: verify BOTH vocab=32768 & vocab=65536 with ignore_index=-100
+        # 5. Cross-Entropy Fwd, Bwd (v1) & Bwd v4: verify vocab=32768, vocab=65536, and non-mult-of-4 vocab=50257 with ignore_index=-100
         _, fn_cef = load_ptx("cross_entropy_fwd", 1, 1)
         _, fn_ceb = load_ptx("cross_entropy_bwd", 1, 1)
+        _, fn_ceb_v4 = load_ptx("cross_entropy_bwd_v4", 4, 1)
         ce_shapes = {}
         for rows_c, vocab_c in ((256, 32768), (256, 65536)):
             lc = torch.randn(rows_c, vocab_c, device=dev, dtype=torch.float32)
@@ -847,6 +1078,7 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             lse_m = torch.empty(rows_c, device=dev, dtype=torch.float32)
             gl_c = torch.full((rows_c,), 1.0 / max(1, valid_c), device=dev, dtype=torch.float32)
             go_m = torch.empty_like(lc)
+            go_v4 = torch.empty_like(lc)
             args_cef = (
                 ctypes.c_uint64(lc.data_ptr()), ctypes.c_uint64(tc.data_ptr()),
                 ctypes.c_uint64(loss_m.data_ptr()), ctypes.c_uint64(lse_m.data_ptr()),
@@ -857,8 +1089,17 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
                 ctypes.c_uint64(lse_m.data_ptr()), ctypes.c_uint64(gl_c.data_ptr()),
                 ctypes.c_uint64(go_m.data_ptr()), ctypes.c_uint32(vocab_c), ctypes.c_int64(-100),
             )
-            launch_1d(fn_cef, rows_c, 128, args_cef)
-            launch_1d(fn_ceb, rows_c, 128, args_ceb)
+            args_ceb_v4 = (
+                ctypes.c_uint64(lc.data_ptr()), ctypes.c_uint64(tc.data_ptr()),
+                ctypes.c_uint64(lse_m.data_ptr()), ctypes.c_uint64(gl_c.data_ptr()),
+                ctypes.c_uint64(go_v4.data_ptr()), ctypes.c_uint32(vocab_c), ctypes.c_int64(-100),
+            )
+            run_cef = make_launcher(fn_cef, rows_c, 128, args_cef)
+            run_ceb = make_launcher(fn_ceb, rows_c, 128, args_ceb)
+            run_ceb_v4 = make_launcher(fn_ceb_v4, rows_c, 256, args_ceb_v4)
+            run_cef()
+            run_ceb()
+            run_ceb_v4()
             torch.cuda.synchronize(dev)
 
             lr = lc.detach().clone().requires_grad_(True)
@@ -870,14 +1111,17 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             err_f = float((loss_m - loss_r_none).abs().max().item())
             err_lse = float((lse_m - lse_r).abs().max().item())
             err_b = float((go_m - lr.grad).abs().max().item())
+            err_b_v4 = float((go_v4 - lr.grad).abs().max().item())
             ign_ok_f = bool(loss_m[0].item() == 0.0 and loss_m[17].item() == 0.0 and loss_m[-1].item() == 0.0)
             ign_ok_b = bool(go_m[0].abs().max().item() == 0.0 and go_m[17].abs().max().item() == 0.0 and go_m[-1].abs().max().item() == 0.0)
+            ign_ok_b4 = bool(go_v4[0].abs().max().item() == 0.0 and go_v4[17].abs().max().item() == 0.0 and go_v4[-1].abs().max().item() == 0.0)
             wf = 0 if (err_f <= 1e-3 and err_lse <= 1e-3 and ign_ok_f) else 1
             wb = 0 if (err_b <= 1e-4 and ign_ok_b) else 1
-            out["wrong_acc"] += wf + wb
+            wb4 = 0 if (err_b_v4 <= 1e-4 and ign_ok_b4) else 1
+            out["wrong_acc"] += wf + wb + wb4
 
             mf_us, tf_us = abba_us(
-                lambda: launch_1d(fn_cef, rows_c, 128, args_cef),
+                run_cef,
                 lambda: F.cross_entropy(lc, tc, ignore_index=-100, reduction="none"),
                 iters=24, warmup=4,
             )
@@ -889,9 +1133,9 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             def _run_torch_bwd() -> None:
                 torch.autograd.grad(l_pre, lr_b, retain_graph=True)
 
-            # Warmup + ABBA without torch.no_grad() so autograd.grad works
             for _ in range(4):
-                launch_1d(fn_ceb, rows_c, 128, args_ceb)
+                run_ceb()
+                run_ceb_v4()
                 _run_torch_bwd()
             torch.cuda.synchronize(dev)
 
@@ -905,12 +1149,19 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
                 torch.cuda.synchronize(dev)
                 return (s.elapsed_time(e) * 1000.0) / iters_b
 
-            mb1 = _meas(lambda: launch_1d(fn_ceb, rows_c, 128, args_ceb))
+            mb1 = _meas(run_ceb)
             tb1 = _meas(_run_torch_bwd)
             tb2 = _meas(_run_torch_bwd)
-            mb2 = _meas(lambda: launch_1d(fn_ceb, rows_c, 128, args_ceb))
+            mb2 = _meas(run_ceb)
             mb_us = round(0.5 * (mb1 + mb2), 3)
             tb_us = round(0.5 * (tb1 + tb2), 3)
+
+            mb4_1 = _meas(run_ceb_v4)
+            tb4_1 = _meas(_run_torch_bwd)
+            tb4_2 = _meas(_run_torch_bwd)
+            mb4_2 = _meas(run_ceb_v4)
+            mb4_us = round(0.5 * (mb4_1 + mb4_2), 3)
+            tb4_us = round(0.5 * (tb4_1 + tb4_2), 3)
 
             ce_shapes[f"{rows_c}x{vocab_c}"] = {
                 "rows": rows_c,
@@ -931,8 +1182,41 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
                 "bwd_max_abs_err": float(f"{err_b:.3e}"),
                 "bwd_ignored_rows_ok": ign_ok_b,
                 "bwd_wrong_acc": wb,
+                "bwd_v4_metal_us": mb4_us,
+                "bwd_v4_torch_eager_us": tb4_us,
+                "bwd_v4_speedup_vs_torch_eager": round(tb4_us / max(mb4_us, 1e-6), 3),
+                "bwd_v4_speedup_vs_bwd_v1": round(mb_us / max(mb4_us, 1e-6), 3),
+                "bwd_v4_effective_bw_gb_s": round((2.0 * rows_c * vocab_c * 4.0) / (mb4_us * 1e-6 * 1e9), 2),
+                "bwd_v4_max_abs_err": float(f"{err_b_v4:.3e}"),
+                "bwd_v4_ignored_rows_ok": ign_ok_b4,
+                "bwd_v4_wrong_acc": wb4,
             }
-            del lc, lr, lr_b, l_pre, go_m
+            del lc, lr, lr_b, l_pre, go_m, go_v4
+
+        # Extra non-mult-of-4 vocab=50257 tail + alignment verification for cross_entropy_bwd_v4
+        lc_tail = torch.randn(32, 50257, device=dev, dtype=torch.float32)
+        tc_tail = torch.randint(0, 50257, (32,), device=dev, dtype=torch.int64)
+        tc_tail[0] = -100
+        tc_tail[1] = 50256
+        lse_tail = torch.logsumexp(lc_tail, dim=-1).contiguous()
+        gl_tail = torch.full((32,), 1.0 / 31.0, device=dev, dtype=torch.float32)
+        go_tail = torch.empty_like(lc_tail)
+        launch_1d(
+            fn_ceb_v4, 32, 256,
+            (
+                ctypes.c_uint64(lc_tail.data_ptr()), ctypes.c_uint64(tc_tail.data_ptr()),
+                ctypes.c_uint64(lse_tail.data_ptr()), ctypes.c_uint64(gl_tail.data_ptr()),
+                ctypes.c_uint64(go_tail.data_ptr()), ctypes.c_uint32(50257), ctypes.c_int64(-100),
+            ),
+        )
+        torch.cuda.synchronize(dev)
+        lr_tail = lc_tail.detach().clone().requires_grad_(True)
+        F.cross_entropy(lr_tail, tc_tail, ignore_index=-100).backward()
+        tail_err = float((go_tail - lr_tail.grad).abs().max().item())
+        tail_ok = (tail_err <= 1e-4) and (go_tail[0].abs().max().item() == 0.0)
+        if not tail_ok:
+            out["wrong_acc"] += 1
+        del lc_tail, lr_tail, go_tail
 
         primary = ce_shapes["256x65536"]
         out["kernels"]["cross_entropy_fwd"] = {
@@ -960,6 +1244,22 @@ def _run_torch_oracle_in_process(metal_bin: str) -> dict[str, Any]:
             "max_abs_err": primary["bwd_max_abs_err"],
             "ignored_rows_verified": primary["bwd_ignored_rows_ok"],
             "wrong_acc": sum(v["bwd_wrong_acc"] for v in ce_shapes.values()),
+            "shapes": ce_shapes,
+        }
+        out["kernels"]["cross_entropy_bwd_v4"] = {
+            "rows": primary["rows"],
+            "vocab": primary["vocab"],
+            "block_x": 256,
+            "ignore_index": -100,
+            "metal_us": primary["bwd_v4_metal_us"],
+            "torch_eager_us": primary["bwd_v4_torch_eager_us"],
+            "speedup_vs_torch_eager": primary["bwd_v4_speedup_vs_torch_eager"],
+            "speedup_vs_bwd_v1": primary["bwd_v4_speedup_vs_bwd_v1"],
+            "effective_bw_gb_s": primary["bwd_v4_effective_bw_gb_s"],
+            "max_abs_err": primary["bwd_v4_max_abs_err"],
+            "ignored_rows_verified": primary["bwd_v4_ignored_rows_ok"],
+            "non_mult4_50257_verified": tail_ok,
+            "wrong_acc": sum(v["bwd_v4_wrong_acc"] for v in ce_shapes.values()) + (0 if tail_ok else 1),
             "shapes": ce_shapes,
         }
         out["peak_vram_mib"] = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
@@ -1043,12 +1343,20 @@ def run_evolve_gpu0(
         rmsnorm = verify_and_bench_fused_rmsnorm(mbin, cu=cu)
         rmsnorm_noweight = verify_and_bench_fused_rmsnorm_noweight(mbin, cu=cu)
         softmax = verify_and_bench_fused_softmax(mbin, cu=cu)
+        softmax_v4 = verify_and_bench_fused_softmax_v4(mbin, cu=cu)
+        softmax_v4["speedup_vs_softmax"] = round(
+            softmax["per_launch_us"] / max(softmax_v4["per_launch_us"], 1e-6), 3
+        )
         swiglu = verify_and_bench_fused_swiglu(mbin, vec_width=1, cu=cu)
         swiglu_v4 = verify_and_bench_fused_swiglu(mbin, vec_width=4, cu=cu)
         swiglu_v4["speedup_vs_swiglu"] = round(
             swiglu["per_launch_us"] / max(swiglu_v4["per_launch_us"], 1e-6), 3
         )
         ce_fwd, ce_bwd = verify_and_bench_fused_cross_entropy(mbin, rows=128, vocab=32768, cu=cu)
+        ce_bwd_v4 = verify_and_bench_fused_cross_entropy_bwd_v4(mbin, rows=128, vocab=32768, block_x=256, cu=cu)
+        ce_bwd_v4["speedup_vs_bwd_v1"] = round(
+            ce_bwd["per_launch_us"] / max(ce_bwd_v4["per_launch_us"], 1e-6), 3
+        )
     finally:
         cu.close()
 
@@ -1066,14 +1374,18 @@ def run_evolve_gpu0(
             dst["torch_full_max_abs_err"] = info["max_abs_err"]
             if "shapes" in info:
                 dst["torch_shapes"] = info["shapes"]
+            if "non_mult4_50257_verified" in info:
+                dst["non_mult4_50257_verified"] = info["non_mult4_50257_verified"]
 
     _merge_torch(rmsnorm, "rmsnorm")
     _merge_torch(rmsnorm_noweight, "rmsnorm_noweight")
     _merge_torch(softmax, "softmax")
+    _merge_torch(softmax_v4, "softmax_v4")
     _merge_torch(swiglu, "swiglu")
     _merge_torch(swiglu_v4, "swiglu_v4")
     _merge_torch(ce_fwd, "cross_entropy_fwd")
     _merge_torch(ce_bwd, "cross_entropy_bwd")
+    _merge_torch(ce_bwd_v4, "cross_entropy_bwd_v4")
 
     dpo_pairs = []
     if winner["ptx_sha256"] != baseline["ptx_sha256"] or winner["block_x"] != baseline["block_x"]:
@@ -1112,6 +1424,42 @@ def run_evolve_gpu0(
                 "wrong_acc": 0,
             }
         )
+    if softmax["wrong_acc"] == 0 and softmax_v4["wrong_acc"] == 0 and softmax_v4["per_launch_us"] < softmax["per_launch_us"]:
+        dpo_pairs.append(
+            {
+                "schema": "axon.metal.gpu_dpo_pair/1",
+                "target": "sm_120",
+                "gpu_index": 0,
+                "kernel_name": "fused_softmax_sm120",
+                "rejected_schedule": {"vec_width": 1, "unroll": 1, "block_x": 32},
+                "chosen_schedule": {"vec_width": 4, "unroll": 1, "block_x": softmax_v4["block_x"]},
+                "rejected_ptx_sha256": softmax["ptx_sha256"],
+                "chosen_ptx_sha256": softmax_v4["ptx_sha256"],
+                "baseline_us": softmax["per_launch_us"],
+                "winner_us": softmax_v4["per_launch_us"],
+                "winner_bw_gb_s": softmax_v4["effective_bw_gb_s"],
+                "speedup_x": softmax_v4["speedup_vs_softmax"],
+                "wrong_acc": 0,
+            }
+        )
+    if ce_bwd["wrong_acc"] == 0 and ce_bwd_v4["wrong_acc"] == 0 and ce_bwd_v4["per_launch_us"] < ce_bwd["per_launch_us"]:
+        dpo_pairs.append(
+            {
+                "schema": "axon.metal.gpu_dpo_pair/1",
+                "target": "sm_120",
+                "gpu_index": 0,
+                "kernel_name": "fused_cross_entropy_bwd_sm120",
+                "rejected_schedule": {"vec_width": 1, "unroll": 1, "block_x": 128},
+                "chosen_schedule": {"vec_width": 4, "unroll": 1, "block_x": ce_bwd_v4["block_x"]},
+                "rejected_ptx_sha256": ce_bwd["ptx_sha256"],
+                "chosen_ptx_sha256": ce_bwd_v4["ptx_sha256"],
+                "baseline_us": ce_bwd["per_launch_us"],
+                "winner_us": ce_bwd_v4["per_launch_us"],
+                "winner_bw_gb_s": ce_bwd_v4["effective_bw_gb_s"],
+                "speedup_x": ce_bwd_v4["speedup_vs_bwd_v1"],
+                "wrong_acc": 0,
+            }
+        )
     if out_dpo_jsonl and dpo_pairs:
         Path(out_dpo_jsonl).parent.mkdir(parents=True, exist_ok=True)
         with open(out_dpo_jsonl, "a", encoding="utf-8") as f:
@@ -1123,10 +1471,12 @@ def run_evolve_gpu0(
         + rmsnorm["wrong_acc"]
         + rmsnorm_noweight["wrong_acc"]
         + softmax["wrong_acc"]
+        + softmax_v4["wrong_acc"]
         + swiglu["wrong_acc"]
         + swiglu_v4["wrong_acc"]
         + ce_fwd["wrong_acc"]
         + ce_bwd["wrong_acc"]
+        + ce_bwd_v4["wrong_acc"]
         + int(torch_oracle.get("wrong_acc", 0))
     )
 
@@ -1141,6 +1491,23 @@ def run_evolve_gpu0(
         "speedup_vs_v1": speedup_x,
     }
     _merge_torch(saxpy_winner, "saxpy_v4")
+
+    pytorch_sweep = None
+    if torch_oracle.get("available"):
+        sweep_map = {
+            "saxpy_v4": saxpy_winner.get("speedup_vs_torch_eager", 0.0),
+            "rmsnorm": rmsnorm.get("speedup_vs_torch_eager", 0.0),
+            "rmsnorm_noweight": rmsnorm_noweight.get("speedup_vs_torch_eager", 0.0),
+            "softmax_v4": softmax_v4.get("speedup_vs_torch_eager", 0.0),
+            "swiglu": swiglu.get("speedup_vs_torch_eager", 0.0),
+            "swiglu_v4": swiglu_v4.get("speedup_vs_torch_eager", 0.0),
+            "cross_entropy_fwd": ce_fwd.get("speedup_vs_torch_eager", 0.0),
+            "cross_entropy_bwd_v4": ce_bwd_v4.get("speedup_vs_torch_eager", 0.0),
+        }
+        pytorch_sweep = {
+            "all_8_gt_1x": all(float(v) > 1.0 for v in sweep_map.values()),
+            "speedups_vs_torch_eager": sweep_map,
+        }
 
     ts_utc, ts_et = _now_timestamps()
     return {
@@ -1158,10 +1525,13 @@ def run_evolve_gpu0(
         "fused_rmsnorm": rmsnorm,
         "fused_rmsnorm_noweight": rmsnorm_noweight,
         "fused_softmax": softmax,
+        "fused_softmax_v4": softmax_v4,
         "fused_swiglu": swiglu,
         "fused_swiglu_v4": swiglu_v4,
         "fused_cross_entropy_fwd": ce_fwd,
         "fused_cross_entropy_bwd": ce_bwd,
+        "fused_cross_entropy_bwd_v4": ce_bwd_v4,
+        "pytorch_eager_sweep": pytorch_sweep,
         "torch_eager_oracle": {
             "available": bool(torch_oracle.get("available")),
             "torch_version": torch_oracle.get("torch_version"),
