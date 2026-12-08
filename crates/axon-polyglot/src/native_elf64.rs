@@ -148,10 +148,10 @@ pub fn build_static_elf64_bytes(
     let code_file_off = 128usize;
     let ret_type = art.ret_types.get(entry_symbol).copied();
     let (tramp, _tramp_len) = emit_start_trampoline(entry_off, ret_type, print_i64_stdout);
-    let total_size = code_file_off + tramp.len() + art.code.len();
+    let load_size = code_file_off + tramp.len() + art.code.len();
     let entry_vaddr = ELF_BASE_VADDR + code_file_off as u64;
 
-    let mut elf = Vec::with_capacity(total_size);
+    let mut elf = Vec::with_capacity(load_size + 256);
 
     // --- ELF64 Header (64 bytes) ---
     elf.extend_from_slice(&[
@@ -167,14 +167,14 @@ pub fn build_static_elf64_bytes(
     elf.extend_from_slice(&1u32.to_le_bytes()); // e_version = 1
     elf.extend_from_slice(&entry_vaddr.to_le_bytes()); // e_entry
     elf.extend_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_phoff = 64
-    elf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff = 0 (no section table needed)
+    elf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff = 0 (patched below)
     elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags = 0
     elf.extend_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize = 64
     elf.extend_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes()); // e_phentsize = 56
     elf.extend_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
-    elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize = 0
-    elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum = 0
-    elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx = 0
+    elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+    elf.extend_from_slice(&3u16.to_le_bytes()); // e_shnum = 3
+    elf.extend_from_slice(&2u16.to_le_bytes()); // e_shstrndx = 2
     debug_assert_eq!(elf.len(), ELF64_EHDR_SIZE);
 
     // --- Program Header: PT_LOAD RX (56 bytes) ---
@@ -183,8 +183,8 @@ pub fn build_static_elf64_bytes(
     elf.extend_from_slice(&0u64.to_le_bytes()); // p_offset = 0
     elf.extend_from_slice(&ELF_BASE_VADDR.to_le_bytes()); // p_vaddr
     elf.extend_from_slice(&ELF_BASE_VADDR.to_le_bytes()); // p_paddr
-    elf.extend_from_slice(&(total_size as u64).to_le_bytes()); // p_filesz
-    elf.extend_from_slice(&(total_size as u64).to_le_bytes()); // p_memsz
+    elf.extend_from_slice(&(load_size as u64).to_le_bytes()); // p_filesz
+    elf.extend_from_slice(&(load_size as u64).to_le_bytes()); // p_memsz
     elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align = 4096
     debug_assert_eq!(elf.len(), ELF64_HEADERS_SIZE);
 
@@ -194,7 +194,62 @@ pub fn build_static_elf64_bytes(
     }
     elf.extend_from_slice(&tramp);
     elf.extend_from_slice(&art.code);
-    debug_assert_eq!(elf.len(), total_size);
+    debug_assert_eq!(elf.len(), load_size);
+
+    // --- .shstrtab (17 bytes: \0 .text \0 .shstrtab \0) ---
+    let shstrtab = b"\0.text\0.shstrtab\0";
+    let shstrtab_off = load_size;
+    elf.extend_from_slice(shstrtab);
+
+    // Pad to 8-byte alignment for section header table
+    while elf.len() & 7 != 0 {
+        elf.push(0u8);
+    }
+    let shoff = elf.len();
+
+    // --- Section Header Table: 3 x 64-byte Elf64_Shdr entries ---
+    // [0] SHT_NULL: all zeros
+    for _ in 0..64 {
+        elf.push(0u8);
+    }
+
+    // [1] .text
+    let text_sh: [u8; 64] = {
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());       // sh_name = 1
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());       // sh_type = SHT_PROGBITS
+        buf[8..16].copy_from_slice(&6u64.to_le_bytes());      // sh_flags = ALLOC|EXECINSTR
+        buf[16..24].copy_from_slice(&entry_vaddr.to_le_bytes()); // sh_addr
+        buf[24..32].copy_from_slice(&(code_file_off as u64).to_le_bytes()); // sh_offset
+        buf[32..40].copy_from_slice(&((tramp.len() + art.code.len()) as u64).to_le_bytes()); // sh_size
+        buf[40..44].copy_from_slice(&0u32.to_le_bytes());      // sh_link
+        buf[44..48].copy_from_slice(&0u32.to_le_bytes());      // sh_info
+        buf[48..56].copy_from_slice(&16u64.to_le_bytes());     // sh_addralign
+        buf[56..64].copy_from_slice(&0u64.to_le_bytes());      // sh_entsize
+        buf
+    };
+    elf.extend_from_slice(&text_sh);
+
+    // [2] .shstrtab
+    let shstrtab_sh: [u8; 64] = {
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(&7u32.to_le_bytes());       // sh_name = 7
+        buf[4..8].copy_from_slice(&3u32.to_le_bytes());       // sh_type = SHT_STRTAB
+        buf[8..16].copy_from_slice(&0u64.to_le_bytes());      // sh_flags = 0
+        buf[16..24].copy_from_slice(&0u64.to_le_bytes());      // sh_addr
+        buf[24..32].copy_from_slice(&(shstrtab_off as u64).to_le_bytes()); // sh_offset
+        buf[32..40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes()); // sh_size
+        buf[40..44].copy_from_slice(&0u32.to_le_bytes());      // sh_link
+        buf[44..48].copy_from_slice(&0u32.to_le_bytes());      // sh_info
+        buf[48..56].copy_from_slice(&1u64.to_le_bytes());      // sh_addralign
+        buf[56..64].copy_from_slice(&0u64.to_le_bytes());      // sh_entsize
+        buf
+    };
+    elf.extend_from_slice(&shstrtab_sh);
+
+    // Patch e_shoff in the ELF header (bytes 40..48)
+    elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+
     Ok(elf)
 }
 
@@ -499,11 +554,37 @@ def main() -> int:
 
         // Execute the standalone zero-glibc binary directly on Linux!
         let run = Command::new(&out_path).output().expect("run zero-legacy ELF64");
-        let _ = fs::remove_file(&out_path);
         assert!(run.status.success(), "ELF64 exited with {:?}", run.status);
         let stdout = String::from_utf8_lossy(&run.stdout);
         // fib(15) = 610; 610 - 700 = -90 (exercises negative decimal formatting too!)
         assert_eq!(stdout.trim(), "-90");
+
+        // Verify GNU strip accepts the binary (requires valid section headers)
+        let stripped_path = std::env::temp_dir().join(format!(
+            "axon_zero_elf64_stripped_{}",
+            std::process::id()
+        ));
+        let strip_result = Command::new("strip")
+            .arg("-o")
+            .arg(&stripped_path)
+            .arg(&out_path)
+            .output();
+        if let Ok(strip_out) = strip_result {
+            assert!(
+                strip_out.status.success(),
+                "strip failed (exit {:?}): {}",
+                strip_out.status.code(),
+                String::from_utf8_lossy(&strip_out.stderr)
+            );
+            // Stripped binary must execute identically
+            let stripped_run = Command::new(&stripped_path).output().expect("run stripped ELF64");
+            assert!(stripped_run.status.success(), "stripped ELF64 exited with {:?}", stripped_run.status);
+            let stripped_stdout = String::from_utf8_lossy(&stripped_run.stdout);
+            assert_eq!(stripped_stdout.trim(), "-90", "stripped binary output mismatch");
+            let _ = fs::remove_file(&stripped_path);
+        }
+
+        let _ = fs::remove_file(&out_path);
     }
 
     #[test]
