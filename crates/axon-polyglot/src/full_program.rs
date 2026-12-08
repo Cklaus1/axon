@@ -150,12 +150,16 @@ struct CargoPackage {
     name: String,
     manifest_path: PathBuf,
     targets: Vec<CargoTarget>,
+    #[serde(default)]
+    dependencies: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CargoTarget {
     name: String,
     kind: Vec<String>,
+    #[serde(default)]
+    src_path: Option<PathBuf>,
 }
 
 /// Compile a full Rust program or multi-crate Cargo workspace (proc-macros, `build.rs`,
@@ -304,6 +308,28 @@ pub fn compile_rust_workspace(
         None
     };
 
+    // Check if single-package zero-dep binary without `mod` or `catch_unwind` can safely use
+    // `panic=abort` (parity with direct `axon-polyglot-rust` builds in `lto.rs`).
+    let can_use_panic_abort = profile_name == "release"
+        && opts.opt_level >= 3
+        && meta.packages.len() == 1
+        && selected_pkg.dependencies.is_empty()
+        && !root_toml_text.contains("panic")
+        && std::env::var_os("CARGO_PROFILE_RELEASE_PANIC").is_none()
+        && selected_pkg
+            .targets
+            .iter()
+            .find(|t| t.name == selected_bin && t.kind.iter().any(|k| k == "bin"))
+            .and_then(|t| t.src_path.as_ref())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map_or(false, |src| {
+                !src.contains("catch_unwind") && !src.contains("\nmod ") && !src.starts_with("mod ")
+            });
+    let can_strip_symbols = profile_name == "release"
+        && opts.lto_mode != LtoMode::None
+        && !root_toml_text.contains("strip")
+        && std::env::var_os("CARGO_PROFILE_RELEASE_STRIP").is_none();
+
     let run_cargo_build = |extra_rustflag: Option<&str>, target_dir_override: Option<&Path>| -> Result<PathBuf> {
         let mut cmd = Command::new(&cargo);
         cmd.arg("build")
@@ -328,6 +354,12 @@ pub fn compile_rust_workspace(
             if opts.lto_mode == LtoMode::Full {
                 cmd.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
             }
+        }
+        if can_strip_symbols {
+            cmd.env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
+        }
+        if can_use_panic_abort {
+            cmd.env("CARGO_PROFILE_RELEASE_PANIC", "abort");
         }
         let effective_target_dir = match target_dir_override {
             Some(td) => {

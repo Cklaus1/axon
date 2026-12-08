@@ -1061,6 +1061,7 @@ fn lower_py_void_int_list_helper(
     let float_vars: BTreeSet<String> = BTreeSet::new();
     let float_arrays: BTreeSet<String> = BTreeSet::new();
     let mut int_vars: BTreeSet<String> = BTreeSet::new();
+    let mut int_var_alias: BTreeMap<String, String> = BTreeMap::new();
     let mut declared_scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
     let is_declared = |scopes: &[BTreeSet<String>], name: &str| -> bool {
         scopes.iter().any(|s| s.contains(name))
@@ -1092,7 +1093,10 @@ fn lower_py_void_int_list_helper(
     let mut expect_child_indent = false;
     let mut loop_counter = 0usize;
 
-    for raw in &desugared {
+    let mut di = 0usize;
+    while di < desugared.len() {
+        let raw = &desugared[di];
+        di += 1;
         let trimmed = raw.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
@@ -1188,6 +1192,174 @@ fn lower_py_void_int_list_helper(
                 }
                 _ => return None,
             };
+            // Sound loop-versioned bounds-check hoisting for Lomuto/filter partition loops:
+            // `for j in range(lo, hi): if a[j] <op> pivot: a[i], a[j] = a[j], a[i]; i += 1`
+            // Precondition `!__axon_err && lo >= 0 && hi >= 0 && (size_t)hi <= len && i == lo`
+            // mathematically guarantees `0 <= lo <= i <= j < hi <= len` on every iteration.
+            if rparts.len() == 2 {
+                let lo_ident = rparts[0].trim();
+                let hi_ident = rparts[1].trim();
+                if is_valid_py_ident(lo_ident)
+                    && is_valid_py_ident(hi_ident)
+                    && int_vars.contains(lo_ident)
+                    && int_vars.contains(hi_ident)
+                    && lo_ident != var_name
+                    && hi_ident != var_name
+                {
+                    let mut body_indices: Vec<usize> = Vec::new();
+                    let mut scan = di;
+                    while scan < desugared.len() {
+                        let st = desugared[scan].trim();
+                        if st.is_empty()
+                            || st.starts_with('#')
+                            || (st.len() >= 6 && st.starts_with("\"\"\"") && st.ends_with("\"\"\""))
+                        {
+                            scan += 1;
+                            continue;
+                        }
+                        let sind = desugared[scan].len() - desugared[scan].trim_start().len();
+                        if sind <= ind {
+                            break;
+                        }
+                        body_indices.push(scan);
+                        scan += 1;
+                        if body_indices.len() > 6 {
+                            break;
+                        }
+                    }
+                    let next_is_else = scan < desugared.len()
+                        && desugared[scan].trim() == "else:"
+                        && (desugared[scan].len() - desugared[scan].trim_start().len()) == ind;
+                    if body_indices.len() == 6 && !next_is_else {
+                        let l0 = &desugared[body_indices[0]];
+                        let if_ind = l0.len() - l0.trim_start().len();
+                        let b1_ind = desugared[body_indices[1]].len() - desugared[body_indices[1]].trim_start().len();
+                        let all_body_same_ind = body_indices[1..].iter().all(|&bi| {
+                            (desugared[bi].len() - desugared[bi].trim_start().len()) == b1_ind
+                        });
+                        if if_ind > ind && b1_ind > if_ind && all_body_same_ind {
+                            let if_line = l0.trim();
+                            let s1 = desugared[body_indices[1]].trim();
+                            let s2 = desugared[body_indices[2]].trim();
+                            let s3 = desugared[body_indices[3]].trim();
+                            let s4 = desugared[body_indices[4]].trim();
+                            let s5 = desugared[body_indices[5]].trim();
+                            let arr_j = format!("{arr_name}[{var_name}]");
+                            // Parse `if a[j] <op> rhs:` or `if rhs <op> a[j]:` with bare int rhs
+                            let mut parsed_cond: Option<(String, String)> = None;
+                            if let Some(cond_inner) = if_line.strip_prefix("if ").and_then(|s| s.strip_suffix(':')) {
+                                let ct = cond_inner.trim();
+                                for op in ["<=", ">=", "==", "!=", "<", ">"] {
+                                    if let Some((cl, cr)) = ct.split_once(op) {
+                                        let cl = cl.trim();
+                                        let cr = cr.trim();
+                                        if cl == arr_j
+                                            && is_valid_py_ident(cr)
+                                            && cr != var_name
+                                            && cr != arr_name
+                                            && int_vars.contains(cr)
+                                        {
+                                            parsed_cond = Some((format!("{arr_name}[{var_name}] {op} {cr}"), format!("__axon_rdj {op} {cr}")));
+                                            break;
+                                        }
+                                        if cr == arr_j
+                                            && is_valid_py_ident(cl)
+                                            && cl != var_name
+                                            && cl != arr_name
+                                            && int_vars.contains(cl)
+                                        {
+                                            parsed_cond = Some((format!("{cl} {op} {arr_name}[{var_name}]"), format!("{cl} {op} __axon_rdj")));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            // Parse 4-line desugared swap + `<i_var> += 1`
+                            if let (Some((fast_cond, slow_cond_tpl)), Some(i_var_raw)) = (
+                                parsed_cond,
+                                s5.strip_suffix("+= 1").map(|x| x.trim()),
+                            ) {
+                                let i_var = i_var_raw;
+                                fn parse_arr_rd<'a>(line: &'a str, arr_name: &str) -> Option<(&'a str, &'a str)> {
+                                    let eq = find_top_level_assign(line)?;
+                                    let t = line[..eq].trim();
+                                    let r = line[eq + 1..].trim();
+                                    let rest = r.strip_prefix(arr_name)?.strip_prefix('[')?;
+                                    let idx = rest.strip_suffix(']')?.trim();
+                                    Some((t, idx))
+                                }
+                                fn parse_arr_wr<'a>(line: &'a str, arr_name: &str) -> Option<(&'a str, &'a str)> {
+                                    let eq = find_top_level_assign(line)?;
+                                    let l = line[..eq].trim();
+                                    let v = line[eq + 1..].trim();
+                                    let rest = l.strip_prefix(arr_name)?.strip_prefix('[')?;
+                                    let idx = rest.strip_suffix(']')?.trim();
+                                    Some((idx, v))
+                                }
+                                if is_valid_py_ident(i_var)
+                                    && int_vars.contains(i_var)
+                                    && is_declared(&declared_scopes, i_var)
+                                    && i_var != var_name
+                                    && i_var != lo_ident
+                                    && i_var != hi_ident
+                                    && int_var_alias.get(i_var).map(|s| s.as_str()) == Some(lo_ident)
+                                    && !py_line_has_ident(&fast_cond, i_var)
+                                {
+                                    if let (Some((t1, x1)), Some((t2, x2)), Some((y1, v1)), Some((y2, v2))) =
+                                        (parse_arr_rd(s1, arr_name), parse_arr_rd(s2, arr_name), parse_arr_wr(s3, arr_name), parse_arr_wr(s4, arr_name))
+                                    {
+                                        let temps_ok = t1.starts_with("__axon_t")
+                                            && t2.starts_with("__axon_t")
+                                            && t1 != t2
+                                            && !is_declared(&declared_scopes, t1)
+                                            && !is_declared(&declared_scopes, t2)
+                                            && v1 == t1
+                                            && v2 == t2;
+                                        let indices_swap = (x1 == var_name && x2 == i_var && y1 == i_var && y2 == var_name)
+                                            || (x1 == i_var && x2 == var_name && y1 == var_name && y2 == i_var);
+                                        if temps_ok && indices_swap {
+                                            let stop_var = format!("__axon_stop_{loop_counter}");
+                                            let sw_var = format!("__axon_sw_{loop_counter}");
+                                            let rdj_var = format!("__axon_rdj_{loop_counter}");
+                                            let rda_var = format!("__axon_rda_{loop_counter}");
+                                            let rdb_var = format!("__axon_rdb_{loop_counter}");
+                                            loop_counter += 1;
+                                            let slow_cond = slow_cond_tpl.replace("__axon_rdj", &rdj_var);
+                                            c_out.push_str(&format!(
+                                                "{pad}if (!__axon_err && {lo_ident} >= 0 && {hi_ident} >= 0 && (size_t){hi_ident} <= {len_var} && {i_var} == {lo_ident}) {{\n\
+                                                 {pad}  for (int64_t {var_name} = {lo_ident}, {stop_var} = {hi_ident}; {var_name} < {stop_var}; {var_name}++) {{\n\
+                                                 {pad}    if ({fast_cond}) {{\n\
+                                                 {pad}      int64_t {sw_var} = {arr_name}[{i_var}]; {arr_name}[{i_var}] = {arr_name}[{var_name}]; {arr_name}[{var_name}] = {sw_var};\n\
+                                                 {pad}      {i_var} += 1;\n\
+                                                 {pad}    }}\n\
+                                                 {pad}  }}\n\
+                                                 {pad}}} else {{\n\
+                                                 {pad}  for (int64_t {var_name} = {lo_ident}, {stop_var} = {hi_ident}; {var_name} < {stop_var}; {var_name}++) {{\n\
+                                                 {pad}    int64_t {rdj_var} = __axon_read_i64({arr_name}, {len_var}, {var_name}, &__axon_err);\n\
+                                                 {pad}    if (__axon_err) return 1;\n\
+                                                 {pad}    if ({slow_cond}) {{\n\
+                                                 {pad}      int64_t {rda_var} = __axon_read_i64({arr_name}, {len_var}, {x1}, &__axon_err);\n\
+                                                 {pad}      int64_t {rdb_var} = __axon_read_i64({arr_name}, {len_var}, {x2}, &__axon_err);\n\
+                                                 {pad}      if (__axon_err || {y1} < 0 || (size_t){y1} >= {len_var} || {y2} < 0 || (size_t){y2} >= {len_var}) return 1;\n\
+                                                 {pad}      {arr_name}[{y1}] = {rda_var};\n\
+                                                 {pad}      {arr_name}[{y2}] = {rdb_var};\n\
+                                                 {pad}      {i_var} += 1;\n\
+                                                 {pad}    }}\n\
+                                                 {pad}  }}\n\
+                                                 {pad}}}\n"
+                                            ));
+                                            int_var_alias.remove(i_var);
+                                            int_var_alias.retain(|_, v| v != i_var);
+                                            di = body_indices[5] + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let (start_c, rd1) = rewrite_checked_i64_reads(&start_c, arr_name, &len_var)?;
             let (stop_c, rd2) = rewrite_checked_i64_reads(&stop_c, arr_name, &len_var)?;
             int_vars.insert(var_name.to_string());
@@ -1255,6 +1427,8 @@ fn lower_py_void_int_list_helper(
                 let rhs_c = rewrite_py_expr_to_c(rhs, &float_vars, &float_arrays)?;
                 let (rhs_c, rd) = rewrite_checked_i64_reads(&rhs_c, arr_name, &len_var)?;
                 if is_valid_py_ident(lhs_trim) && int_vars.contains(lhs_trim) && is_declared(&declared_scopes, lhs_trim) {
+                    int_var_alias.remove(lhs_trim);
+                    int_var_alias.retain(|_, v| v != lhs_trim);
                     if rd {
                         let rv = format!("__axon_rv_{loop_counter}");
                         loop_counter += 1;
@@ -1281,6 +1455,15 @@ fn lower_py_void_int_list_helper(
             let rhs_c = rewrite_py_expr_to_c(rhs, &float_vars, &float_arrays)?;
             let (rhs_c, rd_rhs) = rewrite_checked_i64_reads(&rhs_c, arr_name, &len_var)?;
             if is_valid_py_ident(lhs) {
+                int_var_alias.remove(lhs);
+                int_var_alias.retain(|_, v| v != lhs);
+                if indent_stack.len() == 1
+                    && is_valid_py_ident(rhs)
+                    && int_vars.contains(rhs)
+                    && lhs != rhs
+                {
+                    int_var_alias.insert(lhs.to_string(), rhs.to_string());
+                }
                 if !is_declared(&declared_scopes, lhs) {
                     int_vars.insert(lhs.to_string());
                     declared_scopes.last_mut().unwrap().insert(lhs.to_string());
@@ -1656,6 +1839,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
     c_out.push_str("#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
     c_out.push_str(
         "static inline int64_t __axon_floordiv(int64_t a, int64_t b) {\n\
+         \x20\x20if (b == 2) return a >= 0 ? (a >> 1) : (int64_t)(~((~(uint64_t)a) >> 1));\n\
          \x20\x20int64_t q = a / b;\n\
          \x20\x20int64_t r = a % b;\n\
          \x20\x20if (r != 0 && ((r < 0) != (b < 0))) q -= 1;\n\
@@ -4297,5 +4481,84 @@ def main() -> None:
 "#;
         let c_sieve = try_lower_python_numeric_array_main_to_c(py_sieve).expect("sieve should lower");
         assert!(c_sieve.contains("SIZE_MAX -"));
+    }
+
+    #[test]
+    fn test_py_qsort_loop_versioning_and_floordiv2_soundness() {
+        // 1. Positive: standard Lomuto partition emits loop-versioned fast path + floordiv2
+        let py_qs = r#"
+N = 16
+def quicksort(a: list[int], lo: int, hi: int) -> None:
+    if lo >= hi:
+        return
+    mid = (lo + hi) // 2
+    a[mid], a[hi] = a[hi], a[mid]
+    pivot = a[hi]
+    i = lo
+    for j in range(lo, hi):
+        if a[j] < pivot:
+            a[i], a[j] = a[j], a[i]
+            i += 1
+    a[i], a[hi] = a[hi], a[i]
+    quicksort(a, lo, i - 1)
+    quicksort(a, i + 1, hi)
+def main() -> None:
+    a = list(range(N))
+    quicksort(a, 0, N - 1)
+    cs = 0
+    for v in a:
+        cs += v
+    print(a[0], cs)
+"#;
+        let c_qs = try_lower_python_numeric_array_main_to_c(py_qs).expect("qsort should lower");
+        assert!(c_qs.contains("if (b == 2)"));
+        assert!(c_qs.contains("&& (size_t)hi <= __axon_len_a && i == lo)"));
+        assert!(c_qs.contains("if (a[j] < pivot)"));
+
+        // 2. Negative: secondary array read `a[hi]` in if-condition MUST NOT use fast path
+        let py_sec = r#"
+N = 16
+def part(a: list[int], lo: int, hi: int) -> None:
+    if lo >= hi:
+        return
+    i = lo
+    for j in range(lo, hi):
+        if a[j] < a[hi]:
+            a[i], a[j] = a[j], a[i]
+            i += 1
+def main() -> None:
+    a = list(range(N))
+    part(a, 0, N - 1)
+    cs = 0
+    for v in a:
+        cs += v
+    print(a[0], cs)
+"#;
+        let c_sec = try_lower_python_numeric_array_main_to_c(py_sec).expect("secondary-read should still lower");
+        assert!(!c_sec.contains("&& (size_t)hi <= __axon_len_a && i == lo)"));
+
+        // 3. Negative: mutating `lo` after `i = lo` breaks alias and MUST NOT use fast path
+        let py_alias_break = r#"
+N = 16
+def part2(a: list[int], lo: int, hi: int) -> None:
+    if lo >= hi:
+        return
+    pivot = a[hi]
+    i = lo
+    lo += 1
+    for j in range(lo, hi):
+        if a[j] < pivot:
+            a[i], a[j] = a[j], a[i]
+            i += 1
+def main() -> None:
+    a = list(range(N))
+    part2(a, 0, N - 1)
+    cs = 0
+    for v in a:
+        cs += v
+    print(a[0], cs)
+"#;
+        let c_brk = try_lower_python_numeric_array_main_to_c(py_alias_break).expect("broken-alias should lower");
+        assert!(!c_brk.contains("&& (size_t)hi <= __axon_len_a && i == lo)"));
     }
 }
