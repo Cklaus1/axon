@@ -63,11 +63,11 @@ class ArchSpec:
     """Data-driven composable architecture specification with orthogonal feature toggles."""
     name: str
     category: str = "inspired_iteration"  # historical | frontier_baseline | inspired_iteration | evolved
-    attn_type: str = "mha"                # mha | gqa | swa | mla | gdn_3to1 | gdn_pure
-    pos_emb: str = "rope"                 # learned | rope
+    attn_type: str = "mha"                # mha | gqa | swa | swa_gqa | mla | gdn_3to1 | gdn_pure
+    pos_emb: str = "rope"                 # learned | rope | rope_nope
     norm_type: str = "rmsnorm"            # layernorm | rmsnorm
     qk_norm: bool = True
-    mlp_type: str = "swiglu"              # gelu | relu2 | swiglu | moe_8e2 | moe_8e2_shared
+    mlp_type: str = "swiglu"              # gelu | relu2 | swiglu | moe_8e2 | moe_8e2_shared | moe_8e2_shared_relu2
     residual_type: str = "standard"       # standard | unet_skip | hc4
     value_embed: bool = False
     logit_softcap: float | None = None
@@ -92,11 +92,11 @@ class ArchSpec:
 
 # Valid toggle domains for CLI parsing, ablation, and evolutionary search.
 TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
-    "attn_type": ("mha", "gqa", "swa", "mla", "gdn_3to1", "gdn_pure"),
-    "pos_emb": ("learned", "rope"),
+    "attn_type": ("mha", "gqa", "swa", "swa_gqa", "mla", "gdn_3to1", "gdn_pure"),
+    "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
-    "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared"),
+    "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared", "moe_8e2_shared_relu2"),
     "residual_type": ("standard", "unet_skip", "hc4"),
     "value_embed": (False, True),
     "logit_softcap": (None, 30.0),
@@ -175,6 +175,12 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         mlp_type="swiglu", residual_type="standard", value_embed=False, logit_softcap=None,
         zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
     ),
+    "amazon_ergo_swa_nope_moe": ArchSpec(
+        name="amazon_ergo_swa_nope_moe", category="frontier_baseline",
+        attn_type="swa_gqa", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_relu2", residual_type="standard", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
     # --- Inspired Iterations (6) ---
     "axon_dense_baseline": ArchSpec(
         name="axon_dense_baseline", category="inspired_iteration",
@@ -211,6 +217,12 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         attn_type="gdn_3to1", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=True, mtp_heads=2, loop_passes=1, concept_patch=4, optimizer="muon_adamw",
+    ),
+    "axon_ergo_gdn_synth": ArchSpec(
+        name="axon_ergo_gdn_synth", category="inspired_iteration",
+        attn_type="gdn_3to1", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_relu2", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
     ),
 }
 
@@ -433,6 +445,12 @@ def _swiglu_inner(x: Any, w1: Any, w3: Any, w2: Any) -> Any:
     return F.linear(F.silu(F.linear(x, w3)) * F.linear(x, w1), w2)
 
 
+def _relu2_inner(x: Any, w1: Any, w2: Any) -> Any:
+    """Squared-ReLU (Ergo/SmolLM3 style): F.linear(F.relu(F.linear(x, w1)).square(), w2)."""
+    import torch.nn.functional as F
+    return F.linear(F.relu(F.linear(x, w1)).square(), w2)
+
+
 def _gelu_mlp(x: Any, fc: Any, proj: Any, relu2: bool) -> Any:
     import torch.nn.functional as F
     h = F.linear(x, fc)
@@ -544,34 +562,51 @@ class GatedDeltaNet(_MODULE_BASE):
 
 
 class FineGrainedMoE(_MODULE_BASE):
-    """8 fine-grained routed experts (top-2) + optional always-active shared expert, SwiGLU, aux-loss-free bias."""
+    """8 fine-grained routed experts (top-2) + optional always-active shared expert, SwiGLU or
+    Squared-ReLU (Amazon Ergo / SmolLM3 style), aux-loss-free bias."""
 
-    def __init__(self, cfg: Profile, n_experts: int = 8, top_k: int = 2, use_shared: bool = True):
+    def __init__(self, cfg: Profile, n_experts: int = 8, top_k: int = 2, use_shared: bool = True,
+                 activation: str = "swiglu"):
         super().__init__()
         import torch
         import torch.nn as nn
+        assert activation in ("swiglu", "relu2"), f"unknown MoE activation {activation!r}"
         self.cfg = cfg
         self.n_experts = n_experts
         self.top_k = top_k
         self.use_shared = use_shared
-        self.expert_inter = cfg.n_embd if use_shared else max(cfg.n_embd, int(cfg.n_embd * 1.5))
-        self.shared_inter = cfg.n_embd * 2
+        self.activation = activation
+        if activation == "relu2":
+            # relu2 has half the per-token weights of swiglu at the same inter size; double
+            # expert_inter (n_embd*2) and shared_inter (n_embd*3) so active params are fair vs SwiGLU.
+            self.expert_inter = cfg.n_embd * 2
+            self.shared_inter = cfg.n_embd * 3
+        else:
+            self.expert_inter = cfg.n_embd if use_shared else max(cfg.n_embd, int(cfg.n_embd * 1.5))
+            self.shared_inter = cfg.n_embd * 2
         self.gate = nn.Linear(cfg.n_embd, n_experts, bias=False)
         self.register_buffer("bias", torch.zeros(n_experts))
         self._w1 = nn.ParameterList([
             nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
-        self._w3 = nn.ParameterList([
-            nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
         self._w2 = nn.ParameterList([
             nn.Parameter(torch.randn(cfg.n_embd, self.expert_inter) * 0.02) for _ in range(n_experts)])
+        self._w3: nn.ParameterList | None = None
+        if activation == "swiglu":
+            self._w3 = nn.ParameterList([
+                nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
         if use_shared:
             self.shared_w1 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
-            self.shared_w3 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
             self.shared_w2 = nn.Parameter(torch.randn(cfg.n_embd, self.shared_inter) * 0.02)
+            self.shared_w3: Any = None
+            if activation == "swiglu":
+                self.shared_w3 = nn.Parameter(torch.randn(self.shared_inter, cfg.n_embd) * 0.02)
         else:
             self.shared_w1 = None
-            self.shared_w3 = None
             self.shared_w2 = None
+            self.shared_w3 = None
+
+    def _inner(self, x: Any, w1: Any, w3: Any, w2: Any) -> Any:
+        return _swiglu_inner(x, w1, w3, w2) if self.activation == "swiglu" else _relu2_inner(x, w1, w2)
 
     def forward(self, x: Any) -> Any:
         import torch
@@ -584,7 +619,7 @@ class FineGrainedMoE(_MODULE_BASE):
         topk_val = raw_logits.gather(1, topk_idx)
         topk_w = F.softmax(topk_val, dim=-1)
         if self.use_shared and self.shared_w1 is not None:
-            out = _swiglu_inner(flat, self.shared_w1, self.shared_w3, self.shared_w2)
+            out = self._inner(flat, self.shared_w1, self.shared_w3, self.shared_w2)
         else:
             out = torch.zeros_like(flat)
         counts = torch.zeros(self.n_experts, device=flat.device, dtype=torch.float32)
@@ -597,7 +632,8 @@ class FineGrainedMoE(_MODULE_BASE):
             idx = torch.nonzero(sel).squeeze(-1)
             counts[e] = float(idx.numel())
             w = topk_w[idx, slot[idx]]
-            expert_out = _swiglu_inner(flat[idx], self._w1[e], self._w3[e], self._w2[e])
+            w3 = self._w3[e] if self._w3 is not None else None
+            expert_out = self._inner(flat[idx], self._w1[e], w3, self._w2[e])
             out[idx] = out[idx] + w.unsqueeze(-1).to(expert_out.dtype) * expert_out
         if self.training:
             with torch.no_grad():
@@ -664,7 +700,9 @@ class ComposableBlock(_MODULE_BASE):
         self.gdn: GatedDeltaNet | None = None
         self.mla: MLABlock | None = None
 
+        # "rope_nope" (Amazon Ergo / SmolLM3 hybrid): RoPE on local/recurrent layers, NoPE on global ones.
         use_rope = (spec.pos_emb == "rope")
+        use_rope_nope = (spec.pos_emb == "rope_nope")
         gqa_kv = max(1, cfg.n_head // 4) if cfg.n_head >= 4 else max(1, cfg.n_head // 2)
 
         if force_global_attn:
@@ -679,8 +717,9 @@ class ComposableBlock(_MODULE_BASE):
             is_attn = (layer_idx % 4 == 0) or (layer_idx == total_layers - 1)
             if is_attn:
                 self.mixer_kind = "mha"
+                rope = use_rope
                 self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
-                                                use_qk_norm=spec.qk_norm, use_rope=use_rope)
+                                                use_qk_norm=spec.qk_norm, use_rope=rope)
             else:
                 self.mixer_kind = "gdn"
                 self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
@@ -693,6 +732,20 @@ class ComposableBlock(_MODULE_BASE):
             self.window = w if (layer_idx % 4 != 3) else None
             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
                                             use_qk_norm=spec.qk_norm, use_rope=use_rope)
+        elif spec.attn_type == "swa_gqa":
+            # Amazon Ergo 3:1 hybrid: 3 local Sliding-Window GQA layers per 1 global GQA layer.
+            # Global layers get window=None; local layers get window=min(256, seq_len//2).
+            # Both use GQA n_kv_heads; rope_nope -> RoPE on local, NoPE on global.
+            self.mixer_kind = "swa_gqa"
+            is_global = (layer_idx % 4 == 3)
+            if is_global:
+                self.window = None
+                rope = use_rope and not use_rope_nope
+            else:
+                self.window = min(256, max(16, cfg.seq_len // 2))
+                rope = use_rope or use_rope_nope
+            self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+                                            use_qk_norm=spec.qk_norm, use_rope=rope)
         elif spec.attn_type == "gqa":
             self.mixer_kind = "gqa"
             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
@@ -707,6 +760,8 @@ class ComposableBlock(_MODULE_BASE):
         self.moe: FineGrainedMoE | None = None
         if spec.mlp_type == "moe_8e2_shared":
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True)
+        elif spec.mlp_type == "moe_8e2_shared_relu2":
+            self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True, activation="relu2")
         elif spec.mlp_type == "moe_8e2":
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=False)
         elif spec.mlp_type == "swiglu":
@@ -1016,7 +1071,9 @@ class SmallArchModel(_MODULE_BASE):
         inactive_moe = 0
         for m in self.modules():
             if isinstance(m, FineGrainedMoE):
-                routed_total = sum(p.numel() for p in list(m._w1) + list(m._w3) + list(m._w2))
+                routed_total = sum(p.numel() for p in list(m._w1) + list(m._w2))
+                if m._w3 is not None:
+                    routed_total += sum(p.numel() for p in m._w3)
                 inactive_moe += int(routed_total * (1.0 - float(m.top_k) / float(m.n_experts)))
         active = total - inactive_moe
         non_emb = total - emb_params
@@ -2095,7 +2152,7 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all 14 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    # 3) all 16 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
