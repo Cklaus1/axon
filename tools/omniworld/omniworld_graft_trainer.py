@@ -261,13 +261,16 @@ class CereOmniWorldAdapter(nn.Module):
 def _sense_vec_from_delta_or_tick(rec: dict[str, Any], sense_dim: int = 8) -> list[float]:
     if isinstance(rec.get("sense_delta"), dict):
         sd = rec["sense_delta"]
-        sfx = sd.get("sfx") or []
+        sfx = sd.get("sfx") or sd.get("sfx_added") or []
         mood = str(sd.get("mood") or "calm_synth")
         intensity = float(sd.get("music_intensity", 0.0) or 0.0)
         mood_id = _opcode_to_id(mood, 8) / 7.0
         ed = rec.get("entity_delta") or {}
-        dpos = ed.get("avatar_dpos") or [0.0, 0.0, 0.0]
-        speed = math.sqrt(sum(float(v) ** 2 for v in dpos))
+        if ed.get("avatar_dpos"):
+            speed = math.sqrt(sum(float(v) ** 2 for v in ed["avatar_dpos"]))
+        else:
+            # Legacy records without avatar_dpos: derive motion from the moved-entity count.
+            speed = min(1.0, float(ed.get("moved", 0)) / 4.0)
         vec = [
             min(1.0, float(len(sfx)) / 3.0),
             1.0 if "spark_error" in sfx else 0.0,
@@ -575,6 +578,28 @@ def self_test() -> int:
     except ValueError:
         pass
     print("  [ok] GPU-1 & Holdout-B guards", flush=True)
+
+    # Deterministic opcode bucketing (SHA-256 via _feature_vector, not PYTHONHASHSEED-salted)
+    # and dual-schema sense encoding (legacy sfx_added/moved records -> non-zero cues).
+    from omniworld_phase2_harvester import _feature_vector
+    for op in ("move", "build", "jump", "use", "talk", "craft", "sleep", "swim"):
+        sample_payload = {
+            "invariants": {},
+            "avatar_pos": [0.0, 0.0, 0.0],
+            "avatar_vel": [0.0, 0.0, 0.0],
+            "n_entities": 1,
+            "music_intensity": 0.2,
+            "opcode": op,
+        }
+        v1 = _feature_vector(sample_payload, 24)
+        v2 = _feature_vector(sample_payload, 24)
+        expected_bucket = float(int(hashlib.sha256(op.encode("utf-8")).hexdigest()[:8], 16) % 7)
+        assert v1 == v2 and v1[18] == expected_bucket, f"Non-deterministic opcode bucket for {op}: {v1[18]} vs {expected_bucket}"
+    legacy_rec = {"sense_delta": {"sfx_added": ["spark_error"], "sfx_removed": []},
+                  "entity_delta": {"moved": 3}}
+    legacy_vec = _sense_vec_from_delta_or_tick(legacy_rec)
+    assert len(legacy_vec) == 8 and legacy_vec[0] > 0.0 and legacy_vec[1] == 1.0 and legacy_vec[7] == 0.75, f"Legacy sense vec mismatch: {legacy_vec}"
+    print("  [ok] deterministic _feature_vector opcode bucketing + dual-schema sense encoding", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="omniworld_p2_selftest_") as td:
         tmp = Path(td)

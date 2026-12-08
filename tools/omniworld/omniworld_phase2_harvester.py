@@ -205,8 +205,8 @@ def _feature_vector(payload: dict, feat_dim: int) -> list[float]:
     feats.extend(float(v) for v in payload["avatar_vel"])
     feats.append(float(payload["n_entities"]))
     feats.append(float(payload["music_intensity"]))
-    # opcode/active_node as stable small ints (hash-bucketed, deterministic).
-    feats.append(float(hash(payload["opcode"]) % 7))
+    # opcode as stable small int (deterministic SHA-256 bucket, not PYTHONHASHSEED-salted).
+    feats.append(float(int(hashlib.sha256(str(payload.get("opcode", "")).encode("utf-8")).hexdigest()[:8], 16) % 7))
     feats.append(float(len(inv)))
     # Pad/truncate to feat_dim.
     while len(feats) < feat_dim:
@@ -504,8 +504,12 @@ def _entity_delta(prev: dict | None, nxt: dict) -> dict:
 def _sense_delta(prev: dict | None, nxt: dict) -> dict:
     def _sfx(frame):
         return sorted((frame.get("sense_cues", {}) or {}).get("sfx", []) or []) if frame else []
-    return {"sfx_added": sorted(set(_sfx(nxt)) - set(_sfx(prev))),
-            "sfx_removed": sorted(set(_sfx(prev)) - set(_sfx(nxt)))}
+    cues = (nxt.get("sense_cues") or {})
+    return {"sfx": _sfx(nxt),
+            "sfx_added": sorted(set(_sfx(nxt)) - set(_sfx(prev))),
+            "sfx_removed": sorted(set(_sfx(prev)) - set(_sfx(nxt))),
+            "mood": str(cues.get("music_mood") or "calm_synth"),
+            "music_intensity": float(cues.get("music_intensity") or 0.0)}
 
 
 # ---------------------------------------------------------------------------
