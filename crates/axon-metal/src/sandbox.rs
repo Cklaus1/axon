@@ -108,7 +108,10 @@ impl SandboxPolicy {
                         msg: format!("sandbox forbids MMIO/DMA/AQL op at `{}` in `{kname}`", n.id),
                     });
                 }
-                MetalOp::Load { space, .. } | MetalOp::Store { space, .. } => {
+                MetalOp::Load { space, .. }
+                | MetalOp::Store { space, .. }
+                | MetalOp::LoadVec4 { space, .. }
+                | MetalOp::StoreVec4 { space, .. } => {
                     if *space == AddrSpace::Mmio && !self.allow_mmio_or_dma {
                         return Err(MetalError::EmitError {
                             target: "sandbox".into(),

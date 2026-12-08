@@ -33,8 +33,8 @@ pub use evolve::{apply_evolve_op, evolve_i64_module, EvolveOp, EvolveReport, Met
 pub use gym::{builtin_gym_tasks, evaluate_gym_submission, GymStepResult, GymTaskSpec};
 pub use ir::{
     AddrSpace, CmpOp, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp,
-    MetalParam, MetalType, PinSpec, RegClass, Residency, ScalarType, SchedMeta, TargetArch,
-    TokenKind, METAL_IR_SCHEMA,
+    MetalParam, MetalType, PinSpec, ReduceKind, RegClass, Residency, ScalarType, SchedMeta,
+    TargetArch, TokenKind, METAL_IR_SCHEMA,
 };
 pub use layout::{verify_phase_bank_conflicts, BankConflictReport, LayoutSpec, Swizzle};
 pub use lower::lower_poly_to_metal;
@@ -483,5 +483,52 @@ fn pow2_affine(x: gp<i64> @reg(rdi)) -> gp<i64> {
         assert!(rdna[0].code_words.contains(&0xd614_000e));
         assert!(rdna[0].code_words.contains(&0xdc6e_0000));
         assert!(rdna[0].code_words.contains(&emit::GFX11_S_WAITCNT_VSCNT_NULL_0));
+
+        // 7. Wave-4 checks: general AI-authored @metal IR ops (warp_reduce_sum, warp_reduce_max, rsqrt, exp2, LoadVec4 alignment V14) + fused SwiGLU PTX
+        let ptx_swi = emit_sm120_ai_kernel_ptx("swiglu", 1, 1).unwrap();
+        assert!(ptx_swi.ptx_text.contains("fused_swiglu_sm120") && ptx_swi.ptx_text.contains("ex2.approx.f32"));
+
+        let custom_fused_src = r#"
+@metal(target = "sm_120", abi = "sass_kernel", wave = 32, machine = "rtx_pro_6000_sm120")
+kernel ai_invented_norm_sm120(x: ptr<global, f32>, y: ptr<global, f32>, n: sgpr<u64>) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f32>(gid);
+        let (xv, t0) = load.global.async<f32>(x, off);
+        await(t0);
+        let sq: vgpr<f32> = mul<f32>(xv, xv);
+        let wsum: vgpr<f32> = warp_reduce_sum<f32>(sq);
+        let inv: vgpr<f32> = rsqrt<f32>(wsum);
+        let ex: vgpr<f32> = exp2<f32>(inv);
+        let out: vgpr<f32> = mul<f32>(xv, ex);
+        let t_st = store.global<f32>(y, off, out);
+        await(t_st);
+    }
+}
+"#;
+        let m_custom = parse_metal_source("ai_invented", custom_fused_src).expect("parse general AI IR");
+        let ptx_custom = emit_metal_ptx(&m_custom, Some(&MachineFile::rtx_pro_6000_sm120())).expect("emit general AI PTX");
+        assert!(ptx_custom.ptx_text.contains("shfl.sync.bfly.b32"));
+        assert!(ptx_custom.ptx_text.contains("rsqrt.approx.f32"));
+        assert!(ptx_custom.ptx_text.contains("ex2.approx.f32"));
+        assert!(ptx_custom.ptx_text.contains("L_MASK_END_1:"));
+
+        // Verify V14 rejects misaligned LoadVec4 (< 16B)
+        let mut bad_v4 = m_custom.clone();
+        bad_v4.kernels[0].body.insert(
+            0,
+            MetalNode::new(
+                "misaligned_v4",
+                MetalOp::LoadVec4 {
+                    base: "x".into(),
+                    byte_off: "n".into(),
+                    space: AddrSpace::Global,
+                    async_op: false,
+                    align_bytes: 8,
+                },
+            ),
+        );
+        let rep_v14 = verify_module(&bad_v4, Some(&MachineFile::rtx_pro_6000_sm120()), false);
+        assert!(!rep_v14.passed && rep_v14.diagnostics.iter().any(|d| d.rule == RuleId::V14));
     }
 }

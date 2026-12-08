@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{MetalError, Result};
 use crate::ir::{
-    CmpOp, MetalKernel, MetalModule, MetalNode, MetalOp, TargetArch,
+    CmpOp, MetalKernel, MetalModule, MetalNode, MetalOp, ReduceKind, TargetArch,
 };
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
@@ -178,10 +178,13 @@ fn mark_op_uses(
         | MetalOp::Declassify { val }
         | MetalOp::ReadFirstLane { val }
         | MetalOp::VMov { val }
+        | MetalOp::WarpReduce { val, .. }
+        | MetalOp::Rsqrt { val }
+        | MetalOp::Exp2 { val }
         | MetalOp::ViewCoherent { src: val, .. }
         | MetalOp::TransferDma { src: val, .. }
         | MetalOp::Return { value: Some(val) } => mark(val),
-        MetalOp::Load { base, byte_off, .. } => {
+        MetalOp::Load { base, byte_off, .. } | MetalOp::LoadVec4 { base, byte_off, .. } => {
             mark(base);
             mark(byte_off);
         }
@@ -189,6 +192,13 @@ fn mark_op_uses(
             mark(base);
             mark(byte_off);
             mark(val);
+        }
+        MetalOp::StoreVec4 { base, byte_off, vals, .. } => {
+            mark(base);
+            mark(byte_off);
+            for v in vals {
+                mark(v);
+            }
         }
         MetalOp::TmaLoad { src, dst_smem, .. } => {
             mark(src);
@@ -560,7 +570,16 @@ pub fn emit_metal_gfx1151(
         let mut saw_fma = false;
         scan_rdna_ops(&k.body, &mut saw_store, &mut saw_mask, &mut saw_load, &mut saw_fma);
 
-        if saw_load && saw_fma && saw_store {
+        // Wave-3/4 Neon note #1: tighten template predicate to exact 4-arg f64 global DAXPY signature
+        let is_4arg_f64_daxpy = saw_load
+            && saw_fma
+            && saw_store
+            && k.params.len() == 4
+            && matches!(
+                k.params[0].ty.strip_secret(),
+                crate::ir::MetalType::Ptr { elem: crate::ir::ScalarType::F64, .. }
+            );
+        if is_4arg_f64_daxpy {
             // Wave-3 #5: Full bit-exact RDNA 3.5 (`gfx1151`, verified by `llvm-mc-21 --mcpu=gfx1151`)
             // wave32 64-bit global DAXPY/FMA compute body:
             //   s_load_b256 s[8:15], s[0:1], 0x0        (x, y, a, n kernargs)
@@ -748,6 +767,7 @@ pub fn emit_metal_ptx(
         ptx.push_str("    .reg .pred %p_mask;\n");
         ptx.push_str("    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n");
         ptx.push_str("    .reg .u64 %gid, %tid64, %addr_tmp;\n");
+        ptx.push_str("    .reg .f32 %sh_tmp;\n");
         let mut ptx_reg_types: HashMap<String, &'static str> = HashMap::new();
         for p in &k.params {
             let ptx_ty = match p.ty.strip_secret() {
@@ -809,11 +829,23 @@ fn collect_ptx_vreg_decls(
             | MetalOp::Fma { .. }
             | MetalOp::Add { .. }
             | MetalOp::Sub { .. }
-            | MetalOp::Mul { .. } => {
+            | MetalOp::Mul { .. }
+            | MetalOp::WarpReduce { .. }
+            | MetalOp::Rsqrt { .. }
+            | MetalOp::Exp2 { .. } => {
                 if !reg_types.contains_key(&n.id) {
                     let pty = metal_ty_to_ptx(n.ty.as_ref());
                     reg_types.insert(n.id.clone(), pty);
                     ptx.push_str(&format!("    .reg {pty} %v_{};\n", n.id));
+                }
+            }
+            MetalOp::LoadVec4 { .. } => {
+                for lane in 0..4 {
+                    let lid = format!("{}_{lane}", n.id);
+                    if !reg_types.contains_key(&lid) {
+                        reg_types.insert(lid.clone(), ".f32");
+                        ptx.push_str(&format!("    .reg .f32 %v_{lid};\n"));
+                    }
                 }
             }
             MetalOp::Mask { body, else_body, .. } => {
@@ -896,6 +928,40 @@ fn emit_ptx_body(
                     ptx.push_str(&format!("    mul.lo{pty} %v_{}, %v_{lhs}, %v_{rhs};\n", n.id));
                 }
             }
+            MetalOp::WarpReduce { kind, val } => {
+                let op_str = match kind {
+                    ReduceKind::Sum => "add.f32",
+                    ReduceKind::Max => "max.f32",
+                };
+                ptx.push_str(&format!("    mov.f32 %v_{}, %v_{val};\n", n.id));
+                for lane_delta in [16u32, 8, 4, 2, 1] {
+                    ptx.push_str(&format!(
+                        "    shfl.sync.bfly.b32 %sh_tmp, %v_{}, {lane_delta}, 31, 0xffffffff;\n",
+                        n.id
+                    ));
+                    ptx.push_str(&format!("    {op_str} %v_{}, %v_{}, %sh_tmp;\n", n.id, n.id));
+                }
+            }
+            MetalOp::Rsqrt { val } => {
+                ptx.push_str(&format!("    rsqrt.approx.f32 %v_{}, %v_{val};\n", n.id));
+            }
+            MetalOp::Exp2 { val } => {
+                ptx.push_str(&format!("    ex2.approx.f32 %v_{}, %v_{val};\n", n.id));
+            }
+            MetalOp::LoadVec4 { base, byte_off, .. } => {
+                ptx.push_str(&format!("    add.u64 %addr_tmp, %v_{base}, %v_{byte_off};\n"));
+                ptx.push_str(&format!(
+                    "    ld.global.v4.f32 {{%v_{}_0, %v_{}_1, %v_{}_2, %v_{}_3}}, [%addr_tmp];\n",
+                    n.id, n.id, n.id, n.id
+                ));
+            }
+            MetalOp::StoreVec4 { base, byte_off, vals, .. } => {
+                ptx.push_str(&format!("    add.u64 %addr_tmp, %v_{base}, %v_{byte_off};\n"));
+                ptx.push_str(&format!(
+                    "    st.global.v4.f32 [%addr_tmp], {{%v_{}, %v_{}, %v_{}, %v_{}}};\n",
+                    vals[0], vals[1], vals[2], vals[3]
+                ));
+            }
             MetalOp::FenceProxyAsync { .. } => {
                 ptx.push_str("    fence.proxy.async.shared::cta;\n");
             }
@@ -970,8 +1036,28 @@ fn emit_ptx_body(
                 }
                 ptx.push_str(&format!("{end_lbl}:\n"));
             }
-            MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+            MetalOp::Loop { cond, body, .. } | MetalOp::WhileMask { cond, body } => {
+                *lbl_seq += 1;
+                let id = *lbl_seq;
+                let head_lbl = format!("L_LOOP_HEAD_{id}");
+                let end_lbl = format!("L_LOOP_END_{id}");
+                ptx.push_str(&format!("{head_lbl}:\n"));
+                if let Some((pred, lhs, rhs)) = cmp_preds.get(cond).cloned() {
+                    let inv_pred = match pred {
+                        CmpOp::Lt => "ge",
+                        CmpOp::Le => "gt",
+                        CmpOp::Gt => "le",
+                        CmpOp::Ge => "lt",
+                        CmpOp::Eq => "ne",
+                        CmpOp::Ne => "eq",
+                        CmpOp::TestZero => "ne",
+                    };
+                    ptx.push_str(&format!("    setp.{inv_pred}.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
+                    ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
+                }
                 emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx);
+                ptx.push_str(&format!("    bra {head_lbl};\n"));
+                ptx.push_str(&format!("{end_lbl}:\n"));
             }
             _ => {}
         }
@@ -1273,10 +1359,59 @@ L_EXIT:\n\
             );
             ("fused_softmax_sm120".to_string(), s)
         }
+        "swiglu" | "fused_swiglu" => {
+            // Single-launch Blackwell sm_120 fused SwiGLU: y[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]
+            let s = String::from(
+                "// Emitted directly by Axon Metal v0.3 Wave-4 (ZERO LLVM, ZERO nvcc, fused SwiGLU)\n\
+.version 8.7\n\
+.target sm_120\n\
+.address_size 64\n\n\
+.visible .entry fused_swiglu_sm120(\n\
+    .param .u64 param_gate,\n\
+    .param .u64 param_up,\n\
+    .param .u64 param_out,\n\
+    .param .u64 param_n\n\
+) {\n\
+    .reg .pred %p_oob;\n\
+    .reg .u32 %r_tid, %r_ctaid, %r_ntid;\n\
+    .reg .u64 %gid, %tid64, %off, %pg, %pu, %po, %ag, %au, %ao, %n;\n\
+    .reg .f32 %g, %u, %ng, %e, %den, %sig, %silu, %out, %neg_log2e, %one;\n\
+    ld.param.u64 %pg, [param_gate];\n\
+    ld.param.u64 %pu, [param_up];\n\
+    ld.param.u64 %po, [param_out];\n\
+    ld.param.u64 %n, [param_n];\n\
+    mov.u32 %r_tid, %tid.x;\n\
+    mov.u32 %r_ctaid, %ctaid.x;\n\
+    mov.u32 %r_ntid, %ntid.x;\n\
+    cvt.u64.u32 %tid64, %r_tid;\n\
+    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n\
+    setp.ge.u64 %p_oob, %gid, %n;\n\
+    @%p_oob bra L_EXIT;\n\
+    shl.b64 %off, %gid, 2;\n\
+    add.u64 %ag, %pg, %off;\n\
+    add.u64 %au, %pu, %off;\n\
+    add.u64 %ao, %po, %off;\n\
+    ld.global.f32 %g, [%ag];\n\
+    ld.global.f32 %u, [%au];\n\
+    mov.f32 %neg_log2e, 0fBFB8AA3B;\n\
+    mov.f32 %one, 0f3F800000;\n\
+    mul.f32 %ng, %g, %neg_log2e;\n\
+    ex2.approx.f32 %e, %ng;\n\
+    add.f32 %den, %one, %e;\n\
+    rcp.approx.f32 %sig, %den;\n\
+    mul.f32 %silu, %g, %sig;\n\
+    mul.f32 %out, %silu, %u;\n\
+    st.global.f32 [%ao], %out;\n\
+L_EXIT:\n\
+    ret;\n\
+}\n",
+            );
+            ("fused_swiglu_sm120".to_string(), s)
+        }
         other => {
             return Err(MetalError::EmitError {
                 target: "sm_120".into(),
-                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|softmax)"),
+                msg: format!("unknown sm_120 AI kernel kind `{other}` (expected saxpy|rmsnorm|softmax|swiglu)"),
             });
         }
     };

@@ -627,6 +627,47 @@ fn verify_block(
             MetalOp::VZeroUpper => {
                 env.avx_state = AvxState::Clean;
             }
+            MetalOp::WarpReduce { val, .. } | MetalOp::Rsqrt { val } | MetalOp::Exp2 { val } => {
+                let _ = record_use(val, env, diags);
+            }
+            MetalOp::LoadVec4 { base, byte_off, align_bytes, async_op, .. } => {
+                let _ = record_use(base, env, diags);
+                let _ = record_use(byte_off, env, diags);
+                if *align_bytes < 16 {
+                    push_diag(
+                        diags,
+                        RuleId::V14,
+                        &k.name,
+                        &node.id,
+                        format!("LoadVec4 requires 16-byte alignment, got {align_bytes}"),
+                    );
+                }
+                if *async_op && node.out_token.is_none() {
+                    push_diag(
+                        diags,
+                        RuleId::V4,
+                        &k.name,
+                        &node.id,
+                        "async LoadVec4 must bind a linear hazard token in `out_token`",
+                    );
+                }
+            }
+            MetalOp::StoreVec4 { base, byte_off, vals, align_bytes, .. } => {
+                let _ = record_use(base, env, diags);
+                let _ = record_use(byte_off, env, diags);
+                for v in vals {
+                    let _ = record_use(v, env, diags);
+                }
+                if *align_bytes < 16 {
+                    push_diag(
+                        diags,
+                        RuleId::V14,
+                        &k.name,
+                        &node.id,
+                        format!("StoreVec4 requires 16-byte alignment, got {align_bytes}"),
+                    );
+                }
+            }
             MetalOp::Load {
                 base,
                 byte_off,

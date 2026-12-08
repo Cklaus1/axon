@@ -340,6 +340,7 @@ def discover_rsi_engines(repo_root: Path | None = None) -> dict[str, Any]:
         ("metal_rlvr_closed_loop.py", root / "tools" / "metalgym" / "metal_rlvr_closed_loop.py", "tools.metalgym.metal_rlvr_closed_loop"),
         ("metal_autopromote.py", root / "tools" / "metalgym" / "metal_autopromote.py", "tools.metalgym.metal_autopromote"),
         ("evolve_gpu0.py", root / "tools" / "metalgym" / "evolve_gpu0.py", "tools.metalgym.evolve_gpu0"),
+        ("torch_metal_ops.py", root / "tools" / "metalgym" / "torch_metal_ops.py", "tools.metalgym.torch_metal_ops"),
         ("metal_llm_selfplay.py", root / "tools" / "metalgym" / "metal_llm_selfplay.py", "tools.metalgym.metal_llm_selfplay"),
         ("evo_metal_harvester.py", root / "tools" / "metalbench" / "evo_metal_harvester.py", "tools.metalbench.evo_metal_harvester"),
     )
@@ -367,6 +368,68 @@ def discover_rsi_engines(repo_root: Path | None = None) -> dict[str, Any]:
         "forge_inkling_eval": forge_engines,
         "metal_rsi": metal_engines,
     }
+
+
+def run_metal_rsi_stage(
+    *,
+    repo_root: Path,
+    out_dir: Path,
+    run_gpu0: bool = False,
+) -> dict[str, Any]:
+    """Wave-4 #4: Execute live Axon Metal RSI stage inside every orchestrator cycle (zero GPU 1 load)."""
+    metalgym_dir = repo_root / "tools" / "metalgym"
+    if not metalgym_dir.is_dir():
+        return {"available": False, "gpu1_untouched": True, "wrong_acc": 0}
+    if str(metalgym_dir) not in sys.path:
+        sys.path.insert(0, str(metalgym_dir))
+    stage_dir = out_dir / "metal_rsi"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, Any] = {
+        "available": True,
+        "gpu1_untouched": True,
+        "wrong_acc": 0,
+        "dpo_pairs_emitted": 0,
+        "trajectories_emitted": 0,
+        "autopromote_promoted": False,
+        "native_cdylib_loaded": False,
+    }
+    try:
+        import metal_rsi_accel  # noqa: PLC0415
+
+        summary["native_cdylib_loaded"] = bool(metal_rsi_accel.get_metal_rsi_accel().available)
+    except Exception as exc:
+        summary["accel_error"] = str(exc)
+
+    try:
+        import metal_autopromote  # noqa: PLC0415
+
+        promo = metal_autopromote.run_autopromote(
+            rounds=2,
+            bench_iters=5_000,
+            out_receipt=stage_dir / "metal_promotion_receipt.json",
+        )
+        summary["autopromote_promoted"] = bool(promo.get("promoted"))
+        summary["autopromote_speedup_x"] = promo.get("best_speedup_x")
+        summary["wrong_acc"] += int(promo.get("wrong_acc", 0))
+    except Exception as exc:
+        summary["autopromote_error"] = str(exc)
+
+    try:
+        import metal_rlvr_closed_loop  # noqa: PLC0415
+
+        rlvr = metal_rlvr_closed_loop.run_closed_loop(
+            out_dir=stage_dir,
+            rounds=2,
+            bench_iters=5_000,
+            live_gpu0=run_gpu0,
+        )
+        summary["dpo_pairs_emitted"] = int(rlvr.get("dpo_pairs_emitted", 0))
+        summary["trajectories_emitted"] = int(rlvr.get("weightlab_trajectories_emitted", 0))
+        summary["wrong_acc"] += int(rlvr.get("wrong_acc", 0))
+    except Exception as exc:
+        summary["rlvr_error"] = str(exc)
+
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -2427,6 +2490,13 @@ class CereRsiMasterOrchestrator:
                 reg_summary = summarize_registry(refreshed_assets)
                 synthesis["registry"] = reg_summary
 
+        # 4b. Axon Metal Silicon RSI Stage (zero-LLVM autopromote + RLVR DPO harvest, zero GPU 1 load)
+        metal_rsi_stage = run_metal_rsi_stage(
+            repo_root=self.repo_root,
+            out_dir=self.out_dir,
+            run_gpu0=False,
+        )
+
         # 5. Formal Diminishing-Returns Detector
         rsi_v3 = synthesis["rsi_v3"]
         microlab = synthesis["microlab"]
@@ -2471,6 +2541,7 @@ class CereRsiMasterOrchestrator:
             "active_mining": active_mining,
             "knowledge_synthesis": synthesis_for_state,
             "promotion_audit": promotion_audit,
+            "metal_rsi_stage": metal_rsi_stage,
             "diminishing_returns": dr_verdict,
             "history_tail": self.monitor.cycles[-10:],
             "momentum_regime": str(momentum_dict.get("regime") or dr_verdict.get("regime") or "unknown"),

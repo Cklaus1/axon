@@ -292,6 +292,18 @@ def run_evolve_gpu0(metal_bin: str | None = None, out_dpo_jsonl: str | None = No
     ]
     results = [bench_saxpy_schedule(mbin, vw, ur, bx) for (vw, ur, bx) in candidates]
     valid = [r for r in results if r["wrong_acc"] == 0]
+    if not valid:
+        return {
+            "schema": SCHEMA,
+            "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "gpu_index": 0,
+            "gpu1_untouched": True,
+            "saxpy_search": [{k: v for k, v in r.items() if k != "ptx_text"} for r in results],
+            "saxpy_winner": None,
+            "dpo_pairs_harvested": 0,
+            "total_wrong_acc": sum(r["wrong_acc"] for r in results) or 1,
+            "status": "FAIL",
+        }
     baseline = next((r for r in valid if r["vec_width"] == 1), valid[0])
     winner = min(valid, key=lambda r: r["per_launch_us"])
     speedup_x = round(baseline["per_launch_us"] / max(winner["per_launch_us"], 1e-6), 3)

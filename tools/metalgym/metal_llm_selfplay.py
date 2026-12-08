@@ -34,7 +34,70 @@ from metalgym import MetalGymEnv  # noqa: E402
 SCHEMA = "axon.metal.llm_selfplay/1"
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/metal_rsi")
 DEFAULT_WEIGHTLAB_URL = "http://127.0.0.1:18495"
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:18496/v1/chat/completions"
 FORBIDDEN_GPU1_PORTS = (":18307", ":18308")
+
+
+def _extract_metal_code_block(text: str) -> str | None:
+    if "```" in text:
+        parts = text.split("```")
+        for i in range(1, len(parts), 2):
+            block = parts[i]
+            lines = block.splitlines()
+            if lines and lines[0].strip().lower() in ("metal", "rust", "c", "axon"):
+                block = "\n".join(lines[1:])
+            block = block.strip()
+            if "@metal(" in block:
+                return block
+    idx = text.find("@metal(")
+    if idx >= 0:
+        return text[idx:].strip()
+    return None
+
+
+def propose_via_local_llm(
+    task: dict[str, Any],
+    cur_src: str,
+    step_res: dict[str, Any],
+    *,
+    llm_url: str = DEFAULT_LOCAL_LLM_URL,
+    timeout_s: float = 12.0,
+) -> tuple[str | None, str | None]:
+    """Ask the local loopback LLM (`127.0.0.1:18496`, NEVER GPU 1) to repair/optimize a `@metal` kernel."""
+    _assert_not_gpu1_url(llm_url)
+    diags = step_res.get("diagnostics") or []
+    prompt = (
+        f"You are an Axon Metal hardware compiler expert.\n"
+        f"Task `{task['id']}` ({task['target']}): {task['description']}\n"
+        f"Current verifier diagnostics: {json.dumps(diags)}\n"
+        f"Current error: {step_res.get('error')}\n"
+        f"Current kernel:\n```metal\n{cur_src}\n```\n"
+        f"Output ONLY the repaired/optimized `@metal` kernel inside a ```metal ... ``` block."
+    )
+    payload = json.dumps(
+        {
+            "model": "local",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": 384,
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            llm_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = (
+                ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            )
+            extracted = _extract_metal_code_block(content)
+            return extracted, None if extracted else "no @metal block in LLM reply"
+    except Exception as e:
+        return None, str(e)
 
 
 def _assert_not_gpu1_url(url: str) -> None:
@@ -132,17 +195,22 @@ def run_selfplay(
     metal_bin: str | None = None,
     out_dir: Path = DEFAULT_OUT_DIR,
     weightlab_url: str = DEFAULT_WEIGHTLAB_URL,
+    llm_url: str = DEFAULT_LOCAL_LLM_URL,
+    use_live_llm: bool = False,
     max_turns: int = 3,
     live_gpu0: bool = False,
     trigger_weightlab: bool = False,
 ) -> dict[str, Any]:
     _assert_not_gpu1_url(weightlab_url)
+    _assert_not_gpu1_url(llm_url)
     env = MetalGymEnv(metal_bin=metal_bin, bench_iters=10_000)
     tasks_by_id = {t["id"]: t for t in env.list_tasks()}
     episodes = _build_selfplay_episodes(tasks_by_id)
 
     trajectories: list[dict[str, Any]] = []
     episode_reports: list[dict[str, Any]] = []
+    llm_attempted = 0
+    llm_passed_v1_v15 = 0
 
     for ep in episodes:
         task = ep["task"]
@@ -164,7 +232,31 @@ def run_selfplay(
         best_res = init_res
 
         for turn in range(1, max_turns + 1):
-            next_src, action = _repair_from_v1_v15_diagnostics(cur_src, best_res, task)
+            next_src = None
+            action = "noop"
+            if use_live_llm and turn == 1:
+                llm_attempted += 1
+                prop_src, _err = propose_via_local_llm(task, cur_src, best_res, llm_url=llm_url)
+                if prop_src and prop_src != cur_src:
+                    probe_res = env.step(task["id"], prop_src, live_gpu0=live_gpu0)
+                    if probe_res["passed_v1_v15"] and int(probe_res["wrong_acc"]) == 0:
+                        llm_passed_v1_v15 += 1
+                        next_src = prop_src
+                        action = "live_local_llm_proposal"
+                    else:
+                        turn_log.append(
+                            {
+                                "turn": turn,
+                                "action": "live_local_llm_rejected_v1_v15",
+                                "passed_v1_v15": probe_res["passed_v1_v15"],
+                                "wrong_acc": probe_res["wrong_acc"],
+                                "reward": probe_res["reward"],
+                                "code_bytes": probe_res.get("code_bytes", 0),
+                                "rules_violated": [d.get("rule") for d in (probe_res.get("diagnostics") or [])],
+                            }
+                        )
+            if next_src is None:
+                next_src, action = _repair_from_v1_v15_diagnostics(cur_src, best_res, task)
             if action == "noop" or next_src == cur_src:
                 break
             cur_src = next_src
@@ -259,11 +351,28 @@ def run_selfplay(
             wl_dispatch = {"error": str(e)}
 
     all_repaired = all(e["repaired_ok"] for e in episode_reports)
+    n_ep = max(1, len(episode_reports))
+    init_pass_rate = sum(
+        1 for e in episode_reports if e["turns"][0]["passed_v1_v15"] and int(e["turns"][0]["wrong_acc"]) == 0
+    ) / n_ep
+    final_pass_rate = sum(1 for e in episode_reports if e["repaired_ok"]) / n_ep
+    mean_rew_before = sum(float(e["initial_reward"]) for e in episode_reports) / n_ep
+    mean_rew_after = sum(float(e["final_reward"]) for e in episode_reports) / n_ep
     return {
         "schema": SCHEMA,
         "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "episodes_run": len(episode_reports),
         "all_repaired_ok": all_repaired,
+        "use_live_llm": use_live_llm,
+        "llm_proposals_attempted": llm_attempted,
+        "llm_proposals_passed_v1_v15": llm_passed_v1_v15,
+        "before_after_eval": {
+            "pass_at_1_before": round(init_pass_rate, 4),
+            "pass_at_1_after": round(final_pass_rate, 4),
+            "mean_reward_before": round(mean_rew_before, 4),
+            "mean_reward_after": round(mean_rew_after, 4),
+            "mean_reward_gain": round(mean_rew_after - mean_rew_before, 4),
+        },
         "trajectories_emitted": len(trajectories),
         "trajectories_jsonl": str(traj_path),
         "weightlab_health": wl_health,
@@ -280,6 +389,8 @@ def main() -> int:
     ap.add_argument("--metal-bin", default=None)
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     ap.add_argument("--weightlab-url", default=DEFAULT_WEIGHTLAB_URL)
+    ap.add_argument("--llm-url", default=DEFAULT_LOCAL_LLM_URL)
+    ap.add_argument("--use-live-llm", action="store_true", help="Query local loopback LLM (127.0.0.1:18496) on Turn 1")
     ap.add_argument("--max-turns", type=int, default=3)
     ap.add_argument("--live-gpu0", action="store_true")
     ap.add_argument("--trigger-weightlab", action="store_true")
@@ -292,6 +403,8 @@ def main() -> int:
                 metal_bin=args.metal_bin,
                 out_dir=Path(td),
                 weightlab_url=args.weightlab_url,
+                llm_url=args.llm_url,
+                use_live_llm=args.use_live_llm,
                 max_turns=args.max_turns,
                 live_gpu0=args.live_gpu0,
                 trigger_weightlab=False,
@@ -303,6 +416,8 @@ def main() -> int:
         metal_bin=args.metal_bin,
         out_dir=Path(args.out_dir),
         weightlab_url=args.weightlab_url,
+        llm_url=args.llm_url,
+        use_live_llm=args.use_live_llm,
         max_turns=args.max_turns,
         live_gpu0=args.live_gpu0,
         trigger_weightlab=args.trigger_weightlab,

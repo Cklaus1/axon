@@ -278,6 +278,13 @@ pub struct SchedMeta {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ReduceKind {
+    Sum,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CmpOp {
     Eq,
     Ne,
@@ -319,6 +326,28 @@ pub enum MetalOp {
     ReadFirstLane { val: String },
     /// Explicit materialization into VGPR (satisfies GFX11 constant-bus limit).
     VMov { val: String },
+    /// Wave-3/4 first-class warp butterfly reduction (`shfl.sync.bfly.b32` / wave32 reduce).
+    WarpReduce { kind: ReduceKind, val: String },
+    /// Fast hardware reciprocal square root (`rsqrt.approx.f32` / `v_rsq_f32`).
+    Rsqrt { val: String },
+    /// Fast hardware base-2 exponential (`ex2.approx.f32` / `v_exp_f32`).
+    Exp2 { val: String },
+    /// 128-bit vectorized load (`ld.global.v4.f32`, requires 16-byte alignment in V5).
+    LoadVec4 {
+        base: String,
+        byte_off: String,
+        space: AddrSpace,
+        async_op: bool,
+        align_bytes: u32,
+    },
+    /// 128-bit vectorized store (`st.global.v4.f32`, requires 16-byte alignment in V5).
+    StoreVec4 {
+        base: String,
+        byte_off: String,
+        vals: [String; 4],
+        space: AddrSpace,
+        align_bytes: u32,
+    },
     /// Explicit `x86_64` `vzeroupper` consuming `avx_upper_dirty`.
     VZeroUpper,
     /// Wave/CTA global thread id (`gid_x`).

@@ -323,11 +323,19 @@ class MetalRsiAccel:
             if cnt >= 0:
                 return out_idx[:cnt].astype(np.int64), out_val[:cnt]
         pre = w @ x + (b if b is not None else 0.0)
+        if not positive_shift:
+            pos_mask = pre > 0.0
+            pos_idx = np.flatnonzero(pos_mask)
+            if pos_idx.size == 0:
+                return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+            pos_vals = pre[pos_idx]
+            order = np.argsort(-pos_vals, kind="stable")[:k_eff]
+            return pos_idx[order].astype(np.int64), pos_vals[order].astype(np.float32)
         idx = np.argpartition(pre, -k_eff)[-k_eff:]
         order = np.argsort(-pre[idx], kind="stable")
         idx = idx[order]
         vals = pre[idx].astype(np.float32)
-        if positive_shift and vals.size > 0 and float(np.min(vals)) <= 0.0:
+        if vals.size > 0 and float(np.min(vals)) <= 0.0:
             vals = (vals - np.min(vals) + np.float32(1e-5)).astype(np.float32)
         return idx.astype(np.int64), vals
 

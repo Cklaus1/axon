@@ -3,7 +3,8 @@
 use crate::error::{MetalError, Result};
 use crate::ir::{
     AddrSpace, CmpOp, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp,
-    MetalParam, MetalType, PinSpec, RegClass, ScalarType, SchedMeta, TargetArch, TokenKind,
+    MetalParam, MetalType, PinSpec, ReduceKind, RegClass, ScalarType, SchedMeta, TargetArch,
+    TokenKind,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -967,6 +968,16 @@ impl Parser {
             "mul" if args.len() == 2 => MetalOp::Mul { lhs: args[0].clone(), rhs: args[1].clone() },
             "declassify" if args.len() == 1 => MetalOp::Declassify { val: args[0].clone() },
             "readfirstlane" if args.len() == 1 => MetalOp::ReadFirstLane { val: args[0].clone() },
+            "warp_reduce_sum" if args.len() == 1 => MetalOp::WarpReduce {
+                kind: ReduceKind::Sum,
+                val: args[0].clone(),
+            },
+            "warp_reduce_max" if args.len() == 1 => MetalOp::WarpReduce {
+                kind: ReduceKind::Max,
+                val: args[0].clone(),
+            },
+            "rsqrt" if args.len() == 1 => MetalOp::Rsqrt { val: args[0].clone() },
+            "exp2" if args.len() == 1 => MetalOp::Exp2 { val: args[0].clone() },
             _ => MetalOp::Call { callee: head.to_string(), args },
         };
 
