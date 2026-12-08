@@ -422,8 +422,8 @@ kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @ker
         assert!(shaped.parsed_ok && !shaped.passed_v1_v15);
         assert!(shaped.reward > 0.05 && shaped.reward < 0.25);
 
-        // 5. Wave-2/5 checks: 12 MetalGym v3 tasks (including 2 held-out tasks), C-ABI FFI kernels, and pow2->shift + shift+add->LEA rewrites
-        assert_eq!(builtin_gym_tasks().len(), 12);
+        // 5. Wave-2/5/6 checks: 15 MetalGym v4 tasks (10 train + 2 holdout v3 + 3 from-scratch holdout v4)
+        assert_eq!(builtin_gym_tasks().len(), 15);
         assert_eq!(ffi::axon_metal_rsi_ready(), 1);
         assert_eq!(ffi::axon_metal_spec_decode_accept_ct(100, 500, 50_000), 1);
         assert_eq!(ffi::axon_metal_spec_decode_accept_ct(101, 500, 50_000), 0);

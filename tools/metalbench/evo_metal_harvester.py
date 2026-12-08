@@ -28,6 +28,7 @@ import evo_kfd_offload as evo_offload  # noqa: E402
 
 SCHEMA = "axon.evo_metal_harvester/1"
 DEFAULT_STATE_DIR = Path("/var/lib/axon-forge/metal_rsi")
+EVO_SEED_KINDS = ("collatz", "affine", "lora_scale", "pow2_affine", "pow2_quad", "topk_clamp")
 
 
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
@@ -88,6 +89,9 @@ def run_harvester(
 
     infinite = cycles <= 0
     while not stop_requested and (infinite or completed_cycles < cycles):
+        # Rotate across all 6 diverse seed kernels based on UTC half-hour slot + cycle offset
+        slot = int(datetime.datetime.now(datetime.timezone.utc).timestamp() // 1800) + completed_cycles
+        seed_kind = EVO_SEED_KINDS[slot % len(EVO_SEED_KINDS)]
         with tempfile.TemporaryDirectory(prefix="evo_harv_") as td:
             cycle_dpo = Path(td) / "cycle_dpo.jsonl"
             rep = evo_offload.run_evo_offload(
@@ -97,6 +101,7 @@ def run_harvester(
                 dpo_out=str(cycle_dpo),
                 rounds=rounds,
                 bench_iters=bench_iters,
+                seed_kind=seed_kind,
             )
             last_rep = rep
             total_wrong_acc += int(rep.get("wrong_acc", 0))
@@ -135,6 +140,7 @@ def run_harvester(
                 "unique_dpo_pairs_total": len(seen),
                 "total_wrong_acc": total_wrong_acc,
                 "dpo_jsonl": str(dpo_jsonl),
+                "last_seed_kind": seed_kind,
                 "last_cycle_kfd": rep.get("kfd_probe"),
                 "last_cycle_evolve": rep.get("evolve_summary"),
                 "error": rep.get("error"),

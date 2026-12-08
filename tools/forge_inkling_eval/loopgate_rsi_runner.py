@@ -1798,6 +1798,7 @@ def build_verifier_backed_dpo_corpus(
         ("superopt_gpu_wins_mirror", lc_dir / "superopt_gpu_wins_dapo.jsonl"),
         ("cere_math_rlvr", in_dir / "cere_math_rlvr_pairs.jsonl"),
         ("cere_math_oracle_rlvr", in_dir / "cere_math_oracle_rlvr.jsonl"),
+        ("metal_rsi_verified_rlvr", in_dir / "metal_rsi_verified_rlvr.jsonl"),
     ]
 
     merged: list[dict[str, Any]] = []

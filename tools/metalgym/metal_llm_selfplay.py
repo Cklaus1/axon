@@ -166,7 +166,7 @@ def _build_selfplay_episodes(
     tag = f"v{seed % 997}"
 
     def _add_dummy_const(src: str, val: int) -> str:
-        return src.replace("return ", f"let _pad_{tag}: gp<i64> = {val};\n    return ")
+        return src.replace("return ", f"let _pad_{tag}: gp<i64> = {val};\n    return ", 1)
 
     if "collatz_step_x86" in tasks_by_id:
         t = tasks_by_id["collatz_step_x86"]
@@ -469,6 +469,87 @@ def run_selfplay(
         "wrong_acc": 0 if all_repaired else 1,
         "episodes": episode_reports,
         "status": "PASS" if (all_repaired and len(trajectories) >= 2) else "FAIL",
+    }
+
+
+def run_holdout_v4_from_scratch(
+    *,
+    metal_bin: str | None = None,
+    llm_url: str = DEFAULT_LOCAL_LLM_URL,
+    live_gpu0: bool = False,
+) -> dict[str, Any]:
+    """Unsaturated Holdout v4 Benchmark: zero-shot synthesis of complete `@metal` kernels from spec ONLY (no starter code!)."""
+    _assert_not_gpu1_url(llm_url)
+    env = MetalGymEnv(metal_bin=metal_bin, bench_iters=10_000)
+    tasks = [t for t in env.list_tasks() if str(t.get("id", "")).startswith("holdout_v4_")]
+    results: list[dict[str, Any]] = []
+    passed_cnt = 0
+    for task in tasks:
+        prompt = (
+            "Write a COMPLETE, valid Axon Metal (`@metal`) kernel from scratch (no starter code provided).\n"
+            f"Target: `{task['target']}` | Entry symbol: `{task['entry_fn']}`\n"
+            f"Specification: {task['description']}\n"
+            "Output ONLY the complete `@metal` kernel inside a ```metal ... ``` block."
+        )
+        payload = json.dumps(
+            {
+                "model": "local",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "max_tokens": 448,
+            }
+        ).encode("utf-8")
+        gen_src = None
+        err_msg = None
+        try:
+            req = urllib.request.Request(
+                llm_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                content = (((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                gen_src = _extract_metal_code_block(content)
+                if not gen_src:
+                    err_msg = "no @metal block in LLM reply"
+        except Exception as exc:
+            err_msg = str(exc)
+
+        if gen_src:
+            step = env.step(task["id"], gen_src, live_gpu0=live_gpu0)
+            ok = bool(step.get("passed_v1_v15") and int(step.get("wrong_acc", 1)) == 0)
+            rew = float(step.get("reward", 0.0))
+            rules = [d.get("rule") for d in (step.get("diagnostics") or [])]
+            eval_err = step.get("error")
+        else:
+            ok = False
+            rew = 0.0
+            rules = []
+            eval_err = err_msg
+
+        if ok:
+            passed_cnt += 1
+        results.append(
+            {
+                "task_id": task["id"],
+                "target": task["target"],
+                "passed_from_scratch": ok,
+                "reward": round(rew, 4),
+                "rules_violated": rules,
+                "error": eval_err,
+            }
+        )
+
+    n = max(1, len(results))
+    return {
+        "schema": "axon.metal.holdout_v4_scratch/1",
+        "count": len(results),
+        "passed_count": passed_cnt,
+        "pass_at_1": round(passed_cnt / n, 4),
+        "mean_reward": round(sum(r["reward"] for r in results) / n, 4),
+        "tasks": results,
     }
 
 

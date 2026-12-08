@@ -58,6 +58,9 @@ enum Commands {
         rounds: usize,
         #[arg(long, default_value_t = 50000)]
         bench_iters: usize,
+        /// Seed kernel template: collatz|affine|lora_scale|pow2_affine|pow2_quad|topk_clamp
+        #[arg(long, default_value = "collatz")]
+        seed_kind: String,
         #[arg(long)]
         out_dpo_jsonl: Option<PathBuf>,
     },
@@ -186,9 +189,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Evolve {
             rounds,
             bench_iters,
+            seed_kind,
             out_dpo_jsonl,
         } => {
-            let naive_src = r#"
+            let (fn_name, naive_src, ref_fn): (&str, &str, fn(i64) -> i64) = match seed_kind.as_str() {
+                "affine" => (
+                    "affine_mix_evolve",
+                    r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn affine_mix_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c5: gp<i64> = 5;
+    let c11: gp<i64> = 11;
+    let t: gp<i64> = mul(x, c5);
+    let y: gp<i64> = add(t, c11);
+    let ys: gp<i64> = sar(y, 3);
+    let out: gp<i64> = add(y, ys);
+    return out;
+}
+"#,
+                    |x| {
+                        let y = x.wrapping_mul(5).wrapping_add(11);
+                        y.wrapping_add(y >> 3)
+                    },
+                ),
+                "lora_scale" => (
+                    "lora_scale_evolve",
+                    r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn lora_scale_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c9: gp<i64> = 9;
+    let c4: gp<i64> = 4;
+    let t: gp<i64> = mul(x, c9);
+    let s: gp<i64> = add(t, c4);
+    let out: gp<i64> = sar(s, 2);
+    return out;
+}
+"#,
+                    |x| x.wrapping_mul(9).wrapping_add(4) >> 2,
+                ),
+                "pow2_affine" => (
+                    "pow2_affine_evolve",
+                    r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn pow2_affine_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c8: gp<i64> = 8;
+    let c5: gp<i64> = 5;
+    let t: gp<i64> = mul(x, c8);
+    let out: gp<i64> = add(t, c5);
+    return out;
+}
+"#,
+                    |x| x.wrapping_mul(8).wrapping_add(5),
+                ),
+                "pow2_quad" => (
+                    "pow2_quad_evolve",
+                    r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn pow2_quad_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c4: gp<i64> = 4;
+    let c7: gp<i64> = 7;
+    let t: gp<i64> = mul(x, c4);
+    let out: gp<i64> = add(t, c7);
+    return out;
+}
+"#,
+                    |x| x.wrapping_mul(4).wrapping_add(7),
+                ),
+                "topk_clamp" => (
+                    "topk_clamp_evolve",
+                    r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = false)
+fn topk_clamp_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let zero: gp<i64> = 0;
+    let sign: gp<i64> = shr(x, 63);
+    let non_neg = test_zero(sign, 1);
+    let pos: gp<i64> = select(non_neg, x, zero);
+    let c2: gp<i64> = 2;
+    let c3: gp<i64> = 3;
+    let t: gp<i64> = mul(pos, c2);
+    let out: gp<i64> = add(t, c3);
+    return out;
+}
+"#,
+                    |x| (if x >= 0 { x } else { 0 }).wrapping_mul(2).wrapping_add(3),
+                ),
+                _ => (
+                    "collatz_step_evolve",
+                    r#"
 @metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = false)
 fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
     let half: gp<i64> = sar(x, 1);
@@ -200,15 +287,12 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
     let res: gp<i64> = select(is_even, half, odd);
     return res;
 }
-"#;
+"#,
+                    |x| if (x & 1) == 0 { x >> 1 } else { x.wrapping_mul(3).wrapping_add(1) },
+                ),
+            };
             let seed = parse_metal_source("evolve_seed", naive_src)?;
-            let rep = evolve_i64_module(
-                &seed,
-                "collatz_step_evolve",
-                |x| if (x & 1) == 0 { x >> 1 } else { x.wrapping_mul(3).wrapping_add(1) },
-                rounds,
-                bench_iters,
-            )?;
+            let rep = evolve_i64_module(&seed, fn_name, ref_fn, rounds, bench_iters)?;
             if let Some(path) = out_dpo_jsonl {
                 use std::io::Write as _;
                 let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;

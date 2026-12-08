@@ -39,7 +39,7 @@ import metal_llm_selfplay  # noqa: E402
 
 SCHEMA = "axon.metal.rsi_cycle/1"
 DEFAULT_STATE_DIR = Path("/var/lib/axon-forge/metal_rsi")
-DEFAULT_INTAKE_PATH = Path("/var/lib/axon-forge/trainloop-intake/trainloop_verified_trajectories.jsonl")
+DEFAULT_INTAKE_PATH = Path("/var/lib/axon-forge/trainloop-intake/metal_rsi_verified_rlvr.jsonl")
 DEFAULT_TORCH_VENV_PYTHON = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python")
 
 
@@ -206,6 +206,11 @@ def run_cycle(
         out_receipt=state_dir / "latest_promotion_receipt.json",
     )
     sm_step = _bench_smallmodel_gpu0_step(iters=8) if live_gpu0 else {"available": False}
+    holdout_v4 = (
+        metal_llm_selfplay.run_holdout_v4_from_scratch(live_gpu0=live_gpu0)
+        if use_live_llm
+        else {"count": 0, "passed_count": 0, "pass_at_1": None, "mean_reward": None, "tasks": []}
+    )
 
     # Separate held-out MetalGym v3 metrics from train tasks for honest 24-72h compounding tracking
     holdout_eps = [e for e in sp.get("episodes", []) if str(e.get("task_id", "")).startswith("holdout_")]
@@ -245,6 +250,7 @@ def run_cycle(
             "turn1_live_llm_pass_at_1": holdout_pass_rate,
             "mean_final_reward": holdout_mean_reward,
         },
+        "holdout_v4_from_scratch": holdout_v4,
         "gpu0_evolve": {
             "saxpy_winner": (gpu0_rep or {}).get("saxpy_winner"),
             "fused_rmsnorm_us": ((gpu0_rep or {}).get("fused_rmsnorm") or {}).get("per_launch_us"),
@@ -278,6 +284,10 @@ def summarize_compounding(state_dir: Path = DEFAULT_STATE_DIR) -> dict[str, Any]
     h1 = (latest.get("holdout_v3") or {}).get("turn1_live_llm_pass_at_1", 0.0)
     s0 = (first.get("smallmodel_gpu0_step") or {}).get("step_ms")
     s1 = (latest.get("smallmodel_gpu0_step") or {}).get("step_ms")
+    h4_rows = [r for r in rows if (r.get("holdout_v4_from_scratch") or {}).get("pass_at_1") is not None]
+    h4_first = (h4_rows[0]["holdout_v4_from_scratch"]["pass_at_1"]) if h4_rows else None
+    h4_latest = (h4_rows[-1]["holdout_v4_from_scratch"]["pass_at_1"]) if h4_rows else None
+    h4_delta = round(float(h4_latest) - float(h4_first), 4) if (h4_first is not None and h4_latest is not None) else None
     return {
         "schema": "axon.metal.compounding_report/1",
         "cycles": len(rows),
@@ -286,6 +296,9 @@ def summarize_compounding(state_dir: Path = DEFAULT_STATE_DIR) -> dict[str, Any]
         "holdout_v3_pass_at_1_first": h0,
         "holdout_v3_pass_at_1_latest": h1,
         "holdout_v3_pass_at_1_delta": round(float(h1) - float(h0), 4),
+        "holdout_v4_from_scratch_pass_at_1_first": h4_first,
+        "holdout_v4_from_scratch_pass_at_1_latest": h4_latest,
+        "holdout_v4_from_scratch_pass_at_1_delta": h4_delta,
         "smallmodel_gpu0_step_ms_first": s0,
         "smallmodel_gpu0_step_ms_latest": s1,
         "total_intake_added": sum(int((r.get("intake_merge") or {}).get("added", 0)) for r in rows),

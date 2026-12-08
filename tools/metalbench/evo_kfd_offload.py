@@ -39,6 +39,7 @@ def run_evo_offload(
     dpo_out: str | None,
     rounds: int,
     bench_iters: int,
+    seed_kind: str = "collatz",
 ) -> dict[str, Any]:
     run_id = uuid.uuid4().hex[:12]
     remote_dir = f"/tmp/axon-evo-offload-{run_id}"
@@ -88,12 +89,13 @@ def run_evo_offload(
                 "wrong_acc": 0,
             }
 
+    q_seed = shlex.quote(str(seed_kind))
     remote_script = (
         f"trap 'rm -rf {q_dir}' EXIT && "
         f"chmod +x {q_metal} {q_poly} && "
         f"echo '===KFD===' && {q_poly} kfd-probe && "
         f"echo '===RSI===' && {q_metal} rsi-bench && "
-        f"echo '===EVOLVE===' && {q_metal} evolve --rounds {int(rounds)} --bench-iters {int(bench_iters)}"
+        f"echo '===EVOLVE===' && {q_metal} evolve --seed-kind {q_seed} --rounds {int(rounds)} --bench-iters {int(bench_iters)}"
     )
     ssh = subprocess.run(
         ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", evo_host, remote_script],
@@ -161,12 +163,13 @@ def main() -> int:
     ap.add_argument("--poly-bin", default=None)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--bench-iters", type=int, default=50_000)
+    ap.add_argument("--seed-kind", default="collatz", help="Seed kernel for axon-metal evolve")
     ap.add_argument("--out-dpo-jsonl", default=None, help="Append harvested DPO pairs to local JSONL file")
     args = ap.parse_args()
 
     metal_bin = args.metal_bin or find_bin("axon-metal", "/home/cklaus/projects/axon/target/release/axon-metal")
     poly_bin = args.poly_bin or find_bin("axon-polyglot", "/home/cklaus/projects/axon/target/release/axon-polyglot")
-    rep = run_evo_offload(args.evo_host, metal_bin, poly_bin, args.out_dpo_jsonl, args.rounds, args.bench_iters)
+    rep = run_evo_offload(args.evo_host, metal_bin, poly_bin, args.out_dpo_jsonl, args.rounds, args.bench_iters, seed_kind=args.seed_kind)
     print(json.dumps(rep, indent=2))
     return 0 if rep.get("wrong_acc", 0) == 0 and not rep.get("error") else 1
 
