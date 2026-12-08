@@ -4298,7 +4298,17 @@ class FusenRouterEngine:
                     extra_out["X-Fusen-Post-Critic"] = "escalated"
                 else:
                     self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
-                self._record_done(trace_id, requested_model, selected_tier, target_label, t0)
+                _tot_tok, _cached_tok = _extract_response_usage_tokens(raw)
+                self._record_done(
+                    trace_id,
+                    requested_model,
+                    selected_tier,
+                    target_label,
+                    t0,
+                    cache_hit=_cached_tok > 0,
+                    tokens=_tot_tok,
+                    cached_tokens=_cached_tok,
+                )
                 cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
                 if local_only_enforced:
                     extra_out["X-Loopgate-Compliance"] = "local_only"
@@ -4468,7 +4478,17 @@ class FusenRouterEngine:
             else:
                 with self._lock:
                     self.stats["tier3_frontier"] += 1
-            self._record_done(trace_id, requested_model, selected_tier, up_model, t0)
+            _tot_tok, _cached_tok = _extract_response_usage_tokens(raw)
+            self._record_done(
+                trace_id,
+                requested_model,
+                selected_tier,
+                up_model,
+                t0,
+                cache_hit=_cached_tok > 0,
+                tokens=_tot_tok,
+                cached_tokens=_cached_tok,
+            )
             cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
             return code, ctype, raw, {
                 fg.TRACE_HEADER_NAME: trace_id,
@@ -5391,6 +5411,8 @@ class FusenRouterEngine:
         target_model: str,
         t0: float,
         cache_hit: bool = False,
+        tokens: int = 0,
+        cached_tokens: int = 0,
     ) -> None:
         dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         with self._lock:
@@ -5408,7 +5430,8 @@ class FusenRouterEngine:
                 "component": "fusen_router",
                 "stage": tier,
                 "duration_ms": round(float(dur_ms), 3),
-                "tokens": 0,
+                "tokens": int(tokens),
+                "cached_tokens": int(cached_tokens),
                 "cache_hit": bool(cache_hit),
                 "status": "ok",
                 "meta": {"requested_model": requested_model, "target_model": target_model},
@@ -5422,9 +5445,35 @@ class FusenRouterEngine:
                 "tier": tier,
                 "target_model": target_model,
                 "duration_ms": dur_ms,
-                "cache_hit": cache_hit,
+                "tokens": int(tokens),
+                "cached_tokens": int(cached_tokens),
+                "cache_hit": bool(cache_hit),
             }
         )
+
+
+_RESP_CACHED_TOK_RE = re.compile(rb'"(?:cached_tokens|cache_read_input_tokens)"\s*:\s*(\d+)')
+_RESP_IN_TOK_RE = re.compile(rb'"(?:prompt_tokens|input_tokens)"\s*:\s*(\d+)')
+_RESP_OUT_TOK_RE = re.compile(rb'"(?:completion_tokens|output_tokens)"\s*:\s*(\d+)')
+
+
+def _extract_response_usage_tokens(raw: bytes | None) -> tuple[int, int]:
+    """Extract `(total_tokens, cached_tokens)` from JSON or SSE upstream responses (zero-throw)."""
+    if not raw:
+        return 0, 0
+    # Anthropic SSE emits `message_start` (input/cache_read tokens) at head and `message_delta` (output) at tail.
+    chunks = (raw,) if len(raw) <= 24576 else (raw[:8192], raw[-16384:])
+    cached = 0
+    in_t = 0
+    out_t = 0
+    for chunk in chunks:
+        for m in _RESP_CACHED_TOK_RE.finditer(chunk):
+            cached = max(cached, int(m.group(1)))
+        for m in _RESP_IN_TOK_RE.finditer(chunk):
+            in_t = max(in_t, int(m.group(1)))
+        for m in _RESP_OUT_TOK_RE.finditer(chunk):
+            out_t = max(out_t, int(m.group(1)))
+    return in_t + out_t, cached
 
 
 def _safe_header_value(value: Any, max_len: int = 200) -> str:

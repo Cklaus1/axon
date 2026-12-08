@@ -268,6 +268,19 @@ class TestRsiBenches(unittest.TestCase):
             self.assertEqual(rep["serving_telemetry"]["fusen_span_ok_pct"], 100.0)
             self.assertTrue((tel / "THROUGHPUT_BENCH_REPORT.json").is_file())
 
+        # Verify fusen_router upstream prefix-cache token extractor handles OpenAI & Anthropic shapes
+        import fusen_router as fr
+
+        oai_raw = b'{"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":800}}}'
+        self.assertEqual(fr._extract_response_usage_tokens(oai_raw), (1050, 800))
+        ant_raw = (
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":500,"cache_read_input_tokens":450}}}\n'
+            + (b'data: {"type":"content_block_delta","delta":{"text":"' + b"x" * 30000 + b'"}}\n')
+            + b'data: {"type":"message_delta","usage":{"output_tokens":40}}\n'
+        )
+        self.assertEqual(fr._extract_response_usage_tokens(ant_raw), (540, 450))
+        self.assertEqual(fr._extract_response_usage_tokens(b""), (0, 0))
+
     def test_convergence_bench_compounding_vs_oscillation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
