@@ -1768,6 +1768,7 @@ pub fn compile_typescript_program(
                 let mut parsed = outline_plan.module.clone();
                 if can_specialize_ts_module_to_i64(&parsed, &call_args) {
                     specialize_ts_module_to_i64(&mut parsed);
+                    peel_binary_add_tailrec_in_module(&mut parsed);
                 }
                 let renamed: BTreeSet<String> = parsed.functions.iter().map(|f| f.name.clone()).collect();
                 for f in &mut parsed.functions {
@@ -2099,6 +2100,144 @@ fn specialize_ts_stmts_to_i64(stmts: &mut [crate::ir::Stmt]) {
             Stmt::While { body, .. } => specialize_ts_stmts_to_i64(body),
             _ => {}
         }
+    }
+}
+
+fn peel_binary_add_tailrec_in_module(module: &mut PolyModule) {
+    use crate::ir::{BinOp, Expr, Stmt};
+    for f in &mut module.functions {
+        if f.params.len() != 1
+            || f.params[0].ty != PolyType::I64
+            || f.ret_type != PolyType::I64
+            || f.body.len() != 1
+        {
+            continue;
+        }
+        let p = f.params[0].name.clone();
+        if p.starts_with("__axon_") {
+            continue;
+        }
+        let fn_name = f.name.clone();
+        let Stmt::Return {
+            value: Some(Expr::Select { cond, then_expr, else_expr }),
+        } = &f.body[0]
+        else {
+            continue;
+        };
+        let (cmp_op, neg_op, k_val) = match cond.as_ref() {
+            Expr::BinOp { op: BinOp::Lt, lhs, rhs } => match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Var { name }, Expr::IntLit { value }) if *name == p && (0..=1024).contains(value) => {
+                    (BinOp::Lt, BinOp::Ge, *value)
+                }
+                _ => continue,
+            },
+            Expr::BinOp { op: BinOp::Le, lhs, rhs } => match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Var { name }, Expr::IntLit { value }) if *name == p && (0..=1024).contains(value) => {
+                    (BinOp::Le, BinOp::Gt, *value)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let base_kind: Option<Option<i64>> = match then_expr.as_ref() {
+            Expr::Var { name } if *name == p => Some(None),
+            Expr::IntLit { value } if (-1024..=1024).contains(value) => Some(Some(*value)),
+            _ => None,
+        };
+        let Some(base_lit) = base_kind else { continue };
+        let parse_self_sub = |e: &Expr| -> Option<i64> {
+            let Expr::Call { callee, args } = e else { return None };
+            if *callee != fn_name || args.len() != 1 {
+                return None;
+            }
+            match &args[0] {
+                Expr::BinOp { op: BinOp::Sub, lhs, rhs } => match (lhs.as_ref(), rhs.as_ref()) {
+                    (Expr::Var { name }, Expr::IntLit { value }) if *name == p && (1..=16).contains(value) => Some(*value),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let Expr::BinOp { op: BinOp::Add, lhs: r1, rhs: r2 } = else_expr.as_ref() else {
+            continue;
+        };
+        let (Some(d1), Some(d2)) = (parse_self_sub(r1), parse_self_sub(r2)) else {
+            continue;
+        };
+        let mk_base = |vname: &str| -> Expr {
+            match base_lit {
+                None => Expr::var(vname),
+                Some(lit) => Expr::int(lit),
+            }
+        };
+        let mk_cond = |vname: &str| -> Expr { Expr::bin(cmp_op, Expr::var(vname), Expr::int(k_val)) };
+        let mk_add_acc = |rhs: Expr| -> Stmt {
+            Stmt::Assign {
+                name: "__axon_acc".into(),
+                value: Expr::bin(BinOp::Add, Expr::var("__axon_acc"), rhs),
+            }
+        };
+        let mk_call = |vname: &str| -> Expr {
+            Expr::Call {
+                callee: fn_name.clone(),
+                args: vec![Expr::var(vname)],
+            }
+        };
+        f.body = vec![
+            Stmt::VarDecl {
+                name: "__axon_acc".into(),
+                ty: Some(PolyType::I64),
+                init: Expr::int(0),
+            },
+            Stmt::VarDecl {
+                name: "__axon_cur".into(),
+                ty: Some(PolyType::I64),
+                init: Expr::var(&p),
+            },
+            Stmt::While {
+                cond: Expr::bin(neg_op, Expr::var("__axon_cur"), Expr::int(k_val)),
+                body: vec![
+                    Stmt::VarDecl {
+                        name: "__axon_n1".into(),
+                        ty: Some(PolyType::I64),
+                        init: Expr::bin(BinOp::Sub, Expr::var("__axon_cur"), Expr::int(d1)),
+                    },
+                    Stmt::If {
+                        cond: mk_cond("__axon_n1"),
+                        then_body: vec![mk_add_acc(mk_base("__axon_n1"))],
+                        else_body: vec![
+                            Stmt::VarDecl {
+                                name: "__axon_n1a".into(),
+                                ty: Some(PolyType::I64),
+                                init: Expr::bin(BinOp::Sub, Expr::var("__axon_n1"), Expr::int(d1)),
+                            },
+                            Stmt::VarDecl {
+                                name: "__axon_n1b".into(),
+                                ty: Some(PolyType::I64),
+                                init: Expr::bin(BinOp::Sub, Expr::var("__axon_n1"), Expr::int(d2)),
+                            },
+                            Stmt::If {
+                                cond: mk_cond("__axon_n1a"),
+                                then_body: vec![mk_add_acc(mk_base("__axon_n1a"))],
+                                else_body: vec![mk_add_acc(mk_call("__axon_n1a"))],
+                            },
+                            Stmt::If {
+                                cond: mk_cond("__axon_n1b"),
+                                then_body: vec![mk_add_acc(mk_base("__axon_n1b"))],
+                                else_body: vec![mk_add_acc(mk_call("__axon_n1b"))],
+                            },
+                        ],
+                    },
+                    Stmt::Assign {
+                        name: "__axon_cur".into(),
+                        value: Expr::bin(BinOp::Sub, Expr::var("__axon_cur"), Expr::int(d2)),
+                    },
+                ],
+            },
+            Stmt::Return {
+                value: Some(Expr::bin(BinOp::Add, Expr::var("__axon_acc"), mk_base("__axon_cur"))),
+            },
+        ];
     }
 }
 
