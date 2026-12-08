@@ -532,6 +532,22 @@ impl Rdna35Asm {
         self.emit(0xBFBD_0000);
     }
 
+    /// `ds_store_b32 vaddr, vdata offset:offset16` (LDS 4-byte store, GFX11 DS op 0x0D)
+    pub fn ds_store_b32(&mut self, vaddr: u8, vdata: u8, offset16: u16) {
+        let dw0 = 0xD834_0000u32 | (offset16 as u32);
+        let dw1 = ((vdata as u32) << 8) | (vaddr as u32);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
+    /// `ds_load_b32 vdst, vaddr offset:offset16` (LDS 4-byte load, GFX11 DS op 0x36)
+    pub fn ds_load_b32(&mut self, vdst: u8, vaddr: u8, offset16: u16) {
+        let dw0 = 0xD8D8_0000u32 | (offset16 as u32);
+        let dw1 = ((vdst as u32) << 24) | (vaddr as u32);
+        self.emit(dw0);
+        self.emit(dw1);
+    }
+
     /// `ds_store_b128 vaddr, v[vdata:vdata+3] offset:offset16` (LDS 16-byte store)
     pub fn ds_store_b128(&mut self, vaddr: u8, vdata: u8, offset16: u16) {
         let dw0 = 0xDB7C_0000u32 | (offset16 as u32);
@@ -1806,6 +1822,7 @@ pub fn build_rdna35_mxfp8_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
     finalize_rdna35_artifact(name, asm, 56, 32, 32, false, t0)
 }
 
+
 /// Build a zero-ROCm bare-metal AMD RDNA 3.5 (`gfx1151`) NVFP4 (OCP FP4 E2M1 + E4M3fn block16
 /// scales + F32 `weight_scale_2` global scale) decode GEMV kernel — reads `qwen4-35b-a3b-cerepack-v2-nvfp4ple`
 /// MoE expert tensors natively with ZERO load-time re-quantization and `v_dot2_f32_bf16` hardware MACs!
@@ -1827,6 +1844,7 @@ pub fn build_rdna35_nvfp4_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
     let t0 = Instant::now();
     let mut asm = Rdna35Asm::default();
 
+    // 1. Issue kernarg loads FIRST (hides s_load latency behind 1 KiB LDS byte-LUT population!)
     asm.s_load_b64(4, 0, 0);   // s[4:5]   = x_ptr
     asm.s_load_b64(6, 0, 8);   // s[6:7]   = w_fp4_ptr
     asm.s_load_b64(8, 0, 16);  // s[8:9]   = sc_e4m3_ptr
@@ -1834,9 +1852,32 @@ pub fn build_rdna35_nvfp4_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
     asm.s_load_b32(12, 0, 32); // s12      = n
     asm.s_load_b32(13, 0, 40); // s13      = k
     asm.s_load_b32(26, 0, 48); // s26      = global_scale (f32 bits)
-    asm.s_waitcnt_lgkm0();
 
-    // 8 Wave32s per 256-thread WG -> col = wgid_x * 8 + wave
+    // 2. Populate 1 KiB LDS BF16x2 Byte-LUT ONCE per 256-thread WG (BEFORE any early wave exit!):
+    //    Thread v0 (0..255) computes BF16x2(e2m1(v0 & 0xF), e2m1(v0 >> 4)) and stores to LDS[v0 * 4].
+    asm.s_mov_b32_imm(20, 0x0706_0302); // s20 = BF16x2 pack perm selector
+    asm.s_mov_b32_imm(22, 0xC864_3210); // s22 = 8x 4-bit LUT for 2 * e2m1(0..7) = {0,1,2,3,4,6,8,12}
+    const SRC_HALF_F32: u16 = 240; // RDNA inline constant 0.5f
+    let emit_e2m1_exact = |asm: &mut Rdna35Asm, nib_src_v: u8, bit_off: u8, dst_v: u8| {
+        asm.v_bfe_u32(23, src_vgpr(nib_src_v), bit_off, 4);     // v23 = 4-bit code
+        asm.v_and_b32(24, src_inline_int(7).unwrap(), 23);      // v24 = mag (0..7)
+        asm.v_lshlrev_b32(24, src_inline_int(2).unwrap(), 24);  // v24 = mag * 4
+        asm.v_bfe_u32_src(dst_v, src_sgpr(22), src_vgpr(24), src_inline_int(4).unwrap());
+        asm.v_cvt_f32_u32(dst_v, src_vgpr(dst_v));              // 2 * |e2m1|
+        asm.v_mul_f32(dst_v, SRC_HALF_F32, dst_v);              // exact |e2m1| in {0,0.5,1,1.5,2,3,4,6}
+        asm.v_and_b32(25, src_inline_int(8).unwrap(), 23);      // sign bit
+        asm.v_lshlrev_b32(25, src_inline_int(28).unwrap(), 25); // bit 31
+        asm.v_or_b32(dst_v, src_vgpr(25), dst_v);               // exact signed e2m1 (BF16 in hi16)
+    };
+    emit_e2m1_exact(&mut asm, 0, 0, 20); // v20 = e2m1(v0 & 0xF)
+    emit_e2m1_exact(&mut asm, 0, 4, 21); // v21 = e2m1(v0 >> 4)
+    asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20)); // v22 = BF16x2(lo, hi)
+    asm.v_lshlrev_b32(23, src_inline_int(2).unwrap(), 0);         // v23 = v0 * 4
+    asm.ds_store_b32(23, 22, 0);
+    asm.s_waitcnt_lgkm0(); // waits for both kernarg s_loads AND ds_store_b32!
+    asm.s_barrier();
+
+    // 3. 8 Wave32s per 256-thread WG -> col = wgid_x * 8 + wave
     asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
     asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
     asm.v_readfirstlane_b32(14, 1);
@@ -1866,100 +1907,96 @@ pub fn build_rdna35_nvfp4_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
     // Per-lane offsets (each lane handles EXACTLY 1 NVFP4 block of 16 elements!):
     //   v3  = lane * 8   (8 B = 16 packed E2M1 nibbles)
     //   v16 = lane * 32  (32 B = 16 BF16 activations)
-    //   v17 = lane       (1 B = 1 E4M3fn block scale!)
+    //   v2  = lane       (1 B = 1 E4M3fn block scale)
     asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2);
     asm.v_lshlrev_b32(16, src_inline_int(5).unwrap(), 2);
-    asm.v_mov_b32(17, src_vgpr(2));
-    asm.v_mov_b32_imm(26, 0); // v26 = acc = 0.0f
+    asm.v_mov_b32_imm(31, 0); // v31 = acc = 0.0f
 
     asm.s_mov_b32_imm(19, 0);           // s19 = step = 0 (elements, step by 512)
-    asm.s_mov_b32_imm(20, 0x0706_0302); // s20 = BF16x2 pack perm selector
-    asm.s_mov_b32_imm(21, 0x7B00_0000); // s21 = 0x1p119f = 0.5 * 2^120 (normal E4M3 * 0.5)
-    asm.s_mov_b32_imm(22, 0xC864_3210); // s22 = 8x 4-bit LUT for 2 * e2m1(0..7) = {0,1,2,3,4,6,8,12}
-    asm.s_mov_b32_imm(25, 0x3A80_0000); // s25 = 0x1p-10f = 0.5 * 2^-9 (subnormal E4M3 * 0.5)
+    asm.s_mov_b32_imm(21, 0x7B80_0000); // s21 = 0x1p120f (exact normal E4M3fn scale)
+    asm.s_mov_b32_imm(25, 0x3B00_0000); // s25 = 0x1p-9f  (exact subnormal E4M3fn scale)
 
     let loop_top = asm.word_pos();
-    asm.global_load_b64(4, 3, 6, 0);    // v[4:5]   = 16 packed E2M1 nibbles (8B)
-    asm.global_load_u8(18, 17, 8, 0);   // v18      = 1 E4M3fn block scale byte
-    asm.global_load_b128(8, 16, 4, 0);  // v[8:11]  = 8 BF16 activations
-    asm.global_load_b128(12, 16, 4, 16);// v[12:15] = 8 BF16 activations
-    asm.s_add_u32_imm(6, 6, 256);       // 512 FP4 weights = 256 B
+    asm.global_load_b64(4, 3, 6, 0);     // v[4:5]   = 16 packed E2M1 nibbles (8B)
+    asm.global_load_u8(18, 2, 8, 0);     // v18      = 1 E4M3fn block scale byte
+    asm.global_load_b128(8, 16, 4, 0);   // v[8:11]  = 8 BF16 activations
+    asm.global_load_b128(12, 16, 4, 16); // v[12:15] = 8 BF16 activations
+    asm.s_add_u32_imm(6, 6, 256);        // 512 FP4 weights = 256 B
     asm.s_addc_u32(7, 7, 128);
-    asm.s_add_u32_imm(8, 8, 32);        // 32 E4M3 block scales = 32 B
+    asm.s_add_u32_imm(8, 8, 32);         // 32 E4M3 block scales = 32 B
     asm.s_addc_u32(9, 9, 128);
-    asm.s_add_u32_imm(4, 4, 1024);      // 512 BF16 activations = 1024 B
+    asm.s_add_u32_imm(4, 4, 1024);       // 512 BF16 activations = 1024 B
     asm.s_addc_u32(5, 5, 128);
     asm.s_add_u32_imm(19, 19, 512);
     asm.s_waitcnt_vm0();
 
-    // Decode exact `0.5 * e4m3fn(v18)` handling BOTH normal and subnormal E4M3 bytes!
-    asm.v_and_b32_imm(23, 0x7F, 18);                        // v23 = abs_byte = b & 0x7F
-    asm.v_lshlrev_b32(24, src_inline_int(20).unwrap(), 23); // v24 = abs_byte << 20
-    asm.v_mul_f32(24, src_sgpr(21), 24);                    // normal: 0.5 * e4m3(abs_byte)
-    asm.v_and_b32(25, src_inline_int(7).unwrap(), 23);      // v25 = man (0..7)
-    asm.v_cvt_f32_u32(25, src_vgpr(25));
-    asm.v_mul_f32(25, src_sgpr(25), 25);                    // subnormal: man * 2^-10
-    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(23), src_inline_int(8).unwrap());
-    asm.v_cndmask_b32(24, src_vgpr(24), src_vgpr(25), SRC_VCC_LO as u8);
-    asm.v_and_b32_imm(25, 0x80, 18);                        // sign bit
-    asm.v_lshlrev_b32(25, src_inline_int(24).unwrap(), 25);
-    asm.v_or_b32(18, src_vgpr(25), 24);                     // v18 = signed 0.5 * e4m3fn(scale_byte)
-
-    // Decode all 16 E2M1 nibbles -> 2*e2m1(code) in exact BF16, dot2-accumulate, then scale ONCE!
-    let emit_e2m1_x2 = |asm: &mut Rdna35Asm, w_reg: u8, bit: u8, dst_v: u8| {
-        asm.v_bfe_u32(23, src_vgpr(w_reg), bit, 4);             // v23 = 4-bit code
-        asm.v_and_b32(24, src_inline_int(7).unwrap(), 23);      // v24 = mag (0..7)
-        asm.v_lshlrev_b32(24, src_inline_int(2).unwrap(), 24);  // v24 = mag * 4 (bit offset in s22)
-        asm.v_bfe_u32_src(dst_v, src_sgpr(22), src_vgpr(24), src_inline_int(4).unwrap());
-        asm.v_cvt_f32_u32(dst_v, src_vgpr(dst_v));              // exact FP32 in {0,1,2,3,4,6,8,12}
-        asm.v_and_b32(25, src_inline_int(8).unwrap(), 23);      // sign bit (bit 3)
-        asm.v_lshlrev_b32(25, src_inline_int(28).unwrap(), 25); // move to bit 31
-        asm.v_or_b32(dst_v, src_vgpr(25), dst_v);               // signed 2*e2m1(code) (exact BF16 in hi16!)
-    };
-
-    asm.v_mov_b32_imm(19, 0); // v19 = local 16-elem dot
+    // Fire ALL 8 LDS BF16x2 LUT lookups into v20..v27 back-to-back!
     for w_idx in 0u8..2u8 {
         let w_reg = 4 + w_idx;
         for p in 0u8..4u8 {
-            let x_reg = 8 + w_idx * 4 + p;
-            emit_e2m1_x2(&mut asm, w_reg, p * 8, 20);
-            emit_e2m1_x2(&mut asm, w_reg, p * 8 + 4, 21);
-            asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20));
-            asm.v_dot2_f32_bf16(19, 22, x_reg, 19);
+            let dst = 20 + w_idx * 4 + p;
+            if p == 0 {
+                asm.v_and_b32_imm(dst, 0xFF, w_reg);
+            } else {
+                asm.v_bfe_u32(dst, src_vgpr(w_reg), p * 8, 8);
+            }
+            asm.v_lshlrev_b32(dst, src_inline_int(2).unwrap(), dst);
+            asm.ds_load_b32(dst, dst, 0);
         }
     }
-    asm.v_fma_f32(26, src_vgpr(19), src_vgpr(18), src_vgpr(26));
+
+    // Overlap exact E4M3fn scale decode (normal + subnormal) while all 8 ds_load_b32 are in flight!
+    asm.v_and_b32_imm(28, 0x7F, 18);                         // v28 = abs_byte = b & 0x7F
+    asm.v_lshlrev_b32(29, src_inline_int(20).unwrap(), 28);  // v29 = abs_byte << 20
+    asm.v_mul_f32(29, src_sgpr(21), 29);                     // normal: e4m3fn(abs_byte)
+    asm.v_and_b32(30, src_inline_int(7).unwrap(), 28);       // v30 = man (0..7)
+    asm.v_cvt_f32_u32(30, src_vgpr(30));
+    asm.v_mul_f32(30, src_sgpr(25), 30);                     // subnormal: man * 2^-9
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(28), src_inline_int(8).unwrap());
+    asm.v_cndmask_b32(29, src_vgpr(29), src_vgpr(30), SRC_VCC_LO as u8);
+    asm.v_and_b32_imm(30, 0x80, 18);                         // sign bit
+    asm.v_lshlrev_b32(30, src_inline_int(24).unwrap(), 30);
+    asm.v_or_b32(18, src_vgpr(30), 29);                      // v18 = signed exact e4m3fn(scale_byte)
+    asm.v_mov_b32_imm(19, 0);                                // v19 = local 16-elem dot
+
+    asm.s_waitcnt_lgkm0();
+
+    // 8 back-to-back hardware BF16x2 dot2 MACs + 1 FMA with block scale!
+    for i in 0u8..8u8 {
+        asm.v_dot2_f32_bf16(19, 20 + i, 8 + i, 19);
+    }
+    asm.v_fma_f32(31, src_vgpr(19), src_vgpr(18), src_vgpr(31));
 
     asm.s_cmp_lt_u32(19, 13);
     let br_loop = asm.s_cbranch_scc1_placeholder();
     asm.patch_sopp_branch(br_loop, loop_top).expect("nvfp4 loop branch fits i16");
 
-    // Zero-LDS Wave32 butterfly sum reduction
-    asm.v_add_f32_dpp(26, 26, 26, 0x00B1);
-    asm.v_add_f32_dpp(26, 26, 26, 0x004E);
-    asm.v_add_f32_dpp(26, 26, 26, 0x0164);
-    asm.v_add_f32_dpp(26, 26, 26, 0x0168);
+    // Zero-LDS Wave32 butterfly sum reduction on v31
+    asm.v_add_f32_dpp(31, 31, 31, 0x00B1);
+    asm.v_add_f32_dpp(31, 31, 31, 0x004E);
+    asm.v_add_f32_dpp(31, 31, 31, 0x0164);
+    asm.v_add_f32_dpp(31, 31, 31, 0x0168);
     asm.s_mov_b32_imm(22, 0x7654_3210);
     asm.s_mov_b32_imm(23, 0xFEDC_BA98);
-    asm.v_permlanex16_b32(27, 26, 22, 23);
-    asm.v_add_f32(26, src_vgpr(27), 26);
+    asm.v_permlanex16_b32(27, 31, 22, 23);
+    asm.v_add_f32(31, src_vgpr(27), 31);
 
     // Apply per-tensor F32 global scale ONCE after reduction!
-    asm.v_mul_f32(26, src_sgpr(26), 26);
+    asm.v_mul_f32(31, src_sgpr(26), 31);
 
     // Lane 0 stores FP32 y[col]
     asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
     asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
     asm.s_lshl_b32(25, 15, 2);
     asm.v_mov_b32(28, src_sgpr(25));
-    asm.global_store_b32(28, 26, 10, 0);
+    asm.global_store_b32(28, 31, 10, 0);
     asm.s_waitcnt_all();
 
     let exit_pos = asm.word_pos();
     asm.patch_sopp_branch(br_exit, exit_pos).expect("nvfp4 exit branch fits i16");
     asm.s_endpgm();
 
-    finalize_rdna35_artifact(name, asm, 64, 32, 32, false, t0)
+    finalize_rdna35_artifact_lds(name, asm, 64, 32, 32, 1024, false, t0)
 }
 
 /// Build a zero-ROCm bare-metal AMD RDNA 3.5 (`gfx1151`) INT4 (W4A16 Group-32) decode GEMV kernel
@@ -2082,6 +2119,913 @@ pub fn build_rdna35_int4_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
     finalize_rdna35_artifact(name, asm, 56, 32, 32, false, t0)
 }
 
+
+/// Build a zero-ROCm bare-metal AMD RDNA 3.5 (`gfx1151`) INT4 (W4A16 Group-32) decode GEMV kernel
+/// supporting any `K` multiple of `256` (8 weights/lane x 32 lanes = 256 elements/iter) — ideal for
+/// `hc.up` (`[8192, 256]`) and other `K=256` dense projections (3.2x less memory traffic than BF16!).
+pub fn build_rdna35_int4_k256_gemv_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5] = x_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7] = wq4_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9] = sc_ptr (f32)
+    asm.s_load_b64(10, 0, 24); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 32); // s12 = n
+    asm.s_load_b32(13, 0, 40); // s13 = k (multiple of 256)
+    asm.s_waitcnt_lgkm0();
+
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14); // s15 = col
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // wq4_ptr += col * (k / 2)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+
+    // sc_ptr += col * (k / 32) * 4 = col * (k / 8)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(3).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 17);
+
+    // Per-lane offsets: v3 = lane * 4 (4B = 8 INT4 weights), v16 = lane * 16 (16B = 8 BF16 x), v17 = (lane >> 2) * 4
+    asm.v_lshlrev_b32(3, src_inline_int(2).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(4).unwrap(), 2);
+    asm.v_lshrrev_b32(17, src_inline_int(2).unwrap(), 2);
+    asm.v_lshlrev_b32(17, src_inline_int(2).unwrap(), 17);
+    asm.v_mov_b32_imm(26, 0);
+
+    asm.s_mov_b32_imm(19, 0);
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+
+    let loop_top = asm.word_pos();
+    asm.global_load_b32(4, 3, 6, 0);    // v4      = 8 packed signed INT4 nibbles (4B)
+    asm.global_load_b32(18, 17, 8, 0);  // v18     = FP32 group-32 scale
+    asm.global_load_b128(8, 16, 4, 0);  // v[8:11] = 8 BF16 activations
+    asm.s_add_u32_imm(6, 6, 128);       // 256 INT4 weights = 128 B
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(8, 8, 32);        // 8 FP32 scales = 32 B
+    asm.s_addc_u32(9, 9, 128);
+    asm.s_add_u32_imm(4, 4, 512);       // 256 BF16 activations = 512 B
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_add_u32_imm(19, 19, 256);
+    asm.s_waitcnt_vm0();
+
+    asm.v_mov_b32_imm(19, 0);
+    for p in 0u8..4u8 {
+        asm.v_bfe_i32(20, src_vgpr(4), p * 8, 4);
+        asm.v_cvt_f32_i32(20, src_vgpr(20));
+        asm.v_bfe_i32(21, src_vgpr(4), p * 8 + 4, 4);
+        asm.v_cvt_f32_i32(21, src_vgpr(21));
+        asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20));
+        asm.v_dot2_f32_bf16(19, 22, 8 + p, 19);
+    }
+    asm.v_fma_f32(26, src_vgpr(19), src_vgpr(18), src_vgpr(26));
+
+    asm.s_cmp_lt_u32(19, 13);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("int4_k256 loop branch fits i16");
+
+    // Wave32 butterfly sum reduction
+    asm.v_add_f32_dpp(26, 26, 26, 0x00B1);
+    asm.v_add_f32_dpp(26, 26, 26, 0x004E);
+    asm.v_add_f32_dpp(26, 26, 26, 0x0164);
+    asm.v_add_f32_dpp(26, 26, 26, 0x0168);
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    asm.v_permlanex16_b32(27, 26, 22, 23);
+    asm.v_add_f32(26, src_vgpr(27), 26);
+
+    // Lane 0 stores FP32 y[col]
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2);
+    asm.v_mov_b32(28, src_sgpr(25));
+    asm.global_store_b32(28, 26, 10, 0);
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("int4_k256 exit branch fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 56, 32, 32, false, t0)
+}
+
+/// Build a 4-row (`M = 4` verify batch) INT4 (W4A16 Group-32, `K % 512 == 0`) decode GEMV kernel
+/// for `gfx1151`: loads & dequantizes each INT4 weight ONCE from DRAM and computes all 4 tokens'
+/// outputs simultaneously against L1-cached `x[0..4, K]` (4x verify throughput for ~1.15x DRAM cost!).
+///
+/// Kernarg layout (64 bytes):
+///   +0x00: x_ptr   (*const bf16, [4, K], row stride K*2 bytes)
+///   +0x08: wq4_ptr (*const u8,   [N, K/2])
+///   +0x10: sc_ptr  (*const f32,  [N, K/32])
+///   +0x18: y_ptr   (*mut f32,    [4, N], row stride N*4 bytes)
+///   +0x20: n       (u32)
+///   +0x28: k       (u32, multiple of 512)
+///   +0x30: m       (u32, reserved/4)
+///   +0x38: wg_x    (u32, 256)
+pub fn build_rdna35_int4_gemv_m4_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5]   = x0_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = wq4_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9]   = sc_ptr
+    asm.s_load_b64(10, 0, 24); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 32); // s12      = n
+    asm.s_load_b32(13, 0, 40); // s13      = k
+    asm.s_waitcnt_lgkm0();
+
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14); // s15 = col
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // wq4_ptr += col * (k / 2)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+
+    // sc_ptr += col * (k / 8)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(3).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 17);
+
+    // Compute x1, x2, x3 pointers: stride = s21 = k * 2 bytes
+    asm.s_lshl_b32(21, 13, 1);
+    asm.s_add_u32(28, 4, 21);
+    asm.s_addc_u32(29, 5, 128);
+    asm.s_add_u32(30, 28, 21);
+    asm.s_addc_u32(31, 29, 128);
+    asm.s_add_u32(32, 30, 21);
+    asm.s_addc_u32(33, 31, 128);
+
+    // Per-lane offsets
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(5).unwrap(), 2);
+    asm.v_lshrrev_b32(17, src_inline_int(1).unwrap(), 2);
+    asm.v_lshlrev_b32(17, src_inline_int(2).unwrap(), 17);
+
+    for r in 0u8..4u8 {
+        asm.v_mov_b32_imm(32 + r, 0); // v[32..35] = acc[0..3]
+    }
+    asm.s_mov_b32_imm(19, 0);
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+
+    let loop_top = asm.word_pos();
+    // Issue ALL 10 loads (INT4 weights + FP32 scale + all 4 rows x0..x3) BEFORE ONE s_waitcnt_vm0()!
+    asm.global_load_b64(4, 3, 6, 0);
+    asm.global_load_b32(18, 17, 8, 0);
+    asm.global_load_b128(8, 16, 4, 0);
+    asm.global_load_b128(12, 16, 4, 16);
+    asm.global_load_b128(36, 16, 28, 0);
+    asm.global_load_b128(40, 16, 28, 16);
+    asm.global_load_b128(44, 16, 30, 0);
+    asm.global_load_b128(48, 16, 30, 16);
+    asm.global_load_b128(52, 16, 32, 0);
+    asm.global_load_b128(56, 16, 32, 16);
+    asm.s_add_u32_imm(6, 6, 256);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(8, 8, 64);
+    asm.s_addc_u32(9, 9, 128);
+    for x_s in [4u8, 28u8, 30u8, 32u8] {
+        asm.s_add_u32_imm(x_s, x_s, 1024);
+        asm.s_addc_u32(x_s + 1, x_s + 1, 128);
+    }
+    asm.s_add_u32_imm(19, 19, 512);
+    asm.s_waitcnt_vm0();
+
+    // Unpack ALL 8 BF16x2 weight pairs ONCE into v[20..27]!
+    for w_idx in 0u8..2u8 {
+        let w_reg = 4 + w_idx;
+        for p in 0u8..4u8 {
+            let w_dst = 20 + w_idx * 4 + p;
+            asm.v_bfe_i32(28, src_vgpr(w_reg), p * 8, 4);
+            asm.v_cvt_f32_i32(28, src_vgpr(28));
+            asm.v_bfe_i32(29, src_vgpr(w_reg), p * 8 + 4, 4);
+            asm.v_cvt_f32_i32(29, src_vgpr(29));
+            asm.v_perm_b32(w_dst, src_vgpr(29), src_vgpr(28), src_sgpr(20));
+        }
+    }
+
+    // Interleaved 4-row BF16x2 dot2 MACs (ZERO memory stalls + ZERO accumulator RAW hazards!)
+    let dot_regs = [19u8, 60u8, 61u8, 62u8];
+    let x_bases = [8u8, 36u8, 44u8, 52u8];
+    for &dr in &dot_regs {
+        asm.v_mov_b32_imm(dr, 0);
+    }
+    for i in 0u8..8u8 {
+        for r in 0usize..4usize {
+            asm.v_dot2_f32_bf16(dot_regs[r], 20 + i, x_bases[r] + i, dot_regs[r]);
+        }
+    }
+    for r in 0usize..4usize {
+        asm.v_fma_f32(32 + r as u8, src_vgpr(dot_regs[r]), src_vgpr(18), src_vgpr(32 + r as u8));
+    }
+
+    asm.s_cmp_lt_u32(19, 13);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("int4_m4 loop branch fits i16");
+
+    // Wave32 butterfly sum reduction on all 4 accumulators v[32..35]
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for r in 0u8..4u8 {
+        let acc = 32 + r;
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(30, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(30), acc);
+    }
+
+    // Lane 0 stores FP32 y[r * n + col] for r = 0..4
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2); // col * 4
+    asm.v_mov_b32(30, src_sgpr(25));
+    asm.s_lshl_b32(25, 12, 2); // n * 4 (y row stride in bytes)
+    for r in 0u8..4u8 {
+        asm.global_store_b32(30, 32 + r, 10, 0);
+        if r < 3 {
+            asm.s_add_u32(10, 10, 25);
+            asm.s_addc_u32(11, 11, 128);
+        }
+    }
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("int4_m4 exit branch fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 64, 64, 48, false, t0)
+}
+
+/// Build a 4-row (`M = 4` verify batch) INT4 K256 (`K % 256 == 0`) decode GEMV kernel for `hc.up` `[8192, 256]`.
+pub fn build_rdna35_int4_k256_gemv_m4_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);
+    asm.s_load_b64(6, 0, 8);
+    asm.s_load_b64(8, 0, 16);
+    asm.s_load_b64(10, 0, 24);
+    asm.s_load_b32(12, 0, 32);
+    asm.s_load_b32(13, 0, 40);
+    asm.s_waitcnt_lgkm0();
+
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14);
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(3).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 17);
+
+    asm.s_lshl_b32(21, 13, 1);
+    asm.s_add_u32(28, 4, 21);
+    asm.s_addc_u32(29, 5, 128);
+    asm.s_add_u32(30, 28, 21);
+    asm.s_addc_u32(31, 29, 128);
+    asm.s_add_u32(32, 30, 21);
+    asm.s_addc_u32(33, 31, 128);
+
+    asm.v_lshlrev_b32(3, src_inline_int(2).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(4).unwrap(), 2);
+    asm.v_lshrrev_b32(17, src_inline_int(2).unwrap(), 2);
+    asm.v_lshlrev_b32(17, src_inline_int(2).unwrap(), 17);
+    for r in 0u8..4u8 {
+        asm.v_mov_b32_imm(32 + r, 0);
+    }
+    asm.s_mov_b32_imm(19, 0);
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+
+    let loop_top = asm.word_pos();
+    // Issue ALL 6 loads (w + sc + x0..x3) BEFORE ONE single s_waitcnt_vm0()!
+    asm.global_load_b32(4, 3, 6, 0);
+    asm.global_load_b32(18, 17, 8, 0);
+    asm.global_load_b128(8, 16, 4, 0);
+    asm.global_load_b128(12, 16, 28, 0);
+    asm.global_load_b128(36, 16, 30, 0);
+    asm.global_load_b128(40, 16, 32, 0);
+    asm.s_add_u32_imm(6, 6, 128);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(8, 8, 32);
+    asm.s_addc_u32(9, 9, 128);
+    for x_s in [4u8, 28u8, 30u8, 32u8] {
+        asm.s_add_u32_imm(x_s, x_s, 512);
+        asm.s_addc_u32(x_s + 1, x_s + 1, 128);
+    }
+    asm.s_add_u32_imm(19, 19, 256);
+    asm.s_waitcnt_vm0();
+
+    for p in 0u8..4u8 {
+        asm.v_bfe_i32(28, src_vgpr(4), p * 8, 4);
+        asm.v_cvt_f32_i32(28, src_vgpr(28));
+        asm.v_bfe_i32(29, src_vgpr(4), p * 8 + 4, 4);
+        asm.v_cvt_f32_i32(29, src_vgpr(29));
+        asm.v_perm_b32(20 + p, src_vgpr(29), src_vgpr(28), src_sgpr(20));
+    }
+
+    let dot_regs = [19u8, 44u8, 45u8, 46u8];
+    let x_bases = [8u8, 12u8, 36u8, 40u8];
+    for &dr in &dot_regs {
+        asm.v_mov_b32_imm(dr, 0);
+    }
+    for p in 0u8..4u8 {
+        for r in 0usize..4usize {
+            asm.v_dot2_f32_bf16(dot_regs[r], 20 + p, x_bases[r] + p, dot_regs[r]);
+        }
+    }
+    for r in 0usize..4usize {
+        asm.v_fma_f32(32 + r as u8, src_vgpr(dot_regs[r]), src_vgpr(18), src_vgpr(32 + r as u8));
+    }
+
+    asm.s_cmp_lt_u32(19, 13);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("int4_k256_m4 loop branch fits i16");
+
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for r in 0u8..4u8 {
+        let acc = 32 + r;
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(30, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(30), acc);
+    }
+
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2);
+    asm.v_mov_b32(30, src_sgpr(25));
+    asm.s_lshl_b32(25, 12, 2);
+    for r in 0u8..4u8 {
+        asm.global_store_b32(30, 32 + r, 10, 0);
+        if r < 3 {
+            asm.s_add_u32(10, 10, 25);
+            asm.s_addc_u32(11, 11, 128);
+        }
+    }
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("int4_k256_m4 exit branch fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 64, 48, 48, false, t0)
+}
+
+/// Build a 4-row (`M = 4` verify batch) BF16 (`K % 256 == 0`) decode GEMV kernel (router & BF16 dense).
+/// Kernarg (56 bytes): +0x00 x_ptr, +0x08 w_ptr, +0x10 y_ptr, +0x18 n, +0x20 k, +0x28 wg_x.
+pub fn build_rdna35_bf16_gemv_m4_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5]   = x0_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = w_ptr
+    asm.s_load_b64(10, 0, 16); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 24); // s12      = n
+    asm.s_load_b32(13, 0, 32); // s13      = k (mult 256)
+    asm.s_waitcnt_lgkm0();
+
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14);
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // w_ptr += col * k * 2
+    asm.s_lshl_b32(21, 13, 1); // k * 2 bytes
+    asm.s_mul_i32(16, 15, 21);
+    asm.s_mul_hi_u32(17, 15, 21);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+
+    // x1, x2, x3 pointers
+    asm.s_add_u32(28, 4, 21);
+    asm.s_addc_u32(29, 5, 128);
+    asm.s_add_u32(30, 28, 21);
+    asm.s_addc_u32(31, 29, 128);
+    asm.s_add_u32(32, 30, 21);
+    asm.s_addc_u32(33, 31, 128);
+
+    // Per-lane offset: lane * 16 bytes (8 BF16 elements x 32 lanes = 256 elements/iter)
+    asm.v_lshlrev_b32(16, src_inline_int(4).unwrap(), 2);
+    for r in 0u8..4u8 {
+        asm.v_mov_b32_imm(32 + r, 0);
+    }
+    asm.s_mov_b32_imm(19, 0);
+
+    let loop_top = asm.word_pos();
+    // Issue ALL 5 loads (w + x0..x3) BEFORE ONE single s_waitcnt_vm0()!
+    asm.global_load_b128(20, 16, 6, 0); // v[20..23] = 8 BF16 weights (4 BF16x2)
+    asm.global_load_b128(8, 16, 4, 0);  // v[8..11]  = 8 BF16 x0
+    asm.global_load_b128(12, 16, 28, 0); // v[12..15] = 8 BF16 x1
+    asm.global_load_b128(36, 16, 30, 0); // v[36..39] = 8 BF16 x2
+    asm.global_load_b128(40, 16, 32, 0); // v[40..43] = 8 BF16 x3
+    asm.s_add_u32_imm(6, 6, 512);
+    asm.s_addc_u32(7, 7, 128);
+    for x_s in [4u8, 28u8, 30u8, 32u8] {
+        asm.s_add_u32_imm(x_s, x_s, 512);
+        asm.s_addc_u32(x_s + 1, x_s + 1, 128);
+    }
+    asm.s_add_u32_imm(19, 19, 256);
+    asm.s_waitcnt_vm0();
+
+    let x_bases = [8u8, 12u8, 36u8, 40u8];
+    for p in 0u8..4u8 {
+        for r in 0usize..4usize {
+            asm.v_dot2_f32_bf16(32 + r as u8, 20 + p, x_bases[r] + p, 32 + r as u8);
+        }
+    }
+
+    asm.s_cmp_lt_u32(19, 13);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("bf16_m4 loop branch fits i16");
+
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for r in 0u8..4u8 {
+        let acc = 32 + r;
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(30, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(30), acc);
+    }
+
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2);
+    asm.v_mov_b32(30, src_sgpr(25));
+    asm.s_lshl_b32(25, 12, 2);
+    for r in 0u8..4u8 {
+        asm.global_store_b32(30, 32 + r, 10, 0);
+        if r < 3 {
+            asm.s_add_u32(10, 10, 25);
+            asm.s_addc_u32(11, 11, 128);
+        }
+    }
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("bf16_m4 exit branch fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 48, 48, 48, false, t0)
+}
+
+/// Shared builder for batched `M = 2` or `M = 4` NVFP4 (OCP FP4 E2M1 + E4M3fn block16 + F32 global scale)
+/// decode GEMV kernels with 1 KiB LDS `BF16x2` Byte-LUT and `row_pack` row-index selection at `+0x34`!
+///
+/// Reads each expert's NVFP4 weights & scales ONCE from DRAM and computes `m` tokens simultaneously
+/// with ONE single `s_waitcnt_vm0()` and ONE `s_waitcnt_lgkm0()` per K-iteration!
+///
+/// Kernarg layout (64 bytes):
+///   +0x00: x_base_ptr   (*const bf16, [>=m, K], row stride K*2 bytes)
+///   +0x08: w_fp4_ptr    (*const u8,   [N, K/2])
+///   +0x10: sc_e4m3_ptr  (*const u8,   [N, K/16])
+///   +0x18: y_ptr        (*mut f32,    [m, N], row stride N*4 bytes)
+///   +0x20: n            (u32)
+///   +0x28: k            (u32, multiple of 512)
+///   +0x30: global_scale (f32 bits)
+///   +0x34: row_pack     (u32: r0 | (r1<<8) | (r2<<16) | (r3<<24) row indices into x_base_ptr)
+///   +0x38: wg_x         (u32, 256)
+fn build_rdna35_nvfp4_gemv_m_kernel(name: &str, m: usize) -> Rdna35KernelArtifact {
+    assert!(m == 2 || m == 4);
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    // 1. Issue kernarg loads FIRST (hides s_load latency behind 1 KiB LDS byte-LUT population!)
+    asm.s_load_b64(36, 0, 0);  // s[36:37] = x_base_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = w_fp4_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9]   = sc_e4m3_ptr
+    asm.s_load_b64(10, 0, 24); // s[10:11] = y_ptr
+    asm.s_load_b32(12, 0, 32); // s12      = n
+    asm.s_load_b32(13, 0, 40); // s13      = k
+    asm.s_load_b32(26, 0, 48); // s26      = global_scale (f32 bits)
+    asm.s_load_b32(27, 0, 52); // s27      = row_pack (r0 | r1<<8 | r2<<16 | r3<<24)
+
+    // 2. Populate 1 KiB LDS BF16x2 Byte-LUT ONCE per 256-thread WG (BEFORE any wave exit!)
+    asm.s_mov_b32_imm(20, 0x0706_0302);
+    asm.s_mov_b32_imm(22, 0xC864_3210);
+    const SRC_HALF_F32: u16 = 240;
+    let emit_e2m1_exact = |asm: &mut Rdna35Asm, nib_src_v: u8, bit_off: u8, dst_v: u8| {
+        asm.v_bfe_u32(23, src_vgpr(nib_src_v), bit_off, 4);
+        asm.v_and_b32(24, src_inline_int(7).unwrap(), 23);
+        asm.v_lshlrev_b32(24, src_inline_int(2).unwrap(), 24);
+        asm.v_bfe_u32_src(dst_v, src_sgpr(22), src_vgpr(24), src_inline_int(4).unwrap());
+        asm.v_cvt_f32_u32(dst_v, src_vgpr(dst_v));
+        asm.v_mul_f32(dst_v, SRC_HALF_F32, dst_v);
+        asm.v_and_b32(25, src_inline_int(8).unwrap(), 23);
+        asm.v_lshlrev_b32(25, src_inline_int(28).unwrap(), 25);
+        asm.v_or_b32(dst_v, src_vgpr(25), dst_v);
+    };
+    emit_e2m1_exact(&mut asm, 0, 0, 20);
+    emit_e2m1_exact(&mut asm, 0, 4, 21);
+    asm.v_perm_b32(22, src_vgpr(21), src_vgpr(20), src_sgpr(20));
+    asm.v_lshlrev_b32(23, src_inline_int(2).unwrap(), 0);
+    asm.ds_store_b32(23, 22, 0);
+    asm.s_waitcnt_lgkm0();
+    asm.s_barrier();
+
+    // 3. 8 Wave32s per 256-thread WG -> col = wgid_x * 8 + wave
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0);
+    asm.v_readfirstlane_b32(14, 1);
+    asm.s_lshl_b32(15, 2, 3);
+    asm.s_add_u32(15, 15, 14); // s15 = col
+    asm.s_cmp_ge_u32(15, 12);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // w_fp4_ptr += col * (k / 2)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(1).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(6, 6, 16);
+    asm.s_addc_u32(7, 7, 17);
+
+    // sc_e4m3_ptr += col * (k / 16)
+    asm.v_mov_b32(3, src_sgpr(13));
+    asm.v_lshrrev_b32(3, src_inline_int(4).unwrap(), 3);
+    asm.v_readfirstlane_b32(18, 3);
+    asm.s_mul_i32(16, 15, 18);
+    asm.s_mul_hi_u32(17, 15, 18);
+    asm.s_add_u32(8, 8, 16);
+    asm.s_addc_u32(9, 9, 17);
+
+    // Compute x_r_ptr = x_base_ptr + row_r * (k * 2) for r in 0..m
+    let x_s_pairs = [4u8, 28u8, 30u8, 32u8];
+    asm.s_lshl_b32(34, 13, 1); // s34 = k * 2 bytes (x row stride)
+    for r in 0..m {
+        asm.v_bfe_u32(3, src_sgpr(27), (r as u8) * 8, 8);
+        asm.v_readfirstlane_b32(16, 3);
+        asm.s_mul_i32(17, 16, 34);
+        asm.s_add_u32(x_s_pairs[r], 36, 17);
+        asm.s_addc_u32(x_s_pairs[r] + 1, 37, 128);
+    }
+
+    // Per-lane offsets: v3 = lane * 8, v16 = lane * 32, v2 = lane
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2);
+    asm.v_lshlrev_b32(16, src_inline_int(5).unwrap(), 2);
+    for r in 0..m {
+        asm.v_mov_b32_imm(32 + r as u8, 0); // v[32..32+m] = acc[0..m]
+    }
+    asm.s_mov_b32_imm(19, 0);
+    asm.s_mov_b32_imm(21, 0x7B80_0000); // 0x1p120f
+    asm.s_mov_b32_imm(25, 0x3B00_0000); // 0x1p-9f
+
+    let x_v_bases = [8u8, 36u8, 44u8, 52u8];
+    let dot_regs_all = [19u8, 44u8, 61u8, 62u8];
+    let dot_regs: [u8; 4] = if m == 2 { [19, 44, 0, 0] } else { [19, 60, 61, 62] };
+
+    let loop_top = asm.word_pos();
+    // Issue weights + scale + ALL m rows of x BEFORE ONE single s_waitcnt_vm0()!
+    asm.global_load_b64(4, 3, 6, 0);
+    asm.global_load_u8(18, 2, 8, 0);
+    for r in 0..m {
+        asm.global_load_b128(x_v_bases[r], 16, x_s_pairs[r], 0);
+        asm.global_load_b128(x_v_bases[r] + 4, 16, x_s_pairs[r], 16);
+    }
+    asm.s_add_u32_imm(6, 6, 256);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32_imm(8, 8, 32);
+    asm.s_addc_u32(9, 9, 128);
+    for r in 0..m {
+        asm.s_add_u32_imm(x_s_pairs[r], x_s_pairs[r], 1024);
+        asm.s_addc_u32(x_s_pairs[r] + 1, x_s_pairs[r] + 1, 128);
+    }
+    asm.s_add_u32_imm(19, 19, 512);
+    asm.s_waitcnt_vm0();
+
+    // Fire ALL 8 LDS BF16x2 LUT lookups into v[20..27] ONCE for all m rows!
+    for w_idx in 0u8..2u8 {
+        let w_reg = 4 + w_idx;
+        for p in 0u8..4u8 {
+            let dst = 20 + w_idx * 4 + p;
+            if p == 0 {
+                asm.v_and_b32_imm(dst, 0xFF, w_reg);
+            } else {
+                asm.v_bfe_u32(dst, src_vgpr(w_reg), p * 8, 8);
+            }
+            asm.v_lshlrev_b32(dst, src_inline_int(2).unwrap(), dst);
+            asm.ds_load_b32(dst, dst, 0);
+        }
+    }
+
+    // Overlap exact E4M3fn scale decode + zero local dots behind 8 ds_load_b32!
+    asm.v_and_b32_imm(28, 0x7F, 18);
+    asm.v_lshlrev_b32(29, src_inline_int(20).unwrap(), 28);
+    asm.v_mul_f32(29, src_sgpr(21), 29);
+    asm.v_and_b32(30, src_inline_int(7).unwrap(), 28);
+    asm.v_cvt_f32_u32(30, src_vgpr(30));
+    asm.v_mul_f32(30, src_sgpr(25), 30);
+    asm.v_cmp_lt_u32(SRC_VCC_LO as u8, src_vgpr(28), src_inline_int(8).unwrap());
+    asm.v_cndmask_b32(29, src_vgpr(29), src_vgpr(30), SRC_VCC_LO as u8);
+    asm.v_and_b32_imm(30, 0x80, 18);
+    asm.v_lshlrev_b32(30, src_inline_int(24).unwrap(), 30);
+    asm.v_or_b32(18, src_vgpr(30), 29);
+    let _ = dot_regs_all;
+    for r in 0..m {
+        asm.v_mov_b32_imm(dot_regs[r], 0);
+    }
+    asm.s_waitcnt_lgkm0();
+
+    // Interleaved m-row BF16x2 dot2 MACs + m FMAs with E4M3 block scale!
+    for i in 0u8..8u8 {
+        for r in 0..m {
+            asm.v_dot2_f32_bf16(dot_regs[r], 20 + i, x_v_bases[r] + i, dot_regs[r]);
+        }
+    }
+    for r in 0..m {
+        asm.v_fma_f32(32 + r as u8, src_vgpr(dot_regs[r]), src_vgpr(18), src_vgpr(32 + r as u8));
+    }
+
+    asm.s_cmp_lt_u32(19, 13);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("nvfp4_m loop branch fits i16");
+
+    // Wave32 butterfly sum reduction + global_scale on all m accumulators
+    asm.s_mov_b32_imm(22, 0x7654_3210);
+    asm.s_mov_b32_imm(23, 0xFEDC_BA98);
+    for r in 0..m {
+        let acc = 32 + r as u8;
+        asm.v_add_f32_dpp(acc, acc, acc, 0x00B1);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x004E);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0164);
+        asm.v_add_f32_dpp(acc, acc, acc, 0x0168);
+        asm.v_permlanex16_b32(30, acc, 22, 23);
+        asm.v_add_f32(acc, src_vgpr(30), acc);
+        asm.v_mul_f32(acc, src_sgpr(26), acc);
+    }
+
+    // Lane 0 stores FP32 y[r * n + col] for r = 0..m
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(24, SRC_VCC_LO as u8);
+    asm.s_lshl_b32(25, 15, 2);
+    asm.v_mov_b32(30, src_sgpr(25));
+    asm.s_lshl_b32(25, 12, 2); // n * 4 bytes
+    for r in 0..m {
+        asm.global_store_b32(30, 32 + r as u8, 10, 0);
+        if r + 1 < m {
+            asm.s_add_u32(10, 10, 25);
+            asm.s_addc_u32(11, 11, 128);
+        }
+    }
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("nvfp4_m exit branch fits i16");
+    asm.s_endpgm();
+
+    let vgprs = if m == 2 { 48 } else { 64 };
+    finalize_rdna35_artifact_lds(name, asm, 64, vgprs, 48, 1024, false, t0)
+}
+
+pub fn build_rdna35_nvfp4_gemv_m2_kernel(name: &str) -> Rdna35KernelArtifact {
+    build_rdna35_nvfp4_gemv_m_kernel(name, 2)
+}
+
+pub fn build_rdna35_nvfp4_gemv_m4_kernel(name: &str) -> Rdna35KernelArtifact {
+    build_rdna35_nvfp4_gemv_m_kernel(name, 4)
+}
+
+/// Build a zero-ROCm bare-metal AMD RDNA 3.5 (`gfx1151`) GDN SSM recurrence kernel (`qwen4_gdn_ssm_m`)
+/// supporting `m in 1..=4` sequential tokens per row with fused optional `s_bak` backup AND GPU rollback!
+///
+/// Grid: `n_rows = 4096` (32 heads x 128 rows), 1 Wave32 per row (32 lanes x 4 elements = 128 cols),
+/// 8 Wave32s per 256-thread WG -> 512 WGs saturating all 40 CUs @ 212 GB/s!
+///
+/// Kernarg layout (64 bytes):
+///   +0x00: s_in_ptr   (*const u16, [32, 128, 128] BF16)
+///   +0x08: s_out_ptr  (*mut u16,   [32, 128, 128] BF16)
+///   +0x10: s_bak_ptr  (*mut u16,   [32, 128, 128] BF16, written if save_bak != 0)
+///   +0x18: params_ptr (*const f32, [m, 32, 512] f32 = 2048 B/(t,hv): q[128], k[128], v[128], decay, beta)
+///   +0x20: o_out_ptr  (*mut f32,   [m, 32, 128] f32, written if write_o != 0)
+///   +0x28: m_tokens   (u32, 1..=4)
+///   +0x2C: write_o    (u32, 0 or 1)
+///   +0x30: n_rows     (u32, 4096)
+///   +0x34: save_bak   (u32, 0 or 1)
+///   +0x38: wg_x       (u32, 256)
+pub fn build_rdna35_gdn_ssm_m_kernel(name: &str) -> Rdna35KernelArtifact {
+    let t0 = Instant::now();
+    let mut asm = Rdna35Asm::default();
+
+    asm.s_load_b64(4, 0, 0);   // s[4:5]   = s_in_ptr
+    asm.s_load_b64(6, 0, 8);   // s[6:7]   = s_out_ptr
+    asm.s_load_b64(8, 0, 16);  // s[8:9]   = s_bak_ptr
+    asm.s_load_b64(10, 0, 24); // s[10:11] = params_ptr
+    asm.s_load_b64(12, 0, 32); // s[12:13] = o_out_ptr
+    asm.s_load_b32(14, 0, 40); // s14      = m_tokens (1..=4)
+    asm.s_load_b32(15, 0, 44); // s15      = write_o (0/1)
+    asm.s_load_b32(16, 0, 48); // s16      = n_rows (4096)
+    asm.s_load_b32(17, 0, 52); // s17      = save_bak (0/1)
+    asm.s_waitcnt_lgkm0();
+
+    // 8 Wave32s per 256-thread WG -> row_global = wgid_x * 8 + wave
+    asm.v_lshrrev_b32(1, src_inline_int(5).unwrap(), 0);
+    asm.v_and_b32(2, src_inline_int(31).unwrap(), 0); // v2 = lane (0..31)
+    asm.v_readfirstlane_b32(18, 1);
+    asm.s_lshl_b32(19, 2, 3);
+    asm.s_add_u32(19, 19, 18); // s19 = row_global (0..4095)
+    asm.s_cmp_ge_u32(19, 16);
+    let br_exit = asm.s_cbranch_scc1_placeholder();
+
+    // row_byte_off = row_global * 256 (128 BF16s = 256 B)
+    asm.s_lshl_b32(20, 19, 8);
+    asm.s_add_u32(4, 4, 20);
+    asm.s_addc_u32(5, 5, 128);
+    asm.s_add_u32(6, 6, 20);
+    asm.s_addc_u32(7, 7, 128);
+    asm.s_add_u32(8, 8, 20);
+    asm.s_addc_u32(9, 9, 128);
+
+    // Load 4 BF16s (8 B) per lane from s_in_ptr ONCE!
+    asm.v_lshlrev_b32(3, src_inline_int(3).unwrap(), 2); // v3 = lane * 8
+    asm.global_load_b64(4, 3, 4, 0);                     // v[4:5] = 4 BF16s
+
+    // Compute hv = row_global >> 7, r = row_global & 127 while load is in flight!
+    asm.v_mov_b32(23, src_sgpr(19));
+    asm.v_lshrrev_b32(20, src_inline_int(7).unwrap(), 23);
+    asm.v_readfirstlane_b32(21, 20); // s21 = hv (0..31)
+    asm.v_and_b32_imm(20, 127, 23);
+    asm.v_readfirstlane_b32(22, 20); // s22 = r (0..127)
+
+    // params_head_ptr = params_ptr + hv * 2048
+    asm.s_lshl_b32(23, 21, 11);
+    asm.s_add_u32(10, 10, 23);
+    asm.s_addc_u32(11, 11, 128);
+    // params_v_ptr = params_head_ptr + 1024 + r * 4
+    asm.s_lshl_b32(23, 22, 2);
+    asm.s_add_u32_imm(23, 23, 1024);
+    asm.s_add_u32(24, 10, 23);
+    asm.s_addc_u32(25, 11, 128);
+
+    // Constants
+    asm.v_lshlrev_b32(6, src_inline_int(4).unwrap(), 2); // v6 = lane * 16 (4 f32s)
+    asm.s_lshl_b32(37, 19, 2);                           // s37 = row_global * 4
+    asm.v_mov_b32(7, src_sgpr(37));                      // v7 = o_out byte offset for lane 0
+    asm.v_mov_b32_imm(24, 0);                            // v24 = 0 (offset for coherent global_load of v_r/decay/beta)
+    asm.s_mov_b32_imm(30, 0x7654_3210);
+    asm.s_mov_b32_imm(31, 0xFEDC_BA98);
+    asm.s_mov_b32_imm(33, 1);
+    asm.s_mov_b32_imm(34, 0x7FFF);
+    asm.s_mov_b32_imm(35, 0xFFFF_0000);
+    asm.s_mov_b32_imm(36, 0x0706_0302);
+    asm.s_mov_b32_imm(26, 0); // s26 = t = 0
+
+    asm.s_waitcnt_vm0();
+
+    // Optional fused s_bak snapshot store!
+    asm.s_cmp_lt_u32(17, 33); // save_bak < 1 ?
+    let br_skip_bak = asm.s_cbranch_scc1_placeholder();
+    asm.global_store_b64(3, 4, 8, 0);
+    let after_bak = asm.word_pos();
+    asm.patch_sopp_branch(br_skip_bak, after_bak).expect("gdn skip_bak branch fits i16");
+
+    // Unpack 4 BF16s in v[4:5] -> 4 FP32s in v[8..11]
+    asm.v_lshlrev_b32(8, src_inline_int(16).unwrap(), 4);
+    asm.v_and_b32(9, src_sgpr(35), 4);
+    asm.v_lshlrev_b32(10, src_inline_int(16).unwrap(), 5);
+    asm.v_and_b32(11, src_sgpr(35), 5);
+
+    // Loop over t = 0 .. m_tokens (1..=4) — ALL loads use coherent VMEM global_load (never stale K$)!
+    let loop_top = asm.word_pos();
+    asm.global_load_b32(25, 24, 24, 0);    // v25      = v[t, hv, r]
+    asm.global_load_b64(26, 24, 10, 1536); // v26      = decay, v27 = beta
+    asm.global_load_b128(12, 6, 10, 0);    // v[12..15] = q[t, hv, lane*4..+4]
+    asm.global_load_b128(16, 6, 10, 512);  // v[16..19] = k[t, hv, lane*4..+4]
+    asm.s_add_u32_imm(10, 10, 65536);      // params_head_ptr += 32 * 2048
+    asm.s_addc_u32(11, 11, 128);
+    asm.s_add_u32_imm(24, 24, 65536);      // params_v_ptr += 32 * 2048
+    asm.s_addc_u32(25, 25, 128);
+    asm.s_add_u32_imm(26, 26, 1);          // t += 1
+    asm.s_waitcnt_vm0();
+
+    // 1. row_f *= decay & local sk = dot(row_f, k)
+    for i in 0u8..4u8 {
+        asm.v_mul_f32(8 + i, src_vgpr(26), 8 + i);
+    }
+    asm.v_mul_f32(20, src_vgpr(8), 16);
+    asm.v_fma_f32(20, src_vgpr(9), src_vgpr(17), src_vgpr(20));
+    asm.v_fma_f32(20, src_vgpr(10), src_vgpr(18), src_vgpr(20));
+    asm.v_fma_f32(20, src_vgpr(11), src_vgpr(19), src_vgpr(20));
+
+    // Wave32 butterfly sum on v20 -> ALL 32 lanes hold exact sk!
+    asm.v_add_f32_dpp(20, 20, 20, 0x00B1);
+    asm.v_add_f32_dpp(20, 20, 20, 0x004E);
+    asm.v_add_f32_dpp(20, 20, 20, 0x0164);
+    asm.v_add_f32_dpp(20, 20, 20, 0x0168);
+    asm.v_permlanex16_b32(23, 20, 30, 31);
+    asm.v_add_f32(20, src_vgpr(23), 20);
+
+    // 2. vn = beta * (v_r - sk)
+    asm.v_sub_f32(21, src_vgpr(25), 20);
+    asm.v_mul_f32(21, src_vgpr(27), 21);
+
+    // 3. row_f += vn * k & local sq = dot(row_f_unrounded, q)
+    for i in 0u8..4u8 {
+        asm.v_fma_f32(8 + i, src_vgpr(21), src_vgpr(16 + i), src_vgpr(8 + i));
+    }
+    asm.v_mul_f32(22, src_vgpr(8), 12);
+    asm.v_fma_f32(22, src_vgpr(9), src_vgpr(13), src_vgpr(22));
+    asm.v_fma_f32(22, src_vgpr(10), src_vgpr(14), src_vgpr(22));
+    asm.v_fma_f32(22, src_vgpr(11), src_vgpr(15), src_vgpr(22));
+
+    // 4. Bit-exact BF16 RNE rounding on v[8..11] between tokens!
+    for i in 0u8..4u8 {
+        let vr = 8 + i;
+        asm.v_bfe_u32(23, src_vgpr(vr), 16, 1);
+        asm.v_add_nc_u32(23, src_sgpr(34), 23);
+        asm.v_add_nc_u32(vr, src_vgpr(23), vr);
+        asm.v_and_b32(vr, src_sgpr(35), vr);
+    }
+
+    // 5. Optional o_out[t, hv, r] = sq store (only when write_o != 0)
+    asm.s_cmp_lt_u32(15, 33);
+    let br_skip_o = asm.s_cbranch_scc1_placeholder();
+    asm.v_add_f32_dpp(22, 22, 22, 0x00B1);
+    asm.v_add_f32_dpp(22, 22, 22, 0x004E);
+    asm.v_add_f32_dpp(22, 22, 22, 0x0164);
+    asm.v_add_f32_dpp(22, 22, 22, 0x0168);
+    asm.v_permlanex16_b32(23, 22, 30, 31);
+    asm.v_add_f32(22, src_vgpr(23), 22);
+
+    asm.v_cmp_eq_u32(SRC_VCC_LO as u8, src_inline_int(0).unwrap(), src_vgpr(2));
+    asm.s_and_saveexec_b32(32, SRC_VCC_LO as u8);
+    asm.global_store_b32(7, 22, 12, 0);
+    asm.s_mov_b32(126, 32); // restore exec_lo = s32!
+    asm.s_add_u32_imm(12, 12, 16384); // o_out_ptr += 4096 * 4 bytes
+    asm.s_addc_u32(13, 13, 128);
+    let after_o = asm.word_pos();
+    asm.patch_sopp_branch(br_skip_o, after_o).expect("gdn skip_o branch fits i16");
+
+    asm.s_cmp_lt_u32(26, 14);
+    let br_loop = asm.s_cbranch_scc1_placeholder();
+    asm.patch_sopp_branch(br_loop, loop_top).expect("gdn loop branch fits i16");
+
+    // Pack BF16-rounded v[8..11] back into v[4:5] and store ONCE to s_out_ptr!
+    asm.v_perm_b32(4, src_vgpr(9), src_vgpr(8), src_sgpr(36));
+    asm.v_perm_b32(5, src_vgpr(11), src_vgpr(10), src_sgpr(36));
+    asm.global_store_b64(3, 4, 6, 0);
+    asm.s_waitcnt_all();
+
+    let exit_pos = asm.word_pos();
+    asm.patch_sopp_branch(br_exit, exit_pos).expect("gdn exit branch fits i16");
+    asm.s_endpgm();
+
+    finalize_rdna35_artifact(name, asm, 64, 32, 48, false, t0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,8 +3103,15 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
         let wmma_lds = build_rdna35_bf16_wmma_lds_tiled_kernel("qwen4_bf16_wmma_lds");
         let mxfp8 = build_rdna35_mxfp8_gemv_kernel("qwen4_mxfp8_gemv");
         let int4 = build_rdna35_int4_gemv_kernel("qwen4_int4_gemv");
+        let int4_k256 = build_rdna35_int4_k256_gemv_kernel("qwen4_int4_k256_gemv");
+        let int4_m4 = build_rdna35_int4_gemv_m4_kernel("qwen4_int4_gemv_m4");
+        let int4_k256_m4 = build_rdna35_int4_k256_gemv_m4_kernel("qwen4_int4_k256_gemv_m4");
+        let bf16_m4 = build_rdna35_bf16_gemv_m4_kernel("qwen4_bf16_gemv_m4");
         let nvfp4 = build_rdna35_nvfp4_gemv_kernel("qwen4_nvfp4_gemv");
-        for a in [&gemv, &wmma, &wmma_lds, &mxfp8, &int4, &nvfp4] {
+        let nvfp4_m2 = build_rdna35_nvfp4_gemv_m2_kernel("qwen4_nvfp4_gemv_m2");
+        let nvfp4_m4 = build_rdna35_nvfp4_gemv_m4_kernel("qwen4_nvfp4_gemv_m4");
+        let gdn_ssm = build_rdna35_gdn_ssm_m_kernel("qwen4_gdn_ssm_m");
+        for a in [&gemv, &wmma, &wmma_lds, &mxfp8, &int4, &int4_k256, &int4_m4, &int4_k256_m4, &bf16_m4, &nvfp4, &nvfp4_m2, &nvfp4_m4, &gdn_ssm] {
             assert!(a.external_tools_invoked.is_empty());
             assert_eq!(*a.instruction_words.last().unwrap(), 0xBFB0_0000);
         }
@@ -2228,11 +3179,33 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
                     ][..],
                 ),
                 (
+                    "int4_k256",
+                    &int4_k256,
+                    &[
+                        "global_load_b32",
+                        "v_bfe_i32",
+                        "v_cvt_f32_i32",
+                        "v_perm_b32",
+                        "v_dot2_f32_bf16",
+                        "v_fma_f32",
+                        "s_endpgm",
+                    ][..],
+                ),
+                ("int4_m4", &int4_m4, &["global_load_b64", "v_dot2_f32_bf16", "v_fma_f32", "s_endpgm"][..]),
+                ("int4_k256_m4", &int4_k256_m4, &["global_load_b32", "v_dot2_f32_bf16", "v_fma_f32", "s_endpgm"][..]),
+                ("bf16_m4", &bf16_m4, &["global_load_b128", "v_dot2_f32_bf16", "s_endpgm"][..]),
+                ("nvfp4_m2", &nvfp4_m2, &["ds_store_b32", "ds_load_b32", "v_dot2_f32_bf16", "v_fma_f32", "s_endpgm"][..]),
+                ("nvfp4_m4", &nvfp4_m4, &["ds_store_b32", "ds_load_b32", "v_dot2_f32_bf16", "v_fma_f32", "s_endpgm"][..]),
+                ("gdn_ssm", &gdn_ssm, &["global_load_b64", "global_store_b64", "v_sub_f32", "v_fma_f32", "s_mov_b32 exec_lo", "s_endpgm"][..]),
+                (
                     "nvfp4",
                     &nvfp4,
                     &[
+                        "ds_store_b32",
+                        "s_barrier",
                         "global_load_b64",
                         "global_load_u8",
+                        "ds_load_b32",
                         "v_bfe_u32",
                         "v_cvt_f32_u32",
                         "v_cndmask_b32",
