@@ -309,6 +309,7 @@ def run_spec_decode_benchmark(
     use_kv_verify: bool = True,
     compile_drafter: bool = False,
     replay_threshold: int = 6,
+    eagle_hidden_dim: int = 0,
     out_json: Path = DEFAULT_OUT_JSON,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
@@ -325,6 +326,18 @@ def run_spec_decode_benchmark(
         trust_remote_code=True,
     ).to(dev).eval()
     drafter, dcfg = asm.load_smallmodel_checkpoint(drafter_dir, device=device)
+    # Hidden-State-Conditioned (EAGLE/DFlash) drafter: detect directly from the loaded checkpoint
+    # (NEVER rebuild/wipe loaded weights!). Optional `eagle_hidden_dim` override preserves loaded weights.
+    if eagle_hidden_dim > 0 and int(getattr(dcfg, "eagle_hidden_dim", 0)) != int(eagle_hidden_dim):
+        old_sd = {k: v.detach().cpu() for k, v in drafter.state_dict().items() if k != "eagle_proj.weight"}
+        dcfg.eagle_hidden_dim = int(eagle_hidden_dim)
+        drafter = asm.build_axon_smallmodel(dcfg)
+        drafter.load_state_dict(old_sd, strict=False)
+        if getattr(drafter, "eagle_proj", None) is not None:
+            torch.nn.init.zeros_(drafter.eagle_proj.weight)
+        drafter = drafter.to(dev).eval()
+    eagle_dim = int(getattr(dcfg, "eagle_hidden_dim", 0))
+    eagle_active = bool(eagle_dim > 0 and getattr(drafter, "eagle_proj", None) is not None)
     tok_vocab = int(len(tok))
     if int(dcfg.vocab_size) < tok_vocab:
         raise ValueError(
@@ -382,6 +395,9 @@ def run_spec_decode_benchmark(
         past = None
         cached_len = 0
         lin_snap_buf: list[tuple[int, Any, Any, Any]] | None = None
+        # Hidden-State-Conditioned (EAGLE/DFlash): committed teacher hidden states `[1, L_h, eagle_dim]`
+        # aligned 1-to-1 with `ids[:, :L_h]`. Trailing bonus tokens not yet seen by the teacher are zero-padded.
+        committed_h: Any = None
         d_kv = (
             drafter.alloc_static_kv_cache(
                 batch_size=1,
@@ -415,7 +431,21 @@ def run_spec_decode_benchmark(
                 d_kv = [(kb, vb, d_cached_len) for kb, vb, _ in d_kv]
                 sync_inp = ids[:, d_cached_len:]
                 if sync_inp.shape[1] > 0:
-                    d_logits, d_kv = drafter.forward_last_logits_kv(sync_inp, past_kv=d_kv)
+                    th_sync = None
+                    if eagle_active and committed_h is not None and int(committed_h.shape[-1]) == eagle_dim:
+                        n_need = int(sync_inp.shape[1])
+                        avail = max(0, int(committed_h.shape[1]) - d_cached_len)
+                        take = min(n_need, avail)
+                        if take > 0:
+                            th_part = committed_h[:, d_cached_len : d_cached_len + take, :]
+                            if take < n_need:
+                                pad = torch.zeros((1, n_need - take, eagle_dim), device=dev, dtype=th_part.dtype)
+                                th_sync = torch.cat([th_part, pad], dim=1)
+                            else:
+                                th_sync = th_part
+                    d_logits, d_kv = drafter.forward_last_logits_kv(
+                        sync_inp, past_kv=d_kv, teacher_hidden=th_sync
+                    )
                     d_cached_len = ids.shape[1]
                 else:
                     d_kv = [(kb, vb, ids.shape[1] - 1) for kb, vb, _ in d_kv]
@@ -458,7 +488,12 @@ def run_spec_decode_benchmark(
                     linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
                     lin_snap_buf = linear_snap
                 verify_inp = cand[:, cached_len:]
-                out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
+                out = teacher(
+                    input_ids=verify_inp,
+                    past_key_values=past,
+                    use_cache=True,
+                    output_hidden_states=eagle_active,
+                )
                 past = out.past_key_values
                 pred_off = ids.shape[1] - 1 - cached_len
                 t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
@@ -467,24 +502,34 @@ def run_spec_decode_benchmark(
             else:
                 # Prefill prompt[:-1] cleanly first so `past` holds exact prefix state before speculative verify
                 if use_kv_verify and ids.shape[1] > 1:
-                    pref_out = teacher(input_ids=ids[:, :-1], use_cache=True)
+                    pref_out = teacher(input_ids=ids[:, :-1], use_cache=True, output_hidden_states=eagle_active)
                     target_calls += 1
                     past = pref_out.past_key_values
                     cached_len = ids.shape[1] - 1
+                    if eagle_active and getattr(pref_out, "hidden_states", None):
+                        h_pref = pref_out.hidden_states[-1]
+                        if int(h_pref.shape[-1]) == eagle_dim:
+                            committed_h = h_pref.detach()
                     if _has_linear_attention_layers(past):
                         linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
                         lin_snap_buf = linear_snap
                     verify_inp = cand[:, cached_len:]
-                    out = teacher(input_ids=verify_inp, past_key_values=past, use_cache=True)
+                    out = teacher(
+                        input_ids=verify_inp,
+                        past_key_values=past,
+                        use_cache=True,
+                        output_hidden_states=eagle_active,
+                    )
                     past = out.past_key_values
+                    pred_off = 0
                     t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
                     kv_used = True
                     used_incremental = True
                 else:
-                    out = teacher(input_ids=cand, use_cache=False)
+                    out = teacher(input_ids=cand, use_cache=False, output_hidden_states=eagle_active)
                     past = None
-                    base = ids.shape[1] - 1
-                    t_preds = out.logits[:, base : base + cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                    pred_off = ids.shape[1] - 1
+                    t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
             target_calls += 1
 
             # Single GPU->CPU sync of the draft round, AFTER teacher verify (never inside the draft loop).
@@ -493,6 +538,15 @@ def run_spec_decode_benchmark(
             emitted, accepted = verify_spec_step_exact(drafted_ids, t_preds, rem)
             acc_total += accepted
             draft_total += cur_k
+            # Update committed teacher hidden states AFTER `accepted` is known (exact 1-to-1 alignment with `ids`).
+            if eagle_active and getattr(out, "hidden_states", None):
+                h_ver = out.hidden_states[-1].detach()
+                if int(h_ver.shape[-1]) == eagle_dim:
+                    n_ver_valid = min(int(h_ver.shape[1]), pred_off + accepted + 1)
+                    if used_incremental and committed_h is not None and int(committed_h.shape[1]) >= cached_len:
+                        committed_h = torch.cat([committed_h[:, :cached_len, :], h_ver[:, :n_ver_valid, :]], dim=1)
+                    elif not used_incremental:
+                        committed_h = h_ver[:, :n_ver_valid, :]
             new_t = torch.tensor([emitted], dtype=torch.long, device=dev)
             new_len = ids.shape[1] + len(emitted)
             ids = torch.cat([ids, new_t], dim=1)
@@ -582,6 +636,7 @@ def run_spec_decode_benchmark(
         "drafter_last_logits_fastpath": has_last_logits,
         "drafter_compiled": compiled_ok,
         "drafter_kv_fastpath_compiled": kv_compiled_ok,
+        "eagle_hidden_active": eagle_active,
         "replay_threshold": int(replay_threshold),
         "exact_parity_count": exact_matches,
         "total_prompts": len(BENCH_PROMPTS),

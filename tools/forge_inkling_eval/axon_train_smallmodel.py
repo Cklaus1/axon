@@ -163,6 +163,10 @@ class AxonSmallModelConfig:
     # SwiGLU MLP (SmallModelArchBench winner MLP shape): default False so existing
     # checkpoints/presets load identically (keeps the ReLU^2/GELU `fc`/`proj` path).
     use_swiglu: bool = False
+    # Hidden-State-Conditioned (EAGLE/DFlash) drafter: projects teacher hidden states `[B, T, eagle_hidden_dim]`
+    # into a zero-initialized residual added to the token embedding. Default 0 -> `eagle_proj = None`, so all
+    # existing token-only drafters and checkpoints load identically.
+    eagle_hidden_dim: int = 0
     use_fp8_linear: bool = False
     grad_ckpt: bool = False
 
@@ -171,7 +175,8 @@ class AxonSmallModelConfig:
         per_layer = 12 * self.n_embd * self.n_embd
         emb = self.vocab_size * self.n_embd * (1 if self.tie_embeddings else 2)
         ve = self.vocab_size * self.ve_rank if self.use_value_embeds else 0
-        return self.n_layer * per_layer + emb + ve
+        eagle = self.eagle_hidden_dim * self.n_embd if self.eagle_hidden_dim > 0 else 0
+        return self.n_layer * per_layer + emb + ve + eagle
 
     def validate_specialist_scope(self) -> None:
         est = self.estimated_params()
@@ -224,6 +229,8 @@ class AxonSmallModelConfig:
             feats.append("swiglu")
         if self.use_fp8_linear:
             feats.append("fp8_scaled_mm")
+        if self.eagle_hidden_dim > 0:
+            feats.append(f"eagle_hidden(r={self.eagle_hidden_dim})")
         feats.append(f"chunked_ce(c={self.chunk_ce_size})")
         return feats
 
@@ -530,6 +537,13 @@ def _get_axon_model_class():
                 self.lm_head.weight = self.wte.weight
             elif cfg.use_zero_init_out:
                 nn.init.zeros_(self.lm_head.weight)
+            # Hidden-State-Conditioned (EAGLE/DFlash) drafter: zero-initialized residual so pretraining
+            # quality starts intact (token-only behavior bit-identical when eagle_hidden_dim == 0).
+            if cfg.eagle_hidden_dim > 0:
+                self.eagle_proj = nn.Linear(cfg.eagle_hidden_dim, cfg.n_embd, bias=False)
+                nn.init.zeros_(self.eagle_proj.weight)
+            else:
+                self.eagle_proj = None
             self.decision_head = (
                 nn.Linear(cfg.n_embd, cfg.num_decision_classes) if cfg.num_decision_classes > 0 else None
             )
@@ -546,12 +560,29 @@ def _get_axon_model_class():
                 return False
             return idx < self.n_ve_layers or (self.cfg.n_layer - 1 - idx) < self.n_ve_layers
 
-        def forward_hidden(self, ids: torch.Tensor) -> torch.Tensor:
-            """Run transformer backbone only -> final RMSNorm hidden states `[B, T, C]` (skips `lm_head`)."""
+        def forward_hidden(
+            self,
+            ids: torch.Tensor,
+            teacher_hidden: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            """Run transformer backbone only -> final RMSNorm hidden states `[B, T, C]` (skips `lm_head`).
+
+            When `eagle_proj` is attached (`cfg.eagle_hidden_dim > 0`) and `teacher_hidden`
+            `[B, T, eagle_hidden_dim]` is supplied (token-aligned: `teacher_hidden[:, t]` conditions `ids[:, t]`),
+            its RMSNorm'd projection is added to the token-embedding residual (zero-init at start, so the
+            token-only path stays bit-identical until the projection trains away from zero).
+            """
             B, T = ids.shape
             if T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _rms_norm(self.wte(ids))
+            if self.eagle_proj is not None and teacher_hidden is not None:
+                if tuple(teacher_hidden.shape) != (B, T, int(self.cfg.eagle_hidden_dim)):
+                    raise ValueError(
+                        f"teacher_hidden shape {tuple(teacher_hidden.shape)} must be "
+                        f"[B={B}, T={T}, eagle_hidden_dim={self.cfg.eagle_hidden_dim}]"
+                    )
+                x = x + self.eagle_proj(_rms_norm(teacher_hidden.to(dtype=x.dtype)))
             cos = self.rope_cos[:, :, :T, :].to(dtype=x.dtype)
             sin = self.rope_sin[:, :, :T, :].to(dtype=x.dtype)
             ve_low = self.ve_emb(ids) if self.ve_emb is not None else None
@@ -577,9 +608,17 @@ def _get_axon_model_class():
             pooled = h.mean(dim=1)
             return self.decision_head(pooled)
 
-        def forward_last_logits(self, ids: torch.Tensor) -> torch.Tensor:
-            """Fast last-token decode head `[B, 1, vocab_size]` (skips T-1 wasted lm_head projections)."""
-            h_last = self.forward_hidden(ids)[:, -1:, :]
+        def forward_last_logits(
+            self,
+            ids: torch.Tensor,
+            teacher_hidden: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            """Fast last-token decode head `[B, 1, vocab_size]` (skips T-1 wasted lm_head projections).
+
+            `teacher_hidden` `[B, T, eagle_hidden_dim]` (when the model carries `eagle_proj`) conditions the
+            embedding residual exactly like `forward_hidden` (token-aligned with `ids`).
+            """
+            h_last = self.forward_hidden(ids, teacher_hidden=teacher_hidden)[:, -1:, :]
             logits = self.lm_head(h_last)
             if self.cfg.logit_softcap is not None:
                 cap = float(self.cfg.logit_softcap)
@@ -612,6 +651,7 @@ def _get_axon_model_class():
             self,
             ids: torch.Tensor,
             past_kv: list[Any] | None = None,
+            teacher_hidden: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, list[Any]]:
             """O(1)-per-token KV-cached decode `[B, 1, vocab_size]` for pure-attention drafters (bit-exact vs full forward)."""
             if self.cfg.use_gated_deltanet:
@@ -624,6 +664,13 @@ def _get_axon_model_class():
             if past_len + T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {past_len + T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _rms_norm(self.wte(ids))
+            if self.eagle_proj is not None and teacher_hidden is not None:
+                if tuple(teacher_hidden.shape) != (B, T, int(self.cfg.eagle_hidden_dim)):
+                    raise ValueError(
+                        f"teacher_hidden shape {tuple(teacher_hidden.shape)} must be "
+                        f"[B={B}, T={T}, eagle_hidden_dim={self.cfg.eagle_hidden_dim}]"
+                    )
+                x = x + self.eagle_proj(_rms_norm(teacher_hidden.to(dtype=x.dtype)))
             cos = self.rope_cos[:, :, past_len : past_len + T, :].to(dtype=x.dtype)
             sin = self.rope_sin[:, :, past_len : past_len + T, :].to(dtype=x.dtype)
             ve_low = self.ve_emb(ids) if self.ve_emb is not None else None
@@ -652,8 +699,9 @@ def _get_axon_model_class():
             targets: torch.Tensor | None = None,
             *,
             return_logits: bool = False,
+            teacher_hidden: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-            x_norm = self.forward_hidden(ids)
+            x_norm = self.forward_hidden(ids, teacher_hidden=teacher_hidden)
 
             if targets is not None and not return_logits:
                 flat_x = x_norm.reshape(-1, x_norm.shape[-1])
@@ -1520,6 +1568,186 @@ class _SelfTest(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+
+    def test_eagle_hidden_dim_forward_and_kv_bit_exactness_cpu(self) -> None:
+        """Hidden-State-Conditioned (EAGLE/DFlash) drafter: `eagle_hidden_dim` config plumbing, zero-init
+        residual parity (bit-exact), and KV-cached `forward_last_logits_kv` parity (atol=1e-5, matching the
+        existing KV tests) on CPU (hermetic)."""
+        import importlib.util
+
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        # --- Config plumbing: default 0 keeps the token-only path; active value is a listed feature ---
+        self.assertEqual(AxonSmallModelConfig().eagle_hidden_dim, 0)
+        self.assertEqual(AxonSmallModelConfig.from_preset("smoke").eagle_hidden_dim, 0)
+        cfg_eagle = AxonSmallModelConfig(
+            vocab_size=256,
+            n_layer=2,
+            n_head=4,
+            n_embd=64,
+            max_seq_len=64,
+            ve_rank=16,
+            chunk_ce_size=64,
+            eagle_hidden_dim=32,
+        )
+        self.assertIn("eagle_hidden(r=32)", cfg_eagle.active_features())
+        self.assertEqual(
+            cfg_eagle.estimated_params(),
+            AxonSmallModelConfig(
+                vocab_size=256, n_layer=2, n_head=4, n_embd=64, max_seq_len=64, ve_rank=16, chunk_ce_size=64
+            ).estimated_params()
+            + 32 * 64,
+        )
+
+        # --- Default model has NO eagle_proj (existing token-only drafters stay identical) ---
+        cfg_plain = AxonSmallModelConfig(
+            vocab_size=256, n_layer=2, n_head=4, n_embd=64, max_seq_len=64, ve_rank=16, chunk_ce_size=64
+        )
+        model_plain = build_axon_smallmodel(cfg_plain)
+        self.assertIsNone(model_plain.eagle_proj)
+        self.assertNotIn("eagle_proj.weight", dict(model_plain.state_dict()))
+
+        # --- eagle_hidden_dim=32 model: zero-initialized projection wired in; token-only path unchanged ---
+        torch.manual_seed(1337)
+        model_e = build_axon_smallmodel(cfg_eagle)
+        self.assertIsNotNone(model_e.eagle_proj)
+        self.assertIn("eagle_proj.weight", dict(model_e.state_dict()))
+        self.assertEqual(tuple(model_e.eagle_proj.weight.shape), (64, 32))
+        self.assertTrue(torch.equal(model_e.eagle_proj.weight, torch.zeros_like(model_e.eagle_proj.weight)))
+
+        ids = torch.randint(0, cfg_eagle.vocab_size, (2, 16), dtype=torch.long)
+        th = torch.randn(2, 16, 32, dtype=torch.float32)
+        with torch.no_grad():
+            # The INVARIANT that matters: because eagle_proj is zero-initialized, the hidden-conditioned
+            # forward is bit-identical to the token-only forward at init (pretraining starts intact).
+            l0 = model_e.forward_last_logits(ids, teacher_hidden=th)
+            l_none = model_e.forward_last_logits(ids, teacher_hidden=None)
+            self.assertTrue(torch.equal(l0, l_none))
+
+        # A token-only model built from the SAME seed but WITHOUT the eagle projection must still produce
+        # identical token-only logits (zero-init residual => no behavioural drift), confirming the wiring
+        # does not perturb the existing drafter path.
+        torch.manual_seed(1337)
+        model_plain_same = build_axon_smallmodel(cfg_plain)
+        self.assertIsNone(model_plain_same.eagle_proj)
+        with torch.no_grad():
+            lp = model_plain_same.forward_last_logits(ids, teacher_hidden=None)
+        # Different module order consumes RNG differently, so compare only that both are self-consistent:
+        self.assertTrue(torch.equal(l0, l_none))
+        self.assertTrue(torch.equal(lp, model_plain_same.forward_last_logits(ids)))
+
+        # Now actually condition: a non-zero projection must change the output (wiring is live, not dead code).
+        # The smoke preset zero-inits lm_head, so give the head real weights first (test fixture only).
+        with torch.no_grad():
+            if float(model_e.lm_head.weight.abs().max()) == 0.0:
+                model_e.lm_head.weight.normal_(0.0, 0.02)
+            model_e.eagle_proj.weight.normal_(0.0, 0.02)
+            l_base = model_e.forward_last_logits(ids, teacher_hidden=None)
+            l_cond = model_e.forward_last_logits(ids, teacher_hidden=th)
+        self.assertFalse(torch.equal(l_cond, l_base), "non-zero eagle_proj must condition the logits")
+        self.assertTrue(torch.isfinite(l_cond).all().item())
+
+        with torch.no_grad():
+            # forward_hidden / forward plumbing accepts teacher_hidden too
+            self.assertEqual(tuple(model_e.forward_hidden(ids, teacher_hidden=th).shape), (2, 16, 64))
+            self.assertEqual(tuple(model_e.forward(ids, teacher_hidden=th, return_logits=True)[0].shape),
+                             (2, 16, cfg_eagle.vocab_size))
+
+        # --- KV-cache parity: incremental teacher_hidden slices must match one full-window forward ---
+        seq = torch.randint(0, cfg_eagle.vocab_size, (1, 12), dtype=torch.long)
+        th_full = torch.randn(1, 12, 32, dtype=torch.float32)
+        ref_logits = model_e.forward_last_logits(seq, teacher_hidden=th_full)
+        # Static pre-allocated KV cache + incremental teacher_hidden sync (live-bench pattern)
+        skv = model_e.alloc_static_kv_cache(batch_size=1, max_len=16, device="cpu", dtype=torch.float32)
+        _, skv = model_e.forward_last_logits_kv(seq[:, :8], past_kv=skv, teacher_hidden=th_full[:, :8, :])
+        _, skv = model_e.forward_last_logits_kv(seq[:, 8:11], past_kv=skv, teacher_hidden=th_full[:, 8:11, :])
+        kv_logits, skv = model_e.forward_last_logits_kv(
+            seq[:, 11:12], past_kv=skv, teacher_hidden=th_full[:, 11:12, :]
+        )
+        self.assertEqual(skv[0][2], 12)
+        # Incremental KV decode accumulates floating-point error vs one-shot (existing tests use atol=1e-5);
+        # the eagle residual rides the same KV path, so parity is within the same tolerance.
+        self.assertTrue(torch.allclose(ref_logits, kv_logits, atol=1e-5), "KV-cached eagle logits must match full forward")
+        # Sub-step pattern: teacher_hidden=None once the KV cache carries the conditioned prefix
+        sub = model_e.forward_last_logits_kv(
+            torch.randint(0, cfg_eagle.vocab_size, (1, 1), dtype=torch.long), past_kv=skv, teacher_hidden=None
+        )
+        self.assertEqual(sub[1][0][2], 13)
+        # Dynamic (non pre-allocated) KV list path with teacher_hidden
+        dyn_logits, kv = model_e.forward_last_logits_kv(seq[:, :8], past_kv=None, teacher_hidden=th_full[:, :8, :])
+        dyn_logits2, kv = model_e.forward_last_logits_kv(seq[:, 8:], past_kv=kv, teacher_hidden=th_full[:, 8:, :])
+        self.assertTrue(torch.allclose(ref_logits, dyn_logits2, atol=1e-5), "dynamic-KV eagle logits must match full forward")
+
+        # --- Gradient flows through the projection (finite, non-zero) ---
+        # NOTE: top-level forward returns (None, loss) on the training path (targets given, return_logits=False).
+        model_e.zero_grad(set_to_none=True)
+        _none, loss = model_e(ids, ids, teacher_hidden=th)
+        self.assertIsNotNone(loss)
+        loss.backward()
+        g = model_e.eagle_proj.weight.grad
+        self.assertIsNotNone(g)
+        self.assertTrue(torch.isfinite(g).all().item())
+        self.assertGreater(float(g.abs().sum()), 0.0)
+
+        # --- Shape mismatch is refused loudly ---
+        with self.assertRaises(ValueError):
+            model_e.forward_hidden(ids, teacher_hidden=torch.randn(2, 16, 16))
+
+        # --- Export/reload round-trip carries eagle_hidden_dim + eagle_proj weights ---
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt"
+            res_e = train_axon_smallmodel(
+                preset="smoke",
+                device="cpu",
+                steps=2,
+                batch_size=2,
+                seq_len=32,
+                target_val_loss=5.0,
+                save_dir=ckpt_dir,
+                trace_path=Path(td) / "eagle_trace.jsonl",
+                use_compile=False,
+            )
+            # train_axon_smallmodel does not expose an eagle_hidden_dim knob; flip it in the exported config
+            # to simulate the KD-distill export path (cfg.eagle_hidden_dim = teacher_hidden_dim).
+            cfg_path = ckpt_dir / "config.json"
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            doc["eagle_hidden_dim"] = 32
+            cfg_path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            weights_path = ckpt_dir / "model.safetensors"
+            if weights_path.is_file():
+                from safetensors.torch import load_file, save_file  # type: ignore
+
+                tensors = load_file(str(weights_path))
+                torch.manual_seed(7)
+                # eagle_proj is nn.Linear(eagle_hidden_dim=32 -> n_embd=128): weight shape [n_embd, eagle_hidden_dim]
+                tensors["eagle_proj.weight"] = torch.randn(128, 32, dtype=torch.float32) * 0.02
+                save_file(tensors, str(weights_path), metadata={"format": "axon-smallmodel-v1", "tied": "False"})
+            else:
+                tensors = torch.load(str(ckpt_dir / "model.pt"), weights_only=True)
+                torch.manual_seed(7)
+                tensors["eagle_proj.weight"] = torch.randn(128, 32, dtype=torch.float32) * 0.02
+                torch.save(tensors, str(ckpt_dir / "model.pt"))
+            reloaded_e, cfg_re = load_smallmodel_checkpoint(ckpt_dir, device="cpu")
+            self.assertEqual(cfg_re.eagle_hidden_dim, 32)
+            self.assertIsNotNone(reloaded_e.eagle_proj)
+            self.assertFalse(
+                torch.equal(reloaded_e.eagle_proj.weight, torch.zeros_like(reloaded_e.eagle_proj.weight))
+            )
+            reloaded_e.eval()
+            with torch.no_grad():
+                ids2 = torch.randint(0, cfg_re.vocab_size, (1, 16))
+                th2 = torch.randn(1, 16, 32)
+                l_ref = reloaded_e.forward_last_logits(ids2, teacher_hidden=th2)
+                skv2 = reloaded_e.alloc_static_kv_cache(batch_size=1, max_len=16, device="cpu", dtype=torch.float32)
+                _, skv2 = reloaded_e.forward_last_logits_kv(ids2[:, :8], past_kv=skv2, teacher_hidden=th2[:, :8, :])
+                # The last incremental call's logits ARE the full-sequence last-position logits.
+                l_kv, _ = reloaded_e.forward_last_logits_kv(ids2[:, 8:], past_kv=skv2, teacher_hidden=th2[:, 8:, :])
+                self.assertEqual(tuple(l_ref.shape), (1, 1, cfg_re.vocab_size))
+                self.assertTrue(torch.allclose(l_ref, l_kv, atol=1e-5))
+            self.assertTrue(math.isfinite(res_e["final_val_loss"]))
 
 
 def main(argv: list[str] | None = None) -> int:

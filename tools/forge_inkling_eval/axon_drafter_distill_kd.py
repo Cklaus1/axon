@@ -166,6 +166,7 @@ def harvest_teacher_topk(
     assert_gpu0_teacher(endpoint)
     t0 = time.perf_counter()
     rows: list[dict[str, Any]] = []
+    hidden_sidecar: dict[int, Any] = {}
     failed_requests = 0
     for idx, prompt in enumerate(prompts):
         payload = {
@@ -250,8 +251,16 @@ def harvest_local_teacher_topk(
     max_new_tokens: int = 40,
     top_k: int = 16,
     out_path: Path = DEFAULT_HARVEST_PATH,
+    capture_hidden: bool = False,
+    hidden_dim: int = 0,
 ) -> dict[str, Any]:
-    """Generate exact-vocab (`248320`) greedy trajectories + exact top-K teacher logprobs on GPU 0."""
+    """Generate exact-vocab (`248320`) greedy trajectories + exact top-K teacher logprobs on GPU 0.
+
+    When `capture_hidden` is set, also records the teacher's last-layer hidden states per completion position
+    under `teacher_hidden` (token-aligned: `teacher_hidden[t]` conditions draft of `full_ids[t]`). If
+    `hidden_dim > 0` and differs from the teacher hidden size, states are mean-pooled/truncated to `hidden_dim`
+    so the harvest is directly consumable by an EAGLE/DFlash drafter with `eagle_hidden_dim == hidden_dim`.
+    """
     import torch
     import torch.nn.functional as F
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
@@ -268,6 +277,7 @@ def harvest_local_teacher_topk(
     teacher.eval()
 
     rows: list[dict[str, Any]] = []
+    hidden_sidecar: dict[int, Any] = {}
     with torch.no_grad():
         for idx, raw_prompt in enumerate(prompts):
             # Extract pure code prefix (after the first newline instruction line) for exact BPE continuation
@@ -287,7 +297,19 @@ def harvest_local_teacher_topk(
             if len(comp_ids) < 6:
                 continue
             # Single forward pass over full sequence to extract exact top-K teacher logprobs at every completion position
-            logits = teacher(input_ids=gen_out[:, :-1]).logits[0]  # [T-1, V]
+            fwd = teacher(input_ids=gen_out[:, :-1], output_hidden_states=capture_hidden)
+            logits = fwd.logits[0]  # [T-1, V]
+            # Teacher hidden states (last layer) for Hidden-State-Conditioned (EAGLE/DFlash) distillation.
+            # Token-aligned with `gen_out[:, :-1]`: hidden[t] conditions prediction of `gen_out[:, t+1]`.
+            h_tensor = None
+            if capture_hidden:
+                h_last = fwd.hidden_states[-1][0]  # [T-1, H]
+                if hidden_dim > 0 and hidden_dim != h_last.shape[-1]:
+                    if hidden_dim < h_last.shape[-1]:
+                        h_last = h_last[:, :hidden_dim]
+                    else:
+                        h_last = F.pad(h_last, (0, hidden_dim - h_last.shape[-1]))
+                h_tensor = h_last.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
             start_pos = len(pfx_ids) - 1
             comp_logits = logits[start_pos : start_pos + len(comp_ids), :].float()
             log_probs = F.log_softmax(comp_logits, dim=-1)
@@ -301,27 +323,40 @@ def harvest_local_teacher_topk(
                         "top_logprobs": [round(float(v), 5) for v in top_vals[s_i].tolist()],
                     }
                 )
-            rows.append(
-                {
-                    "id": idx,
-                    "prompt": code_pfx,
-                    "completion": tok.decode(comp_ids),
-                    "pfx_ids": [int(v) for v in pfx_ids],
-                    "comp_ids": [int(v) for v in comp_ids],
-                    "worker_id": "local_gpu0_qwen35_4b",
-                    "steps": steps_lp,
-                }
-            )
+            row: dict[str, Any] = {
+                "id": idx,
+                "prompt": code_pfx,
+                "completion": tok.decode(comp_ids),
+                "pfx_ids": [int(v) for v in pfx_ids],
+                "comp_ids": [int(v) for v in comp_ids],
+                "worker_id": "local_gpu0_qwen35_4b",
+                "steps": steps_lp,
+            }
+            if capture_hidden and h_tensor is not None:
+                hidden_sidecar[int(idx)] = h_tensor
+                row["teacher_hidden_dim"] = int(h_tensor.shape[-1])
+            rows.append(row)
     del teacher
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+    sidecar_path = out_path.with_suffix(".eagle.pt")
+    if capture_hidden and hidden_sidecar:
+        torch.save(
+            {
+                "teacher_hidden_dim": int(next(iter(hidden_sidecar.values())).shape[-1]),
+                "hidden_by_id": hidden_sidecar,
+            },
+            str(sidecar_path),
+        )
     return {
         "schema": "axon.drafter_kl_harvest/1",
         "teacher": str(teacher_dir),
         "out_path": str(out_path),
+        "eagle_sidecar_path": str(sidecar_path) if (capture_hidden and hidden_sidecar) else None,
+        "teacher_hidden_dim": int(next(iter(hidden_sidecar.values())).shape[-1]) if hidden_sidecar else 0,
         "prompts_requested": len(prompts),
         "samples_harvested": len(rows),
         "failed_requests": len(prompts) - len(rows),
@@ -337,6 +372,7 @@ def evaluate_speculative_acceptance(
     *,
     device: str = "cuda:0",
     draft_k: int = 4,
+    hidden_store: dict[int, Any] | None = None,
 ) -> dict[str, Any]:
     """Measure greedy speculative acceptance (`k=draft_k`) against harvested GPU 0 teacher trajectories."""
     import torch
@@ -344,6 +380,7 @@ def evaluate_speculative_acceptance(
     asm.assert_gpu0_only(device)
     dev = torch.device(device)
     model.eval()
+    eagle_active = bool(getattr(model, "eagle_proj", None) is not None)
     total_positions = 0
     top1_hits = 0
     top5_hits = 0
@@ -360,6 +397,7 @@ def evaluate_speculative_acceptance(
             full_ids = pfx_ids + comp_ids
             # Limit context to model max_seq_len
             max_len = int(model.cfg.max_seq_len)
+            trim = 0
             if len(full_ids) > max_len:
                 trim = len(full_ids) - max_len
                 if trim >= len(pfx_ids):
@@ -367,8 +405,19 @@ def evaluate_speculative_acceptance(
                 pfx_ids = pfx_ids[trim:]
                 full_ids = pfx_ids + comp_ids
             x = torch.tensor([full_ids[:-1]], dtype=torch.long, device=dev)
+            # Hidden-State-Conditioned (EAGLE/DFlash) drafter: token-aligned with left-trim offset `trim`.
+            th_arg = None
+            if eagle_active:
+                th_arg = _record_teacher_hidden_tensor(
+                    rec,
+                    seq_len=len(full_ids) - 1,
+                    hidden_dim=int(model.cfg.eagle_hidden_dim),
+                    trim=trim,
+                    hidden_store=hidden_store,
+                    device=dev,
+                )
             t0 = time.perf_counter()
-            logits, _ = model(x, return_logits=True)
+            logits, _ = model(x, return_logits=True, teacher_hidden=th_arg)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             draft_ms_samples.append((time.perf_counter() - t0) * 1000.0)
@@ -411,6 +460,60 @@ def evaluate_speculative_acceptance(
     }
 
 
+def _record_teacher_hidden(
+    rec: dict[str, Any],
+    *,
+    seq_len: int,
+    hidden_dim: int,
+    trim: int = 0,
+) -> list[list[float]] | None:
+    """Token-aligned teacher hidden states `[seq_len, hidden_dim]` from an inline harvest record (or None).
+
+    `teacher_hidden[t]` corresponds to `full_ids[t]` (predicting `full_ids[t+1]`). When a long prefix is
+    left-trimmed by `trim` tokens, slicing starts at `trim` so alignment with `full_ids` is preserved.
+    """
+    th = rec.get("teacher_hidden")
+    if not th:
+        return None
+    dim = int(rec.get("teacher_hidden_dim") or (len(th[0]) if th else 0))
+    if dim <= 0 or dim != hidden_dim:
+        return None
+    sliced = [row[:] for row in th[max(0, int(trim)) : max(0, int(trim)) + seq_len]]
+    if len(sliced) < seq_len:
+        sliced.extend([[0.0] * dim for _ in range(seq_len - len(sliced))])
+    return sliced[:seq_len]
+
+
+def _record_teacher_hidden_tensor(
+    rec: dict[str, Any],
+    *,
+    seq_len: int,
+    hidden_dim: int,
+    trim: int = 0,
+    hidden_store: dict[int, Any] | None = None,
+    device: Any = None,
+) -> Any:
+    """Return `[1, seq_len, hidden_dim]` float32 tensor from compact `.eagle.pt` sidecar OR inline list."""
+    import torch
+
+    sid = rec.get("id")
+    if hidden_store is not None and sid is not None and int(sid) in hidden_store:
+        h_raw = hidden_store[int(sid)]  # [T_h, H]
+        if int(h_raw.shape[-1]) != int(hidden_dim):
+            return None
+        t0 = max(0, int(trim))
+        h_sl = h_raw[t0 : t0 + seq_len].to(dtype=torch.float32)
+        if h_sl.shape[0] < seq_len:
+            pad = torch.zeros((seq_len - h_sl.shape[0], int(hidden_dim)), dtype=torch.float32)
+            h_sl = torch.cat([h_sl, pad], dim=0)
+        t_out = h_sl[:seq_len].unsqueeze(0)
+        return t_out.to(device=device) if device is not None else t_out
+    rows = _record_teacher_hidden(rec, seq_len=seq_len, hidden_dim=hidden_dim, trim=trim)
+    if rows is None:
+        return None
+    return torch.tensor([rows], dtype=torch.float32, device=device)
+
+
 def distill_drafter_topk_kl(
     *,
     base_dir: Path = DEFAULT_BASE_DRAFTER,
@@ -422,8 +525,15 @@ def distill_drafter_topk_kl(
     kl_alpha: float = 0.7,
     temperature: float = 1.5,
     promote: bool = False,
+    eagle_hidden_dim: int = 0,
 ) -> dict[str, Any]:
-    """Fine-tune `axon-small-drafter` with sparse top-K teacher KL + CE on GPU 0 and measure before/after acceptance."""
+    """Fine-tune `axon-small-drafter` with sparse top-K teacher KL + CE on GPU 0 and measure before/after acceptance.
+
+    When `eagle_hidden_dim > 0`, rebuilds the drafter with a zero-initialized Hidden-State-Conditioned
+    (EAGLE/DFlash) projection `eagle_proj` and feeds harvested teacher hidden states (`teacher_hidden` in the
+    harvest records) into `forward_hidden` as the conditioning residual. Records without hidden states fall
+    back to a zero residual (token-only behavior) so the run degrades gracefully.
+    """
     import torch
     import torch.nn.functional as F
     from tokenizers import Tokenizer  # type: ignore
@@ -438,12 +548,30 @@ def distill_drafter_topk_kl(
     train_samples = samples[:split]
     val_samples = samples[split:]
 
+    # Load compact bf16 `.eagle.pt` sidecar if present alongside `harvest_path`
+    hidden_store: dict[int, Any] | None = None
+    sidecar_path = Path(harvest_path).with_suffix(".eagle.pt")
+    if sidecar_path.is_file():
+        blob = torch.load(str(sidecar_path), map_location="cpu", weights_only=False)
+        hidden_store = blob.get("hidden_by_id")
+        if eagle_hidden_dim <= 0 and int(blob.get("teacher_hidden_dim", 0)) > 0:
+            eagle_hidden_dim = int(blob["teacher_hidden_dim"])
+
     model, cfg = asm.load_smallmodel_checkpoint(base_dir, device=device)
+    if eagle_hidden_dim > 0 and int(getattr(cfg, "eagle_hidden_dim", 0)) != int(eagle_hidden_dim):
+        # Preserve ALL loaded pretrained drafter weights while attaching a fresh zero-init `eagle_proj`!
+        old_sd = {k: v.detach().cpu() for k, v in model.state_dict().items() if k != "eagle_proj.weight"}
+        cfg.eagle_hidden_dim = int(eagle_hidden_dim)
+        model = asm.build_axon_smallmodel(cfg)
+        model.load_state_dict(old_sd, strict=False)
+        if getattr(model, "eagle_proj", None) is not None:
+            torch.nn.init.zeros_(model.eagle_proj.weight)
+        model = model.to(device)
     tok_path = Path(cfg.tokenizer_path) if cfg.tokenizer_path else (DEFAULT_BUNDLE_DIR / "tokenizer.json")
     tokenizer = Tokenizer.from_file(str(tok_path))
 
-    before_val = evaluate_speculative_acceptance(model, tokenizer, val_samples, device=device)
-    before_train = evaluate_speculative_acceptance(model, tokenizer, train_samples, device=device)
+    before_val = evaluate_speculative_acceptance(model, tokenizer, val_samples, device=device, hidden_store=hidden_store)
+    before_train = evaluate_speculative_acceptance(model, tokenizer, train_samples, device=device, hidden_store=hidden_store)
 
     dev = torch.device(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=(dev.type == "cuda"))
@@ -452,7 +580,9 @@ def distill_drafter_topk_kl(
     last_loss = 0.0
 
     # Pre-encode train examples with aligned sparse top-K teacher token IDs & probabilities
-    encoded_train: list[tuple[torch.Tensor, int, list[tuple[int, torch.Tensor, torch.Tensor]]]] = []
+    # (+ token-aligned teacher hidden states for Hidden-State-Conditioned (EAGLE/DFlash) distillation)
+    encoded_train: list[tuple[torch.Tensor, int, list[tuple[int, torch.Tensor, torch.Tensor]], torch.Tensor | None]] = []
+    eagle_active = bool(getattr(model, "eagle_proj", None) is not None)
     for rec in train_samples:
         pfx_ids = rec.get("pfx_ids") or tokenizer.encode(rec["prompt"]).ids
         comp_ids = rec.get("comp_ids") or tokenizer.encode(rec["completion"]).ids
@@ -485,7 +615,20 @@ def distill_drafter_topk_kl(
                 lp_t = torch.tensor(t_lps, dtype=torch.float32, device=dev) / temperature
                 p_t = F.softmax(lp_t, dim=-1)
                 kl_targets.append((pos, torch.tensor(t_ids, dtype=torch.long, device=dev), p_t))
-        encoded_train.append((torch.tensor([full_ids], dtype=torch.long, device=dev), start_pos, kl_targets))
+        # Teacher hidden conditioning: token-aligned with `full_ids[:-1]` from `.eagle.pt` sidecar or inline list.
+        th_t = (
+            _record_teacher_hidden_tensor(
+                rec,
+                seq_len=len(full_ids) - 1,
+                hidden_dim=int(cfg.eagle_hidden_dim),
+                trim=0,
+                hidden_store=hidden_store,
+                device=dev,
+            )
+            if eagle_active
+            else None
+        )
+        encoded_train.append((torch.tensor([full_ids], dtype=torch.long, device=dev), start_pos, kl_targets, th_t))
 
     amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if dev.type == "cuda" else (lambda: _NullCtx())
     for ep in range(epochs):
@@ -494,10 +637,16 @@ def distill_drafter_topk_kl(
         for pg in opt.param_groups:
             pg["lr"] = lr * lr_scale
         ep_loss = 0.0
-        for seq, start_pos, kl_targets in encoded_train:
+        for seq, start_pos, kl_targets, th_t in encoded_train:
             opt.zero_grad(set_to_none=True)
             with amp_ctx():
-                h = model.forward_hidden(seq[:, :-1])  # [1, T-1, C]
+                # 30% position-wise hidden-dropout during EAGLE training keeps speculative sub-steps 2..k
+                # (where teacher_hidden is unavailable) and bonus tokens sharp!
+                th_in = None
+                if th_t is not None:
+                    keep_mask = (torch.rand((1, th_t.shape[1], 1), device=dev) >= 0.30).to(dtype=th_t.dtype)
+                    th_in = th_t * keep_mask
+                h = model.forward_hidden(seq[:, :-1], teacher_hidden=th_in)  # [1, T-1, C]
                 # Completion positions only
                 h_comp = h[0, start_pos:, :]  # [L, C]
                 tgt_comp = seq[0, start_pos + 1 :]  # [L]
@@ -530,8 +679,8 @@ def distill_drafter_topk_kl(
         torch.cuda.synchronize(dev)
     wall_s = round(time.perf_counter() - t0, 2)
 
-    after_val = evaluate_speculative_acceptance(model, tokenizer, val_samples, device=device)
-    after_train = evaluate_speculative_acceptance(model, tokenizer, train_samples, device=device)
+    after_val = evaluate_speculative_acceptance(model, tokenizer, val_samples, device=device, hidden_store=hidden_store)
+    after_train = evaluate_speculative_acceptance(model, tokenizer, train_samples, device=device, hidden_store=hidden_store)
 
     strictly_improved = (
         (after_val["top1_acceptance"], after_val["mean_accepted_per_block"])
@@ -605,6 +754,56 @@ class _SelfTest(unittest.TestCase):
         assert_gpu0_teacher(DEFAULT_TEACHER_ENDPOINT)
         self.assertGreaterEqual(len(SEED_CODE_PROMPTS), 48)
 
+    def test_eagle_teacher_hidden_record_and_forward_cpu(self) -> None:
+        """Hidden-State-Conditioned (EAGLE/DFlash) KD wiring: `_record_teacher_hidden` padding/dim gating and
+        a hermetic CPU forward+backward through the zero-init `eagle_proj` (no GPU / HF teacher needed)."""
+        import importlib.util
+
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        # --- _record_teacher_hidden: dim gating, padding, truncation ---
+        rec = {"teacher_hidden": [[1.0, 2.0], [3.0, 4.0]], "teacher_hidden_dim": 2}
+        out = _record_teacher_hidden(rec, seq_len=4, hidden_dim=2)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(out[0], [1.0, 2.0])
+        self.assertEqual(out[2], [0.0, 0.0])  # zero-padded tail
+        # dim mismatch -> None (token-only fallback)
+        self.assertIsNone(_record_teacher_hidden(rec, seq_len=4, hidden_dim=3))
+        # absent -> None
+        self.assertIsNone(_record_teacher_hidden({}, seq_len=4, hidden_dim=2))
+
+        # --- Hermetic forward+backward through eagle_proj on CPU ---
+        cfg = asm.AxonSmallModelConfig(
+            vocab_size=256, n_layer=2, n_head=4, n_embd=64, max_seq_len=64, ve_rank=16, chunk_ce_size=64, eagle_hidden_dim=2
+        )
+        torch.manual_seed(0)
+        model = asm.build_axon_smallmodel(cfg)
+        self.assertIsNotNone(model.eagle_proj)
+        self.assertTrue(torch.equal(model.eagle_proj.weight, torch.zeros_like(model.eagle_proj.weight)))
+        seq = torch.randint(0, 256, (1, 16))
+        th = torch.randn(1, 16, 2)
+        with torch.no_grad():
+            model.lm_head.weight.normal_(0.0, 0.02)
+            model.eagle_proj.weight.normal_(0.0, 0.02)
+        # zero-init residual parity: conditioning with a zero projection == token-only
+        with torch.no_grad():
+            model.eagle_proj.weight.zero_()
+        with torch.no_grad():
+            l0 = model.forward_last_logits(seq, teacher_hidden=th)
+            l_none = model.forward_last_logits(seq, teacher_hidden=None)
+        self.assertTrue(torch.equal(l0, l_none))
+        # gradient flows through the projection
+        model.zero_grad(set_to_none=True)
+        _none, loss = model(seq, seq, teacher_hidden=th)
+        self.assertIsNotNone(loss)
+        loss.backward()
+        g = model.eagle_proj.weight.grad
+        self.assertIsNotNone(g)
+        self.assertTrue(torch.isfinite(g).all().item())
+        self.assertGreater(float(g.abs().sum()), 0.0)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Top-K Teacher KL Distillation for axon-small-drafter (GPU 0 only)")
@@ -620,6 +819,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-dir", type=Path, default=DEFAULT_BASE_DRAFTER)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DRAFTER)
     ap.add_argument("--promote", action="store_true", help="Export and atomically promote to smallmodel_served only on strict val improvement")
+    ap.add_argument("--eagle-hidden-dim", type=int, default=0, help="Hidden-State-Conditioned (EAGLE/DFlash) drafter: teacher hidden dim; >0 rebuilds the drafter with a zero-init eagle_proj and feeds harvested teacher_hidden as the conditioning residual (0 = token-only, default)")
+    ap.add_argument("--capture-hidden", action="store_true", help="With --harvest-local-teacher: also record teacher last-layer hidden states per completion position")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -628,7 +829,8 @@ def main(argv: list[str] | None = None) -> int:
     out: dict[str, Any] = {}
     if args.harvest_local_teacher:
         out["harvest"] = harvest_local_teacher_topk(
-            teacher_dir=args.local_teacher_dir, device=args.device, out_path=args.harvest_path
+            teacher_dir=args.local_teacher_dir, device=args.device, out_path=args.harvest_path,
+            capture_hidden=args.capture_hidden, hidden_dim=args.eagle_hidden_dim,
         )
     elif args.harvest:
         out["harvest"] = harvest_teacher_topk(out_path=args.harvest_path)
@@ -641,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
             epochs=args.epochs,
             lr=args.lr,
             promote=args.promote,
+            eagle_hidden_dim=args.eagle_hidden_dim,
         )
     print(json.dumps(out, indent=2))
     return 0
