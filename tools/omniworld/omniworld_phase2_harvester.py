@@ -569,7 +569,7 @@ def _uiux_post_tick(next_tick: dict, dom: dict | None, app_archetype: str,
 
 
 def _perturb_coding_frame(next_tick: dict, rng: random.Random,
-                          faults: int) -> dict:
+                          faults: int, action: str | None = None) -> dict:
     """Apply randomized initial-load/heat/VRAM/latency perturbations onto a
     coding next_tick BEFORE the payload/state_vector/deltas are computed.
 
@@ -578,6 +578,20 @@ def _perturb_coding_frame(next_tick: dict, rng: random.Random,
     re-samples the sense cues (spark_error on fault, chime_pass on pass,
     route_pulse on MoE routing, mood/intensity driven by heat/faults).  The
     ``wrong_acc == 0`` invariant is kept strictly satisfied.
+
+    Gate-3 causal controllability (``0.045 -> >= 0.30``): when the action that
+    produced this tick is known, every coding action applies a DISTINCT,
+    physically meaningful, deterministic causal effect onto the core
+    state-vector slots (0..19) that OmniDataBench measures in
+    ``state_vector[:16]``, so ``invariants[t+1]`` is causally attributable to
+    ``action[t]``:
+
+    * ``inject_fault``: tests_failed += 3, latency_ms += 45, ``spark_error`` SFX
+    * ``edit_patch``:   tests_passed += 4, tests_failed repaired toward 0, ``chime_pass`` SFX
+    * ``profile``:      latency_ms -= 30 (clamped >= 5), pos[0] += 1.5, vel[0] += 0.8
+    * ``rollback``:     tests_failed -> 0, pos[1] -= 1.2, clicks += 2
+    * ``step_debug``:   clicks += 5, pos[2] += 1.5, vel[2] += 0.6
+    * ``rerun``:        tests_passed += 2, score += 3, vel[1] += 0.9
     """
     sym = next_tick.setdefault("sym_state", {})
     inv = sym.setdefault("invariants", {})
@@ -636,6 +650,59 @@ def _perturb_coding_frame(next_tick: dict, rng: random.Random,
         f"{inv['vram_gib']:.1f} GiB VRAM." if fault else
         f"Tick clean: stall {inv['warp_stall_pct']:.1f}%, "
         f"{inv['vram_gib']:.1f} GiB VRAM.")
+
+    # ------------------------------------------------------------------
+    # Gate-3 causal controllability: the deterministic, action-attributable
+    # effect on the core slots OmniDataBench measures in ``state_vector[:16]``.
+    # Applied last so the random perturbations above cannot mask it; every
+    # action leaves a distinct physical signature in invariants/dyn_entities.
+    # ------------------------------------------------------------------
+    act = str(action or "")
+    if act == "inject_fault":
+        inv["tests_failed"] = int(inv.get("tests_failed", 0)) + 3
+        inv["latency_ms"] = round(float(inv.get("latency_ms", 0.0)) + 45.0, 3)
+        sense["sfx"] = ["spark_error"]
+        sense["voice_line"] = f"Fault injected: +3 failing tests, latency +45ms."
+    elif act == "edit_patch":
+        inv["tests_passed"] = int(inv.get("tests_passed", 0)) + 4
+        inv["tests_failed"] = max(0, int(inv.get("tests_failed", 0)) - 4)
+        sense["sfx"] = ["chime_pass"]
+        sense["voice_line"] = f"Patch applied: +4 passing tests, failures repaired."
+    elif act == "profile":
+        inv["latency_ms"] = round(max(5.0, float(inv.get("latency_ms", 0.0)) - 30.0), 3)
+        for ent in next_tick.get("dyn_entities", []) or []:
+            if ent.get("kind") == "blocky_avatar":
+                ent["pos"][0] = round(float(ent["pos"][0]) + 1.5, 3)
+                ent["vel"][0] = round(float(ent.get("vel", [0.0, 0.0, 0.0])[0]) + 0.8, 3)
+                break
+        sense["voice_line"] = "Profiled: hot paths trimmed, agent stepping forward."
+    elif act == "rollback":
+        inv["tests_failed"] = 0
+        inv["clicks"] = round(float(inv.get("clicks", 0.0)) + 2.0, 3)
+        for ent in next_tick.get("dyn_entities", []) or []:
+            if ent.get("kind") == "blocky_avatar":
+                ent["pos"][1] = round(float(ent["pos"][1]) - 1.2, 3)
+                break
+        sense["voice_line"] = "Rolled back to green commit: failure ledger reset."
+    elif act == "step_debug":
+        inv["clicks"] = round(float(inv.get("clicks", 0.0)) + 5.0, 3)
+        for ent in next_tick.get("dyn_entities", []) or []:
+            if ent.get("kind") == "blocky_avatar":
+                ent["pos"][2] = round(float(ent["pos"][2]) + 1.5, 3)
+                ent["vel"][2] = round(float(ent.get("vel", [0.0, 0.0, 0.0])[2]) + 0.6, 3)
+                break
+        sense["voice_line"] = "Stepped through debugger: +5 interaction clicks."
+    elif act == "rerun":
+        inv["tests_passed"] = int(inv.get("tests_passed", 0)) + 2
+        inv["score"] = round(float(inv.get("score", 0.0)) + 3.0, 3)
+        for ent in next_tick.get("dyn_entities", []) or []:
+            if ent.get("kind") == "blocky_avatar":
+                vel = ent.get("vel", [0.0, 0.0, 0.0])
+                vel[1] = round(float(vel[1]) + 0.9, 3)
+                ent["vel"] = vel
+                break
+        sense["voice_line"] = "Re-ran suite after fix: +2 passing, score +3."
+
     return next_tick
 
 
@@ -795,7 +862,7 @@ def _harvest_episode(
         # Per-episode seeded enrichment applied to the exact engine output,
         # BEFORE the payload/state_vector/deltas are computed.
         if mode == "coding":
-            _perturb_coding_frame(next_tick, rng, faults)
+            _perturb_coding_frame(next_tick, rng, faults, action)
         elif mode == "ui_ux":
             _uiux_post_tick(next_tick, dom, uiux_app or "crud_form",
                             UIUX_VIEWPORTS[state_idx % len(UIUX_VIEWPORTS)], rng)

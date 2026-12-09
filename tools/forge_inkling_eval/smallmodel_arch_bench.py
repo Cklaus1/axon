@@ -63,7 +63,7 @@ class ArchSpec:
     """Data-driven composable architecture specification with orthogonal feature toggles."""
     name: str
     category: str = "inspired_iteration"  # historical | frontier_baseline | inspired_iteration | evolved
-    attn_type: str = "mha"                # mha | gqa | swa | swa_gqa | mla | gdn_3to1 | gdn_pure | dsa_mla | swa_1to1_sink | mamba2_hybrid | kda_mla
+    attn_type: str = "mha"                # mha | gqa | swa | swa_gqa | mla | gdn_3to1 | gdn_pure | dsa_mla | swa_1to1_sink | mamba2_hybrid | kda_mla | gdn_mla | mamba2_gdn_mla
     pos_emb: str = "rope"                 # learned | rope | rope_nope
     norm_type: str = "rmsnorm"            # layernorm | rmsnorm
     qk_norm: bool = True
@@ -95,7 +95,7 @@ class ArchSpec:
 TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "attn_type": ("mha", "gqa", "swa", "swa_gqa", "mla", "gdn_3to1", "gdn_pure",
                   "dsa_mla", "swa_1to1_sink", "mamba2_hybrid", "kda_mla",
-                  "mamba2_mla", "mamba2_gdn_gqa"),
+                  "mamba2_mla", "mamba2_gdn_gqa", "gdn_mla", "mamba2_gdn_mla"),
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
@@ -386,6 +386,39 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         attn_type="mamba2_gdn_gqa", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    # --- Round 2 Nemo++ v2 arch candidates (4) ---
+    # 3:1 GDN:MLA hybrid — GDN recurrence carries local context, periodic global
+    # MLA layers recover long-range retrieval at exactly 768 KV B/tok at d=512.
+    "nemo_gdn_mla_engram": ArchSpec(
+        name="nemo_gdn_mla_engram", category="inspired_iteration",
+        attn_type="gdn_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "nemo_gdn_mla_mhc4_engram": ArchSpec(
+        name="nemo_gdn_mla_mhc4_engram", category="inspired_iteration",
+        attn_type="gdn_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    # Tri-hybrid 2:1:1 Mamba2 SSM : GDN : global MLA with an engram memory.
+    "nemo_trihybrid_mla_engram": ArchSpec(
+        name="nemo_trihybrid_mla_engram", category="inspired_iteration",
+        attn_type="mamba2_gdn_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    # Zero-init-output variant of nemo_zero_mla_engram with 3 MTP heads.
+    "nemo_zero_mla_engram_zinit": ArchSpec(
+        name="nemo_zero_mla_engram_zinit", category="inspired_iteration",
+        attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=True, mtp_heads=3, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
 }
@@ -1025,6 +1058,32 @@ class ComposableBlock(_MODULE_BASE):
                 rope = use_rope and not use_rope_nope
                 self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
                                                 use_qk_norm=spec.qk_norm, use_rope=rope)
+            elif layer_idx % 4 == 2:
+                self.mixer_kind = "gdn"
+                self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+            else:
+                self.mixer_kind = "mamba2"
+                self.mamba2 = Mamba2SSMBlock(cfg)
+        elif spec.attn_type == "gdn_mla":
+            # Round-2 Nemo++ v2: 3:1 GatedDeltaNet : Global MLA — the GDN recurrence
+            # carries local context while periodic global MLA layers recover
+            # long-range retrieval at exactly 768 KV B/tok at d=512 (respects rope_nope).
+            is_mla = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+            if is_mla:
+                self.mixer_kind = "mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                self.mixer_kind = "gdn"
+                self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+        elif spec.attn_type == "mamba2_gdn_mla":
+            # Round-2 Nemo++ v2: Tri-Hybrid 2:1:1 Mamba-2 SSM : GatedDeltaNet : Global
+            # MLA — long-context recurrence plus an MLA retrieval head (768 KV B/tok
+            # at d=512; respects rope_nope).
+            if (layer_idx % 4 == 3) or (layer_idx == total_layers - 1):
+                self.mixer_kind = "mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
             elif layer_idx % 4 == 2:
                 self.mixer_kind = "gdn"
                 self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
@@ -2446,6 +2505,15 @@ OPT_BENCH_GRID: tuple[tuple[str, float], ...] = (
     ("adamw", 1.0),
 )
 
+# Extended Round-2 LR sweep: higher muon_adamw multipliers probed only with
+# ``--opt-bench-extended`` so the default ``OPT_BENCH_GRID`` (and ``--self-test``)
+# stays fast and untouched.
+OPT_BENCH_GRID_EXTENDED: tuple[tuple[str, float], ...] = OPT_BENCH_GRID + (
+    ("muon_adamw", 1.8),
+    ("muon_adamw", 2.2),
+    ("muon_adamw", 2.6),
+)
+
 
 def run_opt_bench(
     top_specs: list[ArchSpec],
@@ -2455,20 +2523,23 @@ def run_opt_bench(
     seed: int,
     use_muon: bool = True,
     top_k: int = 3,
+    extended: bool = False,
 ) -> dict[str, Any]:
     """Fast inner LR/optimizer fairness check over the top-K evaluated architectures.
 
     For each of the top-K specs (by `best_val_loss` of their seed run, ascending), sweep
-    OPT_BENCH_GRID `(optimizer, lr_mult)` points and report the best `(optimizer, lr_mult,
+    OPT_BENCH_GRID `(optimizer, lr_mult)` points (plus the three extra high
+    muon_adamw multipliers when ``extended``) and report the best `(optimizer, lr_mult,
     best_val_loss)` per architecture. `lr_mult` scales the μP base LR in `run_arch`.
     """
+    grid = OPT_BENCH_GRID_EXTENDED if extended else OPT_BENCH_GRID
     # `top_specs` is expected in seed-run rank order (best_val_loss ascending); cap at top_k.
     ranked = top_specs[: max(1, top_k)]
     results: dict[str, Any] = {}
     for spec in ranked:
         best: dict[str, Any] | None = None
         points: list[dict[str, Any]] = []
-        for opt_name, lr_mult in OPT_BENCH_GRID:
+        for opt_name, lr_mult in grid:
             if opt_name == "adamw":
                 row_muon = False
             elif opt_name == "muon_adamw":
@@ -2493,7 +2564,7 @@ def run_opt_bench(
         results[spec.name] = {"best": best, "grid": points}
         print(f"[opt-bench:{cfg.name}] {spec.name}: best={best['optimizer']} "
               f"lr_mult={best['lr_mult']} loss={best['best_val_loss']:.4f}", flush=True)
-    return {"grid": [list(p) for p in OPT_BENCH_GRID], "results": results}
+    return {"grid": [list(p) for p in grid], "results": results}
 
 
 # ----------------------------------------------------------------------------------
@@ -2705,6 +2776,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="run inner LR/optimizer fairness check on the top-K evaluated architectures")
     ap.add_argument("--opt-top-k", type=int, default=3,
                     help="number of top architectures to include in --opt-bench (default 3)")
+    ap.add_argument("--opt-bench-extended", action="store_true",
+                    help="extend the OptBench LR grid with the three high muon_adamw "
+                         "multipliers (1.8/2.2/2.6); the default grid stays untouched")
     ap.add_argument("--corpus-mode", choices=("byte", "bpe"), default="byte")
     ap.add_argument("--tokenizer-path", default=None)
     ap.add_argument("--out-dir", default=str(DEFAULT_TELEMETRY_DIR))
@@ -2834,7 +2908,8 @@ def main(argv: list[str] | None = None) -> int:
             sp_ob = ArchSpec(**tr["spec"]) if isinstance(tr.get("spec"), dict) else ARCH_PRESETS[tr["arch"]]
             top_specs.append(sp_ob)
         opt_bench_report = run_opt_bench(top_specs, cfg, args.device, split, args.seed,
-                                         use_muon=not args.no_muon, top_k=args.opt_top_k)
+                                         use_muon=not args.no_muon, top_k=args.opt_top_k,
+                                         extended=args.opt_bench_extended)
 
     meta = {
         "profile": cfg.name,
@@ -2888,8 +2963,8 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all 40 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 40, f"expected 40 composable presets, got {len(ARCH_NAMES)}"
+    # 3) all 44 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    assert len(ARCH_NAMES) == 44, f"expected 44 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
@@ -2990,6 +3065,10 @@ def _run_self_test() -> int:
     assert set(ob["results"]) == {"llama3_dense_gqa"}, "opt_bench missing the single tested arch"
     _ob = ob["results"]["llama3_dense_gqa"]
     assert len(_ob["grid"]) == len(OPT_BENCH_GRID)
+    assert len(OPT_BENCH_GRID_EXTENDED) == len(OPT_BENCH_GRID) + 3
+    assert OPT_BENCH_GRID_EXTENDED[:len(OPT_BENCH_GRID)] == OPT_BENCH_GRID
+    assert OPT_BENCH_GRID_EXTENDED[len(OPT_BENCH_GRID):] == (
+        ("muon_adamw", 1.8), ("muon_adamw", 2.2), ("muon_adamw", 2.6))
     assert _ob["best"] is not None and _ob["best"]["best_val_loss"] == min(
         p["best_val_loss"] for p in _ob["grid"]), "opt_bench best != min of grid"
     for p in _ob["grid"]:
