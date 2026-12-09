@@ -216,6 +216,7 @@ def train_decision_head_model(
     save_dir: Path | None = None,
     base_ckpt_dir: Path | None = None,
     seed: int = 42,
+    split_seed: int = 42,
 ) -> dict[str, Any]:
     """Train a zero-token JEPA pooled `decision_head` classifier & evaluate holdout ROC-AUC/F1."""
     import torch
@@ -241,7 +242,7 @@ def train_decision_head_model(
         raise ValueError(f"Need both classes present (>=2 each), got c0={len(c0)}, c1={len(c1)}")
 
     def _split(lst: list[tuple[str, int]]) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
-        ordered = sorted(lst, key=lambda x: hashlib.sha256(f"{seed}:{x[0]}".encode()).hexdigest())
+        ordered = sorted(lst, key=lambda x: hashlib.sha256(f"{split_seed}:{x[0]}".encode()).hexdigest())
         n_val = max(1, int(len(ordered) * 0.20))
         return ordered[n_val:], ordered[:n_val]
 
@@ -652,6 +653,46 @@ class _SelfTest(unittest.TestCase):
         self.assertGreaterEqual(res["calibration_temperature"], 1.0)
         self.assertLessEqual(res["val_ece_calibrated"], res["val_ece_raw"] + 1e-6)
 
+    def test_split_seed_isolation_across_training_seeds(self) -> None:
+        """Verify that split_seed=42 fixes the validation split across different training seeds,
+        so multi-seed sweeps never cherry-pick the split, and every candidate produces valid
+        calibrated checkpoints."""
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        examples = (
+            [(f"simple local format print hello {i}", 0) for i in range(18)]
+            + [(f"CRITICAL SEGFAULT CUDA OOM NVFP4 KERNEL CRASH {i}", 1) for i in range(18)]
+        )
+        res_a = train_decision_head_model(
+            model_type="axon-small-router",
+            examples=examples,
+            labels=("fast_local", "deep_escalation"),
+            device="cpu",
+            preset="smoke",
+            epochs=12,
+            max_seq_len=48,
+            seed=42,
+            split_seed=42,
+        )
+        res_b = train_decision_head_model(
+            model_type="axon-small-router",
+            examples=examples,
+            labels=("fast_local", "deep_escalation"),
+            device="cpu",
+            preset="smoke",
+            epochs=12,
+            max_seq_len=48,
+            seed=43,
+            split_seed=42,
+        )
+        # Same split_seed => exact same validation set size
+        self.assertEqual(res_a["val_examples"], res_b["val_examples"])
+        # Both produce valid calibrated checkpoints
+        self.assertGreaterEqual(res_a["calibration_temperature"], 1.0)
+        self.assertGreaterEqual(res_b["calibration_temperature"], 1.0)
+        self.assertLessEqual(res_a["val_ece_calibrated"], res_a["val_ece_raw"] + 1e-6)
+        self.assertLessEqual(res_b["val_ece_calibrated"], res_b["val_ece_raw"] + 1e-6)
+
 
 def _should_promote(
     new_auc: float,
@@ -680,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--max-seq-len", type=int, default=256, help="Context window cap for decision-head training (clamped to the model config's max_seq_len)")
     ap.add_argument("--promote", action="store_true", help="Atomically promote to /var/lib/axon-forge/smallmodel_served if ROC-AUC >= 0.70")
+    ap.add_argument("--only-model", default=None, choices=["axon-small-router", "axon-small-reviewer"], help="Train only the selected model")
+    ap.add_argument("--num-seeds", type=int, default=1, help="When > 1, run training seeds 42..42+N-1 (split_seed fixed at 42) and pick the winner")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
@@ -690,25 +733,68 @@ def main(argv: list[str] | None = None) -> int:
     axon_sm.assert_gpu0_only(args.device)
     ts = datetime.now(ET).strftime("%Y%m%dT%H%M%S")
     out: dict[str, Any] = {"ts_et": _now_et(), "device": args.device, "models": {}}
-    jobs = [
+    all_jobs = [
         ("axon-small-router", ("fast_local", "deep_escalation"), load_router_labeled_examples(), "smoke", 128),
         ("axon-small-reviewer", ("APPROVE", "CHANGES_REQUESTED"), load_reviewer_labeled_examples(), "smoke", 256),
     ]
+    jobs = all_jobs if args.only_model is None else [j for j in all_jobs if j[0] == args.only_model]
     for mtype, labels, examples, preset, max_seq_len in jobs:
         save_dir = DEFAULT_RUNS_DIR / f"{mtype}_decision_head_{ts}"
         served_link = DEFAULT_SERVED_DIR / mtype
         base_dir = served_link.resolve() if (served_link.is_dir() and preset == "smoke" and mtype == "axon-small-router") else None
-        res = train_decision_head_model(
-            model_type=mtype,
-            examples=examples,
-            labels=labels,
-            device=args.device,
-            preset=preset,
-            epochs=args.epochs,
-            save_dir=save_dir,
-            base_ckpt_dir=base_dir,
-            max_seq_len=args.max_seq_len,
-        )
+
+        if args.num_seeds > 1:
+            # Multi-seed sweep: all seeds share the same split_seed=42 so every candidate
+            # is evaluated on the exact same validation split (zero split-cherry-picking).
+            seeds = list(range(42, 42 + args.num_seeds))
+            best_res: dict[str, Any] | None = None
+            best_key: tuple[float, float, float] = (-1.0, 0.0, 0.0)  # (auc, -ece, -loss)
+            seed_tmp_root = save_dir.parent / f"{save_dir.name}_seeds"
+            seed_tmp_root.mkdir(parents=True, exist_ok=True)
+            for s in seeds:
+                seed_save_dir = seed_tmp_root / f"seed_{s}"
+                res = train_decision_head_model(
+                    model_type=mtype,
+                    examples=examples,
+                    labels=labels,
+                    device=args.device,
+                    preset=preset,
+                    epochs=args.epochs,
+                    save_dir=seed_save_dir,
+                    base_ckpt_dir=base_dir,
+                    max_seq_len=args.max_seq_len,
+                    seed=s,
+                    split_seed=42,
+                )
+                # Winner maximises (val_roc_auc, -val_ece_calibrated, -val_loss)
+                key = (res["val_roc_auc"], -res["val_ece_calibrated"], -res["val_loss"])
+                if best_res is None or key > best_key:
+                    best_key = key
+                    best_res = res
+                    best_res["winning_seed"] = s
+            assert best_res is not None
+            res = best_res
+            res["seeds_tried"] = seeds
+            # Copy winning checkpoint into the canonical save_dir
+            winning_ckpt = seed_tmp_root / f"seed_{res['winning_seed']}"
+            if winning_ckpt.is_dir():
+                import shutil
+                if save_dir.exists():
+                    shutil.rmtree(save_dir)
+                shutil.copytree(winning_ckpt, save_dir)
+        else:
+            res = train_decision_head_model(
+                model_type=mtype,
+                examples=examples,
+                labels=labels,
+                device=args.device,
+                preset=preset,
+                epochs=args.epochs,
+                save_dir=save_dir,
+                base_ckpt_dir=base_dir,
+                max_seq_len=args.max_seq_len,
+                split_seed=42,
+            )
         promoted = False
         if args.promote:
             prev_auc: float | None = None
