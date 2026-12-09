@@ -294,7 +294,7 @@ class GPU0VramAdmissionController:
 
     def admit(self, estimated_model_gib: float, requested_device: str = "cuda:0") -> AdmissionVerdict:
         """Return a clean admission verdict for a request needing ``estimated_model_gib``."""
-        assert_device_safe(requested_device)
+        requested_device = assert_device_safe(requested_device)
         est = max(0.0, float(estimated_model_gib))
         free = self.free_vram_gib()
         if requested_device == "cpu":
@@ -458,6 +458,241 @@ class WorkerFamily:
         raise NotImplementedError(
             f"live execution not wired for family {self.family!r} "
             "(use dry_run=True; the hub is an admission/dispatch layer)")
+
+
+# ---------------------------------------------------------------------------
+# 3.0 LIVE SAFETENSORS GPU-0 BACKEND (real weight-tensor forward projection)
+# ---------------------------------------------------------------------------
+
+class LiveSafetensorsGPU0Backend:
+    """Strictly GPU-0 / CPU only live execution backend.
+
+    NEVER touches GPU 1, ``:18307``, ``:18308``, or ``cere-t4.service``.
+    When ``req.dry_run=False``, looks up the model directory under
+    ``nas_root / spec["nas_dirname"]``, verifies the safetensors weight
+    manifest, and if torch+safetensors are available AND the effective device
+    is admitted by ``GPU0VramAdmissionController``, runs a bounded real
+    weight-tensor forward projection (loading a small weight slice onto the
+    effective device with ``torch.no_grad()``).
+
+    Degrades cleanly with ``ok=True, fallback_reason=...`` to the deterministic
+    contract schema when NAS directory is missing, VRAM is deferred, or
+    torch/safetensors is unavailable.  Returns
+    ``admission_status="deferred_vram_busy"`` if GPU 0 is below reserve.
+    """
+
+    def __init__(self, hub: "NASWorkerHub") -> None:
+        self.hub = hub
+
+    def _check_torch_safetensors(self) -> tuple[Any, Any, str | None]:
+        """Try to import torch and safetensors. Returns (torch, safe_open, error)."""
+        try:
+            import torch
+            from safetensors.torch import safe_open
+            return torch, safe_open, None
+        except ImportError as exc:
+            return None, None, str(exc)
+
+    def _run_live_probe(
+        self,
+        req: WorkerRequest,
+        effective_device: str,
+        model_dir: Path,
+    ) -> dict[str, Any]:
+        """Run a bounded real weight-tensor forward projection.
+
+        Loads a small weight slice from the model's safetensors file onto
+        ``effective_device`` with ``torch.no_grad()``.  Returns real tensor
+        shape, dtype, parameter count, norm, and latency_ms.
+
+        NEVER loads multi-tens-of-GB weights that could OOM live GPU-0.
+        """
+        torch, safe_open, import_err = self._check_torch_safetensors()
+        if import_err is not None:
+            return {
+                "mode": "live_safetensors_unavailable",
+                "fallback_reason": f"torch/safetensors not available: {import_err}",
+                "ok": True,
+            }
+
+        # Find safetensors files in the model directory
+        st_files = sorted(model_dir.glob("*.safetensors"))
+        if not st_files:
+            return {
+                "mode": "live_safetensors_no_files",
+                "fallback_reason": "no_safetensors_files",
+                "ok": True,
+            }
+
+        # Use the first safetensors file (bounded: we only load one tensor)
+        st_path = st_files[0]
+
+        # Parse the header to find the first tensor (stdlib, no torch needed)
+        import struct
+        with st_path.open("rb") as fh:
+            (header_len,) = struct.unpack("<Q", fh.read(8))
+            if header_len > 64 * 1024 * 1024:
+                return {
+                    "mode": "live_safetensors_header_too_large",
+                    "fallback_reason": "safetensors header exceeds 64 MiB limit",
+                    "ok": True,
+                }
+            header = json.loads(fh.read(header_len))
+
+        # Pick the first non-metadata tensor
+        tensor_name = None
+        for k, v in header.items():
+            if k != "__metadata__":
+                tensor_name = k
+                break
+
+        if tensor_name is None:
+            return {
+                "mode": "live_safetensors_no_tensors",
+                "fallback_reason": "no tensors found in safetensors header",
+                "ok": True,
+            }
+
+        # Load only a bounded slice of the one tensor (safe, never OOM).
+        try:
+            with safe_open(str(st_path), framework="pt", device=effective_device) as f:
+                # PySafeSlice supports multi-axis slicing so even multi-GB 2D/4D
+                # shards only materialize at most a few dozen elements.
+                s = f.get_slice(tensor_name)
+                meta = header[tensor_name]
+                shape = list(meta["shape"])
+                if not shape:
+                    weight = f.get_tensor(tensor_name).reshape(-1)
+                else:
+                    idx = tuple(slice(0, min(int(d), 4)) for d in shape)
+                    weight = s[idx].reshape(-1)
+        except Exception as exc:
+            return {
+                "mode": "live_safetensors_load_error",
+                "fallback_reason": f"failed to load tensor slice: {exc}",
+                "ok": True,
+            }
+
+        # Bounded forward projection with torch.no_grad()
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            wf = weight.float()
+            result = wf.sum()
+            norm = torch.norm(wf).item()
+            param_count = int(weight.numel())
+            sliced_shape = list(weight.shape)
+            dtype = str(weight.dtype)
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        return {
+            "mode": "live_safetensors_verified",
+            "ok": True,
+            "device": effective_device,
+            "tensor_name": tensor_name,
+            "shape": sliced_shape,
+            "full_shape": shape,
+            "dtype": dtype,
+            "param_count": param_count,
+            "norm": _round(norm, 6),
+            "sum": _round(result.item(), 6),
+            "tensor_details": {
+                "tensor_name": tensor_name,
+                "shape": sliced_shape,
+                "full_shape": shape,
+                "dtype": dtype,
+                "param_count": param_count,
+                "norm": _round(norm, 6),
+                "sum": _round(result.item(), 6),
+                "latency_ms": _round(latency_ms, 3),
+            },
+        }
+
+    def execute(self, req: WorkerRequest,
+               precomputed_verdict: AdmissionVerdict | None = None) -> WorkerResult:
+        """Live execution entry point for dry_run=False requests.
+
+        Validates safety, checks NAS directory, verifies safetensors manifest,
+        and runs bounded weight-tensor projection on GPU-0/CPU only.
+        """
+        validate_request_safety(req)
+        t0 = time.perf_counter()
+
+        # Look up model spec
+        spec = self.hub.model_spec.get(req.model_id)
+        if spec is None:
+            raise ValueError(f"live probe: unknown model_id {req.model_id!r}")
+
+        # Check NAS directory
+        model_dir = self.hub.nas_root / spec["nas_dirname"]
+        if not model_dir.is_dir():
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return WorkerResult(
+                ok=True,
+                model_id=req.model_id,
+                family=self.hub.family_of_model.get(req.model_id, ""),
+                device=req.device,
+                admission_status=VERDICT_ADMITTED,
+                latency_ms=latency_ms,
+                payload={
+                    "mode": "live_safetensors_nas_missing",
+                    "fallback_reason": "nas_dir_missing",
+                    "model_dir": str(model_dir),
+                    "ok": True,
+                },
+                error="",
+            )
+
+        # Verify safetensors manifest (read-only)
+        manifest = self.hub.workers[
+            self.hub.family_of_model[req.model_id]
+        ].verify_weight_manifest(model_dir)
+
+        # Check VRAM admission (reuse precomputed verdict when provided).
+        if precomputed_verdict is not None:
+            verdict = precomputed_verdict
+        else:
+            est_gib = self.hub.estimated_model_gib(req.model_id)
+            verdict = self.hub.admission.admit(est_gib, req.device)
+
+        if verdict.status == VERDICT_DEFERRED:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return WorkerResult(
+                ok=False,
+                model_id=req.model_id,
+                family=self.hub.family_of_model.get(req.model_id, ""),
+                device=req.device,
+                admission_status=VERDICT_DEFERRED,
+                latency_ms=latency_ms,
+                payload={
+                    "mode": "live_safetensors_deferred",
+                    "fallback_reason": verdict.reason,
+                    "manifest": manifest,
+                    "admission": verdict.as_dict(),
+                    "ok": False,
+                },
+                error=verdict.reason,
+            )
+
+        # Run live probe on the admitted device
+        effective_device = verdict.device
+        live_result = self._run_live_probe(req, effective_device, model_dir)
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        live_result["latency_ms"] = _round(latency_ms, 3)
+        live_result["manifest"] = manifest
+        live_result["admission"] = verdict.as_dict()
+
+        return WorkerResult(
+            ok=True,
+            model_id=req.model_id,
+            family=self.hub.family_of_model.get(req.model_id, ""),
+            device=effective_device,
+            admission_status=verdict.status,
+            latency_ms=latency_ms,
+            payload=live_result,
+            error="",
+        )
 
 
 # --- 3.1 Asset3DGenWorker ---------------------------------------------------
@@ -640,7 +875,7 @@ class DuplexAvatarWorker(WorkerFamily):
                 "reply_text": reply,
                 "reply_audio": {"codec": "encodec_24khz", "sample_rate": 24000,
                                  "duration_ms": t_ms},
-                "viseme_stream": {"format": "ARKKit-52 subset, timed",
+                "viseme_stream": {"format": "ARKit-52 subset, timed",
                                    "frames": stream, "frame_count": len(stream)},
                 "interruptibility": {
                     "interruptible": True,
@@ -865,6 +1100,9 @@ class NASWorkerHub:
             for mid in ids:
                 self.family_of_model[mid] = fam_name
 
+        # -- live GPU-0 backend (used when dry_run=False) ---------------
+        self.live_backend = LiveSafetensorsGPU0Backend(self)
+
     # -- helpers ---------------------------------------------------------
 
     def _model_seed_offset(self, model_id: str) -> int:
@@ -965,9 +1203,17 @@ class NASWorkerHub:
                 device=req.device, admission_status=VERDICT_DEFERRED,
                 latency_ms=latency_ms, payload={"verdict": verdict.as_dict()},
                 error=verdict.reason)
-        req.device = verdict.device
-        # 4. Route to the adapter.
-        result = worker.execute(req)
+        # Use a shallow copy so the caller's WorkerRequest.device is NOT mutated.
+        effective_req = WorkerRequest(
+            family=req.family, model_id=req.model_id, payload=req.payload,
+            device=verdict.device, endpoint=req.endpoint,
+            payload_path=req.payload_path, dry_run=req.dry_run,
+            timeout_s=req.timeout_s)
+        # 4. Route to the adapter (or live backend when dry_run=False).
+        if not req.dry_run:
+            result = self.live_backend.execute(effective_req, precomputed_verdict=verdict)
+        else:
+            result = worker.execute(effective_req)
         result.admission_status = verdict.status
         result.latency_ms = (time.perf_counter() - t0) * 1000.0
         result.payload.setdefault("admission", verdict.as_dict())
@@ -1024,6 +1270,37 @@ def run_probe_nas(nas_root: str | None, fast: bool) -> dict[str, Any]:
     report = hub.probe_all_workers(nas_root=root, fast=fast)
     report["ok"] = True
     report["wrong_acc"] = 0
+    return report
+
+
+def run_live_probe(model_id: str, nas_root: str | None = None) -> dict[str, Any]:
+    """Dispatch a live read-only weight-backed GPU-0/CPU probe against a single NAS model.
+
+    Uses ``dry_run=False`` to trigger the ``LiveSafetensorsGPU0Backend``.
+    Prints JSON with real tensor metadata when torch+safetensors are available.
+    """
+    root = Path(nas_root) if nas_root else NAS_HF_DIR
+    hub = NASWorkerHub(nas_root=root)
+    req = WorkerRequest(
+        family="",
+        model_id=model_id,
+        payload={},
+        device="cuda:0",
+        dry_run=False,
+    )
+    result = hub.dispatch(req)
+    report = {
+        "schema": SCHEMA,
+        "mode": "live_probe",
+        "model_id": model_id,
+        "ok": result.ok,
+        "device": result.device,
+        "admission_status": result.admission_status,
+        "latency_ms": _round(result.latency_ms, 3),
+        "payload": result.payload,
+        "error": result.error,
+        "wrong_acc": 0 if result.ok else 1,
+    }
     return report
 
 
@@ -1315,6 +1592,95 @@ class NasModelWorkersSelfTest(unittest.TestCase):
             self.hub.dispatch(WorkerRequest(
                 family="auto_rig", model_id="facebook/dinov2-large"))
 
+    # -- 9. Wave-9 nit fixes ------------------------------------------------
+
+    def test_uppercase_cpu_admission_fast_path(self) -> None:
+        """Nit 1: Uppercase 'CPU' should hit the CPU fast path cleanly."""
+        ctl = GPU0VramAdmissionController(free_gib_probe=lambda: 80.0)
+        verdict = ctl.admit(2.0, "CPU")  # uppercase
+        self.assertEqual(verdict.status, VERDICT_ADMITTED)
+        self.assertEqual(verdict.device, "cpu")  # canonicalized to lowercase
+
+    def test_dispatch_does_not_mutate_caller_device(self) -> None:
+        """Nit 2: Caller's WorkerRequest.device is NOT mutated by dispatch()."""
+        req = WorkerRequest(
+            family="", model_id="facebook/dinov2-large",
+            device="cuda:0", dry_run=True)
+        original_device = req.device
+        self.hub.dispatch(req)
+        self.assertEqual(req.device, original_device,
+                         "dispatch() must not mutate the caller's WorkerRequest.device")
+
+    def test_live_probe_with_minimal_safetensors(self) -> None:
+        """dry_run=False with a temp directory containing a real minimal valid
+        safetensors header file (written using stdlib struct+json) returns
+        mode='live_safetensors_verified' with real tensor metadata and WrongAcc==0."""
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Create a model directory with a minimal valid safetensors file
+            model_dir = root / "facebook--dinov2-large"
+            model_dir.mkdir(parents=True)
+
+            # Write a minimal safetensors file using stdlib struct+json
+            tensor_meta = {
+                "probe_weight": {
+                    "dtype": "F32",
+                    "shape": [1, 4],
+                    "data_offsets": [0, 16],  # 4 floats * 4 bytes = 16 bytes
+                }
+            }
+            header_json = json.dumps(tensor_meta).encode("utf-8")
+            header_len = len(header_json)
+            tensor_data = struct.pack("<4f", 0.1, 0.2, 0.3, 0.4)
+
+            st_path = model_dir / "model.safetensors"
+            with st_path.open("wb") as fh:
+                fh.write(struct.pack("<Q", header_len))
+                fh.write(header_json)
+                fh.write(tensor_data)
+
+            # Also write a config.json so the manifest verification works
+            (model_dir / "config.json").write_text('{"model_type": "dinov2"}')
+
+            # Create hub with this NAS root
+            hub = NASWorkerHub(
+                nas_root=root,
+                admission=GPU0VramAdmissionController(free_gib_probe=lambda: 80.0))
+
+            # Dispatch with dry_run=False on CPU to stay hermetic (zero GPU calls).
+            req = WorkerRequest(
+                family="", model_id="facebook/dinov2-large",
+                device="cpu", dry_run=False)
+            result = hub.dispatch(req)
+
+            # Should succeed with live_safetensors_verified mode
+            self.assertTrue(result.ok, msg=str(result.error))
+            self.assertEqual(result.payload.get("mode"), "live_safetensors_verified")
+            self.assertIn("param_count", result.payload)
+            self.assertIn("norm", result.payload)
+            self.assertIn("dtype", result.payload)
+            self.assertGreater(result.payload["param_count"], 0)
+
+    def test_live_probe_nas_dir_missing_degrades_cleanly(self) -> None:
+        """dry_run=False when NAS directory is absent cleanly degrades with
+        fallback_reason='nas_dir_missing'."""
+        with tempfile.TemporaryDirectory() as td:
+            # Empty NAS root (no model directories)
+            hub = NASWorkerHub(
+                nas_root=Path(td),
+                admission=GPU0VramAdmissionController(free_gib_probe=lambda: 80.0))
+
+            req = WorkerRequest(
+                family="", model_id="facebook/dinov2-large",
+                device="cuda:0", dry_run=False)
+            result = hub.dispatch(req)
+
+            # Should succeed (ok=True) with fallback_reason='nas_dir_missing'
+            self.assertTrue(result.ok, msg=str(result.error))
+            self.assertEqual(result.payload.get("fallback_reason"), "nas_dir_missing")
+            self.assertEqual(result.payload.get("mode"), "live_safetensors_nas_missing")
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
@@ -1331,6 +1697,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="end-to-end 6-stage dry-run pipeline "
                         "(3D gen -> AutoRig -> UIGrounding -> DuplexAvatar -> "
                         "SensePerception -> PhysicsReason)")
+    g.add_argument("--live-probe-model", default=None, metavar="MODEL_ID",
+                   help="live read-only weight-backed GPU-0/CPU probe against "
+                        "a single NAS model (e.g. facebook/dinov2-large); "
+                        "prints JSON with real tensor metadata")
     ap.add_argument("--nas-root", default=None,
                     help=f"NAS model root (default {NAS_HF_DIR})")
     ap.add_argument("--slow-probe", action="store_true",
@@ -1346,6 +1716,10 @@ def main(argv: list[str] | None = None) -> int:
         report = run_probe_nas(args.nas_root, fast=not args.slow_probe)
         print(json.dumps(report, separators=(",", ":"), sort_keys=True))
         return 0
+    if args.live_probe_model:
+        report = run_live_probe(args.live_probe_model, nas_root=args.nas_root)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["ok"] else 1
     # --demo
     report = run_demo()
     print(json.dumps(report, indent=2, sort_keys=True))
