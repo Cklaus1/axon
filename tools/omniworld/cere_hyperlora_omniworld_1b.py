@@ -291,12 +291,14 @@ def benchmark_on_omniworld_1b(
 
     # Load trajectories (reuses fast .pt cache if present!)
     from omniworld_fast_ops import FastTrajectoryCache
-    cache_tag = f"f{fdim}_o{nop}_s{sdim}_wall"
+    cache_tag = f"hyperlora_epseq_f{fdim}_o{nop}_s{sdim}"
     data = FastTrajectoryCache.load_or_build_cache(
         Path(traj_jsonl),
         lambda: {"episode_seqs": g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)},
         cache_tag=cache_tag,
     )
+    if "episode_seqs" not in data:
+        data["episode_seqs"] = g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)
     ep_seqs = data["episode_seqs"]
     step_stride = max(1, len(ep_seqs) // max(1, n_episodes))
     selected = ep_seqs[::step_stride][:n_episodes]
