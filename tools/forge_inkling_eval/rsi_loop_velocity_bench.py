@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import statistics
 import sys
 import time
@@ -57,12 +56,6 @@ def _lat(doc: dict, *keys: str) -> float | None:
 
 # --- per-loop extractors: (loop_id, source file, extractor) ---------------------
 # extractor(doc|md_text) -> (cycle_latency_s, verified_wins, attempts)
-
-def _md_row(text: str) -> tuple[float | None, float, float]:
-    fails = len(re.findall(r"\bFAIL\b", text))
-    passes = len(re.findall(r"\bPASS\b", text))
-    return None, (float(passes) if passes and not fails else 0.0), float(max(passes + fails, 1))
-
 
 def _flywheel(doc: dict) -> tuple[float | None, float, float]:
     st = doc.get("loop_states") or {}
@@ -154,7 +147,7 @@ def _score(lid: str, fname: str, doc: Any, mtime: float | None, now: float,
     lat, wi, ev = ext(doc)
     status = "STALE" if mtime is None or now - mtime > STALE_AFTER_S else "LIVE"
     yld = round(100.0 * wi / ev, 2) if ev > 0 else 0.0
-    vel = round(100.0 / (1.0 + lat), 2) if lat is not None else 0.0
+    vel = round(100.0 / (1.0 + max(lat, 0.0)), 2) if lat is not None else 0.0
     return {**base, "cycle_latency_s": lat, "status": status, "velocity_score": vel,
             "yield_score": yld, "efficiency_score": round(0.6 * vel + 0.4 * yld, 2),
             "bottleneck_prescription": _prescribe(lid, status, vel, yld)}
@@ -191,16 +184,20 @@ def analyze_micode(tel: Path) -> dict:
     def stats(rows: list[dict]) -> dict:
         wi = sum(1 for r in rows if r.get("local_resolved") is True)
         lats = [x for x in (_num(r.get("latency_ms")) for r in rows) if x is not None]
-        waste = sum(TIMEOUT_WASTE_S for r in rows if (r.get("escalated") is True or r.get("local_resolved") is False) and _num(r.get("timeout_s")) is None)
+        waste = sum((_num(r.get("timeout_s")) or TIMEOUT_WASTE_S)
+                    for r in rows
+                    if r.get("escalated") is True or r.get("local_resolved") is False)
+        saved = round(sum(_num(r.get("failfast_saved_s")) or 0.0 for r in rows), 1)
         return {"local_resolved_pct": round(100.0 * wi / len(rows), 2),
                 "median_latency_ms": round(statistics.median(lats), 1) if lats else None,
-                "timeout_escalation_waste_s": round(waste, 1), "n": len(rows)}
+                "timeout_escalation_waste_s": round(waste, 1), "failfast_saved_s": saved,
+                "n": len(rows)}
 
     rows = _read_jsonl(tel / "micode_first_receipts.jsonl")
     if not rows:
         return {"present": False, "total": 0, "local_resolved_pct": None,
                 "median_latency_ms": None, "timeout_escalation_waste_s": 0.0,
-                "per_domain": {}, "zero_local_domains": []}
+                "failfast_saved_s": 0.0, "per_domain": {}, "zero_local_domains": []}
     by_dom: dict[str, list[dict]] = {}
     for r in rows:
         by_dom.setdefault(str(r.get("domain") or "unknown"), []).append(r)
@@ -261,13 +258,14 @@ def render_markdown(card: dict) -> str:
         L.append("_No micode_first_receipts.jsonl rows._")
     else:
         L += [f"- Overall: `{mi['local_resolved_pct']}%` local-resolved, median "
-              f"`{mi['median_latency_ms']}` ms, escalation waste `{mi['timeout_escalation_waste_s']}` s",
+              f"`{mi['median_latency_ms']}` ms, escalation waste `{mi['timeout_escalation_waste_s']}` s, "
+              f"failfast saved `{mi.get('failfast_saved_s', 0.0)}` s",
               "- 0%-local domains (chunk/fail-fast candidates): "
               + (", ".join(f"`{d}`" for d in mi["zero_local_domains"]) or "none"), "",
-              "| Domain | n | Local % | Median ms | Waste s |", "|---|---|---|---|---|"]
+              "| Domain | n | Local % | Median ms | Waste s | Failfast saved s |", "|---|---|---|---|---|---|"]
         for d, s in mi["per_domain"].items():
             L.append(f"| `{d}` | {s['n']} | {s['local_resolved_pct']} | {s['median_latency_ms']}"
-                     f" | {s['timeout_escalation_waste_s']} |")
+                     f" | {s['timeout_escalation_waste_s']} | {s.get('failfast_saved_s', 0.0)} |")
     dr = card["dual_review"]
     L += ["", "## Dual-review calibration (last-30)", ""]
     if not dr.get("present"):
@@ -304,9 +302,9 @@ def write_outputs(card: dict, out_dir: Path) -> tuple[Path, Path]:
 def _synthetic_telemetry(td: Path) -> Path:
     tel = td / "telemetry"
     tel.mkdir(parents=True, exist_ok=True)
-    rows = [{"domain": "coding", "local_resolved": True, "latency_ms": 1200},
+    rows = [{"domain": "coding", "local_resolved": True, "latency_ms": 1200, "failfast_saved_s": 0.5},
             {"domain": "coding", "local_resolved": True, "latency_ms": 900},
-            {"domain": "shell", "local_resolved": False, "escalated": True, "latency_ms": 300000}]
+            {"domain": "shell", "local_resolved": False, "escalated": True, "latency_ms": 300000, "timeout_s": 250}]
     (tel / "micode_first_receipts.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     dual = [{"agreed": True, "local_latency_ms": 800, "neon_latency_ms": 2500} for _ in range(28)]
@@ -343,6 +341,8 @@ def run_self_test() -> dict:
         assert card["wrong_acc"] == 0
         assert "shell" in card["micode"]["zero_local_domains"], card["micode"]
         assert card["micode"]["per_domain"]["coding"]["local_resolved_pct"] == 100.0
+        assert card["micode"]["failfast_saved_s"] == 0.5, card["micode"]
+        assert card["micode"]["timeout_escalation_waste_s"] == 250.0, card["micode"]
         eff = [r["efficiency_score"] for r in card["loops"]]
         assert len(card["loops"]) == 9 and eff == sorted(eff, reverse=True)
         assert any(b["loop_id"] == "eagle_distill" for b in card["velocity_bottlenecks_top5"])
