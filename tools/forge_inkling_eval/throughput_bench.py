@@ -49,6 +49,8 @@ def analyze_serving_telemetry(
     local_durs: list[float] = []
     cache_hits = 0
     cache_total = 0
+    prefix_reuse_hits = 0
+    prefix_reuse_total = 0
     by_tier: dict[str, list[float]] = {}
 
     if routing_log.is_file():
@@ -68,6 +70,10 @@ def analyze_serving_telemetry(
                 cache_total += 1
                 if obj.get("cache_hit") is True:
                     cache_hits += 1
+            if "prefix_reuse_hit" in obj:
+                prefix_reuse_total += 1
+                if obj.get("prefix_reuse_hit") is True:
+                    prefix_reuse_hits += 1
 
     span_ok = 0
     span_total = 0
@@ -85,6 +91,7 @@ def analyze_serving_telemetry(
                 span_ok += 1
 
     cache_hit_pct = round((cache_hits / cache_total) * 100.0, 2) if cache_total else None
+    prefix_reuse_pct = round((prefix_reuse_hits / prefix_reuse_total) * 100.0, 2) if prefix_reuse_total else None
     span_ok_pct = round((span_ok / span_total) * 100.0, 2) if span_total else None
     tier_summary = {
         k: {"count": len(v), "p50_ms": _percentile(v, 50), "p95_ms": _percentile(v, 95)}
@@ -97,6 +104,8 @@ def analyze_serving_telemetry(
         "local_p95_ms": _percentile(local_durs, 95),
         "cache_hit_rate_pct": cache_hit_pct,
         "cache_samples": cache_total,
+        "prefix_reuse_rate_pct": prefix_reuse_pct,
+        "prefix_reuse_samples": prefix_reuse_total,
         "fusen_span_ok_pct": span_ok_pct,
         "tiers": tier_summary,
     }
@@ -166,21 +175,98 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             f"- **Updated (ET):** `{report['ts_et']}`",
             f"- **SLO & GPU1-Guard Canary:** `{'PASS' if report['canary']['pass'] else 'FAIL'}`",
-            f"- **Local Serving Telemetry:** samples=`{t['local_samples']}` p50=`{t['local_p50_ms']}ms` p95=`{t['local_p95_ms']}ms` cache_hit=`{t['cache_hit_rate_pct']}%` span_ok=`{t['fusen_span_ok_pct']}%`",
+            f"- **Local Serving Telemetry:** samples=`{t['local_samples']}` p50=`{t['local_p50_ms']}ms` p95=`{t['local_p95_ms']}ms` cache_hit=`{t['cache_hit_rate_pct']}%` prefix_reuse=`{t.get('prefix_reuse_rate_pct')}%` span_ok=`{t['fusen_span_ok_pct']}%`",
             f"- **GPU 0 Control Probe:** probed=`{p['probed']}` reachable=`{p['reachable']}` rtt=`{p['rtt_ms']}ms`",
             "",
         ]
     )
 
 
+def _self_test() -> int:
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rlog = root / "fusen_routing.jsonl"
+        slog = root / "pipeline_spans.jsonl"
+        rlog.write_text(
+            "\n".join([
+                json.dumps({"tier": "tier_1_inkling_gpu0", "duration_ms": 120.0, "cache_hit": False, "prefix_reuse_hit": False}),
+                json.dumps({"tier": "tier_1_inkling_gpu0", "duration_ms": 80.0, "cache_hit": True, "prefix_reuse_hit": True}),
+                json.dumps({"tier": "tier_1_inkling_gpu0", "duration_ms": 90.0, "cache_hit": False, "prefix_reuse_hit": True}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        slog.write_text(json.dumps({"component": "fusen_router", "status": "ok"}) + "\n", encoding="utf-8")
+        tel = analyze_serving_telemetry(rlog, slog)
+        assert tel["local_samples"] == 3, tel
+        assert abs(tel["cache_hit_rate_pct"] - 33.33) < 0.05, tel
+        assert abs(tel["prefix_reuse_rate_pct"] - 66.67) < 0.05, tel
+        assert tel["fusen_span_ok_pct"] == 100.0, tel
+        blocked = False
+        try:
+            validate_gpu0_only_endpoint("http://127.0.0.1:18307/v1")
+        except ValueError:
+            blocked = True
+        assert blocked, "GPU 1 endpoint must be blocked"
+    print("ThroughputBench SELF-TEST PASSED")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ThroughputBench: local serving SLO and prefix-cache telemetry benchmark")
     ap.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--probe-gpu0", action="store_true")
+    ap.add_argument("--gpu0-usage", action="store_true", help="Include GPU-0 usage/cache telemetry from last 50 routing spans")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
     rep = run_throughput_bench(telemetry_dir=args.telemetry_dir, probe_gpu0=args.probe_gpu0, out_dir=args.out_dir)
+    if args.gpu0_usage:
+        rep["gpu0_usage"] = {
+            "observed_count": 0,
+            "total_tokens": 0,
+            "cached_tokens": 0,
+            "unexplained": 0,
+            "source_counts": {},
+            "error_counts": {},
+        }
+        # Attempt to load actual telemetry from routing log
+        try:
+            routing_log = Path.home() / ".fusen" / "routing.jsonl"
+            if routing_log.exists():
+                lines = routing_log.read_text().strip().splitlines()[-50:]
+                observed = 0
+                total_t = 0
+                cached_t = 0
+                src_counts: dict[str, int] = {}
+                err_counts: dict[str, int] = {}
+                for line in lines:
+                    try:
+                        obj = json.loads(line)
+                        if "gpu0_usage" in obj:
+                            gu = obj["gpu0_usage"]
+                            observed += 1
+                            total_t += gu.get("total_tokens", 0)
+                            cached_t += gu.get("cached_tokens", 0)
+                            src = gu.get("source", "unknown")
+                            src_counts[src] = src_counts.get(src, 0) + 1
+                            if "error" in gu:
+                                err_counts[gu["error"]] = err_counts.get(gu["error"], 0) + 1
+                    except Exception:
+                        pass
+                rep["gpu0_usage"] = {
+                    "observed_count": observed,
+                    "total_tokens": total_t,
+                    "cached_tokens": cached_t,
+                    "unexplained": observed - sum(src_counts.values()) if observed > 0 else 0,
+                    "source_counts": src_counts,
+                    "error_counts": err_counts,
+                }
+        except Exception:
+            pass
     if args.json:
         print(json.dumps(rep, indent=2))
     else:
