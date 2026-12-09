@@ -1090,8 +1090,9 @@ def train_rtx5090_small_graft(
                 loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            losses.append(float(loss.detach().item()))
+            if torch.isfinite(loss):
+                opt.step()
+                losses.append(float(loss.detach().item()))
             continue
 
         # Multi-step autoregressive rollout with vectorized masked losses
@@ -1164,8 +1165,9 @@ def train_rtx5090_small_graft(
             loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense + loss_ctrl
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        losses.append(float(loss.detach().item()))
+        if torch.isfinite(loss):
+            opt.step()
+            losses.append(float(loss.detach().item()))
         if ctrl_w > 0.0:
             loss_ctrl_final = float(loss_ctrl_last.item())
 
@@ -1183,7 +1185,23 @@ def train_rtx5090_small_graft(
         yv_raw = y_va.unsqueeze(1).to(device)
         sv = sym_va.to(device)
         snv = sn_va.unsqueeze(1).to(device)
-        py, sl, sp, _ = model(xv, av, sense_bypass=False)
+        # Memory safety: free cache before validation forward pass
+        if str(device).startswith('cuda'):
+            torch.cuda.empty_cache()
+
+        # Chunked validation: prevents OOM on large datasets (510k rows)
+        _val_chunk = 4096
+        _py_chunks, _sl_chunks, _sp_chunks = [], [], []
+        with (torch.amp.autocast('cuda', dtype=torch.bfloat16) if use_bf16 and str(device).startswith('cuda') else _nullcontext()):
+            for _i in range(0, xv.size(0), _val_chunk):
+                _py_c, _sl_c, _sp_c, _ = model(
+                    xv[_i:_i+_val_chunk], av[_i:_i+_val_chunk], sense_bypass=False)
+                _py_chunks.append(_py_c.cpu())
+                _sl_chunks.append(_sl_c.cpu())
+                _sp_chunks.append(_sp_c.cpu())
+        py = torch.cat(_py_chunks).to(device)
+        sl = torch.cat(_sl_chunks).to(device)
+        sp = torch.cat(_sp_chunks).to(device)
         val_dyn_mse = float(F.mse_loss(py, yv).item())
         val_dyn_mse_raw = float(F.mse_loss(py * fs_dev + fm_dev, yv_raw).item())
         val_sym_acc = float((sl[:, 0, :].argmax(dim=-1) == sv).float().mean().item())
