@@ -247,7 +247,26 @@ impl LowerCtx {
                         );
                         Ok((id, v_ty, v_cls))
                     }
-                    UnaryOp::Not => Err(err_unsupported(self.target, "unary operator Not")),
+                    UnaryOp::Not => {
+                        if matches!(v_cls, RegClass::Flags | RegClass::Pred) {
+                            return Err(err_unsupported(
+                                self.target,
+                                "unary operator Not over flag/predicate comparison result",
+                            ));
+                        }
+                        let z_id = self.fresh("ic");
+                        out.push(
+                            MetalNode::new(z_id.clone(), MetalOp::IntConst { value: 0 })
+                                .with_ty(v_ty.clone(), const_cls),
+                        );
+                        let id = self.fresh("lnot");
+                        let cmp_cls = if self.target.is_gpu() { RegClass::Pred } else { RegClass::Flags };
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::Cmp { pred: CmpOp::Eq, lhs: v_id, rhs: z_id })
+                                .with_ty(MetalType::Scalar(ScalarType::Bool), cmp_cls),
+                        );
+                        Ok((id, MetalType::Scalar(ScalarType::Bool), cmp_cls))
+                    }
                 }
             }
             Expr::BinOp { op, lhs, rhs } => {
@@ -400,6 +419,74 @@ impl LowerCtx {
         }
     }
 
+    /// Return true iff an expression is pure, non-floating, and free of memory loads
+    /// or calls — safe to evaluate speculatively for branchless `MetalOp::Select` merge.
+    fn expr_is_pure_select_safe(e: &Expr) -> bool {
+        match e {
+            Expr::IntLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => true,
+            Expr::UnaryOp { expr, .. } => Self::expr_is_pure_select_safe(expr),
+            Expr::BinOp { lhs, rhs, .. } => {
+                Self::expr_is_pure_select_safe(lhs) && Self::expr_is_pure_select_safe(rhs)
+            }
+            Expr::Select { cond, then_expr, else_expr } => {
+                Self::expr_is_pure_select_safe(cond)
+                    && Self::expr_is_pure_select_safe(then_expr)
+                    && Self::expr_is_pure_select_safe(else_expr)
+            }
+            _ => false,
+        }
+    }
+
+    /// Return true iff a branch body consists exclusively of pure scalar variable
+    /// declarations/assignments (no side effects, control flow, or memory ops).
+    fn is_pure_select_branch(stmts: &[Stmt]) -> bool {
+        stmts.iter().all(|s| match s {
+            Stmt::VarDecl { init, .. } | Stmt::Assign { value: init, .. } => {
+                Self::expr_is_pure_select_safe(init)
+            }
+            _ => false,
+        })
+    }
+
+    /// Return true iff every lowered node is provably speculation-safe (V9):
+    /// no memory loads/stores, calls, barriers, control flow, or unproven traps.
+    fn nodes_are_speculation_safe(nodes: &[MetalNode]) -> bool {
+        nodes.iter().all(|n| match &n.op {
+            MetalOp::Load { .. }
+            | MetalOp::LoadVec4 { .. }
+            | MetalOp::TmaLoad { .. }
+            | MetalOp::Store { .. }
+            | MetalOp::StoreVec4 { .. }
+            | MetalOp::Return { .. }
+            | MetalOp::Call { .. }
+            | MetalOp::Await { .. }
+            | MetalOp::Barrier { .. }
+            | MetalOp::If { .. }
+            | MetalOp::Mask { .. }
+            | MetalOp::Loop { .. }
+            | MetalOp::WhileMask { .. }
+            | MetalOp::Break
+            | MetalOp::Continue => false,
+            MetalOp::Div { proven_safe, .. } | MetalOp::Rem { proven_safe, .. } => *proven_safe,
+            _ => true,
+        })
+    }
+
+    /// Integer scalar types cleanly supported by branchless `MetalOp::Select`
+    /// (`CMOVcc` / `SEL` / `v_cndmask`) across all three targets.
+    fn is_select_mergeable_ty(ty: &MetalType) -> bool {
+        matches!(
+            ty.strip_secret(),
+            MetalType::Scalar(
+                ScalarType::I64
+                    | ScalarType::I32
+                    | ScalarType::U64
+                    | ScalarType::U32
+                    | ScalarType::Bool
+            )
+        )
+    }
+
     /// Recursively scan a statement tree for `Stmt::Break` / `Stmt::Continue`.
     /// Constant-bound `ForRange` unrolling cannot honor a `break`/`continue` (it would
     /// require a runtime loop with a latch), so any such control-flow jump in the body
@@ -480,10 +567,90 @@ impl LowerCtx {
                 }
                 Stmt::If { cond, then_body, else_body } => {
                     let (c_id, _, _) = self.lower_expr(cond, out)?;
-                    // Snapshot the pre-`If` variable bindings: `lower.rs` emits NO phi
-                    // nodes, so any branch that mutates or redefines an outer variable
-                    // would be silently miscompiled on the merge path. Fail closed.
                     let env_before = self.env.clone();
+
+                    // Fast-path: pure scalar branchless SSA `Select` merge (`CMOVcc` / `SEL` / `v_cndmask`).
+                    // Speculatively lowers both pure branches and merges mutated outer integer scalars
+                    // via `MetalOp::Select`, avoiding phi nodes while preserving V9 speculation safety.
+                    if Self::is_pure_select_branch(then_body) && Self::is_pure_select_branch(else_body) {
+                        let saved_seq = self.seq;
+                        let mut tb = Vec::new();
+                        let mut eb = Vec::new();
+                        let then_ok = self.lower_stmts(then_body, &mut tb).is_ok();
+                        let env_then = self.env.clone();
+                        self.env = env_before.clone();
+                        let else_ok = if then_ok {
+                            self.lower_stmts(else_body, &mut eb).is_ok()
+                        } else {
+                            false
+                        };
+                        let env_else = self.env.clone();
+                        self.env = env_before.clone();
+
+                        if then_ok
+                            && else_ok
+                            && Self::nodes_are_speculation_safe(&tb)
+                            && Self::nodes_are_speculation_safe(&eb)
+                        {
+                            let mut mutated_outer: Vec<String> = env_before
+                                .keys()
+                                .filter(|k| {
+                                    env_then.get(*k) != env_before.get(*k)
+                                        || env_else.get(*k) != env_before.get(*k)
+                                })
+                                .cloned()
+                                .collect();
+                            mutated_outer.sort();
+
+                            let mergeable = !mutated_outer.is_empty()
+                                && mutated_outer.iter().all(|k| {
+                                    let Some((_, t_ty, t_cls)) = env_then.get(k) else { return false };
+                                    let Some((_, e_ty, e_cls)) = env_else.get(k) else { return false };
+                                    t_ty == e_ty
+                                        && Self::is_select_mergeable_ty(t_ty)
+                                        && !matches!(t_cls, RegClass::Flags | RegClass::Pred)
+                                        && !matches!(e_cls, RegClass::Flags | RegClass::Pred)
+                                });
+
+                            if mergeable {
+                                out.extend(tb);
+                                out.extend(eb);
+                                let mut env_merged = env_before.clone();
+                                for name in mutated_outer {
+                                    let (t_id, t_ty, t_cls) = env_then[&name].clone();
+                                    let (e_id, _, e_cls) = env_else[&name].clone();
+                                    let out_cls = if self.target.is_gpu()
+                                        && (t_cls == RegClass::Vgpr || e_cls == RegClass::Vgpr)
+                                    {
+                                        RegClass::Vgpr
+                                    } else {
+                                        t_cls
+                                    };
+                                    let sel_id = self.fresh("sel");
+                                    out.push(
+                                        MetalNode::new(
+                                            sel_id.clone(),
+                                            MetalOp::Select {
+                                                cond: c_id.clone(),
+                                                then_val: t_id,
+                                                else_val: e_id,
+                                            },
+                                        )
+                                        .with_ty(t_ty.clone(), out_cls),
+                                    );
+                                    env_merged.insert(name, (sel_id, t_ty, out_cls));
+                                }
+                                self.env = env_merged;
+                                continue;
+                            }
+                        }
+                        // Speculative select path did not apply — restore sequence counter & fall back.
+                        self.seq = saved_seq;
+                        self.env = env_before.clone();
+                    }
+
+                    // Fallback structured `If` / `Mask` path: `lower.rs` emits NO phi
+                    // nodes here, so any branch that mutates an outer variable fails closed.
                     let mut tb = Vec::new();
                     let mut eb = Vec::new();
                     let saved_vs = std::mem::take(&mut self.pending_vs_tokens);
@@ -846,17 +1013,36 @@ def call_expr(x: int) -> int:
 
     #[test]
     fn test_lower_if_branch_mutation_fails_closed() {
-        // If a branch assigns an outer variable, lowering must fail closed (no phi support)
-        let py = "\
+        // Pure scalar single-sided `if x < 0: r = 0 - x` now lowers via branchless `MetalOp::Select`!
+        let py_pure = "\
 def maybe_neg(x: int) -> int:
     r: int = x
     if x < 0:
         r = 0 - x
     return r
 ";
-        let poly = axon_polyglot::parse_python("maybe_neg", py).expect("parse python");
-        let res = lower_poly_to_metal(&poly, TargetArch::X86_64, None);
-        assert!(res.is_err(), "If-branch mutation of outer variable must fail closed");
+        let poly_pure = axon_polyglot::parse_python("maybe_neg", py_pure).expect("parse python");
+        let (mm_pure, _) = lower_poly_to_metal(&poly_pure, TargetArch::X86_64, None)
+            .expect("pure scalar if-mutation lowers via branchless Select");
+        assert!(
+            mm_pure.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::Select { .. })),
+            "maybe_neg must emit MetalOp::Select"
+        );
+        assert!(crate::verify::verify_module(&mm_pure, None, false).passed);
+        assert!(crate::emit::emit_metal_x86_64(&mm_pure, None).is_ok());
+
+        // Nested/non-pure if-branch mutation (cannot use speculative Select) must STILL fail closed (no phi).
+        let py_nested = "\
+def nested_mut(x: int) -> int:
+    r: int = x
+    if x < 0:
+        if x < -10:
+            r = 0 - x
+    return r
+";
+        let poly_nested = axon_polyglot::parse_python("nested_mut", py_nested).expect("parse python");
+        let res = lower_poly_to_metal(&poly_nested, TargetArch::X86_64, None);
+        assert!(res.is_err(), "Non-pure nested if-branch mutation must fail closed");
         let err_msg = format!("{}", res.unwrap_err());
         assert!(err_msg.contains("phi"), "error must mention phi support, got: {err_msg}");
     }
@@ -1716,5 +1902,192 @@ def shr_const(x: int) -> int:
         assert!(
             f_divs.iter().all(|(_, ty)| matches!(ty, Some(MetalType::Scalar(ScalarType::F64)))),
             "f64 / 7 Div node keeps F64 type (no I64-typed Div over F64 operands)");
+    }
+
+    #[test]
+    fn test_if_pure_branch_select_merge_and_fail_closed() {
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp};
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module;
+
+        // 1. Two-sided pure `if a > b { best = a; } else { best = b; }` -> branchless Select + x86_64 emit
+        let f_max = PolyFunction {
+            name: "max_i64".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("a", PolyType::I64), Param::new("b", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "best".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    },
+                    then_body: vec![Stmt::Assign { name: "best".into(), value: Expr::Var { name: "a".into() } }],
+                    else_body: vec![Stmt::Assign { name: "best".into(), value: Expr::Var { name: "b".into() } }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "best".into() }) },
+            ],
+        };
+        let pm_max = PolyModule { name: "m_max".into(), functions: vec![f_max], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_max, _) = lower_poly_to_metal(&pm_max, TargetArch::X86_64, None).expect("max_i64 must lower via Select");
+        assert!(mm_max.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::Select { .. })), "expected MetalOp::Select");
+        let v_max = verify_module(&mm_max, None, false);
+        assert!(v_max.passed, "verify_module failed on Select max_i64: {:?}", v_max.diagnostics);
+        let em_max = emit_metal_x86_64(&mm_max, None).expect("emit_metal_x86_64 must succeed for Select max_i64");
+        assert!(!em_max.binary_sha256.is_empty());
+
+        // 2. Single-sided `if i > 1 { acc = acc + i; }` inside an unrolled ForRange(0..4)
+        let f_loop = PolyFunction {
+            name: "sum_gt1".into(),
+            source_lang: SourceLang::C,
+            params: vec![],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::IntLit { value: 4 },
+                    step: None,
+                    body: vec![Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var { name: "i".into() }),
+                            rhs: Box::new(Expr::IntLit { value: 1 }),
+                        },
+                        then_body: vec![Stmt::Assign {
+                            name: "acc".into(),
+                            value: Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var { name: "acc".into() }),
+                                rhs: Box::new(Expr::Var { name: "i".into() }),
+                            },
+                        }],
+                        else_body: vec![],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let pm_loop = PolyModule { name: "m_loop".into(), functions: vec![f_loop], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_loop, _) = lower_poly_to_metal(&pm_loop, TargetArch::X86_64, None).expect("unrolled ForRange+If must lower via Select");
+        let sel_count = mm_loop.kernels[0].body.iter().filter(|n| matches!(n.op, MetalOp::Select { .. })).count();
+        assert_eq!(sel_count, 4, "expected 4 Select merges across 4 unrolled iterations");
+        assert!(verify_module(&mm_loop, None, false).passed);
+        assert!(emit_metal_x86_64(&mm_loop, None).is_ok());
+
+        // 3. Fail-closed: memory Index load inside `if` branch MUST NOT speculatively Select-merge
+        let f_load = PolyFunction {
+            name: "guarded_load".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("arr", PolyType::PtrI64),
+                Param::new("ok", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::Var { name: "ok".into() },
+                    then_body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::Index {
+                            base: Box::new(Expr::Var { name: "arr".into() }),
+                            index: Box::new(Expr::IntLit { value: 0 }),
+                        },
+                    }],
+                    else_body: vec![],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let pm_load = PolyModule { name: "m_load".into(), functions: vec![f_load], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_load, TargetArch::X86_64, None).is_err(),
+            "guarded memory load in if-mutation must fail closed (never speculate loads)"
+        );
+
+        // 4. Fail-closed: unproven non-constant divisor inside `if` branch MUST NOT speculate
+        let f_div = PolyFunction {
+            name: "guarded_div".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("a", PolyType::I64), Param::new("b", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Ne,
+                        lhs: Box::new(Expr::Var { name: "b".into() }),
+                        rhs: Box::new(Expr::IntLit { value: 0 }),
+                    },
+                    then_body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Div,
+                            lhs: Box::new(Expr::Var { name: "a".into() }),
+                            rhs: Box::new(Expr::Var { name: "b".into() }),
+                        },
+                    }],
+                    else_body: vec![],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let pm_div = PolyModule { name: "m_div".into(), functions: vec![f_div], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_div, TargetArch::X86_64, None).is_err(),
+            "guarded unproven division in if-mutation must fail closed (V9)"
+        );
+
+        // 5. UnaryOp::Not on scalar integer -> Cmp(Eq, x, 0) + Select + verify_module + x86_64 emit
+        let f_not = PolyFunction {
+            name: "not_select".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![
+                Param::new("flag", PolyType::I64),
+                Param::new("a", PolyType::I64),
+                Param::new("b", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::Return {
+                    value: Some(Expr::Select {
+                        cond: Box::new(Expr::UnaryOp {
+                            op: UnaryOp::Not,
+                            expr: Box::new(Expr::Var { name: "flag".into() }),
+                        }),
+                        then_expr: Box::new(Expr::Var { name: "a".into() }),
+                        else_expr: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                },
+            ],
+        };
+        let pm_not = PolyModule { name: "m_not".into(), functions: vec![f_not], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_not, _) = lower_poly_to_metal(&pm_not, TargetArch::X86_64, None).expect("UnaryOp::Not must lower");
+        assert!(verify_module(&mm_not, None, false).passed);
+        assert!(emit_metal_x86_64(&mm_not, None).is_ok());
     }
 }
