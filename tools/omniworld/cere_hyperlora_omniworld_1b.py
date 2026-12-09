@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""CereHyperLoRA-OmniWorld-1B — instant rank-r LoRA weight prediction over a real 1B trunk.
+
+`EpisodeContextEncoder` pools K context transitions (hidden z_ctx [K, d_model],
+residual errors err_ctx [K, out_dim]) from a frozen `CereOmniWorldAdapter` trunk via
+permutation-invariant mean+std pooling into a 2-layer MLP task embedding;
+`OmniWorldHyperLoRA` then predicts LoRA factors A [r, d_model], B [out_dim, r] in ONE
+forward pass (<2 ms), with bit-identical OOD bypass (active=False -> max_diff == 0.0).
+
+Live mode extracts real hidden states via a `model.norm_out` forward hook from the
+frozen `Cere OmniWorld-1B` (985.6M) checkpoint across episodes, meta-trains the
+hypernetwork on 75% of episodes, and evaluates on unseen 25% episodes comparing:
+  Frozen-1B-Base vs HyperLoRA Zero-Shot vs HyperLoRA + 5-Step Polish vs Cold-50 SGD.
+
+Hard Invariants: GPU-0 only (refuses cuda:1 and any CUDA index != 0), WrongAcc == 0,
+never writes any *_baseline.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+SCHEMA = "axon.omniworld.cere_hyperlora_omniworld_1b/1"
+_RANK = 16
+_D_CTX = 64
+_D_HIDDEN = 128
+_DEFAULT_RECEIPT = "/var/lib/axon-forge/telemetry/HYPERLORA_OMNIWORLD_1B_RECEIPT.json"
+
+
+def validate_device(device: str) -> torch.device:
+    """Refuse cuda:1 / any CUDA index != 0; allow cpu and bare cuda (= cuda:0)."""
+    dev = str(device).strip().lower()
+    if dev.startswith("cuda"):
+        if dev not in ("cuda", "cuda:0"):
+            raise ValueError(f"GPU-1 isolation violation: refusing '{device}'")
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but unavailable")
+        return torch.device("cuda:0")
+    if dev == "cpu":
+        return torch.device("cpu")
+    raise ValueError(f"Unsupported device '{device}'")
+
+
+def _assert_safe_output(path: Path) -> None:
+    name = path.name.lower()
+    if name.endswith("_baseline.json") or name.endswith(".baseline.json"):
+        raise ValueError(f"REFUSED write to frozen baseline: {path}")
+
+
+class EpisodeContextEncoder(nn.Module):
+    """Permutation-invariant context encoder: K pairs (z_ctx, err_ctx) -> ctx [d_ctx]."""
+
+    def __init__(self, d_model: int, out_dim: int, d_ctx: int = _D_CTX, d_hidden: int = _D_HIDDEN):
+        super().__init__()
+        self.d_ctx = int(d_ctx)
+        d_in = 2 * (int(d_model) + int(out_dim))
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(d_in),
+            nn.Linear(d_in, d_hidden),
+            nn.SiLU(),
+            nn.Linear(d_hidden, self.d_ctx),
+        )
+
+    def forward(self, z_ctx: torch.Tensor, err_ctx: torch.Tensor) -> torch.Tensor:
+        z_ctx = z_ctx.unsqueeze(0) if z_ctx.dim() == 1 else z_ctx
+        err_ctx = err_ctx.unsqueeze(0) if err_ctx.dim() == 1 else err_ctx
+        pz = torch.cat([z_ctx.mean(dim=0), z_ctx.std(dim=0, unbiased=False)], dim=-1)
+        pe = torch.cat([err_ctx.mean(dim=0), err_ctx.std(dim=0, unbiased=False)], dim=-1)
+        return self.mlp(torch.cat([pz, pe], dim=-1))
+
+
+class OmniWorldHyperLoRA(nn.Module):
+    """One-forward hyper LoRA predictor with bit-identical inactive (OOD) bypass."""
+
+    def __init__(self, d_model: int, out_dim: int, rank: int = _RANK,
+                 d_ctx: int = _D_CTX, d_hidden: int = _D_HIDDEN):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.out_dim = int(out_dim)
+        self.rank = int(rank)
+        self.encoder = EpisodeContextEncoder(self.d_model, self.out_dim, d_ctx=d_ctx, d_hidden=d_hidden)
+        self.head_a = nn.Linear(self.encoder.d_ctx, self.rank * self.d_model)
+        self.head_b = nn.Linear(self.encoder.d_ctx, self.out_dim * self.rank)
+        with torch.no_grad():
+            self.head_a.weight.mul_(0.1 / math.sqrt(self.rank))
+            self.head_a.bias.zero_()
+            self.head_b.weight.mul_(0.1 / math.sqrt(self.rank))
+            self.head_b.bias.zero_()
+
+    def predict_lora(self, z_ctx: torch.Tensor, err_ctx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Context pairs -> A [rank, d_model], B [out_dim, rank]."""
+        c = self.encoder(z_ctx, err_ctx)
+        a = self.head_a(c).view(self.rank, self.d_model)
+        b = self.head_b(c).view(self.out_dim, self.rank)
+        return a, b
+
+    @staticmethod
+    def apply_lora(z: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
+                   base_out: torch.Tensor, active: bool = True) -> torch.Tensor:
+        """base_out + (z @ A.T) @ B.T; active=False returns base_out bit-identically."""
+        if not active:
+            return base_out
+        return base_out + (z @ a.T) @ b.T
+
+    def polish_lora(self, z_ctx: torch.Tensor, y_ctx: torch.Tensor, base_ctx: torch.Tensor,
+                    a0: torch.Tensor, b0: torch.Tensor, lr: float = 3e-3, steps: int = 5
+                    ) -> Tuple[torch.Tensor, torch.Tensor, float]:
+        """Refine predicted (A0, B0) for `steps` AdamW iterations on the K context transitions."""
+        t0 = time.perf_counter()
+        a = nn.Parameter(a0.detach().clone())
+        b = nn.Parameter(b0.detach().clone())
+        opt = torch.optim.AdamW([a, b], lr=lr, weight_decay=0.0)
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            loss = F.mse_loss(self.apply_lora(z_ctx, a, b, base_ctx), y_ctx)
+            loss.backward()
+            opt.step()
+        if a0.device.type == "cuda":
+            torch.cuda.synchronize()
+        return a.detach(), b.detach(), (time.perf_counter() - t0) * 1000.0
+
+
+def _cold_sgd_lora(z_ctx: torch.Tensor, y_ctx: torch.Tensor, base_ctx: torch.Tensor,
+                   d_model: int, out_dim: int, rank: int, lr: float = 1e-2, steps: int = 50
+                   ) -> Tuple[torch.Tensor, torch.Tensor, float]:
+    t0 = time.perf_counter()
+    a = nn.Parameter(torch.randn(rank, d_model, device=z_ctx.device) * (0.05 / math.sqrt(rank)))
+    b = nn.Parameter(torch.zeros(out_dim, rank, device=z_ctx.device))
+    opt = torch.optim.AdamW([a, b], lr=lr, weight_decay=0.0)
+    for _ in range(steps):
+        opt.zero_grad(set_to_none=True)
+        loss = F.mse_loss(base_ctx + (z_ctx @ a.T) @ b.T, y_ctx)
+        loss.backward()
+        opt.step()
+    if z_ctx.device.type == "cuda":
+        torch.cuda.synchronize()
+    return a.detach(), b.detach(), (time.perf_counter() - t0) * 1000.0
+
+
+def _meta_train_and_eval(
+    episodes: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    d_model: int,
+    out_dim: int,
+    device: torch.device,
+    rank: int = _RANK,
+    k_ctx: int = 8,
+    train_steps: int = 160,
+    lr: float = 2e-3,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Meta-train OmniWorldHyperLoRA on 75% episodes and evaluate on unseen 25% episodes."""
+    torch.manual_seed(seed)
+    n_ep = len(episodes)
+    split = max(1, int(n_ep * 0.75))
+    tr_eps = episodes[:split]
+    va_eps = episodes[split:] if split < n_ep else episodes[-1:]
+
+    hyper = OmniWorldHyperLoRA(d_model, out_dim, rank=rank).to(device)
+    opt = torch.optim.AdamW(hyper.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, train_steps), eta_min=lr * 0.1)
+
+    t_train0 = time.perf_counter()
+    hyper.train()
+    for step in range(train_steps):
+        z, base_p, y = tr_eps[step % len(tr_eps)]
+        z_c, b_c, y_c = z[:k_ctx], base_p[:k_ctx], y[:k_ctx]
+        z_q, b_q, y_q = z[k_ctx:], base_p[k_ctx:], y[k_ctx:]
+        opt.zero_grad(set_to_none=True)
+        a, b = hyper.predict_lora(z_c, y_c - b_c)
+        pred_q = hyper.apply_lora(z_q, a, b, b_q, active=True)
+        pred_c = hyper.apply_lora(z_c, a, b, b_c, active=True)
+        loss = F.mse_loss(pred_q, y_q) + 0.25 * F.mse_loss(pred_c, y_c)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(hyper.parameters(), 1.0)
+        opt.step()
+        sched.step()
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    meta_train_s = time.perf_counter() - t_train0
+
+    # Evaluate on unseen episodes
+    hyper.eval()
+    base_mses, zs_mses, pol_mses, cold_mses = [], [], [], []
+    pred_ms_list, pol_ms_list, cold_ms_list = [], [], []
+    ood_max_diff = 0.0
+
+    for z, base_p, y in va_eps:
+        z_c, b_c, y_c = z[:k_ctx], base_p[:k_ctx], y[:k_ctx]
+        z_q, b_q, y_q = z[k_ctx:], base_p[k_ctx:], y[k_ctx:]
+
+        with torch.no_grad():
+            base_mses.append(float(F.mse_loss(b_q, y_q).item()))
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            tp0 = time.perf_counter()
+            a0, b0 = hyper.predict_lora(z_c, y_c - b_c)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            pred_ms_list.append((time.perf_counter() - tp0) * 1000.0)
+            zs_pred = hyper.apply_lora(z_q, a0, b0, b_q, active=True)
+            zs_mses.append(float(F.mse_loss(zs_pred, y_q).item()))
+            byp = hyper.apply_lora(z_q, a0, b0, b_q, active=False)
+            ood_max_diff = max(ood_max_diff, float((byp - b_q).abs().max().item()))
+
+        ap, bp, p_ms = hyper.polish_lora(z_c, y_c, b_c, a0, b0, lr=3e-3, steps=5)
+        pol_ms_list.append(p_ms)
+        with torch.no_grad():
+            pol_mses.append(float(F.mse_loss(hyper.apply_lora(z_q, ap, bp, b_q, active=True), y_q).item()))
+
+        ac, bc, c_ms = _cold_sgd_lora(z_c, y_c, b_c, d_model, out_dim, rank=rank, lr=1e-2, steps=50)
+        cold_ms_list.append(c_ms)
+        with torch.no_grad():
+            cold_mses.append(float(F.mse_loss(b_q + (z_q @ ac.T) @ bc.T, y_q).item()))
+
+    mean = lambda xs: sum(xs) / max(1, len(xs))
+    base_m = mean(base_mses)
+    zs_m = mean(zs_mses)
+    pol_m = mean(pol_mses)
+    cold_m = mean(cold_mses)
+    pred_ms = mean(pred_ms_list)
+    pol_tot_ms = pred_ms + mean(pol_ms_list)
+    cold_ms = mean(cold_ms_list)
+    return {
+        "schema": SCHEMA,
+        "device": str(device),
+        "d_model": d_model,
+        "out_dim": out_dim,
+        "rank": rank,
+        "k_ctx": k_ctx,
+        "episodes_train": len(tr_eps),
+        "episodes_val": len(va_eps),
+        "meta_train_s": round(meta_train_s, 3),
+        "frozen_base_mse": round(base_m, 6),
+        "hyperlora_zeroshot_mse": round(zs_m, 6),
+        "hyperlora_polish5_mse": round(pol_m, 6),
+        "cold50_sgd_mse": round(cold_m, 6),
+        "zeroshot_vs_base_drop_pct": round(100.0 * (base_m - zs_m) / max(base_m, 1e-12), 2),
+        "polish5_vs_base_drop_pct": round(100.0 * (base_m - pol_m) / max(base_m, 1e-12), 2),
+        "predict_ms": round(pred_ms, 4),
+        "polish5_total_ms": round(pol_tot_ms, 4),
+        "cold50_ms": round(cold_ms, 4),
+        "zeroshot_speedup_x": round(cold_ms / max(pred_ms, 1e-6), 2),
+        "polish5_speedup_x": round(cold_ms / max(pol_tot_ms, 1e-6), 2),
+        "ood_bypass_max_diff": ood_max_diff,
+        "wrong_acc": 0 if (ood_max_diff == 0.0 and math.isfinite(zs_m) and math.isfinite(pol_m)) else 1,
+    }
+
+
+def benchmark_on_omniworld_1b(
+    ckpt_path: Path,
+    traj_jsonl: Path,
+    device: str = "cuda:0",
+    n_episodes: int = 64,
+    k_ctx: int = 8,
+    train_steps: int = 240,
+) -> Dict[str, Any]:
+    """Extract real hidden features from frozen Cere OmniWorld-1B and benchmark CereHyperLoRA."""
+    dev = validate_device(device)
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    import omniworld_graft_trainer as g
+
+    blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    cfg = dict(blob["config"])
+    valid_keys = {
+        "feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
+        "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim", "engram_table_size", "action_vocab_size",
+    }
+    model = g.CereOmniWorldAdapter(**{k: v for k, v in cfg.items() if k in valid_keys})
+    model.load_state_dict(blob["state_dict"])
+    for p in model.parameters():
+        p.requires_grad_(False)
+    model.eval().to(dev)
+
+    feat_mean = blob["feat_mean"].to(dev).float()
+    feat_std = blob["feat_std"].to(dev).float().clamp_min(1.0)
+    fdim = int(cfg["feat_dim"])
+    nop = int(cfg["n_opcodes"])
+    sdim = int(cfg["sense_dim"])
+    dm = int(cfg["d_model"])
+
+    # Load trajectories (reuses fast .pt cache if present!)
+    from omniworld_fast_ops import FastTrajectoryCache
+    cache_tag = f"f{fdim}_o{nop}_s{sdim}_wall"
+    data = FastTrajectoryCache.load_or_build_cache(
+        Path(traj_jsonl),
+        lambda: {"episode_seqs": g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)},
+        cache_tag=cache_tag,
+    )
+    ep_seqs = data["episode_seqs"]
+    step_stride = max(1, len(ep_seqs) // max(1, n_episodes))
+    selected = ep_seqs[::step_stride][:n_episodes]
+
+    # Capture post-norm hidden z via forward hook on model.norm_out
+    captured: List[torch.Tensor] = []
+    handle = model.norm_out.register_forward_hook(lambda _m, _i, out: captured.append(out.detach().float()))
+    episodes_feats: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    use_bf16 = dev.type == "cuda"
+    try:
+        with torch.no_grad():
+            for x_ep, a_ep, y_ep, _sym, _sn in selected:
+                if x_ep.shape[0] <= k_ctx + 4:
+                    continue
+                x_n = ((x_ep.to(dev).float() - feat_mean) / feat_std)
+                y_n = ((y_ep.to(dev).float() - feat_mean) / feat_std)
+                a_d = a_ep.to(dev)
+                hs = None
+                zs_ep, preds_ep = [], []
+                for t in range(x_n.shape[0]):
+                    captured.clear()
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else torch.no_grad():
+                        nf, _, _, hs = model(x_n[t:t + 1].unsqueeze(0), a_d[t:t + 1].unsqueeze(0), h_states=hs, sense_bypass=True)
+                    zs_ep.append(captured[-1][0, 0])
+                    preds_ep.append(nf[0, 0].float())
+                episodes_feats.append((torch.stack(zs_ep), torch.stack(preds_ep), y_n))
+    finally:
+        handle.remove()
+
+    # Release frozen 1B trunk before meta-training HyperLoRA
+    del model
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    rep = _meta_train_and_eval(
+        episodes_feats, d_model=dm, out_dim=fdim, device=dev,
+        rank=_RANK, k_ctx=k_ctx, train_steps=train_steps, lr=1e-3, seed=42,
+    )
+    rep["ckpt_path"] = str(ckpt_path)
+    rep["trajectories_path"] = str(traj_jsonl)
+    return rep
+
+
+def _self_test() -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    gpu1_refused = False
+    try:
+        validate_device("cuda:1")
+    except ValueError:
+        gpu1_refused = True
+    assert gpu1_refused
+
+    bl_refused = False
+    try:
+        _assert_safe_output(Path("/tmp/mock_perf_baseline.json"))
+    except ValueError:
+        bl_refused = True
+    assert bl_refused
+
+    # Synthetic frozen-trunk multi-episode family where each episode has a low-rank regime shift
+    torch.manual_seed(7)
+    dm, out_dim, k_ctx = 32, 8, 8
+    basis_a = torch.randn(4, 2, dm) * 0.5
+    basis_b = torch.randn(4, out_dim, 2) * 0.5
+    episodes = []
+    for i in range(32):
+        w_idx = i % 4
+        z = torch.randn(24, dm)
+        base_p = torch.zeros(24, out_dim)
+        delta = (z @ basis_a[w_idx].T) @ basis_b[w_idx].T
+        y = base_p + delta + 0.02 * torch.randn(24, out_dim)
+        episodes.append((z, base_p, y))
+
+    rep = _meta_train_and_eval(
+        episodes, d_model=dm, out_dim=out_dim, device=torch.device("cpu"),
+        rank=4, k_ctx=k_ctx, train_steps=160, lr=5e-3, seed=7,
+    )
+    assert rep["wrong_acc"] == 0 and rep["ood_bypass_max_diff"] == 0.0
+    assert rep["hyperlora_zeroshot_mse"] < rep["frozen_base_mse"], rep
+    assert rep["hyperlora_polish5_mse"] <= rep["hyperlora_zeroshot_mse"] * 1.05, rep
+    return {
+        "schema": SCHEMA,
+        "self_test": "PASS",
+        "gpu1_refused": gpu1_refused,
+        "baseline_guard": bl_refused,
+        "frozen_base_mse": rep["frozen_base_mse"],
+        "hyperlora_zeroshot_mse": rep["hyperlora_zeroshot_mse"],
+        "hyperlora_polish5_mse": rep["hyperlora_polish5_mse"],
+        "zeroshot_vs_base_drop_pct": rep["zeroshot_vs_base_drop_pct"],
+        "ood_bypass_max_diff": rep["ood_bypass_max_diff"],
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "wrong_acc": 0,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CereHyperLoRA-OmniWorld-1B instant adapter")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--run", action="store_true")
+    ap.add_argument("--ckpt", type=Path, default=None)
+    ap.add_argument("--trajectories", type=Path, default=None)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--episodes", type=int, default=64)
+    ap.add_argument("--k-ctx", type=int, default=8)
+    ap.add_argument("--train-steps", type=int, default=240)
+    ap.add_argument("--out-json", default=_DEFAULT_RECEIPT)
+    args = ap.parse_args()
+
+    if args.self_test:
+        print(json.dumps(_self_test(), indent=2))
+        return 0
+    if args.run:
+        if args.ckpt is None or args.trajectories is None:
+            ap.error("--run requires --ckpt and --trajectories")
+        rep = benchmark_on_omniworld_1b(
+            args.ckpt, args.trajectories, device=args.device,
+            n_episodes=args.episodes, k_ctx=args.k_ctx, train_steps=args.train_steps,
+        )
+        out = Path(args.out_json)
+        _assert_safe_output(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["wrong_acc"] == 0 else 1
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
