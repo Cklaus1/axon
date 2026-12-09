@@ -389,6 +389,56 @@ def _draft_top1_prob(logits_1d: Any) -> float:
     return float(torch.exp(x.max() - torch.logsumexp(x, dim=-1)).item())
 
 
+def _capture_static_drafter_graph(
+    drafter: Any,
+    d_kv: Any,
+    dev: Any,
+) -> dict[str, Any] | None:
+    """Capture `drafter.forward_step_static_pos` into a `torch.cuda.CUDAGraph` for ultra-low-latency
+    1-token autoregressive drafting. Returns `None` on non-CUDA devices, a drafter without
+    `forward_step_static_pos`, a missing/empty KV cache, or ANY capture failure (safe fallback to
+    the eager/compiled `kv_fast_fn` path).
+    """
+    import torch
+
+    if dev.type != "cuda":
+        return None
+    if not hasattr(drafter, "forward_step_static_pos"):
+        return None
+    if d_kv is None:
+        return None
+    if getattr(getattr(drafter, "cfg", None), "use_engram", False):
+        return None
+    try:
+        k_bufs = [kb for kb, _, _ in d_kv]
+        v_bufs = [vb for _, vb, _ in d_kv]
+        cap = int(k_bufs[0].shape[2])
+        cg_tok = torch.zeros((1, 1), dtype=torch.long, device=dev)
+        cg_pos = torch.zeros((1,), dtype=torch.long, device=dev)
+        cg_arange = torch.arange(cap, dtype=torch.long, device=dev)
+        # Warmup on a side stream (capture-legal: allocator/streams settled before capture starts).
+        s = torch.cuda.Stream(device=dev)
+        s.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                _wl = drafter.forward_step_static_pos(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+        torch.cuda.synchronize(dev)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            cg_logits = drafter.forward_step_static_pos(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+            cg_next = cg_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+    except Exception:
+        return None
+    return {
+        "graph": g,
+        "tok": cg_tok,
+        "pos": cg_pos,
+        "logits": cg_logits,
+        "next_tok": cg_next,
+        "cap": cap,
+    }
+
+
 def _should_continue_draft(
     n_drafted: int,
     p_top1: float,
@@ -427,6 +477,7 @@ def run_spec_decode_benchmark(
     stop_prob: float = 0.45,
     extend_prob: float = 0.78,
     native_recurrent_crop: bool = False,
+    cuda_graph_drafter: bool = False,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
     import torch
@@ -486,6 +537,9 @@ def run_spec_decode_benchmark(
         except Exception:
             kv_compiled_ok = False
 
+    # Per-prompt CUDA-graph drafter state (captured once per prompt inside `_spec_decode`; None = fallback).
+    cg_state: dict[str, Any] = {"active": False}
+
     @torch.no_grad()
     def _greedy_baseline(input_ids: Any, n_new: int) -> tuple[Any, float]:
         ids = input_ids.clone()
@@ -532,6 +586,11 @@ def run_spec_decode_benchmark(
         )
         d_cached_len = 0
         can_d_kv = d_kv is not None
+        cg: dict[str, Any] | None = None
+        if cuda_graph_drafter and can_d_kv and d_kv is not None:
+            # Capture `forward_step_static_pos` into a CUDA graph once per prompt; `None` on any
+            # failure safely falls back to the eager/compiled `kv_fast_fn` draft loop below.
+            cg = _capture_static_drafter_graph(drafter, d_kv, dev)
         t0 = time.perf_counter()
         draft_events: list[tuple[Any, Any]] = []
         if native_recurrent_crop and use_kv_verify and ids.shape[1] < target_len:
@@ -595,7 +654,41 @@ def run_spec_decode_benchmark(
                 dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 drafted_t.append(dt)
                 draft_kv = d_kv
-                if not adaptive_k:
+                cur_pos = ids.shape[1]
+                # CUDA-graph 1-token autoregressive drafting: only for subsequent draft steps while
+                # every slot stays inside the captured KV buffer capacity; otherwise the exact
+                # existing kv_fast_fn loop runs untouched. Each loop replays the graph once per
+                # draft token, with the identical `cur_k` / adaptive-gate structure as the eager
+                # loops below (never an extra unconditional token).
+                if cg is not None and (cur_pos + cur_k_max) <= cg["cap"]:
+                    cg_state["active"] = True
+                    if not adaptive_k:
+                        for _ in range(cur_k - 1):
+                            cg["tok"].copy_(dt)
+                            cg["pos"].fill_(cur_pos)
+                            cg["graph"].replay()
+                            cur_pos += 1
+                            dt = cg["next_tok"].clone()
+                            drafted_t.append(dt)
+                    else:
+                        # Mirror the eager adaptive path: the first gate decision reads the
+                        # first-drafted token's logits (`d_logits`); subsequent decisions read
+                        # the last replay's captured logits.
+                        last_logits = d_logits
+                        for _ in range(cur_k_max - 1):
+                            if len(drafted_t) >= cur_k_max:
+                                break
+                            p_top1 = _draft_top1_prob(last_logits[0, -1, :])
+                            if not _should_continue_draft(len(drafted_t), p_top1, cur_k, cur_k_max, stop_prob, extend_prob):
+                                break
+                            cg["tok"].copy_(dt)
+                            cg["pos"].fill_(cur_pos)
+                            cg["graph"].replay()
+                            cur_pos += 1
+                            dt = cg["next_tok"].clone()
+                            drafted_t.append(dt)
+                            last_logits = cg["logits"]
+                elif not adaptive_k:
                     for _ in range(cur_k - 1):
                         d_logits, draft_kv = kv_fast_fn(dt, past_kv=draft_kv)
                         dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
@@ -882,6 +975,8 @@ def run_spec_decode_benchmark(
         "extend_prob": float(extend_prob),
         "mean_drafted_per_round": round(total_drafted / max(rounds_done, 1), 3),
         "native_recurrent_crop": bool(native_recurrent_crop),
+        "cuda_graph_drafter": bool(cuda_graph_drafter),
+        "cuda_graph_active": bool(cg_state["active"]),
         "rows": rows,
     }
     if report["wrong_acc"] == 0:
@@ -1249,6 +1344,30 @@ class _SelfTest(unittest.TestCase):
         self.assertFalse(_should_continue_draft(4, 0.60, 4, 10, 0.45, 0.78))
         self.assertTrue(_should_continue_draft(4, 0.80, 4, 10, 0.45, 0.78))
 
+    def test_capture_static_drafter_graph_cpu_refusal(self) -> None:
+        """CUDA-graph drafter capture: CPU devices (and unsupported drafters) refuse cleanly with None."""
+        import torch
+
+        # Non-CUDA device: clean None refusal, never touches the drafter or raises.
+        self.assertIsNone(_capture_static_drafter_graph(object(), [], torch.device("cpu")))
+
+        # A CUDA-capable drafter with a real KV cache still refuses cleanly on CPU (dev.type != 'cuda').
+        class _FakeDrafter:
+            cfg = type("Cfg", (), {"use_engram": False})()
+
+            def forward_step_static_pos(self, tok: Any, pos: Any, k_bufs: Any, v_bufs: Any, arange: Any) -> Any:
+                raise AssertionError("capture must never run on CPU")
+
+        class _FakeKB:
+            shape = (1, 4, 8)
+
+        d_kv = [(_FakeKB(), _FakeKB(), 0)]
+        self.assertIsNone(_capture_static_drafter_graph(_FakeDrafter(), d_kv, torch.device("cpu")))
+
+        # Missing drafter hook / missing KV cache: clean None refusals on CPU too.
+        self.assertIsNone(_capture_static_drafter_graph(object(), d_kv, torch.device("cpu")))
+        self.assertIsNone(_capture_static_drafter_graph(_FakeDrafter(), None, torch.device("cpu")))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GPU 0 Speculative Decoding Parity & Throughput Benchmarker")
@@ -1272,6 +1391,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-prob", type=float, default=0.45, help="Early-stop threshold when uncertain (n_drafted < cur_k)")
     ap.add_argument("--extend-prob", type=float, default=0.78, help="Extend-beyond-k threshold when highly confident (n_drafted >= cur_k)")
     ap.add_argument("--native-recurrent-crop", action="store_true", help="Use native Qwen3.5/Hybrid recurrent-state recording + zero-replay crop path")
+    ap.add_argument("--cuda-graph-drafter", action="store_true", help="Capture the drafter's forward_step_static_pos into a CUDA graph for ultra-low-latency 1-token drafting")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -1292,6 +1412,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_prob=args.stop_prob,
         extend_prob=args.extend_prob,
         native_recurrent_crop=args.native_recurrent_crop,
+        cuda_graph_drafter=args.cuda_graph_drafter,
     )
     print(json.dumps(rep, indent=2))
     return 0 if rep["wrong_acc"] == 0 else 2
