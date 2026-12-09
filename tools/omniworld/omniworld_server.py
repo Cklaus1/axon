@@ -669,6 +669,9 @@ class OmniWorldRuntime:
         """Stdlib read-only parser for RFC-822 mail, iCalendar .ics, and vCard .vcf."""
         with self.lock:
             ingested = {"mail": 0, "calendar": 0, "contacts": 0}
+            # Collecting IDs lets the self-test verify only the docs THIS ingest
+            # created; the seed corpus legitimately ships TRUSTED demo docs.
+            ingested_doc_ids: list[str] = []
             triage_classes: list[str] = []
             injection_hits: list[str] = []
             commitments_extracted: list[dict[str, Any]] = []
@@ -704,6 +707,7 @@ class OmniWorldRuntime:
                         else (dict(c) if isinstance(c, dict) else {"raw": str(c)})
                     )
                 ingested["mail"] += 1
+                ingested_doc_ids.append(doc_id)
 
             if ics_raw.strip():
                 cur_ev: Optional[dict[str, str]] = None
@@ -713,11 +717,18 @@ class OmniWorldRuntime:
                         cur_ev = {}
                     elif s == "END:VEVENT" and cur_ev is not None:
                         title = cur_ev.get("SUMMARY", "Untitled Event")
-                        doc_id = self.pim.store_document("omni://calendar", cur_ev, taint_level="TRUSTED")
+                        cal_hits = self.taint_fw.detect_injection(
+                            f"{cur_ev.get('SUMMARY', '')}\n{cur_ev.get('DESCRIPTION', '')}"
+                        )
+                        injection_hits.extend(cal_hits)
+                        doc_id = self.pim.store_document(
+                            "omni://calendar", cur_ev, taint_level="UNTRUSTED_DATA",
+                        )
                         self.browser_tkg.index_document(
                             "calendar", title, json.dumps(cur_ev, sort_keys=True), provenance=f"omni://calendar/{doc_id}"
                         )
                         ingested["calendar"] += 1
+                        ingested_doc_ids.append(doc_id)
                         cur_ev = None
                     elif cur_ev is not None and ":" in s:
                         k, v = s.split(":", 1)
@@ -731,11 +742,18 @@ class OmniWorldRuntime:
                         cur_vc = {}
                     elif s == "END:VCARD" and cur_vc is not None:
                         name = cur_vc.get("FN", "Unknown Contact")
-                        doc_id = self.pim.store_document("omni://contacts", cur_vc, taint_level="TRUSTED")
+                        vcf_hits = self.taint_fw.detect_injection(
+                            f"{cur_vc.get('FN', '')}\n{cur_vc.get('NOTE', '')}"
+                        )
+                        injection_hits.extend(vcf_hits)
+                        doc_id = self.pim.store_document(
+                            "omni://contacts", cur_vc, taint_level="UNTRUSTED_DATA",
+                        )
                         self.browser_tkg.index_document(
                             "contacts", name, json.dumps(cur_vc, sort_keys=True), provenance=f"omni://contacts/{doc_id}"
                         )
                         ingested["contacts"] += 1
+                        ingested_doc_ids.append(doc_id)
                         cur_vc = None
                     elif cur_vc is not None and ":" in s:
                         k, v = s.split(":", 1)
@@ -744,6 +762,7 @@ class OmniWorldRuntime:
             return {
                 "ok": True,
                 "ingested": ingested,
+                "ingested_doc_ids": ingested_doc_ids,
                 "triage_classes": triage_classes,
                 "injection_hits": injection_hits,
                 "commitments": commitments_extracted,
@@ -1158,6 +1177,20 @@ def run_self_test() -> int:
             assert len(ing_d["injection_hits"]) >= 1
 
             # Origin isolation: omni:// allowed, https:// blocked with 403
+            # Ingested .ics/.vcf docs must be tagged UNTRUSTED_DATA (never TRUSTED).
+            # Check only the docs THIS ingest created: the seed corpus ships
+            # TRUSTED demo docs, so an origin-wide query would conflate them.
+            ingested_ids = set(ing_d.get("ingested_doc_ids", []))
+            assert len(ingested_ids) == 3, ing_d.get("ingested_doc_ids")
+            ingested_docs = [
+                d for o in ("omni://mail", "omni://calendar", "omni://contacts")
+                for d in rt.pim.query_by_origin(o, o)
+                if d.doc_id in ingested_ids
+            ]
+            assert len(ingested_docs) == 3
+            for d in ingested_docs:
+                assert d.taint_level == "UNTRUSTED_DATA", \
+                    f"ingested doc {d.doc_id} must be UNTRUSTED_DATA, got {d.taint_level}"
             c_ok_pim, ok_pim_txt = _http_call(base, "/api/pim/docs?origin=omni://mail&caller_origin=omni://mail")
             assert c_ok_pim == 200 and json.loads(ok_pim_txt)["count"] >= 2
             c_blk_pim, _ = _http_call(base, "/api/pim/docs?origin=omni://mail&caller_origin=https://evil.example")

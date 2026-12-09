@@ -52,6 +52,7 @@ import argparse
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -402,7 +403,14 @@ class WorkerFamily:
         if not model_dir.is_dir():
             return {"present": False, "verified": False,
                     "reason": f"missing directory {model_dir.name}"}
-        info = inspect_safetensors_dir(model_dir)
+        try:
+            info = inspect_safetensors_dir(model_dir)
+        except (OSError, struct.error, ValueError, json.JSONDecodeError) as exc:
+            # Corrupt/truncated safetensors header must degrade cleanly, never
+            # raise unhandled (mirrors _run_live_probe's corrupt-header guard).
+            return {"present": True, "verified": False,
+                    "reason": f"corrupt safetensors header: {exc}",
+                    "error": str(exc)}
         legacy = info.get("legacy_weight_files", [])
         has_weights = info["tensor_count"] > 0 or bool(legacy)
         return {
@@ -527,17 +535,25 @@ class LiveSafetensorsGPU0Backend:
         # Use the first safetensors file (bounded: we only load one tensor)
         st_path = st_files[0]
 
-        # Parse the header to find the first tensor (stdlib, no torch needed)
+        # Parse the header to find the first tensor (stdlib, no torch needed).
+        # Truncated/corrupt files must degrade cleanly, never raise unhandled.
         import struct
-        with st_path.open("rb") as fh:
-            (header_len,) = struct.unpack("<Q", fh.read(8))
-            if header_len > 64 * 1024 * 1024:
-                return {
-                    "mode": "live_safetensors_header_too_large",
-                    "fallback_reason": "safetensors header exceeds 64 MiB limit",
-                    "ok": True,
-                }
-            header = json.loads(fh.read(header_len))
+        try:
+            with st_path.open("rb") as fh:
+                (header_len,) = struct.unpack("<Q", fh.read(8))
+                if header_len > 64 * 1024 * 1024:
+                    return {
+                        "mode": "live_safetensors_header_too_large",
+                        "fallback_reason": "safetensors header exceeds 64 MiB limit",
+                        "ok": True,
+                    }
+                header = json.loads(fh.read(header_len))
+        except (OSError, struct.error, ValueError, json.JSONDecodeError) as exc:
+            return {
+                "mode": "live_safetensors_corrupt_header",
+                "fallback_reason": f"corrupt safetensors header: {exc}",
+                "ok": True,
+            }
 
         # Pick the first non-metadata tensor
         tensor_name = None
@@ -1680,6 +1696,33 @@ class NasModelWorkersSelfTest(unittest.TestCase):
             self.assertTrue(result.ok, msg=str(result.error))
             self.assertEqual(result.payload.get("fallback_reason"), "nas_dir_missing")
             self.assertEqual(result.payload.get("mode"), "live_safetensors_nas_missing")
+
+    def test_live_probe_corrupt_safetensors_header_degrades_cleanly(self) -> None:
+        """dry_run=False with a truncated/corrupt model.safetensors file must
+        degrade cleanly (ok=True, mode='live_safetensors_corrupt_header') rather
+        than raising an unhandled exception on the malformed 8-byte header."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model_dir = root / "facebook--dinov2-large"
+            model_dir.mkdir(parents=True)
+            # Write a truncated 4-byte corrupt safetensors file (less than the
+            # 8 bytes struct.unpack('<Q', ...) requires -> struct.error).
+            (model_dir / "model.safetensors").write_bytes(b"\x00\x01\x02\x03")
+            # config.json so the manifest verification works.
+            (model_dir / "config.json").write_text('{"model_type": "dinov2"}')
+
+            hub = NASWorkerHub(
+                nas_root=root,
+                admission=GPU0VramAdmissionController(free_gib_probe=lambda: 80.0))
+
+            req = WorkerRequest(
+                family="", model_id="facebook/dinov2-large",
+                device="cpu", dry_run=False)
+            result = hub.dispatch(req)
+
+            self.assertTrue(result.ok, msg=str(result.error))
+            self.assertEqual(result.payload.get("mode"), "live_safetensors_corrupt_header")
+            self.assertIn("corrupt safetensors header", result.payload.get("fallback_reason", ""))
 
 
 def main(argv: list[str] | None = None) -> int:
