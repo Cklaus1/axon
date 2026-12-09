@@ -428,33 +428,43 @@ def _capture_static_drafter_graph(
                 step_fn = drafter.forward_step_static_pos
 
         # 3 warmup calls on the default stream (settles allocator / compile paths).
-        for _ in range(3):
-            _ = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
-        torch.cuda.synchronize(dev)
+        # no_grad: capture must NEVER build an autograd graph (captured buffers would be
+        # retained via grad_fn, inflating memory and breaking replay semantics).
+        with torch.no_grad():
+            for _ in range(3):
+                _ = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+            torch.cuda.synchronize(dev)
 
-        # Warmup on a side stream (capture-legal: allocator/streams settled before capture starts).
-        s = torch.cuda.Stream(device=dev)
-        s.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(s):
-            for _ in range(2):
-                _wl = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
-        torch.cuda.synchronize(dev)
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            cg_logits = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
-            cg_next = cg_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            # Warmup on a side stream (capture-legal: allocator/streams settled before capture starts).
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(s):
+                for _ in range(2):
+                    _wl = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+            torch.cuda.synchronize(dev)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                cg_logits = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+                cg_next = cg_logits[:, -1, :].argmax(dim=-1, keepdim=True)
 
-        # Zero k/v buffers so warmup/capture writes don't pollute real prompt KV state.
-        for kb in k_bufs:
-            kb.zero_()
-        for vb in v_bufs:
-            vb.zero_()
+            # Zero k/v buffers so warmup/capture writes don't pollute real prompt KV state.
+            for kb in k_bufs:
+                kb.zero_()
+            for vb in v_bufs:
+                vb.zero_()
     except Exception:
         return None
     return {
         "graph": g,
         "tok": cg_tok,
         "pos": cg_pos,
+        # Lifetime anchors: the captured CUDAGraph holds RAW device pointers to these
+        # buffers. Keeping them in the returned dict means Python NEVER garbage-collects
+        # them while replay() runs; if the caching allocator freed cg_arange after return,
+        # its memory could be reallocated/overwritten and corrupt attn_mask during
+        # graph.replay(). Same for step_fn (compiled closure + any captured tensors).
+        "arange": cg_arange,
+        "step_fn": step_fn,
         "logits": cg_logits,
         "next_tok": cg_next,
         "cap": cap,
