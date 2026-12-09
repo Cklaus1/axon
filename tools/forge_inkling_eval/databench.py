@@ -407,9 +407,13 @@ class DataBenchLM(nn.Module):
     def __init__(self, vocab_size: int, n_layer: int, n_head: int, d_model: int, max_seq: int) -> None:
         super().__init__()
         self.tok_emb = nn.Embedding(vocab_size, d_model)
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
         self.blocks = nn.ModuleList([CausalBlock(d_model, n_head) for _ in range(n_layer)])
         self.norm = RMSNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        for m in self.modules():
+            if isinstance(m, nn.Linear) and m.weight is not self.tok_emb.weight:
+                nn.init.normal_(m.weight, mean=0.0, std=0.02)
         self.lm_head.weight = self.tok_emb.weight  # weight tying
 
         head_dim = d_model // n_head
@@ -576,8 +580,10 @@ def run_regime(
     val_loss, val_bpb = _eval_docs(model, val_docs, seq_len, device, bpt)
     code_val = [d for d in val_docs if d.source in ("code", "rlvr_verified")]
     omni_val = [d for d in val_docs if d.source == "omniworld"]
-    _, code_bpb = _eval_docs(model, code_val, seq_len, device, bpt)
-    _, omni_bpb = _eval_docs(model, omni_val, seq_len, device, bpt)
+    code_bpt = tok.bytes_per_token([d.text for d in code_val], sum(len(d.tokens) for d in code_val)) if code_val else bpt
+    omni_bpt = tok.bytes_per_token([d.text for d in omni_val], sum(len(d.tokens) for d in omni_val)) if omni_val else bpt
+    _, code_bpb = _eval_docs(model, code_val, seq_len, device, code_bpt)
+    _, omni_bpb = _eval_docs(model, omni_val, seq_len, device, omni_bpt)
 
     return {
         "regime": regime,
