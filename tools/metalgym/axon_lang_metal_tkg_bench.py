@@ -1027,8 +1027,9 @@ def run_2x2_ablation(
     ts = datetime.now(timezone.utc).isoformat()
 
     for task in task_list:
+        task_target = task.get("target") or target
         for arm in ARM_NAMES:
-            a = run_ablation_arm(arm, task, target, mb, dest,
+            a = run_ablation_arm(arm, task, task_target, mb, dest,
                                  axon_bin=axon_bin, with_runtime=with_runtime)
             arms.append(a)
             rec = {"ts": ts, "type": "ablation_arm", **a.metrics}
@@ -1282,16 +1283,29 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: axon_lang_metal_tkg_bench.py {build|benchmark|self-test}")
         return 1
 
-    # Merge flag-style values when a subcommand was given without them.
-    if mode == "build" and args.flag_url != GPU0_URL:
-        args.url = args.flag_url
-    if mode == "benchmark":
-        if args.flag_target and args.target == "x86_64":
-            args.target = args.flag_target
-        if args.flag_metal_bin and not args.metal_bin:
-            args.metal_bin = args.flag_metal_bin
-        if args.flag_out_dir and not args.out_dir:
-            args.out_dir = args.flag_out_dir
+    # Normalize missing subparser defaults when invoked via flag-style aliases (`--build` / `--benchmark`).
+    if args.subcmd is None:
+        args.url = getattr(args, "flag_url", GPU0_URL)
+        args.target = getattr(args, "flag_target", "x86_64")
+        args.metal_bin = getattr(args, "flag_metal_bin", None)
+        args.out_dir = getattr(args, "flag_out_dir", None)
+        args.axon_bin = None
+        args.tasks = None
+        args.no_runtime = False
+        args.task_id = "manual"
+        args.prompt = ""
+        args.model = "Qwen4-35B-A3B"
+    else:
+        # Merge flag-style values when a subcommand was given without them.
+        if mode == "build" and args.flag_url != GPU0_URL:
+            args.url = args.flag_url
+        if mode == "benchmark":
+            if args.flag_target and getattr(args, "target", "x86_64") == "x86_64":
+                args.target = args.flag_target
+            if args.flag_metal_bin and not getattr(args, "metal_bin", None):
+                args.metal_bin = args.flag_metal_bin
+            if args.flag_out_dir and not getattr(args, "out_dir", None):
+                args.out_dir = args.flag_out_dir
 
     return {
         "build": build_mode,

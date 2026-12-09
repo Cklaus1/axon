@@ -848,7 +848,7 @@ def generate_parametric_ax_tasks(count: int = 800, seed: int = 42) -> list[dict[
 
     while len(tasks) < count and attempts < max_attempts:
         attempts += 1
-        fi = len(tasks) % len(GENERATOR_FAMILIES)
+        fi = (attempts - 1) % len(GENERATOR_FAMILIES)
         family_name, gens = GENERATOR_FAMILIES[fi]
         gen_fn = gens[(len(tasks) + attempts) % len(gens)]
         seed_idx = attempts + rng.randint(0, 10000)
