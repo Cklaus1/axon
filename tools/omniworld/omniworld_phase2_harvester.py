@@ -227,13 +227,10 @@ def _feature_vector(payload: dict, feat_dim: int) -> list[float]:
     """
     feats: list[float] = []
     inv = payload["invariants"]
-    # Primary invariants shared across all three worlds (the coding world now
-    # carries compile_errors/test_failures/vram_gib/warp_stall_pct, ui_ux
-    # carries layout_overlaps/contrast_failures, the game carries hp/score).
+    # Core 10 invariants stay in slots 0..9 so legacy feat_dim=24 checkpoints keep
+    # pos(10..12), vel(13..15), n_entities(16), music_intensity(17), opcode(18), len(inv)(19).
     for k in ("tests_passed", "tests_failed", "layout_overlaps", "contrast_failures",
-              "latency_ms", "clicks", "hp", "score", "inventory", "quests_done",
-              "compile_errors", "test_failures", "vram_gib", "warp_stall_pct",
-              "a11y_score", "form_errors", "active_nodes"):
+              "latency_ms", "clicks", "hp", "score", "inventory", "quests_done"):
         feats.append(float(inv.get(k, 0.0)))
     feats.extend(float(v) for v in payload["avatar_pos"])
     feats.extend(float(v) for v in payload["avatar_vel"])
@@ -242,6 +239,10 @@ def _feature_vector(payload: dict, feat_dim: int) -> list[float]:
     # opcode as stable small int (deterministic SHA-256 bucket, not PYTHONHASHSEED-salted).
     feats.append(float(int(hashlib.sha256(str(payload.get("opcode", "")).encode("utf-8")).hexdigest()[:8], 16) % 7))
     feats.append(float(len(inv)))
+    # Extended world-specific fault/recovery invariants in slots 20..26.
+    for k in ("compile_errors", "test_failures", "vram_gib", "warp_stall_pct",
+              "a11y_score", "form_errors", "active_nodes"):
+        feats.append(float(inv.get(k, 0.0)))
     # Pad/truncate to feat_dim.
     while len(feats) < feat_dim:
         feats.append(0.0)

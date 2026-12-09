@@ -27,6 +27,7 @@ HARD SAFETY INVARIANTS:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext as _nullcontext
 import hashlib
 import json
 import math
@@ -68,8 +69,12 @@ FORBIDDEN_BASELINE_FILES = (
 )
 HOLDOUT_FORBIDDEN_TOKENS = ("holdout_b", "holdout-b", "blind_holdout_b")
 
+# Legacy 9 actions MUST keep indices 0..8 bit-for-bit (trained --arch-v2 checkpoints and
+# saved action ids depend on it); Ticket 3 appends the rich 3-world actions after "reset".
 ACTION_VOCAB: tuple[str, ...] = (
     "none", "up", "down", "left", "right", "jump", "build", "click", "reset",
+    "rerun", "edit_patch", "step_debug", "profile", "rollback", "inject_fault",
+    "type", "scroll", "drag", "hover", "resize", "back",
 )
 ACTION_TO_ID: dict[str, int] = {a: i for i, a in enumerate(ACTION_VOCAB)}
 
@@ -117,10 +122,35 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "rollout_k_start": 4,
         "rollout_k_end": 8,
     },
+    # Ticket 3 `Cere OmniWorld-300M`: nemo_zero_MLA engram (zero-init output gates)
+    # + AdaLN + HC-4 + FactorMoE w/ Identity Zero-Experts + BF16 autocast + optional
+    # partial weight grafting from a smaller donor checkpoint. ~328M total params.
+    "rtx6000_omniworld_300m": {
+        "target_gpu": "RTX PRO 6000 (96 GB Blackwell sm_120, GPU 0 ONLY)",
+        "d_model": 1024,
+        "n_layers": 12,
+        "d_ff": 2048,
+        "feat_dim": 24,
+        "n_opcodes": 16,
+        "sense_dim": 8,
+        "steps": 400,
+        "batch_size": 32,
+        "lr": 6.0e-4,
+        "rollout_k_start": 4,
+        "rollout_k_end": 8,
+        "use_mla": True,
+        "use_engram": True,
+        "mla_kv_dim": 192,
+        "engram_table_size": 4096,
+        "use_bf16": True,
+        "use_adaln_hc4": True,
+    },
 }
 
 # Trainable world-model profiles (rtx6000_qwen4_graft is a plan-only profile).
-TRAINABLE_PROFILES: tuple[str, ...] = ("rtx5090_small_graft", "rtx6000_omniworld_30m")
+TRAINABLE_PROFILES: tuple[str, ...] = (
+    "rtx5090_small_graft", "rtx6000_omniworld_30m", "rtx6000_omniworld_300m",
+)
 
 
 def assert_gpu0_only(device: str) -> None:
@@ -208,12 +238,93 @@ class FactorMoEBlock(nn.Module):
         return (gathered * w.unsqueeze(-1)).sum(dim=-2)
 
 
+class MLALatentAttention(nn.Module):
+    """DeepSeek-style Multi-Layer Attention: low-rank KV latent causal self-attention.
+
+    Compresses `x` into a low-rank KV latent `c_kv = W_dkv(x)` ([B, T, kv_dim]), expands
+    K and V from `c_kv`, runs causal scaled dot-product attention over `Q = W_q(x)`, and
+    projects back through a zero-initialized output gate so step-0 is an exact residual
+    identity (smooth-start; the MLA delta only grows as the gate is learned).
+    """
+
+    def __init__(self, d_model: int, n_heads: int = 8, kv_dim: int = 192):
+        super().__init__()
+        assert d_model % n_heads == 0, f"d_model ({d_model}) must be divisible by n_heads ({n_heads})"
+        self.d_model = d_model
+        self.n_heads = int(n_heads)
+        self.head_dim = d_model // self.n_heads
+        self.kv_dim = int(kv_dim)
+        self.w_dkv = nn.Linear(d_model, self.kv_dim, bias=False)
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(self.kv_dim, d_model, bias=False)
+        self.w_v = nn.Linear(self.kv_dim, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+        # Zero-initialized output gate: the MLA delta is exactly 0 at step 0 (smooth
+        # residual identity), so MLA checkpoints start bit-compatible with the parent.
+        self.out_gate = nn.Parameter(torch.zeros(d_model))
+
+    def _sdpa(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+              T: int) -> torch.Tensor:
+        """Causal SDPA with a per-branch fallback chain (autocast- and CPU-safe)."""
+        if T <= 1:
+            # Single step: causal attention is a pass-through on the value stream.
+            return v
+        try:
+            return F.scaled_dot_product_attention(q, k, v, is_causal=(T > 1))
+        except TypeError:
+            # torch builds without the is_causal kwarg (legacy torch): explicit causal mask.
+            mask = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        assert D == self.d_model, f"MLALatentAttention expected d_model={self.d_model}, got {D}"
+        c_kv = self.w_dkv(x)  # [B, T, kv_dim] low-rank KV latent
+        q = self.w_q(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.w_k(c_kv).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.w_v(c_kv).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        attn = self._sdpa(q, k, v, T)  # [B, H, T, head_dim]
+        attn = attn.transpose(1, 2).reshape(B, T, D)
+        return self.out_gate * self.w_o(attn)
+
+
+class CausalActionEngram(nn.Module):
+    """O(1) hashed causal `(prev_action, action)` bigram memory (nemo-zero engram table).
+
+    Hashes the bigram `(prev_act * 131 + act) % table_size` into a learnable embedding
+    table; the result is added to the AdaLN conditioning with a learnable zero-initialized
+    scale, so step-0 is an exact identity and `sense_bypass=True` stays bit-identical
+    (dyn/sym max_diff == 0.0). The t=0 bigram uses prev_action=0 (no history).
+    """
+
+    def __init__(self, engram_table_size: int, d_model: int):
+        super().__init__()
+        self.table_size = int(engram_table_size)
+        self.d_model = d_model
+        self.table = nn.Embedding(self.table_size, d_model)
+        # Zero-initialized scale: the engram contributes exactly 0 at step 0 (identity).
+        self.scale = nn.Parameter(torch.zeros(d_model))
+
+    def forward(self, acts: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        # acts: [B, T] long (clamped ids), cond: [B, T, D] AdaLN conditioning stream.
+        prev = torch.roll(acts, 1, dims=1)
+        prev[:, 0] = 0  # t=0 has no predecessor action in the window
+        bigram = (prev * 131 + acts) % self.table_size  # [B, T]
+        return cond + self.table(bigram) * self.scale
+
+
 class OmniWorldDynamicsLayer(nn.Module):
     """Causal selective conv-SSM + GRU recurrent memory + FactorMoEBlock."""
 
-    def __init__(self, d_model: int, d_ff: int, use_adaln_hc4: bool = False):
+    def __init__(self, d_model: int, d_ff: int, use_adaln_hc4: bool = False,
+                 use_mla: bool = False, mla_kv_dim: int = 192):
         super().__init__()
         self.use_adaln_hc4 = bool(use_adaln_hc4)
+        self.use_mla = bool(use_mla)
+        if self.use_mla:
+            # nemo_zero MLA: low-rank KV latent causal attention with a zero-init output
+            # gate (smooth residual identity at step 0). Placed on every 4th layer.
+            self.mla = MLALatentAttention(d_model, n_heads=8, kv_dim=mla_kv_dim)
         self.norm1 = nn.LayerNorm(d_model)
         self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model, padding=0)
         self.in_gate = nn.Linear(d_model, d_model)
@@ -253,6 +364,10 @@ class OmniWorldDynamicsLayer(nn.Module):
             u_gated = F.silu(uc) * torch.sigmoid(self.in_gate(u))
             g_out, h_next = self.gru(u_gated, h_prev)
             delta1 = (1.0 + g1) * g_out  # [B, T, D], shared across streams
+            if self.use_mla:
+                # MLA delta on the collapsed stream (zero output gate -> step-0 identity);
+                # broadcast back onto the 4 HC streams as a residual delta.
+                delta1 = delta1 + self.mla(x.mean(dim=2))  # [B, T, D]
             x = torch.einsum("ij,btjd->btid", self.hc_a1, x) \
                 + self.hc_b1.view(1, 1, 4, 1) * delta1.unsqueeze(2)
             u_in = (x * self.hc_in2.view(1, 1, 4, 1)).sum(dim=2)  # [B, T, D]
@@ -278,7 +393,10 @@ class CereOmniWorldAdapter(nn.Module):
 
     def __init__(self, feat_dim: int = 24, d_model: int = 256, n_layers: int = 4,
                  d_ff: int = 512, n_opcodes: int = 16, sense_dim: int = 8,
-                 use_adaln_hc4: bool = False):
+                 use_adaln_hc4: bool = False,
+                 use_mla: bool = False, use_engram: bool = False,
+                 mla_kv_dim: int = 192, engram_table_size: int = 4096,
+                 action_vocab_size: int | None = None):
         super().__init__()
         self.feat_dim = feat_dim
         self.d_model = d_model
@@ -287,10 +405,27 @@ class CereOmniWorldAdapter(nn.Module):
         self.n_opcodes = n_opcodes
         self.sense_dim = sense_dim
         self.use_adaln_hc4 = bool(use_adaln_hc4)
+        self.use_mla = bool(use_mla)
+        self.use_engram = bool(use_engram)
+        self.mla_kv_dim = int(mla_kv_dim)
+        self.engram_table_size = int(engram_table_size)
+        # Action vocabulary size the embedding was built for. Defaults to the CURRENT
+        # ACTION_VOCAB length (legacy checkpoints keep their old row count in the bundle
+        # config and pass it explicitly, so old ckpts stay bit-for-bit compatible).
+        self.action_vocab_size = int(action_vocab_size) if action_vocab_size else len(ACTION_VOCAB)
 
         self.feat_in = nn.Linear(feat_dim, d_model)
-        self.act_emb = nn.Embedding(len(ACTION_VOCAB), d_model)
-        self.layers = nn.ModuleList([OmniWorldDynamicsLayer(d_model, d_ff, use_adaln_hc4=self.use_adaln_hc4) for _ in range(n_layers)])
+        self.act_emb = nn.Embedding(self.action_vocab_size, d_model)
+        # MLA on every 4th layer ((i + 1) % 4 == 0), nemo_zero style.
+        self.layers = nn.ModuleList([
+            OmniWorldDynamicsLayer(
+                d_model, d_ff, use_adaln_hc4=self.use_adaln_hc4,
+                use_mla=self.use_mla and ((i + 1) % 4 == 0), mla_kv_dim=self.mla_kv_dim)
+            for i in range(n_layers)
+        ])
+        # O(1) hashed (prev_action, action) bigram engram added to the AdaLN conditioning
+        # (zero-init scale -> step-0 identity; opt-in only, legacy paths untouched).
+        self.engram = CausalActionEngram(self.engram_table_size, d_model) if self.use_engram else None
         self.norm_out = nn.LayerNorm(d_model)
         self.dyn_head = nn.Linear(d_model, feat_dim)
         self.sym_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, n_opcodes))
@@ -316,7 +451,11 @@ class CereOmniWorldAdapter(nn.Module):
                 acts_t = actions.unsqueeze(1)  # [B, 1]
             else:
                 acts_t = actions
-            cond = self.act_emb(acts_t.clamp(0, len(ACTION_VOCAB) - 1))  # [B, T, D]
+            cond = self.act_emb(acts_t.clamp(0, self.action_vocab_size - 1))  # [B, T, D]
+            if self.engram is not None:
+                # Zero-init scale: the engram delta is exactly 0 at step 0, so the
+                # sense_bypass bit-identity invariant is preserved at initialization.
+                cond = self.engram(acts_t.clamp(0, self.action_vocab_size - 1), cond)
             x0 = self.feat_in(feats_t) + cond  # [B, T, D]
             # Expand the time axis into 4 HC streams -> [B, T, 4, D].
             x = x0.unsqueeze(2).expand(-1, -1, 4, -1).contiguous()
@@ -328,8 +467,8 @@ class CereOmniWorldAdapter(nn.Module):
             x = x.mean(dim=2)  # collapse 4 streams before the output norm
             x = x.squeeze(1) if feats.dim() == 2 else x  # back to [B, D] for single-step
         else:
-            # Legacy single-stream path: preserved bit-for-bit.
-            x = self.feat_in(feats) + self.act_emb(actions.clamp(0, len(ACTION_VOCAB) - 1))
+            # Legacy single-stream path: preserved bit-for-bit (no engram, no MLA).
+            x = self.feat_in(feats) + self.act_emb(actions.clamp(0, self.action_vocab_size - 1))
             next_h = []
             for i, layer in enumerate(self.layers):
                 hi = h_states[i] if h_states is not None else None
@@ -656,6 +795,12 @@ def train_rtx5090_small_graft(
     profile: str = "rtx5090_small_graft",
     train_world_filter: str | None = None,
     use_adaln_hc4: bool = False,
+    use_mla: bool | None = None,
+    use_engram: bool | None = None,
+    mla_kv_dim: int | None = None,
+    engram_table_size: int | None = None,
+    use_bf16: bool | None = None,
+    init_from_ckpt: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -704,6 +849,18 @@ def train_rtx5090_small_graft(
     n_steps = int(steps if steps is not None else prof["steps"])
     bsz = int(batch_size or prof["batch_size"])
     lr_val = float(lr or prof["lr"])
+    # Ticket 3 arch opts: explicit kwargs win, else the profile declares them, else OFF
+    # (defaults preserve legacy + --arch-v2 checkpoints bit-for-bit).
+    use_mla = bool(prof.get("use_mla", False)) if use_mla is None else bool(use_mla)
+    use_engram = bool(prof.get("use_engram", False)) if use_engram is None else bool(use_engram)
+    mla_kv_dim = int(mla_kv_dim or prof.get("mla_kv_dim") or 192)
+    engram_table_size = int(engram_table_size or prof.get("engram_table_size") or 4096)
+    use_adaln_hc4 = bool(use_adaln_hc4 or prof.get("use_adaln_hc4", False))
+    # BF16 autocast: explicit flag wins, else the profile declares it, and it only ever
+    # engages on CUDA (CPU runs stay fp32 — hermetic self-tests included).
+    if use_bf16 is None:
+        use_bf16 = bool(prof.get("use_bf16", False))
+    use_bf16 = bool(use_bf16) and str(device).startswith("cuda") and torch.cuda.is_available()
 
     torch.manual_seed(seed)
     # Train/val transition pools come from the STRATIFIED per-world episode split:
@@ -740,7 +897,17 @@ def train_rtx5090_small_graft(
     x_va_n = (x_va - feat_mean) / feat_std
     y_va_n = (y_va - feat_mean) / feat_std
 
-    model = CereOmniWorldAdapter(fdim, dm, nl, dff, nop, sdim, use_adaln_hc4=use_adaln_hc4).to(device)
+    model = CereOmniWorldAdapter(
+        fdim, dm, nl, dff, nop, sdim, use_adaln_hc4=use_adaln_hc4,
+        use_mla=use_mla, use_engram=use_engram,
+        mla_kv_dim=mla_kv_dim, engram_table_size=engram_table_size,
+        action_vocab_size=len(ACTION_VOCAB),
+    ).to(device)
+    graft_info: dict[str, Any] | None = None
+    if init_from_ckpt:
+        # Partial-shape weight-grafting warm-start from a donor checkpoint BEFORE the
+        # optimizer is built (grafted tensors are then trained on like any parameter).
+        graft_info = graft_partial_weights(model, init_from_ckpt)
     opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
     t0 = time.perf_counter()
     losses: list[float] = []
@@ -817,49 +984,50 @@ def train_rtx5090_small_graft(
         hs: list[torch.Tensor] | None = None
         cur = x_batch_n[:, 0:1, :]  # [B, 1, feat_dim]
 
-        for t in range(max_k):
-            # Vectorized action slice: a_batch[:, t] -> [B], model expects [B, 1]
-            a_t = a_batch[:, t:t+1]  # [B, 1]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else _nullcontext():
+            for t in range(max_k):
+                # Vectorized action slice: a_batch[:, t] -> [B], model expects [B, 1]
+                a_t = a_batch[:, t:t+1]  # [B, 1]
 
-            # Forward pass (autoregressive: cur fed back)
-            cur, sym_lg, sn_pr, hs = model(cur, a_t, h_states=hs, sense_bypass=False)
+                # Forward pass (autoregressive: cur fed back)
+                cur, sym_lg, sn_pr, hs = model(cur, a_t, h_states=hs, sense_bypass=False)
 
-            # Vectorized masked losses over [B] for valid steps at position t
-            mask_t = valid_mask[:, t]  # [B]
-            n_valid = int(mask_t.sum().item())
-            if n_valid == 0:
-                continue
+                # Vectorized masked losses over [B] for valid steps at position t
+                mask_t = valid_mask[:, t]  # [B]
+                n_valid = int(mask_t.sum().item())
+                if n_valid == 0:
+                    continue
 
-            # Dynamics loss: MSE(pred, target) per-sample, masked average
-            y_target = y_batch_n[:, t, :]  # [B, feat_dim]
-            pred_2d = cur[:, 0, :]  # [B, feat_dim]
-            sq_err = (pred_2d - y_target).pow(2).mean(dim=-1)  # [B]
-            loss_dyn_total = loss_dyn_total + (sq_err * mask_t.float()).sum()
+                # Dynamics loss: MSE(pred, target) per-sample, masked average
+                y_target = y_batch_n[:, t, :]  # [B, feat_dim]
+                pred_2d = cur[:, 0, :]  # [B, feat_dim]
+                sq_err = (pred_2d - y_target).pow(2).mean(dim=-1)  # [B]
+                loss_dyn_total = loss_dyn_total + (sq_err * mask_t.float()).sum()
 
-            # Symbolic loss: CE per-sample, masked average
-            sym_target = sym_batch[:, t]  # [B]
-            sym_lg_2d = sym_lg[:, 0, :]  # [B, n_opcodes]
-            sym_per = F.cross_entropy(sym_lg_2d, sym_target, reduction="none")  # [B]
-            loss_sym_total = loss_sym_total + (sym_per * mask_t.float()).sum()
+                # Symbolic loss: CE per-sample, masked average
+                sym_target = sym_batch[:, t]  # [B]
+                sym_lg_2d = sym_lg[:, 0, :]  # [B, n_opcodes]
+                sym_per = F.cross_entropy(sym_lg_2d, sym_target, reduction="none")  # [B]
+                loss_sym_total = loss_sym_total + (sym_per * mask_t.float()).sum()
 
-            # Sense loss: MSE per-sample, masked average
-            if sn_pr is not None:
-                sense_target = sense_batch[:, t, :]  # [B, sense_dim]
-                sn_pr_2d = sn_pr[:, 0, :]  # [B, sense_dim]
-                sense_err = (sn_pr_2d - sense_target).pow(2).mean(dim=-1)  # [B]
-                loss_sense_total = loss_sense_total + (sense_err * mask_t.float()).sum()
+                # Sense loss: MSE per-sample, masked average
+                if sn_pr is not None:
+                    sense_target = sense_batch[:, t, :]  # [B, sense_dim]
+                    sn_pr_2d = sn_pr[:, 0, :]  # [B, sense_dim]
+                    sense_err = (sn_pr_2d - sense_target).pow(2).mean(dim=-1)  # [B]
+                    loss_sense_total = loss_sense_total + (sense_err * mask_t.float()).sum()
 
-            total_steps += n_valid
+                total_steps += n_valid
 
-        # Average losses over all valid steps
-        if total_steps > 0:
-            loss_dyn = loss_dyn_total / total_steps
-            loss_sym = loss_sym_total / total_steps
-            loss_sense = loss_sense_total / total_steps
-        else:
-            loss_dyn = loss_sym = loss_sense = torch.zeros((), device=device)
+            # Average losses over all valid steps
+            if total_steps > 0:
+                loss_dyn = loss_dyn_total / total_steps
+                loss_sym = loss_sym_total / total_steps
+                loss_sense = loss_sense_total / total_steps
+            else:
+                loss_dyn = loss_sym = loss_sense = torch.zeros((), device=device)
 
-        loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
+            loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -918,9 +1086,23 @@ def train_rtx5090_small_graft(
         fps = round(40.0 / max(time.perf_counter() - t_fps, 1e-6), 1)
 
     ckpt_path = out_dir / "cere_omniworld_adapter.pt"
+    # Config carries the FULL adapter constructor surface (incl. the action vocabulary
+    # ids, so legacy checkpoints pin their original row count) so CereOmniWorldAdapter
+    # can be reconstructed from the checkpoint alone — this is also the graft-donor
+    # receipt used by `graft_partial_weights`.
+    ckpt_config: dict[str, Any] = {
+        "feat_dim": fdim, "d_model": dm, "n_layers": nl, "d_ff": dff,
+        "n_opcodes": nop, "sense_dim": sdim, "use_adaln_hc4": bool(use_adaln_hc4),
+        "use_mla": bool(use_mla), "use_engram": bool(use_engram),
+        "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
+        "use_bf16": bool(use_bf16),
+        "action_vocab": list(ACTION_VOCAB), "action_vocab_size": len(ACTION_VOCAB),
+    }
+    if init_from_ckpt:
+        ckpt_config["init_from_ckpt"] = str(init_from_ckpt)
+        ckpt_config["graft_info"] = graft_info
     torch.save({
-        "config": {"feat_dim": fdim, "d_model": dm, "n_layers": nl, "d_ff": dff,
-                   "n_opcodes": nop, "sense_dim": sdim, "use_adaln_hc4": bool(use_adaln_hc4)},
+        "config": ckpt_config,
         "feat_mean": feat_mean.cpu().tolist(),
         "feat_std": feat_std.cpu().tolist(),
         "state_dict": model.state_dict(),
@@ -943,6 +1125,11 @@ def train_rtx5090_small_graft(
         "horizon_ramp": bool(ramp),
         "train_world_filter": train_world_filter,
         "use_adaln_hc4": bool(use_adaln_hc4),
+        "use_mla": bool(use_mla), "use_engram": bool(use_engram),
+        "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
+        "use_bf16": bool(use_bf16),
+        "init_from_ckpt": str(init_from_ckpt) if init_from_ckpt else None,
+        "graft_info": graft_info,
         "noise_std": noise_std,
         "initial_loss": round(losses[0], 5),
         "final_loss": round(losses[-1], 5),
@@ -958,6 +1145,48 @@ def train_rtx5090_small_graft(
     }
     (out_dir / "omniworld_small_graft_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics
+
+
+def graft_partial_weights(model: nn.Module, src_ckpt_path: str | Path) -> dict[str, Any]:
+    """Warm-start `model` from a smaller donor checkpoint via partial-shape grafting.
+
+    For every matching parameter name, copies the overlapping leading slices
+    (`dst[:s0, :s1, ...] = src[:s0, :s1, ...]`) — exact copy when shapes are equal —
+    so a `d_model=16, n_layers=2` donor can seed a `d_model=32, n_layers=4` target.
+    Names absent from the donor (and shape-mismatched-incompatible tensors) keep their
+    fresh initialization. Returns a graft receipt dict.
+    """
+    blob = torch.load(str(src_ckpt_path), map_location="cpu", weights_only=False)
+    src_sd = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob
+    dst_sd = model.state_dict()
+    grafted_tensors = 0
+    grafted_params = 0
+    for name, dst_t in dst_sd.items():
+        if name not in src_sd:
+            continue
+        src_t = src_sd[name]
+        if src_t.ndim != dst_t.ndim:
+            continue
+        if src_t.shape == dst_t.shape:
+            dst_t.copy_(src_t)
+            grafted_tensors += 1
+            grafted_params += dst_t.numel()
+            continue
+        # Partial graft: copy the overlapping leading slices only (dim-wise min).
+        slices = tuple(slice(0, min(int(ds), int(ss)))
+                       for ds, ss in zip(dst_t.shape, src_t.shape))
+        if all(s.stop > 0 for s in slices):
+            dst_t[slices].copy_(src_t[slices])
+            grafted_tensors += 1
+            grafted_params += int(dst_t[slices].numel())
+    model.load_state_dict(dst_sd)  # write the modified tensors back into the model
+    total_params = sum(p.numel() for p in model.parameters())
+    return {
+        "grafted_tensors": grafted_tensors,
+        "grafted_params": grafted_params,
+        "total_params": total_params,
+        "grafted_pct": round(100.0 * grafted_params / float(max(1, total_params)), 4),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1085,7 +1314,15 @@ def eval_closed_loop_rollout_and_bypass(
     ckpt_path, traj_jsonl = Path(ckpt_path), Path(traj_jsonl)
     blob = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     cfg = dict(blob["config"])
-    model = CereOmniWorldAdapter(**cfg).to(device)
+    if "action_vocab_size" not in cfg and "act_emb.weight" in blob["state_dict"]:
+        cfg["action_vocab_size"] = int(blob["state_dict"]["act_emb.weight"].shape[0])
+    # The bundle config carries provenance keys (init_from_ckpt / graft_info / action_vocab)
+    # that are not adapter ctor args — split them off before reconstruction. Legacy
+    # checkpoints without use_mla/use_engram default them off in the adapter ctor.
+    ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
+                 "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
+                 "engram_table_size", "action_vocab_size")
+    model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
     fdim = int(cfg["feat_dim"])
@@ -1292,8 +1529,14 @@ def predict_omniworld_rollout(
     """Roll forward H steps from an `OmniTick` + action sequence using a trained adapter checkpoint."""
     assert_gpu0_only(device)
     blob = torch.load(str(ckpt_path), map_location=device, weights_only=False)
-    cfg = blob["config"]
-    model = CereOmniWorldAdapter(**cfg).to(device)
+    cfg = dict(blob["config"])
+    if "action_vocab_size" not in cfg and "act_emb.weight" in blob["state_dict"]:
+        cfg["action_vocab_size"] = int(blob["state_dict"]["act_emb.weight"].shape[0])
+    # Split provenance keys off the bundle config (see eval_closed_loop_rollout_and_bypass).
+    ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
+                 "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
+                 "engram_table_size", "action_vocab_size")
+    model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
 
@@ -1412,7 +1655,20 @@ def self_test() -> int:
     from omniworld_phase2_harvester import _feature_vector
     for op in ("move", "build", "jump", "use", "talk", "craft", "sleep", "swim"):
         sample_payload = {
-            "invariants": {},
+            # 17 primary invariants so the layout math matches the real world-model
+            # inputs: 17 inv (0..16) + 3 pos (17..19) + 3 vel (20..22) + n_entities (23)
+            # + music_intensity (24) + opcode bucket (25) -> truncated to feat_dim=24,
+            # leaving the opcode bucket at slot 22 and the inv-count at slot 23.
+            "invariants": {
+                # The 17 PRIMARY invariant keys _feature_vector actually reads, so the
+                # Core 10 invariants (0..9) + 3 pos (10..12) + 3 vel (13..15) + n_entities (16)
+                # + music_intensity (17) + opcode bucket (18) + len(inv) (19) + extended (20..26).
+                "tests_passed": 0.0, "tests_failed": 0.0, "layout_overlaps": 0.0,
+                "contrast_failures": 0.0, "latency_ms": 0.0, "clicks": 0.0, "hp": 0.0,
+                "score": 0.0, "inventory": 0.0, "quests_done": 0.0, "compile_errors": 0.0,
+                "test_failures": 0.0, "vram_gib": 0.0, "warp_stall_pct": 0.0,
+                "a11y_score": 0.0, "form_errors": 0.0, "active_nodes": 0.0,
+            },
             "avatar_pos": [0.0, 0.0, 0.0],
             "avatar_vel": [0.0, 0.0, 0.0],
             "n_entities": 1,
@@ -1577,10 +1833,14 @@ def self_test() -> int:
         for mrun in (m, m30):
             b = torch.load(mrun["checkpoint_path"], map_location="cpu", weights_only=False)
             cfg = b["config"]
-            z = CereOmniWorldAdapter(
-                feat_dim=int(cfg["feat_dim"]), d_model=int(cfg["d_model"]),
-                n_layers=int(cfg["n_layers"]), d_ff=int(cfg["d_ff"]),
-                n_opcodes=int(cfg["n_opcodes"]), sense_dim=int(cfg["sense_dim"]))
+            # The bundle config carries provenance keys (init_from_ckpt / graft_info /
+            # action_vocab) that are not adapter ctor args — split them off before
+            # reconstruction. Legacy checkpoints without use_mla/use_engram default them
+            # off in the adapter ctor.
+            ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
+                         "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
+                         "engram_table_size", "action_vocab_size")
+            z = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg})
             z.load_state_dict(b["state_dict"])
             z.eval()
             feats = torch.zeros(1, int(cfg["feat_dim"]))
@@ -1641,7 +1901,102 @@ def self_test() -> int:
         print("  [ok] arch-v2 (AdaLN + HC-4): forward+backward finite grads, "
               "Zero-Expert bypass bit-identical (dyn/sym max_diff == 0.0)", flush=True)
 
-    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4", flush=True)
+    # --- Ticket 3 (Cere OmniWorld-300M): MLA + engram + partial graft self-test ---------
+    with tempfile.TemporaryDirectory(prefix="omniworld_ticket3_self_test_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_out = tmp_root / "t3"
+        _assert_safe_output(tmp_out)
+        assert "rtx6000_omniworld_300m" in HARDWARE_PROFILES and "rtx6000_omniworld_300m" in TRAINABLE_PROFILES
+        assert ACTION_VOCAB[:9] == ("none", "up", "down", "left", "right", "jump", "build", "click", "reset"), \
+            f"legacy action ids shifted: {ACTION_VOCAB[:9]}"
+        assert len(ACTION_VOCAB) == 21, f"expected 21 actions, got {len(ACTION_VOCAB)}"
+
+        # Check 300M profile parameter count cheaply on PyTorch meta device (0 RAM).
+        p300 = HARDWARE_PROFILES["rtx6000_omniworld_300m"]
+        with torch.device("meta"):
+            m_meta = CereOmniWorldAdapter(
+                feat_dim=int(p300["feat_dim"]),
+                d_model=int(p300["d_model"]),
+                n_layers=int(p300["n_layers"]),
+                d_ff=int(p300["d_ff"]),
+                n_opcodes=int(p300["n_opcodes"]),
+                sense_dim=int(p300["sense_dim"]),
+                use_adaln_hc4=True,
+                use_mla=bool(p300.get("use_mla", True)),
+                use_engram=bool(p300.get("use_engram", True)),
+                mla_kv_dim=int(p300.get("mla_kv_dim", 192)),
+                engram_table_size=int(p300.get("engram_table_size", 4096)),
+            )
+        n_params_300m = sum(p.numel() for p in m_meta.parameters())
+        assert 250_000_000 <= n_params_300m <= 380_000_000, \
+            f"rtx6000_omniworld_300m param count out of range: {n_params_300m:,}"
+
+        # Fresh MLA + Engram + AdaLN/HC-4 model: forward + backward finite grads + zero-init identity.
+        torch.manual_seed(42)
+        z3 = CereOmniWorldAdapter(
+            feat_dim=24, d_model=32, n_layers=4, d_ff=64,
+            use_adaln_hc4=True, use_mla=True, use_engram=True,
+            mla_kv_dim=16, engram_table_size=64,
+        )
+        assert z3.layers[0].use_mla is False and z3.layers[3].use_mla is True, \
+            "ticket3 MLA must sit on every 4th layer ((i+1) % 4 == 0)"
+        assert bool(torch.equal(z3.engram.scale, torch.zeros_like(z3.engram.scale))), \
+            "engram.scale must start at zero"
+        assert bool(torch.equal(z3.layers[3].mla.out_gate, torch.zeros_like(z3.layers[3].mla.out_gate))), \
+            "mla.out_gate must start at zero"
+
+        # Step-0 identity vs same-weight non-MLA/non-Engram arch-v2 model.
+        z_base = CereOmniWorldAdapter(
+            feat_dim=24, d_model=32, n_layers=4, d_ff=64,
+            use_adaln_hc4=True, use_mla=False, use_engram=False,
+        )
+        z_base.load_state_dict(
+            {k: v for k, v in z3.state_dict().items() if k in z_base.state_dict()}, strict=True
+        )
+        f3 = torch.randn(2, 4, 24)
+        a3 = torch.randint(0, len(ACTION_VOCAB), (2, 4))
+        z3.eval()
+        z_base.eval()
+        with torch.no_grad():
+            y3_full, sl3_full, sp3_full, _ = z3(f3, a3, sense_bypass=False)
+            y3_byp, sl3_byp, sp3_byp, _ = z3(f3, a3, sense_bypass=True)
+            y_base_ref, sl_base_ref, _, _ = z_base(f3, a3, sense_bypass=False)
+        assert sp3_byp is None, "sense_pred must be None under Zero-Expert bypass (ticket3)"
+        assert float((y3_byp - y3_full).abs().max().item()) == 0.0 and \
+            float((sl3_byp - sl3_full).abs().max().item()) == 0.0, \
+            "ticket3 Zero-Expert bypass not bit-identical"
+        assert float((y3_full - y_base_ref).abs().max().item()) == 0.0 and \
+            float((sl3_full - sl_base_ref).abs().max().item()) == 0.0, \
+            "ticket3 step-0 MLA+Engram must be exact identity vs arch-v2"
+
+        # Backward finite grads on MLA + Engram parameters.
+        z3.train()
+        y3_t, sl3_t, sp3_t, _ = z3(f3, a3)
+        (y3_t.square().mean() + sl3_t.square().mean() + sp3_t.square().mean()).backward()
+        assert z3.engram.scale.grad is not None and bool(torch.isfinite(z3.engram.scale.grad).all())
+        assert z3.layers[3].mla.out_gate.grad is not None and bool(torch.isfinite(z3.layers[3].mla.out_gate.grad).all())
+
+        # Partial-shape weight grafting: smaller donor (d=16, L=2) -> larger target (d=32, L=4).
+        donor = CereOmniWorldAdapter(feat_dim=24, d_model=16, n_layers=2, d_ff=32, use_adaln_hc4=True)
+        donor_ckpt = tmp_out / "donor.pt"
+        tmp_out.mkdir(parents=True, exist_ok=True)
+        torch.save({"config": {"feat_dim": 24, "d_model": 16, "n_layers": 2, "d_ff": 32,
+                               "n_opcodes": 16, "sense_dim": 8, "use_adaln_hc4": True},
+                    "feat_mean": [0.0] * 24, "feat_std": [1.0] * 24,
+                    "state_dict": donor.state_dict(), "val_by_world": {}}, str(donor_ckpt))
+        tgt = CereOmniWorldAdapter(feat_dim=24, d_model=32, n_layers=4, d_ff=64,
+                                   use_adaln_hc4=True, use_mla=True, use_engram=True,
+                                   mla_kv_dim=16, engram_table_size=64)
+        g = graft_partial_weights(tgt, donor_ckpt)
+        assert g["grafted_tensors"] > 0 and g["grafted_params"] > 0, f"ticket3 graft receipt empty: {g}"
+        assert 0.0 < g["grafted_pct"] < 100.0, f"ticket3 graft pct out of range: {g}"
+        with torch.no_grad():
+            yt, slt, spt, _ = tgt(f3, a3)
+        assert bool(torch.isfinite(yt).all()) and bool(torch.isfinite(slt).all()) and bool(torch.isfinite(spt).all())
+        print(f"  [ok] ticket3 (rtx6000_omniworld_300m={n_params_300m:,} params, MLA+Engram+AdaLN+HC-4): "
+              f"step-0 identity, finite grads, bypass bit-identical, partial graft={g['grafted_pct']:.1f}%", flush=True)
+
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M", flush=True)
     return 0
 
 
@@ -1667,6 +2022,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="Opt in to the Wave 47B WorldModelBench #1 winning architecture "
                          "(cere_omniworld_v2_evo: AdaLN action conditioning + 4-stream HC-4 "
                          "hyper-connections); default off keeps the legacy bit-for-bit path")
+    ap.add_argument("--use-mla", action="store_true", default=None,
+                    help="Enable nemo_zero MLA latent attention (opt-in; default per profile)")
+    ap.add_argument("--use-engram", action="store_true", default=None,
+                    help="Enable the O(1) hashed (prev,act) causal engram table (opt-in; default per profile)")
+    ap.add_argument("--no-bf16", action="store_true", default=None,
+                    help="Disable BF16 autocast even when the profile enables it (default per profile)")
+    ap.add_argument("--init-from-ckpt", type=Path, default=None,
+                    help="Warm-start weights from a smaller donor checkpoint via partial-shape grafting")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -1695,6 +2058,9 @@ def main(argv: list[str] | None = None) -> int:
             args.trajectories, args.out_dir, device=args.device, steps=args.steps, seed=args.seed,
             profile=args.profile, train_world_filter=args.train_world_filter,
             use_adaln_hc4=bool(args.arch_v2),
+            use_mla=args.use_mla, use_engram=args.use_engram,
+            use_bf16=(False if args.no_bf16 else None),
+            init_from_ckpt=args.init_from_ckpt,
         )
     else:
         if args.graft_records is None:
