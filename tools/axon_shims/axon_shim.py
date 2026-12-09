@@ -31,8 +31,10 @@ import time
 def _find_axon_metal():
     """Locate the axon-metal binary."""
     env_bin = os.environ.get("AXON_METAL_BIN")
-    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
-        return env_bin
+    if env_bin is not None and env_bin != "":
+        if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+            return env_bin
+        return None
     # Try repo-relative release build
     script_dir = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
