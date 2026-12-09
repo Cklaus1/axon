@@ -19,6 +19,11 @@ use crate::ir::{
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
 
+/// Maximum number of iterations a constant-bound `Stmt::ForRange` may be
+/// unrolled into straight-line SSA. Loops exceeding this trip count fail
+/// closed (no runtime-loop lowering in this path).
+pub const MAX_FOR_RANGE_UNROLL: usize = 64;
+
 fn err_unsupported(target: TargetArch, what: &str) -> MetalError {
     MetalError::EmitError {
         target: format!("{target:?}"),
@@ -272,6 +277,67 @@ impl LowerCtx {
                     out.push(MetalNode::new(id.clone(), mop).with_ty(l_ty.clone(), l_cls));
                     return Ok((id, l_ty, l_cls));
                 }
+                // Constant-divisor Div/Rem: when the RHS is a compile-time non-zero
+                // integer constant other than -1, the divisor is provably non-zero and
+                // the `i64::MIN / -1` overflow trap is avoided, so we can mark the op
+                // `proven_safe: true` (which lets it pass V9 even under speculation/masks).
+                // Zero / -1 / non-constant / float divisors keep failing closed.
+                // `FloorDiv` / `PyMod` are Python floor-division semantics (not the bare
+                // sdiv/srem this MetalOp models), so they are excluded too. A negative
+                // constant divisor is still a valid, safe integer divisor.
+                // The `proven_safe` proof describes the emitted 64-bit node exactly:
+                // a literal RHS lowers to a full-width I64 `IntConst`, so a narrower
+                // context constant like `1 << 32` can never truncate to 0 here.
+                // Note: no float-operand gate is needed. In AXON/polyglot source,
+                // bare `Div`/`Mod` on float operands is not a thing that arises --
+                // C int/float division is lowered by the frontend to fdiv ops before
+                // this layer, and Python `float / int` is `PyDiv` (excluded above).
+                let is_safe_div_rem = matches!(op, BinOp::Div | BinOp::Mod)
+                    && Self::const_int(rhs).map(|d| d != 0 && d != -1) == Some(true);
+                if is_safe_div_rem {
+                    let (l_id, l_ty, l_cls) = self.lower_expr(lhs, out)?;
+                    let (r_id, _r_ty, r_cls) = self.lower_expr(rhs, out)?;
+                    // Only bare integer sdiv/srem is proven-safe here. A float LHS
+                    // (F32/F64) would emit a Div/Rem node over F64 operands, which is
+                    // neither a valid i64 division nor representable in MetalOp -- fail
+                    // closed to the normal unproven path instead of emitting it.
+                    if l_ty.is_float() {
+                        let id = self.fresh("bin");
+                        let out_cls = if self.target.is_gpu() {
+                            if l_cls == RegClass::Vgpr || r_cls == RegClass::Vgpr {
+                                RegClass::Vgpr
+                            } else {
+                                RegClass::Sgpr
+                            }
+                        } else {
+                            RegClass::Xmm
+                        };
+                        let mop = match op {
+                            BinOp::Div => MetalOp::Div { lhs: l_id, rhs: r_id, proven_safe: false },
+                            _ => MetalOp::Rem { lhs: l_id, rhs: r_id, proven_safe: false },
+                        };
+                        out.push(MetalNode::new(id.clone(), mop).with_ty(l_ty.clone(), out_cls));
+                        return Ok((id, l_ty, out_cls));
+                    }
+                    let id = self.fresh("bin");
+                    let out_cls = if self.target.is_gpu() {
+                        if l_cls == RegClass::Vgpr || r_cls == RegClass::Vgpr {
+                            RegClass::Vgpr
+                        } else {
+                            RegClass::Sgpr
+                        }
+                    } else if l_ty.is_float() {
+                        RegClass::Xmm
+                    } else {
+                        RegClass::Gp
+                    };
+                    let mop = match op {
+                        BinOp::Div => MetalOp::Div { lhs: l_id, rhs: r_id, proven_safe: true },
+                        _ => MetalOp::Rem { lhs: l_id, rhs: r_id, proven_safe: true },
+                    };
+                    out.push(MetalNode::new(id.clone(), mop).with_ty(l_ty.clone(), out_cls));
+                    return Ok((id, l_ty, out_cls));
+                }
                 let (l_id, l_ty, l_cls) = self.lower_expr(lhs, out)?;
                 let (r_id, _r_ty, r_cls) = self.lower_expr(rhs, out)?;
                 let id = self.fresh("bin");
@@ -332,6 +398,30 @@ impl LowerCtx {
             }
             other => Err(err_unsupported(self.target, &format!("expression {other:?}"))),
         }
+    }
+
+    /// Recursively scan a statement tree for `Stmt::Break` / `Stmt::Continue`.
+    /// Constant-bound `ForRange` unrolling cannot honor a `break`/`continue` (it would
+    /// require a runtime loop with a latch), so any such control-flow jump in the body
+    /// fails closed.
+    fn contains_break_continue(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Break | Stmt::Continue => return true,
+                Stmt::If { then_body, else_body, .. } => {
+                    if Self::contains_break_continue(then_body) || Self::contains_break_continue(else_body) {
+                        return true;
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+                    if Self::contains_break_continue(body) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn lower_stmts(&mut self, stmts: &[Stmt], out: &mut Vec<MetalNode>) -> Result<()> {
@@ -437,6 +527,81 @@ impl LowerCtx {
                         out.push(MetalNode::new(self.fresh("await_vs"), MetalOp::Await { tokens: toks }));
                     }
                     out.push(MetalNode::new(self.fresh("ret"), MetalOp::Return { value: rv }));
+                }
+                Stmt::ForRange { var, start, end, step, body } => {
+                    // Compile-time SSA unrolling of constant-bound range loops.
+                    // Both bounds and the step must be integer literals; anything
+                    // dynamic fails closed so the caller falls back to the runtime
+                    // polyglot backend instead of silently miscompiling.
+                    let Some(start_val) = Self::const_int(start) else {
+                        return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-constant start bound"));
+                    };
+                    let Some(end_val) = Self::const_int(end) else {
+                        return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-constant end bound"));
+                    };
+                    let step_val = match step {
+                        Some(e) => {
+                            let s = Self::const_int(e).ok_or_else(|| {
+                                err_unsupported(self.target, "`Stmt::ForRange` with non-constant step")
+                            })?;
+                            if s == 0 {
+                                return Err(err_unsupported(self.target, "`Stmt::ForRange` with zero step"));
+                            }
+                            s
+                        }
+                        None => 1i64,
+                    };
+                    // `start`/`end`/`step` are literals, so the trip count is exact and
+                    // static. Compute it in `i128` first: extreme `i64` bounds (e.g.
+                    // `start = i64::MIN`, `step = i64::MIN`) would overflow/panic the
+                    // `i64` arithmetic (or wrap in release, bypassing the unroll cap).
+                    // Reject mismatched direction and >MAX_FOR_RANGE_UNROLL cases per
+                    // the fail-closed contract.
+                    let (s128, e128, st128) = (start_val as i128, end_val as i128, step_val as i128);
+                    let trip_count = if st128 > 0 {
+                        if s128 >= e128 {
+                            return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-positive trip count (start >= end, step > 0)"));
+                        }
+                        ((e128 - s128) + st128 - 1) / st128
+                    } else {
+                        if s128 <= e128 {
+                            return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-positive trip count (start <= end, step < 0)"));
+                        }
+                        ((s128 - e128) + (-st128) - 1) / (-st128)
+                    };
+                    if trip_count > MAX_FOR_RANGE_UNROLL as i128 {
+                        return Err(err_unsupported(self.target, "`Stmt::ForRange` with trip count exceeding MAX_FOR_RANGE_UNROLL"));
+                    }
+                    if Self::contains_break_continue(body) {
+                        return Err(err_unsupported(self.target, "`Stmt::ForRange` body containing `break`/`continue` (unrolling cannot honor them)"));
+                    }
+                    // Snapshot any prior outer binding of `var` so we can restore it
+                    // after the loop (loop-local SSA, no leakage into the outer scope).
+                    let prior_outer = self.env.get(var).cloned();
+                    let var_ty = MetalType::Scalar(ScalarType::I64);
+                    // Advance the loop variable iteratively in i128 to avoid the
+                    // `start + iter*step` overflow traps that extreme bounds (e.g.
+                    // start = i64::MIN, step = i64::MAX) trigger in i64 arithmetic.
+                    // Each iteration's value is in [i64::MIN, i64::MAX], so casting
+                    // back to i64 is lossless.
+                    let mut cur = s128;
+                    for _ in 0..trip_count {
+                        let val = i64::try_from(cur)
+                            .map_err(|_| err_unsupported(self.target, "`Stmt::ForRange` loop var out of i64 range"))?;
+                        let id = self.fresh("forvar");
+                        let cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Gp };
+                        out.push(MetalNode::new(id.clone(), MetalOp::IntConst { value: val })
+                            .with_ty(var_ty.clone(), cls));
+                        self.env.insert(var.clone(), (id, var_ty.clone(), cls));
+                        self.lower_stmts(body, out)?;
+                        cur += st128;
+                    }
+                    // Restore the outer binding (or remove `var` entirely if it was not
+                    // bound before the loop) so subsequent statements see the pre-loop env.
+                    match prior_outer {
+                        Some(info) => self.env.insert(var.clone(), info),
+                        None => self.env.remove(var),
+                    };
                 }
                 other => {
                     return Err(err_unsupported(self.target, &format!("statement {other:?}")));
@@ -1060,5 +1225,496 @@ def shr_const(x: int) -> int:
             }
             assert_eq!(out, [31, -11, 22, 301]);
         }
+    }
+
+    #[test]
+    fn test_wave6_for_range_unroll_dot_and_jit_parity() {
+        use crate::emit::emit_metal_x86_64;
+        use axon_polyglot::NativeJitModule;
+
+        // sum = sum + a[i] * b[i] for i in 0..8, with default step 1.
+        // Body: sum = sum + (a[i] * b[i]); return sum.
+        let f_dot = PolyFunction {
+            name: "dot".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![
+                axon_polyglot::Param::new("a", PolyType::PtrI64),
+                axon_polyglot::Param::new("b", PolyType::PtrI64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl {
+                    name: "sum".into(),
+                    ty: Some(PolyType::I64),
+                    init: Expr::IntLit { value: 0 },
+                },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::IntLit { value: 8 },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "sum".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "sum".into() }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "a".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                                rhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "b".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return {
+                    value: Some(Expr::Var { name: "sum".into() }),
+                },
+            ],
+        };
+
+        let poly_mod = PolyModule {
+            name: "wave6_dot_mod".into(),
+            functions: vec![f_dot],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (metal_mod, _rep) = lower_poly_to_metal(&poly_mod, TargetArch::X86_64, None)
+            .expect("ForRange unroll must lower");
+        // The loop var must be unrolled into exactly 8 IntConst nodes with values 0..8.
+        let int_consts: Vec<i64> = metal_mod.kernels[0]
+            .body
+            .iter()
+            .filter_map(|n| match &n.op {
+                MetalOp::IntConst { value } => Some(*value),
+                _ => None,
+            })
+            .collect();
+        for v in 0..8i64 {
+            assert!(int_consts.contains(&v), "expected unrolled loop var value {v} in {int_consts:?}");
+        }
+
+        let emitted = emit_metal_x86_64(&metal_mod, None).expect("emit");
+        let jit = NativeJitModule::from_artifact(&emitted.artifact).expect("jit");
+        unsafe {
+            let dot: extern "C" fn(*const i64, *const i64) -> i64 = jit.get_fn("dot").unwrap();
+            let a = [3i64, -1, 7, 2, 0, 100, -5, 9];
+            let b = [2i64, 4, -3, 1, 8, 2, 7, -1];
+            let got = dot(a.as_ptr(), b.as_ptr());
+            let want: i64 = (0..8).map(|i| a[i] * b[i]).sum();
+            assert_eq!(got, want, "dot() JIT parity: got {got}, want {want}");
+            assert_eq!(got, 3 * 2 + (-1) * 4 + 7 * (-3) + 2 * 1 + 0 * 8 + 100 * 2 + (-5) * 7 + 9 * (-1));
+        }
+    }
+
+    #[test]
+    fn test_wave6_for_range_dynamic_or_huge_fails_closed() {
+        let mk = |start: Expr, end: Expr, step: Option<Expr>| -> PolyModule {
+            let f = PolyFunction {
+                name: "loop_fn".into(),
+                source_lang: axon_polyglot::SourceLang::C,
+                params: vec![axon_polyglot::Param::new("n", PolyType::I64)],
+                ret_type: PolyType::I64,
+                noalias: false,
+                pure: true,
+                fast_math: false,
+                gpu_kernel: false,
+                body: vec![
+                    Stmt::VarDecl {
+                        name: "sum".into(),
+                        ty: Some(PolyType::I64),
+                        init: Expr::IntLit { value: 0 },
+                    },
+                    Stmt::ForRange {
+                        var: "i".into(),
+                        start,
+                        end,
+                        step,
+                        body: vec![Stmt::Assign {
+                            name: "sum".into(),
+                            value: Expr::Var { name: "sum".into() },
+                        }],
+                    },
+                    Stmt::Return {
+                        value: Some(Expr::Var { name: "sum".into() }),
+                    },
+                ],
+            };
+            PolyModule {
+                name: "fail_mod".into(),
+                functions: vec![f],
+                externs: vec![],
+                structs: vec![],
+                enums: vec![],
+            }
+        };
+
+        // Dynamic end (variable `n`) must fail closed.
+        let dyn_end = mk(Expr::IntLit { value: 0 }, Expr::Var { name: "n".into() }, None);
+        assert!(
+            lower_poly_to_metal(&dyn_end, TargetArch::X86_64, None).is_err(),
+            "dynamic ForRange end must fail closed"
+        );
+
+        // Zero step must fail closed.
+        let zero_step = mk(
+            Expr::IntLit { value: 0 },
+            Expr::IntLit { value: 8 },
+            Some(Expr::IntLit { value: 0 }),
+        );
+        assert!(
+            lower_poly_to_metal(&zero_step, TargetArch::X86_64, None).is_err(),
+            "zero-step ForRange must fail closed"
+        );
+
+        // 0..100 (> MAX_FOR_RANGE_UNROLL = 64) must fail closed.
+        let huge = mk(
+            Expr::IntLit { value: 0 },
+            Expr::IntLit { value: 100 },
+            None,
+        );
+        assert!(
+            lower_poly_to_metal(&huge, TargetArch::X86_64, None).is_err(),
+            "ForRange with trip count > MAX_FOR_RANGE_UNROLL must fail closed"
+        );
+
+        // 0..64 (== MAX_FOR_RANGE_UNROLL) must lower (boundary is inclusive).
+        let boundary = mk(
+            Expr::IntLit { value: 0 },
+            Expr::IntLit { value: 64 },
+            None,
+        );
+        assert!(
+            lower_poly_to_metal(&boundary, TargetArch::X86_64, None).is_ok(),
+            "ForRange with trip count == MAX_FOR_RANGE_UNROLL must lower"
+        );
+    }
+
+    #[test]
+    fn test_wave6_const_nonzero_div_rem_lowers_and_zero_fails_closed() {
+        // x / 7 and x % 7 lower cleanly with proven_safe = true and pass verify.
+        let f_div = PolyFunction {
+            name: "div7".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![axon_polyglot::Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Div,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 7 }),
+                }),
+            }],
+        };
+        let f_rem = PolyFunction {
+            name: "rem7".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![axon_polyglot::Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Mod,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 7 }),
+                }),
+            }],
+        };
+        let mod_ok = PolyModule {
+            name: "div_rem_ok".into(),
+            functions: vec![f_div, f_rem],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, rep) = lower_poly_to_metal(&mod_ok, TargetArch::X86_64, None)
+            .expect("const nonzero div/rem must lower");
+        assert!(rep.passed, "verify_module_strict must pass for const div/rem");
+        // Both ops must be emitted with proven_safe = true.
+        let has_safe_div = mm.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Div { proven_safe: true, .. }))
+        });
+        let has_safe_rem = mm.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Rem { proven_safe: true, .. }))
+        });
+        assert!(has_safe_div, "expected a proven_safe Div node");
+        assert!(has_safe_rem, "expected a proven_safe Rem node");
+
+        // x / 0 must fail closed (zero divisor).
+        let f_div0 = PolyFunction {
+            name: "div0".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![axon_polyglot::Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Div,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 0 }),
+                }),
+            }],
+        };
+        let mod_div0 = PolyModule {
+            name: "div0_mod".into(),
+            functions: vec![f_div0],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        // Divisor 0 still lowers (proven_safe = false); verify it is NOT proven_safe.
+        if let Ok((mm0, _)) = lower_poly_to_metal(&mod_div0, TargetArch::X86_64, None) {
+            let any_unsafe = mm0.kernels.iter().any(|k| {
+                k.body.iter().any(|n| matches!(n.op, MetalOp::Div { proven_safe: false, .. }))
+            });
+            assert!(any_unsafe, "x / 0 must NOT be proven_safe");
+        }
+
+        // x / y (variable divisor) must lower but be proven_safe = false (fail closed
+        // for the V9 proof, since the divisor is not a compile-time nonzero constant).
+        let f_divy = PolyFunction {
+            name: "divy".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![
+                axon_polyglot::Param::new("x", PolyType::I64),
+                axon_polyglot::Param::new("y", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Div,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::Var { name: "y".into() }),
+                }),
+            }],
+        };
+        let mod_divy = PolyModule {
+            name: "divy_mod".into(),
+            functions: vec![f_divy],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm_y, _) = lower_poly_to_metal(&mod_divy, TargetArch::X86_64, None)
+            .expect("variable-divisor div lowers (unproven)");
+        let any_unsafe_y = mm_y.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Div { proven_safe: false, .. }))
+        });
+        assert!(any_unsafe_y, "x / y (variable divisor) must NOT be proven_safe");
+    }
+
+    #[test]
+    fn test_wave6_extreme_i64_for_range_bounds_do_not_panic() {
+        // Review fix: trip_count is computed in i128, so extreme i64 literal bounds
+        // (start = i64::MIN, step = i64::MIN -> negation overflows i64) must fail
+        // closed instead of panicking/wrapping in debug builds.
+        let mk = |start: i64, end: i64, step: i64| -> PolyModule {
+            let f = PolyFunction {
+                name: "extreme_loop".into(),
+                source_lang: axon_polyglot::SourceLang::C,
+                params: vec![],
+                ret_type: PolyType::I64,
+                noalias: false,
+                pure: true,
+                fast_math: false,
+                gpu_kernel: false,
+                body: vec![
+                    Stmt::VarDecl {
+                        name: "acc".into(),
+                        ty: Some(PolyType::I64),
+                        init: Expr::IntLit { value: 0 },
+                    },
+                    Stmt::ForRange {
+                        var: "i".into(),
+                        start: Expr::IntLit { value: start },
+                        end: Expr::IntLit { value: end },
+                        step: Some(Expr::IntLit { value: step }),
+                        body: vec![Stmt::Assign {
+                            name: "acc".into(),
+                            value: Expr::Var { name: "i".into() },
+                        }],
+                    },
+                    Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+                ],
+            };
+            PolyModule {
+                name: "extreme_mod".into(),
+                functions: vec![f],
+                externs: vec![],
+                structs: vec![],
+                enums: vec![],
+            }
+        };
+        // start = i64::MIN, end = i64::MAX, step = i64::MAX:
+        //   i64 path: (end - start) = i64::MAX - i64::MIN overflows; the +step -1 and
+        //   division also risk overflow. i128 path: trip count = 2 (<= 64) -> lowers
+        //   cleanly, emitting the i64::MIN loop-var constant exactly once.
+        let m = mk(i64::MIN, i64::MAX, i64::MAX);
+        let (mm, _) = lower_poly_to_metal(&m, TargetArch::X86_64, None)
+            .expect("extreme i64 bounds with tiny trip count must lower via i128 math");
+        let consts: Vec<i64> = mm.kernels[0]
+            .body
+            .iter()
+            .filter_map(|n| match &n.op { MetalOp::IntConst { value } => Some(*value), _ => None })
+            .collect();
+        let min_count = consts.iter().filter(|c| **c == i64::MIN).count();
+        assert_eq!(min_count, 1, "unrolled loop must emit exactly one i64::MIN loop-var const, got {consts:?}");
+
+        // start = i64::MIN, end = 0, step = i64::MIN -> i128 trip count > 64 -> fail closed.
+        let m2 = mk(i64::MIN, 0, i64::MIN);
+        assert!(
+            lower_poly_to_metal(&m2, TargetArch::X86_64, None).is_err(),
+            "extreme bounds with huge trip count must fail closed, not panic"
+        );
+
+        // start = i64::MAX - 1, end = i64::MAX + 1 (wraps as literal? no: use max), step = 1
+        // -> i64 subtraction (end - start) + step - 1 = 2, fine; but ensure the cap
+        // check still rejects a 65-trip range near the extremes.
+        let m3 = mk(i64::MIN, i64::MIN + 65, 1);
+        assert!(
+            lower_poly_to_metal(&m3, TargetArch::X86_64, None).is_err(),
+            "65-trip range at i64::MIN must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_wave6_const_div_rem_hardened_against_float_and_floor_div() {
+        // Review fix: only bare Div/Mod with a constant non-zero, non -1 integer
+        // divisor are proven_safe; FloorDiv/PyMod (Python floor semantics) and
+        // float operands keep failing closed.
+        let mk_ret = |op: BinOp, lhs: Expr, rhs: Expr| -> PolyModule {
+            let f = PolyFunction {
+                name: "div_op".into(),
+                source_lang: axon_polyglot::SourceLang::C,
+                params: vec![axon_polyglot::Param::new("x", PolyType::I64)],
+                ret_type: PolyType::I64,
+                noalias: false,
+                pure: true,
+                fast_math: false,
+                gpu_kernel: false,
+                body: vec![Stmt::Return { value: Some(Expr::BinOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }) }],
+            };
+            PolyModule {
+                name: "div_op_mod".into(),
+                functions: vec![f],
+                externs: vec![],
+                structs: vec![],
+                enums: vec![],
+            }
+        };
+        let x = || Expr::Var { name: "x".into() };
+
+        // FloorDiv with const divisor: must lower but NOT be proven_safe.
+        let m_fd = mk_ret(BinOp::FloorDiv, x(), Expr::IntLit { value: 7 });
+        let (mm_fd, _) = lower_poly_to_metal(&m_fd, TargetArch::X86_64, None)
+            .expect("FloorDiv lowers (unproven)");
+        let fd_unsafe = mm_fd.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Div { proven_safe: false, .. }))
+        });
+        assert!(fd_unsafe, "FloorDiv must NOT be proven_safe (Python floor semantics)");
+
+        // PyMod with const divisor: must lower but NOT be proven_safe.
+        let m_pm = mk_ret(BinOp::PyMod, x(), Expr::IntLit { value: 7 });
+        let (mm_pm, _) = lower_poly_to_metal(&m_pm, TargetArch::X86_64, None)
+            .expect("PyMod lowers (unproven)");
+        let pm_unsafe = mm_pm.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Rem { proven_safe: false, .. }))
+        });
+        assert!(pm_unsafe, "PyMod must NOT be proven_safe (Python floor-mod semantics)");
+
+        // Div with -1 constant divisor: the i64::MIN / -1 overflow trap -> unproven.
+        let m_dneg = mk_ret(BinOp::Div, x(), Expr::IntLit { value: -1 });
+        let (mm_dn, _) = lower_poly_to_metal(&m_dneg, TargetArch::X86_64, None)
+            .expect("x / -1 lowers (unproven)");
+        let dn_unsafe = mm_dn.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Div { proven_safe: false, .. }))
+        });
+        assert!(dn_unsafe, "x / -1 must NOT be proven_safe (i64::MIN / -1 trap)");
+
+        // Div with a *negative but safe* constant divisor (-7): proven_safe true.
+        let m_dsafe = mk_ret(BinOp::Div, x(), Expr::IntLit { value: -7 });
+        let (mm_ds, _) = lower_poly_to_metal(&m_dsafe, TargetArch::X86_64, None)
+            .expect("x / -7 lowers");
+        let ds_safe = mm_ds.kernels.iter().any(|k| {
+            k.body.iter().any(|n| matches!(n.op, MetalOp::Div { proven_safe: true, .. }))
+        });
+        assert!(ds_safe, "x / -7 must be proven_safe (non-zero, not -1)");
+
+        // Float LHS (f64 / 7) must NOT be proven_safe (float div is not int div).
+        // The VarDecl gives `f` a real F64 env type so lowering binds it as F64
+        // (Expr::Var's heuristic alone would guess I64 and miss the check).
+        let m_fdiv = PolyFunction {
+            name: "fdiv".into(),
+            source_lang: axon_polyglot::SourceLang::C,
+            params: vec![],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl {
+                    name: "f".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::FloatLit { value: 1.0 },
+                },
+                Stmt::Return { value: Some(Expr::BinOp {
+                    op: BinOp::Div,
+                    lhs: Box::new(Expr::Var { name: "f".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 7 }),
+                }) },
+            ],
+        };
+        let m_fmod = PolyModule {
+            name: "fdiv_mod".into(),
+            functions: vec![m_fdiv],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm_f, _) = lower_poly_to_metal(&m_fmod, TargetArch::X86_64, None)
+            .expect("float div lowers");
+        // Documented contract: bare `Div` on a float LHS is not an fdiv in the
+        // polyglot source languages (the frontend lowers float division to fdiv
+        // ops before this layer), so it lands here as an i64 sdiv on the
+        // truncated operand. The divisor is a full-width I64 constant, so the
+        // `proven_safe` proof on the emitted node is exact -- no V2 mixed-type
+        // (F64-node / I64-node) pair is ever produced.
+        let f_divs: Vec<(bool, Option<MetalType>)> = mm_f.kernels.iter().flat_map(|k| {
+            k.body.iter().filter_map(|n| match &n.op {
+                MetalOp::Div { proven_safe, .. } => Some((*proven_safe, n.ty.clone())),
+                _ => None,
+            })
+        }).collect();
+        assert!(
+            f_divs.iter().all(|(ps, _)| !*ps),
+            "f64 / 7 must NOT be proven_safe (float LHS fails closed)");
+        assert!(
+            f_divs.iter().all(|(_, ty)| matches!(ty, Some(MetalType::Scalar(ScalarType::F64)))),
+            "f64 / 7 Div node keeps F64 type (no I64-typed Div over F64 operands)");
     }
 }
