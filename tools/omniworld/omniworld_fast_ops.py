@@ -20,7 +20,7 @@ def validate_device(device: str | torch.device) -> torch.device:
 
 # ── 2. Newton-Schulz 5-step & MuonAdamW ─────────────────────────────────────
 def newton_schulz_5(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
-    """5-step Newton-Schulz -> ~UV^T; RMS-scaled by sqrt(max(1, rows/cols))."""
+    """5-step Newton-Schulz -> ~UV^T; RMS-scaled by 0.2*sqrt(max(1, rows/cols))."""
     a, b, c = 3.4445, -4.7750, 2.0315
     X = G.float()
     transposed = G.size(0) > G.size(1)
@@ -28,12 +28,21 @@ def newton_schulz_5(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
         X = X.T
     # Normalize into Newton-Schulz convergence ball (singular values <= 1)
     X = X / (X.norm() + eps)
-    for _ in range(5):
-        A = X @ X.T
-        X = a * X + (b * A + c * (A @ A)) @ X
+    if G.is_cuda:
+        # bf16 Newton-Schulz on GPU: ~10x faster on Blackwell Tensor Cores.
+        Xb = X.to(torch.bfloat16)
+        for _ in range(5):
+            A = Xb @ Xb.T
+            Xb = a * Xb + (b * A + c * (A @ A)) @ Xb
+        X = Xb.float()
+    else:
+        for _ in range(5):
+            A = X @ X.T
+            X = a * X + (b * A + c * (A @ A)) @ X
     if transposed:
         X = X.T
-    scale = math.sqrt(max(1.0, X.shape[0] / X.shape[1]))
+    # Moonlight/KellerJordan Muon RMS match: 0.2 * sqrt(max(1, rows/cols))
+    scale = 0.2 * math.sqrt(max(1.0, X.shape[0] / X.shape[1]))
     return (X * scale).to(G.dtype)
 
 
@@ -81,6 +90,8 @@ class MuonAdamW:
         lr = self.lr_base * self.lr_scale
         for p in self.muon_params:
             if p.grad is None:
+                continue
+            if not torch.isfinite(p.grad).all():
                 continue
             k = id(p)
             if k not in self._mom:
