@@ -244,6 +244,120 @@ def harvest_teacher_topk(
     }
 
 
+def _load_prompts_json(path: Path) -> list[str]:
+    """Load prompt strings from a JSON file with Holdout-B sealing and deduplication.
+
+    Sealed markers (skipped): 'holdout_b', 'holdout-b', 'blind_holdout'.
+    Deduplication: exact prompt text, first occurrence kept.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not all(isinstance(s, str) for s in raw):
+        raise ValueError(f"Expected a JSON list of strings in {path}")
+    seen: set[str] = set()
+    result: list[str] = []
+    for p in raw:
+        low = p.lower()
+        if "holdout_b" in low or "holdout-b" in low or "blind_holdout" in low:
+            continue
+        if p in seen:
+            continue
+        seen.add(p)
+        result.append(p)
+    return result
+
+
+def _merge_harvest_with_existing(
+    new_path: Path,
+    merge_path: Path,
+) -> dict[str, Any]:
+    """Merge new harvest JSONL + .eagle.pt sidecar with an existing one.
+
+    - Loads both JSONL files and both sidecars.
+    - Deduplicates by prompt text (keeps first occurrence: existing wins).
+    - Re-indexes all rows with contiguous unique integer ids starting at 0.
+    - Writes merged JSONL + merged .eagle.pt sidecar to new_path.
+
+    Returns a summary dict.
+    """
+    import torch
+
+    def _load_jsonl(p: Path) -> list[dict[str, Any]]:
+        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    existing_rows = _load_jsonl(merge_path)
+    new_rows = _load_jsonl(new_path)
+
+    existing_sidecar_path = merge_path.with_suffix(".eagle.pt")
+    new_sidecar_path = new_path.with_suffix(".eagle.pt")
+    existing_hidden: dict[int, Any] = {}
+    existing_dim = 0
+    if existing_sidecar_path.is_file():
+        blob = torch.load(str(existing_sidecar_path), map_location="cpu", weights_only=False)
+        existing_hidden = {int(k): v for k, v in blob.get("hidden_by_id", {}).items()}
+        existing_dim = int(blob.get("teacher_hidden_dim", 0))
+
+    new_hidden: dict[int, Any] = {}
+    new_dim = 0
+    if new_sidecar_path.is_file():
+        blob = torch.load(str(new_sidecar_path), map_location="cpu", weights_only=False)
+        new_hidden = {int(k): v for k, v in blob.get("hidden_by_id", {}).items()}
+        new_dim = int(blob.get("teacher_hidden_dim", 0))
+
+    # Deduplicate by prompt text: existing rows win, then new rows that add novel prompts.
+    seen_prompts: set[str] = set()
+    merged_rows: list[dict[str, Any]] = []
+    merged_hidden: dict[int, Any] = {}
+    next_id = 0
+
+    # Map old id -> new id for re-indexing hidden state dicts
+    def _add_row(row: dict[str, Any], hidden_map: dict[int, Any], old_id: int) -> None:
+        nonlocal next_id
+        prompt = row.get("prompt", "")
+        if prompt in seen_prompts:
+            return
+        seen_prompts.add(prompt)
+        new_row = dict(row)
+        new_row["id"] = next_id
+        if old_id in hidden_map:
+            merged_hidden[next_id] = hidden_map[old_id]
+        merged_rows.append(new_row)
+        next_id += 1
+
+    # Process existing rows first (they win on conflict)
+    for row in existing_rows:
+        old_id = int(row.get("id", 0))
+        _add_row(row, existing_hidden, old_id)
+
+    # Then new rows
+    for row in new_rows:
+        old_id = int(row.get("id", 0))
+        _add_row(row, new_hidden, old_id)
+
+    # Write merged JSONL
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    new_path.write_text("\n".join(json.dumps(r) for r in merged_rows) + ("\n" if merged_rows else ""), encoding="utf-8")
+
+    # Write merged sidecar if any hidden states exist
+    merged_dim = existing_dim or new_dim
+    if merged_hidden and merged_dim > 0:
+        torch.save(
+            {
+                "teacher_hidden_dim": merged_dim,
+                "hidden_by_id": merged_hidden,
+            },
+            str(new_sidecar_path),
+        )
+
+    return {
+        "existing_rows": len(existing_rows),
+        "new_rows": len(new_rows),
+        "merged_rows": len(merged_rows),
+        "dedup_removed": (len(existing_rows) + len(new_rows)) - len(merged_rows),
+        "hidden_states": len(merged_hidden),
+        "output_path": str(new_path),
+    }
+
+
 def harvest_local_teacher_topk(
     prompts: list[str] | tuple[str, ...] = SEED_CODE_PROMPTS,
     *,
@@ -254,6 +368,7 @@ def harvest_local_teacher_topk(
     out_path: Path = DEFAULT_HARVEST_PATH,
     capture_hidden: bool = False,
     hidden_dim: int = 0,
+    merge_from_harvest: Path | None = None,
 ) -> dict[str, Any]:
     """Generate exact-vocab (`248320`) greedy trajectories + exact top-K teacher logprobs on GPU 0.
 
@@ -352,6 +467,12 @@ def harvest_local_teacher_topk(
             },
             str(sidecar_path),
         )
+
+    # Optionally merge with an existing harvest
+    merge_stats: dict[str, Any] | None = None
+    if merge_from_harvest is not None:
+        merge_stats = _merge_harvest_with_existing(out_path, merge_from_harvest)
+
     return {
         "schema": "axon.drafter_kl_harvest/1",
         "teacher": str(teacher_dir),
@@ -363,6 +484,7 @@ def harvest_local_teacher_topk(
         "failed_requests": len(prompts) - len(rows),
         "total_teacher_tokens": sum(len(r["steps"]) for r in rows),
         "wall_s": round(time.perf_counter() - t0, 2),
+        **({"merge": merge_stats} if merge_stats else {}),
     }
 
 
@@ -875,6 +997,129 @@ class _SelfTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(g).all().item())
         self.assertGreater(float(g.abs().sum()), 0.0)
 
+    def test_prompts_json_and_merge_from_harvest_cpu(self) -> None:
+        """Holdout-B prompt filtering, dedup, harvest merge with re-indexing, and sidecar merge (CPU-only)."""
+        import tempfile
+
+        import torch
+
+        # --- _load_prompts_json: Holdout-B sealing + deduplication ---
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+            json.dump([
+                "prompt_a",
+                "holdout_b_secret",
+                "prompt_b",
+                "prompt_a",          # duplicate
+                "pre-blind_holdout-123",
+                "prompt_c",
+                "HOLDOUT-B-upper",
+                "prompt_d",
+            ], f)
+            prompts_path = Path(f.name)
+        try:
+            result = _load_prompts_json(prompts_path)
+            self.assertEqual(result, ["prompt_a", "prompt_b", "prompt_c", "prompt_d"])
+        finally:
+            prompts_path.unlink()
+
+        # --- _load_prompts_json: invalid input raises ---
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+            f.write('{"not": "a list"}')
+            bad_path = Path(f.name)
+        try:
+            with self.assertRaises(ValueError):
+                _load_prompts_json(bad_path)
+        finally:
+            bad_path.unlink()
+
+        # --- _merge_harvest_with_existing: two synthetic JSONL + .eagle.pt pairs ---
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            existing_path = tmp / "existing.jsonl"
+            new_path = tmp / "new.jsonl"
+
+            # Existing harvest: 3 rows with ids 0,1,2 and a sidecar
+            existing_rows = [
+                {"id": 0, "prompt": "def alpha():", "completion": "  pass", "steps": [{"token_id": 42, "top_ids": [1,2,3], "top_logprobs": [-0.1, -1.0, -2.0]}]},
+                {"id": 1, "prompt": "def beta():", "completion": "  return 1", "steps": []},
+                {"id": 2, "prompt": "def gamma():", "completion": "  yield 2", "steps": []},
+            ]
+            existing_path.write_text("\n".join(json.dumps(r) for r in existing_rows) + "\n", encoding="utf-8")
+            existing_sidecar = tmp / "existing.eagle.pt"
+            torch.save({
+                "teacher_hidden_dim": 4,
+                "hidden_by_id": {
+                    0: torch.ones(5, 4),
+                    1: torch.zeros(3, 4),
+                    2: torch.full((6, 4), 2.0),
+                },
+            }, str(existing_sidecar))
+
+            # New harvest: 3 rows with ids 0,1,2 — one prompt collides with existing ("def beta()"),
+            # one is new ("def delta()"), one is another new ("def epsilon():")
+            new_rows = [
+                {"id": 0, "prompt": "def delta():", "completion": "  return 0", "steps": []},
+                {"id": 1, "prompt": "def beta():", "completion": "  COLLISION", "steps": []},  # dup prompt
+                {"id": 2, "prompt": "def epsilon():", "completion": "  pass", "steps": []},
+            ]
+            new_path.write_text("\n".join(json.dumps(r) for r in new_rows) + "\n", encoding="utf-8")
+            new_sidecar = tmp / "new.eagle.pt"
+            torch.save({
+                "teacher_hidden_dim": 4,
+                "hidden_by_id": {
+                    0: torch.full((4, 4), 3.0),
+                    1: torch.full((2, 4), 4.0),  # will be dropped (dup prompt)
+                    2: torch.full((7, 4), 5.0),
+                },
+            }, str(new_sidecar))
+
+            stats = _merge_harvest_with_existing(new_path, existing_path)
+
+            # Verify stats
+            self.assertEqual(stats["existing_rows"], 3)
+            self.assertEqual(stats["new_rows"], 3)
+            self.assertEqual(stats["merged_rows"], 5)  # 3 existing + 2 new (1 dup removed)
+            self.assertEqual(stats["dedup_removed"], 1)
+            self.assertEqual(stats["hidden_states"], 5)  # all 5 unique rows have hidden
+
+            # Verify merged JSONL
+            merged_rows = [json.loads(l) for l in new_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(merged_rows), 5)
+
+            # Verify contiguous unique ids starting at 0
+            ids = [r["id"] for r in merged_rows]
+            self.assertEqual(ids, list(range(5)))
+
+            # Verify dedup: "def beta()" appears only once (the existing version)
+            beta_rows = [r for r in merged_rows if r["prompt"] == "def beta():"]
+            self.assertEqual(len(beta_rows), 1)
+            self.assertEqual(beta_rows[0]["completion"], "  return 1")  # existing wins
+
+            # Verify prompt ordering: existing rows first, then new
+            self.assertEqual(merged_rows[0]["prompt"], "def alpha():")
+            self.assertEqual(merged_rows[1]["prompt"], "def beta():")
+            self.assertEqual(merged_rows[2]["prompt"], "def gamma():")
+            self.assertEqual(merged_rows[3]["prompt"], "def delta():")
+            self.assertEqual(merged_rows[4]["prompt"], "def epsilon():")
+
+            # Verify merged sidecar
+            merged_sidecar_path = new_path.with_suffix(".eagle.pt")
+            self.assertTrue(merged_sidecar_path.is_file())
+            blob = torch.load(str(merged_sidecar_path), map_location="cpu", weights_only=False)
+            self.assertEqual(int(blob["teacher_hidden_dim"]), 4)
+            merged_hidden = blob["hidden_by_id"]
+            self.assertEqual(set(merged_hidden.keys()), {0, 1, 2, 3, 4})
+            # Existing row 0 (alpha) keeps its tensor at new id 0
+            self.assertTrue(torch.equal(merged_hidden[0], torch.ones(5, 4)))
+            # Existing row 1 (beta) at new id 1
+            self.assertTrue(torch.equal(merged_hidden[1], torch.zeros(3, 4)))
+            # Existing row 2 (gamma) at new id 2
+            self.assertTrue(torch.equal(merged_hidden[2], torch.full((6, 4), 2.0)))
+            # New row 0 (delta) -> new id 3
+            self.assertTrue(torch.equal(merged_hidden[3], torch.full((4, 4), 3.0)))
+            # New row 2 (epsilon) -> new id 4
+            self.assertTrue(torch.equal(merged_hidden[4], torch.full((7, 4), 5.0)))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Top-K Teacher KL Distillation for axon-small-drafter (GPU 0 only)")
@@ -892,6 +1137,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--promote", action="store_true", help="Export and atomically promote to smallmodel_served only on strict val improvement")
     ap.add_argument("--eagle-hidden-dim", type=int, default=0, help="Hidden-State-Conditioned (EAGLE/DFlash) drafter: teacher hidden dim; >0 rebuilds the drafter with a zero-init eagle_proj and feeds harvested teacher_hidden as the conditioning residual (0 = token-only, default)")
     ap.add_argument("--capture-hidden", action="store_true", help="With --harvest-local-teacher: also record teacher last-layer hidden states per completion position")
+    ap.add_argument("--prompts-json", type=Path, default=None, help="With --harvest-local-teacher: load prompt strings from a JSON list file (Holdout-B sealed, deduplicated)")
+    ap.add_argument("--merge-from-harvest", type=Path, default=None, help="With --harvest-local-teacher: merge new harvest with an existing JSONL + .eagle.pt sidecar (dedup by prompt, re-index ids)")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -899,9 +1146,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.wasSuccessful() else 1
     out: dict[str, Any] = {}
     if args.harvest_local_teacher:
+        _prompts = SEED_CODE_PROMPTS
+        if args.prompts_json is not None:
+            _prompts = _load_prompts_json(args.prompts_json)
         out["harvest"] = harvest_local_teacher_topk(
+            prompts=_prompts,
             teacher_dir=args.local_teacher_dir, device=args.device, out_path=args.harvest_path,
             capture_hidden=args.capture_hidden, hidden_dim=args.eagle_hidden_dim,
+            merge_from_harvest=args.merge_from_harvest,
         )
     elif args.harvest:
         out["harvest"] = harvest_teacher_topk(out_path=args.harvest_path)
