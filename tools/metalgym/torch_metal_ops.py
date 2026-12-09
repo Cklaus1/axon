@@ -481,6 +481,163 @@ LOOP2_END:
 """
 
 
+_PTX_SM120_RMSNORM_NOWEIGHT_BF16_V8 = """.version 8.7
+.target sm_120
+.address_size 64
+
+// Native BF16 weightless RMSNorm (sm_120 Blackwell, 128-bit LDG.E.128/STG.E.128, BF16 I/O).
+// Unpacks BF16 pairs from u32 words in PTX (shift/mask into f32), accumulates sum of squares
+// in FP32, and packs BF16 output via cvt.rn.bf16x2.f32 - ZERO FP32 HBM cast copies.
+// Grid: n_rows CTAs; Block: 128 threads (4 warps). Requires dim % 8 == 0 and 16-byte alignment.
+.visible .entry sm120_rmsnorm_noweight_bf16_v8(
+    .param .u64 x_ptr,
+    .param .u64 y_ptr,
+    .param .u32 dim,
+    .param .f32 eps
+)
+{
+    .shared .align 4 .f32 smem[4];
+    .reg .u32   %r<16>;
+    .reg .b32   %b<4>;
+    .reg .u64   %rd<20>;
+    .reg .pred  %p<4>;
+    .reg .f32   %f<20>;
+
+    ld.param.u64    %rd1, [x_ptr];
+    ld.param.u64    %rd2, [y_ptr];
+    ld.param.u32    %r1, [dim];
+    ld.param.f32    %f14, [eps];
+
+    mov.u32         %r2, %tid.x;
+    mov.u32         %r3, %ctaid.x;
+    shr.u32         %r4, %r2, 5;           // warp_id (0..3)
+    and.b32         %r5, %r2, 31;          // lane_id (0..31)
+    shr.u32         %r6, %r1, 3;           // dim8 = dim / 8 (u32 words per row)
+
+    mul.wide.u32    %rd6, %r3, %r1;        // row * dim
+    shl.b64         %rd6, %rd6, 1;         // row * dim * 2 bytes (BF16)
+    add.u64         %rd7, %rd1, %rd6;      // x_row
+    add.u64         %rd8, %rd2, %rd6;      // y_row
+
+    mov.f32         %f9, 0f00000000;
+    mov.u32         %r7, %r2;              // idx = tid
+LOOP1:
+    setp.ge.u32     %p1, %r7, %r6;
+    @%p1 bra        LOOP1_END;
+    mul.wide.u32    %rd11, %r7, 16;        // idx * 16 bytes (8 BF16 elements)
+    add.u64         %rd12, %rd7, %rd11;
+    ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%rd12];
+
+    // unpack lo/hi BF16 of each u32 word into f32 (exact widening: <<16 / &0xFFFF0000)
+    shl.b32         %r14, %r10, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r10, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    shl.b32         %r14, %r11, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r11, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    shl.b32         %r14, %r12, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r12, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    shl.b32         %r14, %r13, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r13, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+
+    add.u32         %r7, %r7, 128;
+    bra             LOOP1;
+LOOP1_END:
+
+    // 5-step warp butterfly reduction
+    shfl.sync.bfly.b32 %f10, %f9, 16, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 8, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 4, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 2, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 1, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+
+    setp.eq.u32     %p2, %r5, 0;
+    mov.u64         %rd17, smem;
+    mul.wide.u32    %rd18, %r4, 4;
+    add.u64         %rd17, %rd17, %rd18;
+    @%p2 st.shared.f32 [%rd17], %f9;
+    bar.sync        0;
+
+    ld.shared.f32   %f10, [smem + 0];
+    ld.shared.f32   %f11, [smem + 4];
+    ld.shared.f32   %f12, [smem + 8];
+    ld.shared.f32   %f13, [smem + 12];
+    add.f32         %f10, %f10, %f11;
+    add.f32         %f12, %f12, %f13;
+    add.f32         %f9, %f10, %f12;
+
+    cvt.rn.f32.u32  %f15, %r1;
+    div.approx.f32  %f9, %f9, %f15;
+    add.f32         %f9, %f9, %f14;
+    rsqrt.approx.f32 %f9, %f9;             // inv_rms
+
+    mov.u32         %r7, %r2;              // idx = tid
+LOOP2:
+    setp.ge.u32     %p3, %r7, %r6;
+    @%p3 bra        LOOP2_END;
+    mul.wide.u32    %rd11, %r7, 16;        // idx * 16 bytes
+    add.u64         %rd12, %rd7, %rd11;
+    add.u64         %rd13, %rd8, %rd11;
+    ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%rd12];
+
+    // unpack, scale by inv_rms, repack BF16 pairs
+    shl.b32         %r14, %r10, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r10, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b0, %f2, %f1;      // hi <- f2, lo <- f1
+    shl.b32         %r14, %r11, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r11, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b1, %f2, %f1;
+    shl.b32         %r14, %r12, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r12, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b2, %f2, %f1;
+    shl.b32         %r14, %r13, 16;
+    mov.b32         %f1, %r14;
+    and.b32         %r14, %r13, 0xFFFF0000;
+    mov.b32         %f2, %r14;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b3, %f2, %f1;
+
+    st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};
+    add.u32         %r7, %r7, 128;
+    bra             LOOP2;
+LOOP2_END:
+    ret;
+}
+"""
+
+
 def _sm120_residual_rmsnorm_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
     key = "sm120_residual_rmsnorm_v4"
     if key in cache._modules:
@@ -489,6 +646,19 @@ def _sm120_residual_rmsnorm_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
         return None
     try:
         return cache.get_raw_ptx_fn(key, key, _PTX_SM120_RESIDUAL_RMSNORM_V4)
+    except RuntimeError:
+        _ROW128_LOAD_FAILED.add(key)
+        return None
+
+
+def _sm120_rmsnorm_noweight_bf16_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
+    key = "sm120_rmsnorm_noweight_bf16_v8"
+    if key in cache._modules:
+        return cache._modules[key][1]
+    if key in _ROW128_LOAD_FAILED:
+        return None
+    try:
+        return cache.get_raw_ptx_fn(key, key, _PTX_SM120_RMSNORM_NOWEIGHT_BF16_V8)
     except RuntimeError:
         _ROW128_LOAD_FAILED.add(key)
         return None
@@ -641,15 +811,46 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
         @staticmethod
         def forward(ctx: Any, x: Any, eps: float) -> Any:
             _assert_gpu0_tensor(x, "x")
-            x_c = x.contiguous().float()
-            if x_c.numel() == 0:
-                ctx.save_for_backward(x_c)
+            if x.numel() == 0:
+                ctx.save_for_backward(x.contiguous().float())
                 ctx.eps = float(eps)
                 return torch.empty_like(x)
-            dim = x_c.shape[-1]
-            rows = x_c.numel() // dim
-            y = torch.empty_like(x_c)
+            dim = x.shape[-1]
+            rows = x.numel() // dim
             cache = _get_cache()
+            if x.dtype == torch.bfloat16 and (dim % 8 == 0):
+                # Native BF16 sm_120 128-bit fastpath: ZERO FP32 HBM cast copies.
+                x_b = x.contiguous()
+                y_b = torch.empty_like(x_b)
+                xp, yp = x_b.data_ptr(), y_b.data_ptr()
+                fn = (
+                    _sm120_rmsnorm_noweight_bf16_fn(cache)
+                    if ((xp | yp) & 15) == 0
+                    else None
+                )
+                if fn is not None:
+                    stream = int(torch.cuda.current_stream(x_b.device).cuda_stream)
+                    c_x = ctypes.c_uint64(xp)
+                    c_y = ctypes.c_uint64(yp)
+                    c_dim = ctypes.c_uint32(dim)
+                    c_eps = ctypes.c_float(float(eps))
+                    cache.launch_1d(
+                        fn,
+                        rows,
+                        128,
+                        stream,
+                        [
+                            ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_y), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                        ],
+                    )
+                    ctx.save_for_backward(x_b)
+                    ctx.eps = float(eps)
+                    return y_b
+            x_c = x.contiguous().float()
+            y = torch.empty_like(x_c)
             fn = cache.get_fn("rmsnorm_noweight")
             stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
             c_x = ctypes.c_uint64(x_c.data_ptr())
@@ -677,9 +878,10 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
             (x_c,) = ctx.saved_tensors
             if x_c.numel() == 0:
                 return torch.empty_like(grad_out), None
+            x_f = x_c.float() if x_c.dtype != torch.float32 else x_c
             go = grad_out.float()
-            inv_rms = torch.rsqrt(x_c.pow(2).mean(dim=-1, keepdim=True) + ctx.eps)
-            x_norm = x_c * inv_rms
+            inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + ctx.eps)
+            x_norm = x_f * inv_rms
             mean_dot = (go * x_norm).mean(dim=-1, keepdim=True)
             grad_x = (go - x_norm * mean_dot) * inv_rms
             return grad_x.to(dtype=grad_out.dtype), None
