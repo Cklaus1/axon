@@ -395,6 +395,51 @@ impl LowerCtx {
                     out.push(MetalNode::new(id.clone(), mop).with_ty(l_ty.clone(), out_cls));
                     return Ok((id, l_ty, out_cls));
                 }
+                // --- Logical And/Or: short-circuit semantics via speculation-safe 0/1 mask ops ---
+                // Eagerly evaluating `rhs` is only semantically equivalent to short-circuit
+                // `&&`/`||` when `rhs` is pure and speculation-safe (no faults, no memory
+                // loads, no unproven traps such as division, no calls), so check that FIRST
+                // and fail closed with `err_unsupported` otherwise. Each side is then
+                // canonicalized to a `0`/`1` I64 scalar register (`Select(0, 1)` for
+                // comparison/Flags/Pred results, direct for integer scalars) and combined
+                // with `BitAnd`/`BitOr`, which is exact on 0/1 operands.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    if !Self::expr_is_pure_select_safe(rhs) {
+                        return Err(err_unsupported(
+                            self.target,
+                            &format!(
+                                "logical operator {op:?} with impure or speculation-unsafe right operand"
+                            ),
+                        ));
+                    }
+                    let (l01, l_cls) = self.lower_bool_as_i64(lhs, out)?;
+                    let rhs_start = out.len();
+                    let (r01, r_cls) = self.lower_bool_as_i64(rhs, out)?;
+                    if !Self::nodes_are_speculation_safe(&out[rhs_start..]) {
+                        return Err(err_unsupported(
+                            self.target,
+                            &format!("logical operator {op:?} with speculation-unsafe lowered right operand"),
+                        ));
+                    }
+                    let id = self.fresh("log");
+                    let out_cls = if self.target.is_gpu() {
+                        if l_cls == RegClass::Vgpr || r_cls == RegClass::Vgpr {
+                            RegClass::Vgpr
+                        } else {
+                            RegClass::Sgpr
+                        }
+                    } else {
+                        RegClass::Gp
+                    };
+                    let mop = if matches!(op, BinOp::And) {
+                        MetalOp::BitAnd { lhs: l01, rhs: r01 }
+                    } else {
+                        MetalOp::BitOr { lhs: l01, rhs: r01 }
+                    };
+                    out.push(MetalNode::new(id.clone(), mop)
+                        .with_ty(MetalType::Scalar(ScalarType::I64), out_cls));
+                    return Ok((id, MetalType::Scalar(ScalarType::I64), out_cls));
+                }
                 let (l_id, l_ty, l_cls) = self.lower_expr(lhs, out)?;
                 let (r_id, _r_ty, r_cls) = self.lower_expr(rhs, out)?;
                 let id = self.fresh("bin");
@@ -434,24 +479,29 @@ impl LowerCtx {
                             if self.target.is_gpu() { RegClass::Pred } else { RegClass::Flags },
                         )
                     }
-                    BinOp::And | BinOp::Or => {
-                        return Err(err_unsupported(self.target, &format!("binary operator {op:?}")));
-                    }
+                    BinOp::And | BinOp::Or => unreachable!(), // handled before operand lowering
                     BinOp::Shl | BinOp::Shr | BinOp::UShr => unreachable!(),
                 };
                 out.push(MetalNode::new(id.clone(), mop).with_ty(mty.clone(), fcls));
                 Ok((id, mty, fcls))
             }
             Expr::Select { cond, then_expr, else_expr } => {
-                let (c_id, _, _) = self.lower_expr(cond, out)?;
+                let (c_id, _, c_cls) = self.lower_expr(cond, out)?;
                 let (t_id, t_ty, t_cls) = self.lower_expr(then_expr, out)?;
-                let (e_id, _, _) = self.lower_expr(else_expr, out)?;
+                let (e_id, _, e_cls) = self.lower_expr(else_expr, out)?;
+                let out_cls = if self.target.is_gpu()
+                    && (c_cls == RegClass::Vgpr || t_cls == RegClass::Vgpr || e_cls == RegClass::Vgpr)
+                {
+                    RegClass::Vgpr
+                } else {
+                    t_cls
+                };
                 let id = self.fresh("sel");
                 out.push(
                     MetalNode::new(id.clone(), MetalOp::Select { cond: c_id, then_val: t_id, else_val: e_id })
-                        .with_ty(t_ty.clone(), t_cls),
+                        .with_ty(t_ty.clone(), out_cls),
                 );
-                Ok((id, t_ty, t_cls))
+                Ok((id, t_ty, out_cls))
             }
             Expr::Cast { expr, target } => {
                 let (v_id, v_ty, v_cls) = self.lower_expr(expr, out)?;
@@ -492,6 +542,76 @@ impl LowerCtx {
             }
             other => Err(err_unsupported(self.target, &format!("expression {other:?}"))),
         }
+    }
+
+    /// Lower `expr` to a canonical `0`/`1` I64 scalar register.
+    ///
+    /// Fail closed on `Secret`-wrapped values (never silently strip taint), floats,
+    /// pointers, vectors, void, and any other non-scalar type. Comparison results
+    /// (`Flags`/`Pred`) and integer scalar registers are both canonicalized through a
+    /// `Select(cond, 1, 0)` node: on x86_64 a fused `cmp_map` condition emits
+    /// `cmp`+`cmov<cc>`, while a plain integer condition emits `test cond, cond; cmovne`.
+    ///
+    /// The `Select` node defines an `I64` *value* (never a condition class): `Gp` on
+    /// x86_64, and `Vgpr` on GPU (avoiding any V3 `vgpr -> sgpr` demotion from per-lane
+    /// comparison operands, with `wave_uniform_effect = true` for V6).
+    fn lower_bool_as_i64(
+        &mut self,
+        expr: &Expr,
+        out: &mut Vec<MetalNode>,
+    ) -> Result<(String, RegClass)> {
+        let (v_id, v_ty, _v_cls) = self.lower_expr(expr, out)?;
+        // Explicit fail-closed allowlist: match `v_ty` directly (no `.strip_secret()`)
+        // so `Secret`-wrapped operands are rejected instead of silently declassified,
+        // and floats, void, pointers, and vectors are refused.
+        if !matches!(v_ty, MetalType::Scalar(s) if !matches!(s, ScalarType::Void))
+            || v_ty.is_float()
+        {
+            return Err(err_unsupported(
+                self.target,
+                &format!(
+                    "logical operand of type {v_ty:?} (only non-secret, non-float, non-void scalar operands are supported)"
+                ),
+            ));
+        }
+        // Canonicalize to a 0/1 I64 register. The constant operands are uniform
+        // (Sgpr on GPU, Gp on x86_64); the Select *defines a value* and must never
+        // propagate the operand's `Flags`/`Pred` class.
+        //
+        // GPU: the Select is always `Vgpr`-class. V3 forbids an SGPR op reading a
+        // VGPR-class value, and a comparison operand is lane data, so an SGPR-class
+        // Select would immediately demote. The 0/1 canonicalization only reads
+        // uniform constants plus the (already V1-V15 validated) operand value, so
+        // its effect is uniform across the wave; mark it `wave_uniform_effect` (the
+        // V6 divergent-mask escape hatch) so the lane data needs no extra
+        // `s_mov_b32` hop.
+        //
+        // x86_64: single scalar `Gp` register; no wave concept, no mask context.
+        let const_cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Gp };
+        let sel_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Gp };
+        let ty_i64 = MetalType::Scalar(ScalarType::I64);
+        let one_id = self.fresh("ic");
+        out.push(
+            MetalNode::new(one_id.clone(), MetalOp::IntConst { value: 1 })
+                .with_ty(ty_i64.clone(), const_cls),
+        );
+        let zero_id = self.fresh("ic");
+        out.push(
+            MetalNode::new(zero_id.clone(), MetalOp::IntConst { value: 0 })
+                .with_ty(ty_i64.clone(), const_cls),
+        );
+        let id = self.fresh("b01");
+        let mut sel = MetalNode::new(
+            id.clone(),
+            MetalOp::Select { cond: v_id, then_val: one_id, else_val: zero_id },
+        )
+        .with_ty(ty_i64.clone(), sel_cls);
+        if self.target.is_gpu() {
+            // 0/1 canonicalization of a validated operand is wave-uniform (see above).
+            sel.wave_uniform_effect = true;
+        }
+        out.push(sel);
+        Ok((id, sel_cls))
     }
 
     /// Return true iff an expression is pure, non-floating, and free of memory loads
@@ -642,7 +762,7 @@ impl LowerCtx {
                     out.push(st);
                 }
                 Stmt::If { cond, then_body, else_body } => {
-                    let (c_id, _, _) = self.lower_expr(cond, out)?;
+                    let (c_id, _, c_cls) = self.lower_expr(cond, out)?;
                     let env_before = self.env.clone();
 
                     // Fast-path: pure scalar branchless SSA `Select` merge (`CMOVcc` / `SEL` / `v_cndmask`).
@@ -696,7 +816,9 @@ impl LowerCtx {
                                     let (t_id, t_ty, t_cls) = env_then[&name].clone();
                                     let (e_id, _, e_cls) = env_else[&name].clone();
                                     let out_cls = if self.target.is_gpu()
-                                        && (t_cls == RegClass::Vgpr || e_cls == RegClass::Vgpr)
+                                        && (c_cls == RegClass::Vgpr
+                                            || t_cls == RegClass::Vgpr
+                                            || e_cls == RegClass::Vgpr)
                                     {
                                         RegClass::Vgpr
                                     } else {
@@ -1124,6 +1246,164 @@ def nested_mut(x: int) -> int:
     }
 
     #[test]
+    fn test_lower_logical_and_or_lowers_via_select_and_bitand_bitor() {
+        // `a > 0 && b > 0` must lower to Select-canonicalized 0/1 operands combined with
+        // `BitAnd` (never a fail-closed reject), verify, and emit x86_64.
+        let py_and = "\
+def and_case(a: int, b: int) -> int:
+    r: int = 0
+    if a > 0 and b > 0:
+        r = a + b
+    return r
+";
+        let poly_and = axon_polyglot::parse_python("and_case", py_and).expect("parse python");
+        let (mm_and, _) = lower_poly_to_metal(&poly_and, TargetArch::X86_64, None)
+            .expect("a > 0 && b > 0 must lower");
+        let body = &mm_and.kernels[0].body;
+        assert!(
+            body.iter()
+                .any(|n| matches!(n.op, MetalOp::BitAnd { .. })),
+            "&& must emit MetalOp::BitAnd over canonical 0/1 operands"
+        );
+        assert!(
+            body.iter()
+                .any(|n| matches!(n.op, MetalOp::Select { .. })),
+            "&& must canonicalize operands via MetalOp::Select"
+        );
+        assert!(crate::verify::verify_module(&mm_and, None, false).passed);
+        assert!(crate::emit::emit_metal_x86_64(&mm_and, None).is_ok());
+        // The 0/1-canonicalizing `Select` nodes must carry scalar value register
+        // classes (`Gp` on x86_64) -- never a propagated `Flags`/`Pred` condition class.
+        let sel_nodes: Vec<&MetalNode> = body
+            .iter()
+            .filter(|n| matches!(n.op, MetalOp::Select { .. }))
+            .collect();
+        assert!(sel_nodes.len() >= 2, "expected >=2 Select 0/1 canonicalization nodes");
+        for n in sel_nodes {
+            assert!(
+                matches!(n.class, Some(RegClass::Gp)),
+                "Select 0/1 node on x86_64 must carry RegClass::Gp, got {:?}",
+                n.class
+            );
+        }
+
+        // `a == 0 || b == 0` must lower via `BitOr`.
+        let py_or = "\
+def or_case(a: int, b: int) -> int:
+    r: int = 0
+    if a == 0 or b == 0:
+        r = 1
+    return r
+";
+        let poly_or = axon_polyglot::parse_python("or_case", py_or).expect("parse python");
+        let (mm_or, _) = lower_poly_to_metal(&poly_or, TargetArch::X86_64, None)
+            .expect("a == 0 || b == 0 must lower");
+        let body = &mm_or.kernels[0].body;
+        assert!(
+            body.iter()
+                .any(|n| matches!(n.op, MetalOp::BitOr { .. })),
+            "|| must emit MetalOp::BitOr over canonical 0/1 operands"
+        );
+        assert!(crate::verify::verify_module(&mm_or, None, false).passed);
+        assert!(crate::emit::emit_metal_x86_64(&mm_or, None).is_ok());
+    }
+
+    #[test]
+    fn test_lower_logical_and_or_gpu_select_regclass_is_value_class() {
+        // On GPU targets, `a > 0 && b > 0` must still lower via `BitAnd` over
+        // `Select`-canonicalized 0/1 operands. Each canonicalization `Select` must:
+        //   * carry the uniform `Vgpr` *value* class -- never a propagated
+        //     `Flags`/`Pred` condition class and never `Sgpr` (V3 forbids an SGPR op
+        //     reading a VGPR-class comparison result, which would demote);
+        //   * be marked `wave_uniform_effect`, since 0/1 canonicalization only reads
+        //     uniform constants plus the already-validated operand (the V6
+        //     divergent-mask escape hatch).
+        let py_and = "\
+def and_case(a: int, b: int) -> int:
+    r: int = 0
+    if a > 0 and b > 0:
+        r = a + b
+    return r
+";
+        let poly_and = axon_polyglot::parse_python("and_case", py_and).expect("parse python");
+        for target in [TargetArch::Gfx1151, TargetArch::Sm120] {
+            let (mm, rep) = lower_poly_to_metal(&poly_and, target, None)
+                .expect("a > 0 && b > 0 must lower on GPU targets");
+            assert!(rep.passed, "GPU lowering of && must pass V1-V15 on {target:?}: {:?}", rep.diagnostics);
+            let body = &mm.kernels[0].body;
+            assert!(
+                body.iter().any(|n| matches!(n.op, MetalOp::BitAnd { .. })),
+                "&& must emit MetalOp::BitAnd over canonical 0/1 operands on {target:?}"
+            );
+            let sel_nodes: Vec<&MetalNode> = body
+                .iter()
+                .filter(|n| matches!(n.op, MetalOp::Select { .. }))
+                .collect();
+            assert!(!sel_nodes.is_empty(), "expected Select 0/1 canonicalization nodes on {target:?}");
+            for n in sel_nodes {
+                assert_eq!(
+                    n.class,
+                    Some(RegClass::Vgpr),
+                    "Select node on GPU must carry RegClass::Vgpr (never Pred/Sgpr), got {:?} on {target:?}",
+                    n.class
+                );
+                if n.id.starts_with("b01") {
+                    assert!(
+                        n.wave_uniform_effect,
+                        "Select 0/1 node on GPU must be marked wave_uniform_effect on {target:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_lower_logical_and_or_rhs_fails_closed() {
+        // Memory load in the RHS of `&&` MUST NOT be speculated across the operator:
+        // short-circuit semantics would skip the load when the LHS is false, so eager
+        // evaluation is unsound. Must fail closed on every target.
+        let py_mem = "\
+def and_mem_load(a: int, arr: list[int]) -> int:
+    ok: int = 1
+    r: int = 0
+    if ok != 0 and arr[0] > 0:
+        r = 1
+    return r
+";
+        let poly_mem = axon_polyglot::parse_python("and_mem_load", py_mem).expect("parse python");
+        for target in [TargetArch::X86_64, TargetArch::Gfx1151, TargetArch::Sm120] {
+            let res = lower_poly_to_metal(&poly_mem, target, None);
+            assert!(
+                res.is_err(),
+                "memory load in RHS of && must fail closed on {target:?}"
+            );
+        }
+
+        // Division in the RHS of `&&` (not a *proven*-safe constant divisor) MUST fail
+        // closed: it can trap, so eager evaluation is not speculation-safe.
+        let py_div = "\
+def and_div(a: int, b: int) -> int:
+    r: int = 0
+    if b != 0 and (a / b) > 1:
+        r = 1
+    return r
+";
+        let poly_div = axon_polyglot::parse_python("and_div", py_div).expect("parse python");
+        for target in [TargetArch::X86_64, TargetArch::Gfx1151, TargetArch::Sm120] {
+            let res = lower_poly_to_metal(&poly_div, target, None);
+            assert!(
+                res.is_err(),
+                "unproven division in RHS of && must fail closed on {target:?}"
+            );
+            let err_msg = format!("{}", res.unwrap_err());
+            assert!(
+                err_msg.contains("unsupported"),
+                "error must name the unsupported construct, got: {err_msg}"
+            );
+        }
+    }
+
+    #[test]
     fn test_lower_index_assign_unknown_array_fails_closed() {
         let poly_func = PolyFunction {
             name: "store_unknown".into(),
@@ -1241,7 +1521,9 @@ def shr_const(x: int) -> int:
         let err_msg = format!("{}", res.unwrap_err());
         assert!(err_msg.contains("ghost"), "error must name the variable, got: {err_msg}");
 
-        // Unsupported BinOp (logical And) and variable-shift UShr must fail closed
+        // Logical And over pure integer variables now lowers (canonical 0/1 operands +
+        // BitAnd), so it no longer fails closed. A float-typed operand still must:
+        // fail closed on non-integer scalar operands.
         let poly_func = PolyFunction {
             name: "and_fn".into(),
             source_lang: axon_polyglot::SourceLang::Python,
@@ -1270,8 +1552,39 @@ def shr_const(x: int) -> int:
             enums: vec![],
         };
         assert!(
-            lower_poly_to_metal(&mod_, TargetArch::X86_64, None).is_err(),
-            "logical And must fail closed"
+            lower_poly_to_metal(&mod_, TargetArch::X86_64, None).is_ok(),
+            "logical And over pure integer operands must lower via BitAnd of 0/1 masks"
+        );
+        let flt_and = PolyFunction {
+            name: "flt_and_fn".into(),
+            source_lang: axon_polyglot::SourceLang::Python,
+            params: vec![
+                axon_polyglot::Param::new("x", PolyType::F64),
+                axon_polyglot::Param::new("y", PolyType::I64),
+            ],
+            ret_type: PolyType::Bool,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::And,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::Var { name: "y".into() }),
+                }),
+            }],
+        };
+        let flt_and_mod = PolyModule {
+            name: "flt_and_mod".into(),
+            functions: vec![flt_and],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        assert!(
+            lower_poly_to_metal(&flt_and_mod, TargetArch::X86_64, None).is_err(),
+            "logical And with float operand must fail closed"
         );
 
         // Variable-shift UShr must fail closed
