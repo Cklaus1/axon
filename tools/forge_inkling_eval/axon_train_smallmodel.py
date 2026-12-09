@@ -1099,7 +1099,7 @@ def train_axon_smallmodel(
         shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
 
     # Scale AdamW embedding/head LR down gently for large BPE vocabularies (>10K) so rare code tokens converge cleanly
-    base_other_lr = 3e-3 if (used_tokenizer_path is not None and cfg.vocab_size > 10000) else 1e-2
+    base_other_lr = 3e-3 if cfg.vocab_size > 10000 else 1e-2
 
     # GDN recurrent gate projections benefit from a smaller NorMuon LR than standard attention.
     eff_muon_lr = muon_lr if muon_lr is not None else (0.025 if use_gated_deltanet else 0.045)
