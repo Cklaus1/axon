@@ -24,6 +24,16 @@ use crate::verify::{verify_module_strict, VerifyReport};
 /// closed (no runtime-loop lowering in this path).
 pub const MAX_FOR_RANGE_UNROLL: usize = 64;
 
+/// Maximum nesting depth for the recursive constant-integer expression folder
+/// (`const_int_depth`). Bounds worst-case recursion on deeply nested literal
+/// arithmetic; expressions past the budget fail closed (return `None`).
+const MAX_CONST_INT_DEPTH: u8 = 16;
+
+/// Maximum nesting depth for the recursive pure-branch scan (`is_pure_select_branch_depth`).
+/// Bounds worst-case recursion on deeply nested `if / else if / else` chains; anything
+/// past the budget fails closed (no speculative `Select` merge).
+const MAX_SELECT_BRANCH_DEPTH: u8 = 8;
+
 fn err_unsupported(target: TargetArch, what: &str) -> MetalError {
     MetalError::EmitError {
         target: format!("{target:?}"),
@@ -99,10 +109,48 @@ impl LowerCtx {
         format!("{prefix}_{}", self.seq)
     }
 
-    /// Constant integer literal value if `e` is an `IntLit`, else `None`.
+    /// Constant integer value of `e` via a depth-bounded recursive constant folder
+    /// (`Self::const_int_depth`), else `None`. Unlocks constant-folded loop bounds
+    /// (`0..(4 * 4)`), negative steps (`-1` parses as `UnaryOp::Neg(IntLit(1))`), and
+    /// constant-folded shift amounts (`x << (1 + 2)`) while staying overflow-safe:
+    /// every arithmetic combination uses checked ops and fails closed on `None`.
     fn const_int(e: &Expr) -> Option<i64> {
+        Self::const_int_depth(e, MAX_CONST_INT_DEPTH)
+    }
+
+    /// Recursive depth-bounded constant integer folder. `depth == 0` returns `None`
+    /// (fail-closed); all arithmetic is checked (`checked_add`/`checked_sub`/`checked_mul`/
+    /// `checked_neg`), bitwise ops are exact, and shifts are only folded when the shift
+    /// amount is a constant in `0..=63`.
+    fn const_int_depth(e: &Expr, depth: u8) -> Option<i64> {
+        if depth == 0 {
+            return None;
+        }
         match e {
             Expr::IntLit { value } => Some(*value),
+            Expr::UnaryOp { op, expr } => match op {
+                UnaryOp::Neg => Self::const_int_depth(expr, depth - 1)?.checked_neg(),
+                UnaryOp::BitNot => Some(!Self::const_int_depth(expr, depth - 1)?),
+                _ => None,
+            },
+            Expr::BinOp { op, lhs, rhs } => {
+                let l = Self::const_int_depth(lhs, depth - 1)?;
+                let r = Self::const_int_depth(rhs, depth - 1)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    BinOp::Mul => l.checked_mul(r),
+                    BinOp::BitAnd => Some(l & r),
+                    BinOp::BitOr => Some(l | r),
+                    BinOp::BitXor => Some(l ^ r),
+                    BinOp::Shl if (0..=63).contains(&r) => Some(l.wrapping_shl(r as u32)),
+                    BinOp::Shr if (0..=63).contains(&r) => Some(l.wrapping_shr(r as u32)),
+                    BinOp::UShr if (0..=63).contains(&r) => {
+                        Some(((l as u64).wrapping_shr(r as u32)) as i64)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -635,10 +683,26 @@ impl LowerCtx {
 
     /// Return true iff a branch body consists exclusively of pure scalar variable
     /// declarations/assignments (no side effects, control flow, or memory ops).
+    /// Nested `Stmt::If` bodies are scanned recursively (depth-bounded, `MAX_SELECT_BRANCH_DEPTH`):
+    /// an inner `If` qualifies as pure when *both* of its branches are pure, because its
+    /// speculative `Select` merge either succeeds (yielding speculation-safe nodes) or the
+    /// whole outer merge fails closed — so a depth-limited scan stays sound.
     fn is_pure_select_branch(stmts: &[Stmt]) -> bool {
+        Self::is_pure_select_branch_depth(stmts, MAX_SELECT_BRANCH_DEPTH)
+    }
+
+    /// Depth-bounded recursive pure-branch scan. `depth == 0` rejects any `Stmt::If`
+    /// (fail-closed); only pure scalar decls/assigns and, while depth remains, `If`s whose
+    /// condition is pure and whose both bodies are recursively pure qualify.
+    fn is_pure_select_branch_depth(stmts: &[Stmt], depth: u8) -> bool {
         stmts.iter().all(|s| match s {
             Stmt::VarDecl { init, .. } | Stmt::Assign { value: init, .. } => {
                 Self::expr_is_pure_select_safe(init)
+            }
+            Stmt::If { cond, then_body, else_body } if depth > 0 => {
+                Self::expr_is_pure_select_safe(cond)
+                    && Self::is_pure_select_branch_depth(then_body, depth - 1)
+                    && Self::is_pure_select_branch_depth(else_body, depth - 1)
             }
             _ => false,
         })
@@ -1229,7 +1293,9 @@ def maybe_neg(x: int) -> int:
         assert!(crate::verify::verify_module(&mm_pure, None, false).passed);
         assert!(crate::emit::emit_metal_x86_64(&mm_pure, None).is_ok());
 
-        // Nested/non-pure if-branch mutation (cannot use speculative Select) must STILL fail closed (no phi).
+        // Nested pure if-mutation (no `else`) inside a pure then-branch now lowers via
+        // the recursive pure-branch scan: the inner `if x < -10` becomes its own
+        // speculation-safe nested `Select`, and the whole nest merges branchlessly.
         let py_nested = "\
 def nested_mut(x: int) -> int:
     r: int = x
@@ -1239,10 +1305,18 @@ def nested_mut(x: int) -> int:
     return r
 ";
         let poly_nested = axon_polyglot::parse_python("nested_mut", py_nested).expect("parse python");
-        let res = lower_poly_to_metal(&poly_nested, TargetArch::X86_64, None);
-        assert!(res.is_err(), "Non-pure nested if-branch mutation must fail closed");
-        let err_msg = format!("{}", res.unwrap_err());
-        assert!(err_msg.contains("phi"), "error must mention phi support, got: {err_msg}");
+        let (mm_nested, rep_nested) = lower_poly_to_metal(&poly_nested, TargetArch::X86_64, None)
+            .expect("pure nested if-branch mutation must lower branchlessly");
+        assert!(
+            mm_nested.kernels[0].body.iter().all(|n| !matches!(
+                n.op,
+                MetalOp::If { .. } | MetalOp::Mask { .. }
+            )),
+            "nested pure if-mutation must merge branchlessly (no MetalOp::If/Mask)"
+        );
+        assert!(rep_nested.passed, "nested pure mutation must verify: {:?}", rep_nested.diagnostics);
+        let em_nested = crate::emit::emit_metal_x86_64(&mm_nested, None).expect("nested pure mutation must emit x86_64");
+        assert!(!em_nested.binary_sha256.is_empty());
     }
 
     #[test]
@@ -2683,6 +2757,501 @@ def shr_const(x: int) -> int:
         assert!(
             lower_poly_to_metal(&pm_mixed, TargetArch::X86_64, None).is_err(),
             "!(f1 < i) with a float operand on either side must fail closed"
+        );
+    }
+
+    // ---- Wave: constant-folded ForRange bounds + nested pure If Select merge ----
+
+    use axon_polyglot::{Param, SourceLang};
+
+    #[test]
+    fn test_const_int_folds_and_fails_closed() {
+        let neg1 = Expr::unary(UnaryOp::Neg, Expr::IntLit { value: 1 });
+        assert_eq!(LowerCtx::const_int(&neg1), Some(-1), "folded Neg(IntLit(1)) == -1");
+
+        // Constant-folded loop trip expression: `0..(4 * 4)`.
+        let folded_end = Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::IntLit { value: 4 }),
+            rhs: Box::new(Expr::IntLit { value: 4 }),
+        };
+        assert_eq!(LowerCtx::const_int(&folded_end), Some(16), "folded 4 * 4 == 16");
+
+        // Constant-folded shift amount: `x << (1 + 2)`.
+        let shift_amt = Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::IntLit { value: 1 }),
+            rhs: Box::new(Expr::IntLit { value: 2 }),
+        };
+        assert_eq!(LowerCtx::const_shift(&shift_amt), Some(3), "folded shift amount 1 + 2 == 3");
+
+        // Bitwise ops fold exactly.
+        let bitand = Expr::BinOp {
+            op: BinOp::BitAnd,
+            lhs: Box::new(Expr::IntLit { value: 0b1100 }),
+            rhs: Box::new(Expr::IntLit { value: 0b1010 }),
+        };
+        assert_eq!(LowerCtx::const_int(&bitand), Some(0b1000));
+        let bitor = Expr::BinOp {
+            op: BinOp::BitOr,
+            lhs: Box::new(Expr::IntLit { value: 0b1100 }),
+            rhs: Box::new(Expr::IntLit { value: 0b1010 }),
+        };
+        assert_eq!(LowerCtx::const_int(&bitor), Some(0b1110));
+        let bitxor = Expr::BinOp {
+            op: BinOp::BitXor,
+            lhs: Box::new(Expr::IntLit { value: 0b1100 }),
+            rhs: Box::new(Expr::IntLit { value: 0b1010 }),
+        };
+        assert_eq!(LowerCtx::const_int(&bitxor), Some(0b0110));
+
+        // Shifts fold only for constant amounts in 0..=63.
+        let shl_ok = Expr::BinOp {
+            op: BinOp::Shl,
+            lhs: Box::new(Expr::IntLit { value: 1 }),
+            rhs: Box::new(Expr::IntLit { value: 62 }),
+        };
+        assert_eq!(LowerCtx::const_int(&shl_ok), Some(1i64 << 62));
+        let shl_bad = Expr::BinOp {
+            op: BinOp::Shl,
+            lhs: Box::new(Expr::IntLit { value: 1 }),
+            rhs: Box::new(Expr::IntLit { value: 64 }),
+        };
+        assert_eq!(LowerCtx::const_int(&shl_bad), None, "shift amount 64 must not fold");
+        let shr_ok = Expr::BinOp {
+            op: BinOp::Shr,
+            lhs: Box::new(Expr::IntLit { value: -8 }),
+            rhs: Box::new(Expr::IntLit { value: 1 }),
+        };
+        assert_eq!(LowerCtx::const_int(&shr_ok), Some(-4), "arithmetic shr folds");
+        let ushr_ok = Expr::BinOp {
+            op: BinOp::UShr,
+            lhs: Box::new(Expr::IntLit { value: -8 }),
+            rhs: Box::new(Expr::IntLit { value: 1 }),
+        };
+        let ushr_bits = ((-8i64) as u64 >> 1) as i64;
+        assert_eq!(
+            LowerCtx::const_int(&ushr_ok),
+            Some(ushr_bits),
+            "logical shr folds over the unsigned view"
+        );
+
+        // Depth budget: 17 nested negations exceed MAX_CONST_INT_DEPTH = 16 and fail closed.
+        let mut deep = Expr::IntLit { value: 1 };
+        for _ in 0..(MAX_CONST_INT_DEPTH + 1) {
+            deep = Expr::unary(UnaryOp::Neg, deep);
+        }
+        assert_eq!(
+            LowerCtx::const_int(&deep),
+            None,
+            "constant folding must fail closed past depth {MAX_CONST_INT_DEPTH}"
+        );
+
+        // Overflow safety: Neg(i64::MIN) and Add(i64::MAX, 1) return None without panicking.
+        let neg_min = Expr::unary(UnaryOp::Neg, Expr::IntLit { value: i64::MIN });
+        assert_eq!(LowerCtx::const_int(&neg_min), None, "Neg(i64::MIN) must fail closed, not panic");
+        let overflow_add = Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::IntLit { value: i64::MAX }),
+            rhs: Box::new(Expr::IntLit { value: 1 }),
+        };
+        assert_eq!(
+            LowerCtx::const_int(&overflow_add),
+            None,
+            "Add(i64::MAX, 1) must fail closed, not panic"
+        );
+        let overflow_mul = Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::IntLit { value: i64::MAX }),
+            rhs: Box::new(Expr::IntLit { value: 2 }),
+        };
+        assert_eq!(LowerCtx::const_int(&overflow_mul), None, "Mul overflow must fail closed");
+
+        // Excluded ops (Div/Mod/comparisons) never fold.
+        let div_expr = Expr::BinOp {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::IntLit { value: 8 }),
+            rhs: Box::new(Expr::IntLit { value: 2 }),
+        };
+        assert_eq!(LowerCtx::const_int(&div_expr), None, "Div must not constant-fold");
+        let lt_expr = Expr::BinOp {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr::IntLit { value: 8 }),
+            rhs: Box::new(Expr::IntLit { value: 2 }),
+        };
+        assert_eq!(LowerCtx::const_int(&lt_expr), None, "comparisons must not constant-fold");
+        // Vars and calls never fold.
+        assert_eq!(LowerCtx::const_int(&Expr::Var { name: "x".into() }), None);
+        assert_eq!(
+            LowerCtx::const_int(&Expr::Call { callee: "f".into(), args: vec![] }),
+            None
+        );
+    }
+
+    #[test]
+    fn test_for_range_negative_step_and_folded_trip_lower_and_emit() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+        use axon_polyglot::NativeJitModule;
+
+        // (a) `sum = sum + i for i in range(6, 0, -2)` — the `-2` step parses as
+        // `Neg(IntLit(2))` and only folds via the recursive constant folder. Expected:
+        // 6 + 4 + 2 = 12. Body mutates outer `sum`, so this exercises the unroll path.
+        let f_down = PolyFunction {
+            name: "sum_down".into(),
+            source_lang: SourceLang::C,
+            params: vec![],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "sum".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 6 },
+                    end: Expr::IntLit { value: 0 },
+                    step: Some(Expr::unary(UnaryOp::Neg, Expr::IntLit { value: 2 })),
+                    body: vec![Stmt::Assign {
+                        name: "sum".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "sum".into() }),
+                            rhs: Box::new(Expr::Var { name: "i".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "sum".into() }) },
+            ],
+        };
+        let pm_down = PolyModule { name: "m_down".into(), functions: vec![f_down], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_down, rep_down) =
+            lower_poly_to_metal(&pm_down, TargetArch::X86_64, None).expect("negative-step ForRange must lower");
+        assert!(rep_down.passed, "verify_module_strict failed on negative-step loop: {:?}", rep_down.diagnostics);
+        // Unrolled loop vars are the folded literals 6, 4, 2.
+        let int_consts: Vec<i64> = mm_down.kernels[0]
+            .body
+            .iter()
+            .filter_map(|n| match &n.op { MetalOp::IntConst { value } => Some(*value), _ => None })
+            .collect();
+        for v in [6i64, 4, 2] {
+            assert!(int_consts.contains(&v), "expected unrolled loop var {v} in {int_consts:?}");
+        }
+        let em_down = emit_metal_x86_64(&mm_down, None).expect("emit_metal_x86_64 on negative-step loop");
+        assert!(!em_down.binary_sha256.is_empty());
+        let jit_down = NativeJitModule::from_artifact(&em_down.artifact).expect("jit map");
+        unsafe {
+            let sum_down: extern "C" fn() -> i64 = jit_down.get_fn("sum_down").expect("symbol sum_down");
+            assert_eq!(sum_down(), 12, "JIT parity: 6 + 4 + 2 must equal 12");
+        }
+
+        // Constant-folded trip expression `0..(4 * 4)`: 16 iterations summing 0..15 = 120.
+        let f_fold = PolyFunction {
+            name: "sum_fold".into(),
+            source_lang: SourceLang::C,
+            params: vec![],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::IntLit { value: 4 }),
+                        rhs: Box::new(Expr::IntLit { value: 4 }),
+                    },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::Var { name: "i".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let pm_fold = PolyModule { name: "m_fold".into(), functions: vec![f_fold], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_fold, rep_fold) =
+            lower_poly_to_metal(&pm_fold, TargetArch::X86_64, None).expect("folded-trip ForRange must lower");
+        verify_module_strict(&mm_fold, None, false).expect("verify_module_strict on folded-trip loop");
+        let em_fold = emit_metal_x86_64(&mm_fold, None).expect("emit_metal_x86_64 on folded-trip loop");
+        let jit_fold = NativeJitModule::from_artifact(&em_fold.artifact).expect("jit map");
+        unsafe {
+            let sum_fold: extern "C" fn() -> i64 = jit_fold.get_fn("sum_fold").expect("symbol sum_fold");
+            assert_eq!(sum_fold(), 120, "JIT parity: 0+1+...+15 must equal 120");
+        }
+
+        // Overflowing constant step must fail closed, never wrap into a runaway unroll.
+        let f_ovf = PolyFunction {
+            name: "sum_ovf".into(),
+            source_lang: SourceLang::C,
+            params: vec![],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    // Add(i64::MAX, 1) folds to None -> non-constant step -> fail closed.
+                    end: Expr::IntLit { value: 8 },
+                    step: Some(Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::IntLit { value: i64::MAX }),
+                        rhs: Box::new(Expr::IntLit { value: 1 }),
+                    }),
+                    body: vec![Stmt::Assign { name: "s".into(), value: Expr::Var { name: "s".into() } }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        let pm_ovf = PolyModule { name: "m_ovf".into(), functions: vec![f_ovf], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_ovf, TargetArch::X86_64, None).is_err(),
+            "overflowing constant step must fail closed (no wraparound unroll)"
+        );
+    }
+
+    #[test]
+    fn test_nested_if_select_merge_branchless_on_both_targets() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+        use axon_polyglot::NativeJitModule;
+
+        // 3-way clamp: `if x < lo { r = lo } else if x > hi { r = hi } else { r = x }`.
+        // The `elif` nests a `Stmt::If` inside the outer `else_body`; the recursive
+        // pure-branch scan must merge BOTH levels into pure `MetalOp::Select`.
+        let f_clamp = PolyFunction {
+            name: "clamp3".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("x", PolyType::I64),
+                Param::new("lo", PolyType::I64),
+                Param::new("hi", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "r".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::Var { name: "lo".into() }),
+                    },
+                    then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::Var { name: "lo".into() } }],
+                    else_body: vec![Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var { name: "x".into() }),
+                            rhs: Box::new(Expr::Var { name: "hi".into() }),
+                        },
+                        then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::Var { name: "hi".into() } }],
+                        else_body: vec![Stmt::Assign { name: "r".into(), value: Expr::Var { name: "x".into() } }],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+
+        // 3-way signum: `if x > 0 { r = 1 } else if x < 0 { r = -1 } else { r = 0 }`.
+        let neg1 = Expr::unary(UnaryOp::Neg, Expr::IntLit { value: 1 });
+        let f_sign = PolyFunction {
+            name: "sign3".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "r".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::IntLit { value: 0 }),
+                    },
+                    then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::IntLit { value: 1 } }],
+                    else_body: vec![Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Lt,
+                            lhs: Box::new(Expr::Var { name: "x".into() }),
+                            rhs: Box::new(Expr::IntLit { value: 0 }),
+                        },
+                        then_body: vec![Stmt::Assign { name: "r".into(), value: neg1.clone() }],
+                        else_body: vec![Stmt::Assign { name: "r".into(), value: Expr::IntLit { value: 0 } }],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+
+        for (f, pm_name, expects_clamp) in [
+            (f_clamp.clone(), "m_clamp", true),
+            (f_sign.clone(), "m_sign", false),
+        ] {
+            let pm = PolyModule { name: pm_name.into(), functions: vec![f], externs: vec![], structs: vec![], enums: vec![] };
+
+            // Both X86_64 and Sm120 must lower completely branchlessly.
+            for target in [TargetArch::X86_64, TargetArch::Sm120] {
+                let (mm, _) = lower_poly_to_metal(&pm, target, None)
+                    .unwrap_or_else(|e| panic!("{pm_name} must lower on {target:?}: {e}"));
+                assert!(
+                    mm.kernels[0].body.iter().all(|n| !matches!(
+                        n.op,
+                        MetalOp::If { .. } | MetalOp::Mask { .. }
+                    )),
+                    "{pm_name} on {target:?} must emit NO MetalOp::If/Mask (branchless Select merge only)"
+                );
+                assert!(
+                    mm.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::Select { .. })),
+                    "{pm_name} on {target:?} must merge via MetalOp::Select"
+                );
+            }
+
+            // X86_64: strict verification + machine-code emission + JIT parity.
+            let (mm_x, rep_x) = lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+                .expect("nested-if must lower on X86_64");
+            assert!(rep_x.passed, "verify_module_strict failed for {pm_name}: {:?}", rep_x.diagnostics);
+            let em = emit_metal_x86_64(&mm_x, None).expect("emit_metal_x86_64 on nested-if module");
+            assert!(!em.binary_sha256.is_empty());
+            let jit = NativeJitModule::from_artifact(&em.artifact).expect("jit map");
+
+            if expects_clamp {
+                unsafe {
+                    let clamp3: extern "C" fn(i64, i64, i64) -> i64 =
+                        jit.get_fn("clamp3").expect("symbol clamp3");
+                    // clamp(x, lo, hi) semantics for x below / inside / above the range.
+                    assert_eq!(clamp3(1, 5, 9), 5, "clamp(1, 5, 9) == 5");
+                    assert_eq!(clamp3(7, 5, 9), 7, "clamp(7, 5, 9) == 7");
+                    assert_eq!(clamp3(11, 5, 9), 9, "clamp(11, 5, 9) == 9");
+                    assert_eq!(clamp3(5, 5, 9), 5, "clamp(5, 5, 9) == 5 (boundary)");
+                    assert_eq!(clamp3(9, 5, 9), 9, "clamp(9, 5, 9) == 9 (boundary)");
+                }
+            } else {
+                unsafe {
+                    let sign3: extern "C" fn(i64) -> i64 = jit.get_fn("sign3").expect("symbol sign3");
+                    assert_eq!(sign3(42), 1, "sign(42) == 1");
+                    assert_eq!(sign3(-42), -1, "sign(-42) == -1");
+                    assert_eq!(sign3(0), 0, "sign(0) == 0");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_nested_if_fail_closed_on_side_effects_and_depth() {
+        // (d1) A side-effecting `IndexAssign` (lowered store) inside a nested `If`
+        // branch must fail closed: `nodes_are_speculation_safe` rejects `Store`, the
+        // speculative Select merge rolls back `seq`/`env`, and the fallback structured
+        // path rejects the outer mutation — the whole lowering errors.
+        let f_store = PolyFunction {
+            name: "nested_store".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("arr", PolyType::PtrI64),
+                Param::new("a", PolyType::I64),
+                Param::new("b", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "r".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    },
+                    then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::Var { name: "a".into() } }],
+                    else_body: vec![Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Lt,
+                            lhs: Box::new(Expr::Var { name: "a".into() }),
+                            rhs: Box::new(Expr::Var { name: "b".into() }),
+                        },
+                        then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::Var { name: "b".into() } }],
+                        // Side-effecting store into the outer array: never speculation-safe.
+                        else_body: vec![Stmt::IndexAssign {
+                            array: "arr".into(),
+                            index: Expr::IntLit { value: 0 },
+                            value: Expr::Var { name: "r".into() },
+                        }],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+        let pm_store = PolyModule { name: "m_store".into(), functions: vec![f_store], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_store, TargetArch::X86_64, None).is_err(),
+            "side-effecting IndexAssign in a nested If branch must fail closed"
+        );
+
+        // (d2) An `if / else if / else` chain nested deeper than MAX_SELECT_BRANCH_DEPTH
+        // must fail closed (the fallback structured path rejects outer mutations).
+        // Build: if x > 0 { r = 1 } else { <chain of depth MAX_SELECT_BRANCH_DEPTH + 1> }
+        // The innermost arm ends with a pure assign; every level mutates outer `r`, so a
+        // depth-exceeding chain can never merge and must error.
+        let mut inner = vec![Stmt::Assign { name: "r".into(), value: Expr::IntLit { value: 7 } }];
+        for k in 0..(MAX_SELECT_BRANCH_DEPTH + 1) {
+            inner = vec![Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Gt,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: k as i64 }),
+                },
+                then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::IntLit { value: k as i64 + 1 } }],
+                else_body: inner,
+            }];
+        }
+        let f_deep = PolyFunction {
+            name: "deep_chain".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "r".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::IntLit { value: 0 }),
+                    },
+                    then_body: vec![Stmt::Assign { name: "r".into(), value: Expr::IntLit { value: 1 } }],
+                    else_body: inner,
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+        let pm_deep = PolyModule { name: "m_deep".into(), functions: vec![f_deep], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_deep, TargetArch::X86_64, None).is_err(),
+            "if-chain nested deeper than {MAX_SELECT_BRANCH_DEPTH} must fail closed"
         );
     }
 }
