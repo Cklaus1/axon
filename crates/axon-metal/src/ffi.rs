@@ -480,3 +480,116 @@ pub unsafe extern "C" fn axon_metal_smallmodel_classify_bytes(
     }
     code
 }
+
+// ---------------------------------------------------------------------------
+// OmniWorld batched hot-loop kernels (see `world_kernels` for the engine).
+// Runtime-dispatched AVX-512F / AVX2+FMA `f32` paths with an exact scalar
+// fallback; strict null-pointer and length-overflow checks on every pointer.
+// ---------------------------------------------------------------------------
+
+/// Batched RK4 damped-pendulum worlds. Returns `0` on success, `-1` on invalid args.
+///
+/// # Safety
+/// `theta`/`omega`/`torque` must point to `n` valid `f32` elements each (or be null when `n == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_world_rk4_pendulum_batch_f32(
+    theta: *mut f32,
+    omega: *mut f32,
+    torque: *const f32,
+    n: usize,
+    g: f32,
+    m: f32,
+    l: f32,
+    b: f32,
+    dt: f32,
+    steps: usize,
+) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    if theta.is_null() || omega.is_null() || torque.is_null() || n > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+        return -1;
+    }
+    let theta = std::slice::from_raw_parts_mut(theta, n);
+    let omega = std::slice::from_raw_parts_mut(omega, n);
+    let torque = std::slice::from_raw_parts(torque, n);
+    crate::world_kernels::rk4_pendulum_batch_f32(theta, omega, torque, g, m, l, b, dt, steps)
+}
+
+/// Batched 3D FABRIK IK chains. Returns `0` on success, `-1` on invalid args.
+///
+/// # Safety
+/// `joints_xyz` holds `n_chains * n_joints * 3` `f32`s, `bone_lengths` `n_chains * (n_joints - 1)`
+/// `f32`s, `targets_xyz` `n_chains * 3` `f32`s; all pointers valid (or null when the count is 0).
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_world_fabrik_batch_f32(
+    joints_xyz: *mut f32,
+    bone_lengths: *const f32,
+    targets_xyz: *const f32,
+    n_chains: usize,
+    n_joints: usize,
+    max_iters: usize,
+    tol: f32,
+) -> i32 {
+    if n_chains == 0 {
+        return 0;
+    }
+    if joints_xyz.is_null() || bone_lengths.is_null() || targets_xyz.is_null() {
+        return -1;
+    }
+    // Overflow-checked length derivation mirrors `fabrik_batch_f32`'s own checks.
+    let Some(nj3) = n_joints.checked_mul(3) else {
+        return -1;
+    };
+    let Some(nb) = n_joints.checked_sub(1) else {
+        return -1;
+    };
+    let Some(need_joints) = n_chains.checked_mul(nj3) else {
+        return -1;
+    };
+    let Some(need_bl) = n_chains.checked_mul(nb) else {
+        return -1;
+    };
+    let Some(need_tgt) = n_chains.checked_mul(3) else {
+        return -1;
+    };
+    let max_elems = (isize::MAX as usize) / std::mem::size_of::<f32>();
+    if need_joints > max_elems || need_bl > max_elems || need_tgt > max_elems || n_joints < 2 {
+        return -1;
+    }
+    let joints = std::slice::from_raw_parts_mut(joints_xyz, need_joints);
+    let bone_lengths = std::slice::from_raw_parts(bone_lengths, need_bl);
+    let targets = std::slice::from_raw_parts(targets_xyz, need_tgt);
+    crate::world_kernels::fabrik_batch_f32(joints, bone_lengths, targets, n_chains, n_joints, max_iters, tol)
+}
+
+/// Batched 2D Gaussian (EWA) splat alpha. Returns `0` on success, `-1` on invalid args.
+///
+/// # Safety
+/// Every pointer must reference `n` valid `f32` elements (or be null when `n == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_world_ewa_splat_batch_f32(
+    dx: *const f32,
+    dy: *const f32,
+    inv00: *const f32,
+    inv01: *const f32,
+    inv11: *const f32,
+    opacity: *const f32,
+    out_alpha: *mut f32,
+    n: usize,
+) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    if dx.is_null() || dy.is_null() || inv00.is_null() || inv01.is_null() || inv11.is_null() || opacity.is_null() || out_alpha.is_null() || n > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+        return -1;
+    }
+    let dx = std::slice::from_raw_parts(dx, n);
+    let dy = std::slice::from_raw_parts(dy, n);
+    let inv00 = std::slice::from_raw_parts(inv00, n);
+    let inv01 = std::slice::from_raw_parts(inv01, n);
+    let inv11 = std::slice::from_raw_parts(inv11, n);
+    let opacity = std::slice::from_raw_parts(opacity, n);
+    let out_alpha = std::slice::from_raw_parts_mut(out_alpha, n);
+    crate::world_kernels::ewa_splat_batch_f32(dx, dy, inv00, inv01, inv11, opacity, out_alpha)
+}

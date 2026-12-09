@@ -24,6 +24,7 @@ pub mod spec;
 pub mod smallmodel_infer;
 pub mod std_tile;
 pub mod verify;
+pub mod world_kernels;
 
 pub use emit::{
     emit_gfx1151_ai_kernel_kfd, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
