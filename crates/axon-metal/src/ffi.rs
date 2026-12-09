@@ -406,3 +406,77 @@ pub unsafe extern "C" fn axon_metal_topk_sae_encode_f32(
     }
     take as i32
 }
+
+// ---------------------------------------------------------------------------
+// Small-model native inference C-ABI surface (thin re-exports; see
+// `smallmodel_infer` for the engine itself).
+// ---------------------------------------------------------------------------
+
+/// Returns `1` when the native zero-PyTorch small-model engine is ready.
+#[no_mangle]
+pub extern "C" fn axon_metal_smallmodel_ready() -> i32 {
+    crate::smallmodel_infer::smallmodel_ready()
+}
+
+/// Clears the process-wide served-model cache. Returns `0`.
+#[no_mangle]
+pub extern "C" fn axon_metal_smallmodel_clear_cache() -> i32 {
+    crate::smallmodel_infer::smallmodel_clear_cache()
+}
+
+/// Classify `text_bytes` with the served model in `model_dir`.
+///
+/// `out_probs` receives the model's `num_decision_classes` probabilities; `out_n_classes`
+/// receives the class count. `max_classes` must be >= the class count.
+/// Returns `0` (E_OK) on success or a negative `E_*` code on failure.
+///
+/// # Safety
+/// `model_dir` and `text_bytes` must point to `model_dir_len` / `text_len` valid bytes;
+/// `out_probs` must point to `max_classes` writable floats; `out_n_classes` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_smallmodel_classify_bytes(
+    model_dir: *const u8,
+    model_dir_len: usize,
+    text_bytes: *const u8,
+    text_len: usize,
+    max_tokens: usize,
+    out_probs: *mut f32,
+    max_classes: usize,
+    out_n_classes: *mut usize,
+) -> i32 {
+    use crate::smallmodel_infer::err;
+    if model_dir.is_null()
+        || model_dir_len == 0
+        || (text_bytes.is_null() && text_len > 0)
+        || out_probs.is_null()
+        || out_n_classes.is_null()
+        || max_classes == 0
+    {
+        return err::E_ARGS;
+    }
+    let dir_bytes = std::slice::from_raw_parts(model_dir, model_dir_len);
+    let dir_str = match std::str::from_utf8(dir_bytes) {
+        Ok(s) => s,
+        Err(_) => return err::E_ARGS,
+    };
+    let text = if text_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(text_bytes, text_len)
+    };
+    let mut probs_buf = vec![0.0f32; max_classes];
+    let mut n_classes = 0usize;
+    let code = crate::smallmodel_infer::smallmodel_classify_bytes(
+        dir_str,
+        text,
+        max_tokens,
+        &mut probs_buf,
+        &mut n_classes,
+    );
+    if code == err::E_OK {
+        let p = std::slice::from_raw_parts_mut(out_probs, n_classes);
+        p.copy_from_slice(&probs_buf[..n_classes]);
+        *out_n_classes = n_classes;
+    }
+    code
+}
