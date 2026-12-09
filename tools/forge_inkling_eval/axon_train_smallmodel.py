@@ -279,6 +279,20 @@ def _get_axon_model_class():
                 pass
         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
 
+    def _swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if (
+            _metal_ops is not None
+            and gate.is_cuda
+            and gate.device.index == 0
+            and gate.numel() > 0
+            and not torch.compiler.is_compiling()
+        ):
+            try:
+                return _metal_ops.metal_swiglu(gate, up)
+            except Exception:
+                pass
+        return F.silu(gate) * up
+
     def _apply_rope_cached(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         half = x.shape[-1] // 2
         x1, x2 = x[..., :half], x[..., half:]
@@ -493,7 +507,7 @@ def _get_axon_model_class():
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if self.use_swiglu:
-                return self.w2(F.silu(self.w3(x)) * self.w1(x))
+                return self.w2(_swiglu(self.w3(x), self.w1(x)))
             h = self.fc(x)
             h = F.relu(h).square() if self.use_relu_squared else F.gelu(h)
             return self.proj(h)
