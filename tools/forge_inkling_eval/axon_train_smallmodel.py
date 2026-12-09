@@ -167,6 +167,9 @@ class AxonSmallModelConfig:
     # into a zero-initialized residual added to the token embedding. Default 0 -> `eagle_proj = None`, so all
     # existing token-only drafters and checkpoints load identically.
     eagle_hidden_dim: int = 0
+    use_engram: bool = False
+    engram_table_size: int = 4096
+    mtp_aux_weight: float = 0.0
     use_fp8_linear: bool = False
     grad_ckpt: bool = False
 
@@ -231,6 +234,10 @@ class AxonSmallModelConfig:
             feats.append("fp8_scaled_mm")
         if self.eagle_hidden_dim > 0:
             feats.append(f"eagle_hidden(r={self.eagle_hidden_dim})")
+        if self.use_engram:
+            feats.append(f"engram(ts={self.engram_table_size})")
+        if self.mtp_aux_weight > 0.0:
+            feats.append(f"mtp_aux(w={self.mtp_aux_weight})")
         feats.append(f"chunked_ce(c={self.chunk_ce_size})")
         return feats
 
@@ -511,6 +518,33 @@ def _get_axon_model_class():
             x = x + self.mlp(_rms_norm(x))
             return x
 
+    class _EngramNgramMemory(nn.Module):
+        """O(1) Causal Engram bigram hash memory (zero KV overhead, zero-init tanh gate for exact step-0 identity)."""
+
+        def __init__(self, table_size: int, n_embd: int) -> None:
+            super().__init__()
+            self.table = nn.Embedding(int(table_size), int(n_embd))
+            nn.init.normal_(self.table.weight, mean=0.0, std=0.02)
+            self.gate_proj = nn.Linear(int(n_embd), int(n_embd), bias=False)
+            nn.init.zeros_(self.gate_proj.weight)
+
+        def forward(
+            self,
+            ids: torch.Tensor,
+            x: torch.Tensor,
+            prev_ids: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            ids_l = ids.long()
+            prev = torch.zeros_like(ids_l, dtype=torch.long)
+            if prev_ids is not None:
+                prev[:, 0] = prev_ids.long().reshape(-1)
+            if ids_l.shape[1] > 1:
+                prev[:, 1:] = ids_l[:, :-1]
+            idx = ((ids_l * 1315423911) ^ (prev * 2654435761)) % self.table.num_embeddings
+            mem = self.table(idx)
+            gate = torch.tanh(self.gate_proj(x.to(mem.dtype)))
+            return x + (gate * mem).to(x.dtype)
+
     class AxonSmallModel(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
@@ -547,6 +581,12 @@ def _get_axon_model_class():
             self.decision_head = (
                 nn.Linear(cfg.n_embd, cfg.num_decision_classes) if cfg.num_decision_classes > 0 else None
             )
+            self.engram = _EngramNgramMemory(cfg.engram_table_size, cfg.n_embd) if cfg.use_engram else None
+            if float(cfg.mtp_aux_weight) > 0.0:
+                self.mtp_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+                nn.init.zeros_(self.mtp_proj.weight)
+            else:
+                self.mtp_proj = None
 
             half_d = head_dim // 2
             inv_freq = 1.0 / (cfg.rope_base ** (torch.arange(0, half_d, dtype=torch.float32) / max(half_d, 1)))
@@ -576,6 +616,8 @@ def _get_axon_model_class():
             if T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _rms_norm(self.wte(ids))
+            if self.engram is not None:
+                x = self.engram(ids, x)
             if self.eagle_proj is not None and teacher_hidden is not None:
                 if tuple(teacher_hidden.shape) != (B, T, int(self.cfg.eagle_hidden_dim)):
                     raise ValueError(
@@ -652,6 +694,7 @@ def _get_axon_model_class():
             ids: torch.Tensor,
             past_kv: list[Any] | None = None,
             teacher_hidden: torch.Tensor | None = None,
+            prev_token_ids: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, list[Any]]:
             """O(1)-per-token KV-cached decode `[B, 1, vocab_size]` for pure-attention drafters (bit-exact vs full forward)."""
             if self.cfg.use_gated_deltanet:
@@ -664,6 +707,19 @@ def _get_axon_model_class():
             if past_len + T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {past_len + T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _rms_norm(self.wte(ids))
+            if self.engram is not None:
+                p_ids = prev_token_ids
+                if (
+                    p_ids is None
+                    and past_len > 0
+                    and getattr(self, "_engram_last_pos", -1) == past_len
+                    and getattr(self, "_engram_last_tok", None) is not None
+                    and int(self._engram_last_tok.shape[0]) == B
+                ):
+                    p_ids = self._engram_last_tok.to(device=ids.device)
+                x = self.engram(ids, x, prev_ids=p_ids)
+                self._engram_last_tok = ids[:, -1].detach()
+                self._engram_last_pos = past_len + T
             if self.eagle_proj is not None and teacher_hidden is not None:
                 if tuple(teacher_hidden.shape) != (B, T, int(self.cfg.eagle_hidden_dim)):
                     raise ValueError(
@@ -708,16 +764,53 @@ def _get_axon_model_class():
                 flat_y = targets.reshape(-1)
                 n_tok = flat_x.shape[0]
                 chunk = max(64, int(self.cfg.chunk_ce_size))
-                total_loss = flat_x.new_zeros((), dtype=torch.float32)
-                for c0 in range(0, n_tok, chunk):
-                    c_logits = F.linear(flat_x[c0 : c0 + chunk], self.lm_head.weight)
-                    if self.cfg.logit_softcap is not None:
-                        cap = float(self.cfg.logit_softcap)
-                        c_logits = cap * torch.tanh(c_logits / cap)
-                    total_loss = total_loss + F.cross_entropy(
-                        c_logits.float(), flat_y[c0 : c0 + chunk], reduction="sum"
+                if (
+                    self.cfg.logit_softcap is None
+                    and _metal_ops is not None
+                    and hasattr(_metal_ops, "metal_fused_linear_cross_entropy")
+                    and flat_x.is_cuda
+                    and flat_x.device.index == 0
+                    and not torch.compiler.is_compiling()
+                ):
+                    loss = _metal_ops.metal_fused_linear_cross_entropy(
+                        flat_x,
+                        self.lm_head.weight,
+                        flat_y,
+                        ignore_index=-100,
+                        chunk_size=chunk,
+                        weight_transposed=True,
                     )
-                loss = total_loss / max(n_tok, 1)
+                else:
+                    total_loss = flat_x.new_zeros((), dtype=torch.float32)
+                    for c0 in range(0, n_tok, chunk):
+                        c_logits = F.linear(flat_x[c0 : c0 + chunk], self.lm_head.weight)
+                        if self.cfg.logit_softcap is not None:
+                            cap = float(self.cfg.logit_softcap)
+                            c_logits = cap * torch.tanh(c_logits / cap)
+                        total_loss = total_loss + F.cross_entropy(
+                            c_logits.float(), flat_y[c0 : c0 + chunk], reduction="sum"
+                        )
+                    loss = total_loss / max(n_tok, 1)
+                if (
+                    self.training
+                    and self.mtp_proj is not None
+                    and float(self.cfg.mtp_aux_weight) > 0.0
+                    and x_norm.shape[1] > 1
+                ):
+                    h_mtp = _rms_norm(x_norm[:, :-1, :] + self.mtp_proj(x_norm[:, :-1, :]))
+                    flat_mx = h_mtp.reshape(-1, h_mtp.shape[-1])
+                    flat_my = targets[:, 1:].reshape(-1)
+                    n_mtok = flat_mx.shape[0]
+                    mtp_total = flat_mx.new_zeros((), dtype=torch.float32)
+                    for c0 in range(0, n_mtok, chunk):
+                        mc_logits = F.linear(flat_mx[c0 : c0 + chunk], self.lm_head.weight)
+                        if self.cfg.logit_softcap is not None:
+                            cap = float(self.cfg.logit_softcap)
+                            mc_logits = cap * torch.tanh(mc_logits / cap)
+                        mtp_total = mtp_total + F.cross_entropy(
+                            mc_logits.float(), flat_my[c0 : c0 + chunk], reduction="sum"
+                        )
+                    loss = loss + float(self.cfg.mtp_aux_weight) * (mtp_total / max(n_mtok, 1))
                 return None, loss
 
             logits = self.lm_head(x_norm)
@@ -963,6 +1056,9 @@ def train_axon_smallmodel(
     grad_ckpt: bool = False,
     tie_embeddings: bool = False,
     muon_lr: float | None = None,
+    use_engram: bool = False,
+    engram_table_size: int = 4096,
+    mtp_aux_weight: float = 0.0,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -1042,6 +1138,9 @@ def train_axon_smallmodel(
         use_fp8_linear=use_fp8_linear,
         grad_ckpt=grad_ckpt,
         tie_embeddings=tie_embeddings,
+        use_engram=use_engram,
+        engram_table_size=engram_table_size,
+        mtp_aux_weight=mtp_aux_weight,
         **({"use_zero_init_out": use_zero_init_out} if use_zero_init_out is not None else {}),
     )
     cfg.validate_specialist_scope()
@@ -1749,6 +1848,46 @@ class _SelfTest(unittest.TestCase):
                 self.assertTrue(torch.allclose(l_ref, l_kv, atol=1e-5))
             self.assertTrue(math.isfinite(res_e["final_val_loss"]))
 
+    def test_engram_and_mtp_aux_cpu(self) -> None:
+        """Wave 26 Track B: Engram N-gram memory + MTP-2 aux head train cleanly & eval stays pure next-token NLL."""
+        import torch
+
+        cfg = AxonSmallModelConfig(
+            vocab_size=64,
+            n_layer=2,
+            n_head=2,
+            n_embd=32,
+            max_seq_len=32,
+            use_engram=True,
+            engram_table_size=128,
+            mtp_aux_weight=0.15,
+            chunk_ce_size=64,
+        )
+        m = build_axon_smallmodel(cfg)
+        ids = torch.randint(0, 64, (2, 16))
+        tgt = torch.randint(0, 64, (2, 16))
+        m.train()
+        _, loss_tr = m(ids, tgt)
+        self.assertTrue(torch.isfinite(loss_tr))
+        loss_tr.backward()
+        self.assertIsNotNone(m.engram.table.weight.grad)
+        self.assertIsNotNone(m.mtp_proj.weight.grad)
+        # Eval mode must skip MTP aux loss so val_loss equals pure next-token NLL
+        m.eval()
+        with torch.no_grad():
+            _, loss_ev = m(ids, tgt)
+            logits_ev, loss_full = m(ids, tgt, return_logits=True)
+            self.assertTrue(torch.allclose(loss_ev, loss_full, atol=1e-5))
+            self.assertEqual(tuple(logits_ev.shape), (2, 16, 64))
+            # Verify bit-exact KV-cache parity when use_engram=True (with non-zero gate)
+            m.engram.gate_proj.weight.fill_(0.25)
+            ids1 = ids[:1]
+            l_ref = m.forward_last_logits(ids1)
+            skv = m.alloc_static_kv_cache(batch_size=1, max_len=16, device="cpu", dtype=torch.float32)
+            _, skv = m.forward_last_logits_kv(ids1[:, :8], past_kv=skv)
+            l_kv, _ = m.forward_last_logits_kv(ids1[:, 8:], past_kv=skv)
+            self.assertTrue(torch.allclose(l_ref, l_kv, atol=1e-5))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
@@ -1777,6 +1916,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation gradient checkpointing for 350M / long context")
     ap.add_argument("--tie-embeddings", action="store_true", help="Tie lm_head.weight to wte.weight (saves ~127M params on 248K BPE)")
     ap.add_argument("--muon-lr", type=float, default=None, help="Base NorMuon learning rate (default: 0.045, or 0.025 when --hybrid-gdn)")
+    ap.add_argument("--engram", action="store_true", help="Enable O(1) Causal Engram N-gram hash memory")
+    ap.add_argument("--engram-table-size", type=int, default=4096, help="Engram hash table size")
+    ap.add_argument("--mtp-aux-weight", type=float, default=0.0, help="MTP-2 auxiliary training loss weight (0.0 = off)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -1812,6 +1954,9 @@ def main(argv: list[str] | None = None) -> int:
         grad_ckpt=args.grad_ckpt,
         tie_embeddings=args.tie_embeddings,
         muon_lr=args.muon_lr,
+        use_engram=args.engram,
+        engram_table_size=args.engram_table_size,
+        mtp_aux_weight=args.mtp_aux_weight,
     )
     print(json.dumps(out, indent=2))
     return 0
