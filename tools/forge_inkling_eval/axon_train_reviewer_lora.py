@@ -22,6 +22,13 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axon_train_smallmodel as asm  # noqa: E402
 
+try:
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+except ImportError:
+    torch = None  # type: ignore
+    F = None  # type: ignore
+
 DEFAULT_DISTILL_JSONL = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
 DEFAULT_BASE_MODEL = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
 DEFAULT_ADAPTER_OUT = Path("/var/lib/axon-forge/adapters/axon-reviewer-lora")
@@ -102,6 +109,30 @@ def balance_train_examples(train_rows: list[dict[str, Any]]) -> list[dict[str, A
     return out
 
 
+def compute_asymmetric_verdict_loss(
+    lp_app: "torch.Tensor",
+    lp_chg: "torch.Tensor",
+    want_verdict: str,
+    *,
+    false_approve_penalty: float = 3.0,
+    margin: float = 0.35,
+) -> "torch.Tensor":
+    """Asymmetric verdict-margin loss.
+
+    When the ground-truth verdict is ``CHANGES_REQUESTED``, predicts ``APPROVE``
+    (i.e. ``lp_app > lp_chg``) is penalized by ``false_approve_penalty`` with a
+    safety ``margin`` so false_approve is driven to zero.  When ground-truth is
+    ``APPROVE`` the loss gently encourages APPROVE with a smaller margin.
+    """
+    if torch is None:
+        raise RuntimeError("PyTorch is required for compute_asymmetric_verdict_loss")
+    if want_verdict == "CHANGES_REQUESTED":
+        return false_approve_penalty * F.softplus((lp_app - lp_chg) + margin)
+    if want_verdict == "APPROVE":
+        return F.softplus((lp_chg - lp_app) + margin * 0.25)
+    raise ValueError(f"Unknown want_verdict: {want_verdict}")
+
+
 def train_reviewer_lora(
     *,
     distill_path: Path = DEFAULT_DISTILL_JSONL,
@@ -113,6 +144,9 @@ def train_reviewer_lora(
     rank: int = 8,
     max_seq_len: int = 768,
     balance_classes: bool = False,
+    verdict_aux_weight: float = 1.5,
+    false_approve_penalty: float = 3.0,
+    verdict_margin: float = 0.35,
 ) -> dict[str, Any]:
     """Fine-tune `axon-reviewer-lora` on Qwen3.5-4B (GPU 0 only) and verify held-out Neon agreement."""
     import torch
@@ -197,6 +231,21 @@ def train_reviewer_lora(
         total = sum(lp[i, tid].item() for i, tid in enumerate(verdict_suffix_ids))
         return float(total / max(len(verdict_suffix_ids), 1))
 
+    def _mean_verdict_logprob_tensor(prefix_ids: list[int], verdict_suffix_ids: list[int]) -> "torch.Tensor":
+        """Differentiable length-normalized mean log-prob over post-`VERDICT: ` tokens."""
+        import torch.nn.functional as F
+
+        ids = prefix_ids + verdict_suffix_ids
+        x = torch.tensor([ids[:-1]], dtype=torch.long, device=dev)
+        logits = model(input_ids=x).logits[0]
+        start = len(prefix_ids) - 1
+        lp = F.log_softmax(logits[start : start + len(verdict_suffix_ids)].float(), dim=-1)
+        # Accumulate with autograd (no .item() inside the graph!)
+        total = torch.zeros((), device=dev, dtype=lp.dtype)
+        for i, tid in enumerate(verdict_suffix_ids):
+            total = total + lp[i, tid]
+        return total / max(len(verdict_suffix_ids), 1)
+
     def _eval_verdict_loss(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
         """Score teacher-forced NLL and length-normalized verdict log-prob (`APPROVE` vs `CHANGES_REQUESTED`)."""
         model.eval()
@@ -247,11 +296,31 @@ def train_reviewer_lora(
             x = torch.tensor([ids], dtype=torch.long, device=dev)
             y = torch.tensor([lbls], dtype=torch.long, device=dev)
             opt.zero_grad(set_to_none=True)
-            loss = model(input_ids=x, labels=y).loss
+            nll_loss = model(input_ids=x, labels=y).loss
+
+            loss = nll_loss
+            if verdict_aux_weight > 0:
+                verdict_hdr = tok.encode("VERDICT:", add_special_tokens=False)
+                cand_app = tok.encode(" APPROVE", add_special_tokens=False)
+                cand_chg = tok.encode(" CHANGES_REQUESTED", add_special_tokens=False)
+                v_pfx = p_ids + verdict_hdr
+
+                lp_app_t = _mean_verdict_logprob_tensor(v_pfx, cand_app)
+                lp_chg_t = _mean_verdict_logprob_tensor(v_pfx, cand_chg)
+
+                aux_loss = compute_asymmetric_verdict_loss(
+                    lp_app_t,
+                    lp_chg_t,
+                    r["neon_verdict"],
+                    false_approve_penalty=false_approve_penalty,
+                    margin=verdict_margin,
+                )
+                loss = loss + verdict_aux_weight * aux_loss
+
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            ep_l += float(loss.detach())
+            ep_l += float(nll_loss.detach())
         last_train_loss = ep_l / max(len(train_rows), 1)
 
     after_val = _eval_verdict_loss(val_rows)
@@ -277,6 +346,9 @@ def train_reviewer_lora(
         "balance_classes": bool(balance_classes),
         "val_pairs": len(val_rows),
         "epochs": epochs,
+        "verdict_aux_weight": verdict_aux_weight,
+        "false_approve_penalty": false_approve_penalty,
+        "verdict_margin": verdict_margin,
         "final_train_loss": round(last_train_loss, 4),
         "before_val": before_val,
         "after_val": after_val,
@@ -324,6 +396,45 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "CHANGES_REQUESTED"), 3)
             self.assertEqual(sum(1 for r in bal if r["neon_verdict"] == "WARN"), 1)
 
+    def test_asymmetric_verdict_loss(self) -> None:
+        if torch is None:
+            self.skipTest("PyTorch not installed")
+
+        # False approve: want CHANGES_REQUESTED but model prefers APPROVE
+        lp_app = torch.tensor([0.5], requires_grad=True)
+        lp_chg = torch.tensor([-0.5], requires_grad=True)
+        loss_fa = compute_asymmetric_verdict_loss(
+            lp_app, lp_chg, "CHANGES_REQUESTED", false_approve_penalty=3.0, margin=0.35
+        )
+        self.assertGreater(loss_fa.item(), 0.0)
+        loss_fa.backward()
+        self.assertIsNotNone(lp_app.grad)
+        self.assertIsNotNone(lp_chg.grad)
+
+        # False reject: want APPROVE but model prefers CHANGES_REQUESTED
+        lp_app2 = torch.tensor([-0.5], requires_grad=True)
+        lp_chg2 = torch.tensor([0.5], requires_grad=True)
+        loss_fr = compute_asymmetric_verdict_loss(
+            lp_app2, lp_chg2, "APPROVE", false_approve_penalty=3.0, margin=0.35
+        )
+        self.assertGreater(loss_fr.item(), 0.0)
+        loss_fr.backward()
+        self.assertIsNotNone(lp_app2.grad)
+        self.assertIsNotNone(lp_chg2.grad)
+
+        # Asymmetry: false-approve penalty > false-reject penalty for same magnitude
+        lp_app3 = torch.tensor([1.0], requires_grad=True)
+        lp_chg3 = torch.tensor([-1.0], requires_grad=True)
+        loss_fa_strong = compute_asymmetric_verdict_loss(
+            lp_app3, lp_chg3, "CHANGES_REQUESTED", false_approve_penalty=3.0, margin=0.35
+        )
+        lp_app4 = torch.tensor([-1.0], requires_grad=True)
+        lp_chg4 = torch.tensor([1.0], requires_grad=True)
+        loss_fr_strong = compute_asymmetric_verdict_loss(
+            lp_app4, lp_chg4, "APPROVE", false_approve_penalty=3.0, margin=0.35
+        )
+        self.assertGreater(loss_fa_strong.item(), loss_fr_strong.item())
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train axon-reviewer-lora on harvested Neon critiques (GPU 0 only)")
@@ -333,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=8)
     ap.add_argument("--balance-classes", action="store_true", help="Oversample minority APPROVE/CHANGES_REQUESTED class in train split only")
+    ap.add_argument("--verdict-aux-weight", type=float, default=1.5, help="Weight for asymmetric verdict margin auxiliary loss")
+    ap.add_argument("--false-approve-penalty", type=float, default=3.0, help="Penalty multiplier for false APPROVE when CHANGES_REQUESTED is true")
+    ap.add_argument("--verdict-margin", type=float, default=0.35, help="Margin for softplus verdict loss")
     ap.add_argument("--distill-path", type=Path, default=DEFAULT_DISTILL_JSONL)
     ap.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
     ap.add_argument("--adapter-out", type=Path, default=DEFAULT_ADAPTER_OUT)
@@ -350,6 +464,9 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         rank=args.rank,
         balance_classes=args.balance_classes,
+        verdict_aux_weight=args.verdict_aux_weight,
+        false_approve_penalty=args.false_approve_penalty,
+        verdict_margin=args.verdict_margin,
     )
     print(json.dumps(out, indent=2))
     return 0 if out.get("safety_passed") else 2
