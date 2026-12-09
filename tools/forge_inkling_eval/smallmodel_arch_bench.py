@@ -421,6 +421,35 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         zero_init_out=True, mtp_heads=3, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
+    # --- Nemo++ v3 evolved presets (RTX 5090 discovery: LayerNorm + MTP-2 + ValueEmbed) ---
+    "nemo_v3_mamba2_ln_mtp_vembed": ArchSpec(
+        name="nemo_v3_mamba2_ln_mtp_vembed", category="evolved",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="layernorm", qk_norm=True,
+        mlp_type="moe_8e2_shared", residual_type="standard", value_embed=True, logit_softcap=None,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=False,
+    ),
+    "nemo_v3_ln_mtp_vembed": ArchSpec(
+        name="nemo_v3_ln_mtp_vembed", category="evolved",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="layernorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=None,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "nemo_v3_mla_ln_mtp_vembed": ArchSpec(
+        name="nemo_v3_mla_ln_mtp_vembed", category="evolved",
+        attn_type="mamba2_mla", pos_emb="rope", norm_type="layernorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=None,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "nemo_v3_gdn_mla_ln_mtp_vembed": ArchSpec(
+        name="nemo_v3_gdn_mla_ln_mtp_vembed", category="evolved",
+        attn_type="gdn_mla", pos_emb="rope", norm_type="layernorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=None,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
 }
 
 ARCH_NAMES = tuple(ARCH_PRESETS.keys())
