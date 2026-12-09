@@ -5,7 +5,7 @@ Benchmarks ~5M-30M parameter world-model architectures on a deterministic proced
 dataset.  Mirrors aiworld/neuroworld repos (Oasis, Diamond, Cosmos, V-JEPA, Dreamer, Axon).
 
 Modes:
-  --archs       Benchmark all 10 WORLD_PRESETS ranked by rollout_mse_16.
+  --archs       Benchmark all 11 WORLD_PRESETS ranked by rollout_mse_16.
   --ablate      1-factor toggle ablation of a single preset.
   --evolve      Evolutionary search over toggle space.
   --train-bench Training-algorithm comparison on same backbone.
@@ -121,7 +121,7 @@ class WorldArchSpec:
         )
 
 
-# ── 10 built-in WORLD_PRESETS ─────────────────────────────────────────────────
+# ── 11 built-in WORLD_PRESETS ─────────────────────────────────────────────────
 WORLD_PRESETS: dict[str, WorldArchSpec] = {
     "oasis_dit_df": WorldArchSpec(
         name="oasis_dit_df", category="frontier_baseline",
@@ -195,6 +195,14 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         conditioning="adaln", objective="jepa_ema",
         residual_type="hc4", context_noise_aug=True,
         rollout_train_steps=2, optimizer="muon_adamw",
+        use_factor_moe=True,
+    ),
+    "cere_omniworld_v2_evo": WorldArchSpec(
+        name="cere_omniworld_v2_evo", category="evolved",
+        state_space="latent_patch", dynamics_backbone="gru_rssm",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=1, optimizer="muon_adamw",
         use_factor_moe=True,
     ),
 }
@@ -1524,7 +1532,7 @@ def _run_self_test() -> int:
             pass
     print("  [PASS] Forbidden-write guard", flush=True)
 
-    # 3) All 10 presets on CPU smoke (deterministic regime)
+    # 3) All 11 presets on CPU smoke (deterministic regime)
     if not _TORCH:
         print("  [SKIP] torch not available, skipping model tests", flush=True)
         return 0
@@ -1565,7 +1573,7 @@ def _run_self_test() -> int:
         assert r["wrong_acc"] == 0.0, f"{arch_name} stochastic: wrong_acc != 0"
         assert r["latent_collapse_std"] > 0.0, f"{arch_name} stochastic: latent collapse (std == 0)"
         print(f"  [PASS] {arch_name} [sto]: mse1={r['rollout_mse_1']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
-    print("  [PASS] stochastic regime: all 10 presets finite H=1,4,16,64 + non-collapsed std", flush=True)
+    print("  [PASS] stochastic regime: all 11 presets finite H=1,4,16,64 + non-collapsed std", flush=True)
 
     # 3c) Active state_space parameter differences (pixel_grid vs rssm_stochastic vs latent_patch)
     # Verify that each state_space variant instantiates a different encoder.
@@ -1659,8 +1667,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 10, f"Expected 10 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (10 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 11, f"Expected 11 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (11 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
