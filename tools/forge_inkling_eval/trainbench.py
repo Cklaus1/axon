@@ -648,6 +648,8 @@ def run_track_b_scratch_benchmark(
         raw_bytes=raw,
         repo_root=repo_root,
         peer_name="axon-train-smallmodel",
+        use_engram=True,
+        engram_table_size=16384,
     )
     axon_small_gdn = axon_sm.train_axon_smallmodel(
         preset=profile,
@@ -667,6 +669,8 @@ def run_track_b_scratch_benchmark(
         gdn_ratio=4,
         use_swiglu=True,
         use_zero_init_out=True,
+        use_engram=True,
+        engram_table_size=16384,
     )
     val_gain = round(vanilla["final_val_loss"] - speedrun["final_val_loss"], 5)
     val_gain_mod = round(modern["final_val_loss"] - speedrun["final_val_loss"], 5)
