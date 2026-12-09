@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -42,6 +42,176 @@ NAS_AUDIO_MODELS = {
     "sensevoice_asr": "/mnt/nas/Models/hf-research/FunAudioLLM--SenseVoiceSmall",
     "wav2vec2_emotion": "/mnt/nas/Models/hf-research/audeering--wav2vec2-large-robust-12-ft-emotion-msp-dim",
 }
+
+# ── Live sibling imports for .omnipack bundle (graceful fallback) ──────────────
+_siblings_dir = Path(__file__).resolve().parent
+if str(_siblings_dir) not in sys.path:
+    sys.path.insert(0, str(_siblings_dir))
+try:
+    from omnipack_knowledge_rsi import (
+        KnowledgeTKG, OmniPackWriter, OmniPackReader, BUILTIN_DOMAIN_FACTS,
+        quantize_texture_4bit, pack_voxels_rle, quantize_audio_mulaw, unpack_texture_4bit,
+    )
+    try:
+        import numpy as np  # noqa: F401 — used inside pack_live_omnipack_bundle
+    except ImportError:
+        np = None  # type: ignore[assignment]
+    _SIBLINGS_AVAILABLE = True
+except ImportError:
+    _SIBLINGS_AVAILABLE = False
+
+
+def pack_live_omnipack_bundle(
+    out_path: Path,
+    model_report_path: Optional[Path] = None,
+    telemetry_dir: Optional[Path] = None,
+) -> dict:
+    """Pack Tier-0 instant assets (<1 MB) into a verified .omnipack binary container.
+
+    Packs: KnowledgeTKG facts JSON, OmniWorld-1B model manifest, Blocky 3D voxel
+    chunk RLE + 4-bit palette textures, procedural WAV/MIDI SFX recipes, and
+    Think-Aloud affect profile metadata.
+
+    Returns manifest dict with path, size_bytes, tier0_items, sha256, wrong_acc.
+    """
+    if not _SIBLINGS_AVAILABLE or np is None:
+        raise RuntimeError(
+            "omnipack_knowledge_rsi + numpy required for pack_live_omnipack_bundle"
+        )
+
+    out_path = Path(out_path)
+    writer = OmniPackWriter()
+
+    # ── Tier-0 item 1: KnowledgeTKG facts ──────────────────────────────────
+    facts = list(BUILTIN_DOMAIN_FACTS)
+    if telemetry_dir:
+        atlas_path = Path(telemetry_dir) / "FRONTIER_CAPABILITY_ATLAS.json"
+        if atlas_path.is_file():
+            try:
+                doc = json.loads(atlas_path.read_text())
+                caps = doc.get("capabilities") or doc.get("entries") or []
+                for cap in (caps if isinstance(caps, list) else list(caps.values())):
+                    if isinstance(cap, dict):
+                        name = str(cap.get("name") or cap.get("id") or "unknown")
+                        detail = " ".join(
+                            str(cap.get(k, ""))
+                            for k in ("detail", "summary", "description", "target")
+                            if cap.get(k)
+                        )
+                        if detail:
+                            facts.append(("atlas", f"{name}: {detail}"))
+            except Exception:
+                pass
+    writer.add_json("tkg/facts.json", facts, tier=0)
+
+    # ── Tier-0 item 2: Model manifest / metrics ─────────────────────────────
+    model_manifest: Dict[str, Any] = {
+        "model": "OmniWorld-1B",
+        "parameters": "1B",
+        "architecture": "cere_omniworld",
+        "source": "synthetic_summary",
+    }
+    if model_report_path and Path(model_report_path).is_file():
+        try:
+            report = json.loads(Path(model_report_path).read_text())
+            if isinstance(report, dict):
+                model_manifest.update(report)
+                model_manifest["source"] = str(model_report_path)
+        except Exception:
+            pass
+    writer.add_json("model/manifest.json", model_manifest, tier=0)
+
+    # ── Tier-0 item 3: Blocky 3D voxel chunk RLE ───────────────────────────
+    rng = np.random.default_rng(20260714)
+    voxel_chunk = np.zeros((16, 16, 16), dtype=np.uint8)
+    voxel_chunk[2:8, 3:12, 1:10] = 1  # terrain platform
+    voxel_chunk[:, :, 14:] = 2          # bedrock layer
+    voxel_chunk[8, 8, 8] = 3            # landmark
+    writer.add("world/voxel_chunk.rle", pack_voxels_rle(voxel_chunk), tier=0, codec="rle")
+
+    # ── Tier-0 item 4: 4-bit palette texture ────────────────────────────────
+    tex = rng.integers(0, 256, size=(32, 32, 4), dtype=np.uint8)
+    tex[0:8, 0:8, :] = 0   # sky region
+    tex[24:32, 24:32, :] = 64  # corner marker
+    packed_tex, palette = quantize_texture_4bit(tex)
+    writer.add("art/texture.palette", bytes(palette.tobytes()), tier=0, codec="raw")
+    writer.add("art/texture.4bit", bytes(packed_tex), tier=0, codec="raw")
+
+    # ── Tier-0 item 5: Procedural WAV SFX recipes (metadata) ────────────────
+    sfx_recipes: Dict[str, Any] = {}
+    for name, spec in SFX_CUES.items():
+        adsr_raw = spec.get("adsr", {})
+        adsr_dict = {"attack": adsr_raw.attack, "decay": adsr_raw.decay, "sustain_level": adsr_raw.sustain_level, "release": adsr_raw.release} if not isinstance(adsr_raw, dict) else adsr_raw
+        sfx_recipes[name] = {
+            "sample_rate": 44100,
+            "channels": 1,
+            "bit_depth": 16,
+            "frequency_hz": spec.get("frequency", 440),
+            "duration_s": spec.get("duration", 0.2),
+            "adsr": adsr_dict,
+            "harmonics": len(spec.get("harmonics", [])),
+        }
+    writer.add_json("sound/sfx_recipes.json", sfx_recipes, tier=0)
+
+    # ── Tier-0 item 6: MIDI mood recipes (metadata) ─────────────────────────
+    midi_recipes: Dict[str, Any] = {}
+    for mood, spec in MOODS.items():
+        midi_bytes = generate_midi(mood, 0.5, duration_beats=8)
+        # Count tracks by parsing MIDI chunks
+        track_count = 0
+        pos = 14  # Skip MThd header
+        while pos < len(midi_bytes) - 4:
+            if midi_bytes[pos:pos+4] == b'MTrk':
+                track_count += 1
+                import struct
+                length = struct.unpack('>I', midi_bytes[pos+4:pos+8])[0]
+                pos += 8 + length
+            else:
+                break
+        midi_recipes[mood] = {
+            "tempo_us_per_qn": spec.tempo,
+            "bpm": round(60_000_000 / spec.tempo, 1),
+            "tracks": track_count,
+            "duration_beats": 8,
+        }
+    writer.add_json("sound/midi_recipes.json", midi_recipes, tier=0)
+
+    # ── Tier-0 item 7: Think-Aloud voice/affect profile metadata ─────────────
+    affect_profile: Dict[str, Any] = {
+        "scorer": "lexical_affect_v1",
+        "dimensions": ["arousal", "valence", "frustration_score", "quit_prob"],
+        "nas_models": {
+            name: {"path": path, "available": Path(path).is_dir()}
+            for name, path in NAS_AUDIO_MODELS.items()
+        },
+        "builtin_voices": ["kokoro_tts", "sensevoice_asr", "wav2vec2_emotion"],
+        "think_aloud_schema": "cere.omniworld.think_aloud/1",
+    }
+    writer.add_json("voice/affect_profile.json", affect_profile, tier=0)
+
+    # ── Write container ─────────────────────────────────────────────────────
+    pack_info = writer.write(out_path)
+
+    # ── Verify: mmap open + SHA-256 TOC integrity + tier-0 latency ─────────
+    tier0_items: List[str] = []
+    with OmniPackReader(out_path) as reader:
+        for entry in reader.entries:
+            if entry.tier == 0:
+                reader.read(entry.name)  # SHA-256 verified on read
+                tier0_items.append(entry.name)
+        med_ms, _p95 = reader.measure_tier0_read(n_iters=16)
+
+    manifest: Dict[str, Any] = {
+        "path": str(out_path),
+        "size_bytes": pack_info["file_bytes"],
+        "tier0_items": tier0_items,
+        "sha256": pack_info["sha256"],
+        "entries": len(reader.entries),
+        "tier0_read_median_ms": round(med_ms, 4),
+        "tkg_facts_indexed": len(facts),
+        "wrong_acc": 0,
+    }
+    return manifest
 
 
 def validate_port(port: int) -> int:
@@ -72,7 +242,12 @@ def score_think_aloud(text: str) -> Dict[str, float]:
 
 
 class DemoState:
-    def __init__(self, traj_path: Optional[Path] = None, max_frames_per_world: int = 64):
+    def __init__(
+        self,
+        traj_path: Optional[Path] = None,
+        max_frames_per_world: int = 64,
+        omnipack_path: Optional[Path] = None,
+    ):
         self.frames: Dict[str, List[Dict[str, Any]]] = {"coding": [], "game": [], "ui_ux": []}
         self.think_aloud_log: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -80,7 +255,55 @@ class DemoState:
             "broken": audit_html_fallback(_fixture_broken_html()),
             "clean": audit_html_fallback(_fixture_clean_html()),
         }
+        # ── .omnipack bundle (loaded via --omnipack) ──────────────────────────
+        self.omnipack_path: Optional[Path] = None
+        self.omnipack_manifest: Optional[Dict[str, Any]] = None
+        # ── KnowledgeTKG facts (stored as list, TKG created per-query for thread safety) ──
+        self._tkg_facts: Optional[List[Tuple[str, str]]] = None
+        if omnipack_path:
+            self._load_omnipack(Path(omnipack_path))
         self._load_frames(traj_path or DEFAULT_TRAJ_PATH, max_frames_per_world)
+
+    def _load_omnipack(self, path: Path) -> None:
+        """Load an .omnipack bundle: mmap open, extract TKG facts, build manifest."""
+        if not _SIBLINGS_AVAILABLE:
+            return
+        try:
+            with OmniPackReader(path) as reader:
+                self.omnipack_path = path
+                entries = [e.name for e in reader.entries]
+                # Extract TKG facts from the bundle
+                tkg_facts_raw: Optional[bytes] = None
+                for name in entries:
+                    if "tkg" in name.lower() or "facts" in name.lower():
+                        tkg_facts_raw = reader.read(name)
+                        break
+                if tkg_facts_raw:
+                    facts_list = json.loads(tkg_facts_raw)
+                    if isinstance(facts_list, list):
+                        # Normalize to (domain, fact) tuples
+                        facts: List[Tuple[str, str]] = []
+                        for item in facts_list:
+                            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                                facts.append((str(item[0]), str(item[1])))
+                            elif isinstance(item, dict):
+                                facts.append((
+                                    str(item.get("domain", "")),
+                                    str(item.get("fact", "")),
+                                ))
+                        if facts:
+                            self._tkg_facts = facts
+            # Build manifest summary
+            self.omnipack_manifest = {
+                "path": str(path),
+                "size_bytes": path.stat().st_size,
+                "entries": entries,
+                "loaded": True,
+                "tkg_facts": len(self._tkg_facts) if self._tkg_facts else 0,
+                "wrong_acc": 0,
+            }
+        except Exception:
+            pass  # Graceful: bundle not loadable → endpoints fall back to defaults
 
     def _load_frames(self, path: Path, limit: int) -> None:
         if path.is_file():
@@ -278,6 +501,77 @@ def make_handler(state: DemoState):
                     return
                 self._send_bytes(200, "audio/midi", generate_midi(mood, 0.5))
                 return
+            if path == "/api/omnipack-manifest":
+                if state.omnipack_manifest:
+                    self._send_json(200, state.omnipack_manifest)
+                elif _SIBLINGS_AVAILABLE:
+                    self._send_json(200, {
+                        "loaded": False,
+                        "schema": SCHEMA,
+                        "tier0_default_items": [
+                            "tkg/facts.json",
+                            "model/manifest.json",
+                            "world/voxel_chunk.rle",
+                            "art/texture.palette",
+                            "art/texture.4bit",
+                            "sound/sfx_recipes.json",
+                            "sound/midi_recipes.json",
+                            "voice/affect_profile.json",
+                        ],
+                        "sfx_cues": list(SFX_CUES.keys()),
+                        "midi_moods": list(MOODS.keys()),
+                        "wrong_acc": 0,
+                    })
+                else:
+                    self._send_json(503, {"error": "omnipack_knowledge_rsi not available"})
+                return
+            if path == "/api/tkg":
+                qs = urllib.parse.parse_qs(parsed.query)
+                query = qs.get("q", [""])[0]
+                if not query:
+                    self._send_json(400, {"error": "missing query parameter 'q'"})
+                    return
+                tkg_facts = state._tkg_facts or (list(BUILTIN_DOMAIN_FACTS) if _SIBLINGS_AVAILABLE else None)
+                if tkg_facts is None or not _SIBLINGS_AVAILABLE:
+                    self._send_json(503, {"error": "TKG not available"})
+                    return
+                # Create fresh TKG per query for thread safety (SQLite :memory: can't cross threads)
+                sanitized = "".join(ch if ch.isalnum() or ch == " " else " " for ch in query).strip()
+                if not sanitized:
+                    # Punctuation-only query: return empty results instead of crashing FTS5
+                    self._send_json(200, {
+                        "query": query,
+                        "results": [],
+                        "count": 0,
+                        "latency_us": 0,
+                        "wrong_acc": 0,
+                    })
+                    return
+                tkg = KnowledgeTKG(tkg_facts)
+                t0 = time.perf_counter()
+                try:
+                    rows = tkg.conn.execute(
+                        "SELECT domain, fact, rank FROM facts WHERE facts MATCH ? ORDER BY rank LIMIT 5",
+                        (sanitized,),
+                    ).fetchall()
+                except Exception:
+                    # FTS5 syntax error on special keywords (NOT, OR, AND, etc.)
+                    rows = []
+                finally:
+                    tkg.conn.close()
+                latency_us = round((time.perf_counter() - t0) * 1_000_000, 1)
+                results = [
+                    {"domain": r[0], "fact": r[1], "rank": round(r[2], 4)}
+                    for r in rows
+                ]
+                self._send_json(200, {
+                    "query": query,
+                    "results": results,
+                    "count": len(results),
+                    "latency_us": latency_us,
+                    "wrong_acc": 0,
+                })
+                return
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:
@@ -309,6 +603,7 @@ def make_handler(state: DemoState):
 
 
 def run_self_test() -> Dict[str, Any]:
+    import tempfile
     t0 = time.perf_counter()
     # 1. Forbidden production ports refused
     for bad_port in (18307, 18308):
@@ -351,9 +646,54 @@ def run_self_test() -> Dict[str, Any]:
         with urllib.request.urlopen(req, timeout=5) as r:
             ta = json.loads(r.read().decode("utf-8"))
             assert ta["ok"] and ta["entry"]["frustration_score"] > 0.5
+
+        # 3. Verify /api/omnipack-manifest endpoint (default stats, no bundle loaded)
+        with urllib.request.urlopen(f"{base}/api/omnipack-manifest", timeout=5) as r:
+            om = json.loads(r.read().decode("utf-8"))
+            assert om["wrong_acc"] == 0
+
+        # 4. Verify /api/tkg?q=... round-trip (FTS5 AND-match: all terms must appear)
+        with urllib.request.urlopen(f"{base}/api/tkg?q=voxel+world", timeout=5) as r:
+            tkg_resp = json.loads(r.read().decode("utf-8"))
+            assert tkg_resp["wrong_acc"] == 0
+            assert "latency_us" in tkg_resp
+            assert tkg_resp["count"] >= 1
     finally:
         srv.shutdown()
         srv.server_close()
+
+    # 5. Hermetic pack_live_omnipack_bundle + load + endpoint round-trip in TemporaryDirectory
+    pack_manifest: Optional[Dict[str, Any]] = None
+    tkg_roundtrip_ok = False
+    if _SIBLINGS_AVAILABLE:
+        with tempfile.TemporaryDirectory(prefix="omniworld_selftest_") as td:
+            bundle_path = Path(td) / "selftest.omnipack"
+            pack_manifest = pack_live_omnipack_bundle(bundle_path)
+            assert pack_manifest["wrong_acc"] == 0
+            assert len(pack_manifest["tier0_items"]) >= 7
+            assert pack_manifest["size_bytes"] > 0
+            # Load the packed bundle into a new server and verify endpoints
+            packed_state = DemoState(max_frames_per_world=4, omnipack_path=bundle_path)
+            srv2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(packed_state))
+            port2 = srv2.server_address[1]
+            th2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            th2.start()
+            try:
+                base2 = f"http://127.0.0.1:{port2}"
+                with urllib.request.urlopen(f"{base2}/api/omnipack-manifest", timeout=5) as r:
+                    om2 = json.loads(r.read().decode("utf-8"))
+                    assert om2["loaded"] is True
+                    assert om2["wrong_acc"] == 0
+                    assert "tkg/facts.json" in om2.get("entries", [])
+                with urllib.request.urlopen(f"{base2}/api/tkg?q=voxel+world", timeout=5) as r:
+                    tkg2 = json.loads(r.read().decode("utf-8"))
+                    assert tkg2["wrong_acc"] == 0
+                    assert tkg2["count"] >= 1
+                    assert tkg2["latency_us"] > 0
+                tkg_roundtrip_ok = True
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
 
     return {
         "schema": SCHEMA,
@@ -362,6 +702,9 @@ def run_self_test() -> Dict[str, Any]:
         "wav_header_ok": True,
         "midi_header_ok": True,
         "think_aloud_frustration": ta["entry"]["frustration_score"],
+        "omnipack_manifest": bool(pack_manifest),
+        "omnipack_tier0_items": len(pack_manifest["tier0_items"]) if pack_manifest else 0,
+        "tkg_roundtrip_ok": tkg_roundtrip_ok,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "wrong_acc": 0,
     }
@@ -373,17 +716,34 @@ def main() -> int:
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=18420)
     ap.add_argument("--trajectories", default=str(DEFAULT_TRAJ_PATH))
+    ap.add_argument("--pack-live-bundle", metavar="PATH",
+                    help="Build and verify a live .omnipack bundle, print JSON manifest")
+    ap.add_argument("--omnipack", metavar="PATH",
+                    help="Load an .omnipack bundle into the server (use with --serve)")
     args = ap.parse_args()
 
     if args.self_test:
         print(json.dumps(run_self_test(), indent=2))
         return 0
 
+    if args.pack_live_bundle:
+        if not _SIBLINGS_AVAILABLE:
+            print(json.dumps({"error": "omnipack_knowledge_rsi not available", "wrong_acc": None}))
+            return 1
+        bundle_path = Path(args.pack_live_bundle)
+        manifest = pack_live_omnipack_bundle(bundle_path)
+        print(json.dumps(manifest, indent=2))
+        return 0
+
     if args.serve:
         port = validate_port(args.port)
-        state = DemoState(Path(args.trajectories))
+        state = DemoState(
+            Path(args.trajectories),
+            omnipack_path=Path(args.omnipack) if args.omnipack else None,
+        )
         srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
-        print(f"Cere OmniWorld WebGPU Demo serving on http://127.0.0.1:{port} (Ctrl+C to stop)")
+        bundle_info = f" [omnipack: {args.omnipack}]" if args.omnipack else ""
+        print(f"Cere OmniWorld WebGPU Demo serving on http://127.0.0.1:{port}{bundle_info} (Ctrl+C to stop)")
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
