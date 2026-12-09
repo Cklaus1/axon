@@ -393,7 +393,14 @@ class OmniWorldDynamicsLayer(nn.Module):
             u = self.norm1(u_in) * (1.0 + sc1) + sh1
             uc = self.conv(F.pad(u.transpose(1, 2), (2, 0)))[..., :T].transpose(1, 2)
             u_gated = F.silu(uc) * torch.sigmoid(self.in_gate(u))
-            g_out, h_next = self.gru(u_gated, h_prev)
+            if u_gated.is_cuda:
+                _gru_ctx = torch.amp.autocast("cuda", enabled=False)
+            else:
+                _gru_ctx = _nullcontext()
+            with _gru_ctx:
+                g_out_f32, h_next_f32 = self.gru(u_gated.float(), h_prev.float() if h_prev is not None else None)
+            g_out = g_out_f32.to(u_gated.dtype)
+            h_next = h_next_f32.to(u_gated.dtype)
             delta1 = (1.0 + g1) * g_out  # [B, T, D], shared across streams
             if self.use_mla:
                 # MLA delta on the collapsed stream (zero output gate -> step-0 identity);
@@ -413,7 +420,14 @@ class OmniWorldDynamicsLayer(nn.Module):
         u = self.norm1(x)
         uc = self.conv(F.pad(u.transpose(1, 2), (2, 0)))[..., :T].transpose(1, 2)
         u_gated = F.silu(uc) * torch.sigmoid(self.in_gate(u))
-        g_out, h_next = self.gru(u_gated, h_prev)
+        if u_gated.is_cuda:
+            _gru_ctx = torch.amp.autocast("cuda", enabled=False)
+        else:
+            _gru_ctx = _nullcontext()
+        with _gru_ctx:
+            g_out_f32, h_next_f32 = self.gru(u_gated.float(), h_prev.float() if h_prev is not None else None)
+        g_out = g_out_f32.to(u_gated.dtype)
+        h_next = h_next_f32.to(u_gated.dtype)
         x = x + g_out
         x = x + self.moe(self.norm2(x))
         return x, h_next
@@ -1199,9 +1213,9 @@ def train_rtx5090_small_graft(
                 _py_chunks.append(_py_c.cpu())
                 _sl_chunks.append(_sl_c.cpu())
                 _sp_chunks.append(_sp_c.cpu())
-        py = torch.cat(_py_chunks).to(device)
-        sl = torch.cat(_sl_chunks).to(device)
-        sp = torch.cat(_sp_chunks).to(device)
+        py = torch.cat(_py_chunks).to(device).float()
+        sl = torch.cat(_sl_chunks).to(device).float()
+        sp = torch.cat(_sp_chunks).to(device).float()
         val_dyn_mse = float(F.mse_loss(py, yv).item())
         val_dyn_mse_raw = float(F.mse_loss(py * fs_dev + fm_dev, yv_raw).item())
         val_sym_acc = float((sl[:, 0, :].argmax(dim=-1) == sv).float().mean().item())
