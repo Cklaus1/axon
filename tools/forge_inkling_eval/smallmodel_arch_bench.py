@@ -359,6 +359,35 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         mlp_type="moe_8e2_shared_relu2", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
     ),
+    # --- Nemo++ zero-expert + engram variants (4) ---
+    "nemo_zero_engram": ArchSpec(
+        name="nemo_zero_engram", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "nemo_zero_mhc4_engram": ArchSpec(
+        name="nemo_zero_mhc4_engram", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "nemo_zero_mla_mhc4_engram": ArchSpec(
+        name="nemo_zero_mla_mhc4_engram", category="inspired_iteration",
+        attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "nemo_trihybrid_zero_engram": ArchSpec(
+        name="nemo_trihybrid_zero_engram", category="inspired_iteration",
+        attn_type="mamba2_gdn_gqa", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="mhc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
 }
 
 ARCH_NAMES = tuple(ARCH_PRESETS.keys())
@@ -412,6 +441,9 @@ PROFILES: dict[str, Profile] = {
                             vocab_size=32768, batch_size=8, steps=120, target_val_loss=2.5),
     "scale-150m": Profile("scale-150m", n_layer=16, n_head=12, n_embd=768, seq_len=512,
                           vocab_size=32768, batch_size=4, steps=240, target_val_loss=2.4),
+    # Iso-token with the 15m/50m/150m ladder (2*480*512 = 491,520 tokens). Opt-in via --include-300m.
+    "scale-300m": Profile("scale-300m", n_layer=20, n_head=16, n_embd=1024, seq_len=512, vocab_size=32768,
+                          batch_size=2, steps=480, target_val_loss=2.3),
     # Longer-horizon Stage-2 BPE screening profile. Deliberately NOT iso-token with the
     # scale-15m/frontier-50m/scale-150m ladder (that invariant is checked in _run_self_test).
     "frontier-50m-bpe": Profile("frontier-50m-bpe", n_layer=12, n_head=8, n_embd=512, seq_len=512,
@@ -2276,10 +2308,10 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
     if isinstance(ladder, dict) and ladder:
         lines += [
             "",
-            "## 3-Point Scaling Ladder (Empirical Scaling Exponent α: `val_bpb ~ C^-α`)",
+            "## Scaling Ladder (Empirical Scaling Exponent α: `val_bpb ~ C^-α`)",
             "",
-            "| arch | 15M val_bpb | 50M val_bpb | 150M val_bpb | scaling α (higher=steeper) |",
-            "|---|---:|---:|---:|---:|",
+            "| arch | 15M val_bpb | 50M val_bpb | 150M val_bpb | 300M val_bpb | scaling α (higher=steeper) |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
         for arch_k, info in sorted(ladder.items(), key=lambda kv: -(kv[1].get("alpha") or -999.0)):
             pts = info.get("by_profile", {})
@@ -2288,7 +2320,8 @@ def render_leaderboard_md(rows: list[dict[str, Any]], meta: dict[str, Any]) -> s
             p15 = f"{pts['scale-15m']:.4f}" if "scale-15m" in pts else "—"
             p50 = f"{pts['frontier-50m']:.4f}" if "frontier-50m" in pts else "—"
             p150 = f"{pts['scale-150m']:.4f}" if "scale-150m" in pts else "—"
-            lines.append(f"| `{arch_k}` | {p15} | {p50} | {p150} | `{a_s}` |")
+            p300 = f"{pts['scale-300m']:.4f}" if "scale-300m" in pts else "—"
+            lines.append(f"| `{arch_k}` | {p15} | {p50} | {p150} | {p300} | `{a_s}` |")
     abl = meta.get("ablation")
     if isinstance(abl, dict) and abl.get("factors"):
         lines += [
@@ -2425,7 +2458,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo-root", default=str(DEFAULT_AXON_REPO))
     ap.add_argument("--no-muon", action="store_true", help="disable Muon (AdamW only)")
     ap.add_argument("--scaling-ladder", action="store_true",
-                    help="run 3-point scaling ladder (scale-15m -> frontier-50m -> scale-150m) on top-K winners")
+                    help="run scaling ladder (scale-15m -> frontier-50m -> scale-150m) on top-K winners")
+    ap.add_argument("--include-300m", action="store_true",
+                    help="extend --scaling-ladder to include scale-300m (iso-token 491,520)")
     ap.add_argument("--ladder-top-k", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--write", action="store_true", help="atomically write leaderboard files")
@@ -2490,12 +2525,15 @@ def main(argv: list[str] | None = None) -> int:
         ranked_pre = sorted(rows, key=lambda r: (r["best_val_loss"], r["wall_s"]))
         top_rows = ranked_pre[: max(1, args.ladder_top_k)]
         by_arch = {r["arch"]: r for r in rows}
+        ladder_profiles = ["scale-15m", "frontier-50m", "scale-150m"]
+        if args.include_300m:
+            ladder_profiles.append("scale-300m")
         for tr in top_rows:
             arch = tr["arch"]
             sp = ArchSpec(**tr["spec"]) if isinstance(tr.get("spec"), dict) else ARCH_PRESETS[arch]
             pts: list[tuple[float, float]] = []
             by_prof: dict[str, float] = {}
-            for pname in ("scale-15m", "frontier-50m", "scale-150m"):
+            for pname in ladder_profiles:
                 if pname == cfg.name and arch in by_arch:
                     res_p = by_arch[arch]
                 else:
@@ -2573,8 +2611,8 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all 36 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 36, f"expected 36 composable presets, got {len(ARCH_NAMES)}"
+    # 3) all 40 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    assert len(ARCH_NAMES) == 40, f"expected 40 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
@@ -2647,15 +2685,18 @@ def _run_self_test() -> int:
         rt = json.loads((out_dir / "SMALLMODEL_ARCH_LEADERBOARD.json").read_text())
         assert len(rt["leaderboard"]) == len(ARCH_NAMES) + len(evo_rows)
 
-    # 8) iso-token scaling ladder: all three profiles must train on identical token counts
+    # 8) iso-token scaling ladder: all four profiles must train on identical token counts
     _s15 = PROFILES["scale-15m"]
     _f50 = PROFILES["frontier-50m"]
     _s150 = PROFILES["scale-150m"]
+    _s300 = PROFILES["scale-300m"]
     _iso = _s15.batch_size * _s15.steps * _s15.seq_len
     assert _f50.batch_size * _f50.steps * _f50.seq_len == _iso, (
         "frontier-50m not iso-token with scale-15m")
     assert _s150.batch_size * _s150.steps * _s150.seq_len == _iso, (
         "scale-150m not iso-token with scale-15m")
+    assert _s300.batch_size * _s300.steps * _s300.seq_len == _iso, (
+        "scale-300m not iso-token with scale-15m")
     assert PROFILES["frontier-50m-bpe"].name == "frontier-50m-bpe", "frontier-50m-bpe profile missing"
 
     # 9) Nemo+ KV invariant: mamba2_mla (768 B/tok at 50M) strictly < nemotron3_mamba2_moe (1,536 B/tok)
