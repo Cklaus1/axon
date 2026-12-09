@@ -217,7 +217,7 @@ class CodeGraphIndex:
         type positions — but NOT its own definition lines."""
         def_lines = {(d.file, d.line) for d in self._defs_by_symbol.get(symbol, ())}
         out: List[Dict[str, Any]] = []
-        for rel, line_no, col, kind in self._refs_by_symbol.get(symbol, ()):
+        for rel, line_no, col, kind in self._refs_for_symbol(symbol):
             if kind == "definition" or (rel, line_no) in def_lines:
                 continue
             out.append({"symbol": symbol, "file": rel, "line": line_no,
@@ -273,13 +273,13 @@ class CodeGraphIndex:
                 except OSError:
                     continue
                 self._index_file(rel, text, lang)
-        self._build_reverse_refs()
         return self
 
     def _clear(self) -> None:
         self.files.clear()
         self._defs_by_symbol.clear()
         self._refs_by_symbol.clear()
+        self._name_re_cache.clear()
         self._call_edges.clear()
 
     @staticmethod
@@ -396,6 +396,8 @@ class CodeGraphIndex:
                                r"(?:<[^>]*>[ \t]+)?([A-Za-z_][A-Za-z0-9_:]*)")
     _RUST_CALL_RE = re.compile(r"(?<![\w.$:])([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
 
+    _RUST_FN_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?(?:async[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)")
+
     def _parse_rust(self, text: str, rel: str) -> Tuple[Dict[str, List[Definition]], Dict[str, set], Dict[str, int]]:
         defs: Dict[str, List[Definition]] = {}
         calls: Dict[str, set] = {}
@@ -407,6 +409,7 @@ class CodeGraphIndex:
         current: Optional[str] = None
         in_impl_block = False
         impl_depth = 0
+        fn_owner: Optional[str] = None   # O(1) innermost enclosing fn
         for i, line in enumerate(lines, start=1):
             stripped = line.strip()
             if stripped.startswith("//"):
@@ -425,6 +428,8 @@ class CodeGraphIndex:
                     kind = "method"
                 defs.setdefault(name, []).append(
                     Definition(symbol=name, kind=kind, file=rel, line=i, col=0, lang="rust"))
+                if kw == "fn":
+                    fn_owner = name   # new fn starts — track it
                 if kw == "fn" and "{" in line:
                     body = line.split("{", 1)[1]
                     for cm in self._RUST_CALL_RE.finditer(body):
@@ -437,12 +442,14 @@ class CodeGraphIndex:
                     if impl_depth <= 0:
                         in_impl_block = False
                         current = None
+                        fn_owner = None
                 continue
             if in_impl_block:
                 impl_depth += line.count("{") - line.count("}")
                 if impl_depth <= 0:
                     in_impl_block = False
                     current = None
+                    fn_owner = None
             # calls inside fn bodies (approximate: any ident followed by '(')
             if m is None and "->" not in line and not stripped.startswith(
                     ("//", "/*", "*", "}", "#[")):
@@ -451,21 +458,10 @@ class CodeGraphIndex:
                     if callee in ("if", "while", "for", "match", "return", "let"):
                         continue
                     # attribute the call to the nearest enclosing declaration
-                    owner = self._rust_enclosing_owner(lines, i)
-                    if owner:
-                        calls.setdefault(owner, set()).add(callee)
+                    if fn_owner:
+                        calls.setdefault(fn_owner, set()).add(callee)
                         call_lines.setdefault(callee, i)
         return defs, calls, call_lines
-
-    @staticmethod
-    def _rust_enclosing_owner(lines: Sequence[str], upto: int) -> Optional[str]:
-        """Best-effort: name of the innermost enclosing fn (search backwards)."""
-        for i in range(min(upto, len(lines)) - 1, -1, -1):
-            m = re.match(r"^[ \t]*(?:pub[ \t]+)?(?:async[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)",
-                         lines[i])
-            if m:
-                return m.group(1)
-        return None
 
     # -- TypeScript / JavaScript (regex) ------------------------------------
 
@@ -549,25 +545,29 @@ class CodeGraphIndex:
 
     # -- reverse references ---------------------------------------------------
 
-    def _build_reverse_refs(self) -> None:
-        # definition sites first
+    def _refs_for_symbol(self, symbol: str) -> List[Tuple[str, int, int, str]]:
+        """Lazy per-symbol reverse-reference lookup: scan all files only for
+        *symbol*, then cache.  Returns (rel_path, line, col, kind) tuples."""
+        if symbol in self._refs_by_symbol:
+            return self._refs_by_symbol[symbol]
+        refs: List[Tuple[str, int, int, str]] = []
+        # definition sites first — use _defs_by_symbol (built in O(n) during indexing)
+        for d in self._defs_by_symbol.get(symbol, ()):
+            refs.append((d.file, d.line, d.col, "definition"))
+        # then textual occurrences, deduplicated per (file, line, col)
+        rx = self._name_re(symbol)
+        seen: set = set()
         for f in self.files.values():
-            for name, ds in f.defs.items():
-                for d in ds:
-                    self._refs_by_symbol.setdefault(name, []).append(
-                        (f.rel_path, d.line, d.col, "definition"))
-        # then textual occurrences, deduplicated per (symbol, file, line, col)
-        for sym in self._defs_by_symbol:
-            rx = self._name_re(sym)
-            seen = set()
-            for f in self.files.values():
-                for i, line in enumerate(f.lines, start=1):
-                    for m in rx.finditer(line):
-                        key = (f.rel_path, i, m.start())
-                        if key not in seen:
-                            seen.add(key)
-                            self._refs_by_symbol.setdefault(sym, []).append(
-                                (f.rel_path, i, m.start(), "reference"))
+            for i, line in enumerate(f.lines, start=1):
+                if symbol not in line:       # fast substring pre-filter
+                    continue
+                for m in rx.finditer(line):
+                    key = (f.rel_path, i, m.start())
+                    if key not in seen:
+                        seen.add(key)
+                        refs.append((f.rel_path, i, m.start(), "reference"))
+        self._refs_by_symbol[symbol] = refs
+        return refs
 
     def _resolve_edge_lines(self, edges: List[Dict[str, Any]]) -> None:
         # Prefer the edge's own file: a call-site line only makes sense locally.
@@ -579,7 +579,7 @@ class CodeGraphIndex:
                 if line:
                     e["line"] = line
                     continue
-            for r in self._refs_by_symbol.get(target, ()):
+            for r in self._refs_for_symbol(target):
                 if r[0] == e["file"] and r[3] == "reference":
                     e["line"] = r[1]
                     break
@@ -1526,14 +1526,15 @@ def run_self_test() -> Dict[str, Any]:
         # 1b. CLI dispatch check: --goto emits valid JSON from main() (hermetic, fast).
         # Deterministic fake clock via unittest.mock.patch on the module function.
         from unittest.mock import patch
-        with patch.object(sys.modules[__name__], "_perf_now_ms", lambda: 1000.0):
+        clock_vals = iter([1000.0, 1005.0])
+        with patch.object(sys.modules[__name__], "_perf_now_ms", lambda: next(clock_vals)):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 goto_rc = main(["--goto", "helper_rs", "--repo", str(root)])
         goto_out = json.loads(buf.getvalue())
         assert goto_rc == 0 and goto_out["ok"] is True, f"--goto CLI failed: {goto_out}"
         assert goto_out["symbol"] == "helper_rs", goto_out
-        assert (goto_out["query_ms"] >= 0.0
+        assert (goto_out["query_ms"] == 5.0
                 and len(goto_out["definitions"]) == 1
                 and goto_out["definitions"][0]["kind"] == "function"), goto_out
 
@@ -1717,7 +1718,7 @@ def run_self_test() -> Dict[str, Any]:
         "schema": "axon.coding_agent_toolkit/1",
         "ok": True,
         "WrongAcc": 0,
-        "tools_passed": len(checks),
+        "tools_passed": len([k for k, v in checks.items() if v == "PASS" and k != "CLIDispatch"]),
         "total_tools": 5,  # unchanged: the 5 frontier tools (CLIDispatch is an extra check)
         "checks": checks,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1741,7 +1742,11 @@ def run_demo() -> int:
 def _query_graph(kind: str, symbol: str, repo: str) -> int:
     """--goto/--refs/--callgraph: build CodeGraphIndex(repo) and print one JSON."""
     t0 = _perf_now_ms()
-    idx = CodeGraphIndex(repo).build()
+    try:
+        idx = CodeGraphIndex(repo).build()
+    except (ValueError, OSError) as exc:
+        _print_json({"ok": False, "error": str(exc)})
+        return 2
     if kind == "goto":
         payload: Dict[str, Any] = {"definitions": idx.goto_definition(symbol)}
     elif kind == "refs":
