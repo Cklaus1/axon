@@ -212,6 +212,44 @@ impl LowerCtx {
                 Ok((ld_id, ld_ty, ld_cls))
             }
             Expr::UnaryOp { op, expr: inner } => {
+                // --- UnaryOp::Not optimization: !(a cmp b) -> single inverted Cmp ---
+                // For integer/bool comparisons, fold `!(a < b)` into a single
+                // `Cmp(Ge, a, b)` node instead of the generic `Cmp(Eq, v, 0)` path.
+                // Float operands are rejected (IEEE-754 NaN breaks `!(a < b) == (a >= b)`).
+                if matches!(op, UnaryOp::Not) {
+                    if let Expr::BinOp { op: cmp_op, lhs, rhs } = inner.as_ref() {
+                        if matches!(cmp_op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne) {
+                            let (l_id, l_ty, _) = self.lower_expr(lhs, out)?;
+                            let (r_id, r_ty, _) = self.lower_expr(rhs, out)?;
+                            // IEEE-754 NaN breaks `!(a < b) == (a >= b)` for float
+                            // operands, so reject on either side (fail closed, incl.
+                            // mixed float/int comparisons).
+                            if l_ty.is_float() || r_ty.is_float() {
+                                return Err(err_unsupported(
+                                    self.target,
+                                    "negated comparison on float operand (IEEE-754 NaN safety)",
+                                ));
+                            }
+                            let inv_pred = match cmp_op {
+                                BinOp::Lt => CmpOp::Ge,
+                                BinOp::Le => CmpOp::Gt,
+                                BinOp::Gt => CmpOp::Le,
+                                BinOp::Ge => CmpOp::Lt,
+                                BinOp::Eq => CmpOp::Ne,
+                                BinOp::Ne => CmpOp::Eq,
+                                _ => unreachable!(),
+                            };
+                            let id = self.fresh("ncmp");
+                            let cmp_cls = if self.target.is_gpu() { RegClass::Pred } else { RegClass::Flags };
+                            out.push(
+                                MetalNode::new(id.clone(), MetalOp::Cmp { pred: inv_pred, lhs: l_id, rhs: r_id })
+                                    .with_ty(MetalType::Scalar(ScalarType::Bool), cmp_cls),
+                            );
+                            return Ok((id, MetalType::Scalar(ScalarType::Bool), cmp_cls));
+                        }
+                    }
+                }
+
                 let (v_id, v_ty, v_cls) = self.lower_expr(inner, out)?;
                 if v_ty.is_float() || matches!(v_ty.strip_secret(), MetalType::Ptr { .. }) {
                     return Err(err_unsupported(
@@ -415,6 +453,43 @@ impl LowerCtx {
                 );
                 Ok((id, t_ty, t_cls))
             }
+            Expr::Cast { expr, target } => {
+                let (v_id, v_ty, v_cls) = self.lower_expr(expr, out)?;
+                let dst_ty = map_poly_type(*target)?;
+                // Same-type no-op cast (including floats/pointers) — identity.
+                // (An exact no-op preserves the type as-is, so any taint on
+                // `v_ty` is carried through unchanged.)
+                if v_ty == dst_ty {
+                    return Ok((v_id, v_ty, v_cls));
+                }
+                // Never strip taint: a reinterpretation cast must not change the
+                // secrecy of the value. Fail closed whenever the operand or the
+                // destination is secret, so a secret value can never be silently
+                // declassified into a public type (or vice versa).
+                if v_ty.is_secret() || dst_ty.is_secret() {
+                    return Err(err_unsupported(
+                        self.target,
+                        &format!("cast from {v_ty:?} to {dst_ty:?} (secret operand)"),
+                    ));
+                }
+                // Same-bit-width signed/unsigned integer reinterpretation.
+                let is_int_scalar =
+                    |t: &MetalType| matches!(t, MetalType::Scalar(ScalarType::I64 | ScalarType::I32 | ScalarType::U64 | ScalarType::U32));
+                let v_int = matches!(v_ty, MetalType::Scalar(_s) if is_int_scalar(&v_ty));
+                let d_int = matches!(dst_ty, MetalType::Scalar(_s) if is_int_scalar(&dst_ty));
+                if v_int && d_int && !matches!(v_cls, RegClass::Flags | RegClass::Pred) {
+                    if let (MetalType::Scalar(v_s), MetalType::Scalar(d_s)) = (&v_ty, &dst_ty) {
+                        if v_s.byte_size() == d_s.byte_size() {
+                            return Ok((v_id, dst_ty, v_cls));
+                        }
+                    }
+                }
+                // Fail closed on narrowing/widening/float<->int/pointer casts.
+                Err(err_unsupported(
+                    self.target,
+                    &format!("cast from {v_ty:?} to {dst_ty:?}"),
+                ))
+            }
             other => Err(err_unsupported(self.target, &format!("expression {other:?}"))),
         }
     }
@@ -433,6 +508,7 @@ impl LowerCtx {
                     && Self::expr_is_pure_select_safe(then_expr)
                     && Self::expr_is_pure_select_safe(else_expr)
             }
+            Expr::Cast { expr, .. } => Self::expr_is_pure_select_safe(expr),
             _ => false,
         }
     }
@@ -2089,5 +2165,211 @@ def shr_const(x: int) -> int:
         let (mm_not, _) = lower_poly_to_metal(&pm_not, TargetArch::X86_64, None).expect("UnaryOp::Not must lower");
         assert!(verify_module(&mm_not, None, false).passed);
         assert!(emit_metal_x86_64(&mm_not, None).is_ok());
+    }
+
+    #[test]
+    fn test_negated_comparison_optimization_and_float_fail_closed() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp};
+
+        // 1. !(a < b) on I64 lowers to a single Cmp(Ge) node (the optimized form).
+        let f_not_lt = PolyFunction {
+            name: "not_lt".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("a", PolyType::I64), Param::new("b", PolyType::I64)],
+            ret_type: PolyType::Bool,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                }),
+            }],
+        };
+        let pm = PolyModule { name: "m_not_lt".into(), functions: vec![f_not_lt], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm, _) = lower_poly_to_metal(&pm, TargetArch::X86_64, None).expect("!(a < b) must lower");
+        // Must contain exactly one Cmp(Ge) node — the optimized single-node form.
+        let ge_count = mm.kernels[0].body.iter()
+            .filter(|n| matches!(n.op, MetalOp::Cmp { pred: CmpOp::Ge, .. }))
+            .count();
+        assert_eq!(ge_count, 1, "!(a < b) must emit exactly one Cmp(Ge) node, got {ge_count}");
+        // No IntConst(0)+Cmp(Eq) fallback pair should exist for the negation.
+        let eq_count = mm.kernels[0].body.iter()
+            .filter(|n| matches!(n.op, MetalOp::Cmp { pred: CmpOp::Eq, .. }))
+            .count();
+        assert_eq!(eq_count, 0, "!(a < b) must NOT emit a Cmp(Eq) fallback node, got {eq_count}");
+        // IR verification must pass.
+        let rep = verify_module(&mm, None, false);
+        assert!(rep.passed, "verify_module must pass: {:?}", rep.diagnostics);
+
+        // 2. !(f1 < f2) on F64 must fail closed (IEEE-754 NaN breaks !(a<b)==(a>=b)).
+        let f_not_lt_f = PolyFunction {
+            name: "not_lt_f".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("f1", PolyType::F64), Param::new("f2", PolyType::F64)],
+            ret_type: PolyType::Bool,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Var { name: "f1".into() }),
+                        rhs: Box::new(Expr::Var { name: "f2".into() }),
+                    }),
+                }),
+            }],
+        };
+        let pm_f = PolyModule { name: "m_not_lt_f".into(), functions: vec![f_not_lt_f], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_f, TargetArch::X86_64, None).is_err(),
+            "!(f1 < f2) on F64 must fail closed (IEEE-754 NaN safety)"
+        );
+    }
+
+    #[test]
+    fn test_cast_same_type_and_same_width_lower_fails_closed_on_mismatch() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // 1. Same-type no-op cast: `x as i64` where x is already i64 — identity.
+        let f_noop = PolyFunction {
+            name: "noop_cast".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                    target: PolyType::I64,
+                }),
+            }],
+        };
+        let pm_noop = PolyModule { name: "m_noop".into(), functions: vec![f_noop], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_noop, _) = lower_poly_to_metal(&pm_noop, TargetArch::X86_64, None)
+            .expect("same-type cast must lower");
+        assert!(verify_module(&mm_noop, None, false).passed, "verify_module must pass for noop cast");
+
+        // 2. f64 as i64 must fail closed (float↔int conversion not supported).
+        let f_f_to_i = PolyFunction {
+            name: "f_to_i".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("f", PolyType::F64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "f".into() }),
+                    target: PolyType::I64,
+                }),
+            }],
+        };
+        let pm_fi = PolyModule { name: "m_fi".into(), functions: vec![f_f_to_i], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_fi, TargetArch::X86_64, None).is_err(),
+            "f64 as i64 must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_cast_same_width_int_and_negated_cmp_guard_both_sides() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp};
+
+        // 1. Same-width signed/unsigned reinterpretation: `x as u32` where x is i32
+        //    lowers cleanly (no code emitted for a bit-identical reinterpretation)
+        //    and passes verify + emit.
+        let f_i64_as_u64 = PolyFunction {
+            name: "i32_as_u32".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("x", PolyType::I32)],
+            ret_type: PolyType::U32,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                    target: PolyType::U32,
+                }),
+            }],
+        };
+        let pm_iu = PolyModule { name: "m_iu".into(), functions: vec![f_i64_as_u64], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_iu, _) = lower_poly_to_metal(&pm_iu, TargetArch::X86_64, None)
+            .expect("same-width i64<->u32 reinterpretation must lower");
+        assert!(verify_module(&mm_iu, None, false).passed, "verify_module must pass for same-width int cast");
+        assert!(emit_metal_x86_64(&mm_iu, None).is_ok(), "emit_metal_x86_64 must succeed for same-width int cast");
+
+        // 1b. Widening int cast (i32 -> i64) must fail closed — width change is
+        //     a value conversion, not a reinterpretation, and must never pass.
+        let f_widen = PolyFunction {
+            name: "i32_as_i64".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("x", PolyType::I32)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                    target: PolyType::I64,
+                }),
+            }],
+        };
+        let pm_widen = PolyModule { name: "m_widen".into(), functions: vec![f_widen], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_widen, TargetArch::X86_64, None).is_err(),
+            "i32 as i64 widening cast must fail closed"
+        );
+
+        // 2. Mixed float/int negated comparison must fail closed on BOTH sides:
+        //    `!(f1 < i)` where f1 is F64 and i is I64 — the left-side float guard
+        //    alone would have passed under the old code.
+        let f_mixed = PolyFunction {
+            name: "not_lt_mixed".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("f1", PolyType::F64), Param::new("i", PolyType::I64)],
+            ret_type: PolyType::Bool,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Var { name: "f1".into() }),
+                        rhs: Box::new(Expr::Var { name: "i".into() }),
+                    }),
+                }),
+            }],
+        };
+        let pm_mixed = PolyModule { name: "m_mixed".into(), functions: vec![f_mixed], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_mixed, TargetArch::X86_64, None).is_err(),
+            "!(f1 < i) with a float operand on either side must fail closed"
+        );
     }
 }
