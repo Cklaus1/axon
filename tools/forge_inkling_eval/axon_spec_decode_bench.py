@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axon_train_smallmodel as asm  # noqa: E402
+from triton_gdn_fastpath import patch_qwen35_triton_gdn  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_TEACHER_DIR = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
@@ -510,6 +511,7 @@ def run_spec_decode_benchmark(
     extend_prob: float = 0.78,
     native_recurrent_crop: bool = False,
     cuda_graph_drafter: bool = False,
+    triton_gdn: bool = False,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
     import torch
@@ -953,11 +955,6 @@ def run_spec_decode_benchmark(
             draft_wall_s = sum(float(s.elapsed_time(e)) for s, e in draft_events) / 1000.0
         return ids[:, :target_len], time.perf_counter() - t0, target_calls, acc_total, draft_total, draft_wall_s, kv_used
 
-    # Warmup
-    w = tok.encode(BENCH_PROMPTS[0][1], return_tensors="pt").to(dev)
-    _ = _greedy_baseline(w, 4)
-    _ = _spec_decode(w, 4)
-
     rows: list[dict[str, Any]] = []
     exact_matches = 0
     tot_base_s = 0.0
@@ -969,33 +966,39 @@ def run_spec_decode_benchmark(
     tot_draft = 0
     any_kv = False
 
-    for lang, prompt in BENCH_PROMPTS:
-        inp = tok.encode(prompt, return_tensors="pt").to(dev)
-        b_ids, b_s = _greedy_baseline(inp, max_new_tokens)
-        s_ids, s_s, tc, acc, dr, d_s, kv_ok = _spec_decode(inp, max_new_tokens)
-        exact = bool(torch.equal(b_ids, s_ids))
-        exact_matches += int(exact)
-        tot_base_s += b_s
-        tot_spec_s += s_s
-        tot_draft_s += d_s
-        tot_new += max_new_tokens
-        tot_tcalls += tc
-        tot_acc += acc
-        tot_draft += dr
-        any_kv = any_kv or kv_ok
-        rows.append(
-            {
-                "lang": lang,
-                "prompt": prompt[:48],
-                "exact_parity": exact,
-                "base_tok_s": round(max_new_tokens / b_s, 2),
-                "spec_tok_s": round(max_new_tokens / s_s, 2),
-                "wall_speedup_x": round(b_s / s_s, 3),
-                "target_calls": tc,
-                "eff_tok_per_target_call": round(max_new_tokens / max(tc, 1), 3),
-                "draft_accept_rate": round(acc / max(dr, 1), 4),
-            }
-        )
+    with patch_qwen35_triton_gdn(enabled=triton_gdn) as triton_gdn_active:
+        # Warmup
+        w = tok.encode(BENCH_PROMPTS[0][1], return_tensors="pt").to(dev)
+        _ = _greedy_baseline(w, 4)
+        _ = _spec_decode(w, 4)
+
+        for lang, prompt in BENCH_PROMPTS:
+            inp = tok.encode(prompt, return_tensors="pt").to(dev)
+            b_ids, b_s = _greedy_baseline(inp, max_new_tokens)
+            s_ids, s_s, tc, acc, dr, d_s, kv_ok = _spec_decode(inp, max_new_tokens)
+            exact = bool(torch.equal(b_ids, s_ids))
+            exact_matches += int(exact)
+            tot_base_s += b_s
+            tot_spec_s += s_s
+            tot_draft_s += d_s
+            tot_new += max_new_tokens
+            tot_tcalls += tc
+            tot_acc += acc
+            tot_draft += dr
+            any_kv = any_kv or kv_ok
+            rows.append(
+                {
+                    "lang": lang,
+                    "prompt": prompt[:48],
+                    "exact_parity": exact,
+                    "base_tok_s": round(max_new_tokens / b_s, 2),
+                    "spec_tok_s": round(max_new_tokens / s_s, 2),
+                    "wall_speedup_x": round(b_s / s_s, 3),
+                    "target_calls": tc,
+                    "eff_tok_per_target_call": round(max_new_tokens / max(tc, 1), 3),
+                    "draft_accept_rate": round(acc / max(dr, 1), 4),
+                }
+            )
 
     peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
     report = {
@@ -1032,6 +1035,7 @@ def run_spec_decode_benchmark(
         "native_recurrent_crop": bool(native_recurrent_crop),
         "cuda_graph_drafter": bool(cuda_graph_drafter),
         "cuda_graph_active": bool(cg_state["active"]),
+        "triton_gdn_active": bool(triton_gdn_active),
         "rows": rows,
     }
     if report["wrong_acc"] == 0:
@@ -1423,6 +1427,11 @@ class _SelfTest(unittest.TestCase):
         self.assertIsNone(_capture_static_drafter_graph(object(), d_kv, torch.device("cpu")))
         self.assertIsNone(_capture_static_drafter_graph(_FakeDrafter(), None, torch.device("cpu")))
 
+    def test_triton_gdn_patch_disabled_noop(self) -> None:
+        """`patch_qwen35_triton_gdn(enabled=False)` is a clean no-op yielding False (no transformers import needed)."""
+        with patch_qwen35_triton_gdn(enabled=False) as active:
+            self.assertIs(active, False)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GPU 0 Speculative Decoding Parity & Throughput Benchmarker")
@@ -1447,6 +1456,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--extend-prob", type=float, default=0.78, help="Extend-beyond-k threshold when highly confident (n_drafted >= cur_k)")
     ap.add_argument("--native-recurrent-crop", action="store_true", help="Use native Qwen3.5/Hybrid recurrent-state recording + zero-replay crop path")
     ap.add_argument("--cuda-graph-drafter", action="store_true", help="Capture the drafter's forward_step_static_pos into a CUDA graph for ultra-low-latency 1-token drafting")
+    ap.add_argument("--triton-gdn", action="store_true", help="Patch Qwen3.5 GatedDeltaNet recurrence with fused Blackwell Triton kernel")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -1468,6 +1478,7 @@ def main(argv: list[str] | None = None) -> int:
         extend_prob=args.extend_prob,
         native_recurrent_crop=args.native_recurrent_crop,
         cuda_graph_drafter=args.cuda_graph_drafter,
+        triton_gdn=args.triton_gdn,
     )
     print(json.dumps(rep, indent=2))
     return 0 if rep["wrong_acc"] == 0 else 2
