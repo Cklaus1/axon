@@ -145,11 +145,36 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "use_bf16": True,
         "use_adaln_hc4": True,
     },
+    # Phase 5 `Cere OmniWorld-1B` scale profile: MLA (kv=256) + larger engram table (8192)
+    # + BF16 + AdaLN/HC-4, with the bounded v3 CtrlDelta controllability regularizer
+    # (ctrl_loss_weight; the --ctrl-loss-weight CLI flag overrides it when set).
+    "rtx6000_omniworld_1b": {
+        "target_gpu": "RTX PRO 6000 (96 GB Blackwell sm_120, GPU 0 ONLY)",
+        "d_model": 1536,
+        "n_layers": 16,
+        "d_ff": 3072,
+        "feat_dim": 24,
+        "n_opcodes": 16,
+        "sense_dim": 8,
+        "steps": 400,
+        "batch_size": 24,
+        "lr": 4.5e-4,
+        "rollout_k_start": 4,
+        "rollout_k_end": 8,
+        "use_mla": True,
+        "use_engram": True,
+        "mla_kv_dim": 256,
+        "engram_table_size": 8192,
+        "use_bf16": True,
+        "use_adaln_hc4": True,
+        "ctrl_loss_weight": 0.10,
+    },
 }
 
 # Trainable world-model profiles (rtx6000_qwen4_graft is a plan-only profile).
 TRAINABLE_PROFILES: tuple[str, ...] = (
     "rtx5090_small_graft", "rtx6000_omniworld_30m", "rtx6000_omniworld_300m",
+    "rtx6000_omniworld_1b",
 )
 
 
@@ -801,6 +826,7 @@ def train_rtx5090_small_graft(
     engram_table_size: int | None = None,
     use_bf16: bool | None = None,
     init_from_ckpt: str | Path | None = None,
+    ctrl_loss_weight: float | None = None,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -861,6 +887,9 @@ def train_rtx5090_small_graft(
     if use_bf16 is None:
         use_bf16 = bool(prof.get("use_bf16", False))
     use_bf16 = bool(use_bf16) and str(device).startswith("cuda") and torch.cuda.is_available()
+    # Phase 5 v3 CtrlDelta controllability regularizer weight: explicit kwarg wins, else
+    # the profile declares it, else 0.0 (all pre-Phase-5 profiles stay bit-identical).
+    ctrl_w = float(ctrl_loss_weight if ctrl_loss_weight is not None else prof.get("ctrl_loss_weight", 0.0))
 
     torch.manual_seed(seed)
     # Train/val transition pools come from the STRATIFIED per-world episode split:
@@ -911,6 +940,7 @@ def train_rtx5090_small_graft(
     opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
     t0 = time.perf_counter()
     losses: list[float] = []
+    loss_ctrl_final = 0.0  # diagnostic: loss_ctrl value from the last training step
     model.train()
     ramp = k_end > k_start
     for step in range(n_steps):
@@ -984,6 +1014,8 @@ def train_rtx5090_small_graft(
         hs: list[torch.Tensor] | None = None
         cur = x_batch_n[:, 0:1, :]  # [B, 1, feat_dim]
 
+        loss_ctrl = torch.zeros((), device=device)
+        loss_ctrl_last = torch.zeros((), device=device)  # diagnostic: last computed value
         with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else _nullcontext():
             for t in range(max_k):
                 # Vectorized action slice: a_batch[:, t] -> [B], model expects [B, 1]
@@ -991,6 +1023,19 @@ def train_rtx5090_small_graft(
 
                 # Forward pass (autoregressive: cur fed back)
                 cur, sym_lg, sn_pr, hs = model(cur, a_t, h_states=hs, sense_bypass=False)
+
+                # Phase 5 v3 CtrlDelta controllability regularizer (bounded, >= 0): at
+                # step t == 0 only, a counterfactual 1-step forward from the SAME initial
+                # state with the action cycled by one vocab slot. Pushing the two branch
+                # predictions apart by more than 1 per-dim makes tanh(...) -> 1, so the
+                # loss is bounded in [0, ctrl_w] and vanishes once branches diverge.
+                if ctrl_w > 0.0 and t == 0:
+                    a_alt = (a_t + 1) % len(ACTION_VOCAB)  # counterfactual action ids
+                    x0 = x_batch_n[:, 0:1, :]  # same initial state, no autoregressive carry
+                    cur_alt, _, _, _ = model(x0, a_alt, h_states=None, sense_bypass=True)
+                    loss_ctrl = ctrl_w * (1.0 - torch.tanh(
+                        (cur[:, 0, :] - cur_alt[:, 0, :]).pow(2).mean()))
+                    loss_ctrl_last = loss_ctrl.detach().clone()
 
                 # Vectorized masked losses over [B] for valid steps at position t
                 mask_t = valid_mask[:, t]  # [B]
@@ -1027,11 +1072,13 @@ def train_rtx5090_small_graft(
             else:
                 loss_dyn = loss_sym = loss_sense = torch.zeros((), device=device)
 
-            loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
+            loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense + loss_ctrl
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         losses.append(float(loss.detach().item()))
+        if ctrl_w > 0.0:
+            loss_ctrl_final = float(loss_ctrl_last.item())
 
     if device.startswith("cuda"):
         torch.cuda.synchronize()
@@ -1128,6 +1175,8 @@ def train_rtx5090_small_graft(
         "use_mla": bool(use_mla), "use_engram": bool(use_engram),
         "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
         "use_bf16": bool(use_bf16),
+        "ctrl_loss_weight": ctrl_w,
+        "loss_ctrl_final": round(loss_ctrl_final, 5) if ctrl_w > 0.0 else 0.0,
         "init_from_ckpt": str(init_from_ckpt) if init_from_ckpt else None,
         "graft_info": graft_info,
         "noise_std": noise_std,
@@ -1775,6 +1824,33 @@ def self_test() -> int:
         assert set(mfull["val_by_world"]) == set(vbw), "train_world_filter changed the val split composition"
         print("  [ok] rtx6000_omniworld_30m profile + train_world_filter (val split untouched, val_by_world reported)", flush=True)
 
+        # 5b) Phase 5 `rtx6000_omniworld_1b` scale profile + v3 CtrlDelta regularizer:
+        #     registration, profile-declared ctrl_loss_weight=0.10 default, and a 2-step
+        #     smoke train (small dims) that must stay finite with wrong_acc == 0.
+        p1b = HARDWARE_PROFILES.get("rtx6000_omniworld_1b")
+        assert p1b is not None, "rtx6000_omniworld_1b missing from HARDWARE_PROFILES"
+        assert "rtx6000_omniworld_1b" in TRAINABLE_PROFILES
+        assert p1b["d_model"] == 1536 and p1b["n_layers"] == 16 and p1b["d_ff"] == 3072
+        assert p1b["steps"] == 400 and p1b["batch_size"] == 24 and p1b["lr"] == 4.5e-4
+        assert p1b["use_mla"] and p1b["use_engram"] and p1b["mla_kv_dim"] == 256
+        assert p1b["engram_table_size"] == 8192 and p1b["use_bf16"] and p1b["use_adaln_hc4"]
+        assert p1b["ctrl_loss_weight"] == 0.10, f"1b profile ctrl_loss_weight wrong: {p1b.get('ctrl_loss_weight')}"
+        m1b = train_rtx5090_small_graft(
+            traj_p, tmp / "omniworld_1b", device="cpu", steps=2, batch_size=8,
+            d_model=32, n_layers=1, seed=7, profile="rtx6000_omniworld_1b",
+        )
+        assert m1b["profile"] == "rtx6000_omniworld_1b"
+        assert m1b["wrong_acc"] == 0, f"1b ctrl smoke wrong_acc != 0: {m1b}"
+        assert m1b["ctrl_loss_weight"] == 0.10, f"1b smoke lost ctrl_loss_weight: {m1b}"
+        assert m1b["loss_ctrl_final"] > 0.0, \
+            f"1b ctrl smoke loss_ctrl_final must be > 0 (verifies CtrlDelta regularizer fires): {m1b}"
+        assert math.isfinite(m1b["final_loss"]) and math.isfinite(m1b["initial_loss"]), \
+            f"1b ctrl smoke produced non-finite loss: {m1b}"
+        # The default ctrl weight must stay 0.0 for pre-Phase-5 profiles (bit-identical path).
+        assert m30["ctrl_loss_weight"] == 0.0 and m["ctrl_loss_weight"] == 0.0
+        print("  [ok] Phase 5 rtx6000_omniworld_1b profile + ctrl_loss_weight=0.10 smoke "
+              "(2 steps, finite loss, wrong_acc==0; pre-Phase-5 profiles default 0.0)", flush=True)
+
         # 3) Stratified per-world episode split: the flat "last 20% slice" bug landed
         # entirely in 'game' (episodes are ordered coding -> ui_ux -> game). Verify the
         # split helper keeps >= 1 val episode PER WORLD group on a multi-world harvest.
@@ -1996,7 +2072,7 @@ def self_test() -> int:
         print(f"  [ok] ticket3 (rtx6000_omniworld_300m={n_params_300m:,} params, MLA+Engram+AdaLN+HC-4): "
               f"step-0 identity, finite grads, bypass bit-identical, partial graft={g['grafted_pct']:.1f}%", flush=True)
 
-    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M", flush=True)
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M + Phase-5 1B profile + CtrlDelta ctrl_loss_weight", flush=True)
     return 0
 
 
@@ -2030,6 +2106,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="Disable BF16 autocast even when the profile enables it (default per profile)")
     ap.add_argument("--init-from-ckpt", type=Path, default=None,
                     help="Warm-start weights from a smaller donor checkpoint via partial-shape grafting")
+    ap.add_argument("--ctrl-loss-weight", type=float, default=None,
+                    help="Override the v3 CtrlDelta controllability regularizer weight "
+                         "(default: per profile, 0.0 for all pre-Phase-5 profiles)")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -2061,6 +2140,7 @@ def main(argv: list[str] | None = None) -> int:
             use_mla=args.use_mla, use_engram=args.use_engram,
             use_bf16=(False if args.no_bf16 else None),
             init_from_ckpt=args.init_from_ckpt,
+            ctrl_loss_weight=args.ctrl_loss_weight,
         )
     else:
         if args.graft_records is None:
